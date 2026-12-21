@@ -466,11 +466,18 @@ fn handle_terminal_event_batch_with_guard(
     now: Instant,
 ) -> Result<TerminalEventBatchEffects> {
     if events.is_empty() {
-        return Ok(TerminalEventBatchEffects::default());
+        let mut effects = TerminalEventBatchEffects::default();
+        if app.service_error_message_timeout(now) {
+            effects.redraw_request = Some(RedrawRequest::StateRefresh);
+        }
+        return Ok(effects);
     }
 
-    let before = LoopMutationSnapshot::capture(app);
     let mut effects = TerminalEventBatchEffects::default();
+    if app.service_error_message_timeout(now) {
+        effects.redraw_request = Some(RedrawRequest::StateRefresh);
+    }
+    let before = LoopMutationSnapshot::capture(app);
     let mut persist_tui_state = false;
     for event in events {
         let guarded_events = if let Some(guard) = paste_guard.as_deref_mut() {
@@ -635,6 +642,7 @@ struct RedrawDeadlines {
     composer_paste_enter_guard: Option<Instant>,
     user_question_submission: Option<Instant>,
     pending_plan_choice: Option<Instant>,
+    error_message_timeout: Option<Instant>,
     plan_choice: Option<Instant>,
     plan_choice_activation: Option<Instant>,
     plan_activation: Option<Instant>,
@@ -654,6 +662,7 @@ impl RedrawDeadlines {
             self.composer_paste_enter_guard,
             self.user_question_submission,
             self.pending_plan_choice,
+            self.error_message_timeout,
             self.plan_choice,
             self.plan_choice_activation,
             self.plan_activation,
@@ -1386,6 +1395,9 @@ async fn run_loop(
             if app.service_pending_plan_choice(now, &app_tx)? {
                 redraw.request(RedrawRequest::StateRefresh);
             }
+            if app.service_error_message_timeout(now) {
+                redraw.request(RedrawRequest::StateRefresh);
+            }
             if app.owns_workspace()
                 && service_harness_limits_refresh(
                     app,
@@ -1480,6 +1492,7 @@ async fn run_loop(
             composer_paste_enter_guard: composer_paste_enter_guard.pending_deadline(),
             user_question_submission: app.pending_user_question_submission_deadline(),
             pending_plan_choice: app.pending_plan_choice_deadline(),
+            error_message_timeout: app.error_message_deadline(),
             ..RedrawDeadlines::default()
         };
         let timeout = loop_terminal_poll_timeout(

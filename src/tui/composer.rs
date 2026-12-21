@@ -84,6 +84,9 @@ pub(super) const AUDIT_CODEBASE_CONFIRM_TASK_THRESHOLD: usize = 100;
 pub(super) const AUDIT_CODEBASE_MODULES_TITLE: &str = "Module Detection";
 pub(super) const COMPOSER_IMAGE_ATTACHMENT_LIMIT: usize = 5;
 pub(super) const COMPOSER_IMAGE_ATTACHMENT_MAX_BYTES: usize = 20 * 1024 * 1024;
+pub(super) const COMPOSER_CLIPBOARD_NO_IMAGE_MESSAGE: &str = "No image found on clipboard";
+#[cfg(any(windows, test))]
+pub(super) const COMPOSER_CLIPBOARD_NO_IMAGE_FEEDBACK: Duration = Duration::from_secs(3);
 
 fn composer_image_attachment_limit_message() -> String {
     format!("image attachment limit is {COMPOSER_IMAGE_ATTACHMENT_LIMIT}")
@@ -2349,6 +2352,7 @@ impl TuiApp {
 
     fn composer_image_chips(&self, width: u16) -> String {
         let images = &self.composer.image_attachments;
+        let text_files = &self.composer.text_files;
         let mut chips = images
             .iter()
             .enumerate()
@@ -2365,19 +2369,34 @@ impl TuiApp {
                 )
             })
             .collect::<String>();
-        for file in &self.composer.text_files {
+        for file in text_files {
             chips.push_str(&format!(" [{}]", file.label()));
-        }
-        if !self.composer.text_files.is_empty() && display_width(&chips) > usize::from(width) {
-            return format!("{} text files · /attach", self.composer.text_files.len());
         }
         if display_width(&chips) <= usize::from(width) {
             return chips;
         }
-        match images.last() {
-            Some(newest) => format!("{} {}", images.len(), newest.name),
-            None => String::new(),
+        if let Some(newest) = images.last() {
+            if !text_files.is_empty() {
+                let compact = format!(
+                    "{} · {} {}",
+                    newest.name,
+                    text_files.len(),
+                    if text_files.len() == 1 {
+                        "text file"
+                    } else {
+                        "text files"
+                    }
+                );
+                if display_width(&compact) <= usize::from(width) {
+                    return compact;
+                }
+            }
+            return format!("{} {}", images.len(), newest.name);
         }
+        if !text_files.is_empty() {
+            return format!("{} text files · /attach", text_files.len());
+        }
+        String::new()
     }
 
     fn push_composer_control(
@@ -4130,7 +4149,7 @@ impl TuiApp {
     }
 
     pub(super) fn copy_selected_composer_text(&mut self) {
-        self.error_message = None;
+        self.clear_error_message();
         if let Some(text) = self.composer.selected_text()
             && let Err(error) = set_clipboard_text(text)
         {
@@ -4148,6 +4167,12 @@ impl TuiApp {
             return;
         }
 
+        #[cfg(any(windows, test))]
+        if text.is_empty() {
+            self.handle_composer_empty_paste();
+            return;
+        }
+
         #[cfg(windows)]
         {
             // Windows can embed Win32 Enter press/release reports in bracketed paste.
@@ -4159,6 +4184,56 @@ impl TuiApp {
             }
         }
         self.handle_composer_paste_text(text);
+    }
+
+    #[cfg(any(windows, test))]
+    fn handle_composer_empty_paste(&mut self) {
+        if self.dashboard_composer_busy()
+            || self.focus_pane != FocusPane::Composer
+            || self.composer.focus != ComposerFocus::Prompt
+        {
+            return;
+        }
+        self.clear_error_message();
+        if let Err(error) = self.handle_composer_empty_clipboard_paste() {
+            self.error_message = Some(format!("paste failed: {error:#}"));
+        }
+    }
+
+    #[cfg(any(windows, test))]
+    fn handle_composer_empty_clipboard_paste(&mut self) -> Result<()> {
+        let content = read_clipboard_image_content()?;
+        if !self.handle_composer_clipboard_image(content)? {
+            self.error_message = Some(COMPOSER_CLIPBOARD_NO_IMAGE_MESSAGE.to_owned());
+            self.error_message_deadline =
+                Some(Instant::now() + COMPOSER_CLIPBOARD_NO_IMAGE_FEEDBACK);
+        }
+        Ok(())
+    }
+
+    pub(super) fn clear_error_message(&mut self) {
+        self.error_message = None;
+        self.error_message_deadline = None;
+    }
+
+    pub(super) fn error_message_deadline(&self) -> Option<Instant> {
+        self.error_message_deadline
+            .filter(|_| self.error_message.as_deref() == Some(COMPOSER_CLIPBOARD_NO_IMAGE_MESSAGE))
+    }
+
+    pub(super) fn service_error_message_timeout(&mut self, now: Instant) -> bool {
+        let Some(deadline) = self.error_message_deadline else {
+            return false;
+        };
+        if now < deadline {
+            return false;
+        }
+        self.error_message_deadline = None;
+        if self.error_message.as_deref() == Some(COMPOSER_CLIPBOARD_NO_IMAGE_MESSAGE) {
+            self.error_message = None;
+            return true;
+        }
+        false
     }
 
     pub(super) fn handle_composer_paste_text(&mut self, text: &str) {
@@ -4176,7 +4251,7 @@ impl TuiApp {
         if text.is_empty() {
             return;
         }
-        self.error_message = None;
+        self.clear_error_message();
         let line_count = normalized_physical_line_count(&text);
         if line_count >= COLLAPSED_PASTE_MIN_LINES {
             self.composer
@@ -4193,7 +4268,7 @@ impl TuiApp {
         if self.dashboard_composer_busy() {
             return;
         }
-        self.error_message = None;
+        self.clear_error_message();
         if let Err(error) = self.handle_composer_clipboard_paste() {
             self.error_message = Some(format!("paste failed: {error:#}"));
         } else {
@@ -4203,18 +4278,32 @@ impl TuiApp {
 
     fn handle_composer_clipboard_paste(&mut self) -> Result<()> {
         match read_clipboard_content()? {
-            Some(ClipboardContent::Image(image)) => {
-                self.add_composer_clipboard_image(image)?;
-            }
             Some(ClipboardContent::Text(text)) => {
                 self.handle_composer_paste_text(&text);
             }
-            Some(ClipboardContent::UnsupportedImage(message)) => {
-                self.error_message = Some(message);
+            content => {
+                self.handle_composer_clipboard_image(content)?;
             }
-            None => {}
         }
         Ok(())
+    }
+
+    fn handle_composer_clipboard_image(
+        &mut self,
+        content: Option<ClipboardContent>,
+    ) -> Result<bool> {
+        match content {
+            Some(ClipboardContent::Image(image)) => {
+                self.add_composer_clipboard_image(image)?;
+                Ok(true)
+            }
+            Some(ClipboardContent::UnsupportedImage(message)) => {
+                self.error_message_deadline = None;
+                self.error_message = Some(message);
+                Ok(true)
+            }
+            _ => Ok(false),
+        }
     }
 
     fn add_composer_clipboard_image(&mut self, image: ClipboardImage) -> Result<()> {
@@ -4233,6 +4322,7 @@ impl TuiApp {
             return Ok(());
         }
         if png.size_bytes as usize > COMPOSER_IMAGE_ATTACHMENT_MAX_BYTES {
+            self.error_message_deadline = None;
             self.error_message = Some("image attachment PNG is over 20 MB".to_owned());
             return Ok(());
         }
@@ -4251,6 +4341,7 @@ impl TuiApp {
         if self.composer.image_attachments.len() < COMPOSER_IMAGE_ATTACHMENT_LIMIT {
             return true;
         }
+        self.error_message_deadline = None;
         self.error_message = Some(composer_image_attachment_limit_message());
         false
     }

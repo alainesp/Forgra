@@ -119,6 +119,18 @@ pub(in crate::tui) fn set_clipboard_text(text: &str) -> Result<()> {
 
 #[cfg(not(test))]
 pub(in crate::tui) fn read_clipboard_content() -> Result<Option<ClipboardContent>> {
+    if let Some(content) = read_clipboard_image_content()? {
+        return Ok(Some(content));
+    }
+    Ok(ignore_content_not_available(
+        with_system_clipboard(|clipboard| clipboard.get_text()),
+        "reading system clipboard text",
+    )?
+    .map(ClipboardContent::Text))
+}
+
+#[cfg(not(test))]
+pub(in crate::tui) fn read_clipboard_image_content() -> Result<Option<ClipboardContent>> {
     if let Some(content) = classify_arboard_image_result(
         with_system_clipboard(|clipboard| clipboard.get_image()),
         cfg!(windows),
@@ -129,11 +141,7 @@ pub(in crate::tui) fn read_clipboard_content() -> Result<Option<ClipboardContent
     if let Some(content) = read_windows_bitmap_clipboard_content()? {
         return Ok(Some(content));
     }
-    Ok(ignore_content_not_available(
-        with_system_clipboard(|clipboard| clipboard.get_text()),
-        "reading system clipboard text",
-    )?
-    .map(ClipboardContent::Text))
+    Ok(None)
 }
 
 fn classify_arboard_image_result(
@@ -195,6 +203,17 @@ pub(in crate::tui) fn set_clipboard_text(text: &str) -> Result<()> {
 
 #[cfg(test)]
 pub(in crate::tui) fn read_clipboard_content() -> Result<Option<ClipboardContent>> {
+    if let Some(content) = read_clipboard_image_content()? {
+        return Ok(Some(content));
+    }
+    Ok(
+        TEST_CLIPBOARD
+            .with(|clipboard| clipboard.borrow().text.clone().map(ClipboardContent::Text)),
+    )
+}
+
+#[cfg(test)]
+pub(in crate::tui) fn read_clipboard_image_content() -> Result<Option<ClipboardContent>> {
     TEST_CLIPBOARD.with(|clipboard| {
         let clipboard = clipboard.borrow();
         if let Some(error) = clipboard.error.as_deref() {
@@ -209,8 +228,7 @@ pub(in crate::tui) fn read_clipboard_content() -> Result<Option<ClipboardContent
                     .unsupported_image
                     .clone()
                     .map(ClipboardContent::UnsupportedImage)
-            })
-            .or_else(|| clipboard.text.clone().map(ClipboardContent::Text)))
+            }))
     })
 }
 

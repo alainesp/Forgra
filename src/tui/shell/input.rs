@@ -31,7 +31,7 @@ impl TuiApp {
         {
             return Ok(false);
         }
-        self.error_message = None;
+        self.clear_error_message();
         if self.opencode_view.is_some() && self.select_visible_modal_dialog().is_none() {
             if key.kind == KeyEventKind::Press
                 && let Err(e) = self.opencode_key(key, app_tx)
@@ -252,7 +252,7 @@ impl TuiApp {
         if self.pending_quit.is_some() {
             return Ok(());
         }
-        self.error_message = None;
+        self.clear_error_message();
         if let Some(visible_modal_dialog) = self.select_visible_modal_dialog() {
             match visible_modal_dialog {
                 VisibleModalDialog::ProtectedUserQuestion | VisibleModalDialog::UserQuestion => {
@@ -871,7 +871,7 @@ impl TuiApp {
             }
             MouseEventKind::Down(MouseButton::Left) => {
                 self.mouse.file_press = None;
-                self.error_message = None;
+                self.clear_error_message();
                 self.handle_mouse_down(mouse, app_tx, log_tx)
             }
             MouseEventKind::Up(MouseButton::Left) => {

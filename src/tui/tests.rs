@@ -49892,6 +49892,466 @@ fn windows_vt_ctrl_v_pastes_one_visible_image_then_clipboard_text() {
 }
 
 #[test]
+fn windows_vt_empty_bracketed_paste_attaches_image_once_complete_and_fragmented() {
+    for fragmented in [false, true] {
+        set_test_clipboard_image(Some(tiny_clipboard_image()));
+        set_clipboard_text("fallback text").unwrap();
+        let (_temp, root) = temp_root();
+        let (mut app, app_tx, log_tx) = test_app_with_channels(root);
+        app.composer.set_prompt("keep draft".to_owned());
+        app.composer.cursor = 5;
+
+        let events = decode_windows_vt_input("\x1b[200~\x1b[201~", fragmented);
+        assert_eq!(
+            events,
+            vec![Event::Paste(String::new())],
+            "fragmented={fragmented}"
+        );
+        for event in events {
+            assert!(!handle_terminal_event(&mut app, &app_tx, &log_tx, event).unwrap());
+        }
+
+        assert_eq!(app.composer.prompt, "keep draft");
+        assert_eq!(app.composer.cursor, 5);
+        assert_eq!(app.composer.image_attachments.len(), 1);
+        assert_eq!(app.composer.image_attachments[0].name, "image-1.png");
+        assert_eq!(app.composer.image_attachments[0].width, 2);
+        assert_eq!(app.composer.image_attachments[0].height, 1);
+        assert!(app.error_message.is_none());
+        assert!(app.error_message_deadline().is_none());
+        assert!(app.active_tasks.is_empty());
+        assert!(app.confirmation.is_none());
+        assert!(matches!(
+            active_tab_kind(&app),
+            Some(MainTabKind::Core(MainView::Dashboard))
+        ));
+        let screen = render_to_text(&mut app, 80, 24);
+        assert_eq!(screen.matches("image-1.png").count(), 1, "{screen}");
+        let prompt = app.layout.composer_prompt.unwrap();
+        assert!(
+            screen
+                .lines()
+                .nth(usize::from(prompt.y - 1))
+                .unwrap()
+                .contains("image-1.png"),
+            "{screen}"
+        );
+        assert_eq!(take_test_clipboard_text().as_deref(), Some("fallback text"));
+    }
+    set_test_clipboard_image(None);
+}
+
+#[test]
+fn windows_vt_empty_bracketed_paste_numbers_repeated_images_and_enforces_limit() {
+    set_test_clipboard_image(Some(tiny_clipboard_image()));
+    set_clipboard_text("fallback text").unwrap();
+    let (_temp, root) = temp_root();
+    let (mut app, app_tx, log_tx) = test_app_with_channels(root);
+    let events = decode_windows_vt_input("\x1b[200~\x1b[201~", false);
+
+    for expected in 1..=5 {
+        for event in events.clone() {
+            handle_terminal_event(&mut app, &app_tx, &log_tx, event).unwrap();
+        }
+        assert_eq!(app.composer.image_attachments.len(), expected);
+        assert_eq!(
+            app.composer.image_attachments.last().unwrap().name,
+            format!("image-{expected}.png")
+        );
+        assert!(app.composer.prompt.is_empty());
+        assert!(app.active_tasks.is_empty());
+    }
+
+    for event in events {
+        handle_terminal_event(&mut app, &app_tx, &log_tx, event).unwrap();
+    }
+    assert_eq!(app.composer.image_attachments.len(), 5);
+    assert_eq!(
+        app.error_message.as_deref(),
+        Some("image attachment limit is 5")
+    );
+    assert!(app.error_message_deadline().is_none());
+    assert!(app.composer.prompt.is_empty());
+    assert!(app.active_tasks.is_empty());
+    take_test_clipboard_text();
+    set_test_clipboard_image(None);
+}
+
+#[test]
+fn windows_composer_paste_empty_clipboard_reports_no_image_briefly_and_preserves_draft() {
+    set_test_clipboard_image(None);
+    take_test_clipboard_text();
+    let (_temp, root) = temp_root();
+    let (mut app, app_tx, log_tx) = test_app_with_channels(root);
+    app.composer.set_prompt("keep draft".to_owned());
+    app.composer.cursor = 4;
+    app.composer
+        .image_attachments
+        .push(composer_png_attachment("existing.png", 1, 1, 4));
+    let events = decode_windows_vt_input("\x1b[200~\x1b[201~", false);
+    let before = Instant::now();
+
+    for event in &events {
+        handle_terminal_event(&mut app, &app_tx, &log_tx, event.clone()).unwrap();
+    }
+
+    assert_eq!(app.composer.prompt, "keep draft");
+    assert_eq!(app.composer.cursor, 4);
+    assert_eq!(app.composer.image_attachments.len(), 1);
+    assert_eq!(app.composer.image_attachments[0].name, "existing.png");
+    assert_eq!(
+        app.error_message.as_deref(),
+        Some(COMPOSER_CLIPBOARD_NO_IMAGE_MESSAGE)
+    );
+    let deadline = app.error_message_deadline().unwrap();
+    assert!(deadline >= before + COMPOSER_CLIPBOARD_NO_IMAGE_FEEDBACK);
+    assert!(deadline <= Instant::now() + COMPOSER_CLIPBOARD_NO_IMAGE_FEEDBACK);
+    assert!(app.active_tasks.is_empty());
+    assert!(render_to_text(&mut app, 100, 24).contains(COMPOSER_CLIPBOARD_NO_IMAGE_MESSAGE));
+    assert!(!app.service_error_message_timeout(deadline - Duration::from_millis(1)));
+    assert_eq!(
+        app.error_message.as_deref(),
+        Some(COMPOSER_CLIPBOARD_NO_IMAGE_MESSAGE)
+    );
+    assert!(app.service_error_message_timeout(deadline));
+    assert!(app.error_message.is_none());
+    assert!(app.error_message_deadline().is_none());
+    assert!(!render_to_text(&mut app, 100, 24).contains(COMPOSER_CLIPBOARD_NO_IMAGE_MESSAGE));
+
+    set_clipboard_text("clipboard text").unwrap();
+    for event in &events {
+        handle_terminal_event(&mut app, &app_tx, &log_tx, event.clone()).unwrap();
+    }
+    assert_eq!(app.composer.prompt, "keep draft");
+    assert_eq!(app.composer.cursor, 4);
+    assert_eq!(app.composer.image_attachments.len(), 1);
+    assert_eq!(
+        app.error_message.as_deref(),
+        Some(COMPOSER_CLIPBOARD_NO_IMAGE_MESSAGE)
+    );
+
+    app.handle_key(
+        KeyEvent::new(KeyCode::Char('x'), KeyModifiers::NONE),
+        &app_tx,
+        &log_tx,
+    )
+    .unwrap();
+    assert_eq!(app.composer.prompt, "keepx draft");
+    assert!(app.error_message.is_none());
+    assert!(app.error_message_deadline().is_none());
+    take_test_clipboard_text();
+}
+
+#[test]
+fn windows_composer_paste_empty_clipboard_errors_and_unsupported_images_preserve_draft() {
+    struct ResetClipboard;
+    impl Drop for ResetClipboard {
+        fn drop(&mut self) {
+            set_test_clipboard_error(None);
+            set_test_clipboard_image(None);
+            take_test_clipboard_text();
+        }
+    }
+    let _reset = ResetClipboard;
+    set_test_clipboard_image(None);
+    take_test_clipboard_text();
+
+    let (_temp, root) = temp_root();
+    let (mut app, app_tx, log_tx) = test_app_with_channels(root);
+    app.composer.set_prompt("draft α".to_owned());
+    app.composer.cursor = 5;
+    app.composer
+        .image_attachments
+        .push(composer_png_attachment("existing.png", 1, 1, 4));
+    let events = decode_windows_vt_input("\x1b[200~\x1b[201~", false);
+
+    set_test_clipboard_error(Some("display clipboard unavailable".to_owned()));
+    for event in &events {
+        handle_terminal_event(&mut app, &app_tx, &log_tx, event.clone()).unwrap();
+    }
+    assert!(
+        app.error_message
+            .as_deref()
+            .is_some_and(|message| message.contains("paste failed")
+                && message.contains("display clipboard unavailable")),
+        "unexpected error message: {:?}",
+        app.error_message
+    );
+    assert!(app.error_message_deadline().is_none());
+    assert_eq!(app.composer.prompt, "draft α");
+    assert_eq!(app.composer.cursor, 5);
+    assert_eq!(app.composer.image_attachments.len(), 1);
+    assert_eq!(app.composer.image_attachments[0].name, "existing.png");
+    assert!(app.active_tasks.is_empty());
+
+    set_test_clipboard_error(None);
+    set_test_clipboard_unsupported_image(Some("unsupported clipboard image".to_owned()));
+    for event in &events {
+        handle_terminal_event(&mut app, &app_tx, &log_tx, event.clone()).unwrap();
+    }
+    assert_eq!(
+        app.error_message.as_deref(),
+        Some("unsupported clipboard image")
+    );
+    assert!(app.error_message_deadline().is_none());
+    assert_eq!(app.composer.prompt, "draft α");
+    assert_eq!(app.composer.cursor, 5);
+    assert_eq!(app.composer.image_attachments.len(), 1);
+    assert_eq!(app.composer.image_attachments[0].name, "existing.png");
+    assert!(app.active_tasks.is_empty());
+}
+
+#[test]
+fn windows_composer_paste_nonempty_bracketed_text_precedes_clipboard_image() {
+    set_test_clipboard_image(Some(tiny_clipboard_image()));
+    set_clipboard_text("clipboard fallback").unwrap();
+    for fragmented in [false, true] {
+        let (_temp, root) = temp_root();
+        let (mut app, app_tx, log_tx) = test_app_with_channels(root);
+        let events = decode_windows_vt_input("\x1b[200~ \tα\r\nβ\rline\n🦀  \x1b[201~", fragmented);
+
+        for event in events {
+            handle_terminal_event(&mut app, &app_tx, &log_tx, event).unwrap();
+        }
+
+        assert_eq!(app.composer.prompt, " \tα\nβ\nline\n🦀  ");
+        assert_eq!(app.composer.cursor, app.composer.prompt.len());
+        assert!(app.composer.image_attachments.is_empty());
+        assert!(app.error_message.is_none());
+        assert!(app.error_message_deadline().is_none());
+        assert!(app.active_tasks.is_empty());
+    }
+
+    let (_temp, root) = temp_root();
+    let (mut app, app_tx, log_tx) = test_app_with_channels(root);
+    for event in decode_windows_vt_input("\x1b[200~ \t \x1b[201~", false) {
+        handle_terminal_event(&mut app, &app_tx, &log_tx, event).unwrap();
+    }
+    assert_eq!(app.composer.prompt, " \t ");
+    assert!(app.composer.image_attachments.is_empty());
+    assert!(app.error_message.is_none());
+    assert!(app.active_tasks.is_empty());
+    take_test_clipboard_text();
+    set_test_clipboard_image(None);
+}
+
+#[test]
+fn windows_composer_paste_empty_bracketed_paste_respects_focus_dialogs_and_busy_state() {
+    struct ResetClipboard;
+    impl Drop for ResetClipboard {
+        fn drop(&mut self) {
+            set_test_clipboard_error(None);
+            set_test_clipboard_image(None);
+            take_test_clipboard_text();
+        }
+    }
+    let _reset = ResetClipboard;
+    set_test_clipboard_image(Some(tiny_clipboard_image()));
+    set_test_clipboard_error(Some("unavailable".to_owned()));
+    let (_temp, root) = temp_root();
+    let (mut app, app_tx, log_tx) = test_app_with_channels(root);
+    app.composer.set_prompt("draft".to_owned());
+    let events = decode_windows_vt_input("\x1b[200~\x1b[201~", false);
+    let paste = |app: &mut TuiApp| {
+        for event in &events {
+            handle_terminal_event(app, &app_tx, &log_tx, event.clone()).unwrap();
+        }
+        assert_eq!(app.composer.prompt, "draft");
+        assert!(app.composer.image_attachments.is_empty());
+        assert!(app.error_message.is_none());
+        assert!(app.active_tasks.is_empty());
+    };
+
+    app.focus_pane = FocusPane::Main;
+    app.composer.focus = ComposerFocus::Prompt;
+    paste(&mut app);
+
+    app.focus_pane = FocusPane::Composer;
+    app.composer.focus = ComposerFocus::Mode;
+    paste(&mut app);
+
+    app.composer.focus = ComposerFocus::Prompt;
+    app.composer.popover = Some(ComposerPopover::Mode { selected: 0 });
+    paste(&mut app);
+    assert!(app.composer.popover.is_some());
+    app.composer.popover = None;
+
+    app.modal_dialog_reveal_override = true;
+    app.confirmation = Some((
+        "Abort all?".to_owned(),
+        ConfirmAction::QuitAfterAbortAllTasks,
+    ));
+    paste(&mut app);
+    assert!(app.confirmation.is_some());
+    app.confirmation = None;
+    app.modal_dialog_reveal_override = false;
+
+    app.commit_generation = Some(CommitGeneration {
+        id: uuid::Uuid::new_v4(),
+        token: CancellationToken::new(),
+        result: None,
+    });
+    assert!(app.dashboard_composer_busy());
+    paste(&mut app);
+    app.commit_generation = None;
+
+    app.shared_composer_expanded = false;
+    paste(&mut app);
+}
+
+#[test]
+fn composer_mixed_attachment_row_keeps_newest_image_and_text_summary_across_widths() {
+    let (_temp, root) = temp_root();
+    let mut app = test_app(root);
+    app.add_composer_png_attachment(composer_png_attachment("first.png", 2, 1, 8))
+        .unwrap();
+    app.add_composer_png_attachment(composer_png_attachment("second.png", 2, 1, 8))
+        .unwrap();
+    app.composer
+        .text_files
+        .push(super::opencode::Snapshot::sample());
+    app.composer
+        .text_files
+        .push(super::opencode::Snapshot::sample());
+
+    let wide = render_to_text(&mut app, 160, 26);
+    assert!(wide.contains("image-1.png"), "{wide}");
+    assert!(wide.contains("image-2.png"), "{wide}");
+    assert!(wide.contains("sample.md"), "{wide}");
+
+    let compact = render_to_text(&mut app, 52, 26);
+    let prompt = app.layout.composer_prompt.unwrap();
+    let compact_row = compact.lines().nth(usize::from(prompt.y - 1)).unwrap();
+    assert!(
+        compact_row.contains("image-2.png · 2 text files"),
+        "{compact}"
+    );
+    assert!(!compact_row.contains("image-1.png"), "{compact}");
+
+    let narrow = render_to_text(&mut app, 24, 26);
+    let prompt = app.layout.composer_prompt.unwrap();
+    let narrow_row = narrow.lines().nth(usize::from(prompt.y - 1)).unwrap();
+    assert!(narrow_row.contains("2 image-2.png"), "{narrow}");
+    assert!(!narrow_row.contains("text files"), "{narrow}");
+    assert!(!narrow_row.contains("image-1.png"), "{narrow}");
+}
+
+#[test]
+fn windows_vt_empty_bracketed_paste_attaches_images_in_new_chat_and_follow_up() {
+    set_test_clipboard_image(Some(tiny_clipboard_image()));
+    let events = decode_windows_vt_input("\x1b[200~\x1b[201~", false);
+
+    let (_temp, root) = temp_root();
+    let (mut app, app_tx, log_tx) = test_app_with_channels(root);
+    app.composer.mode = ComposerMode::Interactive;
+    app.composer.interactive_harness = InteractiveHarness::Codex;
+    app.open_chat_draft(InteractiveHarness::Codex, InteractivePreset::Default, 0);
+    for event in &events {
+        handle_terminal_event(&mut app, &app_tx, &log_tx, event.clone()).unwrap();
+    }
+    assert_eq!(app.composer.image_attachments.len(), 1);
+    assert_eq!(app.composer.image_attachments[0].name, "image-1.png");
+    assert!(app.composer.prompt.is_empty());
+    assert!(app.active_tasks.is_empty());
+    let Some(MainTabKind::CodexSession(tab)) = active_tab_kind(&app) else {
+        panic!("expected new chat draft");
+    };
+    assert!(tab.is_draft);
+    assert!(tab.queued_turns.is_empty());
+
+    let (_temp, root) = temp_root();
+    let (mut app, app_tx, log_tx) = test_app_with_channels(root);
+    app.composer.mode = ComposerMode::Interactive;
+    app.composer.interactive_harness = InteractiveHarness::Codex;
+    app.open_chat_draft(InteractiveHarness::Codex, InteractivePreset::Default, 0);
+    let cwd = app.base_dir.clone();
+    let Some(MainTabKind::CodexSession(tab)) = active_tab_kind_mut(&mut app) else {
+        panic!("expected interactive chat");
+    };
+    tab.is_draft = false;
+    tab.status = CodexSessionStatus::Running;
+    tab.cwd = cwd;
+    for event in &events {
+        handle_terminal_event(&mut app, &app_tx, &log_tx, event.clone()).unwrap();
+    }
+    assert_eq!(app.composer.image_attachments.len(), 1);
+    assert_eq!(app.composer.image_attachments[0].name, "image-1.png");
+    assert!(app.composer.prompt.is_empty());
+    assert!(app.active_tasks.is_empty());
+    let Some(MainTabKind::CodexSession(tab)) = active_tab_kind(&app) else {
+        panic!("expected interactive follow-up chat");
+    };
+    assert!(!tab.is_draft);
+    assert!(tab.queued_turns.is_empty());
+    assert!(tab.transcript.is_empty());
+    set_test_clipboard_image(None);
+}
+
+#[test]
+fn windows_vt_empty_bracketed_paste_image_only_submission_retains_attachment() {
+    set_test_clipboard_image(Some(tiny_clipboard_image()));
+    let (_temp, root) = temp_git_root();
+    let (mut app, app_tx, log_tx) = test_app_with_channels(root);
+    app.max_active_tasks = 0;
+    app.composer.workflow_id = "ask".to_owned();
+    let events = decode_windows_vt_input("\x1b[200~\x1b[201~", false);
+
+    for event in events {
+        handle_terminal_event(&mut app, &app_tx, &log_tx, event).unwrap();
+    }
+    assert_eq!(app.composer.image_attachments.len(), 1);
+    assert!(app.composer.prompt.is_empty());
+    assert!(app.active_tasks.is_empty());
+
+    app.handle_key(
+        KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
+        &app_tx,
+        &log_tx,
+    )
+    .unwrap();
+    assert_eq!(app.active_tasks.len(), 1);
+    assert!(app.composer.image_attachments.is_empty());
+    let active = app.active_tasks.values().next().unwrap();
+    let metadata = read_active_task_metadata(active);
+    let input = metadata.input.as_ref().unwrap();
+    assert_eq!(input.image_attachments.len(), 1);
+    assert_eq!(input.image_attachments[0].name, "image-1.png");
+    active.cancellation_token.cancel();
+    set_test_clipboard_image(None);
+}
+
+#[test]
+fn windows_composer_paste_empty_image_repainting_is_disk_free_cold_and_warm() {
+    set_test_clipboard_image(Some(tiny_clipboard_image()));
+    take_test_clipboard_text();
+    let (_temp, root) = temp_root();
+    let (mut app, app_tx, log_tx) = test_app_with_channels(root);
+    let guard = super::guarded_fs::forbid_io();
+    let events = decode_windows_vt_input("\x1b[200~\x1b[201~", false);
+    for event in events {
+        handle_terminal_event(&mut app, &app_tx, &log_tx, event).unwrap();
+    }
+    assert!(app.composer.prompt.is_empty());
+    assert_eq!(app.composer.image_attachments.len(), 1);
+    for width in [100, 100, 85] {
+        assert!(render_to_text(&mut app, width, 26).contains("image-1.png"));
+    }
+    for width in [100, 85] {
+        app.handle_key(
+            KeyEvent::new(KeyCode::Char('x'), KeyModifiers::NONE),
+            &app_tx,
+            &log_tx,
+        )
+        .unwrap();
+        assert!(render_to_text(&mut app, width, 26).contains("image-1.png"));
+    }
+    assert_eq!(app.composer.prompt, "xx");
+    assert!(app.active_tasks.is_empty());
+    drop(guard);
+    set_test_clipboard_image(None);
+}
+
+#[test]
 fn composer_paste_shortcut_uses_published_file_mention_index() {
     set_test_clipboard_image(None);
     let (_temp, root) = temp_root();
@@ -81324,6 +81784,19 @@ fn tiny_clipboard_image() -> ClipboardImage {
         height: 1,
         bytes: vec![255, 0, 0, 255, 0, 255, 0, 255],
     }
+}
+
+fn decode_windows_vt_input(input: &str, fragmented: bool) -> Vec<Event> {
+    let mut converter = WindowsVtInputConverter::new();
+    if !fragmented {
+        return converter.parse_bytes(input.as_bytes(), false);
+    }
+    let mut events = Vec::new();
+    for byte in input.as_bytes() {
+        events.extend(converter.parse_bytes(std::slice::from_ref(byte), true));
+    }
+    events.extend(converter.flush());
+    events
 }
 
 fn composer_png_attachment(

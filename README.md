@@ -2,13 +2,45 @@
 
 Forgra is a Rust CLI and terminal workspace for AI coding with **Codex**, **Antigravity**, and **OpenCode**. Ask questions about a repository, chat with an agent, or take a change from a plan to a reviewed patch.
 
-Each workflow task runs in its own [Git worktree](docs/worktrees.md#isolation). Inspect the diff, resume interrupted work, or have a different agent review the change. A delivery queue checks the patch before committing it or opening a GitHub pull request.
+You can **[automate almost the entire development process](#integrations-and-automation)**. Forgra can pick up a labeled issue, plan and implement a change, run configured tests, review the patch, fix findings, and open a GitHub pull request. You choose which steps need your approval.
 
 **v0.1.0 · Early beta** · Windows, Linux, and [macOS 26 on Apple silicon](docs/cli.md#apple-silicon-on-macos-26)
 
-[Quick start](#quick-start) · [Workflows](#built-in-workflows) · [CLI](#cli-examples) · [Terminal workspace](#terminal-workspace) · [Permissions](#tool-approvals-and-trust) · [Guides](#documentation)
+[Features](#key-features) · [Quick start](#quick-start) · [Workflows](#built-in-workflows) · [CLI](#cli-examples) · [Terminal workspace](#terminal-workspace) · [Permissions](#tool-approvals-and-trust) · [Guides](#documentation)
 
 [![Forgra dashboard showing the file explorer, active and completed tasks, and the workflow from Plan through Git](docs/images/forgra.png)](docs/images/forgra.png)
+
+## Key features
+
+### Smart assistance
+
+- **[Explain before you answer](docs/tui.md#explain-a-question)** — Unsure whether to run database migrations at startup or manually? Click **Explain** in the **Ask User** dialog. A separate read-only agent can inspect your code and explain each option's trade-offs. Your selection and draft stay intact.
+- **[Automatic model selection](docs/workflows.md#plan-difficulty)** — Forgra rates a plan's difficulty from **1 to 10**, then selects the model and reasoning effort for implementation and review independently. Open **Why this rating?** to see the score breakdown and the proposed models.
+- **[Adaptive review rework](docs/workflows.md#review-repair-effort)** — Select the findings you want fixed. Adaptive mode can raise the implementing agent's reasoning effort for several serious findings or a High finding that recurs after a fix. Simple repairs return to the original effort.
+- **[Test discovery and repair](#open-your-project)** — Forgra suggests project checks and verifies them locally with your approval. If a workflow test later fails, Forgra can send the failure details back to the agent, then rerun the checks after the fix.
+
+### From a question to a pull request
+
+- **[Chat and planning](#terminal-workspace)** — Ask how a module works, follow up on the answer, then use `/plan` to sketch a change. Send the approved plan to a new workflow without rewriting the request.
+- **[Resumable workflows](#built-in-workflows)** — Let Codex implement a change and Antigravity or OpenCode review it against the approved plan. Resume interrupted work with the original prompts, settings, and history.
+- **[Isolated Git delivery](#delivery-and-recovery)** — Run tasks in parallel in separate [Git worktrees](docs/worktrees.md#isolation). The queue rehearses each patch against the latest target commit and runs configured checks before committing or opening a pull request.
+- **[Batch tasks and code audits](#run-a-workflow-across-many-items)** — Use `/for-each` to add email validation to several forms with one prompt. For a combined report across modules, run `/audit-codebase` and send selected findings to Backlog.
+- **[Usage and cost charts](docs/tui.md#charts-contract)** — Check provider quotas as you work. Compare token usage, estimated costs, and code changes by task, model, or workflow.
+- **[Issue tracking and automation](#integrations-and-automation)** — Sync GitHub Issues, Linear, or Jira with Backlog. Start workflows on a schedule or when an issue matches your label filters.
+
+<details>
+<summary><strong>What sets Forgra apart from other coding tools?</strong></summary>
+
+You can switch providers between steps and still keep one task history. When you return to a change, you can see why Forgra chose a model, which findings went back for repair, and how the patch changed each time.
+
+| Decision | Examples from other tools | What you can do in Forgra |
+| --- | --- | --- |
+| How should I answer? | [Antigravity](https://antigravity.google/docs/plan/) asks clarifying questions during planning. [Claude Code](https://code.claude.com/docs/en/interactive-mode#side-questions-with-%2Fbtw) answers `/btw` questions from the conversation. | Get a second opinion on the choices in the dialog. You can use a different provider for **Explain** and let it inspect the repository. |
+| Which model should do the work? | [Cursor](https://cursor.com/guides/model-routing) and [GitHub Copilot](https://docs.github.com/en/copilot/concepts/models/auto-model-selection) can route requests by complexity. | Inspect the plan's score and risk factors. Assign separate implementation and review profiles to each difficulty tier, or override either one for a task. |
+| What happens after review? | [OpenCode](https://opencode.ai/docs/agents/) supports custom reviewer agents. [Cursor Bugbot](https://cursor.com/changelog/02-26-26) can fix findings on a pull request. | Choose which findings to fix before publication. After the repair, Forgra reruns the configured tests and starts a fresh review against the full plan. |
+| How do parallel changes land? | [Codex](https://learn.chatgpt.com/docs/environments/git-worktrees) and [Conductor](https://www.conductor.build/docs/concepts/git-worktrees) use Git worktrees to isolate parallel work. | Rehearse each patch in a separate worktree. If tests change files outside the patch, the queue stops before applying it to your checkout. |
+
+</details>
 
 ## Quick start
 
@@ -131,21 +163,41 @@ Use the Dashboard to track tasks, open diffs, and inspect earlier attempts. Type
 
 ### Run a workflow across many items
 
-Select `ask` in the Dashboard composer. Use `/for-each` with an explicit list or let Forgra find items in the repository.
+#### Provide a list with `--items`
+
+Suppose you want every account form in a web app to flag invalid email addresses. Select `plan_implement_review` in the Dashboard composer and run one command.
 
 ```text
-/for-each --items [src, tests] --do 'Find gaps in test coverage for {{item}}'
-/for-each --from-prompt 'List the main modules' --do 'Explain {{item}}'
+/for-each --items [login, signup, password reset] --do 'Add inline email validation and tests to the {{item}} form'
 ```
 
-Each item becomes a resumable task. Tasks run in parallel as capacity allows. Append `--serial` to run them in order. Both forms also work with `plan_implement_review`.
+Forgra replaces `{{item}}` with each form name and queues **three independent tasks**, each with its own worktree, review, and patch. You can approve the login change while the password reset task is still running. Append `--serial` to run them in order.
+
+#### Let Forgra build the list with `--from-prompt`
+
+Forgra first inspects the repository in read-only mode. It then runs the selected workflow once for each item it finds, substituting that item for `{{item}}` in the `--do` prompt.
+
+Select **`ask`** to get a separate read-only report for every form that accepts an email address.
+
+```text
+/for-each --from-prompt 'List forms with an email field' --do 'How does {{item}} handle an invalid email?'
+```
+
+Select **`plan_implement_review`** to write missing package documentation in a monorepo.
+
+```text
+/for-each --from-prompt 'List package paths missing README.md' --do 'Write {{item}}/README.md with usage examples'
+```
+
+If Forgra finds `packages/cli` and `packages/sdk`, it queues two tasks, one for `packages/cli/README.md` and one for `packages/sdk/README.md`. You can review and deliver each patch independently.
 
 For a broader audit, `/audit-codebase` combines findings across modules. Use `/suggest-features` for ranked ideas. Send selected results to [Backlog](docs/tui.md#backlog) or open it with `/backlog`.
 
 ## Customize a workflow
 
-- **Models** — Assign agents by role. Forgra selects separate Implement and Review profiles based on plan difficulty, from Low (1–3) through Medium (4–6), High (7–8), and xHigh (9–10). Click the badge to see the reasoning or override either profile in the composer.
-- **Review** — Set `review.minimum_impact` to `low`, `medium`, `high`, or `disabled` in `.forgra/config.json`. Disabled skips Review. [Adaptive rework](docs/workflows.md#review-repair-effort) raises reasoning effort for multiple serious findings or a recurring High finding.
+- **Models** — Configure Implement and Review profiles for Low (1–3), Medium (4–6), High (7–8), and xHigh (9–10). Material changes to permissions, sensitive data, data integrity, task recovery, or Git isolation and delivery score at least 7. Press `D` in the [Plan dialog](docs/tui.md#plan-difficulty) to inspect the rating.
+- **Review** — Set `review.minimum_impact` to `low`, `medium`, `high`, or `disabled` in `.forgra/config.json`. Disabled skips Review.
+- **Repair effort** — Set `review.rework_effort` to `adaptive` to raise effort one supported level for two or more High findings, five or more High and Medium findings combined, or a High finding that recurs after the previous repair. You can override the effort for a single repair at the [Review checkpoint](docs/tui.md#review-checkpoint).
 - **Prompts** — Open [Settings → Prompts](docs/tui.md#prompt-catalog-settings) to edit and preview templates. For example, edit `workflow.ask.ask` to request file paths and symbol names in answers. Keep `{{user_prompt}}` for the question. Edits apply to new tasks.
 - **Skills** — Invoke project and user skills with `$skill` for Codex or `/skill` for Antigravity and OpenCode.
 
@@ -169,6 +221,10 @@ Writable OpenCode runs require trust in the project's configuration and plugins.
 [Sync Backlog](docs/connectors.md#configuration) with GitHub Issues, Linear, or Jira. Configure GitHub in **Settings → Git & GitHub** and other trackers in `.forgra/tui.json`. You can [publish GitHub pull requests](docs/connectors.md#github-publication) for work from any tracker.
 
 Set up [automation rules](docs/automation.md#configuration) in `.forgra/config.json` to start workflows on a schedule or match issues by label. Run `forgra automation run --once` for one cycle or `forgra automation run` to keep polling. Enabled cycles recover interrupted launches and process the same delivery queue as the TUI.
+
+For example, match issues labeled `ready` and select `plan_implement_review`. Set `automation` to `auto` in the rule's `action` to advance through checkpoints automatically. Agent questions and required approvals can still pause a task.
+
+Automated launches skip the TUI composer's Tests commands. Set [`queue.tests`](docs/worktrees.md#delivery-phases) to run checks before delivery.
 
 ## Documentation
 

@@ -214,11 +214,38 @@ pub(super) fn current(metadata: &TaskMetadata) -> Option<Difficulty> {
     metadata.routing_tier(execution.difficulty.as_ref()?)
 }
 
-pub(super) fn enabled(metadata: &TaskMetadata, step: &Step) -> bool {
+pub(super) fn plan_step(metadata: &TaskMetadata, step: &Step) -> bool {
     metadata.workflow_id == crate::workflows::PLAN_IMPLEMENT_REVIEW_WORKFLOW_ID
         && step.id == "plan"
         && step.harness_role == Some(HarnessRole::WorkflowPlan)
-        && metadata.difficulty_prompt().is_some()
+}
+
+pub(super) fn enabled(metadata: &TaskMetadata, step: &Step) -> bool {
+    plan_step(metadata, step) && metadata.difficulty_prompt().is_some()
+}
+
+pub(super) fn required(
+    metadata: &TaskMetadata,
+    graph: &WorkflowGraph,
+    options: &TaskOptions,
+) -> bool {
+    let Some(plan) = graph.step("plan") else {
+        return false;
+    };
+    if !enabled(metadata, plan) {
+        return false;
+    }
+    graph.steps().iter().any(|step| {
+        if crate::task_options::builtin_review_step_disabled(
+            &metadata.workflow_id,
+            &step.id,
+            options.review_minimum,
+        ) || crate::task_options::disabled_builtin_review(metadata, &step.id)
+        {
+            return false;
+        }
+        super::automatic_roles(step, options).is_some()
+    })
 }
 
 pub(super) fn recoverable(
@@ -229,26 +256,20 @@ pub(super) fn recoverable(
     let Some(plan) = metadata.step(&step.id) else {
         return Ok(false);
     };
-    if plan.status == StepStatus::Pending
-        && metadata.latest_step_execution("plan").is_some_and(|e| {
+    let execution = metadata.latest_step_execution("plan");
+    let pending_import = plan.status == StepStatus::Pending
+        && execution.is_some_and(|e| {
             e.interactive_import
                 && e.attempt == plan.attempts
-                && matches!(e.difficulty, Some(Progress::Pending))
-        })
+                && e.completed_at.is_none()
+                && matches!(e.difficulty, None | Some(Progress::Pending))
+        });
+    if !pending_import
+        && !matches!(
+            plan.status,
+            StepStatus::Running | StepStatus::Blocked | StepStatus::Failed
+        )
     {
-        let execution = store.latest_execution("plan")?;
-        anyhow::ensure!(
-            execution
-                .output_path(StepArtifactFormat::Markdown)
-                .is_file(),
-            "Missing imported plan"
-        );
-        return Ok(true);
-    }
-    if !matches!(
-        plan.status,
-        StepStatus::Running | StepStatus::Blocked | StepStatus::Failed
-    ) {
         return Ok(false);
     }
     let violation = read_only_worktree_violation_file_name(plan.attempts);
@@ -260,16 +281,20 @@ pub(super) fn recoverable(
         return Ok(false);
     }
     if plan.status == StepStatus::Blocked
-        && metadata
-            .latest_step_execution("plan")
-            .is_none_or(|execution| execution.difficulty.is_none())
+        && execution.is_none_or(|execution| execution.difficulty.is_none())
     {
         return Ok(false);
     }
+    if pending_import {
+        let saved = store
+            .latest_execution("plan")?
+            .output_path(StepArtifactFormat::Markdown)
+            .is_file();
+        anyhow::ensure!(saved, "Missing imported plan");
+        return Ok(true);
+    }
     // An atomic plan write can precede the metadata update by one crash.
-    Ok(metadata
-        .latest_step_execution("plan")
-        .is_some_and(|e| e.attempt == plan.attempts)
+    Ok(execution.is_some_and(|e| e.attempt == plan.attempts)
         && store
             .latest_execution("plan")?
             .output_path(StepArtifactFormat::Markdown)
@@ -294,6 +319,17 @@ pub(super) fn save(
 ) -> Result<()> {
     set_progress(metadata, progress)?;
     store.write_runtime_metadata_preserving_user_fields(metadata)
+}
+
+pub(super) fn clear(metadata: &mut TaskMetadata) -> Result<()> {
+    metadata
+        .step_executions
+        .iter_mut()
+        .rev()
+        .find(|e| e.step_id == "plan")
+        .context("missing Plan execution")?
+        .difficulty = None;
+    Ok(())
 }
 
 fn numeric_schema() -> serde_json::Value {
@@ -520,7 +556,7 @@ impl TaskRunner {
     }
 
     #[allow(clippy::too_many_arguments)]
-    pub(super) async fn finish_classified_plan(
+    pub(super) async fn finish_plan(
         &self,
         step: &Step,
         graph: &WorkflowGraph,
@@ -545,12 +581,14 @@ impl TaskRunner {
             .strip_prefix(store.root())?
             .as_str()
             .replace('\\', "/");
-        let progress = execution.difficulty.clone().unwrap_or(Progress::Pending);
-        let result = match progress {
-            Progress::Scored(_) | Progress::Classified { .. } | Progress::Skipped { .. } => {
-                progress
-            }
-            Progress::Submitted => {
+        let classify = required(metadata, graph, &options.run_options);
+        let result = match execution.difficulty.clone() {
+            Some(
+                progress @ (Progress::Scored(_)
+                | Progress::Classified { .. }
+                | Progress::Skipped { .. }),
+            ) => Some(progress),
+            Some(Progress::Submitted) => {
                 finish_transcript(
                     store,
                     metadata,
@@ -558,11 +596,12 @@ impl TaskRunner {
                     TranscriptStatus::Interrupted,
                     None,
                 )?;
-                Progress::Skipped {
+                Some(Progress::Skipped {
                     warning: "Difficulty unavailable because submission was interrupted.".into(),
-                }
+                })
             }
-            Progress::Pending => {
+            Some(Progress::Pending) | None if !classify => None,
+            Some(Progress::Pending) | None => {
                 if control.cancellation_token.is_cancelled() {
                     bail!("cancelled before difficulty classification");
                 }
@@ -711,16 +750,21 @@ impl TaskRunner {
                     result = Some(progress);
                     break;
                 }
-                result.expect("only the first invalid response can request repair")
+                Some(result.expect("only the first invalid response can request repair"))
             }
         };
-        if let Progress::Skipped { warning } = &result {
-            let warnings = &mut metadata.step_mut("plan")?.warnings;
-            if !warnings.contains(warning) {
-                warnings.push(warning.clone());
+        match result {
+            Some(progress) => {
+                if let Progress::Skipped { warning } = &progress {
+                    let warnings = &mut metadata.step_mut("plan")?.warnings;
+                    if !warnings.contains(warning) {
+                        warnings.push(warning.clone());
+                    }
+                }
+                set_progress(metadata, progress)?;
             }
+            None => clear(metadata)?,
         }
-        set_progress(metadata, result)?;
         if metadata
             .latest_step_execution("plan")
             .is_some_and(|p| p.forecast.is_empty())

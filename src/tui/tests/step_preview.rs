@@ -477,6 +477,109 @@ fn disabled_review_forecast_shows_only_step_and_disabled_label() {
 }
 
 #[test]
+fn omitted_difficulty_hides_badge_and_toggle_and_keeps_forecast_in_artifacts() {
+    let (_temp, root) = temp_root();
+    let (mut completed, _) =
+        single_artifact_recent_task(&root, "plan", "plan.md", "## Plan\n\nDo work.");
+    let plan_sequence = completed.metadata.step_executions[0].sequence;
+    let mut manual = recorded_request().selection;
+    manual.step = "implement".into();
+    manual.role = Some(HarnessRole::ImplementMedium);
+    manual.manual = true;
+    manual.plan = Some(plan_sequence);
+    manual.difficulty = None;
+    let mut disabled = recorded_request().selection;
+    disabled.step = "review".into();
+    disabled.role = None;
+    disabled.model = None;
+    disabled.effort = None;
+    disabled.manual = false;
+    disabled.disabled = true;
+    disabled.plan = Some(plan_sequence);
+    disabled.difficulty = None;
+    completed.metadata.step_executions[0].difficulty = None;
+    completed.metadata.step_executions[0].forecast = vec![manual, disabled];
+
+    let forecast = model_execution::Forecast::new(Some(&completed.metadata.step_executions[0]));
+    assert_eq!(forecast.rows()[0][0], "Implement");
+    assert_eq!(forecast.rows()[0][4], "Manual");
+    assert_eq!(forecast.rows()[1][0], "Review — Disabled");
+    let details = model_execution::selection_details(
+        &completed.metadata,
+        &completed.metadata.step_executions[0],
+    );
+    assert!(details.contains("Original forecast"), "{details}");
+    assert!(details.contains("Implement / Codex /"), "{details}");
+    assert!(details.contains("/ Manual"), "{details}");
+    assert!(details.contains("Review — Disabled"), "{details}");
+    assert!(!details.contains("Difficulty"), "{details}");
+
+    let mut app = test_app(root.clone());
+    app.open_core_tab(MainView::Dashboard);
+    app.recent_tasks = vec![completed.clone()];
+    {
+        let _guard = crate::tui::guarded_fs::forbid_io();
+        for _ in 0..2 {
+            let text = render_to_text(&mut app, 160, 44);
+            assert!(!text.contains("Difficulty:"), "{text}");
+            assert!(!text.contains("Difficulty unavailable"), "{text}");
+        }
+        assert!(
+            app.layout
+                .main_content_hits
+                .iter()
+                .all(|hit| !matches!(&hit.kind, MainContentHitKind::Difficulty(..)))
+        );
+    }
+
+    app.show_step_preview(CompletionResultDialog::for_step(
+        &completed,
+        "plan",
+        Some(&completed.metadata.step_executions[0]),
+        None,
+    ));
+    {
+        let _guard = crate::tui::guarded_fs::forbid_io();
+        let text = render_to_text(&mut app, 120, 36);
+        assert!(text.contains("Do work."), "{text}");
+        assert!(!text.contains("Why this rating?"), "{text}");
+        assert!(!text.contains("Difficulty"), "{text}");
+    }
+
+    let mut approval = waiting_question_task_with_id(
+        &root,
+        None,
+        "checkpoint",
+        "approval",
+        "Approve?",
+        UserQuestionPresentation::PlanApproval {
+            plan_step: "plan".into(),
+        },
+        OffsetDateTime::now_utc(),
+    );
+    fs::write(step_artifact_path(&approval, "plan"), "Plan body").unwrap();
+    let application_plan = &mut approval.metadata.step_executions[0];
+    application_plan.difficulty = None;
+    application_plan.forecast = completed.metadata.step_executions[0].forecast.clone();
+    ArtifactStore::find_from(&root, approval.metadata.id)
+        .unwrap()
+        .replace_metadata(&approval.metadata)
+        .unwrap();
+    let mut app = test_app(root);
+    app.selected_task_card = Some(TaskCardSelection::Recent(approval.metadata.id));
+    app.recent_tasks = vec![approval];
+    project_fixture_tasks(&mut app);
+    app.icon_mode = IconMode::Unicode;
+    {
+        let _guard = crate::tui::guarded_fs::forbid_io();
+        let text = render_to_text(&mut app, 120, 36);
+        assert!(text.contains("Plan Checkpoint"), "{text}");
+        assert!(!text.contains("Why this rating?"), "{text}");
+        assert!(!text.contains("Difficulty"), "{text}");
+    }
+}
+
+#[test]
 fn plan_approval_difficulty_saves_passage_feedback_and_expanded_draft() {
     let (_temp, root) = temp_root();
     let mut run = waiting_question_task_with_id(

@@ -717,8 +717,8 @@ pub(crate) fn execution_forecast(
         return vec![];
     };
     let rating = match &plan.difficulty {
-        None
-        | Some(
+        None => None,
+        Some(
             crate::artifacts::PlanClassification::Pending
             | crate::artifacts::PlanClassification::Submitted,
         ) => return vec![],
@@ -2771,7 +2771,17 @@ impl TaskRunner {
         let staged = Utf8Path::from_path(staging.path()).context("Invalid staging path")?;
         metadata.step_mut("plan")?.attempts = 1;
         let sequence = metadata.record_step_execution_start("plan", 1, OffsetDateTime::now_utc());
-        difficulty::set_progress(&mut metadata, crate::artifacts::PlanClassification::Pending)?;
+        let requirement_options = metadata
+            .runtime_options
+            .clone()
+            .unwrap_or_else(|| options.clone());
+        let classify = metadata
+            .graph
+            .as_ref()
+            .is_some_and(|graph| difficulty::required(&metadata, graph, &requirement_options));
+        if classify {
+            difficulty::set_progress(&mut metadata, crate::artifacts::PlanClassification::Pending)?;
+        }
         let execution = metadata
             .step_executions
             .last_mut()
@@ -3840,8 +3850,8 @@ impl TaskRunner {
             crate::opencode_trust::ask::require(&repo.root, false)
                 .context(crate::harness_adapters::approval::ApprovalStop)?;
         }
-        let classify = difficulty::enabled(metadata, step);
-        if classify
+        let plan_step = difficulty::plan_step(metadata, step);
+        if plan_step
             && options.retry_step.as_deref() != Some("plan")
             && difficulty::recoverable(store, metadata, step)?
         {
@@ -3872,7 +3882,7 @@ impl TaskRunner {
             mark_step_resumed_running(store, metadata, step, run_worktree, Some(harness))?;
             send_step_started(control, store, metadata, step, run_worktree);
             return self
-                .finish_classified_plan(
+                .finish_plan(
                     step,
                     graph,
                     store,
@@ -4449,16 +4459,18 @@ impl TaskRunner {
                 }
                 Ok(output)
             }) {
-                Ok(HarnessOutput::Markdown(plan)) if classify => {
+                Ok(HarnessOutput::Markdown(plan)) if plan_step => {
                     let artifact = store.write_markdown_artifact(&step.id, &plan)?;
                     metadata.step_mut(&step.id)?.artifact = Some(artifact);
-                    difficulty::save(
-                        store,
-                        metadata,
-                        crate::artifacts::PlanClassification::Pending,
-                    )?;
+                    if difficulty::required(metadata, graph, &options.run_options) {
+                        difficulty::save(
+                            store,
+                            metadata,
+                            crate::artifacts::PlanClassification::Pending,
+                        )?;
+                    }
                     return self
-                        .finish_classified_plan(
+                        .finish_plan(
                             step,
                             graph,
                             store,
@@ -8089,7 +8101,7 @@ pub(crate) fn prepare_blocked_resume_rework(
     graph: &WorkflowGraph,
 ) -> Result<()> {
     if let Some(plan) = graph.step("plan")
-        && difficulty::enabled(metadata, plan)
+        && difficulty::plan_step(metadata, plan)
         && difficulty::recoverable(store, metadata, plan)?
         && metadata
             .step("plan")
@@ -19001,19 +19013,21 @@ mod tests {
                 )
                 .await
                 .unwrap();
-            assert_eq!(
-                fake.calls(),
-                [
-                    "plan",
-                    "plan_difficulty",
-                    "implement",
-                    "rework-1",
-                    "review",
-                    "rework-2",
-                    "review",
-                    "git"
-                ]
-            );
+            let implement_manual = model.is_some() || effort.is_some();
+            let classify = !implement_manual || !manual_review;
+            let mut expected_calls = vec!["plan"];
+            if classify {
+                expected_calls.push("plan_difficulty");
+            }
+            expected_calls.extend([
+                "implement",
+                "rework-1",
+                "review",
+                "rework-2",
+                "review",
+                "git",
+            ]);
+            assert_eq!(fake.calls(), expected_calls);
             let store = ArtifactStore::open(&target, outcome.task_id).unwrap();
             let implement = if model.is_some() || effort.is_some() {
                 HarnessRole::ImplementMedium
@@ -19021,6 +19035,22 @@ mod tests {
                 HarnessRole::ImplementLow
             };
             let metadata = store.read_metadata().unwrap();
+            let plan_execution = metadata.latest_step_execution("plan").unwrap();
+            if classify {
+                assert!(matches!(
+                    plan_execution.difficulty,
+                    Some(crate::artifacts::PlanClassification::Scored(_))
+                ));
+            } else {
+                assert!(plan_execution.difficulty.is_none());
+                assert_eq!(plan_execution.forecast.len(), 2);
+                assert!(
+                    plan_execution
+                        .forecast
+                        .iter()
+                        .all(|selection| selection.manual)
+                );
+            }
             let calls: Vec<_> = ["implement", "rework-1", "rework-2"]
                 .into_iter()
                 .flat_map(|id| {
@@ -19075,6 +19105,688 @@ mod tests {
                     Some(crate::harness_adapters::CodexServiceTierOverride::Fast)
                 );
             }
+        }
+    }
+
+    #[tokio::test]
+    async fn difficulty_classification_follows_enabled_difficulty_profiles() {
+        use crate::artifacts::{Difficulty, PlanClassification};
+        use crate::task_options::RoleSelection::{ByDifficulty, Manual};
+        for (implement_selection, review_selection, expected_classification) in [
+            (Manual, Some(Manual), false),
+            (Manual, None, false),
+            (Manual, Some(ByDifficulty), true),
+            (ByDifficulty, Some(Manual), true),
+            (ByDifficulty, None, true),
+            (ByDifficulty, Some(ByDifficulty), true),
+        ] {
+            for plan_automatic in [false, true] {
+                let (_temp, target) = temp_git_repo();
+                if review_selection.is_none() {
+                    crate::harness_config::update_review_minimum(&target, ReviewMinimum::Disabled)
+                        .unwrap();
+                }
+                let fake = Arc::new(FakeHarnessAdapter::with_actions([
+                    (
+                        "plan".into(),
+                        vec![FakeAction::text("Plan body".into()).with_usage(1, 10)],
+                    ),
+                    (
+                        "plan_difficulty".into(),
+                        vec![
+                            FakeAction::json(difficulty_response(
+                                "low",
+                                "One local edit is needed. Check the file directly.",
+                            ))
+                            .with_usage(2, 20),
+                        ],
+                    ),
+                    (
+                        "implement".into(),
+                        vec![implementation_edit("new.txt", "added")],
+                    ),
+                    (
+                        "review".into(),
+                        vec![FakeAction::json(json!({"blockers": []}))],
+                    ),
+                    (
+                        "git".into(),
+                        vec![FakeAction::json(commit_message_value("Apply edits"))],
+                    ),
+                ]));
+                let runner = fake_builtin_runner(fake.clone())
+                    .with_rate_limit_reader(Arc::new(ScriptedRateLimitReader::default()));
+                let review_role = review_selection.unwrap_or(ByDifficulty);
+                let options = TaskOptions::with_step_harness_overrides([
+                    (
+                        "implement".into(),
+                        StepHarnessOverride {
+                            role_selection: Some(implement_selection),
+                            ..Default::default()
+                        },
+                    ),
+                    (
+                        "review".into(),
+                        StepHarnessOverride {
+                            role_selection: Some(review_role),
+                            ..Default::default()
+                        },
+                    ),
+                ])
+                .with_step_automation_overrides([
+                    (
+                        "plan".into(),
+                        if plan_automatic {
+                            StepAutomationMode::Automatic
+                        } else {
+                            StepAutomationMode::Manual
+                        },
+                    ),
+                    ("implement".into(), StepAutomationMode::Automatic),
+                    ("review".into(), StepAutomationMode::Automatic),
+                ]);
+                let outcome = runner
+                    .start_controlled_with_options(
+                        "plan_implement_review",
+                        workflow_input(&target, "request"),
+                        1,
+                        TaskControl::default(),
+                        options,
+                    )
+                    .await
+                    .unwrap();
+                let store = ArtifactStore::open(&target, outcome.task_id).unwrap();
+                let metadata = store.read_metadata().unwrap();
+                let plan_execution = metadata.latest_step_execution("plan").unwrap();
+                assert_eq!(
+                    matches!(
+                        plan_execution.difficulty,
+                        Some(PlanClassification::Scored(_))
+                    ),
+                    expected_classification,
+                    "implement={implement_selection:?} review={review_selection:?} automatic={plan_automatic}"
+                );
+                if !expected_classification {
+                    assert!(plan_execution.difficulty.is_none());
+                    assert_eq!(store.read_markdown_artifact("plan").unwrap(), "Plan body");
+                    assert!(
+                        serde_json::to_value(plan_execution)
+                            .unwrap()
+                            .get("difficulty")
+                            .is_none()
+                    );
+                }
+                assert_eq!(
+                    plan_execution.transcripts.len(),
+                    usize::from(expected_classification)
+                );
+                let execution_root = store.root().join(&plan_execution.execution_dir);
+                assert_eq!(
+                    execution_root.join("classification.md").is_file(),
+                    expected_classification
+                );
+                assert_eq!(
+                    store.read_harness_invocations("plan").unwrap().len(),
+                    1 + usize::from(expected_classification)
+                );
+                let plan = metadata.step("plan").unwrap();
+                assert_eq!(
+                    plan.usage.tokens_written,
+                    if expected_classification { 30 } else { 10 }
+                );
+                assert!(plan.warnings.is_empty());
+                assert_eq!(plan_execution.forecast.len(), 2);
+                let implement_forecast = &plan_execution.forecast[0];
+                let review_forecast = &plan_execution.forecast[1];
+                if implement_selection == Manual {
+                    assert!(implement_forecast.manual);
+                    assert_eq!(implement_forecast.role, Some(HarnessRole::ImplementMedium));
+                } else {
+                    assert!(!implement_forecast.manual);
+                    assert_eq!(implement_forecast.role, Some(HarnessRole::ImplementLow));
+                    assert_eq!(implement_forecast.difficulty, Some(Difficulty::Low));
+                }
+                match review_selection {
+                    None => {
+                        assert!(review_forecast.disabled);
+                        assert_eq!(review_forecast.role, None);
+                        assert_eq!(review_forecast.model, None);
+                        assert_eq!(review_forecast.effort, None);
+                    }
+                    Some(Manual) => {
+                        assert!(review_forecast.manual);
+                        assert_eq!(review_forecast.role, Some(HarnessRole::ReviewHigh));
+                    }
+                    Some(ByDifficulty) => {
+                        assert!(!review_forecast.manual);
+                        assert_eq!(review_forecast.role, Some(HarnessRole::ReviewLow));
+                        assert_eq!(review_forecast.difficulty, Some(Difficulty::Low));
+                    }
+                }
+                let mut expected_calls = vec!["plan"];
+                if expected_classification {
+                    expected_calls.push("plan_difficulty");
+                }
+                if plan_automatic {
+                    assert_eq!(outcome.status, TaskStatus::Completed);
+                    expected_calls.push("implement");
+                    if review_selection.is_some() {
+                        expected_calls.push("review");
+                    }
+                    expected_calls.push("git");
+                    assert_eq!(fake.calls(), expected_calls);
+                } else {
+                    assert_eq!(outcome.status, TaskStatus::WaitingForUser);
+                    assert_eq!(fake.calls(), expected_calls);
+                    accept_plan_approval(&target, outcome.task_id, "plan").unwrap();
+                    let resumed = runner.resume(&target, outcome.task_id).await.unwrap();
+                    assert_eq!(resumed.status, TaskStatus::Completed);
+                    expected_calls.push("implement");
+                    if review_selection.is_some() {
+                        expected_calls.push("review");
+                    }
+                    expected_calls.push("git");
+                    assert_eq!(fake.calls(), expected_calls);
+                }
+                let requests = fake.requests();
+                let implement = requests
+                    .iter()
+                    .find(|request| request.step_id == "implement")
+                    .unwrap();
+                assert_eq!(
+                    implement.harness_role,
+                    Some(if implement_selection == Manual {
+                        HarnessRole::ImplementMedium
+                    } else {
+                        HarnessRole::ImplementLow
+                    })
+                );
+                match review_selection {
+                    None => assert!(requests.iter().all(|request| request.step_id != "review")),
+                    Some(review_selection) => {
+                        let review = requests
+                            .iter()
+                            .find(|request| request.step_id == "review")
+                            .unwrap();
+                        assert_eq!(
+                            review.harness_role,
+                            Some(if review_selection == Manual {
+                                HarnessRole::ReviewHigh
+                            } else {
+                                HarnessRole::ReviewLow
+                            })
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn difficulty_recovery_applies_manual_rule_to_pending_and_submitted_state() {
+        use crate::artifacts::PlanClassification;
+        for submitted in [false, true] {
+            let (_temp, target) = temp_git_repo();
+            let fake = Arc::new(FakeHarnessAdapter::with_actions([
+                (
+                    "plan".into(),
+                    vec![FakeAction::text("Preserve this plan".into()).with_usage(1, 10)],
+                ),
+                (
+                    "plan_difficulty".into(),
+                    vec![FakeAction::json(difficulty_response(
+                        "medium",
+                        "The saved plan should not be classified. Verify recovery.",
+                    ))],
+                ),
+                (
+                    "implement".into(),
+                    vec![implementation_edit("new.txt", "added")],
+                ),
+                (
+                    "review".into(),
+                    vec![FakeAction::json(json!({"blockers": []}))],
+                ),
+                (
+                    "git".into(),
+                    vec![FakeAction::json(commit_message_value("Apply edits"))],
+                ),
+            ]));
+            let runner = fake_builtin_runner(fake.clone()).with_rate_limit_reader(Arc::new(
+                ScriptedRateLimitReader::with_checks([
+                    unknown_rate_limit(HarnessKind::Codex),
+                    unknown_rate_limit(HarnessKind::Codex),
+                    reached_rate_limit(HarnessKind::Codex),
+                ]),
+            ));
+            let task = runner
+                .start(
+                    "plan_implement_review",
+                    workflow_input(&target, "request"),
+                    1,
+                )
+                .await
+                .unwrap();
+            assert_eq!(task.status, TaskStatus::Stopped);
+            assert_eq!(fake.calls(), ["plan"]);
+            let store = ArtifactStore::open(&target, task.task_id).unwrap();
+            let mut stopped = store.read_metadata().unwrap();
+            assert_eq!(
+                stopped.step_executions[0].difficulty,
+                Some(PlanClassification::Pending)
+            );
+            stopped.runtime_options = Some(
+                TaskOptions::with_step_harness_overrides([
+                    (
+                        "implement".into(),
+                        StepHarnessOverride {
+                            role_selection: Some(crate::task_options::RoleSelection::Manual),
+                            ..Default::default()
+                        },
+                    ),
+                    (
+                        "review".into(),
+                        StepHarnessOverride {
+                            role_selection: Some(crate::task_options::RoleSelection::Manual),
+                            ..Default::default()
+                        },
+                    ),
+                ])
+                .with_step_automation_overrides([
+                    ("plan".into(), StepAutomationMode::Automatic),
+                    ("implement".into(), StepAutomationMode::Automatic),
+                    ("review".into(), StepAutomationMode::Automatic),
+                ]),
+            );
+            if submitted {
+                stopped.step_executions[0].difficulty = Some(PlanClassification::Submitted);
+            }
+            store.replace_metadata(&stopped).unwrap();
+            let resumed = runner.resume(&target, task.task_id).await.unwrap();
+            assert_eq!(resumed.status, TaskStatus::Completed);
+            assert_eq!(fake.calls(), ["plan", "implement", "review", "git"]);
+            let after = store.read_metadata().unwrap();
+            let plan_execution = after.latest_step_execution("plan").unwrap();
+            assert_eq!(
+                store.read_markdown_artifact("plan").unwrap(),
+                "Preserve this plan"
+            );
+            assert_eq!(plan_execution.transcripts.len(), 0);
+            assert_eq!(store.read_harness_invocations("plan").unwrap().len(), 1);
+            assert_eq!(after.step("plan").unwrap().usage.tokens_written, 10);
+            assert_eq!(plan_execution.forecast.len(), 2);
+            assert!(
+                plan_execution
+                    .forecast
+                    .iter()
+                    .all(|selection| selection.manual)
+            );
+            let requests = fake.requests();
+            assert_eq!(
+                requests
+                    .iter()
+                    .find(|request| request.step_id == "implement")
+                    .unwrap()
+                    .harness_role,
+                Some(HarnessRole::ImplementMedium)
+            );
+            assert_eq!(
+                requests
+                    .iter()
+                    .find(|request| request.step_id == "review")
+                    .unwrap()
+                    .harness_role,
+                Some(HarnessRole::ReviewHigh)
+            );
+            let warnings = &after.step("plan").unwrap().warnings;
+            if submitted {
+                assert!(matches!(
+                    plan_execution.difficulty,
+                    Some(PlanClassification::Skipped { .. })
+                ));
+                assert!(
+                    warnings
+                        .iter()
+                        .any(|warning| warning.contains("submission was interrupted"))
+                );
+            } else {
+                assert!(plan_execution.difficulty.is_none());
+                assert!(warnings.is_empty());
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn interactive_import_manual_profiles_reuse_plan_without_classification() {
+        use crate::artifacts::PlanClassification;
+        use crate::task_options::RoleSelection::Manual;
+        for automatic in [false, true] {
+            for legacy_pending in [false, true] {
+                let (_temp, target) = temp_git_repo();
+                let fake = Arc::new(FakeHarnessAdapter::with_actions([
+                    (
+                        "plan_difficulty".into(),
+                        vec![FakeAction::json(difficulty_response(
+                            "low",
+                            "One local edit is needed. Check the file directly.",
+                        ))],
+                    ),
+                    (
+                        "implement".into(),
+                        vec![implementation_edit("new.txt", "added")],
+                    ),
+                    (
+                        "review".into(),
+                        vec![FakeAction::json(json!({"blockers": []}))],
+                    ),
+                    (
+                        "git".into(),
+                        vec![FakeAction::json(commit_message_value("Apply edits"))],
+                    ),
+                ]));
+                let runner = fake_builtin_runner(fake.clone())
+                    .with_rate_limit_reader(Arc::new(ScriptedRateLimitReader::default()));
+                let options = TaskOptions::with_step_harness_overrides([
+                    (
+                        "implement".into(),
+                        StepHarnessOverride {
+                            role_selection: Some(Manual),
+                            ..Default::default()
+                        },
+                    ),
+                    (
+                        "review".into(),
+                        StepHarnessOverride {
+                            role_selection: Some(Manual),
+                            ..Default::default()
+                        },
+                    ),
+                ])
+                .with_step_automation_overrides([
+                    (
+                        "plan".into(),
+                        if automatic {
+                            StepAutomationMode::Automatic
+                        } else {
+                            StepAutomationMode::Manual
+                        },
+                    ),
+                    ("implement".into(), StepAutomationMode::Automatic),
+                    ("review".into(), StepAutomationMode::Automatic),
+                ]);
+                let import = InteractivePlan {
+                    plan: "Imported plan body".into(),
+                    transcript: crate::artifacts::encode_transcript_event(
+                        &crate::artifacts::TranscriptEvent::agent("private chat"),
+                    )
+                    .unwrap(),
+                    source: json!({"turns":[]}),
+                    attachments: Vec::new(),
+                };
+                let id = runner
+                    .prepare_interactive_plan(
+                        &target,
+                        workflow_input(&target, "private interview"),
+                        options,
+                        import,
+                    )
+                    .unwrap();
+                let store = ArtifactStore::open(&target, id).unwrap();
+                let mut prepared = store.read_metadata().unwrap();
+                if legacy_pending {
+                    prepared.step_executions[0].difficulty = Some(PlanClassification::Pending);
+                    store.replace_metadata(&prepared).unwrap();
+                } else {
+                    assert!(prepared.step_executions[0].difficulty.is_none());
+                }
+                let outcome = runner
+                    .start_prepared(&target, id, TaskControl::default())
+                    .await
+                    .unwrap();
+                if automatic {
+                    assert_eq!(outcome.status, TaskStatus::Completed);
+                    assert_eq!(fake.calls(), ["implement", "review", "git"]);
+                } else {
+                    assert_eq!(outcome.status, TaskStatus::WaitingForUser);
+                    assert!(fake.calls().is_empty());
+                    accept_plan_approval(&target, id, "plan").unwrap();
+                    let resumed = runner.resume(&target, id).await.unwrap();
+                    assert_eq!(resumed.status, TaskStatus::Completed);
+                    assert_eq!(fake.calls(), ["implement", "review", "git"]);
+                }
+                let metadata = store.read_metadata().unwrap();
+                let plan_execution = metadata.latest_step_execution("plan").unwrap();
+                assert!(plan_execution.difficulty.is_none());
+                assert!(plan_execution.transcripts.is_empty());
+                assert_eq!(
+                    store.read_markdown_artifact("plan").unwrap(),
+                    "Imported plan body"
+                );
+                assert!(store.read_harness_invocations("plan").unwrap().is_empty());
+                assert!(metadata.step("plan").unwrap().warnings.is_empty());
+                assert_eq!(
+                    metadata.step("plan").unwrap().usage,
+                    StepUsageMetrics::default()
+                );
+                assert_eq!(plan_execution.forecast.len(), 2);
+                assert!(
+                    plan_execution
+                        .forecast
+                        .iter()
+                        .all(|selection| selection.manual)
+                );
+                let requests = fake.requests();
+                assert!(
+                    requests
+                        .iter()
+                        .all(|request| request.step_id != "plan_difficulty")
+                );
+                assert_eq!(
+                    requests
+                        .iter()
+                        .find(|request| request.step_id == "implement")
+                        .unwrap()
+                        .harness_role,
+                    Some(HarnessRole::ImplementMedium)
+                );
+                assert_eq!(
+                    requests
+                        .iter()
+                        .find(|request| request.step_id == "review")
+                        .unwrap()
+                        .harness_role,
+                    Some(HarnessRole::ReviewHigh)
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn manual_plan_revisions_skip_classification() {
+        let (_temp, target) = temp_git_repo();
+        let fake = Arc::new(FakeHarnessAdapter::with_actions([
+            (
+                "plan".into(),
+                vec![
+                    FakeAction::text("Plan v1".into()),
+                    FakeAction::text("Plan v2".into()),
+                ],
+            ),
+            (
+                "plan_difficulty".into(),
+                vec![
+                    FakeAction::json(difficulty_response(
+                        "low",
+                        "One local edit is needed. Check the file directly.",
+                    )),
+                    FakeAction::json(difficulty_response(
+                        "low",
+                        "One local edit is needed. Check the file directly.",
+                    )),
+                ],
+            ),
+        ]));
+        let runner = fake_builtin_runner(fake.clone())
+            .with_rate_limit_reader(Arc::new(ScriptedRateLimitReader::default()));
+        let options = TaskOptions::with_step_harness_overrides([
+            (
+                "implement".into(),
+                StepHarnessOverride {
+                    role_selection: Some(crate::task_options::RoleSelection::Manual),
+                    ..Default::default()
+                },
+            ),
+            (
+                "review".into(),
+                StepHarnessOverride {
+                    role_selection: Some(crate::task_options::RoleSelection::Manual),
+                    ..Default::default()
+                },
+            ),
+        ]);
+        let outcome = runner
+            .start_controlled_with_options(
+                "plan_implement_review",
+                workflow_input(&target, "request"),
+                1,
+                TaskControl::default(),
+                options,
+            )
+            .await
+            .unwrap();
+        assert_eq!(outcome.status, TaskStatus::WaitingForUser);
+        assert_eq!(fake.calls(), ["plan"]);
+        let store = ArtifactStore::open(&target, outcome.task_id).unwrap();
+        reject_plan_approval(&target, outcome.task_id, "plan", "change it").unwrap();
+        let revised = runner.resume(&target, outcome.task_id).await.unwrap();
+        assert_eq!(revised.status, TaskStatus::WaitingForUser);
+        assert_eq!(fake.calls(), ["plan", "plan"]);
+        let metadata = store.read_metadata().unwrap();
+        assert_eq!(metadata.step_executions.len(), 2);
+        for execution in &metadata.step_executions {
+            assert!(execution.difficulty.is_none());
+            assert!(execution.transcripts.is_empty());
+            assert_eq!(execution.forecast.len(), 2);
+            assert!(execution.forecast.iter().all(|selection| selection.manual));
+        }
+        assert_eq!(store.read_markdown_artifact("plan").unwrap(), "Plan v2");
+        assert!(metadata.step("plan").unwrap().warnings.is_empty());
+        assert_eq!(store.read_harness_invocations("plan").unwrap().len(), 2);
+    }
+
+    #[tokio::test]
+    async fn rejected_interactive_import_without_classification_starts_fresh_plan() {
+        use crate::task_options::RoleSelection::Manual;
+        for disabled_review in [false, true] {
+            let (_temp, target) = temp_git_repo();
+            if disabled_review {
+                crate::harness_config::update_review_minimum(&target, ReviewMinimum::Disabled)
+                    .unwrap();
+            }
+            let fake = Arc::new(FakeHarnessAdapter::with_actions([
+                (
+                    "plan".into(),
+                    vec![
+                        FakeAction::text("Revision one".into()),
+                        FakeAction::text("Revision two".into()),
+                    ],
+                ),
+                (
+                    "plan_difficulty".into(),
+                    vec![FakeAction::json(difficulty_response(
+                        "low",
+                        "One local edit is needed. Check the file directly.",
+                    ))],
+                ),
+            ]));
+            let runner = fake_builtin_runner(fake.clone())
+                .with_rate_limit_reader(Arc::new(ScriptedRateLimitReader::default()));
+            let options = TaskOptions::with_step_harness_overrides([
+                (
+                    "implement".into(),
+                    StepHarnessOverride {
+                        role_selection: Some(Manual),
+                        ..Default::default()
+                    },
+                ),
+                (
+                    "review".into(),
+                    StepHarnessOverride {
+                        role_selection: Some(Manual),
+                        ..Default::default()
+                    },
+                ),
+            ])
+            .with_step_automation_overrides([
+                ("plan".into(), StepAutomationMode::Manual),
+                ("implement".into(), StepAutomationMode::Automatic),
+                ("review".into(), StepAutomationMode::Automatic),
+            ]);
+            let import = InteractivePlan {
+                plan: "Imported plan body".into(),
+                transcript: crate::artifacts::encode_transcript_event(
+                    &crate::artifacts::TranscriptEvent::agent("private chat"),
+                )
+                .unwrap(),
+                source: json!({"turns":[]}),
+                attachments: Vec::new(),
+            };
+            let id = runner
+                .prepare_interactive_plan(
+                    &target,
+                    workflow_input(&target, "private interview"),
+                    options,
+                    import,
+                )
+                .unwrap();
+            let store = ArtifactStore::open(&target, id).unwrap();
+            let outcome = runner
+                .start_prepared(&target, id, TaskControl::default())
+                .await
+                .unwrap();
+            assert_eq!(outcome.status, TaskStatus::WaitingForUser);
+            assert!(fake.calls().is_empty());
+            assert_eq!(
+                store.read_markdown_artifact("plan").unwrap(),
+                "Imported plan body"
+            );
+            for (round, expected) in [(1, "Revision one"), (2, "Revision two")] {
+                reject_plan_approval(&target, id, "plan", "change it").unwrap();
+                let resumed = runner.resume(&target, id).await.unwrap();
+                assert_eq!(resumed.status, TaskStatus::WaitingForUser);
+                assert_eq!(
+                    fake.calls(),
+                    vec!["plan"; round],
+                    "disabled_review={disabled_review} round={round}"
+                );
+                assert_eq!(store.read_markdown_artifact("plan").unwrap(), expected);
+            }
+            let metadata = store.read_metadata().unwrap();
+            assert_eq!(metadata.step_executions.len(), 3);
+            for execution in &metadata.step_executions {
+                assert!(execution.difficulty.is_none());
+                assert!(execution.transcripts.is_empty());
+                assert_eq!(execution.forecast.len(), 2);
+                assert!(
+                    execution
+                        .forecast
+                        .iter()
+                        .all(|selection| selection.difficulty.is_none())
+                );
+                assert!(execution.forecast[0].manual);
+                if disabled_review {
+                    assert!(execution.forecast[1].disabled);
+                } else {
+                    assert!(execution.forecast[1].manual);
+                }
+            }
+            assert!(metadata.step("plan").unwrap().warnings.is_empty());
+            assert_eq!(store.read_harness_invocations("plan").unwrap().len(), 2);
+            assert!(
+                fake.requests()
+                    .iter()
+                    .all(|request| request.step_id != "plan_difficulty")
+            );
         }
     }
 

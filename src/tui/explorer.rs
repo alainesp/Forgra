@@ -1,4 +1,6 @@
 mod icons;
+mod trace;
+pub(in crate::tui) use trace::*;
 
 use super::*;
 use crate::path_containment::ContainmentRoots;

@@ -206,6 +206,7 @@ impl TuiApp {
             .split(root);
 
         self.render_shell(frame, chunks[0]);
+        self.record_explorer_trace_frame(frame);
         self.sync_dashboard_card_text_selection_with_layout();
         self.render_footer(frame, chunks[1]);
         self.render_recovery_picker(frame, chunks[0]);

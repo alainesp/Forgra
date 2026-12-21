@@ -1056,6 +1056,7 @@ pub async fn run() -> Result<()> {
     )
     .await;
     let restore_result = terminal_guard.restore();
+    let trace_result = app.save_explorer_trace();
     app.pending_plan_choice = None;
     if let Some(token) = app.opencode_read.take() {
         token.cancel();
@@ -1073,14 +1074,19 @@ pub async fn run() -> Result<()> {
             {
                 return Err(error);
             }
+            trace_result?;
             Ok(())
         }
         Ok(RunLoopExit::Normal) => {
             restore_result?;
+            trace_result?;
             Ok(())
         }
         Err(error) => {
             let _ = restore_result;
+            if let Err(trace_error) = trace_result {
+                eprintln!("Failed to save Explorer trace: {trace_error:#}");
+            }
             Err(error)
         }
     }

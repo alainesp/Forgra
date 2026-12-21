@@ -20,6 +20,25 @@ For [task output](../src/tui/tasks.rs), install the runtime channel (`runtime_tx
 
 Other re-exports such as `File::open`, direct standard library calls, path methods such as `is_file()`, third-party code and OS calls can bypass the guard. Workers have independent thread state. Review the call chain, instrument uncovered boundaries in future fixes and check for waits on channels, locks or worker joins. The guard cannot detect a wait for another thread's disk access.
 
+## Explorer redraw trace
+
+To investigate Explorer movement during running task animations, launch the TUI with `FORGRA_TRACE_EXPLORER=1`:
+
+```powershell
+$env:FORGRA_TRACE_EXPLORER = "1"
+cargo run --bin forgra -- tui
+```
+
+Diagnostics are off by default and the variable is read at launch. While enabled, rendering records evidence in memory without doing filesystem I/O. When the owning TUI exits and the terminal has been restored, it atomically writes `.forgra/explorer-trace.json` in the workspace state root. Passive TUIs do not overwrite the owner's report. A write failure is reported after terminal restoration, and the normal exit returns an error when no earlier failure already exists.
+
+The report deliberately contains only numeric counters, coordinates, timestamps, and fixed field labels. It excludes filenames, paths, prompts, transcript content, and raw terminal output. It retains the latest 256 frames and latest 128 position-change events; total `redraw_count` and `position_change_count` still cover the whole session. Each frame records its redraw number, `relative_timestamp_ms`, `animation_frame` (0-3), outer and inner `panel_geometry`, and the visible Explorer `rows` with their row index, screen row, depth, selection flag, and `marker_column`, `icon_column`, and `filename_column`. Each position-change entry records its redraw number, relative timestamp, target (`panel` or `row`), field, and old/new value.
+
+Interpretation:
+
+- Unchanged panel geometry and unchanged marker, icon, and filename columns with `position_change_count` zero across all four animation frames mean Forgra's layout and incremental cell diff stayed stationary. If Explorer still moves on screen, focus on the terminal's glyph-width handling, font fallback, or terminal build and include those details with the report.
+- A nonzero change event identifies the redraw and relative timestamp where a panel or row coordinate changed. Changes at a resize or icon-mode switch are expected; changes during unchanged content and a running animation point to Forgra layout or refresh invalidation.
+- Compare `animation_frame` values in retained frames with any reported movement. Seeing all four animation frames without coordinate changes isolates the animation from Explorer geometry.
+
 ## Optional Windows tracing
 
 Use Windows Performance Recorder (WPR) and Windows Performance Analyzer (WPA) to investigate Forgra TUI latency. Record an optimized `forgra tui` process with the real workload reproduced in `/terminal`; inspect the system timeline before adding instrumentation.

@@ -127,6 +127,7 @@ use super::workflows::*;
 use super::workspace_state::*;
 
 mod display_width;
+mod explorer_trace;
 mod git_history;
 mod ui_util;
 

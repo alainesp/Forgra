@@ -480,7 +480,35 @@ pub(in crate::tui) fn format_byte_size(bytes: u64) -> String {
     format!("{value:.1} {}", UNITS[unit_index])
 }
 
+#[cfg(all(test, feature = "tui-harness-tests"))]
+thread_local! {
+    static RUNNING_STATUS_FRAME_OVERRIDE: std::cell::Cell<Option<usize>> =
+        const { std::cell::Cell::new(None) };
+}
+
+#[cfg(all(test, feature = "tui-harness-tests"))]
+pub(super) struct RunningStatusFrameOverride {
+    previous: Option<usize>,
+}
+
+#[cfg(all(test, feature = "tui-harness-tests"))]
+pub(super) fn override_tui_running_status_frame(frame: usize) -> RunningStatusFrameOverride {
+    let previous = RUNNING_STATUS_FRAME_OVERRIDE.with(|slot| slot.replace(Some(frame % 4)));
+    RunningStatusFrameOverride { previous }
+}
+
+#[cfg(all(test, feature = "tui-harness-tests"))]
+impl Drop for RunningStatusFrameOverride {
+    fn drop(&mut self) {
+        RUNNING_STATUS_FRAME_OVERRIDE.with(|slot| slot.set(self.previous));
+    }
+}
+
 pub(super) fn tui_running_status_frame() -> usize {
+    #[cfg(all(test, feature = "tui-harness-tests"))]
+    if let Some(frame) = RUNNING_STATUS_FRAME_OVERRIDE.with(std::cell::Cell::get) {
+        return frame;
+    }
     let nanos = OffsetDateTime::now_utc()
         .unix_timestamp_nanos()
         .unsigned_abs();

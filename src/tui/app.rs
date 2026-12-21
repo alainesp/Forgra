@@ -85,6 +85,7 @@ pub struct TuiApp {
     pub(super) active_side_panel: SidePanel,
     pub(super) focus_pane: FocusPane,
     pub(super) explorer: ExplorerState,
+    pub(super) explorer_trace: Option<ExplorerTrace>,
     pub(super) git_view: GitStatusView,
     pub(super) git_status: GitStatusSnapshot,
     pub(super) git_history: GitHistorySnapshot,
@@ -415,6 +416,7 @@ impl TuiApp {
         apply_explorer_workspace_state(&mut explorer, &ui_state, &state_dir);
         let project_warning = Some("Project projections are loading".to_owned());
         apply_explorer_selection_workspace_state(&mut explorer, &ui_state, &state_dir);
+        let explorer_trace = explorer_trace_enabled_from_env().then(ExplorerTrace::new);
         let git_status = GitStatusSnapshot::default();
         let git_history = GitHistorySnapshot::default();
         let queue_store = QueueStore::new(state_dir.clone());
@@ -573,6 +575,7 @@ impl TuiApp {
             active_side_panel,
             focus_pane,
             explorer,
+            explorer_trace,
             git_status,
             git_view: GitStatusView::new(ui_state.git_selected_line),
             git_history,

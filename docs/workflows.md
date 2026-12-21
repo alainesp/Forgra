@@ -376,7 +376,11 @@ After dependency checks, starts, resumes and retries (including Ask) wait only f
 
 Writable steps use `opencode_agent` from the mapped profile when configured. Read-only steps always require the validated `forgra-readonly` agent. The session must confirm the agent before Forgra checks the provider-qualified model and its effort options. Switching models clears inherited effort. An explicit effort must be available on the destination model.
 
-An OpenCode session runs a single prompt at a time. After ten minutes without activity Forgra records a warning. After twenty minutes it requests cancellation and stops the task. Inspect the preserved worktree and transcript before explicitly resuming or retrying the step. No automatic continuation is sent.
+Antigravity workflows normally send a continuation after 10 minutes of inactivity and fail after another 10 minutes of silence. While a tool is running, both intervals extend to 60 minutes. Meaningful provider activity restores the recovery allowance even if the earlier continuation is still outstanding. Each recovery stays in the invocation history. A zero recovery budget fails at the first threshold. These rules do not change interactive Antigravity chats.
+
+OpenCode workflows and chats run a single prompt at a time. Forgra warns after 10 minutes of inactivity and requests cancellation at 20 minutes. While a tool is running, Forgra warns at 60 minutes and requests cancellation at 70 minutes. Inspect the preserved worktree and transcript before explicitly resuming or retrying the step. No automatic continuation is sent.
+
+Both providers share one inactivity clock across all running tools in a turn, including OpenCode child tools. Pending calls use ordinary timing. Tool starts, changed nonempty output, tool completion, assistant text or thoughts, changed plans and new provider questions restart the clock. Repeated status reports, unchanged output, usage and configuration updates do not extend the running-tool window. A busy tool can keep a silent sibling alive indefinitely unless a step deadline applies. When the last running tool finishes, a fresh ordinary interval begins.
 
 Permission dialogs and user questions suspend inactivity checks. A provider retry suspends them until the announced retry time or an earlier retry-start notification. An explicit step deadline and manual cancellation still apply. The provider can schedule successive waits indefinitely without a deadline.
 

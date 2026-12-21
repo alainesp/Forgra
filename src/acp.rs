@@ -1,5 +1,6 @@
 //! Bidirectional ACP v1 connection owned by one Forgra turn.
 mod dialog;
+mod idle;
 mod modes;
 pub(crate) mod opencode;
 pub(crate) use opencode::Stalled;
@@ -514,7 +515,7 @@ pub(crate) trait Host {
     fn idle_timeout(&self) -> Option<Duration> {
         None
     }
-    fn recover_idle(&mut self, _recoveries: u32) -> Result<String> {
+    fn recover_idle(&mut self, _recoveries: u32, _timeout: Duration) -> Result<String> {
         bail!("ACP idle recovery unavailable")
     }
     fn session(&mut self, session: &Session) -> Result<()>;
@@ -2077,18 +2078,16 @@ async fn run_prompt<W: tokio::io::AsyncWrite + Unpin, R: tokio::io::AsyncRead + 
     let mut outstanding_prompts = BTreeMap::from([(id, PromptKind::Primary)]);
     let mut steers = BTreeMap::new();
     let mut steering_requests = BTreeMap::new();
-    let mut idle_recoveries = 0;
     let idle_timeout = if open_code {
         Some(Duration::from_secs(600))
     } else {
         host.idle_timeout()
     };
-    let mut warned = false;
+    let mut idle = idle::Idle::new(idle_timeout);
     let mut retry_at: Option<tokio::time::Instant> = None;
     let mut retry_label = String::new();
     let mut next_tick = tokio::time::Instant::now();
     let mut child_tools = BTreeMap::new();
-    let mut last_activity = tokio::time::Instant::now();
     let mut settlement_deadline: Option<tokio::time::Instant> = None;
     let mut settlement_done = false;
     loop {
@@ -2122,11 +2121,7 @@ async fn run_prompt<W: tokio::io::AsyncWrite + Unpin, R: tokio::io::AsyncRead + 
             let answer = host.question(&dialog)?;
             pending = Some((dialog, answer));
         }
-        let idle_deadline = retry_at.or_else(|| {
-            idle_timeout.and_then(|timeout| {
-                last_activity.checked_add(if warned { timeout * 2 } else { timeout })
-            })
-        });
+        let idle_deadline = retry_at.or_else(|| idle.deadline());
         let event = tokio::select! {
             biased;
             _=token.cancelled()=>TurnEvent::Cancel,
@@ -2180,7 +2175,7 @@ async fn run_prompt<W: tokio::io::AsyncWrite + Unpin, R: tokio::io::AsyncRead + 
                 },
             _=tokio::time::sleep_until(next_tick), if retry_at.is_some() && !finished=>{
                 let at=retry_at.unwrap();
-                if at<=tokio::time::Instant::now(){retry_at=None;last_activity=at;warned=false;host.progress(crate::agent_progress::Update::ProviderNotice(None));}
+                if at<=tokio::time::Instant::now(){retry_at=None;idle.restart(at, host);host.progress(crate::agent_progress::Update::ProviderNotice(None));}
                 else{
                     host.progress(crate::agent_progress::Update::ProviderNotice(Some(format!("Retry in {}s · {retry_label}",at.saturating_duration_since(tokio::time::Instant::now()).as_secs()+1))));
                     next_tick=(tokio::time::Instant::now()+Duration::from_secs(1)).min(at);
@@ -2195,18 +2190,12 @@ async fn run_prompt<W: tokio::io::AsyncWrite + Unpin, R: tokio::io::AsyncRead + 
                     );
                 }
                 if open_code {
-                    if let Some(at)=retry_at.take(){ last_activity=at; warned=false;host.progress(crate::agent_progress::Update::ProviderNotice(None)); continue; }
-                    if !warned {
-                        warned=true;
-                        host.progress(crate::agent_progress::Update::ProviderNotice(Some("OpenCode inactive for 10 minutes".into())));
-                        host.event(TranscriptEvent::tool_output(Some("opencode/idle".into()), Some("OpenCode".into()),"No OpenCode activity for 10 minutes. This turn will stop after 20 minutes of inactivity.".to_owned()))?;
-                        continue;
-                    }
+                    if let Some(at)=retry_at.take(){ idle.restart(at, host);host.progress(crate::agent_progress::Update::ProviderNotice(None)); continue; }
+                    let Some(stall) = idle.warn_or_stall(host)? else { continue };
                     let _=tokio::time::timeout(Duration::from_secs(1),client.send(json!({"method":"session/cancel","params":{"sessionId":session.session_id}}))).await;
-                    return Err(Stalled.into());
+                    return Err(stall.into());
                 }
-                let continuation = host.recover_idle(idle_recoveries)?;
-                idle_recoveries += 1;
+                let continuation = idle.recover(host)?;
                 TurnEvent::Prompt(PromptKind::Recovery, continuation,None)
             },
             _=async { tokio::time::sleep_until(settlement_deadline.unwrap()).await }, if settling => {
@@ -2223,39 +2212,9 @@ async fn run_prompt<W: tokio::io::AsyncWrite + Unpin, R: tokio::io::AsyncRead + 
                 result => TurnEvent::Message(result?),
             },
         };
-        let relevant = match &event {
-            TurnEvent::Message(msg) if msg.get("method").is_none() => {
-                msg["id"].as_u64().is_some_and(|id| {
-                    outstanding_prompts.contains_key(&id) || steering_requests.contains_key(&id)
-                })
-            }
-            TurnEvent::Message(msg) => {
-                msg["params"]["sessionId"] == session.session_id
-                    && match msg["method"].as_str() {
-                        Some("session/update") => {
-                            let update = &msg["params"]["update"];
-                            current_prompt_update(update, &outstanding_prompts)
-                                && current_prompt_update(&msg["params"], &outstanding_prompts)
-                                && update["_meta"].get("opencode/child-session").is_none()
-                                && (is_opencode_activity(update)
-                                    || update["sessionUpdate"] == "usage_update"
-                                    || opencode::retry(update).is_some())
-                        }
-                        Some("session/request_permission" | "elicitation/create") => true,
-                        _ => false,
-                    }
-            }
-            _ => true,
-        };
-        if relevant {
-            last_activity = tokio::time::Instant::now();
-            if warned {
-                host.progress(crate::agent_progress::Update::ProviderNotice(None));
-            }
-            warned = false;
-        }
         match event {
             TurnEvent::Prompt(kind, input, steer) => {
+                idle.prompt(kind, host);
                 settlement_done = false;
                 settlement_deadline = None;
                 if kind == PromptKind::Primary {
@@ -2340,6 +2299,7 @@ async fn run_prompt<W: tokio::io::AsyncWrite + Unpin, R: tokio::io::AsyncRead + 
                 bail!("aborted by user")
             }
             TurnEvent::Answer(answer) => {
+                idle.restart(tokio::time::Instant::now(), host);
                 let (dialog, _) = pending.take().expect("active dialog");
                 match answer {
                     DialogAnswer::Reply(value) => {
@@ -2395,15 +2355,19 @@ async fn run_prompt<W: tokio::io::AsyncWrite + Unpin, R: tokio::io::AsyncRead + 
                 }
                 let params = &msg["params"];
                 let update = &params["update"];
-                if msg["method"] == "session/update"
+                let current_update = msg["method"] == "session/update"
                     && msg.get("id").is_none()
                     && params["sessionId"] == session.session_id
+                    && current_prompt_update(params, &outstanding_prompts)
+                    && current_prompt_update(update, &outstanding_prompts);
+                if current_update {
+                    idle.update(params, open_code, &outstanding_prompts, host);
+                }
+                if current_update
                     && matches!(
                         update["sessionUpdate"].as_str(),
                         Some("tool_call" | "tool_call_update")
                     )
-                    && current_prompt_update(params, &outstanding_prompts)
-                    && current_prompt_update(update, &outstanding_prompts)
                 {
                     host.live_tool(update);
                 }
@@ -2415,11 +2379,15 @@ async fn run_prompt<W: tokio::io::AsyncWrite + Unpin, R: tokio::io::AsyncRead + 
                     if opencode::child_update(host, &mut child_tools, update)? {
                         continue;
                     }
-                    if relevant && is_opencode_activity(update) {
+                    if current_update && is_opencode_activity(update) {
                         usage.note_activity();
                     }
-                    if relevant && let Some(retry) = opencode::retry(update) {
+                    if current_update && let Some(retry) = opencode::retry(update) {
+                        if retry.is_none() && retry_at.is_none() {
+                            continue;
+                        }
                         retry_at = retry.as_ref().map(|(at, _)| *at);
+                        idle.restart(tokio::time::Instant::now(), host);
                         host.progress(crate::agent_progress::Update::ProviderNotice(None));
                         if let Some((_, note)) = retry {
                             retry_label = note.clone();
@@ -2448,6 +2416,7 @@ async fn run_prompt<W: tokio::io::AsyncWrite + Unpin, R: tokio::io::AsyncRead + 
                     if let Some(reply_id) = msg["id"].as_u64()
                         && let Some(submission) = steering_requests.remove(&reply_id)
                     {
+                        idle.ordinary_activity(host);
                         if msg["error"].is_object() {
                             let state = Delivery::rejection(&msg["error"]);
                             host.delivery(submission, state).await?;
@@ -2474,6 +2443,7 @@ async fn run_prompt<W: tokio::io::AsyncWrite + Unpin, R: tokio::io::AsyncRead + 
                     if let Some(reply_id) = msg["id"].as_u64()
                         && let Some(kind) = outstanding_prompts.remove(&reply_id)
                     {
+                        idle.prompt_done(reply_id, host);
                         if retry_at.take().is_some() {
                             host.progress(crate::agent_progress::Update::ProviderNotice(None));
                         }
@@ -2562,6 +2532,14 @@ async fn run_prompt<W: tokio::io::AsyncWrite + Unpin, R: tokio::io::AsyncRead + 
                                     &session.session_id,
                                     host.form_generation(),
                                 )?;
+                            }
+                            if current_prompt_update(&msg["params"], &outstanding_prompts)
+                                && current_prompt_update(
+                                    &msg["params"]["toolCall"],
+                                    &outstanding_prompts,
+                                )
+                            {
+                                idle.question(&msg["id"], host);
                             }
                             if let Some(value) = host.immediate_answer(&dialog)? {
                                 client

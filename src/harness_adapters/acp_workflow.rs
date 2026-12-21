@@ -624,17 +624,17 @@ impl Host for WorkflowHost<'_> {
         let policy = self.request.execution.idle_recovery.policy;
         policy.enabled().then_some(policy.idle_timeout)
     }
-    fn recover_idle(&mut self, recoveries: u32) -> Result<String> {
+    fn recover_idle(&mut self, recoveries: u32, timeout: Duration) -> Result<String> {
         let policy = self.request.execution.idle_recovery.policy;
         if recoveries >= policy.max_recoveries {
             bail!(
                 "{}",
-                harness_idle_stall_error(self.request.harness, policy.idle_timeout, recoveries)
+                harness_idle_stall_error(self.request.harness, timeout, recoveries)
             );
         }
         let note = harness_idle_recovery_note(
             self.request.harness,
-            policy.idle_timeout,
+            timeout,
             recoveries + 1,
             policy.max_recoveries,
             "sending an ACP continuation prompt",
@@ -1247,6 +1247,37 @@ mod tests {
             options: Default::default(),
             execution: Default::default(),
         }
+    }
+
+    #[test]
+    fn acp_idle_records_each_independent_recovery_and_honors_zero_budget() {
+        let mut request = extraction_request(".".into());
+        let timeout = Duration::from_secs(3600);
+        let mut host = WorkflowHost {
+            request: &request,
+            session: None,
+            prior: None,
+            clarification_sent: false,
+        };
+        host.recover_idle(0, timeout).unwrap();
+        host.recover_idle(0, timeout).unwrap();
+        let notes = request.execution.idle_recovery_notes();
+        assert_eq!(notes.len(), 2);
+        assert!(notes.iter().all(|note| note.contains("3600s")));
+        request.execution.idle_recovery.policy.max_recoveries = 0;
+        let host = &mut WorkflowHost {
+            request: &request,
+            session: None,
+            prior: None,
+            clarification_sent: false,
+        };
+        assert!(
+            host.recover_idle(0, timeout)
+                .unwrap_err()
+                .to_string()
+                .contains("3600s")
+        );
+        assert_eq!(request.execution.idle_recovery_notes(), notes);
     }
 
     #[test]

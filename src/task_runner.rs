@@ -21731,7 +21731,7 @@ mod tests {
                 tokio::time::timeout(Duration::from_secs(5), fail.notified())
                     .await
                     .unwrap();
-                return Err(crate::acp::Stalled.into());
+                return Err(crate::acp::Stalled(20).into());
             }
 
             let receiver = request

@@ -30,6 +30,8 @@ fn test_host() -> (TestHost, mpsc::UnboundedReceiver<(Value, ReplySender)>) {
         provider_defaults: false,
         live: None,
         idle_timeout: None,
+        recoveries: vec![],
+        idle_warnings: vec![],
         opened: false,
         first_model: None,
         continuation: None,
@@ -80,6 +82,8 @@ struct TestHost {
     live_tools: Vec<Value>,
     live: Option<live_usage::LiveUsageHandle>,
     idle_timeout: Option<Duration>,
+    recoveries: Vec<(u32, Duration)>,
+    idle_warnings: Vec<tokio::time::Instant>,
     opened: bool,
     first_model: Option<String>,
     snapshots: Vec<Vec<RequestUsageRecord>>,
@@ -135,7 +139,8 @@ impl Host for TestHost {
     fn idle_timeout(&self) -> Option<Duration> {
         self.idle_timeout
     }
-    fn recover_idle(&mut self, prior: u32) -> Result<String> {
+    fn recover_idle(&mut self, prior: u32, timeout: Duration) -> Result<String> {
+        self.recoveries.push((prior, timeout));
         ensure!(prior == 0, "test idle stall");
         Ok("continue".into())
     }
@@ -161,6 +166,9 @@ impl Host for TestHost {
         Ok(())
     }
     fn event(&mut self, e: TranscriptEvent) -> Result<()> {
+        if e.body().starts_with("No OpenCode activity") {
+            self.idle_warnings.push(tokio::time::Instant::now());
+        }
         self.events.push(e);
         Ok(())
     }
@@ -4786,6 +4794,10 @@ async fn opencode_idle_ignores_completed_interview_prompt() {
     };
     let script = async {
         let first = opencode_boot(&mut server).await;
+        let mut call =
+            json!({"sessionUpdate":"tool_call_update","toolCallId":"old","status":"completed"});
+        update(&mut server, call.clone()).await;
+        call["status"] = json!("running");
         finish(&mut server, &first, Value::Null).await;
         let second = server.read().await.unwrap();
         assert_eq!(second["method"], "session/prompt");
@@ -4796,6 +4808,7 @@ async fn opencode_idle_ignores_completed_interview_prompt() {
                 json!({"sessionUpdate":"agent_message_chunk","promptId":prompt["id"]}),
             )
             .await;
+            update(&mut server, call.clone()).await;
         }
         let start = tokio::time::Instant::now();
         assert_eq!(server.read().await.unwrap()["method"], "session/cancel");
@@ -6240,5 +6253,334 @@ async fn opencode_interview_older_cost_does_not_replace_latest_balance() {
             read_json::<Session>(&path).unwrap().last_session_usd,
             Some(if resume { 1.0 } else { 0.75 })
         );
+    }
+}
+
+const MINUTE: Duration = Duration::from_secs(60);
+
+#[tokio::test(start_paused = true)]
+async fn idle_303eed9a_two_silent_commands_finish_without_recovery() {
+    let (mut client, mut server) = wires();
+    let (mut host, _) = test_host();
+    host.idle_timeout = Some(MINUTE * 10);
+    let env = ProjectCommandEnvironment::default();
+    let opts = HarnessOptions::default();
+    let turn = Turn {
+        read_only: false,
+        ..test_turn(Utf8Path::new("."), &env, &opts)
+    };
+    let script = async {
+        boot(&mut server, "session/new").await;
+        let primary = server.read().await.unwrap();
+        for (id, status) in [("first", "in_progress"), ("second", "inProgress")] {
+            update(
+                &mut server,
+                json!({"sessionUpdate":"tool_call","toolCallId":id,"status":status}),
+            )
+            .await;
+            assert!(
+                tokio::time::timeout(MINUTE * 35, server.read())
+                    .await
+                    .is_err()
+            );
+            update(
+                &mut server,
+                json!({"sessionUpdate":"tool_call_update","toolCallId":id,"status":"completed"}),
+            )
+            .await;
+        }
+        finish(&mut server, &primary, Value::Null).await;
+    };
+    let (result, ()) = tokio::join!(
+        run_connected(&mut client, turn, &mut host, Duration::ZERO),
+        script
+    );
+    result.unwrap();
+    assert!(host.recoveries.is_empty());
+}
+
+#[tokio::test(start_paused = true)]
+async fn idle_running_tool_ignores_usage_duplicates_and_stale_progress() {
+    let (mut client, mut server) = wires();
+    let (mut host, _) = test_host();
+    host.idle_timeout = Some(MINUTE * 10);
+    let env = ProjectCommandEnvironment::default();
+    let opts = HarnessOptions::default();
+    let turn = Turn {
+        read_only: false,
+        ..test_turn(Utf8Path::new("."), &env, &opts)
+    };
+    let start = tokio::time::Instant::now();
+    let script = async {
+        boot(&mut server, "session/new").await;
+        server.read().await.unwrap();
+        let tool = json!({"sessionUpdate":"tool_call_update","toolCallId":"a","status":"running","rawOutput":"starting"});
+        update(&mut server, tool.clone()).await;
+        let plan =
+            json!({"sessionUpdate":"plan","entries":[{"content":"work","status":"in_progress"}]});
+        update(&mut server, plan.clone()).await;
+        for _ in 0..5 {
+            tokio::time::sleep(MINUTE * 10).await;
+            update(&mut server, plan.clone()).await;
+            server.send(json!({"method":"session/update","params":{"sessionId":"other","update":{"sessionUpdate":"agent_message_chunk","content":{"text":"wrong session"}}}})).await.unwrap();
+            update(
+                &mut server,
+                json!({"sessionUpdate":"usage_update","used":42}),
+            )
+            .await;
+            update(&mut server, tool.clone()).await;
+            update(
+                &mut server,
+                json!({"sessionUpdate":"tool_call_update","toolCallId":"a","title":"partial"}),
+            )
+            .await;
+            update(&mut server, json!({"sessionUpdate":"tool_call_update","promptId":999,"toolCallId":"a","status":"completed"})).await;
+        }
+        assert_eq!(server.read().await.unwrap()["method"], "session/prompt");
+        assert_eq!(start.elapsed(), MINUTE * 60);
+    };
+    let (result, ()) = tokio::join!(
+        run_connected(&mut client, turn, &mut host, Duration::ZERO),
+        script
+    );
+    assert_eq!(result.err().unwrap().to_string(), "test idle stall");
+    assert_eq!(start.elapsed(), MINUTE * 120);
+    assert_eq!(host.recoveries, [(0, MINUTE * 60), (1, MINUTE * 60)]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn idle_progress_and_dialog_restore_budget_with_outstanding_recoveries() {
+    let (mut client, mut server) = wires();
+    let (mut host, mut rx) = test_host();
+    host.idle_timeout = Some(MINUTE * 10);
+    let env = ProjectCommandEnvironment::default();
+    let opts = HarnessOptions::default();
+    let turn = Turn {
+        read_only: false,
+        ..test_turn(Utf8Path::new("."), &env, &opts)
+    };
+    let script = async {
+        boot(&mut server, "session/new").await;
+        let mut prompts = vec![server.read().await.unwrap()];
+        for progress in [
+            json!({"sessionUpdate":"agent_thought_chunk","content":{"text":"working"}}),
+            json!({"sessionUpdate":"tool_call","toolCallId":"a","status":"started"}),
+            json!({"sessionUpdate":"tool_call_update","toolCallId":"a","rawOutput":"done"}),
+            json!({"sessionUpdate":"tool_call_update","toolCallId":"a","status":"failed"}),
+        ] {
+            prompts.push(server.read().await.unwrap());
+            update(&mut server, progress).await;
+        }
+        prompts.push(server.read().await.unwrap());
+        permission(&mut server, 82).await;
+        let (_, answer) = rx.recv().await.unwrap();
+        assert!(
+            tokio::time::timeout(MINUTE * 90, server.read())
+                .await
+                .is_err()
+        );
+        answer.send(json!({"choice":1})).unwrap();
+        assert_eq!(server.read().await.unwrap()["id"], 82);
+        prompts.push(server.read().await.unwrap());
+        for prompt in prompts {
+            assert_eq!(prompt["method"], "session/prompt");
+            finish(&mut server, &prompt, Value::Null).await;
+        }
+    };
+    let (result, ()) = tokio::join!(
+        run_connected(&mut client, turn, &mut host, Duration::ZERO),
+        script
+    );
+    result.unwrap();
+    assert_eq!(
+        host.recoveries,
+        [10, 10, 60, 60, 10, 10].map(|m| (0, MINUTE * m))
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn opencode_idle_child_outlives_parent_and_stalls_after_seventy_minutes() {
+    let (mut client, mut server) = wires();
+    client.provider = Provider::OpenCode;
+    let (mut host, _) = test_host();
+    let env = ProjectCommandEnvironment::default();
+    let opts = HarnessOptions::default();
+    let turn = Turn {
+        read_only: false,
+        ..test_turn(Utf8Path::new("."), &env, &opts)
+    };
+    let script = async {
+        opencode_boot(&mut server).await;
+        let mut tool = json!({"sessionUpdate":"tool_call","toolCallId":"same","status":"started"});
+        update(&mut server, tool.clone()).await;
+        tool["_meta"] = json!({"opencode/child-session":{"id":"child"}});
+        update(&mut server, tool.clone()).await;
+        tokio::time::sleep(MINUTE * 50).await;
+        update(
+            &mut server,
+            json!({"sessionUpdate":"tool_call_update","toolCallId":"same","status":"completed"}),
+        )
+        .await;
+        tokio::time::sleep(MINUTE * 50).await;
+        tool["rawOutput"] = json!("more");
+        update(&mut server, tool).await;
+        let start = tokio::time::Instant::now();
+        for minutes in [30, 35] {
+            tokio::time::sleep(MINUTE * minutes).await;
+            update(
+                &mut server,
+                json!({"sessionUpdate":"session_info_update","_meta":{"opencode/retry":null}}),
+            )
+            .await;
+        }
+        assert_eq!(server.read().await.unwrap()["method"], "session/cancel");
+        assert_eq!(start.elapsed(), MINUTE * 70);
+    };
+    let (result, ()) = tokio::join!(
+        run_connected(&mut client, turn, &mut host, Duration::ZERO),
+        script
+    );
+    let error = result.err().unwrap();
+    assert!(error.is::<Stalled>());
+    assert!(error.to_string().contains("70 minutes"));
+    assert_eq!(
+        host.idle_warnings,
+        [tokio::time::Instant::now() - MINUTE * 10]
+    );
+    assert_eq!(
+        host.events
+            .iter()
+            .filter(|e| e.body().contains("60 minutes"))
+            .count(),
+        1
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn idle_child_progress_only_counts_during_execution() {
+    let (mut host, _) = test_host();
+    let mut idle = idle::Idle::new(Some(MINUTE * 10));
+    let prompts = BTreeMap::from([(1, PromptKind::Primary)]);
+    let start = tokio::time::Instant::now();
+    let mut child = json!({"_meta":{"opencode/child-session":{"id":"child"}}});
+    for kind in [
+        "agent_message_chunk",
+        "agent_thought_chunk",
+        "plan",
+        "tool_call_update",
+    ] {
+        tokio::time::advance(MINUTE).await;
+        child["sessionUpdate"] = json!(kind);
+        child["content"] = json!({"text":"hello"});
+        child["entries"] = json!([]);
+        child["toolCallId"] = json!("a");
+        child["rawOutput"] = json!("output");
+        idle.update(&json!({"update":child}), true, &prompts, &mut host);
+        assert_eq!(idle.deadline(), Some(start + MINUTE * 10));
+    }
+    child["status"] = json!("running");
+    idle.update(&json!({"update":child}), true, &prompts, &mut host);
+    tokio::time::advance(MINUTE).await;
+    child["status"] = json!("completed");
+    idle.update(&json!({"update":child}), true, &prompts, &mut host);
+    assert_eq!(idle.deadline(), Some(start + MINUTE * 15));
+}
+
+#[tokio::test(start_paused = true)]
+async fn idle_recovery_owns_call_started_after_primary_pending() {
+    let (mut host, _) = test_host();
+    let mut idle = idle::Idle::new(Some(MINUTE * 10));
+    let mut prompts = BTreeMap::from([(1, PromptKind::Primary)]);
+    let mut call =
+        json!({"update":{"sessionUpdate":"tool_call","toolCallId":"a","status":"pending"}});
+    idle.update(&call, false, &prompts, &mut host);
+    prompts.insert(2, PromptKind::Recovery);
+    call["promptId"] = json!(2);
+    call["update"]["status"] = json!("running");
+    idle.update(&call, false, &prompts, &mut host);
+    prompts.remove(&1);
+    idle.prompt_done(1, &mut host);
+    tokio::time::advance(MINUTE).await;
+    call["update"]["rawOutput"] = json!("progress");
+    idle.update(&call, false, &prompts, &mut host);
+    let now = tokio::time::Instant::now();
+    assert_eq!(idle.deadline(), Some(now + MINUTE * 60));
+    idle.prompt_done(2, &mut host);
+    assert_eq!(idle.deadline(), Some(now + MINUTE * 10));
+}
+
+#[tokio::test(start_paused = true)]
+async fn idle_terminal_updates_retire_calls_and_late_duplicates_cannot_restart_them() {
+    let (mut host, _) = test_host();
+    let mut idle = idle::Idle::new(Some(MINUTE * 10));
+    let prompts = BTreeMap::from([(1, PromptKind::Primary)]);
+    for status in [
+        "completed",
+        "failed",
+        "cancelled",
+        "interrupted",
+        "declined",
+    ] {
+        idle.prompt(PromptKind::Primary, &mut host);
+        let mut params =
+            json!({"promptId":1,"update":{"sessionUpdate":"tool_call","toolCallId":"a"}});
+        for state in [Value::Null, json!("pending"), json!("started")] {
+            let minutes = if state == "started" { 60 } else { 10 };
+            params["update"]["status"] = state;
+            idle.update(&params, false, &prompts, &mut host);
+            assert_eq!(
+                idle.deadline(),
+                Some(tokio::time::Instant::now() + MINUTE * minutes)
+            );
+        }
+        tokio::time::advance(MINUTE * 45).await;
+        params["update"]["status"] = json!(status);
+        idle.update(&params, false, &prompts, &mut host);
+        params["update"]["status"] = json!("running");
+        idle.update(&params, false, &prompts, &mut host);
+        assert_eq!(
+            idle.deadline(),
+            Some(tokio::time::Instant::now() + MINUTE * 10)
+        );
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn idle_running_tool_respects_disabled_policy_deadline_and_cancel() {
+    for (enabled, cancel) in [(false, false), (true, false), (true, true)] {
+        let (mut client, mut server) = wires();
+        let (mut host, _) = test_host();
+        host.idle_timeout = enabled.then_some(MINUTE * 10);
+        let env = ProjectCommandEnvironment::default();
+        let opts = HarnessOptions::default();
+        let turn = Turn {
+            read_only: false,
+            ..test_turn(Utf8Path::new("."), &env, &opts)
+        };
+        let token = turn.cancellation.clone();
+        let script = async {
+            boot(&mut server, "session/new").await;
+            let prompt = server.read().await.unwrap();
+            update(
+                &mut server,
+                json!({"sessionUpdate":"tool_call","toolCallId":"a","status":"started"}),
+            )
+            .await;
+            if cancel {
+                tokio::time::sleep(MINUTE * 2).await;
+                token.cancel();
+                assert_eq!(server.read().await.unwrap()["method"], "session/cancel");
+                finish(&mut server, &prompt, Value::Null).await;
+            }
+        };
+        let limit = MINUTE * if enabled { 15 } else { 150 };
+        let start = tokio::time::Instant::now();
+        let (result, ()) = tokio::join!(run_connected(&mut client, turn, &mut host, limit), script);
+        let error = result.err().unwrap();
+        if !cancel {
+            assert!(error.to_string().contains("step timed out"));
+            assert_eq!(start.elapsed(), limit);
+        }
+        assert!(host.recoveries.is_empty());
     }
 }

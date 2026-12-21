@@ -1,6 +1,8 @@
 use super::*;
+mod editor;
 use crate::artifacts::{Difficulty, StepExecutionRecord};
 use crate::tui::dashboard::difficulty_label_spans;
+pub(super) use editor::{CellHit, Editor};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(in crate::tui) struct PlanDocument {
@@ -105,7 +107,12 @@ impl PlanDocument {
             layout.baseline = layout.baseline.max(11);
         }
         if reading.expanded && self.reason().is_some() {
-            let body = self.rating_body(width.saturating_sub(4).max(1), theme.0, theme.1);
+            let (body, _) = self.editable_body(
+                &reading.editor,
+                width.saturating_sub(4).max(1),
+                theme.0,
+                theme.1,
+            );
             let limit = usize::from(area.height) * 9 / 10;
             let upper = (body.row_count() + 2).min(limit * 2 / 5);
             // A short plan can leave room to show more of the rating.
@@ -130,6 +137,7 @@ impl PlanDocument {
         {
             reading.at_end = h.max_scroll == reading.scroll;
         }
+        reading.editor.hits.clear();
         reading.hit = None;
         reading.button = None;
         let cap =
@@ -152,7 +160,7 @@ impl PlanDocument {
             return Some(popup);
         }
         let width = popup.width.saturating_sub(4).max(1);
-        let body = self.rating_body(width, palette, icons);
+        let (body, hits) = self.editable_body(&reading.editor, width, palette, icons);
         let height = if reading.compact {
             popup.height
         } else {
@@ -169,7 +177,7 @@ impl PlanDocument {
             &mut reading.rating,
             width,
             &body,
-            |w| self.rating_body(w, palette, icons),
+            |w| self.editable_body(&reading.editor, w, palette, icons).0,
             &mut reading.scroll,
             selected.as_deref_mut(),
         );
@@ -179,6 +187,14 @@ impl PlanDocument {
         } else {
             reading.scroll.min(max_scroll)
         };
+        let before_reveal = reading.scroll;
+        reading
+            .editor
+            .reveal(&hits, &mut reading.scroll, text_area.height, max_scroll);
+        if reading.scroll != before_reveal {
+            reading.rating.desired = reading.scroll;
+            reading.rating.column = 0;
+        }
         reading.rating.rendered = reading.scroll;
         reading.hit = Some(DialogBodyHit {
             dialog_area: upper,
@@ -218,6 +234,13 @@ impl PlanDocument {
             reading.scroll,
             selected.as_deref(),
             palette,
+        );
+        reading.editor.decorate(
+            frame,
+            text_area,
+            reading.scroll,
+            &hits,
+            reading.focus_rating,
         );
         (!reading.compact).then_some(Rect {
             y: upper.bottom(),
@@ -326,6 +349,7 @@ impl PlanDocument {
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(in crate::tui) struct PlanReading {
+    pub(in crate::tui) editor: Editor,
     pub(super) execution: Option<u32>,
     pub(super) current: DialogReading,
     rating: DialogReading,
@@ -422,6 +446,9 @@ impl TuiApp {
         let Some(r) = self.plan_state_mut(preview) else {
             return false;
         };
+        if r.editor.mouse(x, y, delta) {
+            return true;
+        }
         let rating = r
             .hit
             .as_ref()
@@ -457,6 +484,9 @@ impl TuiApp {
         let Some(r) = self.plan_state_mut(preview) else {
             return false;
         };
+        if r.editor.picker_key(key) {
+            return true;
+        }
         let mods = key.modifiers - KeyModifiers::SHIFT;
         if (matches!(key.code, KeyCode::Char('d' | 'D'))
             && r.button.is_some()
@@ -472,6 +502,10 @@ impl TuiApp {
         } else if r.focus_rating && key.code != KeyCode::Esc {
             let page = r.hit.as_ref().map_or(1, |h| h.viewport_height as isize);
             match key.code {
+                KeyCode::Left | KeyCode::Right if mods.is_empty() => {
+                    r.editor.cycle(key.code == KeyCode::Right);
+                }
+                KeyCode::Enter if mods.is_empty() => r.editor.open(),
                 KeyCode::Up => r.scroll_by(-1),
                 KeyCode::Down => r.scroll_by(1),
                 KeyCode::PageUp => r.scroll_by(-page),

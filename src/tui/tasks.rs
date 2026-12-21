@@ -4255,11 +4255,8 @@ impl TuiApp {
             }
         };
 
-        let mut manifest = if tui_launch_manifest_path(store.root()).try_exists()? {
-            read_tui_launch_manifest(store.root())?
-        } else {
-            TuiLaunchManifest::resume_workflow(options)
-        };
+        let mut manifest =
+            crate::launch_manifest::resume_tui_launch_manifest(store.root(), options)?;
         manifest.answer_order = match reason {
             ResumeReason::Answer { .. } => Some(self.allocate_answer_order()?),
             ResumeReason::Recovery if metadata.status == TaskStatus::WaitingForDependencies => {

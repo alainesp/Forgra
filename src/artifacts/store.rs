@@ -1198,7 +1198,7 @@ impl ArtifactStore {
         self.sync_parent_subtask(metadata)
     }
 
-    pub(crate) fn publish_no_change_approval(
+    pub(crate) fn publish_checkpoint_approval(
         &self,
         metadata: &mut TaskMetadata,
         step_id: &str,

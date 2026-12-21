@@ -1,0 +1,298 @@
+//! Snapshot used by Plan pickers and rebuilt under the execution lock at approval.
+use super::*;
+use crate::artifacts::ModelSelection;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct Choices {
+    pub original: Vec<ModelSelection>,
+    pub expected: Vec<ModelSelection>,
+    pub catalog: HarnessCatalog,
+    pub defaults: Vec<ModelSelection>,
+    pub saved: Vec<(HarnessKind, String)>,
+    pub providers: Vec<HarnessKind>,
+    pub pinned: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct Change {
+    pub selection: ModelSelection,
+    pub pinned: bool,
+}
+
+fn opencode_default_only(catalog: &HarnessCatalog, selection: &ModelSelection) -> bool {
+    let (HarnessKind::OpenCode, Some(model)) = (selection.harness, &selection.model) else {
+        return false;
+    };
+    let Some(entry) = catalog.harnesses.get(&selection.harness) else {
+        return false;
+    };
+    entry.discovered_effort_models.contains(model)
+        && entry
+            .models
+            .iter()
+            .find(|m| m.value == *model)
+            .is_none_or(|m| m.efforts.is_empty())
+}
+
+pub(crate) fn preview(meta: &TaskMetadata) -> Option<Choices> {
+    let plan = meta.latest_step_execution("plan")?;
+    if plan.forecast.is_empty() || plan.difficulty.is_none() {
+        return None;
+    }
+    let root = review_effort::config_root(meta).ok()?;
+    let config = load_validated_forgra_config(&root).ok()?;
+    let (catalog, _) = load_tui_model_catalog(&root);
+    Some(Choices::new(meta, &meta.runtime_graph()?, &config, catalog))
+}
+
+impl Choices {
+    fn new(
+        meta: &TaskMetadata,
+        graph: &WorkflowGraph,
+        config: &ForgraConfig,
+        catalog: HarnessCatalog,
+    ) -> Self {
+        let options = meta.runtime_options.clone().unwrap_or_default();
+        let original = meta.latest_step_execution("plan").unwrap().forecast.clone();
+        let expected = execution_forecast(meta, graph, &options, config, &catalog);
+        let mut defaults = Vec::new();
+        let mut saved = Vec::new();
+        let mut providers = config.harnesses.enabled.clone();
+        if providers.is_empty() {
+            providers.extend_from_slice(HarnessKind::REAL_HARNESSES);
+        }
+        // Discovery can replace the static catalog, but workflow presets remain selectable.
+        let builtin = HarnessCatalog::default();
+        for &h in HarnessKind::REAL_HARNESSES {
+            saved.extend(
+                builtin
+                    .selectable_models_for_harness(h, Some(HarnessRole::WorkflowImplement))
+                    .into_iter()
+                    .map(|m| (h, m.value)),
+            );
+        }
+        for row in expected.iter().filter(|s| !s.disabled) {
+            let step = graph.step(&row.step).unwrap();
+            let role = step.harness_role.map(HarnessRole::manual_profile);
+            if let Some(node) = options.harness_override_for_step(&row.step)
+                && let Some(model) = node.model.as_ref().filter(|m| !m.is_empty())
+            {
+                let harness = node.harness.unwrap_or_else(|| {
+                    resolved_step_harness_profile(step, role, &options, config, &catalog).harness
+                });
+                saved.push((harness.real_kind(), model.clone()));
+            }
+            for &harness in HarnessKind::REAL_HARNESSES {
+                let mut node = StepHarnessOverride {
+                    harness: Some(harness),
+                    ..Default::default()
+                };
+                if harness == HarnessKind::OpenCode {
+                    // ByDifficulty can retain an inactive Manual OpenCode pair.
+                    if let Some(saved) = options.harness_override_for_step(&row.step).filter(|s| {
+                        s.harness == Some(harness)
+                            && !s.follow_opencode_role
+                            && s.model.as_ref().is_some_and(|m| !m.is_empty())
+                    }) {
+                        node.model.clone_from(&saved.model);
+                        node.effort.clone_from(&saved.effort);
+                    } else {
+                        node.follow_opencode_role = true;
+                    }
+                }
+                let opts = options
+                    .clone()
+                    .with_step_harness_override(row.step.clone(), node);
+                let mut selection = explained_profile(step, role, &opts, config, &catalog).1;
+                if harness == HarnessKind::Antigravity {
+                    catalog
+                        .preview_antigravity_selection(&mut selection.model, &mut selection.effort);
+                } else if opencode_default_only(&catalog, &selection) {
+                    selection.effort = None;
+                }
+                defaults.push(selection);
+            }
+        }
+        for s in original.iter().chain(&expected).chain(&defaults) {
+            if let Some(model) = &s.model {
+                saved.push((s.harness, model.clone()));
+            }
+        }
+        saved.push((
+            HarnessKind::OpenCode,
+            crate::harness_config::DEFAULT_OPENCODE_MODEL.into(),
+        ));
+        for profile in config.harness_profiles.values() {
+            if let Some(model) = &profile.model {
+                saved.push((profile.harness.real_kind(), model.clone()));
+            }
+        }
+        let pinned = graph.step("implement").is_some_and(|step| {
+            review_effort::effort_pinned(&options, step, selected_role(step, &options, meta))
+        });
+        Self {
+            original,
+            expected,
+            catalog,
+            defaults,
+            saved,
+            providers,
+            pinned,
+        }
+    }
+
+    pub fn editable(&self, step: &str) -> bool {
+        self.original.iter().any(|s| s.step == step && !s.disabled)
+            && self.expected.iter().any(|s| s.step == step && !s.disabled)
+    }
+
+    pub fn providers_for(&self, step: &str) -> Vec<HarnessKind> {
+        let mut providers = self.providers.clone();
+        for s in self
+            .original
+            .iter()
+            .chain(&self.expected)
+            .filter(|s| s.step == step)
+        {
+            if !providers.contains(&s.harness) {
+                providers.push(s.harness);
+            }
+        }
+        providers
+    }
+
+    pub fn efforts(&self, s: &ModelSelection) -> Vec<String> {
+        if opencode_default_only(&self.catalog, s) {
+            return Vec::new();
+        }
+        s.model
+            .as_deref()
+            .and_then(|m| self.catalog.efforts_for_model(s.harness, m))
+            .filter(|v| !v.is_empty())
+            .unwrap_or_else(|| self.catalog.fallback_efforts_for_harness(s.harness))
+    }
+
+    pub(super) fn validate(&self, s: &ModelSelection) -> Result<()> {
+        anyhow::ensure!(
+            self.editable(&s.step) && self.providers_for(&s.step).contains(&s.harness),
+            "Unavailable step or provider"
+        );
+        let known = self
+            .original
+            .iter()
+            .chain(&self.expected)
+            .chain(&self.defaults)
+            .any(|v| {
+                v.step == s.step
+                    && v.harness == s.harness
+                    && v.model == s.model
+                    && v.effort == s.effort
+            });
+        // ACP can supply workflow defaults before variant discovery.
+        if known
+            && s.harness.is_acp()
+            && self.efforts(s).is_empty()
+            && !opencode_default_only(&self.catalog, s)
+        {
+            return Ok(());
+        }
+        let available = match &s.model {
+            None => s.harness.is_acp(),
+            Some(m) => {
+                self.saved
+                    .iter()
+                    .any(|(h, name)| *h == s.harness && name == m)
+                    || self
+                        .catalog
+                        .selectable_models_for_harness(s.harness, s.role)
+                        .iter()
+                        .any(|v| v.value == *m)
+            }
+        };
+        anyhow::ensure!(available, "Selected model is no longer available");
+        anyhow::ensure!(
+            s.effort.as_ref().map_or(s.harness.is_acp(), |e| self
+                .efforts(s)
+                .iter()
+                .any(|v| v.eq_ignore_ascii_case(e))),
+            "Selected effort is unavailable"
+        );
+        Ok(())
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct Submission<'a> {
+    pub sequence: u32,
+    pub markdown: &'a str,
+    pub changes: &'a [Change],
+}
+
+impl Submission<'_> {
+    pub(super) fn apply(
+        self,
+        base: &Utf8Path,
+        store: &ArtifactStore,
+        meta: &mut TaskMetadata,
+        graph: &WorkflowGraph,
+    ) -> Result<()> {
+        let plan = meta.latest_step_execution("plan").context("Missing Plan")?;
+        anyhow::ensure!(
+            plan.sequence == self.sequence
+                && plan.difficulty.is_some()
+                && meta
+                    .step("plan")
+                    .is_some_and(|s| s.attempts == plan.attempt)
+                && store.read_markdown_artifact("plan")? == self.markdown,
+            "Plan changed. Reopen the approval."
+        );
+        let root = review_effort::config_root(meta)?;
+        let settings = load_graph_execution_settings(&root, base)?;
+        let choices = Choices::new(
+            meta,
+            graph,
+            &settings.harness_config,
+            settings.model_catalog.clone(),
+        );
+        let mut options = meta.runtime_options.clone().unwrap_or_else(|| {
+            options_with_existing_workflow_metadata(TaskOptions::default(), meta)
+        });
+        for change in self.changes {
+            let s = &change.selection;
+            choices.validate(s)?;
+            let mut node = options
+                .harness_override_for_step(&s.step)
+                .cloned()
+                .unwrap_or_default();
+            node.role_selection = Some(crate::task_options::RoleSelection::Manual);
+            node.follow_opencode_role = false;
+            node.harness = Some(s.harness);
+            node.model = Some(s.model.clone().unwrap_or_default());
+            node.effort.clone_from(&s.effort);
+            if s.harness != HarnessKind::Codex {
+                node.codex_service_tier = None;
+            }
+            if s.step == "implement" {
+                // An explicit ACP Automatic/Default is pinned. Both ACP profiles
+                // normalize an empty override to no effort in the request.
+                if change.pinned && s.harness.is_acp() && s.effort.is_none() {
+                    node.effort = Some(String::new());
+                }
+                options.unpinned_implement_effort = !change.pinned && s.effort.is_some();
+            }
+            options = options.with_step_harness_override(s.step.clone(), node);
+        }
+        settings.validate_images(meta, graph, &options)?;
+        reconcile_pinned_skill_sources(
+            Some(&meta.target.clone()),
+            graph,
+            &options,
+            &settings.harness_config,
+            &settings.model_catalog,
+            meta,
+            None,
+        )?;
+        meta.runtime_options = Some(options);
+        Ok(())
+    }
+}

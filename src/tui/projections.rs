@@ -387,6 +387,7 @@ pub(in crate::tui) struct DashboardTaskProjection {
     pub(in crate::tui) serial_ready: bool,
     pub(in crate::tui) dependency_wait: bool,
     pub(in crate::tui) git_wait: Option<String>,
+    pub(in crate::tui) plan_models: Option<Arc<crate::task_runner::plan_models::Choices>>,
     pub(in crate::tui) review_efforts:
         BTreeMap<String, crate::task_runner::review_effort::ReviewEffortContext>,
     pub(in crate::tui) questions: BTreeMap<String, Arc<UserQuestionDialog>>,
@@ -657,6 +658,16 @@ fn project_task_actions(
                 &step.id,
                 projection.blocked_recovery.as_ref(),
             ) {
+                if matches!(
+                    dialog.checkpoint_body,
+                    Some(CheckpointBody::Plan {
+                        execution: Some(_),
+                        ..
+                    })
+                ) {
+                    projection.plan_models =
+                        crate::task_runner::plan_models::preview(&task.metadata).map(Arc::new);
+                }
                 if matches!(dialog.checkpoint_body, Some(CheckpointBody::Review(_)))
                     && let Ok(root) = crate::task_runner::review_effort::config_root(&task.metadata)
                 {

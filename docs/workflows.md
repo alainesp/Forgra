@@ -143,6 +143,10 @@ Each model-backed attempt can carry a list of request snapshots. The invocation 
 
 After each Plan execution is finalized, the runner saves an immutable Implement and Review forecast on it, including the automatic fallback after a failed classification and the existing Manual and Disabled labels when classification is omitted. Approval recomputes expectations from the target profiles and saved task overrides. Resume and retry resolve settings again. Forecasts provide context only and never determine billing or delivery.
 
+When the rating includes a forecast, Plan approval can set Manual overrides independently for Implement and enabled Review. Continue checks the Plan execution and selected values again under the execution lock. It saves only edited steps into the task options alongside the completed Plan and cleared question. These choices follow the task through resume, retry and numbered rework. The original execution forecast, workflow graph, prompts and project preferences stay unchanged.
+
+Changing providers starts with that provider's workflow settings. Changing models carries a compatible effort forward or uses the new model's default. An explicit Implement effort pins automatic review repairs. A carried effort remains a baseline that automatic repairs can raise unless it was already pinned.
+
 Classification runs only when at least one enabled downstream step uses **By difficulty** profile selection. Explicit step selections, legacy overrides that imply Manual and saved task options all apply. Manual approval checkpoints remain independent.
 
 | Implement | Review | Classify Plan |

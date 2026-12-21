@@ -12,6 +12,20 @@ pub(crate) struct ReviewEffortContext {
     pub levels: Vec<String>,
 }
 
+pub(super) fn effort_pinned(opts: &TaskOptions, step: &Step, role: Option<HarnessRole>) -> bool {
+    !(crate::artifacts::configuration_id(&step.id) == "implement" && opts.unpinned_implement_effort)
+        && (opts
+            .harness_override_for_step(&step.id)
+            .is_some_and(|p| p.manual() && p.effort.is_some())
+            || role
+                .and_then(|role| opts.role_override(role))
+                .is_some_and(|p| p.effort.is_some())
+            || step
+                .harness_role
+                .and_then(|role| opts.role_override(role))
+                .is_some_and(|p| p.effort.is_some()))
+}
+
 impl ReviewEffortContext {
     pub fn new(
         meta: &TaskMetadata,
@@ -76,16 +90,7 @@ impl ReviewEffortContext {
             original.filter(|i| i.requested_model.is_none())?;
             original_model.clone()
         });
-        let pinned = opts
-            .harness_override_for_step(&step.id)
-            .is_some_and(|p| p.manual() && p.effort.is_some())
-            || role
-                .and_then(|role| opts.role_override(role))
-                .is_some_and(|p| p.effort.is_some())
-            || step
-                .harness_role
-                .and_then(|role| opts.role_override(role))
-                .is_some_and(|p| p.effort.is_some());
+        let pinned = effort_pinned(opts, step, role);
         let mut levels = model
             .as_deref()
             .and_then(|m| {
@@ -98,6 +103,10 @@ impl ReviewEffortContext {
                 })
             })
             .unwrap_or_default();
+        // Plan also offers built-in and saved models omitted by discovery.
+        if levels.is_empty() && harness == HarnessKind::Codex && opts.unpinned_implement_effort {
+            levels = catalog.fallback_efforts_for_harness(harness);
+        }
         levels.sort_by_key(|s| rank(s));
         let baseline = original
             .filter(|_| !pinned && original_model == model)

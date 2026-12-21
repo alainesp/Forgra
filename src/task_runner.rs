@@ -125,6 +125,7 @@ pub(crate) struct InteractivePlan {
     pub source: serde_json::Value,
     pub attachments: Vec<(String, Vec<u8>)>,
 }
+pub(crate) mod plan_models;
 pub(crate) mod review_effort;
 mod types;
 #[cfg(test)]
@@ -586,6 +587,10 @@ fn explained_profile(
                     &explicit.model,
                     &explicit.effort,
                 );
+                // An empty Automatic selection clears an inherited ACP model.
+                if profile.harness.is_acp() && profile.model.as_deref() == Some("") {
+                    profile.model = None;
+                }
             }
             // The repository trust gate evaluated the original provider only.
             if previous != HarnessKind::Codex
@@ -11015,12 +11020,43 @@ pub(crate) fn accept_checkpoint(
     step_id: &str,
     source: CheckpointSource,
 ) -> Result<TaskOutcome> {
+    accept_with_models(base, task_id, step_id, source, None)
+}
+
+pub(crate) fn accept_with_models(
+    base: &Utf8Path,
+    task_id: Uuid,
+    step_id: &str,
+    source: CheckpointSource,
+    changes: Option<plan_models::Submission<'_>>,
+) -> Result<TaskOutcome> {
     let _lock = ArtifactStore::find_from(base, task_id)?.acquire_execution_lock()?;
-    let (store, mut metadata, _graph, approval, _state) =
+    let (store, mut metadata, graph, approval, _state) =
         load_waiting_approval_step(base, task_id, step_id)?;
     let action = metadata.action_id(step_id)?;
     let step_id = action.as_str();
     source.validate(&metadata, step_id, true)?;
+    if let Some(changes) = changes {
+        anyhow::ensure!(
+            matches!(approval, WaitingCheckpointStep::Plan { .. }) && step_id == "plan",
+            "Expected Plan approval"
+        );
+        changes.apply(base, &store, &mut metadata, &graph)?;
+        // The validated Markdown already belongs to this execution. Do not
+        // rewrite the artifact or publish a pointer before the metadata commit.
+        let artifact = metadata
+            .step(step_id)
+            .and_then(|s| s.artifact.clone())
+            .context("Missing Plan artifact")?;
+        metadata.step_mut(step_id)?.mark_completed(artifact);
+        update_completed_step_task_title(
+            &mut metadata,
+            graph.step(step_id).context("Missing Plan step")?,
+            &HarnessOutput::Markdown(changes.markdown.into()),
+        );
+        store.publish_checkpoint_approval(&mut metadata, step_id)?;
+        return Ok(TaskOutcome::from_store(&store, &metadata));
+    }
     let no_change = metadata.pending_no_change_approval(step_id).cloned();
     if let Some(marker) = &no_change {
         let repo = prepare_target(&metadata.target)?;
@@ -11074,7 +11110,7 @@ pub(crate) fn accept_checkpoint(
     }
     // A no-change approval clears the question and skips descendants in one durable write.
     if no_change.is_some() {
-        store.publish_no_change_approval(&mut metadata, step_id)?;
+        store.publish_checkpoint_approval(&mut metadata, step_id)?;
     } else {
         store.remove_question(step_id)?;
         store.set_task_status(&mut metadata, TaskStatus::Stopped)?;
@@ -19266,6 +19302,312 @@ mod tests {
         let full = Some(ApprovalPolicy::FullAccess);
         assert_eq!(resolve(HarnessKind::Antigravity, None), full);
         assert_eq!(resolve(HarnessKind::Codex, full), full);
+    }
+
+    #[tokio::test]
+    async fn plan_approval_models_respect_opencode_discovery_and_managed_effort() -> Result<()> {
+        use plan_models::{Change, Submission};
+        let (_temp, target) = temp_git_repo();
+        let fake = Arc::new(FakeHarnessAdapter::with_actions([
+            ("plan".into(), vec![FakeAction::text("Edit file".into())]),
+            (
+                "plan_difficulty".into(),
+                vec![FakeAction::json(difficulty_response("low", "Edit a file."))],
+            ),
+        ]));
+        let runner = fake_builtin_runner(fake)
+            .with_rate_limit_reader(Arc::new(ScriptedRateLimitReader::default()));
+        let options = TaskOptions::with_step_harness_overrides([(
+            "implement".into(),
+            StepHarnessOverride {
+                role_selection: Some(crate::task_options::RoleSelection::ByDifficulty),
+                harness: Some(HarnessKind::OpenCode),
+                model: Some("provider/saved".into()),
+                effort: Some("low".into()),
+                ..Default::default()
+            },
+        )]);
+        let task = runner
+            .start_controlled_with_options(
+                "plan_implement_review",
+                workflow_input(&target, "request"),
+                1,
+                TaskControl::default(),
+                options,
+            )
+            .await?;
+        let store = ArtifactStore::open(&target, task.task_id)?;
+        let before = store.read_metadata()?;
+        let plan = before.latest_step_execution("plan").unwrap();
+        let mut choices = plan_models::preview(&before).unwrap();
+        let default = |harness| {
+            choices
+                .defaults
+                .iter()
+                .find(|s| s.step == "implement" && s.harness == harness)
+                .unwrap()
+                .clone()
+        };
+        let saved = default(HarnessKind::OpenCode);
+        let antigravity = default(HarnessKind::Antigravity);
+        assert_eq!(saved.model.as_deref(), Some("provider/saved"));
+        assert_eq!(saved.effort.as_deref(), Some("low"));
+        choices.validate(&saved)?;
+        let mut catalog: HarnessCatalog = serde_json::from_value(json!({"harnesses":{"opencode":{
+            "models":[{"value":"provider/saved"}],
+            "discovered_effort_models":["provider/saved"]
+        }}}))?;
+        choices.catalog = catalog.clone();
+        assert!(choices.validate(&saved).is_err());
+        crate::harness_catalog::save_tui_model_catalog(&target, &catalog)?;
+        let apply = |selection, pinned| {
+            let mut meta = before.clone();
+            Submission {
+                sequence: plan.sequence,
+                markdown: "Edit file",
+                changes: &[Change { selection, pinned }],
+            }
+            .apply(&target, &store, &mut meta, &before.runtime_graph().unwrap())?;
+            Ok::<_, anyhow::Error>(meta)
+        };
+        assert!(apply(saved.clone(), false).is_err());
+        let refreshed = plan_models::preview(&before).unwrap();
+        let managed = refreshed
+            .defaults
+            .iter()
+            .find(|s| s.model == saved.model)
+            .unwrap();
+        assert!(managed.effort.is_none());
+        refreshed.validate(managed)?;
+
+        let entry = catalog.harnesses.get_mut(&HarnessKind::OpenCode).unwrap();
+        entry.models[0].efforts = vec!["low".into(), "high".into()];
+        crate::harness_catalog::save_tui_model_catalog(&target, &catalog)?;
+        let review = serde_json::from_value(json!({"blockers":[]}))?;
+        for mut selection in [saved, antigravity] {
+            selection.effort = None;
+            for pinned in [false, true] {
+                let mut meta = apply(selection.clone(), pinned)?;
+                let opts = meta.runtime_options.as_mut().unwrap();
+                opts.review_rework_effort = crate::harness_config::ReviewReworkEffort::AlwaysHigher;
+                meta.runtime_options = Some(serde_json::from_value(json!(opts))?);
+                let mut invocation = before
+                    .step("plan")
+                    .unwrap()
+                    .latest_harness_invocation
+                    .clone()
+                    .unwrap();
+                invocation.step_id = "implement".into();
+                invocation.mode = StepMode::Mutating;
+                invocation.harness = selection.harness;
+                invocation.role = selection.role;
+                invocation.requested_model.clone_from(&selection.model);
+                invocation.requested_effort = None;
+                invocation.actual_effort = Some("low".into());
+                meta.step_mut("implement")?.latest_harness_invocation = Some(invocation);
+                let context =
+                    review_effort::preview(&meta, "review", &ForgraConfig::default(), &catalog)
+                        .unwrap();
+                let decision = context.resolve(&review, &[], None);
+                assert_eq!(decision.increased, !pinned, "{decision:?}");
+                assert_eq!(decision.requested.is_none(), pinned, "{decision:?}");
+            }
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn plan_approval_models_survive_resume_rework_and_retry() -> Result<()> {
+        use plan_models::{Change, Submission};
+        for pinned in [true, false] {
+            let (_temp, target) = temp_git_repo();
+            // Discovery omits the built-in model selected at approval.
+            let catalog = serde_json::from_value(json!({"harnesses":{"codex":{"models":[
+                {"value":"other","efforts":["low"]}
+            ]}}}))?;
+            crate::harness_catalog::save_tui_model_catalog(&target, &catalog)?;
+            crate::harness_config::update_review_effort(
+                &target,
+                crate::harness_config::ReviewReworkEffort::AlwaysHigher,
+            )?;
+            let fake = Arc::new(FakeHarnessAdapter::with_actions([
+                ("plan".into(), vec![FakeAction::text("Edit file".into())]),
+                (
+                    "plan_difficulty".into(),
+                    vec![FakeAction::json(difficulty_response(
+                        "low",
+                        "Edit a file. Verify it.",
+                    ))],
+                ),
+                (
+                    "implement".into(),
+                    vec![
+                        implementation_edit("new.txt", "first"),
+                        implementation_edit("new.txt", "second"),
+                    ],
+                ),
+                (
+                    "review".into(),
+                    vec![
+                        FakeAction::json(
+                            json!({"blockers":[{"impact":"high","issue":"Fix the file."}]}),
+                        ),
+                        FakeAction::json(json!({"blockers":[]})),
+                        FakeAction::json(json!({"blockers":[]})),
+                    ],
+                ),
+            ]));
+            let runner = fake_builtin_runner(fake.clone())
+                .with_rate_limit_reader(Arc::new(ScriptedRateLimitReader::default()));
+            let options = TaskOptions::default()
+                .with_serial(true)
+                .with_step_harness_override(
+                    "implement".into(),
+                    StepHarnessOverride {
+                        harness: Some(HarnessKind::Antigravity),
+                        skill: Some(StepSkillOverride::Skill("source-skill".into())),
+                        ..Default::default()
+                    },
+                )
+                .with_step_harness_override(
+                    "review".into(),
+                    StepHarnessOverride {
+                        role_selection: Some(crate::task_options::RoleSelection::ByDifficulty),
+                        harness: Some(HarnessKind::Codex),
+                        model: Some("saved-manual".into()),
+                        ..Default::default()
+                    },
+                )
+                .with_step_automation_overrides([(
+                    "implement".into(),
+                    StepAutomationMode::Automatic,
+                )]);
+            let task = runner
+                .start_controlled_with_options(
+                    "plan_implement_review",
+                    workflow_input(&target, "request"),
+                    1,
+                    TaskControl::default(),
+                    options,
+                )
+                .await?;
+            let id = task.task_id;
+            let store = ArtifactStore::open(&target, id)?;
+            let before = store.read_metadata()?;
+            let plan = before.latest_step_execution("plan").unwrap();
+            let mut changes: Vec<_> = plan
+                .forecast
+                .iter()
+                .cloned()
+                .map(|mut selection| {
+                    selection.harness = HarnessKind::Codex;
+                    selection.model = Some("gpt-6.3-astra".into());
+                    selection.effort = Some("medium".into());
+                    Change { selection, pinned }
+                })
+                .collect();
+            let accept = |sequence, changes: &[Change]| {
+                accept_with_models(
+                    &target,
+                    id,
+                    "plan",
+                    CheckpointSource::Command,
+                    Some(Submission {
+                        sequence,
+                        markdown: "Edit file",
+                        changes,
+                    }),
+                )
+            };
+            let mut choices = plan_models::preview(&before).unwrap();
+            let mut retained = changes[1].selection.clone();
+            retained.model = Some("saved-manual".into());
+            choices.validate(&retained)?;
+            for row in choices
+                .original
+                .iter_mut()
+                .chain(&mut choices.expected)
+                .chain(&mut choices.defaults)
+            {
+                row.effort = Some("retired".into());
+            }
+            for row in choices
+                .original
+                .iter()
+                .chain(&choices.expected)
+                .chain(&choices.defaults)
+            {
+                if !choices.efforts(row).is_empty() {
+                    assert!(choices.validate(row).is_err());
+                }
+            }
+            assert!(!before.pinned_skill_sources.contains_key("implement"));
+            let err = accept(plan.sequence, &changes).unwrap_err();
+            assert!(format!("{err:#}").contains("source-skill"), "{err:#}");
+            write_test_skill(&target, "source-skill");
+            assert!(accept(plan.sequence + 1, &changes).is_err());
+            changes[0].selection.model = Some("not-an-offered-model".into());
+            assert!(accept(plan.sequence, &changes).is_err());
+            changes[0].selection.model = Some("gpt-6.3-astra".into());
+            {
+                let _fault = set_before_persist_fault_hook(|path| {
+                    if path.ends_with("task.json") {
+                        anyhow::bail!("injected approval failure");
+                    }
+                    Ok(())
+                });
+                assert!(accept(plan.sequence, &changes).is_err());
+            }
+            let unchanged = store.read_metadata()?;
+            assert_eq!(unchanged.runtime_options, before.runtime_options);
+            assert!(unchanged.step("plan").unwrap().pending_question.is_some());
+            accept(plan.sequence, &changes)?;
+            let saved = store.read_metadata()?;
+            assert!(saved.step("plan").unwrap().pending_question.is_none());
+            assert_eq!(saved.pinned_skill_sources["implement"].name, "source-skill");
+            assert!(saved.runtime_options.unwrap().is_serial());
+            runner.resume(&target, id).await?;
+            let pending = store.read_metadata()?;
+            let review = serde_json::from_value(store.read_artifact("review")?)?;
+            submit_review_rework(
+                &target,
+                id,
+                "review",
+                ReviewSubmission {
+                    effort: None,
+                    checkpoint: &ReviewCheckpoint::new(&pending, "review", review).unwrap(),
+                    selected_indices: &[0],
+                    feedback: "fix it",
+                },
+            )?;
+            runner.resume(&target, id).await?;
+            runner.retry_step(&target, id, "review").await?;
+            let requests = fake.requests();
+            for step in ["implement", "review", "rework-1"] {
+                let calls: Vec<_> = requests.iter().filter(|c| c.step_id == step).collect();
+                assert_eq!(calls.len(), if step == "review" { 3 } else { 1 }, "{step}");
+                for call in calls {
+                    assert_eq!(call.options.model.as_deref(), Some("gpt-6.3-astra"));
+                    assert_eq!(
+                        call.options.effort.as_deref(),
+                        Some(if !pinned && step == "rework-1" {
+                            "high"
+                        } else {
+                            "medium"
+                        })
+                    );
+                }
+            }
+            assert_eq!(
+                store
+                    .read_metadata()?
+                    .latest_step_execution("plan")
+                    .unwrap()
+                    .forecast,
+                plan.forecast
+            );
+        }
+        Ok(())
     }
 
     #[tokio::test]

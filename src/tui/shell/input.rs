@@ -884,6 +884,7 @@ impl TuiApp {
                 self.handle_pending_dashboard_card_click(mouse.column, mouse.row, app_tx, log_tx)?;
                 self.release_implement_file(mouse.column, mouse.row);
                 self.finish_dialog_body_selection_drag();
+                self.release_plan_control(mouse.column, mouse.row);
                 self.finish_dashboard_card_text_selection_drag();
                 self.finish_codex_session_transcript_selection_drag();
                 self.finish_composer_selection_drag();
@@ -896,6 +897,7 @@ impl TuiApp {
                 Ok(false)
             }
             MouseEventKind::Drag(MouseButton::Left) => {
+                self.cancel_plan_press();
                 self.handle_mouse_drag(mouse.column, mouse.row);
                 Ok(false)
             }

@@ -195,30 +195,46 @@ impl Forecast {
         ["Step", "Provider", "Model", "Effort", "Profile"];
 
     pub(in crate::tui) fn new(plan: Option<&Execution>) -> Self {
+        Self::from_rows(plan.into_iter().flat_map(|e| &e.forecast))
+    }
+
+    pub(in crate::tui) fn from_rows<'a>(rows: impl Iterator<Item = &'a ModelSelection>) -> Self {
         Self(
-            plan.into_iter()
-                .flat_map(|e| &e.forecast)
-                .map(|s| {
-                    if s.disabled {
-                        return [
-                            format!("{} — Disabled", title(&s.step)),
-                            String::new(),
-                            String::new(),
-                            String::new(),
-                            String::new(),
-                        ];
-                    }
-                    let [provider, model, effort] = planned_values(s).0;
-                    [
-                        title(&s.step),
-                        provider,
-                        model,
-                        effort,
-                        profile_label(s).into(),
-                    ]
-                })
-                .collect(),
+            rows.map(|s| {
+                if s.disabled {
+                    return [
+                        format!("{} — Disabled", title(&s.step)),
+                        String::new(),
+                        String::new(),
+                        String::new(),
+                        String::new(),
+                    ];
+                }
+                let [provider, model, effort] = planned_values(s).0;
+                [
+                    title(&s.step),
+                    provider,
+                    model,
+                    effort,
+                    profile_label(s).into(),
+                ]
+            })
+            .collect(),
         )
+    }
+
+    pub(in crate::tui) fn mark_manual(&mut self, index: usize, selection: &ModelSelection) {
+        let [provider, model, mut effort] = requested(selection);
+        if selection.harness == HarnessKind::OpenCode && selection.effort.is_none() {
+            effort = "Default".into();
+        }
+        self.0[index] = [
+            title(&selection.step),
+            provider,
+            model,
+            effort,
+            "Manual [Reset]".into(),
+        ];
     }
 
     pub(in crate::tui) fn rows(&self) -> &[[String; 5]] {

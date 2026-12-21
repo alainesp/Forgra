@@ -753,6 +753,239 @@ fn plan_approval_difficulty_saves_passage_feedback_and_expanded_draft() {
 }
 
 #[test]
+fn plan_approval_models_edit_from_rating_without_io() {
+    let (_temp, root) = temp_git_root();
+    let mut run = waiting_question_task_with_id(
+        &root,
+        None,
+        "checkpoint",
+        "plan",
+        "Approve?",
+        UserQuestionPresentation::PlanApproval {
+            plan_step: "plan".into(),
+        },
+        OffsetDateTime::now_utc(),
+    );
+    let mut steps = workflow_render_test_graph().steps().to_vec();
+    steps[0] = plan_approval_test_graph().steps()[0].clone();
+    steps[1].harness_role = Some(HarnessRole::WorkflowImplement);
+    steps[2].harness_role = Some(HarnessRole::WorkflowReview);
+    run.metadata
+        .set_test_graph(WorkflowGraph::new(steps).unwrap());
+    run.metadata.serial = true;
+    run.metadata.runtime_options = Some(TaskOptions::serial());
+    let plan = &mut run.metadata.step_executions[0];
+    plan.difficulty = Some(classification(Difficulty::High));
+    for step in ["implement", "review"] {
+        let mut s = recorded_request().selection;
+        s.step = step.into();
+        if step == "review" {
+            s.harness = HarnessKind::Antigravity;
+            s.model = None;
+            s.effort = None;
+        }
+        plan.forecast.push(s);
+    }
+    let catalog = serde_json::from_value(json!({"harnesses":{"codex":{"models":[
+        {"value":"explicit-default","efforts":["low","high"],"default_effort":"high"},
+        {"value":"no-default","efforts":["low","medium"]},
+        {"value":"gpt-6.3-astra","efforts":["medium","high"]}
+    ]}}}))
+    .unwrap();
+    crate::harness_catalog::save_tui_model_catalog(&root, &catalog).unwrap();
+    fs::write(step_artifact_path(&run, "plan"), numbered_plan_lines(100)).unwrap();
+    write_json(task_metadata_path(&run.task_dir), &run.metadata).unwrap();
+    let (mut app, tx, logs) = test_app_with_channels(root);
+    app.selected_task_card = Some(TaskCardSelection::Recent(run.metadata.id));
+    app.recent_tasks = vec![run];
+    project_fixture_tasks(&mut app);
+    let key = |app: &mut TuiApp, code| {
+        app.handle_key(KeyEvent::new(code, KeyModifiers::NONE), &tx, &logs)
+            .unwrap()
+    };
+    let _guard = crate::tui::guarded_fs::forbid_io();
+    for _ in 0..2 {
+        let frame = render_to_text(&mut app, 130, 46);
+        assert!(frame.contains("Original forecast"), "{frame}");
+    }
+    for code in [KeyCode::Tab, KeyCode::Left, KeyCode::Enter] {
+        key(&mut app, code);
+    }
+    app.handle_paste("Medium").unwrap();
+    assert!(!render_to_text(&mut app, 130, 46).contains("No matches"));
+    for code in [KeyCode::Esc, KeyCode::Left, KeyCode::Enter] {
+        key(&mut app, code);
+    }
+    app.handle_paste("Carbon").unwrap();
+    key(&mut app, KeyCode::Enter);
+    let editor = &app
+        .user_question_state
+        .as_ref()
+        .unwrap()
+        .plan_reading
+        .editor;
+    assert_eq!(editor.changes[0].selection.effort.as_deref(), Some("High"));
+    assert!(!editor.changes[0].pinned);
+    // Reset Review and wrap around to the Implement model.
+    for code in [
+        KeyCode::Right,
+        KeyCode::Right,
+        KeyCode::Enter,
+        KeyCode::Left,
+        KeyCode::Left,
+        KeyCode::Enter,
+    ] {
+        key(&mut app, code);
+    }
+    app.handle_paste("unknown-model-foo").unwrap();
+    key(&mut app, KeyCode::Enter);
+    let frame = render_to_text(&mut app, 130, 46);
+    assert!(frame.contains("No matches"), "{frame}");
+    key(&mut app, KeyCode::Esc);
+    key(&mut app, KeyCode::Enter);
+    for c in "astra".chars() {
+        key(&mut app, KeyCode::Char(c));
+    }
+    key(&mut app, KeyCode::Enter);
+    let frame = render_to_text(&mut app, 130, 46);
+    assert!(
+        frame.contains("Selected models") && frame.contains("[Reset]"),
+        "{frame}"
+    );
+    // Reveal a control in the middle of the stacked table and repaint it.
+    render_to_text(&mut app, 42, 22);
+    key(&mut app, KeyCode::Home);
+    render_to_text(&mut app, 42, 22);
+    key(&mut app, KeyCode::Left);
+    for _ in 0..2 {
+        let frame = render_to_text(&mut app, 42, 22);
+        let reading = &app.user_question_state.as_ref().unwrap().plan_reading;
+        let hit = reading.hit.as_ref().unwrap();
+        assert!(hit.scroll > 0 && hit.scroll < hit.max_scroll, "{frame}");
+        assert!(
+            reading.editor.hits.iter().any(|(_, c)| *c == (0, 1)),
+            "{frame}"
+        );
+    }
+    key(&mut app, KeyCode::Right);
+    for (w, h) in [(42, 15), (42, 30), (130, 46)] {
+        render_to_text(&mut app, w, h);
+    }
+    let editor = &app
+        .user_question_state
+        .as_ref()
+        .unwrap()
+        .plan_reading
+        .editor;
+    assert_eq!(editor.changes.len(), 1);
+    assert!(!editor.changes[0].pinned);
+    assert_eq!(editor.changes[0].selection.effort.as_deref(), Some("high"));
+    for (model, expected) in [("no-default", "medium"), ("explicit-default", "high")] {
+        key(&mut app, KeyCode::Enter);
+        app.handle_paste(model).unwrap();
+        key(&mut app, KeyCode::Enter);
+        let editor = &app
+            .user_question_state
+            .as_ref()
+            .unwrap()
+            .plan_reading
+            .editor;
+        assert_eq!(editor.changes[0].selection.model.as_deref(), Some(model));
+        assert_eq!(
+            editor.changes[0].selection.effort.as_deref(),
+            Some(expected)
+        );
+    }
+    key(&mut app, KeyCode::Right);
+    key(&mut app, KeyCode::Enter);
+    app.handle_paste("low").unwrap();
+    key(&mut app, KeyCode::Enter);
+    render_to_text(&mut app, 130, 46);
+    let editor = &app
+        .user_question_state
+        .as_ref()
+        .unwrap()
+        .plan_reading
+        .editor;
+    assert!(editor.changes[0].pinned);
+    assert_eq!(editor.changes[0].selection.effort.as_deref(), Some("low"));
+    let hit = editor.hits.iter().find(|(_, c)| *c == (1, 1)).unwrap().0;
+    for (kind, dx) in [
+        (MouseEventKind::Down(MouseButton::Left), 0),
+        (MouseEventKind::Drag(MouseButton::Left), 3),
+        (MouseEventKind::Up(MouseButton::Left), 3),
+    ] {
+        app.handle_mouse_event(mouse(kind, hit.x + dx, hit.y));
+    }
+    assert!(app.dialog_body_selection.is_some());
+    for kind in [
+        MouseEventKind::Down(MouseButton::Left),
+        MouseEventKind::Up(MouseButton::Left),
+    ] {
+        app.handle_mouse_event(mouse(kind, hit.x, hit.y));
+    }
+    for c in "open".chars() {
+        key(&mut app, KeyCode::Char(c));
+    }
+    key(&mut app, KeyCode::Enter);
+    let frame = render_to_text(&mut app, 130, 46);
+    assert!(frame.contains("OpenCode"), "{frame}");
+    drop(_guard);
+    key(&mut app, KeyCode::Esc);
+    let entry = app
+        .palette_entries("Plan checkpoint")
+        .into_iter()
+        .find(|e| matches!(e.kind, PaletteEntryKind::PlanApproval { .. }))
+        .unwrap();
+    app.execute_palette_entry(entry, &tx);
+    let _guard = crate::tui::guarded_fs::forbid_io();
+    assert!(render_to_text(&mut app, 130, 46).contains("OpenCode"));
+    for code in [
+        KeyCode::Tab,
+        KeyCode::Right,
+        KeyCode::Right,
+        KeyCode::Right,
+        KeyCode::Enter,
+    ] {
+        key(&mut app, code);
+    }
+    let editor = &app
+        .user_question_state
+        .as_ref()
+        .unwrap()
+        .plan_reading
+        .editor;
+    assert_eq!(editor.changes.len(), 1);
+    assert_eq!(editor.changes[0].selection.step, "implement");
+    key(&mut app, KeyCode::Left);
+    key(&mut app, KeyCode::Enter);
+    assert!(render_to_text(&mut app, 130, 46).contains("Original forecast"));
+    key(&mut app, KeyCode::Enter);
+    app.handle_paste("open").unwrap();
+    key(&mut app, KeyCode::Enter);
+    key(&mut app, KeyCode::Tab);
+    drop(_guard);
+    app.max_active_tasks = 0;
+    let predecessor = uuid::Uuid::new_v4();
+    let dir = app.recent_tasks[0].task_dir.clone();
+    write_resume_manifest_with_serial_predecessors(&app.recent_tasks[0], [predecessor]);
+    key(&mut app, KeyCode::Enter);
+    let manifest = crate::launch_manifest::read_tui_launch_manifest(&dir).unwrap();
+    assert_eq!(manifest.serial_predecessors(), &[predecessor]);
+    let options = manifest.workflow_options().unwrap();
+    assert_eq!(
+        options
+            .harness_override_for_step("implement")
+            .map(|o| o.harness),
+        Some(Some(HarnessKind::OpenCode)),
+        "{:?}",
+        app.error_message
+    );
+    assert!(options.is_serial());
+    assert!(options.harness_override_for_step("review").is_none());
+}
+
+#[test]
 fn plan_approval_forecast_preserves_selection_and_checks_saved_plan() {
     let (_temp, root) = temp_root();
     let mut run = waiting_question_task_with_id(
@@ -1822,14 +2055,14 @@ fn stacked_plan_preview_right_click_copies_only_the_selected_body() {
         Some(&run.metadata.step_executions[0]),
         None,
     ));
-    render_to_text(&mut app, 100, 30);
+    render_to_text(&mut app, 44, 24);
     app.handle_key(
         KeyEvent::new(KeyCode::Char('d'), KeyModifiers::NONE),
         &tx,
         &logs,
     )
     .unwrap();
-    let _ = render_to_buffer(&mut app, 100, 30);
+    let _ = render_to_buffer(&mut app, 44, 24);
     let upper = app
         .pending_completion_result_dialog()
         .unwrap()
@@ -1843,6 +2076,7 @@ fn stacked_plan_preview_right_click_copies_only_the_selected_body() {
         .clone()
         .expect("plan body");
     assert_ne!(upper.text_area, lower.text_area);
+    assert!(upper.max_scroll > 0, "stacked forecast must overflow");
 
     app.handle_key(ctrl_key('a'), &tx, &logs).unwrap();
     let plan_selection = app.dialog_body_selection.clone().expect("plan selection");
@@ -1910,7 +2144,7 @@ fn stacked_plan_preview_right_click_copies_only_the_selected_body() {
         &logs,
     )
     .unwrap();
-    render_to_text(&mut app, 100, 30);
+    render_to_text(&mut app, 44, 24);
     let scrolled = app
         .pending_completion_result_dialog()
         .unwrap()

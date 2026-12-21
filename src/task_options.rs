@@ -77,6 +77,8 @@ fn step_map<'de, D: serde::Deserializer<'de>, T: Deserialize<'de>>(
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct TaskOptions {
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub(crate) unpinned_implement_effort: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) diagnostic: Option<crate::diagnostic::Origin>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]

@@ -2023,6 +2023,19 @@ fn difficulty_body(
     palette: ThemePalette,
     icons: IconMode,
 ) -> SelectableDialogBody {
+    forecast_body(standalone, reason, forecast, width, palette, icons, None).0
+}
+
+fn forecast_body(
+    standalone: bool,
+    reason: &str,
+    forecast: &model_execution::Forecast,
+    width: u16,
+    palette: ThemePalette,
+    icons: IconMode,
+    editor: Option<&plan::Editor>,
+) -> (SelectableDialogBody, Vec<plan::CellHit>) {
+    let mut ranges = Vec::new();
     let mut source = String::new();
     if standalone {
         source.push_str("## Why this rating?\n\n");
@@ -2034,19 +2047,37 @@ fn difficulty_body(
     }
     source.push('\n');
     if !forecast.rows().is_empty() {
-        source.push_str("## Original forecast\n\n");
+        source.push_str(if editor.is_some_and(|e| !e.changes.is_empty()) {
+            "## Selected models\n\n"
+        } else {
+            "## Original forecast\n\n"
+        });
         let headers = model_execution::Forecast::HEADERS;
         source.push_str(&format!(
             "| {} |\n|---|---|---|---|---|\n",
             headers.join(" | ")
         ));
-        for row in forecast.rows() {
+        for (i, row) in forecast.rows().iter().enumerate() {
             let cells = row.each_ref().map(|cell| {
                 cell.replace(['\r', '\n'], " ")
                     .replace('\\', "\\\\")
                     .replace('|', "\\|")
             });
-            source.push_str(&format!("| {} |\n", cells.join(" | ")));
+            source.push_str("| ");
+            for (column, value) in cells.iter().enumerate() {
+                if column > 0 {
+                    source.push_str(" | ");
+                }
+                let start = source.len();
+                source.push_str(value);
+                if let Some(editor) = editor
+                    && editor.active(i, column)
+                {
+                    let offset = value.find("[Reset]").filter(|_| column == 4).unwrap_or(0);
+                    ranges.push((start + offset..source.len(), (i, column)));
+                }
+            }
+            source.push_str(" |\n");
         }
         source.push('\n');
     }
@@ -2059,9 +2090,26 @@ fn difficulty_body(
             color: true,
         },
     );
+    // Map source bytes through Markdown layout so stacked labels, padding and
+    // wrapped fragments cannot become part of another cell's click target.
+    let mut hits = Vec::new();
+    for (y, runs) in preview.layout.iter().enumerate() {
+        let mut x = 0;
+        for run in runs {
+            let w = run.span.width() as u16;
+            if let Some(src) = &run.source
+                && let Some((_, control)) = ranges
+                    .iter()
+                    .find(|(r, _)| r.start < src.end && r.end > src.start)
+            {
+                hits.push((y, x, w, *control));
+            }
+            x += w;
+        }
+    }
     let mut body = SelectableDialogBody::from_markdown_preview(preview, width.into());
     body.preserve_markdown_on_select_all();
-    body
+    (body, hits)
 }
 
 fn completion_markdown_preview(
@@ -4454,6 +4502,12 @@ pub(in crate::tui) fn render_user_question_dialog(
                 focused_button: focused_approval_button,
             },
         );
+        if let Some(state) = state {
+            state
+                .plan_reading
+                .editor
+                .render_picker(frame, area, palette);
+        }
         return UserQuestionDialogHits {
             approval_buttons: approval.approval_buttons,
             approval_body: approval.approval_body,
@@ -7928,8 +7982,14 @@ impl TuiApp {
                         && r.focus_rating
                     {
                         let hit = r.hit.as_ref()?;
-                        let body =
-                            plan.rating_body(hit.text_area.width, self.palette, self.icon_mode);
+                        let body = plan
+                            .editable_body(
+                                &r.editor,
+                                hit.text_area.width,
+                                self.palette,
+                                self.icon_mode,
+                            )
+                            .0;
                         return Some((
                             r.target(target),
                             body,
@@ -9891,6 +9951,14 @@ impl TuiApp {
             .user_question_state
             .as_mut()
             .expect("user question state was initialized");
+        if question.plan().is_some()
+            && let Some(choices) = self
+                .dashboard_task_projections
+                .get(&question.task_id)
+                .and_then(|p| p.plan_models.as_ref())
+        {
+            state.plan_reading.editor.choices = Some(choices.clone());
+        }
         if let Some(draft) = state.review.as_mut()
             && let Some(context) = self
                 .dashboard_task_projections
@@ -11370,6 +11438,11 @@ impl TuiApp {
     }
 
     pub(in crate::tui) fn handle_user_question_paste(&mut self, text: &str) {
+        if let Some(state) = &mut self.user_question_state
+            && state.plan_reading.editor.filter(text)
+        {
+            return;
+        }
         if self
             .user_question_state
             .as_ref()
@@ -11895,11 +11968,19 @@ impl TuiApp {
                         &question.step_id,
                     )
                 } else {
-                    accept_checkpoint(
+                    if question.plan().is_some() {
+                        self.ensure_user_question_state(question);
+                    }
+                    let changes = self
+                        .user_question_state
+                        .as_ref()
+                        .and_then(|state| state.plan_reading.submission(question.plan()?));
+                    crate::task_runner::accept_with_models(
                         &self.state_dir,
                         question.task_id,
                         &question.step_id,
                         CheckpointSource::Dashboard(self.layout.displayed_conflict_review),
+                        changes,
                     )
                 };
                 if let Err(error) = result {

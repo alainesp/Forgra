@@ -46,6 +46,7 @@ pub(super) const PREFERENCES: &[PreferenceRow] = &[
     PreferenceRow::Heading("Review"),
     PreferenceRow::Control("Minimum review impact", SettingsAction::MinimumReviewImpact),
     PreferenceRow::Control("Review rework effort", SettingsAction::ReviewEffort),
+    PreferenceRow::Control("Auto review reworks", SettingsAction::AutoReviewReworks),
     PreferenceRow::Heading("Workspace"),
     PreferenceRow::Control(
         "Save as global defaults",
@@ -88,7 +89,7 @@ pub(in crate::tui) fn settings_first_action() -> SettingsAction {
 
 pub(in crate::tui) fn settings_next_action(
     action: SettingsAction,
-    review_effort_enabled: bool,
+    review_enabled: bool,
 ) -> SettingsAction {
     let actions = preference_actions().collect::<Vec<_>>();
     let Some(index) = actions.iter().position(|&item| item == action) else {
@@ -97,13 +98,13 @@ pub(in crate::tui) fn settings_next_action(
     actions[index.saturating_add(1)..]
         .iter()
         .copied()
-        .find(|item| *item != SettingsAction::ReviewEffort || review_effort_enabled)
+        .find(|item| !item.requires_review() || review_enabled)
         .unwrap_or(action)
 }
 
 pub(in crate::tui) fn settings_previous_action(
     action: SettingsAction,
-    review_effort_enabled: bool,
+    review_enabled: bool,
 ) -> SettingsSelection {
     let actions = preference_actions().collect::<Vec<_>>();
     let index = actions.iter().position(|&item| item == action).unwrap_or(0);
@@ -111,7 +112,7 @@ pub(in crate::tui) fn settings_previous_action(
         .iter()
         .rev()
         .copied()
-        .find(|item| *item != SettingsAction::ReviewEffort || review_effort_enabled)
+        .find(|item| !item.requires_review() || review_enabled)
         .map(SettingsSelection::Action)
         .unwrap_or_else(|| SettingsSelection::Role(settings_roles().len().saturating_sub(1)))
 }

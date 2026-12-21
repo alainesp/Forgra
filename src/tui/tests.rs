@@ -9538,6 +9538,7 @@ fn settings_action_order_matches_keyboard_navigation_contract() {
         SettingsAction::DashboardTaskAge,
         SettingsAction::MinimumReviewImpact,
         SettingsAction::ReviewEffort,
+        SettingsAction::AutoReviewReworks,
         SettingsAction::SaveGlobalDefaults,
         SettingsAction::RerunOnboarding,
         SettingsAction::LabelDefinitions,
@@ -15333,9 +15334,83 @@ fn review_minimum_settings_picker_persists_keyboard_and_mouse() {
 }
 
 #[test]
+fn auto_review_reworks_settings_picker_and_rollback() {
+    use crate::harness_config::*;
+    let (_temp, root) = temp_root();
+    let mut app = test_app(root.clone());
+    app.open_core_tab(MainView::Settings);
+    app.settings.selection = SettingsSelection::Action(SettingsAction::AutoReviewReworks);
+    let key = |code| KeyEvent::new(code, KeyModifiers::NONE);
+    for code in [KeyCode::Enter, KeyCode::Down, KeyCode::Esc] {
+        app.handle_settings_key(key(code));
+    }
+    assert_eq!(app.forgra_config.review.max_auto_reworks.count(), 1);
+    for code in [KeyCode::Enter, KeyCode::Down, KeyCode::Enter] {
+        app.handle_settings_key(key(code));
+    }
+    assert_eq!(
+        load_validated_forgra_config(&root)
+            .unwrap()
+            .review
+            .max_auto_reworks
+            .count(),
+        2
+    );
+    app.handle_settings_key(key(KeyCode::Enter));
+    {
+        let _guard = super::guarded_fs::forbid_io();
+        for _ in 0..2 {
+            let text = render_to_text(&mut app, 140, 42);
+            assert!(text.contains("Ask immediately"), "{text}");
+        }
+    }
+    let hit = popover_hit(&app, |kind| {
+        matches!(kind, PopoverHitKind::AutoReviewReworksOption(0))
+    });
+    app.handle_mouse_event(mouse(
+        MouseEventKind::Down(MouseButton::Left),
+        hit.area.x,
+        hit.area.y,
+    ));
+    assert_eq!(
+        load_validated_forgra_config(&root)
+            .unwrap()
+            .review
+            .max_auto_reworks
+            .count(),
+        0
+    );
+    update_review_minimum(&root, ReviewMinimum::High).unwrap();
+    update_review_effort(&root, ReviewReworkEffort::Adaptive).unwrap();
+    restore_onboarding_review(
+        &root,
+        (ReviewMinimum::High, ReviewReworkEffort::Adaptive),
+        Some(serde_json::json!({"max_auto_reworks":2})),
+    )
+    .unwrap();
+    assert_eq!(
+        load_validated_forgra_config(&root)
+            .unwrap()
+            .review
+            .max_auto_reworks
+            .count(),
+        0
+    );
+    write_forgra_config(&root, "{");
+    for code in [KeyCode::Enter, KeyCode::Down, KeyCode::Enter] {
+        app.handle_settings_key(key(code));
+    }
+    assert!(app.error_message.is_some());
+    assert_eq!(app.forgra_config.review.max_auto_reworks.count(), 0);
+}
+
+#[test]
 fn disabled_review_settings_gray_effort_preserves_choice_and_skips_navigation() {
     let (_temp, root) = temp_root();
-    write_forgra_config(&root, r#"{"review":{"rework_effort":"always_higher"}}"#);
+    write_forgra_config(
+        &root,
+        r#"{"review":{"rework_effort":"always_higher","max_auto_reworks":3}}"#,
+    );
     let mut app = test_app(root.clone());
     app.open_core_tab(MainView::Settings);
     app.settings.selection = SettingsSelection::Action(SettingsAction::MinimumReviewImpact);
@@ -15343,6 +15418,7 @@ fn disabled_review_settings_gray_effort_preserves_choice_and_skips_navigation() 
         app.handle_settings_key(KeyEvent::new(code, KeyModifiers::NONE));
     }
     let config = crate::harness_config::load_validated_forgra_config(&root).unwrap();
+    assert_eq!(config.review.max_auto_reworks.count(), 3);
     assert_eq!(config.review.minimum_impact, ReviewMinimum::Disabled);
     assert_eq!(
         config.review.rework_effort,
@@ -15366,7 +15442,9 @@ fn disabled_review_settings_gray_effort_preserves_choice_and_skips_navigation() 
             assert!(text.contains("Always higher"), "{text}");
             assert!(!app.layout.main_content_hits.iter().any(|hit| matches!(
                 hit.kind,
-                MainContentHitKind::SettingsAction(SettingsAction::ReviewEffort)
+                MainContentHitKind::SettingsAction(
+                    SettingsAction::ReviewEffort | SettingsAction::AutoReviewReworks
+                )
             )));
             let (value_x, value_y) = text_position(&buffer, "Always higher").unwrap();
             assert_eq!(buffer[(value_x, value_y)].fg, app.palette.muted);
@@ -37472,7 +37550,7 @@ async fn onboarding_settings_restart_and_omitted_tests_preserve_project_preferen
     let (_temp, root) = temp_root();
     let path = crate::harness_config::config_path(&root);
     fs::create_dir_all(path.parent().unwrap()).unwrap();
-    fs::write(&path,r#"{"automation":{"max_active_tasks":123},"review":{"minimum_impact":"high"},"queue":{"tests":[["delivery"]]}}"#).unwrap();
+    fs::write(&path,r#"{"automation":{"max_active_tasks":123},"review":{"minimum_impact":"high","max_auto_reworks":2},"queue":{"tests":[["delivery"]]}}"#).unwrap();
     let tui = tui_config_path(&root);
     fs::write(&tui,r#"{"tasks":{"max_active":1,"dashboard_max_age_hours":12},"workflow_overrides":{"plan_implement_review":{"tests":{"commands":[["workflow"]]}}}}"#).unwrap();
     let mut app = TuiApp::new(root.clone()).unwrap();
@@ -37506,6 +37584,7 @@ async fn onboarding_settings_restart_and_omitted_tests_preserve_project_preferen
     );
     let config: serde_json::Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
     assert_eq!(config["review"]["rework_effort"], "always_higher");
+    assert_eq!(config["review"]["max_auto_reworks"], 2);
     assert_eq!(config["queue"]["tests"], json!([["delivery"]]));
     assert_eq!(config["automation"]["max_active_tasks"], 123);
     drop(app);
@@ -42793,7 +42872,7 @@ fn settings_mouse_clicks_visible_label_definitions_text() {
     let mut app = test_app(root);
     app.open_core_tab(MainView::Settings);
 
-    let buffer = render_to_buffer(&mut app, 180, 38);
+    let buffer = render_to_buffer(&mut app, 180, 54);
     let label =
         text_position(&buffer, "Label definitions").expect("rendered label definitions text");
 
@@ -42856,7 +42935,7 @@ fn settings_label_definitions_render_colored_squares() {
         },
     ];
 
-    let (buffer, area, row) = settings_label_definitions_row(&mut app, 140, 40);
+    let (buffer, area, row) = settings_label_definitions_row(&mut app, 140, 54);
     let value = settings_preference_bracket_value(&row);
     assert_eq!(value, "■ bug  ■ feature");
     assert!(!row.contains("bug=red"), "{row}");
@@ -42927,7 +43006,7 @@ fn settings_label_definitions_empty_summary_renders_none() {
     app.label_definitions.clear();
     app.open_core_tab(MainView::Settings);
 
-    let (_buffer, _area, row) = settings_label_definitions_row(&mut app, 140, 40);
+    let (_buffer, _area, row) = settings_label_definitions_row(&mut app, 140, 54);
 
     assert_eq!(settings_preference_bracket_value(&row), "none");
     assert!(!row.contains('■'), "{row}");
@@ -43558,7 +43637,7 @@ fn settings_render_has_no_task_output_auto_open_hit_target() {
     let (_temp, root) = temp_root();
     let mut app = test_app(root);
     app.open_core_tab(MainView::Settings);
-    render_to_text(&mut app, 140, 38);
+    render_to_text(&mut app, 140, 54);
     let actions = app
         .layout
         .main_content_hits
@@ -43704,11 +43783,11 @@ fn settings_preferences_layout_and_scroll_without_io() {
     }];
     let _guard = super::guarded_fs::forbid_io();
     for _ in 0..2 {
-        let buffer = render_to_buffer(&mut app, 180, 50);
+        let buffer = render_to_buffer(&mut app, 180, 52);
         let panel = app.layout.preference_panels[0];
-        assert_eq!(panel.height, 12);
+        assert_eq!(panel.height, 13);
         let x = panel.x + 1;
-        for (offset, title) in [(1, "Tasks"), (4, "Review"), (7, "Workspace")] {
+        for (offset, title) in [(1, "Tasks"), (4, "Review"), (8, "Workspace")] {
             let y = panel.y + offset;
             assert!(buffer_row_text(&buffer, y, x, 20).starts_with(title));
             assert_eq!(buffer[(x, y)].fg, app.palette.accent);
@@ -43721,7 +43800,10 @@ fn settings_preferences_layout_and_scroll_without_io() {
                         && matches!(hit.kind, MainContentHitKind::SettingsAction(_)))
             );
         }
-        for (offset, action) in [2, 3, 5, 6, 8, 9, 10].into_iter().zip(preference_actions()) {
+        for (offset, action) in [2, 3, 5, 6, 7, 9, 10, 11]
+            .into_iter()
+            .zip(preference_actions())
+        {
             let hit = main_hit(
                 &app,
                 |k| matches!(k, MainContentHitKind::SettingsAction(a) if *a == action),
@@ -43737,7 +43819,7 @@ fn settings_preferences_layout_and_scroll_without_io() {
             }
             assert_eq!(hit.area, row);
             assert_eq!(line.chars().nth(25), Some('['));
-            assert_eq!(line.contains(" ▾]"), matches!(offset, 5 | 6));
+            assert_eq!(line.contains(" ▾]"), matches!(offset, 5..=7));
             if offset == 5 {
                 assert!(line.contains("[Medium ▾]  Findings below the minimum are optional."));
             }
@@ -43834,7 +43916,7 @@ fn settings_mouse_selects_dashboard_task_age_preference() {
     let (_temp, root) = temp_root();
     let mut app = test_app(root);
     app.open_core_tab(MainView::Settings);
-    render_to_text(&mut app, 140, 34);
+    render_to_text(&mut app, 140, 54);
     let hit = main_hit(&app, |kind| {
         matches!(
             kind,
@@ -63164,7 +63246,7 @@ fn difficulty_settings_short_terminal_prioritizes_selected_and_keeps_neighbors()
         ),
     ] {
         app.settings.selection = selection;
-        for terminal_height in [20u16, 24, 28] {
+        for terminal_height in [20u16, 24, 28, 29] {
             let buffer = render_to_buffer(&mut app, 120, terminal_height);
             let general_panel = app.layout.role_panels[0];
             let difficulty_panel = app.layout.role_panels[1];
@@ -63237,7 +63319,7 @@ fn difficulty_settings_short_terminal_prioritizes_selected_and_keeps_neighbors()
                 }));
             }
             let text = buffer_to_text(&buffer);
-            if terminal_height >= 28 || (terminal_height >= 24 && selected_role.is_some()) {
+            if terminal_height >= 29 || (terminal_height >= 24 && selected_role.is_some()) {
                 assert!(text.contains("Files & Status"), "{terminal_height}: {text}");
             }
         }
@@ -63264,7 +63346,7 @@ fn difficulty_settings_short_terminal_gives_remaining_height_to_files_status() {
 
     render_to_buffer(&mut app, 120, 60);
     assert_eq!(app.layout.role_panels[1].height, 8);
-    assert_eq!(app.layout.preference_panels[0].height, 12);
+    assert_eq!(app.layout.preference_panels[0].height, 13);
 }
 
 #[test]

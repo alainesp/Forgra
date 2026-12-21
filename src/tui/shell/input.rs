@@ -1802,7 +1802,7 @@ impl TuiApp {
             .any(|&area| point_in_rect(column, row, area))
         {
             if self.settings.popover.is_none() {
-                let enabled = self.settings_review_effort_enabled();
+                let enabled = self.settings_review_enabled();
                 let action = match self.settings.selection {
                     SettingsSelection::Role(_) => settings_first_action(),
                     SettingsSelection::Action(action) if delta > 0 => {
@@ -2077,6 +2077,11 @@ impl TuiApp {
                         self.execute_palette_entry(entry, app_tx);
                     }
                 }
+            }
+            PopoverHitKind::AutoReviewReworksOption(index) => {
+                self.settings.popover =
+                    Some(SettingsPopover::AutoReviewReworks { selected: index });
+                self.handle_settings_popover_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
             }
             PopoverHitKind::ReviewEffortOption(index) => {
                 self.settings.popover = Some(SettingsPopover::ReviewEffort { selected: index });

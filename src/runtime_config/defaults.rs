@@ -314,7 +314,7 @@ mod tests {
         let (_project, base) = temp_utf8_dir();
         write_atomic_text(
             harness::config_path(&base),
-            r#"{"review":{"minimum_impact":"disabled","rework_effort":"adaptive"}}"#,
+            r#"{"review":{"minimum_impact":"disabled","rework_effort":"adaptive","max_auto_reworks":3}}"#,
         )
         .unwrap();
         write_atomic_text(tui_document::tui_config_path(&base), "{}").unwrap();
@@ -322,7 +322,7 @@ mod tests {
         let saved: Value = serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
         assert_eq!(
             saved["config"]["review"],
-            json!({"minimum_impact":"disabled","rework_effort":"adaptive"})
+            json!({"minimum_impact":"disabled","rework_effort":"adaptive","max_auto_reworks":3})
         );
     }
 

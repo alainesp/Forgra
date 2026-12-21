@@ -18,6 +18,7 @@ pub(in crate::tui) enum SettingsAction {
     DashboardTaskAge,
     MinimumReviewImpact,
     ReviewEffort,
+    AutoReviewReworks,
     SaveGlobalDefaults,
     RerunOnboarding,
     LabelDefinitions,
@@ -30,6 +31,12 @@ pub(in crate::tui) enum SettingsAction {
     GitHubCreateLabels,
     GitHubPrMode,
     GitHubPrBase,
+}
+
+impl SettingsAction {
+    pub(super) fn requires_review(self) -> bool {
+        matches!(self, Self::ReviewEffort | Self::AutoReviewReworks)
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -348,6 +355,9 @@ pub(in crate::tui) enum SettingsPopover {
     },
     LabelDefinitions {
         edit: DialogTextEditState,
+    },
+    AutoReviewReworks {
+        selected: usize,
     },
     ReviewEffort {
         selected: usize,

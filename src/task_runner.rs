@@ -990,6 +990,7 @@ impl GraphExecutionSettings {
         metadata: &mut TaskMetadata,
         graph: &WorkflowGraph,
     ) -> Result<TaskOptions> {
+        options.max_auto_reworks = self.harness_config.review.max_auto_reworks;
         options.review_minimum = self.harness_config.review.minimum_impact;
         options.review_rework_effort = self.harness_config.review.rework_effort.unwrap_or_default();
         // Preserve the request before provider-specific gates downgrade the default profile.
@@ -2961,12 +2962,7 @@ impl TaskRunner {
     ) -> Result<TaskOutcome> {
         let (store, mut metadata, graph, repo) = self.load_existing_workflow(base, task_id)?;
         let mut run_options = run_options;
-        run_options.review_minimum = review_minimum(&metadata);
-        run_options.review_rework_effort = metadata
-            .runtime_options
-            .as_ref()
-            .map(|o| o.review_rework_effort)
-            .unwrap_or_default();
+        run_options.restore_review_settings(&metadata);
         run_options.diagnostic = crate::diagnostic::origin(&metadata);
         run_options.explain_diagnostic = metadata
             .runtime_options
@@ -3168,12 +3164,7 @@ impl TaskRunner {
     ) -> Result<TaskOutcome> {
         let (store, mut metadata, graph, repo) = self.load_existing_workflow(base, task_id)?;
         let mut run_options = run_options;
-        run_options.review_minimum = review_minimum(&metadata);
-        run_options.review_rework_effort = metadata
-            .runtime_options
-            .as_ref()
-            .map(|o| o.review_rework_effort)
-            .unwrap_or_default();
+        run_options.restore_review_settings(&metadata);
         run_options.diagnostic = crate::diagnostic::origin(&metadata);
         run_options.explain_diagnostic = metadata
             .runtime_options
@@ -7008,8 +6999,12 @@ fn handle_completed_step(
             return match automation {
                 StepAutomationMode::Automatic => {
                     let implement_step = review_rework_implement_step(graph, step)?;
-                    if !automatic_review_rework_budget_available(store, &implement_step, &step.id)?
-                    {
+                    if !automatic_review_rework_budget_available(
+                        store,
+                        &implement_step,
+                        &step.id,
+                        run_options.max_auto_reworks.count(),
+                    )? {
                         return queue_checkpoint(
                             store,
                             metadata,
@@ -7145,13 +7140,14 @@ fn automatic_review_rework_budget_available(
     store: &ArtifactStore,
     implement_step: &str,
     review_step: &str,
+    limit: usize,
 ) -> Result<bool> {
     Ok(store
         .review_reworks_for_step(implement_step)?
         .into_iter()
         .filter(|rework| rework.automatic && rework.review_step == review_step)
         .count()
-        < 1)
+        < limit)
 }
 
 fn handle_blocked_step_disposition(
@@ -30418,6 +30414,157 @@ exit 1
 
     #[cfg_attr(not(feature = "full-test-suite"), ignore = "run with cargo test-all")]
     #[tokio::test]
+    async fn auto_review_reworks_interrupted_review_passes_before_limit() -> Result<()> {
+        use crate::harness_config::{AutoReviewReworks, update_auto_review_reworks};
+        let (_temp, target) = temp_git_repo();
+        update_auto_review_reworks(&target, AutoReviewReworks::ALL[3])?;
+        let blocked =
+            || FakeAction::json(json!({"blockers":[{"impact":"high","issue":"missing tests"}]}));
+        let fake = Arc::new(FakeHarnessAdapter::with_actions([
+            ("plan".into(), vec![FakeAction::text("Edit file".into())]),
+            (
+                "implement".into(),
+                vec![
+                    implementation_edit("README.md", "first"),
+                    implementation_edit("README.md", "second"),
+                    implementation_edit("README.md", "third"),
+                ],
+            ),
+            (
+                "review".into(),
+                vec![
+                    blocked(),
+                    FakeAction::wait_until_cancelled(),
+                    blocked(),
+                    FakeAction::json(json!({"blockers":[]})),
+                ],
+            ),
+            (
+                "git".into(),
+                vec![FakeAction::json(commit_message_value("Apply edits"))],
+            ),
+        ]));
+        let runner = fake_builtin_runner(fake.clone())
+            .with_rate_limit_reader(Arc::new(ScriptedRateLimitReader::default()));
+        let token = CancellationToken::new();
+        let run = runner.start_controlled_with_options(
+            "plan_implement_review",
+            workflow_input(&target, "request"),
+            1,
+            TaskControl {
+                cancellation_token: token.clone(),
+                ..Default::default()
+            },
+            TaskOptions::default().with_automation(TaskAutomationMode::Automatic),
+        );
+        tokio::pin!(run);
+        let stopped = loop {
+            tokio::select! {
+                outcome = &mut run => break outcome?,
+                _ = tokio::time::sleep(Duration::from_millis(10)) => {
+                    if fake.calls().iter().filter(|step| *step == "review").count() == 2 {
+                        token.cancel();
+                    }
+                }
+            }
+        };
+        assert_eq!(stopped.status, TaskStatus::Stopped);
+        let store = ArtifactStore::open(&target, stopped.task_id)?;
+        let mut metadata = store.read_metadata()?;
+        metadata.set_status(TaskStatus::Running);
+        metadata.update_step("review", |step| {
+            step.status = StepStatus::Running;
+            step.error = None;
+        })?;
+        store.replace_metadata(&metadata)?;
+        update_auto_review_reworks(&target, AutoReviewReworks::ALL[0])?;
+        let completed = runner.resume(&target, stopped.task_id).await?;
+        assert_eq!(completed.status, TaskStatus::Completed);
+        assert_eq!(store.review_reworks_for_step("implement")?.len(), 2);
+        Ok(())
+    }
+
+    #[cfg_attr(not(feature = "full-test-suite"), ignore = "run with cargo test-all")]
+    #[tokio::test]
+    async fn auto_review_reworks_numbered_limits_and_manual_resume() -> Result<()> {
+        use crate::harness_config::{AutoReviewReworks, update_auto_review_reworks};
+        for limit in AutoReviewReworks::ALL {
+            let (_temp, target) = temp_git_repo();
+            update_auto_review_reworks(&target, limit)?;
+            let fake = Arc::new(FakeHarnessAdapter::with_actions([
+                ("plan".into(), vec![FakeAction::text("Edit file".into())]),
+                (
+                    "implement".into(),
+                    (0..limit.count() + 2)
+                        .map(|i| implementation_edit("README.md", &format!("edit {i}")))
+                        .collect(),
+                ),
+                (
+                    "review".into(),
+                    (0..limit.count() + 2)
+                        .map(|_| {
+                            FakeAction::json(
+                                json!({"blockers":[{"impact":"high","issue":"missing tests"}]}),
+                            )
+                        })
+                        .collect(),
+                ),
+            ]));
+            let runner = fake_builtin_runner(fake.clone())
+                .with_rate_limit_reader(Arc::new(ScriptedRateLimitReader::default()));
+            let task = runner
+                .start_controlled_with_options(
+                    "plan_implement_review",
+                    workflow_input(&target, "request"),
+                    1,
+                    TaskControl::default(),
+                    TaskOptions::default().with_automation(TaskAutomationMode::Automatic),
+                )
+                .await?;
+            let id = task.task_id;
+            let store = ArtifactStore::open(&target, id)?;
+            let before = store.read_metadata()?;
+            assert_eq!(
+                before.step("review").unwrap().status,
+                StepStatus::WaitingForUser
+            );
+            let records = store.review_reworks_for_step("implement")?;
+            assert_eq!(records.len(), limit.count());
+            assert!(records.iter().all(|r| r.automatic));
+            for i in 1..=limit.count() {
+                assert!(fake.calls().contains(&format!("rework-{i}")));
+            }
+            update_auto_review_reworks(&target, AutoReviewReworks::ALL[3])?;
+            let review = serde_json::from_value(store.read_artifact("review")?)?;
+            submit_review_rework(
+                &target,
+                id,
+                "review",
+                ReviewSubmission {
+                    effort: None,
+                    checkpoint: &ReviewCheckpoint::new(&before, "review", review).unwrap(),
+                    selected_indices: &[0],
+                    feedback: "",
+                },
+            )?;
+            runner.resume(&target, id).await?;
+            let after = store.read_metadata()?;
+            assert_eq!(
+                after.step("review").unwrap().status,
+                StepStatus::WaitingForUser
+            );
+            let records = store.review_reworks_for_step("implement")?;
+            assert_eq!(records.len(), limit.count() + 1);
+            assert_eq!(
+                records.iter().filter(|r| r.automatic).count(),
+                limit.count()
+            );
+        }
+        Ok(())
+    }
+
+    #[cfg_attr(not(feature = "full-test-suite"), ignore = "run with cargo test-all")]
+    #[tokio::test]
     async fn review_automatic_reworks_once_then_continues() {
         let (_temp, target) = temp_git_repo();
         crate::harness_config::update_review_effort(
@@ -30594,24 +30741,30 @@ exit 1
                 .unwrap();
         }
 
-        assert!(automatic_review_rework_budget_available(&store, "implement", "review_a").unwrap());
+        assert!(
+            automatic_review_rework_budget_available(&store, "implement", "review_a", 1).unwrap()
+        );
         store
             .append_review_rework_with_automatic("review_a", "implement", "first", true)
             .unwrap();
 
         assert!(
-            !automatic_review_rework_budget_available(&store, "implement", "review_a").unwrap()
+            !automatic_review_rework_budget_available(&store, "implement", "review_a", 1).unwrap()
         );
-        assert!(automatic_review_rework_budget_available(&store, "implement", "review_b").unwrap());
+        assert!(
+            automatic_review_rework_budget_available(&store, "implement", "review_b", 1).unwrap()
+        );
         store
             .append_review_rework_with_automatic("review_b", "implement", "manual", false)
             .unwrap();
-        assert!(automatic_review_rework_budget_available(&store, "implement", "review_b").unwrap());
+        assert!(
+            automatic_review_rework_budget_available(&store, "implement", "review_b", 1).unwrap()
+        );
         store
             .append_review_rework_with_automatic("review_b", "implement", "second", true)
             .unwrap();
         assert!(
-            !automatic_review_rework_budget_available(&store, "implement", "review_b").unwrap()
+            !automatic_review_rework_budget_available(&store, "implement", "review_b", 1).unwrap()
         );
     }
 
@@ -36579,7 +36732,8 @@ exit 1
         assert!(automatic_review_rework_budget_available(
             &store,
             "implement",
-            "review"
+            "review",
+            1
         )?);
         runner.resume(&target, id).await?;
         let question = read_queued_user_question(&store, "rework-1")?;
@@ -40420,6 +40574,8 @@ exit 1
         crate::harness_config::update_review_minimum(&target, ReviewMinimum::High).unwrap();
         let mode = crate::harness_config::ReviewReworkEffort::AlwaysHigher;
         crate::harness_config::update_review_effort(&target, mode).unwrap();
+        use crate::harness_config::{AutoReviewReworks, update_auto_review_reworks};
+        update_auto_review_reworks(&target, AutoReviewReworks::ALL[3]).unwrap();
         let (task, manifest) = crate::launch_manifest::prepare_triggered_workflow_launch(
             &base,
             "plan_implement_review",
@@ -40428,6 +40584,24 @@ exit 1
             TaskOptions::default(),
         )
         .unwrap();
+        update_auto_review_reworks(&target, AutoReviewReworks::ALL[0]).unwrap();
+        assert_eq!(
+            manifest
+                .workflow_options()
+                .unwrap()
+                .max_auto_reworks
+                .count(),
+            3
+        );
+        let manifest = manifest.with_prepared_minimum(&base, task.task_id).unwrap();
+        assert_eq!(
+            manifest
+                .workflow_options()
+                .unwrap()
+                .max_auto_reworks
+                .count(),
+            3
+        );
         assert_eq!(
             manifest.workflow_options().unwrap().review_rework_effort,
             mode
@@ -40773,6 +40947,28 @@ exit 1
             metadata.step("review").unwrap().status,
             StepStatus::Completed
         );
+    }
+
+    #[test]
+    fn auto_review_reworks_config_and_legacy_options() {
+        use crate::harness_config::parse_forgra_config as parse;
+        for raw in ["{}", r#"{"review":{}}"#] {
+            assert_eq!(parse(raw).unwrap().review.max_auto_reworks.count(), 1);
+        }
+        for limit in 0..=3 {
+            let raw = json!({"review":{"max_auto_reworks":limit}}).to_string();
+            assert_eq!(parse(&raw).unwrap().review.max_auto_reworks.count(), limit);
+        }
+        for bad in [
+            "-1", "4", "256", "1.0", "null", "true", "[]", "{}", r#""2""#,
+        ] {
+            assert!(parse(&format!(r#"{{"review":{{"max_auto_reworks":{bad}}}}}"#)).is_err());
+        }
+        assert!(parse(r#"{"review":{"max_auto_reworks":0,"max_auto_reworks":1}}"#).is_err());
+        let mut saved = serde_json::to_value(TaskOptions::default()).unwrap();
+        saved.as_object_mut().unwrap().remove("max_auto_reworks");
+        let legacy: TaskOptions = serde_json::from_value(saved).unwrap();
+        assert_eq!(legacy.max_auto_reworks.count(), 1);
     }
 
     #[test]

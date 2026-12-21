@@ -168,12 +168,7 @@ impl TuiLaunchManifest {
         self.launch_id = Some(Uuid::new_v4());
         if let TuiLaunchOperation::Start { options, .. } = &mut self.operation {
             let metadata = ArtifactStore::find_from(base, task_id)?.read_metadata()?;
-            options.review_minimum = crate::task_options::review_minimum(&metadata);
-            options.review_rework_effort = metadata
-                .runtime_options
-                .as_ref()
-                .map(|o| o.review_rework_effort)
-                .unwrap_or_default();
+            options.restore_review_settings(&metadata);
         }
         Ok(self)
     }

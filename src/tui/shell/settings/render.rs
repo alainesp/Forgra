@@ -13,7 +13,8 @@ pub(super) fn preference_column(width: u16) -> u16 {
         .iter()
         .map(|effort| display_width(effort.label()) as u16 + 4)
         .max()
-        .unwrap_or(4);
+        .unwrap_or(4)
+        .max(display_width(AUTO_REWORK_LABELS[0]) as u16 + 4);
     width
         .saturating_sub(reserved)
         .clamp(6, 25)
@@ -922,8 +923,7 @@ impl TuiApp {
                         .add_modifier(Modifier::BOLD),
                 ),
                 PreferenceRow::Control(label, action) => {
-                    let disabled = action == SettingsAction::ReviewEffort
-                        && !self.settings_review_effort_enabled();
+                    let disabled = action.requires_review() && !self.settings_review_enabled();
                     let line = self.settings_action_line(
                         label,
                         action,
@@ -961,9 +961,8 @@ impl TuiApp {
         column: usize,
         width: usize,
     ) -> Line<'static> {
-        let review_effort_disabled =
-            action == SettingsAction::ReviewEffort && !self.settings_review_effort_enabled();
-        let style = if review_effort_disabled {
+        let review_disabled = action.requires_review() && !self.settings_review_enabled();
+        let style = if review_disabled {
             self.palette.muted_style()
         } else {
             preference_row_style(selected, self.palette)
@@ -987,6 +986,14 @@ impl TuiApp {
                     .is_none()
                     .then_some("default"),
             ),
+            SettingsAction::AutoReviewReworks => (
+                PreferenceValue::Plain(
+                    AUTO_REWORK_LABELS[self.forgra_config.review.max_auto_reworks.count()]
+                        .to_owned(),
+                ),
+                !review_disabled,
+                None,
+            ),
             SettingsAction::ReviewEffort => (
                 PreferenceValue::Plain(
                     self.forgra_config
@@ -996,7 +1003,7 @@ impl TuiApp {
                         .label()
                         .to_owned(),
                 ),
-                !review_effort_disabled,
+                !review_disabled,
                 None,
             ),
             SettingsAction::MinimumReviewImpact => (

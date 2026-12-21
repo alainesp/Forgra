@@ -2,6 +2,8 @@ use super::*;
 
 use crate::workflows::types::ReviewMinimum;
 
+const AUTO_REWORK_LABELS: [&str; 4] = ["0 — Ask immediately", "1 — Default", "2", "3"];
+
 const REVIEW_IMPACTS: [ReviewMinimum; 4] = [
     ReviewMinimum::Low,
     ReviewMinimum::Medium,

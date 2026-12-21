@@ -104,7 +104,7 @@ flowchart LR
 | Review | A fresh, read-only reviewer checks the changes against the plan. Medium and High findings block progress by default. |
 | Git | Forgra replays the patch against the latest target `HEAD` and prepares a commit message. |
 
-The dotted arrows show rework. Failed tests can trigger up to three automatic repairs per task. Review can trigger one automatic repair per review step. At a [Review checkpoint](docs/tui.md#review-checkpoint), select specific findings and add instructions for the next attempt.
+The dotted arrows show rework. Failed tests can trigger up to three automatic repairs per task. Auto Review allows one automatic rework per Review step by default. Set **Auto review reworks** in **Settings → General → Preferences → Review** or set `review.max_auto_reworks` in `.forgra/config.json` to an integer from 0 to 3. Zero opens the checkpoint on the first blocking review. At a [Review checkpoint](docs/tui.md#review-checkpoint), select specific findings and add instructions for the next attempt.
 
 ### Delivery and recovery
 

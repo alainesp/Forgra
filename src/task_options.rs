@@ -82,6 +82,8 @@ pub struct TaskOptions {
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub(crate) explain_diagnostic: bool,
     #[serde(default)]
+    pub(crate) max_auto_reworks: crate::harness_config::AutoReviewReworks,
+    #[serde(default)]
     pub(crate) review_rework_effort: crate::harness_config::ReviewReworkEffort,
     #[serde(default = "legacy_review_minimum")]
     pub(crate) review_minimum: ReviewMinimum,
@@ -138,6 +140,13 @@ pub(crate) fn disabled_builtin_review(metadata: &TaskMetadata, step_id: &str) ->
 }
 
 impl TaskOptions {
+    pub(crate) fn restore_review_settings(&mut self, metadata: &TaskMetadata) {
+        let saved = metadata.runtime_options.as_ref();
+        self.review_minimum = review_minimum(metadata);
+        self.review_rework_effort = saved.map(|o| o.review_rework_effort).unwrap_or_default();
+        self.max_auto_reworks = saved.map(|o| o.max_auto_reworks).unwrap_or_default();
+    }
+
     pub(crate) fn for_diagnostic(origin: crate::diagnostic::Origin) -> Self {
         Self {
             diagnostic: Some(origin),

@@ -100,7 +100,7 @@ impl TuiApp {
         SettingsSelection::Role(role_index)
     }
 
-    pub(in crate::tui) fn settings_review_effort_enabled(&self) -> bool {
+    pub(in crate::tui) fn settings_review_enabled(&self) -> bool {
         self.forgra_config.review.minimum_impact != ReviewMinimum::Disabled
     }
 
@@ -152,7 +152,7 @@ impl TuiApp {
                 }
             }
             SettingsSelection::Action(action) => {
-                let enabled = self.settings_review_effort_enabled();
+                let enabled = self.settings_review_enabled();
                 if forward {
                     self.settings.selection =
                         SettingsSelection::Action(settings_next_action(action, enabled));
@@ -365,7 +365,7 @@ impl TuiApp {
         app_tx: &mpsc::UnboundedSender<TuiMessage>,
         trigger: SettingsActionTrigger,
     ) {
-        if action == SettingsAction::ReviewEffort && !self.settings_review_effort_enabled() {
+        if action.requires_review() && !self.settings_review_enabled() {
             return;
         }
         self.settings_sync_selected_side();
@@ -389,6 +389,10 @@ impl TuiApp {
                 if trigger == SettingsActionTrigger::Keyboard {
                     self.reset_dashboard_max_age_hours();
                 }
+            }
+            SettingsAction::AutoReviewReworks => {
+                let selected = self.forgra_config.review.max_auto_reworks.count();
+                self.settings.popover = Some(SettingsPopover::AutoReviewReworks { selected });
             }
             SettingsAction::ReviewEffort => {
                 let selected = crate::harness_config::ReviewReworkEffort::ALL
@@ -499,8 +503,37 @@ impl TuiApp {
             return;
         };
         match popover {
+            SettingsPopover::AutoReviewReworks { mut selected } => {
+                if !self.settings_review_enabled() {
+                    return;
+                }
+                let count = crate::harness_config::AutoReviewReworks::ALL.len();
+                match key.code {
+                    KeyCode::Esc => return,
+                    KeyCode::Up | KeyCode::BackTab => selected = (selected + count - 1) % count,
+                    KeyCode::Down | KeyCode::Tab => selected = (selected + 1) % count,
+                    KeyCode::Enter => {
+                        let limit = crate::harness_config::AutoReviewReworks::ALL[selected];
+                        if self.ensure_workspace_owner("update review settings") {
+                            match crate::harness_config::update_auto_review_reworks(
+                                &self.state_dir,
+                                limit,
+                            ) {
+                                Ok(()) => {
+                                    self.invalidate_pending_project_refresh();
+                                    self.forgra_config.review.max_auto_reworks = limit;
+                                }
+                                Err(error) => self.error_message = Some(format!("{error:#}")),
+                            }
+                        }
+                        return;
+                    }
+                    _ => {}
+                }
+                self.settings.popover = Some(SettingsPopover::AutoReviewReworks { selected });
+            }
             SettingsPopover::ReviewEffort { mut selected } => {
-                if !self.settings_review_effort_enabled() {
+                if !self.settings_review_enabled() {
                     return;
                 }
                 let count = crate::harness_config::ReviewReworkEffort::ALL.len();
@@ -913,7 +946,8 @@ fn settings_owner_action(
     trigger: SettingsActionTrigger,
 ) -> Option<&'static str> {
     match action {
-        SettingsAction::ReviewEffort
+        SettingsAction::AutoReviewReworks
+        | SettingsAction::ReviewEffort
         | SettingsAction::MinimumReviewImpact
         | SettingsAction::GitRemotePushAfterTaskDelivery => Some("update TUI settings"),
         SettingsAction::MaxActiveTasks | SettingsAction::DashboardTaskAge

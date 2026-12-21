@@ -6,8 +6,26 @@ impl TuiApp {
             return;
         };
         match &popover {
+            SettingsPopover::AutoReviewReworks { selected } => {
+                if !self.settings_review_enabled() {
+                    self.settings.popover = None;
+                    return;
+                }
+                let entries = AUTO_REWORK_LABELS.map(str::to_owned);
+                self.render_settings_list_popover(
+                    frame,
+                    area,
+                    ListPopoverRender {
+                        title: "Auto review reworks",
+                        entries: &entries,
+                        selected: *selected,
+                        hit_kind: PopoverHitKind::AutoReviewReworksOption,
+                        hint: None,
+                    },
+                );
+            }
             SettingsPopover::ReviewEffort { selected } => {
-                if !self.settings_review_effort_enabled() {
+                if !self.settings_review_enabled() {
                     self.settings.popover = None;
                     return;
                 }
@@ -294,7 +312,11 @@ impl TuiApp {
     ) -> Rect {
         let anchor = if matches!(
             self.settings.popover,
-            Some(SettingsPopover::ReviewImpact { .. } | SettingsPopover::ReviewEffort { .. })
+            Some(
+                SettingsPopover::AutoReviewReworks { .. }
+                    | SettingsPopover::ReviewImpact { .. }
+                    | SettingsPopover::ReviewEffort { .. }
+            )
         ) {
             self.review_impact_anchor()
         } else {
@@ -307,14 +329,10 @@ impl TuiApp {
     }
 
     fn review_impact_anchor(&self) -> Option<Rect> {
-        let effort = matches!(
-            self.settings.popover,
-            Some(SettingsPopover::ReviewEffort { .. })
-        );
-        let action = if effort {
-            SettingsAction::ReviewEffort
-        } else {
-            SettingsAction::MinimumReviewImpact
+        let action = match self.settings.popover {
+            Some(SettingsPopover::ReviewEffort { .. }) => SettingsAction::ReviewEffort,
+            Some(SettingsPopover::AutoReviewReworks { .. }) => SettingsAction::AutoReviewReworks,
+            _ => SettingsAction::MinimumReviewImpact,
         };
         let tab_id = self.active_pane_tab_id()?;
         let mut row = self

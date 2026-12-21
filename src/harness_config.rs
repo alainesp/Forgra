@@ -548,8 +548,39 @@ impl ReviewReworkEffort {
         }
     }
 }
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(try_from = "u8")]
+pub struct AutoReviewReworks(u8);
+
+impl AutoReviewReworks {
+    pub const ALL: [Self; 4] = [Self(0), Self(1), Self(2), Self(3)];
+
+    pub fn count(self) -> usize {
+        usize::from(self.0)
+    }
+}
+
+impl Default for AutoReviewReworks {
+    fn default() -> Self {
+        Self(1)
+    }
+}
+
+impl TryFrom<u8> for AutoReviewReworks {
+    type Error = &'static str;
+
+    fn try_from(value: u8) -> Result<Self, Self::Error> {
+        Self::ALL
+            .get(usize::from(value))
+            .copied()
+            .ok_or("review.max_auto_reworks must be an integer from 0 through 3")
+    }
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
 pub struct ReviewConfig {
+    pub max_auto_reworks: AutoReviewReworks,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub rework_effort: Option<ReviewReworkEffort>,
     pub minimum_impact: crate::workflows::types::ReviewMinimum,
@@ -571,7 +602,15 @@ impl<'de> Deserialize<'de> for ReviewConfig {
             fn visit_map<M: MapAccess<'de>>(self, mut map: M) -> Result<Self::Value, M::Error> {
                 let mut minimum = None;
                 let mut rework_effort = None;
+                let mut max_auto_reworks = None;
                 while let Some(key) = map.next_key::<String>()? {
+                    if key == "max_auto_reworks" {
+                        if max_auto_reworks.is_some() {
+                            return Err(Error::duplicate_field("max_auto_reworks"));
+                        }
+                        max_auto_reworks = Some(map.next_value()?);
+                        continue;
+                    }
                     if key == "rework_effort" {
                         if rework_effort.is_some() {
                             return Err(Error::duplicate_field("rework_effort"));
@@ -584,7 +623,7 @@ impl<'de> Deserialize<'de> for ReviewConfig {
                     if key != "minimum_impact" {
                         return Err(Error::unknown_field(
                             &key,
-                            &["minimum_impact", "rework_effort"],
+                            &["minimum_impact", "rework_effort", "max_auto_reworks"],
                         ));
                     }
                     if minimum.is_some() {
@@ -594,6 +633,7 @@ impl<'de> Deserialize<'de> for ReviewConfig {
                     minimum = Some(Deserialize::deserialize(value.into_deserializer())?);
                 }
                 Ok(ReviewConfig {
+                    max_auto_reworks: max_auto_reworks.unwrap_or_default(),
                     rework_effort,
                     minimum_impact: minimum.unwrap_or_default(),
                 })
@@ -602,6 +642,13 @@ impl<'de> Deserialize<'de> for ReviewConfig {
 
         deserializer.deserialize_map(ReviewVisitor)
     }
+}
+
+pub(crate) fn update_auto_review_reworks(base: &Utf8Path, limit: AutoReviewReworks) -> Result<()> {
+    let path = config_path(base);
+    let (mut root, _) = read_mutable_config_root(&path)?;
+    root["review"]["max_auto_reworks"] = serde_json::json!(limit);
+    write_config_root(&path, &root)
 }
 
 pub(crate) fn update_review_effort(base: &Utf8Path, effort: ReviewReworkEffort) -> Result<()> {
@@ -1014,15 +1061,26 @@ pub(crate) fn restore_onboarding_review(
 ) -> Result<()> {
     let path = config_path(base);
     let (mut root, _) = read_mutable_config_root(&path)?;
-    if root.get("review")
-        != Some(&serde_json::json!({"minimum_impact": applied.0,"rework_effort":applied.1}))
-    {
-        // Preserve a newer edit made while onboarding was finishing.
+    let Some(review) = root
+        .get_mut("review")
+        .and_then(serde_json::Value::as_object_mut)
+    else {
         return Ok(());
+    };
+    // Only undo fields still carrying onboarding's values.
+    for (key, value) in [
+        ("minimum_impact", serde_json::json!(applied.0)),
+        ("rework_effort", serde_json::json!(applied.1)),
+    ] {
+        if review.get(key) == Some(&value) {
+            if let Some(old) = previous.as_ref().and_then(|v| v.get(key)) {
+                review.insert(key.into(), old.clone());
+            } else {
+                review.remove(key);
+            }
+        }
     }
-    if let Some(review) = previous {
-        root["review"] = review;
-    } else {
+    if review.is_empty() && previous.is_none() {
         root.as_object_mut().unwrap().remove("review");
     }
     write_config_root(&path, &root)

@@ -471,12 +471,26 @@ impl Delivery {
     }
 }
 
+pub(crate) fn opencode_writable_warning_event() -> TranscriptEvent {
+    TranscriptEvent::tool_output(
+        Some("approval".into()),
+        Some("opencode".into()),
+        "Warning: OpenCode uses its configured primary agent and local permissions. Locally allowed actions can bypass Forgra approval dialogs.".to_owned(),
+    )
+}
+
 pub(crate) trait Host {
     fn ask_checkout(&self) -> bool {
         false
     }
     fn approval(&mut self, _approval: &Resolution) -> Result<()> {
         Ok(())
+    }
+    /// Emits the warning for a writable OpenCode turn. Workflow hosts keep
+    /// emitting it on every writable turn; interactive chats may suppress it
+    /// after the first one.
+    fn opencode_writable_warning(&mut self) -> Result<()> {
+        self.event(opencode_writable_warning_event())
     }
     fn provider_defaults(&self) -> bool {
         false
@@ -1704,14 +1718,10 @@ impl<W: tokio::io::AsyncWrite + Unpin, R: tokio::io::AsyncRead + Unpin> Connecti
                 config_changed = true;
             }
         }
-        host.approval(&approval)?;
         if provider == Provider::OpenCode && !turn.read_only {
-            host.event(TranscriptEvent::tool_output(
-                Some("approval".into()),
-                Some("opencode".into()),
-                "Warning: OpenCode uses its configured primary agent and local permissions. Locally allowed actions can bypass Forgra approval dialogs.".to_owned(),
-            ))?;
+            host.opencode_writable_warning()?;
         }
+        host.approval(&approval)?;
         if approval.requested == ApprovalPolicy::ProviderAuto || approval.reason.is_some() {
             host.event(TranscriptEvent::tool_output(
                 Some("approval".into()),

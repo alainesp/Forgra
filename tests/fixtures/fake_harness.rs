@@ -1193,12 +1193,13 @@ fn opencode_usage_limits_probe(args: &[String], record: &Path) {
     }
 }
 
-fn opencode_acp_config(model: &str, effort: &str, mode: &str) -> String {
+fn opencode_acp_config(session: &str, model: &str, effort: &str, mode: &str) -> String {
+    let session = json_string(session);
     let model = json_string(model);
     let effort = json_string(effort);
     let mode = json_string(mode);
     format!(
-        r#"{{"sessionId":"fake-opencode","configOptions":[{{"id":"model","category":"model","type":"select","currentValue":{model},"options":[{{"value":"opencode/deepseek-v4.1-flash-free","name":"DeepSeek V4.1 Flash Free"}},{{"value":"opencode/fixture-model","name":"Fixture Model"}},{{"value":"opencode/alt","name":"Alternate Model"}},{{"value":"opencode-go/deepseek-v4.1-flash","name":"Flash"}}]}},{{"id":"effort","category":"thought_level","type":"select","currentValue":{effort},"options":[{{"value":"default","name":"Default"}},{{"value":"low","name":"Low"}},{{"value":"high","name":"High"}},{{"value":"max","name":"Max"}}]}},{{"id":"mode","category":"mode","type":"select","currentValue":{mode},"options":[{{"value":"build","name":"Build"}},{{"value":"plan","name":"Plan"}},{{"value":"forgra-readonly","name":"Forgra Read-only"}}]}}]}}"#
+        r#"{{"sessionId":{session},"configOptions":[{{"id":"model","category":"model","type":"select","currentValue":{model},"options":[{{"value":"opencode/deepseek-v4.1-flash-free","name":"DeepSeek V4.1 Flash Free"}},{{"value":"opencode/fixture-model","name":"Fixture Model"}},{{"value":"opencode/alt","name":"Alternate Model"}},{{"value":"opencode-go/deepseek-v4.1-flash","name":"Flash"}}]}},{{"id":"effort","category":"thought_level","type":"select","currentValue":{effort},"options":[{{"value":"default","name":"Default"}},{{"value":"low","name":"Low"}},{{"value":"high","name":"High"}},{{"value":"max","name":"Max"}}]}},{{"id":"mode","category":"mode","type":"select","currentValue":{mode},"options":[{{"value":"build","name":"Build"}},{{"value":"plan","name":"Plan"}},{{"value":"forgra-readonly","name":"Forgra Read-only"}}]}}]}}"#
     )
 }
 
@@ -1219,6 +1220,7 @@ fn sleep_opencode_usage_delay() {
 fn run_opencode_acp_fixture(state_path: &Path) -> std::io::Result<()> {
     let stdin = std::io::stdin();
     let mut stdout = std::io::stdout();
+    let mut session = "fake-opencode".to_owned();
     let mut model = "opencode/deepseek-v4.1-flash-free".to_owned();
     let mut effort = "default".to_owned();
     let mut mode = "build".to_owned();
@@ -1247,23 +1249,32 @@ fn run_opencode_acp_fixture(state_path: &Path) -> std::io::Result<()> {
     let save_state = |model: &str, effort: &str, mode: &str, cost: f64| {
         let _ = std::fs::write(state_path, format!("{model}|{effort}|{mode}|{cost:.6}"));
     };
-    let send_update = |stdout: &mut std::io::Stdout, update: &str| -> std::io::Result<()> {
+    let send_update = |stdout: &mut std::io::Stdout,
+                       session: &str,
+                       update: &str|
+     -> std::io::Result<()> {
+        let session = json_string(session);
         writeln!(
             stdout,
-            "{{\"jsonrpc\":\"2.0\",\"method\":\"session/update\",\"params\":{{\"sessionId\":\"fake-opencode\",\"update\":{update}}}}}"
+            "{{\"jsonrpc\":\"2.0\",\"method\":\"session/update\",\"params\":{{\"sessionId\":{session},\"update\":{update}}}}}"
         )?;
         stdout.flush()
     };
-    let send_chunk = |stdout: &mut std::io::Stdout, text: &str| -> std::io::Result<()> {
+    let send_chunk = |stdout: &mut std::io::Stdout,
+                      session: &str,
+                      text: &str|
+     -> std::io::Result<()> {
         let text = json_string(text);
         send_update(
             stdout,
+            session,
             &format!(
                 r#"{{"sessionUpdate":"agent_message_chunk","content":{{"type":"text","text":{text}}}}}"#
             ),
         )
     };
     let send_usage = |stdout: &mut std::io::Stdout,
+                      session: &str,
                       cost: &mut f64,
                       model: &str,
                       effort: &str,
@@ -1274,6 +1285,7 @@ fn run_opencode_acp_fixture(state_path: &Path) -> std::io::Result<()> {
         let model = json_string(model);
         send_update(
             stdout,
+            session,
             &format!(
                 r#"{{"sessionUpdate":"usage_update","used":100,"size":1000,"usage":{{"inputTokens":10,"outputTokens":4,"cachedReadTokens":2,"cachedWriteTokens":1,"model":{model}}},"cost":{{"currency":"USD","amount":{:.2}}}}}"#,
                 *cost
@@ -1304,31 +1316,35 @@ fn run_opencode_acp_fixture(state_path: &Path) -> std::io::Result<()> {
             Some("session/fork") => {
                 assert!(line.contains("\"additionalDirectories\":[]"));
                 load_state(&mut model, &mut effort, &mut mode, &mut cost);
+                session = "forked-opencode".to_owned();
                 send_result(
                     &mut stdout,
                     &id,
-                    &opencode_acp_config(&model, &effort, &mode)
-                        .replace("fake-opencode", "forked-opencode"),
+                    &opencode_acp_config(&session, &model, &effort, &mode),
                 )?;
             }
             Some("session/new" | "session/resume") => {
                 if method.as_deref() == Some("session/new") {
+                    session = "fake-opencode".to_owned();
                     model = "opencode/deepseek-v4.1-flash-free".to_owned();
                     effort = "default".to_owned();
                     mode = "build".to_owned();
                     cost = 0.0;
                     save_state(&model, &effort, &mode, cost);
                 } else {
+                    session = json_string_field(&line, "sessionId")
+                        .unwrap_or_else(|| "fake-opencode".to_owned());
                     load_state(&mut model, &mut effort, &mut mode, &mut cost);
                 }
                 send_update(
                     &mut stdout,
+                    &session,
                     r#"{"sessionUpdate":"available_commands_update","availableCommands":[{"name":"compact","description":"Compact context"},{"name":"inspect-demo","description":"Inspect this session"}]}"#,
                 )?;
                 send_result(
                     &mut stdout,
                     &id,
-                    &opencode_acp_config(&model, &effort, &mode),
+                    &opencode_acp_config(&session, &model, &effort, &mode),
                 )?;
             }
             Some("session/set_config_option" | "session/set_mode") => {
@@ -1349,7 +1365,7 @@ fn run_opencode_acp_fixture(state_path: &Path) -> std::io::Result<()> {
                 send_result(
                     &mut stdout,
                     &id,
-                    &opencode_acp_config(&model, &effort, &mode),
+                    &opencode_acp_config(&session, &model, &effort, &mode),
                 )?;
             }
             Some("session/delete") => {
@@ -1362,10 +1378,11 @@ fn run_opencode_acp_fixture(state_path: &Path) -> std::io::Result<()> {
                 }
                 if line.contains("ASK_SHELL_73") {
                     assert_eq!(mode, "forgra-readonly");
+                    let session_json = json_string(&session);
                     for n in 0..73 {
                         writeln!(
                             stdout,
-                            r#"{{"jsonrpc":"2.0","id":"shell-{n}","method":"session/request_permission","params":{{"sessionId":"fake-opencode","toolCall":{{"toolCallId":"tool-{n}","kind":"execute","name":"shell","rawInput":{{"command":"cargo test case_{n}"}}}},"options":[{{"optionId":"always","kind":"allow_always","name":"Always"}},{{"optionId":"yes","kind":"allow_once","name":"Allow once"}},{{"optionId":"no","kind":"reject_once","name":"Deny"}}]}}}}"#
+                            r#"{{"jsonrpc":"2.0","id":"shell-{n}","method":"session/request_permission","params":{{"sessionId":{session_json},"toolCall":{{"toolCallId":"tool-{n}","kind":"execute","name":"shell","rawInput":{{"command":"cargo test case_{n}"}}}},"options":[{{"optionId":"always","kind":"allow_always","name":"Always"}},{{"optionId":"yes","kind":"allow_once","name":"Allow once"}},{{"optionId":"no","kind":"reject_once","name":"Deny"}}]}}}}"#
                         )?;
                         stdout.flush()?;
                         let reply = lines.next().expect("permission response")?;
@@ -1376,12 +1393,15 @@ fn run_opencode_acp_fixture(state_path: &Path) -> std::io::Result<()> {
                     }
                 }
                 if line.contains("WAIT_STEER") {
-                    send_chunk(&mut stdout, "working\n")?;
+                    send_chunk(&mut stdout, &session, "working\n")?;
                     pending = Some((id, WaitingFor::Steering));
                     continue;
                 }
                 if line.contains("ASK_PLAN_QUESTION") {
-                    let request = r#"{"jsonrpc":"2.0","id":"opencode-form","method":"elicitation/create","params":{"sessionId":"fake-opencode","message":"Which file should the OpenCode plan cover?","requestedSchema":{"type":"object","properties":{"file":{"type":"string", "description":"File path"}},"required":["file"]}}}"#;
+                    let session_json = json_string(&session);
+                    let request = format!(
+                        r#"{{"jsonrpc":"2.0","id":"opencode-form","method":"elicitation/create","params":{{"sessionId":{session_json},"message":"Which file should the OpenCode plan cover?","requestedSchema":{{"type":"object","properties":{{"file":{{"type":"string", "description":"File path"}}}},"required":["file"]}}}}}}"#
+                    );
                     println!("{request}");
                     stdout.flush()?;
                     pending = Some((id, WaitingFor::Form));
@@ -1395,37 +1415,40 @@ fn run_opencode_acp_fixture(state_path: &Path) -> std::io::Result<()> {
                     }
                     send_chunk(
                         &mut stdout,
+                        &session,
                         "<proposed_plan>provider output</proposed_plan>",
                     )?;
                 } else if line.contains("/compact") {
                     send_update(
                         &mut stdout,
+                        &session,
                         r#"{"sessionUpdate":"compaction_update","status":"completed","compactionId":"opencode-compact-1"}"#,
                     )?;
-                    send_chunk(&mut stdout, "Compacted\n")?;
+                    send_chunk(&mut stdout, &session, "Compacted\n")?;
                 } else if line.contains("<proposed_plan>") {
                     send_chunk(
                         &mut stdout,
+                        &session,
                         "intro <proposed_plan>\n# Plan\nShip it\n</proposed_plan>",
                     )?;
                 } else {
-                    send_chunk(&mut stdout, "OpenCode chat reply\n")?;
+                    send_chunk(&mut stdout, &session, "OpenCode chat reply\n")?;
                 }
                 send_result(&mut stdout, &id, END_TURN)?;
                 if opencode_late_usage_enabled() {
                     sleep_opencode_usage_delay();
-                    send_usage(&mut stdout, &mut cost, &model, &effort, &mode)?;
+                    send_usage(&mut stdout, &session, &mut cost, &model, &effort, &mode)?;
                 }
             }
             Some("_session/steering") => {
                 if let Some((pending_id, WaitingFor::Steering)) = &pending {
                     send_result(&mut stdout, &id, r#"{"outcome":"injected"}"#)?;
-                    send_chunk(&mut stdout, "steered ok\n")?;
-                    send_chunk(&mut stdout, "OpenCode chat reply\n")?;
+                    send_chunk(&mut stdout, &session, "steered ok\n")?;
+                    send_chunk(&mut stdout, &session, "OpenCode chat reply\n")?;
                     send_result(&mut stdout, pending_id, END_TURN)?;
                     if opencode_late_usage_enabled() {
                         sleep_opencode_usage_delay();
-                        send_usage(&mut stdout, &mut cost, &model, &effort, &mode)?;
+                        send_usage(&mut stdout, &session, &mut cost, &model, &effort, &mode)?;
                     }
                     pending = None;
                 } else {
@@ -1449,12 +1472,13 @@ fn run_opencode_acp_fixture(state_path: &Path) -> std::io::Result<()> {
                     json_string_field(&line, "file").unwrap_or_else(|| "README.md".to_owned());
                 send_chunk(
                     &mut stdout,
+                    &session,
                     &format!("<proposed_plan>\n# Plan for {answer}\n</proposed_plan>"),
                 )?;
                 send_result(&mut stdout, pending_id, END_TURN)?;
                 if opencode_late_usage_enabled() {
                     sleep_opencode_usage_delay();
-                    send_usage(&mut stdout, &mut cost, &model, &effort, &mode)?;
+                    send_usage(&mut stdout, &session, &mut cost, &model, &effort, &mode)?;
                 }
                 pending = None;
             }

@@ -1602,3 +1602,339 @@ fn opencode_chat_ask_user_without_eligible_profile() -> anyhow::Result<()> {
     assert!(!crate::opencode_trust::launch_trust_for_repo(&root).full_access);
     Ok(())
 }
+
+const OPENCODE_APPROVAL_WARNING: &str =
+    "Locally allowed actions can bypass Forgra approval dialogs.";
+
+fn opencode_warning_count(path: &Utf8Path) -> usize {
+    fs::read_to_string(path)
+        .unwrap_or_default()
+        .matches(OPENCODE_APPROVAL_WARNING)
+        .count()
+}
+
+fn opencode_chat_transcript(app: &TuiApp) -> Utf8PathBuf {
+    app.focused_chat().unwrap().markdown_log_path.clone()
+}
+
+fn saved_opencode_approval(
+    app: &TuiApp,
+    session_id: Uuid,
+    turn: usize,
+) -> crate::harness_adapters::approval::Resolution {
+    app.interactive_sessions
+        .iter()
+        .find(|record| record.id == session_id)
+        .and_then(|record| record.turns.get(turn))
+        .and_then(|turn| turn.approval.clone())
+        .expect("saved OpenCode turn approval")
+}
+
+#[tokio::test]
+async fn opencode_writable_warning_once_across_modes_turns_and_reopen() -> anyhow::Result<()> {
+    let _shim = crate::harness_adapters::opencode_acp_shim();
+    let (_temp, root) = temp_git_root();
+    crate::opencode_trust::trust_opencode_repository_only(&root)?;
+    let mut app = test_app(root.clone());
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    let (logs, _) = mpsc::unbounded_channel();
+    let enter = KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE);
+    app.open_chat_draft(InteractiveHarness::OpenCode, InteractivePreset::Plan, 0);
+    app.composer.set_prompt("plan it".into());
+    app.handle_key(enter, &tx, &logs)?;
+    wait_for_chat_idle(&mut app, &mut rx, &tx).await;
+    assert!(app.error_message.is_none(), "{:?}", app.error_message);
+    let session_id = app.focused_chat().unwrap().session_id;
+    let transcript = opencode_chat_transcript(&app);
+    assert_eq!(opencode_warning_count(&transcript), 0);
+    assert_eq!(
+        saved_opencode_approval(&app, session_id, 0).sandbox,
+        CodexSandboxMode::ReadOnly
+    );
+
+    app.set_chat_preset(InteractivePreset::Default);
+    app.composer.set_prompt("writable one".into());
+    app.handle_key(enter, &tx, &logs)?;
+    wait_for_chat_idle(&mut app, &mut rx, &tx).await;
+    assert!(app.error_message.is_none(), "{:?}", app.error_message);
+    assert_eq!(opencode_warning_count(&transcript), 1);
+    assert_ne!(
+        saved_opencode_approval(&app, session_id, 1).sandbox,
+        CodexSandboxMode::ReadOnly
+    );
+
+    app.composer.chat_approval = Some(ApprovalPolicy::Auto);
+    app.composer.set_prompt("writable two".into());
+    app.handle_key(enter, &tx, &logs)?;
+    wait_for_chat_idle(&mut app, &mut rx, &tx).await;
+    assert!(app.error_message.is_none(), "{:?}", app.error_message);
+    assert_eq!(opencode_warning_count(&transcript), 1);
+    assert_eq!(
+        saved_opencode_approval(&app, session_id, 2).effective,
+        ApprovalPolicy::Auto
+    );
+
+    drop(app);
+    let mut reopened = test_app(root.clone());
+    reopened.open_interactive_session_card(session_id);
+    assert_eq!(reopened.focused_chat().unwrap().session_id, session_id);
+    reopened.set_chat_preset(InteractivePreset::Default);
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    assert!(reopened.submit_focused_codex_session_turn(codex_launch_options("after reopen"), &tx,));
+    wait_for_chat_idle(&mut reopened, &mut rx, &tx).await;
+    assert!(
+        reopened.error_message.is_none(),
+        "{:?}",
+        reopened.error_message
+    );
+    assert_eq!(opencode_warning_count(&transcript), 1);
+    assert_ne!(
+        saved_opencode_approval(&reopened, session_id, 3).sandbox,
+        CodexSandboxMode::ReadOnly
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn opencode_full_access_plan_does_not_consume_writable_warning() -> anyhow::Result<()> {
+    let _shim = crate::harness_adapters::opencode_acp_shim();
+    let (_temp, root) = temp_git_root();
+    write_forgra_config(
+        &root,
+        r#"{"roles":{"plan":"work","implement_medium":"work"},"harness_profiles":{"work":{"harness":"opencode","approval_policy":"full_access"}}}"#,
+    );
+    let config = crate::harness_config::load_validated_forgra_config(&root)?;
+    crate::opencode_trust::trust_opencode_config(&root, &config)?;
+    let mut app = test_app(root.clone());
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    let (logs, _) = mpsc::unbounded_channel();
+    let enter = KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE);
+    app.open_chat_draft(InteractiveHarness::OpenCode, InteractivePreset::Plan, 0);
+    app.composer.chat_approval = Some(ApprovalPolicy::FullAccess);
+    app.composer.set_prompt("plan it".into());
+    app.handle_key(enter, &tx, &logs)?;
+    wait_for_chat_idle(&mut app, &mut rx, &tx).await;
+    assert!(app.error_message.is_none(), "{:?}", app.error_message);
+    let session_id = app.focused_chat().unwrap().session_id;
+    let transcript = opencode_chat_transcript(&app);
+    assert_eq!(opencode_warning_count(&transcript), 0);
+    let planned = saved_opencode_approval(&app, session_id, 0);
+    assert_eq!(planned.effective, ApprovalPolicy::FullAccess);
+    assert_eq!(planned.sandbox, CodexSandboxMode::ReadOnly);
+    let mut record = app
+        .interactive_sessions
+        .iter()
+        .find(|record| record.id == session_id)
+        .unwrap()
+        .clone();
+    record.turns[0].approval.as_mut().unwrap().sandbox = CodexSandboxMode::DangerFullAccess;
+    assert!(!record.opencode_warning_emitted());
+    let launch = record.turns[0].acp_launch.as_mut().unwrap();
+    launch.preset = InteractivePreset::Review;
+    launch.harness_options.approval_policy = Some(ApprovalPolicy::AskUser);
+    assert!(!record.opencode_warning_emitted());
+    record.turns[0]
+        .acp_launch
+        .as_mut()
+        .unwrap()
+        .harness_options
+        .approval_policy = Some(ApprovalPolicy::FullAccess);
+    assert!(record.opencode_warning_emitted());
+
+    app.set_chat_preset(InteractivePreset::Default);
+    app.composer.set_prompt("writable it".into());
+    app.handle_key(enter, &tx, &logs)?;
+    wait_for_chat_idle(&mut app, &mut rx, &tx).await;
+    assert!(app.error_message.is_none(), "{:?}", app.error_message);
+    assert_eq!(opencode_warning_count(&transcript), 1);
+    let writable = saved_opencode_approval(&app, session_id, 1);
+    assert_eq!(writable.effective, ApprovalPolicy::FullAccess);
+    assert_eq!(writable.sandbox, CodexSandboxMode::DangerFullAccess);
+    Ok(())
+}
+
+#[tokio::test]
+async fn opencode_queued_writable_reply_skips_warning_and_records_approval() -> anyhow::Result<()> {
+    let _shim = crate::harness_adapters::opencode_acp_shim();
+    let (_temp, root) = temp_git_root();
+    crate::opencode_trust::trust_opencode_repository_only(&root)?;
+    let mut app = test_app(root.clone());
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    let (logs, _) = mpsc::unbounded_channel();
+    let enter = KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE);
+    app.open_chat_draft(InteractiveHarness::OpenCode, InteractivePreset::Default, 0);
+    app.composer.set_prompt("WAIT_STEER".into());
+    app.handle_key(enter, &tx, &logs)?;
+    wait_for_rendered(&mut app, &mut rx, &tx, "working").await;
+    let session_id = app.focused_chat().unwrap().session_id;
+    let transcript = opencode_chat_transcript(&app);
+    assert_eq!(opencode_warning_count(&transcript), 1);
+    assert!(app.submit_focused_codex_session_turn(codex_launch_options("queued follow-up"), &tx));
+    assert_eq!(app.focused_chat().unwrap().queued_turns.len(), 1);
+
+    app.composer.set_prompt("finish first".into());
+    app.handle_key(enter, &tx, &logs)?;
+    wait_for_chat_idle(&mut app, &mut rx, &tx).await;
+    assert!(app.error_message.is_none(), "{:?}", app.error_message);
+    assert_eq!(opencode_warning_count(&transcript), 1);
+    let record = app
+        .interactive_sessions
+        .iter()
+        .find(|record| record.id == session_id)
+        .unwrap();
+    assert_eq!(record.turns.len(), 2);
+    for turn in &record.turns {
+        assert!(
+            turn.approval
+                .as_ref()
+                .is_some_and(|approval| approval.sandbox != CodexSandboxMode::ReadOnly),
+            "{:?}",
+            turn.approval
+        );
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn opencode_stopped_writable_turn_consumes_warning() -> anyhow::Result<()> {
+    let _shim = crate::harness_adapters::opencode_acp_shim();
+    let (_temp, root) = temp_git_root();
+    crate::opencode_trust::trust_opencode_repository_only(&root)?;
+    let mut app = test_app(root.clone());
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    let (logs, _) = mpsc::unbounded_channel();
+    let enter = KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE);
+    app.open_chat_draft(InteractiveHarness::OpenCode, InteractivePreset::Plan, 0);
+    app.composer.set_prompt("plan it".into());
+    app.handle_key(enter, &tx, &logs)?;
+    wait_for_chat_idle(&mut app, &mut rx, &tx).await;
+    let session_id = app.focused_chat().unwrap().session_id;
+    let transcript = opencode_chat_transcript(&app);
+    assert_eq!(opencode_warning_count(&transcript), 0);
+
+    app.set_chat_preset(InteractivePreset::Default);
+    app.composer.set_prompt("WAIT_STEER".into());
+    app.handle_key(enter, &tx, &logs)?;
+    wait_for_rendered(&mut app, &mut rx, &tx, "working").await;
+    assert_eq!(opencode_warning_count(&transcript), 1);
+    let tab_id = app.active_pane_tab_id().unwrap();
+    app.stop_codex_session_turn(tab_id);
+    wait_for_chat_idle(&mut app, &mut rx, &tx).await;
+    assert_ne!(
+        saved_opencode_approval(&app, session_id, 1).sandbox,
+        CodexSandboxMode::ReadOnly
+    );
+
+    app.composer.set_prompt("retry writable".into());
+    app.handle_key(enter, &tx, &logs)?;
+    wait_for_chat_idle(&mut app, &mut rx, &tx).await;
+    assert!(app.error_message.is_none(), "{:?}", app.error_message);
+    assert_eq!(opencode_warning_count(&transcript), 1);
+    assert_ne!(
+        saved_opencode_approval(&app, session_id, 2).sandbox,
+        CodexSandboxMode::ReadOnly
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn opencode_agent_change_keeps_warning_and_fresh_clear_reset_it() -> anyhow::Result<()> {
+    let _shim = crate::harness_adapters::opencode_acp_shim();
+    let (_temp, root) = temp_git_root();
+    crate::opencode_trust::trust_opencode_repository_only(&root)?;
+    let mut app = test_app(root.clone());
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    let (logs, _) = mpsc::unbounded_channel();
+    let enter = KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE);
+    app.open_chat_draft(InteractiveHarness::OpenCode, InteractivePreset::Default, 0);
+    app.composer.set_prompt("first".into());
+    app.handle_key(enter, &tx, &logs)?;
+    wait_for_chat_idle(&mut app, &mut rx, &tx).await;
+    assert!(app.error_message.is_none(), "{:?}", app.error_message);
+    let original = app.focused_chat().unwrap().session_id;
+    let original_transcript = opencode_chat_transcript(&app);
+    assert_eq!(opencode_warning_count(&original_transcript), 1);
+
+    app.composer.active_target_config_mut().agent_selection =
+        AgentSelection::Explicit("plan".into());
+    app.composer.set_prompt("agent change".into());
+    app.handle_key(enter, &tx, &logs)?;
+    wait_for_chat_idle(&mut app, &mut rx, &tx).await;
+    assert!(app.error_message.is_none(), "{:?}", app.error_message);
+    assert_eq!(opencode_warning_count(&original_transcript), 1);
+    assert_eq!(
+        saved_opencode_approval(&app, original, 1).provider_setting,
+        "plan"
+    );
+
+    app.composer.set_prompt("/fresh replacement".into());
+    app.handle_key(enter, &tx, &logs)?;
+    wait_for_chat_idle(&mut app, &mut rx, &tx).await;
+    assert!(app.error_message.is_none(), "{:?}", app.error_message);
+    let fresh = app.focused_chat().unwrap().session_id;
+    assert_ne!(fresh, original);
+    let fresh_transcript = opencode_chat_transcript(&app);
+    assert_ne!(fresh_transcript, original_transcript);
+    assert_eq!(opencode_warning_count(&fresh_transcript), 1);
+    assert_eq!(opencode_warning_count(&original_transcript), 1);
+
+    app.composer.set_prompt("/clear".into());
+    app.handle_key(enter, &tx, &logs)?;
+    assert!(app.focused_chat().unwrap().is_draft);
+    app.composer.set_prompt("after clear".into());
+    app.handle_key(enter, &tx, &logs)?;
+    wait_for_chat_idle(&mut app, &mut rx, &tx).await;
+    assert!(app.error_message.is_none(), "{:?}", app.error_message);
+    let cleared = app.focused_chat().unwrap().session_id;
+    assert_ne!(cleared, fresh);
+    let cleared_transcript = opencode_chat_transcript(&app);
+    assert_ne!(cleared_transcript, fresh_transcript);
+    assert_eq!(opencode_warning_count(&cleared_transcript), 1);
+    assert_eq!(opencode_warning_count(&fresh_transcript), 1);
+    Ok(())
+}
+
+#[tokio::test]
+async fn opencode_fork_receives_its_own_warning_once() -> anyhow::Result<()> {
+    let _shim = crate::harness_adapters::opencode_acp_shim();
+    let (_temp, root) = temp_git_root();
+    crate::opencode_trust::trust_opencode_repository_only(&root)?;
+    let mut app = test_app(root.clone());
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    let (logs, _) = mpsc::unbounded_channel();
+    let enter = KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE);
+    app.open_chat_draft(InteractiveHarness::OpenCode, InteractivePreset::Default, 0);
+    app.composer.set_prompt("original".into());
+    app.handle_key(enter, &tx, &logs)?;
+    wait_for_chat_idle(&mut app, &mut rx, &tx).await;
+    assert!(app.error_message.is_none(), "{:?}", app.error_message);
+    let parent = app.focused_chat().unwrap().session_id;
+    let parent_transcript = opencode_chat_transcript(&app);
+    assert_eq!(opencode_warning_count(&parent_transcript), 1);
+
+    app.fork_chat(&tx)?;
+    tokio::time::timeout(Duration::from_secs(12), async {
+        while app.opencode_fork.is_some() {
+            let message = rx.recv().await.expect("TUI message channel closed");
+            app.handle_tui_message_with_sender(message, &tx);
+        }
+    })
+    .await
+    .unwrap();
+    assert!(app.error_message.is_none(), "{:?}", app.error_message);
+    let child = app.focused_chat().unwrap().session_id;
+    assert_ne!(child, parent);
+    let child_transcript = opencode_chat_transcript(&app);
+    assert_eq!(opencode_warning_count(&child_transcript), 1);
+
+    assert!(app.submit_focused_codex_session_turn(codex_launch_options("forked"), &tx));
+    wait_for_chat_idle(&mut app, &mut rx, &tx).await;
+    assert!(app.error_message.is_none(), "{:?}", app.error_message);
+    assert_eq!(opencode_warning_count(&child_transcript), 2);
+    assert_eq!(opencode_warning_count(&parent_transcript), 1);
+    assert_ne!(
+        saved_opencode_approval(&app, child, 0).sandbox,
+        CodexSandboxMode::ReadOnly
+    );
+    Ok(())
+}

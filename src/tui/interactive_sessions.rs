@@ -308,6 +308,20 @@ impl InteractiveSessionRecord {
         }
     }
 
+    pub(super) fn opencode_warning_emitted(&self) -> bool {
+        self.harness == InteractiveHarness::OpenCode
+            && self.turns.iter().any(|turn| {
+                let Some(approval) = &turn.approval else {
+                    return false;
+                };
+                approval.sandbox != CodexSandboxMode::ReadOnly
+                    && self.ask.is_none()
+                    && self
+                        .plan_launch(turn)
+                        .is_none_or(|launch| !launch.restricted_read_only())
+            })
+    }
+
     pub(super) fn capture_plan(
         &self,
         base: &Utf8Path,

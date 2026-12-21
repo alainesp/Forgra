@@ -684,12 +684,14 @@ impl TuiApp {
                 self.composer.snapshot_input(0),
             ));
         }
+        let opencode_warning_emitted = record.opencode_warning_emitted();
         let launch = begin_codex_session_turn(
             tab_id,
             &mut tab,
             options,
             Some(turn_index),
             Some(self.live_acp_usage.clone()),
+            opencode_warning_emitted,
         );
         if harness == InteractiveHarness::Antigravity {
             self.model_catalog
@@ -817,6 +819,7 @@ impl TuiApp {
             self.error_message = Some("Cannot continue without the saved session".into());
             return true;
         };
+        let opencode_warning_emitted = record.opencode_warning_emitted();
         let (options, _) = match catalog_interactive_launch_options_from_snapshot(
             &cwd,
             options,
@@ -889,6 +892,7 @@ impl TuiApp {
             options,
             turn_index,
             Some(self.live_acp_usage.clone()),
+            opencode_warning_emitted,
         );
         self.mark_interactive_session_running(
             session_id,
@@ -986,6 +990,7 @@ impl TuiApp {
             self.error_message = Some("Cannot continue without the saved session".into());
             return true;
         };
+        let opencode_warning_emitted = record.opencode_warning_emitted();
         let (options, _) = match catalog_interactive_launch_options_from_snapshot(
             &cwd,
             options,
@@ -1054,6 +1059,7 @@ impl TuiApp {
             options,
             turn_index,
             Some(self.live_acp_usage.clone()),
+            opencode_warning_emitted,
         );
         self.mark_interactive_session_running(
             session_id,
@@ -1160,12 +1166,14 @@ impl TuiApp {
         tab.session_id = record.id;
         tab.turn_generation = original.turn_generation;
         tab.pending_first_send = Some(PendingFirstSend::capture(original, input));
+        let opencode_warning_emitted = record.opencode_warning_emitted();
         let launch = begin_codex_session_turn(
             tab_id,
             &mut tab,
             options,
             Some(turn_index),
             Some(self.live_acp_usage.clone()),
+            opencode_warning_emitted,
         );
         if harness == InteractiveHarness::Antigravity {
             self.model_catalog
@@ -1242,6 +1250,7 @@ impl TuiApp {
                 && saved.status.is_running() == running,
             "Ask reply state changed. Reopen after recovery."
         );
+        let opencode_warning_emitted = saved.opencode_warning_emitted();
         let generation = tab.turn_generation.saturating_add(1);
         let harness = tab.harness;
         let owner = if !running
@@ -1314,8 +1323,14 @@ impl TuiApp {
                 ask_turn_paths(&key.dir(&tab.state_dir), index).markdown,
                 app_tx.clone(),
             );
-            let launch =
-                begin_codex_session_turn(tab_id, tab, options, Some(index), Some(live_usage_store));
+            let launch = begin_codex_session_turn(
+                tab_id,
+                tab,
+                options,
+                Some(index),
+                Some(live_usage_store),
+                opencode_warning_emitted,
+            );
             spawn_codex_session_turn(launch, app_tx.clone());
         }
         Ok(())
@@ -1696,6 +1711,11 @@ impl TuiApp {
                         return;
                     }
                 }
+                let opencode_warning_emitted = self
+                    .interactive_sessions
+                    .iter()
+                    .find(|record| record.id == session_id)
+                    .is_some_and(|record| record.opencode_warning_emitted());
                 let live_usage_store = self.live_acp_usage.clone();
                 let next_turn = self.codex_session_tab_mut_by_id(tab_id).and_then(|tab| {
                     if !tab.detached_by_clear
@@ -1713,6 +1733,7 @@ impl TuiApp {
                             tab_id,
                             tab,
                             Some(live_usage_store),
+                            opencode_warning_emitted,
                         )
                     })
                 });
@@ -3345,6 +3366,7 @@ fn begin_codex_session_turn(
     options: InteractiveLaunchOptions,
     turn_index: Option<u32>,
     live_usage_store: Option<crate::acp::live_usage::LiveUsageStore>,
+    opencode_warning_emitted: bool,
 ) -> CodexSessionTurnLaunch {
     tab.progress = Default::default();
     tab.proposal = None;
@@ -3413,6 +3435,7 @@ fn begin_codex_session_turn(
             jsonl: tab.jsonl_log_path.clone(),
         },
         live_usage_store,
+        opencode_warning_emitted,
     }
 }
 
@@ -3435,6 +3458,7 @@ pub(super) struct CodexSessionTurnLaunch {
     pub(super) output_buffer: SharedCodexSessionOutputBuffer,
     pub(super) log_paths: CodexSessionLogPaths,
     live_usage_store: Option<crate::acp::live_usage::LiveUsageStore>,
+    opencode_warning_emitted: bool,
 }
 
 #[cfg(all(test, feature = "tui-harness-tests"))]
@@ -3442,13 +3466,14 @@ pub(super) fn prepare_next_queued_codex_session_turn(
     tab_id: u64,
     tab: &mut CodexSessionTab,
 ) -> Option<CodexSessionTurnLaunch> {
-    prepare_next_queued_codex_session_turn_with_store(tab_id, tab, None)
+    prepare_next_queued_codex_session_turn_with_store(tab_id, tab, None, false)
 }
 
 pub(super) fn prepare_next_queued_codex_session_turn_with_store(
     tab_id: u64,
     tab: &mut CodexSessionTab,
     live_usage_store: Option<crate::acp::live_usage::LiveUsageStore>,
+    opencode_warning_emitted: bool,
 ) -> Option<CodexSessionTurnLaunch> {
     let queued_turn = tab.queued_turns.pop_front()?;
     if let Some(input) = queued_turn.input
@@ -3465,6 +3490,7 @@ pub(super) fn prepare_next_queued_codex_session_turn_with_store(
         queued_turn.options,
         queued_turn.turn_index,
         live_usage_store,
+        opencode_warning_emitted,
     );
     launch.fallback = queued_turn.fallback;
     Some(launch)
@@ -5180,6 +5206,11 @@ impl InteractiveLaunchOptions {
     pub(super) fn needs_legacy_marker(&self) -> bool {
         self.display_prompt.is_none()
             && (self.preset != InteractivePreset::Default || !self.image_attachments.is_empty())
+    }
+
+    pub(super) fn restricted_read_only(&self) -> bool {
+        let review = self.preset == InteractivePreset::Review;
+        self.preset.read_only_intent() && !(review && self.harness_options.full_access_requested())
     }
 }
 

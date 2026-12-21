@@ -15,10 +15,19 @@ struct ChatHost<'a> {
     marker: Option<crate::artifacts::TranscriptEvent>,
     pending_ask: Option<(String, Option<String>)>,
     live_usage: Option<crate::acp::live_usage::LiveUsageHandle>,
+    opencode_warning_emitted: bool,
 }
 impl Host for ChatHost<'_> {
     fn live_usage(&self) -> Option<crate::acp::live_usage::LiveUsageHandle> {
         self.live_usage.clone()
+    }
+    fn opencode_writable_warning(&mut self) -> Result<()> {
+        if self.opencode_warning_emitted {
+            return Ok(());
+        }
+        self.event(acp::opencode_writable_warning_event())?;
+        self.opencode_warning_emitted = true;
+        Ok(())
     }
     fn approval(&mut self, approval: &crate::harness_adapters::approval::Resolution) -> Result<()> {
         self.context
@@ -249,13 +258,12 @@ pub(super) async fn run_acp_chat(
         writer,
         marker: launch_prompt_marker(launch.identity.turn_generation, &launch.options),
         pending_ask: None,
+        opencode_warning_emitted: launch.opencode_warning_emitted,
         live_usage: live_handle,
     };
     let mut options = launch.options.clone();
     let review = launch.options.preset == InteractivePreset::Review;
-    let restricted = launch.ask.is_some()
-        || (launch.options.preset.read_only_intent()
-            && !(review && launch.options.harness_options.full_access_requested()));
+    let restricted = launch.ask.is_some() || launch.options.restricted_read_only();
     let mut approval = crate::harness_adapters::approval::Resolution::resolve(
         &launch.options.harness_options,
         if restricted {

@@ -81,6 +81,27 @@ impl ComposerPromptDisplayModel {
         self.segments.last().map_or(0, |segment| segment.raw_end)
     }
 
+    pub(in crate::tui) fn raw_cursor_for_vertical_display(
+        &self,
+        display_cursor: usize,
+        moving_up: bool,
+    ) -> usize {
+        let display_cursor = clamp_to_char_boundary(&self.text, display_cursor);
+        for segment in &self.segments {
+            if segment.marker
+                && display_cursor >= segment.display_start
+                && display_cursor < segment.display_end
+            {
+                return if moving_up || display_cursor == segment.display_start {
+                    segment.raw_start
+                } else {
+                    segment.raw_end
+                };
+            }
+        }
+        self.raw_cursor_for_display(display_cursor)
+    }
+
     fn raw_block_for_display(&self, display_cursor: usize) -> Option<(usize, usize)> {
         let display_cursor = clamp_to_char_boundary(&self.text, display_cursor);
         self.segments
@@ -1202,7 +1223,7 @@ fn prompt_grapheme_width(grapheme: &str) -> usize {
     }
 }
 
-fn prompt_display_width(text: &str) -> usize {
+pub(in crate::tui) fn prompt_display_width(text: &str) -> usize {
     text.graphemes(true).map(prompt_grapheme_width).sum()
 }
 

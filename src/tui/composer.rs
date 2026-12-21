@@ -1,4 +1,5 @@
 use super::*;
+use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::UnicodeWidthChar;
 
 mod file_mentions;
@@ -357,6 +358,7 @@ pub(super) struct ComposerState {
     pub(super) prompt: String,
     pub(super) cursor: usize,
     pub(super) selection: Option<ComposerTextSelection>,
+    pub(super) selection_preferred_column: Option<ComposerSelectionColumn>,
     pub(super) collapsed_pastes: Vec<CollapsedPasteBlock>,
     pub(super) prompt_render_cache: Option<ComposerPromptRenderCache>,
     #[cfg(all(test, feature = "tui-harness-tests"))]
@@ -423,6 +425,7 @@ impl ComposerState {
             prompt: String::new(),
             cursor: 0,
             selection: None,
+            selection_preferred_column: None,
             ask_implementation: None,
             implementation_target: None,
             chat_approval: None,
@@ -524,6 +527,7 @@ impl ComposerState {
         if text.is_empty() {
             return;
         }
+        self.selection_preferred_column = None;
         if let Some((start, end)) = self.expanded_selection_range() {
             self.replace_text_range(start, end, text);
             self.cursor = start + text.len();
@@ -559,6 +563,7 @@ impl ComposerState {
         if text.is_empty() {
             return;
         }
+        self.selection_preferred_column = None;
         let index = clamp_to_char_boundary(&self.prompt, index);
         self.detach_history_browse_for_edit();
         self.shift_collapsed_pastes_for_insert(index, text.len());
@@ -613,6 +618,7 @@ impl ComposerState {
     fn replace_text_range(&mut self, start: usize, end: usize, replacement: &str) {
         let start = clamp_to_char_boundary(&self.prompt, start);
         let end = clamp_to_char_boundary(&self.prompt, end).max(start);
+        self.selection_preferred_column = None;
         self.detach_history_browse_for_edit();
         self.prompt.replace_range(start..end, replacement);
         self.shift_collapsed_pastes_for_replace(start, end, replacement.len());
@@ -653,6 +659,7 @@ impl ComposerState {
     }
 
     fn insert_char_at_cursor(&mut self, ch: char) {
+        self.selection_preferred_column = None;
         if self.replace_selection_with_text(&ch.to_string()) {
             return;
         }
@@ -685,47 +692,179 @@ impl ComposerState {
     }
 
     fn move_cursor_left(&mut self) {
-        if let Some((start, _)) = self.expanded_selection_range() {
-            self.cursor = start;
-            self.clear_selection();
+        self.reset_selection_preferred_column();
+        if self.collapse_selection_to_start() {
             return;
         }
         self.clamp_cursor();
-        if let Some(index) = self.collapsed_paste_for_left(self.cursor) {
-            self.cursor = self.collapsed_pastes[index].start;
-            return;
-        }
-        if let Some(previous) = previous_char_boundary(&self.prompt, self.cursor) {
+        if let Some(previous) = self.previous_composer_unit(self.cursor) {
             self.cursor = previous;
         }
     }
 
     fn move_cursor_right(&mut self) {
-        if let Some((_, end)) = self.expanded_selection_range() {
-            self.cursor = end;
-            self.clear_selection();
+        self.reset_selection_preferred_column();
+        if self.collapse_selection_to_end() {
             return;
         }
         self.clamp_cursor();
-        if let Some(index) = self.collapsed_paste_for_right(self.cursor) {
-            self.cursor = self.collapsed_pastes[index].end;
-            return;
-        }
-        if self.cursor < self.prompt.len()
-            && let Some(ch) = self.prompt[self.cursor..].chars().next()
-        {
-            self.cursor += ch.len_utf8();
+        if let Some(next) = self.next_composer_unit(self.cursor) {
+            self.cursor = next;
         }
     }
 
     fn move_cursor_home(&mut self) {
+        self.reset_selection_preferred_column();
         self.clear_selection();
         self.cursor = 0;
     }
 
     fn move_cursor_end(&mut self) {
+        self.reset_selection_preferred_column();
         self.clear_selection();
         self.cursor = self.prompt.len();
+    }
+
+    fn collapse_selection_to_start(&mut self) -> bool {
+        let Some((start, _)) = self.expanded_selection_range() else {
+            return false;
+        };
+        self.cursor = start;
+        self.clear_selection();
+        true
+    }
+
+    fn collapse_selection_to_end(&mut self) -> bool {
+        let Some((_, end)) = self.expanded_selection_range() else {
+            return false;
+        };
+        self.cursor = end;
+        self.clear_selection();
+        true
+    }
+
+    fn previous_composer_unit(&self, index: usize) -> Option<usize> {
+        let index = clamp_to_char_boundary(&self.prompt, index);
+        let blocks = composer_valid_collapsed_pastes(self);
+        for block in &blocks {
+            if index > block.start && index <= block.end {
+                return Some(block.start);
+            }
+        }
+        let segment_start = blocks
+            .iter()
+            .filter(|block| block.end <= index)
+            .map(|block| block.end)
+            .max()
+            .unwrap_or(0);
+        self.prompt[segment_start..index]
+            .grapheme_indices(true)
+            .next_back()
+            .map(|(offset, _)| segment_start + offset)
+    }
+
+    fn next_composer_unit(&self, index: usize) -> Option<usize> {
+        let index = clamp_to_char_boundary(&self.prompt, index);
+        let blocks = composer_valid_collapsed_pastes(self);
+        for block in &blocks {
+            if index >= block.start && index < block.end {
+                return Some(block.end);
+            }
+        }
+        let segment_end = blocks
+            .iter()
+            .filter(|block| block.start >= index)
+            .map(|block| block.start)
+            .min()
+            .unwrap_or(self.prompt.len());
+        self.prompt[index..segment_end]
+            .grapheme_indices(true)
+            .next()
+            .map(|(_, grapheme)| index + grapheme.len())
+    }
+
+    fn selection_extension_endpoints(&mut self) -> (usize, usize) {
+        if let Some(selection) = self.selection {
+            let anchor = clamp_to_char_boundary(&self.prompt, selection.anchor);
+            let focus = clamp_to_char_boundary(&self.prompt, selection.focus);
+            self.cursor = focus;
+            return (anchor, focus);
+        }
+        self.clamp_cursor();
+        self.snap_cursor_after_collapsed_block();
+        (self.cursor, self.cursor)
+    }
+
+    fn set_selection_focus_keep_anchor(&mut self, anchor: usize, focus: usize) {
+        let anchor = clamp_to_char_boundary(&self.prompt, anchor);
+        let focus = clamp_to_char_boundary(&self.prompt, focus);
+        self.cursor = focus;
+        if anchor == focus {
+            self.selection = None;
+            self.selection_preferred_column = None;
+        } else {
+            self.selection = Some(ComposerTextSelection {
+                anchor,
+                focus,
+                dragging: false,
+            });
+        }
+    }
+
+    fn extend_selection_left(&mut self) {
+        let (anchor, focus) = self.selection_extension_endpoints();
+        let focus = self.previous_composer_unit(focus).unwrap_or(focus);
+        self.set_selection_focus_keep_anchor(anchor, focus);
+        self.reset_selection_preferred_column();
+    }
+
+    fn extend_selection_right(&mut self) {
+        let (anchor, focus) = self.selection_extension_endpoints();
+        let focus = self.next_composer_unit(focus).unwrap_or(focus);
+        self.set_selection_focus_keep_anchor(anchor, focus);
+        self.reset_selection_preferred_column();
+    }
+
+    fn extend_selection_home(&mut self) {
+        let (anchor, _) = self.selection_extension_endpoints();
+        self.set_selection_focus_keep_anchor(anchor, 0);
+        self.reset_selection_preferred_column();
+    }
+
+    fn extend_selection_end(&mut self) {
+        let (anchor, _) = self.selection_extension_endpoints();
+        let prompt_len = self.prompt.len();
+        self.set_selection_focus_keep_anchor(anchor, prompt_len);
+        self.reset_selection_preferred_column();
+    }
+
+    pub(super) fn reset_selection_preferred_column(&mut self) {
+        self.selection_preferred_column = None;
+    }
+
+    pub(super) fn observe_composer_prompt_width(&mut self, prompt_width: usize) {
+        if let Some(preferred) = self.selection_preferred_column
+            && preferred.prompt_width != prompt_width
+        {
+            self.selection_preferred_column = None;
+        }
+    }
+
+    fn vertical_selection_preferred_column(
+        &mut self,
+        prompt_width: usize,
+        current_column: usize,
+    ) -> usize {
+        let column = self
+            .selection_preferred_column
+            .filter(|preferred| preferred.prompt_width == prompt_width)
+            .map(|preferred| preferred.column)
+            .unwrap_or(current_column);
+        self.selection_preferred_column = Some(ComposerSelectionColumn {
+            column,
+            prompt_width,
+        });
+        column
     }
 
     fn recall_previous_prompt(&mut self) -> bool {
@@ -753,6 +892,7 @@ impl ComposerState {
             self.prompt = self.history_draft.take().unwrap_or_default();
             self.cursor = self.prompt.len();
             self.history_index = None;
+            self.selection_preferred_column = None;
         }
         true
     }
@@ -820,6 +960,7 @@ impl ComposerState {
         let Some(block) = self.collapsed_pastes.get(index).cloned() else {
             return false;
         };
+        self.selection_preferred_column = None;
         self.detach_history_browse_for_edit();
         self.prompt.drain(block.start..block.end);
         self.cursor = block.start;
@@ -832,18 +973,6 @@ impl ComposerState {
             }
         }
         true
-    }
-
-    fn collapsed_paste_for_left(&self, cursor: usize) -> Option<usize> {
-        self.collapsed_pastes
-            .iter()
-            .position(|block| cursor > block.start && cursor <= block.end)
-    }
-
-    fn collapsed_paste_for_right(&self, cursor: usize) -> Option<usize> {
-        self.collapsed_pastes
-            .iter()
-            .position(|block| cursor >= block.start && cursor < block.end)
     }
 
     fn collapsed_paste_for_backspace(&self, cursor: usize) -> Option<usize> {
@@ -869,6 +998,7 @@ impl ComposerState {
 
     pub(super) fn clear_selection(&mut self) {
         self.selection = None;
+        self.selection_preferred_column = None;
     }
 
     fn clear_selection_if_collapsed(&mut self) {
@@ -876,12 +1006,14 @@ impl ComposerState {
             !selection.dragging && !selection.has_selection_in(&self.prompt)
         }) {
             self.selection = None;
+            self.selection_preferred_column = None;
         }
     }
 
     fn select_range(&mut self, start: usize, end: usize) {
         let start = clamp_to_char_boundary(&self.prompt, start);
         let end = clamp_to_char_boundary(&self.prompt, end);
+        self.selection_preferred_column = None;
         if start == end {
             self.clear_selection();
             self.cursor = end;
@@ -896,6 +1028,7 @@ impl ComposerState {
     }
 
     fn select_all(&mut self) -> bool {
+        self.selection_preferred_column = None;
         if self.prompt.is_empty() {
             self.clear_selection();
             self.cursor = 0;
@@ -912,6 +1045,7 @@ impl ComposerState {
 
     fn begin_selection_drag(&mut self, anchor: usize) {
         let anchor = clamp_to_char_boundary(&self.prompt, anchor);
+        self.selection_preferred_column = None;
         self.selection = Some(ComposerTextSelection {
             anchor,
             focus: anchor,
@@ -927,6 +1061,7 @@ impl ComposerState {
         };
         selection.focus = focus;
         self.cursor = focus;
+        self.selection_preferred_column = None;
         true
     }
 
@@ -934,6 +1069,7 @@ impl ComposerState {
         if let Some(selection) = &mut self.selection {
             selection.dragging = false;
         }
+        self.selection_preferred_column = None;
         self.clear_selection_if_collapsed();
     }
 
@@ -965,6 +1101,12 @@ pub(super) struct ComposerTextSelection {
     pub(super) anchor: usize,
     pub(super) focus: usize,
     pub(super) dragging: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct ComposerSelectionColumn {
+    pub(super) column: usize,
+    pub(super) prompt_width: usize,
 }
 
 impl ComposerTextSelection {
@@ -1562,6 +1704,7 @@ impl TuiApp {
         let prompt_text_width = prompt_area.width;
         let prompt_width =
             usize::from(prompt_text_width).saturating_sub(COMPOSER_PROMPT_PREFIX_WIDTH);
+        self.composer.observe_composer_prompt_width(prompt_width);
         let raw_cursor = self.composer_render_cursor();
         let prompt_render = self.composer_prompt_render_data(prompt_width);
         let display_cursor = prompt_render
@@ -1577,6 +1720,7 @@ impl TuiApp {
             })
             .unwrap_or_default();
         let prompt_styles = ComposerPromptStyles::new(prompt_style, self.palette);
+        let newline_selection_style = self.palette.selection_style();
         let prompt_viewport = composer_prompt_viewport_from_visual_rows(
             &prompt_render.display_model.text,
             &prompt_render.visual_rows,
@@ -1608,7 +1752,8 @@ impl TuiApp {
             if row_index == prompt_viewport.cursor_row && self.composer.prompt.is_empty() {
                 spans.push(Span::styled(" ", self.palette.composer_style()));
             }
-            if let Some((start, end)) = prompt_viewport.row_ranges.get(row_index).copied().flatten()
+            let row_range = prompt_viewport.row_ranges.get(row_index).copied().flatten();
+            if let Some((start, end)) = row_range
                 && start < end
             {
                 spans.extend(composer_prompt_spans(
@@ -1625,6 +1770,23 @@ impl TuiApp {
                 ));
             } else if let Some(prompt_text) = prompt_viewport.rows.get(row_index) {
                 spans.push(Span::styled(prompt_text.clone(), prompt_style));
+            }
+            if let Some((start, end)) = row_range
+                && prompt_render
+                    .display_model
+                    .text
+                    .as_bytes()
+                    .get(end)
+                    .is_some_and(|byte| *byte == b'\n')
+                && selection_ranges
+                    .iter()
+                    .any(|(selection_start, selection_end)| {
+                        *selection_start <= end && end < *selection_end
+                    })
+                && prompt_display_width(&prompt_render.display_model.text[start..end])
+                    < prompt_width
+            {
+                spans.push(Span::styled(" ", newline_selection_style));
             }
             frame.render_widget(
                 Paragraph::new(Line::from(spans))
@@ -4153,12 +4315,69 @@ impl TuiApp {
         entries
     }
 
+    fn extend_composer_selection_vertical(&mut self, direction: isize) {
+        let (anchor, focus) = self.composer.selection_extension_endpoints();
+        let prompt_width = self
+            .layout
+            .composer_prompt
+            .map(|area| usize::from(area.width).saturating_sub(COMPOSER_PROMPT_PREFIX_WIDTH))
+            .unwrap_or(usize::MAX);
+        self.composer.observe_composer_prompt_width(prompt_width);
+        let prompt_render = self.composer_prompt_render_data(prompt_width);
+        let current_column = {
+            let display_cursor = prompt_render
+                .display_model
+                .display_cursor_for_raw(&self.composer.prompt, focus);
+            cursor_visual_position(&prompt_render.visual_rows, display_cursor).1
+        };
+        let preferred = self
+            .composer
+            .vertical_selection_preferred_column(prompt_width, current_column);
+        let new_focus = {
+            let prompt = self.composer.prompt.as_str();
+            let display_model = &prompt_render.display_model;
+            let rows = &prompt_render.visual_rows;
+            let display_cursor = display_model.display_cursor_for_raw(prompt, focus);
+            let (row, _) = cursor_visual_position(rows, display_cursor);
+            if direction < 0 {
+                if row == 0 {
+                    0
+                } else {
+                    let target_row = row - 1;
+                    let display_target = composer_cursor_for_visual_row_column(
+                        &display_model.text,
+                        rows,
+                        target_row,
+                        preferred,
+                    );
+                    display_model.raw_cursor_for_vertical_display(display_target, true)
+                }
+            } else if row.saturating_add(1) >= rows.len() {
+                prompt.len()
+            } else {
+                let target_row = row + 1;
+                let display_target = composer_cursor_for_visual_row_column(
+                    &display_model.text,
+                    rows,
+                    target_row,
+                    preferred,
+                );
+                display_model.raw_cursor_for_vertical_display(display_target, false)
+            }
+        };
+        self.composer
+            .set_selection_focus_keep_anchor(anchor, new_focus);
+    }
+
     pub(super) fn handle_composer_key(
         &mut self,
         key: KeyEvent,
         app_tx: &mpsc::UnboundedSender<TuiMessage>,
         log_tx: &mpsc::UnboundedSender<TaskEvent>,
     ) -> Result<bool> {
+        if key.kind != KeyEventKind::Press {
+            return Ok(false);
+        }
         if self.dashboard_composer_busy() {
             if key.code == KeyCode::Esc {
                 self.cancel_commit_generation();
@@ -4167,6 +4386,46 @@ impl TuiApp {
         }
         if self.composer.popover.is_some() {
             self.handle_composer_popover_key(key);
+            return Ok(false);
+        }
+
+        if self.composer.focus == ComposerFocus::Prompt && key.modifiers == KeyModifiers::SHIFT {
+            match key.code {
+                KeyCode::Left => self.composer.extend_selection_left(),
+                KeyCode::Right => self.composer.extend_selection_right(),
+                KeyCode::Up => self.extend_composer_selection_vertical(-1),
+                KeyCode::Down => self.extend_composer_selection_vertical(1),
+                KeyCode::Home => self.composer.extend_selection_home(),
+                KeyCode::End => self.composer.extend_selection_end(),
+                _ => {}
+            }
+            if matches!(
+                key.code,
+                KeyCode::Left
+                    | KeyCode::Right
+                    | KeyCode::Up
+                    | KeyCode::Down
+                    | KeyCode::Home
+                    | KeyCode::End
+            ) {
+                self.composer.slash_completion = None;
+                self.composer.file_completion = None;
+                self.composer.reset_caret_blink();
+                return Ok(false);
+            }
+        }
+
+        if self.composer.focus == ComposerFocus::Prompt
+            && key.modifiers.is_empty()
+            && self.prompt_has_selection()
+            && matches!(key.code, KeyCode::Up | KeyCode::Down)
+        {
+            if key.code == KeyCode::Up {
+                self.composer.collapse_selection_to_start();
+            } else {
+                self.composer.collapse_selection_to_end();
+            }
+            self.composer.reset_caret_blink();
             return Ok(false);
         }
 
@@ -4807,6 +5066,10 @@ impl TuiApp {
         if self.dashboard_composer_busy() {
             return;
         }
+        if self.prompt_has_selection() {
+            self.composer.slash_completion = None;
+            return;
+        }
         let selected = if preserve_selection {
             self.composer
                 .slash_completion
@@ -4828,6 +5091,10 @@ impl TuiApp {
 
     pub(in crate::tui) fn refresh_file_completion(&mut self, preserve_selection: bool) {
         if !self.composer_visible() || self.dashboard_composer_busy() {
+            return;
+        }
+        if self.prompt_has_selection() {
+            self.composer.file_completion = None;
             return;
         }
         let selected = if preserve_selection {
@@ -4860,6 +5127,10 @@ impl TuiApp {
         app_tx: &mpsc::UnboundedSender<TuiMessage>,
     ) {
         if self.dashboard_composer_busy() {
+            return;
+        }
+        if self.prompt_has_selection() {
+            self.reset_file_mention_candidate_refresh_session();
             return;
         }
         let Some(token) = file_mention_token_at(&self.composer.prompt, self.composer.cursor) else {
@@ -4895,7 +5166,9 @@ impl TuiApp {
         }
         self.file_mention_candidate_refresh_pending = None;
         self.file_mention_candidates = candidates;
-        if file_mention_token_at(&self.composer.prompt, self.composer.cursor).is_some() {
+        if !self.prompt_has_selection()
+            && file_mention_token_at(&self.composer.prompt, self.composer.cursor).is_some()
+        {
             self.refresh_file_completion(true);
         }
     }
@@ -6802,6 +7075,7 @@ impl TuiApp {
 
     pub(super) fn handle_composer_mouse_down(&mut self, column: u16, row: u16) {
         let previous_focus = self.composer.focus;
+        self.composer.reset_selection_preferred_column();
         if point_in_area(self.layout.composer_toggle, column, row) {
             self.set_shared_composer_expanded(!self.shared_composer_expanded);
             return;
@@ -6924,6 +7198,7 @@ impl TuiApp {
         {
             return false;
         }
+        self.composer.reset_selection_preferred_column();
         let Some(raw_cursor) = self.composer_prompt_drag_raw_cursor(column, row) else {
             return false;
         };

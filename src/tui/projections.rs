@@ -1724,7 +1724,9 @@ impl TuiApp {
                     self.explorer.replace_repository_index(
                         self.repository_index_projection.snapshot().files.clone(),
                     );
-                    if file_mention_token_at(&self.composer.prompt, self.composer.cursor).is_some()
+                    if !self.prompt_has_selection()
+                        && file_mention_token_at(&self.composer.prompt, self.composer.cursor)
+                            .is_some()
                     {
                         self.refresh_file_completion(true);
                     }

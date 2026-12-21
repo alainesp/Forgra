@@ -60027,6 +60027,872 @@ fn composer_selection_clears_on_single_click_focus_change_clear_and_dismisses_co
 }
 
 #[test]
+fn composer_keyboard_shift_horizontal_selection_shrinks_crosses_and_reaches_boundaries() {
+    let (_temp, root) = temp_root();
+    let (mut app, app_tx, log_tx) = test_app_with_channels(root);
+    let send = |app: &mut TuiApp, key: KeyEvent| {
+        app.handle_key(key, &app_tx, &log_tx).unwrap();
+    };
+    app.composer.set_prompt("abcdef".to_owned());
+    app.composer.cursor = 3;
+
+    send(&mut app, shift_key(KeyCode::Right));
+    assert_eq!(composer_selection_bounds(&app), Some((3, 4)));
+    assert_eq!(app.composer.selection.unwrap().anchor, 3);
+    assert_eq!(app.composer.selection.unwrap().focus, 4);
+    assert!(!app.composer.selection.unwrap().dragging);
+    send(&mut app, shift_key(KeyCode::Right));
+    assert_eq!(composer_selection_bounds(&app), Some((3, 5)));
+    send(&mut app, shift_key(KeyCode::Left));
+    assert_eq!(composer_selection_bounds(&app), Some((3, 4)));
+    send(&mut app, shift_key(KeyCode::Left));
+    assert_eq!(composer_selection_bounds(&app), None);
+    assert!(app.composer.selection.is_none());
+    assert_eq!(app.composer.cursor, 3);
+
+    send(&mut app, shift_key(KeyCode::Left));
+    assert_eq!(composer_selection_bounds(&app), Some((2, 3)));
+    assert_eq!(app.composer.selection.unwrap().anchor, 3);
+    assert_eq!(app.composer.selection.unwrap().focus, 2);
+    send(&mut app, shift_key(KeyCode::Left));
+    assert_eq!(composer_selection_bounds(&app), Some((1, 3)));
+    send(&mut app, shift_key(KeyCode::Left));
+    assert_eq!(composer_selection_bounds(&app), Some((0, 3)));
+    send(&mut app, shift_key(KeyCode::Left));
+    assert_eq!(composer_selection_bounds(&app), Some((0, 3)));
+    assert_eq!(app.composer.cursor, 0);
+
+    send(&mut app, shift_key(KeyCode::Right));
+    assert_eq!(composer_selection_bounds(&app), Some((1, 3)));
+    send(&mut app, shift_key(KeyCode::Right));
+    assert_eq!(composer_selection_bounds(&app), Some((2, 3)));
+    send(&mut app, shift_key(KeyCode::Right));
+    assert_eq!(composer_selection_bounds(&app), None);
+    assert_eq!(app.composer.cursor, 3);
+    send(&mut app, shift_key(KeyCode::Right));
+    assert_eq!(composer_selection_bounds(&app), Some((3, 4)));
+
+    send(&mut app, shift_key(KeyCode::End));
+    assert_eq!(composer_selection_bounds(&app), Some((3, 6)));
+    assert_eq!(app.composer.cursor, 6);
+    send(&mut app, shift_key(KeyCode::Home));
+    assert_eq!(composer_selection_bounds(&app), Some((0, 3)));
+    assert_eq!(app.composer.cursor, 0);
+    send(&mut app, shift_key(KeyCode::End));
+    assert_eq!(composer_selection_bounds(&app), Some((3, 6)));
+
+    app.handle_key(
+        KeyEvent::new_with_kind(KeyCode::Left, KeyModifiers::SHIFT, KeyEventKind::Release),
+        &app_tx,
+        &log_tx,
+    )
+    .unwrap();
+    app.handle_key(
+        KeyEvent::new_with_kind(KeyCode::Right, KeyModifiers::SHIFT, KeyEventKind::Repeat),
+        &app_tx,
+        &log_tx,
+    )
+    .unwrap();
+    assert_eq!(composer_selection_bounds(&app), Some((3, 6)));
+    assert_eq!(app.composer.cursor, 6);
+
+    send(&mut app, KeyEvent::new(KeyCode::Right, KeyModifiers::NONE));
+    assert_eq!(composer_selection_bounds(&app), None);
+    assert_eq!(app.composer.cursor, 6);
+    send(&mut app, shift_key(KeyCode::Left));
+    assert_eq!(composer_selection_bounds(&app), Some((5, 6)));
+    send(&mut app, KeyEvent::new(KeyCode::Left, KeyModifiers::NONE));
+    assert_eq!(composer_selection_bounds(&app), None);
+    assert_eq!(app.composer.cursor, 5);
+
+    app.composer.cursor = 6;
+    app.composer.clear_selection();
+    send(&mut app, shift_key(KeyCode::Right));
+    assert_eq!(composer_selection_bounds(&app), None);
+    assert_eq!(app.composer.cursor, 6);
+    app.composer.cursor = 0;
+    send(&mut app, shift_key(KeyCode::Left));
+    assert_eq!(composer_selection_bounds(&app), None);
+    assert_eq!(app.composer.cursor, 0);
+}
+
+#[test]
+fn composer_keyboard_selection_uses_graphemes_and_collapsed_paste_units() {
+    let (_temp, root) = temp_root();
+    let (mut app, app_tx, log_tx) = test_app_with_channels(root);
+    let send = |app: &mut TuiApp, key: KeyEvent| {
+        app.handle_key(key, &app_tx, &log_tx).unwrap();
+    };
+    let prompt = "aé👩‍💻e\u{301}界";
+    let boundaries = unicode_segmentation::UnicodeSegmentation::grapheme_indices(prompt, true)
+        .map(|(index, _)| index)
+        .chain(std::iter::once(prompt.len()))
+        .collect::<Vec<_>>();
+    assert_eq!(boundaries.len(), 6);
+    app.composer.set_prompt(prompt.to_owned());
+    app.composer.cursor = 0;
+    for boundary in boundaries.iter().copied().skip(1) {
+        send(&mut app, shift_key(KeyCode::Right));
+        assert_eq!(
+            composer_selection_bounds(&app),
+            Some((0, boundary)),
+            "{boundary}"
+        );
+        let (start, end) = composer_selection_bounds(&app).unwrap();
+        assert_eq!(&app.composer.prompt[start..end], &prompt[..boundary]);
+    }
+    let _ = take_test_clipboard_text();
+    send(&mut app, ctrl_key('c'));
+    assert_eq!(take_test_clipboard_text().as_deref(), Some(prompt));
+
+    app.composer.clear_selection();
+    app.composer.cursor = prompt.len();
+    for boundary in boundaries.iter().copied().rev().skip(1) {
+        send(&mut app, KeyEvent::new(KeyCode::Left, KeyModifiers::NONE));
+        assert_eq!(app.composer.cursor, boundary);
+    }
+    for boundary in boundaries.iter().copied().skip(1) {
+        send(&mut app, KeyEvent::new(KeyCode::Right, KeyModifiers::NONE));
+        assert_eq!(app.composer.cursor, boundary);
+    }
+
+    let pasted = "one\ntwo\nthree";
+    app.composer.set_prompt("x  y".to_owned());
+    app.composer.cursor = 2;
+    app.handle_paste(pasted).unwrap();
+    let block_end = 2 + pasted.len();
+    assert_eq!(app.composer.prompt, format!("x {pasted} y"));
+    app.composer.clear_selection();
+    app.composer.cursor = 0;
+    send(&mut app, shift_key(KeyCode::Right));
+    assert_eq!(composer_selection_bounds(&app), Some((0, 1)));
+    send(&mut app, shift_key(KeyCode::Right));
+    assert_eq!(composer_selection_bounds(&app), Some((0, 2)));
+    send(&mut app, shift_key(KeyCode::Right));
+    assert_eq!(composer_selection_bounds(&app), Some((0, block_end)));
+    assert_eq!(&app.composer.prompt[..block_end], format!("x {pasted}"));
+    let _ = take_test_clipboard_text();
+    send(&mut app, ctrl_key('c'));
+    assert_eq!(
+        take_test_clipboard_text().as_deref(),
+        Some(format!("x {pasted}").as_str())
+    );
+
+    app.composer.set_prompt("x  y".to_owned());
+    app.composer.cursor = 2;
+    app.handle_paste(pasted).unwrap();
+    app.composer.clear_selection();
+    app.composer.cursor = 2;
+    send(&mut app, shift_key(KeyCode::Right));
+    assert_eq!(composer_selection_bounds(&app), Some((2, block_end)));
+    send(
+        &mut app,
+        KeyEvent::new(KeyCode::Char('Z'), KeyModifiers::NONE),
+    );
+    assert_eq!(app.composer.prompt, "x Z y");
+    assert!(app.composer.collapsed_pastes.is_empty());
+    assert_eq!(app.composer.cursor, 3);
+    assert!(app.composer.selection.is_none());
+}
+
+#[test]
+fn composer_keyboard_vertical_selection_tracks_newlines_empty_lines_and_preferred_column() {
+    let (_temp, root) = temp_root();
+    let (mut app, app_tx, log_tx) = test_app_with_channels(root);
+    let send = |app: &mut TuiApp, key: KeyEvent| {
+        app.handle_key(key, &app_tx, &log_tx).unwrap();
+    };
+    app.composer.mode = ComposerMode::Interactive;
+    let prompt = "0123456789\nab\n0123456789";
+    app.composer.set_prompt(prompt.to_owned());
+    render_to_text(&mut app, 100, 20);
+    let area = rendered_composer_prompt_area(&app);
+    assert!(
+        usize::from(area.width).saturating_sub(COMPOSER_PROMPT_PREFIX_WIDTH) >= 10,
+        "{area:?}"
+    );
+    app.composer.cursor = 7;
+    send(&mut app, shift_key(KeyCode::Down));
+    assert_eq!(composer_selection_bounds(&app), Some((7, 13)));
+    assert_eq!(app.composer.cursor, 13);
+    send(&mut app, shift_key(KeyCode::Down));
+    assert_eq!(composer_selection_bounds(&app), Some((7, 21)));
+    assert_eq!(app.composer.cursor, 21);
+    send(&mut app, shift_key(KeyCode::Up));
+    assert_eq!(composer_selection_bounds(&app), Some((7, 13)));
+    send(&mut app, shift_key(KeyCode::Up));
+    assert_eq!(composer_selection_bounds(&app), None);
+    assert_eq!(app.composer.cursor, 7);
+
+    let prompt = "abcdef\n\nabcdef";
+    app.composer.set_prompt(prompt.to_owned());
+    render_to_text(&mut app, 100, 20);
+    app.composer.cursor = 4;
+    send(&mut app, shift_key(KeyCode::Down));
+    assert_eq!(composer_selection_bounds(&app), Some((4, 7)));
+    assert_eq!(&app.composer.prompt[4..7], "ef\n");
+    send(&mut app, shift_key(KeyCode::Down));
+    assert_eq!(composer_selection_bounds(&app), Some((4, 12)));
+    assert_eq!(&app.composer.prompt[4..12], "ef\n\nabcd");
+
+    let prompt = "ab\ncd";
+    app.composer.set_prompt(prompt.to_owned());
+    render_to_text(&mut app, 100, 20);
+    app.composer.cursor = 0;
+    send(&mut app, shift_key(KeyCode::Down));
+    assert_eq!(composer_selection_bounds(&app), Some((0, 3)));
+    assert_eq!(&app.composer.prompt[0..3], "ab\n");
+    send(&mut app, shift_key(KeyCode::Down));
+    assert_eq!(composer_selection_bounds(&app), Some((0, 5)));
+    assert_eq!(app.composer.cursor, 5);
+    app.composer.cursor = 4;
+    app.composer.clear_selection();
+    send(&mut app, shift_key(KeyCode::Up));
+    assert_eq!(composer_selection_bounds(&app), Some((1, 4)));
+    send(&mut app, shift_key(KeyCode::Up));
+    assert_eq!(composer_selection_bounds(&app), Some((0, 4)));
+    assert_eq!(app.composer.cursor, 0);
+
+    let prompt = "abcdef";
+    app.composer.set_prompt(prompt.to_owned());
+    render_to_text(&mut app, 100, 20);
+    app.composer.cursor = 3;
+    send(&mut app, shift_key(KeyCode::Up));
+    assert_eq!(composer_selection_bounds(&app), Some((0, 3)));
+    send(&mut app, shift_key(KeyCode::Down));
+    assert_eq!(composer_selection_bounds(&app), Some((3, 6)));
+    send(&mut app, KeyEvent::new(KeyCode::Up, KeyModifiers::NONE));
+    assert_eq!(composer_selection_bounds(&app), None);
+    assert_eq!(app.composer.cursor, 3);
+    app.composer.clear_selection();
+    send(&mut app, shift_key(KeyCode::End));
+    assert_eq!(composer_selection_bounds(&app), Some((3, 6)));
+    send(&mut app, KeyEvent::new(KeyCode::Down, KeyModifiers::NONE));
+    assert_eq!(composer_selection_bounds(&app), None);
+    assert_eq!(app.composer.cursor, 6);
+}
+
+#[test]
+fn composer_keyboard_vertical_selection_wraps_wide_characters_and_restores_column() {
+    let (_temp, root) = temp_root();
+    let (mut app, app_tx, log_tx) = test_app_with_channels(root);
+    let send = |app: &mut TuiApp, key: KeyEvent| {
+        app.handle_key(key, &app_tx, &log_tx).unwrap();
+    };
+    let area = Rect::new(2, 1, COMPOSER_PROMPT_PREFIX_WIDTH as u16 + 5, 3);
+    app.layout.composer_prompt = Some(area);
+    let prompt = "abcdefgh\nx\nabcdefgh";
+    app.composer.set_prompt(prompt.to_owned());
+    app.composer.cursor = 4;
+    send(&mut app, shift_key(KeyCode::Down));
+    assert_eq!(composer_selection_bounds(&app), Some((4, 8)));
+    send(&mut app, shift_key(KeyCode::Down));
+    assert_eq!(composer_selection_bounds(&app), Some((4, 10)));
+    send(&mut app, shift_key(KeyCode::Down));
+    assert_eq!(composer_selection_bounds(&app), Some((4, 15)));
+    assert_eq!(app.composer.cursor, 15);
+    send(&mut app, shift_key(KeyCode::Up));
+    assert_eq!(composer_selection_bounds(&app), Some((4, 10)));
+    send(&mut app, shift_key(KeyCode::Up));
+    assert_eq!(composer_selection_bounds(&app), Some((4, 8)));
+    send(&mut app, shift_key(KeyCode::Up));
+    assert_eq!(composer_selection_bounds(&app), None);
+
+    let prompt = "abcdefgh";
+    app.composer.set_prompt(prompt.to_owned());
+    app.composer.cursor = 0;
+    send(&mut app, shift_key(KeyCode::Down));
+    assert_eq!(composer_selection_bounds(&app), Some((0, 5)));
+    assert_eq!(&app.composer.prompt[0..5], "abcde");
+    send(&mut app, shift_key(KeyCode::Down));
+    assert_eq!(composer_selection_bounds(&app), Some((0, 8)));
+    let _ = take_test_clipboard_text();
+    send(&mut app, ctrl_key('c'));
+    assert_eq!(take_test_clipboard_text().as_deref(), Some(prompt));
+
+    app.layout.composer_prompt = Some(Rect::new(2, 1, COMPOSER_PROMPT_PREFIX_WIDTH as u16 + 3, 3));
+    app.composer.set_prompt("a界b".to_owned());
+    app.composer.cursor = 0;
+    send(&mut app, shift_key(KeyCode::Down));
+    assert_eq!(composer_selection_bounds(&app), Some((0, 4)));
+    assert_eq!(&app.composer.prompt[0..4], "a界");
+    send(&mut app, shift_key(KeyCode::Up));
+    assert_eq!(composer_selection_bounds(&app), None);
+
+    let _ = take_test_clipboard_text();
+    let pasted = "one\ntwo\nthree";
+    app.composer.set_prompt("top\n".to_owned());
+    app.composer.cursor = 4;
+    app.handle_paste(pasted).unwrap();
+    app.handle_paste("bottom").unwrap();
+    let prompt = app.composer.prompt.clone();
+    assert_eq!(prompt, format!("top\n{pasted}bottom"));
+    app.composer.clear_selection();
+    app.composer.cursor = prompt.len();
+    let mut previous = prompt.len();
+    for _ in 0..32 {
+        send(&mut app, shift_key(KeyCode::Up));
+        let focus = app.composer.cursor;
+        if previous == 0 {
+            break;
+        }
+        assert!(focus < previous, "{previous} -> {focus}");
+        previous = focus;
+        if focus == 0 {
+            break;
+        }
+    }
+    assert_eq!(previous, 0);
+    assert_eq!(composer_selection_bounds(&app), Some((0, prompt.len())));
+    send(&mut app, ctrl_key('c'));
+    assert_eq!(take_test_clipboard_text().as_deref(), Some(prompt.as_str()));
+    assert_eq!(app.composer.prompt, prompt);
+}
+
+#[test]
+fn composer_keyboard_vertical_selection_stops_before_collapsed_paste_at_row_start() {
+    let (_temp, root) = temp_root();
+    let (mut app, app_tx, log_tx) = test_app_with_channels(root);
+    let send = |app: &mut TuiApp, key: KeyEvent| {
+        app.handle_key(key, &app_tx, &log_tx).unwrap();
+    };
+    app.composer.mode = ComposerMode::Interactive;
+    app.layout.composer_prompt = Some(Rect::new(2, 1, COMPOSER_PROMPT_PREFIX_WIDTH as u16 + 24, 4));
+    let pasted = "one\ntwo\nthree";
+    app.composer.set_prompt("top\n\nbottom".to_owned());
+    app.composer.cursor = "top\n".len();
+    app.handle_paste(pasted).unwrap();
+    assert_eq!(app.composer.prompt, format!("top\n{pasted}\nbottom"));
+    let block = app.composer.collapsed_pastes[0].clone();
+    assert_eq!(block.start, "top\n".len());
+    assert_eq!(block.end, block.start + pasted.len());
+
+    app.composer.cursor = 0;
+    app.composer.clear_selection();
+    send(&mut app, shift_key(KeyCode::Down));
+    assert_eq!(composer_selection_bounds(&app), Some((0, block.start)));
+    assert_eq!(app.composer.cursor, block.start);
+    let _ = take_test_clipboard_text();
+    send(&mut app, ctrl_key('c'));
+    assert_eq!(take_test_clipboard_text().as_deref(), Some("top\n"));
+
+    app.composer.clear_selection();
+    app.composer.cursor = block.end + 1;
+    send(&mut app, shift_key(KeyCode::Up));
+    assert_eq!(
+        composer_selection_bounds(&app),
+        Some((block.start, block.end + 1))
+    );
+    send(&mut app, shift_key(KeyCode::Up));
+    assert_eq!(composer_selection_bounds(&app), Some((0, block.end + 1)));
+    send(&mut app, shift_key(KeyCode::Down));
+    assert_eq!(
+        composer_selection_bounds(&app),
+        Some((block.start, block.end + 1))
+    );
+    assert_eq!(app.composer.cursor, block.start);
+    let _ = take_test_clipboard_text();
+    send(&mut app, ctrl_key('c'));
+    let expected = format!("{pasted}\n");
+    assert_eq!(
+        take_test_clipboard_text().as_deref(),
+        Some(expected.as_str())
+    );
+    send(
+        &mut app,
+        KeyEvent::new(KeyCode::Char('X'), KeyModifiers::NONE),
+    );
+    assert_eq!(app.composer.prompt, "top\nXbottom");
+}
+
+#[test]
+fn composer_keyboard_vertical_selection_resets_preferred_column_on_resize() {
+    let (_temp, root) = temp_root();
+    let (mut app, app_tx, log_tx) = test_app_with_channels(root);
+    let send = |app: &mut TuiApp, key: KeyEvent| {
+        app.handle_key(key, &app_tx, &log_tx).unwrap();
+    };
+    app.composer.mode = ComposerMode::Interactive;
+    let prompt = "0123456789\nxy\n0123456789";
+    app.composer.set_prompt(prompt.to_owned());
+    render_to_text(&mut app, 100, 24);
+    app.composer.cursor = 7;
+    send(&mut app, shift_key(KeyCode::Down));
+    assert_eq!(composer_selection_bounds(&app), Some((7, 13)));
+    render_to_text(&mut app, 120, 24);
+    send(&mut app, shift_key(KeyCode::Down));
+    assert_eq!(composer_selection_bounds(&app), Some((7, 16)));
+}
+
+#[test]
+fn composer_keyboard_vertical_selection_scrolls_active_endpoint_into_view() {
+    let (_temp, root) = temp_root();
+    let (mut app, app_tx, log_tx) = test_app_with_channels(root);
+    let send = |app: &mut TuiApp, key: KeyEvent| {
+        app.handle_key(key, &app_tx, &log_tx).unwrap();
+    };
+    app.composer.mode = ComposerMode::Interactive;
+    app.terminal_focused = true;
+    let prompt = (0..12)
+        .map(|index| format!("row-{index}"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    app.composer.set_prompt(prompt);
+    app.composer.cursor = 0;
+    render_to_text(&mut app, 100, 16);
+    for _ in 0..9 {
+        send(&mut app, shift_key(KeyCode::Down));
+    }
+    assert_eq!(
+        app.composer.cursor,
+        "row-0\nrow-1\nrow-2\nrow-3\nrow-4\nrow-5\nrow-6\nrow-7\nrow-8\n".len()
+    );
+    app.composer.caret_epoch = Instant::now() + Duration::from_secs(60);
+    let (buffer, visible, position) = render_to_backend_state(&mut app, 100, 16);
+    let area = rendered_composer_prompt_area(&app);
+    let text = buffer_to_text(&buffer);
+    assert!(visible);
+    assert!(position.1 >= area.y && position.1 < area.y.saturating_add(area.height));
+    assert!(position.0 >= area.x && position.0 < area.x.saturating_add(area.width));
+    assert!(text.contains("row-8"), "{text}");
+    assert!(text.contains("row-9"), "{text}");
+}
+
+#[test]
+fn composer_keyboard_modal_popover_and_global_shortcuts_keep_precedence() {
+    let (_temp, root) = temp_root();
+    let (mut app, app_tx, log_tx) = test_app_with_channels(root);
+    let send = |app: &mut TuiApp, key: KeyEvent| {
+        app.handle_key(key, &app_tx, &log_tx).unwrap();
+    };
+    app.composer.set_prompt("abcdef".to_owned());
+    app.composer.cursor = 3;
+    app.composer.popover = Some(ComposerPopover::Mode { selected: 0 });
+    send(&mut app, shift_key(KeyCode::Right));
+    assert_eq!(composer_selection_bounds(&app), None);
+    assert_eq!(app.composer.cursor, 3);
+    assert!(app.composer.popover.is_some());
+    app.composer.popover = None;
+
+    app.focus_pane = FocusPane::Composer;
+    app.composer.focus = ComposerFocus::Prompt;
+    app.composer.set_prompt("   ".to_owned());
+    app.composer.cursor = 1;
+    app.confirmation = Some(("Confirm?".to_owned(), ConfirmAction::QuitAfterAbortAllTasks));
+    send(&mut app, shift_key(KeyCode::Right));
+    assert_eq!(composer_selection_bounds(&app), None);
+    assert_eq!(app.composer.cursor, 1);
+    assert_eq!(app.composer.prompt, "   ");
+    app.confirmation = None;
+
+    app.composer.set_prompt("abcdef".to_owned());
+    app.composer.cursor = 6;
+    send(&mut app, ctrl_key('a'));
+    assert_eq!(composer_selection_bounds(&app), Some((0, 6)));
+    let _ = take_test_clipboard_text();
+    send(&mut app, ctrl_key('c'));
+    assert_eq!(take_test_clipboard_text().as_deref(), Some("abcdef"));
+    send(&mut app, KeyEvent::new(KeyCode::Enter, KeyModifiers::SHIFT));
+    assert_eq!(app.composer.prompt, "\n");
+    assert_eq!(composer_selection_bounds(&app), None);
+    app.composer.set_prompt("abc".to_owned());
+    send(&mut app, ctrl_key('p'));
+    assert!(app.command_palette.is_some());
+}
+
+#[test]
+fn composer_keyboard_selection_dismisses_suggestions_and_delayed_refreshes() {
+    let (_temp, root) = temp_root();
+    let (mut app, app_tx, log_tx) = test_app_with_channels(root);
+    let send = |app: &mut TuiApp, key: KeyEvent| {
+        app.handle_key(key, &app_tx, &log_tx).unwrap();
+    };
+    app.composer.prompt_history = vec!["old".to_owned(), "new".to_owned()];
+    app.composer.set_prompt("/pla".to_owned());
+    app.refresh_slash_completion(false);
+    assert!(app.composer.slash_completion.is_some());
+    send(&mut app, shift_key(KeyCode::Left));
+    assert!(app.composer.slash_completion.is_none());
+    assert_eq!(composer_selection_bounds(&app), Some((3, 4)));
+    send(&mut app, shift_key(KeyCode::Up));
+    assert_eq!(composer_selection_bounds(&app), Some((0, 4)));
+    assert_eq!(app.composer.prompt, "/pla");
+    assert!(app.composer.history_index.is_none());
+
+    send(&mut app, KeyEvent::new(KeyCode::Up, KeyModifiers::NONE));
+    assert_eq!(composer_selection_bounds(&app), None);
+    assert_eq!(app.composer.cursor, 0);
+    assert_eq!(app.composer.prompt, "/pla");
+    assert!(app.composer.history_index.is_none());
+
+    app.composer.set_prompt("draft".to_owned());
+    app.composer.prompt_history = vec!["old".to_owned(), "new".to_owned()];
+    send(&mut app, KeyEvent::new(KeyCode::Up, KeyModifiers::NONE));
+    assert_eq!(app.composer.prompt, "new");
+
+    app.composer.set_prompt("draft".to_owned());
+    app.composer.prompt_history = vec!["old".to_owned(), "new".to_owned()];
+    app.composer.cursor = 0;
+    send(&mut app, shift_key(KeyCode::End));
+    assert_eq!(composer_selection_bounds(&app), Some((0, 5)));
+    send(&mut app, KeyEvent::new(KeyCode::Down, KeyModifiers::NONE));
+    assert_eq!(composer_selection_bounds(&app), None);
+    assert_eq!(app.composer.cursor, 5);
+    assert_eq!(app.composer.prompt, "draft");
+    assert!(app.composer.history_index.is_none());
+
+    app.composer.set_prompt("/".to_owned());
+    app.refresh_slash_completion(false);
+    assert!(app.composer.slash_completion.is_some());
+    send(&mut app, shift_key(KeyCode::Left));
+    assert!(app.composer.slash_completion.is_none());
+    assert_eq!(composer_selection_bounds(&app), Some((0, 1)));
+
+    seed_file_mention_candidates(&mut app, &["choice-a.txt"]);
+    app.composer.set_prompt("@choice".to_owned());
+    app.refresh_file_completion(false);
+    assert!(app.composer.file_completion.is_some());
+    send(&mut app, shift_key(KeyCode::Left));
+    assert!(app.composer.file_completion.is_none());
+    assert_eq!(composer_selection_bounds(&app), Some((6, 7)));
+
+    let refresh_id = 77;
+    app.file_mention_candidate_refresh_pending = Some(refresh_id);
+    app.handle_file_mention_candidates_loaded(
+        refresh_id,
+        vec![FileMentionCandidate {
+            path: "choice-a.txt".to_owned(),
+            changed: false,
+        }],
+    );
+    assert!(app.composer.file_completion.is_none());
+    assert_eq!(composer_selection_bounds(&app), Some((6, 7)));
+    assert_eq!(app.file_mention_candidates.len(), 1);
+    assert_eq!(app.composer.prompt, "@choice");
+
+    send(&mut app, KeyEvent::new(KeyCode::Right, KeyModifiers::NONE));
+    assert_eq!(composer_selection_bounds(&app), None);
+    assert_eq!(app.composer.cursor, 7);
+    app.refresh_file_completion(true);
+    assert!(app.composer.file_completion.is_some());
+}
+
+#[test]
+fn composer_keyboard_selection_newline_highlight_copy_edit_paste_and_delete() {
+    let (_temp, root) = temp_root();
+    let (mut app, app_tx, log_tx) = test_app_with_channels(root);
+    let send = |app: &mut TuiApp, key: KeyEvent| {
+        app.handle_key(key, &app_tx, &log_tx).unwrap();
+    };
+    app.composer.mode = ComposerMode::Interactive;
+    app.composer.set_prompt("ab\ncd".to_owned());
+    render_to_text(&mut app, 100, 24);
+    app.composer.cursor = 2;
+    app.composer.clear_selection();
+    send(&mut app, shift_key(KeyCode::Right));
+    assert_eq!(composer_selection_bounds(&app), Some((2, 3)));
+    let buffer = render_to_buffer(&mut app, 100, 24);
+    let area = rendered_composer_prompt_area(&app);
+    let x = area.x.saturating_add(COMPOSER_PROMPT_PREFIX_WIDTH as u16);
+    let selection = app.palette.selection_style();
+    let newline_cell = &buffer[(x.saturating_add(2), area.y)];
+    assert_eq!(newline_cell.symbol(), " ");
+    assert_eq!(Some(newline_cell.fg), selection.fg);
+    assert_eq!(Some(newline_cell.bg), selection.bg);
+    assert!(newline_cell.modifier.contains(Modifier::BOLD));
+    let d_cell = &buffer[(x.saturating_add(1), area.y.saturating_add(1))];
+    assert_eq!(d_cell.symbol(), "d");
+    assert_ne!(Some(d_cell.bg), selection.bg);
+    let c_cell = &buffer[(x, area.y.saturating_add(1))];
+    assert_eq!(c_cell.symbol(), "c");
+    assert_ne!(Some(c_cell.bg), selection.bg);
+
+    let _ = take_test_clipboard_text();
+    send(&mut app, ctrl_key('c'));
+    assert_eq!(take_test_clipboard_text().as_deref(), Some("\n"));
+    send(
+        &mut app,
+        KeyEvent::new(KeyCode::Char('X'), KeyModifiers::NONE),
+    );
+    assert_eq!(app.composer.prompt, "abXcd");
+    assert!(app.composer.selection.is_none());
+    assert_eq!(app.composer.cursor, 3);
+
+    app.composer.set_prompt("one\ntwo".to_owned());
+    render_to_text(&mut app, 100, 24);
+    send(&mut app, ctrl_key('a'));
+    send(&mut app, KeyEvent::new(KeyCode::Delete, KeyModifiers::NONE));
+    assert_eq!(app.composer.prompt, "");
+    assert!(app.composer.selection.is_none());
+    assert_eq!(app.composer.cursor, 0);
+
+    app.composer.set_prompt("abc".to_owned());
+    app.composer.cursor = 0;
+    send(&mut app, shift_key(KeyCode::Right));
+    send(
+        &mut app,
+        KeyEvent::new(KeyCode::Char('Z'), KeyModifiers::NONE),
+    );
+    assert_eq!(app.composer.prompt, "Zbc");
+    assert_eq!(app.composer.cursor, 1);
+
+    app.composer.set_prompt("hello world".to_owned());
+    app.composer.cursor = 0;
+    send(&mut app, shift_key(KeyCode::End));
+    app.handle_paste("hi").unwrap();
+    assert_eq!(app.composer.prompt, "hi");
+    assert!(app.composer.selection.is_none());
+    assert_eq!(app.composer.cursor, 2);
+
+    app.composer.set_prompt("keep".to_owned());
+    app.composer.cursor = 0;
+    send(&mut app, shift_key(KeyCode::Right));
+    send(
+        &mut app,
+        KeyEvent::new(KeyCode::Backspace, KeyModifiers::NONE),
+    );
+    assert_eq!(app.composer.prompt, "eep");
+    assert!(app.composer.selection.is_none());
+
+    app.composer.set_prompt("a\n\nb".to_owned());
+    render_to_text(&mut app, 100, 24);
+    send(&mut app, ctrl_key('a'));
+    let buffer = render_to_buffer(&mut app, 100, 24);
+    let area = rendered_composer_prompt_area(&app);
+    let x = area.x.saturating_add(COMPOSER_PROMPT_PREFIX_WIDTH as u16);
+    for (dx, dy) in [(1, 0), (0, 1)] {
+        let cell = &buffer[(x.saturating_add(dx), area.y.saturating_add(dy))];
+        assert_eq!(cell.symbol(), " ", "({dx}, {dy})");
+        assert_eq!(Some(cell.bg), selection.bg, "({dx}, {dy})");
+    }
+    assert_eq!(buffer[(x, area.y)].symbol(), "a");
+    assert_eq!(buffer[(x, area.y.saturating_add(2))].symbol(), "b");
+}
+
+#[test]
+fn composer_mouse_drag_continues_with_keyboard_and_copies_same_text() {
+    let (_temp, root) = temp_root();
+    let (mut app, app_tx, log_tx) = test_app_with_channels(root);
+    let send = |app: &mut TuiApp, key: KeyEvent| {
+        app.handle_key(key, &app_tx, &log_tx).unwrap();
+    };
+    app.composer
+        .set_prompt("alpha beta\ngamma delta".to_owned());
+    render_to_text(&mut app, 100, 24);
+    let buffer = render_to_buffer(&mut app, 100, 24);
+    let (beta_x, beta_y) = composer_prompt_text_position(&buffer, &app, "beta");
+    let (gamma_x, gamma_y) = composer_prompt_text_position(&buffer, &app, "gamma");
+    app.handle_mouse_event_with_channels(
+        mouse(MouseEventKind::Down(MouseButton::Left), beta_x, beta_y),
+        &app_tx,
+        &log_tx,
+    )
+    .unwrap();
+    app.handle_mouse_event_with_channels(
+        mouse(
+            MouseEventKind::Drag(MouseButton::Left),
+            gamma_x.saturating_add(5),
+            gamma_y,
+        ),
+        &app_tx,
+        &log_tx,
+    )
+    .unwrap();
+    app.handle_mouse_event_with_channels(
+        mouse(
+            MouseEventKind::Up(MouseButton::Left),
+            gamma_x.saturating_add(5),
+            gamma_y,
+        ),
+        &app_tx,
+        &log_tx,
+    )
+    .unwrap();
+    let dragged = app.composer.selection.expect("dragged selection");
+    assert_eq!(dragged.anchor, 6);
+    assert_eq!(dragged.focus, 16);
+    assert!(!dragged.dragging);
+
+    send(&mut app, shift_key(KeyCode::Right));
+    let adjusted = app.composer.selection.unwrap();
+    assert_eq!(adjusted.anchor, 6);
+    assert_eq!(adjusted.focus, 17);
+    send(&mut app, shift_key(KeyCode::Left));
+    send(&mut app, shift_key(KeyCode::Left));
+    let adjusted = app.composer.selection.unwrap();
+    assert_eq!(adjusted.anchor, 6);
+    assert_eq!(adjusted.focus, 15);
+    assert_eq!(composer_selection_bounds(&app), Some((6, 15)));
+    let expected = app.composer.prompt[6..15].to_owned();
+    let _ = take_test_clipboard_text();
+    send(&mut app, ctrl_key('c'));
+    assert_eq!(
+        take_test_clipboard_text().as_deref(),
+        Some(expected.as_str())
+    );
+
+    let (alpha_x, alpha_y) = composer_prompt_text_position(&buffer, &app, "alpha");
+    app.handle_mouse_event_with_channels(
+        mouse(MouseEventKind::Down(MouseButton::Left), alpha_x, alpha_y),
+        &app_tx,
+        &log_tx,
+    )
+    .unwrap();
+    app.handle_mouse_event_with_channels(
+        mouse(MouseEventKind::Up(MouseButton::Left), alpha_x, alpha_y),
+        &app_tx,
+        &log_tx,
+    )
+    .unwrap();
+    assert_eq!(app.composer.cursor, 0);
+    assert!(composer_selection_bounds(&app).is_none());
+    send(&mut app, shift_key(KeyCode::Right));
+    assert_eq!(composer_selection_bounds(&app), Some((0, 1)));
+}
+
+#[test]
+fn composer_mouse_drag_autoscroll_continues_with_shift_and_copies_raw_text() {
+    let (_temp, root) = temp_root();
+    let (mut app, app_tx, log_tx) = test_app_with_channels(root);
+    let send = |app: &mut TuiApp, key: KeyEvent| {
+        app.handle_key(key, &app_tx, &log_tx).unwrap();
+    };
+    let prompt = "aaa bbb ccc ddd eee fff ggg hhh iii jjj kkk lll mmm nnn ooo ppp".to_owned();
+    app.composer.set_prompt(prompt.clone());
+    app.composer.cursor = 0;
+    let buffer = render_to_buffer(&mut app, 26, 20);
+    let prompt_area = rendered_composer_prompt_area(&app);
+    let start = composer_prompt_text_position(&buffer, &app, "aaa");
+    app.handle_mouse_event_with_channels(
+        mouse(MouseEventKind::Down(MouseButton::Left), start.0, start.1),
+        &app_tx,
+        &log_tx,
+    )
+    .unwrap();
+    for _ in 0..2 {
+        app.handle_mouse_event_with_channels(
+            mouse(
+                MouseEventKind::Drag(MouseButton::Left),
+                start.0,
+                prompt_area.y.saturating_add(prompt_area.height),
+            ),
+            &app_tx,
+            &log_tx,
+        )
+        .unwrap();
+    }
+    app.handle_mouse_event_with_channels(
+        mouse(
+            MouseEventKind::Up(MouseButton::Left),
+            start.0,
+            prompt_area.y.saturating_add(prompt_area.height),
+        ),
+        &app_tx,
+        &log_tx,
+    )
+    .unwrap();
+    let dragged = app.composer.selection.expect("dragged selection");
+    assert!(dragged.focus > 0);
+    assert_eq!(dragged.anchor, 0);
+    let focus = dragged.focus;
+    send(&mut app, shift_key(KeyCode::Left));
+    let adjusted = app.composer.selection.expect("adjusted selection");
+    assert_eq!(adjusted.anchor, 0);
+    assert!(adjusted.focus < focus);
+    assert_eq!(adjusted.focus, {
+        let mut cursor = focus;
+        cursor -= prompt[..cursor].chars().next_back().unwrap().len_utf8();
+        cursor
+    });
+    let (start, end) = composer_selection_bounds(&app).unwrap();
+    let expected = app.composer.prompt[start..end].to_owned();
+    let _ = take_test_clipboard_text();
+    send(&mut app, ctrl_key('c'));
+    assert_eq!(
+        take_test_clipboard_text().as_deref(),
+        Some(expected.as_str())
+    );
+}
+
+#[test]
+fn composer_keyboard_selection_works_in_workflow_chat_and_ask_composers_without_io() {
+    let (_temp, root) = temp_root();
+    let (mut workflow, tx, logs) = test_app_with_channels(root.clone());
+    workflow.composer.mode = ComposerMode::Workflow;
+    workflow
+        .composer
+        .set_prompt("first line\nsecond line with 界".to_owned());
+    workflow.composer.cursor = 0;
+    {
+        let _guard = super::guarded_fs::forbid_io();
+        workflow
+            .handle_key(shift_key(KeyCode::Down), &tx, &logs)
+            .unwrap();
+        assert_eq!(
+            composer_selection_bounds(&workflow),
+            Some((0, "first line\n".len()))
+        );
+        let cold = render_to_text(&mut workflow, 100, 24);
+        let warm = render_to_text(&mut workflow, 100, 24);
+        assert!(cold.contains("first line"), "{cold}");
+        assert!(warm.contains("second line with 界"), "{warm}");
+        assert_eq!(
+            composer_selection_bounds(&workflow),
+            Some((0, "first line\n".len()))
+        );
+    }
+
+    let (_temp, root) = temp_root();
+    let (mut chat, tx, logs) = test_app_with_channels(root);
+    chat.open_chat_draft(InteractiveHarness::Codex, InteractivePreset::Default, 0);
+    chat.composer.set_prompt("chat draft\nwith 界".to_owned());
+    chat.composer.cursor = 0;
+    {
+        let _guard = super::guarded_fs::forbid_io();
+        chat.handle_key(shift_key(KeyCode::End), &tx, &logs)
+            .unwrap();
+        let prompt_len = chat.composer.prompt.len();
+        assert_eq!(composer_selection_bounds(&chat), Some((0, prompt_len)));
+        let cold = render_to_text(&mut chat, 120, 30);
+        let warm = render_to_text(&mut chat, 120, 30);
+        assert!(cold.contains("chat draft"), "{cold}");
+        assert!(warm.contains("chat draft"), "{warm}");
+        assert_eq!(composer_selection_bounds(&chat), Some((0, prompt_len)));
+    }
+
+    let (_temp, root) = temp_root();
+    let (mut ask, tx, logs) = test_app_with_channels(root);
+    clear_startup_tab(&mut ask);
+    let mut tab = codex_session_stub("Ask");
+    tab.status = CodexSessionStatus::Idle;
+    tab.active_turn_generation = None;
+    tab.ask = Some(super::ask_chat::AskKey {
+        task: tab.session_id,
+        sequence: 1,
+    });
+    ask.push_tab(MainTabKind::CodexSession(Box::new(tab)));
+    ask.focus_pane = FocusPane::Composer;
+    ask.composer.focus = ComposerFocus::Prompt;
+    ask.composer.set_prompt("ask draft\nwith 界".to_owned());
+    ask.composer.cursor = 0;
+    assert!(ask.focused_ask().is_some());
+    {
+        let _guard = super::guarded_fs::forbid_io();
+        ask.handle_key(shift_key(KeyCode::Right), &tx, &logs)
+            .unwrap();
+        ask.handle_key(shift_key(KeyCode::Down), &tx, &logs)
+            .unwrap();
+        assert_eq!(composer_selection_bounds(&ask), Some((0, 11)));
+        let cold = render_to_text(&mut ask, 120, 30);
+        let warm = render_to_text(&mut ask, 120, 30);
+        assert!(cold.contains("ask draft"), "{cold}");
+        assert!(warm.contains("ask draft"), "{warm}");
+        assert_eq!(composer_selection_bounds(&ask), Some((0, 11)));
+        assert!(ask.focused_ask().is_some());
+    }
+}
+
+#[test]
 fn composer_history_persists_dedupes_and_keeps_latest_100() {
     let (_temp, root) = temp_root();
     let mut app = test_app(root.clone());
@@ -83329,6 +84195,10 @@ fn numbered_lines(prefix: &str, count: usize) -> String {
 
 fn ctrl_key(ch: char) -> KeyEvent {
     KeyEvent::new(KeyCode::Char(ch), KeyModifiers::CONTROL)
+}
+
+fn shift_key(code: KeyCode) -> KeyEvent {
+    KeyEvent::new(code, KeyModifiers::SHIFT)
 }
 
 fn tiny_clipboard_image() -> ClipboardImage {

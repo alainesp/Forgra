@@ -868,6 +868,7 @@ impl TuiApp {
             {
                 self.focus_pane = FocusPane::Composer;
                 self.composer.focus = ComposerFocus::Prompt;
+                self.composer.reset_selection_preferred_column();
                 self.composer.reset_caret_blink();
                 self.paste_composer_clipboard(app_tx);
                 Ok(false)
@@ -950,6 +951,7 @@ impl TuiApp {
             .is_some_and(|area| point_in_rect(column, row, area))
         {
             if self.prompt_has_selection() {
+                self.composer.reset_selection_preferred_column();
                 self.copy_selected_composer_text();
                 return true;
             }

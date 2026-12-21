@@ -25,6 +25,25 @@ impl GitRepo {
             .ok_or_else(|| anyhow!("target '{}' is not a git repository", target))
     }
 
+    /// Trust decisions cannot use workspace discovery's stale-slot fallback.
+    pub(crate) fn verified_state_root(target: &Utf8Path) -> Result<Utf8PathBuf> {
+        let repo = Self::require(target)?;
+        let Some(slot) = managed_slot_for_git_root(&repo.root) else {
+            return Ok(repo.root);
+        };
+        let owner = Self::require(&slot.owner)?;
+        if !same_existing_path(&owner.root, &slot.owner)
+            || repo.common_dir()? != owner.common_dir()?
+        {
+            bail!(
+                "Cannot verify Forgra-managed worktree owner '{}' for {}",
+                slot.owner,
+                repo.root
+            );
+        }
+        Ok(slot.owner)
+    }
+
     pub(crate) fn common_dir(&self) -> Result<Utf8PathBuf> {
         Self::discover_common_dir(&self.root)?
             .with_context(|| format!("no Git repository found at {}", self.root))
@@ -150,10 +169,14 @@ pub(crate) fn discover_forgra_state_root(target: &Utf8Path) -> Result<Option<Utf
 }
 
 pub(crate) fn managed_owner_for_git_root(root: &Utf8Path) -> Result<Option<Utf8PathBuf>> {
-    forgra_managed_worktree_ancestry(root)
-        .filter(|ancestry| same_existing_path(root, &ancestry.worktree_root))
+    managed_slot_for_git_root(root)
         .map(managed_owner_state_root)
         .transpose()
+}
+
+fn managed_slot_for_git_root(root: &Utf8Path) -> Option<ForgraManagedWorktreeAncestry> {
+    forgra_managed_worktree_ancestry(root)
+        .filter(|ancestry| same_existing_path(root, &ancestry.worktree_root))
 }
 
 fn managed_owner_state_root(ancestry: ForgraManagedWorktreeAncestry) -> Result<Utf8PathBuf> {
@@ -391,6 +414,10 @@ mod tests {
         let state_root = discover_forgra_state_root(&nested).unwrap().unwrap();
 
         assert_same_path(&state_root, &linked_owner);
+        assert_same_path(
+            &GitRepo::verified_state_root(&nested).unwrap(),
+            &linked_owner,
+        );
     }
 
     #[test]
@@ -407,6 +434,7 @@ mod tests {
         let state_root = discover_forgra_state_root(&nested).unwrap().unwrap();
 
         assert_same_path(&state_root, &owner);
+        assert!(GitRepo::verified_state_root(&nested).is_err());
     }
 
     #[test]

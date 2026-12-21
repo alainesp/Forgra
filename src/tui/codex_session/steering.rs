@@ -97,6 +97,8 @@ pub(in crate::tui) fn refresh(tab: &mut CodexSessionTab, items: &[SteeringSubmis
 
 fn same_policy(launch: &InteractiveLaunchOptions, active: &InteractiveLaunchOptions) -> bool {
     launch.preset == active.preset
+        && launch.harness_options.opencode_agent == active.harness_options.opencode_agent
+        && launch.opencode_scope == active.opencode_scope
         && codex_session_sandbox_mode(launch) == codex_session_sandbox_mode(active)
         && launch.harness_options.codex_approval_policy()
             == active.harness_options.codex_approval_policy()
@@ -289,7 +291,7 @@ impl TuiApp {
                 if !matches!(
                     (item.status, status),
                     (Pending, Dispatched | NotSent | Queued)
-                        | (Dispatched, Accepted | Unconfirmed | Queued)
+                        | (Dispatched, Accepted | Unconfirmed | Queued | NotSent)
                 ) {
                     return None;
                 }

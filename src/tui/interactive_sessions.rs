@@ -2032,6 +2032,7 @@ mod tests {
         let (options, snapshot) = super::super::composer::catalog_interactive_launch_options(
             &root,
             InteractiveLaunchOptions {
+                opencode_scope: None,
                 agent_selection: None,
                 provider_command: false,
                 text_files: vec![],
@@ -2094,6 +2095,7 @@ mod tests {
         );
         record.push_pending_turn(None, None);
         record.turns[0].acp_launch = Some(InteractiveLaunchOptions {
+            opencode_scope: None,
             agent_selection: None,
             provider_command: false,
             text_files: vec![],
@@ -2613,6 +2615,7 @@ mod tests {
         );
         let matching_turn = matching.push_pending_turn(Some("gpt-5.3-codex".to_owned()), None);
         matching.turns[0].acp_launch = Some(InteractiveLaunchOptions {
+            opencode_scope: None,
             agent_selection: None,
             provider_command: false,
             text_files: vec![],
@@ -2880,6 +2883,7 @@ mod tests {
             },
         ));
         let launch = InteractiveLaunchOptions {
+            opencode_scope: None,
             agent_selection: None,
             provider_command: false,
             text_files: vec![],
@@ -2935,6 +2939,7 @@ mod tests {
                 None,
                 None,
                 Some(InteractiveLaunchOptions {
+                    opencode_scope: None,
                     agent_selection: None,
                     provider_command: false,
                     text_files: vec![],

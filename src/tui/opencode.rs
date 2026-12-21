@@ -357,13 +357,22 @@ pub(super) struct AskTrust {
 }
 
 pub(super) struct Trust {
-    role: HarnessRole,
-    agent: Option<String>,
-    skill: Option<String>,
-    prompt: String,
-    intent: SubmissionIntent,
+    scope: crate::opencode_trust::AgentScope,
+    choices: Vec<String>,
+    visible: bool,
+    action: TrustAction,
     label: String,
 }
+
+pub(super) enum TrustAction {
+    Chat {
+        skill: Option<String>,
+        prompt: String,
+        intent: SubmissionIntent,
+    },
+    BackgroundPlan(PlanOrigin, PlanChoice),
+}
+
 fn filter(items: &[String], q: &str) -> Vec<String> {
     let q = q.to_lowercase();
     items
@@ -428,28 +437,28 @@ impl View {
         }))
     }
 
-    pub(super) fn trust(
-        app: &TuiApp,
-        role: HarnessRole,
-        agent: Option<String>,
-        skill: Option<String>,
-        raw: &str,
-        intent: SubmissionIntent,
-    ) -> Self {
-        let profile =
-            crate::harness_config::profile_name_for_role_or_default(&app.forgra_config, role);
+    pub(super) fn trust(scope: crate::opencode_trust::AgentScope, action: TrustAction) -> Self {
+        let mut choices = vec!["Ask User".into()];
+        let guidance = if scope.eligible() {
+            choices.push("Trust Full Access".into());
+            "OpenCode local permissions may allow actions without a dialog."
+        } else {
+            "Configure an OpenCode Full Access profile for this role in Settings."
+        };
+        choices.push("Cancel".into());
         let label = format!(
-            "{} · {profile} · {}\nOpenCode local permissions may allow actions without a dialog.",
-            app.state_dir,
-            agent.as_deref().unwrap_or("Provider default")
+            "{} · {} · {} · {}\n{guidance}",
+            scope.root,
+            crate::harness_config::role_id(scope.role),
+            scope.name.as_deref().unwrap_or("No mapped profile"),
+            scope.agent.as_deref().unwrap_or("Provider default")
         );
         Self::Trust(
             Box::new(Trust {
-                role,
-                agent,
-                skill,
-                prompt: raw.into(),
-                intent,
+                scope,
+                choices,
+                visible: false,
+                action,
                 label,
             }),
             0,
@@ -586,23 +595,20 @@ impl View {
                 }
                 return;
             }
-            Self::Trust(t, i) => (
-                "OpenCode Full Access",
-                format!(
-                    "{}\n{}",
-                    t.label,
-                    choices(
-                        &[
-                            "Ask User".into(),
-                            "Trust Full Access".into(),
-                            "Cancel".into()
-                        ],
-                        "",
-                        *i
-                    )
-                ),
-                0,
-            ),
+            Self::Trust(t, i) => {
+                let mut body = Text::default();
+                for (index, choice) in t.choices.iter().enumerate() {
+                    let cursor = if index == *i { ">" } else { " " };
+                    body.push_line(format!("{cursor} {choice}"));
+                }
+                body.push_line("");
+                body.extend(Text::from(t.label.clone()));
+                t.visible = render_trust_confirmation(frame, area, "OpenCode Full Access", body);
+                if !t.visible {
+                    *i = 0;
+                }
+                return;
+            }
             Self::Forked(_) => return,
         };
         frame.render_widget(Clear, area);
@@ -975,7 +981,7 @@ impl TuiApp {
                 KeyCode::Up | KeyCode::Left => t.confirm = false,
                 KeyCode::Enter if !t.confirm => return Ok(()),
                 KeyCode::Enter => {
-                    let cwd = self.review_cwd()?;
+                    let cwd = self.chat_launch_cwd()?;
                     if let Err(error) = t.scope.grant(&cwd) {
                         self.error_message = Some(format!("{error:#}"));
                         return Ok(());
@@ -990,30 +996,73 @@ impl TuiApp {
                 _ => {}
             },
             View::Trust(t, i) => match key.code {
-                KeyCode::Down => *i = (*i + 1).min(2),
+                KeyCode::Down => *i = (*i + 1).min(t.choices.len() - 1),
                 KeyCode::Up => *i = i.saturating_sub(1),
                 KeyCode::Enter => {
-                    if *i == 2 {
+                    if *i == t.choices.len() - 1 {
                         return Ok(());
                     }
-                    if *i == 1 {
+                    if !t.visible {
+                        self.opencode_view = Some(view);
+                        return Ok(());
+                    }
+                    let (skill, prompt, intent) = match &mut t.action {
+                        TrustAction::Chat {
+                            skill,
+                            prompt,
+                            intent,
+                        } => (skill.take(), prompt, intent.clone()),
+                        TrustAction::BackgroundPlan(origin, choice) => {
+                            let approval = if *i == 0 {
+                                ApprovalPolicy::AskUser
+                            } else {
+                                ApprovalPolicy::FullAccess
+                            };
+                            return self.perform_plan_choice(
+                                *origin,
+                                *choice,
+                                false,
+                                Some((&t.scope, approval)),
+                                tx,
+                            );
+                        }
+                    };
+                    let result = (|| -> Result<()> {
+                        crate::runtime_config::check_launch_harness_settings(&self.state_dir)?;
+                        let harness = self.composer.interactive_harness;
+                        let preset = self.composer.interactive_preset.persistent();
+                        let options = self.interactive_harness_options(harness, preset);
+                        let cwd = self.chat_launch_cwd()?;
                         ensure!(
-                            crate::opencode_trust::agent_trust(
-                                &self.state_dir,
-                                t.role,
-                                t.agent.as_deref(),
-                                true
-                            )?,
-                            "Trust requires a mapped Full Access profile and repository trust"
+                            harness == InteractiveHarness::OpenCode
+                                && preset == InteractivePreset::Default
+                                && self.focused_ask().is_none()
+                                && options.full_access_requested()
+                                && crate::opencode_trust::AgentScope::load(
+                                    &cwd,
+                                    t.scope.role,
+                                    options.opencode_agent.as_deref(),
+                                )? == t.scope,
+                            "OpenCode repository, profile or agent changed. Retry submission."
                         );
-                    } else {
+                        if *i == 1 {
+                            t.scope.grant(&cwd)?;
+                        }
+                        Ok(())
+                    })();
+                    if let Err(error) = result {
+                        self.error_message = Some(format!("{error:#}"));
+                        return Ok(());
+                    }
+                    if *i == 0 {
                         self.composer.chat_approval = Some(ApprovalPolicy::AskUser);
                     }
-                    return self.submit_interactive_launch(
-                        t.skill.take(),
-                        &t.prompt,
+                    return self.submit_scoped_launch(
+                        skill,
+                        prompt,
                         tx,
-                        t.intent.clone(),
+                        intent,
+                        Some(t.scope.launch_id()),
                     );
                 }
                 _ => {}

@@ -114,7 +114,9 @@ impl ReviewScope {
             if !crate::opencode_trust::repo_is_trusted(&self.root) {
                 return Ok(false);
             }
-            if crate::opencode_trust::agent_trust(&self.root, ROLE, self.agent.as_deref(), false)? {
+            if crate::opencode_trust::AgentScope::at_root(&self.root, ROLE, self.agent.as_deref())?
+                .trusted()
+            {
                 return Ok(true);
             }
         } else if configured == HarnessKind::Codex
@@ -194,7 +196,7 @@ pub(super) fn review_restriction(
 }
 
 impl TuiApp {
-    pub(super) fn review_cwd(&self) -> Result<Utf8PathBuf> {
+    pub(super) fn chat_launch_cwd(&self) -> Result<Utf8PathBuf> {
         match self.focused_chat() {
             Some(chat) => Ok(chat.cwd.clone()),
             None => codex_session_launch_dir(&self.target_input, &self.base_dir),

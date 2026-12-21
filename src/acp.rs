@@ -498,6 +498,9 @@ pub(crate) trait Host {
     fn verified_full_review(&self) -> Result<bool> {
         Ok(false)
     }
+    fn opencode_scope(&self) -> Option<&str> {
+        None
+    }
     fn trust_root(&self) -> Option<Utf8PathBuf> {
         None
     }
@@ -587,6 +590,7 @@ struct OwnedProcess {
 }
 
 struct Connection<W = ChildStdin, R = ChildStdout> {
+    writable_scope: Option<String>,
     provider: Provider,
     process: Option<OwnedProcess>,
     input: W,
@@ -776,26 +780,61 @@ pub(crate) fn command_args(read_only: bool, options: &HarnessOptions) -> Vec<&'s
     )
 }
 
+fn writable_opencode_scope(turn: &Turn<'_>, host: &impl Host) -> Result<(Utf8PathBuf, String)> {
+    let target = host.trust_root().context("No trusted repository")?;
+    if let Some(role) = host.role() {
+        let scope = crate::opencode_trust::AgentScope::load(
+            &target,
+            role,
+            turn.options.opencode_agent.as_deref(),
+        )?;
+        if turn.options.full_access_requested() {
+            scope.require_full_access()?;
+        }
+        let id = scope.launch_id();
+        ensure!(
+            host.opencode_scope().is_none_or(|expected| expected == id),
+            "OpenCode repository, profile or agent changed. Retry submission."
+        );
+        Ok((scope.root, id))
+    } else {
+        ensure!(
+            !turn.options.full_access_requested(),
+            "Full Access requires a mapped role"
+        );
+        let root = crate::git::GitRepo::verified_state_root(&target)?;
+        ensure!(
+            crate::opencode_trust::repo_is_trusted(&root),
+            "OpenCode writable execution requires repository trust"
+        );
+        Ok((root.clone(), root.into_string()))
+    }
+}
+
+impl<W, R> Connection<W, R> {
+    fn recheck_writable_scope(&self, turn: &Turn<'_>, host: &impl Host) -> Result<()> {
+        if let Some(expected) = &self.writable_scope {
+            ensure!(
+                writable_opencode_scope(turn, host)?.1 == *expected,
+                "OpenCode repository, profile or agent changed. Retry submission."
+            );
+        }
+        Ok(())
+    }
+}
+
 impl Connection {
     fn spawn(turn: &Turn<'_>, host: &impl Host) -> Result<Self> {
         let provider = host.provider();
         let review = host.verified_full_review()?;
-        let spec = provider::launch_spec(provider, turn, host.trust_root().as_deref(), review)?;
-        if provider == Provider::OpenCode
-            && !review
-            && !turn.read_only
-            && turn.options.full_access_requested()
-        {
-            ensure!(
-                crate::opencode_trust::agent_trust(
-                    &host.trust_root().context("No trusted repository")?,
-                    host.role().context("Full Access requires a mapped role")?,
-                    turn.options.opencode_agent.as_deref(),
-                    false
-                )?,
-                "OpenCode Full Access is not trusted for this role and agent"
-            );
+        let mut root = host.trust_root();
+        let mut writable_scope = None;
+        if provider == Provider::OpenCode && !review && !turn.read_only {
+            let (resolved, scope) = writable_opencode_scope(turn, host)?;
+            root = Some(resolved);
+            writable_scope = Some(scope);
         }
+        let spec = provider::launch_spec(provider, turn, root.as_deref(), review)?;
         let mut command =
             crate::commands::background_harness_command(provider.harness_kind(), &spec.executable);
         command.args(&spec.args);
@@ -821,6 +860,7 @@ impl Connection {
         let input = child.stdin.take().context("opening ACP stdin")?;
         let lines = BufReader::new(child.stdout.take().context("opening ACP stdout")?).lines();
         Ok(Self {
+            writable_scope,
             provider,
             process: Some(OwnedProcess { child, tree, label }),
             input,
@@ -857,6 +897,7 @@ impl Connection {
         let input = child.stdin.take().context("opening ACP stdin")?;
         let lines = BufReader::new(child.stdout.take().context("opening ACP stdout")?).lines();
         Ok(Self {
+            writable_scope: None,
             provider,
             process: Some(OwnedProcess { child, tree, label }),
             input,
@@ -2038,7 +2079,13 @@ async fn run_prompt<W: tokio::io::AsyncWrite + Unpin, R: tokio::io::AsyncRead + 
         ))?;
     }
     host.before_prompt(&session).await?;
-    invalidate_balance(&turn, host, &mut session)?;
+    if let Err(error) = invalidate_balance(&turn, host, &mut session)
+        .and_then(|()| client.recheck_writable_scope(&turn, host))
+    {
+        // A queued correction may already have been marked dispatched by before_prompt.
+        host.primary_response(Delivery::NotSent).await?;
+        return Err(error);
+    }
     let id = client
         .start(
             "session/prompt",
@@ -2228,7 +2275,18 @@ async fn run_prompt<W: tokio::io::AsyncWrite + Unpin, R: tokio::io::AsyncRead + 
                 check_ask_consent(&turn, host)?;
                 invalidate_balance(&turn, host, &mut session)?;
                 if let Some(id) = submission {
+                    if let Err(error) = client.recheck_writable_scope(&turn, host) {
+                        host.delivery(id, Delivery::NotSent).await?;
+                        return Err(error);
+                    }
                     host.delivery(id, Delivery::Dispatched).await?;
+                }
+                // Saving dispatch can yield while trust changes. No ACP write has happened yet.
+                if let Err(error) = client.recheck_writable_scope(&turn, host) {
+                    if let Some(id) = submission {
+                        host.delivery(id, Delivery::NotSent).await?;
+                    }
+                    return Err(error);
                 }
                 if kind == PromptKind::Steer && provider == Provider::OpenCode {
                     let Some(submission) = submission else {

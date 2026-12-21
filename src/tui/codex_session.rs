@@ -5998,6 +5998,7 @@ mod tests {
 
     fn test_codex_launch_options(prompt: &str) -> InteractiveLaunchOptions {
         InteractiveLaunchOptions {
+            opencode_scope: None,
             agent_selection: None,
             provider_command: false,
             text_files: vec![],

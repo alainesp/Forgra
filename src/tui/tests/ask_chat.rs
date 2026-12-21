@@ -659,6 +659,9 @@ async fn ask_plan_handoffs_preserve_origin_and_open_only_one_destination() {
                 .unwrap();
             }
             if choice != 4 {
+                if harness == InteractiveHarness::OpenCode {
+                    crate::opencode_trust::trust_opencode_repository_only(&root).unwrap();
+                }
                 app.captured_chat_launches = Some(Vec::new());
                 press(&mut app, KeyCode::Down);
                 if choice == 1 {
@@ -743,7 +746,6 @@ async fn ask_plan_handoffs_preserve_origin_and_open_only_one_destination() {
                     press(&mut app, KeyCode::Enter);
                     assert_eq!(app.captured_chat_launches.take().unwrap().len(), 1);
                     assert!(app.error_message.take().unwrap().contains("Ask provider"));
-                    crate::opencode_trust::trust_opencode_repository_only(&root).unwrap();
                     app.codex_session_tab_mut_by_id(destination)
                         .unwrap()
                         .harness = harness;

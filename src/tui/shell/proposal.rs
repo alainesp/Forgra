@@ -606,7 +606,7 @@ impl TuiApp {
             .take()
             .expect("pending plan choice");
         let foreground = self.plan_visible() && self.focused_plan_origin() == Some(pending.origin);
-        self.perform_plan_choice(pending.origin, pending.choice, foreground, app_tx)?;
+        self.perform_plan_choice(pending.origin, pending.choice, foreground, None, app_tx)?;
         Ok(true)
     }
 
@@ -677,14 +677,15 @@ impl TuiApp {
         let Some(origin) = self.focused_plan_origin() else {
             return Ok(());
         };
-        self.perform_plan_choice(origin, choice, true, tx)
+        self.perform_plan_choice(origin, choice, true, None, tx)
     }
 
-    fn perform_plan_choice(
+    pub(in crate::tui) fn perform_plan_choice(
         &mut self,
         origin: PlanOrigin,
         choice: PlanChoice,
         foreground: bool,
+        confirmation: Option<(&crate::opencode_trust::AgentScope, ApprovalPolicy)>,
         tx: &mpsc::UnboundedSender<TuiMessage>,
     ) -> Result<()> {
         let Some(snapshot) = self.resolve_plan_origin(origin) else {
@@ -697,10 +698,15 @@ impl TuiApp {
         if !row.enabled {
             return Ok(());
         }
+        let implementation = PlanImplementation {
+            origin,
+            choice,
+            confirmation,
+        };
         if snapshot.missing > 0 {
             match choice {
                 PlanChoice::ContinueWithoutAttachments => {
-                    self.start_ask_implementation(origin, true, true, foreground, tx);
+                    self.start_ask_implementation(implementation, foreground, tx);
                 }
                 PlanChoice::CancelWarning => {
                     if foreground {
@@ -722,20 +728,9 @@ impl TuiApp {
                     return Ok(());
                 }
                 if snapshot.ask.is_some() {
-                    self.start_ask_implementation(
-                        origin,
-                        choice == PlanChoice::ImplementCurrent,
-                        false,
-                        foreground,
-                        tx,
-                    );
+                    self.start_ask_implementation(implementation, foreground, tx);
                 } else {
-                    self.start_standalone_implementation(
-                        origin,
-                        choice == PlanChoice::ImplementClear,
-                        foreground,
-                        tx,
-                    )?;
+                    self.start_standalone_implementation(implementation, foreground, tx)?;
                 }
             }
             PlanChoice::AddDetails => {
@@ -891,12 +886,13 @@ impl TuiApp {
 
     fn start_ask_implementation(
         &mut self,
-        origin: PlanOrigin,
-        include_context: bool,
-        confirmed: bool,
+        plan: PlanImplementation<'_>,
         foreground: bool,
         tx: &mpsc::UnboundedSender<TuiMessage>,
     ) {
+        let origin = plan.origin;
+        let include_context = plan.choice != PlanChoice::ImplementClear;
+        let confirmed = plan.choice == PlanChoice::ContinueWithoutAttachments;
         if !self.ensure_workspace_owner("implement plan") {
             return;
         }
@@ -1017,7 +1013,13 @@ impl TuiApp {
         composer.set_prompt(display.clone());
         composer.image_attachments = context.images;
         composer.text_files = context.files;
-        let options = match self.build_plan_implementation_options(&composer, &display, &prompt) {
+        let options = match self.build_plan_implementation_options(
+            plan,
+            &cwd,
+            &mut composer,
+            &display,
+            &prompt,
+        ) {
             Ok(Some(options)) => options,
             Ok(None) => return,
             Err(error) => {
@@ -1060,11 +1062,12 @@ impl TuiApp {
 
     fn start_standalone_implementation(
         &mut self,
-        origin: PlanOrigin,
-        clear: bool,
+        plan: PlanImplementation<'_>,
         foreground: bool,
         tx: &mpsc::UnboundedSender<TuiMessage>,
     ) -> Result<()> {
+        let origin = plan.origin;
+        let clear = plan.choice == PlanChoice::ImplementClear;
         let Some(snapshot) = self.resolve_plan_origin(origin) else {
             return Ok(());
         };
@@ -1099,6 +1102,7 @@ impl TuiApp {
                 .map_or_else(|| snapshot.text.clone(), |plan| plan.text);
             let prompt = if clear {
                 self.clear_chat_in_place();
+                self.composer.chat_approval = origin_composer.chat_approval;
                 format!("Implement the following plan\n\n{}", text)
             } else {
                 if harness == InteractiveHarness::Antigravity {
@@ -1121,6 +1125,7 @@ impl TuiApp {
             return Ok(());
         }
         if !clear {
+            let cwd = tab.cwd.clone();
             if harness == InteractiveHarness::Antigravity
                 && let Some(tab) = self.codex_session_tab_mut_by_id(origin.tab_id)
             {
@@ -1132,8 +1137,13 @@ impl TuiApp {
             *composer.active_target_config_mut() = target;
             let prompt = "Implement the plan you just proposed.".to_owned();
             composer.set_prompt(prompt.clone());
-            let options = match self.build_plan_implementation_options(&composer, &prompt, &prompt)
-            {
+            let options = match self.build_plan_implementation_options(
+                plan,
+                &cwd,
+                &mut composer,
+                &prompt,
+                &prompt,
+            ) {
                 Ok(Some(options)) => options,
                 Ok(None) => return Ok(()),
                 Err(error) => {
@@ -1206,11 +1216,14 @@ impl TuiApp {
             fresh.focus = origin_composer.focus;
         }
         fresh.interactive_preset = InteractivePreset::Default;
+        fresh.chat_approval = origin_composer.chat_approval;
         fresh.implementation_target = Some((harness, target.clone()));
         *fresh.active_target_config_mut() = target;
         let prompt = format!("Implement the following plan\n\n{}", snapshot.text);
         fresh.set_prompt(prompt.clone());
-        let options = match self.build_plan_implementation_options(&fresh, &prompt, &prompt) {
+        let options = match self
+            .build_plan_implementation_options(plan, &cwd, &mut fresh, &prompt, &prompt)
+        {
             Ok(Some(options)) => options,
             Ok(None) => return Ok(()),
             Err(error) => {

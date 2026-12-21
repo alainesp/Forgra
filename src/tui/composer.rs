@@ -1088,9 +1088,17 @@ enum ComposerWorkflowTitleMenuAction {
     ToggleDeliveryPullRequest,
 }
 
+pub(super) struct PlanImplementation<'a> {
+    pub origin: PlanOrigin,
+    pub choice: PlanChoice,
+    pub confirmation: Option<(&'a crate::opencode_trust::AgentScope, ApprovalPolicy)>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct InteractiveLaunchOptions {
+    #[serde(skip)]
+    pub(super) opencode_scope: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(super) agent_selection: Option<AgentSelection>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -8595,6 +8603,7 @@ impl TuiApp {
         rest: &str,
         app_tx: &mpsc::UnboundedSender<TuiMessage>,
         intent: SubmissionIntent,
+        opencode_scope: Option<String>,
     ) -> Result<()> {
         let Some(session) = self.focused_chat() else {
             return Ok(());
@@ -8629,6 +8638,7 @@ impl TuiApp {
             return Ok(());
         }
         let mut options = InteractiveLaunchOptions {
+            opencode_scope,
             agent_selection: (harness == InteractiveHarness::OpenCode)
                 .then(|| self.composer.active_target_config().agent_selection),
             provider_command: false,
@@ -8654,7 +8664,13 @@ impl TuiApp {
             options.harness_options.model = effective.model;
             options.harness_options.effort = effective.effort;
         }
+        let check_trust = harness == InteractiveHarness::OpenCode
+            && preset == InteractivePreset::Default
+            && session.ask.is_none();
         if compact {
+            if check_trust && !self.check_opencode_chat(&mut options, rest, intent) {
+                return Ok(());
+            }
             self.error_message = None;
             if self.submit_focused_codex_session_turn(options, app_tx)
                 && self.error_message.is_none()
@@ -8665,7 +8681,8 @@ impl TuiApp {
             return Ok(());
         }
         let mut recovery = self.composer.snapshot_input(0);
-        if intent == SubmissionIntent::Replay {
+        let replay = intent == SubmissionIntent::Replay;
+        if replay {
             let saved = self
                 .interactive_sessions
                 .iter()
@@ -8763,17 +8780,21 @@ impl TuiApp {
             if options.review.is_some() && !self.prepare_review(harness, &mut options, &intent) {
                 return Ok(());
             }
-        } else {
-            if !self.validate_composer_image_input(
-                harness.harness_kind(),
-                options.harness_options.model.as_deref(),
-            ) {
-                return Ok(());
-            }
-            if !self.prepare_attachments(harness, &mut options)? {
-                return Ok(());
-            }
-        };
+        } else if !self.validate_composer_image_input(
+            harness.harness_kind(),
+            options.harness_options.model.as_deref(),
+        ) {
+            return Ok(());
+        }
+        if check_trust
+            && options.review.is_none()
+            && !self.check_opencode_chat(&mut options, rest, intent)
+        {
+            return Ok(());
+        }
+        if !replay && !self.prepare_attachments(harness, &mut options)? {
+            return Ok(());
+        }
         self.error_message = None;
         options
             .display_prompt
@@ -8873,7 +8894,7 @@ impl TuiApp {
                 .effective_composer_target_config(harness, options.preset)
                 .effort;
         }
-        let cwd = self.review_cwd()?;
+        let cwd = self.chat_launch_cwd()?;
         let repo = crate::git::GitRepo::discover(&cwd)?;
         let config = crate::harness_config::load_validated_forgra_config(
             repo.as_ref().map_or(&cwd, |r| &r.root),
@@ -8898,12 +8919,65 @@ impl TuiApp {
         Ok(None)
     }
 
+    fn check_opencode_chat(
+        &mut self,
+        options: &mut InteractiveLaunchOptions,
+        prompt: &str,
+        intent: SubmissionIntent,
+    ) -> bool {
+        let scope = self.chat_launch_cwd().and_then(|cwd| {
+            crate::opencode_trust::AgentScope::load(
+                &cwd,
+                interactive_preset_role(InteractivePreset::Default),
+                options.harness_options.opencode_agent.as_deref(),
+            )
+        });
+        match scope {
+            Err(error) => self.error_message = Some(format!("{error:#}")),
+            Ok(scope)
+                if options
+                    .opencode_scope
+                    .as_ref()
+                    .is_some_and(|id| *id != scope.launch_id()) =>
+            {
+                self.error_message =
+                    Some("OpenCode repository, profile or agent changed. Retry submission.".into());
+            }
+            Ok(scope) if options.harness_options.full_access_requested() && !scope.trusted() => {
+                self.opencode_view = Some(opencode::View::trust(
+                    scope,
+                    opencode::TrustAction::Chat {
+                        skill: options.skill.clone(),
+                        prompt: prompt.into(),
+                        intent,
+                    },
+                ));
+            }
+            Ok(scope) => {
+                options.opencode_scope = Some(scope.launch_id());
+                return true;
+            }
+        }
+        false
+    }
+
     pub(super) fn submit_interactive_launch(
         &mut self,
         skill: Option<String>,
         raw_prompt: &str,
         app_tx: &mpsc::UnboundedSender<TuiMessage>,
         intent: SubmissionIntent,
+    ) -> Result<()> {
+        self.submit_scoped_launch(skill, raw_prompt, app_tx, intent, None)
+    }
+
+    pub(super) fn submit_scoped_launch(
+        &mut self,
+        skill: Option<String>,
+        raw_prompt: &str,
+        app_tx: &mpsc::UnboundedSender<TuiMessage>,
+        intent: SubmissionIntent,
+        opencode_scope: Option<String>,
     ) -> Result<()> {
         let chat = self.focused_chat();
         let clear_for_review = matches!(intent, SubmissionIntent::Review(_))
@@ -8923,7 +8997,7 @@ impl TuiApp {
             intent,
             SubmissionIntent::Replay | SubmissionIntent::Replacement | SubmissionIntent::Compact
         ) {
-            return self.submit_session_command(raw_prompt, app_tx, intent);
+            return self.submit_session_command(raw_prompt, app_tx, intent, opencode_scope);
         }
         let selected_harness = self.composer.interactive_harness;
         let preset = self.composer.interactive_preset.persistent();
@@ -8936,6 +9010,7 @@ impl TuiApp {
             self.error_message = Some("Switch back to the Ask provider to send this draft".into());
             return Ok(());
         }
+        let original_prompt = raw_prompt;
         let raw_prompt = match &self.composer.ask_implementation {
             Some((display, full))
                 if chat.is_some_and(|t| t.is_draft)
@@ -8992,31 +9067,6 @@ impl TuiApp {
                     && intent == SubmissionIntent::Automatic
                     && !prompt.trim_start().starts_with('/')
             });
-        if selected_harness == InteractiveHarness::OpenCode
-            && preset == InteractivePreset::Default
-            && active_review.is_none()
-            && !matches!(intent, SubmissionIntent::Review(_))
-            && harness_options.full_access_requested()
-            && self.focused_ask().is_none()
-        {
-            let role = interactive_preset_role(preset);
-            if !crate::opencode_trust::agent_trust(
-                &self.state_dir,
-                role,
-                harness_options.opencode_agent.as_deref(),
-                false,
-            )? {
-                self.opencode_view = Some(opencode::View::trust(
-                    self,
-                    role,
-                    harness_options.opencode_agent.clone(),
-                    skill,
-                    raw_prompt,
-                    intent,
-                ));
-                return Ok(());
-            }
-        }
         let image_model = if selected_harness.is_acp() {
             let effective = self.effective_composer_target_config(selected_harness, preset);
             if clear_for_review && self.focused_acp_settings().is_some() {
@@ -9030,6 +9080,7 @@ impl TuiApp {
             harness_options.model.clone()
         };
         let mut options = InteractiveLaunchOptions {
+            opencode_scope,
             agent_selection: (selected_harness == InteractiveHarness::OpenCode)
                 .then(|| self.composer.active_target_config().agent_selection),
             provider_command: intent == SubmissionIntent::ProviderCommand,
@@ -9057,6 +9108,14 @@ impl TuiApp {
         } else if let Some(active) = active_review {
             options.preset = active.preset;
             options.harness_options = active.harness_options.clone();
+        }
+        if selected_harness == InteractiveHarness::OpenCode
+            && options.preset == InteractivePreset::Default
+            && options.review.is_none()
+            && self.focused_ask().is_none()
+            && !self.check_opencode_chat(&mut options, original_prompt, intent.clone())
+        {
+            return Ok(());
         }
         let active_images = intent == SubmissionIntent::Automatic
             && !self.composer.image_attachments.is_empty()
@@ -9256,7 +9315,9 @@ impl TuiApp {
 
     pub(super) fn build_plan_implementation_options(
         &mut self,
-        composer: &ComposerState,
+        plan: PlanImplementation<'_>,
+        cwd: &Utf8Path,
+        composer: &mut ComposerState,
         display: &str,
         raw_prompt: &str,
     ) -> Result<Option<InteractiveLaunchOptions>> {
@@ -9273,23 +9334,40 @@ impl TuiApp {
         {
             return Ok(None);
         }
-        let harness_options =
+        let mut harness_options =
             self.interactive_harness_options_with(composer, harness, preset, None);
-        if harness == InteractiveHarness::OpenCode
-            && preset == InteractivePreset::Default
-            && harness_options.full_access_requested()
-        {
-            let role = interactive_preset_role(preset);
-            if !crate::opencode_trust::agent_trust(
-                &self.state_dir,
-                role,
+        let mut opencode_scope = None;
+        let writable =
+            harness == InteractiveHarness::OpenCode && preset == InteractivePreset::Default;
+        anyhow::ensure!(
+            plan.confirmation.is_none() || (writable && harness_options.full_access_requested()),
+            "OpenCode plan settings changed. Retry implementation."
+        );
+        if writable {
+            let scope = crate::opencode_trust::AgentScope::load(
+                cwd,
+                interactive_preset_role(preset),
                 harness_options.opencode_agent.as_deref(),
-                false,
-            )? {
-                self.error_message =
-                    Some("OpenCode Full Access requires repository trust before sending".into());
+            )?;
+            if let Some((expected, approval)) = plan.confirmation {
+                anyhow::ensure!(
+                    &scope == expected,
+                    "OpenCode repository, profile or agent changed. Retry implementation."
+                );
+                if approval == ApprovalPolicy::FullAccess {
+                    scope.grant(cwd)?;
+                } else {
+                    composer.chat_approval = Some(ApprovalPolicy::AskUser);
+                    harness_options.approval_policy = composer.chat_approval;
+                }
+            } else if harness_options.full_access_requested() && !scope.trusted() {
+                self.opencode_view = Some(opencode::View::trust(
+                    scope,
+                    opencode::TrustAction::BackgroundPlan(plan.origin, plan.choice),
+                ));
                 return Ok(None);
             }
+            opencode_scope = Some(scope.launch_id());
         }
         let image_model = if harness.is_acp() {
             self.effective_composer_target_config_with(composer, harness, preset, false, None)
@@ -9306,6 +9384,7 @@ impl TuiApp {
             return Ok(None);
         }
         let mut options = InteractiveLaunchOptions {
+            opencode_scope,
             agent_selection: (harness == InteractiveHarness::OpenCode)
                 .then(|| composer.active_target_config().agent_selection),
             provider_command: false,
@@ -9768,9 +9847,13 @@ impl TuiApp {
             .map(|(config, _trust)| config)
             .unwrap_or(config);
         let config =
-            crate::opencode_trust::gate_repo_opencode_config(&self.state_dir, config.clone())
-                .map(|(config, _trust)| config)
-                .unwrap_or(config);
+            if harness == InteractiveHarness::OpenCode && preset == InteractivePreset::Default {
+                config
+            } else {
+                crate::opencode_trust::gate_repo_opencode_config(&self.state_dir, config.clone())
+                    .map(|(config, _trust)| config)
+                    .unwrap_or(config)
+            };
         let mut options = self
             .composer_launch_target_config_for(composer, harness, preset, &config)
             .harness_options();

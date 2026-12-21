@@ -60,6 +60,9 @@ impl Host for ChatHost<'_> {
             self.context.options,
         )
     }
+    fn opencode_scope(&self) -> Option<&str> {
+        self.context.options.opencode_scope.as_deref()
+    }
     fn trust_root(&self) -> Option<Utf8PathBuf> {
         Some(self.context.base_dir.to_path_buf())
     }
@@ -109,7 +112,7 @@ impl Host for ChatHost<'_> {
         if let Some(id) = self.fallback.take() {
             let outcome = match status {
                 Delivery::Accepted => Delivery::Queued,
-                Delivery::Queued => Delivery::NotSent,
+                Delivery::Queued | Delivery::NotSent => Delivery::NotSent,
                 _ => Delivery::Unconfirmed,
             };
             self.context.delivery(id, outcome).await?;

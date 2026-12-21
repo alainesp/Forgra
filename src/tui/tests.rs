@@ -56735,7 +56735,7 @@ fn chat_model_codex_defaults_cancellation_and_custom_values() {
 fn chat_modes_drafts_and_queued_turns_keep_their_own_mode() {
     for harness in InteractiveHarness::all() {
         for preset in InteractivePreset::all() {
-            let (_temp, root) = temp_root();
+            let (_temp, root) = writable_chat_root(harness);
             let (mut app, tx, logs) = test_app_with_channels(root.clone());
             app.captured_chat_launches = Some(Vec::new());
             app.cached_skill_names = vec!["plan".into(), "my-skill".into()];
@@ -57097,7 +57097,7 @@ fn live_chat_status_click_and_repaint() {
 fn chat_header_context_follows_live_status_and_right_aligned_mode() {
     for harness in InteractiveHarness::all() {
         for preset in InteractivePreset::all() {
-            let (_temp, root) = temp_root();
+            let (_temp, root) = writable_chat_root(harness);
             let (mut app, tx, logs) = test_app_with_channels(root);
             app.captured_chat_launches = Some(Vec::new());
             app.open_chat_draft(harness, preset, 0);
@@ -58367,7 +58367,7 @@ fn chat_draft_burst_guard() {
 fn chat_draft_first_send_and_queued_followup() {
     for harness in InteractiveHarness::all() {
         for image_only in [false, true] {
-            let (_temp, root) = temp_root();
+            let (_temp, root) = writable_chat_root(harness);
             let (mut app, tx, logs) = test_app_with_channels(root.clone());
             app.captured_chat_launches = Some(Vec::new());
             app.cached_skill_names = vec!["grill-me".into()];
@@ -59026,7 +59026,7 @@ fn chat_draft_fresh_rechecks_image_support() {
 
 #[test]
 fn chat_draft_fresh_attachment_recovery() {
-    let (_temp, root) = temp_root();
+    let (_temp, root) = writable_chat_root(InteractiveHarness::OpenCode);
     let (mut app, tx, logs) = test_app_with_channels(root);
     app.captured_chat_launches = Some(Vec::new());
     app.open_chat_draft(
@@ -66439,6 +66439,7 @@ fn composer_model_popover_accepts_modifier_bearing_printable_chars() {
 fn codex_session_start_params_default_to_implement_effort() {
     let (_temp, root) = temp_root();
     let options = InteractiveLaunchOptions {
+        opencode_scope: None,
         agent_selection: None,
         provider_command: false,
         text_files: vec![],
@@ -66485,6 +66486,7 @@ fn codex_session_service_tier_params_override_global_defaults() {
         (Some(CodexServiceTierOverride::Fast), Some(json!("fast"))),
     ] {
         let options = InteractiveLaunchOptions {
+            opencode_scope: None,
             agent_selection: None,
             provider_command: false,
             text_files: vec![],
@@ -66515,6 +66517,7 @@ fn codex_session_service_tier_params_override_global_defaults() {
 fn codex_session_start_params_infer_plan_and_preserve_explicit_effort() {
     let (_temp, root) = temp_root();
     let plan = InteractiveLaunchOptions {
+        opencode_scope: None,
         agent_selection: None,
         provider_command: false,
         text_files: vec![],
@@ -66531,6 +66534,7 @@ fn codex_session_start_params_infer_plan_and_preserve_explicit_effort() {
         image_attachments: Vec::new(),
     };
     let review = InteractiveLaunchOptions {
+        opencode_scope: None,
         agent_selection: None,
         provider_command: false,
         text_files: vec![],
@@ -66573,6 +66577,7 @@ fn codex_session_turn_input_includes_local_images_after_text() {
     let (_temp, root) = temp_root();
     let image_path = root.join("attachments/image-01.png");
     let options = InteractiveLaunchOptions {
+        opencode_scope: None,
         agent_selection: None,
         provider_command: false,
         text_files: vec![],
@@ -66740,6 +66745,7 @@ fn interactive_composer_plan_and_review_presets_use_read_only_intent() {
     let (plan, _) = catalog_interactive_launch_options(
         &root,
         InteractiveLaunchOptions {
+            opencode_scope: None,
             agent_selection: None,
             provider_command: false,
             text_files: vec![],
@@ -66767,6 +66773,7 @@ fn interactive_composer_plan_and_review_presets_use_read_only_intent() {
     let (review, _) = catalog_interactive_launch_options(
         &root,
         InteractiveLaunchOptions {
+            opencode_scope: None,
             agent_selection: None,
             provider_command: false,
             text_files: vec![],
@@ -66890,6 +66897,7 @@ fn removed_harness_settings_block_tui_launch_until_manually_corrected() {
         assert!(app.error_message.take().unwrap().contains(setting));
         assert!(load_recent_tasks(&root).unwrap().is_empty());
         let options = InteractiveLaunchOptions {
+            opencode_scope: None,
             agent_selection: None,
             provider_command: false,
             text_files: vec![],
@@ -73770,7 +73778,7 @@ fn steering_resolution_failure_persists_recoverable_input() {
 #[test]
 fn steering_survives_stop_and_picker_protects_draft() {
     for harness in InteractiveHarness::all() {
-        let (_temp, root) = temp_root();
+        let (_temp, root) = writable_chat_root(harness);
         let (mut app, tx, logs) = test_app_with_channels(root);
         app.captured_chat_launches = Some(Vec::new());
         app.open_chat_draft(harness, InteractivePreset::Review, 0);
@@ -78928,6 +78936,7 @@ fn codex_session_stub(title: &str) -> CodexSessionTab {
 
 fn codex_launch_options(prompt: &str) -> InteractiveLaunchOptions {
     InteractiveLaunchOptions {
+        opencode_scope: None,
         agent_selection: None,
         provider_command: false,
         text_files: vec![],
@@ -83565,6 +83574,7 @@ fn live_antigravity_native_chat_lifecycle() {
     let (tx, mut rx) = mpsc::unbounded_channel();
     app.composer.interactive_harness = InteractiveHarness::Antigravity;
     let options = |prompt: &str| InteractiveLaunchOptions {
+        opencode_scope: None,
         agent_selection: None,
         provider_command: false,
         text_files: vec![],
@@ -83787,6 +83797,14 @@ pub(super) fn temp_git_root() -> (TempDir, Utf8PathBuf) {
         temp
     });
     copy_git_template(Utf8Path::from_path(template.path()).expect("TUI git template path is UTF-8"))
+}
+
+fn writable_chat_root(harness: InteractiveHarness) -> (TempDir, Utf8PathBuf) {
+    let (temp, root) = temp_git_root();
+    if harness == InteractiveHarness::OpenCode {
+        crate::opencode_trust::trust_opencode_repository_only(&root).unwrap();
+    }
+    (temp, root)
 }
 
 fn current_git_branch(root: &Utf8Path) -> String {
@@ -84356,7 +84374,7 @@ fn review_detaches_only_on_submission_and_keeps_the_original_queue() {
 #[test]
 fn review_during_startup_recovers_both_inputs_independently() {
     for harness in InteractiveHarness::all() {
-        let (_tmp, root) = temp_root();
+        let (_tmp, root) = writable_chat_root(harness);
         let (mut app, tx, logs) = test_app_with_channels(root);
         app.captured_chat_launches = Some(vec![]);
         app.cached_skill_names = vec!["inspect".into()];
@@ -84702,7 +84720,7 @@ async fn review_clean_draft_stays_unsent() {
 #[test]
 fn review_once_then_fix_in_same_chat() {
     for harness in InteractiveHarness::all() {
-        let (_tmp, root) = temp_git_root();
+        let (_tmp, root) = writable_chat_root(harness);
         let (mut app, tx, logs) = test_app_with_channels(root.clone());
         app.captured_chat_launches = Some(vec![]);
         app.open_chat_draft(harness, InteractivePreset::Plan, 0);
@@ -84887,7 +84905,7 @@ async fn review_picker_mouse_and_filter_are_disk_free() {
 #[tokio::test]
 async fn review_git_targets_clear_on_final_selection_and_restore_command_on_failure() {
     for harness in InteractiveHarness::all() {
-        let (_tmp, root) = temp_git_root();
+        let (_tmp, root) = writable_chat_root(harness);
         let branch = format!("refs/heads/{}", current_git_branch(&root));
         let head = crate::git::run_git_at(&root, ["rev-parse", "HEAD"]).unwrap();
         let mut app = test_app(root);
@@ -85337,7 +85355,7 @@ fn interactive_proposal_dialog_and_dispatch() {
             (false, Some(false)),
             (false, Some(true)),
         ] {
-            let (_tmp, root) = temp_git_root();
+            let (_tmp, root) = writable_chat_root(harness);
             let (mut app, tx, logs) = test_app_with_channels(root);
             app.captured_chat_launches = Some(vec![]);
             app.open_chat_draft(harness, InteractivePreset::Plan, 0);
@@ -87097,13 +87115,25 @@ fn open_test_standalone_plan(
     mpsc::UnboundedSender<crate::task_runner::TaskEvent>,
     u64,
 ) {
+    open_test_plan_for(root, InteractiveHarness::Codex)
+}
+
+fn open_test_plan_for(
+    root: Utf8PathBuf,
+    harness: InteractiveHarness,
+) -> (
+    TuiApp,
+    mpsc::UnboundedSender<TuiMessage>,
+    mpsc::UnboundedSender<crate::task_runner::TaskEvent>,
+    u64,
+) {
     let (mut app, tx, logs) = test_app_with_channels(root.clone());
     app.captured_chat_launches = Some(Vec::new());
-    app.open_chat_draft(InteractiveHarness::Codex, InteractivePreset::Plan, 0);
+    app.open_chat_draft(harness, InteractivePreset::Plan, 0);
     let id = app.active_pane_tab_id().unwrap();
     let session_id = app.codex_session_tab_ref_by_id(id).unwrap().session_id;
     let mut record = InteractiveSessionRecord::new(
-        InteractiveHarness::Codex,
+        harness,
         "Plan".into(),
         root,
         None,
@@ -87203,7 +87233,7 @@ fn plan_implementation_markers_persist_for_foreground_and_background_and_restart
     for harness in InteractiveHarness::all() {
         for background in [false, true] {
             for plan_turns in [1, 2] {
-                let (_tmp, root) = temp_git_root();
+                let (_tmp, root) = writable_chat_root(harness);
                 let (mut app, tx, logs, _origin, session_id) =
                     open_test_seeded_plan(root.clone(), harness, plan_turns);
                 if background {
@@ -87276,7 +87306,7 @@ fn plan_implementation_markers_persist_for_foreground_and_background_and_restart
 #[test]
 fn manually_typed_builtin_implementation_prompt_keeps_ordinary_label() {
     for harness in InteractiveHarness::all() {
-        let (_tmp, root) = temp_git_root();
+        let (_tmp, root) = writable_chat_root(harness);
         let (mut app, tx, logs, _origin, session_id) = open_test_seeded_plan(root, harness, 1);
         app.set_chat_preset(InteractivePreset::Default);
         app.focus_pane = FocusPane::Composer;

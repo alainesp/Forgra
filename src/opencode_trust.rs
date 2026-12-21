@@ -242,45 +242,128 @@ pub fn repo_is_trusted(repo_root: &Utf8Path) -> bool {
     launch_trust_for_repo(repo_root).repository
 }
 
-pub(crate) fn agent_trust(
-    root: &Utf8Path,
-    role: HarnessRole,
-    agent: Option<&str>,
-    grant: bool,
-) -> Result<bool> {
-    let path = trust_path_for_repo(root)?;
-    let _lock = lock_trust(&path, "OpenCode")?;
-    let Some(mut record) = read_trust_record(&path)? else {
-        return Ok(false);
-    };
-    let (mut config, warning) = crate::harness_config::load_forgra_config(root);
-    if let Some(warning) = warning {
-        bail!("{warning}")
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct AgentScope {
+    pub root: Utf8PathBuf,
+    pub role: HarnessRole,
+    pub agent: Option<String>,
+    pub name: Option<String>,
+    profile: Option<crate::harness_config::HarnessProfile>,
+    fingerprint: Option<String>,
+    path: Utf8PathBuf,
+    record: OpenCodeTrustRecord,
+}
+
+impl AgentScope {
+    pub fn load(cwd: &Utf8Path, role: HarnessRole, agent: Option<&str>) -> Result<Self> {
+        let root = crate::git::GitRepo::verified_state_root(cwd).with_context(|| {
+            format!(
+                "OpenCode at {cwd}, role {}, agent {}. Select a valid Git working directory",
+                role_id(role),
+                agent.unwrap_or("Provider default")
+            )
+        })?;
+        Self::at_root(&root, role, agent).with_context(|| format!(
+            "OpenCode in {root}, role {}, agent {}. Check Settings or run `forgra trust opencode` in this repository",
+            role_id(role), agent.unwrap_or("Provider default")
+        ))
     }
-    let Some(name) = config.roles.get(&role).cloned() else {
-        return Ok(false);
-    };
-    let Some(profile) = config.harness_profiles.get_mut(&name) else {
-        return Ok(false);
-    };
-    profile.opencode_agent = agent.map(str::to_owned);
-    let Some((fingerprint, _)) = full_access_profiles(&config).remove(&name) else {
-        return Ok(false);
-    };
-    let key = format!("agent/{}/{fingerprint}", sha256_hex(name.as_bytes()));
-    if record.full_access
-        && [name, key.clone()]
-            .iter()
-            .any(|k| record.full_access_profiles.get(k) == Some(&fingerprint))
-    {
-        return Ok(true);
+
+    pub(crate) fn at_root(root: &Utf8Path, role: HarnessRole, agent: Option<&str>) -> Result<Self> {
+        let path = trust_path(root, HarnessKind::OpenCode)?;
+        let record = read_trust_record(&path)?
+            .context("OpenCode writable execution requires repository trust")?;
+        let mut config = crate::harness_config::load_validated_forgra_config(root)?;
+        let name = config.roles.get(&role).cloned();
+        let profile = name
+            .as_ref()
+            .and_then(|n| config.harness_profiles.get(n))
+            .cloned();
+        let agent = agent.map(str::to_owned);
+        let fingerprint = name.as_ref().and_then(|n| {
+            config
+                .harness_profiles
+                .get_mut(n)?
+                .opencode_agent
+                .clone_from(&agent);
+            full_access_profiles(&config).remove(n).map(|entry| entry.0)
+        });
+        Ok(Self {
+            root: root.to_owned(),
+            role,
+            agent,
+            name,
+            profile,
+            fingerprint,
+            path,
+            record,
+        })
     }
-    if grant {
-        record.full_access = true;
-        record.full_access_profiles.insert(key, fingerprint);
-        write_json(&path, &record)?;
+
+    // Bind a turn to its settings independently of changes to unrelated grants.
+    pub(crate) fn launch_id(&self) -> String {
+        let identity = serde_json::json!([
+            self.root,
+            self.path,
+            self.role,
+            self.name,
+            self.profile,
+            self.agent,
+            self.fingerprint,
+        ]);
+        sha256_hex(identity.to_string().as_bytes())
     }
-    Ok(grant)
+
+    pub fn eligible(&self) -> bool {
+        self.fingerprint.is_some()
+    }
+
+    fn grant_key(&self) -> Option<String> {
+        let name = self.name.as_ref()?;
+        let fingerprint = self.fingerprint.as_ref()?;
+        Some(format!(
+            "agent/{}/{fingerprint}",
+            sha256_hex(name.as_bytes())
+        ))
+    }
+
+    pub fn trusted(&self) -> bool {
+        self.record.full_access
+            && self.eligible()
+            && [self.name.as_deref(), self.grant_key().as_deref()]
+                .into_iter()
+                .flatten()
+                .any(|k| self.record.full_access_profiles.get(k) == self.fingerprint.as_ref())
+    }
+
+    pub fn require_full_access(&self) -> Result<()> {
+        anyhow::ensure!(
+            self.trusted(),
+            "OpenCode Full Access is not trusted in {} for role {}, agent {}. Choose Ask User or configure and trust Full Access in Settings.",
+            self.root,
+            role_id(self.role),
+            self.agent.as_deref().unwrap_or("Provider default")
+        );
+        Ok(())
+    }
+
+    pub fn grant(&self, cwd: &Utf8Path) -> Result<()> {
+        let _lock = lock_trust(&self.path, "OpenCode")?;
+        let mut current = Self::load(cwd, self.role, self.agent.as_deref())?;
+        anyhow::ensure!(
+            current == *self,
+            "OpenCode trust or profile changed. Retry submission."
+        );
+        let key = current
+            .grant_key()
+            .context("No eligible OpenCode Full Access profile")?;
+        let fingerprint = current
+            .fingerprint
+            .context("Missing OpenCode profile fingerprint")?;
+        current.record.full_access = true;
+        current.record.full_access_profiles.insert(key, fingerprint);
+        write_json(&current.path, &current.record)
+    }
 }
 
 pub fn launch_trust_for_repo(repo_root: &Utf8Path) -> OpenCodeLaunchTrust {

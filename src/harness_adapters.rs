@@ -290,8 +290,15 @@ mod tests {
     }
 
     #[cfg(feature = "tui-harness-tests")]
-    pub(crate) fn opencode_acp_shim() -> impl Sized {
-        HarnessCliShim::new(ShimMode::OpenCodeAcp)
+    pub(crate) fn opencode_acp_shim() -> impl Fn() -> Vec<String> {
+        let shim = HarnessCliShim::new(ShimMode::OpenCodeAcp);
+        move || {
+            shim.records()
+                .into_iter()
+                .filter(|record| record.harness == "opencode" && record.args == ["acp"])
+                .map(|record| record.cwd)
+                .collect()
+        }
     }
 
     impl HarnessCliShim {

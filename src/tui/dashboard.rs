@@ -7028,6 +7028,7 @@ mod tests {
         let temp = tempfile::tempdir().unwrap();
         let root = Utf8PathBuf::from_path_buf(temp.path().to_path_buf()).unwrap();
         let launch = |preset| InteractiveLaunchOptions {
+            opencode_scope: None,
             agent_selection: None,
             provider_command: false,
             text_files: vec![],
@@ -7164,6 +7165,7 @@ mod tests {
                 record.completed_at = Some(updated_at);
             }
             let launch = |preset| InteractiveLaunchOptions {
+                opencode_scope: None,
                 agent_selection: None,
                 provider_command: false,
                 text_files: vec![],

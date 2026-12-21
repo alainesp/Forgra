@@ -7,6 +7,7 @@ type Wire = Connection<WriteHalf<DuplexStream>, ReadHalf<DuplexStream>>;
 fn wire(stream: DuplexStream) -> Wire {
     let (read, input) = tokio::io::split(stream);
     Connection {
+        writable_scope: None,
         input,
         lines: BufReader::new(read).lines(),
         process: None,
@@ -26,6 +27,10 @@ fn wires() -> (Wire, Wire) {
 fn test_host() -> (TestHost, mpsc::UnboundedReceiver<(Value, ReplySender)>) {
     let (questions, rx) = mpsc::unbounded_channel();
     let host = TestHost {
+        trust_root: None,
+        scope: None,
+        primary_status: None,
+        revoke_on_dispatch: None,
         review_revoked: Default::default(),
         provider_defaults: false,
         live: None,
@@ -75,6 +80,10 @@ fn test_turn<'a>(
 type ReplySender = oneshot::Sender<Value>;
 type DeliveryLog = std::sync::Arc<std::sync::Mutex<Vec<(uuid::Uuid, Delivery)>>>;
 struct TestHost {
+    trust_root: Option<Utf8PathBuf>,
+    scope: Option<String>,
+    primary_status: Option<Delivery>,
+    revoke_on_dispatch: Option<&'static str>,
     review_revoked: std::sync::Arc<std::sync::atomic::AtomicBool>,
     provider_defaults: bool,
     continuation: Option<String>,
@@ -94,6 +103,18 @@ struct TestHost {
     questions: mpsc::UnboundedSender<(Value, ReplySender)>,
 }
 impl Host for TestHost {
+    fn trust_root(&self) -> Option<Utf8PathBuf> {
+        self.trust_root.clone()
+    }
+    fn role(&self) -> Option<crate::workflows::types::HarnessRole> {
+        self.trust_root
+            .as_ref()
+            .map(|_| crate::workflows::types::HarnessRole::ImplementMedium)
+    }
+    fn opencode_scope(&self) -> Option<&str> {
+        self.scope.as_deref()
+    }
+
     fn verified_full_review(&self) -> Result<bool> {
         ensure!(
             !self
@@ -108,9 +129,22 @@ impl Host for TestHost {
         self.provider_defaults
     }
 
+    async fn primary_response(&mut self, status: Delivery) -> Result<()> {
+        self.primary_status = Some(status);
+        Ok(())
+    }
+
     async fn delivery(&mut self, id: uuid::Uuid, state: Delivery) -> Result<()> {
         if let Some(deliveries) = &self.deliveries {
             deliveries.lock().unwrap().push((id, state));
+        }
+        if state == Delivery::Dispatched
+            && let Some(profile) = self.revoke_on_dispatch.take()
+        {
+            crate::opencode_trust::revoke_opencode_profile_trust(
+                self.trust_root.as_ref().unwrap(),
+                profile,
+            )?;
         }
         Ok(())
     }
@@ -331,6 +365,124 @@ async fn agent_progress_resets_on_primary_continuation() {
     assert_eq!(result.unwrap().usage.tokens_read, 10);
     assert_eq!(host.live_tools.len(), 1);
     assert_eq!(host.progress, Default::default());
+}
+
+#[tokio::test]
+async fn writable_opencode_rejects_remapped_queue_and_revocation_during_open() -> Result<()> {
+    let (_temp, root) = crate::test_support::temp_git_repo();
+    let path = crate::harness_config::config_path(&root);
+    std::fs::create_dir_all(path.parent().unwrap())?;
+    let grant = |name: &str| -> Result<()> {
+        let config = r#"{"roles":{"implement_medium":"work"},"harness_profiles":{"work":{"harness":"opencode","approval_policy":"full_access"}}}"#;
+        std::fs::write(&path, config.replace("work", name))?;
+        let settings = crate::harness_config::load_validated_forgra_config(&root)?;
+        crate::opencode_trust::trust_opencode_config(&root, &settings)?;
+        Ok(())
+    };
+    let (mut host, _) = test_host();
+    host.trust_root = Some(root.clone());
+    let env = ProjectCommandEnvironment::default();
+    let opts = HarnessOptions {
+        approval_policy: Some(ApprovalPolicy::FullAccess),
+        ..Default::default()
+    };
+    let turn = Turn {
+        read_only: false,
+        ..test_turn(&root, &env, &opts)
+    };
+    grant("first")?;
+    host.scope = Some(writable_opencode_scope(&turn, &host)?.1);
+    writable_opencode_scope(&turn, &host)?;
+    grant("second")?;
+    let error = writable_opencode_scope(&turn, &host).unwrap_err();
+    assert!(error.to_string().contains("changed"), "{error:#}");
+    host.scope = None;
+    let (mut client, mut server) = wires();
+    client.provider = Provider::OpenCode;
+    client.writable_scope = Some(writable_opencode_scope(&turn, &host)?.1);
+    let script = async {
+        let init = server.read().await.unwrap();
+        server
+            .send(json!({"id":init["id"],"result":{"protocolVersion":1,"agentCapabilities":{}}}))
+            .await
+            .unwrap();
+        let open = server.read().await.unwrap();
+        crate::opencode_trust::revoke_opencode_profile_trust(&root, "second").unwrap();
+        opencode_open_reply(&mut server, &open).await;
+    };
+    let (result, ()) = tokio::join!(
+        run_connected(&mut client, turn, &mut host, Duration::from_secs(3)),
+        script
+    );
+    let error = result.err().unwrap();
+    assert!(error.to_string().contains("not trusted"), "{error:#}");
+    assert_eq!(host.primary_status, Some(Delivery::NotSent));
+    drop(client);
+    assert!(server.read().await.is_err());
+    Ok(())
+}
+
+#[tokio::test]
+async fn writable_opencode_revoked_steering_is_not_sent() -> Result<()> {
+    let (_temp, root) = crate::test_support::temp_git_repo();
+    let path = crate::harness_config::config_path(&root);
+    std::fs::create_dir_all(path.parent().unwrap())?;
+    std::fs::write(
+        path,
+        r#"{"roles":{"implement_medium":"work"},"harness_profiles":{"work":{"harness":"opencode","approval_policy":"full_access"}}}"#,
+    )?;
+    let settings = crate::harness_config::load_validated_forgra_config(&root)?;
+    let env = ProjectCommandEnvironment::default();
+    let opts = HarnessOptions {
+        approval_policy: Some(ApprovalPolicy::FullAccess),
+        ..Default::default()
+    };
+    for during_dispatch in [false, true] {
+        crate::opencode_trust::trust_opencode_config(&root, &settings)?;
+        let (mut host, _) = test_host();
+        host.trust_root = Some(root.clone());
+        host.revoke_on_dispatch = during_dispatch.then_some("work");
+        let deliveries = DeliveryLog::default();
+        host.deliveries = Some(deliveries.clone());
+        let (mut client, mut server) = wires();
+        client.provider = Provider::OpenCode;
+        let (steer, rx) = mpsc::unbounded_channel();
+        let turn = Turn {
+            read_only: false,
+            steer: Some(rx),
+            ..test_turn(&root, &env, &opts)
+        };
+        client.writable_scope = Some(writable_opencode_scope(&turn, &host)?.1);
+        let request = Steer::from("correction");
+        let id = request.id;
+        let script = async {
+            let init = server.read().await.unwrap();
+            server
+                .send(json!({"id":init["id"],"result":{"protocolVersion":1,
+                    "agentCapabilities":{},"_meta":{"steering":{"supported":true}}}}))
+                .await
+                .unwrap();
+            let open = server.read().await.unwrap();
+            opencode_open_reply(&mut server, &open).await;
+            assert_eq!(server.read().await.unwrap()["method"], "session/prompt");
+            if !during_dispatch {
+                crate::opencode_trust::revoke_opencode_profile_trust(&root, "work").unwrap();
+            }
+            steer.send(request).unwrap();
+        };
+        let (result, ()) = tokio::join!(
+            run_connected(&mut client, turn, &mut host, Duration::from_secs(3)),
+            script
+        );
+        let error = result.err().unwrap();
+        assert!(error.to_string().contains("not trusted"), "{error:#}");
+        drop(client);
+        assert!(server.read().await.is_err());
+        let log = deliveries.lock().unwrap();
+        assert_eq!(log.last(), Some(&(id, Delivery::NotSent)));
+        assert_eq!(log.len(), if during_dispatch { 2 } else { 1 });
+    }
+    Ok(())
 }
 
 #[tokio::test]
@@ -4730,14 +4882,18 @@ async fn native_acp_requires_fresh_matching_selection_before_prompt() {
     }
 }
 
-async fn opencode_boot(server: &mut Wire) -> Value {
-    let init = server.read().await.unwrap();
-    server.send(json!({"id":init["id"],"result":{"protocolVersion":1,"agentCapabilities":{"loadSession":true}}})).await.unwrap();
-    let open = server.read().await.unwrap();
+async fn opencode_open_reply(server: &mut Wire, open: &Value) {
     server.send(json!({"id":open["id"],"result":{"sessionId":"s","configOptions":[
         {"category":"mode","id":"mode","currentValue":"build","options":[{"value":"build","name":"Build"}]},
         {"category":"model","id":"model","currentValue":"p/m","options":[{"value":"p/m","name":"Model"}]}
     ]}})).await.unwrap();
+}
+
+async fn opencode_boot(server: &mut Wire) -> Value {
+    let init = server.read().await.unwrap();
+    server.send(json!({"id":init["id"],"result":{"protocolVersion":1,"agentCapabilities":{"loadSession":true}}})).await.unwrap();
+    let open = server.read().await.unwrap();
+    opencode_open_reply(server, &open).await;
     let prompt = server.read().await.unwrap();
     assert_eq!(prompt["method"], "session/prompt");
     prompt

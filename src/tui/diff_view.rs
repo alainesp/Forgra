@@ -4166,7 +4166,7 @@ fn diff_colors(side: DiffSide, palette: ThemePalette) -> (Color, Color) {
         };
         return (
             blend_colors(line, base, 38, 255).unwrap_or(strong),
-            blend_colors(text, base, 77, 255).unwrap_or(strong),
+            blend_colors(text, base, 102, 255).unwrap_or(strong),
         );
     }
     if tint == DiffTint::Light {
@@ -4174,7 +4174,7 @@ fn diff_colors(side: DiffSide, palette: ThemePalette) -> (Color, Color) {
             DiffSide::Left => Color::Rgb(190, 20, 20),
             DiffSide::Right => Color::Rgb(0, 145, 40),
         };
-        return (strong, blend_colors(ink, base, 35, 100).unwrap_or(strong));
+        return (strong, blend_colors(ink, base, 45, 100).unwrap_or(strong));
     }
     (blended_diff_row_background(strong, palette), strong)
 }

@@ -44606,6 +44606,70 @@ fn git_diff_hunk_navigation_advances_through_context_overlap() {
     assert_eq!(tab.cursor, (hunk_count - 1) * 2);
 }
 
+fn diff_word_tint_cases() -> Vec<(ThemePalette, Color, Color, Color, Color)> {
+    use Color::Rgb;
+    let custom_light = parse_tui_config(
+        r##"{"theme":"light","colors":{
+            "composer_bg":"#101010","diff_add_bg":"#005000",
+            "diff_delete_bg":"#500000","diff_modify_bg":"#505000"
+        }}"##,
+    )
+    .unwrap()
+    .theme;
+    let custom_high_contrast = parse_tui_config(
+        r##"{"theme":"high-contrast","colors":{
+            "composer_bg":"#101010","diff_add_bg":"#005000",
+            "diff_delete_bg":"#500000","diff_modify_bg":"#505000"
+        }}"##,
+    )
+    .unwrap()
+    .theme;
+    vec![
+        (
+            ThemePalette::default_theme(),
+            Rgb(48, 27, 26),
+            Rgb(26, 37, 27),
+            Rgb(110, 58, 54),
+            Rgb(48, 81, 49),
+        ),
+        (
+            ThemePalette::dark(),
+            Rgb(45, 24, 23),
+            Rgb(23, 33, 23),
+            Rgb(108, 55, 52),
+            Rgb(45, 79, 46),
+        ),
+        (
+            ThemePalette::light(),
+            Rgb(255, 218, 218),
+            Rgb(211, 242, 218),
+            Rgb(216, 139, 139),
+            Rgb(130, 196, 148),
+        ),
+        (
+            ThemePalette::high_contrast(),
+            Rgb(85, 0, 0),
+            Rgb(0, 85, 0),
+            Color::Red,
+            Color::Green,
+        ),
+        (
+            custom_light,
+            Rgb(32, 12, 12),
+            Rgb(12, 32, 12),
+            Rgb(80, 0, 0),
+            Rgb(0, 80, 0),
+        ),
+        (
+            custom_high_contrast,
+            Rgb(48, 8, 8),
+            Rgb(8, 48, 8),
+            Rgb(80, 0, 0),
+            Rgb(0, 80, 0),
+        ),
+    ]
+}
+
 #[test]
 fn git_diff_row_tints_follow_theme_and_color_overrides() {
     use Color::Rgb;
@@ -44731,9 +44795,155 @@ fn git_diff_changed_background_fills_affected_pane_width() {
     let has_styled_syntax_on_inline_background = (left_inner.x..left_inner.x + left_inner.width)
         .any(|x| {
             let cell = &buffer[(x, y)];
-            cell.symbol() == "t" && cell.fg != Color::Reset && cell.bg == Color::Rgb(89, 49, 46)
+            cell.symbol() == "t" && cell.fg != Color::Reset && cell.bg == Color::Rgb(110, 58, 54)
         });
     assert!(has_styled_syntax_on_inline_background);
+}
+
+#[test]
+fn git_diff_changed_word_tints_follow_theme_layouts_and_overrides_without_io() {
+    for layout in [GitDiffLayoutMode::Split, GitDiffLayoutMode::Unified] {
+        let (_temp, root) = temp_root();
+        let mut app = test_app(root);
+        let mut tab = synthetic_diff_tab(synthetic_diff_document(
+            &["let flag = true;"],
+            &["let flag = false;"],
+        ));
+        tab.layout_mode = layout;
+        app.push_tab(MainTabKind::GitDiff(tab));
+        let _guard = super::guarded_fs::forbid_io();
+        for (palette, deleted_line, added_line, deleted_word, added_word) in diff_word_tint_cases()
+        {
+            app.palette = palette;
+            app.service_diffs();
+            finish_diff_loads(&mut app);
+            for _ in 0..2 {
+                let buffer = render_to_buffer(&mut app, 120, 24);
+                let row_areas = app
+                    .layout
+                    .git_diff_row_hits
+                    .iter()
+                    .map(|hit| hit.area)
+                    .collect::<Vec<_>>();
+                assert!(!row_areas.is_empty());
+                let symbols_with_bg = |background: Color| {
+                    let mut symbols = String::new();
+                    for area in &row_areas {
+                        for y in area.y..area.y + area.height {
+                            for x in area.x..area.x + area.width {
+                                let cell = &buffer[(x, y)];
+                                if cell.bg == background {
+                                    symbols.push_str(cell.symbol());
+                                }
+                            }
+                        }
+                    }
+                    symbols
+                };
+                assert!(
+                    symbols_with_bg(deleted_line).contains("let flag = "),
+                    "deleted line background changed for {layout:?} {palette:?}"
+                );
+                assert!(
+                    symbols_with_bg(added_line).contains("let flag = "),
+                    "added line background changed for {layout:?} {palette:?}"
+                );
+                assert!(
+                    symbols_with_bg(deleted_word).contains('t'),
+                    "deleted word background changed for {layout:?} {palette:?}"
+                );
+                assert!(
+                    symbols_with_bg(added_word).contains('f'),
+                    "added word background changed for {layout:?} {palette:?}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn git_diff_wrapped_changed_word_tints_preserve_line_backgrounds_without_io() {
+    let (_temp, root) = temp_root();
+    let mut app = test_app(root);
+    let prefix = "unchanged ".repeat(10);
+    let document = synthetic_diff_document(&[&format!("{prefix}old")], &[&format!("{prefix}new")]);
+    let mut tab = synthetic_diff_tab(document);
+    tab.layout_mode = GitDiffLayoutMode::Split;
+    app.push_tab(MainTabKind::GitDiff(tab));
+    let _guard = super::guarded_fs::forbid_io();
+    for (palette, deleted_line, added_line, deleted_word, added_word) in diff_word_tint_cases() {
+        app.palette = palette;
+        app.service_diffs();
+        finish_diff_loads(&mut app);
+        for _ in 0..2 {
+            let buffer = render_to_buffer(&mut app, 76, 36);
+            let (left_inner, right_inner) = diff_content_areas(&app);
+            let left_first_y = find_buffer_row_containing(&buffer, left_inner, "unchanged")
+                .unwrap_or_else(|| {
+                    panic!(
+                        "first deleted row missing:\n{}",
+                        buffer_area_text(&buffer, left_inner)
+                    )
+                });
+            let right_first_y = find_buffer_row_containing(&buffer, right_inner, "unchanged")
+                .unwrap_or_else(|| {
+                    panic!(
+                        "first added row missing:\n{}",
+                        buffer_area_text(&buffer, right_inner)
+                    )
+                });
+            let left_y =
+                find_buffer_row_containing(&buffer, left_inner, "old").unwrap_or_else(|| {
+                    panic!(
+                        "wrapped deleted word missing:\n{}",
+                        buffer_area_text(&buffer, left_inner)
+                    )
+                });
+            let right_y =
+                find_buffer_row_containing(&buffer, right_inner, "new").unwrap_or_else(|| {
+                    panic!(
+                        "wrapped added word missing:\n{}",
+                        buffer_area_text(&buffer, right_inner)
+                    )
+                });
+            assert!(left_y > left_first_y, "deleted word did not wrap");
+            assert!(right_y > right_first_y, "added word did not wrap");
+            let row_symbols = |area: Rect, y: u16, background: Color| {
+                (area.x..area.x + area.width)
+                    .filter_map(|x| {
+                        let cell = &buffer[(x, y)];
+                        (cell.bg == background).then(|| cell.symbol().to_owned())
+                    })
+                    .collect::<String>()
+            };
+            assert!(
+                row_symbols(left_inner, left_y, deleted_word).contains("old"),
+                "wrapped deleted word background changed for {palette:?}"
+            );
+            assert!(
+                row_symbols(right_inner, right_y, added_word).contains("new"),
+                "wrapped added word background changed for {palette:?}"
+            );
+            assert!(
+                !row_symbols(left_inner, left_y, deleted_line).is_empty(),
+                "wrapped deleted line background changed for {palette:?}"
+            );
+            assert!(
+                !row_symbols(right_inner, right_y, added_line).is_empty(),
+                "wrapped added line background changed for {palette:?}"
+            );
+            assert_eq!(
+                buffer[(left_inner.x + left_inner.width - 1, left_first_y)].bg,
+                deleted_line,
+                "left first row background changed for {palette:?}"
+            );
+            assert_eq!(
+                buffer[(right_inner.x + right_inner.width - 1, right_first_y)].bg,
+                added_line,
+                "right first row background changed for {palette:?}"
+            );
+        }
+    }
 }
 
 #[test]

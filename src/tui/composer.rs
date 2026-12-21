@@ -78,6 +78,8 @@ const COMPOSER_HINT: &str = "Ask Forgra to work on this repository";
 const INTERACTIVE_HEADER_ACTION_LABEL: &str = "Plan ready";
 const INTERACTIVE_HEADER_ACTION_SEPARATOR: &str = " | ";
 const INTERACTIVE_HEADER_FIELD_SEPARATOR: &str = " / ";
+const INTERACTIVE_HEADER_RIGHT_GAP_PREFERRED: usize = 3;
+const INTERACTIVE_HEADER_RIGHT_GAP_MIN: usize = 1;
 const COLLAPSED_PASTE_MIN_LINES: usize = 3;
 const PROMPT_HISTORY_LIMIT: usize = 100;
 pub(super) const AUDIT_CODEBASE_CONFIRM_TASK_THRESHOLD: usize = 100;
@@ -1943,8 +1945,10 @@ impl TuiApp {
             .flatten()
             .map(|spans| truncate_spans_to_width(spans, area.width))
             .filter(|spans| !spans.is_empty());
-        let notice_width = notice_spans.as_ref().map_or(0, |spans| spans_width(spans));
-        let (mut fields, plan_ready, plan_hit, context) = {
+        let notice_width = notice_spans
+            .as_ref()
+            .map_or(0, |spans| usize::from(spans_width(spans)));
+        let (mut fields, right_fields, plan_ready, plan_hit, context) = {
             let chat = self
                 .focused_chat()
                 .expect("interactive chat header requires a chat");
@@ -1986,12 +1990,14 @@ impl TuiApp {
             let access = self.interactive_chat_header_access(chat);
             let palette = self.palette;
             let mut fields = Vec::new();
-            let mut push_field = |kind: InteractiveHeaderFieldKind,
-                                  chip: Option<ComposerChip>,
-                                  label: String,
-                                  style: Style| {
+            let mut right_fields = Vec::new();
+            let push_field = |target: &mut Vec<InteractiveHeaderField>,
+                              kind: InteractiveHeaderFieldKind,
+                              chip: Option<ComposerChip>,
+                              label: String,
+                              style: Style| {
                 if !label.is_empty() {
-                    fields.push(InteractiveHeaderField {
+                    target.push(InteractiveHeaderField {
                         kind,
                         chip,
                         label,
@@ -2000,18 +2006,21 @@ impl TuiApp {
                 }
             };
             push_field(
+                &mut fields,
                 InteractiveHeaderFieldKind::Provider,
                 Some(ComposerChip::Target),
                 harness.label().to_owned(),
                 Style::default(),
             );
             push_field(
+                &mut fields,
                 InteractiveHeaderFieldKind::Model,
                 Some(ComposerChip::Model),
                 model,
                 Style::default(),
             );
             push_field(
+                &mut fields,
                 InteractiveHeaderFieldKind::Effort,
                 Some(ComposerChip::Effort),
                 effort,
@@ -2019,6 +2028,7 @@ impl TuiApp {
             );
             if harness == InteractiveHarness::Codex {
                 push_field(
+                    &mut fields,
                     InteractiveHeaderFieldKind::Speed,
                     Some(ComposerChip::Speed),
                     speed,
@@ -2027,6 +2037,7 @@ impl TuiApp {
             }
             if let Some(mode) = mode {
                 push_field(
+                    &mut right_fields,
                     InteractiveHeaderFieldKind::Mode,
                     None,
                     mode,
@@ -2035,6 +2046,7 @@ impl TuiApp {
             }
             if let Some((label, style)) = access {
                 push_field(
+                    &mut right_fields,
                     InteractiveHeaderFieldKind::Access,
                     None,
                     label.to_owned(),
@@ -2055,50 +2067,97 @@ impl TuiApp {
                 let width = span.width().min(usize::from(u16::MAX)) as u16;
                 (span, width)
             });
-            (fields, plan_ready, plan_hit, context)
+            (fields, right_fields, plan_ready, plan_hit, context)
         };
 
-        let preferred_width = 1usize.saturating_add(interactive_header_selected_width(
+        let width = usize::from(area.width);
+        let context_width = context.as_ref().map_or(0, |(_, width)| usize::from(*width));
+        let right_width_for =
+            |right_selected: &[bool], context_present: bool, gap: usize| -> usize {
+                let right_fields_width =
+                    interactive_header_selected_width(&right_fields, right_selected, false);
+                let notice_group = notice_width;
+                let context_group = if context_present { context_width } else { 0 };
+                let groups = usize::from(notice_group > 0)
+                    + usize::from(right_fields_width > 0)
+                    + usize::from(context_group > 0);
+                notice_group
+                    .saturating_add(right_fields_width)
+                    .saturating_add(context_group)
+                    .saturating_add(gap.saturating_mul(groups.saturating_sub(1)))
+            };
+        let content_budget_for = |right_width: usize| -> usize {
+            width
+                .saturating_sub(right_width)
+                .saturating_sub(usize::from(right_width > 0))
+                .saturating_sub(1)
+        };
+        let fits = |left_fields: &[InteractiveHeaderField],
+                    left_selected: &[bool],
+                    action_selected: bool,
+                    right_selected: &[bool],
+                    context_present: bool,
+                    gap: usize|
+         -> bool {
+            let right_width = right_width_for(right_selected, context_present, gap);
+            if right_width > width {
+                return false;
+            }
+            let left_content =
+                interactive_header_selected_width(left_fields, left_selected, action_selected);
+            left_content <= content_budget_for(right_width)
+        };
+
+        let all_left_selected = vec![true; fields.len()];
+        let all_right_selected = vec![true; right_fields.len()];
+        let preferred_left_width = 1usize.saturating_add(interactive_header_selected_width(
             &fields,
-            &vec![true; fields.len()],
+            &all_left_selected,
             plan_ready,
         ));
-        let context = context.filter(|(_, width)| {
-            let right_with_context =
-                usize::from(notice_width) + usize::from(notice_width > 0) + usize::from(*width);
-            let left_available = usize::from(area.width)
-                .saturating_sub(right_with_context)
-                .saturating_sub(usize::from(right_with_context > 0));
-            left_available >= preferred_width
+        let right_with_context =
+            right_width_for(&all_right_selected, true, INTERACTIVE_HEADER_RIGHT_GAP_MIN);
+        let context = context.filter(|_| {
+            if right_with_context > width {
+                return false;
+            }
+            preferred_left_width
+                .saturating_add(right_with_context)
+                .saturating_add(usize::from(right_with_context > 0))
+                <= width
         });
-        let right_width = notice_width
-            .saturating_add(u16::from(notice_width > 0 && context.is_some()))
-            .saturating_add(context.as_ref().map_or(0, |(_, width)| *width));
-        let left_available = area
-            .width
-            .saturating_sub(right_width)
-            .saturating_sub(u16::from(right_width > 0));
-        let prefix_width = usize::from(left_available > 0);
-        let content_budget = usize::from(left_available).saturating_sub(prefix_width);
+
         let mut selected = vec![false; fields.len()];
+        let mut right_selected = vec![false; right_fields.len()];
         let mut action_selected = false;
-        let fits = |fields: &[InteractiveHeaderField], selected: &[bool], action: bool| {
-            interactive_header_selected_width(fields, selected, action) <= content_budget
-        };
         for kind in [
             InteractiveHeaderFieldKind::Access,
             InteractiveHeaderFieldKind::Mode,
         ] {
-            if let Some(index) = fields.iter().position(|field| field.kind == kind) {
-                selected[index] = true;
-                if !fits(&fields, &selected, action_selected) {
-                    selected[index] = false;
+            if let Some(index) = right_fields.iter().position(|field| field.kind == kind) {
+                right_selected[index] = true;
+                if !fits(
+                    &fields,
+                    &selected,
+                    action_selected,
+                    &right_selected,
+                    context.is_some(),
+                    INTERACTIVE_HEADER_RIGHT_GAP_MIN,
+                ) {
+                    right_selected[index] = false;
                 }
             }
         }
         if plan_ready {
             action_selected = true;
-            if !fits(&fields, &selected, action_selected) {
+            if !fits(
+                &fields,
+                &selected,
+                action_selected,
+                &right_selected,
+                context.is_some(),
+                INTERACTIVE_HEADER_RIGHT_GAP_MIN,
+            ) {
                 action_selected = false;
             }
         }
@@ -2109,7 +2168,14 @@ impl TuiApp {
         ] {
             if let Some(index) = fields.iter().position(|field| field.kind == kind) {
                 selected[index] = true;
-                if !fits(&fields, &selected, action_selected) {
+                if !fits(
+                    &fields,
+                    &selected,
+                    action_selected,
+                    &right_selected,
+                    context.is_some(),
+                    INTERACTIVE_HEADER_RIGHT_GAP_MIN,
+                ) {
                     selected[index] = false;
                 }
             }
@@ -2119,7 +2185,14 @@ impl TuiApp {
             .position(|field| field.kind == InteractiveHeaderFieldKind::Model)
         {
             selected[index] = true;
-            if !fits(&fields, &selected, action_selected) {
+            if !fits(
+                &fields,
+                &selected,
+                action_selected,
+                &right_selected,
+                context.is_some(),
+                INTERACTIVE_HEADER_RIGHT_GAP_MIN,
+            ) {
                 selected[index] = false;
                 let base = interactive_header_selected_width(&fields, &selected, action_selected);
                 let delimiter_width = if selected.iter().any(|selected| *selected) {
@@ -2129,7 +2202,12 @@ impl TuiApp {
                 } else {
                     0
                 };
-                let available = content_budget
+                let right_width = right_width_for(
+                    &right_selected,
+                    context.is_some(),
+                    INTERACTIVE_HEADER_RIGHT_GAP_MIN,
+                );
+                let available = content_budget_for(right_width)
                     .saturating_sub(base)
                     .saturating_sub(delimiter_width);
                 if available > 0 {
@@ -2138,7 +2216,14 @@ impl TuiApp {
                     if !truncated.is_empty() {
                         fields[index].label = truncated;
                         selected[index] = true;
-                        if !fits(&fields, &selected, action_selected) {
+                        if !fits(
+                            &fields,
+                            &selected,
+                            action_selected,
+                            &right_selected,
+                            context.is_some(),
+                            INTERACTIVE_HEADER_RIGHT_GAP_MIN,
+                        ) {
                             selected[index] = false;
                         }
                     }
@@ -2146,9 +2231,79 @@ impl TuiApp {
             }
         }
 
+        let right_gap = if fits(
+            &fields,
+            &selected,
+            action_selected,
+            &right_selected,
+            context.is_some(),
+            INTERACTIVE_HEADER_RIGHT_GAP_PREFERRED,
+        ) {
+            INTERACTIVE_HEADER_RIGHT_GAP_PREFERRED
+        } else {
+            INTERACTIVE_HEADER_RIGHT_GAP_MIN
+        };
+        let right_width = right_width_for(&right_selected, context.is_some(), right_gap)
+            .min(width)
+            .min(usize::from(u16::MAX)) as u16;
+
         let palette = self.palette;
+        let mut right_spans = Vec::new();
+        let mut right_x = area
+            .x
+            .saturating_add(area.width.saturating_sub(right_width));
+        let mut first_right_group = true;
+        let mut push_right_group_gap = |spans: &mut Vec<Span<'static>>, x: &mut u16| {
+            if !first_right_group {
+                spans.push(Span::raw(" ".repeat(right_gap)));
+                *x = x.saturating_add(right_gap.min(usize::from(u16::MAX)) as u16);
+            }
+            first_right_group = false;
+        };
+        if let Some(notice) = notice_spans {
+            push_right_group_gap(&mut right_spans, &mut right_x);
+            let notice_x = right_x;
+            let notice_width = notice_width.min(usize::from(u16::MAX)) as u16;
+            right_spans.extend(notice);
+            right_x = right_x.saturating_add(notice_width);
+            self.layout.composer_dialog_notice_hit = Some(Rect {
+                x: notice_x,
+                y,
+                width: notice_width,
+                height: 1,
+            });
+        }
+        if right_selected.iter().any(|selected| *selected) {
+            push_right_group_gap(&mut right_spans, &mut right_x);
+            let mut first_field = true;
+            for (field, is_selected) in right_fields.iter().zip(&right_selected) {
+                if !is_selected {
+                    continue;
+                }
+                if !first_field {
+                    push_styled(
+                        &mut right_spans,
+                        &mut right_x,
+                        INTERACTIVE_HEADER_FIELD_SEPARATOR,
+                        palette.muted_style(),
+                    );
+                }
+                first_field = false;
+                let field_width = display_width(&field.label).min(usize::from(u16::MAX)) as u16;
+                right_spans.push(Span::styled(field.label.clone(), field.style));
+                right_x = right_x.saturating_add(field_width);
+            }
+        }
+        if let Some((span, _)) = context {
+            push_right_group_gap(&mut right_spans, &mut right_x);
+            right_spans.push(span);
+        }
+
         let mut spans = Vec::new();
         let mut x = area.x;
+        let left_available = usize::from(area.width)
+            .saturating_sub(usize::from(right_width))
+            .saturating_sub(usize::from(right_width > 0));
         if left_available > 0 {
             push_raw(&mut spans, &mut x, " ");
         }
@@ -2189,9 +2344,10 @@ impl TuiApp {
                 x = x.saturating_add(display_width(&field.label).min(usize::from(u16::MAX)) as u16);
             }
         }
-        let context = context.map(|(span, _)| span);
         let left_width = spans_width(&spans);
-        let mut gap = area.width.saturating_sub(left_width + right_width);
+        let mut gap = area
+            .width
+            .saturating_sub(left_width.saturating_add(right_width));
         if let Some(status) = self.focused_chat().and_then(|tab| {
             tab.live_status(
                 self.icon_mode,
@@ -2209,24 +2365,7 @@ impl TuiApp {
         if right_width > 0 && gap > 0 {
             spans.push(Span::raw(" ".repeat(gap.into())));
         }
-        if let Some(notice) = notice_spans {
-            let notice_x = area
-                .x
-                .saturating_add(area.width.saturating_sub(right_width));
-            self.layout.composer_dialog_notice_hit = Some(Rect {
-                x: notice_x,
-                y,
-                width: notice_width,
-                height: 1,
-            });
-            spans.extend(notice);
-            if context.is_some() {
-                spans.push(Span::raw(" "));
-            }
-        }
-        if let Some(span) = context {
-            spans.push(span);
-        }
+        spans.extend(right_spans);
         Line::from(spans)
     }
 

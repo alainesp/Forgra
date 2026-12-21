@@ -56809,7 +56809,10 @@ fn live_chat_status_click_and_repaint() {
         assert!(header.trim_end().contains("Working · 3 tools"), "{header}");
         let left = buffer_row_text(&buffer, status_y, area.x, status_x - area.x);
         let start = area.x + super::display_width(left.trim_end()) as u16;
-        assert_eq!(status_x, start + (area.right() - start - status_width) / 2);
+        assert!(header.ends_with("Read-Only"), "{header}");
+        let right_start = area.right() - super::display_width("Read-Only") as u16;
+        assert_eq!(status_x, start + (right_start - start - status_width) / 2);
+        assert!(status_x + status_width < right_start);
         app.handle_key(
             KeyEvent::new(KeyCode::Char('x'), KeyModifiers::NONE),
             &tx,
@@ -56850,7 +56853,7 @@ fn live_chat_status_click_and_repaint() {
 }
 
 #[test]
-fn chat_header_context_follows_inline_mode_and_live_status() {
+fn chat_header_context_follows_live_status_and_right_aligned_mode() {
     for harness in InteractiveHarness::all() {
         for preset in InteractivePreset::all() {
             let (_temp, root) = temp_root();
@@ -56924,7 +56927,11 @@ fn chat_header_context_follows_inline_mode_and_live_status() {
                 let mode = preset.label();
                 let (mode_x, mode_y) = text_position_in_row(&buffer, mode, area.y)
                     .unwrap_or_else(|| panic!("missing {mode} in {header}"));
-                assert!(mode_x < status_x, "{header}");
+                assert!(status_x + status_width < mode_x, "{header}");
+                assert!(
+                    mode_x + (super::display_width(mode) as u16) < ctx_x,
+                    "{header}"
+                );
                 assert_eq!(buffer[(mode_x, mode_y)].fg, app.palette.renamed);
             }
             app.focus_pane = FocusPane::Main;
@@ -56949,8 +56956,12 @@ fn chat_modes_header_aligns_and_prioritizes_notice() {
     app.open_chat_draft(InteractiveHarness::Codex, InteractivePreset::Plan, 0);
     let buffer = render_to_buffer(&mut app, 120, 28);
     let area = app.layout.composer.unwrap();
-    let (x, y) = text_position_in_row(&buffer, "Plan", area.y).expect("inline Plan label");
-    assert!(x < area.right() - 4, "Plan stays alongside the controls");
+    let (x, y) = text_position_in_row(&buffer, "Plan", area.y).expect("right-aligned Plan label");
+    assert_eq!(
+        x + super::display_width("Plan") as u16,
+        area.right(),
+        "Plan is right-aligned"
+    );
     assert_eq!(buffer[(x, y)].fg, app.palette.renamed);
     app.handle_mouse_event(mouse(MouseEventKind::Down(MouseButton::Left), x, y));
     assert!(app.composer.popover.is_none());
@@ -56963,9 +56974,11 @@ fn chat_modes_header_aligns_and_prioritizes_notice() {
     ));
     let buffer = render_to_buffer(&mut app, 120, 28);
     let hit = app.layout.composer_dialog_notice_hit.unwrap();
-    assert_eq!(hit.right(), area.right());
+    assert_eq!(hit.y, area.y);
     let (x, y) = text_position_in_row(&buffer, "Plan", area.y).expect("Plan remains visible");
     assert_eq!(buffer[(x, y)].fg, app.palette.renamed);
+    assert_eq!(x + super::display_width("Plan") as u16, area.right());
+    assert!(hit.right() < x, "notice precedes the right-side mode label");
     assert!(
         app.layout
             .composer_control_hits
@@ -57029,14 +57042,25 @@ fn chat_header_orders_fields_for_every_provider_and_mode() {
                 parts.push(effort.clone());
             }
             parts.extend(speed.clone());
-            if preset == InteractivePreset::Plan {
-                parts.push("Plan".into());
-            }
-            let expected = format!(" {}", parts.join(" / "));
+            let expected_left = format!(" {}", parts.join(" / "));
             let buffer = render_to_buffer(&mut app, 180, 30);
             let area = app.layout.composer.unwrap();
             let header = buffer_row_text(&buffer, area.y, area.x, area.width);
-            assert_eq!(header.trim_end(), expected, "{harness:?} {preset:?}");
+            if preset == InteractivePreset::Plan {
+                assert!(
+                    header.starts_with(&expected_left),
+                    "{harness:?} {preset:?}: {header}"
+                );
+                assert!(header.ends_with("Plan"), "{harness:?} {preset:?}: {header}");
+                let (mode_x, _) = text_position_in_row(&buffer, "Plan", area.y).unwrap();
+                assert_eq!(
+                    mode_x + super::display_width("Plan") as u16,
+                    area.right(),
+                    "{harness:?} {preset:?}: {header}"
+                );
+            } else {
+                assert_eq!(header.trim_end(), expected_left, "{harness:?} {preset:?}");
+            }
             assert!(!header.contains("Read-Only") && !header.contains("Ctx"));
             let controls = app
                 .layout
@@ -57066,7 +57090,7 @@ fn chat_header_orders_fields_for_every_provider_and_mode() {
     }
 }
 
-fn running_chat_header_fields(app: &mut TuiApp) -> String {
+fn running_chat_header_text(app: &mut TuiApp) -> String {
     let buffer = render_to_buffer(app, 180, 30);
     let area = app.layout.composer.unwrap();
     assert!(app.layout.progress_hits.is_empty());
@@ -57076,7 +57100,7 @@ fn running_chat_header_fields(app: &mut TuiApp) -> String {
     let status_width = 1 + super::display_width(" Working") as u16;
     assert_eq!(status_y, area.y);
     assert!(buffer_row_text(&buffer, status_y, status_x, status_width).ends_with(" Working"));
-    buffer_row_text(&buffer, area.y, area.x, status_x - area.x)
+    buffer_row_text(&buffer, area.y, area.x, area.width)
 }
 
 #[test]
@@ -57089,10 +57113,11 @@ fn chat_header_approvals_pending_confirmation_and_review_precedence() {
     assert!(!header.contains("Full Access") && !header.contains("Ask the User"));
     app.composer.chat_approval = Some(ApprovalPolicy::FullAccess);
     let header = composer_header_line_text(&mut app, 180, 30);
-    assert!(header.trim_end().ends_with("/ Full Access"), "{header}");
+    assert!(header.trim_end().ends_with("Full Access"), "{header}");
+    assert!(!header.contains(" / Full Access"), "{header}");
     app.composer.interactive_preset = InteractivePreset::Plan;
     let header = composer_header_line_text(&mut app, 180, 30);
-    assert!(header.trim_end().ends_with("/ Plan"), "{header}");
+    assert!(header.trim_end().ends_with("Plan"), "{header}");
     assert!(!header.contains("Full Access"), "{header}");
     app.composer.interactive_preset = InteractivePreset::Default;
 
@@ -57111,16 +57136,19 @@ fn chat_header_approvals_pending_confirmation_and_review_precedence() {
         id,
         CodexSessionEvent::Approval(header_approval(ApprovalPolicy::Auto)),
     );
-    let header = running_chat_header_fields(&mut app);
+    let header = running_chat_header_text(&mut app);
     assert!(
-        header.trim_end().ends_with("/ Auto (Conservative)"),
+        header.trim_end().ends_with("Auto (Conservative)"),
         "{header}"
     );
     assert!(!header.contains("Full Access"), "{header}");
 
     app.composer.interactive_preset = InteractivePreset::Plan;
     let header = composer_header_line_text(&mut app, 180, 30);
-    assert!(header.contains(" / Plan / Auto (Conservative)"), "{header}");
+    assert!(
+        header.trim_end().ends_with("Plan / Auto (Conservative)"),
+        "{header}"
+    );
     app.set_chat_preset(InteractivePreset::Default);
     app.codex_session_tab_mut_by_id(id)
         .unwrap()
@@ -57131,22 +57159,22 @@ fn chat_header_approvals_pending_confirmation_and_review_precedence() {
     app.composer.interactive_preset = InteractivePreset::Plan;
     let header = composer_header_line_text(&mut app, 180, 30);
     assert!(
-        header.contains(" / Review / Auto (Conservative)"),
+        header.trim_end().ends_with("Review / Auto (Conservative)"),
         "{header}"
     );
-    assert!(!header.contains(" / Plan"), "{header}");
+    assert!(!header.contains("Plan"), "{header}");
     app.codex_session_tab_mut_by_id(id).unwrap().status = CodexSessionStatus::Idle;
     app.codex_session_tab_mut_by_id(id).unwrap().active_options = None;
     let header = composer_header_line_text(&mut app, 180, 30);
-    assert!(header.trim_end().ends_with("/ Plan"), "{header}");
+    assert!(header.trim_end().ends_with("Plan"), "{header}");
     app.set_chat_preset(InteractivePreset::Default);
     let header = composer_header_line_text(&mut app, 180, 30);
-    assert!(header.trim_end().ends_with("/ Full Access"), "{header}");
+    assert!(header.trim_end().ends_with("Full Access"), "{header}");
 }
 
 #[test]
 fn chat_header_ask_read_only_and_opencode_full_access_transition() {
-    for harness in [InteractiveHarness::Codex, InteractiveHarness::OpenCode] {
+    for harness in InteractiveHarness::all() {
         let (_temp, root) = temp_root();
         let (id, _) = write_completed_ask_task(&root, "ask", "Question", "Answer");
         let store = ArtifactStore::open(&root, id).unwrap();
@@ -57156,14 +57184,11 @@ fn chat_header_ask_read_only_and_opencode_full_access_transition() {
         let mut app = test_app(root);
         app.continue_ask(id);
         let header = composer_header_line_text(&mut app, 180, 30);
-        assert!(header.trim_end().ends_with("/ Read-Only"), "{header}");
+        assert!(header.trim_end().ends_with("Read-Only"), "{header}");
         assert!(!header.contains("Full Access"), "{header}");
         app.set_chat_preset(InteractivePreset::Plan);
         let header = composer_header_line_text(&mut app, 180, 30);
-        assert!(
-            header.trim_end().ends_with("/ Plan / Read-Only"),
-            "{header}"
-        );
+        assert!(header.trim_end().ends_with("Plan / Read-Only"), "{header}");
         if harness != InteractiveHarness::OpenCode {
             continue;
         }
@@ -57184,9 +57209,9 @@ fn chat_header_ask_read_only_and_opencode_full_access_transition() {
         let tab = app.codex_session_tab_mut_by_id(tab_id).unwrap();
         tab.status = CodexSessionStatus::Running;
         tab.active_turn_index = Some(index);
-        let header = running_chat_header_fields(&mut app);
+        let header = running_chat_header_text(&mut app);
         assert!(
-            header.trim_end().ends_with("/ Plan / Full Access"),
+            header.trim_end().ends_with("Plan / Full Access"),
             "{header}"
         );
         assert!(!header.contains("Read-Only"), "{header}");
@@ -57208,11 +57233,8 @@ fn chat_header_ask_read_only_and_opencode_full_access_transition() {
         app.codex_session_tab_mut_by_id(tab_id)
             .unwrap()
             .active_turn_index = Some(pending);
-        let header = running_chat_header_fields(&mut app);
-        assert!(
-            header.trim_end().ends_with("/ Plan / Read-Only"),
-            "{header}"
-        );
+        let header = running_chat_header_text(&mut app);
+        assert!(header.trim_end().ends_with("Plan / Read-Only"), "{header}");
 
         // Another confirmed effective policy stays read-only for Ask.
         app.codex_session_tab_mut_by_id(tab_id)
@@ -57226,11 +57248,8 @@ fn chat_header_ask_read_only_and_opencode_full_access_transition() {
                 .unwrap()
                 .approval = Some(header_approval(ApprovalPolicy::Auto));
         });
-        let header = running_chat_header_fields(&mut app);
-        assert!(
-            header.trim_end().ends_with("/ Plan / Read-Only"),
-            "{header}"
-        );
+        let header = running_chat_header_text(&mut app);
+        assert!(header.trim_end().ends_with("Plan / Read-Only"), "{header}");
 
         app.update_interactive_session(session, |record| {
             record
@@ -57242,10 +57261,7 @@ fn chat_header_ask_read_only_and_opencode_full_access_transition() {
         });
         app.codex_session_tab_mut_by_id(tab_id).unwrap().status = CodexSessionStatus::Idle;
         let header = composer_header_line_text(&mut app, 180, 30);
-        assert!(
-            header.trim_end().ends_with("/ Plan / Read-Only"),
-            "{header}"
-        );
+        assert!(header.trim_end().ends_with("Plan / Read-Only"), "{header}");
     }
 }
 
@@ -57339,6 +57355,8 @@ fn chat_header_responsive_layout_preserves_priorities_and_recalculates_hits() {
     assert!(app.layout.progress_hits.is_empty());
     assert!(
         header
+            .strip_suffix("Plan / Full Access")
+            .expect("right-aligned mode and access")
             .trim_end()
             .chars()
             .last()
@@ -57430,8 +57448,15 @@ fn chat_header_responsive_layout_preserves_priorities_and_recalculates_hits() {
     assert!(header.contains("Plan / Full Access"), "{header}");
     assert!(!header.contains("Ctx"), "{header}");
     let notice = app.layout.composer_dialog_notice_hit.unwrap();
-    assert_eq!(notice.right(), area.right());
     assert_eq!(notice.y, area.y);
+    assert!(notice.right() < area.right());
+    let (plan_x, _) = text_position_in_row(&buffer, "Plan", area.y).unwrap();
+    assert!(notice.right() < plan_x, "{header}");
+    assert_eq!(
+        plan_x + super::display_width("Plan / Full Access") as u16,
+        area.right(),
+        "{header}"
+    );
     assert!(app.layout.progress_hits.is_empty());
     assert!(
         app.layout
@@ -57496,6 +57521,196 @@ fn chat_header_plan_ready_fits_without_partial_labels_or_stale_hits() {
     )
     .unwrap();
     assert_eq!(app.composer.prompt, "a");
+}
+
+#[test]
+fn chat_header_right_aligns_modes_access_policies_and_review_for_all_providers() {
+    for harness in InteractiveHarness::all() {
+        let (_temp, root) = temp_root();
+        let mut app = test_app(root);
+        app.set_side_panel_visible(false);
+        app.open_chat_draft(harness, InteractivePreset::Default, 0);
+
+        // Neither mode nor access is shown for an idle, default, unapproved chat.
+        let buffer = render_to_buffer(&mut app, 200, 30);
+        let area = app.layout.composer.unwrap();
+        let header = buffer_row_text(&buffer, area.y, area.x, area.width);
+        assert!(
+            header.trim_start().starts_with(harness.label()),
+            "{harness:?}: {header}"
+        );
+        assert!(
+            !header.trim_end().ends_with("Plan"),
+            "{harness:?}: {header}"
+        );
+        assert!(
+            !header.trim_end().ends_with("Review"),
+            "{harness:?}: {header}"
+        );
+
+        // Access alone is anchored to the right edge for every approval policy.
+        for policy in [
+            ApprovalPolicy::AskUser,
+            ApprovalPolicy::Auto,
+            ApprovalPolicy::ProviderAuto,
+            ApprovalPolicy::FullAccess,
+        ] {
+            app.composer.chat_approval = Some(policy);
+            let buffer = render_to_buffer(&mut app, 200, 30);
+            let area = app.layout.composer.unwrap();
+            let header = buffer_row_text(&buffer, area.y, area.x, area.width);
+            let label = policy.display_label();
+            assert!(
+                header.trim_end().ends_with(label),
+                "{harness:?} {policy:?}: {header}"
+            );
+            let (label_x, label_y) = text_position_in_row(&buffer, label, area.y)
+                .unwrap_or_else(|| panic!("missing {label} in {header}"));
+            assert_eq!(label_y, area.y);
+            assert_eq!(
+                label_x + super::display_width(label) as u16,
+                area.right(),
+                "{harness:?} {policy:?}: {header}"
+            );
+            assert!(!header.contains(&format!(" / {label}")), "{header}");
+        }
+
+        // Mode alone keeps Access hidden and stays right-aligned.
+        app.composer.chat_approval = None;
+        app.composer.interactive_preset = InteractivePreset::Plan;
+        let buffer = render_to_buffer(&mut app, 200, 30);
+        let area = app.layout.composer.unwrap();
+        let header = buffer_row_text(&buffer, area.y, area.x, area.width);
+        assert!(header.trim_end().ends_with("Plan"), "{harness:?}: {header}");
+        let (plan_x, _) = text_position_in_row(&buffer, "Plan", area.y).unwrap();
+        assert_eq!(
+            plan_x + super::display_width("Plan") as u16,
+            area.right(),
+            "{harness:?}: {header}"
+        );
+        assert!(!header.contains("Read-Only") && !header.contains("Full Access"));
+
+        // A running Review takes precedence and remains right-aligned.
+        app.composer.interactive_preset = InteractivePreset::Default;
+        let id = app.active_pane_tab_id().unwrap();
+        {
+            let tab = app.codex_session_tab_mut_by_id(id).unwrap();
+            tab.status = CodexSessionStatus::Running;
+            let mut options = codex_launch_options("");
+            options.preset = InteractivePreset::Review;
+            tab.active_options = Some(options);
+            tab.active_turn_index = None;
+        }
+        let buffer = render_to_buffer(&mut app, 200, 30);
+        let area = app.layout.composer.unwrap();
+        let header = buffer_row_text(&buffer, area.y, area.x, area.width);
+        assert!(
+            header.trim_end().ends_with("Review"),
+            "{harness:?}: {header}"
+        );
+        let (review_x, _) = text_position_in_row(&buffer, "Review", area.y).unwrap();
+        assert_eq!(
+            review_x + super::display_width("Review") as u16,
+            area.right(),
+            "{harness:?}: {header}"
+        );
+        assert!(!header.contains("Plan"), "{harness:?}: {header}");
+    }
+}
+
+#[test]
+fn chat_header_right_groups_order_spacing_and_repaint() {
+    use crate::agent_progress::Context;
+
+    let (_temp, root) = temp_root();
+    let (mut app, tx, logs) = test_app_with_channels(root);
+    app.set_side_panel_visible(false);
+    app.captured_chat_launches = Some(Vec::new());
+    app.open_chat_draft(InteractiveHarness::Codex, InteractivePreset::Plan, 0);
+    app.composer.set_prompt("run".into());
+    app.handle_key(
+        KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
+        &tx,
+        &logs,
+    )
+    .unwrap();
+    let id = app.active_pane_tab_id().unwrap();
+    app.handle_codex_session_event(
+        id,
+        CodexSessionEvent::Approval(header_approval(ApprovalPolicy::FullAccess)),
+    );
+    app.codex_session_tab_mut_by_id(id)
+        .unwrap()
+        .progress
+        .context = Some(Context {
+        used: 42,
+        capacity: Some(100),
+    });
+    app.confirmation = Some(("Apply?".into(), ConfirmAction::QuitAfterAbortAllTasks));
+
+    app.composer.caret_epoch = Instant::now() + Duration::from_secs(60);
+    let _frame = super::override_tui_running_status_frame(0);
+    let _guard = super::guarded_fs::forbid_io();
+    let cold = render_to_buffer(&mut app, 200, 30);
+    let warm = render_to_buffer(&mut app, 200, 30);
+    let area = app.layout.composer.unwrap();
+    let cold_header = buffer_row_text(&cold, area.y, area.x, area.width);
+    let warm_header = buffer_row_text(&warm, area.y, area.x, area.width);
+    assert_eq!(cold_header, warm_header);
+    assert!(cold_header.contains("Plan / Full Access"), "{cold_header}");
+    assert!(cold_header.trim_end().ends_with("Ctx 42%"), "{cold_header}");
+
+    let min_width = (40..=220)
+        .find(|width| {
+            let buffer = render_to_buffer(&mut app, *width, 30);
+            let area = app.layout.composer.unwrap();
+            let header = buffer_row_text(&buffer, area.y, area.x, area.width);
+            header.trim_end().ends_with("Ctx 42%")
+                && header.contains("Plan / Full Access")
+                && app.layout.composer_dialog_notice_hit.is_some()
+        })
+        .expect("all right-side groups fit at a sufficient width");
+
+    let inspect = |app: &mut TuiApp, width: u16, expected_gap: u16| {
+        let buffer = render_to_buffer(app, width, 30);
+        let area = app.layout.composer.unwrap();
+        let header = buffer_row_text(&buffer, area.y, area.x, area.width);
+        assert!(header.contains("Plan / Full Access"), "{width}: {header}");
+        assert!(header.trim_end().ends_with("Ctx 42%"), "{width}: {header}");
+        let notice = app.layout.composer_dialog_notice_hit.expect("notice hit");
+        assert_eq!(notice.y, area.y);
+        assert_eq!(
+            buffer_row_text(&buffer, notice.y, notice.x, notice.width),
+            "[!] Confirmation waiting"
+        );
+        let (plan_x, plan_y) =
+            text_position_in_row(&buffer, "Plan", area.y).expect("right-side Plan");
+        assert_eq!(plan_y, area.y);
+        assert_eq!(plan_x, notice.right() + expected_gap, "{width}: {header}");
+        let right_group_end = plan_x + super::display_width("Plan / Full Access") as u16;
+        assert!(app.layout.progress_hits.is_empty());
+        let (context_x, context_y) = text_position_in_row(&buffer, "Ctx 42%", area.y)
+            .unwrap_or_else(|| panic!("missing context in {header}"));
+        assert_eq!(context_y, area.y);
+        assert_eq!(
+            context_x,
+            right_group_end + expected_gap,
+            "{width}: {header}"
+        );
+        assert_eq!(
+            context_x + super::display_width("Ctx 42%") as u16,
+            area.right()
+        );
+        for hit in &app.layout.composer_control_hits {
+            assert_eq!(hit.y, area.y);
+            assert!(hit.x_start >= area.x && hit.x_end < area.right());
+            assert!(hit.x_end < notice.x, "{width}: {header}");
+            let label = buffer_row_text(&buffer, hit.y, hit.x_start, hit.x_end - hit.x_start + 1);
+            assert!(!label.trim().is_empty(), "{width}: {header}");
+        }
+    };
+    inspect(&mut app, min_width, 1);
+    inspect(&mut app, min_width + 4, 3);
 }
 
 #[test]

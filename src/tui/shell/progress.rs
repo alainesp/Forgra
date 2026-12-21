@@ -146,6 +146,13 @@ impl TuiApp {
         }
     }
 
+    pub(super) fn agent_progress_progress(&self, id: u64) -> Option<&Progress> {
+        match &self.tab_by_id(id)?.kind {
+            MainTabKind::ActiveTask(tab) => Some(&self.active_tasks.get(&tab.task_key?)?.progress),
+            _ => None,
+        }
+    }
+
     fn show_progress_context(&self, id: u64) -> bool {
         !matches!(
             self.tab_by_id(id).map(|tab| &tab.kind),
@@ -200,7 +207,9 @@ impl TuiApp {
                 },
                 row,
             );
-            self.layout.progress_hits.push((row, id));
+            if self.agent_progress_progress(id).is_some() {
+                self.layout.progress_hits.push((row, id));
+            }
         }
         content
     }
@@ -225,21 +234,12 @@ impl TuiApp {
         let Some((id, offset)) = self.progress_dialog else {
             return;
         };
-        let Some(progress) = self.tab_progress(id) else {
+        let Some(progress) = self.agent_progress_progress(id) else {
             self.progress_dialog = None;
             return;
         };
         let mut details = progress.details(self.icon_mode, self.palette);
-        if let Some(status) = self.codex_session_tab_ref_by_id(id).and_then(|tab| {
-            tab.live_status(
-                self.icon_mode,
-                tui_running_status_frame(),
-                self.palette,
-                usize::MAX,
-            )
-        }) {
-            details.insert(0, status);
-        } else if details.is_empty() {
+        if details.is_empty() {
             details.push(Line::from("No progress reported"));
         }
         let (area, (lines, starts)) = fit_reading(root, 76, 0, None, |w| {

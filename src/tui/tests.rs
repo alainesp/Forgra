@@ -56782,19 +56782,26 @@ fn live_chat_status_click_and_repaint() {
     app.transcript_fold_states.insert(id, folds);
     app.handle_codex_session_event(id, CodexSessionEvent::ActiveTools(3));
     app.handle_codex_session_event_with_sender(id, 0, CodexSessionEvent::ActiveTools(8), None);
+    app.focus_pane = FocusPane::Composer;
+    app.composer.focus = ComposerFocus::Prompt;
     let _guard = super::guarded_fs::forbid_io();
     for width in [130, 130, 120, 140] {
         assert!(app.next_animation_redraw_at(Instant::now()).is_some());
         let buffer = render_to_buffer(&mut app, width, 32);
         let content = buffer_area_text(&buffer, app.layout.main_content.unwrap());
         assert!(content.contains("Answer part 1 of 3"), "{content}");
-        let (hit, owner) = app.layout.progress_hits[0];
-        assert_eq!(owner, id);
-        assert!(buffer_row_text(&buffer, hit.y, hit.x, hit.width).ends_with(" Working · 3 tools"));
+        assert!(app.layout.progress_hits.is_empty());
         let area = app.layout.composer.unwrap();
-        let left = buffer_row_text(&buffer, hit.y, area.x, hit.x - area.x);
+        let header = buffer_row_text(&buffer, area.y, area.x, area.width);
+        let (working_x, status_y) =
+            text_position_in_row(&buffer, " Working · 3 tools", area.y).expect("rendered status");
+        let status_width = 1 + super::display_width(" Working · 3 tools") as u16;
+        let status_x = working_x - 1;
+        assert_eq!(status_y, area.y);
+        assert!(header.trim_end().contains("Working · 3 tools"), "{header}");
+        let left = buffer_row_text(&buffer, status_y, area.x, status_x - area.x);
         let start = area.x + super::display_width(left.trim_end()) as u16;
-        assert_eq!(hit.x, start + (area.right() - start - hit.width) / 2);
+        assert_eq!(status_x, start + (area.right() - start - status_width) / 2);
         app.handle_key(
             KeyEvent::new(KeyCode::Char('x'), KeyModifiers::NONE),
             &tx,
@@ -56802,18 +56809,35 @@ fn live_chat_status_click_and_repaint() {
         )
         .unwrap();
     }
-    let (hit, _) = app.layout.progress_hits[0];
-    app.handle_mouse_event(MouseEvent {
-        kind: MouseEventKind::Down(MouseButton::Left),
-        column: hit.x,
-        row: hit.y,
-        modifiers: KeyModifiers::NONE,
-    });
+    assert_eq!(app.composer.prompt, "xxxx");
+    app.focus_pane = FocusPane::Main;
+    let buffer = render_to_buffer(&mut app, 140, 32);
+    let area = app.layout.composer.unwrap();
+    let (working_x, _) =
+        text_position_in_row(&buffer, " Working · 3 tools", area.y).expect("rendered status");
+    app.handle_mouse_event(mouse(
+        MouseEventKind::Down(MouseButton::Left),
+        working_x - 1,
+        area.y,
+    ));
+    assert_eq!(app.focus_pane, FocusPane::Composer);
+    assert_eq!(app.composer.focus, ComposerFocus::Prompt);
+    assert!(app.progress_dialog.is_none());
+    assert!(
+        !app.palette_entries("")
+            .iter()
+            .any(|entry| entry.label == "Agent Progress")
+    );
+    assert!(
+        !app.palette_entries("agent progress")
+            .iter()
+            .any(|entry| entry.label == "Agent Progress")
+    );
     app.handle_codex_session_event(id, CodexSessionEvent::ActiveTools(1));
     let buffer = render_to_buffer(&mut app, 140, 40);
-    let text = buffer_area_text(&buffer, Rect::new(0, 0, 140, 32));
-    assert!(text.contains("Agent Progress"), "{text}");
+    let text = buffer_to_text(&buffer);
     assert!(text.contains("Working · 1 tool"), "{text}");
+    assert!(!text.contains("Agent Progress"), "{text}");
     assert!(!text.contains("No progress reported"));
 }
 
@@ -56863,37 +56887,49 @@ fn chat_header_context_follows_inline_mode_and_live_status() {
             let header = buffer_row_text(&buffer, area.y, area.x, area.width);
             assert!(header.ends_with("Ctx 95%"), "{header}");
             assert!(!header.contains(" · "), "{header}");
-            let [(hit, owner), (status, status_owner)] = app.layout.progress_hits.as_slice() else {
-                panic!("expected context and status hits")
-            };
-            assert_eq!(*owner, id);
-            assert_eq!(hit.right(), area.right());
-            assert_eq!(*status_owner, id);
-            assert_eq!(status.y, area.y);
-            assert!(status.right() < hit.x, "{header}");
+            assert!(app.layout.progress_hits.is_empty());
             assert!(
-                buffer_row_text(&buffer, status.y, status.x, status.width).ends_with(" Working")
+                !app.palette_entries("")
+                    .iter()
+                    .any(|entry| entry.label == "Agent Progress")
             );
-            assert_eq!(buffer_row_text(&buffer, hit.y, hit.x, hit.width), "Ctx 95%");
-            assert_eq!(buffer[(hit.x, hit.y)].fg, app.palette.error);
+            assert!(
+                !app.palette_entries("agent progress")
+                    .iter()
+                    .any(|entry| entry.label == "Agent Progress")
+            );
+            let (ctx_x, ctx_y) = text_position_in_row(&buffer, "Ctx 95%", area.y)
+                .unwrap_or_else(|| panic!("missing context in {header}"));
+            assert_eq!(ctx_y, area.y);
+            assert_eq!(ctx_x + super::display_width("Ctx 95%") as u16, area.right());
+            assert_eq!(buffer[(ctx_x, ctx_y)].fg, app.palette.error);
+            let (working_x, status_y) = text_position_in_row(&buffer, " Working", area.y)
+                .unwrap_or_else(|| panic!("missing status in {header}"));
+            let status_x = working_x - 1;
+            let status_width = 1 + super::display_width(" Working") as u16;
+            assert_eq!(status_y, area.y);
+            assert!(status_x < ctx_x, "{header}");
+            assert!(
+                buffer_row_text(&buffer, status_y, status_x, status_width).ends_with(" Working")
+            );
             if preset != InteractivePreset::Default {
                 let mode = preset.label();
                 let (mode_x, mode_y) = text_position_in_row(&buffer, mode, area.y)
                     .unwrap_or_else(|| panic!("missing {mode} in {header}"));
-                assert!(mode_x < status.x, "{header}");
+                assert!(mode_x < status_x, "{header}");
                 assert_eq!(buffer[(mode_x, mode_y)].fg, app.palette.renamed);
             }
+            app.focus_pane = FocusPane::Main;
+            app.handle_mouse_event(mouse(MouseEventKind::Down(MouseButton::Left), ctx_x, ctx_y));
+            assert_eq!(app.focus_pane, FocusPane::Composer);
+            assert_eq!(app.composer.focus, ComposerFocus::Prompt);
+            assert!(app.progress_dialog.is_none());
             let buffer = render_to_buffer(&mut app, 32, 28);
             let area = app.layout.composer.unwrap();
             let header = buffer_row_text(&buffer, area.y, area.x, area.width);
             assert!(!header.contains("Ctx"), "{header}");
-            for (hit, owner) in &app.layout.progress_hits {
-                assert_eq!(*owner, id);
-                assert_eq!(hit.y, area.y);
-                assert!(hit.right() < area.right(), "{header}");
-                let label = buffer_row_text(&buffer, hit.y, hit.x, hit.width);
-                assert!(!label.trim().is_empty(), "{header}");
-            }
+            assert!(app.layout.progress_hits.is_empty());
+            assert!(app.progress_dialog.is_none());
         }
     }
 }
@@ -57025,12 +57061,14 @@ fn chat_header_orders_fields_for_every_provider_and_mode() {
 fn running_chat_header_fields(app: &mut TuiApp) -> String {
     let buffer = render_to_buffer(app, 180, 30);
     let area = app.layout.composer.unwrap();
-    let [(status, _)] = app.layout.progress_hits.as_slice() else {
-        panic!("expected a live status hit without context")
-    };
-    assert_eq!(status.y, area.y);
-    assert!(buffer_row_text(&buffer, status.y, status.x, status.width).ends_with(" Working"));
-    buffer_row_text(&buffer, area.y, area.x, status.x - area.x)
+    assert!(app.layout.progress_hits.is_empty());
+    let (working_x, status_y) = text_position_in_row(&buffer, " Working", area.y)
+        .expect("expected a live status without context");
+    let status_x = working_x - 1;
+    let status_width = 1 + super::display_width(" Working") as u16;
+    assert_eq!(status_y, area.y);
+    assert!(buffer_row_text(&buffer, status_y, status_x, status_width).ends_with(" Working"));
+    buffer_row_text(&buffer, area.y, area.x, status_x - area.x)
 }
 
 #[test]
@@ -57243,17 +57281,23 @@ fn chat_header_responsive_layout_preserves_priorities_and_recalculates_hits() {
             assert!(header.contains(long_model), "{header}");
             assert!(header.contains("Plan / Full Access"), "{header}");
             assert!(header.trim_end().ends_with("Ctx 42%"), "{header}");
-            let [(hit, owner), (status, status_owner)] = app.layout.progress_hits.as_slice() else {
-                panic!("expected context and status hits")
-            };
-            assert_eq!(*owner, id);
-            assert_eq!(hit.right(), area.right());
-            assert_eq!(hit.y, area.y);
-            assert_eq!(*status_owner, id);
-            assert!(status.right() < hit.x);
+            assert!(app.layout.progress_hits.is_empty());
+            let (working_x, status_y) = text_position_in_row(&buffer, " Working", area.y)
+                .unwrap_or_else(|| panic!("missing status in {header}"));
+            let status_x = working_x - 1;
+            let status_width = 1 + super::display_width(" Working") as u16;
+            assert_eq!(status_y, area.y);
             assert!(
-                buffer_row_text(&buffer, status.y, status.x, status.width).ends_with(" Working")
+                buffer_row_text(&buffer, status_y, status_x, status_width).ends_with(" Working")
             );
+            let (context_x, context_y) = text_position_in_row(&buffer, "Ctx 42%", area.y)
+                .unwrap_or_else(|| panic!("missing context in {header}"));
+            assert_eq!(context_y, area.y);
+            assert_eq!(
+                context_x + super::display_width("Ctx 42%") as u16,
+                area.right()
+            );
+            assert!(status_x + status_width < context_x, "{header}");
         }
     }
 
@@ -57270,21 +57314,29 @@ fn chat_header_responsive_layout_preserves_priorities_and_recalculates_hits() {
     let header = buffer_row_text(&buffer, area.y, area.x, area.width);
     assert!(header.contains(long_model), "{header}");
     assert!(header.contains("Ctx 42%"), "{header}");
-    assert_eq!(app.layout.progress_hits.len(), 1);
+    let (context_x, context_y) = text_position_in_row(&buffer, "Ctx 42%", area.y)
+        .unwrap_or_else(|| panic!("missing context in {header}"));
+    assert_eq!(context_y, area.y);
+    assert_eq!(
+        context_x + super::display_width("Ctx 42%") as u16,
+        area.right()
+    );
+    assert!(app.layout.progress_hits.is_empty());
     let buffer = render_to_buffer(&mut app, context_min - 1, 30);
     let area = app.layout.composer.unwrap();
     let header = buffer_row_text(&buffer, area.y, area.x, area.width);
     assert!(header.contains(long_model), "{header}");
     assert!(header.contains("Plan / Full Access"), "{header}");
     assert!(!header.contains("Ctx"), "{header}");
-    let [(status, owner)] = app.layout.progress_hits.as_slice() else {
-        panic!("expected only the live status icon after context hides")
-    };
-    assert_eq!(*owner, id);
-    assert_eq!(status.y, area.y);
-    assert_eq!(status.width, 1);
-    assert!(status.right() < area.right());
-    assert!(!buffer[(status.x, status.y)].symbol().trim().is_empty());
+    assert!(app.layout.progress_hits.is_empty());
+    assert!(
+        header
+            .trim_end()
+            .chars()
+            .last()
+            .is_some_and(|icon| "◐◓◑◒".contains(icon)),
+        "{header}"
+    );
 
     // Narrow panes keep access and mode whole, elide the model, and keep hits exact.
     let buffer = render_to_buffer(&mut app, 60, 30);
@@ -57333,15 +57385,32 @@ fn chat_header_responsive_layout_preserves_priorities_and_recalculates_hits() {
         .cloned()
         .unwrap();
     assert_ne!(effort_narrow.x_start, effort_before.x_start);
-    let _ = render_to_buffer(&mut app, context_min, 30);
+    let buffer = render_to_buffer(&mut app, context_min, 30);
     let area = app.layout.composer.unwrap();
-    let [(hit, _)] = app.layout.progress_hits.as_slice() else {
-        panic!("expected restored context hit after resize")
-    };
-    assert_eq!(hit.right(), area.right());
-    assert_eq!(hit.y, area.y);
-    app.handle_mouse_event(mouse(MouseEventKind::Down(MouseButton::Left), hit.x, hit.y));
-    assert!(render_to_text(&mut app, context_min, 30).contains("Agent Progress"));
+    let header = buffer_row_text(&buffer, area.y, area.x, area.width);
+    let (context_x, context_y) = text_position_in_row(&buffer, "Ctx 42%", area.y)
+        .unwrap_or_else(|| panic!("missing restored context in {header}"));
+    assert_eq!(context_y, area.y);
+    assert_eq!(
+        context_x + super::display_width("Ctx 42%") as u16,
+        area.right()
+    );
+    assert!(app.layout.progress_hits.is_empty());
+    assert!(
+        !app.palette_entries("")
+            .iter()
+            .any(|entry| entry.label == "Agent Progress")
+    );
+    app.focus_pane = FocusPane::Main;
+    app.handle_mouse_event(mouse(
+        MouseEventKind::Down(MouseButton::Left),
+        context_x,
+        context_y,
+    ));
+    assert_eq!(app.focus_pane, FocusPane::Composer);
+    assert!(app.progress_dialog.is_none());
+    let text = render_to_text(&mut app, context_min, 30);
+    assert!(!text.contains("Agent Progress"), "{text}");
 
     // Dialog notices take priority over context and remaining controls.
     app.progress_dialog = None;
@@ -82517,7 +82586,7 @@ fn test_channels() -> (
 }
 
 #[test]
-fn agent_progress_dialog_is_live_and_turn_scoped() {
+fn agent_progress_stays_visible_in_chat_without_dialog_or_palette() {
     use crate::agent_progress::{Context, Entry, Status, Update};
     let (_temp, root) = temp_root();
     let mut app = test_app(root);
@@ -82557,34 +82626,59 @@ fn agent_progress_dialog_is_live_and_turn_scoped() {
         ),
     );
     send(&mut app, 0, Update::Reset);
-    let text = render_to_text(&mut app, 130, 36);
+    let buffer = render_to_buffer(&mut app, 130, 36);
+    let text = buffer_to_text(&buffer);
     assert!(
         text.contains("Checklist 1/40 · Item 1 +1") && text.matches("Ctx 62%").count() == 1,
         "{text}"
     );
-    assert!(
-        app.palette_entries("")
-            .iter()
-            .any(|entry| entry.label == "Agent Progress")
-    );
-    let (area, _) = app.layout.progress_hits[1];
-    assert_eq!(area.y, app.layout.composer.unwrap().y);
-    app.handle_mouse_event(MouseEvent {
-        kind: MouseEventKind::Down(MouseButton::Left),
-        column: area.x,
-        row: area.y,
-        modifiers: KeyModifiers::NONE,
-    });
-    let text = render_to_text(&mut app, 130, 36);
-    assert!(text.contains("Agent Progress"));
-    assert!(text.contains("169,240 / 272,000 tokens (62%)"));
+    assert!(app.layout.progress_hits.is_empty());
+    for query in ["", "agent", "progress", "agent progress"] {
+        assert!(
+            !app.palette_entries(query)
+                .iter()
+                .any(|entry| entry.label == "Agent Progress"),
+            "query {query:?}"
+        );
+    }
+    let (progress_x, progress_y) =
+        text_position(&buffer, "Checklist 1/40").expect("rendered top progress line");
+    app.focus_pane = FocusPane::Composer;
+    app.handle_mouse_event(mouse(
+        MouseEventKind::Down(MouseButton::Left),
+        progress_x,
+        progress_y,
+    ));
+    assert_eq!(app.focus_pane, FocusPane::Main);
+    assert!(app.progress_dialog.is_none());
+    let area = app.layout.composer.unwrap();
+    let (working_x, status_y) = text_position_in_row(&buffer, " Working", area.y)
+        .unwrap_or_else(|| panic!("missing status in {text}"));
+    app.handle_mouse_event(mouse(
+        MouseEventKind::Down(MouseButton::Left),
+        working_x - 1,
+        status_y,
+    ));
+    assert_eq!(app.focus_pane, FocusPane::Composer);
+    assert_eq!(app.composer.focus, ComposerFocus::Prompt);
+    assert!(app.progress_dialog.is_none());
+    let (context_x, context_y) = text_position_in_row(&buffer, "Ctx 62%", area.y)
+        .unwrap_or_else(|| panic!("missing context in {text}"));
+    app.handle_mouse_event(mouse(
+        MouseEventKind::Down(MouseButton::Left),
+        context_x,
+        context_y,
+    ));
+    assert_eq!(app.focus_pane, FocusPane::Composer);
+    assert!(app.progress_dialog.is_none());
     let tall = render_to_text(&mut app, 200, 60);
-    assert!(tall.contains("Item 39") && tall.contains("Item 0"));
+    assert!(!tall.contains("Agent Progress"), "{tall}");
+    assert!(!tall.contains("169,240 / 272,000 tokens (62%)"), "{tall}");
     let (tx, _) = mpsc::unbounded_channel();
     let (log, _) = mpsc::unbounded_channel();
     app.handle_key(KeyEvent::new(KeyCode::End, KeyModifiers::NONE), &tx, &log)
         .unwrap();
-    assert!(render_to_text(&mut app, 66, 20).contains("Item 39"));
+    assert!(!render_to_text(&mut app, 66, 20).contains("Agent Progress"));
     send(&mut app, 1, Update::Checklist(Vec::new()));
     assert!(!render_to_text(&mut app, 90, 24).contains("Item 39"));
     app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE), &tx, &log)
@@ -82595,6 +82689,243 @@ fn agent_progress_dialog_is_live_and_turn_scoped() {
             .semantic_transcript
             .is_empty()
     );
+}
+
+#[test]
+fn workflow_agent_progress_dialog_opens_from_mouse_and_palette_and_scrolls() {
+    use crate::agent_progress::{Context, Entry, Status, Update};
+    use crate::harness_adapters::HarnessStreamEvent;
+    let (_temp, root) = temp_root();
+    let (mut app, tx, log) = test_app_with_channels(root.clone());
+    let (key, id) = seed_detached_active_task(&mut app, &root, "implement");
+    send_step_started(&mut app, key, id);
+    let report = |app: &mut TuiApp, update| {
+        app.handle_task_event(
+            key,
+            TaskEvent::Harness(HarnessStreamEvent::Progress {
+                step_id: "step".into(),
+                update,
+            }),
+        );
+    };
+    report(
+        &mut app,
+        Update::Context(Some(Context {
+            used: 42000,
+            capacity: Some(200000),
+        })),
+    );
+    report(
+        &mut app,
+        Update::Checklist(
+            (0..40)
+                .map(|i| Entry {
+                    status: match i {
+                        0 => Status::Completed,
+                        1 | 2 => Status::Active,
+                        _ => Status::Pending,
+                    },
+                    text: format!("Item {i}"),
+                })
+                .collect(),
+        ),
+    );
+    let tab_id = app.push_tab(MainTabKind::ActiveTask(super::tasks::active_task_tab(
+        Some(key),
+        "implement".into(),
+        Some(id),
+    )));
+    app.active_tasks.get_mut(&key).unwrap().tab_id = Some(tab_id);
+    let buffer = render_to_buffer(&mut app, 120, 32);
+    let text = buffer_to_text(&buffer);
+    assert!(text.contains("Ctx 21%"), "{text}");
+    assert!(text.contains("Checklist 1/40 · Item 1 +1"), "{text}");
+    assert_eq!(app.layout.progress_hits.len(), 1);
+    let (hit, owner) = app.layout.progress_hits[0];
+    assert_eq!(owner, tab_id);
+    assert!(
+        app.palette_entries("progress")
+            .iter()
+            .any(|entry| entry.label == "Agent Progress")
+    );
+    app.handle_mouse_event(mouse(MouseEventKind::Down(MouseButton::Left), hit.x, hit.y));
+    assert_eq!(app.progress_dialog, Some((tab_id, 0)));
+    let text = render_to_text(&mut app, 130, 36);
+    assert!(text.contains("Agent Progress"), "{text}");
+    assert!(
+        text.contains("Context window   42,000 / 200,000 tokens (21%)"),
+        "{text}"
+    );
+    report(
+        &mut app,
+        Update::Context(Some(Context {
+            used: 100000,
+            capacity: Some(200000),
+        })),
+    );
+    let text = render_to_text(&mut app, 130, 36);
+    assert!(
+        text.contains("Context window   100,000 / 200,000 tokens (50%)"),
+        "{text}"
+    );
+    app.handle_key(KeyEvent::new(KeyCode::End, KeyModifiers::NONE), &tx, &log)
+        .unwrap();
+    assert!(render_to_text(&mut app, 66, 20).contains("Item 39"));
+    app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE), &tx, &log)
+        .unwrap();
+    assert!(app.progress_dialog.is_none());
+    let text = render_to_text(&mut app, 120, 32);
+    assert!(!text.contains("Agent Progress"), "{text}");
+    let entry = app
+        .palette_entries("progress")
+        .into_iter()
+        .find(|entry| entry.label == "Agent Progress")
+        .expect("workflow Agent Progress palette entry");
+    app.execute_palette_entry(entry, &tx);
+    assert_eq!(app.progress_dialog, Some((tab_id, 0)));
+    let text = render_to_text(&mut app, 130, 36);
+    assert!(text.contains("Agent Progress"), "{text}");
+    assert!(
+        text.contains("Context window   100,000 / 200,000 tokens (50%)"),
+        "{text}"
+    );
+    app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE), &tx, &log)
+        .unwrap();
+    assert!(app.progress_dialog.is_none());
+}
+
+#[test]
+fn split_panes_limit_agent_progress_hits_to_workflow_task_tabs() {
+    use crate::agent_progress::{Context, Entry, Status, Update};
+    let (_temp, root) = temp_root();
+    let (mut app, _tx, _log) = test_app_with_channels(root.clone());
+    app.set_side_panel_visible(false);
+    let (key, task_id) = seed_detached_active_task(&mut app, &root, "implement");
+    {
+        let progress = &mut app.active_tasks.get_mut(&key).unwrap().progress;
+        progress.apply(Update::Context(Some(Context {
+            used: 42,
+            capacity: Some(100),
+        })));
+        progress.apply(Update::Checklist(vec![Entry {
+            status: Status::Active,
+            text: "Workflow step".into(),
+        }]));
+    }
+    app.open_chat_draft(InteractiveHarness::Codex, InteractivePreset::Default, 0);
+    let chat_id = app.active_pane_tab_id().unwrap();
+    app.codex_session_tab_mut_by_id(chat_id)
+        .unwrap()
+        .progress
+        .apply(Update::Checklist(vec![Entry {
+            status: Status::Active,
+            text: "Chat step".into(),
+        }]));
+    app.codex_session_tab_mut_by_id(chat_id)
+        .unwrap()
+        .progress
+        .context = Some(Context {
+        used: 42,
+        capacity: Some(100),
+    });
+    render_to_text(&mut app, 220, 45);
+    app.split_active_pane_right();
+    let chat_pane_id = app.active_pane_id;
+    render_to_text(&mut app, 220, 45);
+    let other_pane_id = app
+        .layout
+        .pane_hits
+        .iter()
+        .find(|pane| pane.id != chat_pane_id)
+        .unwrap()
+        .id;
+    app.focus_pane(other_pane_id);
+    let workflow_tab_id = app.push_tab(MainTabKind::ActiveTask(super::tasks::active_task_tab(
+        Some(key),
+        "implement".into(),
+        Some(task_id),
+    )));
+    app.active_tasks.get_mut(&key).unwrap().tab_id = Some(workflow_tab_id);
+    app.activate_tab_by_id(workflow_tab_id);
+    for width in [220, 140] {
+        let buffer = render_to_buffer(&mut app, width, 45);
+        let text = buffer_to_text(&buffer);
+        assert!(text.contains("Workflow step"), "{text}");
+        assert!(text.contains("Chat step"), "{text}");
+        assert!(
+            app.layout
+                .progress_hits
+                .iter()
+                .all(|(_, owner)| *owner == workflow_tab_id),
+            "{:?}",
+            app.layout.progress_hits
+        );
+        assert!(
+            app.layout
+                .progress_hits
+                .iter()
+                .any(|(_, owner)| *owner == workflow_tab_id)
+        );
+    }
+    assert!(
+        app.palette_entries("progress")
+            .iter()
+            .any(|entry| entry.label == "Agent Progress")
+    );
+    app.focus_pane(chat_pane_id);
+    let buffer = render_to_buffer(&mut app, 220, 45);
+    assert_eq!(app.active_pane_tab_id(), Some(chat_id));
+    assert!(
+        !app.palette_entries("progress")
+            .iter()
+            .any(|entry| entry.label == "Agent Progress")
+    );
+    assert!(
+        app.layout
+            .progress_hits
+            .iter()
+            .all(|(_, owner)| *owner == workflow_tab_id)
+    );
+    let chat_area = app
+        .layout
+        .pane_hits
+        .iter()
+        .find(|pane| pane.id == chat_pane_id)
+        .unwrap()
+        .area;
+    let (chat_progress_x, chat_progress_y) =
+        text_position_in_area(&buffer, chat_area, "Chat step").expect("chat progress line");
+    app.focus_pane = FocusPane::Composer;
+    app.handle_mouse_event(mouse(
+        MouseEventKind::Down(MouseButton::Left),
+        chat_progress_x,
+        chat_progress_y,
+    ));
+    assert_eq!(app.focus_pane, FocusPane::Main);
+    assert!(app.progress_dialog.is_none());
+    let area = app.layout.composer.unwrap();
+    let (context_x, context_y) =
+        text_position_in_row(&buffer, "Ctx 42%", area.y).expect("chat context in composer header");
+    app.handle_mouse_event(mouse(
+        MouseEventKind::Down(MouseButton::Left),
+        context_x,
+        context_y,
+    ));
+    assert_eq!(app.focus_pane, FocusPane::Composer);
+    assert!(app.progress_dialog.is_none());
+    let workflow_hit = app
+        .layout
+        .progress_hits
+        .iter()
+        .find_map(|(hit, owner)| (*owner == workflow_tab_id).then_some(*hit))
+        .expect("workflow progress hit");
+    app.handle_mouse_event(mouse(
+        MouseEventKind::Down(MouseButton::Left),
+        workflow_hit.x,
+        workflow_hit.y,
+    ));
+    assert_eq!(app.progress_dialog, Some((workflow_tab_id, 0)));
+    assert!(render_to_text(&mut app, 220, 45).contains("Agent Progress"));
 }
 
 #[test]

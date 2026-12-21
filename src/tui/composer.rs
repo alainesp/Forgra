@@ -1877,9 +1877,7 @@ impl TuiApp {
         let mut right_width =
             notice_width + mode_width + u16::from(mode_width > 0 && notice_width > 0);
         let mut context = None;
-        if let Some(ctx) = self.focused_chat().and_then(|tab| tab.progress.context)
-            && let Some(id) = self.active_pane_tab_id()
-        {
+        if let Some(ctx) = self.focused_chat().and_then(|tab| tab.progress.context) {
             let base = Style::default().fg(self.palette.accent);
             let span = Span::styled(ctx.label(), ctx.style(base, self.palette));
             let width = span.width() as u16;
@@ -1891,8 +1889,6 @@ impl TuiApp {
                 .saturating_sub(notice_prefix);
             if width + suffix < remaining {
                 right_width = notice_prefix + width + suffix;
-                let rect = Rect::new(area.right() - suffix - width, y, width, 1);
-                self.layout.progress_hits.push((rect, id));
                 context = Some(span);
             }
         }
@@ -2053,12 +2049,11 @@ impl TuiApp {
                         .map(|(id, tab)| (id, tab.turn_generation))
                 })
                 .flatten();
-            let context = chat.progress.context.and_then(|ctx| {
-                let id = self.active_pane_tab_id()?;
+            let context = chat.progress.context.map(|ctx| {
                 let base = Style::default().fg(palette.accent);
                 let span = Span::styled(ctx.label(), ctx.style(base, palette));
                 let width = span.width().min(usize::from(u16::MAX)) as u16;
-                Some((span, width, id))
+                (span, width)
             });
             (fields, plan_ready, plan_hit, context)
         };
@@ -2068,7 +2063,7 @@ impl TuiApp {
             &vec![true; fields.len()],
             plan_ready,
         ));
-        let context = context.filter(|(_, width, _)| {
+        let context = context.filter(|(_, width)| {
             let right_with_context =
                 usize::from(notice_width) + usize::from(notice_width > 0) + usize::from(*width);
             let left_available = usize::from(area.width)
@@ -2078,7 +2073,7 @@ impl TuiApp {
         });
         let right_width = notice_width
             .saturating_add(u16::from(notice_width > 0 && context.is_some()))
-            .saturating_add(context.as_ref().map_or(0, |(_, width, _)| *width));
+            .saturating_add(context.as_ref().map_or(0, |(_, width)| *width));
         let left_available = area
             .width
             .saturating_sub(right_width)
@@ -2194,27 +2189,19 @@ impl TuiApp {
                 x = x.saturating_add(display_width(&field.label).min(usize::from(u16::MAX)) as u16);
             }
         }
-        let context = context.map(|(span, width, id)| {
-            let rect = Rect::new(area.right().saturating_sub(width), y, width, 1);
-            self.layout.progress_hits.push((rect, id));
-            span
-        });
+        let context = context.map(|(span, _)| span);
         let left_width = spans_width(&spans);
         let mut gap = area.width.saturating_sub(left_width + right_width);
-        if let Some(id) = self.active_pane_tab_id()
-            && let Some(status) = self.focused_chat().and_then(|tab| {
-                tab.live_status(
-                    self.icon_mode,
-                    tui_running_status_frame(),
-                    self.palette,
-                    gap.saturating_sub(2).into(),
-                )
-            })
-        {
+        if let Some(status) = self.focused_chat().and_then(|tab| {
+            tab.live_status(
+                self.icon_mode,
+                tui_running_status_frame(),
+                self.palette,
+                gap.saturating_sub(2).into(),
+            )
+        }) {
             let width = status.width() as u16;
             let pad = (gap - width) / 2;
-            let rect = Rect::new(area.x + left_width + pad, y, width, 1);
-            self.layout.progress_hits.push((rect, id));
             spans.push(Span::raw(" ".repeat(pad.into())));
             spans.extend(status.spans);
             gap -= pad + width;

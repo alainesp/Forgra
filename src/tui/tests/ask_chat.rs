@@ -479,6 +479,22 @@ fn ask_replay_keeps_compaction_inline_without_repeating_the_answer() {
             header.contains("Read-Only") && header.ends_with("Ctx 42k"),
             "{header}"
         );
+        assert!(app.layout.progress_hits.is_empty());
+        assert!(
+            !app.palette_entries("agent progress")
+                .iter()
+                .any(|entry| entry.label == "Agent Progress")
+        );
+        let (context_x, context_y) = text_position_in_row(&buffer, "Ctx 42k", area.y)
+            .unwrap_or_else(|| panic!("missing context in {header}"));
+        app.focus_pane = FocusPane::Main;
+        app.handle_mouse_event(mouse(
+            MouseEventKind::Down(MouseButton::Left),
+            context_x,
+            context_y,
+        ));
+        assert_eq!(app.focus_pane, FocusPane::Composer);
+        assert!(app.progress_dialog.is_none());
         let text = render_to_text(&mut app, 100, 30);
         for part in [
             "Commentary",

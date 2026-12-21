@@ -129,7 +129,7 @@ impl TuiApp {
         }
         if self
             .active_tab_id()
-            .and_then(|id| self.tab_progress(id))
+            .and_then(|id| self.agent_progress_progress(id))
             .is_some()
         {
             entries.push(PaletteEntry::new(
@@ -351,7 +351,10 @@ impl TuiApp {
                 self.open_plan();
             }
             PaletteEntryKind::AgentProgress => {
-                self.progress_dialog = self.active_tab_id().map(|id| (id, 0));
+                self.progress_dialog = self
+                    .active_tab_id()
+                    .filter(|&id| self.agent_progress_progress(id).is_some())
+                    .map(|id| (id, 0));
             }
             PaletteEntryKind::SplitRight => self.split_active_pane_right(),
             PaletteEntryKind::SplitDown => self.split_active_pane_down(),

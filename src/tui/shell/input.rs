@@ -839,14 +839,17 @@ impl TuiApp {
             if mouse.kind == MouseEventKind::Down(MouseButton::Left)
                 && !self.non_footer_transient_overlay_open()
                 && self.harness_limits_overlay.is_none()
-                && let Some((_, id)) = self
+            {
+                let hit = self
                     .layout
                     .progress_hits
                     .iter()
                     .find(|(area, _)| point_in_rect(mouse.column, mouse.row, *area))
-            {
-                self.progress_dialog = Some((*id, 0));
-                return Ok(false);
+                    .map(|(_, id)| *id);
+                if hit.is_some_and(|id| self.agent_progress_progress(id).is_some()) {
+                    self.progress_dialog = hit.map(|id| (id, 0));
+                    return Ok(false);
+                }
             }
         }
         if mouse.kind == MouseEventKind::Down(MouseButton::Right)

@@ -45,7 +45,6 @@ Start with [building Forgra and running Ask](cli.md#first-run). For a guided set
 | Change workspace persistence or UI scheduling | [TUI](tui.md) |
 | Change tracker sync, trust, labels, or PR publication | [Connectors](connectors.md) |
 | Change the automation operator | [Automation](automation.md) |
-| Review accepted repository architecture decisions | [Architecture decisions](adr/README.md) |
 | Reproduce a Codex integration regression | [Codex workflow harness](codex-workflow-harness.md) |
 | Plan a behavior-preserving simplification | [Simplification](simplify.md) |
 | Investigate Windows TUI latency | [Profiling](profiling.md) |

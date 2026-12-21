@@ -31,7 +31,7 @@ Use the canonical guide for detail:
 
 ## Ownership map
 
-Use these entrypoints to find the owner of a change. The dependency rules for runtime configuration, git isolation, automation, and rework are recorded in [ADR 0001](docs/adr/0001-strengthen-subsystem-boundaries.md#dependency-rules).
+Use these entrypoints to find the owner of a change.
 
 | Subsystem | Source entrypoints |
 | --- | --- |

@@ -3039,6 +3039,7 @@ impl TuiApp {
             return None;
         }
         Some(UserQuestionDialog {
+            finish_without_patch: false,
             explain: pending.explain.clone(),
             key,
             question_path: None,

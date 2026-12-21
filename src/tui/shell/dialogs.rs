@@ -3314,6 +3314,7 @@ mod tests {
     #[test]
     fn adaptive_question_recalculates_height_and_accounts_for_label_clipping() {
         let mut question = UserQuestionDialog {
+            finish_without_patch: false,
             explain: None,
             key: UserQuestionKey::Workflow {
                 task_id: Uuid::nil(),
@@ -5211,6 +5212,7 @@ fn live_user_question_dialog_for(app: &TuiApp, task_key: TaskKey) -> Option<User
         return None;
     }
     Some(UserQuestionDialog {
+        finish_without_patch: false,
         explain: question.explain.clone(),
         key: UserQuestionKey::question(task_id, question.step_id.clone()),
         question_path: None,
@@ -5289,6 +5291,7 @@ fn blocked_checkpoint_question(
     run: &RecentTask,
     step_id: &str,
     presentation: &UserQuestionPresentation,
+    finish_without_patch: bool,
 ) -> String {
     let block_reason = run
         .metadata
@@ -5303,6 +5306,9 @@ fn blocked_checkpoint_question(
         UserQuestionPresentation::ReviewApproval { .. } => {
             "Review blocked the workflow. Continue to accept it, request rework, or keep the task blocked."
                 .to_owned()
+        }
+        UserQuestionPresentation::Checkpoint { .. } if finish_without_patch => {
+            crate::task_runner::NO_CHANGE_QUESTION.to_owned()
         }
         UserQuestionPresentation::Checkpoint { .. } => {
             "Checkpoint was stopped. Continue to accept the artifact, retry it, or keep the task blocked."
@@ -5487,6 +5493,7 @@ fn approval_button_label(question: &UserQuestionDialog, button: ApprovalButton) 
         {
             "[ Approve ]"
         }
+        ApprovalButton::Continue if question.finish_without_patch => "[ Finish without patch ]",
         ApprovalButton::Continue => APPROVAL_CONTINUE_LABEL,
         ApprovalButton::ViewDiffs => APPROVAL_VIEW_DIFFS_LABEL,
         ApprovalButton::Retry if review_checklist(question).is_some() => "[ Rework ]",
@@ -10074,6 +10081,7 @@ impl TuiApp {
             let turn_generation = session.active_turn_generation?;
             let pending = session.pending_question.as_ref()?;
             Some(UserQuestionDialog {
+                finish_without_patch: false,
                 explain: pending.explain.clone(),
                 key: UserQuestionKey::codex_session(tab.id, turn_generation),
                 question_path: None,
@@ -10303,6 +10311,7 @@ impl TuiApp {
         step_id: &str,
         recovery: Option<&ActionableBlockedTaskRecovery>,
     ) -> Option<UserQuestionDialog> {
+        let finish_without_patch = run.metadata.pending_no_change_approval(step_id).is_some();
         let persisted = match run.metadata.status {
             TaskStatus::WaitingForUser => {
                 let value = persisted_waiting_question_value(run, step_id)?;
@@ -10341,7 +10350,8 @@ impl TuiApp {
                     return None;
                 }
                 let presentation = presentation.clone();
-                let question = blocked_checkpoint_question(run, step_id, &presentation);
+                let question =
+                    blocked_checkpoint_question(run, step_id, &presentation, finish_without_patch);
                 Some((question, presentation, None, Vec::new(), None))
             }
             _ => None,
@@ -10467,6 +10477,7 @@ impl TuiApp {
             UserQuestionPresentation::Question => None,
         };
         Some(UserQuestionDialog {
+            finish_without_patch,
             explain: value
                 .as_ref()
                 .and_then(|v| serde_json::from_value(v.get("explain")?.clone()).ok()),

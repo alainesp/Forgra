@@ -2154,7 +2154,16 @@ pub fn cancel_active_task_delivery_items_for_task(
     warning: &str,
 ) -> Result<Vec<Uuid>> {
     let store = QueueStore::new(base.to_path_buf());
-    let _lock = store.acquire_task_delivery_enqueue_lock()?;
+    let lock = store.acquire_task_delivery_enqueue_lock()?;
+    cancel_active_task_delivery_items_locked(&store, &lock, task_id, warning)
+}
+
+pub(crate) fn cancel_active_task_delivery_items_locked(
+    store: &QueueStore,
+    _lock: &TaskDeliveryEnqueueLock,
+    task_id: Uuid,
+    warning: &str,
+) -> Result<Vec<Uuid>> {
     let items = store.list_items_for_drain()?;
     let running = items
         .iter()

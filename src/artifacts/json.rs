@@ -259,11 +259,19 @@ pub(crate) fn read_execution_task_metadata_or_quarantine(
                 );
                 return None;
             }
-            if let Err(error) =
-                super::ArtifactStore::validate_scanned_history(path.parent()?, &metadata)
-            {
-                tracing::warn!("skipping {label} {path}: {error:#}");
-                return None;
+            let retries =
+                match super::ArtifactStore::validate_scanned_history(path.parent()?, &metadata) {
+                    Ok(retries) => retries,
+                    Err(error) => {
+                        tracing::warn!("skipping {label} {path}: {error:#}");
+                        return None;
+                    }
+                };
+            let mut metadata = metadata;
+            for execution in &mut metadata.step_executions {
+                if let Some(Some(cause)) = retries.get(&execution.sequence) {
+                    execution.retry_cause = Some(*cause);
+                }
             }
             Some(metadata)
         }

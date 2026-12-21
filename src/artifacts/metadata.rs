@@ -336,9 +336,13 @@ pub(crate) struct ConflictReview {
     pub repair_execution: Option<u32>,
 }
 
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct StepRetryState {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub no_change: Option<NoChange>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next_retry: Option<RetryCause>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rework: Option<ReworkOrigin>,
     /// The failed Tests or blocking Review result still needs a send-back or checkpoint.
@@ -581,6 +585,17 @@ pub fn configuration_id(id: &str) -> &str {
 }
 
 impl TaskMetadata {
+    pub fn no_change(&self) -> Option<&NoChange> {
+        let id = self.active_implementation();
+        let marker = self.step(id)?.retry_state.no_change.as_ref()?;
+        (self.latest_step_execution(id)?.sequence == marker.sequence).then_some(marker)
+    }
+
+    pub(crate) fn pending_no_change_approval(&self, step_id: &str) -> Option<&NoChange> {
+        self.no_change()
+            .filter(|marker| marker.awaiting_approval && step_id == self.active_implementation())
+    }
+
     pub fn active_implementation(&self) -> &str {
         self.steps
             .iter()
@@ -636,6 +651,7 @@ impl StepTaskMetadata {
     }
 
     pub fn reset_for_retry(&mut self) {
+        self.retry_state.no_change = None;
         if self.status == StepStatus::Completed {
             self.retry_state.last_success_at = self.completed_at;
         }
@@ -889,6 +905,8 @@ impl TranscriptStatus {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct StepExecutionRecord {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub retry_cause: Option<RetryCause>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub interactive_import: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -922,6 +940,22 @@ pub struct StepExecutionRecord {
     pub started_at: OffsetDateTime,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub completed_at: Option<OffsetDateTime>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NoChange {
+    pub sequence: u32,
+    pub head: String,
+    pub awaiting_approval: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum RetryCause {
+    Validation,
+    Process,
+    Automatic,
+    Manual,
+    Rework(ReworkTrigger),
 }
 
 impl StepExecutionRecord {
@@ -1333,7 +1367,23 @@ impl TaskMetadata {
             .unwrap_or(0);
         let directory_label = display_label.as_deref().unwrap_or(step_id);
         let execution_dir = execution_directory_name(sequence, directory_label);
+        let retry_cause = if self.workflow_id == "plan_implement_review"
+            && step_id == self.active_implementation()
+        {
+            self.step_mut(step_id).ok().and_then(|s| {
+                s.retry_state.next_retry.take().or_else(|| {
+                    s.retry_state
+                        .rework
+                        .as_ref()
+                        .filter(|_| attempt == 1)
+                        .map(|o| RetryCause::Rework(o.trigger))
+                })
+            })
+        } else {
+            None
+        };
         self.step_executions.push(StepExecutionRecord {
+            retry_cause,
             interactive_import: false,
             outcome: None,
             forecast: Vec::new(),
@@ -1774,6 +1824,7 @@ mod tests {
             metadata.step_executions,
             vec![
                 StepExecutionRecord {
+                    retry_cause: None,
                     interactive_import: false,
                     outcome: None,
                     forecast: Vec::new(),
@@ -1794,6 +1845,7 @@ mod tests {
                     completed_at: None,
                 },
                 StepExecutionRecord {
+                    retry_cause: None,
                     interactive_import: false,
                     outcome: None,
                     forecast: Vec::new(),

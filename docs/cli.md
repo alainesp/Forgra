@@ -129,6 +129,8 @@ Existing tasks keep their saved workflow tests on start, resume, and retry. Chan
 
 ### Answering a waiting task
 
+For a verified empty Implement or Rework report, use `forgra task answer <task_id> implement --accept` to finish without delivery. Use `--reject` with optional feedback for numbered Rework or `--dismiss` to stop. After completion, retry `implement` to reopen downstream steps. Direct retries of Tests, Review and Git are unavailable while the empty result is active.
+
 For a task blocked by extra resolver edits, run `forgra task resume <task_id> --conflict-review-only` to prepare or display the review without starting execution. Text output includes the saved diff. Inspect the proposal before using `forgra task answer <task_id> <step_id> --accept`. Use `--reject` with optional feedback for a fresh attempt within the original scope or `--dismiss` to stop. [Review rules](worktrees.md#reviewing-extra-conflict-changes) apply in Auto mode too.
 
 After dismissal, `--conflict-review-only` displays the saved diff and leaves the task blocked. If the proposal is missing or damaged, use `--reject` to replay the verified original input. For a dismissed proposal with damaged evidence, you can also use `forgra task retry-step <task_id> <step_id>`. If the original input cannot be verified, the task stays paused for manual recovery.

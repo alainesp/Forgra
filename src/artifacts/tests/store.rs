@@ -2119,7 +2119,7 @@ fn parent_subtask_patch_copy_fault_preserves_parent_patch_and_propagates() {
 
 #[test]
 fn completed_subtask_without_patch_clears_parent_aggregate_patch() {
-    let (_temp, target) = temp_utf8_dir();
+    let (_temp, target) = crate::test_support::temp_git_repo();
     let mut first = TaskMetadata::new("child", target.clone(), None, TaskKind::Workflow, 1);
     let mut second = TaskMetadata::new("child", target.clone(), None, TaskKind::Workflow, 1);
     let mut parent = TaskMetadata::new(
@@ -2197,6 +2197,30 @@ fn completed_subtask_without_patch_clears_parent_aggregate_patch() {
     assert_eq!(synced.status, TaskStatus::Completed);
     assert!(!parent_store.final_patch_path().exists());
 
+    // An explicitly verified empty child contributes nothing to the aggregate.
+    for child in [&mut second, &mut first] {
+        let mut step = read_only_plan_step();
+        step.id = "implement".into();
+        child.steps.push(StepTaskMetadata::pending(&step));
+        let sequence =
+            child.record_step_execution_start("implement", 1, time::OffsetDateTime::now_utc());
+        child.step_mut("implement").unwrap().retry_state.no_change = Some(NoChange {
+            sequence,
+            head: "saved".into(),
+            awaiting_approval: false,
+        });
+        let store = ArtifactStore::open(&target, child.id).unwrap();
+        store.replace_metadata(child).unwrap();
+        store.sync_parent_subtask(child).unwrap();
+        if child.parent_subtask.as_ref().unwrap().index == 2 {
+            assert_eq!(
+                fs::read_to_string(parent_store.final_patch_path()).unwrap(),
+                first_patch
+            );
+        }
+    }
+    assert!(!parent_store.final_patch_path().exists());
+
     for removed in ["opencode", "claude"] {
         let mut saved = serde_json::to_value(&first).unwrap();
         saved["runtime_options"] = serde_json::to_value(TaskOptions::default()).unwrap();
@@ -2217,6 +2241,42 @@ fn completed_subtask_without_patch_clears_parent_aggregate_patch() {
             TaskStatus::Completed
         );
     }
+}
+
+#[test]
+fn historical_retry_notes_require_structured_evidence() -> Result<()> {
+    let (_temp, target) = temp_utf8_dir();
+    let mut m = TaskMetadata::new(
+        "plan_implement_review",
+        target.clone(),
+        None,
+        TaskKind::Workflow,
+        1,
+    );
+    let mut step = read_only_plan_step();
+    step.id = "implement".into();
+    m.steps.push(StepTaskMetadata::pending(&step));
+    m.record_step_execution_start("implement", 1, time::OffsetDateTime::now_utc());
+    let store = ArtifactStore::create(&target, &m)?;
+    store.append_failure_retry("implement", "private", "secret", true)?;
+    m.record_step_execution_start("implement", 2, time::OffsetDateTime::now_utc());
+    m.record_step_execution_start("implement", 3, time::OffsetDateTime::now_utc());
+    store.replace_metadata(&m)?;
+    let cached =
+        read_execution_task_metadata_or_quarantine(&store.metadata_path(), "test").unwrap();
+    assert_eq!(
+        cached.step_executions[1].retry_cause,
+        Some(RetryCause::Automatic)
+    );
+    assert_eq!(cached.step_executions[2].retry_cause, None);
+    assert!(
+        store
+            .read_metadata()?
+            .step_executions
+            .iter()
+            .all(|e| e.retry_cause.is_none())
+    );
+    Ok(())
 }
 
 #[test]

@@ -1,5 +1,7 @@
 # TUI
 
+For a verified empty Implement or Rework report, choose **Finish without patch**, **Retry** with optional feedback, or **Stop**. In **Execution history**, **Notes** shows why a new attempt started alongside model and effort changes. Reasons use saved categories without prompts or error text. Older attempts show a reason only when structured evidence identifies it.
+
 Forgra's TUI is a restorable terminal workspace over the task runner, queue, repository views, Backlog, live harness sessions, and local processes. This page records persistence, scheduling, and interaction contracts rather than every control.
 
 ## Numbered repairs

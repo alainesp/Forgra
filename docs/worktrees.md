@@ -1,5 +1,9 @@
 # Worktrees and Delivery
 
+In `plan_implement_review`, Forgra records the worktree HEAD after preflight and checks it when Implement or Rework returns. If the harness moves HEAD, Forgra blocks the task and preserves the checkout for recovery. Recover any committed edits before retrying.
+
+A verified empty implementation records the worktree HEAD and execution number. Approval checks HEAD and the cumulative diff again, restoring saved recovery files when necessary. It uses a temporary index so a failed approval leaves new files untracked. If the worktree changed, retry Implement or restore the validated state before approving. Empty children leave sibling patches intact. When the last contributor becomes empty, Forgra cancels outstanding parent delivery before clearing the aggregate. A running delivery prevents the cleanup. Fix can publish a full revert only after its isolated checks pass.
+
 Forgra separates workflow execution from repository delivery. `src/git.rs` and `src/git/` own git isolation; `src/queue.rs` owns delivery. Public command behavior is indexed in [CLI](cli.md).
 
 ## Isolation

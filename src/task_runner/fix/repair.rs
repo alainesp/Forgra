@@ -378,7 +378,11 @@ pub(super) async fn attempt(
         m.step_executions.len() == original.step_executions.len() + 1,
         "Unexpected additional executions"
     );
-    let patch = fs::read_to_string(stage.final_patch_path())?;
+    let patch = if m.no_change().is_some() && !stage.final_patch_path().try_exists()? {
+        String::new()
+    } else {
+        fs::read_to_string(stage.final_patch_path())?
+    };
     ensure!(
         patch == guard.baseline_patch,
         "The verified repair changed."

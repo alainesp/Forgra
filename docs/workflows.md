@@ -6,6 +6,8 @@ Each built-in step has a stable catalog prompt and a v2 output contract for sche
 
 ## Graph contract
 
+In `plan_implement_review`, Implement and every numbered Rework can report `changed_files: []` when Git confirms an empty cumulative diff. A valid report keeps empty file statistics and a null patch reference without consuming a retry. Auto finishes immediately. Manual waits for approval. Completion skips Tests, Review and Git, satisfies dependencies and creates no delivery. A nonempty diff still determines the patch. Claims of missing edits go through normal repair.
+
 A workflow builds a validated `WorkflowGraph` for `WorkflowInput`. The graph is a DAG of typed steps, with an optional explicit final step.
 
 | Step field | Contract |

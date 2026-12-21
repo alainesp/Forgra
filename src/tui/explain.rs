@@ -1120,6 +1120,7 @@ mod tests {
         let mut question = "Which database?\nForm validation failed: supplied-secret".to_owned();
         crate::acp::tag_question_request(&mut question);
         UserQuestionDialog {
+            finish_without_patch: false,
             explain: Some(ExplainIdentity::new(true)),
             key: UserQuestionKey::codex_session(1, 1),
             task_id: Uuid::nil(),

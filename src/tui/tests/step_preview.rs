@@ -2252,7 +2252,7 @@ fn step_history_preview_scroll_selection_and_copy_without_io() {
 }
 
 #[test]
-fn execution_history_omits_rework_trigger_notes_for_all_triggers_and_layouts() {
+fn execution_history_attributes_triggers_only_to_numbered_rework() {
     use crate::artifacts::{ReviewEffortDecision, ReworkOrigin, ReworkTrigger};
     use crate::harness_config::ReviewReworkEffort;
 
@@ -2300,17 +2300,27 @@ fn execution_history_omits_rework_trigger_notes_for_all_triggers_and_layouts() {
             let markdown = model_execution::history_markdown(&run.metadata);
             assert!(!markdown.contains("| Notes |"), "{markdown}");
             assert!(!markdown.contains("(execution "), "{markdown}");
+            if step == "implement" {
+                let mut numbered = run.metadata.clone();
+                numbered.steps[0].id = "rework-1".into();
+                numbered.step_executions[0].step_id = "rework-1".into();
+                let historical = model_execution::history_markdown(&numbered);
+                assert!(historical.contains("| Notes |"), "{historical}");
+                numbered.step_executions[0].retry_cause =
+                    Some(crate::artifacts::RetryCause::Rework(trigger));
+                assert_eq!(model_execution::history_markdown(&numbered), historical);
+            }
 
             let card = TaskCardSelection::Recent(run.metadata.id);
             app.recent_tasks = vec![run];
             app.open_core_tab(MainView::Dashboard);
             click_step(&mut app, TaskDetailHitScope::Dashboard, card);
             let _guard = crate::tui::guarded_fs::forbid_io();
-            let wide = render_to_text(&mut app, 140, 48);
+            let wide = render_to_text(&mut app, 300, 48);
             let header = wide
                 .lines()
                 .find(|line| line.contains("Cached") && line.contains("Provider"))
-                .expect("history header");
+                .unwrap_or_else(|| panic!("history header: {wide}"));
             assert!(!header.contains("Notes"), "{wide}");
             assert!(!wide.contains("(execution "), "{wide}");
             app.handle_key(ctrl_key('a'), &tx, &logs).unwrap();
@@ -2420,7 +2430,7 @@ fn execution_history_omits_rework_trigger_notes_for_all_triggers_and_layouts() {
         let header = wide
             .lines()
             .find(|line| line.contains("Cached") && line.contains("Provider"))
-            .expect("history header");
+            .unwrap_or_else(|| panic!("history header: {wide}"));
         assert!(header.contains("Notes"), "{wide}");
         assert!(
             wide.contains("Review repair") && wide.contains("Fallback") && wide.contains("effort"),
@@ -2471,7 +2481,7 @@ fn history_dialog_expands_to_smallest_useful_width_without_io() {
         selection: TaskCardSelection::Recent(run.metadata.id),
     };
     let mut expanded =
-        CompletionResultDialog::for_step(&run, "implement", Some(&execution), Some(owner.clone()));
+        CompletionResultDialog::for_step(&run, "implement", Some(&execution), Some(owner));
     let row = model_execution::HistoryRow {
         sequence: 1,
         status: "WaitingForUser".into(),
@@ -4694,6 +4704,46 @@ fn automatic_tests_rework_limit_notice_survives_reopen_and_renders_without_io() 
 }
 
 #[test]
+fn verified_no_change_checkpoint_keeps_finish_label_after_stop_without_io() {
+    for blocked in [false, true] {
+        let (_temp, root) = temp_root();
+        let mut run = implementation_checkpoint_task(&root, &[]);
+        run.metadata.workflow_id = "plan_implement_review".into();
+        run.metadata.set_test_graph(workflow_render_test_graph());
+        let sequence = run
+            .metadata
+            .latest_step_execution("implement")
+            .unwrap()
+            .sequence;
+        let step = run.metadata.step_mut("implement").unwrap();
+        step.retry_state.no_change = Some(crate::artifacts::NoChange {
+            sequence,
+            head: "saved".into(),
+            awaiting_approval: true,
+        });
+        if blocked {
+            step.pending_question = None;
+            step.mark_blocked("checkpoint blocked the workflow".into());
+            run.metadata.set_status(TaskStatus::Blocked);
+        }
+        let store = ArtifactStore::find_from(&root, run.metadata.id).unwrap();
+        store.replace_metadata(&run.metadata).unwrap();
+        let (mut app, app_tx, log_tx) = test_app_with_channels(root);
+        let selection = TaskCardSelection::Recent(run.metadata.id);
+        app.selected_task_card = Some(selection);
+        if blocked {
+            click_dashboard_resume(&mut app, selection, &app_tx, &log_tx);
+        }
+        let _guard = crate::tui::guarded_fs::forbid_io();
+        for width in [120, 96, 120] {
+            let frame = render_to_text(&mut app, width, 36);
+            assert!(frame.contains("Finish without patch"), "{frame}");
+            assert!(!frame.contains("[ Continue ]"), "{frame}");
+        }
+    }
+}
+
+#[test]
 fn restored_blocked_tests_checkpoint_without_question_payload_matches_waiting_dialog() {
     let (_temp, root) = temp_root();
     let run = reworkable_tests_blocked_task(&root);
@@ -5478,7 +5528,12 @@ fn history_change_note_wording_matches_across_artifacts_copy_and_markdown() {
     second.selection.effort = Some("low".into());
     second.evidence.as_mut().unwrap().effort = Some("low".into());
     meta.step_executions[1].requests.push(second);
-    let expected = "effort ↓";
+    assert_eq!(
+        model_execution::history(meta, false)[1].settings[0].notes,
+        "effort ↓"
+    );
+    meta.step_executions[1].retry_cause = Some(crate::artifacts::RetryCause::Manual);
+    let expected = "Manual retry · effort ↓";
     let rows = model_execution::history(meta, false);
     assert_eq!(rows[1].settings[0].notes, expected);
     let exported = model_execution::history_markdown(meta);
@@ -5499,6 +5554,8 @@ fn history_change_note_wording_matches_across_artifacts_copy_and_markdown() {
     let _guard = crate::tui::guarded_fs::forbid_io();
     let frame = render_to_text(&mut app, 180, 50);
     assert!(frame.contains(expected), "{frame}");
+    let narrow = render_to_text(&mut app, 96, 50);
+    assert!(narrow.contains("Manual retry"), "{narrow}");
     assert!(
         !frame.contains("Changed:") && !frame.contains("Request changed:"),
         "{frame}"

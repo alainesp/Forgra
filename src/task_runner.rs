@@ -364,6 +364,16 @@ fn record_retry_attempt(
             }
             e.review_effort.clone()
         });
+    if metadata.workflow_id == "plan_implement_review"
+        && step_id == metadata.active_implementation()
+    {
+        use crate::artifacts::RetryCause;
+        metadata.step_mut(step_id)?.retry_state.next_retry = match counter {
+            RetryCounter::StructuredRepair => Some(RetryCause::Validation),
+            RetryCounter::Process => Some(RetryCause::Process),
+            _ => None,
+        };
+    }
     let sequence = metadata.record_step_execution_start(step_id, attempt, started_at);
     metadata.step_executions.last_mut().unwrap().review_effort = effort;
     if counter == RetryCounter::StructuredRepair
@@ -3256,6 +3266,11 @@ impl TaskRunner {
         let saved = execution_store.read_metadata()?;
         let saved_action = saved.action_id(step_id)?;
         require_saved_step(&saved, &saved_action)?;
+        if saved.no_change().is_some()
+            && matches!(saved_action.as_str(), "tests" | "review" | "git")
+        {
+            bail!("Retry Implement before retrying downstream steps after a no-change result");
+        }
         if crate::task_options::disabled_builtin_review(&saved, &saved_action) {
             bail!("Cannot retry Review because it was disabled for this task.");
         }
@@ -3311,7 +3326,22 @@ impl TaskRunner {
                     {
                         store.append_failure_retry(step_id, "", error, false)?;
                     }
+                    let reset = metadata.no_change().is_some();
                     metadata.step_mut(step_id)?.reset_for_retry();
+                    if metadata.workflow_id == "plan_implement_review"
+                        && step_id == metadata.active_implementation()
+                    {
+                        metadata.step_mut(step_id)?.retry_state.next_retry =
+                            Some(crate::artifacts::RetryCause::Manual);
+                        if reset {
+                            reset_descendant_steps_after_checkpoint(
+                                &store,
+                                &mut metadata,
+                                &graph,
+                                step_id,
+                            )?;
+                        }
+                    }
                     step_id.to_owned()
                 }
                 outcome => bail!("unexpected explicit test-rework outcome: {outcome:?}"),
@@ -3412,6 +3442,21 @@ impl TaskRunner {
             let mut graph = graph;
             graph.bind_implementation(metadata.active_implementation());
             let mut order = graph.topological_order();
+            if metadata.no_change().is_some_and(|m| m.awaiting_approval)
+                && options.retry_step.is_none()
+            {
+                let step = graph
+                    .step(metadata.active_implementation())
+                    .context("missing implementation")?;
+                queue_checkpoint(
+                    &store,
+                    &mut metadata,
+                    step,
+                    NO_CHANGE_QUESTION,
+                    checkpoint_presentation(step),
+                )?;
+                return Ok(metadata);
+            }
             if metadata.worktree_recovery.is_some() || metadata.worktree_recovery_error.is_some() {
                 let next = order
                     .iter()
@@ -4289,6 +4334,13 @@ impl TaskRunner {
                 return Err(error);
             }
 
+            // Preflight can legitimately move HEAD. The implementation itself must
+            // leave its work in the diff against that exact checkout.
+            let implementation_head = (metadata.workflow_id
+                == crate::workflows::PLAN_IMPLEMENT_REVIEW_WORKFLOW_ID
+                && step.id == metadata.active_implementation())
+            .then(|| GitRepo::head_sha_at(run_worktree))
+            .transpose()?;
             let response = self
                 .execute_harness_request_with_events(
                     request,
@@ -4301,6 +4353,16 @@ impl TaskRunner {
                     &mut stream_capture,
                 )
                 .await;
+            // Never reset a detached commit in an automatic retry, even if the
+            // request failed or returned an invalid report.
+            if let Some(head) = &implementation_head
+                && let Err(error) =
+                    GitRepo::ensure_head_at(run_worktree, head, "Implementation worktree")
+            {
+                return Ok(StepDisposition::BlockedImmediate(format!(
+                    "{error:#}. Recover the committed changes as worktree edits before retrying Implement."
+                )));
+            }
             let response = match response {
                 Ok(response) => response,
                 Err(error) => {
@@ -4448,18 +4510,32 @@ impl TaskRunner {
                 task_worktree: Some(run_worktree),
                 input: validation_input.as_ref(),
             };
+            let review_blocked = response
+                .actual_invocation
+                .as_ref()
+                .and_then(|a| a.approval.as_ref())
+                .is_some_and(|a| a.review_blocked);
             let validated = validate_response(step, &response, &validation_context);
             match validated.and_then(|mut output| {
-                if step.mode == StepMode::Mutating {
-                    let value = output.as_json()?.clone();
-                    let mut value = value;
-                    enrich_mutating_output(run_worktree, store, step, &mut value, metadata)?;
+                let no_change = if step.mode == StepMode::Mutating {
+                    let mut value = output.as_json()?.clone();
+                    let marker = enrich_mutating_output(
+                        run_worktree,
+                        store,
+                        step,
+                        &mut value,
+                        metadata,
+                        implementation_head.filter(|_| !review_blocked),
+                    )?;
                     validate_workflow_output_semantics(step, &value, &validation_context)?;
                     output = HarnessOutput::Json(value);
-                }
-                Ok(output)
+                    marker
+                } else {
+                    None
+                };
+                Ok((output, no_change))
             }) {
-                Ok(HarnessOutput::Markdown(plan)) if plan_step => {
+                Ok((HarnessOutput::Markdown(plan), _)) if plan_step => {
                     let artifact = store.write_markdown_artifact(&step.id, &plan)?;
                     metadata.step_mut(&step.id)?.artifact = Some(artifact);
                     if difficulty::required(metadata, graph, &options.run_options) {
@@ -4485,8 +4561,21 @@ impl TaskRunner {
                         )
                         .await;
                 }
-                Ok(output) => {
-                    complete_step(store, metadata, step, &output)?;
+                Ok((output, no_change)) => {
+                    if let Some(marker) = no_change {
+                        // Failed artifact writes can retry this step. Publish the
+                        // marker and any skips together only after the write succeeds.
+                        write_completed_artifact(store, metadata, step, &output)?;
+                        metadata.step_mut(&step.id)?.retry_state.no_change = Some(marker);
+                        if options.run_options.resolved_step_automation(step)
+                            == StepAutomationMode::Automatic
+                        {
+                            finish_no_change(metadata, &step.id)?;
+                        }
+                        store.write_runtime_metadata_preserving_user_fields(metadata)?;
+                    } else {
+                        complete_step(store, metadata, step, &output)?;
+                    }
                     return handle_completed_step(
                         step,
                         graph,
@@ -4501,13 +4590,7 @@ impl TaskRunner {
                     return Err(error);
                 }
                 Err(error) if is_running_task_delivery_item_error(&error) => return Err(error),
-                Err(error)
-                    if response
-                        .actual_invocation
-                        .as_ref()
-                        .and_then(|a| a.approval.as_ref())
-                        .is_some_and(|a| a.review_blocked) =>
-                {
+                Err(error) if review_blocked => {
                     return Err(error.context(crate::harness_adapters::approval::ApprovalStop));
                 }
                 Err(error) if retry_available(metadata, step, RetryCounter::StructuredRepair)? => {
@@ -6893,6 +6976,22 @@ impl TaskRunner {
     }
 }
 
+fn finish_no_change(metadata: &mut TaskMetadata, id: &str) -> Result<()> {
+    metadata
+        .step_mut(id)?
+        .retry_state
+        .no_change
+        .as_mut()
+        .context("missing no-change result")?
+        .awaiting_approval = false;
+    for downstream in ["tests", "review", "git"] {
+        metadata.update_step(downstream, StepTaskMetadata::mark_skipped)?;
+    }
+    Ok(())
+}
+
+pub(crate) const NO_CHANGE_QUESTION: &str = "No worktree changes. Finish without patch?";
+
 fn handle_completed_step(
     step: &Step,
     graph: &WorkflowGraph,
@@ -6966,7 +7065,18 @@ fn handle_completed_step(
     match automation {
         StepAutomationMode::Automatic => Ok(StepDisposition::Continue),
         StepAutomationMode::Manual => {
-            queue_checkpoint(store, metadata, step, "", checkpoint_presentation(step))
+            let question = if metadata.pending_no_change_approval(&step.id).is_some() {
+                NO_CHANGE_QUESTION
+            } else {
+                ""
+            };
+            queue_checkpoint(
+                store,
+                metadata,
+                step,
+                question,
+                checkpoint_presentation(step),
+            )
         }
     }
 }
@@ -7080,6 +7190,12 @@ fn handle_artifact_backed_failed_step(
                 .count();
             if prior_automatic_retries == 0 {
                 store.append_failure_retry(&step.id, "", &message, true)?;
+                if metadata.workflow_id == "plan_implement_review"
+                    && step.id == metadata.active_implementation()
+                {
+                    metadata.step_mut(&step.id)?.retry_state.next_retry =
+                        Some(crate::artifacts::RetryCause::Automatic);
+                }
                 metadata.update_step(&step.id, |step_meta| {
                     step_meta.reset_for_retry();
                 })?;
@@ -7119,6 +7235,12 @@ fn handle_failed_executable_step(
                 .count();
             if prior_automatic_retries == 0 {
                 store.append_failure_retry(&step.id, "", &message, true)?;
+                if metadata.workflow_id == "plan_implement_review"
+                    && step.id == metadata.active_implementation()
+                {
+                    metadata.step_mut(&step.id)?.retry_state.next_retry =
+                        Some(crate::artifacts::RetryCause::Automatic);
+                }
                 metadata.update_step(&step.id, |step_meta| {
                     step_meta.reset_for_retry();
                 })?;
@@ -10903,6 +11025,29 @@ pub(crate) fn accept_checkpoint(
     let action = metadata.action_id(step_id)?;
     let step_id = action.as_str();
     source.validate(&metadata, step_id, true)?;
+    let no_change = metadata.pending_no_change_approval(step_id).cloned();
+    if let Some(marker) = &no_change {
+        let repo = prepare_target(&metadata.target)?;
+        let status = metadata.status;
+        let path = if metadata.worktree_recovery.is_some() {
+            let settings = load_graph_execution_settings(&repo.root, base)?;
+            let path =
+                blocked_worktree::acquire(&store, &mut metadata, &repo, &settings.worktrees)?;
+            store.set_task_status(&mut metadata, status)?;
+            path
+        } else {
+            let path = single_retained_worktree(&metadata)
+                .context("Missing worktree. Retry Implement or Stop.")?;
+            retained_worktree_owner(&metadata, &repo, &path)?;
+            path
+        };
+        anyhow::ensure!(
+            GitRepo::head_sha_at(&path)? == marker.head
+                && GitRepo::diff_binary_without_index_mutation(&path)?.is_empty(),
+            "Worktree changed since validation. Edits preserved. Retry Implement, restore the validated worktree and approve again, or Stop."
+        );
+        finish_no_change(&mut metadata, step_id)?;
+    }
     match approval {
         WaitingCheckpointStep::Plan { step }
         | WaitingCheckpointStep::Tests { step, .. }
@@ -10931,8 +11076,13 @@ pub(crate) fn accept_checkpoint(
         }
         WaitingCheckpointStep::GitConflictRecovery { .. } => {}
     }
-    store.remove_question(step_id)?;
-    store.set_task_status(&mut metadata, TaskStatus::Stopped)?;
+    // A no-change approval clears the question and skips descendants in one durable write.
+    if no_change.is_some() {
+        store.publish_no_change_approval(&mut metadata, step_id)?;
+    } else {
+        store.remove_question(step_id)?;
+        store.set_task_status(&mut metadata, TaskStatus::Stopped)?;
+    }
     Ok(TaskOutcome::from_store(&store, &metadata))
 }
 
@@ -11225,6 +11375,12 @@ pub(crate) fn reject_checkpoint(
                 .unwrap_or_default()
                 .to_owned();
             store.append_failure_retry(&step.id, feedback, &error, false)?;
+            if metadata.workflow_id == "plan_implement_review"
+                && step.id == metadata.active_implementation()
+            {
+                metadata.step_mut(&step.id)?.retry_state.next_retry =
+                    Some(crate::artifacts::RetryCause::Manual);
+            }
             metadata.update_step(&step.id, |step_meta| {
                 step_meta.reset_for_retry();
             })?;
@@ -12008,7 +12164,7 @@ fn persist_subtask_cumulative_patch(
     metadata: &TaskMetadata,
     cwd: &Utf8Path,
 ) -> Result<()> {
-    if metadata.parent_subtask.is_none() {
+    if metadata.parent_subtask.is_none() || metadata.no_change().is_some() {
         return Ok(());
     }
     let patch = GitRepo::diff_binary(cwd)?;
@@ -13133,13 +13289,19 @@ fn retry_prompt_for_invalid_output(
     let metadata = store.read_metadata()?;
     let catalog = PromptCatalog::load_for_target(&metadata.target)?;
     let id = match format {
-        StepArtifactFormat::Json if is_mutating_no_diff_error(error) => {
+        StepArtifactFormat::Json
+            if is_mutating_no_diff_error(error)
+                && metadata.workflow_id != "plan_implement_review" =>
+        {
             "callsite.task.mutating_no_diff_retry"
         }
         StepArtifactFormat::Json => "callsite.task.invalid_json_retry",
         StepArtifactFormat::Markdown => "callsite.task.invalid_markdown_retry",
     };
     let repair_instruction = match format {
+        StepArtifactFormat::Json if is_mutating_no_diff_error(error) => {
+            "Verify git status --short in this worktree. Correct changed_files to [] if no edits are needed, or complete the missing edits. Return only valid JSON."
+        }
         StepArtifactFormat::Json => {
             "Reply again with only valid JSON matching the unchanged schema."
         }
@@ -13225,18 +13387,35 @@ fn enrich_mutating_output(
     step: &Step,
     value: &mut Value,
     metadata: &mut TaskMetadata,
-) -> Result<()> {
+    implementation_head: Option<String>,
+) -> Result<Option<crate::artifacts::NoChange>> {
     let patch = GitRepo::diff_binary(cwd)?;
     let changed_files = GitRepo::changed_files(cwd)?;
     if patch.trim().is_empty() {
-        if step.allow_no_changes {
+        let verified_head = implementation_head.filter(|_| {
+            is_implementation_result_step(step)
+                && changed_files.is_empty()
+                && value["changed_files"].as_array().is_some_and(Vec::is_empty)
+        });
+        if verified_head.is_some() || step.allow_no_changes {
             insert_patch_output_fields(value, changed_files, None);
             if is_implementation_result_step(step) {
                 insert_implementation_file_line_stats(value, Some(Vec::new()))?;
             }
             validate_json(value, &step.output_schema)?;
             clear_no_change_delivery_state(store, step, metadata)?;
-            return Ok(());
+            if let Some(head) = verified_head {
+                let sequence = metadata
+                    .latest_step_execution(&step.id)
+                    .context("missing implementation execution")?
+                    .sequence;
+                return Ok(Some(crate::artifacts::NoChange {
+                    sequence,
+                    head,
+                    awaiting_approval: true,
+                }));
+            }
+            return Ok(None);
         }
         bail!(
             "mutating step '{}' completed without producing any worktree changes",
@@ -13257,7 +13436,7 @@ fn enrich_mutating_output(
         insert_implementation_file_line_stats(value, file_line_stats)?;
     }
     validate_json(value, &step.output_schema)?;
-    Ok(())
+    Ok(None)
 }
 
 fn clear_no_change_delivery_state(
@@ -18137,6 +18316,322 @@ mod tests {
         )
     }
 
+    fn empty_implementation() -> FakeAction {
+        FakeAction::json(
+            json!({"changed_files":[],"summary":"Already done","validation_summary":"Checked","patch_artifact":null,"file_line_stats":null}),
+        )
+    }
+
+    #[tokio::test]
+    async fn verified_no_change_blocks_a_detached_commit_before_retry_or_delivery() -> Result<()> {
+        let (_temp, target) = temp_git_repo();
+        let original = GitRepo::head_sha_at(&target)?;
+        let adapter = Arc::new(ScriptedHarnessAdapter::with_actions([
+            (
+                "plan".into(),
+                vec![scripted_action(|_| {
+                    Ok(scripted_markdown_response("Edit file"))
+                })],
+            ),
+            (
+                "implement".into(),
+                vec![scripted_action(|request| {
+                    advance_target(&request.cwd, "README.md", "committed", "Local edit")?;
+                    scripted_json_response(json!({
+                        "changed_files": [], "summary": "Done", "validation_summary": "Clean"
+                    }))
+                })],
+            ),
+        ]));
+        let mut adapters = HarnessAdapterMap::new();
+        adapters.insert(HarnessKind::Codex, adapter.clone());
+        let runner = TaskRunner::new(crate::workflows::built_in_registry()?, adapters)
+            .with_rate_limit_reader(Arc::new(ScriptedRateLimitReader::default()));
+        let task = runner
+            .start_controlled_with_options(
+                "plan_implement_review",
+                workflow_input(&target, "check"),
+                1,
+                TaskControl::default(),
+                TaskOptions::default().with_automation(TaskAutomationMode::Automatic),
+            )
+            .await?;
+        assert_eq!(task.status, TaskStatus::Blocked);
+        assert_eq!(
+            adapter.calls().iter().filter(|s| *s == "implement").count(),
+            1
+        );
+        let saved = ArtifactStore::open(&target, task.task_id)?.read_metadata()?;
+        assert!(saved.no_change().is_none());
+        assert!(
+            saved
+                .step("implement")
+                .unwrap()
+                .error
+                .as_deref()
+                .unwrap()
+                .contains("HEAD changed")
+        );
+        let recovery = saved.worktree_recovery.unwrap();
+        assert_eq!(
+            fs::read_to_string(recovery.folder.join("README.md"))?,
+            "committed"
+        );
+        let pinned = format!("refs/forgra/recovery/{}", task.task_id);
+        assert_ne!(
+            crate::git::run_git_at(&target, ["rev-parse", &pinned])?.trim(),
+            original
+        );
+        assert_eq!(GitRepo::head_sha_at(&target)?, original);
+        assert!(QueueStore::new(target).list_items()?.is_empty());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn verified_no_change_artifact_failure_keeps_validation_on_retry() -> Result<()> {
+        let (_temp, target) = temp_git_repo();
+        let (runner, fake) = builtin_with_edits(vec![
+            empty_implementation(),
+            implementation_edit("README.md", "edited on retry"),
+        ]);
+        let options = TaskOptions::with_run_test_commands([(
+            "tests".into(),
+            vec![passing_test_command(&target)],
+        )])
+        .with_automation(TaskAutomationMode::Automatic);
+        let failed = std::cell::Cell::new(false);
+        let _fault = set_before_persist_fault_hook(move |path| {
+            if path.ends_with("02-implement/output.json") && !failed.replace(true) {
+                bail!("injected empty report write failure");
+            }
+            Ok(())
+        });
+        let task = runner
+            .start_controlled_with_options(
+                "plan_implement_review",
+                workflow_input(&target, "check"),
+                1,
+                TaskControl::default(),
+                options,
+            )
+            .await?;
+        let store = ArtifactStore::open(&target, task.task_id)?;
+        let saved = store.read_metadata()?;
+        assert_eq!(task.status, TaskStatus::Completed);
+        assert_eq!(fake.calls().iter().filter(|s| *s == "implement").count(), 2);
+        assert_eq!(
+            saved
+                .latest_step_execution("implement")
+                .unwrap()
+                .retry_cause,
+            Some(crate::artifacts::RetryCause::Automatic)
+        );
+        assert!(saved.no_change().is_none());
+        assert!(store.final_patch_path().is_file());
+        for id in ["tests", "review", "git"] {
+            assert_eq!(saved.step(id).unwrap().status, StepStatus::Completed);
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn verified_no_change_retires_parent_delivery_after_last_contributor_retries()
+    -> Result<()> {
+        use crate::task_delivery::{TaskDeliveryState, classify_task_delivery};
+        let (_temp, target) = temp_git_repo();
+        let baseline = fs::read_to_string(target.join("README.md"))?;
+        let (runner, _) = builtin_with_edits(vec![
+            implementation_edit("README.md", "proposed edit"),
+            implementation_edit("README.md", &baseline),
+        ]);
+        let options = TaskOptions::default().with_automation(TaskAutomationMode::Automatic);
+        let spec = SubtaskSpec::new(
+            "child",
+            "plan_implement_review",
+            workflow_input(&target, "request"),
+        )
+        .with_options(options.clone());
+        let group = runner.prepare_subtask_group("parent", target.clone(), vec![spec])?;
+        let child = group.children[0].task_id;
+        let parent = group.parent.task_id;
+        runner
+            .start_prepared_with_options(&target, child, TaskControl::default(), options)
+            .await?;
+        let TaskDeliveryState::InFlight { queue_item_id, .. } =
+            classify_task_delivery(&target, parent)
+        else {
+            bail!("expected a queued parent patch");
+        };
+        assert_eq!(
+            runner.retry_step(&target, child, "implement").await?.status,
+            TaskStatus::Completed
+        );
+        assert!(
+            !ArtifactStore::open(&target, parent)?
+                .final_patch_path()
+                .exists()
+        );
+        assert_eq!(
+            QueueStore::new(target.clone())
+                .read_item(queue_item_id)?
+                .status,
+            crate::queue::QueueItemStatus::Cancelled
+        );
+        assert_eq!(
+            classify_task_delivery(&target, parent),
+            TaskDeliveryState::NotRequired
+        );
+        assert!(!crate::checkout_gate::live_owner_ids(&target, &target)?.contains(&parent));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn verified_no_change_completion() -> Result<()> {
+        for mode in [StepAutomationMode::Manual, StepAutomationMode::Automatic] {
+            let (_temp, target) = temp_git_repo();
+            let (runner, fake) =
+                builtin_with_edits(vec![empty_implementation(), empty_implementation()]);
+            let options = TaskOptions::default().with_step_automation_overrides([
+                ("plan".into(), StepAutomationMode::Automatic),
+                ("implement".into(), mode),
+            ]);
+            let mut task = runner
+                .start_controlled_with_options(
+                    "plan_implement_review",
+                    workflow_input(&target, "check"),
+                    1,
+                    TaskControl::default(),
+                    options.clone(),
+                )
+                .await?;
+            let store = ArtifactStore::open(&target, task.task_id)?;
+            let report = store.read_artifact("implement")?;
+            assert_eq!(report["file_line_stats"], json!([]));
+            assert!(report["patch_artifact"].is_null());
+            if mode == StepAutomationMode::Manual {
+                assert_eq!(task.status, TaskStatus::WaitingForUser);
+                // Restart between saving the report and publishing the question.
+                let mut interrupted = store.read_metadata()?;
+                interrupted.set_status(TaskStatus::Stopped);
+                let step = interrupted.step_mut("implement")?;
+                step.status = StepStatus::Completed;
+                step.pending_question = None;
+                store.replace_metadata(&interrupted)?;
+                assert_eq!(
+                    runner.resume(&target, task.task_id).await?.status,
+                    TaskStatus::WaitingForUser
+                );
+                let path = single_retained_worktree(&store.read_metadata()?)
+                    .unwrap()
+                    .join("later.txt");
+                fs::write(&path, "later")?;
+                let status =
+                    || crate::git::run_git_at(path.parent().unwrap(), ["status", "--porcelain"]);
+                let before = status()?;
+                assert!(before.contains("?? later.txt"));
+                assert!(accept_plan_approval(&target, task.task_id, "implement").is_err());
+                assert_eq!(status()?, before);
+                assert_eq!(fs::read_to_string(&path)?, "later");
+                fs::remove_file(path)?;
+                task = continue_checkpoint(&runner, &target, task.task_id, "implement", &options)
+                    .await;
+            }
+            assert_eq!(task.status, TaskStatus::Completed);
+            let m = store.read_metadata()?;
+            assert!(m.no_change().is_some());
+            assert!(m.step("implement").unwrap().pending_question.is_none());
+            assert_eq!(
+                m.step("implement")
+                    .unwrap()
+                    .retry_state
+                    .structured_repair_retries_used,
+                0
+            );
+            for id in ["tests", "review", "git"] {
+                assert_eq!(m.step(id).unwrap().status, StepStatus::Skipped);
+                assert!(m.latest_step_execution(id).is_none());
+                assert!(runner.retry_step(&target, task.task_id, id).await.is_err());
+            }
+            assert!(!store.final_patch_path().exists());
+            assert_eq!(fake.calls().iter().filter(|s| *s == "implement").count(), 1);
+            runner
+                .retry_step(&target, task.task_id, "implement")
+                .await?;
+            assert_eq!(
+                store
+                    .read_metadata()?
+                    .latest_step_execution("implement")
+                    .unwrap()
+                    .retry_cause,
+                Some(crate::artifacts::RetryCause::Manual)
+            );
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn verified_no_change_rejection_stop_and_repair() -> Result<()> {
+        let (_temp, target) = temp_git_repo();
+        let (runner, fake) = builtin_with_edits(vec![
+            FakeAction::json(
+                json!({"changed_files":[],"summary":" ","validation_summary":"checked"}),
+            ),
+            empty_implementation(),
+            FakeAction::json(
+                json!({"changed_files":["README.md"],"summary":"changed","validation_summary":"checked"}),
+            ),
+            empty_implementation(),
+        ]);
+        let options = TaskOptions::default().with_step_automation_overrides([
+            ("plan".into(), StepAutomationMode::Automatic),
+            ("implement".into(), StepAutomationMode::Manual),
+        ]);
+        let task = runner
+            .start_controlled_with_options(
+                "plan_implement_review",
+                workflow_input(&target, "check"),
+                1,
+                TaskControl::default(),
+                options,
+            )
+            .await?;
+        let id = task.task_id;
+        let store = ArtifactStore::open(&target, id)?;
+        let saved = store.read_metadata()?;
+        assert_eq!(
+            saved
+                .latest_step_execution("implement")
+                .unwrap()
+                .retry_cause,
+            Some(crate::artifacts::RetryCause::Validation)
+        );
+        reject_plan_approval(&target, id, "implement", "check again")?;
+        assert_eq!(
+            runner.resume(&target, id).await?.status,
+            TaskStatus::WaitingForUser
+        );
+        let m = store.read_metadata()?;
+        assert!(m.no_change().is_some(), "{:?}", fake.calls());
+        assert_eq!(
+            m.step_execution("rework-1", 1).unwrap().retry_cause,
+            Some(crate::artifacts::RetryCause::Rework(
+                crate::artifacts::ReworkTrigger::Checkpoint
+            ))
+        );
+        assert_eq!(
+            m.latest_step_execution("rework-1").unwrap().retry_cause,
+            Some(crate::artifacts::RetryCause::Validation)
+        );
+        dismiss_plan_approval(&target, id, "rework-1")?;
+        assert_eq!(store.read_metadata()?.status, TaskStatus::Blocked);
+        accept_plan_approval(&target, id, "rework-1")?;
+        assert_eq!(
+            runner.resume(&target, id).await?.status,
+            TaskStatus::Completed
+        );
+        Ok(())
+    }
+
     fn builtin_with_edits(edits: Vec<FakeAction>) -> (TaskRunner, Arc<FakeHarnessAdapter>) {
         let fake = Arc::new(FakeHarnessAdapter::with_actions([
             ("plan".into(), vec![FakeAction::text("Edit file".into())]),
@@ -22091,8 +22586,14 @@ exit 1
 
     #[tokio::test]
     async fn fix_verified_rework_respects_manual_and_auto_approval() -> Result<()> {
-        for mode in [StepAutomationMode::Manual, StepAutomationMode::Automatic] {
+        for (mode, revert) in [
+            (StepAutomationMode::Manual, false),
+            (StepAutomationMode::Automatic, false),
+            (StepAutomationMode::Manual, true),
+            (StepAutomationMode::Automatic, true),
+        ] {
             let (_temp, target) = temp_git_repo();
+            let baseline = fs::read_to_string(target.join("README.md"))?;
             let fake = Arc::new(FakeHarnessAdapter::with_actions([
                 ("plan".into(), vec![FakeAction::text("Edit file".into())]),
                 (
@@ -22103,26 +22604,39 @@ exit 1
                     "rework-1".into(),
                     vec![
                         implementation_edit("README.md", "still broken").with_usage(5, 42),
-                        FakeAction::json_with_effects(
-                            json!({"changed_files":[],"summary":"Repaired","validation_summary":"Tests"}),
-                            [
-                                FakeEffect::write_file("README.md".into(), "fixed".into()),
-                                FakeEffect::write_file(
-                                    "additional.txt".into(),
-                                    "extra change".into(),
-                                ),
-                            ],
-                        ),
+                        if revert {
+                            implementation_edit("README.md", &baseline)
+                        } else {
+                            FakeAction::json_with_effects(
+                                json!({"changed_files":[],"summary":"Repaired","validation_summary":"Tests"}),
+                                [
+                                    FakeEffect::write_file("README.md".into(), "fixed".into()),
+                                    FakeEffect::write_file(
+                                        "additional.txt".into(),
+                                        "extra change".into(),
+                                    ),
+                                ],
+                            )
+                        },
                     ],
                 ),
             ]));
             let runner = fake_builtin_runner(fake.clone());
-            let check = write_test_script(
-                &target,
-                "check-repair",
-                "@echo off\r\nfindstr fixed README.md\r\n",
-                "grep fixed README.md\n",
-            );
+            let check = if revert {
+                write_test_script(
+                    &target,
+                    "check-revert",
+                    "@echo off\r\ngit diff --quiet HEAD -- README.md\r\n",
+                    "git diff --quiet HEAD -- README.md\n",
+                )
+            } else {
+                write_test_script(
+                    &target,
+                    "check-repair",
+                    "@echo off\r\nfindstr fixed README.md\r\n",
+                    "grep fixed README.md\n",
+                )
+            };
             let options = TaskOptions::with_run_test_commands([("tests".into(), vec![check])])
                 .with_step_automation_overrides([
                     ("plan".into(), StepAutomationMode::Automatic),
@@ -22223,8 +22737,7 @@ exit 1
             )
             .await?;
             assert!(
-                report.contains("Repaired")
-                    && report.contains("additional.txt")
+                (revert || report.contains("Repaired") && report.contains("additional.txt"))
                     && report.contains("Passed"),
                 "{report}"
             );
@@ -22244,6 +22757,22 @@ exit 1
             assert_eq!(saved.active_implementation(), "rework-1");
             assert_eq!(saved.graph, original.graph);
             assert_eq!(saved.runtime_options, original.runtime_options);
+            if revert {
+                assert!(saved.no_change().is_some());
+                assert!(!store.final_patch_path().exists());
+                if mode == StepAutomationMode::Manual {
+                    accept_plan_approval(&target, task.task_id, "rework-1")?;
+                }
+                assert_eq!(
+                    runner.resume(&target, task.task_id).await?.status,
+                    TaskStatus::Completed
+                );
+                assert_eq!(
+                    store.read_metadata()?.step("tests").unwrap().status,
+                    StepStatus::Skipped
+                );
+                continue;
+            }
             assert_eq!(saved.step("tests").unwrap().status, StepStatus::Pending);
             assert_eq!(
                 saved.step_executions.len(),

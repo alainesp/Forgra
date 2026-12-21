@@ -1198,6 +1198,19 @@ impl ArtifactStore {
         self.sync_parent_subtask(metadata)
     }
 
+    pub(crate) fn publish_no_change_approval(
+        &self,
+        metadata: &mut TaskMetadata,
+        step_id: &str,
+    ) -> Result<()> {
+        self.publish_runtime_metadata(metadata, |metadata| {
+            metadata.step_mut(step_id)?.pending_question = None;
+            metadata.set_status(TaskStatus::Stopped);
+            Ok(())
+        })?;
+        self.sync_parent_subtask(metadata)
+    }
+
     pub fn write_question<T: Serialize>(&self, step_id: &str, value: &T) -> Result<String> {
         validate_step_id(step_id)?;
         self.with_locked_metadata(|mut metadata| {
@@ -1653,7 +1666,12 @@ impl ArtifactStore {
             Err(error) if error.is::<UnsupportedRecord>() => return Ok(()),
             Err(error) => return Err(error),
         };
-        parent_store.mutate_current_metadata(|parent| {
+        // Queue claims and cancellation take the enqueue lock before task metadata.
+        // Keep that order and exclude claims until the new aggregate is published.
+        let queue = crate::queue::QueueStore::new(base.clone());
+        let claim = queue.acquire_task_delivery_enqueue_lock()?;
+        let mut completed_without_patch = false;
+        let parent = parent_store.mutate_current_metadata(|parent| {
             if !matches!(parent.kind, TaskKind::SubtaskGroup { .. }) {
                 return Ok(false);
             }
@@ -1664,7 +1682,13 @@ impl ArtifactStore {
             let mut first_non_completed = None;
             let mut latest_completed_patch = None;
             for child in &subtasks.children {
-                let child_metadata = read_task_dependency_metadata(&base, child.task_id)?;
+                let child_metadata = ArtifactStore::open(&base, child.task_id)?.read_metadata()?;
+                if child_metadata.status == TaskStatus::Completed
+                    && child_metadata.no_change().is_some()
+                {
+                    latest_completed_patch.get_or_insert(None);
+                    continue;
+                }
                 if child_metadata.status == TaskStatus::Completed {
                     let patch_path = task_final_patch_path(&task_root(&base, child.task_id));
                     latest_completed_patch = Some(patch_path.try_exists()?.then_some(patch_path));
@@ -1685,7 +1709,14 @@ impl ArtifactStore {
                     )?;
                 }
                 Some(None) => {
+                    crate::queue::cancel_active_task_delivery_items_locked(
+                        &queue,
+                        &claim,
+                        parent.id,
+                        "Subtask group no longer has a patch to deliver",
+                    )?;
                     remove_file_if_exists(parent_store.final_patch_path())?;
+                    completed_without_patch = first_non_completed.is_none();
                 }
                 None => {}
             }
@@ -1705,6 +1736,9 @@ impl ArtifactStore {
             }
             Ok(true)
         })?;
+        if completed_without_patch {
+            crate::checkout_gate::finish(&base, &parent, false)?;
+        }
         Ok(())
     }
 
@@ -1774,7 +1808,10 @@ impl ArtifactStore {
         Ok(entries)
     }
 
-    pub(super) fn validate_scanned_history(root: &Utf8Path, metadata: &TaskMetadata) -> Result<()> {
+    pub(super) fn validate_scanned_history(
+        root: &Utf8Path,
+        metadata: &TaskMetadata,
+    ) -> Result<HashMap<u32, Option<RetryCause>>> {
         metadata
             .validate_execution_identities()
             .map_err(|error| UnsupportedRecord(format!("{root}: {error:#}")))?;
@@ -1786,7 +1823,11 @@ impl ArtifactStore {
         .validate_history(metadata)
     }
 
-    fn validate_history(&self, metadata: &TaskMetadata) -> Result<()> {
+    fn validate_history(
+        &self,
+        metadata: &TaskMetadata,
+    ) -> Result<HashMap<u32, Option<RetryCause>>> {
+        let mut retries = HashMap::new();
         for entry in self.root.read_dir_utf8()? {
             let entry = entry?;
             if entry.file_name().starts_with("acp-") && entry.path().extension() == Some("json") {
@@ -1911,7 +1952,29 @@ impl ArtifactStore {
                         .map_err(|error| UnsupportedRecord(format!("{path}: {error}")))?;
                     }
                     FailureRetry::PREFIX => {
-                        validate_owner(&read_json::<FailureRetry>(path)?.step)?;
+                        let retry = read_json::<FailureRetry>(path)?;
+                        validate_owner(&retry.step)?;
+                        // Only an unambiguous record owned by the preceding attempt
+                        // establishes why the next implementation started.
+                        if metadata.workflow_id == "plan_implement_review"
+                            && configuration_id(&retry.step) == "implement"
+                            && let Some(previous) = execution
+                            && let Some(next) = metadata
+                                .step_execution(&retry.step, previous.attempt.saturating_add(1))
+                            && next.retry_cause.is_none()
+                            && previous.started_at <= retry.requested_at
+                            && retry.requested_at <= next.started_at
+                        {
+                            let cause = if retry.automatic {
+                                RetryCause::Automatic
+                            } else {
+                                RetryCause::Manual
+                            };
+                            retries
+                                .entry(next.sequence)
+                                .and_modify(|value| *value = None)
+                                .or_insert(Some(cause));
+                        }
                     }
                     StepRetryFeedback::PREFIX => {
                         validate_owner(&read_json::<StepRetryFeedback>(path)?.step)?;
@@ -1929,7 +1992,7 @@ impl ArtifactStore {
                 }
             }
         }
-        Ok(())
+        Ok(retries)
     }
 
     fn scan_records<T: DeserializeOwned + NumberedJsonRecord>(

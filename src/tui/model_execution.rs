@@ -921,6 +921,34 @@ fn history_rows(
                 .map(|decision| repair_note(&decision.reason))
                 .into_iter()
                 .collect();
+            use crate::artifacts::RetryCause;
+            if let Some(cause) = e.retry_cause.or_else(|| {
+                crate::artifacts::rework_number(&e.step_id)?;
+                meta.step(&e.step_id)?
+                    .retry_state
+                    .rework
+                    .as_ref()
+                    .filter(|_| e.attempt == 1)
+                    .map(|o| RetryCause::Rework(o.trigger))
+            }) {
+                notes.push(match cause {
+                    RetryCause::Validation => "Output validation failed".into(),
+                    RetryCause::Process => "Process failed".into(),
+                    RetryCause::Automatic => "Automatic retry after failure".into(),
+                    RetryCause::Manual => "Manual retry".into(),
+                    RetryCause::Rework(trigger) => {
+                        use crate::artifacts::ReworkTrigger;
+                        match trigger {
+                            ReworkTrigger::Checkpoint => "Manual rework",
+                            ReworkTrigger::Tests => "Tests failed",
+                            ReworkTrigger::Review => "Review feedback",
+                            ReworkTrigger::DeliveryTests => "Delivery tests failed",
+                            ReworkTrigger::GitTests => "Git tests failed",
+                        }
+                        .into()
+                    }
+                });
+            }
             let outcome = if let Some(r) = main_request {
                 if let Some(prev) = meta
                     .step_executions

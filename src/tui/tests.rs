@@ -22543,6 +22543,7 @@ fn task_output_browser_uses_execution_order_folders_for_new_tasks() {
     ];
     metadata.step_executions = vec![
         StepExecutionRecord {
+            retry_cause: None,
             interactive_import: false,
             outcome: None,
             forecast: Vec::new(),
@@ -22563,6 +22564,7 @@ fn task_output_browser_uses_execution_order_folders_for_new_tasks() {
             completed_at: Some(now),
         },
         StepExecutionRecord {
+            retry_cause: None,
             interactive_import: false,
             outcome: None,
             forecast: Vec::new(),
@@ -22583,6 +22585,7 @@ fn task_output_browser_uses_execution_order_folders_for_new_tasks() {
             completed_at: Some(now),
         },
         StepExecutionRecord {
+            retry_cause: None,
             interactive_import: false,
             outcome: None,
             forecast: Vec::new(),
@@ -22603,6 +22606,7 @@ fn task_output_browser_uses_execution_order_folders_for_new_tasks() {
             completed_at: Some(now),
         },
         StepExecutionRecord {
+            retry_cause: None,
             interactive_import: false,
             outcome: None,
             forecast: Vec::new(),
@@ -22778,6 +22782,7 @@ fn conflict_resolution_task_output_run(root: &Utf8Path, files: &[(&str, &str)]) 
         .collect();
     metadata.step_executions = vec![
         StepExecutionRecord {
+            retry_cause: None,
             interactive_import: false,
             outcome: None,
             forecast: Vec::new(),
@@ -22798,6 +22803,7 @@ fn conflict_resolution_task_output_run(root: &Utf8Path, files: &[(&str, &str)]) 
             completed_at: Some(now),
         },
         StepExecutionRecord {
+            retry_cause: None,
             interactive_import: false,
             outcome: None,
             forecast: Vec::new(),

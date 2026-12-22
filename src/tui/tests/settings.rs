@@ -2703,6 +2703,7 @@ fn settings_editor_popover_width_uses_terminal_display_width() {
                     selected_entry: None,
                     entries: &entries,
                     hit_kind: PopoverHitKind::SettingsModelEntry,
+                    model_picker: Some(ModelPickerKind::SettingsModel),
                     hint: None,
                 },
             );

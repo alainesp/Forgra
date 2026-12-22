@@ -3268,6 +3268,7 @@ impl TuiApp {
                         selected_entry: *selected_entry,
                         entries: &entries,
                         hit_kind: PopoverHitKind::ComposerEffortEntry,
+                        model_picker: None,
                         hint: None,
                     },
                 );
@@ -3328,6 +3329,7 @@ impl TuiApp {
                         selected_entry: *selected_preset,
                         entries: &entries,
                         hit_kind: PopoverHitKind::ComposerModelPreset,
+                        model_picker: Some(ModelPickerKind::ComposerModel),
                         hint: None,
                     },
                 );
@@ -3360,7 +3362,11 @@ impl TuiApp {
                 let entries = self
                     .composer_workflow_step(step_id)
                     .map(|step| {
-                        self.workflow_model_entries_for_step(&self.composer.workflow_id, &step)
+                        self.workflow_model_entries_for_query(
+                            &self.composer.workflow_id,
+                            &step,
+                            value,
+                        )
                     })
                     .unwrap_or_default();
                 let hint = self.workflow_picker_manual_hint(step_id, "model");
@@ -3375,6 +3381,7 @@ impl TuiApp {
                         selected_entry: *selected_entry,
                         entries: &entries,
                         hit_kind: PopoverHitKind::ComposerWorkflowModelEntry,
+                        model_picker: Some(ModelPickerKind::ComposerWorkflowModel),
                         hint: hint.as_deref(),
                     },
                 );
@@ -3402,6 +3409,7 @@ impl TuiApp {
                         selected_entry: *selected_entry,
                         entries: &entries,
                         hit_kind: PopoverHitKind::ComposerWorkflowEffortEntry,
+                        model_picker: None,
                         hint: hint.as_deref(),
                     },
                 );
@@ -4104,7 +4112,7 @@ impl TuiApp {
         entry_width.max(anchor_width).clamp(min_width, max_width)
     }
 
-    fn composer_workflow_step(&self, step_id: &str) -> Option<Step> {
+    pub(in crate::tui) fn composer_workflow_step(&self, step_id: &str) -> Option<Step> {
         self.workflow_graph_for_id(&self.composer.workflow_id)
             .ok()
             .and_then(|graph| graph.step(step_id).cloned())
@@ -5426,7 +5434,7 @@ impl TuiApp {
             })
     }
 
-    fn composer_model_entries_for_query(&self, query: &str) -> Vec<PickerEntry> {
+    pub(in crate::tui) fn composer_model_entries_for_query(&self, query: &str) -> Vec<PickerEntry> {
         filter_picker_entries_for_query(self.composer_model_entries(), query)
     }
 
@@ -6040,10 +6048,11 @@ impl TuiApp {
     fn composer_workflow_model_entry_value(
         &self,
         step_id: &str,
+        query: &str,
         selected_entry: usize,
     ) -> Option<String> {
         let step = self.composer_workflow_step(step_id)?;
-        self.workflow_model_entries_for_step(&self.composer.workflow_id, &step)
+        self.workflow_model_entries_for_query(&self.composer.workflow_id, &step, query)
             .get(selected_entry)
             .map(|entry| entry.value.clone())
     }
@@ -6092,7 +6101,8 @@ impl TuiApp {
                 else {
                     return;
                 };
-                let Some(model) = self.composer_workflow_model_entry_value(&step_id, index) else {
+                let Some(model) = self.composer_workflow_model_entry_value(&step_id, &value, index)
+                else {
                     self.composer.popover = Some(ComposerPopover::WorkflowModel {
                         step_id,
                         value,
@@ -6593,11 +6603,10 @@ impl TuiApp {
                 mut value,
                 mut selected_entry,
             } => {
+                let workflow_id = self.composer.workflow_id.clone();
                 let entries = self
                     .composer_workflow_step(&step_id)
-                    .map(|step| {
-                        self.workflow_model_entries_for_step(&self.composer.workflow_id, &step)
-                    })
+                    .map(|step| self.workflow_model_entries_for_query(&workflow_id, &step, &value))
                     .unwrap_or_default();
                 match key.code {
                     KeyCode::Esc => {}
@@ -7417,7 +7426,8 @@ impl TuiApp {
                     .picker_profile(&step)
                     .model
                     .unwrap_or_default();
-                let entries = self.workflow_model_entries_for_step(&hit.workflow_id, &step);
+                let entries =
+                    self.workflow_model_entries_for_query(&hit.workflow_id, &step, &value);
                 let selected_entry = matching_picker_entry(&value, &entries);
                 self.composer.popover = Some(ComposerPopover::WorkflowModel {
                     step_id: hit.step_id,

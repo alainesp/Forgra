@@ -142,6 +142,7 @@ impl TuiApp {
                         selected_entry: *selected_entry,
                         entries: &entries,
                         hit_kind: PopoverHitKind::SettingsModelEntry,
+                        model_picker: Some(ModelPickerKind::SettingsModel),
                         hint: None,
                     },
                 );
@@ -161,6 +162,7 @@ impl TuiApp {
                         selected_entry: *selected_entry,
                         entries: &entries,
                         hit_kind: PopoverHitKind::SettingsEffortEntry,
+                        model_picker: None,
                         hint: None,
                     },
                 );

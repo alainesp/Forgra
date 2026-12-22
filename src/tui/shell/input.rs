@@ -1183,6 +1183,9 @@ impl TuiApp {
             return Ok(None);
         };
         let (column, row) = (mouse.column, mouse.row);
+        if self.model_picker_hint_click_at(column, row) {
+            return Ok(Some(false));
+        }
         let ctrl = mouse.modifiers.contains(KeyModifiers::CONTROL);
         match visible_modal_dialog {
             VisibleModalDialog::ProtectedUserQuestion | VisibleModalDialog::UserQuestion => {
@@ -1694,6 +1697,9 @@ impl TuiApp {
     }
 
     fn handle_mouse_wheel(&mut self, column: u16, row: u16, delta: isize) {
+        if self.handle_model_picker_wheel(column, row, delta) {
+            return;
+        }
         if let Some(visible_modal_dialog) = self.select_visible_modal_dialog() {
             match visible_modal_dialog {
                 VisibleModalDialog::ProtectedUserQuestion | VisibleModalDialog::UserQuestion => {
@@ -2073,6 +2079,9 @@ impl TuiApp {
         row: u16,
         app_tx: &mpsc::UnboundedSender<TuiMessage>,
     ) -> PopoverMouseResult {
+        if self.model_picker_hint_click_at(column, row) {
+            return PopoverMouseResult::Consumed;
+        }
         let Some(hit) = self.popover_hit_at(column, row) else {
             if self.dismiss_composer_workflow_profiles_dialog() {
                 return PopoverMouseResult::Consumed;

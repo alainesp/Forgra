@@ -250,6 +250,7 @@ pub(in crate::tui) struct EditorPopoverRender<'b> {
     pub(in crate::tui) selected_entry: Option<usize>,
     pub(in crate::tui) entries: &'b [PickerEntry],
     pub(in crate::tui) hit_kind: fn(usize) -> PopoverHitKind,
+    pub(in crate::tui) model_picker: Option<ModelPickerKind>,
     pub(in crate::tui) hint: Option<&'b str>,
 }
 
@@ -671,6 +672,7 @@ pub(in crate::tui) struct UserQuestionDialogHits {
     pub(in crate::tui) details_toggle: Option<UserQuestionDetailsToggleHit>,
     pub(in crate::tui) option_hits: Vec<UserQuestionOptionHit>,
     pub(in crate::tui) cursor_target: Option<Position>,
+    pub(in crate::tui) model_picker: Option<ModelPickerHit>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -797,6 +799,22 @@ pub(in crate::tui) enum CheckpointBody {
     CommitMessage(crate::workflows::types::CommitMessage),
     Review(crate::task_runner::ReviewCheckpoint),
     GitConflictResolution(GitConflictResolutionCheckpoint),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[allow(clippy::enum_variant_names)]
+pub(in crate::tui) enum ModelPickerKind {
+    ComposerModel,
+    ComposerWorkflowModel,
+    SettingsModel,
+    PlanReviewModel,
+    ReworkModel,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(in crate::tui) struct ModelPickerHit {
+    pub(in crate::tui) kind: ModelPickerKind,
+    pub(in crate::tui) area: Rect,
 }
 
 #[derive(Debug, Clone)]
@@ -948,6 +966,7 @@ pub(in crate::tui) struct UiLayout {
     pub(in crate::tui) prompt_hits: Vec<PromptHit>,
     pub(in crate::tui) dashboard_card_text_body_hits: Vec<DashboardCardTextBodyHit>,
     pub(in crate::tui) popover_hits: Vec<PopoverHit>,
+    pub(in crate::tui) model_picker: Option<ModelPickerHit>,
     pub(in crate::tui) banked_reset_hits: Vec<Rect>,
     pub(in crate::tui) footer_field_hits: Vec<FooterFieldHit>,
     pub(in crate::tui) branch_picker_area: Option<Rect>,

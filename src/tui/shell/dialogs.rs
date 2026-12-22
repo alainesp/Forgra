@@ -4371,18 +4371,21 @@ pub(in crate::tui) fn render_user_question_dialog(
                 focused_button: focused_approval_button,
             },
         );
-        if let Some(state) = state {
+        let plan_model_picker = if let Some(state) = state {
             state
                 .plan_reading
                 .editor
-                .render_picker(frame, area, palette);
-        }
+                .render_picker(frame, area, palette, icon_mode)
+        } else {
+            None
+        };
         return UserQuestionDialogHits {
             approval_buttons: approval.approval_buttons,
             approval_body: approval.approval_body,
             details_toggle: None,
             option_hits: Vec::new(),
             cursor_target: approval.cursor_target,
+            model_picker: approval.model_picker.or(plan_model_picker),
         };
     }
 
@@ -4819,6 +4822,7 @@ pub(in crate::tui) fn render_user_question_dialog(
         details_toggle,
         option_hits,
         cursor_target,
+        model_picker: None,
     }
 }
 
@@ -5869,6 +5873,7 @@ pub(in crate::tui) struct ApprovalDialogRenderResult {
     pub(in crate::tui) approval_buttons: Vec<ApprovalButtonHit>,
     pub(in crate::tui) approval_body: Option<ApprovalBodyHit>,
     pub(in crate::tui) cursor_target: Option<Position>,
+    pub(in crate::tui) model_picker: Option<ModelPickerHit>,
 }
 
 pub(in crate::tui) struct ApprovalDialogRenderOptions<'a> {
@@ -6086,6 +6091,7 @@ pub(in crate::tui) fn render_approval_dialog(
                 approval_buttons: vec![],
                 approval_body: None,
                 cursor_target: None,
+                model_picker: None,
             };
         };
         lower
@@ -6329,7 +6335,7 @@ pub(in crate::tui) fn render_approval_dialog(
             cursor_target = None;
         }
         if draft.is_some_and(|d| d.picker.is_some()) {
-            render_rework_picker(
+            let model_picker = render_rework_picker(
                 frame,
                 area,
                 popup,
@@ -6337,13 +6343,21 @@ pub(in crate::tui) fn render_approval_dialog(
                 repair.as_ref(),
                 approval_body.as_mut(),
                 palette,
+                icon_mode,
             );
             cursor_target = None;
+            return ApprovalDialogRenderResult {
+                approval_buttons: Vec::new(),
+                approval_body,
+                cursor_target,
+                model_picker,
+            };
         }
         return ApprovalDialogRenderResult {
             approval_buttons: Vec::new(),
             approval_body,
             cursor_target,
+            model_picker: None,
         };
     }
 
@@ -6420,7 +6434,7 @@ pub(in crate::tui) fn render_approval_dialog(
             x = area.right().saturating_add(gap);
         }
     }
-    render_rework_picker(
+    let model_picker = render_rework_picker(
         frame,
         area,
         popup,
@@ -6428,14 +6442,17 @@ pub(in crate::tui) fn render_approval_dialog(
         repair.as_ref(),
         approval_body.as_mut(),
         palette,
+        icon_mode,
     );
     ApprovalDialogRenderResult {
         approval_buttons,
         approval_body,
         cursor_target: None,
+        model_picker,
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn render_rework_picker(
     frame: &mut Frame<'_>,
     area: Rect,
@@ -6444,99 +6461,149 @@ fn render_rework_picker(
     repair: Option<&model_execution::RepairPreview>,
     hit: Option<&mut ApprovalBodyHit>,
     palette: ThemePalette,
-) {
-    if let Some(d) = draft
-        && let Some(picker) = &d.picker
-        && let Some(hit) = hit
-    {
-        let recommendation = d.recommendation();
-        let auto = repair.map_or("Provider", |preview| preview.auto_target.as_str());
-        let reason = if d.levels().is_empty() {
-            "Provider managed or unavailable".into()
-        } else if let Some(v) = &recommendation {
-            format!(
-                "{} · {} → {auto}",
-                v.reason,
-                v.baseline
-                    .as_deref()
-                    .map_or("Provider", review_effort_label)
-            )
-        } else {
-            "Unavailable".into()
-        };
-        let selected = picker.index;
-        let effort = picker.kind == ReviewControl::Effort;
-        let mut labels = d.labels(picker.kind);
-        let empty = labels.is_empty();
+    icon_mode: IconMode,
+) -> Option<ModelPickerHit> {
+    let d = draft?;
+    let picker = d.picker.as_ref()?;
+    let hit = hit?;
+    let recommendation = d.recommendation();
+    let auto = repair.map_or("Provider", |preview| preview.auto_target.as_str());
+    let reason = if d.levels().is_empty() {
+        "Provider managed or unavailable".into()
+    } else if let Some(v) = &recommendation {
+        format!(
+            "{} · {} → {auto}",
+            v.reason,
+            v.baseline
+                .as_deref()
+                .map_or("Provider", review_effort_label)
+        )
+    } else {
+        "Unavailable".into()
+    };
+    let kind = picker.kind;
+    let effort = kind == ReviewControl::Effort;
+    let mut labels = d.labels(kind);
+    let empty = labels.is_empty();
+    if empty {
+        labels.push("No matching models".into());
+    }
+    if effort {
+        labels[0] = format!("Auto · {auto}");
+    }
+    let selected = picker.index.map(|index| {
         if empty {
-            labels.push("No matching models".into());
-        }
-        if effort {
-            labels[0] = format!("Auto · {auto}");
-        }
-        let title = match picker.kind {
-            ReviewControl::Effort => " Rework effort ".into(),
-            ReviewControl::Provider => " Rework provider ".into(),
-            ReviewControl::Model => format!(" Rework model / {} ", picker.query),
-        };
-        let scope = if effort {
-            "This repair only"
+            0
         } else {
-            "Applies to future Implement work on this task"
+            index.min(labels.len().saturating_sub(1))
+        }
+    });
+    let title = match kind {
+        ReviewControl::Effort => " Rework effort ".into(),
+        ReviewControl::Provider => " Rework provider ".into(),
+        ReviewControl::Model => format!(" Rework model / {} ", picker.query),
+    };
+    let scope = if effort {
+        "This repair only"
+    } else {
+        "Applies to future Implement work on this task"
+    };
+    let w = area.width.min(56);
+    let h = area.height.min(labels.len() as u16 + 3 + u16::from(effort));
+    let menu = Rect::new(
+        popup.right().saturating_sub(w).max(area.x),
+        (popup.y + 1).min(area.bottom().saturating_sub(h)),
+        w,
+        h,
+    );
+    let visible = usize::from(h.saturating_sub(3 + u16::from(effort))).max(1);
+    let start = (selected.unwrap_or_default() + 1).saturating_sub(visible);
+    let available_rows = usize::from(
+        menu.bottom()
+            .saturating_sub(1)
+            .saturating_sub(menu.y.saturating_add(1)),
+    );
+    let visible_count = if empty {
+        0
+    } else {
+        labels
+            .len()
+            .saturating_sub(start)
+            .min(visible)
+            .min(available_rows)
+    };
+    let mut block = Block::default().borders(Borders::ALL).title(title);
+    let mut model_picker = None;
+    if kind == ReviewControl::Model {
+        let state = if picker.query.trim().is_empty() {
+            ModelPickerQueryState::Browse
+        } else if empty {
+            ModelPickerQueryState::NoMatch
+        } else {
+            ModelPickerQueryState::Filtered
         };
-        let w = area.width.min(56);
-        let h = area.height.min(labels.len() as u16 + 3 + u16::from(effort));
-        let menu = Rect::new(
-            popup.right().saturating_sub(w).max(area.x),
-            (popup.y + 1).min(area.bottom().saturating_sub(h)),
-            w,
-            h,
-        );
-        frame.render_widget(ratatui::widgets::Clear, menu);
-        frame.render_widget(Block::default().borders(Borders::ALL).title(title), menu);
-        let visible = usize::from(h.saturating_sub(3 + u16::from(effort))).max(1);
-        let start = (selected.unwrap_or_default() + 1).saturating_sub(visible);
-        let mut y = menu.y + 1;
-        frame.render_widget(
-            Span::styled(scope, palette.muted_style()),
-            Rect::new(
-                menu.x + 1,
-                menu.bottom().saturating_sub(2),
-                w.saturating_sub(2),
-                1,
-            ),
-        );
-        for (i, label) in labels.into_iter().enumerate().skip(start).take(visible) {
-            if y >= menu.bottom().saturating_sub(1) {
-                break;
-            }
-            let rect = Rect::new(menu.x + 1, y, w.saturating_sub(2), 1);
-            let highlighted = !empty && selected == Some(i);
-            let style = if highlighted {
-                palette.selection_style()
-            } else {
-                palette.text_style()
-            };
-            frame.render_widget(
-                Span::styled(
-                    format!("{} {label}", if highlighted { "●" } else { " " }),
-                    style,
-                ),
-                rect,
-            );
-            if !empty {
-                hit.effort_rows.push((rect, i));
-            }
-            y += 1;
-            if effort && i == 0 && y < menu.bottom().saturating_sub(2) {
-                frame.render_widget(
-                    Span::styled(reason.clone(), palette.muted_style()),
-                    Rect { y, ..rect },
-                );
-                y += 1;
-            }
+        let hint = ModelPickerHint {
+            query: &picker.query,
+            state,
+            editable: false,
+            typing: false,
+            above: !empty && start > 0,
+            below: !empty && start.saturating_add(visible_count) < labels.len(),
+            ascii: icon_mode == IconMode::Ascii,
+        };
+        if let Some(line) = model_picker_bottom_title(hint, palette, menu.width) {
+            block = block.title_bottom(line);
+        }
+        if menu.width > 0 && menu.height > 0 {
+            model_picker = Some(ModelPickerHit {
+                kind: ModelPickerKind::ReworkModel,
+                area: menu,
+            });
         }
     }
+    frame.render_widget(ratatui::widgets::Clear, menu);
+    frame.render_widget(block, menu);
+    let mut y = menu.y + 1;
+    frame.render_widget(
+        Span::styled(scope, palette.muted_style()),
+        Rect::new(
+            menu.x + 1,
+            menu.bottom().saturating_sub(2),
+            w.saturating_sub(2),
+            1,
+        ),
+    );
+    for (i, label) in labels.into_iter().enumerate().skip(start).take(visible) {
+        if y >= menu.bottom().saturating_sub(1) {
+            break;
+        }
+        let rect = Rect::new(menu.x + 1, y, w.saturating_sub(2), 1);
+        let highlighted = !empty && selected == Some(i);
+        let style = if highlighted {
+            palette.selection_style()
+        } else {
+            palette.text_style()
+        };
+        frame.render_widget(
+            Span::styled(
+                format!("{} {label}", if highlighted { "●" } else { " " }),
+                style,
+            ),
+            rect,
+        );
+        if !empty {
+            hit.effort_rows.push((rect, i));
+        }
+        y += 1;
+        if effort && i == 0 && y < menu.bottom().saturating_sub(2) {
+            frame.render_widget(
+                Span::styled(reason.clone(), palette.muted_style()),
+                Rect { y, ..rect },
+            );
+            y += 1;
+        }
+    }
+    model_picker
 }
 
 pub(in crate::tui) fn approval_dialog_body_layout(

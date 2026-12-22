@@ -338,6 +338,20 @@ impl Editor {
         self.reveal_focus = true;
     }
 
+    pub(in crate::tui) fn model_picker_open(&self) -> bool {
+        self.picker.is_some() && self.focus.is_some_and(|(_, column)| column == 2)
+    }
+
+    pub(in crate::tui) fn move_model_picker_selection(&mut self, delta: isize) -> bool {
+        if !self.model_picker_open() {
+            return false;
+        }
+        if let Some(p) = &mut self.picker {
+            p.move_by(delta);
+        }
+        true
+    }
+
     pub(in crate::tui) fn filter(&mut self, text: &str) -> bool {
         let Some(p) = &mut self.picker else {
             return false;
@@ -398,35 +412,68 @@ impl Editor {
         frame: &mut Frame<'_>,
         area: Rect,
         palette: ThemePalette,
-    ) {
-        let Some(p) = &mut self.picker else { return };
+        icon_mode: IconMode,
+    ) -> Option<ModelPickerHit> {
+        let column = self.focus.map(|(_, column)| column);
+        let Some(p) = &mut self.picker else {
+            return None;
+        };
+        let count = p.matches().len();
+        if count > 0 {
+            p.selected = p.selected.min(count - 1);
+        }
         let entries = p.matches();
         let menu = centered_rect(
             area.width.min(56),
             area.height.min(entries.len().clamp(1, 10) as u16 + 2),
             area,
         );
-        let title = model_execution::Forecast::HEADERS[self.focus.unwrap().1];
-        frame.render_widget(Clear, menu);
-        frame.render_widget(
-            Block::default()
-                .borders(Borders::ALL)
-                .title(format!(" {title}  {} ", p.query))
-                .style(palette.text_style()),
-            menu,
-        );
         let inner = inner_panel_rect(menu);
-        let start = (p.selected + 1).saturating_sub(inner.height as usize);
+        let capacity = usize::from(inner.height);
+        let start = (p.selected + 1).saturating_sub(capacity);
+        let visible_count = entries.len().saturating_sub(start).min(capacity);
+        let title = model_execution::Forecast::HEADERS[column.unwrap_or(0)];
+        let mut block = Block::default()
+            .borders(Borders::ALL)
+            .title(format!(" {title}  {} ", p.query))
+            .style(palette.text_style());
+        let mut model_picker = None;
+        if column == Some(2) {
+            let above = start > 0 && !entries.is_empty();
+            let below = start.saturating_add(visible_count) < entries.len();
+            let state = if p.query.is_empty() {
+                ModelPickerQueryState::Browse
+            } else if entries.is_empty() {
+                ModelPickerQueryState::NoMatch
+            } else {
+                ModelPickerQueryState::Filtered
+            };
+            let hint = ModelPickerHint {
+                query: &p.query,
+                state,
+                editable: false,
+                typing: false,
+                above,
+                below,
+                ascii: icon_mode == IconMode::Ascii,
+            };
+            if let Some(line) = model_picker_bottom_title(hint, palette, menu.width) {
+                block = block.title_bottom(line);
+            }
+            if menu.width > 0 && menu.height > 0 {
+                model_picker = Some(ModelPickerHit {
+                    kind: ModelPickerKind::PlanReviewModel,
+                    area: menu,
+                });
+            }
+        }
+        frame.render_widget(Clear, menu);
+        frame.render_widget(block, menu);
         let mut hits = vec![];
         if entries.is_empty() {
             frame.render_widget(Span::raw("No matches"), inner);
         }
-        for (i, e) in entries
-            .iter()
-            .enumerate()
-            .skip(start)
-            .take(inner.height as usize)
-        {
+        for (i, e) in entries.iter().enumerate().skip(start).take(capacity) {
             let rect = Rect::new(inner.x, inner.y + (i - start) as u16, inner.width, 1);
             let style = if i == p.selected {
                 palette.selection_style()
@@ -437,6 +484,7 @@ impl Editor {
             hits.push((rect, i));
         }
         p.hits = hits;
+        model_picker
     }
 }
 

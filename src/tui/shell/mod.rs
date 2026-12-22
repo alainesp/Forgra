@@ -14,10 +14,13 @@ mod tabs;
 
 // Shared shell types and helpers exported through the facade.
 mod dialogs;
+mod model_picker;
 mod palette;
 mod settings;
 mod types;
 mod ui_util;
 mod worktrees;
 
-pub(in crate::tui) use {dialogs::*, palette::*, settings::*, types::*, ui_util::*, worktrees::*};
+pub(in crate::tui) use {
+    dialogs::*, model_picker::*, palette::*, settings::*, types::*, ui_util::*, worktrees::*,
+};

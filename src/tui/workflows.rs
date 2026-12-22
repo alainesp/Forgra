@@ -759,6 +759,18 @@ impl TuiApp {
         )
     }
 
+    pub(super) fn workflow_model_entries_for_query(
+        &self,
+        workflow_id: &str,
+        step: &Step,
+        query: &str,
+    ) -> Vec<PickerEntry> {
+        filter_picker_entries_for_query(
+            self.workflow_model_entries_for_step(workflow_id, step),
+            query,
+        )
+    }
+
     pub(super) fn workflow_effort_entries_for_step(
         &self,
         workflow_id: &str,

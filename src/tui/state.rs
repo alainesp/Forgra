@@ -631,6 +631,22 @@ impl ReviewDraft {
         }
     }
 
+    pub(super) fn move_model_picker_selection(&mut self, delta: isize) -> bool {
+        let len = self.models().len();
+        let Some(picker) = self
+            .picker
+            .as_mut()
+            .filter(|picker| picker.kind == ReviewControl::Model)
+        else {
+            return false;
+        };
+        if len == 0 {
+            return true;
+        }
+        picker.index = move_optional_picker_index(picker.index, len, delta);
+        true
+    }
+
     pub(super) fn open_picker(&mut self, kind: ReviewControl) {
         let index = match kind {
             ReviewControl::Provider => HarnessKind::REAL_HARNESSES

@@ -28,6 +28,7 @@ mod global_defaults;
 mod input;
 mod limit_fixtures;
 mod limits;
+mod model_picker;
 mod onboarding;
 mod onboarding_fixtures;
 mod opencode;

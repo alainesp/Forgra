@@ -297,6 +297,7 @@ impl TuiApp {
             self.set_cursor_target(hits.cursor_target);
             self.layout.approval_button_hits = hits.approval_buttons;
             self.layout.approval_body_hit = hits.approval_body;
+            self.layout.model_picker = hits.model_picker;
             self.layout.details_toggle_hit = hits.details_toggle;
             self.layout.user_question_option_hits = hits.option_hits;
             self.layout.displayed_acp_request = question.acp_request_token().map(str::to_owned);
@@ -425,6 +426,7 @@ impl TuiApp {
             self.set_cursor_target(hits.cursor_target);
             self.layout.approval_button_hits = hits.approval_buttons;
             self.layout.approval_body_hit = hits.approval_body;
+            self.layout.model_picker = hits.model_picker;
             self.layout.details_toggle_hit = hits.details_toggle;
             self.layout.user_question_option_hits = hits.option_hits;
             self.layout.displayed_acp_request = question.acp_request_token().map(str::to_owned);
@@ -1735,11 +1737,13 @@ impl TuiApp {
         render: EditorPopoverRender<'_>,
         place: impl Fn(&Self, &[&str], u16) -> Rect,
     ) {
+        let model_picker_kind = render.model_picker;
         let selected = render
             .selected_entry
             .or_else(|| matching_picker_entry(render.value, render.entries));
         let typed = (render.selected_entry.is_none() && !render.value.trim().is_empty())
             .then_some(render.value);
+        let typing = typed.is_some();
         let input_row = typed.filter(|_| selected.is_none());
         // Source and warning prefixes must survive disambiguation when
         // the user types a short label instead of a model ID.
@@ -1791,7 +1795,48 @@ impl TuiApp {
         } else {
             place(self, &labels, base_height)
         };
-        let width = usize::from(inner_panel_rect(popup).width);
+        let inner = inner_panel_rect(popup);
+        let width = usize::from(inner.width);
+        let row_count = labels.len();
+        let hint_rows = hint_lines.len().min(usize::from(u16::MAX)) as u16;
+        let entry_height = inner.height.saturating_sub(hint_rows);
+        let entry_area = Rect {
+            x: inner.x,
+            y: inner.y,
+            width: inner.width,
+            height: entry_height,
+        };
+        let capacity = usize::from(entry_height);
+        let offset = selected
+            .map(|index| {
+                index
+                    .min(row_count.saturating_sub(1))
+                    .saturating_sub(capacity.saturating_sub(1))
+            })
+            .unwrap_or(0);
+        let above = offset > 0;
+        let below = row_count > offset.saturating_add(capacity);
+        let block = if let Some(kind) = model_picker_kind {
+            let mut block = panel_block(render.title, self.palette);
+            let hint = ModelPickerHint {
+                query: render.value,
+                state: picker_query_state_for_entries(render.entries, render.value, true),
+                editable: true,
+                typing,
+                above,
+                below,
+                ascii: self.icon_mode == IconMode::Ascii,
+            };
+            if let Some(line) = model_picker_bottom_title(hint, self.palette, popup.width) {
+                block = block.title_bottom(line);
+            }
+            if popup.width > 0 && popup.height > 0 {
+                self.layout.model_picker = Some(ModelPickerHit { kind, area: popup });
+            }
+            Some(block)
+        } else {
+            None
+        };
         let rows = labels.into_iter().map(|label| {
             let line = Line::from(label);
             // Edits append at the end. Scroll overflowing rows to the suffix
@@ -1805,14 +1850,14 @@ impl TuiApp {
         let mut state = ListState::default().with_selected(selected);
         frame.render_widget(Clear, popup);
         if hint_lines.is_empty() {
-            frame.render_stateful_widget(
-                List::new(rows)
-                    .style(self.palette.muted_style())
-                    .highlight_style(self.palette.selection_style())
-                    .block(panel_block(render.title, self.palette)),
-                popup,
-                &mut state,
-            );
+            let list = List::new(rows)
+                .style(self.palette.muted_style())
+                .highlight_style(self.palette.selection_style());
+            let list = match block {
+                Some(block) => list.block(block),
+                None => list.block(panel_block(render.title, self.palette)),
+            };
+            frame.render_stateful_widget(list, popup, &mut state);
             // The literal input row is visible only when no entry is selected.
             self.push_popover_row_hits_from(
                 popup,
@@ -1821,16 +1866,10 @@ impl TuiApp {
                 render.hit_kind,
             );
         } else {
-            frame.render_widget(panel_block(render.title, self.palette), popup);
-            let inner = inner_panel_rect(popup);
-            let hint_rows = hint_lines.len().min(usize::from(u16::MAX)) as u16;
-            let entry_height = inner.height.saturating_sub(hint_rows);
-            let entry_area = Rect {
-                x: inner.x,
-                y: inner.y,
-                width: inner.width,
-                height: entry_height,
-            };
+            frame.render_widget(
+                block.unwrap_or_else(|| panel_block(render.title, self.palette)),
+                popup,
+            );
             frame.render_stateful_widget(
                 List::new(rows)
                     .style(self.palette.muted_style())

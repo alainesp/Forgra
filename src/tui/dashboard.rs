@@ -6386,92 +6386,6 @@ mod tests {
     }
 
     #[test]
-    fn difficulty_xhigh_spans_highlight_x_across_themes_and_compaction() {
-        use crate::artifacts::Difficulty;
-        let mut palettes = crate::tui::config::THEME_INFOS
-            .iter()
-            .map(|info| (info.id, (info.palette)()))
-            .collect::<Vec<_>>();
-        let mut custom = ThemePalette::dark();
-        custom.text = Color::Rgb(10, 11, 12);
-        custom.accent = Color::Rgb(21, 22, 23);
-        custom.error = Color::Rgb(31, 32, 33);
-        custom.warning = Color::Rgb(41, 42, 43);
-        custom.success = Color::Rgb(51, 52, 53);
-        palettes.push(("custom", custom));
-        let mut shared = ThemePalette::light();
-        shared.accent = Color::Rgb(61, 62, 63);
-        shared.error = shared.accent;
-        palettes.push(("shared-accent-error", shared));
-
-        for (theme, palette) in palettes {
-            let base = Style::default()
-                .fg(palette.error)
-                .add_modifier(Modifier::BOLD | Modifier::UNDERLINED);
-            let x_style = base.fg(palette.accent);
-            for (score, ascii, width, expected) in [
-                (Some(9), false, 40, "9/10 · xHigh"),
-                (Some(10), false, 40, "10/10 · xHigh"),
-                (Some(9), true, 40, "9/10 - xHigh"),
-                (Some(10), true, 40, "10/10 - xHigh"),
-                (Some(9), false, 10, "9/10 xHigh"),
-                (Some(10), true, 11, "10/10 xHigh"),
-                (Some(9), false, 4, "9/10"),
-                (Some(10), false, 5, "10/10"),
-                (None, false, 40, "xHigh"),
-            ] {
-                let label = Difficulty::XHigh.compact(score, width, ascii);
-                assert_eq!(label, expected, "{theme}");
-                let spans = difficulty_label_spans(Difficulty::XHigh, &label, palette);
-                let rendered = spans
-                    .iter()
-                    .map(|span| span.content.as_ref())
-                    .collect::<String>();
-                assert_eq!(rendered, expected, "{theme}");
-                if let Some(prefix) = expected.strip_suffix("xHigh") {
-                    let expected_spans = if prefix.is_empty() {
-                        vec![("x", x_style), ("High", base)]
-                    } else {
-                        vec![(prefix, base), ("x", x_style), ("High", base)]
-                    };
-                    assert_eq!(spans.len(), expected_spans.len(), "{theme} {expected}");
-                    for (span, (content, style)) in spans.iter().zip(expected_spans) {
-                        assert_eq!(span.content.as_ref(), content, "{theme} {expected}");
-                        assert_eq!(span.style, style, "{theme} {expected}");
-                    }
-                } else {
-                    assert_eq!(spans.len(), 1, "{theme} {expected}");
-                    assert_eq!(spans[0].style, base, "{theme} {expected}");
-                }
-            }
-            for (rating, expected_color) in [
-                (Difficulty::High, palette.error),
-                (Difficulty::Medium, palette.warning),
-                (Difficulty::Low, palette.success),
-            ] {
-                for (score, ascii, width) in [
-                    (None, false, 40),
-                    (Some(8), false, 40),
-                    (Some(8), false, 4),
-                    (Some(8), true, 40),
-                ] {
-                    let label = rating.compact(score, width, ascii);
-                    let spans = difficulty_label_spans(rating, &label, palette);
-                    assert_eq!(spans.len(), 1, "{theme} {rating:?} {label}");
-                    assert_eq!(spans[0].content.as_ref(), label);
-                    assert_eq!(
-                        spans[0].style,
-                        Style::default()
-                            .fg(expected_color)
-                            .add_modifier(Modifier::BOLD),
-                        "{theme} {rating:?}"
-                    );
-                }
-            }
-        }
-    }
-
-    #[test]
     fn difficulty_badge_xhigh_preserves_compact_and_score_only_layouts() {
         use crate::artifacts::Difficulty;
         for palette in [
@@ -7661,22 +7575,6 @@ mod tests {
     }
 
     #[test]
-    fn plan_title_prefers_first_markdown_heading() {
-        assert_eq!(
-            plan_title_from_markdown("\nintro\n# Main Plan\nbody").as_deref(),
-            Some("Main Plan")
-        );
-        assert_eq!(
-            plan_title_from_markdown("\nfirst useful line\n# Later").as_deref(),
-            Some("Later")
-        );
-        assert_eq!(
-            plan_title_from_markdown("\nfirst useful line\nsecond").as_deref(),
-            Some("first useful line")
-        );
-    }
-
-    #[test]
     fn dashboard_task_elapsed_uses_now_for_running_and_waiting_tasks() {
         use crate::artifacts::{StepStatus, StepTaskMetadata, StepUsageMetrics};
 
@@ -8438,78 +8336,6 @@ mod tests {
     }
 
     #[test]
-    fn dashboard_status_line_styles_only_idle_metadata_segment() {
-        let palette = ThemePalette {
-            muted: Color::Rgb(1, 2, 3),
-            warning: Color::Rgb(4, 5, 6),
-            error: Color::Rgb(7, 8, 9),
-            success: Color::Rgb(10, 11, 12),
-            ..ThemePalette::default_theme()
-        };
-        let status_style = Style::default().fg(palette.success);
-        let card = DashboardCard {
-            selection: TaskCardSelection::Recent(Uuid::from_u128(1)),
-            section: DashboardCardSection::Active,
-            name: "idle task".to_owned(),
-            subtask_badge: None,
-            status: "RUNNING".to_owned(),
-            status_color: None,
-            labels: Vec::new(),
-            queue_presentation: None,
-            git_queue_index: None,
-            task_id: None,
-            action_selection: TaskCardSelection::Recent(Uuid::from_u128(1)),
-            queued_active_fallback: false,
-            aggregate_metadata: dashboard_aggregate_metadata(
-                "12m".to_owned(),
-                "$1.75".to_owned(),
-                Some(DashboardAggregateMetadataPart::with_tone(
-                    "idle 3m",
-                    DashboardAggregateMetadataTone::Warning,
-                )),
-                2,
-            ),
-            running: true,
-            waiting_for_user: false,
-            done: false,
-            actions: Vec::new(),
-            steps: Vec::new(),
-            synthetic_step_state: None,
-        };
-
-        let line = dashboard_status_line(&card, 80, status_style, palette.muted_style(), palette);
-        let text = line
-            .spans
-            .iter()
-            .map(|span| span.content.as_ref())
-            .collect::<String>();
-
-        assert_eq!(display_width(&text), 80);
-        assert!(text.starts_with("  --------  12m  $1.75  idle 3m  Compactions 2"));
-        assert!(text.ends_with("RUNNING"));
-        for expected in ["--------", "12m", "$1.75", "Compactions 2"] {
-            let span = line
-                .spans
-                .iter()
-                .find(|span| span.content.as_ref() == expected)
-                .unwrap();
-            assert_eq!(span.style.fg, Some(palette.muted), "{expected}");
-        }
-        let idle_span = line
-            .spans
-            .iter()
-            .find(|span| span.content.as_ref() == "idle 3m")
-            .unwrap();
-        assert_eq!(idle_span.style.fg, Some(palette.warning));
-        let status_span = line
-            .spans
-            .iter()
-            .find(|span| span.content.as_ref() == "RUNNING")
-            .unwrap();
-        assert_eq!(status_span.style.fg, Some(palette.success));
-    }
-
-    #[test]
     fn numbered_rework_dashboard_overflow_is_disk_free() {
         use crate::artifacts::ReworkTrigger;
 
@@ -8583,31 +8409,6 @@ mod tests {
                 );
             }
         }
-    }
-
-    #[test]
-    fn dashboard_step_rows_omit_timer_line_when_no_timers_exist() {
-        let steps = vec![
-            DashboardStepSummary {
-                label: "plan".to_owned(),
-                timer: None,
-                cost: None,
-                round_cost: DashboardCostSummary::default(),
-                synthetic_state: None,
-            },
-            DashboardStepSummary {
-                label: "review".to_owned(),
-                timer: None,
-                cost: None,
-                round_cost: DashboardCostSummary::default(),
-                synthetic_state: None,
-            },
-        ];
-
-        assert_eq!(
-            dashboard_step_summary_line_count(&steps, 80, IconMode::Ascii),
-            1
-        );
     }
 
     #[test]

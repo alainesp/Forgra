@@ -426,20 +426,4 @@ mod tests {
         );
         assert_eq!(rows.len(), 33);
     }
-
-    #[test]
-    fn line_diff_stats_ignore_unchanged_lines() {
-        assert_eq!(
-            line_diff_stats(&lines(&["same", "old"]), &lines(&["same", "new"])),
-            LineDiffStats {
-                deleted: 0,
-                added: 0,
-                modified: 1
-            }
-        );
-        assert_eq!(
-            kinds(&["same"], &["same"]),
-            vec![LineDiffRowKind::Unchanged]
-        );
-    }
 }

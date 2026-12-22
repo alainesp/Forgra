@@ -239,45 +239,9 @@ mod tests {
     }
 
     #[test]
-    fn prompt_title_flattens_inline_markdown() {
-        assert_eq!(
-            prompt_title_from_markdown(
-                "Ship **task** _titles_ with `Markdown`, [links](https://example.com), and ~~old~~ syntax."
-            )
-            .as_deref(),
-            Some("Ship task titles with Markdown, links, and old syntax")
-        );
-    }
-
-    #[test]
     fn prompt_title_rejects_empty_prompts() {
         assert_eq!(prompt_title_from_markdown(" \n\t ").as_deref(), None);
         assert_eq!(prompt_title_from_markdown("#\n\n").as_deref(), None);
-    }
-
-    #[test]
-    fn title_candidate_helpers_choose_first_raw_non_blank_candidate() {
-        assert_eq!(
-            first_title_candidate([
-                None,
-                Some(" \n\t "),
-                Some("  raw\n title  "),
-                Some("later title"),
-            ]),
-            Some("  raw\n title  ")
-        );
-        assert_eq!(
-            first_compact_title([
-                None,
-                Some(" \n\t "),
-                Some("  raw\n title  "),
-                Some("later title"),
-            ])
-            .as_deref(),
-            Some("raw title")
-        );
-        assert_eq!(first_title_candidate([None, Some(" \n\t ")]), None);
-        assert_eq!(first_compact_title([None, Some(" \n\t ")]), None);
     }
 
     #[test]

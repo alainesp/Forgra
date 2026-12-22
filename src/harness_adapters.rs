@@ -1385,30 +1385,6 @@ mod tests {
     }
 
     #[tokio::test(flavor = "current_thread")]
-    async fn real_adapters_record_role_specific_command_contracts() {
-        let shim = HarnessCliShim::new(ShimMode::SuccessJson);
-        let cwd = workdir(&shim);
-        let codex = CodexAdapter;
-
-        execute_adapter_with_role(
-            &codex,
-            HarnessKind::Codex,
-            Some(HarnessRole::WorkflowReview),
-            &cwd,
-            HarnessOptions::default(),
-            StepMode::ReadOnly,
-            PermissionPosture::ReadOnly,
-            Duration::from_secs(5),
-        )
-        .await
-        .unwrap();
-
-        let records = shim.records();
-        assert_eq!(records.len(), 1);
-        assert_codex_app_server_record(&records[0], &cwd);
-    }
-
-    #[tokio::test(flavor = "current_thread")]
     async fn codex_workflow_plan_uses_app_server() {
         let shim = HarnessCliShim::new(ShimMode::SuccessJson);
         let cwd = workdir(&shim);

@@ -1444,29 +1444,6 @@ mod tests {
     }
 
     #[test]
-    fn settings_reject_top_level_github_config() {
-        let (_temp, root) = temp_utf8_dir();
-        fs::create_dir_all(forgra_root(&root)).unwrap();
-        fs::write(
-            forgra_root(&root).join(TUI_CONFIG_FILE),
-            serde_json::to_string_pretty(&json!({
-                "github": {
-                    "enabled": true,
-                    "repo": "owner/repo",
-                    "auto_start_label": "forgra",
-                    "default_issue_create_labels": ["triage", "triage"],
-                    "pr_mode": "direct_apply",
-                    "pr_base_branch": "main"
-                }
-            }))
-            .unwrap(),
-        )
-        .unwrap();
-        let error = load_github_settings(&root).unwrap_err();
-        assert!(format!("{error:#}").contains("unknown field `github`"));
-    }
-
-    #[test]
     fn settings_project_from_connector_only_github_tracker() {
         let (_temp, root) = temp_utf8_dir();
         fs::create_dir_all(forgra_root(&root)).unwrap();

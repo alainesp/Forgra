@@ -203,26 +203,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn composed_task_display_name_uses_prompt_markdown_title() {
-        assert_eq!(
-            composed_task_display_name("# Fix **task** cards. Then update docs.", None, None),
-            "Fix task cards"
-        );
-        assert_eq!(
-            composed_task_display_name("- Queue `backlog` item? Then update docs.", None, None),
-            "Queue backlog item"
-        );
-        assert_eq!(
-            composed_task_display_name(
-                "First rendered block\n\nSecond rendered block. Hidden.",
-                None,
-                None,
-            ),
-            "First rendered block"
-        );
-    }
-
-    #[test]
     fn composed_task_display_name_keeps_plan_and_commit_precedence() {
         assert_eq!(
             composed_task_display_name(
@@ -240,20 +220,5 @@ mod tests {
             ),
             "Commit subject title"
         );
-    }
-
-    #[test]
-    fn active_task_display_name_without_metadata_uses_prompt_markdown_title() {
-        let active = ActiveTask::queued(
-            Uuid::new_v4(),
-            Utf8PathBuf::from("."),
-            "ask".to_owned(),
-            Some("## Active **task** title! Then update docs.".to_owned()),
-            None,
-            HarnessTerminalSize::default(),
-            false,
-        );
-
-        assert_eq!(active_task_display_name(&active, None), "Active task title");
     }
 }

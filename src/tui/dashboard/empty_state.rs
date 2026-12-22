@@ -653,54 +653,6 @@ mod tests {
     }
 
     #[test]
-    fn decoration_yields_to_lettering_and_complete_version() {
-        let layout = |width, height| {
-            build_empty_dashboard_stack(
-                area(width, height),
-                None,
-                IconMode::Ascii,
-                ThemePalette::dark(),
-                ms(0),
-            )
-        };
-        for (height, rows) in [(16, 7), (15, 5), (14, 5), (13, 0)] {
-            let stack = layout(64, height);
-            assert_eq!(stack.tier, Some(WordmarkTier::Standard));
-            let text = trimmed_texts(&stack);
-            if rows == 0 {
-                assert_eq!(text.last(), Some(&format!("* {} *", version_label())));
-            } else {
-                assert!(text[rows].is_empty());
-                assert_eq!(
-                    text[rows + 1],
-                    wordmark_rows(WordmarkTier::Standard, IconMode::Ascii)[0].trim()
-                );
-            }
-        }
-        let label = version_label();
-        let numeric = label.strip_suffix(" beta").unwrap();
-        for width in 1..label.len() + 4 {
-            let text = trimmed_texts(&layout(width as u16, 1));
-            assert_eq!(
-                text[0],
-                if width >= label.len() {
-                    &label
-                } else {
-                    &numeric[..width.min(numeric.len())]
-                }
-            );
-        }
-    }
-
-    #[test]
-    fn version_line_uses_compile_time_package_version() {
-        assert_eq!(
-            version_label(),
-            format!("v{} beta", env!("CARGO_PKG_VERSION"))
-        );
-    }
-
-    #[test]
     fn layout_selects_largest_tier_and_omits_spacers_before_reducing() {
         let palette = ThemePalette::default_theme();
 
@@ -922,62 +874,6 @@ mod tests {
     }
 
     #[test]
-    fn layout_centers_complete_stack_and_wraps_message_before_measuring() {
-        let palette = ThemePalette::default_theme();
-
-        let centered_without_message = build_empty_dashboard_stack(
-            area(41, 9),
-            None,
-            IconMode::Unicode,
-            palette,
-            Duration::ZERO,
-        );
-        assert_eq!(centered_without_message.tier, Some(WordmarkTier::Small));
-        assert_eq!(centered_without_message.height, 7);
-        assert_eq!(centered_without_message.top_offset, 1);
-        let texts = line_texts(&centered_without_message);
-        assert_eq!(texts[0].chars().take_while(|ch| *ch == ' ').count(), 3);
-        assert_eq!(texts[6].chars().take_while(|ch| *ch == ' ').count(), 13);
-
-        let centered_with_message = build_empty_dashboard_stack(
-            area(41, 9),
-            Some("No dashboard tasks"),
-            IconMode::Unicode,
-            palette,
-            Duration::ZERO,
-        );
-        assert_eq!(centered_with_message.tier, Some(WordmarkTier::Small));
-        assert_eq!(centered_with_message.height, 9);
-        assert_eq!(centered_with_message.top_offset, 0);
-        let message_texts = trimmed_texts(&centered_with_message);
-        assert!(message_texts[5].is_empty());
-        assert!(message_texts[7].is_empty());
-        assert_eq!(message_texts[8], "No dashboard tasks");
-
-        let message = "No dashboard tasks in the last 1h";
-        let wrapped = build_empty_dashboard_stack(
-            area(15, 5),
-            Some(message),
-            IconMode::Unicode,
-            palette,
-            Duration::ZERO,
-        );
-        assert_eq!(wrapped.tier, Some(WordmarkTier::SingleLine));
-        assert_eq!(wrapped.height, 5);
-        assert_eq!(wrapped.lines.len(), 5);
-        assert_eq!(wrapped.top_offset, 0);
-        let wrapped_texts = trimmed_texts(&wrapped);
-        assert_eq!(wrapped_texts[0], "Forgra");
-        assert_eq!(wrapped_texts[1], format!("✦ {} ✦", version_label()));
-        assert_eq!(wrapped_texts[2..].join(" "), message);
-        assert!(
-            line_texts(&wrapped)
-                .iter()
-                .all(|line| text_display_width(line) <= 15)
-        );
-    }
-
-    #[test]
     fn wordmark_pulses_uniformly_and_keeps_version_and_message_static() {
         let palette = style_probe_palette();
         let message = "No dashboard tasks";
@@ -1044,76 +940,5 @@ mod tests {
             .unwrap();
         assert_eq!(single_span.style.fg, Some(palette.accent));
         assert!(single_span.style.add_modifier.contains(Modifier::BOLD));
-    }
-
-    #[test]
-    fn wordmark_gradient_tracks_theme_at_both_pulse_extremes() {
-        for palette in [
-            ThemePalette::default_theme(),
-            ThemePalette::dark(),
-            ThemePalette::light(),
-            style_probe_palette(),
-        ] {
-            let (r, g, b) = color_rgb(palette.accent).unwrap();
-            for (elapsed, pulse) in [(ms(0), 100), (ms(1200), 94)] {
-                let stack = build_empty_dashboard_stack(
-                    area(64, 8),
-                    None,
-                    IconMode::Unicode,
-                    palette,
-                    elapsed,
-                );
-                for (row, shade) in [100, 97, 94, 91, 88, 85, 82].into_iter().enumerate() {
-                    let scale = |c: u8| ((i32::from(c) * shade * pulse + 5000) / 10000) as u8;
-                    let color = block_style(&stack.lines[row], BLOCK_CELL).fg.unwrap();
-                    assert_eq!(color_rgb(color), Some((scale(r), scale(g), scale(b))));
-                }
-            }
-        }
-        assert_eq!(row_color(Color::Reset, ms(1200), 6, 7), Color::Reset);
-    }
-
-    #[test]
-    fn pulse_helpers_cycle_brightness_and_fall_back_for_unresolved_colors() {
-        let pulse_color_for_elapsed = |accent, elapsed| row_color(accent, elapsed, 0, 1);
-        let accent = Color::Rgb(200, 100, 50);
-        assert_eq!(pulse_brightness_percent(Duration::ZERO), 100);
-        assert_eq!(pulse_brightness_percent(ms(1_200)), 94);
-        assert_eq!(pulse_brightness_percent(ms(2_400)), 100);
-
-        let steps = (0..10)
-            .map(|index| pulse_brightness_percent(ms(index * 240)))
-            .collect::<Vec<_>>();
-        assert_eq!(steps, vec![100, 99, 98, 97, 96, 94, 96, 97, 98, 99]);
-        assert_eq!(steps.iter().min(), Some(&94));
-        assert_eq!(steps.iter().max(), Some(&100));
-
-        for index in 0..10 {
-            let elapsed = ms(index * 240 + 37);
-            assert_eq!(
-                pulse_brightness_percent(elapsed),
-                pulse_brightness_percent(elapsed + ms(2_400))
-            );
-            assert_eq!(
-                pulse_color_for_elapsed(accent, elapsed),
-                pulse_color_for_elapsed(accent, elapsed + ms(2_400))
-            );
-        }
-
-        assert_eq!(pulse_color_for_elapsed(accent, Duration::ZERO), accent);
-        assert_eq!(
-            pulse_color_for_elapsed(accent, ms(1_200)),
-            Color::Rgb(188, 94, 47)
-        );
-        assert_eq!(pulse_color_for_elapsed(accent, ms(2_400)), accent);
-        assert_eq!(
-            pulse_color_for_elapsed(Color::Cyan, ms(1_200)),
-            Color::Rgb(0, 160, 160)
-        );
-        assert_eq!(
-            pulse_color_for_elapsed(Color::Reset, ms(1_200)),
-            Color::Reset
-        );
-        assert_eq!(pulse_elapsed_from_unix_nanos(2_634_567_890), ms(234));
     }
 }

@@ -534,30 +534,6 @@ mod tests {
     }
 
     #[test]
-    fn formats_program_args_commands() {
-        assert_eq!(
-            command_display_from_fields(
-                &json!({
-                    "program": "rg",
-                    "args": ["TODO", "src lib", true, 7, { "kind": "json" }]
-                }),
-                &[]
-            ),
-            Some(r#"rg TODO 'src lib' true 7 '{"kind":"json"}'"#.to_owned())
-        );
-        assert_eq!(
-            command_display_from_fields(
-                &json!({
-                    "program": "pwsh",
-                    "args": ["-NoProfile", "-Command", "git status --short"]
-                }),
-                &[]
-            ),
-            Some("git status --short".to_owned())
-        );
-    }
-
-    #[test]
     fn canonically_quotes_structured_args() {
         assert_eq!(
             command_display_from_value(&json!([

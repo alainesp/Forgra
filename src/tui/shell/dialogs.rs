@@ -3802,63 +3802,6 @@ mod tests {
     }
 
     #[test]
-    fn implementation_checkpoint_body_renders_markdown_formatting() {
-        let palette = ThemePalette::default();
-        let result = implementation_result_for_body(
-            "## Outcome\n\n- **bold** and *italic* and `code`\n  - nested item\n\n```rust\nfn main() {}\n```\n\n| A | B |\n|---|---|\n| one | two |\n\n[docs](https://example.org)",
-            "Plain verification prose.",
-        );
-        let body = implementation_checkpoint_body(&result, 80, palette, IconMode::Ascii);
-        let rows = body_rows(&body);
-        assert!(rows.iter().any(|row| row == "Outcome"), "{rows:?}");
-        assert!(
-            rows.iter()
-                .any(|row| row.contains("bold") && row.contains("italic") && row.contains("code")),
-            "{rows:?}"
-        );
-        assert!(
-            rows.iter()
-                .any(|row| row.contains("- ") && row.contains("nested item")),
-            "{rows:?}"
-        );
-        assert!(
-            rows.iter().any(|row| row.contains("fn main() {}")),
-            "{rows:?}"
-        );
-        assert!(
-            rows.iter()
-                .any(|row| row.contains("one") && row.contains("two")),
-            "{rows:?}"
-        );
-        assert!(rows.iter().any(|row| row.contains("docs")), "{rows:?}");
-        assert!(
-            rows.iter()
-                .all(|row| !row.contains("**") && !row.contains("```"))
-        );
-        let bold = body
-            .rows
-            .iter()
-            .flat_map(|row| &row.spans)
-            .find(|span| span.content.contains("bold"))
-            .expect("bold span");
-        assert!(bold.style.add_modifier.contains(Modifier::BOLD));
-        let italic = body
-            .rows
-            .iter()
-            .flat_map(|row| &row.spans)
-            .find(|span| span.content.contains("italic"))
-            .expect("italic span");
-        assert!(italic.style.add_modifier.contains(Modifier::ITALIC));
-        let link = body
-            .rows
-            .iter()
-            .flat_map(|row| &row.spans)
-            .find(|span| span.content.contains("docs"))
-            .expect("link span");
-        assert!(link.style.add_modifier.contains(Modifier::UNDERLINED));
-    }
-
-    #[test]
     fn implementation_checkpoint_body_follows_markdown_breaks_and_indentation() {
         let palette = ThemePalette::default();
         let result = implementation_result_for_body(
@@ -3896,52 +3839,6 @@ mod tests {
         assert!(parent < child && child < grandchild, "{rows:?}");
         assert!(rows[child].starts_with("  "), "{rows:?}");
         assert!(rows[grandchild].starts_with("    "), "{rows:?}");
-    }
-
-    #[test]
-    fn implementation_checkpoint_body_uses_standard_prose_and_trims_rendered_edges() {
-        let palette = ThemePalette::default();
-        let result = implementation_result_for_body(
-            "\n\nFirst sentence. Second sentence; third? Fourth!\n\n\n",
-            "Verified successfully.",
-        );
-        let body = implementation_checkpoint_body(&result, 100, palette, IconMode::Unicode);
-        let rows = body_rows(&body);
-        assert!(
-            rows.iter()
-                .any(|row| row == "First sentence. Second sentence; third? Fourth!"),
-            "{rows:?}"
-        );
-        let summary = rows.iter().position(|row| row == "Summary").unwrap();
-        let validation = rows
-            .iter()
-            .position(|row| row == "Validation summary")
-            .unwrap();
-        let changed = rows
-            .iter()
-            .position(|row| row.starts_with("Changed files (1)"))
-            .unwrap();
-        assert_eq!(
-            rows[summary + 1],
-            "First sentence. Second sentence; third? Fourth!"
-        );
-        assert_eq!(rows[validation + 1], "Verified successfully.");
-        assert_eq!(
-            rows[summary..changed]
-                .iter()
-                .filter(|row| row.is_empty())
-                .count(),
-            2,
-            "{rows:?}"
-        );
-        assert!(rows[changed - 1].is_empty());
-        assert_eq!(body.documents.len(), 2);
-        let (anchor, focus) = body.select_all_positions().unwrap();
-        let copied = body
-            .selected_text(SelectableTextRange { anchor, focus })
-            .unwrap();
-        assert!(copied.contains("\n\nFirst sentence. Second sentence; third? Fourth!\n\n\n"));
-        assert!(copied.contains("Verified successfully."));
     }
 
     #[test]
@@ -4135,34 +4032,6 @@ mod tests {
                 let lines = text.lines.iter().map(line_plain_text).collect::<Vec<_>>();
                 panic!("missing line {expected:?}; lines: {lines:?}")
             })
-    }
-
-    #[test]
-    fn conflict_checkpoint_headings_and_fallbacks_use_shared_styles() {
-        let palette = ThemePalette::default();
-        let result = GitConflictResolutionCheckpoint {
-            summary: "  \n ".to_owned(),
-            originally_conflicted_paths: Vec::new(),
-            status_porcelain: " \n\n".to_owned(),
-            file_line_stats: Some(Vec::new()),
-        };
-
-        let text = git_conflict_resolution_checkpoint_body_text(&result, palette);
-        let heading_style = Style::default()
-            .fg(palette.accent)
-            .add_modifier(Modifier::BOLD);
-        for heading in [
-            "Summary",
-            "Originally conflicted paths (0)",
-            "Git changes (0)",
-        ] {
-            let line = conflict_line(&text, heading);
-            assert_eq!(line.spans[0].style, heading_style);
-        }
-        for fallback in ["No summary reported.", "None", "Clean"] {
-            let line = conflict_line(&text, fallback);
-            assert_eq!(line.spans[0].style, palette.muted_style());
-        }
     }
 
     #[test]

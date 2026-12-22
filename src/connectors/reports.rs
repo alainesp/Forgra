@@ -171,18 +171,6 @@ mod tests {
     }
 
     #[test]
-    fn partial_failure_is_a_warning() {
-        let mut failed = report("github", TrackerProvider::GitHub, true, "failed");
-        failed.error = Some("unavailable".to_owned());
-        let report = ConnectorsSyncReport::from_reports(vec![
-            failed,
-            report("linear", TrackerProvider::Linear, true, "ok"),
-        ]);
-
-        assert_eq!(report.status, "warning");
-    }
-
-    #[test]
     fn all_enabled_reports_failing_is_failed() {
         let report = ConnectorsSyncReport::from_reports(vec![
             report("github", TrackerProvider::GitHub, true, "failed"),
@@ -204,6 +192,7 @@ mod tests {
 
         let report = ConnectorsSyncReport::from_reports(vec![github, jira, linear]);
 
+        assert_eq!(report.status, "warning");
         assert_eq!(
             report.warnings,
             vec![

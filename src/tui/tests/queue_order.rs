@@ -101,20 +101,6 @@ fn single_queued_task_has_no_move_button() {
 }
 
 #[test]
-fn only_first_queued_card_hides_move_button() {
-    let (_temp, root) = temp_root();
-    let a = queued(&root, "A", &[]);
-    let b = queued(&root, "B", &[]);
-    let c = queued(&root, "C", &[]);
-    let mut app = paused(&root, 0);
-    show_dashboard_for_modal(&mut app);
-    assert_front(&app, &[&a, &b, &c]);
-    assert!(render_move_action_hit(&mut app, 130, 44, a.metadata.id).is_none());
-    assert!(render_move_action_hit(&mut app, 130, 44, b.metadata.id).is_some());
-    assert!(render_move_action_hit(&mut app, 130, 44, c.metadata.id).is_some());
-}
-
-#[test]
 fn blocked_first_queued_card_leaves_second_move_button_available() {
     let (_temp, root) = temp_root();
     let mut a = queued(&root, "A", &[]);
@@ -141,6 +127,7 @@ fn moving_task_transfers_move_button_visibility() {
     let c = queued(&root, "C", &[]);
     let mut app = paused(&root, 0);
     show_dashboard_for_modal(&mut app);
+    assert_front(&app, &[&a, &b, &c]);
     assert!(render_move_action_hit(&mut app, 130, 44, a.metadata.id).is_none());
     assert!(render_move_action_hit(&mut app, 130, 44, b.metadata.id).is_some());
     assert!(render_move_action_hit(&mut app, 130, 44, c.metadata.id).is_some());

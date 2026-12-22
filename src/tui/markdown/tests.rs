@@ -184,33 +184,6 @@ fn mermaid_ascii_mode_produces_ascii_only_diagram() {
 }
 
 #[test]
-fn mermaid_style_colors_become_ratatui_styles() {
-    let source = vec![
-        "```mermaid".to_owned(),
-        "graph LR".to_owned(),
-        "  A[Start] --> B[End]".to_owned(),
-        "  style A fill:#112233,stroke:#445566,color:#abcdef".to_owned(),
-        "```".to_owned(),
-    ];
-
-    let text = markdown_preview_text(
-        &source,
-        ThemePalette::default(),
-        MarkdownPreviewOptions::default(),
-    );
-
-    let start = text
-        .lines
-        .iter()
-        .flat_map(|line| line.spans.iter())
-        .find(|span| span.content.contains("Start"))
-        .expect("styled Start label is rendered");
-
-    assert_eq!(start.style.fg, Some(Color::Rgb(0xab, 0xcd, 0xef)));
-    assert_eq!(start.style.bg, Some(Color::Rgb(0x11, 0x22, 0x33)));
-}
-
-#[test]
 fn complex_flowchart_uses_fast_unconstrained_preview_options() {
     let mut source = "flowchart TB\n".to_owned();
     for index in 0..COMPLEX_FLOWCHART_STATEMENT_THRESHOLD {

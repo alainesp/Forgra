@@ -1,0 +1,467 @@
+use super::*;
+
+#[tokio::test]
+async fn dialog_leaves_steer_pending_after_primary_finishes_and_tool_clears_progress() {
+    let (_temp, root) = crate::test_support::temp_utf8_dir();
+    let (mut client, mut server) = wires();
+    let (mut host, mut dialogs) = test_host();
+    let env = ProjectCommandEnvironment::default();
+    let opts = HarnessOptions::default();
+    let (steer, rx) = mpsc::unbounded_channel();
+    let turn = Turn {
+        steer: Some(rx),
+        ..test_turn(&root, &env, &opts)
+    };
+    let script = async {
+        boot(&mut server, "session/new").await;
+        let primary = server.read().await.unwrap();
+        update(
+            &mut server,
+            json!({"sessionUpdate":"agent_message_chunk","content":{"text":"progress"}}),
+        )
+        .await;
+        update(
+            &mut server,
+            json!({"sessionUpdate":"tool_call","toolCallId":"tool"}),
+        )
+        .await;
+        permission(&mut server, 100).await;
+        let (_, answer) = dialogs.recv().await.unwrap();
+        steer.send("continue".into()).unwrap();
+        finish(&mut server, &primary, Value::Null).await;
+        // The unsupported request is a barrier behind the primary reply.
+        server
+            .send(json!({"id":101,"method":"unknown","params":{"sessionId":"s"}}))
+            .await
+            .unwrap();
+        assert_eq!(server.read().await.unwrap()["error"]["code"], -32601);
+        answer.send(json!({})).unwrap();
+        assert_eq!(server.read().await.unwrap()["id"], 100);
+    };
+    let (outcome, ()) = tokio::time::timeout(Duration::from_secs(5), async {
+        tokio::join!(
+            run_connected(&mut client, turn, &mut host, Duration::ZERO),
+            script
+        )
+    })
+    .await
+    .unwrap();
+    let outcome = outcome.unwrap();
+    assert_eq!(outcome.text, "");
+    assert_eq!(outcome.request_usage.len(), 1);
+    assert!(host.events.iter().any(|event| event.body() == "progress"));
+}
+
+#[tokio::test]
+async fn steered_prompt_outlives_original_rpc_and_dialogs_remain_correlated() {
+    let (mut client, mut server) = wires();
+    let (_tmp, root) = crate::test_support::temp_utf8_dir();
+    let path = root.join("acp.json");
+    write_json(
+        &path,
+        &Session {
+            provider: None,
+            completed_compaction_ids: Default::default(),
+            last_session_usd: None,
+            opencode_context: None,
+            session_id: "s".into(),
+            cwd: root.clone(),
+            commands: Value::Null,
+            images: None,
+            config: Value::Null,
+            writable_agent: None,
+        },
+    )
+    .unwrap();
+    let (steer, rx) = mpsc::unbounded_channel();
+    let (mut host, mut qrx) = test_host();
+    let env = ProjectCommandEnvironment::default();
+    let opts = HarnessOptions::default();
+    let turn = Turn {
+        session_file: Some(&path),
+        resume: true,
+        steer: Some(rx),
+        ..test_turn(&root, &env, &opts)
+    };
+    let script = async {
+        boot_with_images(&mut server, "session/load", true).await;
+        let original = server.read().await.unwrap();
+        assert_eq!(original["method"], "session/prompt");
+        for (id, title) in [("1", "write"), ("2", "read")] {
+            update(&mut server,json!({"sessionUpdate":"tool_call","toolCallId":id,"title":title,"status":"pending"})).await;
+        }
+        update(&mut server, json!({"sessionUpdate":"tool_call_update","toolCallId":"1","kind":"edit","rawInput":{"path":"file"}})).await;
+        server.send(json!({"id":100, "method":"session/request_permission",
+            "params":{"sessionId":"s","toolCall":{"toolCallId":"1"},"options":[{"kind":"reject_once","optionId":"deny","name":"Deny"}]}})).await.unwrap();
+        let denied = server.read().await.unwrap();
+        assert_eq!(denied["id"], 100);
+        assert_eq!(denied["result"]["outcome"]["optionId"], "deny");
+        permission(&mut server, 101).await;
+        permission(&mut server, 102).await;
+        let (id, first) = qrx.recv().await.unwrap();
+        assert_eq!(id, 101);
+        let mut request = Steer::from("steer me");
+        let path = root.join("sample.png");
+        std::fs::write(&path, b"abc").unwrap();
+        request.images.push(HarnessImageAttachment {
+            name: "sample.png".into(),
+            mime_type: "image/png".into(),
+            width: 1,
+            height: 1,
+            size_bytes: 3,
+            path,
+        });
+        steer.send(request).unwrap();
+        update(&mut server,json!({"sessionUpdate":"tool_call_update","toolCallId":"1","status":"completed","content":[{"type":"diff","path":"result","oldText":"old","newText":"new"}]})).await;
+        first.send(json!({"choice":1})).unwrap();
+        assert_eq!(server.read().await.unwrap()["id"], 101);
+        let (id, second) = qrx.recv().await.unwrap();
+        assert_eq!(id, 102);
+        second.send(json!({"choice":2})).unwrap();
+        assert_eq!(server.read().await.unwrap()["id"], 102);
+        let steering = server.read().await.unwrap();
+        update(
+            &mut server,
+            json!({"sessionUpdate":"plan","entries":[
+                {"content":"Review","priority":"medium","status":"in_progress"}
+            ]}),
+        )
+        .await;
+        update(
+            &mut server,
+            json!({"sessionUpdate":"usage_update","used":42,"size":100}),
+        )
+        .await;
+        let live = json!({"sessionUpdate":"usage_update","promptId":steering["id"],"usage":{"inputTokens":8,"outputTokens":3,"model":"Claude Sonnet 4.6 (Thinking)"}});
+        update(&mut server, live.clone()).await;
+        update(&mut server, live).await;
+        assert_eq!(steering["params"]["prompt"][0]["text"], "steer me");
+        assert_eq!(steering["params"]["prompt"][1]["data"], "YWJj");
+        server
+            .send(json!({"id":original["id"],"result":{"stopReason":"end_turn"}}))
+            .await
+            .unwrap();
+
+        update(
+            &mut server,
+            json!({"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"done"}}),
+        )
+        .await;
+        update(
+            &mut server,
+            json!({"sessionUpdate":"plan","promptId":original["id"],"entries":[]}),
+        )
+        .await;
+        server
+            .send(
+                json!({"method":"session/update","params":{"sessionId":"other",
+            "update":{"sessionUpdate":"usage_update","used":99,"size":100}}}),
+            )
+            .await
+            .unwrap();
+        steer.send("last steer".into()).unwrap();
+        let late = server.read().await.unwrap();
+        steer.send("refused".into()).unwrap();
+        let refused = server.read().await.unwrap();
+        server
+            .send(json!({"id":refused["id"],"result":{"stopReason":"refusal"}}))
+            .await
+            .unwrap();
+        steer.send("uncertain".into()).unwrap();
+        let uncertain = server.read().await.unwrap();
+        server.send(json!({"id":uncertain["id"],"error":{"code":-32603,"message":"could not determine whether prompt was rejected"}})).await.unwrap();
+        server.send(json!({"id":steering["id"],"result":{"stopReason":"end_turn","usage":{"inputTokens":5,"outputTokens":3}}})).await.unwrap();
+        server
+            .send(json!({"id":late["id"],"error":{"code":-1,"message":"declined"}}))
+            .await
+            .unwrap();
+    };
+    let (result, ()) = tokio::time::timeout(Duration::from_secs(4), async {
+        tokio::join!(
+            run_connected(&mut client, turn, &mut host, Duration::ZERO),
+            script
+        )
+    })
+    .await
+    .unwrap();
+    let result = result.unwrap();
+    assert!(host.opened);
+    assert_eq!(host.progress.context.unwrap().percent(), Some(42));
+    assert_eq!(host.progress.entries[0].text, "Review");
+    assert_eq!(result.text, "done");
+    assert_eq!(result.usage.tool_calls, 2);
+    assert_eq!(result.usage.tokens_read, 8);
+    // A refusal is a completed RPC, unlike the two JSON-RPC errors.
+    assert_eq!(result.request_usage.len(), 3);
+    assert_eq!(
+        result.request_usage[0].turn_id,
+        result.request_usage[2].turn_id
+    );
+    assert_eq!(host.snapshots.last(), Some(&result.request_usage));
+    assert_eq!(
+        result.request_usage[1].model.as_deref(),
+        Some("Claude Sonnet 4.6 (Thinking)")
+    );
+    assert_eq!(
+        result.request_usage[0].turn_id,
+        result.request_usage[1].turn_id
+    );
+    assert!(
+        host.events
+            .iter()
+            .any(|e| e.body().contains("Steering input was declined"))
+    );
+    assert!(
+        !host
+            .events
+            .iter()
+            .any(|e| e.body().contains("could not determine"))
+    );
+    assert!(host.events.iter().any(|e| e.body().contains("+new")));
+}
+
+#[tokio::test]
+async fn opencode_steering_uses_extension_and_preserves_delivery_states() {
+    let (mut client, mut server) = wires();
+    client.provider = Provider::OpenCode;
+    let (_tmp, root) = crate::test_support::temp_utf8_dir();
+    let (steer, rx) = mpsc::unbounded_channel();
+    let (mut host, _qrx) = test_host();
+    let deliveries: DeliveryLog = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    host.deliveries = Some(deliveries.clone());
+    let env = ProjectCommandEnvironment::default();
+    let opts = HarnessOptions {
+        model: Some("opencode/deepseek-v4.1-flash-free".into()),
+        ..Default::default()
+    };
+    let turn = Turn {
+        read_only: false,
+        steer: Some(rx),
+        ..test_turn(&root, &env, &opts)
+    };
+    let script = async {
+        let init = server.read().await.unwrap();
+        assert_eq!(init["method"], "initialize");
+        server
+            .send(json!({
+                "id": init["id"],
+                "result": {
+                    "protocolVersion": 1,
+                    "agentCapabilities": {"loadSession": true},
+                    "_meta": {"steering": {"supported": true}}
+                }
+            }))
+            .await
+            .unwrap();
+        let new = server.read().await.unwrap();
+        assert_eq!(new["method"], "session/new");
+        let settings = json!({
+            "sessionId": "s",
+            "configOptions": [
+                {"id":"model","category":"model","currentValue":"opencode/deepseek-v4.1-flash-free","options":[
+                    {"value":"opencode/deepseek-v4.1-flash-free","name":"DeepSeek V4.1 Flash Free"}
+                ]},
+                {"id":"effort","category":"thought_level","currentValue":"default","options":[
+                    {"value":"default","name":"Default"},
+                    {"value":"high","name":"High"}
+                ]},
+                {"id":"mode","category":"mode","currentValue":"build","options":[
+                    {"value":"build","name":"Build"},
+                    {"value":"forgra-readonly","name":"Forgra Read-only"}
+                ]}
+            ]
+        });
+        server
+            .send(json!({"id": new["id"], "result": settings}))
+            .await
+            .unwrap();
+        let primary = server.read().await.unwrap();
+        assert_eq!(primary["method"], "session/prompt");
+
+        let request = Steer::from("injected");
+        let injected_id = request.id;
+        steer.send(request).unwrap();
+        let injected = server.read().await.unwrap();
+        assert_eq!(injected["method"], "_session/steering");
+        assert_eq!(injected["params"]["prompt"][0]["text"], "injected");
+        server
+            .send(json!({"id": injected["id"], "result": {"outcome": "injected"}}))
+            .await
+            .unwrap();
+
+        let request = Steer::from("queued");
+        let queued_id = request.id;
+        steer.send(request).unwrap();
+        let queued = server.read().await.unwrap();
+        assert_eq!(queued["method"], "_session/steering");
+        server
+            .send(json!({
+                "id": queued["id"],
+                "error": {"code": -32602, "message": "no active turn to steer"}
+            }))
+            .await
+            .unwrap();
+
+        let request = Steer::from("uncertain");
+        let uncertain_id = request.id;
+        steer.send(request).unwrap();
+        let uncertain = server.read().await.unwrap();
+        assert_eq!(uncertain["method"], "_session/steering");
+        server
+            .send(json!({
+                "id": uncertain["id"],
+                "error": {"code": -32603, "message": "could not determine whether steering was accepted"}
+            }))
+            .await
+            .unwrap();
+
+        let gone = tokio::time::timeout(Duration::from_millis(200), server.read()).await;
+        assert!(gone.is_err(), "uncertain steering must not be auto-resent");
+        server
+            .send(json!({
+                "id": primary["id"],
+                "result": {"stopReason": "end_turn", "usage": {"inputTokens": 4, "outputTokens": 2}}
+            }))
+            .await
+            .unwrap();
+        (injected_id, queued_id, uncertain_id)
+    };
+    let (result, (injected_id, queued_id, uncertain_id)) =
+        tokio::time::timeout(Duration::from_secs(4), async {
+            tokio::join!(
+                run_connected(&mut client, turn, &mut host, Duration::ZERO),
+                script
+            )
+        })
+        .await
+        .unwrap();
+    result.unwrap();
+    let deliveries = deliveries.lock().unwrap().clone();
+    let statuses = |id| {
+        deliveries
+            .iter()
+            .filter(|(delivery_id, _)| *delivery_id == id)
+            .map(|(_, state)| *state)
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(
+        statuses(injected_id),
+        [Delivery::Dispatched, Delivery::Accepted]
+    );
+    assert_eq!(
+        statuses(queued_id),
+        [Delivery::Dispatched, Delivery::Queued]
+    );
+    assert_eq!(
+        statuses(uncertain_id),
+        [Delivery::Dispatched, Delivery::Unconfirmed]
+    );
+    assert!(host.events.iter().any(|event| {
+        event
+            .body()
+            .contains("Warning: OpenCode uses its configured primary agent")
+    }));
+}
+
+#[tokio::test]
+async fn idle_recovery_rpc_error_fails_turn_instead_of_declined_steer() {
+    let (mut client, mut server) = wires();
+    let (_temp, root) = crate::test_support::temp_utf8_dir();
+    let (mut host, _rx) = test_host();
+    host.idle_timeout = Some(Duration::from_millis(40));
+    let env = ProjectCommandEnvironment::default();
+    let opts = HarnessOptions::default();
+    let turn = Turn {
+        read_only: false,
+        ..test_turn(&root, &env, &opts)
+    };
+    let script = async {
+        boot(&mut server, "session/new").await;
+        let _primary = server.read().await.unwrap();
+        let recovery = server.read().await.unwrap();
+        assert_eq!(recovery["params"]["prompt"][0]["text"], "continue");
+        server
+            .send(json!({"id":recovery["id"],"error":{"code":-32000,"message":"auth expired"}}))
+            .await
+            .unwrap();
+    };
+    let (result, ()) = tokio::time::timeout(Duration::from_secs(5), async {
+        tokio::join!(
+            run_connected(&mut client, turn, &mut host, Duration::ZERO),
+            script
+        )
+    })
+    .await
+    .unwrap();
+    let error = result.err().unwrap().to_string();
+    assert!(error.contains("authentication required"), "{error}");
+    assert!(
+        !host
+            .events
+            .iter()
+            .any(|e| e.body().contains("Steering input was declined"))
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn opencode_child_output_retry_and_unsupported_steer_are_isolated() {
+    let (mut client, mut server) = wires();
+    client.provider = Provider::OpenCode;
+    let (mut host, _rx) = test_host();
+    let deliveries = DeliveryLog::default();
+    host.deliveries = Some(deliveries.clone());
+    let env = ProjectCommandEnvironment::default();
+    let opts = HarnessOptions {
+        effort: Some("default".into()),
+        ..Default::default()
+    };
+    let (tx, rx) = mpsc::unbounded_channel();
+    let turn = Turn {
+        read_only: false,
+        steer: Some(rx),
+        ..test_turn(Utf8Path::new("."), &env, &opts)
+    };
+    let script = async {
+        let prompt = opencode_boot(&mut server).await;
+        let input = Steer::from("follow up");
+        let id = input.id;
+        tx.send(input).unwrap();
+        let retry = (time::OffsetDateTime::now_utc() + time::Duration::hours(1))
+            .format(&time::format_description::well_known::Rfc3339)
+            .unwrap();
+        update(&mut server,json!({"sessionUpdate":"session_info_update","_meta":{"opencode/retry":{"attempt":2,"nextRetryAt":retry,"error":{"message":"busy"}}}})).await;
+        tokio::time::sleep(Duration::from_secs(1500)).await;
+        update(
+            &mut server,
+            json!({"sessionUpdate":"session_info_update","_meta":{"opencode/retry":null}}),
+        )
+        .await;
+        update(&mut server,json!({"sessionUpdate":"agent_message_chunk","messageId":"a","content":{"text":"parent"}})).await;
+        let meta =
+            json!({"opencode/child-session":{"id":"c","parentID":"p","depth":2,"title":"Nested"}});
+        update(&mut server,json!({"sessionUpdate":"agent_message_chunk","messageId":"b","content":{"text":"child"},"_meta":meta})).await;
+        update(
+            &mut server,
+            json!({"sessionUpdate":"tool_call","toolCallId":"c:1","title":"search","_meta":meta}),
+        )
+        .await;
+        update(&mut server,json!({"sessionUpdate":"agent_message_chunk","messageId":"a","content":{"text":" answer"}})).await;
+        finish(
+            &mut server,
+            &prompt,
+            json!({"inputTokens":2,"outputTokens":1}),
+        )
+        .await;
+        id
+    };
+    let (result, id) = tokio::join!(
+        run_connected(&mut client, turn, &mut host, Duration::ZERO),
+        script
+    );
+    assert_eq!(result.unwrap().text, "parent answer");
+    assert_eq!(host.progress.agents[0].name, "Nested");
+    assert_eq!(host.live_tools.len(), 1);
+    assert_eq!(host.live_tools[0]["toolCallId"], "c:1");
+    assert!(host.progress.notice.is_none());
+    assert_eq!(*deliveries.lock().unwrap(), [(id, Delivery::Queued)]);
+}

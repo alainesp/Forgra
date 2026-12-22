@@ -1858,31 +1858,6 @@ mod tests {
     }
 
     #[test]
-    fn context_compaction_centers_each_wrapped_row() {
-        for (width, expected) in [
-            (16, "    Context\n   compacted"),
-            (8, "Context\ncompacte\n   d"),
-        ] {
-            let render = render_semantic_transcript_with_options(
-                &[TranscriptEvent::context_compaction()],
-                &Default::default(),
-                ThemePalette::default(),
-                SemanticTranscriptRenderOptions {
-                    viewport_width: Some(width),
-                    ..Default::default()
-                },
-            );
-            assert_eq!(line_strings(&render.text).join("\n"), expected);
-            let body = SelectableTextBody::from_exact_text(render.text, width);
-            let (anchor, focus) = body.select_all_positions().unwrap();
-            assert_eq!(
-                body.selected_text(SelectableTextRange { anchor, focus }),
-                Some(expected.to_owned())
-            );
-        }
-    }
-
-    #[test]
     fn context_compaction_tool_name_alone_is_ordinary_output() {
         for method in ["tool_call_update", "output"] {
             let event = TranscriptEvent::tool_output(

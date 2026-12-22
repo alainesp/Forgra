@@ -1,0 +1,559 @@
+use super::*;
+
+#[test]
+fn plan_approval_models_edit_from_rating_without_io() {
+    let (_temp, root) = temp_git_root();
+    let mut run = waiting_question_task_with_id(
+        &root,
+        None,
+        "checkpoint",
+        "plan",
+        "Approve?",
+        UserQuestionPresentation::PlanApproval {
+            plan_step: "plan".into(),
+        },
+        OffsetDateTime::now_utc(),
+    );
+    let mut steps = workflow_render_test_graph().steps().to_vec();
+    steps[0] = plan_approval_test_graph().steps()[0].clone();
+    steps[1].harness_role = Some(HarnessRole::WorkflowImplement);
+    steps[2].harness_role = Some(HarnessRole::WorkflowReview);
+    run.metadata
+        .set_test_graph(WorkflowGraph::new(steps).unwrap());
+    run.metadata.serial = true;
+    run.metadata.runtime_options = Some(TaskOptions::serial());
+    let plan = &mut run.metadata.step_executions[0];
+    plan.difficulty = Some(classification(Difficulty::High));
+    for step in ["implement", "review"] {
+        let mut s = recorded_request().selection;
+        s.step = step.into();
+        if step == "review" {
+            s.harness = HarnessKind::Antigravity;
+            s.model = None;
+            s.effort = None;
+        }
+        plan.forecast.push(s);
+    }
+    let catalog = serde_json::from_value(json!({"harnesses":{"codex":{"models":[
+        {"value":"explicit-default","efforts":["low","high"],"default_effort":"high"},
+        {"value":"no-default","efforts":["low","medium"]},
+        {"value":"gpt-6.3-astra","efforts":["medium","high"]}
+    ]}}}))
+    .unwrap();
+    crate::harness_catalog::save_tui_model_catalog(&root, &catalog).unwrap();
+    fs::write(step_artifact_path(&run, "plan"), numbered_plan_lines(100)).unwrap();
+    write_json(task_metadata_path(&run.task_dir), &run.metadata).unwrap();
+    let (mut app, tx, logs) = test_app_with_channels(root);
+    app.selected_task_card = Some(TaskCardSelection::Recent(run.metadata.id));
+    app.recent_tasks = vec![run];
+    project_fixture_tasks(&mut app);
+    let key = |app: &mut TuiApp, code| {
+        app.handle_key(KeyEvent::new(code, KeyModifiers::NONE), &tx, &logs)
+            .unwrap()
+    };
+    let _guard = crate::tui::guarded_fs::forbid_io();
+    for _ in 0..2 {
+        let frame = render_to_text(&mut app, 130, 46);
+        assert!(frame.contains("Original forecast"), "{frame}");
+    }
+    for code in [KeyCode::Tab, KeyCode::Left, KeyCode::Enter] {
+        key(&mut app, code);
+    }
+    app.handle_paste("Medium").unwrap();
+    assert!(!render_to_text(&mut app, 130, 46).contains("No matches"));
+    for code in [KeyCode::Esc, KeyCode::Left, KeyCode::Enter] {
+        key(&mut app, code);
+    }
+    app.handle_paste("Carbon").unwrap();
+    key(&mut app, KeyCode::Enter);
+    let editor = &app
+        .user_question_state
+        .as_ref()
+        .unwrap()
+        .plan_reading
+        .editor;
+    assert_eq!(editor.changes[0].selection.effort.as_deref(), Some("High"));
+    assert!(!editor.changes[0].pinned);
+    // Reset Review and wrap around to the Implement model.
+    for code in [
+        KeyCode::Right,
+        KeyCode::Right,
+        KeyCode::Enter,
+        KeyCode::Left,
+        KeyCode::Left,
+        KeyCode::Enter,
+    ] {
+        key(&mut app, code);
+    }
+    app.handle_paste("unknown-model-foo").unwrap();
+    key(&mut app, KeyCode::Enter);
+    let frame = render_to_text(&mut app, 130, 46);
+    assert!(frame.contains("No matches"), "{frame}");
+    key(&mut app, KeyCode::Esc);
+    key(&mut app, KeyCode::Enter);
+    for c in "astra".chars() {
+        key(&mut app, KeyCode::Char(c));
+    }
+    key(&mut app, KeyCode::Enter);
+    let frame = render_to_text(&mut app, 130, 46);
+    assert!(
+        frame.contains("Selected models") && frame.contains("[Reset]"),
+        "{frame}"
+    );
+    // Reveal a control in the middle of the stacked table and repaint it.
+    render_to_text(&mut app, 42, 22);
+    key(&mut app, KeyCode::Home);
+    render_to_text(&mut app, 42, 22);
+    key(&mut app, KeyCode::Left);
+    for _ in 0..2 {
+        let frame = render_to_text(&mut app, 42, 22);
+        let reading = &app.user_question_state.as_ref().unwrap().plan_reading;
+        let hit = reading.hit.as_ref().unwrap();
+        assert!(hit.scroll > 0 && hit.scroll < hit.max_scroll, "{frame}");
+        assert!(
+            reading.editor.hits.iter().any(|(_, c)| *c == (0, 1)),
+            "{frame}"
+        );
+    }
+    key(&mut app, KeyCode::Right);
+    for (w, h) in [(42, 15), (42, 30), (130, 46)] {
+        render_to_text(&mut app, w, h);
+    }
+    let editor = &app
+        .user_question_state
+        .as_ref()
+        .unwrap()
+        .plan_reading
+        .editor;
+    assert_eq!(editor.changes.len(), 1);
+    assert!(!editor.changes[0].pinned);
+    assert_eq!(editor.changes[0].selection.effort.as_deref(), Some("high"));
+    for (model, expected) in [("no-default", "medium"), ("explicit-default", "high")] {
+        key(&mut app, KeyCode::Enter);
+        app.handle_paste(model).unwrap();
+        key(&mut app, KeyCode::Enter);
+        let editor = &app
+            .user_question_state
+            .as_ref()
+            .unwrap()
+            .plan_reading
+            .editor;
+        assert_eq!(editor.changes[0].selection.model.as_deref(), Some(model));
+        assert_eq!(
+            editor.changes[0].selection.effort.as_deref(),
+            Some(expected)
+        );
+    }
+    key(&mut app, KeyCode::Right);
+    key(&mut app, KeyCode::Enter);
+    app.handle_paste("low").unwrap();
+    key(&mut app, KeyCode::Enter);
+    render_to_text(&mut app, 130, 46);
+    let editor = &app
+        .user_question_state
+        .as_ref()
+        .unwrap()
+        .plan_reading
+        .editor;
+    assert!(editor.changes[0].pinned);
+    assert_eq!(editor.changes[0].selection.effort.as_deref(), Some("low"));
+    let hit = editor.hits.iter().find(|(_, c)| *c == (1, 1)).unwrap().0;
+    for (kind, dx) in [
+        (MouseEventKind::Down(MouseButton::Left), 0),
+        (MouseEventKind::Drag(MouseButton::Left), 3),
+        (MouseEventKind::Up(MouseButton::Left), 3),
+    ] {
+        app.handle_mouse_event(mouse(kind, hit.x + dx, hit.y));
+    }
+    assert!(app.dialog_body_selection.is_some());
+    for kind in [
+        MouseEventKind::Down(MouseButton::Left),
+        MouseEventKind::Up(MouseButton::Left),
+    ] {
+        app.handle_mouse_event(mouse(kind, hit.x, hit.y));
+    }
+    for c in "open".chars() {
+        key(&mut app, KeyCode::Char(c));
+    }
+    key(&mut app, KeyCode::Enter);
+    let frame = render_to_text(&mut app, 130, 46);
+    assert!(frame.contains("OpenCode"), "{frame}");
+    drop(_guard);
+    key(&mut app, KeyCode::Esc);
+    let entry = app
+        .palette_entries("Plan checkpoint")
+        .into_iter()
+        .find(|e| matches!(e.kind, PaletteEntryKind::PlanApproval { .. }))
+        .unwrap();
+    app.execute_palette_entry(entry, &tx);
+    let _guard = crate::tui::guarded_fs::forbid_io();
+    assert!(render_to_text(&mut app, 130, 46).contains("OpenCode"));
+    for code in [
+        KeyCode::Tab,
+        KeyCode::Right,
+        KeyCode::Right,
+        KeyCode::Right,
+        KeyCode::Enter,
+    ] {
+        key(&mut app, code);
+    }
+    let editor = &app
+        .user_question_state
+        .as_ref()
+        .unwrap()
+        .plan_reading
+        .editor;
+    assert_eq!(editor.changes.len(), 1);
+    assert_eq!(editor.changes[0].selection.step, "implement");
+    key(&mut app, KeyCode::Left);
+    key(&mut app, KeyCode::Enter);
+    assert!(render_to_text(&mut app, 130, 46).contains("Original forecast"));
+    key(&mut app, KeyCode::Enter);
+    app.handle_paste("open").unwrap();
+    key(&mut app, KeyCode::Enter);
+    key(&mut app, KeyCode::Tab);
+    drop(_guard);
+    app.max_active_tasks = 0;
+    let predecessor = uuid::Uuid::new_v4();
+    let dir = app.recent_tasks[0].task_dir.clone();
+    write_resume_manifest_with_serial_predecessors(&app.recent_tasks[0], [predecessor]);
+    key(&mut app, KeyCode::Enter);
+    let manifest = crate::launch_manifest::read_tui_launch_manifest(&dir).unwrap();
+    assert_eq!(manifest.serial_predecessors(), &[predecessor]);
+    let options = manifest.workflow_options().unwrap();
+    assert_eq!(
+        options
+            .harness_override_for_step("implement")
+            .map(|o| o.harness),
+        Some(Some(HarnessKind::OpenCode)),
+        "{:?}",
+        app.error_message
+    );
+    assert!(options.is_serial());
+    assert!(options.harness_override_for_step("review").is_none());
+}
+
+#[test]
+fn markdown_plan_links_use_clicked_section_and_task_target() {
+    let (_temp, root) = temp_git_root();
+    let (mut run, _) =
+        single_artifact_recent_task(&root, "plan", "plan.md", "[PlanFile](tracked.txt)");
+    run.metadata.step_executions[0].difficulty = Some(PlanClassification::Skipped {
+        warning: format!(
+            "[RatingFile](tracked.txt) [Jump](#details)\n\n{}## Details",
+            "more\n\n".repeat(15)
+        ),
+    });
+    let (mut app, tx, logs) = test_app_with_channels(root);
+    app.show_step_preview(CompletionResultDialog::for_step(
+        &run,
+        "plan",
+        Some(&run.metadata.step_executions[0]),
+        None,
+    ));
+    render_to_buffer(&mut app, 100, 30);
+    app.handle_key(
+        KeyEvent::new(KeyCode::Char('d'), KeyModifiers::NONE),
+        &tx,
+        &logs,
+    )
+    .unwrap();
+    for label in ["RatingFile", "PlanFile", "Jump"] {
+        let buffer = render_to_buffer(&mut app, 100, 30);
+        let (x, y) = text_position(&buffer, label).unwrap();
+        let mut event = mouse(MouseEventKind::Down(MouseButton::Left), x, y);
+        event.modifiers = KeyModifiers::CONTROL;
+        app.handle_mouse_event(event);
+        if label == "Jump" {
+            let text = render_to_text(&mut app, 100, 30);
+            assert!(
+                text.contains("Details") && text.contains("PlanFile"),
+                "{text}"
+            );
+            continue;
+        }
+        let Some(MainTabKind::File(tab)) = active_tab_kind(&app) else {
+            panic!("{label} {:?}", app.error_message)
+        };
+        assert_eq!(tab.link_task.as_ref().unwrap().0, run.metadata.id);
+        app.close_active_tab();
+    }
+}
+
+#[test]
+fn active_plan_preview_pins_retry_and_reuses_browser() {
+    let (_temp, root) = temp_root();
+    let (mut run, _) = single_artifact_recent_task(&root, "plan", "plan.md", "# First");
+    run.metadata.status = TaskStatus::Running;
+    let id = run.metadata.id;
+    let retry = |run: &mut RecentTask, attempt, content| {
+        let now = OffsetDateTime::now_utc();
+        let sequence = run
+            .metadata
+            .record_step_execution_start("plan", attempt, now);
+        run.metadata.complete_step_execution(sequence, now);
+        let dir = run
+            .task_dir
+            .join(&run.metadata.step_executions.last().unwrap().execution_dir);
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("plan.md"), content).unwrap();
+    };
+    retry(&mut run, 2, "# Second");
+    let mut app = test_app(root);
+    let (key, _) = seed_active_task_tab(&mut app, "preview");
+    attach_active_task_tab_to_recent_task(&mut app, key, run);
+    let browser = app.open_dashboard_task_output_tab(id).unwrap();
+    app.open_core_tab(MainView::Dashboard);
+    let tab = app.active_tab_id();
+    click_step(
+        &mut app,
+        TaskDetailHitScope::Dashboard,
+        TaskCardSelection::Active(key),
+    );
+    assert_eq!(app.active_tab_id(), tab);
+    assert!(render_to_text(&mut app, 120, 32).contains("Second"));
+    retry(&mut app.recent_tasks[0], 3, "# Third");
+    app.handle_completion_result_dialog_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+    assert_eq!(app.active_tab_id(), Some(browser));
+    let state = app.task_output_state_for_tab(browser).unwrap();
+    assert!(
+        matches!(&state.entries[state.selected_output], TaskOutputEntry::File {path, ..} if path == "02-plan/plan.md")
+    );
+}
+
+#[test]
+fn stacked_plan_preview_right_click_copies_only_the_selected_body() {
+    let (_temp, root) = temp_root();
+    let (mut run, _) =
+        single_artifact_recent_task(&root, "plan", "plan.md", "## My plan\n\nDo work.");
+    run.metadata.step_executions[0].difficulty = Some(classification(Difficulty::High));
+    let mut selection = recorded_request().selection;
+    selection.step = "implement".into();
+    run.metadata.step_executions[0].forecast.push(selection);
+    let (mut app, tx, logs) = test_app_with_channels(root);
+    app.show_step_preview(CompletionResultDialog::for_step(
+        &run,
+        "plan",
+        Some(&run.metadata.step_executions[0]),
+        None,
+    ));
+    render_to_text(&mut app, 44, 24);
+    app.handle_key(
+        KeyEvent::new(KeyCode::Char('d'), KeyModifiers::NONE),
+        &tx,
+        &logs,
+    )
+    .unwrap();
+    let _ = render_to_buffer(&mut app, 44, 24);
+    let upper = app
+        .pending_completion_result_dialog()
+        .unwrap()
+        .plan_reading
+        .hit
+        .clone()
+        .expect("rating body");
+    let lower = app
+        .layout
+        .completion_result_body_hit
+        .clone()
+        .expect("plan body");
+    assert_ne!(upper.text_area, lower.text_area);
+    assert!(upper.max_scroll > 0, "stacked forecast must overflow");
+
+    app.handle_key(ctrl_key('a'), &tx, &logs).unwrap();
+    let plan_selection = app.dialog_body_selection.clone().expect("plan selection");
+    assert!(!matches!(
+        plan_selection.target,
+        DialogBodySelectionTarget::Rating(_)
+    ));
+    app.status_message = None;
+    app.error_message = None;
+    take_test_clipboard_text();
+    app.handle_mouse_event(mouse(
+        MouseEventKind::Down(MouseButton::Right),
+        upper.text_area.x,
+        upper.text_area.y,
+    ));
+    assert!(take_test_clipboard_text().is_none());
+    assert_eq!(app.status_message, None);
+    assert_eq!(app.error_message, None);
+    assert_eq!(app.dialog_body_selection, Some(plan_selection.clone()));
+    app.handle_mouse_event(mouse(
+        MouseEventKind::Down(MouseButton::Right),
+        lower.text_area.x,
+        lower.text_area.y,
+    ));
+    let plan_copy = take_test_clipboard_text().expect("plan right-click copy");
+    assert!(plan_copy.contains("## My plan"), "{plan_copy}");
+    assert!(!plan_copy.contains("Several subsystems"), "{plan_copy}");
+    assert_eq!(app.status_message.as_deref(), Some("copied dialog text"));
+    assert_eq!(app.dialog_body_selection, Some(plan_selection));
+
+    app.handle_key(KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE), &tx, &logs)
+        .unwrap();
+    assert!(app.dialog_body_selection.is_none());
+    app.handle_key(ctrl_key('a'), &tx, &logs).unwrap();
+    let rating_selection = app.dialog_body_selection.clone().expect("rating selection");
+    assert!(matches!(
+        rating_selection.target,
+        DialogBodySelectionTarget::Rating(_)
+    ));
+    take_test_clipboard_text();
+    app.status_message = None;
+    app.error_message = None;
+    app.handle_mouse_event(mouse(
+        MouseEventKind::Down(MouseButton::Right),
+        lower.text_area.x,
+        lower.text_area.y,
+    ));
+    assert!(take_test_clipboard_text().is_none());
+    assert_eq!(app.status_message, None);
+    assert_eq!(app.error_message, None);
+    app.handle_mouse_event(mouse(
+        MouseEventKind::Down(MouseButton::Right),
+        upper.text_area.x,
+        upper.text_area.y,
+    ));
+    let rating_copy = take_test_clipboard_text().expect("rating right-click copy");
+    assert!(rating_copy.contains("Several subsystems"), "{rating_copy}");
+    assert!(rating_copy.contains("Original forecast"), "{rating_copy}");
+    assert!(!rating_copy.contains("## My plan"), "{rating_copy}");
+    assert_eq!(app.status_message.as_deref(), Some("copied dialog text"));
+
+    app.handle_key(
+        KeyEvent::new(KeyCode::PageDown, KeyModifiers::NONE),
+        &tx,
+        &logs,
+    )
+    .unwrap();
+    render_to_text(&mut app, 44, 24);
+    let scrolled = app
+        .pending_completion_result_dialog()
+        .unwrap()
+        .plan_reading
+        .hit
+        .as_ref()
+        .unwrap()
+        .scroll;
+    assert!(scrolled > 0);
+    let scrolled_selection = app.dialog_body_selection.clone();
+    assert_eq!(
+        scrolled_selection.as_ref().map(|s| &s.target),
+        Some(&rating_selection.target)
+    );
+    assert_eq!(
+        scrolled_selection.as_ref().map(|s| (s.anchor, s.focus)),
+        Some((rating_selection.anchor, rating_selection.focus))
+    );
+    app.handle_mouse_event(mouse(
+        MouseEventKind::Down(MouseButton::Right),
+        upper.text_area.x,
+        upper.text_area.y,
+    ));
+    assert_eq!(
+        take_test_clipboard_text().as_deref(),
+        Some(rating_copy.as_str())
+    );
+    assert_eq!(app.dialog_body_selection, scrolled_selection);
+    assert_eq!(
+        app.pending_completion_result_dialog()
+            .unwrap()
+            .plan_reading
+            .hit
+            .as_ref()
+            .unwrap()
+            .scroll,
+        scrolled
+    );
+}
+
+#[test]
+fn history_notes_count_auxiliary_classifications_and_explains() {
+    use crate::artifacts::{AuxiliaryTranscript, TranscriptRequest, TranscriptStatus};
+    let (_temp, root) = temp_root();
+    let (mut run, _) = single_artifact_recent_task(&root, "plan", "plan.md", "Original");
+    let meta = &mut run.metadata;
+    let mut classifier = recorded_request();
+    classifier.index = 2;
+    classifier.evidence = None;
+    classifier.selection.step = crate::harness_adapters::PLAN_DIFFICULTY_INVOCATION.into();
+    let exec = &mut meta.step_executions[0];
+    exec.requests = vec![recorded_request(), classifier];
+    exec.transcripts.push(AuxiliaryTranscript {
+        request: TranscriptRequest::classification(2),
+        status: TranscriptStatus::Failed,
+    });
+    for number in 1..=5 {
+        let mut usage = crate::tui::explain::sample_usage(1, OffsetDateTime::now_utc());
+        usage.model = Some("billing".into());
+        usage.model_requested = number == 1;
+        exec.transcripts.push(AuxiliaryTranscript {
+            request: TranscriptRequest::Explain {
+                number,
+                request_id: usage.request_id,
+            },
+            status: if number == 1 {
+                TranscriptStatus::Interrupted
+            } else {
+                TranscriptStatus::Completed
+            },
+        });
+        meta.steps[0].explanation_usage.push(usage);
+    }
+    let rows = model_execution::history(meta, false);
+    assert_eq!(rows[0].settings.len(), 1);
+    assert!(
+        model_execution::selection_details(meta, &meta.step_executions[0])
+            .contains("Classification: 1\n\nExplain: 5")
+    );
+    let markdown = model_execution::history_markdown(meta);
+    assert!(!markdown.contains("Notes"), "{markdown}");
+    meta.step_executions[0].requests[1].status = HarnessInvocationStatus::Running;
+    meta.step_executions[0].transcripts[0].status = TranscriptStatus::Interrupted;
+    let rows = model_execution::history(meta, false);
+    assert_eq!(rows[0].settings.len(), 1);
+    assert!(
+        model_execution::selection_details(meta, &meta.step_executions[0])
+            .contains("Classification: 1\n\nExplain: 5")
+    );
+}
+
+#[test]
+fn classifier_repair_history_counts_one_classification() {
+    use crate::artifacts::{AuxiliaryTranscript, TranscriptRequest, TranscriptStatus};
+    let (_temp, root) = temp_root();
+    let (mut run, _) = single_artifact_recent_task(&root, "plan", "plan.md", "Original");
+    let meta = &mut run.metadata;
+    let mut first = recorded_request();
+    first.index = 2;
+    first.evidence = None;
+    first.selection.step = crate::harness_adapters::PLAN_DIFFICULTY_INVOCATION.into();
+    let mut repair = recorded_request();
+    repair.index = 3;
+    repair.evidence = None;
+    repair.selection.step = crate::harness_adapters::PLAN_DIFFICULTY_INVOCATION.into();
+    let exec = &mut meta.step_executions[0];
+    exec.requests = vec![recorded_request(), first, repair];
+    exec.transcripts.push(AuxiliaryTranscript {
+        request: TranscriptRequest::classification(2),
+        status: TranscriptStatus::Failed,
+    });
+    let rows = model_execution::history(meta, false);
+    assert_eq!(rows[0].settings.len(), 1);
+    assert!(
+        model_execution::selection_details(meta, &meta.step_executions[0])
+            .contains("Classification: 1"),
+        "{}",
+        rows[0].settings[0].notes
+    );
+    assert_eq!(meta.step_executions[0].transcripts.len(), 1);
+    meta.step_executions[0].transcripts[0].status = TranscriptStatus::Completed;
+    let rows = model_execution::history(meta, false);
+    assert_eq!(rows[0].settings.len(), 1);
+    assert!(
+        model_execution::selection_details(meta, &meta.step_executions[0])
+            .contains("Classification: 1"),
+        "{}",
+        rows[0].settings[0].notes
+    );
+}

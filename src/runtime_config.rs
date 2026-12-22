@@ -51,7 +51,7 @@ mod tests {
 
     #[test]
     fn effective_max_active_tasks_uses_configured_or_default() {
-        assert_eq!(default_for_cpus(cpu_count(None)), 1);
+        assert_eq!(cpu_count(None), 1);
         for (count, expected) in [(1, 1), (2, 1), (5, 2), (8, 4)] {
             assert_eq!(default_for_cpus(count), expected);
         }

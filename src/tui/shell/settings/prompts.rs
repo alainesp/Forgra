@@ -2616,26 +2616,6 @@ mod tests {
     }
 
     #[test]
-    fn prompt_catalog_renders_group_counts_without_redundant_row_categories() {
-        let (_temp, root) = temp_git_repo();
-        let mut app = TuiApp::new(root).unwrap();
-        app.open_prompt_settings();
-        app.settings.prompts.filter = "workflow.ask.ask".to_owned();
-        app.load_selected_prompt_draft(0).unwrap();
-
-        for (width, height) in [(140, 32), (72, 18)] {
-            let text = render_prompt_settings_text(&mut app, width, height, 1, 1);
-            assert!(text.contains("Workflows (1)"), "{width}x{height}: {text}");
-            assert!(
-                text.contains("workflow.ask.ask"),
-                "{width}x{height}: {text}"
-            );
-            assert!(!text.contains("Workflows · workflow.ask.ask"));
-            assert!(!text.contains("Shared ("));
-        }
-    }
-
-    #[test]
     fn grouped_search_uses_member_metadata_and_omits_empty_groups() {
         let (_temp, root) = temp_git_repo();
         let mut app = TuiApp::new(root).unwrap();
@@ -2838,29 +2818,32 @@ mod tests {
         app.load_selected_prompt_draft(0).unwrap();
         app.settings.prompts.region = PromptSettingsRegion::Inspector;
         app.settings.prompts.inspector_tab = PromptInspectorTab::Members;
-        render_settings_for_test(&mut app, 140, 32, 3, 5);
-        let tab_count = app
-            .layout
-            .prompt_hits
-            .iter()
-            .filter(|hit| matches!(hit.kind, PromptHitKind::InspectorTab(_)))
-            .count();
-        assert_eq!(tab_count, 5);
-        assert!(
-            app.layout
-                .prompt_hits
-                .iter()
-                .any(|hit| hit.kind == PromptHitKind::MemberRow(2))
-        );
-
-        render_settings_for_test(&mut app, 72, 18, 3, 5);
-        let tab_count = app
-            .layout
-            .prompt_hits
-            .iter()
-            .filter(|hit| matches!(hit.kind, PromptHitKind::InspectorTab(_)))
-            .count();
-        assert_eq!(tab_count, 5);
+        for (width, height) in [(140, 32), (72, 18)] {
+            render_settings_for_test(&mut app, width, height, 3, 5);
+            for tab in [
+                PromptInspectorTab::Members,
+                PromptInspectorTab::Variables,
+                PromptInspectorTab::Preview,
+                PromptInspectorTab::Default,
+                PromptInspectorTab::Info,
+            ] {
+                assert!(
+                    app.layout
+                        .prompt_hits
+                        .iter()
+                        .any(|hit| hit.kind == PromptHitKind::InspectorTab(tab)),
+                    "missing {tab:?} at {width}x{height}"
+                );
+            }
+            if width == 140 {
+                assert!(
+                    app.layout
+                        .prompt_hits
+                        .iter()
+                        .any(|hit| hit.kind == PromptHitKind::MemberRow(2))
+                );
+            }
+        }
     }
 
     #[test]

@@ -6,14 +6,14 @@ success-output = "never"
 
 # Measure workspace restoration with the runner's workers idle.
 [[profile.default.overrides]]
-filter = 'test(=tui::tests::workspace_restore_expanded_task_tab_with_large_transcript_keeps_input_responsive)'
+filter = 'test(=tui::tests::workspace::workspace_restore_expanded_task_tab_with_large_transcript_keeps_input_responsive)'
 threads-required = "num-test-threads"
 priority = 100
 
 # The enqueue race starts eight Git-backed callers within a single test.
 [[profile.default.overrides]]
 platform = 'cfg(windows)'
-filter = 'test(=queue::tests::concurrent_task_delivery_enqueue_returns_one_delivery_item)'
+filter = 'test(=queue::tests::locking::concurrent_task_delivery_enqueue_returns_one_delivery_item)'
 threads-required = 8
 
 # Limit concurrent harness tests so fake CLI startup stays within the Windows timeout.

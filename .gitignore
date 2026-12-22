@@ -1,1 +1,3 @@
 /target
+/.cargo/sccache.toml
+/.cargo/kache.toml

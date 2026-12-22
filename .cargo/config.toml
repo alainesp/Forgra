@@ -1,4 +1,8 @@
-include = [{ path = "sccache.toml", optional = true }]
+# Keep compiler caches opt-in. A local Kache config takes precedence over sccache.
+include = [
+    { path = "sccache.toml", optional = true },
+    { path = "kache.toml", optional = true },
+]
 
 [env]
 # Resolve the cache prefix in each worktree, even when the wrapper is inherited.

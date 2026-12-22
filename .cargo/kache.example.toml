@@ -1,0 +1,22 @@
+[build]
+rustc-wrapper = "kache"
+# Set an absolute path outside Cargo home and the repository on Windows.
+# Keep the placeholder so each checkout gets a separate, equal-length path.
+# build-dir = 'D:\RustBuilds\Forgra\{workspace-path-hash}'
+
+[env]
+# Cache linked Rust binaries and wait for MSVC inputs on the first build.
+KACHE_CACHE_EXECUTABLES = "1"
+KACHE_NATIVE_RUNTIME_WARMUP = "0"
+
+# Keep target cleanup and incremental state local to each worktree.
+KACHE_AUTO_CLEAN_ORPHANED_TARGETS = "0"
+KACHE_AUTO_CLEAN_OUTDATED_UNITS = "0"
+KACHE_AUTO_CLEAN_UNUSED_UNITS_DAYS = "0"
+KACHE_SEED_INCREMENTAL = "0"
+KACHE_DAEMON_IDLE_TIMEOUT = "600"
+
+# MSVC embeds the checkout-specific path to onig_sys's generated config.h
+# in its debug records. That changes the link inputs of every test executable.
+[profile.dev.package.onig_sys]
+debug = 0

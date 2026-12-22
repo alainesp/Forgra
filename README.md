@@ -244,6 +244,22 @@ cargo nextest run
 
 [Cargo aliases](.cargo/config.toml) include `cargo test-tui`, `cargo test-cli`, `cargo clippy-full`, and `cargo test-full`. See the [maintainer guide](AGENTS.md) for validation rules and the guides to [simplification](docs/simplify.md) and [Windows profiling](docs/profiling.md).
 
+### Sharing builds across worktrees
+
+To reuse Clippy diagnostics and linked Rust executables, install [Kache](https://github.com/kunobi-ninja/kache). On Windows, use a build with [MSVC library path normalization](https://github.com/kunobi-ninja/kache/commit/50e33df853c6ecde6e46bf9b87a89b560d26bccf). The following revision includes that fix.
+
+```sh
+cargo install --locked --git https://github.com/kunobi-ninja/kache.git --rev 6ae8e52d8c244556b71726c63981e5a7c79c1b96 --bin kache --bin kache-engine kache
+```
+
+Copy [the example](.cargo/kache.example.toml) to `.cargo/kache.toml` in the main checkout. Use an absolute path for `rustc-wrapper` if Kache is outside your `PATH`. Cargo also reads this file in nested Forgra worktrees.
+
+On Windows, uncomment `build-dir` and choose a writable absolute path outside the repository and Cargo home. Keep the [`{workspace-path-hash}` placeholder](https://doc.rust-lang.org/cargo/reference/config.html#buildbuild-dir). Each checkout then has its own `target` and intermediate build directories. Equal-length paths keep the Windows archiver's object order stable. The example also disables debug info for `onig_sys` alone so its generated header path does not change the link inputs.
+
+This local file takes precedence over `.cargo/sccache.toml`. Remove it to restore the previous wrapper. An explicit `RUSTC_WRAPPER` environment variable overrides both files.
+
+Use `kache explain forgra` to check hits after building the same sources in two worktrees. Compiler probes still run. If the same revision misses, compare `git ls-files --eol -- '*.rs'` in both checkouts. Git can report a clean tree even when the working files have different line endings.
+
 ## License
 
 **Copyright © 2026 Alain Espinosa**

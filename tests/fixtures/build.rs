@@ -37,6 +37,11 @@ fn build_fixtures(out: &Path) -> io::Result<()> {
         flag.push(linker);
         compiler.arg("-C").arg(flag);
     }
+    if env::var("CARGO_CFG_TARGET_ENV").as_deref() == Ok("msvc") {
+        // The library tests embed this executable. Omit the absolute PDB path
+        // and use a reproducible PE timestamp so identical builds can share it.
+        compiler.args(["-C", "strip=debuginfo", "-C", "link-arg=/Brepro"]);
+    }
     let status = compiler
         .arg("-o")
         .arg(out.join("fake-harness.exe"))
@@ -94,6 +99,8 @@ fn build_fixtures(out: &Path) -> io::Result<()> {
     fs::write(root.join("README.md"), "initial\n")?;
     git(&["add", "README.md"])?;
     git(&["commit", "-m", "initial"])?;
+    // Recreate the index without the temporary README's filesystem timestamps.
+    git(&["read-tree", "HEAD"])?;
 
     let mut output = File::create(out.join("git-seed.rs"))?;
     writeln!(output, "&[")?;

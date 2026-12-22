@@ -2,6 +2,7 @@ use super::*;
 use crate::task_runner::{ReviewCheckpoint, parse_review_artifact};
 use crate::tui::expandable_cards::ExpandableCardController;
 use crate::user_questions::{
+    NONE_OF_THE_ABOVE_LABEL, USER_QUESTION_NOTES_DESCRIPTION,
     is_none_of_the_above_option as is_none_of_the_above,
     sanitized_user_question_option_description as sanitized_user_question_description,
     sanitized_user_question_option_label as sanitized_user_question_label,
@@ -4389,11 +4390,12 @@ pub(in crate::tui) fn render_user_question_dialog(
         };
     }
 
+    let text_only = is_text_only_question(question);
     let selected = state
         .as_deref()
         .map_or(0, |state| state.selected_option)
         .min(question.options.len().saturating_sub(1));
-    let editing = state.as_deref().is_some_and(|state| state.editing_notes);
+    let editing = text_only || state.as_deref().is_some_and(|state| state.editing_notes);
     let open = panel.as_ref().is_some_and(|p| p.open);
     if let Some(p) = panel.as_mut() {
         p.compact = area.height < 16 && !p.loading();
@@ -4725,81 +4727,98 @@ pub(in crate::tui) fn render_user_question_dialog(
                 Paragraph::new(row_lines).style(palette.text_style()),
                 row_area,
             );
-            option_hits.push(UserQuestionOptionHit {
-                key: question.key.clone(),
-                task_id: question.task_id,
-                step_id: question.step_id.clone(),
-                option_index: index,
-                area: row_area,
-            });
+            if !text_only {
+                option_hits.push(UserQuestionOptionHit {
+                    key: question.key.clone(),
+                    task_id: question.task_id,
+                    step_id: question.step_id.clone(),
+                    option_index: index,
+                    area: row_area,
+                });
+            }
             y = y.saturating_add(row_height);
         }
 
         if let Some(state) = state
             && layout.editor_height > 0
         {
-            let custom_answer = question
-                .question_kind
-                .is_some_and(HarnessQuestionKind::is_acp_question);
             y = y.saturating_add(layout.editor_gap);
-            let label_height = u16::from(layout.editor_height > 1);
-            let label = if custom_answer {
-                "Your answer"
+            if text_only {
+                cursor_target = render_dialog_text_box(
+                    frame,
+                    Rect {
+                        x: inner.x,
+                        y,
+                        width: inner.width,
+                        height: layout.editor_height,
+                    },
+                    &state.notes,
+                    Some("Type an answer and press Enter to submit."),
+                    palette,
+                );
             } else {
-                "Details (optional)"
-            };
-            frame.render_widget(
-                Paragraph::new(Line::from(vec![
-                    Span::styled(
-                        label,
-                        Style::default()
-                            .fg(palette.accent)
-                            .add_modifier(Modifier::BOLD),
-                    ),
-                    Span::styled(
-                        if matches!(
-                            question.question_kind,
-                            Some(
-                                HarnessQuestionKind::AcpForm
-                                    | HarnessQuestionKind::AcpPermission
-                                    | HarnessQuestionKind::CodexAppServerApproval
-                            )
-                        ) {
-                            if question.key.workflow_task_id().is_some() {
-                                "  Esc dismiss  Up/Down select"
-                            } else {
-                                "  Esc back  Up/Down select"
-                            }
-                        } else {
-                            "  Up/Down select"
-                        },
-                        palette.muted_style(),
-                    ),
-                ])),
-                Rect {
-                    x: inner.x,
-                    y,
-                    width: inner.width,
-                    height: label_height,
-                },
-            );
-            y = y.saturating_add(label_height);
-            cursor_target = render_dialog_text_box(
-                frame,
-                Rect {
-                    x: inner.x,
-                    y,
-                    width: inner.width,
-                    height: layout.editor_height - label_height,
-                },
-                &state.notes,
-                Some(if custom_answer {
-                    "Type an answer and press Enter to submit."
+                let custom_answer = question
+                    .question_kind
+                    .is_some_and(HarnessQuestionKind::is_acp_question);
+                let label_height = u16::from(layout.editor_height > 1);
+                let label = if custom_answer {
+                    "Your answer"
                 } else {
-                    "Add details or press Enter to submit without them."
-                }),
-                palette,
-            );
+                    "Details (optional)"
+                };
+                frame.render_widget(
+                    Paragraph::new(Line::from(vec![
+                        Span::styled(
+                            label,
+                            Style::default()
+                                .fg(palette.accent)
+                                .add_modifier(Modifier::BOLD),
+                        ),
+                        Span::styled(
+                            if matches!(
+                                question.question_kind,
+                                Some(
+                                    HarnessQuestionKind::AcpForm
+                                        | HarnessQuestionKind::AcpPermission
+                                        | HarnessQuestionKind::CodexAppServerApproval
+                                )
+                            ) {
+                                if question.key.workflow_task_id().is_some() {
+                                    "  Esc dismiss  Up/Down select"
+                                } else {
+                                    "  Esc back  Up/Down select"
+                                }
+                            } else {
+                                "  Up/Down select"
+                            },
+                            palette.muted_style(),
+                        ),
+                    ])),
+                    Rect {
+                        x: inner.x,
+                        y,
+                        width: inner.width,
+                        height: label_height,
+                    },
+                );
+                y = y.saturating_add(label_height);
+                cursor_target = render_dialog_text_box(
+                    frame,
+                    Rect {
+                        x: inner.x,
+                        y,
+                        width: inner.width,
+                        height: layout.editor_height - label_height,
+                    },
+                    &state.notes,
+                    Some(if custom_answer {
+                        "Type an answer and press Enter to submit."
+                    } else {
+                        "Add details or press Enter to submit without them."
+                    }),
+                    palette,
+                );
+            }
         }
     }
     if layout.hint_height > 0 {
@@ -4889,6 +4908,7 @@ fn ordinary_question_layout<'a>(
         other_index,
         checked_options,
     } = controls;
+    let text_only = is_text_only_question(question);
     let (title, body) = ordinary_question_title_and_body(question);
     let body_sources = ordinary_question_body_sources(details, body);
     let available_width = area
@@ -4924,33 +4944,55 @@ fn ordinary_question_layout<'a>(
             wrap(1, "", false);
         }
 
-        let option_layout = question_option_layout(
-            &question.options,
-            content_width,
-            icon_mode,
-            multi,
-            other_index,
-        );
-        let options = question
-            .options
-            .iter()
-            .enumerate()
-            .map(|(i, option)| {
-                let checkbox =
-                    (multi && other_index != Some(i)).then_some(checked_options.contains(&i));
-                question_option_lines(i, option, i == selected, checkbox, palette, option_layout)
-            })
-            .collect::<Vec<_>>();
-        let option_rows = options.iter().map(Vec::len).sum::<usize>().max(1);
-        let editor_rows = if editing { 1 + DIALOG_TEXT_BOX_ROWS } else { 0 };
-        let hint_rows = usize::from(multi);
+        let (options, option_rows, clipped_label) = if text_only {
+            let option = &question.options[0];
+            let lines = text_only_option_lines(question, option, content_width.into(), palette);
+            let rows = lines.len().max(1);
+            (vec![lines], rows, 0)
+        } else {
+            let option_layout = question_option_layout(
+                &question.options,
+                content_width,
+                icon_mode,
+                multi,
+                other_index,
+            );
+            let options = question
+                .options
+                .iter()
+                .enumerate()
+                .map(|(i, option)| {
+                    let checkbox =
+                        (multi && other_index != Some(i)).then_some(checked_options.contains(&i));
+                    question_option_lines(
+                        i,
+                        option,
+                        i == selected,
+                        checkbox,
+                        palette,
+                        option_layout,
+                    )
+                })
+                .collect::<Vec<_>>();
+            let rows = options.iter().map(Vec::len).sum::<usize>().max(1);
+            (options, rows, option_layout.clipped_label)
+        };
+        let editor_rows = if text_only {
+            DIALOG_TEXT_BOX_ROWS
+        } else if editing {
+            1 + DIALOG_TEXT_BOX_ROWS
+        } else {
+            0
+        };
+        let hint_rows = usize::from(multi && !text_only);
         let content_rows = lines.len() + option_rows + hint_rows + usize::from(editor_rows);
         let (rows, chrome, baseline) = if compact {
             // The explanation replaces the question and uses the full height.
             (0, area.height, area.height)
         } else {
             let panel_rows = usize::from(panel_rows);
-            let desired = (content_rows + 6 + usize::from(editing)).max(8) + panel_rows;
+            let desired =
+                (content_rows + 6 + usize::from(editing && !text_only)).max(8) + panel_rows;
             let fixed = 2 + option_rows + hint_rows + usize::from(editor_rows) + panel_rows;
             (
                 lines.len(),
@@ -4963,7 +5005,7 @@ fn ordinary_question_layout<'a>(
             chrome,
             baseline,
             title: (UnicodeWidthStr::width(title) + usize::from(header_action))
-                .max(usize::from(width.saturating_sub(2)) + option_layout.clipped_label),
+                .max(usize::from(width.saturating_sub(2)) + clipped_label),
             model: (
                 title_overflows,
                 lines,
@@ -4979,10 +5021,10 @@ fn ordinary_question_layout<'a>(
     let rows = popup.height.saturating_sub(2 + panel_rows);
     let spare = usize::from(rows).saturating_sub(content_rows);
     let question_gap = u16::from(spare > 0);
-    let editor_gap = u16::from(editing && spare > 1);
+    let editor_gap = u16::from(editing && !text_only && spare > 1);
     let padding = u16::from(spare >= usize::from(question_gap + editor_gap) + 2);
 
-    let hint_height = u16::from(multi).min(rows);
+    let hint_height = u16::from(multi && !text_only).min(rows);
     let rows = rows.saturating_sub(hint_height);
     // Keep a question row and the selected option even in a reduced editor.
     let option_rows = u16::try_from(option_rows).unwrap_or(u16::MAX);
@@ -5761,6 +5803,73 @@ fn holds_user_question_option_for_feedback(kind: Option<HarnessQuestionKind>) ->
                 | HarnessQuestionKind::AcpFormQuestion { .. }
         )
     )
+}
+
+fn codex_generated_free_text_option(
+    kind: Option<HarnessQuestionKind>,
+    option: &UserQuestionOption,
+) -> bool {
+    if kind != Some(HarnessQuestionKind::CodexAppServerUserInput) {
+        return false;
+    }
+    let label = sanitized_user_question_label(&option.label);
+    let description = sanitized_user_question_description(&option.description);
+    (label == "Answer" && description == USER_QUESTION_NOTES_DESCRIPTION)
+        || (label == NONE_OF_THE_ABOVE_LABEL
+            && !option.recommended
+            && (description == USER_QUESTION_NOTES_DESCRIPTION || description.is_empty()))
+}
+
+pub(in crate::tui) fn is_text_only_question(question: &UserQuestionDialog) -> bool {
+    let Some(kind) = question.question_kind else {
+        return false;
+    };
+    let [option] = question.options.as_slice() else {
+        return false;
+    };
+    if kind.other_option_index() == Some(0) {
+        return true;
+    }
+    match kind {
+        HarnessQuestionKind::AcpForm => matches!(
+            sanitized_user_question_label(&option.label).as_str(),
+            "Enter value" | "Submit form"
+        ),
+        HarnessQuestionKind::CodexAppServerUserInput => {
+            codex_generated_free_text_option(Some(kind), option)
+        }
+        _ => false,
+    }
+}
+
+fn text_only_option_label(question: &UserQuestionDialog, option: &UserQuestionOption) -> String {
+    let label = sanitized_user_question_label(&option.label);
+    if codex_generated_free_text_option(question.question_kind, option)
+        && label == NONE_OF_THE_ABOVE_LABEL
+    {
+        "Answer".to_owned()
+    } else {
+        label
+    }
+}
+
+fn text_only_option_lines(
+    question: &UserQuestionDialog,
+    option: &UserQuestionOption,
+    width: usize,
+    palette: ThemePalette,
+) -> Vec<Line<'static>> {
+    let label = text_only_option_label(question, option);
+    let description = sanitized_user_question_description(&option.description);
+    let text = if description.is_empty() {
+        label
+    } else {
+        format!("{label}: {description}")
+    };
+    dialog_wrap_plain_lines(&text, width)
+        .into_iter()
+        .map(|line| Line::from(Span::styled(line, palette.text_style())))
+        .collect()
 }
 
 fn option_opens_notes(
@@ -9904,6 +10013,7 @@ impl TuiApp {
         question: &UserQuestionDialog,
     ) -> &mut UserQuestionUiState {
         let key = user_question_key(question);
+        let text_only = is_text_only_question(question);
         let (review, execution) = match &question.checkpoint_body {
             Some(CheckpointBody::Review(r)) => (Some(r), None),
             Some(CheckpointBody::Plan { execution, .. }) => (None, *execution),
@@ -9963,6 +10073,9 @@ impl TuiApp {
                     draft.selected_option = index;
                 }
             }
+            if text_only {
+                draft.editing_notes = true;
+            }
             draft.plan_reading.execution = execution;
             draft.plan_reading.focus_rating = false;
             if saved.is_none() {
@@ -10014,6 +10127,9 @@ impl TuiApp {
             .user_question_state
             .as_mut()
             .expect("user question state was initialized");
+        if text_only {
+            state.draft.editing_notes = true;
+        }
         if question.plan().is_some()
             && let Some(choices) = self
                 .dashboard_task_projections
@@ -11606,13 +11722,15 @@ impl TuiApp {
         let multi = question
             .question_kind
             .is_some_and(HarnessQuestionKind::is_multi_select);
+        let text_only = is_text_only_question(question);
         let other_index = question
             .question_kind
             .and_then(HarnessQuestionKind::other_option_index);
         let state = self.ensure_user_question_state(question);
         match key.code {
-            KeyCode::Esc if state.editing_notes => state.editing_notes = false,
+            KeyCode::Esc if !text_only && state.editing_notes => state.editing_notes = false,
             KeyCode::Esc => self.dismiss_user_question_dialog(question),
+            KeyCode::Up | KeyCode::Down if text_only => {}
             KeyCode::Up | KeyCode::Down => {
                 state.editing_notes = false;
                 let delta = if key.code == KeyCode::Up { -1 } else { 1 };
@@ -12287,7 +12405,7 @@ impl TuiApp {
         let notes = notes
             .map(|notes| notes.trim().to_owned())
             .filter(|notes| !notes.is_empty());
-        if other_index == Some(index) && notes.is_none() {
+        if notes.is_none() && (is_text_only_question(question) || other_index == Some(index)) {
             return Ok(());
         }
         let key_id = user_question_key(question);

@@ -248,7 +248,13 @@ fn opencode_choice_question_opens_custom_notes_when_other_is_first() {
     let text = render_to_text(&mut app, 100, 24);
     assert!(text.contains("Write an answer"), "{text}");
     assert!(text.contains("Type the missing value."), "{text}");
-    assert!(text.contains("Your answer"), "{text}");
+    assert!(text.contains("Other"), "{text}");
+    assert!(
+        text.contains("Type an answer and press Enter to submit."),
+        "{text}"
+    );
+    assert!(!text.contains("Your answer"), "{text}");
+    assert!(!text.contains("1. Other"), "{text}");
     assert!(app.user_question_state.as_ref().unwrap().editing_notes);
 }
 
@@ -2590,4 +2596,675 @@ fn reopened_persisted_acp_permission_expands_title_details_without_migration() {
     );
     assert!(text.contains("[ D Hide ]"), "{text}");
     assert_eq!(std::fs::read(path).unwrap(), original);
+}
+
+fn text_only_option(label: &str, description: &str, recommended: bool) -> Vec<UserQuestionOption> {
+    vec![UserQuestionOption {
+        label: label.to_owned(),
+        description: description.to_owned(),
+        recommended,
+    }]
+}
+
+fn text_only_dialog(
+    kind: Option<HarnessQuestionKind>,
+    options: Vec<UserQuestionOption>,
+) -> UserQuestionDialog {
+    UserQuestionDialog {
+        finish_without_patch: false,
+        explain: None,
+        key: UserQuestionKey::question(uuid::Uuid::nil(), "ask"),
+        question_path: None,
+        task_id: uuid::Uuid::nil(),
+        step_id: "ask".to_owned(),
+        question: "Choose?".to_owned(),
+        presentation: UserQuestionPresentation::Question,
+        options,
+        checkpoint_body: None,
+        live_task_key: None,
+        question_kind: kind,
+        restored_indices: Vec::new(),
+    }
+}
+
+fn show_live_text_question(
+    app: &mut TuiApp,
+    kind: HarnessQuestionKind,
+    prompt: &str,
+    options: Vec<UserQuestionOption>,
+) -> (
+    TaskKey,
+    Option<String>,
+    mpsc::UnboundedReceiver<HarnessLiveAnswer>,
+) {
+    let (task_key, _) = seed_active_task_tab(app, "text question");
+    let (answer_tx, answer_rx) = mpsc::unbounded_channel();
+    let mut question = prompt.to_owned();
+    let token = kind
+        .is_acp()
+        .then(|| crate::acp::tag_question_request(&mut question));
+    seed_live_harness_question(
+        app,
+        task_key,
+        uuid::Uuid::new_v4(),
+        answer_tx,
+        HarnessUserQuestion {
+            explain: None,
+            question,
+            options,
+            kind,
+            restored_indices: Vec::new(),
+        },
+    );
+    (task_key, token, answer_rx)
+}
+
+#[test]
+fn text_only_question_predicate_recognizes_supported_questions_and_preserves_choices() {
+    let codex_answer = crate::harness_adapters::codex_user_question_options(&json!({}));
+    let codex_none =
+        crate::harness_adapters::codex_user_question_options(&json!({"isOther": true}));
+    assert!(is_text_only_question(&text_only_dialog(
+        Some(HarnessQuestionKind::CodexAppServerUserInput),
+        codex_answer,
+    )));
+    assert!(is_text_only_question(&text_only_dialog(
+        Some(HarnessQuestionKind::CodexAppServerUserInput),
+        codex_none,
+    )));
+
+    for kind in [
+        HarnessQuestionKind::AcpQuestion {
+            other_index: Some(0),
+            multi: false,
+        },
+        HarnessQuestionKind::AcpOpenCodeQuestion {
+            other_index: Some(0),
+            multi: false,
+        },
+        HarnessQuestionKind::AcpFormQuestion {
+            other_index: Some(0),
+            multi: false,
+        },
+    ] {
+        assert!(is_text_only_question(&text_only_dialog(
+            Some(kind),
+            text_only_option("Other", "Write a custom answer", false),
+        )));
+    }
+    assert!(is_text_only_question(&text_only_dialog(
+        Some(HarnessQuestionKind::AcpForm),
+        text_only_option("Submit form", "Enter a JSON object in the notes", false),
+    )));
+    assert!(is_text_only_question(&text_only_dialog(
+        Some(HarnessQuestionKind::AcpForm),
+        text_only_option("Enter value", "Use the answer notes", false),
+    )));
+
+    let genuine_codex = crate::harness_adapters::codex_user_question_options(&json!({
+        "options": [{"label": "Answer", "description": "Choose this"}]
+    }));
+    assert!(!is_text_only_question(&text_only_dialog(
+        Some(HarnessQuestionKind::CodexAppServerUserInput),
+        genuine_codex,
+    )));
+    assert!(!is_text_only_question(&text_only_dialog(
+        Some(HarnessQuestionKind::CodexAppServerUserInput),
+        text_only_option("Answer", "Choose this", true),
+    )));
+    assert!(!is_text_only_question(&text_only_dialog(
+        Some(HarnessQuestionKind::CodexUpdate),
+        text_only_option("None of the above", "Choose another option", false),
+    )));
+    assert!(!is_text_only_question(&text_only_dialog(
+        Some(HarnessQuestionKind::Clarification),
+        text_only_option("Answer", "", false),
+    )));
+    assert!(!is_text_only_question(&text_only_dialog(
+        Some(HarnessQuestionKind::AcpQuestion {
+            other_index: None,
+            multi: false,
+        }),
+        text_only_option("Answer", "Choose this", false),
+    )));
+    assert!(!is_text_only_question(&text_only_dialog(
+        Some(HarnessQuestionKind::AcpForm),
+        text_only_option("Decline", "Decline the form", false),
+    )));
+    assert!(!is_text_only_question(&text_only_dialog(
+        Some(HarnessQuestionKind::AcpOpenCodeQuestion {
+            other_index: Some(0),
+            multi: false,
+        }),
+        vec![
+            UserQuestionOption {
+                label: "Other".into(),
+                description: "Write a custom answer".into(),
+                recommended: false,
+            },
+            UserQuestionOption {
+                label: "Choice".into(),
+                description: String::new(),
+                recommended: false,
+            },
+        ],
+    )));
+}
+
+#[test]
+fn text_only_questions_render_plain_label_and_focus_editor_for_every_source() {
+    let codex_answer = crate::harness_adapters::codex_user_question_options(&json!({}));
+    let codex_none =
+        crate::harness_adapters::codex_user_question_options(&json!({"isOther": true}));
+    let cases = [
+        (
+            HarnessQuestionKind::AcpQuestion {
+                other_index: Some(0),
+                multi: false,
+            },
+            text_only_option("Answer", "Write your own answer", true),
+            "Answer: Write your own answer",
+            "Answer",
+        ),
+        (
+            HarnessQuestionKind::AcpOpenCodeQuestion {
+                other_index: Some(0),
+                multi: false,
+            },
+            text_only_option("Other", "Write a custom answer", false),
+            "Other: Write a custom answer",
+            "Other",
+        ),
+        (
+            HarnessQuestionKind::AcpFormQuestion {
+                other_index: Some(0),
+                multi: false,
+            },
+            text_only_option("Other", "Write the form as a JSON object", false),
+            "Other: Write the form as a JSON object",
+            "Other",
+        ),
+        (
+            HarnessQuestionKind::AcpForm,
+            text_only_option("Submit form", "Enter a JSON object in the notes", false),
+            "Submit form: Enter a JSON object in the notes",
+            "Submit form",
+        ),
+        (
+            HarnessQuestionKind::CodexAppServerUserInput,
+            codex_answer,
+            "Answer: Provide the answer in notes or type it in the CLI.",
+            "Answer",
+        ),
+        (
+            HarnessQuestionKind::CodexAppServerUserInput,
+            codex_none,
+            "Answer: Provide the answer in notes or type it in the CLI.",
+            "None of the above",
+        ),
+    ];
+
+    for (kind, options, expected_line, stored_label) in cases {
+        let (_temp, root) = temp_root();
+        let (mut app, _app_tx, _log_tx) = test_app_with_channels(root);
+        let (_task_key, _token, _answers) =
+            show_live_text_question(&mut app, kind, "What name should the project use?", options);
+        let text = render_to_text(&mut app, 140, 30);
+
+        assert!(text.contains(expected_line), "{kind:?}: {text}");
+        assert!(
+            text.contains("Type an answer and press Enter to submit."),
+            "{text}"
+        );
+        assert!(!text.contains("1. "), "{text}");
+        assert!(!text.contains('★'), "{text}");
+        assert!(!text.contains("Your answer"), "{text}");
+        assert!(!text.contains("Details (optional)"), "{text}");
+        assert!(!text.contains("Up/Down select"), "{text}");
+        assert!(!text.contains("Esc dismiss"), "{text}");
+        assert!(!text.contains("Esc back"), "{text}");
+        assert!(!text.contains("Space toggles"), "{text}");
+        assert!(app.layout.user_question_option_hits.is_empty());
+        assert!(app.cursor_target().is_some());
+        let state = app.user_question_state.as_ref().expect("focused draft");
+        assert!(state.editing_notes);
+        assert_eq!(state.selected_option, 0);
+        let dialog = app.pending_user_question_dialog().expect("pending dialog");
+        assert_eq!(dialog.options.len(), 1);
+        assert_eq!(dialog.options[0].label, stored_label);
+    }
+}
+
+#[test]
+fn text_only_questions_type_submit_and_keep_blank_input_editing() {
+    let codex_answer = crate::harness_adapters::codex_user_question_options(&json!({}));
+    let codex_none =
+        crate::harness_adapters::codex_user_question_options(&json!({"isOther": true}));
+    let cases = [
+        (
+            HarnessQuestionKind::AcpQuestion {
+                other_index: Some(0),
+                multi: false,
+            },
+            text_only_option("Answer", "Write your own answer", true),
+            "Answer",
+        ),
+        (
+            HarnessQuestionKind::AcpOpenCodeQuestion {
+                other_index: Some(0),
+                multi: false,
+            },
+            text_only_option("Other", "Write a custom answer", false),
+            "Other",
+        ),
+        (
+            HarnessQuestionKind::AcpFormQuestion {
+                other_index: Some(0),
+                multi: false,
+            },
+            text_only_option("Other", "Write the form as a JSON object", false),
+            "Other",
+        ),
+        (
+            HarnessQuestionKind::AcpForm,
+            text_only_option("Submit form", "Enter a JSON object in the notes", false),
+            "Submit form",
+        ),
+        (
+            HarnessQuestionKind::CodexAppServerUserInput,
+            codex_answer,
+            "Answer",
+        ),
+        (
+            HarnessQuestionKind::CodexAppServerUserInput,
+            codex_none,
+            "None of the above",
+        ),
+    ];
+
+    for (kind, options, stored_label) in cases {
+        let (_temp, root) = temp_root();
+        let (mut app, app_tx, log_tx) = test_app_with_channels(root);
+        let (_task_key, token, mut answers) =
+            show_live_text_question(&mut app, kind, "What name should the project use?", options);
+        render_to_text(&mut app, 100, 30);
+        let key = |app: &mut TuiApp, code, modifiers| {
+            app.handle_key(KeyEvent::new(code, modifiers), &app_tx, &log_tx)
+                .unwrap();
+        };
+
+        key(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+        assert!(
+            answers.try_recv().is_err(),
+            "{kind:?}: blank Enter submitted"
+        );
+        assert!(app.pending_user_question_dialog().is_some());
+        assert!(
+            app.user_question_state
+                .as_ref()
+                .is_some_and(|state| state.editing_notes)
+        );
+
+        app.handle_user_question_paste(" \n  ");
+        key(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+        assert!(
+            answers.try_recv().is_err(),
+            "{kind:?}: whitespace Enter submitted"
+        );
+        assert!(app.pending_user_question_dialog().is_some());
+
+        for ch in "a1e".chars() {
+            key(&mut app, KeyCode::Char(ch), KeyModifiers::NONE);
+        }
+        app.handle_user_question_paste(" plot");
+        key(&mut app, KeyCode::Enter, KeyModifiers::SHIFT);
+        for ch in "second".chars() {
+            key(&mut app, KeyCode::Char(ch), KeyModifiers::NONE);
+        }
+        let state = app.user_question_state.as_ref().unwrap();
+        assert_eq!(state.notes.text, " \n  a1e plot\nsecond");
+        assert!(app.pending_user_question_dialog().is_some());
+        assert!(answers.try_recv().is_err());
+
+        key(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+        let answer = answers.try_recv().expect("submitted answer");
+        assert_eq!(answer.selected_index, 0);
+        assert_eq!(answer.notes.as_deref(), Some("a1e plot\nsecond"));
+        assert_eq!(answer.answer["answer"], stored_label);
+        assert_eq!(answer.answer["notes"], "a1e plot\nsecond");
+        if let Some(token) = token {
+            assert_eq!(answer.answer["acpRequest"], token);
+        }
+        assert!(app.pending_user_question_dialog().is_none());
+    }
+}
+
+#[test]
+fn text_only_click_up_down_escape_and_reopen_preserve_draft_cursor_and_scroll() {
+    let (_temp, root) = temp_root();
+    let (mut app, app_tx, log_tx) = test_app_with_channels(root.clone());
+    let tab_id = open_acp_chat(&mut app, &root, InteractiveHarness::OpenCode);
+    let (answer_sender, mut answers) = mpsc::unbounded_channel();
+    let mut question = format!(
+        "What name should the project use?\n{}",
+        "Context line\n".repeat(20)
+    );
+    let token = crate::acp::tag_question_request(&mut question);
+    app.handle_codex_session_event(
+        tab_id,
+        CodexSessionEvent::UserQuestion {
+            restored_indices: vec![],
+            explain: None,
+            question,
+            options: text_only_option("Other", "Write a custom answer", false),
+            kind: HarnessQuestionKind::AcpOpenCodeQuestion {
+                other_index: Some(0),
+                multi: false,
+            },
+            answer_sender,
+        },
+    );
+    let text = render_to_text(&mut app, 100, 10);
+    assert!(text.contains("Other: Write a custom answer"), "{text}");
+    assert!(app.layout.approval_body_hit.is_some());
+    let key = |app: &mut TuiApp, code, modifiers| {
+        app.handle_key(KeyEvent::new(code, modifiers), &app_tx, &log_tx)
+            .unwrap();
+    };
+    key(&mut app, KeyCode::PageDown, KeyModifiers::NONE);
+    render_to_text(&mut app, 100, 10);
+    let scrolled = app.user_question_state.as_ref().unwrap();
+    let saved_scroll = scrolled.approval_body_scroll;
+    let saved_position = scrolled.question_position;
+    assert!(saved_scroll > 0);
+    assert_ne!(saved_position, (0, 0));
+
+    let buffer = render_to_buffer(&mut app, 100, 10);
+    let label = text_position(&buffer, "Other: Write a custom answer").expect("plain option label");
+    app.handle_mouse_event_with_channels(
+        mouse(MouseEventKind::Down(MouseButton::Left), label.0, label.1),
+        &app_tx,
+        &log_tx,
+    )
+    .unwrap();
+    assert!(answers.try_recv().is_err());
+    assert!(app.pending_user_question_dialog().is_some());
+
+    app.handle_user_question_paste("draft\nline");
+    key(&mut app, KeyCode::Left, KeyModifiers::NONE);
+    key(&mut app, KeyCode::Left, KeyModifiers::NONE);
+    let state = app.user_question_state.as_ref().unwrap();
+    let notes = state.notes.clone();
+    assert_eq!(notes.text, "draft\nline");
+    assert_eq!(notes.cursor, "draft\nli".len());
+    assert!(state.editing_notes);
+    assert_eq!(state.selected_option, 0);
+
+    for code in [KeyCode::Down, KeyCode::Up, KeyCode::Down] {
+        key(&mut app, code, KeyModifiers::NONE);
+    }
+    let state = app.user_question_state.as_ref().unwrap();
+    assert!(state.editing_notes);
+    assert_eq!(state.selected_option, 0);
+    assert_eq!(state.notes, notes);
+    assert_eq!(state.approval_body_scroll, saved_scroll);
+    assert_eq!(state.question_position, saved_position);
+
+    let key_id = app.pending_user_question_dialog().unwrap().key.clone();
+    key(&mut app, KeyCode::Esc, KeyModifiers::NONE);
+    assert!(app.pending_user_question_dialog().is_none());
+    assert!(answers.try_recv().is_err());
+    assert!(app.dismissed_user_questions.contains(&key_id));
+
+    app.restore_dismissed_user_question(&key_id);
+    let text = render_to_text(&mut app, 100, 10);
+    assert!(text.contains("Other: Write a custom answer"), "{text}");
+    let state = app.user_question_state.as_ref().unwrap();
+    assert!(state.editing_notes);
+    assert_eq!(state.notes, notes);
+    assert_eq!(state.approval_body_scroll, saved_scroll);
+    assert_eq!(state.question_position, saved_position);
+    assert!(app.cursor_target().is_some());
+    let _ = (token, tab_id);
+}
+
+#[tokio::test]
+async fn text_only_explain_keeps_alt_e_and_escape_priority() {
+    let (_temp, root) = temp_root();
+    let (mut app, tx, log) = test_app_with_channels(root.clone());
+    let task = show_question(
+        &mut app,
+        HarnessQuestionKind::CodexAppServerUserInput,
+        "What name should the project use?",
+        &["Answer"],
+    );
+    let mut identity = crate::user_questions::ExplainIdentity::new(false);
+    identity.origin = Some((root, Default::default()));
+    let id = identity.id;
+    let pending = app
+        .active_tasks
+        .get_mut(&task)
+        .unwrap()
+        .pending_live_question
+        .as_mut()
+        .unwrap();
+    pending.explain = Some(identity);
+    pending.options = crate::harness_adapters::codex_user_question_options(&json!({}));
+    let text = render_to_text(&mut app, 100, 24);
+    assert!(text.contains("[ Alt+E Explain ]"), "{text}");
+    assert!(
+        text.contains("Answer: Provide the answer in notes"),
+        "{text}"
+    );
+
+    let plain = |app: &mut TuiApp, c| {
+        app.handle_user_question_key(
+            KeyEvent::new(KeyCode::Char(c), KeyModifiers::NONE),
+            &tx,
+            &log,
+        )
+        .unwrap();
+    };
+    plain(&mut app, 'e');
+    plain(&mut app, 'E');
+    assert_eq!(app.user_question_state.as_ref().unwrap().notes.text, "eE");
+    assert!(!app.explanations.contains_key(&id) || !app.explanations[&id].open);
+
+    app.handle_user_question_key(
+        KeyEvent::new(KeyCode::Char('e'), KeyModifiers::ALT),
+        &tx,
+        &log,
+    )
+    .unwrap();
+    assert!(app.explanations[&id].open);
+    render_to_text(&mut app, 100, 24);
+    app.handle_user_question_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE), &tx, &log)
+        .unwrap();
+    assert!(!app.explanations[&id].open);
+    assert!(app.pending_user_question_dialog().is_some());
+    assert_eq!(app.user_question_state.as_ref().unwrap().notes.text, "eE");
+    app.handle_user_question_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE), &tx, &log)
+        .unwrap();
+    assert!(app.pending_user_question_dialog().is_none());
+}
+
+#[test]
+fn text_only_restored_persisted_question_and_json_form_preserve_payloads() {
+    let (_temp, root) = temp_root();
+    let run = waiting_question_task_with_id(
+        &root,
+        None,
+        "restored text question",
+        "ask",
+        "What name should the project use?",
+        UserQuestionPresentation::Question,
+        OffsetDateTime::UNIX_EPOCH + time::Duration::days(1),
+    );
+    let task_id = run.metadata.id;
+    let store = ArtifactStore::find_from(&root, task_id).unwrap();
+    let step =
+        Step::ask_user::<serde_json::Value>("ask", "What name should the project use?", Vec::new())
+            .unwrap();
+    let graph = WorkflowGraph::builder()
+        .steps([step])
+        .final_step("ask")
+        .build()
+        .unwrap();
+    let mut metadata = store.read_metadata().unwrap();
+    metadata.set_test_graph(graph);
+    store.replace_metadata(&metadata).unwrap();
+    let mut question = "What name should the project use?".to_owned();
+    let token = crate::acp::tag_question_request(&mut question);
+    store
+        .write_question(
+            "ask",
+            &json!({
+                "task_id": metadata.id,
+                "step_id": "ask",
+                "question": question,
+                "presentation": UserQuestionPresentation::Question,
+                "question_kind": json!(HarnessQuestionKind::AcpOpenCodeQuestion {
+                    other_index: Some(0),
+                    multi: false
+                }),
+                "options": [
+                    {"label": "Other", "description": "Write a custom answer", "recommended": false}
+                ],
+                "output_schema": {"type": "object"}
+            }),
+        )
+        .unwrap();
+    write_json(
+        crate::harness_adapters::AcpRecovery::path(&store, "ask"),
+        &json!({
+            "step": "ask",
+            "session": "session",
+            "workspace": root.as_str(),
+            "question": question,
+            "consumed": false,
+            "completed": false
+        }),
+    )
+    .unwrap();
+    let (mut app, app_tx, log_tx) = test_app_with_channels(root.clone());
+    app.max_active_tasks = 0;
+    app.selected_task_card = Some(TaskCardSelection::Recent(task_id));
+    let text = render_to_text(&mut app, 100, 30);
+    assert!(text.contains("Other: Write a custom answer"), "{text}");
+    assert!(
+        text.contains("Type an answer and press Enter to submit."),
+        "{text}"
+    );
+    assert!(
+        app.user_question_state
+            .as_ref()
+            .is_some_and(|state| state.editing_notes)
+    );
+    app.handle_user_question_paste("restored");
+    app.handle_key(
+        KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
+        &app_tx,
+        &log_tx,
+    )
+    .unwrap();
+    let answers = store.step_user_answers("ask").unwrap();
+    assert_eq!(answers.len(), 1);
+    assert_eq!(
+        answers[0].answer,
+        json!([
+            "forgra/acp-selection",
+            {
+                "index": 1,
+                "answer": "Other",
+                "description": "Write a custom answer",
+                "notes": "restored",
+                "acpRequest": token
+            }
+        ])
+    );
+
+    let (_temp, root) = temp_root();
+    let (mut app, app_tx, log_tx) = test_app_with_channels(root);
+    let (_task, token, mut answers) = show_live_text_question(
+        &mut app,
+        HarnessQuestionKind::AcpFormQuestion {
+            other_index: Some(0),
+            multi: false,
+        },
+        "Configure\nSupply the form as JSON.",
+        text_only_option("Other", "Write the form as a JSON object", false),
+    );
+    let text = render_to_text(&mut app, 100, 30);
+    assert!(
+        text.contains("Other: Write the form as a JSON object"),
+        "{text}"
+    );
+    app.handle_user_question_paste(r#"{"note":"hello"}"#);
+    app.handle_key(
+        KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
+        &app_tx,
+        &log_tx,
+    )
+    .unwrap();
+    let answer = answers.try_recv().unwrap();
+    assert_eq!(answer.selected_index, 0);
+    assert_eq!(answer.notes.as_deref(), Some(r#"{"note":"hello"}"#));
+    assert_eq!(answer.answer["answer"], "Other");
+    assert_eq!(answer.answer["notes"], r#"{"note":"hello"}"#);
+    if let Some(token) = token {
+        assert_eq!(answer.answer["acpRequest"], token);
+    }
+}
+
+#[test]
+fn text_only_wraps_description_grows_and_fits_compact_layouts_without_io() {
+    let (_temp, root) = temp_root();
+    let (mut app, app_tx, log_tx) = test_app_with_channels(root);
+    let description = format!(
+        "{} tail-sentinel",
+        "alpha beta gamma delta epsilon zeta eta theta iota kappa lambda mu nu xi omicron pi rho sigma tau upsilon phi chi psi omega "
+            .repeat(2)
+    );
+    let (_task, _token, mut answers) = show_live_text_question(
+        &mut app,
+        HarnessQuestionKind::AcpQuestion {
+            other_index: Some(0),
+            multi: false,
+        },
+        "What name should the project use?",
+        text_only_option("Answer", &description, true),
+    );
+    let _guard = super::super::guarded_fs::forbid_io();
+    let cold = render_to_text(&mut app, 60, 30);
+    assert!(cold.contains("Answer: alpha beta"), "{cold}");
+    assert!(cold.contains("sentinel"), "{cold}");
+    assert!(!cold.contains("PgUp/PgDn"), "{cold}");
+    let warm = render_to_text(&mut app, 60, 30);
+    assert_eq!(warm, cold);
+    for height in [10, 8, 7, 6, 5] {
+        let text = render_to_text(&mut app, 60, height);
+        assert!(
+            text.contains("Type an answer and press Enter to submit."),
+            "height {height}: {text}"
+        );
+    }
+    for ch in "a1e".chars() {
+        app.handle_key(
+            KeyEvent::new(KeyCode::Char(ch), KeyModifiers::NONE),
+            &app_tx,
+            &log_tx,
+        )
+        .unwrap();
+    }
+    app.handle_user_question_paste(" draft");
+    for code in [KeyCode::Down, KeyCode::Up, KeyCode::Left, KeyCode::Right] {
+        app.handle_key(KeyEvent::new(code, KeyModifiers::NONE), &app_tx, &log_tx)
+            .unwrap();
+    }
+    assert_eq!(
+        app.user_question_state.as_ref().unwrap().notes.text,
+        "a1e draft"
+    );
+    assert!(app.user_question_state.as_ref().unwrap().editing_notes);
+    assert!(answers.try_recv().is_err());
 }

@@ -359,8 +359,15 @@ fn acp_plan_decision_scrolls_and_keeps_custom_input_visible_across_questions() {
         assert!(render_to_text(&mut app, 80, 20).contains("End of analysis"));
         if other_index > 0 {
             key(&mut app, KeyCode::Char('3'));
+            assert!(render_to_text(&mut app, 80, 20).contains("Your answer"));
+        } else {
+            let text = render_to_text(&mut app, 80, 20);
+            assert!(
+                text.contains("Type an answer and press Enter to submit."),
+                "{text}"
+            );
+            assert!(!text.contains("Your answer"), "{text}");
         }
-        assert!(render_to_text(&mut app, 80, 20).contains("Your answer"));
         key(&mut app, KeyCode::Enter);
         assert!(answers.try_recv().is_err());
         app.handle_user_question_paste("custom");

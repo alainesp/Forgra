@@ -500,12 +500,7 @@ fn prepare(
     );
     let mut labels = Vec::with_capacity(q.options.len());
     let mut choices = Vec::with_capacity(q.options.len());
-    let free_text = matches!(
-        q.question_kind,
-        Some(HarnessQuestionKind::CodexAppServerUserInput)
-    ) && matches!(q.options.as_slice(), [option] if option.recommended
-            && option.label == "Answer"
-            && option.description == user_questions::USER_QUESTION_NOTES_DESCRIPTION);
+    let free_text = is_text_only_question(&q);
     let options_to_explain = if free_text { &[][..] } else { &q.options[..] };
     for (index, option) in options_to_explain.iter().enumerate() {
         let label = redact_secrets(&user_questions::sanitized_user_question_option_label(

@@ -1557,6 +1557,7 @@ fn dashboard_cards_sort_within_groups_by_first_step_started_at() {
         created_at,
         now,
     );
+    set_dashboard_card_completion_time(&mut completed, now - time::Duration::hours(4));
     let completed_id = completed.metadata.id;
 
     let mut applied =
@@ -1567,6 +1568,7 @@ fn dashboard_cards_sort_within_groups_by_first_step_started_at() {
         created_at,
         now - time::Duration::hours(5),
     );
+    set_dashboard_card_completion_time(&mut applied, now - time::Duration::hours(2));
     let applied_id = applied.metadata.id;
 
     app.recent_tasks = vec![running, completed, failed, applied];
@@ -1612,6 +1614,814 @@ fn dashboard_cards_fall_back_to_created_at_when_first_step_has_no_started_at() {
         dashboard_card_ids_in_visual_order(&app, TaskDetailHitScope::Dashboard),
         vec![newer_id, older_id]
     );
+}
+
+#[test]
+fn dashboard_done_cards_sort_by_finish_time_and_delivery() {
+    let (_temp, root) = temp_root();
+    let mut app = test_app(root.clone());
+    app.set_side_panel_visible(false);
+    app.dashboard_max_age_hours = 0;
+    app.dashboard_max_age_hours_config = Some(0);
+    let now = OffsetDateTime::now_utc();
+    let created_at = now - time::Duration::hours(10);
+
+    let mut old_start_recent_finish =
+        dashboard_recent_task(&root, "old start recent finish", TaskStatus::Completed);
+    set_dashboard_card_sort_times(
+        &mut old_start_recent_finish,
+        Some(now - time::Duration::hours(5)),
+        created_at,
+        now - time::Duration::hours(5),
+    );
+    set_dashboard_card_completion_time(
+        &mut old_start_recent_finish,
+        now - time::Duration::hours(1),
+    );
+    let old_start_id = old_start_recent_finish.metadata.id;
+
+    let mut new_start_old_finish =
+        dashboard_recent_task(&root, "new start old finish", TaskStatus::Completed);
+    set_dashboard_card_sort_times(
+        &mut new_start_old_finish,
+        Some(now - time::Duration::minutes(30)),
+        created_at,
+        now - time::Duration::hours(3),
+    );
+    set_dashboard_card_completion_time(&mut new_start_old_finish, now - time::Duration::hours(3));
+    let new_start_id = new_start_old_finish.metadata.id;
+
+    let mut multi_step = dashboard_recent_task(&root, "multi step finish", TaskStatus::Completed);
+    set_dashboard_card_sort_times(
+        &mut multi_step,
+        Some(now - time::Duration::minutes(20)),
+        created_at,
+        now - time::Duration::hours(6),
+    );
+    let mut later_step = multi_step.metadata.steps[0].clone();
+    later_step.id = "later".to_owned();
+    multi_step.metadata.steps[0].completed_at = Some(now - time::Duration::hours(6));
+    later_step.completed_at = Some(now - time::Duration::minutes(150));
+    multi_step.metadata.steps.push(later_step);
+    multi_step.metadata.step_executions.clear();
+    let multi_step_id = multi_step.metadata.id;
+
+    let mut delayed_delivery =
+        dashboard_recent_task(&root, "delayed delivery", TaskStatus::Completed);
+    set_dashboard_card_sort_times(
+        &mut delayed_delivery,
+        Some(now - time::Duration::hours(2)),
+        created_at,
+        now - time::Duration::hours(4),
+    );
+    set_dashboard_card_completion_time(&mut delayed_delivery, now - time::Duration::hours(4));
+    mark_recent_task_committed_at(&mut delayed_delivery, now - time::Duration::minutes(20));
+    let delayed_delivery_id = delayed_delivery.metadata.id;
+
+    let mut pull_request =
+        dashboard_recent_task(&root, "pull request delivery", TaskStatus::Completed);
+    set_dashboard_card_sort_times(
+        &mut pull_request,
+        Some(now - time::Duration::minutes(90)),
+        created_at,
+        now - time::Duration::hours(5),
+    );
+    set_dashboard_card_completion_time(&mut pull_request, now - time::Duration::hours(5));
+    mark_recent_task_committed_at(&mut pull_request, now - time::Duration::minutes(15));
+    mark_recent_task_pr_created_at(&mut pull_request, now - time::Duration::minutes(10));
+    let pull_request_id = pull_request.metadata.id;
+
+    app.recent_tasks = vec![
+        old_start_recent_finish,
+        new_start_old_finish,
+        multi_step,
+        delayed_delivery,
+        pull_request,
+    ];
+    render_to_text(&mut app, 240, 80);
+
+    assert_eq!(
+        dashboard_card_ids_in_visual_order(&app, TaskDetailHitScope::Dashboard),
+        vec![
+            pull_request_id,
+            delayed_delivery_id,
+            old_start_id,
+            multi_step_id,
+            new_start_id,
+        ]
+    );
+}
+
+#[test]
+fn dashboard_done_cards_use_folded_group_delivery_or_latest_child_completion() {
+    let (_temp, root) = temp_root();
+    let mut app = test_app(root.clone());
+    app.set_side_panel_visible(false);
+    app.dashboard_max_age_hours = 0;
+    app.dashboard_max_age_hours_config = Some(0);
+    let now = OffsetDateTime::now_utc();
+    let created_at = now - time::Duration::hours(10);
+
+    let (mut parent, mut first, mut second) = dashboard_subtask_group_tasks(
+        &root,
+        TaskStatus::Completed,
+        TaskStatus::Completed,
+        TaskStatus::Completed,
+    );
+    parent.metadata.created_at = created_at;
+    parent.metadata.updated_at = now - time::Duration::hours(5);
+    first.metadata.created_at = created_at;
+    first.metadata.updated_at = now - time::Duration::hours(4);
+    set_dashboard_card_sort_times(
+        &mut first,
+        Some(now - time::Duration::hours(7)),
+        created_at,
+        now - time::Duration::hours(4),
+    );
+    set_dashboard_card_completion_time(&mut first, now - time::Duration::hours(4));
+    second.metadata.created_at = created_at;
+    second.metadata.updated_at = now - time::Duration::minutes(30);
+    set_dashboard_card_sort_times(
+        &mut second,
+        Some(now - time::Duration::hours(6)),
+        created_at,
+        now - time::Duration::minutes(30),
+    );
+    set_dashboard_card_completion_time(&mut second, now - time::Duration::minutes(30));
+    let parent_id = parent.metadata.id;
+
+    let mut regular = dashboard_recent_task(&root, "regular workflow", TaskStatus::Completed);
+    set_dashboard_card_sort_times(
+        &mut regular,
+        Some(now - time::Duration::minutes(20)),
+        created_at,
+        now - time::Duration::hours(1),
+    );
+    set_dashboard_card_completion_time(&mut regular, now - time::Duration::hours(1));
+    let regular_id = regular.metadata.id;
+
+    app.recent_tasks = vec![regular, parent, first, second];
+    render_to_text(&mut app, 220, 50);
+    assert_eq!(
+        dashboard_card_ids_in_visual_order(&app, TaskDetailHitScope::Dashboard),
+        vec![parent_id, regular_id]
+    );
+
+    let group = app
+        .recent_tasks
+        .iter_mut()
+        .find(|run| run.metadata.id == parent_id)
+        .unwrap();
+    group.metadata.git_commit = Some(TaskGitCommit {
+        sha: "1111111111111111111111111111111111111111".to_owned(),
+        subject: Some("deliver group".to_owned()),
+        branch: None,
+        committed_at: now - time::Duration::hours(2),
+    });
+    render_to_text(&mut app, 220, 50);
+    assert_eq!(
+        dashboard_card_ids_in_visual_order(&app, TaskDetailHitScope::Dashboard),
+        vec![regular_id, parent_id]
+    );
+}
+
+#[test]
+fn dashboard_done_cards_mix_workflows_and_standalone_chats() {
+    let (_temp, root) = temp_root();
+    let mut app = test_app(root.clone());
+    app.set_side_panel_visible(false);
+    app.dashboard_max_age_hours = 0;
+    app.dashboard_max_age_hours_config = Some(0);
+    let now = OffsetDateTime::now_utc();
+    let created_at = now - time::Duration::hours(10);
+
+    let mut workflow = dashboard_recent_task(&root, "workflow finish", TaskStatus::Completed);
+    set_dashboard_card_sort_times(
+        &mut workflow,
+        Some(now - time::Duration::hours(5)),
+        created_at,
+        now - time::Duration::hours(2),
+    );
+    set_dashboard_card_completion_time(&mut workflow, now - time::Duration::hours(2));
+    let workflow_id = workflow.metadata.id;
+
+    let older_chat = completed_dashboard_session(
+        &root,
+        "Older chat",
+        now - time::Duration::hours(4),
+        now - time::Duration::hours(1),
+    );
+    let newer_chat = completed_dashboard_session(
+        &root,
+        "Newer chat",
+        now - time::Duration::hours(6),
+        now - time::Duration::minutes(30),
+    );
+    let failed_chat = {
+        let mut record = InteractiveSessionRecord::new(
+            InteractiveHarness::Codex,
+            "Failed chat".to_owned(),
+            root.clone(),
+            None,
+            Vec::new(),
+            Vec::new(),
+            0,
+        );
+        record.mark_terminal(InteractiveSessionStatus::Failed);
+        record
+    };
+    let failed_id = failed_chat.id;
+
+    app.recent_tasks = vec![workflow];
+    app.interactive_sessions = vec![older_chat.clone(), newer_chat.clone(), failed_chat];
+    render_to_text(&mut app, 220, 60);
+
+    assert_eq!(
+        dashboard_card_selections_in_visual_order(&app, TaskDetailHitScope::Dashboard),
+        vec![
+            TaskCardSelection::Session(failed_id),
+            TaskCardSelection::Session(newer_chat.id),
+            TaskCardSelection::Session(older_chat.id),
+            TaskCardSelection::Recent(workflow_id),
+        ]
+    );
+}
+
+#[test]
+fn dashboard_ask_done_cards_use_latest_terminal_reply_and_workflow_completion() {
+    let (_temp, root) = temp_root();
+    let now = OffsetDateTime::now_utc();
+    let created_at = now - time::Duration::hours(10);
+    let workflow_completed_at = now - time::Duration::hours(5);
+    let (ask_id, _) = write_completed_ask_task(&root, "ask", "Question", "Answer");
+    let store = ArtifactStore::open(&root, ask_id).unwrap();
+    let mut metadata = store.read_metadata().unwrap();
+    metadata.created_at = created_at;
+    metadata.updated_at = workflow_completed_at;
+    for step in &mut metadata.steps {
+        step.started_at = Some(created_at);
+        step.completed_at = Some(workflow_completed_at);
+    }
+    for execution in &mut metadata.step_executions {
+        execution.started_at = created_at;
+        execution.completed_at = Some(workflow_completed_at);
+    }
+    store.replace_metadata(&metadata).unwrap();
+
+    let mut app = test_app(root.clone());
+    app.set_side_panel_visible(false);
+    app.dashboard_max_age_hours = 0;
+    app.dashboard_max_age_hours_config = Some(0);
+
+    let mut failed_conversation = dashboard_ask_conversation(
+        &root,
+        ask_id,
+        InteractiveSessionStatus::Failed,
+        now - time::Duration::hours(2),
+    );
+    push_dashboard_ask_reply(
+        &mut failed_conversation,
+        InteractiveSessionTurnStatus::Failed,
+        now - time::Duration::hours(2),
+    );
+    let mut stopped_conversation = dashboard_ask_conversation(
+        &root,
+        ask_id,
+        InteractiveSessionStatus::Killed,
+        now - time::Duration::hours(3),
+    );
+    push_dashboard_ask_reply(
+        &mut stopped_conversation,
+        InteractiveSessionTurnStatus::Killed,
+        now - time::Duration::hours(3),
+    );
+    app.interactive_sessions = vec![failed_conversation, stopped_conversation];
+
+    let mut regular = dashboard_recent_task(&root, "regular workflow", TaskStatus::Completed);
+    set_dashboard_card_sort_times(
+        &mut regular,
+        Some(now - time::Duration::hours(3)),
+        created_at,
+        now - time::Duration::hours(1),
+    );
+    set_dashboard_card_completion_time(&mut regular, now - time::Duration::hours(1));
+    let regular_id = regular.metadata.id;
+    let mut sentinel = dashboard_recent_task(&root, "sentinel workflow", TaskStatus::Completed);
+    set_dashboard_card_sort_times(
+        &mut sentinel,
+        Some(now - time::Duration::hours(2)),
+        created_at,
+        now - time::Duration::minutes(15),
+    );
+    set_dashboard_card_completion_time(&mut sentinel, now - time::Duration::minutes(15));
+    let sentinel_id = sentinel.metadata.id;
+    app.recent_tasks.push(regular);
+    app.recent_tasks.push(sentinel);
+
+    render_to_text(&mut app, 220, 70);
+    assert_eq!(
+        dashboard_card_ids_in_visual_order(&app, TaskDetailHitScope::Dashboard),
+        vec![sentinel_id, regular_id, ask_id]
+    );
+
+    push_dashboard_ask_reply(
+        &mut app.interactive_sessions[1],
+        InteractiveSessionTurnStatus::Killed,
+        now - time::Duration::minutes(30),
+    );
+    render_to_text(&mut app, 220, 70);
+    assert_eq!(
+        dashboard_card_ids_in_visual_order(&app, TaskDetailHitScope::Dashboard),
+        vec![sentinel_id, ask_id, regular_id]
+    );
+
+    let mut opened =
+        dashboard_ask_conversation(&root, ask_id, InteractiveSessionStatus::Completed, now);
+    opened.completed_at = Some(now);
+    app.interactive_sessions.push(opened);
+    render_to_text(&mut app, 220, 70);
+    assert_eq!(
+        dashboard_card_ids_in_visual_order(&app, TaskDetailHitScope::Dashboard),
+        vec![sentinel_id, ask_id, regular_id]
+    );
+
+    let ask = app
+        .recent_tasks
+        .iter_mut()
+        .find(|run| run.metadata.id == ask_id)
+        .unwrap();
+    for step in &mut ask.metadata.steps {
+        step.completed_at = Some(now - time::Duration::minutes(5));
+    }
+    for execution in &mut ask.metadata.step_executions {
+        execution.completed_at = Some(now - time::Duration::minutes(5));
+    }
+    render_to_text(&mut app, 220, 70);
+    assert_eq!(
+        dashboard_card_ids_in_visual_order(&app, TaskDetailHitScope::Dashboard),
+        vec![ask_id, sentinel_id, regular_id]
+    );
+}
+
+#[test]
+fn dashboard_done_cards_fall_back_to_updated_at_and_break_ties_deterministically() {
+    let (_temp, root) = temp_root();
+    let now = OffsetDateTime::now_utc();
+    let created_at = now - time::Duration::hours(10);
+
+    let mut app = test_app(root.clone());
+    app.set_side_panel_visible(false);
+    app.dashboard_max_age_hours = 0;
+    app.dashboard_max_age_hours_config = Some(0);
+
+    let mut fallback = dashboard_recent_task(&root, "fallback workflow", TaskStatus::Completed);
+    set_dashboard_card_sort_times(
+        &mut fallback,
+        Some(now - time::Duration::hours(10)),
+        created_at,
+        now - time::Duration::hours(3),
+    );
+    fallback.metadata.steps[0].completed_at = None;
+    fallback.metadata.step_executions.clear();
+    let fallback_id = fallback.metadata.id;
+
+    let mut explicit = dashboard_recent_task(&root, "explicit workflow", TaskStatus::Completed);
+    set_dashboard_card_sort_times(
+        &mut explicit,
+        Some(now - time::Duration::hours(8)),
+        created_at,
+        now - time::Duration::hours(4),
+    );
+    set_dashboard_card_completion_time(&mut explicit, now - time::Duration::hours(1));
+    let explicit_id = explicit.metadata.id;
+
+    let mut legacy_chat = completed_dashboard_session(
+        &root,
+        "Legacy chat",
+        now - time::Duration::hours(9),
+        now - time::Duration::hours(2),
+    );
+    legacy_chat.completed_at = None;
+    legacy_chat.updated_at = now - time::Duration::hours(2);
+
+    app.recent_tasks = vec![fallback, explicit];
+    app.interactive_sessions = vec![legacy_chat.clone()];
+    assert_eq!(
+        app.dashboard_cards()
+            .into_iter()
+            .map(|card| card.selection)
+            .collect::<Vec<_>>(),
+        vec![
+            TaskCardSelection::Recent(explicit_id),
+            TaskCardSelection::Session(legacy_chat.id),
+            TaskCardSelection::Recent(fallback_id),
+        ]
+    );
+
+    let mut tied = test_app(root.clone());
+    tied.set_side_panel_visible(false);
+    tied.dashboard_max_age_hours = 0;
+    tied.dashboard_max_age_hours_config = Some(0);
+    let finish = now - time::Duration::hours(1);
+    let make_tied = |name: &str, id: u128, start: OffsetDateTime, created: OffsetDateTime| {
+        let mut run = dashboard_recent_task(&root, name, TaskStatus::Completed);
+        run.metadata.id = uuid::Uuid::from_u128(id);
+        run.task_dir = task_root(&root, run.metadata.id);
+        set_dashboard_card_sort_times(&mut run, Some(start), created, now);
+        set_dashboard_card_completion_time(&mut run, finish);
+        run
+    };
+    let older_start = make_tied(
+        "older start",
+        1,
+        now - time::Duration::hours(5),
+        now - time::Duration::hours(6),
+    );
+    let same_start_older_created = make_tied(
+        "same start older created",
+        2,
+        now - time::Duration::hours(2),
+        now - time::Duration::hours(6),
+    );
+    let same_start_newer_created_small_id = make_tied(
+        "same start newer created small id",
+        3,
+        now - time::Duration::hours(2),
+        now - time::Duration::hours(3),
+    );
+    let same_start_newer_created_large_id = make_tied(
+        "same start newer created large id",
+        4,
+        now - time::Duration::hours(2),
+        now - time::Duration::hours(3),
+    );
+    tied.recent_tasks = vec![
+        older_start,
+        same_start_older_created,
+        same_start_newer_created_small_id,
+        same_start_newer_created_large_id,
+    ];
+    let expected = [4, 3, 2, 1]
+        .into_iter()
+        .map(uuid::Uuid::from_u128)
+        .collect::<Vec<_>>();
+    assert_eq!(dashboard_card_recent_ids(&tied.dashboard_cards()), expected);
+    render_to_text(&mut tied, 220, 70);
+    assert_eq!(
+        dashboard_card_ids_in_visual_order(&tied, TaskDetailHitScope::Dashboard),
+        expected
+    );
+}
+
+#[test]
+fn dashboard_done_cards_cap_preserves_active_and_fills_by_finish_time() {
+    let (_temp, root) = temp_root();
+    let mut app = test_app(root.clone());
+    app.set_side_panel_visible(false);
+    app.dashboard_max_age_hours = 0;
+    app.dashboard_max_age_hours_config = Some(0);
+    let now = OffsetDateTime::now_utc();
+    let created_at = now - time::Duration::hours(120);
+
+    let mut active_newer = dashboard_recent_task(&root, "active newer", TaskStatus::Running);
+    set_dashboard_card_sort_times(
+        &mut active_newer,
+        Some(now - time::Duration::hours(2)),
+        created_at,
+        now - time::Duration::hours(2),
+    );
+    let active_newer_id = active_newer.metadata.id;
+    let mut active_older = dashboard_recent_task(&root, "active older", TaskStatus::Running);
+    set_dashboard_card_sort_times(
+        &mut active_older,
+        Some(now - time::Duration::hours(3)),
+        created_at,
+        now - time::Duration::hours(3),
+    );
+    let active_older_id = active_older.metadata.id;
+
+    let mut long_running =
+        dashboard_recent_task(&root, "long running finish", TaskStatus::Completed);
+    set_dashboard_card_sort_times(
+        &mut long_running,
+        Some(now - time::Duration::hours(100)),
+        created_at,
+        now - time::Duration::hours(90),
+    );
+    set_dashboard_card_completion_time(&mut long_running, now - time::Duration::minutes(1));
+    let long_running_id = long_running.metadata.id;
+
+    let mut other_done = Vec::new();
+    let mut other_ids = Vec::new();
+    for index in 0..24 {
+        let mut run =
+            dashboard_recent_task(&root, &format!("newer done {index}"), TaskStatus::Completed);
+        set_dashboard_card_sort_times(
+            &mut run,
+            Some(now - time::Duration::minutes(index as i64 + 1)),
+            created_at,
+            now - time::Duration::hours(index as i64 + 2),
+        );
+        set_dashboard_card_completion_time(&mut run, now - time::Duration::hours(index as i64 + 2));
+        other_ids.push(run.metadata.id);
+        other_done.push(run);
+    }
+    let exempt_chat = completed_dashboard_session(
+        &root,
+        "Exempt chat",
+        now - time::Duration::hours(5),
+        now - time::Duration::minutes(30),
+    );
+
+    let mut recent = vec![active_newer, active_older, long_running];
+    recent.extend(other_done);
+    app.recent_tasks = recent;
+    app.interactive_sessions = vec![exempt_chat.clone()];
+
+    let mut expected = vec![
+        TaskCardSelection::Recent(active_newer_id),
+        TaskCardSelection::Recent(active_older_id),
+        TaskCardSelection::Recent(long_running_id),
+        TaskCardSelection::Session(exempt_chat.id),
+    ];
+    expected.extend(
+        other_ids[..21]
+            .iter()
+            .map(|id| TaskCardSelection::Recent(*id)),
+    );
+    let cards = app.dashboard_cards();
+    assert_eq!(cards.len(), 25);
+    assert_eq!(
+        cards.iter().map(|card| card.selection).collect::<Vec<_>>(),
+        expected
+    );
+
+    render_to_buffer(&mut app, 300, 220);
+    let mut expected_recent = vec![active_newer_id, active_older_id, long_running_id];
+    expected_recent.extend_from_slice(&other_ids[..21]);
+    assert_eq!(
+        dashboard_card_ids_in_visual_order(&app, TaskDetailHitScope::Dashboard),
+        expected_recent
+    );
+}
+
+#[test]
+fn dashboard_cached_done_order_refreshes_when_finish_timestamps_change() {
+    let (_temp, root) = temp_root();
+    let mut app = test_app(root.clone());
+    app.set_side_panel_visible(false);
+    app.dashboard_max_age_hours = 0;
+    app.dashboard_max_age_hours_config = Some(0);
+    let now = OffsetDateTime::now_utc();
+    let created_at = now - time::Duration::hours(10);
+
+    let mut first = dashboard_recent_task(&root, "first done", TaskStatus::Completed);
+    set_dashboard_card_sort_times(
+        &mut first,
+        Some(now - time::Duration::hours(5)),
+        created_at,
+        now - time::Duration::hours(1),
+    );
+    set_dashboard_card_completion_time(&mut first, now - time::Duration::hours(1));
+    let first_id = first.metadata.id;
+    let mut second = dashboard_recent_task(&root, "second done", TaskStatus::Completed);
+    set_dashboard_card_sort_times(
+        &mut second,
+        Some(now - time::Duration::hours(4)),
+        created_at,
+        now - time::Duration::hours(2),
+    );
+    set_dashboard_card_completion_time(&mut second, now - time::Duration::hours(2));
+    let second_id = second.metadata.id;
+    let chat = completed_dashboard_session(
+        &root,
+        "Third done chat",
+        now - time::Duration::hours(6),
+        now - time::Duration::hours(3),
+    );
+    let chat_id = chat.id;
+
+    app.recent_tasks = vec![first, second];
+    app.interactive_sessions = vec![chat];
+    let render_order = |app: &mut TuiApp| {
+        render_to_buffer(app, 220, 80);
+        dashboard_card_selections_in_visual_order(app, TaskDetailHitScope::Dashboard)
+    };
+    assert_eq!(
+        render_order(&mut app),
+        vec![
+            TaskCardSelection::Recent(first_id),
+            TaskCardSelection::Recent(second_id),
+            TaskCardSelection::Session(chat_id),
+        ]
+    );
+
+    set_dashboard_card_completion_time(&mut app.recent_tasks[0], now - time::Duration::hours(4));
+    assert_eq!(
+        render_order(&mut app),
+        vec![
+            TaskCardSelection::Recent(second_id),
+            TaskCardSelection::Session(chat_id),
+            TaskCardSelection::Recent(first_id),
+        ]
+    );
+
+    app.interactive_sessions[0].completed_at = Some(now - time::Duration::minutes(30));
+    assert_eq!(
+        render_order(&mut app),
+        vec![
+            TaskCardSelection::Session(chat_id),
+            TaskCardSelection::Recent(second_id),
+            TaskCardSelection::Recent(first_id),
+        ]
+    );
+
+    mark_recent_task_committed_at(&mut app.recent_tasks[1], now - time::Duration::seconds(30));
+    assert_eq!(
+        render_order(&mut app),
+        vec![
+            TaskCardSelection::Recent(second_id),
+            TaskCardSelection::Session(chat_id),
+            TaskCardSelection::Recent(first_id),
+        ]
+    );
+
+    app.recent_tasks[1]
+        .metadata
+        .git_commit
+        .as_mut()
+        .unwrap()
+        .committed_at = now - time::Duration::hours(10);
+    assert_eq!(
+        render_order(&mut app),
+        vec![
+            TaskCardSelection::Session(chat_id),
+            TaskCardSelection::Recent(first_id),
+            TaskCardSelection::Recent(second_id),
+        ]
+    );
+}
+
+#[test]
+fn dashboard_other_sections_and_archived_order_stay_unchanged_without_io() {
+    let (_temp, root) = temp_root();
+    let mut app = test_app(root.clone());
+    app.set_side_panel_visible(false);
+    app.dashboard_max_age_hours = 12;
+    app.dashboard_max_age_hours_config = Some(12);
+    let now = OffsetDateTime::now_utc();
+    let created_at = now - time::Duration::hours(10);
+    let old = now - time::Duration::hours(24);
+
+    let mut queued_old = dashboard_recent_task(&root, "queued old", TaskStatus::Queued);
+    set_dashboard_card_sort_times(&mut queued_old, None, now - time::Duration::hours(3), now);
+    set_dashboard_card_completion_time(&mut queued_old, now - time::Duration::minutes(10));
+    let queued_old_id = queued_old.metadata.id;
+    let mut queued_new = dashboard_recent_task(&root, "queued new", TaskStatus::Queued);
+    set_dashboard_card_sort_times(&mut queued_new, None, now - time::Duration::hours(1), now);
+    set_dashboard_card_completion_time(&mut queued_new, now - time::Duration::hours(2));
+    let queued_new_id = queued_new.metadata.id;
+
+    let mut active_older = dashboard_recent_task(&root, "active older", TaskStatus::Failed);
+    set_dashboard_card_sort_times(
+        &mut active_older,
+        Some(now - time::Duration::hours(4)),
+        created_at,
+        now - time::Duration::hours(4),
+    );
+    set_dashboard_card_completion_time(&mut active_older, now - time::Duration::minutes(10));
+    let active_older_id = active_older.metadata.id;
+    let mut active_newer = dashboard_recent_task(&root, "active newer", TaskStatus::Failed);
+    set_dashboard_card_sort_times(
+        &mut active_newer,
+        Some(now - time::Duration::hours(1)),
+        created_at,
+        now - time::Duration::hours(1),
+    );
+    set_dashboard_card_completion_time(&mut active_newer, now - time::Duration::hours(5));
+    let active_newer_id = active_newer.metadata.id;
+
+    let mut favorite_old = dashboard_recent_task(&root, "favorite old", TaskStatus::Completed);
+    favorite_old.metadata.favorite = true;
+    set_dashboard_card_sort_times(
+        &mut favorite_old,
+        Some(now - time::Duration::hours(5)),
+        created_at,
+        now - time::Duration::hours(1),
+    );
+    set_dashboard_card_completion_time(&mut favorite_old, now - time::Duration::minutes(10));
+    let favorite_old_id = favorite_old.metadata.id;
+    let mut favorite_new = dashboard_recent_task(&root, "favorite new", TaskStatus::Completed);
+    favorite_new.metadata.favorite = true;
+    set_dashboard_card_sort_times(
+        &mut favorite_new,
+        Some(now - time::Duration::hours(2)),
+        created_at,
+        now - time::Duration::hours(2),
+    );
+    set_dashboard_card_completion_time(&mut favorite_new, now - time::Duration::hours(3));
+    let favorite_new_id = favorite_new.metadata.id;
+
+    let mut done_new_start = dashboard_recent_task(&root, "done new start", TaskStatus::Completed);
+    set_dashboard_card_sort_times(
+        &mut done_new_start,
+        Some(now - time::Duration::minutes(10)),
+        created_at,
+        now - time::Duration::hours(1),
+    );
+    set_dashboard_card_completion_time(&mut done_new_start, now - time::Duration::hours(4));
+    let done_new_start_id = done_new_start.metadata.id;
+    let mut done_old_start = dashboard_recent_task(&root, "done old start", TaskStatus::Completed);
+    set_dashboard_card_sort_times(
+        &mut done_old_start,
+        Some(now - time::Duration::hours(7)),
+        created_at,
+        now - time::Duration::hours(2),
+    );
+    set_dashboard_card_completion_time(&mut done_old_start, now - time::Duration::hours(2));
+    let done_old_start_id = done_old_start.metadata.id;
+
+    let mut archived_new_start =
+        dashboard_recent_task(&root, "archived new start", TaskStatus::Completed);
+    set_dashboard_card_sort_times(
+        &mut archived_new_start,
+        Some(old + time::Duration::minutes(10)),
+        old - time::Duration::hours(1),
+        old,
+    );
+    set_dashboard_card_completion_time(&mut archived_new_start, old + time::Duration::minutes(30));
+    let archived_new_start_id = archived_new_start.metadata.id;
+    let mut archived_old_start =
+        dashboard_recent_task(&root, "archived old start", TaskStatus::Completed);
+    set_dashboard_card_sort_times(
+        &mut archived_old_start,
+        Some(old + time::Duration::minutes(1)),
+        old - time::Duration::hours(1),
+        old,
+    );
+    set_dashboard_card_completion_time(&mut archived_old_start, old + time::Duration::hours(5));
+    let archived_old_start_id = archived_old_start.metadata.id;
+
+    app.recent_tasks = vec![
+        queued_new,
+        done_new_start,
+        favorite_old,
+        active_older,
+        archived_old_start,
+        queued_old,
+        done_old_start,
+        favorite_new,
+        archived_new_start,
+        active_newer,
+    ];
+    app.open_core_tab(MainView::Dashboard);
+
+    let expected_dashboard = vec![
+        TaskCardSelection::Recent(queued_old_id),
+        TaskCardSelection::Recent(queued_new_id),
+        TaskCardSelection::Recent(active_newer_id),
+        TaskCardSelection::Recent(active_older_id),
+        TaskCardSelection::Recent(favorite_new_id),
+        TaskCardSelection::Recent(favorite_old_id),
+        TaskCardSelection::Recent(done_old_start_id),
+        TaskCardSelection::Recent(done_new_start_id),
+    ];
+    {
+        let _guard = super::guarded_fs::forbid_io();
+        let cold = buffer_to_text(&render_to_buffer(&mut app, 260, 120));
+        assert_eq!(
+            dashboard_card_selections_in_visual_order(&app, TaskDetailHitScope::Dashboard),
+            expected_dashboard
+        );
+        let warm = buffer_to_text(&render_to_buffer(&mut app, 260, 120));
+        assert_eq!(
+            dashboard_card_selections_in_visual_order(&app, TaskDetailHitScope::Dashboard),
+            expected_dashboard
+        );
+        assert_eq!(cold, warm);
+    }
+
+    app.open_core_tab(MainView::ArchivedTasks);
+    {
+        let _guard = super::guarded_fs::forbid_io();
+        let cold = buffer_to_text(&render_to_buffer(&mut app, 220, 80));
+        assert_eq!(
+            dashboard_card_selections_in_visual_order(&app, TaskDetailHitScope::ArchivedTasks),
+            vec![
+                TaskCardSelection::Recent(archived_new_start_id),
+                TaskCardSelection::Recent(archived_old_start_id),
+            ]
+        );
+        let warm = buffer_to_text(&render_to_buffer(&mut app, 220, 80));
+        assert_eq!(
+            dashboard_card_selections_in_visual_order(&app, TaskDetailHitScope::ArchivedTasks),
+            vec![
+                TaskCardSelection::Recent(archived_new_start_id),
+                TaskCardSelection::Recent(archived_old_start_id),
+            ]
+        );
+        assert_eq!(cold, warm);
+    }
 }
 
 #[test]
@@ -2123,6 +2933,7 @@ fn dashboard_queued_cards_render_fifo_above_active_and_done() {
         now - time::Duration::hours(5),
         now,
     );
+    set_dashboard_card_completion_time(&mut applied, now + time::Duration::minutes(2));
     let applied_id = applied.metadata.id;
 
     app.recent_tasks = vec![newer_queued, running, applied, older_queued];
@@ -2585,6 +3396,10 @@ fn archived_tasks_have_no_dashboard_card_cap_and_sort_newest_first() {
                 &mut run,
                 Some(base + time::Duration::minutes(index)),
                 base - time::Duration::hours(1),
+                base + time::Duration::minutes(25 - index),
+            );
+            set_dashboard_card_completion_time(
+                &mut run,
                 base + time::Duration::minutes(25 - index),
             );
             if index == 25 {
@@ -3449,6 +4264,7 @@ fn dashboard_favorites_sort_newest_first_and_leave_archive() {
         run.metadata.favorite = favorite;
         let at = base + time::Duration::minutes(minutes);
         set_dashboard_card_sort_times(&mut run, Some(at), at, at);
+        set_dashboard_card_completion_time(&mut run, at);
         run
     };
     let favorite_old = make_run("favorite old", true, 1);
@@ -6260,6 +7076,7 @@ fn dashboard_done_cards_render_below_unfinished_cards_with_heading() {
         created_at,
         now,
     );
+    set_dashboard_card_completion_time(&mut applied, now - time::Duration::minutes(3));
     let applied_id = applied.metadata.id;
     let mut patchless_completed = dashboard_recent_task(
         &root,
@@ -6272,6 +7089,7 @@ fn dashboard_done_cards_render_below_unfinished_cards_with_heading() {
         created_at,
         now,
     );
+    set_dashboard_card_completion_time(&mut patchless_completed, now - time::Duration::minutes(4));
     let patchless_completed_id = patchless_completed.metadata.id;
     let mut failed = dashboard_recent_task(&root, "delta failed", TaskStatus::Failed);
     set_dashboard_card_sort_times(
@@ -6842,6 +7660,7 @@ fn dashboard_git_section_orders_by_queue_position_not_task_start_time() {
         let mut run = dashboard_recent_task(&root, name, TaskStatus::Completed);
         let at = now - time::Duration::minutes(index as i64 * 10);
         set_dashboard_card_sort_times(&mut run, Some(at), at, at);
+        set_dashboard_card_completion_time(&mut run, at);
         ids.push(run.metadata.id);
         write_dashboard_final_patch(&run);
         items.push(write_task_delivery_queue_item(
@@ -6898,6 +7717,7 @@ fn dashboard_git_section_keeps_old_starred_and_extra_deliveries_outside_limit() 
         }
         let at = old + time::Duration::seconds(index);
         set_dashboard_card_sort_times(&mut run, Some(at), old, at);
+        set_dashboard_card_completion_time(&mut run, at);
         write_dashboard_final_patch(&run);
         git_ids.push(run.metadata.id);
         items.push(write_task_delivery_queue_item(
@@ -6916,6 +7736,7 @@ fn dashboard_git_section_keeps_old_starred_and_extra_deliveries_outside_limit() 
         );
         let at = now - time::Duration::minutes(index);
         set_dashboard_card_sort_times(&mut run, Some(at), at, at);
+        set_dashboard_card_completion_time(&mut run, at);
         done_ids.push(run.metadata.id);
         recent.push(run);
     }
@@ -7225,6 +8046,7 @@ fn dashboard_up_down_navigation_skips_done_heading_row() {
         created_at,
         now,
     );
+    set_dashboard_card_completion_time(&mut completed, now - time::Duration::minutes(2));
     let completed_id = completed.metadata.id;
     write_dashboard_final_patch(&completed);
     let mut patchless_completed = dashboard_recent_task(
@@ -7238,6 +8060,7 @@ fn dashboard_up_down_navigation_skips_done_heading_row() {
         created_at,
         now,
     );
+    set_dashboard_card_completion_time(&mut patchless_completed, now - time::Duration::minutes(3));
     let patchless_completed_id = patchless_completed.metadata.id;
     let mut applied = dashboard_recent_task(&root, "delta applied", TaskStatus::Completed);
     set_dashboard_card_sort_times(
@@ -7246,6 +8069,7 @@ fn dashboard_up_down_navigation_skips_done_heading_row() {
         created_at,
         now,
     );
+    set_dashboard_card_completion_time(&mut applied, now - time::Duration::minutes(4));
     let applied_id = applied.metadata.id;
     app.recent_tasks = vec![running, failed, completed, patchless_completed, applied];
     project_fixture_tasks(&mut app);
@@ -7308,6 +8132,7 @@ fn archived_tasks_do_not_use_dashboard_done_grouping() {
         old,
         old + time::Duration::minutes(1),
     );
+    set_dashboard_card_completion_time(&mut completed, old + time::Duration::minutes(1));
     let completed_id = completed.metadata.id;
     let mut committed = dashboard_recent_task(&root, "archive committed", TaskStatus::Completed);
     set_dashboard_card_sort_times(
@@ -7316,6 +8141,7 @@ fn archived_tasks_do_not_use_dashboard_done_grouping() {
         old,
         old + time::Duration::minutes(2),
     );
+    set_dashboard_card_completion_time(&mut committed, old + time::Duration::minutes(2));
     write_dashboard_final_patch(&committed);
     mark_recent_task_committed(&mut committed);
     committed.metadata.updated_at = old + time::Duration::minutes(2);
@@ -7707,12 +8533,9 @@ fn dashboard_arrow_keys_follow_row_major_grid() {
             run.metadata.id = *id;
             run.task_dir = task_root(&root, *id);
             let now = OffsetDateTime::now_utc();
-            set_dashboard_card_sort_times(
-                &mut run,
-                Some(now - time::Duration::minutes(index as i64)),
-                now - time::Duration::hours(1),
-                now,
-            );
+            let at = now - time::Duration::minutes(index as i64);
+            set_dashboard_card_sort_times(&mut run, Some(at), now - time::Duration::hours(1), now);
+            set_dashboard_card_completion_time(&mut run, at);
             run
         })
         .collect();
@@ -7785,12 +8608,9 @@ fn dashboard_up_down_navigation_uses_nearest_card_center_in_visual_row() {
             run.metadata.id = *id;
             run.task_dir = task_root(&root, *id);
             let now = OffsetDateTime::now_utc();
-            set_dashboard_card_sort_times(
-                &mut run,
-                Some(now - time::Duration::minutes(index as i64)),
-                now - time::Duration::hours(1),
-                now,
-            );
+            let at = now - time::Duration::minutes(index as i64);
+            set_dashboard_card_sort_times(&mut run, Some(at), now - time::Duration::hours(1), now);
+            set_dashboard_card_completion_time(&mut run, at);
             run
         })
         .collect();
@@ -71540,9 +72360,11 @@ fn dashboard_keyboard_copy_uses_retained_card_selection_after_arrow_moves_select
     let mut first =
         dashboard_recent_task(&root, "selectable dashboard card", TaskStatus::Completed);
     first.metadata.updated_at = now;
+    set_dashboard_card_completion_time(&mut first, now - time::Duration::minutes(2));
     let first_id = first.metadata.id;
     let mut second = dashboard_recent_task(&root, "other dashboard card", TaskStatus::Completed);
     second.metadata.updated_at = now - time::Duration::minutes(1);
+    set_dashboard_card_completion_time(&mut second, now - time::Duration::minutes(1));
     let second_id = second.metadata.id;
     let (mut app, app_tx, log_tx) = test_app_with_channels(root);
     app.set_side_panel_visible(false);
@@ -83217,11 +84039,15 @@ fn set_recent_task_status(run: &mut RecentTask, status: TaskStatus) {
 }
 
 fn mark_recent_task_committed(run: &mut RecentTask) {
+    mark_recent_task_committed_at(run, OffsetDateTime::UNIX_EPOCH);
+}
+
+fn mark_recent_task_committed_at(run: &mut RecentTask, committed_at: OffsetDateTime) {
     run.metadata.git_commit = Some(TaskGitCommit {
         sha: "0000000000000000000000000000000000000000".to_owned(),
         subject: Some(run.metadata.title.clone()),
         branch: None,
-        committed_at: OffsetDateTime::UNIX_EPOCH,
+        committed_at,
     });
     if let Ok(store) = ArtifactStore::open(&run.metadata.target, run.metadata.id) {
         store.replace_metadata(&run.metadata).unwrap();
@@ -83242,12 +84068,16 @@ fn mark_recent_task_pull_request(run: &mut RecentTask) {
 }
 
 fn mark_recent_task_pr_created(run: &mut RecentTask) {
+    mark_recent_task_pr_created_at(run, OffsetDateTime::UNIX_EPOCH);
+}
+
+fn mark_recent_task_pr_created_at(run: &mut RecentTask, created_at: OffsetDateTime) {
     run.metadata.pull_request = Some(TaskPullRequest {
         url: "https://github.com/example/repo/pull/42".to_owned(),
         number: 42,
         branch: "forgra/task-delivery".to_owned(),
         base_branch: Some("main".to_owned()),
-        created_at: OffsetDateTime::UNIX_EPOCH,
+        created_at,
     });
     if let Ok(store) = ArtifactStore::open(&run.metadata.target, run.metadata.id) {
         store.replace_metadata(&run.metadata).unwrap();
@@ -83827,6 +84657,94 @@ fn set_dashboard_card_sort_times(
     }
 }
 
+fn set_dashboard_card_completion_time(run: &mut RecentTask, completed_at: OffsetDateTime) {
+    for step in &mut run.metadata.steps {
+        step.completed_at = Some(completed_at);
+    }
+    for execution in &mut run.metadata.step_executions {
+        execution.completed_at = Some(completed_at);
+    }
+}
+
+fn completed_dashboard_session(
+    root: &Utf8Path,
+    title: &str,
+    started_at: OffsetDateTime,
+    completed_at: OffsetDateTime,
+) -> InteractiveSessionRecord {
+    let mut record = InteractiveSessionRecord::new(
+        InteractiveHarness::Codex,
+        title.to_owned(),
+        root.to_path_buf(),
+        None,
+        Vec::new(),
+        Vec::new(),
+        0,
+    );
+    record.status = InteractiveSessionStatus::Completed;
+    record.created_at = started_at;
+    record.started_at = started_at;
+    record.updated_at = completed_at;
+    record.completed_at = Some(completed_at);
+    record
+}
+
+fn dashboard_ask_conversation(
+    root: &Utf8Path,
+    task_id: uuid::Uuid,
+    status: InteractiveSessionStatus,
+    updated_at: OffsetDateTime,
+) -> InteractiveSessionRecord {
+    let mut record = InteractiveSessionRecord::new(
+        InteractiveHarness::Codex,
+        "Ask conversation".to_owned(),
+        root.to_path_buf(),
+        None,
+        Vec::new(),
+        Vec::new(),
+        0,
+    );
+    record.ask = Some(super::ask_chat::AskSession {
+        key: super::ask_chat::AskKey {
+            task: task_id,
+            sequence: 1,
+        },
+        settings: HarnessOptions::default(),
+        thread_id: None,
+        first_turn: 0,
+        launches: BTreeMap::new(),
+        notices: BTreeMap::new(),
+    });
+    record.status = status;
+    record.updated_at = updated_at;
+    if status.is_terminal() {
+        record.completed_at = Some(updated_at);
+    }
+    record
+}
+
+fn push_dashboard_ask_reply(
+    record: &mut InteractiveSessionRecord,
+    status: InteractiveSessionTurnStatus,
+    completed_at: OffsetDateTime,
+) {
+    record.push_running_turn(None, None);
+    let turn = record.turns.last_mut().unwrap();
+    turn.status = status;
+    turn.started_at = Some(completed_at);
+    turn.completed_at = Some(completed_at);
+    record.status = match status {
+        InteractiveSessionTurnStatus::Completed => InteractiveSessionStatus::Completed,
+        InteractiveSessionTurnStatus::Failed => InteractiveSessionStatus::Failed,
+        InteractiveSessionTurnStatus::Killed => InteractiveSessionStatus::Killed,
+        InteractiveSessionTurnStatus::Pending | InteractiveSessionTurnStatus::Running => {
+            InteractiveSessionStatus::Running
+        }
+    };
+    record.updated_at = completed_at;
+    record.completed_at = status.is_terminal().then_some(completed_at);
+}
+
 fn dashboard_card_ids_in_visual_order(app: &TuiApp, scope: TaskDetailHitScope) -> Vec<uuid::Uuid> {
     let mut cards = app
         .layout
@@ -83843,6 +84761,28 @@ fn dashboard_card_ids_in_visual_order(app: &TuiApp, scope: TaskDetailHitScope) -
         .collect::<Vec<_>>();
     cards.sort_by_key(|(y, x, _)| (*y, *x));
     cards.into_iter().map(|(_, _, id)| id).collect()
+}
+
+fn dashboard_card_selections_in_visual_order(
+    app: &TuiApp,
+    scope: TaskDetailHitScope,
+) -> Vec<TaskCardSelection> {
+    let mut cards = app
+        .layout
+        .main_content_hits
+        .iter()
+        .filter_map(|hit| match hit.kind {
+            MainContentHitKind::DashboardCard(selection) if hit.scope == scope => {
+                Some((hit.area.y, hit.area.x, selection))
+            }
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    cards.sort_by_key(|(y, x, _)| (*y, *x));
+    cards
+        .into_iter()
+        .map(|(_, _, selection)| selection)
+        .collect()
 }
 
 fn dashboard_card_recent_ids(cards: &[DashboardCard]) -> Vec<uuid::Uuid> {

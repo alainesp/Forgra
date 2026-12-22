@@ -312,6 +312,42 @@ impl<'a> DashboardRecentCardSnapshot<'a> {
     }
 }
 
+#[derive(Debug, Clone)]
+struct DashboardCardEntry {
+    sort_key: DashboardTaskSortKey,
+    done_sort_key: DashboardDoneSortKey,
+    card: DashboardCard,
+}
+
+impl DashboardCardEntry {
+    fn new(
+        sort_key: DashboardTaskSortKey,
+        finish_time: OffsetDateTime,
+        card: DashboardCard,
+    ) -> Self {
+        let done_sort_key = DashboardDoneSortKey::new(finish_time, sort_key);
+        Self {
+            sort_key,
+            done_sort_key,
+            card,
+        }
+    }
+
+    fn with_done_tie_key(
+        sort_key: DashboardTaskSortKey,
+        tie_key: DashboardTaskSortKey,
+        finish_time: OffsetDateTime,
+        card: DashboardCard,
+    ) -> Self {
+        let done_sort_key = DashboardDoneSortKey::new(finish_time, tie_key);
+        Self {
+            sort_key,
+            done_sort_key,
+            card,
+        }
+    }
+}
+
 impl DashboardAggregateMetadata {
     fn from_parts(parts: Vec<DashboardAggregateMetadataPart>) -> Self {
         Self {
@@ -1030,14 +1066,34 @@ impl TuiApp {
                 .updated_at
                 .unix_timestamp_nanos()
                 .hash(&mut hasher);
+            run.metadata
+                .created_at
+                .unix_timestamp_nanos()
+                .hash(&mut hasher);
             format!("{:?}", run.metadata.status).hash(&mut hasher);
             run.metadata.favorite.hash(&mut hasher);
             run.metadata.labels.hash(&mut hasher);
+            run.metadata
+                .git_commit
+                .as_ref()
+                .map(|commit| commit.committed_at.unix_timestamp_nanos())
+                .hash(&mut hasher);
+            run.metadata
+                .pull_request
+                .as_ref()
+                .map(|pull_request| pull_request.created_at.unix_timestamp_nanos())
+                .hash(&mut hasher);
             for step in &run.metadata.steps {
                 step.id.hash(&mut hasher);
                 format!("{:?}", step.status).hash(&mut hasher);
                 step.attempts.hash(&mut hasher);
                 step.pending_question.hash(&mut hasher);
+                step.started_at
+                    .map(|started_at| started_at.unix_timestamp_nanos())
+                    .hash(&mut hasher);
+                step.completed_at
+                    .map(|completed_at| completed_at.unix_timestamp_nanos())
+                    .hash(&mut hasher);
                 step.usage.tokens_read.hash(&mut hasher);
                 step.usage.tokens_written.hash(&mut hasher);
                 step.usage.context_window_compactions.hash(&mut hasher);
@@ -1071,11 +1127,32 @@ impl TuiApp {
             session.id.hash(&mut hasher);
             format!("{:?}", session.status).hash(&mut hasher);
             session.favorite.hash(&mut hasher);
+            session
+                .ask
+                .as_ref()
+                .map(|ask| (ask.key.task, ask.key.sequence))
+                .hash(&mut hasher);
+            session.created_at.unix_timestamp_nanos().hash(&mut hasher);
+            session.updated_at.unix_timestamp_nanos().hash(&mut hasher);
+            session.started_at.unix_timestamp_nanos().hash(&mut hasher);
+            session
+                .completed_at
+                .map(|completed_at| completed_at.unix_timestamp_nanos())
+                .hash(&mut hasher);
             session.turns.len().hash(&mut hasher);
-            for turn in session.turns.iter().filter(|turn| turn.status.is_running()) {
-                if let Some(snapshot) = self
-                    .live_acp_usage
-                    .snapshot(&interactive_turn_live_key(session.id, turn.index))
+            for turn in &session.turns {
+                turn.index.hash(&mut hasher);
+                format!("{:?}", turn.status).hash(&mut hasher);
+                turn.started_at
+                    .map(|started_at| started_at.unix_timestamp_nanos())
+                    .hash(&mut hasher);
+                turn.completed_at
+                    .map(|completed_at| completed_at.unix_timestamp_nanos())
+                    .hash(&mut hasher);
+                if turn.status.is_running()
+                    && let Some(snapshot) = self
+                        .live_acp_usage
+                        .snapshot(&interactive_turn_live_key(session.id, turn.index))
                 {
                     format!("{snapshot:?}").hash(&mut hasher);
                 }
@@ -1674,8 +1751,8 @@ impl TuiApp {
                 sort_dashboard_cards(self, &mut cards);
                 let mut queued_cards = cards
                     .iter_mut()
-                    .map(|(_, card)| card)
-                    .filter(|card| card.section == DashboardCardSection::Queued);
+                    .filter(|entry| entry.card.section == DashboardCardSection::Queued)
+                    .map(|entry| &mut entry.card);
                 queued_cards.next();
                 for card in queued_cards {
                     if let Some(task) = card.task_id.and_then(|id| indexes.recent(id))
@@ -1685,12 +1762,12 @@ impl TuiApp {
                             .insert(0, DashboardCardAction::MoveToFront(launch));
                     }
                 }
-                cards.into_iter().map(|(_, card)| card).collect()
+                cards.into_iter().map(|entry| entry.card).collect()
             }
             DashboardTaskFeed::Archived => {
                 let mut cards = recent_cards;
                 cards.extend(session_cards);
-                cards.into_iter().map(|(_, card)| card).collect()
+                cards.into_iter().map(|entry| entry.card).collect()
             }
         }
     }
@@ -1699,7 +1776,7 @@ impl TuiApp {
         &self,
         feed: DashboardTaskFeed,
         now: OffsetDateTime,
-    ) -> Vec<(DashboardTaskSortKey, DashboardCard)> {
+    ) -> Vec<DashboardCardEntry> {
         self.interactive_sessions
             .iter()
             .filter(|record| record.ask.is_none())
@@ -1712,8 +1789,11 @@ impl TuiApp {
                 }
             })
             .map(|record| {
-                (
-                    dashboard_interactive_session_sort_key(record),
+                let sort_key = dashboard_interactive_session_sort_key(record);
+                let finish_time = dashboard_interactive_session_finish_time(record);
+                DashboardCardEntry::new(
+                    sort_key,
+                    finish_time,
                     self.interactive_session_card(record, now),
                 )
             })
@@ -1792,7 +1872,7 @@ impl TuiApp {
         indexes: &DashboardTaskIndexes<'_>,
         now: OffsetDateTime,
         visible_user_question_owner: Option<TaskCardSelection>,
-    ) -> Vec<(DashboardTaskSortKey, DashboardCard)> {
+    ) -> Vec<DashboardCardEntry> {
         self.active_tasks
             .iter()
             .filter_map(|(task_key, active)| {
@@ -1808,8 +1888,10 @@ impl TuiApp {
                     active.phase == ActiveTaskPhase::Queued && recent.is_none();
                 let section = dashboard_active_card_section(active, recent, starting);
                 let retry = self.dashboard_rate_limit_metadata(active, recent);
-                Some((
-                    dashboard_active_task_sort_key(*task_key, recent),
+                let sort_key = dashboard_active_task_sort_key(*task_key, recent);
+                Some(DashboardCardEntry::new(
+                    sort_key,
+                    sort_key.updated_at,
                     DashboardCard {
                         selection: TaskCardSelection::Active(*task_key),
                         section,
@@ -1871,7 +1953,7 @@ impl TuiApp {
         indexes: &DashboardTaskIndexes<'_>,
         now: OffsetDateTime,
         visible_user_question_owner: Option<TaskCardSelection>,
-    ) -> Vec<(DashboardTaskSortKey, DashboardCard)> {
+    ) -> Vec<DashboardCardEntry> {
         let mut snapshots = self
             .recent_tasks
             .iter()
@@ -1883,20 +1965,42 @@ impl TuiApp {
             .filter(|snapshot| feed.visible(self, snapshot.basis, now))
             .collect::<Vec<_>>();
         snapshots.sort_by_key(|snapshot| std::cmp::Reverse(self.recent_card_sort_key(*snapshot)));
-        let mut remaining = feed.regular_card_cap();
-        snapshots
+        let entries = snapshots
             .into_iter()
-            .filter_map(|snapshot| {
+            .map(|snapshot| {
                 self.recent_task_card_for_feed(
                     feed,
                     snapshot,
                     now,
                     indexes,
                     visible_user_question_owner,
-                    &mut remaining,
                 )
             })
-            .collect()
+            .collect::<Vec<_>>();
+        let Some(cap) = feed.regular_card_cap() else {
+            return entries;
+        };
+        let mut selected = Vec::with_capacity(entries.len());
+        let mut done = Vec::new();
+        let mut active_count = 0_usize;
+        for entry in entries {
+            match entry.card.section {
+                DashboardCardSection::Active => {
+                    if active_count < cap {
+                        active_count += 1;
+                        selected.push(entry);
+                    }
+                }
+                DashboardCardSection::Done => done.push(entry),
+                DashboardCardSection::Queued
+                | DashboardCardSection::Git
+                | DashboardCardSection::Favorite => selected.push(entry),
+            }
+        }
+        done.sort_by_key(|entry| std::cmp::Reverse(entry.done_sort_key));
+        let remaining = cap.saturating_sub(active_count);
+        selected.extend(done.into_iter().take(remaining));
+        selected
     }
 
     fn recent_card_sort_key(
@@ -1918,8 +2022,7 @@ impl TuiApp {
         now: OffsetDateTime,
         indexes: &DashboardTaskIndexes<'_>,
         visible_user_question_owner: Option<TaskCardSelection>,
-        remaining: &mut Option<usize>,
-    ) -> Option<(DashboardTaskSortKey, DashboardCard)> {
+    ) -> DashboardCardEntry {
         let replying = self
             .ask_for_task(snapshot.display.metadata.id)
             .is_some_and(|r| r.status.is_running());
@@ -1962,13 +2065,6 @@ impl TuiApp {
             section,
             DashboardCardSection::Favorite | DashboardCardSection::Done
         );
-        if matches!(
-            section,
-            DashboardCardSection::Active | DashboardCardSection::Done
-        ) && let Some(slots) = remaining
-        {
-            *slots = slots.checked_sub(1)?;
-        }
         let hide_resume = feed.hides_resume(visible_user_question_owner, snapshot.action_selection);
         let mut actions = self.task_card_actions_for_feed(
             feed,
@@ -2013,46 +2109,57 @@ impl TuiApp {
         if !show_progress {
             aggregate_metadata.context = None;
         }
-        Some((
-            self.recent_card_sort_key(snapshot),
-            DashboardCard {
-                selection: TaskCardSelection::Recent(snapshot.parent.metadata.id),
-                section,
-                name: self.projected_task_display_name(snapshot.parent),
-                subtask_badge: dashboard_subtask_badge(snapshot.parent, snapshot.display),
-                status: if replying {
-                    "RUNNING".into()
-                } else if git_queue_index.is_some() {
-                    self.dashboard_status_text_for_task(snapshot.parent)
-                } else if let Some(active) = active {
-                    self.dashboard_active_status_text(active, Some(snapshot.display), starting)
-                } else {
-                    self.dashboard_status_text_for_task(snapshot.display)
-                },
-                status_color: Some(if replying || starting {
-                    self.palette.accent
-                } else if git_queue_index.is_some() {
-                    self.dashboard_status_color_for_task(snapshot.parent)
-                } else {
-                    self.dashboard_status_color_for_task(snapshot.display)
-                }),
-                labels: snapshot.display.metadata.labels.clone(),
-                queue_presentation: self.task_delivery_queue_presentation_for_run(snapshot.parent),
-                git_queue_index,
-                task_id: Some(snapshot.display.metadata.id),
-                action_selection: snapshot.action_selection,
-                queued_active_fallback: false,
-                aggregate_metadata,
-                waiting_for_user: active.is_some_and(|active| {
-                    dashboard_waiting_for_user(active, Some(snapshot.display))
-                }),
-                running: replying || snapshot.display.metadata.status == TaskStatus::Running,
-                done,
-                actions,
-                steps: self.dashboard_step_summaries_for_task(snapshot.display),
-                synthetic_step_state: None,
+        let finish_time = self.recent_card_finish_time(snapshot, indexes);
+        let card = DashboardCard {
+            selection: TaskCardSelection::Recent(snapshot.parent.metadata.id),
+            section,
+            name: self.projected_task_display_name(snapshot.parent),
+            subtask_badge: dashboard_subtask_badge(snapshot.parent, snapshot.display),
+            status: if replying {
+                "RUNNING".into()
+            } else if git_queue_index.is_some() {
+                self.dashboard_status_text_for_task(snapshot.parent)
+            } else if let Some(active) = active {
+                self.dashboard_active_status_text(active, Some(snapshot.display), starting)
+            } else {
+                self.dashboard_status_text_for_task(snapshot.display)
             },
-        ))
+            status_color: Some(if replying || starting {
+                self.palette.accent
+            } else if git_queue_index.is_some() {
+                self.dashboard_status_color_for_task(snapshot.parent)
+            } else {
+                self.dashboard_status_color_for_task(snapshot.display)
+            }),
+            labels: snapshot.display.metadata.labels.clone(),
+            queue_presentation: self.task_delivery_queue_presentation_for_run(snapshot.parent),
+            git_queue_index,
+            task_id: Some(snapshot.display.metadata.id),
+            action_selection: snapshot.action_selection,
+            queued_active_fallback: false,
+            aggregate_metadata,
+            waiting_for_user: active
+                .is_some_and(|active| dashboard_waiting_for_user(active, Some(snapshot.display))),
+            running: replying || snapshot.display.metadata.status == TaskStatus::Running,
+            done,
+            actions,
+            steps: self.dashboard_step_summaries_for_task(snapshot.display),
+            synthetic_step_state: None,
+        };
+        DashboardCardEntry::with_done_tie_key(
+            self.recent_card_sort_key(snapshot),
+            snapshot.sort_key(),
+            finish_time,
+            card,
+        )
+    }
+
+    fn recent_card_finish_time(
+        &self,
+        snapshot: DashboardRecentCardSnapshot<'_>,
+        indexes: &DashboardTaskIndexes<'_>,
+    ) -> OffsetDateTime {
+        dashboard_recent_card_finish_time(self, snapshot, indexes)
     }
 
     fn dashboard_task_for_card(&self, card: &DashboardCard) -> Option<&RecentTask> {
@@ -4382,6 +4489,25 @@ struct DashboardTaskSortKey {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+struct DashboardDoneSortKey {
+    finish_time: OffsetDateTime,
+    first_step_started_at: OffsetDateTime,
+    created_at: OffsetDateTime,
+    tie_breaker: DashboardTaskSortTieBreaker,
+}
+
+impl DashboardDoneSortKey {
+    fn new(finish_time: OffsetDateTime, tie_key: DashboardTaskSortKey) -> Self {
+        Self {
+            finish_time,
+            first_step_started_at: tie_key.first_step_started_at,
+            created_at: tie_key.created_at,
+            tie_breaker: tie_key.tie_breaker,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 enum DashboardTaskSortTieBreaker {
     Active(TaskKey),
     Recent(Uuid),
@@ -4449,23 +4575,100 @@ fn dashboard_interactive_session_sort_key(
     }
 }
 
-fn sort_dashboard_cards(app: &TuiApp, cards: &mut [(DashboardTaskSortKey, DashboardCard)]) {
-    cards.sort_by(|(left_key, left_card), (right_key, right_card)| {
-        left_card
+fn dashboard_workflow_delivery_finish_time(metadata: &TaskMetadata) -> Option<OffsetDateTime> {
+    metadata
+        .pull_request
+        .as_ref()
+        .map(|pull_request| pull_request.created_at)
+        .or_else(|| {
+            metadata
+                .git_commit
+                .as_ref()
+                .map(|commit| commit.committed_at)
+        })
+}
+
+fn dashboard_step_completion_time(metadata: &TaskMetadata) -> Option<OffsetDateTime> {
+    metadata
+        .steps
+        .iter()
+        .filter_map(|step| step.completed_at)
+        .max()
+}
+
+fn dashboard_workflow_completion_time(metadata: &TaskMetadata) -> Option<OffsetDateTime> {
+    dashboard_workflow_delivery_finish_time(metadata)
+        .or_else(|| dashboard_step_completion_time(metadata))
+}
+
+fn dashboard_ask_finish_time(
+    app: &TuiApp,
+    task_id: Uuid,
+    workflow_completion: Option<OffsetDateTime>,
+) -> Option<OffsetDateTime> {
+    let latest_reply = app
+        .asks_for_task(task_id)
+        .flat_map(|conversation| conversation.turns.iter())
+        .filter(|turn| turn.status.is_terminal())
+        .filter_map(|turn| turn.completed_at)
+        .max();
+    match (latest_reply, workflow_completion) {
+        (Some(reply), Some(workflow)) => Some(reply.max(workflow)),
+        (reply, workflow) => reply.or(workflow),
+    }
+}
+
+fn dashboard_interactive_session_finish_time(record: &InteractiveSessionRecord) -> OffsetDateTime {
+    record.completed_at.unwrap_or(record.updated_at)
+}
+
+fn dashboard_recent_card_finish_time(
+    app: &TuiApp,
+    snapshot: DashboardRecentCardSnapshot<'_>,
+    indexes: &DashboardTaskIndexes<'_>,
+) -> OffsetDateTime {
+    let parent = snapshot.parent;
+    if matches!(parent.metadata.kind, TaskKind::SubtaskGroup { .. }) {
+        if let Some(delivery) = dashboard_workflow_delivery_finish_time(&parent.metadata) {
+            return delivery;
+        }
+        let latest_child = parent.metadata.subtasks.as_ref().and_then(|subtasks| {
+            subtasks
+                .children
+                .iter()
+                .filter_map(|child| indexes.recent(child.task_id))
+                .filter_map(|child_run| dashboard_workflow_completion_time(&child_run.metadata))
+                .max()
+        });
+        return latest_child.unwrap_or(parent.metadata.updated_at);
+    }
+    let workflow_completion = dashboard_workflow_completion_time(&parent.metadata);
+    if app.asks_for_task(parent.metadata.id).next().is_some() {
+        return dashboard_ask_finish_time(app, parent.metadata.id, workflow_completion)
+            .unwrap_or(parent.metadata.updated_at);
+    }
+    workflow_completion.unwrap_or(parent.metadata.updated_at)
+}
+
+fn sort_dashboard_cards(app: &TuiApp, cards: &mut [DashboardCardEntry]) {
+    cards.sort_by(|left, right| {
+        left.card
             .section
-            .cmp(&right_card.section)
-            .then_with(|| match left_card.section {
+            .cmp(&right.card.section)
+            .then_with(|| match left.card.section {
                 DashboardCardSection::Queued => {
-                    dashboard_queued_sort_key(app, *left_key, left_card)
-                        .cmp(&dashboard_queued_sort_key(app, *right_key, right_card))
+                    dashboard_queued_sort_key(app, left.sort_key, &left.card)
+                        .cmp(&dashboard_queued_sort_key(app, right.sort_key, &right.card))
                 }
-                DashboardCardSection::Git => left_card
+                DashboardCardSection::Git => left
+                    .card
                     .git_queue_index
-                    .cmp(&right_card.git_queue_index)
-                    .then_with(|| right_key.cmp(left_key)),
-                DashboardCardSection::Active
-                | DashboardCardSection::Favorite
-                | DashboardCardSection::Done => right_key.cmp(left_key),
+                    .cmp(&right.card.git_queue_index)
+                    .then_with(|| right.sort_key.cmp(&left.sort_key)),
+                DashboardCardSection::Active | DashboardCardSection::Favorite => {
+                    right.sort_key.cmp(&left.sort_key)
+                }
+                DashboardCardSection::Done => right.done_sort_key.cmp(&left.done_sort_key),
             })
     });
 }

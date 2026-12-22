@@ -2913,7 +2913,7 @@ mod tests {
             .unwrap()
         };
         let history = encode("omitted early turn")
-            + &encode(&"diff line\n".repeat(40000))
+            + &encode(&"x".repeat(tasks::SAVED_TASK_REPLAY_SIZE_LIMIT as usize + 1))
             + &encode("recent answer")
             + "<!-- forgra:transcript-v3 {";
         fs::write(&transcript, history).unwrap();

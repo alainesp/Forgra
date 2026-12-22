@@ -1,3 +1,5 @@
+include = [{ path = "sccache.toml", optional = true }]
+
 [alias]
 test-all = "test-full"
 test-full = "nextest run --show-progress none --features full-test-suite --all-targets"

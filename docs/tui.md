@@ -153,6 +153,10 @@ In a chat or Markdown dialog, drag across part of a phrase to copy just that tex
 
 Relative links use the document directory, chat working directory or task target. Forgra checks local paths and task ownership only when you activate a link. A relative link from a completed task can open the **current checkout** copy when its original worktree has been released. The tab title identifies this copy. Unavailable targets and invalid anchors leave the original view open.
 
+In live chats and reopened transcripts, including Ask follow-ups, you can open HTML and Markdown reports under the owning workspace's `.forgra/reports/`. An explicit `.forgra/reports/` path starts at the workspace root even when the chat runs in a subdirectory or its task worktree has been released. Absolute paths work too. Wrap destinations containing spaces in angle brackets or encode spaces as `%20`.
+
+HTML reports open in the default browser, which handles further navigation. Markdown reports open in temporary read-only previews. Relative links start in the report's directory and can lead to another report or to a task's `task.json`, Plan `plan.md`, Plan or Implement `transcript.md`, or Review or Tests `output.json`. Execution files must belong to the recorded step directory. Direct chat links to task files, other internal files and paths escaping the workspace stay blocked.
+
 
 In chats, Ask continuations, live workflows, saved transcripts and semantic replay, each uninterrupted run of tools appears on one activity line. A `└` (`\` in ASCII mode) connects it to the assistant comment immediately above it. Prompts, answers, questions, approvals, warnings and notices break the connection. Accumulated counts appear in dark gray or white in high contrast. A custom `muted` color overrides both. Failure counts appear in bold in the error color.
 

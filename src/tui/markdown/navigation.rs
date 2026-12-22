@@ -94,7 +94,14 @@ fn body_link(
     })
 }
 
+enum Surface {
+    Chat,
+    Report(Utf8PathBuf),
+    Other,
+}
+
 struct Hit {
+    surface: Surface,
     id: u64,
     dest: String,
     anchor_row: Option<usize>,
@@ -118,6 +125,7 @@ impl TuiApp {
             };
             let (dest, anchor_row) = body_link(&body, area, scroll, x, y)?;
             return Some(Hit {
+                surface: Surface::Other,
                 id: self.active_tab_id()?,
                 dest,
                 anchor_row,
@@ -129,6 +137,7 @@ impl TuiApp {
                 self.codex_session_transcript_model_for_tab(hit.tab_id)?;
             let (dest, anchor_row) = body_link(&body, area, scroll, x, y)?;
             return Some(Hit {
+                surface: Surface::Chat,
                 id: hit.tab_id,
                 dest,
                 anchor_row,
@@ -147,6 +156,7 @@ impl TuiApp {
             .find(|h| h.area.contains((x, y).into()))
         {
             return Some(Hit {
+                surface: Surface::Other,
                 id: hit.tab,
                 dest: hit.link.destination.clone(),
                 anchor_row: hit.anchor_row,
@@ -170,13 +180,19 @@ impl TuiApp {
                     .links
                     .iter()
                     .find(|l| l.row == row + scroll && l.columns.contains(&col))?;
-                let task = self
+                let session = self
                     .interactive_sessions
                     .iter()
-                    .find(|r| r.transcript_path.as_ref() == Some(&f.path))
+                    .find(|r| r.transcript_path.as_ref() == Some(&f.path));
+                let task = session
                     .and_then(|r| r.ask.as_ref())
                     .map(|a| (a.key.task, "ask".to_owned()));
                 Some(Hit {
+                    surface: if session.is_some() {
+                        Surface::Chat
+                    } else {
+                        Surface::Other
+                    },
                     id,
                     dest: link.link.destination.clone(),
                     anchor_row: link.anchor_row,
@@ -186,6 +202,13 @@ impl TuiApp {
             MainTabKind::File(f) if f.view_mode == FileViewMode::Preview => {
                 let doc = &f.markdown_preview_cache.as_ref()?.preview;
                 Some(Hit {
+                    surface: if f.path.starts_with(self.state_dir.join(".forgra/reports"))
+                        && is_markdown_path(&f.path)
+                    {
+                        Surface::Report(f.path.clone())
+                    } else {
+                        Surface::Other
+                    },
                     id,
                     dest: doc.link_at(f.scroll + row, col)?,
                     anchor_row: None,
@@ -199,6 +222,7 @@ impl TuiApp {
                 let doc = &t.markdown_preview_cache.as_ref()?.preview;
                 let dest = doc.link_at(t.scroll + row, col)?;
                 Some(Hit {
+                    surface: Surface::Other,
                     id,
                     anchor_row: doc.anchor_row(0, &dest),
                     dest,
@@ -210,18 +234,27 @@ impl TuiApp {
     }
 
     pub(in crate::tui) fn activate_document_link(&mut self, x: u16, y: u16) -> bool {
+        self.activate_document_link_with(x, y, launch)
+    }
+
+    pub(in crate::tui) fn activate_document_link_with(
+        &mut self,
+        x: u16,
+        y: u16,
+        open: fn(&str) -> Result<()>,
+    ) -> bool {
         let Some(hit) = self.document_hit(x, y) else {
             return false;
         };
-        if let Err(e) = self.follow_link(hit) {
+        if let Err(e) = self.follow_link(hit, open) {
             self.error_message = Some(format!("Cannot open link: {e:#}"));
         }
         true
     }
 
-    fn follow_link(&mut self, hit: Hit) -> Result<()> {
+    fn follow_link(&mut self, hit: Hit, open: fn(&str) -> Result<()>) -> Result<()> {
         if external(&hit.dest, |url| {
-            launch_background(url, self.runtime_tx.clone(), launch)
+            launch_background(url, self.runtime_tx.clone(), open)
         })? {
             return Ok(());
         }
@@ -253,6 +286,18 @@ impl TuiApp {
             return Ok(());
         }
         let (raw, line) = split_line(&decoded);
+        if let Some(path) = self.report_destination(&hit.surface, Utf8Path::new(raw))? {
+            if is_html(&path) {
+                let mut url = url::Url::from_file_path(&path)
+                    .map_err(|_| anyhow::anyhow!("Invalid local report path: {path}"))?;
+                if !anchor.is_empty() {
+                    url.set_fragment(Some(&anchor));
+                }
+                return launch_background(url.as_str(), self.runtime_tx.clone(), open);
+            }
+            let file = read_only_file_tab(&self.base_dir, path, 0, 0);
+            return self.open_link_tab(hit.id, file, line, &anchor);
+        }
         let mut root = self.git_base_dir().to_owned();
         let mut cwd = self.base_dir.clone();
         let mut current = false;
@@ -353,19 +398,115 @@ impl TuiApp {
                 "Task worktree changed"
             );
         }
+        if current {
+            file.title.push_str(" (current checkout)");
+        }
+        file.link_task = hit.task.map(|(id, step)| (id, step, relative.to_owned()));
+        self.open_link_tab(hit.id, file, line, &anchor)
+    }
+
+    fn report_destination(
+        &self,
+        surface: &Surface,
+        path: &Utf8Path,
+    ) -> Result<Option<Utf8PathBuf>> {
+        let workspace = &self.state_dir;
+        let path = path.strip_prefix(".").unwrap_or(path);
+        let reports = workspace.join(".forgra/reports");
+        let candidate = match surface {
+            Surface::Other => return Ok(None),
+            _ if path.starts_with(".forgra/reports") => workspace.join(path),
+            Surface::Chat if path.is_absolute() => path.to_owned(),
+            Surface::Chat => return Ok(None),
+            Surface::Report(document) if path.as_str().is_empty() => document.clone(),
+            Surface::Report(document) => document.parent().unwrap().join(path),
+        };
+        let Ok(relative) = candidate.strip_prefix(workspace) else {
+            return Ok(None);
+        };
+        let mut normalized = workspace.clone();
+        for component in relative.components() {
+            match component {
+                camino::Utf8Component::ParentDir => {
+                    ensure!(normalized != *workspace, "Link escapes workspace");
+                    normalized.pop();
+                }
+                camino::Utf8Component::CurDir => {}
+                _ => normalized.push(component.as_str()),
+            }
+        }
+        let task = normalized
+            .strip_prefix(workspace.join(".forgra/tasks"))
+            .ok();
+        if let Ok(name) = normalized.strip_prefix(&reports) {
+            ensure!(
+                (is_markdown_path(name) || is_html(name))
+                    && !name
+                        .components()
+                        .any(|c| c.as_str().eq_ignore_ascii_case(".forgra")),
+                "Expected an HTML or Markdown report"
+            );
+        } else if task.is_none() || !matches!(surface, Surface::Report(_)) {
+            return Ok(None);
+        }
+        let roots = ContainmentRoots::from_existing_dirs([(workspace.as_path(), "workspace")])?;
+        let checked = |file: &Utf8Path| -> Result<()> {
+            let resolved = roots.resolve_existing_file(workspace, file, "workspace link")?;
+            ensure!(resolved == file, "Redirected workspace link: {file}");
+            Ok(())
+        };
+        if let Surface::Report(document) = surface {
+            checked(document)?;
+        }
+        checked(&normalized)?;
+        if let Some(task) = task {
+            let parts = task.iter().collect::<Vec<_>>();
+            let Some((id, tail)) = parts.split_first() else {
+                bail!("Missing task ID")
+            };
+            let uuid = Uuid::parse_str(id)?;
+            ensure!(uuid.to_string() == *id, "Invalid task ID");
+            checked(&crate::artifacts::task_root(workspace, uuid).join("task.json"))?;
+            let metadata = ArtifactStore::open(workspace, uuid)?.read_metadata()?;
+            let allowed = match tail {
+                ["task.json"] => true,
+                [dir, file] => metadata.step_executions.iter().any(|record| {
+                    record.execution_dir == *dir
+                        && metadata.step(&record.step_id).is_some()
+                        && matches!(
+                            (crate::artifacts::configuration_id(&record.step_id), *file),
+                            ("plan", "plan.md" | "transcript.md")
+                                | ("implement", "transcript.md")
+                                | ("review" | "tests", "output.json")
+                        )
+                }),
+                _ => false,
+            };
+            ensure!(allowed, "Unsupported task file or execution: {task}");
+        }
+        Ok(Some(normalized))
+    }
+
+    fn open_link_tab(
+        &mut self,
+        origin: u64,
+        mut file: FileTab,
+        line: Option<usize>,
+        anchor: &str,
+    ) -> Result<()> {
         let Some(lines) = file.content.lines() else {
             bail!("File is unavailable or not text")
         };
         let target = if anchor.is_empty() {
             line
         } else {
-            super::reference::source_line(&anchor).and_then(|n| n.parse().ok())
+            super::reference::source_line(anchor).and_then(|n| n.parse().ok())
         };
         if let Some(n) = target {
             ensure!(n > 0 && n <= lines.len(), "Invalid source line");
             file.view_mode = FileViewMode::Source;
             let width = self
-                .markdown_preview_options_for_tab(hit.id)
+                .markdown_preview_options_for_tab(origin)
                 .max_width
                 .unwrap_or(80)
                 .min(u16::MAX as usize) as u16;
@@ -374,29 +515,30 @@ impl TuiApp {
         } else if !anchor.is_empty() {
             ensure!(is_markdown_path(&file.path), "Expected Markdown heading");
             if matches!(file.content, FileContent::Large(_)) {
-                file.layout.target = Some(FileTarget::Heading(anchor.into_owned()));
+                file.layout.target = Some(FileTarget::Heading(anchor.to_owned()));
             } else {
                 let preview = markdown_preview_text_with_source_map(
                     lines,
                     self.palette,
-                    self.markdown_preview_options_for_tab(hit.id),
+                    self.markdown_preview_options_for_tab(origin),
                 );
                 file.scroll = preview
-                    .heading_row(&anchor)
+                    .heading_row(anchor)
                     .ok_or_else(|| anyhow::anyhow!("Heading unavailable"))?;
             }
             file.view_mode = FileViewMode::Preview;
         }
-        if current {
-            file.title.push_str(" (current checkout)");
-        }
-        file.link_task = hit.task.map(|(id, step)| (id, step, relative.to_owned()));
-        file.link_origin = Some(hit.id);
-        self.activate_tab_by_id(hit.id);
+        file.link_origin = Some(origin);
+        self.activate_tab_by_id(origin);
         self.push_tab(MainTabKind::File(file));
         self.focus_pane = FocusPane::Main;
         Ok(())
     }
+}
+
+fn is_html(path: &Utf8Path) -> bool {
+    path.extension()
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("html"))
 }
 
 fn split_line(path: &str) -> (&str, Option<usize>) {

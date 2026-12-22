@@ -2789,3 +2789,216 @@ fn markdown_reopened_transcript_links_and_heading_scroll() {
     assert_eq!(app.active_tab_id(), id);
     assert!(render_to_text(&mut app, 100, 20).contains("Details"));
 }
+
+fn click_report_link(app: &mut TuiApp, label: &str) -> Option<String> {
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    app.runtime_tx = Some(tx);
+    {
+        let _guard = super::super::guarded_fs::forbid_io();
+        render_to_buffer(app, 92, 32);
+    }
+    app.runtime_tx = None;
+    while let Some(message) = rx.blocking_recv() {
+        app.handle_tui_message(message);
+    }
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    app.runtime_tx = Some(tx);
+    let (x, y) = {
+        let _guard = super::super::guarded_fs::forbid_io();
+        let buffer = render_to_buffer(app, 92, 32);
+        text_position(&buffer, label)
+            .unwrap_or_else(|| panic!("{label}: {}", buffer_to_text(&buffer)))
+    };
+    assert!(app.activate_document_link_with(x, y, |url| anyhow::bail!("fake browser {url}")));
+    app.runtime_tx = None;
+    match rx.blocking_recv() {
+        Some(TuiMessage::LinkError(message)) => Some(message),
+        _ => None,
+    }
+}
+
+#[test]
+fn markdown_workspace_reports_live_ask_and_reopened_chat() {
+    let (_temp, base) = temp_root();
+    let root = base.join("Workspace with spaces");
+    let cwd = root.join("nested");
+    let reports = root.join(".forgra/reports");
+    fs::create_dir_all(&cwd).unwrap();
+    fs::create_dir_all(&reports).unwrap();
+    let mut app = test_app(root.clone());
+    clear_startup_tab(&mut app);
+    app.set_side_panel_visible(false);
+    let (task, _) = write_completed_ask_task(&root, "ask", "question", "answer");
+    let mut source = format!("[direct](.forgra/tasks/{task}/task.json)\n\n");
+    for name in ["plan-review-aed5857b", "plan-quality-aed5857b"] {
+        for ext in ["html", "md"] {
+            let file = reports.join(format!("{name}.{ext}"));
+            fs::write(&file, "[comparison](plan-quality-aed5857b.md)").unwrap();
+            source.push_str(&format!(
+                "[Open the interactive report](<{}>)\n\n",
+                file.as_str().replace('\\', "/")
+            ));
+        }
+    }
+    source.push_str(
+        "[Open the report with a long label that wraps onto the next line when the chat is narrow relative](.forgra/reports/plan%2Dreview-aed5857b.md)\n\n[blocked](.forgra/tui.json)",
+    );
+    let event = TranscriptEvent::agent(source);
+    let mut session = codex_session_stub("Chat");
+    session.cwd = cwd.clone();
+    session.semantic_transcript = vec![event.clone()];
+    session.semantic_transcript_version = 1;
+    push_chat_fold_session(&mut app, session);
+    for reopened in [false, true] {
+        if reopened {
+            let path = root.join("transcript.md");
+            fs::write(&path, encoded_transcript(&event)).unwrap();
+            let record = InteractiveSessionRecord::new(
+                InteractiveHarness::Codex,
+                "Chat".into(),
+                cwd.clone(),
+                Some(path.clone()),
+                vec![],
+                vec![],
+                1,
+            );
+            app.interactive_sessions.push(record);
+            app.open_file_tab(path);
+        }
+        let origin = app.active_tab_id();
+        let saved = capture_tui_state(&app).tabs.len();
+        for name in ["plan-review-aed5857b", "plan-quality-aed5857b"] {
+            let html = format!("{name}.html");
+            let message = click_report_link(&mut app, &html).unwrap();
+            assert!(
+                message.contains("file:///")
+                    && message.contains("Workspace%20with%20spaces")
+                    && message.ends_with(&html),
+                "{message}"
+            );
+            assert_eq!(app.active_tab_id(), origin);
+            let md = format!("{name}.md");
+            click_report_link(&mut app, &md);
+            let Some(MainTabKind::File(file)) = active_tab_kind(&app) else {
+                panic!("{:?}", app.error_message)
+            };
+            assert_eq!(file.path, reports.join(md), "{:?}", app.error_message);
+            assert_eq!(file.view_mode, FileViewMode::Preview);
+            let report = app.active_tab_id();
+            click_report_link(&mut app, "comparison");
+            assert_ne!(app.active_tab_id(), report);
+            assert_eq!(capture_tui_state(&app).tabs.len(), saved);
+            app.close_active_tab();
+            assert_eq!(app.active_tab_id(), report);
+            app.close_active_tab();
+            assert_eq!(app.active_tab_id(), origin);
+        }
+        click_report_link(&mut app, "direct");
+        assert_eq!(app.active_tab_id(), origin);
+        assert!(app.error_message.take().is_some());
+        if !reopened {
+            let MainTabKind::CodexSession(chat) =
+                &mut app.tab_mut_by_id(origin.unwrap()).unwrap().kind
+            else {
+                panic!()
+            };
+            chat.ask = Some(super::super::ask_chat::AskKey { task, sequence: 1 });
+        }
+        click_report_link(&mut app, "relative");
+        assert_ne!(app.active_tab_id(), origin, "{:?}", app.error_message);
+        app.close_active_tab();
+        click_report_link(&mut app, "blocked");
+        assert_eq!(app.active_tab_id(), origin);
+        assert!(app.error_message.take().is_some());
+    }
+}
+
+#[test]
+fn markdown_workspace_report_task_permissions() {
+    let (_temp, root) = temp_root();
+    let mut app = test_app(root.clone());
+    app.set_side_panel_visible(false);
+    let (id, dir) = write_completed_markdown_result_task(
+        &root,
+        "plan_implement_review",
+        "plan",
+        "question",
+        "answer",
+    );
+    let store = ArtifactStore::open(&root, id).unwrap();
+    let mut meta = store.read_metadata().unwrap();
+    for name in ["implement", "review", "tests"] {
+        let mut step = meta.steps[0].clone();
+        step.id = name.into();
+        meta.steps.push(step);
+    }
+    record_test_step_executions(&mut meta);
+    store.replace_metadata(&meta).unwrap();
+    let reports = root.join(".forgra/reports");
+    fs::create_dir_all(&reports).unwrap();
+    let report = reports.join("summary.md");
+    let mut source = String::new();
+    let allowed = [
+        "task.json",
+        "01-plan/plan.md",
+        "01-plan/transcript.md",
+        "02-implement/transcript.md",
+        "03-review/output.json",
+        "04-tests/output.json",
+    ];
+    let denied = [
+        "02-implement/plan.md",
+        "01-plan/output.json",
+        "99-plan/plan.md",
+        "03-review/secret.md",
+    ];
+    for (idx, name) in allowed.iter().chain(&denied).enumerate() {
+        let path = dir.join(name);
+        if *name != "task.json" {
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            let content = if name.ends_with("transcript.md") {
+                encoded_transcript(&TranscriptEvent::agent("sample"))
+            } else {
+                "{}".to_owned()
+            };
+            fs::write(path, content).unwrap();
+        }
+        source.push_str(&format!("[item{idx}](../tasks/{id}/{name})\n\n"));
+    }
+    let (_foreign, other) = temp_root();
+    let outside = other.join(".forgra/reports/other.md");
+    fs::create_dir_all(outside.parent().unwrap()).unwrap();
+    fs::write(&outside, "other").unwrap();
+    create_file_symlink_if_supported(&outside, &reports.join("escape.md"));
+    source.push_str(&format!(
+        "[escape](escape.md) [foreign](<{outside}>) [internal](../tui.json)"
+    ));
+    fs::write(&report, source).unwrap();
+    app.open_file_tab(report);
+    let origin = app.active_tab_id();
+    for (idx, name) in allowed.iter().enumerate() {
+        click_report_link(&mut app, &format!("item{idx}"));
+        let Some(MainTabKind::File(file)) = active_tab_kind(&app) else {
+            panic!()
+        };
+        assert_eq!(file.path, dir.join(name), "{:?}", app.error_message);
+        assert_eq!(file.link_origin, origin);
+        assert_eq!(
+            file.transcript_max_scroll.is_some(),
+            name.ends_with("transcript.md")
+        );
+        app.close_active_tab();
+        assert_eq!(app.active_tab_id(), origin);
+    }
+    for label in [
+        "item6", "item7", "item8", "item9", "escape", "foreign", "internal",
+    ] {
+        click_report_link(&mut app, label);
+        assert_eq!(app.active_tab_id(), origin, "{label}");
+        assert!(app.error_message.take().is_some());
+    }
+    fs::write(store.metadata_path(), "{}").unwrap();
+    click_report_link(&mut app, "item0");
+    assert_eq!(app.active_tab_id(), origin);
+    assert!(app.error_message.is_some());
+}

@@ -57,6 +57,7 @@ pub(super) struct Notifications {
     since: Option<Instant>,
     details: Option<usize>,
     hits: Option<(Rect, Rect)>,
+    details_back: Option<Rect>,
 }
 
 fn identities(catalog: &HarnessCatalog, kind: HarnessKind) -> Models {
@@ -209,6 +210,7 @@ impl Notifications {
 
     pub(super) fn pause(&mut self, now: Instant) {
         self.hits = None;
+        self.details_back = None;
         if let Some(start) = self.since.take() {
             self.remaining = self
                 .remaining
@@ -240,10 +242,15 @@ impl Notifications {
             return false;
         }
         match code {
-            KeyCode::Char('n') => self.details = Some(0),
+            KeyCode::Char('n') => {
+                self.details = Some(0);
+                self.hits = None;
+                self.details_back = None;
+            }
             KeyCode::Char('x') => {
                 self.current = None;
                 self.hits = None;
+                self.details_back = None;
                 self.since = None;
             }
             _ => return false,
@@ -260,7 +267,11 @@ impl Notifications {
             return false;
         };
         match code {
-            KeyCode::Esc => self.details = None,
+            KeyCode::Esc => {
+                self.details = None;
+                self.hits = None;
+                self.details_back = None;
+            }
             KeyCode::Down => *scroll = scroll.saturating_add(1),
             KeyCode::Up => *scroll = scroll.saturating_sub(1),
             KeyCode::PageDown => *scroll = scroll.saturating_add(8),
@@ -274,11 +285,24 @@ impl Notifications {
 
     pub(super) fn mouse(&mut self, event: MouseEvent) -> bool {
         if self.details.is_some() {
-            match event.kind {
-                MouseEventKind::ScrollUp => self.dialog_key(KeyCode::Up),
-                MouseEventKind::ScrollDown => self.dialog_key(KeyCode::Down),
-                _ => true,
+            if event.kind == MouseEventKind::Down(MouseButton::Left)
+                && self
+                    .details_back
+                    .is_some_and(|back| point_in_rect(event.column, event.row, back))
+            {
+                self.dialog_key(KeyCode::Esc);
+            } else {
+                match event.kind {
+                    MouseEventKind::ScrollUp => {
+                        self.dialog_key(KeyCode::Up);
+                    }
+                    MouseEventKind::ScrollDown => {
+                        self.dialog_key(KeyCode::Down);
+                    }
+                    _ => {}
+                }
             }
+            true
         } else if let Some((details, close)) = self.hits
             && event.kind == MouseEventKind::Down(MouseButton::Left)
         {
@@ -542,19 +566,30 @@ impl TuiApp {
         }
         let n = &mut self.notifications;
         let notice = n.current.as_ref().unwrap();
-        let mut title = notice.title();
-        if title.len() + 2 > usize::from(area.width) {
-            title = format!(
-                "{} {}",
-                notice.provider.display_name(),
-                match notice.change {
-                    Change::Models { .. } => "models",
-                    Change::Quota(_) => "refill",
+        let width = usize::from(area.width);
+        let mut title = match notice.change {
+            Change::Models { .. } => [
+                format!("Notice - {}", notice.title()),
+                format!("Notice - {} models", notice.provider.display_name()),
+                format!("Notice - {}", notice.provider.display_name()),
+                "Notice".to_owned(),
+            ]
+            .into_iter()
+            .find(|title| display_width(title) + 2 <= width)
+            .unwrap_or_else(|| "Notice".to_owned()),
+            Change::Quota(_) => {
+                let mut title = notice.title();
+                if display_width(&title) + 2 > width {
+                    title = format!("{} refill", notice.provider.display_name());
                 }
-            );
-        }
+                title
+            }
+        };
         if !n.state.pending.is_empty() {
-            title.push_str(&format!(" - {} waiting", n.state.pending.len()));
+            let waiting = format!(" - {} waiting", n.state.pending.len());
+            if display_width(&title) + display_width(&waiting) + 2 <= width {
+                title.push_str(&waiting);
+            }
         }
         let lines = notice.lines(self.palette, Some(usize::from(area.width - 2)));
         let height = 2 + lines.len() as u16;
@@ -591,33 +626,106 @@ impl TuiApp {
     }
 
     pub(super) fn render_notice_details(&mut self, frame: &mut Frame<'_>) -> bool {
+        self.notifications.details_back = None;
         let n = &mut self.notifications;
         let (Some(scroll), Some(notice)) = (&mut n.details, &n.current) else {
             return false;
         };
+        const PADDING: u16 = 1;
+        const BACK_FULL: &str = "[Esc Back]";
+        const BACK_COMPACT: &str = "[Esc]";
         let root = frame.area();
-        let width = root.width.min(90);
-        let height = root.height.min(24);
+        let title = notice.title();
+        let body_lines = notice.lines(self.palette, None);
+        let body_width = body_lines
+            .iter()
+            .map(|line| {
+                line.spans
+                    .iter()
+                    .map(|span| display_width(span.content.as_ref()))
+                    .sum::<usize>()
+            })
+            .max()
+            .unwrap_or(0);
+        let title_width = display_width(&title);
+        let body_outer_width = body_width
+            .saturating_add(usize::from(PADDING) * 2)
+            .saturating_add(2);
+        let header_width = title_width
+            .saturating_add(1)
+            .saturating_add(display_width(BACK_FULL))
+            .saturating_add(2);
+        let width = body_outer_width
+            .max(header_width)
+            .min(usize::from(root.width))
+            .min(usize::from(u16::MAX)) as u16;
+        let padding = if usize::from(width) >= body_outer_width {
+            PADDING
+        } else {
+            0
+        };
+        let inner_width = width.saturating_sub(2);
+        let content_width = inner_width.saturating_sub(padding.saturating_mul(2));
+        let rows: Vec<_> = body_lines
+            .iter()
+            .flat_map(|line| soft_wrap_line(line, content_width))
+            .collect();
+        let height = u16::try_from(rows.len().saturating_add(2))
+            .unwrap_or(u16::MAX)
+            .min(root.height);
         let rect = Rect::new(
             root.x + (root.width - width) / 2,
             root.y + (root.height - height) / 2,
             width,
             height,
         );
-        let rows: Vec<_> = notice
-            .lines(self.palette, None)
-            .iter()
-            .flat_map(|line| soft_wrap_line(line, width.saturating_sub(2).max(1)))
-            .collect();
-        *scroll = (*scroll).min(rows.len().saturating_sub(height.saturating_sub(2) as usize));
+        let body_height = height.saturating_sub(2);
+        *scroll = (*scroll).min(rows.len().saturating_sub(usize::from(body_height)));
+        let inner = usize::from(inner_width);
+        let back = if title_width + 1 + display_width(BACK_FULL) <= inner {
+            Some(BACK_FULL)
+        } else if title_width + 1 + display_width(BACK_COMPACT) <= inner {
+            Some(BACK_COMPACT)
+        } else {
+            None
+        };
+        let visible_title = if back.is_some() {
+            title
+        } else {
+            truncate_display_width(&title, inner)
+        };
+        let mut block = panel_block(visible_title, self.palette);
+        let mut back_hit = None;
+        if let Some(label) = back {
+            let label_width = display_width(label) as u16;
+            back_hit = Some(Rect::new(
+                rect.x + rect.width - 1 - label_width,
+                rect.y,
+                label_width,
+                1,
+            ));
+            block = block.title_top(
+                Line::from(Span::styled(
+                    label,
+                    Style::default().fg(self.palette.accent),
+                ))
+                .right_aligned(),
+            );
+        }
         frame.render_widget(Clear, rect);
-        frame.render_widget(
-            Paragraph::new(rows.into_iter().skip(*scroll).collect::<Vec<_>>()).block(panel_block(
-                format!("Esc Back - {}", notice.title()),
-                self.palette,
-            )),
-            rect,
-        );
+        frame.render_widget(block, rect);
+        let body_area = Rect::new(rect.x + 1 + padding, rect.y + 1, content_width, body_height);
+        if !body_area.is_empty() {
+            let visible_rows = rows
+                .into_iter()
+                .skip(*scroll)
+                .take(usize::from(body_area.height))
+                .collect::<Vec<_>>();
+            frame.render_widget(Paragraph::new(visible_rows), body_area);
+        }
+        if rect.height > 0 {
+            n.details_back = back_hit;
+        }
         true
     }
 }
@@ -638,8 +746,687 @@ mod dashboard_notifications {
         temp_git_root, test_app,
     };
     use HarnessKind::{Antigravity, Codex, OpenCode};
+    use ratatui::backend::TestBackend;
+    use ratatui::buffer::Buffer;
     fn ids(values: &[&str]) -> Models {
         values.iter().map(|s| s.to_string()).collect()
+    }
+
+    const SAMPLE_AT: i64 = 1_797_931_800;
+
+    fn notification_app(
+        provider: HarnessKind,
+        change: Change,
+        at: i64,
+    ) -> (tempfile::TempDir, TuiApp) {
+        let (temp, root) = temp_git_root();
+        let mut app = test_app(root);
+        clear_startup_tab(&mut app);
+        app.side_panel_visible = false;
+        app.open_core_tab(MainView::Dashboard);
+        app.focus_pane = FocusPane::Main;
+        app.notifications.state.pending.push(Notice {
+            provider,
+            at,
+            change,
+        });
+        (temp, app)
+    }
+
+    fn details_app(provider: HarnessKind, change: Change, at: i64) -> (tempfile::TempDir, TuiApp) {
+        let (temp, mut app) = notification_app(provider, change, at);
+        let notice = app.notifications.state.pending.remove(0);
+        app.notifications.current = Some(notice);
+        app.notifications.details = Some(0);
+        (temp, app)
+    }
+
+    fn render_full_buffer(app: &mut TuiApp, width: u16, height: u16) -> Buffer {
+        let backend = TestBackend::new(width, height);
+        let mut terminal = ratatui::Terminal::new(backend).unwrap();
+        terminal.draw(|frame| app.render(frame)).unwrap();
+        terminal.backend().buffer().clone()
+    }
+
+    fn render_details_buffer(app: &mut TuiApp, width: u16, height: u16) -> Buffer {
+        let backend = TestBackend::new(width, height);
+        let mut terminal = ratatui::Terminal::new(backend).unwrap();
+        terminal
+            .draw(|frame| {
+                app.render_notice_details(frame);
+            })
+            .unwrap();
+        terminal.backend().buffer().clone()
+    }
+
+    fn render_banner_buffer(app: &mut TuiApp, width: u16, height: u16) -> Buffer {
+        let backend = TestBackend::new(width, height);
+        let mut terminal = ratatui::Terminal::new(backend).unwrap();
+        terminal
+            .draw(|frame| {
+                let area = frame.area();
+                app.render_notice(frame, area);
+            })
+            .unwrap();
+        terminal.backend().buffer().clone()
+    }
+
+    fn buffer_rows(buffer: &Buffer) -> Vec<String> {
+        (0..buffer.area.height)
+            .map(|y| {
+                (0..buffer.area.width)
+                    .map(|x| buffer[(x, y)].symbol())
+                    .collect::<String>()
+            })
+            .collect()
+    }
+
+    fn dialog_rect(buffer: &Buffer) -> Rect {
+        let mut left = None;
+        let mut right = None;
+        let mut top = None;
+        let mut bottom = None;
+        for y in 0..buffer.area.height {
+            for x in 0..buffer.area.width {
+                match buffer[(x, y)].symbol() {
+                    "┌" => {
+                        left = Some(x);
+                        top = Some(y);
+                    }
+                    "┐" => right = Some(x),
+                    "└" => bottom = Some(y),
+                    _ => {}
+                }
+            }
+        }
+        Rect::new(
+            left.expect("dialog left border"),
+            top.expect("dialog top border"),
+            right.expect("dialog right border") - left.unwrap() + 1,
+            bottom.expect("dialog bottom border") - top.unwrap() + 1,
+        )
+    }
+
+    fn dialog_rows(buffer: &Buffer, rect: Rect) -> Vec<String> {
+        (rect.y..rect.bottom())
+            .map(|y| {
+                (rect.x..rect.right())
+                    .map(|x| buffer[(x, y)].symbol())
+                    .collect::<String>()
+            })
+            .collect()
+    }
+
+    fn mouse(kind: MouseEventKind, column: u16, row: u16) -> MouseEvent {
+        MouseEvent {
+            kind,
+            column,
+            row,
+            modifiers: KeyModifiers::NONE,
+        }
+    }
+
+    #[test]
+    fn catalog_banner_notice_titles_styles_and_fallbacks() {
+        for (added, removed) in [
+            (ids(&["added-model"]), Models::new()),
+            (Models::new(), ids(&["removed-model"])),
+            (ids(&["added-model"]), ids(&["removed-model"])),
+        ] {
+            let (_temp, mut app) =
+                notification_app(Codex, Change::Models { added, removed }, SAMPLE_AT);
+            let text = render_to_text(&mut app, 80, 24);
+            assert!(text.contains("Notice - Model catalog - Codex"), "{text}");
+        }
+
+        let (_temp, mut app) = notification_app(
+            Codex,
+            Change::Models {
+                added: ids(&["new-model"]),
+                removed: ids(&["old-model"]),
+            },
+            SAMPLE_AT,
+        );
+        let buffer = render_full_buffer(&mut app, 80, 24);
+        let rows = buffer_rows(&buffer);
+        let title_row = rows
+            .iter()
+            .find(|row| row.contains("Notice - Model catalog - Codex"))
+            .expect("catalog banner title");
+        let added_row = rows
+            .iter()
+            .position(|row| row.contains("Added  new-model"))
+            .expect("added model line");
+        let removed_row = rows
+            .iter()
+            .position(|row| row.contains("Removed  old-model"))
+            .expect("removed model line");
+        let added_x = rows[added_row].find("Added").unwrap() as u16;
+        let removed_x = rows[removed_row].find("Removed").unwrap() as u16;
+        assert_eq!(buffer[(added_x, added_row as u16)].fg, app.palette.success);
+        assert_eq!(
+            buffer[(removed_x, removed_row as u16)].fg,
+            app.palette.error
+        );
+        let title_x = title_row.find("Notice").unwrap() as u16;
+        let title_fg = buffer[(
+            title_x,
+            rows.iter().position(|row| row == title_row).unwrap() as u16,
+        )]
+            .fg;
+        assert_eq!(
+            buffer[(
+                title_x + 1,
+                rows.iter().position(|row| row == title_row).unwrap() as u16
+            )]
+                .fg,
+            title_fg
+        );
+
+        for (width, expected) in [
+            (32, "Notice - Model catalog - Codex"),
+            (31, "Notice - Codex models"),
+            (22, "Notice - Codex"),
+            (15, "Notice"),
+            (10, "Notice"),
+        ] {
+            let (_temp, mut app) = notification_app(
+                Codex,
+                Change::Models {
+                    added: ids(&["new-model"]),
+                    removed: Models::new(),
+                },
+                SAMPLE_AT,
+            );
+            let buffer = render_banner_buffer(&mut app, width, 10);
+            let text = buffer_rows(&buffer).join("\n");
+            assert!(
+                text.contains(&format!("┌{expected}")),
+                "width {width} expected {expected:?}:\n{text}"
+            );
+            if width >= 32 {
+                assert!(text.contains("Notice - Model catalog - Codex"));
+            } else if width >= 23 {
+                assert!(!text.contains("Model catalog"));
+            }
+        }
+
+        let (_temp, mut app) = notification_app(
+            Codex,
+            Change::Models {
+                added: ids(&["new-model"]),
+                removed: Models::new(),
+            },
+            SAMPLE_AT,
+        );
+        app.notifications.state.pending.push(Notice {
+            provider: Codex,
+            at: SAMPLE_AT,
+            change: Change::Models {
+                added: ids(&["second-model"]),
+                removed: Models::new(),
+            },
+        });
+        let wide = buffer_rows(&render_banner_buffer(&mut app, 50, 10)).join("\n");
+        assert!(
+            wide.contains("Notice - Model catalog - Codex - 1 waiting"),
+            "{wide}"
+        );
+        let narrow = buffer_rows(&render_banner_buffer(&mut app, 43, 10)).join("\n");
+        assert!(
+            narrow.contains("┌Notice - Model catalog - Codex──"),
+            "{narrow}"
+        );
+        assert!(!narrow.contains("waiting"), "{narrow}");
+        let short = buffer_rows(&render_banner_buffer(&mut app, 22, 10)).join("\n");
+        assert!(short.contains("┌Notice - Codex─"), "{short}");
+        assert!(!short.contains("waiting"), "{short}");
+    }
+
+    #[test]
+    fn quota_banners_keep_their_existing_titles() {
+        let change = Change::Quota(vec![Refill {
+            window: "Weekly".into(),
+            before: 85.,
+            after: 95.,
+            expected: SAMPLE_AT + 3600,
+            reset: Some(SAMPLE_AT + 4000),
+        }]);
+        let (_temp, mut app) = notification_app(Codex, change, SAMPLE_AT);
+        let wide = render_to_text(&mut app, 80, 24);
+        assert!(wide.contains("Unexpected quota reset - Codex"), "{wide}");
+        assert!(!wide.contains("Notice -"), "{wide}");
+
+        let (_temp, mut app) = notification_app(
+            Codex,
+            Change::Quota(vec![Refill {
+                window: "Weekly".into(),
+                before: 85.,
+                after: 95.,
+                expected: SAMPLE_AT + 3600,
+                reset: Some(SAMPLE_AT + 4000),
+            }]),
+            SAMPLE_AT,
+        );
+        let narrow = render_to_text(&mut app, 20, 24);
+        assert!(narrow.contains("┌Codex refill"), "{narrow}");
+        assert!(!narrow.contains("Notice -"), "{narrow}");
+    }
+
+    #[test]
+    fn details_dialog_is_content_sized_centered_and_accented() {
+        let (_temp, mut app) = details_app(
+            Codex,
+            Change::Models {
+                added: ids(&["example-model"]),
+                removed: Models::new(),
+            },
+            SAMPLE_AT,
+        );
+        let buffer = render_details_buffer(&mut app, 80, 24);
+        let rect = dialog_rect(&buffer);
+        assert_eq!(rect, Rect::new(22, 10, 36, 4));
+        let rows = dialog_rows(&buffer, rect);
+        assert_eq!(
+            rows,
+            vec![
+                "┌Model catalog - Codex───[Esc Back]┐".to_owned(),
+                "│ Observed 2026-12-22 09:30:00 UTC │".to_owned(),
+                format!("│ {:<32} │", "Added  example-model"),
+                format!("└{}┘", "─".repeat(34)),
+            ]
+        );
+        let back = Rect::new(rect.right() - 1 - 10, rect.y, 10, 1);
+        assert_eq!(app.notifications.details_back, Some(back));
+        for x in back.x..back.right() {
+            assert_eq!(buffer[(x, back.y)].fg, app.palette.accent, "x={x}");
+        }
+        let title_x = rect.x + 1;
+        assert_eq!(
+            buffer[(title_x, rect.y)].fg,
+            buffer[(title_x + 1, rect.y)].fg
+        );
+        assert_ne!(buffer[(title_x, rect.y)].fg, app.palette.accent);
+
+        let (_temp, mut app) = details_app(
+            Codex,
+            Change::Quota(vec![Refill {
+                window: "Weekly".into(),
+                before: 85.,
+                after: 95.,
+                expected: SAMPLE_AT + 3600,
+                reset: Some(SAMPLE_AT + 4000),
+            }]),
+            SAMPLE_AT,
+        );
+        let buffer = render_details_buffer(&mut app, 100, 24);
+        let rect = dialog_rect(&buffer);
+        let rows = dialog_rows(&buffer, rect);
+        assert!(rows[0].starts_with("┌Unexpected quota reset - Codex"));
+        assert!(rows[0].ends_with("[Esc Back]┐"));
+        assert_eq!(
+            rows.last().unwrap(),
+            &format!("└{}┘", "─".repeat(usize::from(rect.width - 2)))
+        );
+        assert_eq!(
+            app.notifications.details_back.map(|hit| hit.right()),
+            Some(rect.right() - 1)
+        );
+        assert!(
+            rows.iter()
+                .any(|row| row.contains("Weekly allowance increased"))
+        );
+        assert!(rows.iter().any(|row| row.contains("Expected reset")));
+    }
+
+    #[test]
+    fn details_header_shortens_back_then_hides_before_title_truncation() {
+        let (_temp, mut app) = details_app(
+            Codex,
+            Change::Models {
+                added: ids(&["example-model"]),
+                removed: Models::new(),
+            },
+            SAMPLE_AT,
+        );
+        for (width, back, title) in [
+            (40, Some("[Esc Back]"), "Model catalog - Codex"),
+            (34, Some("[Esc Back]"), "Model catalog - Codex"),
+            (33, Some("[Esc]"), "Model catalog - Codex"),
+            (29, Some("[Esc]"), "Model catalog - Codex"),
+            (28, None, "Model catalog - Codex"),
+            (23, None, "Model catalog - Codex"),
+            (22, None, "Model catalog - Cod…"),
+        ] {
+            let buffer = render_details_buffer(&mut app, width, 24);
+            let rect = dialog_rect(&buffer);
+            assert_eq!(rect.width, width.min(36), "width {width}");
+            assert_eq!(rect.x, (width - rect.width) / 2, "width {width}");
+            let rows = dialog_rows(&buffer, rect);
+            let top = &rows[0];
+            assert!(
+                top.starts_with(&format!("┌{title}")),
+                "width {width}: {top}"
+            );
+            match back {
+                Some(label) => {
+                    assert!(top.ends_with(&format!("{label}┐")), "width {width}: {top}");
+                    let back_width = display_width(label) as u16;
+                    let hit = Rect::new(rect.right() - 1 - back_width, rect.y, back_width, 1);
+                    assert_eq!(app.notifications.details_back, Some(hit), "width {width}");
+                    let columns: Vec<_> = (hit.x..hit.right()).collect();
+                    assert!(columns.contains(&(hit.x + 1)));
+                    for x in hit.x..hit.right() {
+                        assert_eq!(buffer[(x, hit.y)].fg, app.palette.accent);
+                    }
+                    let control_text: String = (hit.x..hit.right())
+                        .map(|x| buffer[(x, hit.y)].symbol())
+                        .collect();
+                    assert_eq!(control_text, label);
+                }
+                None => {
+                    assert!(!top.contains("[Esc"), "width {width}: {top}");
+                    assert_eq!(app.notifications.details_back, None, "width {width}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn details_width_measures_display_width_clamps_padding_and_resizes() {
+        let (_temp, mut app) = details_app(
+            Codex,
+            Change::Models {
+                added: ids(&["模".repeat(20).as_str()]),
+                removed: Models::new(),
+            },
+            SAMPLE_AT,
+        );
+        let buffer = render_details_buffer(&mut app, 80, 24);
+        let rect = dialog_rect(&buffer);
+        assert_eq!(rect, Rect::new(14, 10, 51, 4));
+        let rows = dialog_rows(&buffer, rect);
+        assert_eq!(rows[2].chars().filter(|c| *c == '模').count(), 20);
+
+        let short_id = "a".repeat(30);
+        let (_temp, mut app) = details_app(
+            Codex,
+            Change::Models {
+                added: ids(&[short_id.as_str()]),
+                removed: Models::new(),
+            },
+            SAMPLE_AT,
+        );
+        let padded = render_details_buffer(&mut app, 120, 20);
+        let padded_rect = dialog_rect(&padded);
+        assert_eq!(padded_rect, Rect::new(39, 8, 41, 4));
+        let rows = dialog_rows(&padded, padded_rect);
+        assert_eq!(rows[2], format!("│ {:<37} │", format!("Added  {short_id}")));
+
+        let reclaimed = render_details_buffer(&mut app, 39, 12);
+        let reclaimed_rect = dialog_rect(&reclaimed);
+        assert_eq!(reclaimed_rect, Rect::new(0, 4, 39, 4));
+        assert_eq!(
+            dialog_rows(&reclaimed, reclaimed_rect)[2],
+            format!("│Added  {short_id}│")
+        );
+
+        let long_id = "a".repeat(60);
+        let (_temp, mut app) = details_app(
+            Codex,
+            Change::Models {
+                added: ids(&[long_id.as_str()]),
+                removed: Models::new(),
+            },
+            SAMPLE_AT,
+        );
+        let wide = render_details_buffer(&mut app, 120, 20);
+        let wide_rect = dialog_rect(&wide);
+        assert_eq!(wide_rect, Rect::new(24, 8, 71, 4));
+        let rows = dialog_rows(&wide, wide_rect);
+        assert_eq!(
+            rows[1],
+            format!("│ {:<67} │", "Observed 2026-12-22 09:30:00 UTC")
+        );
+        assert_eq!(rows[2], format!("│ {:<67} │", format!("Added  {long_id}")));
+
+        let resized = render_details_buffer(&mut app, 60, 12);
+        let resized_rect = dialog_rect(&resized);
+        assert_eq!(resized_rect.x, 0);
+        assert_eq!(resized_rect.width, 60);
+        let expected_resized_rows: usize = app
+            .notifications
+            .current
+            .as_ref()
+            .unwrap()
+            .lines(app.palette, None)
+            .iter()
+            .map(|line| soft_wrap_line(line, 58).len())
+            .sum();
+        assert_eq!(resized_rect.height, expected_resized_rows as u16 + 2);
+        assert!(resized_rect.height > 4, "long line wraps in narrow dialog");
+        assert_eq!(app.notifications.details_back.map(|hit| hit.x), Some(49));
+
+        let wrapped = render_details_buffer(&mut app, 30, 20);
+        let wrapped_rect = dialog_rect(&wrapped);
+        let body = app
+            .notifications
+            .current
+            .as_ref()
+            .unwrap()
+            .lines(app.palette, None);
+        let expected_rows: usize = body
+            .iter()
+            .map(|line| soft_wrap_line(line, wrapped_rect.width - 2).len())
+            .sum();
+        assert_eq!(wrapped_rect.width, 30);
+        assert_eq!(wrapped_rect.height, expected_rows as u16 + 2);
+
+        let tall = render_details_buffer(&mut app, 120, 40);
+        assert_eq!(dialog_rect(&tall), Rect::new(24, 18, 71, 4));
+        assert_eq!(tall.area.height, 40);
+    }
+
+    #[test]
+    fn details_scroll_uses_adaptive_height_without_blank_rows() {
+        let added: Models = (0..30).map(|index| format!("model-{index:02}")).collect();
+        let (_temp, mut app) = details_app(
+            Codex,
+            Change::Models {
+                added,
+                removed: Models::new(),
+            },
+            SAMPLE_AT,
+        );
+        let buffer = render_details_buffer(&mut app, 80, 10);
+        let rect = dialog_rect(&buffer);
+        assert_eq!(rect, Rect::new(22, 0, 36, 10));
+        let rows = dialog_rows(&buffer, rect);
+        assert!(rows[1].contains("Observed"));
+        assert!(rows[8].contains("Added  model-06"));
+        assert!(rows[9].starts_with('└'));
+
+        assert!(app.notifications.dialog_key(KeyCode::PageDown));
+        let buffer = render_details_buffer(&mut app, 80, 10);
+        let rows = dialog_rows(&buffer, rect);
+        assert!(rows[1].contains("Added  model-07"));
+        assert!(rows[8].contains("Added  model-14"));
+
+        assert!(app.notifications.dialog_key(KeyCode::End));
+        let buffer = render_details_buffer(&mut app, 80, 10);
+        let rows = dialog_rows(&buffer, rect);
+        assert!(rows[1].contains("Added  model-22"));
+        assert!(rows[8].contains("Added  model-29"));
+        assert!(rows[9].starts_with('└'));
+        assert_eq!(app.notifications.details, Some(23));
+
+        assert!(app.notifications.dialog_key(KeyCode::Home));
+        let buffer = render_details_buffer(&mut app, 80, 10);
+        let rows = dialog_rows(&buffer, rect);
+        assert!(rows[1].contains("Observed"));
+        assert_eq!(app.notifications.details, Some(0));
+
+        assert!(
+            app.notifications
+                .mouse(mouse(MouseEventKind::ScrollDown, 0, 0))
+        );
+        assert_eq!(app.notifications.details, Some(1));
+    }
+
+    #[test]
+    fn mouse_details_back_control_click_and_resize() {
+        let (_temp, mut app) = notification_app(
+            Codex,
+            Change::Models {
+                added: ids(&["example-model"]),
+                removed: Models::new(),
+            },
+            SAMPLE_AT,
+        );
+        let _ = render_full_buffer(&mut app, 80, 24);
+        assert!(app.notifications.deadline().is_some());
+        let (details_hit, _) = app.notifications.hits.expect("banner hits");
+        app.handle_mouse_event(mouse(
+            MouseEventKind::Down(MouseButton::Left),
+            details_hit.x + 1,
+            details_hit.y,
+        ));
+        assert!(app.notifications.details_open());
+        let _ = render_full_buffer(&mut app, 80, 24);
+        assert_eq!(app.notifications.deadline(), None);
+        let _ = render_full_buffer(&mut app, 80, 24);
+        assert_eq!(app.notifications.deadline(), None);
+
+        let back = app
+            .notifications
+            .details_back
+            .expect("visible back control");
+        assert_eq!(back, Rect::new(47, 10, 10, 1));
+        app.handle_mouse_event(mouse(
+            MouseEventKind::Down(MouseButton::Left),
+            back.x + 2,
+            back.y,
+        ));
+        assert!(!app.notifications.details_open());
+        assert!(app.notifications.current.is_some());
+        let buffer = render_full_buffer(&mut app, 80, 24);
+        let text = buffer_rows(&buffer).join("\n");
+        assert!(text.contains("Notice - Model catalog - Codex"), "{text}");
+        assert!(app.notifications.deadline().is_some());
+
+        // Reopen with the keyboard and resize through compact and hidden controls.
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let (log_tx, _log_rx) = mpsc::unbounded_channel();
+        app.handle_key(
+            KeyEvent::new(KeyCode::Char('n'), KeyModifiers::NONE),
+            &tx,
+            &log_tx,
+        )
+        .unwrap();
+        assert!(app.notifications.details_open());
+        let _ = render_details_buffer(&mut app, 80, 24);
+        let compact_buffer = render_details_buffer(&mut app, 33, 24);
+        let compact_rect = dialog_rect(&compact_buffer);
+        assert_eq!(
+            app.notifications.details_back,
+            Some(Rect::new(27, compact_rect.y, 5, 1))
+        );
+        assert!(dialog_rows(&compact_buffer, compact_rect)[0].ends_with("[Esc]┐"));
+
+        let hidden_buffer = render_details_buffer(&mut app, 28, 24);
+        let hidden_rect = dialog_rect(&hidden_buffer);
+        assert_eq!(app.notifications.details_back, None);
+        assert!(!dialog_rows(&hidden_buffer, hidden_rect)[0].contains("[Esc"));
+        app.handle_mouse_event(mouse(
+            MouseEventKind::Down(MouseButton::Left),
+            27,
+            compact_rect.y,
+        ));
+        assert!(
+            app.notifications.details_open(),
+            "stale compact hit must clear"
+        );
+        app.handle_mouse_event(mouse(MouseEventKind::Down(MouseButton::Left), 1, 1));
+        assert!(
+            app.notifications.details_open(),
+            "click outside control must not close"
+        );
+
+        let _ = render_details_buffer(&mut app, 60, 24);
+        let resized_back = app
+            .notifications
+            .details_back
+            .expect("full back after resize");
+        assert_eq!(resized_back.width, 10);
+        app.handle_mouse_event(mouse(
+            MouseEventKind::Down(MouseButton::Left),
+            back.x + 1,
+            resized_back.y,
+        ));
+        assert!(
+            app.notifications.details_open(),
+            "old click region must clear"
+        );
+        app.handle_mouse_event(mouse(
+            MouseEventKind::Down(MouseButton::Left),
+            resized_back.x + 1,
+            resized_back.y,
+        ));
+        assert!(!app.notifications.details_open());
+        let _ = render_full_buffer(&mut app, 60, 24);
+        app.handle_key(
+            KeyEvent::new(KeyCode::Char('n'), KeyModifiers::NONE),
+            &tx,
+            &log_tx,
+        )
+        .unwrap();
+        let _ = render_full_buffer(&mut app, 60, 24);
+        app.handle_key(
+            KeyEvent::new(KeyCode::Char('n'), KeyModifiers::NONE),
+            &tx,
+            &log_tx,
+        )
+        .unwrap();
+        app.handle_key(
+            KeyEvent::new(KeyCode::End, KeyModifiers::NONE),
+            &tx,
+            &log_tx,
+        )
+        .unwrap();
+        let _ = render_full_buffer(&mut app, 60, 24);
+        app.handle_key(
+            KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE),
+            &tx,
+            &log_tx,
+        )
+        .unwrap();
+        assert!(!app.notifications.details_open());
+    }
+
+    #[test]
+    fn details_cold_and_warm_rendering_stays_in_memory() {
+        let (_temp, mut app) = notification_app(
+            Codex,
+            Change::Models {
+                added: ids(&["example-model"]),
+                removed: Models::new(),
+            },
+            SAMPLE_AT,
+        );
+        let _guard = crate::tui::guarded_fs::forbid_io();
+        let cold_banner = render_to_text(&mut app, 80, 24);
+        assert!(cold_banner.contains("Notice - Model catalog - Codex"));
+        let warm_banner = render_to_text(&mut app, 80, 24);
+        assert_eq!(cold_banner, warm_banner);
+        app.notifications.action(KeyCode::Char('n'));
+        let cold = render_to_text(&mut app, 80, 24);
+        let warm = render_to_text(&mut app, 80, 24);
+        assert_eq!(cold, warm);
+        assert!(cold.contains("[Esc Back]"));
+        let resized = render_to_text(&mut app, 40, 14);
+        assert!(resized.contains("[Esc Back]"));
+        let scrolled = render_to_text(&mut app, 40, 14);
+        assert_eq!(resized, scrolled);
     }
 
     #[test]

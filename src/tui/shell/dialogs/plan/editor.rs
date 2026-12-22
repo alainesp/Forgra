@@ -407,6 +407,26 @@ impl Editor {
         false
     }
 
+    fn picker_anchor(&self) -> Option<Rect> {
+        let focus = self.focus?;
+        let mut rects = self
+            .hits
+            .iter()
+            .filter(|(_, control)| *control == focus)
+            .map(|(rect, _)| *rect);
+        let first = rects.next()?;
+        let mut anchor = first;
+        for rect in rects {
+            let right = anchor.right().max(rect.right());
+            let bottom = anchor.bottom().max(rect.bottom());
+            anchor.x = anchor.x.min(rect.x);
+            anchor.y = anchor.y.min(rect.y);
+            anchor.width = right.saturating_sub(anchor.x);
+            anchor.height = bottom.saturating_sub(anchor.y);
+        }
+        (anchor.width > 0 && anchor.height > 0).then_some(anchor)
+    }
+
     pub(in crate::tui) fn render_picker(
         &mut self,
         frame: &mut Frame<'_>,
@@ -415,6 +435,7 @@ impl Editor {
         icon_mode: IconMode,
     ) -> Option<ModelPickerHit> {
         let column = self.focus.map(|(_, column)| column);
+        let anchor = self.picker_anchor();
         let Some(p) = &mut self.picker else {
             return None;
         };
@@ -423,16 +444,24 @@ impl Editor {
             p.selected = p.selected.min(count - 1);
         }
         let entries = p.matches();
-        let menu = centered_rect(
-            area.width.min(56),
-            area.height.min(entries.len().clamp(1, 10) as u16 + 2),
-            area,
-        );
+        let title = model_execution::Forecast::HEADERS[column.unwrap_or(0)];
+        let width_labels = p
+            .entries
+            .iter()
+            .map(|entry| entry.label.as_str())
+            .collect::<Vec<_>>();
+        let fixed_texts: &[&str] = if column == Some(2) {
+            &["Type to filter", "No matches"]
+        } else {
+            &["No matches"]
+        };
+        let width = picker_width(&width_labels, &format!(" {title}   "), fixed_texts, 0);
+        let height = entries.len().clamp(1, 10) as u16 + 2;
+        let menu = anchored_picker_rect(anchor, width, height, 3, area);
         let inner = inner_panel_rect(menu);
         let capacity = usize::from(inner.height);
         let start = (p.selected + 1).saturating_sub(capacity);
         let visible_count = entries.len().saturating_sub(start).min(capacity);
-        let title = model_execution::Forecast::HEADERS[column.unwrap_or(0)];
         let mut block = Block::default()
             .borders(Borders::ALL)
             .title(format!(" {title}  {} ", p.query))

@@ -68,6 +68,59 @@ pub(in crate::tui) fn anchored_rect(anchor: Rect, width: u16, height: u16, area:
     }
 }
 
+pub(in crate::tui) fn picker_width(
+    labels: &[&str],
+    title: &str,
+    fixed_texts: &[&str],
+    marker_width: u16,
+) -> u16 {
+    let content = labels
+        .iter()
+        .map(|label| display_width(label).saturating_add(usize::from(marker_width)))
+        .max()
+        .unwrap_or(0)
+        .max(display_width(title))
+        .max(
+            fixed_texts
+                .iter()
+                .map(|text| display_width(text))
+                .max()
+                .unwrap_or(0),
+        );
+    content.saturating_add(2).min(56) as u16
+}
+
+pub(in crate::tui) fn anchored_picker_rect(
+    anchor: Option<Rect>,
+    width: u16,
+    height: u16,
+    minimum_height: u16,
+    area: Rect,
+) -> Rect {
+    if area.width == 0 || area.height == 0 {
+        return Rect {
+            x: area.x,
+            y: area.y,
+            width: 0,
+            height: 0,
+        };
+    }
+    let width = width.min(area.width);
+    let height = height.min(area.height);
+    let Some(anchor) = anchor.filter(|rect| rect.width > 0 && rect.height > 0) else {
+        return centered_rect(width, height, area);
+    };
+    let above = anchor.y.saturating_sub(area.y);
+    let anchor_bottom = anchor.y.saturating_add(anchor.height);
+    let below = area
+        .y
+        .saturating_add(area.height)
+        .saturating_sub(anchor_bottom);
+    let available = above.max(below);
+    let fitted_height = height.min(available.max(minimum_height.min(area.height)));
+    anchored_rect(anchor, width, fitted_height, area)
+}
+
 fn clamped_popup_size(width: u16, height: u16, area: Rect) -> Option<(u16, u16)> {
     if area.width == 0 || area.height == 0 {
         None
@@ -241,4 +294,84 @@ pub(in crate::tui) fn focused_panel_block(
     palette: ThemePalette,
 ) -> Block<'static> {
     panel_block(title, palette).border_style(focus_border(active, palette))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn anchored_picker_rect_places_below_above_and_on_ties() {
+        let area = Rect::new(0, 0, 100, 30);
+        assert_eq!(
+            anchored_picker_rect(Some(Rect::new(10, 5, 10, 2)), 20, 5, 3, area),
+            Rect::new(10, 7, 20, 5)
+        );
+        assert_eq!(
+            anchored_picker_rect(Some(Rect::new(10, 20, 10, 2)), 20, 5, 3, area),
+            Rect::new(10, 15, 20, 5)
+        );
+        assert_eq!(
+            anchored_picker_rect(Some(Rect::new(10, 14, 10, 2)), 20, 5, 3, area),
+            Rect::new(10, 16, 20, 5),
+            "ties prefer below"
+        );
+    }
+
+    #[test]
+    fn anchored_picker_rect_clamps_shortens_and_keeps_minimum() {
+        let area = Rect::new(0, 0, 100, 30);
+        assert_eq!(
+            anchored_picker_rect(Some(Rect::new(95, 5, 10, 2)), 20, 5, 3, area),
+            Rect::new(80, 7, 20, 5),
+            "clamped to the terminal edge"
+        );
+        assert_eq!(
+            anchored_picker_rect(
+                Some(Rect::new(10, 9, 10, 2)),
+                20,
+                12,
+                3,
+                Rect::new(0, 0, 100, 20)
+            ),
+            Rect::new(10, 11, 20, 9),
+            "shortened to the roomier side"
+        );
+        let tiny = Rect::new(0, 0, 100, 10);
+        let rect = anchored_picker_rect(Some(Rect::new(10, 4, 10, 2)), 20, 12, 5, tiny);
+        assert_eq!(
+            rect.height, 5,
+            "minimum picker height is preserved with overlap"
+        );
+        assert!(rect.y >= tiny.y && rect.bottom() <= tiny.bottom());
+    }
+
+    #[test]
+    fn anchored_picker_rect_centers_without_an_anchor() {
+        let area = Rect::new(0, 0, 100, 30);
+        assert_eq!(
+            anchored_picker_rect(None, 20, 5, 3, area),
+            centered_rect(20, 5, area)
+        );
+        assert_eq!(
+            anchored_picker_rect(Some(Rect::new(10, 5, 0, 2)), 20, 5, 3, area),
+            centered_rect(20, 5, area)
+        );
+    }
+
+    #[test]
+    fn picker_width_uses_contents_and_caps_at_56() {
+        assert_eq!(
+            picker_width(&["short", "longer label"], " Title ", &["help"], 2),
+            16
+        );
+        assert_eq!(
+            picker_width(&["x".repeat(80).as_str()], " Title ", &["help"], 2),
+            56
+        );
+        assert_eq!(
+            picker_width(&["label"], " Title ", &["a longer help text"], 0),
+            20
+        );
+    }
 }

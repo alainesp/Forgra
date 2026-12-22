@@ -683,6 +683,157 @@ fn plan_approval_difficulty_saves_passage_feedback_and_expanded_draft() {
 }
 
 #[test]
+fn plan_approval_model_picker_anchors_to_focused_value() {
+    let (_temp, root) = temp_git_root();
+    let mut run = waiting_question_task_with_id(
+        &root,
+        None,
+        "checkpoint",
+        "plan",
+        "Approve?",
+        UserQuestionPresentation::PlanApproval {
+            plan_step: "plan".into(),
+        },
+        OffsetDateTime::now_utc(),
+    );
+    let mut steps = workflow_render_test_graph().steps().to_vec();
+    steps[0] = plan_approval_test_graph().steps()[0].clone();
+    steps[1].harness_role = Some(HarnessRole::WorkflowImplement);
+    steps[2].harness_role = Some(HarnessRole::WorkflowReview);
+    run.metadata
+        .set_test_graph(WorkflowGraph::new(steps).unwrap());
+    run.metadata.serial = true;
+    run.metadata.runtime_options = Some(TaskOptions::serial());
+    let plan = &mut run.metadata.step_executions[0];
+    plan.difficulty = Some(classification(Difficulty::High));
+    for step in ["implement", "review"] {
+        let mut selection = recorded_request().selection;
+        selection.step = step.into();
+        if step == "review" {
+            selection.harness = HarnessKind::Antigravity;
+            selection.model = None;
+            selection.effort = None;
+        }
+        plan.forecast.push(selection);
+    }
+    let catalog = serde_json::from_value(json!({"harnesses":{"codex":{"models":[
+        {"value":"explicit-default","efforts":["low","high"],"default_effort":"high"},
+        {"value":"no-default","efforts":["low","medium"]},
+        {"value":"gpt-6.3-astra","efforts":["medium","high"]}
+    ]}}}))
+    .unwrap();
+    crate::harness_catalog::save_tui_model_catalog(&root, &catalog).unwrap();
+    fs::write(step_artifact_path(&run, "plan"), numbered_plan_lines(100)).unwrap();
+    write_json(task_metadata_path(&run.task_dir), &run.metadata).unwrap();
+    let (mut app, tx, logs) = test_app_with_channels(root);
+    app.selected_task_card = Some(TaskCardSelection::Recent(run.metadata.id));
+    app.recent_tasks = vec![run];
+    project_fixture_tasks(&mut app);
+    let key = |app: &mut TuiApp, code| {
+        app.handle_key(KeyEvent::new(code, KeyModifiers::NONE), &tx, &logs)
+            .unwrap();
+    };
+    let _guard = crate::tui::guarded_fs::forbid_io();
+    for _ in 0..2 {
+        assert!(render_to_text(&mut app, 110, 24).contains("Why this rating?"));
+    }
+    let focused_anchor = |app: &TuiApp| {
+        let editor = &app
+            .user_question_state
+            .as_ref()
+            .unwrap()
+            .plan_reading
+            .editor;
+        let mut rects = editor
+            .hits
+            .iter()
+            .filter(|(_, control)| *control == (0, 2))
+            .map(|(rect, _)| *rect);
+        let first = rects.next().expect("focused model fragments");
+        rects.fold(first, |anchor, rect| Rect {
+            x: anchor.x.min(rect.x),
+            y: anchor.y.min(rect.y),
+            width: anchor.right().max(rect.right()) - anchor.x.min(rect.x),
+            height: anchor.bottom().max(rect.bottom()) - anchor.y.min(rect.y),
+        })
+    };
+    let assert_anchored = |app: &TuiApp| {
+        let picker = app.layout.model_picker.expect("plan model picker").area;
+        let anchor = focused_anchor(app);
+        assert_eq!(
+            picker.x,
+            anchor.x.min(110u16.saturating_sub(picker.width)),
+            "picker {picker:?} anchor {anchor:?}"
+        );
+        assert!(
+            picker.y == anchor.bottom() || picker.bottom() == anchor.y,
+            "picker {picker:?} anchor {anchor:?}"
+        );
+        picker
+    };
+
+    key(&mut app, KeyCode::Tab);
+    key(&mut app, KeyCode::Right);
+    key(&mut app, KeyCode::Right);
+    render_to_text(&mut app, 110, 24);
+    key(&mut app, KeyCode::Enter);
+    render_to_text(&mut app, 110, 24);
+    let picker = assert_anchored(&app);
+    assert!(picker.width <= 56);
+    for ch in "astra".chars() {
+        key(&mut app, KeyCode::Char(ch));
+        render_to_text(&mut app, 110, 24);
+    }
+    assert_eq!(
+        assert_anchored(&app).width,
+        picker.width,
+        "width stays stable while filtering"
+    );
+    key(&mut app, KeyCode::Esc);
+    render_to_text(&mut app, 110, 24);
+    assert!(
+        !app.user_question_state
+            .as_ref()
+            .unwrap()
+            .plan_reading
+            .editor
+            .model_picker_open()
+    );
+
+    let fragment = app
+        .user_question_state
+        .as_ref()
+        .unwrap()
+        .plan_reading
+        .editor
+        .hits
+        .iter()
+        .find(|(_, control)| *control == (0, 2))
+        .map(|(rect, _)| *rect)
+        .expect("model fragment");
+    app.handle_mouse_event(mouse(
+        MouseEventKind::Down(MouseButton::Left),
+        fragment.x,
+        fragment.y,
+    ));
+    app.handle_mouse_event(mouse(
+        MouseEventKind::Up(MouseButton::Left),
+        fragment.x,
+        fragment.y,
+    ));
+    render_to_text(&mut app, 110, 24);
+    assert!(
+        app.user_question_state
+            .as_ref()
+            .unwrap()
+            .plan_reading
+            .editor
+            .model_picker_open()
+    );
+    assert_anchored(&app);
+}
+
+#[test]
 fn plan_approval_forecast_preserves_selection_and_checks_saved_plan() {
     let (_temp, root) = temp_root();
     let mut run = waiting_question_task_with_id(
@@ -1807,4 +1958,262 @@ fn running_attempt_uses_live_usage_then_authoritative_audit() {
         recorded.cost_text()
     );
     drop(registration);
+}
+
+#[test]
+fn plan_approval_pickers_follow_wrapped_rows_and_recenter() {
+    let (_temp, root) = temp_git_root();
+    let mut run = waiting_question_task_with_id(
+        &root,
+        None,
+        "checkpoint",
+        "plan",
+        "Approve?",
+        UserQuestionPresentation::PlanApproval {
+            plan_step: "plan".into(),
+        },
+        OffsetDateTime::now_utc(),
+    );
+    let mut steps = workflow_render_test_graph().steps().to_vec();
+    steps[0] = plan_approval_test_graph().steps()[0].clone();
+    steps[1].harness_role = Some(HarnessRole::WorkflowImplement);
+    steps[2].harness_role = Some(HarnessRole::WorkflowReview);
+    run.metadata
+        .set_test_graph(WorkflowGraph::new(steps).unwrap());
+    run.metadata.serial = true;
+    run.metadata.runtime_options = Some(TaskOptions::serial());
+    let long_model = "wrapped-long-model-value-for-picker-width-and-wrapping-0123456789";
+    let mut models = Vec::new();
+    for index in 0..12 {
+        models.push(json!({
+            "value": format!("plan-model-{index:02}"),
+            "efforts": ["low", "medium", "high"]
+        }));
+    }
+    models.push(json!({
+        "value": long_model,
+        "efforts": ["low", "high"],
+        "default_effort": "high"
+    }));
+    let catalog = serde_json::from_value(json!({"harnesses":{"codex":{"models":models}}})).unwrap();
+    crate::harness_catalog::save_tui_model_catalog(&root, &catalog).unwrap();
+    let plan = &mut run.metadata.step_executions[0];
+    plan.difficulty = Some(classification(Difficulty::High));
+    for step in ["implement", "review"] {
+        let mut selection = recorded_request().selection;
+        selection.step = step.into();
+        if step == "review" {
+            selection.harness = HarnessKind::Antigravity;
+            selection.model = Some("gemini-4-neon-medium".into());
+            selection.effort = Some("medium".into());
+        } else {
+            selection.harness = HarnessKind::Codex;
+            selection.model = Some(long_model.into());
+            selection.effort = Some("high".into());
+        }
+        plan.forecast.push(selection);
+    }
+    fs::write(step_artifact_path(&run, "plan"), numbered_plan_lines(100)).unwrap();
+    write_json(task_metadata_path(&run.task_dir), &run.metadata).unwrap();
+    let (mut app, tx, logs) = test_app_with_channels(root);
+    app.selected_task_card = Some(TaskCardSelection::Recent(run.metadata.id));
+    app.recent_tasks = vec![run];
+    project_fixture_tasks(&mut app);
+    let key = |app: &mut TuiApp, code| {
+        app.handle_key(KeyEvent::new(code, KeyModifiers::NONE), &tx, &logs)
+            .unwrap();
+    };
+    let anchor_for = |app: &TuiApp, control: (usize, usize)| {
+        let mut rects = app
+            .user_question_state
+            .as_ref()
+            .unwrap()
+            .plan_reading
+            .editor
+            .hits
+            .iter()
+            .filter(|(_, candidate)| *candidate == control)
+            .map(|(rect, _)| *rect);
+        let first = rects.next().unwrap_or_else(|| panic!("{control:?} hits"));
+        let remaining = rects.collect::<Vec<_>>();
+        let fragments = 1 + remaining.len();
+        let anchor = remaining.into_iter().fold(first, |anchor, rect| Rect {
+            x: anchor.x.min(rect.x),
+            y: anchor.y.min(rect.y),
+            width: anchor.right().max(rect.right()) - anchor.x.min(rect.x),
+            height: anchor.bottom().max(rect.bottom()) - anchor.y.min(rect.y),
+        });
+        (anchor, fragments)
+    };
+    let _guard = crate::tui::guarded_fs::forbid_io();
+    for _ in 0..2 {
+        assert!(render_to_text(&mut app, 60, 34).contains("Why this rating?"));
+    }
+    key(&mut app, KeyCode::Tab);
+    key(&mut app, KeyCode::Right);
+    key(&mut app, KeyCode::Right);
+    render_to_text(&mut app, 60, 34);
+    let (anchor, fragments) = anchor_for(&app, (0, 2));
+    assert!(
+        fragments > 1,
+        "expected wrapped model fragments, got {fragments}"
+    );
+    key(&mut app, KeyCode::Enter);
+    render_to_buffer(&mut app, 60, 34);
+    let picker = app.layout.model_picker.expect("plan model picker").area;
+    assert_eq!(picker.width, 56);
+    assert_eq!(picker.x, anchor.x.min(60u16.saturating_sub(picker.width)));
+    assert!(picker.y == anchor.bottom() || picker.bottom() == anchor.y);
+    for ch in "zzz".chars() {
+        key(&mut app, KeyCode::Char(ch));
+        render_to_buffer(&mut app, 60, 34);
+        assert_eq!(
+            app.layout
+                .model_picker
+                .expect("plan model picker")
+                .area
+                .width,
+            56,
+            "width stays stable while filtering"
+        );
+    }
+    let buffer = render_to_buffer(&mut app, 60, 34);
+    assert!(buffer_to_text(&buffer).contains("No matches"));
+    key(&mut app, KeyCode::Esc);
+    render_to_text(&mut app, 60, 34);
+    assert!(
+        !app.user_question_state
+            .as_ref()
+            .unwrap()
+            .plan_reading
+            .editor
+            .model_picker_open()
+    );
+
+    // Keyboard navigation reveals the second (Review) forecast row, then
+    // mouse activation opens the picker anchored to it.
+    key(&mut app, KeyCode::Right);
+    key(&mut app, KeyCode::Right);
+    key(&mut app, KeyCode::Right);
+    render_to_text(&mut app, 60, 34);
+    let (_, _) = anchor_for(&app, (1, 2));
+    let fragment = app
+        .user_question_state
+        .as_ref()
+        .unwrap()
+        .plan_reading
+        .editor
+        .hits
+        .iter()
+        .find(|(_, control)| *control == (1, 2))
+        .map(|(rect, _)| *rect)
+        .expect("review row model fragment");
+    app.handle_mouse_event(mouse(
+        MouseEventKind::Down(MouseButton::Left),
+        fragment.x,
+        fragment.y,
+    ));
+    app.handle_mouse_event(mouse(
+        MouseEventKind::Up(MouseButton::Left),
+        fragment.x,
+        fragment.y,
+    ));
+    let buffer = render_to_buffer(&mut app, 60, 34);
+    assert!(
+        app.user_question_state
+            .as_ref()
+            .unwrap()
+            .plan_reading
+            .editor
+            .model_picker_open()
+    );
+    let (review_anchor, _) = anchor_for(&app, (1, 2));
+    let picker = app.layout.model_picker.expect("review row picker").area;
+    assert_eq!(
+        picker.x,
+        review_anchor.x.min(60u16.saturating_sub(picker.width))
+    );
+    assert!(picker.y == review_anchor.bottom() || picker.bottom() == review_anchor.y);
+    assert!(
+        buffer[(fragment.x, fragment.y)]
+            .modifier
+            .contains(Modifier::REVERSED),
+        "focused review row control is reversed"
+    );
+    for ch in "neon".chars() {
+        key(&mut app, KeyCode::Char(ch));
+    }
+    let buffer = render_to_buffer(&mut app, 60, 34);
+    assert!(buffer_to_text(&buffer).contains("Model  neon"));
+
+    // When the focused control disappears, keep query/selection and center;
+    // restore anchoring when it reappears.
+    let palette = app.palette;
+    let icon_mode = app.icon_mode;
+    let state = app.user_question_state.as_mut().unwrap();
+    state.plan_reading.editor.hits.clear();
+    let backend = TestBackend::new(60, 34);
+    let mut terminal = Terminal::new(backend).unwrap();
+    let mut rendered_picker = None;
+    terminal
+        .draw(|frame| {
+            let area = frame.area();
+            rendered_picker = state
+                .plan_reading
+                .editor
+                .render_picker(frame, area, palette, icon_mode);
+        })
+        .unwrap();
+    let centered = rendered_picker.expect("centered plan picker").area;
+    assert_eq!(centered.x, (60u16.saturating_sub(centered.width)) / 2);
+    assert_eq!(centered.y, (34u16.saturating_sub(centered.height)) / 2);
+    let centered_text = buffer_to_text(terminal.backend().buffer());
+    assert!(centered_text.contains("Model  neon"), "{centered_text}");
+    assert_eq!(
+        app.user_question_state
+            .as_ref()
+            .unwrap()
+            .plan_reading
+            .editor
+            .hits
+            .len(),
+        0
+    );
+    let buffer = render_to_buffer(&mut app, 60, 34);
+    let restored_anchor = anchor_for(&app, (1, 2)).0;
+    let restored = app.layout.model_picker.expect("restored plan picker").area;
+    assert_eq!(
+        restored.x,
+        restored_anchor.x.min(60u16.saturating_sub(restored.width))
+    );
+    assert!(restored.y == restored_anchor.bottom() || restored.bottom() == restored_anchor.y);
+    assert!(buffer_to_text(&buffer).contains("Model  neon"));
+
+    // Clicking another control dismisses the picker without opening another.
+    let other = app
+        .user_question_state
+        .as_ref()
+        .unwrap()
+        .plan_reading
+        .editor
+        .hits
+        .iter()
+        .find(|(_, control)| *control == (1, 1))
+        .map(|(rect, _)| *rect)
+        .expect("provider control fragment");
+    app.handle_mouse_event(mouse(
+        MouseEventKind::Down(MouseButton::Left),
+        other.x,
+        other.y,
+    ));
+    assert!(
+        !app.user_question_state
+            .as_ref()
+            .unwrap()
+            .plan_reading
+            .editor
+            .model_picker_open()
+    );
+    render_to_text(&mut app, 60, 34);
+    assert!(app.layout.model_picker.is_none());
 }

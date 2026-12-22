@@ -6234,16 +6234,32 @@ pub(in crate::tui) fn render_approval_dialog(
         } else {
             3
         };
+        let active = state
+            .as_deref()
+            .and_then(|s| s.review.as_ref())
+            .and_then(|d| d.picker.as_ref())
+            .map(|picker| picker.kind);
         let mut x = info.right();
-        for (slot, label) in buttons.iter_mut().zip(labels).rev() {
+        for index in (0..3).rev() {
+            let label = &labels[index];
             let width = Line::from(label.as_str()).width() as u16;
             if x < info.x + width {
                 break;
             }
             x -= width;
             let rect = Rect::new(x, info.y, width, 1);
-            frame.render_widget(Span::styled(label, palette.text_style()), rect);
-            *slot = Some(rect);
+            let control = match index {
+                0 => ReviewControl::Provider,
+                1 => ReviewControl::Model,
+                _ => ReviewControl::Effort,
+            };
+            let style = if active == Some(control) {
+                palette.text_style().add_modifier(Modifier::REVERSED)
+            } else {
+                palette.text_style()
+            };
+            frame.render_widget(Span::styled(label.clone(), style), rect);
+            buttons[index] = Some(rect);
             x = x.saturating_sub(gap);
         }
     }
@@ -6456,7 +6472,7 @@ pub(in crate::tui) fn render_approval_dialog(
 fn render_rework_picker(
     frame: &mut Frame<'_>,
     area: Rect,
-    popup: Rect,
+    _popup: Rect,
     draft: Option<&ReviewDraft>,
     repair: Option<&model_execution::RepairPreview>,
     hit: Option<&mut ApprovalBodyHit>,
@@ -6508,16 +6524,42 @@ fn render_rework_picker(
     } else {
         "Applies to future Implement work on this task"
     };
-    let w = area.width.min(56);
-    let h = area.height.min(labels.len() as u16 + 3 + u16::from(effort));
-    let menu = Rect::new(
-        popup.right().saturating_sub(w).max(area.x),
-        (popup.y + 1).min(area.bottom().saturating_sub(h)),
-        w,
-        h,
-    );
-    let visible = usize::from(h.saturating_sub(3 + u16::from(effort))).max(1);
+    let base_title = match kind {
+        ReviewControl::Effort => " Rework effort ",
+        ReviewControl::Provider => " Rework provider ",
+        ReviewControl::Model => " Rework model /  ",
+    };
+    let mut width_labels = d.unfiltered_labels(kind);
+    if effort && !width_labels.is_empty() {
+        width_labels[0] = format!("Auto · {auto}");
+    }
+    let width_label_refs = width_labels.iter().map(String::as_str).collect::<Vec<_>>();
+    let fixed_texts: Vec<&str> = if effort {
+        vec![scope, reason.as_str(), "No matching models"]
+    } else {
+        vec![scope, "No matching models"]
+    };
+    let w = picker_width(&width_label_refs, base_title, &fixed_texts, 2);
+    let desired_height = u16::try_from(labels.len())
+        .unwrap_or(u16::MAX)
+        .saturating_add(3)
+        .saturating_add(u16::from(effort));
+    let anchor = match kind {
+        ReviewControl::Provider => hit.provider_button,
+        ReviewControl::Model => hit.model_button,
+        ReviewControl::Effort => hit.effort_button,
+    };
+    let menu = anchored_picker_rect(anchor, w, desired_height, 4, area);
+    let options_rows = usize::from(menu.height.saturating_sub(3));
+    let visible = if effort {
+        options_rows
+    } else {
+        options_rows.max(1)
+    };
     let start = (selected.unwrap_or_default() + 1).saturating_sub(visible);
+    // The Auto explanation is the first casualty of a shortened picker:
+    // it is shown only when every option also fits beside it.
+    let show_reason = effort && start == 0 && options_rows > labels.len();
     let available_rows = usize::from(
         menu.bottom()
             .saturating_sub(1)
@@ -6569,7 +6611,7 @@ fn render_rework_picker(
         Rect::new(
             menu.x + 1,
             menu.bottom().saturating_sub(2),
-            w.saturating_sub(2),
+            menu.width.saturating_sub(2),
             1,
         ),
     );
@@ -6577,7 +6619,7 @@ fn render_rework_picker(
         if y >= menu.bottom().saturating_sub(1) {
             break;
         }
-        let rect = Rect::new(menu.x + 1, y, w.saturating_sub(2), 1);
+        let rect = Rect::new(menu.x + 1, y, menu.width.saturating_sub(2), 1);
         let highlighted = !empty && selected == Some(i);
         let style = if highlighted {
             palette.selection_style()
@@ -6595,7 +6637,7 @@ fn render_rework_picker(
             hit.effort_rows.push((rect, i));
         }
         y += 1;
-        if effort && i == 0 && y < menu.bottom().saturating_sub(2) {
+        if show_reason && i == 0 && y < menu.bottom().saturating_sub(2) {
             frame.render_widget(
                 Span::styled(reason.clone(), palette.muted_style()),
                 Rect { y, ..rect },

@@ -599,6 +599,13 @@ impl ReviewDraft {
             .as_ref()
             .map(|p| p.query.trim().to_lowercase())
             .unwrap_or_default();
+        self.models_for_query(&query)
+    }
+
+    fn models_for_query(
+        &self,
+        query: &str,
+    ) -> Vec<(&crate::task_runner::review_effort::RepairChoice, String)> {
         let models = self
             .choices
             .iter()
@@ -609,11 +616,11 @@ impl ReviewDraft {
             .into_iter()
             .zip(labels)
             .filter(|(m, label)| {
-                label.to_lowercase().contains(&query)
-                    || m.selection.model.to_lowercase().contains(&query)
+                label.to_lowercase().contains(query)
+                    || m.selection.model.to_lowercase().contains(query)
                     || m.display
                         .as_ref()
-                        .is_some_and(|s| s.to_lowercase().contains(&query))
+                        .is_some_and(|s| s.to_lowercase().contains(query))
             })
             .collect()
     }
@@ -628,6 +635,17 @@ impl ReviewDraft {
             ReviewControl::Effort => std::iter::once("Auto".into())
                 .chain(self.levels().iter().map(|e| review_effort_label(e).into()))
                 .collect(),
+        }
+    }
+
+    pub(super) fn unfiltered_labels(&self, kind: ReviewControl) -> Vec<String> {
+        match kind {
+            ReviewControl::Model => self
+                .models_for_query("")
+                .into_iter()
+                .map(|(_, label)| label)
+                .collect(),
+            ReviewControl::Provider | ReviewControl::Effort => self.labels(kind),
         }
     }
 

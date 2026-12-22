@@ -2365,17 +2365,13 @@ fn review_approval_dialog_right_click_ignores_open_effort_picker_overlap() {
     .unwrap();
     render_to_text(&mut app, 110, 34);
     let hit = app.layout.approval_body_hit.clone().expect("review body");
-    let (picker_x, picker_y) = hit
-        .effort_rows
-        .iter()
-        .find_map(|(rect, _)| {
-            let x = rect.x.max(hit.text_area.x);
-            (x < rect.right()
-                && point_in_rect(x, rect.y, hit.text_area)
-                && point_in_rect(x, rect.y, *rect))
-            .then_some((x, rect.y))
-        })
-        .expect("effort picker overlap with review body");
+    assert!(
+        !hit.effort_rows.is_empty(),
+        "effort picker rows are rendered beside its button"
+    );
+    // The anchored picker may no longer cover the findings, but a
+    // right-click on the body is still ignored while it is open.
+    let (picker_x, picker_y) = (hit.text_area.x + 4, hit.text_area.y);
     take_test_clipboard_text();
     app.status_message = None;
     app.error_message = None;

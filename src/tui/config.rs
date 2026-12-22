@@ -159,10 +159,12 @@ impl IconMode {
             .find_map(|info| (info.id == id).then_some(info.mode))
     }
 
+    #[cfg(all(test, feature = "tui-harness-tests"))]
     pub(super) fn id(self) -> &'static str {
         self.info().id
     }
 
+    #[cfg(all(test, feature = "tui-harness-tests"))]
     fn info(self) -> &'static IconModeInfo {
         ICON_MODE_INFOS
             .iter()
@@ -636,6 +638,7 @@ impl FooterField {
             .find_map(|info| (info.id == id).then_some(info.field))
     }
 
+    #[cfg(all(test, feature = "tui-harness-tests"))]
     pub(super) fn id(self) -> &'static str {
         FOOTER_FIELD_INFOS
             .iter()

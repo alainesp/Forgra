@@ -460,16 +460,6 @@ impl TuiApp {
             self.workflow_overrides = config.workflow_overrides;
             self.publish_workspace_automation();
         }
-        match automation_status(&self.state_dir) {
-            Ok(status) => {
-                self.automation_status = Some(status);
-                self.automation_warning = None;
-            }
-            Err(error) => {
-                self.automation_status = None;
-                self.automation_warning = Some(format!("Automation status unavailable: {error:#}"));
-            }
-        }
         self.config_warning = warning;
         self.harness_limits_refresh_due = true;
         self.invalidate_opencode_limits();

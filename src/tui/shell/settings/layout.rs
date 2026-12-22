@@ -13,11 +13,6 @@ const PAIRED_BASE_FIELD_WIDTHS: [u16; 5] = [5, 8, 6, 4, 5];
 const STACKED_BASE_WIDTH: u16 = 55;
 const STACKED_HIDDEN_SCORE_BASE_WIDTH: u16 = 49;
 const STACKED_BASE_FIELD_WIDTHS: [u16; 5] = [5, 8, 6, 4, 5];
-// Full Files & Status content: borders plus the configuration, runtime,
-// preference and footer rows. Give it remaining short-terminal height before
-// expanding neighboring panels past their minimum heights.
-const FILES_STATUS_WANT_HEIGHT: u16 = 12;
-
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub(in crate::tui) struct SettingsColumnRect {
     pub(in crate::tui) x: u16,
@@ -97,7 +92,6 @@ pub(in crate::tui) struct SettingsTableFrame {
     pub(in crate::tui) general_area: Rect,
     pub(in crate::tui) difficulty_area: Rect,
     pub(in crate::tui) preference_area: Rect,
-    pub(in crate::tui) files_area: Rect,
     pub(in crate::tui) general_inner: Rect,
     pub(in crate::tui) difficulty_inner: Rect,
     pub(in crate::tui) general: SettingsGeneralColumns,
@@ -481,7 +475,7 @@ fn allocate_panel_heights(
     total_height: u16,
     selection: SettingsSelection,
     mode: SettingsLayoutMode,
-) -> [u16; 4] {
+) -> [u16; 3] {
     let wants = [
         general_panel_want_height(),
         difficulty_panel_want_height(mode),
@@ -493,7 +487,7 @@ fn allocate_panel_heights(
         preferences_panel_min_height(),
     ];
     let selected = selected_settings_panel(selection).index();
-    let mut heights = [0u16; 4];
+    let mut heights = [0u16; 3];
     if total_height == 0 {
         return heights;
     }
@@ -506,9 +500,6 @@ fn allocate_panel_heights(
             .min(remaining);
         heights[selected] += selected_growth;
         remaining -= selected_growth;
-        let files_growth = FILES_STATUS_WANT_HEIGHT.min(remaining);
-        heights[3] += files_growth;
-        remaining -= files_growth;
         for index in 0..3 {
             if index == selected || remaining == 0 {
                 continue;
@@ -517,7 +508,8 @@ fn allocate_panel_heights(
             heights[index] += growth;
             remaining -= growth;
         }
-        heights[3] += remaining;
+        // Panels are capped at their natural content heights; any surplus
+        // height stays unallocated below Preferences.
         return heights;
     }
 
@@ -535,7 +527,6 @@ fn allocate_panel_heights(
         heights[index] += growth;
         remaining -= growth;
     }
-    heights[3] += remaining;
     heights
 }
 
@@ -704,13 +695,6 @@ impl SettingsTableFrame {
             width: content.width,
             height: heights[2],
         };
-        y = y.saturating_add(heights[2]);
-        let files_area = Rect {
-            x: content.x,
-            y,
-            width: content.width,
-            height: heights[3],
-        };
         let general_inner = inner_panel_rect(general_area);
         let difficulty_inner = inner_panel_rect(difficulty_area);
         let rows_general = general_rows(general_inner, selection);
@@ -823,7 +807,6 @@ impl SettingsTableFrame {
             general_area,
             difficulty_area,
             preference_area,
-            files_area,
             general_inner,
             difficulty_inner,
             general,

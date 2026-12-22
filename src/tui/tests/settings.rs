@@ -3730,17 +3730,32 @@ fn difficulty_settings_short_terminal_prioritizes_selected_and_keeps_neighbors()
                 } else {
                     preference_panel.height
                 };
-            let neighbor_max =
+            // The selected panel grows toward its natural content height
+            // first. At this width the minimum heights are 4, 5 and 4 for
+            // General, Difficulty and Preferences, their natural heights
+            // are 8, 8 and 13, and the settings content area is six rows
+            // shorter than the terminal.
+            let content_height = terminal_height - 6;
+            let remaining_after_mins = content_height.saturating_sub(13);
+            let (min_height, max_growth) =
                 if selected_role.is_some_and(|role| settings_general_role_index(role).is_some()) {
-                    difficulty_panel.height.max(preference_panel.height)
+                    (4, 4)
                 } else if selected_role.is_some() {
-                    general_panel.height.max(preference_panel.height)
+                    (5, 3)
                 } else {
-                    general_panel.height.max(difficulty_panel.height)
+                    (4, 9)
                 };
-            assert!(
-                selected_height >= neighbor_max,
-                "selected {selected_height} < neighbors {neighbor_max} at {terminal_height}"
+            let expected_selected = min_height + max_growth.min(remaining_after_mins);
+            assert_eq!(
+                selected_height, expected_selected,
+                "selected panel not prioritized at {terminal_height}"
+            );
+            // Available height is redistributed among the three panels
+            // instead of a fourth panel.
+            assert_eq!(
+                general_panel.height + difficulty_panel.height + preference_panel.height,
+                content_height,
+                "panel heights at {terminal_height}"
             );
             for (panel, role_indices) in [
                 (&general_panel, settings_general_role_indices()),
@@ -3782,23 +3797,25 @@ fn difficulty_settings_short_terminal_prioritizes_selected_and_keeps_neighbors()
                 }));
             }
             let text = buffer_to_text(&buffer);
-            if terminal_height >= 29 || (terminal_height >= 24 && selected_role.is_some()) {
-                assert!(text.contains("Files & Status"), "{terminal_height}: {text}");
-            }
+            assert!(
+                !text.contains("Files & Status"),
+                "{terminal_height}: {text}"
+            );
+            assert!(!text.contains("Config files"), "{terminal_height}: {text}");
         }
     }
 }
 
 #[test]
-fn settings_files_status_omits_opencode_shortcuts_and_preserves_rows_without_io() {
+fn settings_general_omits_files_status_and_renders_without_io() {
     let (_temp, root) = temp_git_root();
     let mut app = test_app(root);
     app.open_core_tab(MainView::Settings);
     let removed = [
-        "OpenCode · ",
-        "A agent · ",
-        "F7 copy opencode auth login",
-        "F6 Check again",
+        "Files & Status",
+        "Config files",
+        "Runtime files",
+        "Preferences panes",
     ];
     let _guard = super::super::guarded_fs::forbid_io();
     for role_index in 0..settings_roles().len() {
@@ -3820,45 +3837,30 @@ fn settings_files_status_omits_opencode_shortcuts_and_preserves_rows_without_io(
     }
     for (width, height) in [(120, 44), (140, 48), (160, 50)] {
         app.settings.selection = SettingsSelection::Role(0);
-        let text = render_to_text(&mut app, width, height);
-        let lines = text.lines().collect::<Vec<_>>();
-        let title = lines
-            .iter()
-            .position(|line| line.contains("Files & Status"))
-            .unwrap_or_else(|| panic!("missing Files & Status at {width}x{height}: {text}"));
-        let panel = lines[title + 1..]
-            .join(" ")
-            .split_whitespace()
-            .collect::<Vec<_>>()
-            .join(" ");
-        for row in [
-            "Config files",
-            "config",
-            "model catalog",
-            "prompts",
-            "Runtime files",
-            "locations",
-            "connectors",
-            "automation",
-            "Preferences panes",
-            "footer",
-        ] {
-            assert!(
-                panel.contains(row),
-                "missing {row:?} at {width}x{height}: {text}"
-            );
-        }
-        for fragment in removed {
-            assert!(
-                !panel.contains(fragment),
-                "{width}x{height} still contains {fragment:?}: {text}"
-            );
-        }
+        let buffer = render_to_buffer(&mut app, width, height);
+        let text = buffer_to_text(&buffer);
+        assert!(!text.contains("Files & Status"), "{width}x{height}: {text}");
+        assert_eq!(app.layout.role_panels[0].height, 8, "{width}x{height}");
+        assert_eq!(app.layout.role_panels[1].height, 8, "{width}x{height}");
+        let preferences = app.layout.preference_panels[0];
+        assert_eq!(preferences.height, 13, "{width}x{height}");
+        // Surplus height stays blank below Preferences.
+        assert!(
+            preferences.y + preferences.height < height,
+            "{width}x{height}: {text}"
+        );
+        let below = buffer_row_text(
+            &buffer,
+            preferences.y + preferences.height,
+            preferences.x,
+            preferences.width,
+        );
+        assert_eq!(below.trim(), "", "{width}x{height}: {below:?}");
     }
 }
 
 #[test]
-fn difficulty_settings_short_terminal_gives_remaining_height_to_files_status() {
+fn difficulty_settings_short_terminal_redistributes_height_and_caps_panels() {
     let (_temp, root) = temp_git_root();
     let mut app = test_app(root);
     app.open_core_tab(MainView::Settings);
@@ -3869,19 +3871,23 @@ fn difficulty_settings_short_terminal_gives_remaining_height_to_files_status() {
     let difficulty = app.layout.role_panels[1];
     let preferences = app.layout.preference_panels[0];
     assert_eq!(general.height, 8);
-    assert_eq!(difficulty.height, 5);
-    assert_eq!(preferences.height, 4);
+    assert_eq!(difficulty.height, 8);
+    assert_eq!(preferences.height, 6);
     let text = buffer_to_text(&buffer);
-    assert!(text.contains("Files & Status"), "{text}");
-    assert!(text.contains("Config files"), "{text}");
+    assert!(!text.contains("Files & Status"), "{text}");
+    assert!(!text.contains("Config files"), "{text}");
 
     render_to_buffer(&mut app, 120, 47);
     assert_eq!(app.layout.role_panels[1].height, 8);
     assert_eq!(app.layout.preference_panels[0].height, 13);
+    let preferences = app.layout.preference_panels[0];
+    assert!(preferences.y + preferences.height < 47);
 
     render_to_buffer(&mut app, 120, 60);
     assert_eq!(app.layout.role_panels[1].height, 8);
     assert_eq!(app.layout.preference_panels[0].height, 13);
+    let preferences = app.layout.preference_panels[0];
+    assert!(preferences.y + preferences.height < 60);
 }
 
 #[test]

@@ -47,7 +47,6 @@ mod deps {
         read_execution_task_metadata_or_quarantine, read_json, task_metadata_path, task_root,
         tasks_root, utf8_path_buf, write_json,
     };
-    pub(super) use crate::automation::{AutomationStatusReport, automation_status};
     pub(super) use crate::codex_trust::{
         evaluate_codex_trust, gate_repo_codex_config, revoke_codex_profile_trust,
         trust_codex_profile,
@@ -73,7 +72,6 @@ mod deps {
     };
     pub(super) use crate::harness_catalog::{
         CatalogRefresh, CodexFastCapability, HarnessCatalog, HarnessModel, load_tui_model_catalog,
-        tui_model_catalog_path,
     };
     pub(super) use crate::harness_config::{
         HARNESS_ROLE_INFOS, HarnessProfile, HarnessRoleInfo, ProjectEnvironmentConfig,

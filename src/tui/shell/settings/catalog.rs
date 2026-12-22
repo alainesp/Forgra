@@ -283,88 +283,6 @@ pub(in crate::tui) fn push_picker_value(values: &mut Vec<String>, value: String)
     }
 }
 
-pub(in crate::tui) fn settings_status_group(text: &'static str) -> Line<'static> {
-    Line::from(Span::styled(
-        text,
-        Style::default().add_modifier(Modifier::BOLD),
-    ))
-}
-
-pub(in crate::tui) fn settings_status_row(
-    label: &'static str,
-    status: &str,
-    path: &str,
-    palette: ThemePalette,
-) -> Line<'static> {
-    let (status_word, detail) = split_status(status);
-    let mut spans = vec![
-        Span::styled(format!("{label:<17} "), palette.muted_style()),
-        Span::styled(
-            format!("{status_word:<9} "),
-            settings_status_style(status_word, palette),
-        ),
-        Span::styled(path.to_owned(), Style::default().fg(palette.accent)),
-    ];
-    if let Some(detail) = detail {
-        spans.push(Span::styled(format!("  {detail}"), palette.muted_style()));
-    }
-    Line::from(spans)
-}
-
-#[allow(clippy::too_many_arguments)]
-pub(in crate::tui) fn settings_preferences_line(
-    _theme_id: String,
-    _icon_mode: String,
-    _side_panel_width: u16,
-    max_auto_open_panes: usize,
-    max_active_tasks: usize,
-    dashboard_max_age_hours: usize,
-    palette: ThemePalette,
-) -> Line<'static> {
-    Line::from(vec![
-        Span::styled("Preferences  panes ", palette.muted_style()),
-        Span::styled(
-            max_auto_open_panes.to_string(),
-            settings_status_style("active", palette),
-        ),
-        Span::raw("  "),
-        Span::styled("active tasks ", palette.muted_style()),
-        Span::styled(
-            max_active_tasks.to_string(),
-            settings_status_style("active", palette),
-        ),
-        Span::raw("  "),
-        Span::styled("dashboard age ", palette.muted_style()),
-        Span::styled(
-            dashboard_max_age_summary_label(dashboard_max_age_hours),
-            settings_status_style("active", palette),
-        ),
-    ])
-}
-
-pub(in crate::tui) fn footer_fields_summary(
-    left_fields: &[FooterField],
-    right_fields: &[FooterField],
-) -> String {
-    format!(
-        "left: {}; right: {}",
-        footer_fields_label(left_fields),
-        footer_fields_label(right_fields)
-    )
-}
-
-fn footer_fields_label(fields: &[FooterField]) -> String {
-    if fields.is_empty() {
-        "none".to_owned()
-    } else {
-        fields
-            .iter()
-            .map(|field| field.id())
-            .collect::<Vec<_>>()
-            .join(", ")
-    }
-}
-
 pub(in crate::tui) fn github_repo_label(settings: &GitHubSettings) -> String {
     settings
         .repo
@@ -426,25 +344,6 @@ pub(in crate::tui) fn github_settings_field_placeholder(
 
 pub(in crate::tui) fn remote_push_after_task_delivery_label(enabled: bool) -> &'static str {
     if enabled { "enabled" } else { "disabled" }
-}
-
-pub(in crate::tui) fn split_status(status: &str) -> (&str, Option<&str>) {
-    status
-        .split_once(':')
-        .map_or((status, None), |(word, detail)| {
-            (word.trim(), Some(detail.trim()))
-        })
-}
-
-pub(in crate::tui) fn settings_status_style(status: &str, palette: ThemePalette) -> Style {
-    let color = match status {
-        "loaded" => palette.success,
-        "default" | "fallback" => palette.muted,
-        "warning" | "ignored" | "refreshing" => palette.warning,
-        "active" | "runtime" => palette.accent,
-        _ => palette.text,
-    };
-    Style::default().fg(color)
 }
 
 pub(in crate::tui) fn matching_picker_entry(value: &str, entries: &[PickerEntry]) -> Option<usize> {

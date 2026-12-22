@@ -34,8 +34,6 @@ pub struct TuiApp {
     pub(super) dismissed_warnings: BTreeMap<WarningSource, String>,
     pub(super) config_warning: Option<String>,
     pub(super) defaults_path: Option<std::path::PathBuf>,
-    pub(super) tui_config_present: bool,
-    pub(super) model_catalog_present: bool,
     pub(super) codex_trust_evaluation: Option<crate::codex_trust::CodexTrustEvaluation>,
     pub(super) opencode_trust_evaluation: Option<crate::opencode_trust::OpenCodeTrustEvaluation>,
     pub(super) opencode_ask_trusted: bool,
@@ -77,8 +75,6 @@ pub struct TuiApp {
     pub(super) github_settings: GitHubSettings,
     pub(super) github_sync_pending: bool,
     pub(super) github_sync_warning: Option<String>,
-    pub(super) automation_status: Option<AutomationStatusReport>,
-    pub(super) automation_warning: Option<String>,
     pub(super) side_panel_visible: bool,
     pub(super) side_panel_drag_reveal: bool,
     pub(super) side_panel_override: Option<bool>,
@@ -416,8 +412,6 @@ impl TuiApp {
         let (config, config_warning) = load_tui_config(&state_dir);
         let config_valid = config_warning.is_none();
         let (model_catalog, model_catalog_warning) = load_tui_model_catalog(&state_dir);
-        let tui_config_present = tui_config_path(&state_dir).exists();
-        let model_catalog_present = tui_model_catalog_path(&state_dir).exists();
         let (forgra_config, forgra_warning) = load_forgra_config(&state_dir);
         let config_warning = config_warning.or(forgra_warning).or(defaults_warning);
         let codex_trust_evaluation = evaluate_codex_trust(&state_dir, &forgra_config).ok();
@@ -466,13 +460,6 @@ impl TuiApp {
         let connector_config_projection = ProjectionStore::from_snapshot(
             load_connector_config_projection(&state_dir).unwrap_or_default(),
         );
-        let (automation_status, automation_warning) = match automation_status(&state_dir) {
-            Ok(status) => (Some(status), None),
-            Err(error) => (
-                None,
-                Some(format!("Automation status unavailable: {error:#}")),
-            ),
-        };
         let (backlog_items, backlog_warning) = match load_backlog_items(&state_dir) {
             Ok(items) => (items, None),
             Err(error) => (Vec::new(), Some(format!("Backlog load failed: {error:#}"))),
@@ -535,8 +522,6 @@ impl TuiApp {
             dismissed_warnings: BTreeMap::new(),
             config_warning,
             defaults_path,
-            tui_config_present,
-            model_catalog_present,
             codex_trust_evaluation,
             opencode_trust_evaluation,
             opencode_ask_trusted,
@@ -580,8 +565,6 @@ impl TuiApp {
             github_settings: config.github,
             github_sync_pending: false,
             github_sync_warning: None,
-            automation_status,
-            automation_warning,
             side_panel_visible: false,
             side_panel_drag_reveal: false,
             side_panel_override: ui_state.side_panel_override.or_else(|| {

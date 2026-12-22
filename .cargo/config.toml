@@ -1,5 +1,11 @@
 include = [{ path = "sccache.toml", optional = true }]
 
+[env]
+# Resolve the cache prefix in each worktree, even when the wrapper is inherited.
+SCCACHE_BASEDIRS = { value = ".", relative = true }
+# Keep crates that embed their manifest location specific to that checkout.
+SCCACHE_BASEDIRS_VERBATIM_ENV_DEPS = "CARGO_MANIFEST_DIR,CARGO_MANIFEST_PATH"
+
 [alias]
 test-all = "test-full"
 test-full = "nextest run --show-progress none --features full-test-suite --all-targets"

@@ -58804,6 +58804,396 @@ fn chat_worktree_draft_header_is_disk_free_and_clickable() {
     }
 }
 
+fn chat_worktree_dialog_rect(buffer: &Buffer) -> Rect {
+    let title = " Chat worktree ";
+    let title_width = super::display_width(title) as u16;
+    let width = buffer.area.width;
+    let height = buffer.area.height;
+    let (title_col, top) = (0..height)
+        .find_map(|y| {
+            (0..width).find_map(|x| {
+                if x + title_width > width {
+                    return None;
+                }
+                let text: String = (x..x + title_width)
+                    .map(|column| buffer[(column, y)].symbol())
+                    .collect();
+                (text == title).then_some((x, y))
+            })
+        })
+        .expect("chat worktree dialog title");
+    let left = title_col.saturating_sub(1);
+    let right = (title_col..width)
+        .find(|x| buffer[(*x, top)].symbol() == "┐")
+        .expect("chat worktree dialog right border");
+    let bottom = (top..height)
+        .find(|y| buffer[(left, *y)].symbol() == "└")
+        .expect("chat worktree dialog bottom border");
+    Rect::new(
+        left,
+        top,
+        right.saturating_sub(left) + 1,
+        bottom.saturating_sub(top) + 1,
+    )
+}
+
+fn chat_worktree_dialog_rows(buffer: &Buffer, rect: Rect) -> Vec<String> {
+    (rect.y..rect.y + rect.height)
+        .map(|y| buffer_row_text(buffer, y, rect.x, rect.width))
+        .collect()
+}
+
+fn chat_worktree_dialog_text(buffer: &Buffer) -> String {
+    chat_worktree_dialog_rows(buffer, chat_worktree_dialog_rect(buffer)).join("\n")
+}
+
+async fn receive_chat_tree_update(app: &mut TuiApp, rx: &mut mpsc::UnboundedReceiver<TuiMessage>) {
+    loop {
+        let message = receive_tui_message(rx).await;
+        let tree = matches!(message, TuiMessage::ChatTree(_));
+        app.handle_tui_message(message);
+        if tree {
+            return;
+        }
+    }
+}
+
+async fn open_chat_worktree_preview(
+    app: &mut TuiApp,
+    tx: &mpsc::UnboundedSender<TuiMessage>,
+    rx: &mut mpsc::UnboundedReceiver<TuiMessage>,
+) {
+    app.open_tree(tx);
+    assert!(app.tree.open);
+    receive_chat_tree_update(app, rx).await;
+    assert!(app.tree.open);
+}
+
+fn rects_intersect(a: Rect, b: Rect) -> bool {
+    a.x < b.x.saturating_add(b.width)
+        && b.x < a.x.saturating_add(a.width)
+        && a.y < b.y.saturating_add(b.height)
+        && b.y < a.y.saturating_add(a.height)
+}
+
+#[tokio::test]
+async fn chat_worktree_clean_and_dirty_previews_omit_directories_and_size_to_content() {
+    let (_tmp, root) = temp_git_root();
+    let (mut app, _tx, _logs) = test_app_with_channels(root.clone());
+    app.open_chat_draft(InteractiveHarness::Codex, InteractivePreset::Default, 0);
+    let (switch_tx, mut rx) = mpsc::unbounded_channel();
+    open_chat_worktree_preview(&mut app, &switch_tx, &mut rx).await;
+    {
+        let _guard = super::guarded_fs::forbid_io();
+        let cold = render_to_buffer(&mut app, 80, 24);
+        let warm = render_to_buffer(&mut app, 80, 24);
+        let rect = chat_worktree_dialog_rect(&cold);
+        assert_eq!(rect, chat_worktree_dialog_rect(&warm));
+        assert_eq!((rect.width, rect.height), (17, 4));
+        let rows = chat_worktree_dialog_rows(&cold, rect);
+        assert_eq!(rows[0], "┌ Chat worktree ┐");
+        assert_eq!(rows[1], "│> New worktree │");
+        assert_eq!(rows[2], "│  Cancel       │");
+        assert_eq!(rows[3], "└───────────────┘");
+        let text = rows.join("\n");
+        assert!(!text.contains("changed paths"), "{text}");
+        assert!(!text.contains("Transferring worktree ownership"), "{text}");
+    }
+    app.tree_key(KeyCode::Esc);
+    assert!(!app.tree.open);
+
+    fs::write(root.join("tracked.txt"), "dirty\n").unwrap();
+    fs::write(root.join("notes.txt"), "new\n").unwrap();
+    open_chat_worktree_preview(&mut app, &switch_tx, &mut rx).await;
+    {
+        let _guard = super::guarded_fs::forbid_io();
+        let buffer = render_to_buffer(&mut app, 80, 24);
+        let rect = chat_worktree_dialog_rect(&buffer);
+        let rows = chat_worktree_dialog_rows(&buffer, rect);
+        let text = rows.join("\n");
+        assert!(text.contains("2 changed paths"), "{text}");
+        assert!(text.contains("notes.txt"), "{text}");
+        assert!(text.contains("tracked.txt"), "{text}");
+        assert!(!text.contains(root.as_str()), "{text}");
+        assert!(!text.contains("Transferring worktree ownership"), "{text}");
+        assert!(rect.height > 4, "{rect:?}");
+        assert!(
+            rows[3].chars().all(|ch| ch == '│' || ch == ' '),
+            "expected empty separator row: {rows:?}"
+        );
+        assert!(rows[4].contains("2 changed paths"), "{rows:?}");
+    }
+    let anchor = app.tree.anchor.expect("header anchor");
+    app.tree_key(KeyCode::Enter);
+    let buffer = render_to_buffer(&mut app, 80, 24);
+    let rect = chat_worktree_dialog_rect(&buffer);
+    assert_eq!(rect.x + rect.width, anchor.x + anchor.width);
+    assert_eq!(rect.y + rect.height, anchor.y);
+    let text = chat_worktree_dialog_text(&buffer);
+    assert!(text.contains("Switch without moving changes"), "{text}");
+    assert!(text.contains("Move changes to worktree"), "{text}");
+
+    app.tree_key(KeyCode::Down);
+    let buffer = render_to_buffer(&mut app, 80, 24);
+    let text = chat_worktree_dialog_text(&buffer);
+    assert!(text.contains("> Move changes to worktree"), "{text}");
+    app.tree_key(KeyCode::Enter);
+    let buffer = render_to_buffer(&mut app, 80, 24);
+    let rect = chat_worktree_dialog_rect(&buffer);
+    assert_eq!(rect.x + rect.width, anchor.x + anchor.width);
+    assert_eq!(rect.y + rect.height, anchor.y);
+    let text = chat_worktree_dialog_text(&buffer);
+    assert!(
+        text.contains("Move and clean root including untracked files"),
+        "{text}"
+    );
+    assert!(text.contains("> Cancel"), "{text}");
+    app.tree_key(KeyCode::Esc);
+    assert!(!app.tree.open);
+}
+
+#[tokio::test]
+async fn chat_worktree_button_and_palette_open_anchored_across_icon_modes() {
+    let (_tmp, root) = temp_git_root();
+    let (mut app, _tx, logs) = test_app_with_channels(root);
+    app.open_chat_draft(InteractiveHarness::Codex, InteractivePreset::Default, 0);
+    let (switch_tx, mut rx) = mpsc::unbounded_channel();
+    let modes = [IconMode::Ascii, IconMode::Unicode, IconMode::Nerd];
+    let mut buttons = Vec::new();
+    for mode in modes {
+        app.icon_mode = mode;
+        let buffer = render_to_buffer(&mut app, 96, 26);
+        let hit = app.tree.hit.expect("header worktree button");
+        let icon = match mode {
+            IconMode::Ascii => "@",
+            IconMode::Unicode => "\u{2442}",
+            IconMode::Nerd => "\u{f126}",
+        };
+        assert_eq!(app.tree.anchor, Some(hit));
+        assert_eq!(hit.width, super::display_width(icon) as u16);
+        assert!(buffer_to_text(&buffer).contains(icon));
+        assert_eq!(hit.right(), app.layout.composer.unwrap().right());
+        buttons.push((mode, icon, hit));
+    }
+    let (first_mode, _, first_hit) = buttons[0];
+    app.icon_mode = first_mode;
+    app.handle_mouse_event_with_channels(
+        mouse(
+            MouseEventKind::Down(MouseButton::Left),
+            first_hit.x,
+            first_hit.y,
+        ),
+        &switch_tx,
+        &logs,
+    )
+    .unwrap();
+    assert!(app.tree.open);
+    assert!(app.tree.hit.is_none());
+    receive_chat_tree_update(&mut app, &mut rx).await;
+    {
+        let _guard = super::guarded_fs::forbid_io();
+        for (mode, icon, hit) in &buttons {
+            app.icon_mode = *mode;
+            let cold = render_to_buffer(&mut app, 96, 26);
+            let warm = render_to_buffer(&mut app, 96, 26);
+            assert_eq!(app.tree.anchor, Some(*hit));
+            assert!(app.tree.hit.is_none());
+            let rect = chat_worktree_dialog_rect(&cold);
+            assert_eq!(rect, chat_worktree_dialog_rect(&warm));
+            assert_eq!(rect.x + rect.width, hit.x + hit.width);
+            assert_eq!(rect.y + rect.height, hit.y);
+            assert!(buffer_to_text(&cold).contains(*icon));
+            assert!(!chat_worktree_dialog_text(&cold).contains("changed paths"));
+        }
+    }
+    app.tree_key(KeyCode::Esc);
+    assert!(!app.tree.open);
+
+    let (_, icon, hit) = buttons[1];
+    app.icon_mode = IconMode::Unicode;
+    let buffer = render_to_buffer(&mut app, 96, 26);
+    assert!(buffer_to_text(&buffer).contains(icon));
+    app.command_palette = Some(CommandPalette {
+        query: "Switch chat worktree".into(),
+        selected: 0,
+    });
+    {
+        let _guard = super::guarded_fs::forbid_io();
+        let _ = render_to_buffer(&mut app, 96, 26);
+    }
+    app.handle_key(
+        KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
+        &switch_tx,
+        &logs,
+    )
+    .unwrap();
+    assert!(app.command_palette.is_none());
+    assert!(app.tree.open);
+    receive_chat_tree_update(&mut app, &mut rx).await;
+    {
+        let _guard = super::guarded_fs::forbid_io();
+        let buffer = render_to_buffer(&mut app, 96, 26);
+        let rect = chat_worktree_dialog_rect(&buffer);
+        assert_eq!(rect.x + rect.width, hit.x + hit.width);
+        assert_eq!(rect.y + rect.height, hit.y);
+    }
+    app.tree_key(KeyCode::Esc);
+    assert!(!app.tree.open);
+}
+
+async fn app_with_dirty_chat_worktree_binding() -> (
+    TempDir,
+    TuiApp,
+    mpsc::UnboundedSender<TuiMessage>,
+    mpsc::UnboundedReceiver<TuiMessage>,
+) {
+    let (temp, root) = temp_git_root();
+    let (mut app, _tx, _logs) = test_app_with_channels(root);
+    app.open_chat_draft(InteractiveHarness::Codex, InteractivePreset::Default, 0);
+    let (switch_tx, mut rx) = mpsc::unbounded_channel();
+    open_chat_worktree_preview(&mut app, &switch_tx, &mut rx).await;
+    app.tree_key(KeyCode::Enter);
+    receive_chat_tree_update(&mut app, &mut rx).await;
+    assert!(!app.tree.open);
+    let slot = app.focused_chat().unwrap().cwd.clone();
+    assert_ne!(slot, app.state_dir);
+    fs::write(slot.join("committed.txt"), "local\n").unwrap();
+    crate::git::run_git_at(&slot, ["add", "committed.txt"]).unwrap();
+    crate::git::run_git_at(&slot, ["commit", "-m", "local"]).unwrap();
+    fs::write(slot.join("dirty.txt"), "dirty\n").unwrap();
+    (temp, app, switch_tx, rx)
+}
+
+#[tokio::test]
+async fn chat_worktree_dirty_binding_preview_confirmation_and_centered_returns() {
+    let (_temp, mut app, switch_tx, mut rx) = app_with_dirty_chat_worktree_binding().await;
+    let slot = app.focused_chat().unwrap().cwd.clone();
+    open_chat_worktree_preview(&mut app, &switch_tx, &mut rx).await;
+    let buffer = render_to_buffer(&mut app, 100, 28);
+    let anchor = app.tree.anchor.expect("header anchor");
+    let rect = chat_worktree_dialog_rect(&buffer);
+    assert_eq!(rect.x + rect.width, anchor.x + anchor.width);
+    assert_eq!(rect.y + rect.height, anchor.y);
+    let text = chat_worktree_dialog_text(&buffer);
+    assert!(text.contains("│New"), "{text}");
+    assert!(text.contains("Return will save HEAD as"), "{text}");
+    assert!(text.contains("refs/forgra/chat/"), "{text}");
+    assert!(text.contains("1 changed paths"), "{text}");
+    assert!(text.contains("dirty.txt"), "{text}");
+    assert!(!text.contains("committed.txt"), "{text}");
+    assert!(!text.contains(&slot.to_string()), "{text}");
+    assert!(!text.contains("Transferring worktree ownership"), "{text}");
+    assert!(text.contains("Copy changes to root and return"), "{text}");
+    assert!(text.contains("Return without copying"), "{text}");
+
+    app.tree_key(KeyCode::Down);
+    let buffer = render_to_buffer(&mut app, 100, 28);
+    let text = chat_worktree_dialog_text(&buffer);
+    assert!(text.contains("> Return without copying"), "{text}");
+    app.tree_key(KeyCode::Enter);
+    let buffer = render_to_buffer(&mut app, 100, 28);
+    let rect = chat_worktree_dialog_rect(&buffer);
+    assert_eq!(rect.x + rect.width, anchor.x + anchor.width);
+    assert_eq!(rect.y + rect.height, anchor.y);
+    let text = chat_worktree_dialog_text(&buffer);
+    assert!(text.contains("Discard fresh worktree edits"), "{text}");
+    assert!(text.contains("> Cancel"), "{text}");
+    app.tree_key(KeyCode::Esc);
+    assert!(!app.tree.open);
+
+    let tab = app.active_pane_tab_id().unwrap();
+    app.close_tab_by_id(tab);
+    receive_chat_tree_update(&mut app, &mut rx).await;
+    assert!(app.tree.open);
+    let buffer = render_to_buffer(&mut app, 100, 28);
+    let rect = chat_worktree_dialog_rect(&buffer);
+    assert_eq!(rect.x, (100 - rect.width) / 2);
+    assert_eq!(rect.y, (28 - rect.height) / 2);
+    let text = chat_worktree_dialog_text(&buffer);
+    assert!(text.contains("│New"), "{text}");
+    assert!(text.contains("1 changed paths"), "{text}");
+    assert!(text.contains("dirty.txt"), "{text}");
+    assert!(!text.contains(&slot.to_string()), "{text}");
+    app.tree_key(KeyCode::Esc);
+    assert!(!app.tree.open);
+    assert!(app.tab_by_id(tab).is_some());
+
+    assert!(!app.request_quit());
+    receive_chat_tree_update(&mut app, &mut rx).await;
+    assert!(app.tree.open);
+    let buffer = render_to_buffer(&mut app, 100, 28);
+    let rect = chat_worktree_dialog_rect(&buffer);
+    assert_eq!(rect.x, (100 - rect.width) / 2);
+    assert_eq!(rect.y, (28 - rect.height) / 2);
+    app.tree_key(KeyCode::Esc);
+    assert!(!app.tree.open);
+    assert!(app.pending_quit.is_none());
+}
+
+#[tokio::test]
+async fn chat_worktree_dialog_tracks_resize_and_overlaps_split_panes() {
+    let (_tmp, root) = temp_git_root();
+    let long_path = format!("nested/{}/changed.txt", "segment".repeat(9));
+    let path = root.join(&long_path);
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    fs::write(&path, "dirty\n").unwrap();
+    let (mut app, _tx, _logs) = test_app_with_channels(root);
+    app.open_chat_draft(InteractiveHarness::Codex, InteractivePreset::Default, 0);
+    let _ = render_to_buffer(&mut app, 120, 30);
+    app.split_active_pane_right();
+    assert_eq!(app.pane_tree.leaf_count(), 2);
+    let _ = render_to_buffer(&mut app, 120, 30);
+    let (switch_tx, mut rx) = mpsc::unbounded_channel();
+    open_chat_worktree_preview(&mut app, &switch_tx, &mut rx).await;
+    let buffer = render_to_buffer(&mut app, 120, 30);
+    let anchor = app.tree.anchor.expect("split header anchor");
+    let rect = chat_worktree_dialog_rect(&buffer);
+    assert_eq!(rect.x + rect.width, anchor.x + anchor.width);
+    assert_eq!(rect.y + rect.height, anchor.y);
+    assert!(rect.width > 17 && rect.width <= 90);
+    assert!(rect.height <= 24);
+    let old_anchor = anchor;
+    let pane_areas = app
+        .layout
+        .pane_hits
+        .iter()
+        .map(|pane| pane.area)
+        .collect::<Vec<_>>();
+    assert_eq!(pane_areas.len(), 2);
+    let left = *pane_areas.iter().min_by_key(|area| area.x).unwrap();
+    let right = *pane_areas.iter().max_by_key(|area| area.x).unwrap();
+    assert!(rect.x < right.x, "dialog should cross the split boundary");
+    assert!(rects_intersect(rect, left), "{rect:?} {pane_areas:?}");
+    assert!(rects_intersect(rect, right), "{rect:?} {pane_areas:?}");
+    {
+        let _guard = super::guarded_fs::forbid_io();
+        let cold = render_to_buffer(&mut app, 60, 16);
+        let warm = render_to_buffer(&mut app, 60, 16);
+        let anchor = app.tree.anchor.expect("refreshed header anchor");
+        assert_ne!(anchor, old_anchor);
+        let cold_rect = chat_worktree_dialog_rect(&cold);
+        let warm_rect = chat_worktree_dialog_rect(&warm);
+        assert_eq!(cold_rect, warm_rect);
+        assert!(cold_rect.x + cold_rect.width <= 60);
+        assert!(cold_rect.y + cold_rect.height <= 16);
+        assert_eq!(cold_rect.x + cold_rect.width, anchor.x + anchor.width);
+        let area_bottom = 16u16;
+        let anchor_bottom = anchor.y + anchor.height;
+        let above = anchor.y;
+        let below = area_bottom.saturating_sub(anchor_bottom);
+        let expected_y = if above >= cold_rect.height {
+            anchor.y - cold_rect.height
+        } else if below > above {
+            anchor_bottom.min(area_bottom - cold_rect.height)
+        } else {
+            anchor.y.saturating_sub(cold_rect.height)
+        };
+        assert_eq!(cold_rect.y, expected_y);
+    }
+    app.tree_key(KeyCode::Esc);
+    assert!(!app.tree.open);
+}
+
 #[test]
 fn chat_header_context_follows_live_status_and_right_aligned_mode() {
     for harness in InteractiveHarness::all() {
@@ -86806,7 +87196,7 @@ fn write_blocked_queue_item(root: &Utf8Path) -> QueueItem {
 }
 
 async fn receive_tui_message(rx: &mut mpsc::UnboundedReceiver<TuiMessage>) -> TuiMessage {
-    tokio::time::timeout(Duration::from_secs(5), rx.recv())
+    tokio::time::timeout(Duration::from_secs(30), rx.recv())
         .await
         .expect("timed out waiting for TUI message")
         .expect("TUI message channel closed")

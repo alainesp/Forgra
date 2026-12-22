@@ -191,6 +191,7 @@ impl TuiApp {
 
     pub(in crate::tui) fn render(&mut self, frame: &mut Frame<'_>) {
         self.tree.hit = None;
+        self.tree.anchor = None;
         self.notifications.pause(Instant::now());
         self.prune_explanations();
         self.finish_commit_generation_for_frame();

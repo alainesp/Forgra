@@ -32,6 +32,7 @@ pub(super) enum After {
 pub(super) struct Switcher {
     pub tx: Option<mpsc::UnboundedSender<TuiMessage>>,
     pub hit: Option<Rect>,
+    pub anchor: Option<Rect>,
     bindings: BTreeMap<Uuid, Binding>,
     pub open: bool,
     active_transitions: usize,
@@ -42,6 +43,9 @@ pub(super) struct Switcher {
     selected: usize,
     info: String,
     scroll: u16,
+    scroll_max: std::cell::Cell<u16>,
+    has_layout: std::cell::Cell<bool>,
+    centered: bool,
     after: Option<After>,
 }
 
@@ -821,7 +825,9 @@ impl TuiApp {
         }
         let width = display_width(&label) as u16;
         let active = enabled(chat) && !self.tree.open && self.pending_plan_choice.is_none();
-        self.tree.hit = active.then(|| Rect::new(area.right().saturating_sub(width), y, width, 1));
+        let button = Rect::new(area.right().saturating_sub(width), y, width, 1);
+        self.tree.anchor = Some(button);
+        self.tree.hit = active.then_some(button);
         let color = if active {
             self.palette.accent
         } else {
@@ -878,6 +884,7 @@ impl TuiApp {
             Action::Handoff,
         )]);
         self.tree.selected = 1;
+        self.tree.centered = true;
     }
 
     pub(super) fn open_tree(&mut self, tx: &mpsc::UnboundedSender<TuiMessage>) {
@@ -921,6 +928,7 @@ impl TuiApp {
                 return true;
             };
             self.tree.after = Some(after);
+            self.tree.centered = true;
             self.tree.begin_transition();
             self.tree.info = format!("Checking saved chat {session}");
             Request {
@@ -1009,6 +1017,7 @@ impl TuiApp {
             busy,
         };
         self.tree.after = after;
+        self.tree.centered = after.is_some();
         self.tree.begin_transition();
         self.tree.info = "Inspecting worktree...".into();
         request.spawn(Action::Inspect, tx);
@@ -1048,33 +1057,39 @@ impl TuiApp {
             Ok(Outcome::Preview(snapshot)) => {
                 let clean = snapshot.paths.is_empty();
                 let mut choices = Vec::new();
-                let mut info = format!("{}\n{} changed paths", req.cwd, snapshot.paths.len());
-                for path in &snapshot.paths {
-                    info.push('\n');
-                    info.push_str(path);
-                }
+                let mut info_lines = Vec::new();
                 if let Some(b) = &req.binding {
-                    info = format!(
-                        "{} {}\n{info}",
-                        b.title,
-                        b.task.map(|v| v.to_string()).unwrap_or_default()
-                    );
                     let changed_head = snapshot.head != b.initial.head;
                     if changed_head {
-                        info = format!(
-                            "Return will save HEAD as {}\n{info}",
+                        info_lines.push(format!(
+                            "Return will save HEAD as {}",
                             recovery_ref(req.id, &snapshot)
-                        );
+                        ));
+                    }
+                    let mut identity = b.title.clone();
+                    if let Some(task) = b.task {
+                        identity.push(' ');
+                        identity.push_str(&task.to_string());
+                    }
+                    info_lines.push(identity);
+                    if !clean {
+                        info_lines.push(format!("{} changed paths", snapshot.paths.len()));
+                        info_lines.extend(snapshot.paths.iter().cloned());
                     }
                     if clean && !changed_head {
                         req.preview = Some(snapshot);
+                        self.tree.info = "Switching worktree...".into();
+                        self.tree.choices.clear();
+                        self.tree.scroll = 0;
+                        self.tree.scroll_max.set(0);
+                        self.tree.has_layout.set(false);
                         req.spawn(Action::Return(false), self.tree.tx.clone().unwrap());
                         return;
                     }
                     if clean {
                         choices.push(("Save HEAD and return".into(), Action::Return(false)));
                     } else if snapshot.unmerged() {
-                        info.push_str("\nResolve merge conflicts to copy changes.");
+                        info_lines.push("Resolve merge conflicts to copy changes.".into());
                     } else {
                         choices.push((
                             "Copy changes to root and return".into(),
@@ -1096,7 +1111,11 @@ impl TuiApp {
                     }
                 } else {
                     if snapshot.unmerged() {
-                        info = format!("Resolve merge conflicts before moving changes.\n{info}");
+                        info_lines.push("Resolve merge conflicts before moving changes.".into());
+                    }
+                    if !clean {
+                        info_lines.push(format!("{} changed paths", snapshot.paths.len()));
+                        info_lines.extend(snapshot.paths.iter().cloned());
                     }
                     choices.push(("New worktree".into(), Action::Choose(None)));
                     for (id, title) in &req.tasks {
@@ -1109,7 +1128,7 @@ impl TuiApp {
                     }
                 }
                 req.preview = Some(snapshot);
-                self.tree.info = info;
+                self.tree.info = info_lines.join("\n");
                 self.tree.pending = Some(req);
                 self.tree.menu(choices);
             }
@@ -1389,6 +1408,7 @@ impl Switcher {
     fn begin_transition(&mut self) {
         self.active_transitions += 1;
         self.open = true;
+        self.hit = None;
     }
 
     fn finish_transition(&mut self) {
@@ -1401,12 +1421,18 @@ impl Switcher {
         self.info.clear();
         self.pending = None;
         self.after = None;
+        self.centered = false;
         self.choices.clear();
         self.selected = 0;
+        self.scroll = 0;
+        self.scroll_max.set(0);
+        self.has_layout.set(false);
     }
     fn menu(&mut self, mut choices: Vec<(String, Action)>) {
         choices.push(("Cancel".into(), Action::Cancel));
         self.scroll = 0;
+        self.scroll_max.set(0);
+        self.has_layout.set(false);
         self.choices = choices;
         self.selected = 0;
     }
@@ -1419,13 +1445,12 @@ impl Switcher {
             KeyCode::Esc => self.dismiss(),
             KeyCode::PageUp => self.scroll = self.scroll.saturating_sub(5),
             KeyCode::PageDown => {
-                self.scroll = self.scroll.saturating_add(5).min(
-                    self.info
-                        .lines()
-                        .count()
-                        .saturating_sub(1)
-                        .min(u16::MAX as usize) as u16,
-                )
+                let next = self.scroll.saturating_add(5);
+                self.scroll = if self.has_layout.get() {
+                    next.min(self.scroll_max.get())
+                } else {
+                    next
+                };
             }
             KeyCode::Down | KeyCode::Tab => self.selected = (self.selected + 1) % len,
             KeyCode::Up | KeyCode::BackTab => self.selected = (self.selected + len - 1) % len,
@@ -1482,6 +1507,9 @@ impl Switcher {
                             .unwrap()
                             .spawn(action, self.tx.clone().unwrap());
                         self.choices.clear();
+                        self.scroll = 0;
+                        self.scroll_max.set(0);
+                        self.has_layout.set(false);
                         self.info = "Switching worktree...".into();
                     }
                 }
@@ -1490,29 +1518,102 @@ impl Switcher {
         }
     }
     pub fn render(&self, frame: &mut Frame<'_>, palette: ThemePalette) {
-        use ratatui::widgets::{Block, Clear, Paragraph, Wrap};
+        use ratatui::widgets::{Block, Clear, Paragraph};
         let area = frame.area();
-        let w = area.width.min(90);
-        let h = area.height.min(24);
-        let rect = Rect::new(
-            area.x + (area.width - w) / 2,
-            area.y + (area.height - h) / 2,
-            w,
-            h,
-        );
-        frame.render_widget(Clear, rect);
+        if area.width == 0 || area.height == 0 {
+            return;
+        }
+        // An empty notice with choices is a clean preview. The ownership
+        // placeholder is only for active transfers, which have no menu.
+        let info_text = if !self.info.is_empty() {
+            Some(self.info.as_str())
+        } else if self.choices.is_empty() {
+            Some(TREE_DIALOG_TRANSFER)
+        } else {
+            None
+        };
+        let title_width = display_width(TREE_DIALOG_TITLE);
+        let choice_width = self
+            .choices
+            .iter()
+            .map(|(label, _)| display_width(label).saturating_add(2))
+            .max()
+            .unwrap_or(0);
+        let info_width = info_text
+            .map(|text| text.lines().map(display_width).max().unwrap_or(0))
+            .unwrap_or(0);
+        let natural_inner = title_width.max(choice_width).max(info_width);
+        let placement_anchor = if self.after.is_some() || self.centered {
+            None
+        } else {
+            tree_dialog_anchor(area, self.anchor)
+        };
+        let available_width = placement_anchor.map_or(area.width, |anchor| {
+            anchor.right().min(area.right()).saturating_sub(area.x)
+        });
+        let width = natural_inner
+            .saturating_add(2)
+            .min(usize::from(TREE_DIALOG_MAX_WIDTH))
+            .min(usize::from(available_width)) as u16;
+        let inner_width = width.saturating_sub(2);
+        let wrapped_preview = info_text
+            .map(|text| wrap_tree_info(text, inner_width))
+            .unwrap_or_default();
+        let max_height = TREE_DIALOG_MAX_HEIGHT.min(area.height);
+        let max_inner = usize::from(max_height.saturating_sub(2));
+        let choices_count = self.choices.len();
+        let separator_natural = usize::from(choices_count > 0 && !wrapped_preview.is_empty());
+        let natural_content = choices_count + separator_natural + wrapped_preview.len();
+        let overflow = natural_content > max_inner;
+        let (preview_rows, choices_budget, separator) = if overflow {
+            if choices_count == 0 {
+                (wrapped_preview.len().min(max_inner), 0, 0)
+            } else {
+                let preview_rows = wrapped_preview
+                    .len()
+                    .min(TREE_DIALOG_PREVIEW_ROWS)
+                    .min(max_inner.saturating_sub(2));
+                let separator = usize::from(preview_rows > 0);
+                let choices_budget = max_inner.saturating_sub(preview_rows + separator);
+                (preview_rows, choices_budget, separator)
+            }
+        } else {
+            (wrapped_preview.len(), choices_count, separator_natural)
+        };
+        let visible_choices = choices_budget.min(choices_count);
+        let content_rows = visible_choices + separator + preview_rows;
+        let height = content_rows
+            .saturating_add(2)
+            .min(usize::from(max_height))
+            .min(usize::from(area.height)) as u16;
+        let max_scroll = if preview_rows > 0 {
+            wrapped_preview.len().saturating_sub(preview_rows)
+        } else {
+            0
+        };
+        let scroll = usize::from(self.scroll).min(max_scroll);
+        self.scroll_max
+            .set(max_scroll.min(usize::from(u16::MAX)) as u16);
+        self.has_layout.set(true);
+        let selected = self.selected.min(choices_count.saturating_sub(1));
+        let skip = if choices_count == 0 || visible_choices == 0 || selected < visible_choices {
+            0
+        } else {
+            (selected + 1 - visible_choices).min(choices_count - visible_choices)
+        };
         let mut lines = Vec::new();
-        let skip = self
-            .selected
-            .saturating_sub(usize::from(h.saturating_sub(6)));
-        for (i, (label, _)) in self.choices.iter().enumerate().skip(skip) {
-            let selected = i == self.selected;
+        for (index, (label, _)) in self
+            .choices
+            .iter()
+            .enumerate()
+            .skip(skip)
+            .take(visible_choices)
+        {
+            let selected = index == self.selected;
             let prefix = if selected { "> " } else { "  " };
+            let label = truncate_display_width(label, usize::from(inner_width.saturating_sub(2)));
             lines.push(Line::styled(
-                format!(
-                    "{prefix}{}",
-                    truncate_display_width(label, usize::from(w.saturating_sub(4)))
-                ),
+                format!("{prefix}{label}"),
                 Style::default().fg(if selected {
                     palette.accent
                 } else {
@@ -1520,23 +1621,82 @@ impl Switcher {
                 }),
             ));
         }
-        lines.push(Line::default());
-        if self.info.is_empty() {
-            lines.push(Line::raw("Transferring worktree ownership..."));
+        if visible_choices > 0 && preview_rows > 0 {
+            lines.push(Line::default());
         }
-        lines.extend(
-            self.info
-                .lines()
-                .skip(usize::from(self.scroll))
-                .map(Line::raw),
-        );
+        if preview_rows > 0 {
+            lines.extend(
+                wrapped_preview
+                    .iter()
+                    .skip(scroll)
+                    .take(preview_rows)
+                    .cloned(),
+            );
+        }
+        let rect = tree_dialog_rect(area, placement_anchor, width, height);
+        frame.render_widget(Clear, rect);
         frame.render_widget(
             Paragraph::new(lines)
-                .wrap(Wrap { trim: false })
-                .block(Block::bordered().title(" Chat worktree "))
+                .block(Block::bordered().title(TREE_DIALOG_TITLE))
                 .style(Style::default().fg(palette.text).bg(palette.composer_bg)),
             rect,
         );
+    }
+}
+
+const TREE_DIALOG_TITLE: &str = " Chat worktree ";
+const TREE_DIALOG_MAX_WIDTH: u16 = 90;
+const TREE_DIALOG_MAX_HEIGHT: u16 = 24;
+const TREE_DIALOG_PREVIEW_ROWS: usize = 3;
+const TREE_DIALOG_TRANSFER: &str = "Transferring worktree ownership...";
+
+fn wrap_tree_info(text: &str, width: u16) -> Vec<Line<'static>> {
+    let mut rows = Vec::new();
+    for line in text.lines() {
+        let source = Line::raw(line.to_owned());
+        rows.extend(soft_wrap_line(&source, width));
+    }
+    rows
+}
+
+fn tree_dialog_anchor(area: Rect, anchor: Option<Rect>) -> Option<Rect> {
+    anchor.filter(|anchor| {
+        anchor.width > 0
+            && anchor.height > 0
+            && anchor.x < area.right()
+            && anchor.y < area.bottom()
+            && anchor.x.saturating_add(anchor.width) > area.x
+            && anchor.y.saturating_add(anchor.height) > area.y
+    })
+}
+
+fn tree_dialog_rect(area: Rect, anchor: Option<Rect>, width: u16, height: u16) -> Rect {
+    let width = width.min(area.width);
+    let height = height.min(area.height);
+    let Some(anchor) = tree_dialog_anchor(area, anchor) else {
+        return centered_rect(width, height, area);
+    };
+    let width = width.min(anchor.right().min(area.right()).saturating_sub(area.x));
+    let max_x = area.x.saturating_add(area.width.saturating_sub(width));
+    let anchor_right = anchor.x.saturating_add(anchor.width);
+    let x = anchor_right.saturating_sub(width).min(max_x).max(area.x);
+    let area_bottom = area.y.saturating_add(area.height);
+    let max_y = area.y.saturating_add(area.height.saturating_sub(height));
+    let anchor_bottom = anchor.y.saturating_add(anchor.height);
+    let above = anchor.y.saturating_sub(area.y);
+    let below = area_bottom.saturating_sub(anchor_bottom);
+    let y = if above >= height {
+        anchor.y.saturating_sub(height).min(max_y).max(area.y)
+    } else if below > above {
+        anchor_bottom.min(max_y).max(area.y)
+    } else {
+        anchor.y.saturating_sub(height).max(area.y).min(max_y)
+    };
+    Rect {
+        x,
+        y,
+        width,
+        height,
     }
 }
 
@@ -2292,5 +2452,235 @@ mod tests {
             b.slot
         );
         Ok(())
+    }
+
+    fn render_switcher(state: &mut Switcher, width: u16, height: u16) -> ratatui::buffer::Buffer {
+        use ratatui::backend::TestBackend;
+        let backend = TestBackend::new(width, height);
+        let mut terminal = Terminal::new(backend).unwrap();
+        terminal
+            .draw(|frame| state.render(frame, ThemePalette::default()))
+            .unwrap();
+        terminal.backend().buffer().clone()
+    }
+
+    fn buffer_text(buffer: &ratatui::buffer::Buffer) -> String {
+        let mut out = String::new();
+        for y in 0..buffer.area.height {
+            for x in 0..buffer.area.width {
+                out.push_str(buffer[(x, y)].symbol());
+            }
+            out.push('\n');
+        }
+        out
+    }
+
+    fn buffer_row_text(buffer: &ratatui::buffer::Buffer, y: u16, x: u16, width: u16) -> String {
+        (x..x.saturating_add(width))
+            .map(|column| buffer[(column, y)].symbol())
+            .collect::<String>()
+    }
+
+    fn dialog_rect(buffer: &ratatui::buffer::Buffer) -> Rect {
+        let width = buffer.area.width;
+        let height = buffer.area.height;
+        let title_width = display_width(TREE_DIALOG_TITLE) as u16;
+        let (title_col, top) = (0..height)
+            .find_map(|y| {
+                (0..width).find_map(|x| {
+                    if x + title_width > width {
+                        return None;
+                    }
+                    let text: String = (x..x + title_width)
+                        .map(|column| buffer[(column, y)].symbol())
+                        .collect();
+                    (text == TREE_DIALOG_TITLE).then_some((x, y))
+                })
+            })
+            .expect("dialog title");
+        let left = title_col.saturating_sub(1);
+        let right = (title_col..width)
+            .find(|x| buffer[(*x, top)].symbol() == "┐")
+            .expect("dialog right border");
+        let bottom = (top..height)
+            .find(|y| buffer[(left, *y)].symbol() == "└")
+            .expect("dialog bottom border");
+        Rect::new(
+            left,
+            top,
+            right.saturating_sub(left) + 1,
+            bottom.saturating_sub(top) + 1,
+        )
+    }
+
+    #[test]
+    fn chat_worktree_dialog_placement_anchors_above_below_clamps_and_centers() {
+        let area = Rect::new(0, 0, 100, 30);
+        let anchor = Rect::new(80, 20, 10, 1);
+        assert_eq!(
+            tree_dialog_rect(area, Some(anchor), 30, 8),
+            Rect::new(60, 12, 30, 8)
+        );
+        let upper = Rect::new(80, 2, 10, 1);
+        assert_eq!(
+            tree_dialog_rect(area, Some(upper), 30, 8),
+            Rect::new(60, 3, 30, 8),
+            "open below when above does not fit and below has more room"
+        );
+        let left = Rect::new(1, 2, 4, 1);
+        assert_eq!(
+            tree_dialog_rect(area, Some(left), 30, 8),
+            Rect::new(0, 3, 5, 8),
+            "clamp to the left terminal boundary while keeping right alignment"
+        );
+        assert_eq!(
+            tree_dialog_rect(area, None, 30, 8),
+            Rect::new(35, 11, 30, 8)
+        );
+        assert_eq!(
+            tree_dialog_rect(area, Some(Rect::new(0, 0, 0, 0)), 30, 8),
+            Rect::new(35, 11, 30, 8)
+        );
+        let small = Rect::new(5, 5, 20, 6);
+        assert_eq!(
+            tree_dialog_rect(small, Some(Rect::new(10, 5, 5, 1)), 30, 10),
+            Rect::new(5, 5, 10, 6)
+        );
+    }
+
+    #[test]
+    fn chat_worktree_automatic_returns_ignore_the_header_anchor() {
+        let area = Rect::new(0, 0, 100, 30);
+        for after in [
+            After::Quit,
+            After::Pane,
+            After::Tab(1),
+            After::Delete(Uuid::new_v4()),
+        ] {
+            let mut state = Switcher {
+                open: true,
+                anchor: Some(Rect::new(80, 20, 10, 1)),
+                after: Some(after),
+                ..Default::default()
+            };
+            state.menu(vec![("New worktree".into(), Action::Choose(None))]);
+            state.info.clear();
+            let buffer = render_switcher(&mut state, area.width, area.height);
+            let rect = dialog_rect(&buffer);
+            assert_eq!(rect.x, (area.width - rect.width) / 2);
+            assert_eq!(rect.y, (area.height - rect.height) / 2);
+        }
+    }
+
+    #[test]
+    fn chat_worktree_clean_preview_is_compact_and_separates_transfer_progress() {
+        let mut state = Switcher {
+            open: true,
+            ..Default::default()
+        };
+        state.menu(vec![("New worktree".into(), Action::Choose(None))]);
+        state.info.clear();
+        let buffer = render_switcher(&mut state, 80, 20);
+        let rect = dialog_rect(&buffer);
+        assert_eq!(rect, Rect::new(31, 8, 17, 4));
+        assert_eq!(buffer_row_text(&buffer, 8, 31, 17), "┌ Chat worktree ┐");
+        assert_eq!(buffer_row_text(&buffer, 9, 31, 17), "│> New worktree │");
+        assert_eq!(buffer_row_text(&buffer, 10, 31, 17), "│  Cancel       │");
+        assert_eq!(buffer_row_text(&buffer, 11, 31, 17), "└───────────────┘");
+        let text = buffer_text(&buffer);
+        assert!(!text.contains("changed paths"), "{text}");
+        assert!(!text.contains(TREE_DIALOG_TRANSFER), "{text}");
+
+        let mut transfer = Switcher {
+            open: true,
+            ..Default::default()
+        };
+        let buffer = render_switcher(&mut transfer, 80, 20);
+        let text = buffer_text(&buffer);
+        assert!(text.contains(TREE_DIALOG_TRANSFER), "{text}");
+        let rect = dialog_rect(&buffer);
+        assert_eq!(rect.width, display_width(TREE_DIALOG_TRANSFER) as u16 + 2);
+        assert_eq!(rect.height, 3);
+    }
+
+    #[test]
+    fn chat_worktree_wrapped_preview_rows_size_the_dialog_and_overflow_prioritizes_choices() {
+        let mut wrapped = Switcher {
+            pending: Some(draft("example".into())),
+            open: true,
+            ..Default::default()
+        };
+        wrapped.menu(vec![("New worktree".into(), Action::Choose(None))]);
+        wrapped.info = "p".repeat(200);
+        let buffer = render_switcher(&mut wrapped, 120, 30);
+        let rect = dialog_rect(&buffer);
+        assert_eq!(rect, Rect::new(15, 11, 90, 8));
+        assert_eq!(wrapped.scroll_max.get(), 0);
+
+        let mut state = Switcher {
+            pending: Some(draft("example".into())),
+            open: true,
+            ..Default::default()
+        };
+        let choices = (0..30)
+            .map(|i| {
+                (
+                    format!(
+                        "Task {i} with a very long title that should be truncated {}",
+                        "x".repeat(120)
+                    ),
+                    Action::Cancel,
+                )
+            })
+            .collect::<Vec<_>>();
+        state.menu(choices);
+        state.selected = state.choices.len() - 2;
+        state.info = (0..40)
+            .map(|i| format!("path/{i}/{}", "y".repeat(90)))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let buffer = render_switcher(&mut state, 50, 12);
+        let rect = dialog_rect(&buffer);
+        assert_eq!(rect, Rect::new(0, 0, 50, 12));
+        let text = buffer_text(&buffer);
+        assert!(
+            text.contains("> Task 29 with a very long title"),
+            "selected choice must stay visible: {text}"
+        );
+        assert!(text.contains('…'), "long choice labels truncate: {text}");
+        assert!(
+            !text.contains("Task 0 with a very long title"),
+            "overflow window keeps the selected choice: {text}"
+        );
+        assert!(
+            text.contains("path/0/"),
+            "overflow reserves preview rows: {text}"
+        );
+        assert!(!text.contains("path/1/"), "{text}");
+        assert_eq!(state.scroll, 0);
+        assert!(state.scroll_max.get() > 0);
+
+        state.key(KeyCode::PageDown);
+        let buffer = render_switcher(&mut state, 50, 12);
+        let text = buffer_text(&buffer);
+        assert!(text.contains("path/2/"), "{text}");
+        assert!(!text.contains("path/0/"), "{text}");
+        assert_eq!(state.scroll, 5);
+
+        for _ in 0..40 {
+            state.key(KeyCode::PageDown);
+        }
+        let buffer = render_switcher(&mut state, 50, 12);
+        let text = buffer_text(&buffer);
+        assert_eq!(state.scroll, state.scroll_max.get());
+        assert!(text.contains("path/39/"), "{text}");
+
+        for _ in 0..100 {
+            state.key(KeyCode::PageUp);
+        }
+        let buffer = render_switcher(&mut state, 50, 12);
+        let text = buffer_text(&buffer);
+        assert_eq!(state.scroll, 0);
+        assert!(text.contains("path/0/"), "{text}");
     }
 }

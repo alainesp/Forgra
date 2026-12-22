@@ -402,7 +402,11 @@ Readings belong to the running task or chat and survive detaching its view. A ne
 
 Click the branch symbol at the right of the chat header (`@` in ASCII mode) or choose **Switch chat worktree** in the command palette. This works in standalone Codex, Antigravity and OpenCode chats, including drafts. Finish active turns, pending questions and queued messages first. Ask continuations, transcript views and passive workspaces cannot switch.
 
-Use the arrow keys and Enter to select a new pooled checkout or a recoverable stopped or blocked task. Page Up and Page Down scroll the path preview. Escape cancels a choice. With local edits, the default keeps the root unchanged. Moving edits requires confirmation and includes non-ignored untracked files across the whole repository.
+The picker is sized to its content up to 90 columns by 24 rows. It opens directly above the header control with right edges aligned, opens below when it cannot fit above and there is more space below, clamps to the terminal boundaries, and falls back to centered placement when the control is unavailable. Progress, follow-up choices and confirmations keep the same anchor. Automatic return prompts from closing, deleting or quitting stay centered.
+
+Previews show the worktree identity, task identifiers, recovery references and conflict warnings. They omit the working directory and show the changed-path count and list only when changes exist. When content overflows, selectable rows are prioritized after reserving up to three preview rows; long task labels are truncated and the selected row stays visible.
+
+Use the arrow keys and Enter to select a new pooled checkout or a recoverable stopped or blocked task. Page Up and Page Down scroll wrapped preview content. Escape cancels a choice. With local edits, the default keeps the root unchanged. Moving edits requires confirmation and includes non-ignored untracked files across the whole repository.
 
 You can leave unresolved conflicts at the root or borrow a conflicted task to resolve them. Moving or copying changes requires resolved indexes on both sides. A workflow started from a chat Plan targets the original checkout and subdirectory.
 

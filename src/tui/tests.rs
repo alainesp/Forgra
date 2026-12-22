@@ -93622,3 +93622,103 @@ fn large_preview_artifact_worker_and_refresh_failure_without_io() {
     assert_eq!(app.task_artifact_preview(1, &path, area).line_count, count);
     assert_eq!(app.error_message.as_deref(), Some("failed refresh"));
 }
+
+#[test]
+fn git_diff_delayed_syntax_keeps_navigation_and_rejects_stale_theme() {
+    for large in [false, true] {
+        let (_temp, root) = temp_root();
+        let mut app = test_app(root);
+        let mut doc = synthetic_diff_document(&["old"], &["new", "endmarker"]);
+        doc.large = large;
+        let mut tab = synthetic_diff_tab(doc);
+        let stale = tab.delay_syntax(app.palette);
+        let id = app.push_tab(MainTabKind::GitDiff(tab));
+        let _guard = super::guarded_fs::forbid_io();
+        assert!(finish_large_preview(&mut app, 130).contains("endmarker"));
+        app.toggle_git_diff_tab_collapse(id);
+        app.handle_git_diff_tab_key(KeyEvent::new(KeyCode::End, KeyModifiers::NONE));
+        app.palette = ThemePalette::high_contrast();
+        assert!(finish_large_preview(&mut app, 95).contains("endmarker"));
+        stale();
+        app.service_diffs();
+        assert!(app.loading_diffs());
+        let palette = app.palette;
+        let tab = app.git_diff_tab_mut(id).unwrap();
+        let cursor = tab.cursor;
+        let complete = tab.delay_syntax(palette);
+        complete();
+        app.service_diffs();
+        assert!(finish_large_preview(&mut app, 95).contains("endmarker"));
+        let tab = app.git_diff_tab_mut(id).unwrap();
+        assert_eq!(tab.cursor, cursor);
+
+        let late = tab.delay_syntax(palette);
+        let mut replacement = synthetic_diff_document(&["old"], &["refreshed"]);
+        replacement.large = large;
+        let fresh = GitDiffTab::new(tab.target.clone(), GitDiffContent::Diff(replacement.into()));
+        apply_reloaded_git_diff_tab(tab, fresh);
+        late();
+        app.service_diffs();
+        assert!(finish_large_preview(&mut app, 95).contains("refreshed"));
+        finish_diff_loads(&mut app);
+        assert!(finish_large_preview(&mut app, 95).contains("refreshed"));
+    }
+}
+
+#[test]
+#[ignore = "manual release timing"]
+fn git_diff_release_timings() {
+    for size in [4, 128, 512, 1024] {
+        if std::env::var("FORGRA_BENCH_KIB").is_ok_and(|value| value != size.to_string()) {
+            continue;
+        }
+        let (_temp, root) = temp_git_root();
+        let path = root.join("bench.rs");
+        let fixture = |step: usize| {
+            (0..size * 1024 / 51)
+                .map(|i| {
+                    format!(
+                        "pub const VALUE_{i:06}: usize = {i:06} + {}; // value\n",
+                        usize::from(i % step == 0)
+                    )
+                })
+                .collect::<String>()
+        };
+        fs::write(&path, fixture(usize::MAX)).unwrap();
+        commit_all(&root, "base");
+        for step in [if size == 4 { 53 } else { 113 }, 2] {
+            for status in [GitFileStatus::Unstaged, GitFileStatus::Staged] {
+                crate::git::run_git_status_at(&root, ["reset", "HEAD", "--", "bench.rs"]).unwrap();
+                fs::write(&path, fixture(step)).unwrap();
+                if status == GitFileStatus::Staged {
+                    crate::git::run_git_status_at(&root, ["add", "bench.rs"]).unwrap();
+                }
+                for rep in 0..=10 {
+                    let mut app = test_app(root.clone());
+                    let start = Instant::now();
+                    app.open_git_diff_tab(GitChangeEntry::new(status, "bench.rs"));
+                    let mut first = None;
+                    loop {
+                        let changed = app.service_diffs();
+                        if changed || app.layouts_loading() || !app.loading_diffs() {
+                            render_to_buffer(&mut app, 140, 40);
+                            if git_diff_tabs(&app)[0].timing_ready() {
+                                first.get_or_insert(start.elapsed());
+                                if !app.loading_diffs() && !app.layouts_loading() {
+                                    break;
+                                }
+                            }
+                        }
+                        assert!(start.elapsed() < Duration::from_secs(60));
+                        std::thread::sleep(Duration::from_millis(1));
+                    }
+                    eprintln!(
+                        "BENCH {size} {step} {status:?} {rep} {} {}",
+                        first.unwrap().as_millis(),
+                        start.elapsed().as_millis()
+                    );
+                }
+            }
+        }
+    }
+}

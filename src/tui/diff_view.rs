@@ -1,6 +1,7 @@
 use super::git_panel::git_command::{run_tui_git_bytes_at, run_tui_git_raw_at};
 use super::*;
 mod saved;
+mod tracked;
 use std::sync::{Arc, OnceLock};
 
 use crate::path_containment::{ContainmentRoots, normalize_untrusted_relative_path};
@@ -28,7 +29,8 @@ pub(super) struct GitDiffTab {
     active: bool,
     warning: Option<String>,
     syntax: Option<Arc<DiffSyntax>>,
-    recolor: Option<Arc<OnceLock<Arc<DiffSyntax>>>>,
+    recolor: Option<PendingSyntax>,
+    failed_palette: Option<Box<ThemePalette>>,
     continuation: usize,
     reading_position: Option<(usize, usize)>,
     height: usize,
@@ -908,6 +910,7 @@ impl TuiApp {
                 && c.reveals == diff.revealed_ranges
         }) {
             if doc.large {
+                diff.layout.colors.use_cached();
                 let key = (
                     area.width,
                     palette,
@@ -926,7 +929,7 @@ impl TuiApp {
                 snapshot.wrapped = None;
                 snapshot.pending = None;
                 let Some(prepared) = diff.layout.job.request(key, move || {
-                    snapshot.prepare_syntax(palette);
+                    snapshot.syntax = None;
                     build_wrap(&mut snapshot, area.width, palette, ascii);
                     Box::new(snapshot)
                 }) else {
@@ -952,6 +955,37 @@ impl TuiApp {
             }
         } else if diff.layout.job.loading || diff.layout.job.failed {
             diff.layout.job.use_cached();
+        }
+        if !diff.wrapped.as_ref().unwrap().colored
+            && diff.syntax.as_ref().is_some_and(|s| s.palette == palette)
+            && diff.pending.is_none()
+            && !diff.queued
+        {
+            // Only swap the rows. Navigation can continue on the plain layout
+            // while this job runs, including scrolling within a wrapped line.
+            let key = (
+                area.width,
+                palette,
+                ascii,
+                diff.layout_mode,
+                diff.collapse_unchanged,
+                diff.revealed_ranges.clone(),
+            );
+            let mut snapshot = diff.clone();
+            *snapshot.layout = Default::default();
+            snapshot.wrapped = None;
+            let color_rows = move || {
+                build_wrap(&mut snapshot, area.width, palette, ascii);
+                snapshot.wrapped.unwrap()
+            };
+            let colored = if diff.large() {
+                diff.layout.colors.request(key, color_rows)
+            } else {
+                Some(color_rows())
+            };
+            if let Some(cache) = colored {
+                diff.wrapped = Some(cache);
+            }
         }
         let cache = diff.wrapped.clone().unwrap();
         if diff.layout.nav.pending() {
@@ -1288,6 +1322,12 @@ pub(super) fn load_git_diff_content(base: &Utf8Path, entry: &GitChangeEntry) -> 
     load_git_diff_target_content(base, &GitDiffTarget::Worktree(entry.clone()))
 }
 
+#[derive(Debug, Clone)]
+struct PendingSyntax {
+    palette: ThemePalette,
+    result: Arc<OnceLock<Option<Arc<DiffSyntax>>>>,
+}
+
 #[derive(Debug)]
 struct DiffSyntax {
     palette: ThemePalette,
@@ -1297,6 +1337,7 @@ struct DiffSyntax {
 
 #[derive(Debug)]
 struct CachedWrap {
+    colored: bool,
     totals: (usize, usize),
     hunks: Vec<usize>,
     ascii: bool,
@@ -1375,6 +1416,15 @@ impl TuiApp {
             let MainTabKind::GitDiff(diff) = &mut tab.kind else {
                 continue;
             };
+            if (diff.layout.job.ready() || diff.layout.colors.ready())
+                && self
+                    .layout
+                    .pane_hits
+                    .iter()
+                    .any(|p| p.tab_id == Some(tab.id))
+            {
+                changed = true;
+            }
             let focused = self.focus_pane == FocusPane::Main && Some(tab.id) == active;
             if focused && !diff.active && matches!(diff.target, GitDiffTarget::Worktree(_)) {
                 diff.queued = true;
@@ -1391,6 +1441,9 @@ impl TuiApp {
                     continue;
                 }
                 diff.queued = false;
+                diff.recolor = None;
+                diff.layout.colors.use_cached();
+                diff.failed_palette = None;
                 let target = diff.target.clone();
                 let base = if matches!(
                     target,
@@ -1413,9 +1466,6 @@ impl TuiApp {
                     let content = load_diff(&base, &target, &mut snapshot);
                     let mut loaded = GitDiffTab::new(target, content);
                     loaded.snapshot = snapshot;
-                    if !loaded.large() {
-                        loaded.prepare_syntax(palette);
-                    }
                     if let Some(slot) = weak.upgrade() {
                         let _ = slot.set(loaded);
                     }
@@ -1431,25 +1481,49 @@ impl TuiApp {
                 }
                 changed = true;
             }
-            if let Some(syntax) = diff.recolor.as_ref().and_then(|slot| slot.get()).cloned() {
+            if diff
+                .recolor
+                .as_ref()
+                .is_some_and(|job| job.palette != palette)
+            {
                 diff.recolor = None;
-                diff.syntax = Some(syntax);
-                diff.wrapped = None;
-                changed = true;
             }
-            if !diff.large()
-                && diff.recolor.is_none()
+            if let Some(result) = diff
+                .recolor
+                .as_ref()
+                .and_then(|job| job.result.get())
+                .cloned()
+            {
+                diff.recolor = None;
+                if let Some(syntax) = result {
+                    diff.syntax = Some(syntax);
+                    changed = true;
+                } else {
+                    diff.failed_palette = Some(Box::new(palette));
+                }
+            }
+            if diff.recolor.is_none()
                 && diff.pending.is_none()
+                && !diff.queued
+                && (!diff.large() || diff.active || diff.wrapped.is_some())
+                && diff.failed_palette.as_deref() != Some(&palette)
                 && diff.syntax.as_ref().is_none_or(|s| s.palette != palette)
                 && let GitDiffContent::Diff(doc) = &diff.content
             {
                 let doc = doc.clone();
-                let slot = Arc::new(OnceLock::new());
-                let weak = Arc::downgrade(&slot);
-                diff.recolor = Some(slot);
+                let result = Arc::new(OnceLock::new());
+                let weak = Arc::downgrade(&result);
+                diff.recolor = Some(PendingSyntax { palette, result });
                 submit_diff(Box::new(move || {
+                    if weak.strong_count() == 0 {
+                        return;
+                    }
+                    let prepared = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        DiffSyntax::prepare(&doc, palette)
+                    }))
+                    .ok();
                     if let Some(slot) = weak.upgrade() {
-                        let _ = slot.set(DiffSyntax::prepare(&doc, palette));
+                        let _ = slot.set(prepared);
                     }
                 }));
                 changed = true;
@@ -1543,6 +1617,7 @@ impl GitDiffTab {
         }
     }
 
+    #[cfg(all(test, feature = "tui-harness-tests"))]
     pub(super) fn prepare_syntax(&mut self, palette: ThemePalette) {
         if let GitDiffContent::Diff(doc) = &self.content {
             self.syntax = Some(DiffSyntax::prepare(doc, palette));
@@ -1559,6 +1634,7 @@ impl GitDiffTab {
             warning: None,
             syntax: None,
             recolor: None,
+            failed_palette: None,
             continuation: 0,
             reading_position: None,
             height: 1,
@@ -1625,6 +1701,8 @@ pub(super) fn apply_reloaded_git_diff_tab(diff: &mut GitDiffTab, reloaded: GitDi
     diff.continuation = 0;
     diff.reading_position = None;
     diff.recolor = None;
+    diff.failed_palette = None;
+    diff.layout.colors.use_cached();
     diff.snapshot = reloaded.snapshot;
     diff.syntax = reloaded.syntax;
     diff.content = reloaded.content;
@@ -1727,6 +1805,9 @@ fn load_worktree_git_diff_content(base: &Utf8Path, entry: &GitChangeEntry) -> Gi
         }
         if let Some(old) = &entry.old_path {
             normalized_git_object_path(old)?;
+        }
+        if let Some(content) = tracked::load(base, entry, &path) {
+            return Ok(content);
         }
         // A destination-only pathspec turns a rename into an addition.
         let mut args = vec![
@@ -2666,6 +2747,15 @@ fn update_git_diff_anchors(diff: &mut GitDiffTab, presentation: &GitDiffPresenta
     diff.viewport_anchor = anchored(diff.scroll, diff.viewport_anchor.as_ref());
 }
 
+type ColorKey = (
+    u16,
+    ThemePalette,
+    bool,
+    GitDiffLayoutMode,
+    bool,
+    Vec<Range<usize>>,
+);
+
 type DiffKey = (
     u16,
     ThemePalette,
@@ -2681,6 +2771,7 @@ type DiffKey = (
 #[derive(Debug, Default, Clone)]
 struct DiffLayout {
     job: preview_layout::Job<DiffKey, Box<GitDiffTab>>,
+    colors: preview_layout::Job<ColorKey, Arc<CachedWrap>>,
     previous: Option<Arc<GitDiffTab>>,
     nav: preview_layout::Navigation,
     wheel: preview_layout::Navigation,
@@ -2691,7 +2782,7 @@ impl GitDiffTab {
         matches!(&self.content,GitDiffContent::Diff(doc) if doc.large)
     }
     pub(super) fn preparing(&self) -> bool {
-        self.layout.job.loading
+        self.layout.job.loading || self.layout.colors.loading
     }
     pub(super) fn replace_for_branch(&mut self, mut fresh: Self) {
         self.layout.job.use_cached();
@@ -2701,11 +2792,13 @@ impl GitDiffTab {
     pub(super) fn evict_layout(&mut self) {
         self.wrapped = None;
         self.syntax = None;
+        self.recolor = None;
+        self.layout.colors.use_cached();
         self.layout.job.use_cached();
         self.layout.previous = None;
     }
     fn waiting(&self) -> bool {
-        (self.large() && (self.wrapped.is_none() || self.preparing()))
+        (self.large() && (self.wrapped.is_none() || self.layout.job.loading))
             || ((self.queued || self.pending.is_some()) && self.wrapped.is_none())
     }
 }
@@ -2735,6 +2828,7 @@ fn build_wrap(diff: &mut GitDiffTab, width: u16, palette: ThemePalette, ascii: b
         diff.continuation = row.starts[side].partition_point(|&start| start <= offset);
     }
     diff.wrapped = Some(Arc::new(CachedWrap {
+        colored: diff.syntax.as_ref().is_some_and(|s| s.palette == palette),
         ascii,
         width,
         palette,
@@ -5045,5 +5139,28 @@ fn diff_line(index: usize, text: &str) -> DiffLine {
     DiffLine {
         number: index + 1,
         text: text.to_owned(),
+    }
+}
+
+#[cfg(all(test, feature = "tui-harness-tests"))]
+impl GitDiffTab {
+    pub(super) fn delay_syntax(&mut self, palette: ThemePalette) -> impl FnOnce() + use<> {
+        self.syntax = None;
+        self.active = true;
+        let result = Arc::new(OnceLock::new());
+        self.recolor = Some(PendingSyntax {
+            palette,
+            result: result.clone(),
+        });
+        let GitDiffContent::Diff(doc) = self.content.clone() else {
+            panic!()
+        };
+        move || {
+            let _ = result.set(Some(DiffSyntax::prepare(&doc, palette)));
+        }
+    }
+
+    pub(super) fn timing_ready(&self) -> bool {
+        self.wrapped.is_some()
     }
 }

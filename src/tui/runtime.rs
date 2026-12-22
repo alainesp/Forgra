@@ -1508,6 +1508,12 @@ async fn run_loop(
             redraw.requested(),
             redraw.next_timeout(now, redraw.next_deadline(deadlines)),
         );
+        // Sample worker publication slots independently of the animation clock.
+        let timeout = if app.loading_diffs() || app.layouts_loading() {
+            timeout.min(Duration::from_millis(10))
+        } else {
+            timeout
+        };
         let poll_ready = match terminal_events.poll(timeout) {
             Ok(ready) => ready,
             Err(error) => {

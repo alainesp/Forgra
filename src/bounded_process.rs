@@ -97,6 +97,47 @@ pub(crate) fn run_blocking_command_with_stdin(
     wait_for_blocking_output(child, process_tree, label, options)
 }
 
+/// Keep the pipe exchange off the waiting thread so blocked reads and writes
+/// share the process tree's deadline. A nonzero exit lets callers fall back
+/// when the installed executable doesn't support the requested protocol.
+pub(crate) fn run_interactive<T: Send + 'static>(
+    mut command: StdCommand,
+    label: &'static str,
+    timeout: Duration,
+    exchange: impl FnOnce(std::process::ChildStdin, std::process::ChildStdout) -> Result<T>
+    + Send
+    + 'static,
+) -> Result<Option<T>> {
+    let options = ProcessOptions {
+        deadline: StdInstant::now() + timeout,
+        timeout,
+        termination: ProcessTermination::ProcessTree,
+    };
+    configure_blocking_command(&mut command, options.termination, Stdio::piped());
+    let mut child = command
+        .spawn()
+        .with_context(|| format!("running {label}"))?;
+    let tree = BlockingProcessTree::attach(&child, label, options.termination);
+    let input = child.stdin.take().context("missing child stdin")?;
+    let output = child.stdout.take().context("missing child stdout")?;
+    let (tx, rx) = mpsc::channel();
+    thread::spawn(move || {
+        let _ = tx.send(exchange(input, output));
+    });
+    // stdout belongs to the exchange. The ordinary waiter drains stderr.
+    let result = wait_for_blocking_output(child, tree, label.into(), options)?;
+    if !result.status.success() {
+        return Ok(None);
+    }
+    rx.recv_timeout(
+        options
+            .deadline
+            .saturating_duration_since(StdInstant::now()),
+    )
+    .context("interactive exchange did not complete")?
+    .map(Some)
+}
+
 fn wait_for_blocking_output(
     mut child: StdChild,
     mut process_tree: BlockingProcessTree,
@@ -1420,6 +1461,21 @@ mod tests {
             .unwrap();
         std::fs::write(ready_path, b"ready").unwrap();
         thread::sleep(Duration::from_secs(30));
+    }
+
+    #[test]
+    fn interactive_exchange_timeout() {
+        let result = run_interactive(
+            blocking_shell_command(wait_script()),
+            "blocked batch",
+            Duration::from_millis(150),
+            |_, mut out| {
+                let mut data = Vec::new();
+                out.read_to_end(&mut data)?;
+                Ok(data)
+            },
+        );
+        assert!(result.unwrap_err().is::<BoundedProcessTimeout>());
     }
 
     fn blocking_shell_command(script: &str) -> StdCommand {

@@ -60,6 +60,12 @@ impl<K: PartialEq, T: Send + 'static> Job<K, T> {
         self.failed = false;
     }
 
+    pub fn ready(&self) -> bool {
+        self.loading
+            && ((self.key.is_none() && !self.busy())
+                || self.result.try_lock().is_ok_and(|slot| slot.is_some()))
+    }
+
     pub fn busy(&self) -> bool {
         self.worker.strong_count() != 0
     }

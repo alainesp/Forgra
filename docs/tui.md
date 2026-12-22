@@ -878,6 +878,8 @@ Diff baselines are context-aware:
 | Renamed | Old path -> new path |
 | History | First parent -> selected commit |
 
+Opening a working-copy, history, agent-worktree or saved snapshot diff loads it on demand. As soon as the lines are aligned and laid out, you can read changes, navigate hunks and expand folds. Syntax colors, word emphasis and changed whitespace markers appear in the background without moving your selection or viewport. If highlighting fails, the plain diff remains usable. See [Windows diff loading measurements](diff-loading.md) for timing and reproduction details.
+
 Git diff tabs are read-only review surfaces. They never stage, discard, edit, or otherwise mutate repository or filesystem state. Worktree, history, and transient agent-worktree diffs navigate only within the open file. Binary, oversized, unreadable, and conflicted files retain explicit non-interactive fallback messages.
 
 Staged changes compare HEAD with the index. Unstaged changes compare the index with the worktree, falling back to HEAD only when the index entry is absent. New files and deletions use an empty side. Renames compare the original and destination paths. History stays pinned to the selected commit and its first parent, with an empty baseline for a root commit. Implementation checkpoints capture a labeled, in-memory snapshot against the task worktree HEAD after checking ownership. Closing a snapshot discards it.

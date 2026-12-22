@@ -1,6 +1,6 @@
 use super::*;
 
-const TUI_GIT_COMMAND_TIMEOUT: Duration = Duration::from_secs(5);
+pub(in crate::tui) const TUI_GIT_COMMAND_TIMEOUT: Duration = Duration::from_secs(5);
 
 pub(in crate::tui) fn run_tui_git_at<I, S>(cwd: &Utf8Path, args: I) -> Result<String>
 where

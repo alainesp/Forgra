@@ -306,11 +306,11 @@ pub(super) async fn attempt(
             &mut 0,
         )
         .await?;
-    let manual = options.run_options.resolved_step_automation(&step) == StepAutomationMode::Manual;
+    let manual = matches!(disposition, StepDisposition::WaitingForUser);
     ensure!(
         matches!(
-            (manual, disposition),
-            (true, StepDisposition::WaitingForUser) | (false, StepDisposition::Continue)
+            disposition,
+            StepDisposition::WaitingForUser | StepDisposition::Continue
         ) && step_has_successful_artifact(&stage, &m, &step),
         "Implement did not produce a verified result"
     );

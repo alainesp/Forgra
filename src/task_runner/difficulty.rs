@@ -789,7 +789,8 @@ impl TaskRunner {
         metadata.update_step("plan", |step| step.mark_completed(artifact))?;
         update_completed_step_task_title(metadata, step, &output);
         // Manual completion is published together with the approval question.
-        if options.run_options.resolved_step_automation(step) == StepAutomationMode::Automatic {
+        let decision = control.decision(&metadata.workflow_id, step, &options.run_options);
+        if decision.automation == StepAutomationMode::Automatic {
             store.write_runtime_metadata_preserving_user_fields(metadata)?;
         }
         handle_completed_step(
@@ -798,7 +799,7 @@ impl TaskRunner {
             store,
             metadata,
             &output,
-            &options.run_options,
+            decision,
             automatic_review_reworks,
         )
     }

@@ -7398,17 +7398,7 @@ impl TuiApp {
         }
         match hit.field {
             ComposerWorkflowField::Automation => {
-                let next = match self.effective_workflow_step_automation(&hit.workflow_id, &step) {
-                    StepAutomationMode::Manual => StepAutomationMode::Automatic,
-                    StepAutomationMode::Automatic => StepAutomationMode::Manual,
-                };
-                self.update_workflow_node_override(
-                    &hit.workflow_id,
-                    &hit.step_id,
-                    |override_config| {
-                        override_config.automation = (next != step.automation).then_some(next);
-                    },
-                );
+                self.toggle_workflow_automation(&hit.workflow_id, &step);
             }
             ComposerWorkflowField::Harness => {
                 let profile = self.effective_workflow_step_profile(&hit.workflow_id, &step);
@@ -11476,7 +11466,11 @@ pub(super) fn composer_workflow_final_automation_icon(
     graph: &WorkflowGraph,
     composer_layout: &ComposerWorkflowGraphLayout,
 ) -> Option<ComposerWorkflowFinalAutomationIcon> {
-    let final_step = graph.final_step_id()?;
+    // Ask has a single answer step but no delivery final_step in its frozen graph.
+    let final_step = match graph.steps() {
+        [step] if step.id == "ask" => step.id.as_str(),
+        _ => graph.final_step_id()?,
+    };
     let final_index = graph
         .steps()
         .iter()

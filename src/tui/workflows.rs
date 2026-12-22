@@ -386,6 +386,28 @@ impl TuiApp {
         }
     }
 
+    pub(super) fn publish_workspace_automation(&self) {
+        let mut modes = crate::task_runner::WorkspaceAutomation::new();
+        for workflow in &self.workflows {
+            if let Ok(graph) =
+                self.workflow_graph_for_id_with_prompt(&workflow.id, WORKFLOW_PREVIEW_SAMPLE_PROMPT)
+            {
+                let steps = graph
+                    .steps()
+                    .iter()
+                    .map(|step| {
+                        (
+                            step.id.clone(),
+                            self.effective_workflow_step_automation(&workflow.id, step),
+                        )
+                    })
+                    .collect();
+                modes.insert(workflow.id.clone(), steps);
+            }
+        }
+        self.live_automation.send_replace(modes);
+    }
+
     pub(super) fn effective_workflow_step_automation(
         &self,
         workflow_id: &str,
@@ -527,6 +549,26 @@ impl TuiApp {
         step_id: &str,
         update: impl FnOnce(&mut WorkflowNodeOverride),
     ) -> bool {
+        self.update_node_and_publish(workflow_id, step_id, None, update)
+    }
+
+    pub(super) fn toggle_workflow_automation(&mut self, workflow_id: &str, step: &Step) {
+        let next = match self.effective_workflow_step_automation(workflow_id, step) {
+            StepAutomationMode::Manual => StepAutomationMode::Automatic,
+            StepAutomationMode::Automatic => StepAutomationMode::Manual,
+        };
+        self.update_node_and_publish(workflow_id, &step.id, Some(next), |node| {
+            node.automation = (next != step.automation).then_some(next);
+        });
+    }
+
+    fn update_node_and_publish(
+        &mut self,
+        workflow_id: &str,
+        step_id: &str,
+        changed_mode: Option<StepAutomationMode>,
+        update: impl FnOnce(&mut WorkflowNodeOverride),
+    ) -> bool {
         if !self.ensure_workspace_owner("update workflow overrides") {
             return false;
         }
@@ -560,7 +602,34 @@ impl TuiApp {
         if steps.is_empty() {
             self.workflow_overrides.remove(workflow_id);
         }
+        // After an invalid startup only explicitly changed icons have live values.
+        if let Some(mode) = changed_mode {
+            self.live_automation.send_modify(|modes| {
+                modes
+                    .entry(workflow_id.to_owned())
+                    .or_default()
+                    .insert(step_id.to_owned(), mode);
+            });
+        }
         self.persist_workflow_overrides();
+        if let Some(mode) = changed_mode {
+            let label = match mode {
+                StepAutomationMode::Manual => "Manual",
+                StepAutomationMode::Automatic => "Auto",
+            };
+            let mut name = step_display_name(step_id).to_owned();
+            if let Some(first) = name.get_mut(..1) {
+                first.make_ascii_uppercase();
+            }
+            let message = format!("{name} set to {label} for future checks across this workspace.");
+            if let Some(warning) = &mut self.config_warning {
+                warning.push_str(" The live setting may be lost on reload or restart.");
+                self.status_message = None;
+                self.error_message = Some(warning.clone());
+            } else {
+                self.status_message = Some(message);
+            }
+        }
         if check_consent {
             self.refresh_ask_trust();
         }

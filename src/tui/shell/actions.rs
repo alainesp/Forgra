@@ -456,7 +456,10 @@ impl TuiApp {
         dashboard.role_overrides = config.composer.role_overrides;
         dashboard.interactive_harness = config.composer.interactive_harness;
         dashboard.interactive_preset = config.composer.interactive_preset;
-        self.workflow_overrides = config.workflow_overrides;
+        if warning.is_none() {
+            self.workflow_overrides = config.workflow_overrides;
+            self.publish_workspace_automation();
+        }
         match automation_status(&self.state_dir) {
             Ok(status) => {
                 self.automation_status = Some(status);

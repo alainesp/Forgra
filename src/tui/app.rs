@@ -154,6 +154,7 @@ pub struct TuiApp {
     pub(super) pending_finishes: Vec<PendingFinish>,
     pub(super) last_answer_order: u64,
     pub(super) writer: Option<WorkspaceWriter>,
+    pub(super) live_automation: tokio::sync::watch::Sender<crate::task_runner::WorkspaceAutomation>,
     pub(super) workflow_overrides: WorkflowOverrides,
     pub(super) workflow_git_delivery: WorkflowGitDelivery,
     pub(super) model_catalog: HarnessCatalog,
@@ -413,6 +414,7 @@ impl TuiApp {
         let (usage_limit_estimate_snapshot, usage_limit_estimate_warning) =
             load_usage_limit_estimate_snapshot(&state_dir);
         let (config, config_warning) = load_tui_config(&state_dir);
+        let config_valid = config_warning.is_none();
         let (model_catalog, model_catalog_warning) = load_tui_model_catalog(&state_dir);
         let tui_config_present = tui_config_path(&state_dir).exists();
         let model_catalog_present = tui_model_catalog_path(&state_dir).exists();
@@ -665,6 +667,7 @@ impl TuiApp {
             last_answer_order: 0,
             writer: None,
             charts: ChartsState::from_filters(ui_state.charts.clone()),
+            live_automation: tokio::sync::watch::channel(Default::default()).0,
             workflow_overrides: config.workflow_overrides,
             workflow_git_delivery: config.workflow_git_delivery,
             notifications,
@@ -761,6 +764,9 @@ impl TuiApp {
             next_task_key: 1,
             run_action_errors: BTreeMap::new(),
         };
+        if config_valid {
+            app.publish_workspace_automation();
+        }
         app.restore_layout(&ui_state);
         app.sync_chat_composer();
         app.reconcile_shared_composer();

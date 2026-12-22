@@ -65380,6 +65380,134 @@ fn workflow_composer_final_automation_icon_is_declared_final_step_only() {
     assert!(composer_workflow_final_automation_icon(&no_final_graph, &layout).is_none());
 }
 
+fn click_live_icon(app: &mut TuiApp, id: &str) {
+    let hit = {
+        let _guard = super::guarded_fs::forbid_io();
+        for _ in 0..2 {
+            render_to_text(app, 260, 30);
+        }
+        composer_workflow_field_hit(app, id, ComposerWorkflowField::Automation)
+    };
+    app.handle_mouse_event(mouse(
+        MouseEventKind::Down(MouseButton::Left),
+        hit.area.x,
+        hit.area.y,
+    ));
+}
+
+#[test]
+fn live_automation_invalid_start_save_failure_and_reload() {
+    let (_temp, root) = temp_root();
+    let path = tui_config_path(&root);
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    fs::write(&path, "{").unwrap();
+    let mut app = test_app(root);
+    let live = app.live_automation.subscribe();
+    assert!(live.borrow().is_empty());
+    let id = app.composer.workflow_id.clone();
+    click_live_icon(&mut app, "plan");
+    assert_eq!(live.borrow()[&id].len(), 1);
+    assert_eq!(live.borrow()[&id]["plan"], StepAutomationMode::Automatic);
+    assert!(
+        app.error_message
+            .as_deref()
+            .unwrap()
+            .contains("lost on reload")
+    );
+    assert!(app.status_message.is_none());
+    app.reload_tui_config();
+    assert_eq!(live.borrow()[&id]["plan"], StepAutomationMode::Automatic);
+    assert_eq!(
+        workflow_step_automation_override(&app, &id, "plan"),
+        Some(StepAutomationMode::Automatic)
+    );
+    fs::write(path, "{}").unwrap();
+    app.reload_tui_config();
+    assert_eq!(live.borrow()[&id]["plan"], StepAutomationMode::Manual);
+    assert_eq!(live.borrow()["ask"]["ask"], StepAutomationMode::Automatic);
+}
+
+#[tokio::test]
+async fn live_automation_ask_click_during_concurrent_execution() {
+    use crate::harness_adapters::{HarnessAdapter, HarnessRequest, HarnessResponse};
+    struct Paused {
+        barrier: tokio::sync::Barrier,
+        fake: FakeHarnessAdapter,
+    }
+    #[async_trait::async_trait]
+    impl HarnessAdapter for Paused {
+        async fn execute(&self, request: HarnessRequest) -> anyhow::Result<HarnessResponse> {
+            self.barrier.wait().await;
+            self.barrier.wait().await;
+            self.fake.execute(request).await
+        }
+    }
+
+    let (_workspace, root) = temp_root();
+    let mut app = test_app(root);
+    app.composer.workflow_id = "ask".into();
+    let (_first, first) = temp_git_root();
+    let (_second, second) = temp_git_root();
+    let adapter = Arc::new(Paused {
+        barrier: tokio::sync::Barrier::new(3),
+        fake: FakeHarnessAdapter::with_actions([(
+            "ask".into(),
+            (0..4).map(|_| FakeAction::text("Answer".into())).collect(),
+        )]),
+    });
+    let mut adapters = HarnessAdapterMap::new();
+    adapters.insert(HarnessKind::Codex, adapter.clone());
+    let runner = TaskRunner::new(crate::workflows::built_in_registry().unwrap(), adapters);
+    for expected in [TaskStatus::WaitingForUser, TaskStatus::Completed] {
+        let control = TaskControl {
+            live_automation: Some(app.live_automation.subscribe()),
+            ..Default::default()
+        };
+        let prepare = |target: &Utf8Path| {
+            let input = WorkflowInput {
+                user_prompt: "Inspect".into(),
+                target: target.to_owned(),
+                input: None,
+                image_attachments: vec![],
+            };
+            runner
+                .prepare_start_with_options(
+                    "ask",
+                    input,
+                    1,
+                    TaskOptions::default().with_step_automation_overrides([(
+                        "ask".into(),
+                        control.live_automation.as_ref().unwrap().borrow()["ask"]["ask"],
+                    )]),
+                )
+                .unwrap()
+                .task_id
+        };
+        let a = prepare(&first);
+        let b = prepare(&second);
+        let store = ArtifactStore::open(&first, a).unwrap();
+        let before = store.read_metadata().unwrap().runtime_options;
+        let (left, right, ()) = tokio::join!(
+            runner.start_prepared(&first, a, control.clone()),
+            runner.start_prepared(&second, b, control.clone()),
+            async {
+                adapter.barrier.wait().await;
+                click_live_icon(&mut app, "ask");
+                adapter.barrier.wait().await;
+            }
+        );
+        assert_eq!(left.unwrap().status, expected);
+        assert_eq!(right.unwrap().status, expected);
+        assert_eq!(store.read_metadata().unwrap().runtime_options, before);
+        assert!(
+            app.status_message
+                .as_deref()
+                .unwrap()
+                .contains("future checks")
+        );
+    }
+}
+
 #[test]
 fn workflow_composer_connector_automation_click_toggles_and_clears_overrides() {
     let (_temp, root) = temp_root();

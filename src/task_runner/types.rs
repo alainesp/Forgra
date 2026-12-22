@@ -105,6 +105,7 @@ pub enum TaskEvent {
 
 #[derive(Debug, Clone, Default)]
 pub struct TaskControl {
+    pub(crate) live_automation: Option<tokio::sync::watch::Receiver<super::WorkspaceAutomation>>,
     pub(crate) tui_owned: bool,
     pub(crate) live_acp_usage: Option<crate::acp::live_usage::LiveUsageStore>,
     pub cancellation_token: CancellationToken,

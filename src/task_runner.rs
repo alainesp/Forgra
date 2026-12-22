@@ -3025,7 +3025,8 @@ impl TaskRunner {
         _execution_lock: &TaskExecutionLock,
         prerequisites: Option<&EffectivePrerequisites>,
     ) -> Result<TaskOutcome> {
-        let (store, mut metadata, graph, repo) = self.load_existing_workflow(base, task_id)?;
+        let (store, mut metadata, graph, repo) =
+            self.load_existing_workflow(base, task_id, &control)?;
         let mut run_options = run_options;
         restore_saved_run_settings(&mut run_options, &metadata);
         if metadata.status == TaskStatus::Blocked {
@@ -3222,7 +3223,8 @@ impl TaskRunner {
         _execution_lock: &TaskExecutionLock,
         prerequisites: Option<&EffectivePrerequisites>,
     ) -> Result<TaskOutcome> {
-        let (store, mut metadata, graph, repo) = self.load_existing_workflow(base, task_id)?;
+        let (store, mut metadata, graph, repo) =
+            self.load_existing_workflow(base, task_id, &control)?;
         let mut run_options = run_options;
         restore_saved_run_settings(&mut run_options, &metadata);
         let settings = load_graph_execution_settings(&repo.root, base)?;
@@ -3320,7 +3322,8 @@ impl TaskRunner {
         if crate::task_options::disabled_builtin_review(&saved, &saved_action) {
             bail!("Cannot retry Review because it was disabled for this task.");
         }
-        let (store, mut metadata, graph, repo) = self.load_existing_workflow(base, task_id)?;
+        let (store, mut metadata, graph, repo) =
+            self.load_existing_workflow(base, task_id, &control)?;
         // Recovering an interrupted send-back can advance the active round.
         let action = metadata.action_id(step_id)?;
         let step_id = action.as_str();
@@ -3436,12 +3439,13 @@ impl TaskRunner {
         &self,
         base: &Utf8Path,
         task_id: Uuid,
+        control: &TaskControl,
     ) -> Result<(ArtifactStore, TaskMetadata, WorkflowGraph, GitRepo)> {
         let store = ArtifactStore::find_from(base, task_id)?;
         let mut metadata = store.read_metadata()?;
         let mut graph = Self::validated_resume_graph(&store, &metadata)?;
         if reconcile_queued_user_question(&store, &mut metadata)?.is_none() {
-            recover_automatic_rework(&store, &mut metadata, &graph)?;
+            recover_automatic_rework(control, &store, &mut metadata, &graph)?;
             graph.bind_implementation(metadata.active_implementation());
         }
         let repo = prepare_target(&metadata.target)?;
@@ -3494,14 +3498,38 @@ impl TaskRunner {
                 let step = graph
                     .step(metadata.active_implementation())
                     .context("missing implementation")?;
-                queue_checkpoint(
-                    &store,
-                    &mut metadata,
-                    step,
-                    NO_CHANGE_QUESTION,
-                    checkpoint_presentation(step),
-                )?;
-                return Ok(metadata);
+                let saved = metadata
+                    .step(&step.id)
+                    .context("missing implementation status")?;
+                if saved.status == StepStatus::WaitingForUser && saved.pending_question.is_some() {
+                    store.set_task_status(&mut metadata, TaskStatus::WaitingForUser)?;
+                    return Ok(metadata);
+                }
+                // Only the gap between artifact publication and the first question
+                // is undecided. A dismissed or pending checkpoint stays manual.
+                if saved.status == StepStatus::Completed
+                    && saved.pending_question.is_none()
+                    && control
+                        .decision(&metadata.workflow_id, step, &options.run_options)
+                        .automation
+                        == StepAutomationMode::Automatic
+                {
+                    let path = single_retained_worktree(&metadata)
+                        .context("Missing worktree. Retry Implement or Stop.")?;
+                    retained_worktree_owner(&metadata, &repo, &path)?;
+                    verify_no_change(&metadata, &path)?;
+                    finish_no_change(&mut metadata, &step.id)?;
+                    store.write_runtime_metadata_preserving_user_fields(&mut metadata)?;
+                } else {
+                    queue_checkpoint(
+                        &store,
+                        &mut metadata,
+                        step,
+                        NO_CHANGE_QUESTION,
+                        checkpoint_presentation(step),
+                    )?;
+                    return Ok(metadata);
+                }
             }
             if metadata.worktree_recovery.is_some() || metadata.worktree_recovery_error.is_some() {
                 let next = order
@@ -3659,13 +3687,17 @@ impl TaskRunner {
                     )
                     .await
                 {
-                    Ok(StepDisposition::Blocked(message)) => handle_blocked_step_disposition(
-                        step,
-                        &store,
-                        &mut metadata,
-                        &options.run_options,
-                        message,
-                    )?,
+                    Ok(StepDisposition::Blocked(message)) => {
+                        let decision =
+                            control.decision(&metadata.workflow_id, step, &options.run_options);
+                        handle_blocked_step_disposition(
+                            step,
+                            &store,
+                            &mut metadata,
+                            decision.automation,
+                            message,
+                        )?
+                    }
                     Ok(disposition) => disposition,
                     Err(error)
                         if error.is::<crate::structured_output::PendingHarnessQuestion>() =>
@@ -3698,11 +3730,13 @@ impl TaskRunner {
                                 fail_step(&store, &mut metadata, &step.id, message)?;
                                 return Ok(metadata);
                             }
+                            let decision =
+                                control.decision(&metadata.workflow_id, step, &options.run_options);
                             handle_failed_executable_step(
                                 step,
                                 &store,
                                 &mut metadata,
-                                &options.run_options,
+                                decision.automation,
                                 message,
                             )?
                         }
@@ -4608,14 +4642,14 @@ impl TaskRunner {
                         .await;
                 }
                 Ok((output, no_change)) => {
+                    let decision =
+                        control.decision(&metadata.workflow_id, step, &options.run_options);
                     if let Some(marker) = no_change {
                         // Failed artifact writes can retry this step. Publish the
                         // marker and any skips together only after the write succeeds.
                         write_completed_artifact(store, metadata, step, &output)?;
                         metadata.step_mut(&step.id)?.retry_state.no_change = Some(marker);
-                        if options.run_options.resolved_step_automation(step)
-                            == StepAutomationMode::Automatic
-                        {
+                        if decision.automation == StepAutomationMode::Automatic {
                             finish_no_change(metadata, &step.id)?;
                         }
                         store.write_runtime_metadata_preserving_user_fields(metadata)?;
@@ -4628,7 +4662,7 @@ impl TaskRunner {
                         store,
                         metadata,
                         &output,
-                        &options.run_options,
+                        decision,
                         automatic_review_reworks,
                     );
                 }
@@ -5555,9 +5589,10 @@ impl TaskRunner {
                     let value = serde_json::to_value(result)?;
                     let output = HarnessOutput::Json(value);
                     complete_step(store, metadata, step, &output)?;
+                    let decision =
+                        control.decision(&metadata.workflow_id, step, &options.run_options);
                     if failed {
-                        let automatic = options.run_options.resolved_step_automation(step)
-                            == StepAutomationMode::Automatic;
+                        let automatic = decision.automation == StepAutomationMode::Automatic;
                         return handle_failed_tests_step(step, graph, store, metadata, automatic);
                     }
                     return handle_completed_step(
@@ -5566,7 +5601,7 @@ impl TaskRunner {
                         store,
                         metadata,
                         &output,
-                        &options.run_options,
+                        decision,
                         automatic_review_reworks,
                     );
                 }
@@ -5645,6 +5680,7 @@ impl TaskRunner {
             let output = HarnessOutput::Json(value);
             complete_step(store, metadata, step, &output)?;
 
+            let decision = control.decision(&metadata.workflow_id, step, &options.run_options);
             match block {
                 Some(message) => Ok(StepDisposition::Blocked(message)),
                 None => handle_completed_step(
@@ -5653,7 +5689,7 @@ impl TaskRunner {
                     store,
                     metadata,
                     &output,
-                    &options.run_options,
+                    decision,
                     automatic_review_reworks,
                 ),
             }
@@ -5952,7 +5988,11 @@ impl TaskRunner {
                     }
                     conflict_scope::finish(store, metadata, step)?;
                     resolved_conflicts = true;
-                    if git_conflict_resolution_checkpoint_enabled(step, &options.run_options) {
+                    if control
+                        .decision(&metadata.workflow_id, step, &options.run_options)
+                        .automation
+                        == StepAutomationMode::Manual
+                    {
                         record_git_conflict_resolution_checkpoint(
                             store,
                             metadata,
@@ -6017,7 +6057,7 @@ impl TaskRunner {
                         graph,
                         store,
                         metadata,
-                        &options.run_options,
+                        (control, &options.run_options),
                         cwd,
                         tests_step_id,
                         &tests,
@@ -6070,6 +6110,7 @@ impl TaskRunner {
             if resume_conflict_continuation {
                 return Ok(StepDisposition::Continue);
             }
+            let decision = control.decision(&metadata.workflow_id, step, &options.run_options);
             let mut automatic_review_reworks = 0;
             handle_completed_step(
                 step,
@@ -6077,7 +6118,7 @@ impl TaskRunner {
                 store,
                 metadata,
                 &output,
-                &options.run_options,
+                decision,
                 &mut automatic_review_reworks,
             )
         })
@@ -7022,6 +7063,16 @@ impl TaskRunner {
     }
 }
 
+fn verify_no_change(metadata: &TaskMetadata, path: &Utf8Path) -> Result<()> {
+    let marker = metadata.no_change().context("missing no-change result")?;
+    anyhow::ensure!(
+        GitRepo::head_sha_at(path)? == marker.head
+            && GitRepo::diff_binary_without_index_mutation(path)?.is_empty(),
+        "Worktree changed since validation. Edits preserved. Retry Implement, restore the validated worktree and approve again, or Stop."
+    );
+    Ok(())
+}
+
 fn finish_no_change(metadata: &mut TaskMetadata, id: &str) -> Result<()> {
     metadata
         .step_mut(id)?
@@ -7038,16 +7089,56 @@ fn finish_no_change(metadata: &mut TaskMetadata, id: &str) -> Result<()> {
 
 pub(crate) const NO_CHANGE_QUESTION: &str = "No worktree changes. Finish without patch?";
 
+pub(crate) type WorkspaceAutomation =
+    std::collections::BTreeMap<String, std::collections::BTreeMap<String, StepAutomationMode>>;
+
+struct CheckpointDecision<'a> {
+    run_options: &'a TaskOptions,
+    automation: StepAutomationMode,
+}
+
+impl TaskControl {
+    fn decision<'a>(
+        &self,
+        workflow: &str,
+        step: &Step,
+        run_options: &'a TaskOptions,
+    ) -> CheckpointDecision<'a> {
+        use crate::workflows::types::TaskAutomationMode;
+        let automation = match run_options.automation() {
+            TaskAutomationMode::Manual => StepAutomationMode::Manual,
+            TaskAutomationMode::Automatic => StepAutomationMode::Automatic,
+            TaskAutomationMode::Default => self
+                .live_automation
+                .as_ref()
+                .and_then(|rx| {
+                    rx.borrow()
+                        .get(workflow)?
+                        .get(crate::artifacts::configuration_id(&step.id))
+                        .copied()
+                })
+                .unwrap_or_else(|| run_options.resolved_step_automation(step)),
+        };
+        CheckpointDecision {
+            run_options,
+            automation,
+        }
+    }
+}
+
 fn handle_completed_step(
     step: &Step,
     graph: &WorkflowGraph,
     store: &ArtifactStore,
     metadata: &mut TaskMetadata,
     output: &HarnessOutput,
-    run_options: &TaskOptions,
+    decision: CheckpointDecision<'_>,
     automatic_review_reworks: &mut u32,
 ) -> Result<StepDisposition> {
-    let automation = run_options.resolved_step_automation(step);
+    let CheckpointDecision {
+        run_options,
+        automation,
+    } = decision;
     if let Some(StepCheckpointKind::ReviewResult) = step.checkpoint_kind() {
         let review = parse_review_artifact(step, output.as_json()?.clone())?;
         if review.is_blocking(run_options.review_minimum) {
@@ -7133,6 +7224,7 @@ fn handle_completed_step(
 
 // Resume an interrupted decision or finish an already recorded send-back.
 fn recover_automatic_rework(
+    control: &TaskControl,
     store: &ArtifactStore,
     metadata: &mut TaskMetadata,
     graph: &WorkflowGraph,
@@ -7179,12 +7271,13 @@ fn recover_automatic_rework(
         };
         let step = graph.step(id).context("missing rework source step")?;
         let options = restore_task_options(metadata);
+        let decision = control.decision(&metadata.workflow_id, step, &options);
         if id == "tests" {
-            let automatic = options.resolved_step_automation(step) == StepAutomationMode::Automatic;
+            let automatic = decision.automation == StepAutomationMode::Automatic;
             handle_failed_tests_step(step, graph, store, metadata, automatic)?;
         } else {
             let output = HarnessOutput::Json(store.read_artifact(id)?);
-            handle_completed_step(step, graph, store, metadata, &output, &options, &mut 0)?;
+            handle_completed_step(step, graph, store, metadata, &output, decision, &mut 0)?;
         }
         return Ok(());
     };
@@ -7209,7 +7302,7 @@ fn handle_blocked_step_disposition(
     step: &Step,
     store: &ArtifactStore,
     metadata: &mut TaskMetadata,
-    run_options: &TaskOptions,
+    automation: StepAutomationMode,
     message: String,
 ) -> Result<StepDisposition> {
     if conflict_scope::active(metadata, &step.id) {
@@ -7219,19 +7312,19 @@ fn handle_blocked_step_disposition(
         return Ok(StepDisposition::Blocked(message));
     }
     if step_has_successful_artifact(store, metadata, step) {
-        return handle_artifact_backed_failed_step(step, store, metadata, run_options, message);
+        return handle_artifact_backed_failed_step(step, store, metadata, automation, message);
     }
-    handle_failed_executable_step(step, store, metadata, run_options, message)
+    handle_failed_executable_step(step, store, metadata, automation, message)
 }
 
 fn handle_artifact_backed_failed_step(
     step: &Step,
     store: &ArtifactStore,
     metadata: &mut TaskMetadata,
-    run_options: &TaskOptions,
+    automation: StepAutomationMode,
     message: String,
 ) -> Result<StepDisposition> {
-    match run_options.resolved_step_automation(step) {
+    match automation {
         StepAutomationMode::Manual => queue_artifact_failure_checkpoint(store, metadata, step),
         StepAutomationMode::Automatic => {
             let prior_automatic_retries = store
@@ -7264,7 +7357,7 @@ fn handle_failed_executable_step(
     step: &Step,
     store: &ArtifactStore,
     metadata: &mut TaskMetadata,
-    run_options: &TaskOptions,
+    automation: StepAutomationMode,
     message: String,
 ) -> Result<StepDisposition> {
     if conflict_scope::active(metadata, &step.id) {
@@ -7276,7 +7369,7 @@ fn handle_failed_executable_step(
         return Ok(StepDisposition::Blocked(message));
     }
 
-    match run_options.resolved_step_automation(step) {
+    match automation {
         StepAutomationMode::Manual => queue_failure_checkpoint(store, metadata, step, &message),
         StepAutomationMode::Automatic => {
             let prior_automatic_retries = store
@@ -8226,7 +8319,7 @@ fn handle_post_conflict_failed_tests(
     graph: &WorkflowGraph,
     store: &ArtifactStore,
     metadata: &mut TaskMetadata,
-    run_options: &TaskOptions,
+    (control, run_options): (&TaskControl, &TaskOptions),
     cwd: &Utf8Path,
     tests_step_id: &str,
     tests: &RunTestsResult,
@@ -8263,8 +8356,10 @@ fn handle_post_conflict_failed_tests(
         );
     }
 
-    let automatic =
-        run_options.resolved_step_automation(tests_step) == StepAutomationMode::Automatic;
+    let automatic = control
+        .decision(&metadata.workflow_id, tests_step, run_options)
+        .automation
+        == StepAutomationMode::Automatic;
     handle_failed_tests_step(tests_step, graph, store, metadata, automatic)
 }
 
@@ -9274,10 +9369,6 @@ fn complete_step(
         metadata.step_mut(&step.id)?.retry_state.pending_rework = pending;
     }
     store.write_runtime_metadata_preserving_user_fields(metadata)
-}
-
-fn git_conflict_resolution_checkpoint_enabled(step: &Step, run_options: &TaskOptions) -> bool {
-    run_options.resolved_step_automation(step) == StepAutomationMode::Manual
 }
 
 fn git_conflict_resolution_continuation_pending(
@@ -11126,8 +11217,8 @@ pub(crate) fn accept_with_models(
         store.publish_checkpoint_approval(&mut metadata, step_id)?;
         return Ok(TaskOutcome::from_store(&store, &metadata));
     }
-    let no_change = metadata.pending_no_change_approval(step_id).cloned();
-    if let Some(marker) = &no_change {
+    let no_change = metadata.pending_no_change_approval(step_id).is_some();
+    if no_change {
         let repo = prepare_target(&metadata.target)?;
         let status = metadata.status;
         let path = if metadata.worktree_recovery.is_some() {
@@ -11142,11 +11233,7 @@ pub(crate) fn accept_with_models(
             retained_worktree_owner(&metadata, &repo, &path)?;
             path
         };
-        anyhow::ensure!(
-            GitRepo::head_sha_at(&path)? == marker.head
-                && GitRepo::diff_binary_without_index_mutation(&path)?.is_empty(),
-            "Worktree changed since validation. Edits preserved. Retry Implement, restore the validated worktree and approve again, or Stop."
-        );
+        verify_no_change(&metadata, &path)?;
         finish_no_change(&mut metadata, step_id)?;
     }
     match approval {
@@ -11178,7 +11265,7 @@ pub(crate) fn accept_with_models(
         WaitingCheckpointStep::GitConflictRecovery { .. } => {}
     }
     // A no-change approval clears the question and skips descendants in one durable write.
-    if no_change.is_some() {
+    if no_change {
         store.publish_checkpoint_approval(&mut metadata, step_id)?;
     } else {
         store.remove_question(step_id)?;
@@ -18590,6 +18677,76 @@ mod tests {
         Ok(())
     }
 
+    fn live_control(modes: &[(&str, StepAutomationMode)]) -> TaskControl {
+        workflow_control("plan_implement_review", modes)
+    }
+
+    fn workflow_control(workflow: &str, modes: &[(&str, StepAutomationMode)]) -> TaskControl {
+        let steps = modes
+            .iter()
+            .map(|(id, mode)| ((*id).to_owned(), *mode))
+            .collect();
+        let (_, rx) =
+            tokio::sync::watch::channel(WorkspaceAutomation::from([(workflow.to_owned(), steps)]));
+        TaskControl {
+            live_automation: Some(rx),
+            ..Default::default()
+        }
+    }
+
+    #[tokio::test]
+    async fn live_automation_no_change_recovery_and_pending_approval() -> Result<()> {
+        use StepAutomationMode::{Automatic, Manual};
+        let (_temp, target) = temp_git_repo();
+        let (runner, _) = builtin_with_edits(vec![empty_implementation()]);
+        let options = TaskOptions::default().with_step_automation_overrides([
+            ("plan".into(), Manual),
+            ("implement".into(), Automatic),
+        ]);
+        let task = runner
+            .start_controlled_with_options(
+                "plan_implement_review",
+                workflow_input(&target, "check"),
+                1,
+                live_control(&[("plan", Automatic), ("implement", Manual)]),
+                options,
+            )
+            .await?;
+        let store = ArtifactStore::open(&target, task.task_id)?;
+        let mut m = store.read_metadata()?;
+        let auto = live_control(&[("implement", Automatic)]);
+        assert_eq!(task.status, TaskStatus::WaitingForUser);
+        let question = m
+            .step("implement")
+            .unwrap()
+            .pending_question
+            .clone()
+            .unwrap();
+        let pending = runner
+            .resume_controlled(&target, task.task_id, auto.clone())
+            .await?;
+        assert_eq!(pending.status, TaskStatus::WaitingForUser);
+        let pending = store.read_metadata()?;
+        assert_eq!(
+            pending.step("implement").unwrap().pending_question.as_ref(),
+            Some(&question)
+        );
+
+        // Recreate an interruption before the question was published.
+        store.remove_question("implement")?;
+        m.set_status(TaskStatus::Stopped);
+        let step = m.step_mut("implement")?;
+        step.status = StepStatus::Completed;
+        step.pending_question = None;
+        store.replace_metadata(&m)?;
+        let result = runner
+            .resume_controlled(&target, task.task_id, auto)
+            .await?;
+        assert_eq!(result.status, TaskStatus::Completed);
+        assert_eq!(store.read_metadata()?.runtime_options, m.runtime_options);
+        Ok(())
+    }
+
     #[tokio::test]
     async fn verified_no_change_completion() -> Result<()> {
         for mode in [StepAutomationMode::Manual, StepAutomationMode::Automatic] {
@@ -23138,12 +23295,17 @@ exit 1
             assert_eq!(store.test_reworks_for_step("tests")?.len(), 3);
             let ask = create_blocked_plan_checkpoint(&target);
             let progress = std::sync::Mutex::new(Vec::new());
+            // Change the icon after the original failure, before the staged repair.
+            let mode = match mode {
+                StepAutomationMode::Manual => StepAutomationMode::Automatic,
+                StepAutomationMode::Automatic => StepAutomationMode::Manual,
+            };
             let report = fix::recover(
                 &runner,
                 &ask,
                 &store,
                 &original,
-                &TaskControl::default(),
+                &live_control(&[("implement", mode)]),
                 &|review| {
                     assert!(review.markdown.contains("additional.txt"));
                     assert!(review.markdown.contains("extra change"));
@@ -35094,7 +35256,7 @@ exit 1
             adapter.clone(),
         );
         let options = TaskOptions::with_run_test_commands([("tests".to_owned(), vec![command])])
-            .with_step_automation_overrides([("git".to_owned(), StepAutomationMode::Manual)])
+            .with_step_automation_overrides([("git".to_owned(), StepAutomationMode::Automatic)])
             .with_automation(automation);
 
         let outcome = runner
@@ -35107,7 +35269,7 @@ exit 1
                     image_attachments: Vec::new(),
                 },
                 1,
-                TaskControl::default(),
+                workflow_control("review_approval", &[("git", StepAutomationMode::Manual)]),
                 options,
             )
             .await
@@ -37331,8 +37493,13 @@ exit 1
                 "plan_implement_review",
                 workflow_input(&target, "request"),
                 1,
-                TaskOptions::default().with_automation(TaskAutomationMode::Automatic),
+                TaskOptions::default()
+                    .with_step_automation_overrides([(source.into(), StepAutomationMode::Manual)]),
             )?;
+            let control = live_control(&[
+                (source, StepAutomationMode::Automatic),
+                ("implement", StepAutomationMode::Automatic),
+            ]);
             let store = ArtifactStore::open(&target, task.task_id)?;
             let mut metadata = store.read_metadata()?;
             let choice = crate::task_options::RepairModel {
@@ -37359,12 +37526,37 @@ exit 1
                 mark_step_running(&store, &mut metadata, step, &target, None)?;
                 complete_step(&store, &mut metadata, step, &output)?;
                 // Interrupt before the runner decides between rework and approval.
-                let (_, saved, _, _) = runner.load_existing_workflow(&target, task.task_id)?;
+                let (_, saved, _, _) =
+                    runner.load_existing_workflow(&target, task.task_id, &control)?;
                 let expected = format!("rework-{}", attempt.min(budget));
                 assert_eq!(saved.active_implementation(), expected);
                 let opts = restore_task_options(&saved);
                 let runtime = saved.runtime_graph().unwrap();
                 let repair = runtime.step(&expected).unwrap();
+                let resolve = |control: &TaskControl, options: &TaskOptions| {
+                    control
+                        .decision(&saved.workflow_id, repair, options)
+                        .automation
+                };
+                assert_eq!(resolve(&control, &opts), StepAutomationMode::Automatic);
+                assert_eq!(
+                    resolve(&TaskControl::default(), &opts),
+                    StepAutomationMode::Manual
+                );
+                assert_eq!(
+                    resolve(
+                        &control,
+                        &opts.clone().with_automation(TaskAutomationMode::Manual)
+                    ),
+                    StepAutomationMode::Manual
+                );
+                assert_eq!(
+                    resolve(
+                        &live_control(&[("implement", StepAutomationMode::Manual)]),
+                        &opts.clone().with_automation(TaskAutomationMode::Automatic)
+                    ),
+                    StepAutomationMode::Automatic
+                );
                 let role = selected_role(repair, &opts, &saved);
                 let mut original = opts.clone();
                 original.repair_models.clear();
@@ -37388,7 +37580,8 @@ exit 1
                 assert_eq!(store.review_reworks_for_step("implement")?.len(), 1);
                 override_blocking_review_approval(&target, task.task_id, source)?;
             }
-            let (_, saved, _, _) = runner.load_existing_workflow(&target, task.task_id)?;
+            let (_, saved, _, _) =
+                runner.load_existing_workflow(&target, task.task_id, &control)?;
             assert_eq!(saved.active_implementation(), format!("rework-{budget}"));
             assert_eq!(saved.step(source).unwrap().status, StepStatus::Completed);
         }
@@ -37449,7 +37642,11 @@ exit 1
                 assert!(error.to_string().contains("historical rework step"));
             }
             for _ in 0..2 {
-                let (_, saved, graph, _) = runner.load_existing_workflow(&target, task.task_id)?;
+                let (_, saved, graph, _) = runner.load_existing_workflow(
+                    &target,
+                    task.task_id,
+                    &TaskControl::default(),
+                )?;
                 assert_eq!(saved.graph, frozen);
                 assert_eq!(saved.active_implementation(), next);
                 assert!(graph.step(next).is_some());
@@ -37470,7 +37667,8 @@ exit 1
         metadata.step_mut(&step.id)?.status = StepStatus::Running;
         metadata.set_status(TaskStatus::Stopped);
         store.replace_metadata(&metadata)?;
-        let (_, saved, _, _) = runner.load_existing_workflow(&target, task.task_id)?;
+        let (_, saved, _, _) =
+            runner.load_existing_workflow(&target, task.task_id, &TaskControl::default())?;
         assert_eq!(saved.status, TaskStatus::WaitingForUser);
         assert_eq!(
             saved.step(&step.id).unwrap().status,
@@ -39897,7 +40095,18 @@ exit 1
             .unwrap()
             .task_id;
         let store = ArtifactStore::open(&target, id).unwrap();
-        let outcome = runner.retry_step(&target, id, "ask").await.unwrap();
+        let outcome = runner
+            .retry_step_controlled(
+                &target,
+                id,
+                "ask",
+                workflow_control("ask", &[("ask", StepAutomationMode::Manual)]),
+            )
+            .await
+            .unwrap();
+        assert_eq!(outcome.status, TaskStatus::WaitingForUser);
+        accept_plan_approval(&target, id, "ask").unwrap();
+        let outcome = runner.resume(&target, id).await.unwrap();
         assert_eq!(outcome.status, TaskStatus::Completed);
         assert_eq!(fake.calls(), ["ask", "ask"]);
         for request in fake.requests() {

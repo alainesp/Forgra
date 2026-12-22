@@ -1651,6 +1651,7 @@ impl TuiApp {
             .map_err(|error| format!("Saving project tests failed: {error:#}"))?;
             self.invalidate_pending_project_refresh();
             self.workflow_overrides = overrides;
+            self.publish_workspace_automation();
             self.onboarding = None;
             self.status_message = Some("Project tests saved".into());
             return Ok(());
@@ -1764,6 +1765,7 @@ impl TuiApp {
         self.forgra_config = config;
         self.refresh_ask_trust();
         self.workflow_overrides = overrides;
+        self.publish_workspace_automation();
         self.remote_push_after_task_delivery = git.remote_push_after_task_delivery;
         self.config_warning = None;
         self.harness_limits_refresh_due = true;

@@ -13,10 +13,10 @@ const PAIRED_BASE_FIELD_WIDTHS: [u16; 5] = [5, 8, 6, 4, 5];
 const STACKED_BASE_WIDTH: u16 = 55;
 const STACKED_HIDDEN_SCORE_BASE_WIDTH: u16 = 49;
 const STACKED_BASE_FIELD_WIDTHS: [u16; 5] = [5, 8, 6, 4, 5];
-// Full Files & Status content: borders plus the configuration, runtime and
-// OpenCode status rows. Give it remaining short-terminal height before
+// Full Files & Status content: borders plus the configuration, runtime,
+// preference and footer rows. Give it remaining short-terminal height before
 // expanding neighboring panels past their minimum heights.
-const FILES_STATUS_WANT_HEIGHT: u16 = 13;
+const FILES_STATUS_WANT_HEIGHT: u16 = 12;
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub(in crate::tui) struct SettingsColumnRect {

@@ -240,8 +240,6 @@ Forgra expands legacy `roles.implement` and `roles.review` mappings in memory. E
 
 Editing a shared profile splits off the selected role. Other roles whose trust mapping changed need renewed approval. If trust cannot be saved, Settings keeps the saved profile, reports the error and shows `Full Access (ignored)`. Reselect the provider or Full Access to retry. Model, effort and Speed edits never grant trust. Leaving Full Access revokes the profile's trust.
 
-Changing the OpenCode primary agent on a Full Access role asks before saving. **Trust Full Access** authorizes the new agent for that profile. **Use Ask the User** saves the agent and revokes the previous profile trust. **Cancel** (the default) or Esc leaves both unchanged. Ctrl+Enter shows the exact typed ID as **Unverified**. Launch still checks that the agent is available.
-
 Codex profiles offer **Standard**, **Fast**, and **UltraFast** in that order. Standard is the default even when Codex has a different global setting. All three options stay visible. Unsupported speeds are disabled with an explanation. Speeds with unknown support remain selectable. Editing Ask persists `roles.ask` and its profile through the same trust synchronization used by the other roles. An untrusted Codex Full Access selection is shown as ignored until explicitly reselected and trusted.
 
 Codex prefers `gpt-6.3-astra` for general workflow steps and new interactive chats. Default chat uses Implement Medium and Review chat uses Review High. Their default efforts are `medium` and `high` respectively. Conflict resolution, Ask, Plan and the Plan chat preset use `xhigh`.
@@ -1075,7 +1073,7 @@ This status identifies a [checkout owner](worktrees.md#checkout-delivery-coordin
 
 ## OpenCode chat controls
 
-In Settings, select an OpenCode role and press **A** to choose a primary agent. In onboarding or Settings use **F7** to copy `opencode auth login` and **F6** to check again. Models appear as each provider responds. OpenCode probes selected and role models first. The live session verifies all explicit choices.
+In onboarding, use **F7** to copy `opencode auth login` and **F6** to check again. Models appear as each provider responds. OpenCode probes selected and role models first. The live session verifies all explicit choices.
 
 | Command | Action |
 | --- | --- |

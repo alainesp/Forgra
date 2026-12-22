@@ -7573,7 +7573,7 @@ impl TuiApp {
             {
                 match token {
                     "/agent" if self.focused_ask().is_none() => {
-                        self.pick_agent(None);
+                        self.pick_agent();
                         return Ok(false);
                     }
                     "/attach" => {

@@ -3789,6 +3789,74 @@ fn difficulty_settings_short_terminal_prioritizes_selected_and_keeps_neighbors()
 }
 
 #[test]
+fn settings_files_status_omits_opencode_shortcuts_and_preserves_rows_without_io() {
+    let (_temp, root) = temp_git_root();
+    let mut app = test_app(root);
+    app.open_core_tab(MainView::Settings);
+    let removed = [
+        "OpenCode · ",
+        "A agent · ",
+        "F7 copy opencode auth login",
+        "F6 Check again",
+    ];
+    let _guard = super::super::guarded_fs::forbid_io();
+    for role_index in 0..settings_roles().len() {
+        app.settings.selection = SettingsSelection::Role(role_index);
+        for (width, height) in [(48, 16), (80, 30), (120, 44), (160, 50)] {
+            let cold = buffer_to_text(&render_to_buffer(&mut app, width, height));
+            let warm = buffer_to_text(&render_to_buffer(&mut app, width, height));
+            assert_eq!(cold, warm, "role {role_index} {width}x{height}");
+            for text in [&cold, &warm] {
+                let normalized = text.split_whitespace().collect::<Vec<_>>().join(" ");
+                for fragment in removed {
+                    assert!(
+                        !normalized.contains(fragment),
+                        "role {role_index} {width}x{height} still contains {fragment:?}: {normalized}"
+                    );
+                }
+            }
+        }
+    }
+    for (width, height) in [(120, 44), (140, 48), (160, 50)] {
+        app.settings.selection = SettingsSelection::Role(0);
+        let text = render_to_text(&mut app, width, height);
+        let lines = text.lines().collect::<Vec<_>>();
+        let title = lines
+            .iter()
+            .position(|line| line.contains("Files & Status"))
+            .unwrap_or_else(|| panic!("missing Files & Status at {width}x{height}: {text}"));
+        let panel = lines[title + 1..]
+            .join(" ")
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ");
+        for row in [
+            "Config files",
+            "config",
+            "model catalog",
+            "prompts",
+            "Runtime files",
+            "locations",
+            "connectors",
+            "automation",
+            "Preferences panes",
+            "footer",
+        ] {
+            assert!(
+                panel.contains(row),
+                "missing {row:?} at {width}x{height}: {text}"
+            );
+        }
+        for fragment in removed {
+            assert!(
+                !panel.contains(fragment),
+                "{width}x{height} still contains {fragment:?}: {text}"
+            );
+        }
+    }
+}
+
+#[test]
 fn difficulty_settings_short_terminal_gives_remaining_height_to_files_status() {
     let (_temp, root) = temp_git_root();
     let mut app = test_app(root);
@@ -3805,6 +3873,10 @@ fn difficulty_settings_short_terminal_gives_remaining_height_to_files_status() {
     let text = buffer_to_text(&buffer);
     assert!(text.contains("Files & Status"), "{text}");
     assert!(text.contains("Config files"), "{text}");
+
+    render_to_buffer(&mut app, 120, 47);
+    assert_eq!(app.layout.role_panels[1].height, 8);
+    assert_eq!(app.layout.preference_panels[0].height, 13);
 
     render_to_buffer(&mut app, 120, 60);
     assert_eq!(app.layout.role_panels[1].height, 8);

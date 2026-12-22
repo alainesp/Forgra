@@ -184,19 +184,8 @@ fn unlabeled_provider_cannot_authorize_after_refresh() {
     }
 }
 
-fn agent_dialog(app: &mut TuiApp) {
-    app.opencode_view = Some(crate::tui::opencode::View::AgentApproval {
-        role: ROLE,
-        agent: Some("missing-ID".into()),
-        unverified: true,
-        selected: 2,
-        rows: Rect::default(),
-    });
-    render_to_text(app, 120, 40);
-}
-
 #[test]
-fn ask_revokes_original_grant_even_when_codex_cleanup_fails() {
+fn approval_change_revokes_opencode_grant_even_when_codex_cleanup_fails() {
     for shared in [false, true] {
         let (_temp, root) = temp_git_root();
         let original = if shared {
@@ -216,8 +205,14 @@ fn ask_revokes_original_grant_even_when_codex_cleanup_fails() {
         if !shared {
             fs::create_dir_all(&path).unwrap();
         }
-        agent_dialog(&mut app);
-        app.handle_mouse_event(mouse(MouseEventKind::Down(MouseButton::Left), 15, 7));
+        app.settings.selected_column = SettingsColumn::Approval;
+        app.settings.popover = Some(SettingsPopover::Approval {
+            selected: settings_approval_entries()
+                .iter()
+                .position(|policy| *policy == ApprovalPolicy::AskUser)
+                .unwrap(),
+        });
+        app.handle_settings_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
         assert_eq!(app.error_message.is_some(), !shared);
         if !shared {
             fs::remove_dir(path).unwrap();
@@ -231,55 +226,37 @@ fn ask_revokes_original_grant_even_when_codex_cleanup_fails() {
     }
 }
 
-#[test]
-fn agent_confirmation_requires_visible_details_and_handles_stale_clicks() {
+#[tokio::test]
+async fn removed_settings_opencode_shortcuts_do_not_trigger_actions() {
     let (_temp, root) = temp_git_root();
-    setup(&root);
+    write_forgra_config(
+        &root,
+        r#"{
+            "harness_profiles": {
+                "work": {
+                    "harness": "opencode",
+                    "model": "opencode/deepseek-v4.1-flash-free",
+                    "effort": "max",
+                    "approval_policy": "full_access",
+                    "opencode_agent": "builder"
+                }
+            },
+            "roles": { "plan": "work" }
+        }"#,
+    );
     let mut app = settings(&root);
-    select(&mut app, HarnessKind::OpenCode, false);
+    crate::opencode_trust::trust_opencode_full_access(&root, &app.forgra_config, "work").unwrap();
     let before = gated(&root);
-    let (tx, log) = test_channels();
-    for (width, height) in [(24, 40), (120, 8)] {
-        agent_dialog(&mut app);
-        let _guard = super::super::guarded_fs::forbid_io();
-        for _ in 0..2 {
-            assert!(render_to_text(&mut app, width, height).contains("Resize"));
-        }
-        app.handle_mouse_event(mouse(
-            MouseEventKind::Down(MouseButton::Left),
-            width / 10 + 1,
-            height / 8 + 1,
-        ));
-        for code in [KeyCode::Down, KeyCode::Enter] {
-            app.handle_key(KeyEvent::new(code, KeyModifiers::NONE), &tx, &log)
-                .unwrap();
-        }
-        assert!(app.opencode_view.is_some());
+    let (tx, _) = test_channels();
+    app.status_message = Some("unchanged".into());
+    for code in [KeyCode::Char('a'), KeyCode::F(6), KeyCode::F(7)] {
+        app.handle_settings_key_with_tx(KeyEvent::new(code, KeyModifiers::NONE), &tx);
+        assert!(app.opencode_view.is_none(), "{code:?}");
+        assert!(!app.model_catalog_pending, "{code:?}");
+        assert_eq!(app.status_message.as_deref(), Some("unchanged"), "{code:?}");
+        assert_eq!(app.error_message, None, "{code:?}");
+        assert_eq!(gated(&root), before, "{code:?}");
     }
-    for row in [6, 7] {
-        agent_dialog(&mut app);
-        app.forgra_config
-            .harness_profiles
-            .get_mut("work")
-            .unwrap()
-            .approval_policy = Some(ApprovalPolicy::AskUser);
-        assert!(
-            !app.handle_mouse_event_with_channels(
-                mouse(MouseEventKind::Down(MouseButton::Left), 15, row),
-                &tx,
-                &log,
-            )
-            .unwrap()
-        );
-        assert!(
-            app.error_message
-                .as_deref()
-                .unwrap()
-                .contains("Role changed")
-        );
-        app.forgra_config = load_forgra_config(&root).0;
-    }
-    assert_eq!(before, gated(&root));
 }
 
 #[test]
@@ -392,59 +369,4 @@ fn unrelated_edits_and_other_policies() {
         assert_eq!(gated(&root).approval_policy, Some(policy));
         assert!(!crate::opencode_trust::repo_is_trusted(&root));
     }
-}
-
-#[test]
-fn agent_confirmation() {
-    let (_temp, root) = temp_git_root();
-    setup(&root);
-    let mut app = settings(&root);
-    select(&mut app, HarnessKind::OpenCode, false);
-    let (tx, log) = test_channels();
-    let key = |app: &mut TuiApp, code| {
-        app.handle_key(KeyEvent::new(code, KeyModifiers::NONE), &tx, &log)
-            .unwrap();
-    };
-    let prompt = |app: &mut TuiApp| {
-        let _guard = super::super::guarded_fs::forbid_io();
-        app.pick_agent(Some(ROLE));
-        for c in "missing-ID".chars() {
-            render_to_text(app, 120, 40);
-            key(app, KeyCode::Char(c));
-        }
-        app.handle_key(
-            KeyEvent::new(KeyCode::Enter, KeyModifiers::CONTROL),
-            &tx,
-            &log,
-        )
-        .unwrap();
-        for _ in 0..2 {
-            let text = render_to_text(app, 120, 40);
-            assert!(
-                text.contains("Unverified agent: missing-ID") && text.contains("› Cancel"),
-                "{text}"
-            );
-        }
-    };
-    let before = gated(&root);
-    for cancel in [KeyCode::Enter, KeyCode::Esc] {
-        prompt(&mut app);
-        key(&mut app, cancel);
-        assert_eq!(before, gated(&root));
-    }
-    prompt(&mut app);
-    key(&mut app, KeyCode::Up);
-    key(&mut app, KeyCode::Up);
-    key(&mut app, KeyCode::Enter);
-    let profile = gated(&root);
-    assert_eq!(profile.opencode_agent.as_deref(), Some("missing-ID"));
-    assert_eq!(profile.approval_policy, Some(ApprovalPolicy::FullAccess));
-    app.pick_agent(Some(ROLE));
-    key(&mut app, KeyCode::Enter);
-    render_to_text(&mut app, 120, 40);
-    app.handle_mouse_event(mouse(MouseEventKind::Down(MouseButton::Left), 15, 7));
-    let profile = gated(&root);
-    assert_eq!(profile.opencode_agent, None);
-    assert_eq!(profile.approval_policy, Some(ApprovalPolicy::AskUser));
-    assert!(!crate::opencode_trust::revoke_opencode_profile_trust(&root, "work").unwrap());
 }

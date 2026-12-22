@@ -922,7 +922,7 @@ fn opencode_agent_picker_cold_warm_typing_and_repaint_are_disk_free() {
     let mut app = test_app(root);
     let (tx, log) = test_channels();
     let _guard = super::super::guarded_fs::forbid_io();
-    app.pick_agent(None);
+    app.pick_agent();
     for c in ['b', 'u'] {
         let _ = render_to_buffer(&mut app, 100, 24);
         app.handle_key(

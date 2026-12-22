@@ -308,14 +308,7 @@ impl FilePicker {
 }
 pub(super) enum View {
     Loading(Uuid),
-    Agent(Option<HarnessRole>, Vec<String>, String, usize, String),
-    AgentApproval {
-        role: HarnessRole,
-        agent: Option<String>,
-        unverified: bool,
-        selected: usize,
-        rows: Rect,
-    },
+    Agent(Vec<String>, String, usize, String),
     Files(FilePicker),
     Range(String, String, usize),
     Preview(Snapshot, bool, u16),
@@ -474,62 +467,11 @@ impl View {
         );
         let (title, body, scroll) = match self {
             Self::Loading(_) => ("OpenCode", "Loading…".into(), 0),
-            Self::Agent(_, ids, q, i, state) => (
+            Self::Agent(ids, q, i, state) => (
                 "Primary agent · Enter select · Ctrl+Enter use unverified ID",
                 format!("{state}\n{}", choices(&filter(ids, q), q, *i)),
                 0,
             ),
-            Self::AgentApproval {
-                agent,
-                unverified,
-                selected,
-                rows,
-                ..
-            } => {
-                let block = Block::default()
-                    .borders(Borders::ALL)
-                    .title("OpenCode primary agent · Esc cancels");
-                let inner = block.inner(area);
-                let mut lines = Vec::new();
-                for (index, label) in ["Trust Full Access", "Use Ask the User", "Cancel"]
-                    .iter()
-                    .enumerate()
-                {
-                    let marker = if *selected == index { "›" } else { " " };
-                    lines.push(Line::from(format!("{marker} {label}")));
-                }
-                let prefix = if *unverified {
-                    "Unverified agent: "
-                } else {
-                    "Agent: "
-                };
-                let id = agent.as_deref().unwrap_or("Provider default");
-                let fits = lines
-                    .iter()
-                    .all(|line| line.width() <= usize::from(inner.width));
-                lines.extend(soft_wrap_line(
-                    &Line::from(format!("{prefix}{id}")),
-                    inner.width,
-                ));
-                lines.extend(soft_wrap_line(
-                    &Line::from("Trust also authorizes repository configuration and plugins."),
-                    inner.width,
-                ));
-                frame.render_widget(Clear, area);
-                frame.render_widget(block, area);
-                if fits && lines.len() <= usize::from(inner.height) {
-                    *rows = Rect { height: 3, ..inner };
-                    frame.render_widget(Paragraph::new(lines), inner);
-                } else {
-                    *rows = Rect::default();
-                    frame.render_widget(
-                        Paragraph::new("Resize to confirm · Esc cancels")
-                            .wrap(Wrap { trim: false }),
-                        inner,
-                    );
-                }
-                return;
-            }
             Self::Files(picker) => (
                 "Text files · Enter preview · Ctrl+L select lines · Delete remove",
                 picker.visible(usize::from(area.height)),
@@ -731,22 +673,12 @@ impl TuiApp {
             let _ = tx.send(TuiMessage::DoctorFinished(run_doctor()));
         });
     }
-    pub(super) fn pick_agent(&mut self, role: Option<HarnessRole>) {
-        if role == Some(HarnessRole::Explain) {
-            return;
-        }
-        if role.is_some_and(|r| {
-            self.effective_role_profile(r).harness.real_kind() != HarnessKind::OpenCode
-        }) {
-            return;
-        }
+    pub(super) fn pick_agent(&mut self) {
         let mut ids = self
             .model_catalog
             .harness(HarnessKind::OpenCode)
             .opencode_agents;
-        if role.is_none()
-            && let Some(session) = self.focused_acp_settings()
-        {
+        if let Some(session) = self.focused_acp_settings() {
             ids = crate::acp::opencode::agents(&session.config);
         }
         let state = if self.model_catalog_pending {
@@ -765,10 +697,8 @@ impl TuiApp {
                 state
             };
         ids.insert(0, "Provider default".into());
-        if role.is_none() {
-            ids.insert(0, "Inherit role".into());
-        }
-        self.opencode_view = Some(View::Agent(role, ids, String::new(), 0, state.into()));
+        ids.insert(0, "Inherit role".into());
+        self.opencode_view = Some(View::Agent(ids, String::new(), 0, state.into()));
     }
     fn oc_job(
         &mut self,
@@ -889,38 +819,6 @@ impl TuiApp {
             return Ok(());
         }
         match &mut view {
-            View::AgentApproval {
-                role,
-                agent,
-                selected,
-                rows,
-                ..
-            } => match key.code {
-                KeyCode::Enter if rows.is_empty() && *selected != 2 => {
-                    self.opencode_view = Some(view);
-                    return Ok(());
-                }
-                KeyCode::Down | KeyCode::Tab => *selected = (*selected + 1) % 3,
-                KeyCode::Up | KeyCode::BackTab => *selected = (*selected + 2) % 3,
-                KeyCode::Enter => {
-                    if *selected == 2 {
-                        return Ok(());
-                    }
-                    let mut profile = profile_for_role_or_default(&self.forgra_config, *role);
-                    ensure!(
-                        profile.harness == HarnessKind::OpenCode
-                            && profile.approval_policy == Some(ApprovalPolicy::FullAccess),
-                        "Role changed. Select the agent again."
-                    );
-                    profile.opencode_agent = agent.take();
-                    if *selected == 1 {
-                        profile.approval_policy = Some(ApprovalPolicy::AskUser);
-                    }
-                    self.save_role_profile(*role, profile, TrustIntent::Authorize);
-                    return Ok(());
-                }
-                _ => {}
-            },
             View::AskTrust(t) => match key.code {
                 KeyCode::Enter if !t.visible => {}
                 KeyCode::Up | KeyCode::Down | KeyCode::Tab | KeyCode::BackTab => {
@@ -1099,7 +997,7 @@ impl TuiApp {
                 KeyCode::PageUp => *n = n.saturating_sub(10),
                 _ => {}
             },
-            View::Agent(role, ids, q, i, _) if key.code == KeyCode::Enter => {
+            View::Agent(ids, q, i, _) if key.code == KeyCode::Enter => {
                 let value = if ctrl {
                     q.trim().to_owned()
                 } else {
@@ -1114,47 +1012,28 @@ impl TuiApp {
                         && !value.chars().any(char::is_control),
                     "Invalid primary agent"
                 );
-                let inherit = role.is_none() && value == "Inherit role";
+                let inherit = value == "Inherit role";
                 let agent = (!inherit && (ctrl || value != "Provider default")).then_some(value);
-                if let Some(role) = *role {
-                    let mut p = profile_for_role_or_default(&self.forgra_config, role);
-                    if p.harness != HarnessKind::OpenCode || p.opencode_agent == agent {
-                        return Ok(());
-                    }
-                    if p.approval_policy == Some(ApprovalPolicy::FullAccess) {
-                        self.opencode_view = Some(View::AgentApproval {
-                            role,
-                            agent,
-                            unverified: ctrl,
-                            selected: 2,
-                            rows: Rect::default(),
-                        });
-                        return Ok(());
-                    }
-                    p.opencode_agent = agent;
-                    self.save_role_profile(role, p, TrustIntent::Preserve);
+                self.composer.active_target_config_mut().agent_selection = if inherit {
+                    AgentSelection::Inherit
                 } else {
-                    self.composer.active_target_config_mut().agent_selection = if inherit {
-                        AgentSelection::Inherit
-                    } else {
-                        agent
-                            .clone()
-                            .map(AgentSelection::Explicit)
-                            .unwrap_or(AgentSelection::ProviderDefault)
-                    };
-                    if let Some(tab) = self.focused_acp_session_mut() {
-                        tab.acp_edits.opencode_agent = agent.clone();
-                    }
-                    self.composer.set_prompt(String::new());
-                    if self.focused_acp_session().is_some_and(|tab| !tab.is_draft) {
-                        self.persist_composer_config();
-                    }
-                    self.status_message = Some(format!(
-                        "OpenCode agent {}{}",
-                        agent.as_deref().unwrap_or("Default"),
-                        if ctrl { " · Unverified" } else { "" }
-                    ));
+                    agent
+                        .clone()
+                        .map(AgentSelection::Explicit)
+                        .unwrap_or(AgentSelection::ProviderDefault)
+                };
+                if let Some(tab) = self.focused_acp_session_mut() {
+                    tab.acp_edits.opencode_agent = agent.clone();
                 }
+                self.composer.set_prompt(String::new());
+                if self.focused_acp_session().is_some_and(|tab| !tab.is_draft) {
+                    self.persist_composer_config();
+                }
+                self.status_message = Some(format!(
+                    "OpenCode agent {}{}",
+                    agent.as_deref().unwrap_or("Default"),
+                    if ctrl { " · Unverified" } else { "" }
+                ));
                 return Ok(());
             }
             View::Files(picker)
@@ -1191,7 +1070,7 @@ impl TuiApp {
                 }
                 _ => {}
             },
-            View::Agent(_, _, q, i, _) => match key.code {
+            View::Agent(_, q, i, _) => match key.code {
                 KeyCode::Up => *i = i.saturating_sub(1),
                 KeyCode::Down => *i = i.saturating_add(1),
                 KeyCode::Backspace => {

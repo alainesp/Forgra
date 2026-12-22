@@ -797,18 +797,6 @@ impl TuiApp {
             return Ok(false);
         }
         if self.opencode_view.is_some() && self.select_visible_modal_dialog().is_none() {
-            if matches!(mouse.kind, MouseEventKind::Down(MouseButton::Left))
-                && let Some(crate::tui::opencode::View::AgentApproval { selected, rows, .. }) =
-                    &mut self.opencode_view
-                && point_in_rect(mouse.column, mouse.row, *rows)
-            {
-                *selected = usize::from(mouse.row - rows.y);
-                return self.handle_key(
-                    KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
-                    app_tx,
-                    log_tx,
-                );
-            }
             return Ok(false);
         }
         if self.git_view.menu.is_some() && self.select_visible_modal_dialog().is_none() {

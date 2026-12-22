@@ -730,21 +730,13 @@ impl TuiApp {
         } else {
             "fallback".to_owned()
         };
-        let mut lines = self.settings_status_lines(
+        let lines = self.settings_status_lines(
             &config_path,
             &config_status,
             &catalog_path,
             &catalog_status,
             &footer_fields,
         );
-        let agent_hint = if self.selected_settings_role() == HarnessRole::Explain {
-            ""
-        } else {
-            "A agent · "
-        };
-        lines.push(Line::from(format!(
-            "OpenCode · {agent_hint}F7 copy opencode auth login · F6 Check again"
-        )));
         if layout.files_area.width > 0 && layout.files_area.height > 0 {
             frame.render_widget(
                 Paragraph::new(lines)

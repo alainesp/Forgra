@@ -312,11 +312,6 @@ impl TuiApp {
         }
         self.settings_sync_selected_side();
         match key.code {
-            KeyCode::Char('a') if self.settings.selection.is_role() => {
-                self.pick_agent(Some(self.selected_settings_role()))
-            }
-            KeyCode::F(6) => self.check_opencode(app_tx),
-            KeyCode::F(7) => self.copy_login(),
             KeyCode::Char('p') => self.open_prompt_settings(),
             KeyCode::Char('h') => self.settings.page = SettingsPage::GitHub,
             KeyCode::Char('g') => self.settings.page = SettingsPage::General,

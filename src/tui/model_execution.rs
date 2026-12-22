@@ -252,6 +252,7 @@ fn title(id: &str) -> String {
     })
 }
 pub(super) struct RepairPreview {
+    pub provider: &'static str,
     pub model: String,
     pub effort: String,
     pub auto_target: String,
@@ -309,7 +310,8 @@ pub(super) fn repair_preview(draft: &super::ReviewDraft) -> Option<RepairPreview
         .unwrap_or(if implicit { "High" } else { "Provider" });
     let manual = draft.effort.as_deref();
     Some(RepairPreview {
-        model: format!("{} / {name}", provider(auto.harness)),
+        provider: auto.harness.display_name(),
+        model: name,
         effort: manual.map_or_else(
             || format!("Auto · {target}"),
             |v| review_effort_label(v).into(),

@@ -533,10 +533,26 @@ pub(super) struct UserQuestionDraftState {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct ReworkPicker {
+    pub kind: ReviewControl,
+    pub index: Option<usize>,
+    pub query: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum ReviewControl {
+    Provider,
+    Model,
+    Effort,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct ReviewDraft {
+    pub(super) pending: Option<crate::task_options::RepairModel>,
+    pub(super) choices: std::sync::Arc<Vec<crate::task_runner::review_effort::RepairChoice>>,
     pub(super) reviewed_by: Option<String>,
     pub(super) effort: Option<String>,
-    pub(super) picker: Option<usize>,
+    pub(super) picker: Option<ReworkPicker>,
     pub(super) context: Option<crate::task_runner::review_effort::ReviewEffortContext>,
     pub(super) checkpoint: crate::task_runner::ReviewCheckpoint,
     pub(super) checked: Vec<bool>,
@@ -571,19 +587,179 @@ impl ReviewDraft {
     pub(super) fn levels(&self) -> &[String] {
         self.context.as_ref().map_or(&[], |c| c.levels.as_slice())
     }
-    pub(super) fn open_picker(&mut self) {
-        self.picker = Some(
-            self.levels()
+    fn provider(&self) -> HarnessKind {
+        self.context
+            .as_ref()
+            .map_or(HarnessKind::Codex, |c| c.base.harness)
+    }
+
+    fn models(&self) -> Vec<(&crate::task_runner::review_effort::RepairChoice, String)> {
+        let query = self
+            .picker
+            .as_ref()
+            .map(|p| p.query.trim().to_lowercase())
+            .unwrap_or_default();
+        let models = self
+            .choices
+            .iter()
+            .filter(|m| m.selection.harness == self.provider())
+            .collect::<Vec<_>>();
+        let labels = model_labels::model_labels(models.iter().map(|m| m.selection.model.as_str()));
+        models
+            .into_iter()
+            .zip(labels)
+            .filter(|(m, label)| {
+                label.to_lowercase().contains(&query)
+                    || m.selection.model.to_lowercase().contains(&query)
+                    || m.display
+                        .as_ref()
+                        .is_some_and(|s| s.to_lowercase().contains(&query))
+            })
+            .collect()
+    }
+
+    pub(super) fn labels(&self, kind: ReviewControl) -> Vec<String> {
+        match kind {
+            ReviewControl::Provider => HarnessKind::REAL_HARNESSES
+                .iter()
+                .map(|h| h.display_name().into())
+                .collect(),
+            ReviewControl::Model => self.models().into_iter().map(|(_, label)| label).collect(),
+            ReviewControl::Effort => std::iter::once("Auto".into())
+                .chain(self.levels().iter().map(|e| review_effort_label(e).into()))
+                .collect(),
+        }
+    }
+
+    pub(super) fn open_picker(&mut self, kind: ReviewControl) {
+        let index = match kind {
+            ReviewControl::Provider => HarnessKind::REAL_HARNESSES
+                .iter()
+                .position(|h| *h == self.provider())
+                .unwrap_or_default(),
+            ReviewControl::Model => self
+                .models()
+                .iter()
+                .position(|(m, _)| {
+                    self.context
+                        .as_ref()
+                        .and_then(|c| c.requested_model.as_ref())
+                        == Some(&m.selection.model)
+                })
+                .unwrap_or_default(),
+            ReviewControl::Effort => self
+                .levels()
                 .iter()
                 .position(|s| Some(s) == self.effort.as_ref())
                 .map_or(0, |i| i + 1),
-        );
+        };
+        self.picker = Some(ReworkPicker {
+            kind,
+            index: Some(index),
+            query: String::new(),
+        });
     }
-    pub(super) fn choose(&mut self, index: usize) {
-        self.effort = index
-            .checked_sub(1)
+
+    pub(super) fn refresh_choices(
+        &mut self,
+        preview: &crate::task_runner::review_effort::ReviewPreview,
+        meta: &TaskMetadata,
+    ) {
+        let model_index = self
+            .picker
+            .as_ref()
+            .filter(|p| p.kind == ReviewControl::Model)
+            .and_then(|p| p.index);
+        let highlighted = model_index.and_then(|i| {
+            self.models()
+                .get(i)
+                .map(|(choice, _)| choice.selection.clone())
+        });
+        let highlighted_effort = self
+            .picker
+            .as_ref()
+            .filter(|p| p.kind == ReviewControl::Effort)
+            .and_then(|p| p.index?.checked_sub(1))
             .and_then(|i| self.levels().get(i))
             .cloned();
+        self.choices = preview.choices.clone();
+        if let Some(pending) = &self.pending {
+            if self.choices.iter().any(|c| c.selection == *pending) {
+                self.context = preview.context_for(meta, pending);
+            }
+        } else {
+            self.context = Some(preview.current.clone());
+        }
+        if let Some(index) = model_index {
+            let models = self.models();
+            let next = models
+                .iter()
+                .position(|(m, _)| Some(&m.selection) == highlighted.as_ref())
+                .unwrap_or_else(|| index.min(models.len().saturating_sub(1)));
+            self.picker.as_mut().unwrap().index = Some(next);
+        } else if let Some(level) = highlighted_effort {
+            // Keep Enter in the picker if discovery removed the highlighted level.
+            self.picker.as_mut().unwrap().index = self
+                .levels()
+                .iter()
+                .position(|s| s.eq_ignore_ascii_case(&level))
+                .map(|i| i + 1);
+        }
+    }
+
+    pub(super) fn choose(
+        &mut self,
+        index: usize,
+        preview: &crate::task_runner::review_effort::ReviewPreview,
+        meta: &TaskMetadata,
+    ) {
+        let Some(picker) = &self.picker else { return };
+        let choice = match picker.kind {
+            ReviewControl::Effort => {
+                if index > self.levels().len() {
+                    return;
+                }
+                self.effort = index
+                    .checked_sub(1)
+                    .and_then(|i| self.levels().get(i))
+                    .cloned();
+                self.picker = None;
+                self.error = None;
+                return;
+            }
+            ReviewControl::Provider => {
+                let Some(&provider) = HarnessKind::REAL_HARNESSES.get(index) else {
+                    return;
+                };
+                if provider == self.provider() {
+                    self.picker = None;
+                    return;
+                }
+                self.choices
+                    .iter()
+                    .find(|m| m.default && m.selection.harness == provider)
+            }
+            ReviewControl::Model => self.models().get(index).map(|(m, _)| *m),
+        };
+        let Some(choice) = choice.cloned() else {
+            if picker.kind == ReviewControl::Provider {
+                self.error = Some("No models available. Refresh the model catalog.".into());
+                self.picker = None;
+            }
+            return;
+        };
+        let Some(context) = preview.context_for(meta, &choice.selection) else {
+            return;
+        };
+        self.effort = self
+            .effort
+            .as_ref()
+            .filter(|_| choice.selection.harness == self.provider())
+            .and_then(|e| context.levels.iter().find(|v| v.eq_ignore_ascii_case(e)))
+            .cloned();
+        self.context = Some(context);
+        self.pending = Some(choice.selection);
+        self.error = None;
         self.picker = None;
     }
 

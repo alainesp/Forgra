@@ -16,6 +16,21 @@ pub(crate) fn reset_rework_descendants(
     let reset_ids = graph.descendant_step_ids_inclusive(implement_step)?;
     store.ensure_metadata_matches_store(metadata)?;
     *metadata = store.mutate_current_metadata(|current| {
+        // Only the reviewed implementation may acquire a new model. Keep
+        // unrelated options from the latest durable snapshot.
+        let id = super::configuration_id(implement_step);
+        if matches!(trigger, ReworkTrigger::Review)
+            && let Some(model) = metadata
+                .runtime_options
+                .as_ref()
+                .and_then(|opts| opts.repair_models.get(id))
+        {
+            current
+                .runtime_options
+                .get_or_insert_default()
+                .repair_models
+                .insert(id.to_owned(), model.clone());
+        }
         // Queue tests stage the replay pointer and Queued status together.
         // All other recovery state belongs to the latest durable snapshot.
         if metadata.status == TaskStatus::Queued

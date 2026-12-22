@@ -630,6 +630,8 @@ pub(in crate::tui) struct ApprovalButtonHit {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(in crate::tui) struct ApprovalBodyHit {
+    pub(in crate::tui) provider_button: Option<Rect>,
+    pub(in crate::tui) model_button: Option<Rect>,
     pub(in crate::tui) effort_button: Option<Rect>,
     pub(in crate::tui) effort_rows: Vec<(Rect, usize)>,
     pub(in crate::tui) key: UserQuestionKey,

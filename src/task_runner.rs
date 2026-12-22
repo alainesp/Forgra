@@ -622,6 +622,41 @@ fn explained_profile(
             profile.approval_policy = explicit.approval_policy;
         }
     }
+    let repair = run_options
+        .repair_models
+        .get(crate::artifacts::configuration_id(&step.id));
+    if let Some(choice) = repair {
+        if profile.harness.real_kind() != choice.harness {
+            profile.effort = None;
+            if choice.harness == HarnessKind::OpenCode
+                && let Some(role) = profile_role
+            {
+                let base = configured_role_profile(role, run_options, config);
+                config.opencode_selection(role, &base).apply(&mut profile);
+            }
+            profile.opencode_agent = None;
+            profile.codex_service_tier = None;
+            profile.codex_sandbox = None;
+            if profile.approval_policy == Some(ApprovalPolicy::FullAccess) {
+                profile.approval_policy = Some(ApprovalPolicy::AskUser);
+            }
+        }
+        if let Some(effort) = &profile.effort
+            && !review_effort::model_levels(catalog, choice.harness, &choice.model, profile_role)
+                .map_or(
+                    choice.harness == HarnessKind::OpenCode
+                        && profile.model.as_ref() == Some(&choice.model),
+                    |levels| levels.iter().any(|e| e.eq_ignore_ascii_case(effort)),
+                )
+        {
+            profile.effort = None;
+        }
+        profile.harness = choice.harness;
+        profile.model = Some(choice.model.clone());
+        if choice.harness == HarnessKind::Antigravity {
+            catalog.preview_antigravity_selection(&mut profile.model, &mut profile.effort);
+        }
+    }
     let base = profile.clone();
     let mut profile = effective_profile_from_base(catalog, profile_role, profile);
     if difficulty_step
@@ -676,6 +711,10 @@ fn explained_profile(
         if explicit.effort.is_some() {
             selection.effort_origin = StepOverride;
         }
+    }
+    if repair.is_some() {
+        selection.provider_origin = StepOverride;
+        selection.model_origin = StepOverride;
     }
     (profile, selection)
 }
@@ -835,6 +874,21 @@ fn step_emits_harness_request_with_skill(step: &Step) -> bool {
     )
 }
 
+fn verified_skill_pin(metadata: &TaskMetadata, step: &Step, skill: &str) -> Result<bool> {
+    validate_skill_name(skill)
+        .with_context(|| format!("invalid skill selected for step '{}'", step.id))?;
+    let Some(pin) = metadata
+        .pinned_skill_sources
+        .get(crate::artifacts::configuration_id(&step.id))
+        .filter(|pin| pin.name == skill)
+    else {
+        return Ok(false);
+    };
+    pin.verify()
+        .with_context(|| format!("validating pinned skill source for step '{}'", step.id))?;
+    Ok(true)
+}
+
 fn reconcile_pinned_skill_sources(
     preparation_target: Option<&Utf8Path>,
     graph: &WorkflowGraph,
@@ -901,17 +955,7 @@ fn reconcile_pinned_skill_sources(
             }
             continue;
         };
-        validate_skill_name(&skill)
-            .with_context(|| format!("invalid skill selected for step '{}'", step.id))?;
-
-        if let Some(existing) = metadata
-            .pinned_skill_sources
-            .get(crate::artifacts::configuration_id(&step.id))
-            && existing.name == skill
-        {
-            existing.verify().with_context(|| {
-                format!("validating pinned skill source for step '{}'", step.id)
-            })?;
+        if verified_skill_pin(metadata, step, &skill)? {
             continue;
         }
 
@@ -2350,6 +2394,22 @@ fn requested_approval_for_audit(request: &HarnessRequest) -> Option<String> {
     }
 }
 
+// Launch manifests can predate a checkpoint submission. Always take
+// task-scoped review settings from the locked metadata.
+fn restore_saved_run_settings(run_options: &mut TaskOptions, metadata: &TaskMetadata) {
+    run_options.restore_review_settings(metadata);
+    run_options.repair_models = metadata
+        .runtime_options
+        .as_ref()
+        .map(|o| o.repair_models.clone())
+        .unwrap_or_default();
+    run_options.diagnostic = crate::diagnostic::origin(metadata);
+    run_options.explain_diagnostic = metadata
+        .runtime_options
+        .as_ref()
+        .is_some_and(TaskOptions::uses_explain);
+}
+
 fn persist_runtime_options_snapshot(
     store: &ArtifactStore,
     metadata: &mut TaskMetadata,
@@ -2967,12 +3027,7 @@ impl TaskRunner {
     ) -> Result<TaskOutcome> {
         let (store, mut metadata, graph, repo) = self.load_existing_workflow(base, task_id)?;
         let mut run_options = run_options;
-        run_options.restore_review_settings(&metadata);
-        run_options.diagnostic = crate::diagnostic::origin(&metadata);
-        run_options.explain_diagnostic = metadata
-            .runtime_options
-            .as_ref()
-            .is_some_and(TaskOptions::uses_explain);
+        restore_saved_run_settings(&mut run_options, &metadata);
         if metadata.status == TaskStatus::Blocked {
             return run_outcome_from_base(base, &metadata);
         }
@@ -3169,12 +3224,7 @@ impl TaskRunner {
     ) -> Result<TaskOutcome> {
         let (store, mut metadata, graph, repo) = self.load_existing_workflow(base, task_id)?;
         let mut run_options = run_options;
-        run_options.restore_review_settings(&metadata);
-        run_options.diagnostic = crate::diagnostic::origin(&metadata);
-        run_options.explain_diagnostic = metadata
-            .runtime_options
-            .as_ref()
-            .is_some_and(TaskOptions::uses_explain);
+        restore_saved_run_settings(&mut run_options, &metadata);
         let settings = load_graph_execution_settings(&repo.root, base)?;
         metadata =
             wait_for_run_dependencies(base, &store, metadata, TaskStatus::Queued, &control).await?;
@@ -11189,6 +11239,7 @@ impl ReviewCheckpoint {
 }
 
 pub(crate) struct ReviewSubmission<'a> {
+    pub model: Option<&'a crate::task_options::RepairModel>,
     pub checkpoint: &'a ReviewCheckpoint,
     pub effort: Option<&'a str>,
     pub selected_indices: &'a [usize],
@@ -11263,22 +11314,21 @@ pub(crate) fn submit_review_rework(
     if lines.is_empty() {
         bail!("Select a finding or enter feedback.");
     }
+    let step = graph
+        .step(&implement_step)
+        .context("missing Implement step")?;
+    let context =
+        review_effort::submission_context(&mut metadata, step_id, step, submission.model)?;
+    let decision = context.resolve(&current.artifact, &indices, submission.effort);
+    context.validate_decision(&decision)?;
     store.record_review_rework(
         step_id,
         &implement_step,
         &lines.join("\n"),
         false,
         original,
-        Some(indices.clone()),
-        Some(review_effort::snapshot(
-            &metadata,
-            &graph,
-            step_id,
-            &implement_step,
-            &current.artifact,
-            &indices,
-            submission.effort,
-        )?),
+        Some(indices),
+        Some(decision),
     )?;
     reset_rework_descendants(
         &store,
@@ -19405,10 +19455,14 @@ mod tests {
                 invocation.requested_effort = None;
                 invocation.actual_effort = Some("low".into());
                 meta.step_mut("implement")?.latest_harness_invocation = Some(invocation);
-                let context =
-                    review_effort::preview(&meta, "review", &ForgraConfig::default(), &catalog)
-                        .unwrap();
-                let decision = context.resolve(&review, &[], None);
+                let preview = review_effort::preview(
+                    &meta,
+                    "review",
+                    ForgraConfig::default(),
+                    catalog.clone(),
+                )
+                .unwrap();
+                let decision = preview.current.resolve(&review, &[], None);
                 assert_eq!(decision.increased, !pinned, "{decision:?}");
                 assert_eq!(decision.requested.is_none(), pinned, "{decision:?}");
             }
@@ -19574,6 +19628,7 @@ mod tests {
                 id,
                 "review",
                 ReviewSubmission {
+                    model: None,
                     effort: None,
                     checkpoint: &ReviewCheckpoint::new(&pending, "review", review).unwrap(),
                     selected_indices: &[0],
@@ -30671,6 +30726,7 @@ exit 1
             waiting.task_id,
             "review",
             ReviewSubmission {
+                model: None,
                 checkpoint: &checkpoint,
                 effort: None,
                 selected_indices: &[],
@@ -30883,6 +30939,7 @@ exit 1
                 id,
                 "review",
                 ReviewSubmission {
+                    model: None,
                     effort: None,
                     checkpoint: &ReviewCheckpoint::new(&before, "review", review).unwrap(),
                     selected_indices: &[0],
@@ -36675,6 +36732,105 @@ exit 1
     }
 
     #[test]
+    fn review_effort_opencode_switch_uses_supported_role_effort() -> Result<()> {
+        let (_temp, root) = temp_git_repo();
+        let store = create_blocked_review_checkpoint(&root);
+        let mut meta = store.read_metadata()?;
+        let mut steps = meta.graph.as_ref().unwrap().steps().to_vec();
+        steps[0].harness_role = Some(HarnessRole::WorkflowImplement);
+        meta.set_test_graph(WorkflowGraph::new(steps)?);
+        meta.runtime_options
+            .get_or_insert_default()
+            .review_rework_effort = crate::harness_config::ReviewReworkEffort::Adaptive;
+        let review = serde_json::from_value(json!({"blockers":[
+            {"impact":"high","issue":"first"}, {"impact":"high","issue":"second"}
+        ]}))?;
+        let config = crate::harness_config::parse_forgra_config(
+            r#"{"remembered_opencode":{"implement_medium":{"model":"provider/custom","effort":"low"}}}"#,
+        )?;
+        let cold =
+            review_effort::preview(&meta, "review", config.clone(), Default::default()).unwrap();
+        let default = |provider| {
+            let choice = cold
+                .choices
+                .iter()
+                .find(|c| c.selection.harness == provider && c.default)
+                .unwrap();
+            cold.context_for(&meta, &choice.selection).unwrap()
+        };
+        let neon = default(HarnessKind::Antigravity);
+        assert_eq!(neon.base.baseline.as_deref(), Some("High"));
+        assert_eq!(
+            neon.resolve(&review, &[0, 1], None).requested.as_deref(),
+            Some("XHigh")
+        );
+        let preset = default(HarnessKind::OpenCode);
+        assert!(preset.levels.is_empty());
+        let decision = preset.resolve(&review, &[0, 1], None);
+        assert_eq!(decision.requested.as_deref(), Some("low"));
+        preset.validate_decision(&decision)?;
+
+        for discovered in [vec![], vec!["provider/custom"]] {
+            let catalog = serde_json::from_value(json!({"harnesses":{"opencode":{
+                "models":[{"value":"provider/custom"}, {"value":"provider/other"}],
+                "discovered_effort_models":discovered
+            }}}))?;
+            let preview = review_effort::preview(&meta, "review", config.clone(), catalog).unwrap();
+            for choice in preview
+                .choices
+                .iter()
+                .filter(|c| c.selection.harness == HarnessKind::OpenCode)
+            {
+                let context = preview.context_for(&meta, &choice.selection).unwrap();
+                assert_eq!(
+                    context.base.baseline.as_deref(),
+                    (choice.default && discovered.is_empty()).then_some("low")
+                );
+            }
+        }
+        let catalog = serde_json::from_value(json!({"harnesses":{"opencode":{"models":[
+            {"value":"provider/custom","efforts":["low","high"]},
+            {"value":"provider/other","efforts":["high"]}
+        ]}}}))?;
+        let preview = review_effort::preview(&meta, "review", config, catalog).unwrap();
+        let choice = |default| {
+            &preview
+                .choices
+                .iter()
+                .find(|c| c.selection.harness == HarnessKind::OpenCode && c.default == default)
+                .unwrap()
+                .selection
+        };
+        let context = preview.context_for(&meta, choice(true)).unwrap();
+        let decision = context.resolve(&review, &[0, 1], None);
+        assert_eq!(decision.model.as_deref(), Some("provider/custom"));
+        assert_eq!(decision.baseline.as_deref(), Some("low"));
+        assert_eq!(decision.requested.as_deref(), Some("high"));
+        assert_eq!(
+            preview
+                .context_for(&meta, choice(false))
+                .unwrap()
+                .base
+                .baseline,
+            None
+        );
+
+        let catalog = serde_json::from_value(json!({"harnesses":{"opencode":{"models":[
+            {"value":crate::harness_config::DEFAULT_OPENCODE_MODEL,"efforts":["high","max"]}
+        ]}}}))?;
+        let preview =
+            review_effort::preview(&meta, "review", ForgraConfig::default(), catalog).unwrap();
+        let default = preview
+            .choices
+            .iter()
+            .find(|c| c.selection.harness == HarnessKind::OpenCode)
+            .unwrap();
+        let context = preview.context_for(&meta, &default.selection).unwrap();
+        assert_eq!(context.base.baseline.as_deref(), Some("high"));
+        Ok(())
+    }
+
+    #[test]
     fn review_effort_nested_target_uses_root_profile() {
         let (_temp, root) = temp_git_repo();
         let target = root.join("nested");
@@ -36702,6 +36858,265 @@ exit 1
     }
 
     #[test]
+    fn review_selection_validates_auto_effort_before_resetting_checkpoint() -> Result<()> {
+        let (_temp, target) = temp_git_repo();
+        let store = create_blocked_review_checkpoint(&target);
+        let mut meta = store.read_metadata()?;
+        meta.step_mut("implement")?.latest_harness_invocation = Some(serde_json::from_value(
+            json!({
+                "step_id":"implement", "invocation_index":1, "attempt":1,
+                "harness":HarnessKind::Codex, "mode":StepMode::Mutating,
+                "status":HarnessInvocationStatus::Completed, "started_at":OffsetDateTime::UNIX_EPOCH,
+                "requested_model":"limited", "requested_effort":"high"
+            }),
+        )?);
+        store.replace_metadata(&meta)?;
+        crate::harness_catalog::save_tui_model_catalog(
+            &target,
+            &serde_json::from_value(json!({"harnesses":{"codex":{"models":[
+                {"value":"limited","efforts":["low"],"default_effort":"low"}
+            ]}}}))?,
+        )?;
+        let checkpoint = ReviewCheckpoint::new(
+            &meta,
+            "review",
+            serde_json::from_value(store.read_artifact("review")?)?,
+        )
+        .unwrap();
+        let submit = |effort| {
+            submit_review_rework(
+                &target,
+                meta.id,
+                "review",
+                ReviewSubmission {
+                    model: None,
+                    checkpoint: &checkpoint,
+                    effort,
+                    selected_indices: &[0],
+                    feedback: "",
+                },
+            )
+        };
+        for effort in [None, Some("high")] {
+            let err = submit(effort).unwrap_err();
+            assert!(
+                err.to_string().contains("Effort high is unavailable"),
+                "{err:#}"
+            );
+        }
+        assert!(store.latest_review_rework("implement")?.is_none());
+        assert_eq!(store.read_metadata()?.status, TaskStatus::Blocked);
+        submit(Some("low"))?;
+        Ok(())
+    }
+
+    #[test]
+    fn review_selection_checks_effective_codex_permissions() -> Result<()> {
+        let (_temp, target) = temp_git_repo();
+        let store = create_blocked_review_checkpoint(&target);
+        let mut meta = store.read_metadata()?;
+        let role = HarnessRole::ImplementMedium;
+        let step = meta
+            .graph
+            .as_ref()
+            .unwrap()
+            .step("implement")
+            .unwrap()
+            .clone()
+            .with_harness_role(role);
+        crate::harness_config::update_role_profile(&target, role, |p| {
+            p.approval_policy = Some(ApprovalPolicy::FullAccess);
+        })?;
+        let err = review_effort::submission_context(&mut meta, "review", &step, None).unwrap_err();
+        assert!(err.to_string().contains("forgra trust codex"), "{err:#}");
+        meta.runtime_options = Some(TaskOptions::with_role_overrides([(
+            role,
+            crate::harness_config::default_profile_for_role(role),
+        )]));
+        review_effort::submission_context(&mut meta, "review", &step, None)?;
+        Ok(())
+    }
+
+    #[test]
+    fn review_selection_checks_catalog_and_trust_before_saving_task_override() -> Result<()> {
+        let (_temp, target) = temp_git_repo();
+        let store = create_blocked_review_checkpoint(&target);
+        let meta = store.read_metadata()?;
+        let checkpoint = ReviewCheckpoint::new(
+            &meta,
+            "review",
+            serde_json::from_value(store.read_artifact("review")?)?,
+        )
+        .unwrap();
+        let submit = |harness, model: &str, effort| {
+            submit_review_rework(
+                &target,
+                meta.id,
+                "review",
+                ReviewSubmission {
+                    model: Some(&crate::task_options::RepairModel {
+                        harness,
+                        model: model.into(),
+                    }),
+                    effort,
+                    checkpoint: &checkpoint,
+                    selected_indices: &[0],
+                    feedback: "",
+                },
+            )
+        };
+        assert!(submit(HarnessKind::Codex, "unlisted", None).is_err());
+        assert!(submit(HarnessKind::Antigravity, "Gemini Argon", Some("XHigh")).is_err());
+        let model = crate::harness_config::DEFAULT_OPENCODE_MODEL;
+        let err = submit(HarnessKind::OpenCode, model, None).unwrap_err();
+        assert!(err.to_string().contains("forgra trust opencode"), "{err:#}");
+        assert!(store.latest_review_rework("implement")?.is_none());
+        assert_eq!(store.read_metadata()?.runtime_options, meta.runtime_options);
+        crate::opencode_trust::trust_opencode_repository_only(&target)?;
+        submit(HarnessKind::OpenCode, model, None)?;
+        let saved = store.read_metadata()?;
+        assert!(saved.acp_backed);
+        let opts = restore_task_options(&saved);
+        assert_eq!(opts.repair_models["implement"].model, model);
+        let stale =
+            crate::launch_manifest::TuiLaunchManifest::resume_workflow(TaskOptions::default());
+        crate::launch_manifest::write_tui_launch_manifest(store.root(), &stale)?;
+        let resumed =
+            crate::launch_manifest::resume_tui_launch_manifest(store.root(), opts.clone())?;
+        assert_eq!(resumed.workflow_options(), Some(&opts));
+        assert_eq!(serde_json::to_value(resumed)?["acp_backed"], true);
+        Ok(())
+    }
+
+    #[test]
+    fn review_selection_requires_valid_skill_pin_before_switching_to_codex() -> Result<()> {
+        let (_temp, target) = temp_git_repo();
+        let store = create_blocked_review_checkpoint(&target);
+        let mut meta = store.read_metadata()?;
+        meta.runtime_options = Some(TaskOptions::with_step_harness_overrides([(
+            "implement".into(),
+            StepHarnessOverride {
+                harness: Some(HarnessKind::Antigravity),
+                skill: Some(StepSkillOverride::Skill("source-skill".into())),
+                ..Default::default()
+            },
+        )]));
+        store.replace_metadata(&meta)?;
+        let checkpoint = ReviewCheckpoint::new(
+            &meta,
+            "review",
+            serde_json::from_value(store.read_artifact("review")?)?,
+        )
+        .unwrap();
+        let submit = || {
+            submit_review_rework(
+                &target,
+                meta.id,
+                "review",
+                ReviewSubmission {
+                    model: Some(&crate::task_options::RepairModel {
+                        harness: HarnessKind::Codex,
+                        model: crate::harness_catalog::codex_fallback_models(None)[0].into(),
+                    }),
+                    checkpoint: &checkpoint,
+                    effort: None,
+                    selected_indices: &[0],
+                    feedback: "",
+                },
+            )
+        };
+        write_test_skill(&target, "source-skill");
+        assert!(submit().unwrap_err().to_string().contains("pinned source"));
+        let path = target.join(".agents/skills/source-skill/SKILL.md");
+        let pin = PinnedSkillSource::from_skill_file("source-skill".into(), &path)?;
+        meta.pinned_skill_sources.insert("implement".into(), pin);
+        store.replace_metadata(&meta)?;
+        fs::write(&path, "changed")?;
+        assert!(submit().unwrap_err().to_string().contains("pinned skill"));
+        assert!(store.latest_review_rework("implement")?.is_none());
+        assert_eq!(store.read_metadata()?.runtime_options, meta.runtime_options);
+        write_test_skill(&target, "source-skill");
+        submit()?;
+        Ok(())
+    }
+
+    #[test]
+    fn review_selection_validates_inherited_opencode_before_recording_rework() -> Result<()> {
+        let (_temp, target) = temp_git_repo();
+        let store = create_blocked_review_checkpoint(&target);
+        let mut meta = store.read_metadata()?;
+        meta.runtime_options = Some(TaskOptions::with_step_harness_overrides([(
+            "implement".into(),
+            StepHarnessOverride {
+                harness: Some(HarnessKind::OpenCode),
+                model: Some("provider/custom".into()),
+                ..Default::default()
+            },
+        )]));
+        let mut input = workflow_input(&target, "inspect");
+        input.image_attachments.push(HarnessImageAttachment {
+            name: "image.png".into(),
+            path: "attachments/image.png".into(),
+            mime_type: "image/png".into(),
+            width: 1,
+            height: 1,
+            size_bytes: 1,
+        });
+        meta.input = Some(input);
+        store.replace_metadata(&meta)?;
+        let checkpoint = ReviewCheckpoint::new(
+            &meta,
+            "review",
+            serde_json::from_value(store.read_artifact("review")?)?,
+        )
+        .unwrap();
+        let submit = |effort| {
+            submit_review_rework(
+                &target,
+                meta.id,
+                "review",
+                ReviewSubmission {
+                    model: None,
+                    checkpoint: &checkpoint,
+                    effort,
+                    selected_indices: &[],
+                    feedback: "note",
+                },
+            )
+        };
+        let catalog = |model, modality| {
+            crate::harness_catalog::save_tui_model_catalog(
+                &target,
+                &serde_json::from_value(json!({"harnesses":{"opencode":{"models":[
+                    {"value":model,"efforts":["low"],"input_modalities":[modality]}
+                ]}}}))?,
+            )
+        };
+        catalog("provider/other", "image")?;
+        assert!(
+            submit(None)
+                .unwrap_err()
+                .to_string()
+                .contains("unavailable")
+        );
+        catalog("provider/custom", "text")?;
+        assert!(submit(None).unwrap_err().to_string().contains("text-only"));
+        catalog("provider/custom", "image")?;
+        for effort in [None, Some("low")] {
+            let error = submit(effort).unwrap_err();
+            assert!(
+                error.to_string().contains("forgra trust opencode"),
+                "{error:#}"
+            );
+        }
+        assert!(store.latest_review_rework("implement")?.is_none());
+        assert_eq!(store.read_metadata()?.runtime_options, meta.runtime_options);
+        crate::opencode_trust::trust_opencode_repository_only(&target)?;
+        submit(Some("low"))?;
+        Ok(())
+    }
+
+    #[test]
     fn review_selection_accepts_all_findings_with_clarification() {
         let (_temp, target) = temp_utf8_dir();
         let store = create_blocked_review_checkpoint(&target);
@@ -36713,6 +37128,7 @@ exit 1
             metadata.id,
             "review",
             ReviewSubmission {
+                model: None,
                 effort: None,
                 checkpoint: &ReviewCheckpoint::new(&metadata, "review", review).unwrap(),
                 selected_indices: &[0],
@@ -36748,6 +37164,7 @@ exit 1
                 metadata.id,
                 "review",
                 ReviewSubmission {
+                    model: None,
                     effort: None,
                     checkpoint,
                     selected_indices,
@@ -36802,6 +37219,17 @@ exit 1
             )?;
             let store = ArtifactStore::open(&target, task.task_id)?;
             let mut metadata = store.read_metadata()?;
+            let choice = crate::task_options::RepairModel {
+                harness: HarnessKind::Antigravity,
+                model: "Gemini Argon".into(),
+            };
+            metadata
+                .runtime_options
+                .as_mut()
+                .unwrap()
+                .repair_models
+                .insert("implement".into(), choice.clone());
+            store.replace_metadata(&metadata)?;
             let output = HarnessOutput::Json(value);
             let budget = if source == "tests" { 3 } else { 1 };
             for attempt in 1..=budget + 1 {
@@ -36818,6 +37246,22 @@ exit 1
                 let (_, saved, _, _) = runner.load_existing_workflow(&target, task.task_id)?;
                 let expected = format!("rework-{}", attempt.min(budget));
                 assert_eq!(saved.active_implementation(), expected);
+                let opts = restore_task_options(&saved);
+                let runtime = saved.runtime_graph().unwrap();
+                let repair = runtime.step(&expected).unwrap();
+                let role = selected_role(repair, &opts, &saved);
+                let mut original = opts.clone();
+                original.repair_models.clear();
+                assert_eq!(role, selected_role(repair, &original, &saved));
+                let profile = resolved_step_harness_profile(
+                    repair,
+                    role,
+                    &opts,
+                    &ForgraConfig::default(),
+                    &HarnessCatalog::with_static_fallbacks(),
+                );
+                assert_eq!(profile.harness, choice.harness);
+                assert_eq!(profile.model.as_ref(), Some(&choice.model));
                 metadata = saved;
             }
             assert_eq!(metadata.status, TaskStatus::WaitingForUser);
@@ -37060,16 +37504,37 @@ exit 1
         let store = ArtifactStore::open(&target, id)?;
         let before = store.read_metadata()?;
         let review = serde_json::from_value(store.read_artifact("review")?)?;
+        // Simulate capabilities changing after a valid submission.
+        let mut catalog = HarnessCatalog::with_static_fallbacks();
+        let mut models = catalog
+            .selectable_models_for_harness(HarnessKind::Codex, Some(HarnessRole::ImplementMedium));
+        for m in &mut models {
+            m.efforts.push("obsolete".into());
+        }
+        catalog
+            .harnesses
+            .entry(HarnessKind::Codex)
+            .or_default()
+            .models = models;
+        crate::harness_catalog::save_tui_model_catalog(&target, &catalog)?;
         submit_review_rework(
             &target,
             id,
             "review",
             ReviewSubmission {
+                model: Some(&crate::task_options::RepairModel {
+                    harness: HarnessKind::Codex,
+                    model: "gpt-6.2-sol".into(),
+                }),
                 effort: Some("obsolete"),
                 checkpoint: &ReviewCheckpoint::new(&before, "review", review).unwrap(),
                 selected_indices: &[1],
                 feedback: "operator note",
             },
+        )?;
+        crate::harness_catalog::save_tui_model_catalog(
+            &target,
+            &HarnessCatalog::with_static_fallbacks(),
         )?;
         assert!(automatic_review_rework_budget_available(
             &store,
@@ -37109,6 +37574,7 @@ exit 1
             );
             assert_eq!(call.effective_approval, ApprovalPolicy::ProviderAuto);
         }
+        assert_eq!(edit.options.model.as_deref(), Some("gpt-6.2-sol"));
         assert_eq!(edit.options.effort.as_deref(), Some("medium"));
         assert_eq!(edit.harness_role, Some(HarnessRole::ImplementMedium));
         let repair = pending.latest_step_execution("rework-1").unwrap();
@@ -37206,6 +37672,10 @@ exit 1
             waiting.task_id,
             "review",
             ReviewSubmission {
+                model: Some(&crate::task_options::RepairModel {
+                    harness: HarnessKind::Codex,
+                    model: "gpt-6.2-sol".into(),
+                }),
                 effort: Some("low"),
                 checkpoint: &ReviewCheckpoint::new(&metadata, "review", artifact.clone()).unwrap(),
                 selected_indices: &[0, 2],
@@ -37265,6 +37735,10 @@ exit 1
             ]
         );
         let requests = fake.requests();
+        for request in &requests[2..=4] {
+            assert_eq!(request.options.model.as_deref(), Some("gpt-6.2-sol"));
+        }
+        assert_eq!(requests[1].options.model, requests[5].options.model);
         assert!(!requests[2].prompt.contains("disconnected"));
         assert!(requests[3].prompt.contains("disconnected"));
         assert_eq!(requests[4].options.effort.as_deref(), Some("low"));

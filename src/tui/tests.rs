@@ -14297,6 +14297,8 @@ fn review_effort_antigravity_implicit_baseline_and_execution_evidence() {
     audit.actual.as_mut().unwrap().model = Some("Gemini 4 Argon (Medium)".into());
     meta.step_executions.last_mut().unwrap().invocation = Some(Box::new((&audit).into()));
     let mut draft = ReviewDraft {
+        pending: None,
+        choices: Default::default(),
         context: Some(context(meta)),
         checkpoint: crate::task_runner::ReviewCheckpoint::new(meta, "review", review.clone())
             .unwrap(),
@@ -14313,7 +14315,8 @@ fn review_effort_antigravity_implicit_baseline_and_execution_evidence() {
         Some("Gemini Argon")
     );
     let preview = super::model_execution::repair_preview(&draft).unwrap();
-    assert_eq!(preview.model, "AGY / Neon");
+    assert_eq!(preview.provider, "Antigravity");
+    assert_eq!(preview.model, "Neon");
     assert_eq!(preview.effort, "Auto · High");
     draft.effort = Some("Low".into());
     let preview = super::model_execution::repair_preview(&draft).unwrap();
@@ -14424,9 +14427,42 @@ fn review_effort_picker_cold_warm_and_dismissal() {
         assert!(!short.contains("Adaptive"));
         for width in 15..=17 {
             let tiny = render_to_text(&mut app, width, 34);
-            assert!(tiny.contains("Rework") && tiny.contains("[F]"), "{tiny}");
+            assert!(
+                tiny.contains("[P]") && tiny.contains("[M]") && tiny.contains("[F]"),
+                "{tiny}"
+            );
             assert!(!tiny.contains("Rework w"), "{tiny}");
         }
+        press(&mut app, KeyCode::Char('P'));
+        assert!(
+            render_to_text(&mut app, 110, 34)
+                .contains("Applies to future Implement work on this task")
+        );
+        press(&mut app, KeyCode::Down);
+        press(&mut app, KeyCode::Enter);
+        assert!(render_to_text(&mut app, 110, 34).contains("Neon"));
+        press(&mut app, KeyCode::Char('M'));
+        for c in "argon!".chars() {
+            press(&mut app, KeyCode::Char(c));
+        }
+        press(&mut app, KeyCode::Enter);
+        assert!(render_to_text(&mut app, 110, 34).contains("No matching models"));
+        press(&mut app, KeyCode::Backspace);
+        press(&mut app, KeyCode::Enter);
+        assert!(render_to_text(&mut app, 110, 34).contains("Argon"));
+        press(&mut app, KeyCode::Char('f'));
+        press(&mut app, KeyCode::Down);
+        press(&mut app, KeyCode::Enter);
+        press(&mut app, KeyCode::Char('m'));
+        for c in "gemini carbon".chars() {
+            press(&mut app, KeyCode::Char(c));
+        }
+        press(&mut app, KeyCode::Enter);
+        assert!(render_to_text(&mut app, 110, 34).contains("Effort [Low"));
+        press(&mut app, KeyCode::Char('p'));
+        press(&mut app, KeyCode::Up);
+        press(&mut app, KeyCode::Enter);
+        assert!(render_to_text(&mut app, 110, 34).contains("Effort [Auto"));
         press(&mut app, KeyCode::Char('f'));
         assert!(render_to_text(&mut app, 110, 34).contains("Rework effort"));
         press(&mut app, KeyCode::Esc);
@@ -14452,6 +14488,98 @@ fn review_effort_picker_cold_warm_and_dismissal() {
         );
     }
 }
+#[test]
+fn review_effort_model_refresh_tracks_filtered_highlight_without_io() {
+    let (_temp, root) = temp_root();
+    let run = seed_review_approval_run(
+        &root,
+        json!({"blockers":[{"impact":"high","issue":"first"}]}),
+    );
+    let (mut app, tx, log) = test_app_with_channels(root);
+    let id = run.metadata.id;
+    app.selected_task_card = Some(TaskCardSelection::Recent(id));
+    let press = |app: &mut TuiApp, code| {
+        app.handle_key(KeyEvent::new(code, KeyModifiers::NONE), &tx, &log)
+            .unwrap();
+    };
+    let publish = |app: &mut TuiApp, models: &[&str], efforts: &[&str]| {
+        let models = models
+            .iter()
+            .map(|value| json!({"value":value,"efforts":efforts}))
+            .collect::<Vec<_>>();
+        let catalog =
+            serde_json::from_value(json!({"harnesses":{"codex":{"models":models}}})).unwrap();
+        let preview = crate::task_runner::review_effort::preview(
+            &run.metadata,
+            "review",
+            Default::default(),
+            catalog,
+        )
+        .unwrap();
+        app.dashboard_task_projections
+            .get_mut(&id)
+            .unwrap()
+            .review_efforts
+            .insert("review".into(), preview);
+        render_to_text(app, 110, 34);
+    };
+    let _guard = super::guarded_fs::forbid_io();
+    publish(&mut app, &["other", "test-a", "test-b"], &[]);
+    press(&mut app, KeyCode::Char('m'));
+    for c in "test".chars() {
+        press(&mut app, KeyCode::Char(c));
+    }
+    press(&mut app, KeyCode::Down);
+    publish(&mut app, &["test-b", "other", "test-a", "test-c"], &[]);
+    press(&mut app, KeyCode::Enter);
+    let draft = app
+        .user_question_state
+        .as_ref()
+        .unwrap()
+        .review
+        .as_ref()
+        .unwrap();
+    assert_eq!(draft.pending.as_ref().unwrap().model, "test-b");
+
+    press(&mut app, KeyCode::Char('m'));
+    press(&mut app, KeyCode::Down);
+    press(&mut app, KeyCode::Down);
+    publish(&mut app, &["test-b"], &["low", "high"]);
+    press(&mut app, KeyCode::Enter);
+    let draft = app
+        .user_question_state
+        .as_ref()
+        .unwrap()
+        .review
+        .as_ref()
+        .unwrap();
+    assert!(draft.picker.is_none());
+    assert_eq!(draft.pending.as_ref().unwrap().model, "test-b");
+
+    press(&mut app, KeyCode::Char('f'));
+    press(&mut app, KeyCode::Down);
+    press(&mut app, KeyCode::Down);
+    publish(&mut app, &["test-b"], &["medium", "high", "low"]);
+    press(&mut app, KeyCode::Enter);
+    assert!(render_to_text(&mut app, 110, 34).contains("Effort [High"));
+    press(&mut app, KeyCode::Char('f'));
+    press(&mut app, KeyCode::Up);
+    publish(&mut app, &["test-b"], &["high"]);
+    press(&mut app, KeyCode::Enter);
+    let draft = app
+        .user_question_state
+        .as_ref()
+        .unwrap()
+        .review
+        .as_ref()
+        .unwrap();
+    assert_eq!(draft.picker.as_ref().unwrap().index, None);
+    assert_eq!(draft.effort.as_deref(), Some("high"));
+    press(&mut app, KeyCode::Down);
+    press(&mut app, KeyCode::Enter);
+    assert!(render_to_text(&mut app, 110, 34).contains("Effort [Auto"));
+}
+
 #[test]
 fn rated_review_checklist_wraps_scrolls_and_submits_original_indices() {
     let (_temp, root) = temp_root();
@@ -14801,6 +14929,47 @@ fn review_checklist_narrow_footer_keeps_buttons_on_their_hit_areas() {
 }
 
 #[test]
+fn review_checklist_wraps_opencode_trust_instructions() {
+    let (_temp, root) = temp_root();
+    let run = seed_review_approval_run(
+        &root,
+        json!({"blockers": [{"impact":"high","issue":"first"}]}),
+    );
+    let (mut app, tx, log) = test_app_with_channels(root);
+    app.selected_task_card = Some(TaskCardSelection::Recent(run.metadata.id));
+    render_to_text(&mut app, 80, 24);
+    for code in [
+        KeyCode::Char('p'),
+        KeyCode::Up,
+        KeyCode::Enter,
+        KeyCode::Enter,
+    ] {
+        app.handle_key(KeyEvent::new(code, KeyModifiers::NONE), &tx, &log)
+            .unwrap();
+    }
+    app.handle_user_question_paste("keep this note");
+    app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE), &tx, &log)
+        .unwrap();
+    let _guard = super::guarded_fs::forbid_io();
+    for _ in 0..2 {
+        let text = render_to_text(&mut app, 80, 24);
+        assert!(text.contains("forgra trust opencode"), "{text}");
+        assert!(
+            text.contains("keep this note") && text.contains("first"),
+            "{text}"
+        );
+        assert!(
+            app.layout
+                .approval_body_hit
+                .as_ref()
+                .unwrap()
+                .viewport_height
+                > 0
+        );
+    }
+}
+
+#[test]
 fn review_checklist_lock_error_keeps_editor_and_selection_for_retry() {
     let (_temp, root) = temp_root();
     let run = seed_review_approval_run(
@@ -14822,6 +14991,33 @@ fn review_checklist_lock_error_keeps_editor_and_selection_for_retry() {
     press(&mut app, KeyCode::Char(' '));
     press(&mut app, KeyCode::Enter);
     app.handle_user_question_paste("keep this note");
+    press(&mut app, KeyCode::Left);
+    let cursor = app.plan_approval_feedback.as_ref().unwrap().edit.cursor;
+    render_to_text(&mut app, 100, 30);
+    let hit = app.layout.approval_body_hit.as_ref().unwrap();
+    let provider = hit.provider_button.unwrap();
+    let model = hit.model_button.unwrap();
+    assert!(app.handle_review_checkbox_mouse_down(provider.x, provider.y));
+    render_to_text(&mut app, 100, 30);
+    assert!(app.handle_review_checkbox_mouse_down(0, 0));
+    assert!(app.handle_review_checkbox_mouse_down(model.x, model.y));
+    render_to_text(&mut app, 100, 30);
+    let row = app.layout.approval_body_hit.as_ref().unwrap().effort_rows[0].0;
+    assert!(app.handle_review_checkbox_mouse_down(row.x, row.y));
+    assert_eq!(
+        app.plan_approval_feedback.as_ref().unwrap().edit.cursor,
+        cursor
+    );
+    let pending = app
+        .user_question_state
+        .as_ref()
+        .unwrap()
+        .review
+        .as_ref()
+        .unwrap()
+        .pending
+        .clone()
+        .unwrap();
     let lock = store.acquire_execution_lock().unwrap();
     press(&mut app, KeyCode::Enter);
     let text = render_to_text(&mut app, 100, 30);
@@ -14834,6 +15030,15 @@ fn review_checklist_lock_error_keeps_editor_and_selection_for_retry() {
     assert!(store.latest_review_rework("implement").unwrap().is_none());
     drop(lock);
     press(&mut app, KeyCode::Enter);
+    assert_eq!(
+        store
+            .read_metadata()
+            .unwrap()
+            .runtime_options
+            .unwrap()
+            .repair_models["implement"],
+        pending
+    );
     let record = store.latest_review_rework("implement").unwrap().unwrap();
     assert_eq!(record.selected_indices, Some(vec![1]));
     assert_eq!(record.effort.unwrap().requested.as_deref(), Some("low"));
@@ -15677,6 +15882,11 @@ fn empty_review_retry_requires_feedback_and_checks_freshness() {
         let (mut app, tx, log) = test_app_with_channels(root);
         app.max_active_tasks = 0;
         app.selected_task_card = Some(TaskCardSelection::Recent(run.metadata.id));
+        assert!(
+            app.dashboard_task_projections[&run.metadata.id]
+                .review_efforts
+                .is_empty()
+        );
         let press = |app: &mut TuiApp, code| {
             app.handle_key(KeyEvent::new(code, KeyModifiers::NONE), &tx, &log)
                 .unwrap();

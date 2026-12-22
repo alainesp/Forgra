@@ -166,11 +166,26 @@ impl TuiLaunchManifest {
         // Both enqueue and resume prepare a new launch, even when reusing a
         // saved manifest. Hydration and Git deferrals keep the existing ID.
         self.launch_id = Some(Uuid::new_v4());
+        let metadata = ArtifactStore::find_from(base, task_id)?.read_metadata()?;
+        self.restore_repair_models(&metadata);
         if let TuiLaunchOperation::Start { options, .. } = &mut self.operation {
-            let metadata = ArtifactStore::find_from(base, task_id)?.read_metadata()?;
             options.restore_review_settings(&metadata);
         }
         Ok(self)
+    }
+
+    fn restore_repair_models(&mut self, metadata: &crate::artifacts::TaskMetadata) {
+        let options = match &mut self.operation {
+            TuiLaunchOperation::Start { options, .. } | TuiLaunchOperation::Resume { options } => {
+                options
+            }
+        };
+        options.repair_models = metadata
+            .runtime_options
+            .as_ref()
+            .map(|o| o.repair_models.clone())
+            .unwrap_or_default();
+        self.refresh_acp_backed();
     }
 
     pub fn workflow_options(&self) -> Option<&TaskOptions> {
@@ -292,7 +307,7 @@ pub(crate) async fn execute_tui_launch_manifest_with_lock(
 pub(crate) async fn execute_tui_launch_manifest_with_lock_and_predecessors(
     base: Utf8PathBuf,
     task_id: Uuid,
-    manifest: TuiLaunchManifest,
+    mut manifest: TuiLaunchManifest,
     control: TaskControl,
     adapters: HarnessAdapterMap,
     execution_lock: Option<TaskExecutionLock>,
@@ -340,6 +355,7 @@ pub(crate) async fn execute_tui_launch_manifest_with_lock_and_predecessors(
             .as_deref()
             .unwrap_or_else(|| manifest.serial_predecessors()),
     );
+    manifest.restore_repair_models(&metadata);
     let options = crate::task_options::restore_task_options(&metadata);
     let runner = TaskRunner::new(built_in_registry()?, adapters);
     let result = match &manifest.operation {

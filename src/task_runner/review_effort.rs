@@ -1,15 +1,40 @@
 use super::*;
 use crate::artifacts::ReviewEffortDecision as Decision;
 use crate::harness_config::ReviewReworkEffort as Mode;
+use crate::task_options::RepairModel;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct ReviewEffortContext {
-    base: Decision,
+    pub(crate) base: Decision,
     // The decision can use a previously negotiated model to resolve effort.
     pub requested_model: Option<String>,
     previous: Option<Decision>,
     pinned: bool,
+    default_only: bool,
     pub levels: Vec<String>,
+}
+
+// An unprobed OpenCode preset can still use its saved effort. A successful
+// probe with no variants means the provider manages effort.
+pub(super) fn model_levels(
+    catalog: &HarnessCatalog,
+    harness: HarnessKind,
+    model: &str,
+    role: Option<HarnessRole>,
+) -> Option<Vec<String>> {
+    if harness == HarnessKind::OpenCode {
+        let entry = catalog.harnesses.get(&harness)?;
+        let levels = entry.model_efforts(harness, model).unwrap_or_default();
+        return (!levels.is_empty() || entry.discovered_effort_models.contains(model))
+            .then_some(levels);
+    }
+    catalog.efforts_for_model(harness, model).or_else(|| {
+        catalog
+            .selectable_models_for_harness(harness, role)
+            .into_iter()
+            .find(|entry| entry.value == model)
+            .map(|entry| entry.efforts)
+    })
 }
 
 pub(super) fn effort_pinned(opts: &TaskOptions, step: &Step, role: Option<HarnessRole>) -> bool {
@@ -36,6 +61,17 @@ impl ReviewEffortContext {
     ) -> Self {
         let defaults = TaskOptions::default();
         let opts = meta.runtime_options.as_ref().unwrap_or(&defaults);
+        Self::with_options(meta, review, step, config, catalog, opts)
+    }
+
+    fn with_options(
+        meta: &TaskMetadata,
+        review: &str,
+        step: &Step,
+        config: &ForgraConfig,
+        catalog: &HarnessCatalog,
+        opts: &TaskOptions,
+    ) -> Self {
         let role = selected_role(step, opts, meta);
         let (harness, options) = resolved_step_harness_options(step, role, opts, config, catalog);
         let harness = harness.real_kind();
@@ -90,19 +126,21 @@ impl ReviewEffortContext {
             original.filter(|i| i.requested_model.is_none())?;
             original_model.clone()
         });
-        let pinned = effort_pinned(opts, step, role);
-        let mut levels = model
+        let pinned = effort_pinned(opts, step, role)
+            && opts.repair_models.get(implementation).is_none_or(|_| {
+                let mut prior = opts.clone();
+                prior.repair_models.remove(implementation);
+                let (kind, old) =
+                    resolved_step_harness_options(step, role, &prior, config, catalog);
+                kind.real_kind() == harness
+                    && options.effort.is_some()
+                    && options.effort == old.effort
+            });
+        let levels = model
             .as_deref()
-            .and_then(|m| {
-                catalog.efforts_for_model(harness, m).or_else(|| {
-                    catalog
-                        .selectable_models_for_harness(harness, role)
-                        .into_iter()
-                        .find(|entry| entry.value == m)
-                        .map(|entry| entry.efforts)
-                })
-            })
-            .unwrap_or_default();
+            .and_then(|m| model_levels(catalog, harness, m, role));
+        let default_only = harness.is_acp() && levels.as_ref().is_some_and(Vec::is_empty);
+        let mut levels = levels.unwrap_or_default();
         // Plan also offers built-in and saved models omitted by discovery.
         if levels.is_empty() && harness == HarnessKind::Codex && opts.unpinned_implement_effort {
             levels = catalog.fallback_efforts_for_harness(harness);
@@ -149,6 +187,7 @@ impl ReviewEffortContext {
             },
             previous,
             pinned,
+            default_only,
             levels,
         }
     }
@@ -226,6 +265,16 @@ impl ReviewEffortContext {
     pub fn supports(&self, value: &str) -> bool {
         self.levels.iter().any(|s| s.eq_ignore_ascii_case(value))
     }
+
+    pub(super) fn validate_decision(&self, decision: &Decision) -> Result<()> {
+        if let Some(level) = &decision.requested
+            && (decision.manual || self.default_only || !self.levels.is_empty())
+            && !self.supports(level)
+        {
+            bail!("Effort {level} is unavailable. Choose another supported level or model.");
+        }
+        Ok(())
+    }
 }
 
 fn completed_repair(execution: &crate::artifacts::StepExecutionRecord) -> bool {
@@ -266,21 +315,206 @@ pub(super) fn snapshot(
     )
 }
 
+fn repair_models(
+    catalog: &HarnessCatalog,
+    config: &ForgraConfig,
+    opts: &TaskOptions,
+    role: Option<HarnessRole>,
+    harness: HarnessKind,
+) -> (Vec<crate::harness_catalog::HarnessModel>, Option<String>) {
+    let mut models = catalog.selectable_models_for_harness(harness, role);
+    let preferred = role.and_then(|role| {
+        let profile = configured_role_profile(role, opts, config);
+        if harness == HarnessKind::OpenCode {
+            Some(config.opencode_selection(role, &profile).model)
+        } else if profile.harness.real_kind() == harness {
+            profile.model
+        } else {
+            None
+        }
+    });
+    // OpenCode has no static catalog. Use the workflow's configured preset
+    // until the repository has discovered its provider models.
+    if harness == HarnessKind::OpenCode && models.is_empty() {
+        models.push(crate::harness_catalog::HarnessModel::plain(
+            preferred
+                .clone()
+                .unwrap_or_else(|| crate::harness_config::DEFAULT_OPENCODE_MODEL.into()),
+        ));
+    }
+    let default = preferred
+        .filter(|id| models.iter().any(|m| m.value == *id))
+        .or_else(|| catalog.default_model_for_harness(harness, role))
+        .or_else(|| models.first().map(|m| m.value.clone()));
+    (models, default)
+}
+
+pub(super) fn submission_context(
+    meta: &mut TaskMetadata,
+    review: &str,
+    step: &Step,
+    choice: Option<&RepairModel>,
+) -> Result<ReviewEffortContext> {
+    let root = config_root(meta)?;
+    let config = load_validated_forgra_config(&root)?;
+    let (catalog, warning) = load_tui_model_catalog(&root);
+    let id = crate::artifacts::configuration_id(&step.id);
+    if let Some(choice) = choice {
+        meta.runtime_options
+            .get_or_insert_default()
+            .repair_models
+            .insert(id.into(), choice.clone());
+    }
+    let defaults = TaskOptions::default();
+    let opts = meta.runtime_options.as_ref().unwrap_or(&defaults);
+    let role = selected_role(step, opts, meta);
+    let profile = resolved_step_harness_profile(step, role, opts, &config, &catalog);
+    let harness = profile.harness.real_kind();
+    if let Some(warning) = warning {
+        bail!("Reload the model catalog before rework. {warning}");
+    }
+    if let Some(choice) = opts.repair_models.get(id)
+        && (profile.model.as_ref() != Some(&choice.model) || harness != choice.harness)
+    {
+        bail!("Model selection changed. Choose another model.");
+    }
+    // Plan can approve a built-in preset even when discovery omits it. Only
+    // the inherited step setting gets that exception, never a Review override.
+    if let Some(model) = &profile.model
+        && !repair_models(&catalog, &config, opts, role, harness)
+            .0
+            .iter()
+            .any(|m| m.value == *model)
+    {
+        let inherited_preset = !opts.repair_models.contains_key(id)
+            && opts.harness_override_for_step(id).is_some_and(|node| {
+                node.manual() && node.harness == Some(harness) && node.model.as_ref() == Some(model)
+            })
+            && HarnessCatalog::default()
+                .selectable_models_for_harness(harness, role)
+                .iter()
+                .any(|m| m.value == *model);
+        if !inherited_preset {
+            bail!("Model {model} is unavailable. Choose another model.");
+        }
+    }
+    if meta
+        .input
+        .as_ref()
+        .is_some_and(|input| !input.image_attachments.is_empty())
+    {
+        catalog.validate_image_input(harness, profile.model.as_deref())?;
+    }
+    if harness == HarnessKind::Codex
+        && let Some(skill) = resolved_step_skill(step, opts)
+        && !verified_skill_pin(meta, step, &skill)?
+    {
+        bail!("Codex requires a pinned source for skill '{skill}'. Choose another provider.");
+    }
+    if harness == HarnessKind::OpenCode {
+        if !crate::opencode_trust::repo_is_trusted(&root) {
+            bail!(
+                "OpenCode writable execution requires repository trust. Run `forgra trust opencode` in the target repository to include project configuration and plugins"
+            );
+        }
+        if profile.approval_policy == Some(crate::harness_adapters::ApprovalPolicy::FullAccess) {
+            crate::opencode_trust::AgentScope::at_root(
+                &root,
+                role.context("missing Implement role")?,
+                profile.opencode_agent.as_deref(),
+            )?
+            .require_full_access()?;
+        }
+    }
+    if harness == HarnessKind::Codex
+        && (profile.approval_policy == Some(crate::harness_adapters::ApprovalPolicy::FullAccess)
+            || profile.codex_sandbox
+                == Some(crate::harness_adapters::CodexSandboxMode::DangerFullAccess))
+        && let Some(role) = role
+        && let Some(warning) =
+            crate::codex_trust::evaluate_codex_trust(&root, &config)?.role_warning(role)
+    {
+        bail!("{warning}");
+    }
+    Ok(ReviewEffortContext::new(
+        meta, review, step, &config, &catalog,
+    ))
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct RepairChoice {
+    pub selection: RepairModel,
+    pub default: bool,
+    pub display: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ReviewPreview {
+    pub current: ReviewEffortContext,
+    pub choices: std::sync::Arc<Vec<RepairChoice>>,
+    implement: String,
+    config: ForgraConfig,
+    catalog: HarnessCatalog,
+}
+
+impl ReviewPreview {
+    // Resolve only the selected candidate. Profile resolution can consult the
+    // entire catalog, so doing it per row makes discovery refreshes quadratic.
+    pub fn context_for(
+        &self,
+        meta: &TaskMetadata,
+        selection: &RepairModel,
+    ) -> Option<ReviewEffortContext> {
+        let step = meta.graph.as_ref()?.step(&self.implement)?;
+        let mut opts = restore_task_options(meta);
+        opts.repair_models
+            .insert(self.implement.clone(), selection.clone());
+        Some(ReviewEffortContext::with_options(
+            meta,
+            &self.current.base.review_step,
+            step,
+            &self.config,
+            &self.catalog,
+            &opts,
+        ))
+    }
+}
+
 pub(crate) fn preview(
     meta: &TaskMetadata,
     id: &str,
-    config: &ForgraConfig,
-    catalog: &HarnessCatalog,
-) -> Option<ReviewEffortContext> {
+    config: ForgraConfig,
+    catalog: HarnessCatalog,
+) -> Option<ReviewPreview> {
     let graph = meta.graph.as_ref()?;
-    let step = review_rework_implement_step(graph, graph.step(id)?).ok()?;
-    Some(ReviewEffortContext::new(
-        meta,
-        id,
-        graph.step(&step)?,
+    let implement = review_rework_implement_step(graph, graph.step(id)?).ok()?;
+    let step = graph.step(&implement)?;
+    let current = ReviewEffortContext::new(meta, id, step, &config, &catalog);
+    let opts = restore_task_options(meta);
+    let role = selected_role(step, &opts, meta);
+    let mut choices = Vec::new();
+    for &harness in HarnessKind::REAL_HARNESSES {
+        let (models, preferred) = repair_models(&catalog, &config, &opts, role, harness);
+        for model in models {
+            let default = preferred.as_ref() == Some(&model.value);
+            let selection = RepairModel {
+                harness,
+                model: model.value,
+            };
+            choices.push(RepairChoice {
+                selection,
+                default,
+                display: model.display,
+            });
+        }
+    }
+    Some(ReviewPreview {
+        current,
+        implement,
         config,
         catalog,
-    ))
+        choices: choices.into(),
+    })
 }
 
 fn effort_question(record: &crate::artifacts::ReviewRework) -> String {
@@ -440,6 +674,7 @@ mod tests {
             },
             previous: None,
             pinned: false,
+            default_only: false,
             levels: ["low", "medium", "high", "xhigh", "max", "ultra"]
                 .map(str::to_owned)
                 .to_vec(),

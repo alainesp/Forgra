@@ -79,6 +79,12 @@ fn step_map<'de, D: serde::Deserializer<'de>, T: Deserialize<'de>>(
 pub struct TaskOptions {
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub(crate) unpinned_implement_effort: bool,
+    #[serde(
+        default,
+        deserialize_with = "step_map",
+        skip_serializing_if = "BTreeMap::is_empty"
+    )]
+    pub(crate) repair_models: BTreeMap<String, RepairModel>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) diagnostic: Option<crate::diagnostic::Origin>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -112,6 +118,13 @@ pub struct TaskOptions {
     automation_source: Option<AutomationTaskSource>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     git_delivery: Option<TaskDeliveryOptions>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct RepairModel {
+    pub harness: HarnessKind,
+    pub model: String,
 }
 
 fn legacy_review_minimum() -> ReviewMinimum {
@@ -309,14 +322,16 @@ impl TaskOptions {
 
     pub(crate) fn uses_harness_kind(&self, kind: HarnessKind) -> bool {
         let kind = kind.real_kind();
-        self.step_harness_overrides.values().any(|override_| {
-            override_
-                .harness
-                .is_some_and(|harness| harness.real_kind() == kind)
-        }) || self
-            .role_overrides
-            .values()
-            .any(|profile| profile.harness.real_kind() == kind)
+        self.repair_models.values().any(|m| m.harness == kind)
+            || self.step_harness_overrides.values().any(|override_| {
+                override_
+                    .harness
+                    .is_some_and(|harness| harness.real_kind() == kind)
+            })
+            || self
+                .role_overrides
+                .values()
+                .any(|profile| profile.harness.real_kind() == kind)
     }
 
     pub fn run_test_commands_for_step(&self, step_id: &str) -> Option<&[Vec<String>]> {
@@ -404,6 +419,25 @@ mod tests {
     use crate::connectors::{TrackerItemSource, TrackerProvider};
     use crate::github::{GitHubRepo, GitHubTaskSource};
     use crate::workflows::types::{GateResult, PermissionPosture, StepMode};
+
+    #[test]
+    fn repair_models_reject_retired_step_ids() {
+        let mut options = TaskOptions::default();
+        options.repair_models.insert(
+            "implement".into(),
+            RepairModel {
+                harness: HarnessKind::Codex,
+                model: "example".into(),
+            },
+        );
+        let mut value = serde_json::to_value(&options).unwrap();
+        assert_eq!(
+            serde_json::from_value::<TaskOptions>(value.clone()).unwrap(),
+            options
+        );
+        value["repair_models"]["checks"] = value["repair_models"]["implement"].clone();
+        assert!(serde_json::from_value::<TaskOptions>(value).is_err());
+    }
 
     #[test]
     fn github_source_preserves_existing_tracker_source() {

@@ -389,7 +389,7 @@ pub(in crate::tui) struct DashboardTaskProjection {
     pub(in crate::tui) git_wait: Option<String>,
     pub(in crate::tui) plan_models: Option<Arc<crate::task_runner::plan_models::Choices>>,
     pub(in crate::tui) review_efforts:
-        BTreeMap<String, crate::task_runner::review_effort::ReviewEffortContext>,
+        BTreeMap<String, crate::task_runner::review_effort::ReviewPreview>,
     pub(in crate::tui) questions: BTreeMap<String, Arc<UserQuestionDialog>>,
     pub(in crate::tui) blocked_recovery: Option<crate::task_runner::ActionableBlockedTaskRecovery>,
 }
@@ -668,7 +668,8 @@ fn project_task_actions(
                     projection.plan_models =
                         crate::task_runner::plan_models::preview(&task.metadata).map(Arc::new);
                 }
-                if matches!(dialog.checkpoint_body, Some(CheckpointBody::Review(_)))
+                if let Some(CheckpointBody::Review(review)) = &dialog.checkpoint_body
+                    && !review.artifact.blockers.is_empty()
                     && let Ok(root) = crate::task_runner::review_effort::config_root(&task.metadata)
                 {
                     let (config, _) = crate::harness_config::load_forgra_config(&root);
@@ -676,8 +677,8 @@ fn project_task_actions(
                     if let Some(context) = crate::task_runner::review_effort::preview(
                         &task.metadata,
                         &step.id,
-                        &config,
-                        &catalog,
+                        config,
+                        catalog,
                     ) {
                         projection.review_efforts.insert(step.id.clone(), context);
                     }

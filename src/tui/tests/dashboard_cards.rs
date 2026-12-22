@@ -1798,6 +1798,68 @@ fn opencode_archived_dashboard_prices_saved_usage_without_render_io() {
 }
 
 #[test]
+fn opencode_expanded_catalog_and_free_models_render_cold_and_warm_without_io() {
+    let (_temp, root) = temp_root();
+    let request = |turn: &str, model: &str, input| crate::artifacts::RequestUsageRecord {
+        provider: Some("opencode".into()),
+        thread_id: Some("thread".into()),
+        turn_id: Some(turn.into()),
+        model_id: Some(model.into()),
+        input_tokens: input,
+        cache_write_input_tokens: Some(0),
+        ..Default::default()
+    };
+    let requests = vec![
+        request("catalog", "opencode/gemini-3.8-flash", 1_000_000),
+        request("free", "opencode-go/beam-contributor", 1_000_000),
+        request("unknown", "opencode/unlisted", 100_000),
+    ];
+    let mut usage = StepUsageMetrics::default();
+    for record in &requests {
+        usage.saturating_add_assign(record.usage());
+    }
+    let mut metadata = dashboard_recent_task(&root, "cost", TaskStatus::Completed).metadata;
+    metadata.acp_backed = true;
+    let mut step = dashboard_priced_step(
+        "plan",
+        Some(HarnessKind::OpenCode),
+        "opencode/gemini-3.8-flash",
+        usage,
+    );
+    step.request_usage = requests;
+    let latest = step.latest_harness_invocation.as_mut().unwrap();
+    latest.actual_provider = Some("opencode".into());
+    latest.usage = step.request_usage[0].usage();
+    latest.request_usage = vec![step.request_usage[0].clone()];
+    metadata.steps = vec![step];
+    record_test_step_executions(&mut metadata);
+    let store = ArtifactStore::create(&root, &metadata).unwrap();
+    store.write_prompt("plan", "saved prompt").unwrap();
+    let mut app = test_app(root);
+    app.refresh_tasks();
+    app.open_core_tab(MainView::Dashboard);
+    {
+        let _guard = super::super::guarded_fs::forbid_io();
+        for _ in 0..2 {
+            let text = render_to_text(&mut app, 180, 34);
+            assert!(text.contains("~$0.75+"), "{text}");
+            assert!(!text.contains("$--"), "{text}");
+        }
+    }
+    metadata.updated_at -= time::Duration::days(2);
+    app.recent_tasks[0].metadata.updated_at = metadata.updated_at;
+    app.open_core_tab(MainView::ArchivedTasks);
+    {
+        let _guard = super::super::guarded_fs::forbid_io();
+        for _ in 0..2 {
+            let text = render_to_text(&mut app, 180, 34);
+            assert!(text.contains("~$0.75+"), "{text}");
+            assert!(!text.contains("$--"), "{text}");
+        }
+    }
+}
+
+#[test]
 fn dashboard_card_grows_for_timer_and_cost_without_hitbox_regression() {
     let (_temp, root) = temp_root();
     init_git_repo(&root);

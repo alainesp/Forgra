@@ -1,7 +1,7 @@
 //! Direct Claude API, verified 2026-11-21 against the pricing and model-deprecations tables.
 //! https://platform.claude.com/docs/en/about-claude/pricing
 use super::TokenRates;
-use super::catalog::writes;
+use super::catalog::writes_5m_1h;
 
 pub(super) fn rates(id: &str, tier: &str, input: u64) -> Option<TokenRates> {
     let id = id.strip_prefix("claude-").unwrap_or(id).replace('.', "-");
@@ -43,7 +43,7 @@ pub(super) fn rates(id: &str, tier: &str, input: u64) -> Option<TokenRates> {
         _ => return None,
     };
     Some(
-        writes(
+        writes_5m_1h(
             input_price,
             read,
             input_price * 1.25,

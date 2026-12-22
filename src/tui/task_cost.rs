@@ -20,6 +20,12 @@ enum Provider {
     Unknown,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CacheWriteRetention {
+    ThirtyMinutesTwelveHours,
+    FiveMinutesOneHour,
+}
+
 #[derive(Debug, Clone, Copy)]
 struct TokenRates {
     input_per_million: f64,
@@ -27,6 +33,7 @@ struct TokenRates {
     cache_write_input_per_million: Option<f64>,
     output_per_million: f64,
     long_write_per_million: Option<f64>,
+    cache_write_retention: CacheWriteRetention,
 }
 
 impl TokenRates {
@@ -41,6 +48,7 @@ impl TokenRates {
             cache_write_input_per_million: None,
             long_write_per_million: None,
             output_per_million,
+            cache_write_retention: CacheWriteRetention::ThirtyMinutesTwelveHours,
         }
     }
 
@@ -51,6 +59,7 @@ impl TokenRates {
             cache_write_input_per_million: None,
             long_write_per_million: None,
             output_per_million,
+            cache_write_retention: CacheWriteRetention::ThirtyMinutesTwelveHours,
         }
     }
 
@@ -65,9 +74,20 @@ impl TokenRates {
             input_per_million,
             cached_input_per_million: Some(cached_input_per_million),
             cache_write_input_per_million: Some(cache_write_input_per_million),
-            long_write_per_million: Some(long_write_per_million),
             output_per_million,
+            long_write_per_million: Some(long_write_per_million),
+            cache_write_retention: CacheWriteRetention::ThirtyMinutesTwelveHours,
         }
+    }
+
+    const fn with_cache_write(mut self, cache_write_input_per_million: f64) -> Self {
+        self.cache_write_input_per_million = Some(cache_write_input_per_million);
+        self
+    }
+
+    const fn with_cache_write_retention(mut self, retention: CacheWriteRetention) -> Self {
+        self.cache_write_retention = retention;
+        self
     }
 
     fn scaled(self, scale: f64) -> Self {
@@ -79,6 +99,7 @@ impl TokenRates {
                 .map(|rate| rate * scale),
             output_per_million: self.output_per_million * scale,
             long_write_per_million: self.long_write_per_million.map(|rate| rate * scale),
+            cache_write_retention: self.cache_write_retention,
         }
     }
 }
@@ -1167,8 +1188,7 @@ fn opencode_record_model(request: &RequestUsageRecord) -> Option<&str> {
     }) {
         return None;
     }
-    opencode_identity(request)
-        .filter(|model| opencode::ENTRIES.iter().any(|entry| entry.id == *model))
+    opencode_identity(request).filter(|model| opencode::contains(model))
 }
 
 fn estimate_cost_result(
@@ -1458,7 +1478,22 @@ fn estimate_request_cost(
             "google_api_equivalent"
         });
     }
-    let (short, long, other_short, other_long) = if anthropic_retention {
+    let five_minute_pair = anthropic_retention
+        || rates.cache_write_retention == CacheWriteRetention::FiveMinutesOneHour;
+    let (short, long, other_short, other_long) = if rates.long_write_per_million.is_none() {
+        // A single published write rate applies regardless of retention. Sum
+        // any explicit duration counters so they share that one price.
+        let duration_total = [
+            request.cache_write_5m_tokens,
+            request.cache_write_1h_tokens,
+            request.cache_write_30m_tokens,
+            request.cache_write_12h_tokens,
+        ]
+        .into_iter()
+        .flatten()
+        .reduce(u64::saturating_add);
+        (duration_total, None, None, None)
+    } else if five_minute_pair {
         (
             request.cache_write_5m_tokens,
             request.cache_write_1h_tokens,
@@ -1492,7 +1527,7 @@ fn estimate_request_cost(
         && rates.long_write_per_million.is_some()
         && rates.long_write_per_million != rates.cache_write_input_per_million
     {
-        result.add_incomplete_reason(if anthropic_retention {
+        result.add_incomplete_reason(if five_minute_pair {
             "cache_write_retention_assumed_5m"
         } else {
             "cache_write_retention_assumed_30m"
@@ -1580,7 +1615,7 @@ fn text_model_rates(
         value => value,
     };
     if provider == Provider::OpenCode {
-        return opencode::rates(model, tier, input).map(|rates| (provider, rates));
+        return opencode::rates(model, tier, input, period).map(|rates| (provider, rates));
     }
     if provider == Provider::Anthropic {
         let model = normalize_model_id(model);
@@ -1788,6 +1823,13 @@ mod tests {
                 datetime!(2027-04-01 0:00 UTC),
                 Some(1.75),
                 None,
+            ),
+            (
+                "opencode/gemini-3.8-flash",
+                Provider::OpenCode,
+                datetime!(2027-01-01 0:00 UTC),
+                Some(0.75),
+                Some(1.5),
             ),
         ] {
             let request = request_usage(model, "standard", 100_000, 0, Some(0), 0);
@@ -3305,8 +3347,15 @@ mod tests {
         for (model, expected) in [
             ("opencode-go/gpt-6-luna", 0.20),
             ("opencode-go/claude-haiku-5-5", 0.50),
-            ("opencode-go/gemini-4-neon", 3.00),
+            ("opencode-go/gemini-4-argon", 4.00),
             ("opencode-go/deepseek-v4.1-flash", 0.30),
+            ("opencode-go/deepseek-v4-pro", 1.32),
+            ("opencode-go/deepseek-v4.1-flash-fast", 0.60),
+            ("opencode-go/glm-5.4", 1.40),
+            ("opencode/gpt-6-luna", 0.20),
+            ("opencode/deepseek-v4.1-flash", 0.12),
+            ("opencode/deepseek-v4-pro", 1.74),
+            ("opencode/gemini-4-neon", 3.00),
         ] {
             let result = direct(model);
             assert_cost(result.amount(), expected);
@@ -3320,12 +3369,13 @@ mod tests {
         for rejected in [
             "gpt-6-luna",
             "GPT-6 Luna",
-            "opencode/gpt-6-luna",
             "openai/gpt-6-luna",
             "anthropic/claude-haiku-5-5",
             "deepseek-v4.1-flash",
-            "opencode-go/glm-5.4",
+            "opencode-go/gemini-4-neon",
             "opencode-go/gpt-6-luna-high",
+            "opencode/unlisted",
+            "acme/opencode-go/gpt-6-luna",
         ] {
             let result = direct(rejected);
             assert_eq!(result.amount(), None, "{rejected}");
@@ -3367,7 +3417,7 @@ mod tests {
             0.10,
         );
         let cache_write = request_usage(
-            "opencode-go/gemini-4-neon",
+            "opencode/gemini-4-neon",
             "standard",
             1_000_000,
             0,
@@ -3695,7 +3745,8 @@ mod tests {
         for model in [
             "opencode/go-gpt-6-luna",
             "GPT-6 Luna",
-            "opencode/deepseek-v4.1-flash",
+            "opencode-go/gemini-4-neon",
+            "opencode/unlisted",
         ] {
             let mut wrong = step(
                 Some(HarnessKind::OpenCode),
@@ -3814,7 +3865,7 @@ mod tests {
         // Mid-turn model changes price each segment with its own confirmed model.
         let changed = price(&snapshot(
             vec![
-                segment("opencode-go/gemini-4-neon", 4_000_000, 0),
+                segment("opencode/gemini-4-neon", 4_000_000, 0),
                 segment("opencode-go/gpt-6-luna", 4_000_000, 0),
             ],
             None,
@@ -3826,7 +3877,7 @@ mod tests {
         // Reported token deltas cover earlier character text without double counting.
         let mut covered = snapshot(
             vec![
-                segment("opencode-go/gemini-4-neon", 4_000_000, 0),
+                segment("opencode/gemini-4-neon", 4_000_000, 0),
                 LiveSegment {
                     model: Some("display label".into()),
                     model_id: Some("opencode-go/gpt-6-luna".into()),
@@ -3907,6 +3958,380 @@ mod tests {
         let mixed = price(&[exact, unknown]);
         assert_eq!(mixed.text().as_deref(), Some("$0.20+"));
         assert!(!mixed.is_incomplete());
+    }
+
+    #[test]
+    fn opencode_cache_write_durations_publish_two_rates_and_assume_shorter() {
+        let estimate = |record: &RequestUsageRecord| {
+            estimate_request_cost(
+                record,
+                Provider::OpenCode,
+                None,
+                None,
+                PricingPeriod::Verified,
+            )
+        };
+
+        // GPT models publish 30-minute and 12-hour write prices.
+        let mut gpt = request_usage(
+            "opencode-go/gpt-6-luna",
+            "standard",
+            100_000,
+            20_000,
+            None,
+            20_000,
+        );
+        gpt.cache_write_30m_tokens = Some(30_000);
+        gpt.cache_write_12h_tokens = Some(10_000);
+        let result = estimate(&gpt);
+        let expected = per_million_cost(100_000, 0.10)
+            + per_million_cost(20_000, 0.01)
+            + per_million_cost(30_000, 0.125)
+            + per_million_cost(10_000, 0.25)
+            + per_million_cost(20_000, 0.50);
+        assert_cost(result.amount(), expected);
+        assert!(result.incomplete_reasons.is_empty());
+        assert!(!result.is_partial());
+        assert_eq!(result.text().as_deref(), Some("~$0.03"));
+
+        gpt.cache_write_30m_tokens = None;
+        gpt.cache_write_12h_tokens = None;
+        gpt.cache_write_input_tokens = Some(40_000);
+        let result = estimate(&gpt);
+        let expected = per_million_cost(100_000, 0.10)
+            + per_million_cost(20_000, 0.01)
+            + per_million_cost(40_000, 0.125)
+            + per_million_cost(20_000, 0.50);
+        assert_cost(result.amount(), expected);
+        assert_eq!(
+            result.incomplete_reasons,
+            ["cache_write_retention_assumed_30m"]
+        );
+        assert_eq!(result.text().as_deref(), Some("~$0.03"));
+
+        // Qwen4 Max publishes 5-minute and 1-hour write prices.
+        let mut qwen = request_usage(
+            "opencode-go/qwen4-max",
+            "standard",
+            100_000,
+            20_000,
+            None,
+            20_000,
+        );
+        qwen.cache_write_5m_tokens = Some(30_000);
+        qwen.cache_write_1h_tokens = Some(10_000);
+        let result = estimate(&qwen);
+        let expected = per_million_cost(100_000, 1.5)
+            + per_million_cost(20_000, 0.075)
+            + per_million_cost(30_000, 1.875)
+            + per_million_cost(10_000, 3.0)
+            + per_million_cost(20_000, 4.5);
+        assert_cost(result.amount(), expected);
+        assert!(result.incomplete_reasons.is_empty());
+        assert_eq!(result.text().as_deref(), Some("~$0.33"));
+
+        qwen.cache_write_5m_tokens = None;
+        qwen.cache_write_1h_tokens = None;
+        qwen.cache_write_input_tokens = Some(40_000);
+        let result = estimate(&qwen);
+        let expected = per_million_cost(100_000, 1.5)
+            + per_million_cost(20_000, 0.075)
+            + per_million_cost(40_000, 1.875)
+            + per_million_cost(20_000, 4.5);
+        assert_cost(result.amount(), expected);
+        assert_eq!(
+            result.incomplete_reasons,
+            ["cache_write_retention_assumed_5m"]
+        );
+
+        // A single published cache-write price applies to both durations.
+        let mut kimi = request_usage(
+            "opencode-go/kimi-k3.1-pro",
+            "standard",
+            100_000,
+            20_000,
+            None,
+            10_000,
+        );
+        kimi.cache_write_5m_tokens = Some(20_000);
+        kimi.cache_write_1h_tokens = Some(20_000);
+        let result = estimate(&kimi);
+        let expected = per_million_cost(100_000, 2.0)
+            + per_million_cost(20_000, 0.2)
+            + per_million_cost(40_000, 2.0)
+            + per_million_cost(10_000, 10.0);
+        assert_cost(result.amount(), expected);
+        assert!(result.incomplete_reasons.is_empty());
+
+        let zero_write = request_usage(
+            "opencode-go/longcat-2.5",
+            "standard",
+            100_000,
+            0,
+            Some(100_000),
+            0,
+        );
+        let result = estimate(&zero_write);
+        assert_cost(result.amount(), 0.03);
+        assert!(result.incomplete_reasons.is_empty());
+    }
+
+    #[test]
+    fn opencode_context_bands_require_known_request_boundaries() {
+        let known = |input_tokens| RequestUsageRecord {
+            provider: Some("opencode".into()),
+            model_id: Some("opencode/gpt-6.3-astra".into()),
+            input_tokens,
+            cache_write_input_tokens: Some(0),
+            ..Default::default()
+        };
+        let short = estimate_request_cost(
+            &known(272_000),
+            Provider::OpenCode,
+            None,
+            None,
+            PricingPeriod::Verified,
+        );
+        assert_cost(short.amount(), 2.176);
+        assert!(short.incomplete_reasons.is_empty());
+        let long = estimate_request_cost(
+            &known(272_001),
+            Provider::OpenCode,
+            None,
+            None,
+            PricingPeriod::Verified,
+        );
+        assert_cost(long.amount(), 4.352_016);
+        assert!(long.incomplete_reasons.is_empty());
+
+        let mut unknown = known(300_000);
+        unknown
+            .incomplete_reasons
+            .push("request_boundaries_unknown".into());
+        let approximate = estimate_request_cost(
+            &unknown,
+            Provider::OpenCode,
+            None,
+            None,
+            PricingPeriod::Verified,
+        );
+        assert_cost(approximate.amount(), 2.4);
+        assert_eq!(
+            approximate.text().as_deref(),
+            Some("~$2.40"),
+            "short-context fallback remains approximate"
+        );
+    }
+
+    #[test]
+    fn opencode_free_models_and_charge_precedence_keep_expected_markers() {
+        for id in [
+            "opencode-go/iceman-contributor-free",
+            "opencode-go/beam-contributor",
+            "opencode-go/subq-savant-1.4-free",
+            "opencode/big-pickle",
+            "opencode/mimo-v2.6-flash-free",
+            "opencode/deepseek-v4.1-flash-free",
+            "opencode/iceman-free",
+            "opencode/nemotron-3.5-super-vl-free",
+            "opencode/nemotron-3.5-lightning-free",
+            "opencode/hy4-flash-free",
+            "opencode/subq-savant-1.4-free",
+            "opencode/muse-ember-1.1-free",
+            "opencode/flint-v1.1-free",
+        ] {
+            let record = RequestUsageRecord {
+                provider: Some("opencode".into()),
+                model_id: Some(id.into()),
+                input_tokens: 100_000,
+                output_tokens: 10_000,
+                cached_input_tokens: 20_000,
+                cache_write_input_tokens: Some(0),
+                ..Default::default()
+            };
+            let result = estimate_request_cost(
+                &record,
+                Provider::OpenCode,
+                None,
+                None,
+                PricingPeriod::Verified,
+            );
+            assert_cost(result.amount(), 0.0);
+            assert!(result.catalog_estimated);
+            assert!(!result.is_incomplete(), "{id}");
+            assert_eq!(result.text().as_deref(), Some("~$0.00"), "{id}");
+            assert_eq!(result.spend_amount(), None, "{id}");
+        }
+
+        let free = |id: &str, reported: Option<serde_json::Number>| RequestUsageRecord {
+            provider: Some("opencode".into()),
+            thread_id: Some("thread".into()),
+            turn_id: Some("turn".into()),
+            model_id: Some(id.into()),
+            input_tokens: 100,
+            reported_turn_usd: reported,
+            ..Default::default()
+        };
+        let price = |record: &RequestUsageRecord| {
+            estimate_cost_result(
+                aggregate_request_usage(std::slice::from_ref(record)),
+                std::slice::from_ref(record),
+                Provider::OpenCode,
+                None,
+                None,
+                PricingPeriod::Verified,
+            )
+            .unwrap()
+        };
+
+        let go_free = free("opencode-go/beam-contributor", Some(0.into()));
+        let result = price(&go_free);
+        assert_eq!(result.text().as_deref(), Some("~$0.00"));
+        assert_eq!(result.spend_amount(), Some(0.0));
+        let console_free = free("opencode/deepseek-v4.1-flash-free", Some(0.into()));
+        let result = price(&console_free);
+        assert_eq!(result.text().as_deref(), Some("$0.00"));
+        assert_eq!(result.spend_amount(), Some(0.0));
+        assert!(!result.catalog_estimated);
+        let positive = free(
+            "opencode-go/beam-contributor",
+            serde_json::Number::from_f64(0.05),
+        );
+        let result = price(&positive);
+        assert_eq!(result.text().as_deref(), Some("$0.05"));
+        assert_eq!(result.spend_amount(), Some(0.05));
+        assert!(!result.catalog_estimated);
+
+        let paid_go = RequestUsageRecord {
+            model_id: Some("opencode-go/glm-5.4".into()),
+            input_tokens: 1_000_000,
+            reported_turn_usd: Some(0.into()),
+            ..free("unused", None)
+        };
+        let result = price(&paid_go);
+        assert_eq!(result.text().as_deref(), Some("~$1.40"));
+        assert_eq!(result.spend_amount(), Some(0.0));
+        assert!(result.catalog_estimated);
+
+        let paid_console = RequestUsageRecord {
+            model_id: Some("opencode/glm-5.3".into()),
+            input_tokens: 1_000_000,
+            reported_turn_usd: Some(0.into()),
+            ..free("unused", None)
+        };
+        let result = price(&paid_console);
+        assert_eq!(result.text().as_deref(), Some("$0.00"));
+        assert_eq!(result.spend_amount(), Some(0.0));
+        assert!(!result.catalog_estimated);
+
+        let mut partial = free("opencode-go/glm-5.4", None);
+        partial.input_tokens = 0;
+        partial.reported_turn_usd_partial = serde_json::Number::from_f64(0.03);
+        let result = price(&partial);
+        assert_eq!(result.text().as_deref(), Some("$0.03+"));
+        assert_eq!(result.spend_amount(), Some(0.03));
+    }
+
+    #[test]
+    fn opencode_new_catalog_models_reprice_saved_usage_without_modifying_records() {
+        let record = RequestUsageRecord {
+            provider: Some("opencode".into()),
+            thread_id: Some("historical".into()),
+            turn_id: Some("turn".into()),
+            model: Some("Gemini 3.8 Flash".into()),
+            model_id: Some("opencode/gemini-3.8-flash".into()),
+            input_tokens: 1_000_000,
+            cache_write_input_tokens: Some(0),
+            ..Default::default()
+        };
+        let saved = record.clone();
+        let current = estimate_request_cost(
+            &record,
+            Provider::OpenCode,
+            None,
+            None,
+            PricingPeriod::Verified,
+        );
+        assert_cost(current.amount(), 0.75);
+        assert_eq!(current.text().as_deref(), Some("~$0.75"));
+        let january = estimate_request_cost(
+            &record,
+            Provider::OpenCode,
+            None,
+            None,
+            PricingPeriod::JanuaryRates,
+        );
+        assert_cost(january.amount(), 1.5);
+        assert_eq!(january.text().as_deref(), Some("~$1.50"));
+        assert_eq!(record, saved, "pricing must not modify saved records");
+    }
+
+    #[test]
+    fn opencode_live_and_mixed_new_catalog_models_keep_display_markers() {
+        use crate::acp::live_usage::{LiveSegment, LiveUsage};
+        use crate::acp::provider::Provider as AcpProvider;
+
+        let live = |segments: Vec<LiveSegment>| LiveUsage {
+            provider: AcpProvider::OpenCode,
+            prompts: [(1, segments)].into(),
+            ..Default::default()
+        };
+        let segment = |model_id: &str, input_chars, output_chars| LiveSegment {
+            model_id: Some(model_id.into()),
+            input_chars,
+            output_chars,
+            ..Default::default()
+        };
+        let estimated = estimate_live_acp_cost(
+            &live(vec![segment("opencode/gemini-3.8-flash", 4_000_000, 0)]),
+            PricingPeriod::Verified,
+        );
+        assert_cost(estimated.amount(), 0.75);
+        assert_eq!(estimated.text().as_deref(), Some("≈$0.75"));
+        let partial = estimate_live_acp_cost(
+            &live(vec![
+                segment("opencode/gemini-3.8-flash", 4_000_000, 0),
+                segment("opencode/unlisted", 4, 0),
+            ]),
+            PricingPeriod::Verified,
+        );
+        assert_cost(partial.amount(), 0.75);
+        assert_eq!(partial.text().as_deref(), Some("≈$0.75+"));
+        let january = estimate_live_acp_cost(
+            &live(vec![segment("opencode/gemini-3.8-flash", 4_000_000, 0)]),
+            PricingPeriod::JanuaryRates,
+        );
+        assert_cost(january.amount(), 1.5);
+        assert_eq!(january.text().as_deref(), Some("≈$1.50"));
+
+        let record = |turn: &str, id: &str, input| RequestUsageRecord {
+            provider: Some("opencode".into()),
+            thread_id: Some("thread".into()),
+            turn_id: Some(turn.into()),
+            model_id: Some(id.into()),
+            input_tokens: input,
+            cache_write_input_tokens: Some(0),
+            ..Default::default()
+        };
+        let records = [
+            record("mixed", "opencode-go/glm-5.4", 1_000_000),
+            record("mixed", "opencode/glm-5.3", 1_000_000),
+            record("mixed", "opencode-go/beam-contributor", 1_000_000),
+            record("unknown", "opencode/unlisted", 1_000_000),
+        ];
+        let result = estimate_cost_result(
+            aggregate_request_usage(&records),
+            &records,
+            Provider::OpenCode,
+            None,
+            None,
+            PricingPeriod::Verified,
+        )
+        .unwrap();
+        assert_cost(result.amount(), 1.96);
+        assert_eq!(result.text().as_deref(), Some("~$1.96+"));
+        assert_eq!(result.unpriced_usage.tokens_read, 1_000_000);
+        assert_eq!(result.spend_amount(), None);
     }
 
     #[test]

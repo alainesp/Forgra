@@ -49,7 +49,7 @@ impl TuiApp {
                 let sequence = metadata.latest_step_execution(&step)?.sequence;
                 let live = q
                     .question_path
-                    .filter(|_| implementation.retry_state.rework.is_none())
+                    .filter(|_| !uses_saved_checkpoint_diff(implementation))
                     .map(|pending_question| AgentWorktreeDiffTarget {
                         task_id: q.task_id,
                         step_id: step.clone(),

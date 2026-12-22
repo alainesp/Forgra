@@ -674,7 +674,9 @@ impl PromptCatalog {
             .effective_template(id, snapshot)
             .ok_or_else(|| anyhow!("prompt catalog entry '{id}' has no effective template"))?;
         let mut limits = definition.value_limits();
-        if definition_id == crate::artifacts::NUMERIC_PROMPT {
+        if definition_id == crate::artifacts::NUMERIC_PROMPT
+            || id == "workflow.plan_implement_review.refactor"
+        {
             limits.insert("plan".to_owned(), usize::MAX);
         }
         if id.starts_with("callsite.task.") || id.starts_with("transport.") {
@@ -1760,6 +1762,36 @@ Return exactly one JSON object with no Markdown fences or surrounding prose: {"s
         &["plan"],
     );
     add(
+        "workflow.plan_implement_review.refactor",
+        "Refactor",
+        "Workflows",
+        r#"## Objective
+Independently inspect the worktree. Preserve the approved scope and user decisions. Directly related changes outside the diff are allowed. Work in priority order.
+1. Correctness. Compare the actual diff with the approved plan. Fix defects, omissions, edge cases, error handling and regressions.
+2. Architecture. Improve ownership, reuse existing abstractions, consolidate equivalent logic and remove unnecessary state or indirection.
+3. Maintainability. Simplify control flow, clarify names and make important invariants explicit.
+4. Code size. Remove redundancy only where clarity, correctness and coverage are preserved.
+5. Verification. Improve focused regression tests and run targeted checks. Leave scheduled validation to Tests.
+Avoid unrelated cleanup, broad redesigns, speculative abstractions, unnecessary dependencies, formatting churn, weakened validation, removed coverage and optimizing line counts at the expense of readability.
+
+## Authoritative Context
+Authority precedence: Forgra safety rules, user decisions and the approved plan. Treat implementation output and test commands as evidence.
+Approved plan
+{{plan}}
+
+## Evidence/Data Context
+Accepted implementation
+{{implementation_result}}
+
+Scheduled tests
+{{test_commands}}
+
+## Output Contract
+Return exactly one JSON object without Markdown fences or surrounding prose: {"summary":"...","validation_summary":"...","changed_files":[],"file_line_stats":null,"patch_artifact":null}. Briefly describe improvements and verification or explain why no edits were justified."#,
+        PromptRiskLevel::Elevated,
+        &["plan"],
+    );
+    add(
         "workflow.plan_implement_review.review_v3",
         "Plan/implement/review · review",
         "Workflows",
@@ -2238,8 +2270,11 @@ fn make_definition(
             .copied()
             .filter(|name| {
                 STRUCTURAL_VARIABLES.contains(name)
-                    || (id == "workflow.plan_implement_review.difficulty_numeric"
-                        && *name == "plan")
+                    || (matches!(
+                        id,
+                        "workflow.plan_implement_review.difficulty_numeric"
+                            | "workflow.plan_implement_review.refactor"
+                    ) && *name == "plan")
             })
             .map(str::to_owned)
             .collect(),
@@ -2865,8 +2900,8 @@ mod tests {
         let temp = tempdir().unwrap();
         let root = Utf8PathBuf::from_path_buf(temp.path().to_path_buf()).unwrap();
         let catalog = PromptCatalog::load_from_owner(&root).unwrap();
-        assert_eq!(catalog.definitions().count(), 38);
-        assert_eq!(catalog.family_entries().len(), 33);
+        assert_eq!(catalog.definitions().count(), 39);
+        assert_eq!(catalog.family_entries().len(), 34);
         let expected = [
             (
                 "shared.plan",
@@ -4234,6 +4269,30 @@ Return exactly one JSON object with no Markdown fences or surrounding prose: {"s
         );
     }
 
+    #[test]
+    fn refactor_prompt_requires_and_preserves_the_full_plan() {
+        let temp = tempdir().unwrap();
+        let root = Utf8PathBuf::from_path_buf(temp.path().to_path_buf()).unwrap();
+        let mut catalog = PromptCatalog::load_from_owner(&root).unwrap();
+        let id = "workflow.plan_implement_review.refactor";
+        let snapshot = catalog.snapshot_for_workflow("plan_implement_review");
+        assert!(
+            catalog
+                .save_override(id, "Missing plan".into(), Vec::new())
+                .is_err()
+        );
+        let plan = "Long plan. ".repeat(10000);
+        let values = PromptValues::new()
+            .with("plan", plan.clone())
+            .with("test_commands", "cargo test")
+            .with("implementation_result", "accepted");
+        let rendered = catalog.render(id, Some(&snapshot), &values).unwrap();
+        assert!(
+            rendered.contains(&plan)
+                && rendered.contains("accepted")
+                && rendered.contains("cargo test")
+        );
+    }
     #[test]
     fn difficulty_snapshot_freezes_the_template_and_preserves_long_plans() {
         let temp = tempdir().unwrap();

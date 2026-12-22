@@ -4,6 +4,7 @@ use crate::artifacts::ModelSelection;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Choices {
+    pub refactor: Option<(crate::harness_config::RefactorMinimum, bool)>,
     pub original: Vec<ModelSelection>,
     pub expected: Vec<ModelSelection>,
     pub catalog: HarnessCatalog,
@@ -36,7 +37,9 @@ fn opencode_default_only(catalog: &HarnessCatalog, selection: &ModelSelection) -
 
 pub(crate) fn preview(meta: &TaskMetadata) -> Option<Choices> {
     let plan = meta.latest_step_execution("plan")?;
-    if plan.forecast.is_empty() || plan.difficulty.is_none() {
+    if (plan.forecast.is_empty() || plan.difficulty.is_none())
+        && meta.graph.as_ref()?.step("refactor").is_none()
+    {
         return None;
     }
     let root = review_effort::config_root(meta).ok()?;
@@ -53,8 +56,29 @@ impl Choices {
         catalog: HarnessCatalog,
     ) -> Self {
         let options = meta.runtime_options.clone().unwrap_or_default();
-        let original = meta.latest_step_execution("plan").unwrap().forecast.clone();
-        let expected = execution_forecast(meta, graph, &options, config, &catalog);
+        let graph = meta
+            .graph
+            .as_ref()
+            .filter(|g| g.step("refactor").is_some())
+            .unwrap_or(graph);
+        let plan = meta.latest_step_execution("plan").unwrap();
+        let mut original = plan.forecast.clone();
+        let refactor = graph.step("refactor").map(|_| {
+            (
+                options.refactor_minimum,
+                options
+                    .refactor_enabled(plan.difficulty.as_ref().and_then(|d| meta.routing_tier(d))),
+            )
+        });
+        let mut preview = options.clone();
+        preview.refactor_override = Some(true);
+        let expected = execution_forecast(meta, graph, &preview, config, &catalog);
+        if original.is_empty() {
+            original.clone_from(&expected);
+        }
+        if !original.iter().any(|s| s.step == "refactor") {
+            original.extend(expected.iter().filter(|s| s.step == "refactor").cloned());
+        }
         let mut defaults = Vec::new();
         let mut saved = Vec::new();
         let mut providers = config.harnesses.enabled.clone();
@@ -132,6 +156,7 @@ impl Choices {
         });
         Self {
             original,
+            refactor,
             expected,
             catalog,
             defaults,
@@ -225,6 +250,7 @@ impl Choices {
 pub(crate) struct Submission<'a> {
     pub sequence: u32,
     pub markdown: &'a str,
+    pub refactor: Option<bool>,
     pub changes: &'a [Change],
 }
 
@@ -239,7 +265,11 @@ impl Submission<'_> {
         let plan = meta.latest_step_execution("plan").context("Missing Plan")?;
         anyhow::ensure!(
             plan.sequence == self.sequence
-                && plan.difficulty.is_some()
+                && (plan.difficulty.is_some()
+                    || meta
+                        .graph
+                        .as_ref()
+                        .is_some_and(|g| g.step("refactor").is_some()))
                 && meta
                     .step("plan")
                     .is_some_and(|s| s.attempts == plan.attempt)
@@ -257,7 +287,16 @@ impl Submission<'_> {
         let mut options = meta.runtime_options.clone().unwrap_or_else(|| {
             options_with_existing_workflow_metadata(TaskOptions::default(), meta)
         });
+        anyhow::ensure!(self.refactor.is_none() || choices.refactor.is_some_and(|(min,_)|min!=crate::harness_config::RefactorMinimum::Disabled),"Refactor unavailable");
+        options.refactor_override = self.refactor;
         for change in self.changes {
+            anyhow::ensure!(
+                change.selection.step != "refactor"
+                    || options.refactor_enabled(
+                        plan.difficulty.as_ref().and_then(|d| meta.routing_tier(d))
+                    ),
+                "Inactive Refactor"
+            );
             let s = &change.selection;
             choices.validate(s)?;
             let mut node = options
@@ -282,17 +321,19 @@ impl Submission<'_> {
             }
             options = options.with_step_harness_override(s.step.clone(), node);
         }
-        settings.validate_images(meta, graph, &options)?;
+        meta.runtime_options = Some(options.clone());
+        resolve_refactor(meta)?;
+        let graph = meta.runtime_graph().context("missing graph")?;
+        settings.validate_images(meta, &graph, &options)?;
         reconcile_pinned_skill_sources(
             Some(&meta.target.clone()),
-            graph,
+            &graph,
             &options,
             &settings.harness_config,
             &settings.model_catalog,
             meta,
             None,
         )?;
-        meta.runtime_options = Some(options);
         Ok(())
     }
 }

@@ -154,6 +154,10 @@ pub(super) struct SavedDiff {
     pub(super) live: Option<AgentWorktreeDiffTarget>,
 }
 
+pub(super) fn uses_saved_checkpoint_diff(step: &crate::artifacts::StepTaskMetadata) -> bool {
+    step.id == "refactor" || step.retry_state.rework.is_some()
+}
+
 #[derive(Debug, Clone, Default)]
 struct SnapshotInfo {
     rename_alias: Option<String>,
@@ -1100,8 +1104,8 @@ impl TuiApp {
             .metadata
             .latest_step_execution(&step)
             .map(|e| e.sequence);
-        if implementation.retry_state.rework.is_some() {
-            let sequence = sequence.context("missing repair execution")?;
+        if uses_saved_checkpoint_diff(implementation) {
+            let sequence = sequence.context("missing implementation execution")?;
             let targets = changed_files.into_iter().map(|path| {
                 GitDiffTarget::Saved(Box::new(SavedDiff {
                     task: task_id,

@@ -17,7 +17,7 @@ pub(super) fn preference_column(width: u16) -> u16 {
         .max(display_width(AUTO_REWORK_LABELS[0]) as u16 + 4);
     width
         .saturating_sub(reserved)
-        .clamp(6, 25)
+        .clamp(6, 30)
         .min(width.saturating_sub(5))
 }
 
@@ -823,6 +823,17 @@ impl TuiApp {
                 ),
                 !review_disabled,
                 None,
+            ),
+            SettingsAction::MinimumRefactorDifficulty => (
+                PreferenceValue::Plain(
+                    self.forgra_config
+                        .refactor
+                        .minimum_difficulty
+                        .label()
+                        .to_owned(),
+                ),
+                true,
+                Some("Enter cycles Low, Medium, High, xHigh and Disabled."),
             ),
             SettingsAction::MinimumReviewImpact => (
                 PreferenceValue::Plain(self.forgra_config.review.minimum_impact.label().to_owned()),

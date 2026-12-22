@@ -1492,6 +1492,13 @@ fn workflow_control(workflow: &str, modes: &[(&str, StepAutomationMode)]) -> Tas
 fn builtin_with_edits(edits: Vec<FakeAction>) -> (TaskRunner, Arc<FakeHarnessAdapter>) {
     let fake = Arc::new(FakeHarnessAdapter::with_actions([
         ("plan".into(), vec![FakeAction::text("Edit file".into())]),
+        (
+            "plan_difficulty".into(),
+            vec![FakeAction::json(difficulty_response(
+                "low",
+                "Local edit. Verify the result.",
+            ))],
+        ),
         ("implement".into(), edits),
         (
             "review".into(),
@@ -3237,6 +3244,10 @@ async fn exercise_delivery_test_rework() -> Result<()> {
                     implemented()
                 }),
             ],
+        ),
+        (
+            "refactor".into(),
+            vec![scripted_action(move |_| implemented())],
         ),
         ("review".into(), vec![review(), review()]),
         ("git".into(), vec![git(), git()]),

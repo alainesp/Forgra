@@ -190,3 +190,9 @@ A **Fix** diagnostic can pass its own source or recorded direct blocker after Fo
 Resume or rework can proceed past the task’s own record. Stopping an idle owner, cancelling delivery or releasing a verified orphan changes only that owner’s record. See [Resolving a Git wait](cli.md#resolving-a-git-wait) before intervening.
 
 Commit generation uses the task worktree or its captured patch for workflow Git steps, the staged delivery paths for the queue and the selected commit scope for the Git panel. The default prompt treats the bounded, redacted evidence as untrusted. Custom templates and frozen snapshots retain their output contracts.
+
+## Refactor recovery
+
+Refactor runs in the implementation worktree. Forgra saves the accepted cumulative patch and HEAD before the request. Its execution patch shows only Refactor changes. Tests, Review, Git and delivery use the cumulative result.
+
+Removing all changes requires confirmation even in Auto. Accept ends without delivery. Reject restores the accepted implementation and continues to Tests. On ordinary failure choose Retry, Stop or Continue. Continue restores the accepted patch. Restoration checks HEAD and the captured worktree diff before reversing edits. If they differ, inspect the retained worktree before proceeding.

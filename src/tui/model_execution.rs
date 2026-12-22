@@ -223,6 +223,15 @@ impl Forecast {
         )
     }
 
+    pub(in crate::tui) fn disable(&mut self, index: usize) {
+        self.0[index] = [
+            "Refactor (skipped)".into(),
+            String::new(),
+            String::new(),
+            String::new(),
+            String::new(),
+        ];
+    }
     pub(in crate::tui) fn mark_manual(&mut self, index: usize, selection: &ModelSelection) {
         let [provider, model, mut effort] = requested(selection);
         if selection.harness == HarnessKind::OpenCode && selection.effort.is_none() {
@@ -440,7 +449,7 @@ pub(super) fn attempts(meta: &TaskMetadata) -> impl Iterator<Item = &Execution> 
                     || {
                         matches!(
                             crate::artifacts::configuration_id(&e.step_id),
-                            "plan" | "review" | "git" | "ask" | "implement"
+                            "plan" | "review" | "git" | "ask" | "implement" | "refactor"
                         )
                     },
                     |s| {

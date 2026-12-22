@@ -94,6 +94,7 @@ async fn plan_approval_models_survive_resume_rework_and_retry() -> Result<()> {
                 "plan",
                 CheckpointSource::Command,
                 Some(Submission {
+                    refactor: None,
                     sequence,
                     markdown: "Edit file",
                     changes,
@@ -203,6 +204,7 @@ async fn fix_verified_rework_respects_manual_and_auto_approval() -> Result<()> {
         let (_temp, target) = temp_git_repo();
         let baseline = fs::read_to_string(target.join("README.md"))?;
         let fake = Arc::new(FakeHarnessAdapter::with_actions([
+            ("refactor".into(), vec![empty_implementation()]),
             ("plan".into(), vec![FakeAction::text("Edit file".into())]),
             (
                 "implement".into(),
@@ -426,6 +428,7 @@ async fn auto_review_reworks_interrupted_review_passes_before_limit() -> Result<
     let blocked =
         || FakeAction::json(json!({"blockers":[{"impact":"high","issue":"missing tests"}]}));
     let fake = Arc::new(FakeHarnessAdapter::with_actions([
+        ("refactor".into(), vec![empty_implementation()]),
         ("plan".into(), vec![FakeAction::text("Edit file".into())]),
         (
             "implement".into(),
@@ -497,6 +500,7 @@ async fn auto_review_reworks_numbered_limits_and_manual_resume() -> Result<()> {
         let (_temp, target) = temp_git_repo();
         update_auto_review_reworks(&target, limit)?;
         let fake = Arc::new(FakeHarnessAdapter::with_actions([
+            ("refactor".into(), vec![empty_implementation()]),
             ("plan".into(), vec![FakeAction::text("Edit file".into())]),
             (
                 "implement".into(),
@@ -2124,6 +2128,7 @@ async fn numbered_rework_checkpoint_rejection_preserves_previous_rounds() -> Res
 async fn review_rework_waits_for_implement_approval_before_tests_and_fresh_review() -> Result<()> {
     let (_temp, target) = temp_git_repo();
     let fake = Arc::new(FakeHarnessAdapter::with_actions([
+        ("refactor".into(), vec![empty_implementation()]),
         ("plan".into(), vec![FakeAction::text("Edit file".into())]),
         (
             "implement".into(),

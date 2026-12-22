@@ -136,11 +136,15 @@ fn workflow_models(
         .iter()
         .filter(|step| composer_workflow_step_has_profile(step))
         .filter(|step| {
-            !crate::task_options::builtin_review_step_disabled(
-                &metadata.workflow_id,
-                &step.id,
-                options.review_minimum,
-            )
+            (step.id != "refactor"
+                || metadata
+                    .step("refactor")
+                    .is_some_and(|s| s.status != crate::artifacts::StepStatus::Skipped))
+                && !crate::task_options::builtin_review_step_disabled(
+                    &metadata.workflow_id,
+                    &step.id,
+                    options.review_minimum,
+                )
         })
         .flat_map(|step| {
             possible_step_profiles(Some(metadata), step, options, config, catalog)
@@ -263,11 +267,12 @@ impl TuiApp {
                     .iter()
                     .filter(|step| composer_workflow_step_has_profile(step))
                     .filter(|step| {
-                        !crate::task_options::builtin_review_step_disabled(
-                            id,
-                            &step.id,
-                            review_minimum,
-                        )
+                        step.id != "refactor"
+                            && !crate::task_options::builtin_review_step_disabled(
+                                id,
+                                &step.id,
+                                review_minimum,
+                            )
                     })
                     .flat_map(|step| profiles.candidates(step))
                     .filter_map(|profile| QuotaModel::new(profile.harness, profile.model))

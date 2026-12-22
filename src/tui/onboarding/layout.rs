@@ -144,11 +144,12 @@ impl Row {
 const PROFILE_INDENT: usize = 2;
 const PROFILE_GAP: usize = 2;
 const ROLE_PROFILE_HEADERS: [&str; 2] = ["Role", "Model / Effort"];
-const ROLE_PROFILE_ROLES: [(HarnessRole, &str); 4] = [
+const ROLE_PROFILE_ROLES: [(HarnessRole, &str); 5] = [
     (HarnessRole::Git, "Git"),
     (HarnessRole::ConflictResolution, "Conflict resolution"),
     (HarnessRole::WorkflowAsk, "Ask"),
     (HarnessRole::WorkflowPlan, "Plan"),
+    (HarnessRole::Refactor, "Refactor"),
 ];
 
 struct ProfileCell {
@@ -634,7 +635,7 @@ impl Body {
     }
 
     fn model_warning(&mut self) {
-        self.warning("Applying onboarding resets model and effort for 12 roles. Customized Explain settings stay unchanged.");
+        self.warning("Applying onboarding resets model and effort for 13 roles. Customized Explain settings stay unchanged.");
     }
 
     fn tasks(&mut self, w: &OnboardingWizard) {
@@ -693,6 +694,13 @@ impl Body {
                         "Raises effort by one supported level for every repair, up to the limit."
                     }
                 },
+            ),
+            (
+                Focus::Refactor,
+                "Minimum refactor difficulty",
+                "Refactor",
+                w.refactor.label().to_owned(),
+                "Low runs for all plans. Medium starts at 4, High at 7 and xHigh at 9.",
             ),
         ] {
             let disabled = focus == Focus::Effort && !w.review_effort_controls_enabled();

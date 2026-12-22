@@ -557,3 +557,67 @@ fn classifier_repair_history_counts_one_classification() {
         rows[0].settings[0].notes
     );
 }
+
+#[test]
+fn refactor_plan_selector_cold_and_warm_without_io() {
+    let (_temp, root) = temp_git_root();
+    let mut run = waiting_question_task_with_id(
+        &root,
+        None,
+        "checkpoint",
+        "plan",
+        "Approve?",
+        UserQuestionPresentation::PlanApproval {
+            plan_step: "plan".into(),
+        },
+        OffsetDateTime::now_utc(),
+    );
+    let mut steps = workflow_render_test_graph().steps().to_vec();
+    steps[0] = plan_approval_test_graph().steps()[0].clone();
+    steps[1].harness_role = Some(HarnessRole::WorkflowImplement);
+    steps[2].harness_role = Some(HarnessRole::WorkflowReview);
+    let mut refactor = steps[1].clone();
+    refactor.id = "refactor".into();
+    refactor.harness_role = Some(HarnessRole::Refactor);
+    refactor.required_artifacts.push("implement".into());
+    steps.push(refactor);
+    run.metadata
+        .set_test_graph(WorkflowGraph::new(steps).unwrap());
+    run.metadata.serial = true;
+    run.metadata.runtime_options = Some(TaskOptions::serial());
+    let plan = &mut run.metadata.step_executions[0];
+    plan.difficulty = Some(classification(Difficulty::High));
+    for step in ["implement", "review"] {
+        let mut s = recorded_request().selection;
+        s.step = step.into();
+        if step == "review" {
+            s.harness = HarnessKind::Antigravity;
+            s.model = None;
+            s.effort = None;
+        }
+        plan.forecast.push(s);
+    }
+    let catalog = serde_json::from_value(json!({"harnesses":{"codex":{"models":[
+        {"value":"explicit-default","efforts":["low","high"],"default_effort":"high"},
+        {"value":"no-default","efforts":["low","medium"]},
+        {"value":"gpt-6.3-astra","efforts":["medium","high"]}
+    ]}}}))
+    .unwrap();
+    crate::harness_catalog::save_tui_model_catalog(&root, &catalog).unwrap();
+    fs::write(step_artifact_path(&run, "plan"), numbered_plan_lines(100)).unwrap();
+    write_json(task_metadata_path(&run.task_dir), &run.metadata).unwrap();
+    let (mut app, tx, logs) = test_app_with_channels(root);
+    app.selected_task_card = Some(TaskCardSelection::Recent(run.metadata.id));
+    app.recent_tasks = vec![run];
+    project_fixture_tasks(&mut app);
+    let key = |app: &mut TuiApp, code| {
+        app.handle_key(KeyEvent::new(code, KeyModifiers::NONE), &tx, &logs)
+            .unwrap()
+    };
+    let _guard = crate::tui::guarded_fs::forbid_io();
+    for mode in ["Auto", "Force", "Skip", "Auto"] {
+        let frame = render_to_text(&mut app, 130, 46);
+        assert!(frame.contains(&format!("Refactor [{mode}]")), "{frame}");
+        key(&mut app, KeyCode::Char('f'));
+    }
+}

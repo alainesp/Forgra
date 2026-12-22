@@ -118,6 +118,7 @@ pub(crate) fn is_user_abort_error(error: &str) -> bool {
 pub(crate) mod blocked_worktree;
 mod difficulty;
 pub(crate) mod fix;
+mod refactor;
 
 pub(crate) struct InteractivePlan {
     pub plan: String,
@@ -321,6 +322,9 @@ impl RetryCounter {
 }
 
 fn retry_available(metadata: &TaskMetadata, step: &Step, counter: RetryCounter) -> Result<bool> {
+    if step.harness_role == Some(HarnessRole::Refactor) {
+        return Ok(false);
+    }
     let step_meta = metadata.step(&step.id).ok_or_else(|| {
         anyhow!(
             "task metadata does not contain step '{}' for retry state",
@@ -778,10 +782,15 @@ pub(crate) fn execution_forecast(
         ) => return vec![],
         Some(result) => meta.routing_tier(result),
     };
-    ["implement", "review"]
+    ["implement", "refactor", "review"]
         .into_iter()
+        .filter(|id| *id != "refactor" || opts.refactor_enabled(rating))
         .filter_map(|id| {
-            let step = graph.step(id)?;
+            let step = if id == "refactor" {
+                meta.graph.as_ref()?.step(id)?
+            } else {
+                graph.step(id)?
+            };
             if crate::task_options::builtin_review_step_disabled(
                 &meta.workflow_id,
                 &step.id,
@@ -1041,6 +1050,7 @@ impl GraphExecutionSettings {
     ) -> Result<TaskOptions> {
         options.max_auto_reworks = self.harness_config.review.max_auto_reworks;
         options.review_minimum = self.harness_config.review.minimum_impact;
+        options.refactor_minimum = self.harness_config.refactor.minimum_difficulty;
         options.review_rework_effort = self.harness_config.review.rework_effort.unwrap_or_default();
         // Preserve the request before provider-specific gates downgrade the default profile.
         let opencode_ask = metadata.workflow_id == crate::workflows::ASK_WORKFLOW_ID
@@ -1174,7 +1184,10 @@ fn validate_image_profiles(
                 || task.is_some_and(|metadata| {
                     crate::task_options::disabled_builtin_review(metadata, &step.id)
                 }));
-        if disabled_review {
+        if disabled_review
+            || (step.harness_role == Some(HarnessRole::Refactor)
+                && task.is_none_or(|m| m.step("refactor").is_none()))
+        {
             continue;
         }
         for (role, profile) in possible_step_profiles(task, step, options, config, catalog) {
@@ -2498,6 +2511,7 @@ impl TaskRunner {
         metadata.steps = graph
             .steps()
             .iter()
+            .filter(|s| s.harness_role != Some(HarnessRole::Refactor))
             .map(StepTaskMetadata::pending)
             .collect();
         metadata.graph = Some(graph.clone());
@@ -2586,6 +2600,7 @@ impl TaskRunner {
         metadata.steps = graph
             .steps()
             .iter()
+            .filter(|s| s.harness_role != Some(HarnessRole::Refactor))
             .map(StepTaskMetadata::pending)
             .collect();
         metadata.graph = Some(graph.clone());
@@ -2791,6 +2806,7 @@ impl TaskRunner {
         metadata.steps = graph
             .steps()
             .iter()
+            .filter(|s| s.harness_role != Some(HarnessRole::Refactor))
             .map(StepTaskMetadata::pending)
             .collect();
         metadata.graph = Some(graph.clone());
@@ -2934,6 +2950,7 @@ impl TaskRunner {
         metadata.steps = graph
             .steps()
             .iter()
+            .filter(|s| s.harness_role != Some(HarnessRole::Refactor))
             .map(StepTaskMetadata::pending)
             .collect();
         metadata.step_executions.clear();
@@ -3314,6 +3331,10 @@ impl TaskRunner {
         let saved = execution_store.read_metadata()?;
         let saved_action = saved.action_id(step_id)?;
         require_saved_step(&saved, &saved_action)?;
+        anyhow::ensure!(
+            saved_action != "refactor" || saved.latest_step_execution("tests").is_none(),
+            "Cannot retry Refactor after Tests started"
+        );
         if saved.no_change().is_some()
             && matches!(saved_action.as_str(), "tests" | "review" | "git")
         {
@@ -3328,7 +3349,7 @@ impl TaskRunner {
         let action = metadata.action_id(step_id)?;
         let step_id = action.as_str();
         let settings = load_graph_execution_settings(&repo.root, base)?;
-        let run_options = restore_task_options(&metadata);
+        let mut run_options = restore_task_options(&metadata);
         if !metadata.depends_on.is_empty() {
             metadata =
                 wait_for_run_dependencies(base, &store, metadata, TaskStatus::Queued, &control)
@@ -3377,12 +3398,22 @@ impl TaskRunner {
                     }
                     let reset = metadata.no_change().is_some();
                     metadata.step_mut(step_id)?.reset_for_retry();
-                    if metadata.workflow_id == "plan_implement_review"
-                        && step_id == metadata.active_implementation()
-                    {
-                        metadata.step_mut(step_id)?.retry_state.next_retry =
-                            Some(crate::artifacts::RetryCause::Manual);
-                        if reset {
+                    if metadata.workflow_id == "plan_implement_review" {
+                        if step_id == "plan" && metadata.latest_step_execution("refactor").is_none()
+                        {
+                            // Eligibility and the approval override belong to the replaced Plan.
+                            metadata
+                                .steps
+                                .retain(|s| s.id != "refactor" || s.status != StepStatus::Pending);
+                            run_options.refactor_override = None;
+                            metadata.runtime_options = Some(run_options.clone());
+                        }
+                        let implement = step_id == metadata.active_implementation();
+                        if implement {
+                            metadata.step_mut(step_id)?.retry_state.next_retry =
+                                Some(crate::artifacts::RetryCause::Manual);
+                        }
+                        if reset && (implement || step_id == "refactor") {
                             reset_descendant_steps_after_checkpoint(
                                 &store,
                                 &mut metadata,
@@ -3490,13 +3521,17 @@ impl TaskRunner {
     ) -> Pin<Box<dyn Future<Output = Result<TaskMetadata>> + Send + '_>> {
         Box::pin(async move {
             let mut graph = graph;
+            if metadata.workflow_id == "plan_implement_review" {
+                materialize_refactor(&store, &mut metadata, &options)?;
+                graph = metadata.runtime_graph().context("missing graph")?;
+            }
             graph.bind_implementation(metadata.active_implementation());
             let mut order = graph.topological_order();
             if metadata.no_change().is_some_and(|m| m.awaiting_approval)
                 && options.retry_step.is_none()
             {
                 let step = graph
-                    .step(metadata.active_implementation())
+                    .step(metadata.no_change_owner())
                     .context("missing implementation")?;
                 let saved = metadata
                     .step(&step.id)
@@ -3507,7 +3542,8 @@ impl TaskRunner {
                 }
                 // Only the gap between artifact publication and the first question
                 // is undecided. A dismissed or pending checkpoint stays manual.
-                if saved.status == StepStatus::Completed
+                if step.id != "refactor"
+                    && saved.status == StepStatus::Completed
                     && saved.pending_question.is_none()
                     && control
                         .decision(&metadata.workflow_id, step, &options.run_options)
@@ -3622,6 +3658,16 @@ impl TaskRunner {
                     .step(&step_id)
                     .ok_or_else(|| anyhow!("missing step '{step_id}'"))?;
 
+                if step.harness_role == Some(HarnessRole::Refactor)
+                    && metadata
+                        .step(metadata.active_implementation())
+                        .is_some_and(|s| s.status == StepStatus::Skipped)
+                {
+                    metadata.update_step(&step_id, StepTaskMetadata::mark_skipped)?;
+                    store.write_runtime_metadata_preserving_user_fields(&mut metadata)?;
+                    step_index += 1;
+                    continue;
+                }
                 if is_git_tool_step(&graph, &step_id) && metadata.parent_subtask.is_none() {
                     crate::checkout_gate::register(&store.storage_base()?, &metadata)?;
                 }
@@ -3748,6 +3794,12 @@ impl TaskRunner {
                 match disposition {
                     StepDisposition::Continue => {
                         restore_after_strict_read_only = restore_after_this_step;
+                        if step.id == "plan"
+                            && materialize_refactor(&store, &mut metadata, &options)?
+                        {
+                            graph = metadata.runtime_graph().context("missing graph")?;
+                            order = graph.topological_order();
+                        }
                         step_index += 1;
                     }
                     StepDisposition::WaitingForUser => {
@@ -4034,6 +4086,9 @@ impl TaskRunner {
         let preserve_refresh_edits = task_has_mutating_progress(store, metadata, graph)?;
         let apply_parent_patch_after_refresh =
             subtask_parent_patch_applies_after_refresh(metadata, preserve_refresh_edits);
+        if step.harness_role == Some(HarnessRole::Refactor) {
+            refactor::prepare(store, metadata, run_worktree)?;
+        }
         let implementation = step.harness_role == Some(HarnessRole::WorkflowImplement);
         let restored = ImplementationRetryInput::resume(store, metadata, step)?;
         let mut retry_input = match restored {
@@ -4080,7 +4135,9 @@ impl TaskRunner {
         // Fix restored and checked the exact saved index and HEAD before dispatch.
         let mut preflight_before_attempt =
             implement_preflight_runs && !continuing_acp && !options.fix_only;
-        let mut lifecycle_refresh_before_step = !implement_preflight_runs && !continuing_acp;
+        let mut lifecycle_refresh_before_step = workflow_lifecycle_refresh_applies(step)
+            && delivery_rework.is_none()
+            && !continuing_acp;
         let mut effort_recovery = None;
         let mut step_started = false;
         let acp_plan = harness.is_acp()
@@ -4418,9 +4475,9 @@ impl TaskRunner {
             // leave its work in the diff against that exact checkout.
             let implementation_head = (metadata.workflow_id
                 == crate::workflows::PLAN_IMPLEMENT_REVIEW_WORKFLOW_ID
-                && step.id == metadata.active_implementation())
-            .then(|| GitRepo::head_sha_at(run_worktree))
-            .transpose()?;
+                && (step.id == metadata.active_implementation() || step.id == "refactor"))
+                .then(|| GitRepo::head_sha_at(run_worktree))
+                .transpose()?;
             let response = self
                 .execute_harness_request_with_events(
                     request,
@@ -4642,9 +4699,16 @@ impl TaskRunner {
                         .await;
                 }
                 Ok((output, no_change)) => {
-                    let decision =
+                    let mut decision =
                         control.decision(&metadata.workflow_id, step, &options.run_options);
-                    if let Some(marker) = no_change {
+                    if step.id == "refactor" && no_change.is_some() {
+                        decision.automation = StepAutomationMode::Manual;
+                    }
+                    if step.id == "refactor" && decision.automation == StepAutomationMode::Manual {
+                        // Publish completion and the pending decision together, as for Plan.
+                        write_completed_artifact(store, metadata, step, &output)?;
+                        metadata.step_mut(&step.id)?.retry_state.no_change = no_change;
+                    } else if let Some(marker) = no_change {
                         // Failed artifact writes can retry this step. Publish the
                         // marker and any skips together only after the write succeeds.
                         write_completed_artifact(store, metadata, step, &output)?;
@@ -7081,6 +7145,9 @@ fn finish_no_change(metadata: &mut TaskMetadata, id: &str) -> Result<()> {
         .as_mut()
         .context("missing no-change result")?
         .awaiting_approval = false;
+    if id != "refactor" && metadata.step("refactor").is_some() {
+        metadata.update_step("refactor", StepTaskMetadata::mark_skipped)?;
+    }
     for downstream in ["tests", "review", "git"] {
         metadata.update_step(downstream, StepTaskMetadata::mark_skipped)?;
     }
@@ -7311,6 +7378,10 @@ fn handle_blocked_step_disposition(
     if matches!(step.kind, StepKind::AskUser { .. }) {
         return Ok(StepDisposition::Blocked(message));
     }
+    if step.harness_role == Some(HarnessRole::Refactor) {
+        refactor::freeze_failure(store, metadata)?;
+        return queue_failure_checkpoint(store, metadata, step, &message);
+    }
     if step_has_successful_artifact(store, metadata, step) {
         return handle_artifact_backed_failed_step(step, store, metadata, automation, message);
     }
@@ -7362,6 +7433,14 @@ fn handle_failed_executable_step(
 ) -> Result<StepDisposition> {
     if conflict_scope::active(metadata, &step.id) {
         return Ok(StepDisposition::BlockedImmediate(message));
+    }
+    if step.harness_role == Some(HarnessRole::Refactor) {
+        if let Err(error) = refactor::freeze_failure(store, metadata) {
+            return Ok(StepDisposition::BlockedImmediate(format!(
+                "{message}. Refactor recovery capture failed: {error:#}"
+            )));
+        }
+        return queue_failure_checkpoint(store, metadata, step, &message);
     }
     if matches!(step.kind, StepKind::AskUser { .. })
         || step_has_successful_artifact(store, metadata, step)
@@ -7444,10 +7523,14 @@ fn queue_failure_checkpoint(
     step: &Step,
     error: &str,
 ) -> Result<StepDisposition> {
-    let question = format!(
-        "Step '{}' failed. Continue to skip this step, retry it, or stop the workflow.",
-        step.id
-    );
+    let question = if step.harness_role == Some(HarnessRole::Refactor) {
+        "Refactor failed. Continue restores the accepted implementation. Retry or Stop to keep the current edits.".to_owned()
+    } else {
+        format!(
+            "Step '{}' failed. Continue to skip this step, retry it, or stop the workflow.",
+            step.id
+        )
+    };
     let queued = QueuedUserQuestion {
         explain: None,
         task_id: metadata.id,
@@ -9185,7 +9268,60 @@ fn dependency_stopped_without_step_progress(metadata: &TaskMetadata) -> bool {
             .all(|step| matches!(step.status, StepStatus::Pending | StepStatus::Skipped))
 }
 
+fn materialize_refactor(
+    store: &ArtifactStore,
+    meta: &mut TaskMetadata,
+    options: &GraphExecutionOptions,
+) -> Result<bool> {
+    let changed = resolve_refactor(meta)?;
+    if changed {
+        reconcile_pinned_skill_sources(
+            Some(&meta.target.clone()),
+            &meta.runtime_graph().context("missing graph")?,
+            &options.run_options,
+            &options.harness_config,
+            &options.model_catalog,
+            meta,
+            None,
+        )?;
+        store.write_runtime_metadata_preserving_user_fields(meta)?;
+    }
+    Ok(changed)
+}
+
+fn resolve_refactor(meta: &mut TaskMetadata) -> Result<bool> {
+    if meta.workflow_id != "plan_implement_review"
+        || meta.step("refactor").is_some()
+        || meta.latest_step_execution("tests").is_some()
+        || meta
+            .step("plan")
+            .is_none_or(|s| s.status != StepStatus::Completed)
+    {
+        return Ok(false);
+    }
+    let Some(step) = meta.graph.as_ref().and_then(|g| g.step("refactor")) else {
+        return Ok(false);
+    };
+    let opts = meta.runtime_options.as_ref().context("missing options")?;
+    if !opts.refactor_enabled(difficulty::current(meta)) {
+        return Ok(false);
+    }
+    let index = meta
+        .steps
+        .iter()
+        .position(|s| s.id == "tests")
+        .context("missing Tests")?;
+    meta.steps.insert(index, StepTaskMetadata::pending(step));
+    Ok(true)
+}
+
 fn should_run_step(metadata: &TaskMetadata, step_id: &str, retry_step: Option<&str>) -> bool {
+    if step_id == "refactor"
+        && metadata.workflow_id == "plan_implement_review"
+        && metadata.step(step_id).is_none()
+    {
+        return false;
+    }
     match retry_step {
         Some(retry_id) => {
             step_id == retry_id
@@ -11183,6 +11319,26 @@ pub(crate) fn accept_checkpoint(
     accept_with_models(base, task_id, step_id, source, None)
 }
 
+fn checkpoint_worktree(
+    base: &Utf8Path,
+    store: &ArtifactStore,
+    metadata: &mut TaskMetadata,
+) -> Result<Utf8PathBuf> {
+    let repo = prepare_target(&metadata.target)?;
+    if metadata.worktree_recovery.is_some() {
+        let settings = load_graph_execution_settings(&repo.root, base)?;
+        let status = metadata.status;
+        let path = blocked_worktree::acquire(store, metadata, &repo, &settings.worktrees)?;
+        store.set_task_status(metadata, status)?;
+        Ok(path)
+    } else {
+        let path = single_retained_worktree(metadata)
+            .context("Missing worktree. Retry Implement or Stop.")?;
+        retained_worktree_owner(metadata, &repo, &path)?;
+        Ok(path)
+    }
+}
+
 pub(crate) fn accept_with_models(
     base: &Utf8Path,
     task_id: Uuid,
@@ -11201,7 +11357,6 @@ pub(crate) fn accept_with_models(
             matches!(approval, WaitingCheckpointStep::Plan { .. }) && step_id == "plan",
             "Expected Plan approval"
         );
-        changes.apply(base, &store, &mut metadata, &graph)?;
         // The validated Markdown already belongs to this execution. Do not
         // rewrite the artifact or publish a pointer before the metadata commit.
         let artifact = metadata
@@ -11209,6 +11364,7 @@ pub(crate) fn accept_with_models(
             .and_then(|s| s.artifact.clone())
             .context("Missing Plan artifact")?;
         metadata.step_mut(step_id)?.mark_completed(artifact);
+        changes.apply(base, &store, &mut metadata, &graph)?;
         update_completed_step_task_title(
             &mut metadata,
             graph.step(step_id).context("Missing Plan step")?,
@@ -11219,20 +11375,7 @@ pub(crate) fn accept_with_models(
     }
     let no_change = metadata.pending_no_change_approval(step_id).is_some();
     if no_change {
-        let repo = prepare_target(&metadata.target)?;
-        let status = metadata.status;
-        let path = if metadata.worktree_recovery.is_some() {
-            let settings = load_graph_execution_settings(&repo.root, base)?;
-            let path =
-                blocked_worktree::acquire(&store, &mut metadata, &repo, &settings.worktrees)?;
-            store.set_task_status(&mut metadata, status)?;
-            path
-        } else {
-            let path = single_retained_worktree(&metadata)
-                .context("Missing worktree. Retry Implement or Stop.")?;
-            retained_worktree_owner(&metadata, &repo, &path)?;
-            path
-        };
+        let path = checkpoint_worktree(base, &store, &mut metadata)?;
         verify_no_change(&metadata, &path)?;
         finish_no_change(&mut metadata, step_id)?;
     }
@@ -11253,6 +11396,9 @@ pub(crate) fn accept_with_models(
             complete_existing_step_artifact(&store, &mut metadata, &step)?;
         }
         WaitingCheckpointStep::Failure { step } => {
+            if step.id == "refactor" {
+                refactor::restore(base, &store, &mut metadata)?;
+            }
             metadata.update_step(&step.id, StepTaskMetadata::mark_skipped)?;
         }
         WaitingCheckpointStep::ConflictScopeApproval { step } => {
@@ -11265,7 +11411,20 @@ pub(crate) fn accept_with_models(
         WaitingCheckpointStep::GitConflictRecovery { .. } => {}
     }
     // A no-change approval clears the question and skips descendants in one durable write.
-    if no_change {
+    if step_id == "plan" && resolve_refactor(&mut metadata)? {
+        let settings =
+            load_graph_execution_settings(&review_effort::config_root(&metadata)?, base)?;
+        reconcile_pinned_skill_sources(
+            Some(&metadata.target.clone()),
+            &metadata.runtime_graph().context("missing graph")?,
+            &restore_task_options(&metadata),
+            &settings.harness_config,
+            &settings.model_catalog,
+            &mut metadata,
+            None,
+        )?;
+    }
+    if no_change || step_id == "plan" || step_id == "refactor" {
         store.publish_checkpoint_approval(&mut metadata, step_id)?;
     } else {
         store.remove_question(step_id)?;
@@ -11575,7 +11734,14 @@ pub(crate) fn reject_checkpoint(
             store.remove_question(&step.id)?;
         }
         WaitingCheckpointStep::Generic { step } => {
-            retry_generic_checkpoint(&store, &mut metadata, &step.id, feedback)?;
+            if step.id == "refactor" && metadata.pending_no_change_approval("refactor").is_some() {
+                refactor::restore(base, &store, &mut metadata)?;
+                metadata.step_mut("refactor")?.retry_state.no_change = None;
+                metadata.update_step("refactor", StepTaskMetadata::mark_skipped)?;
+                store.publish_checkpoint_approval(&mut metadata, "refactor")?;
+            } else {
+                retry_generic_checkpoint(&store, &mut metadata, &step.id, feedback)?;
+            }
         }
         WaitingCheckpointStep::ConflictScopeApproval { step } => {
             conflict_scope::decide(&store, &mut metadata, &step, Some(feedback))?;
@@ -12424,7 +12590,8 @@ fn workflow_plan_preflight_applies(step: &Step) -> bool {
 }
 
 fn workflow_lifecycle_refresh_applies(step: &Step) -> bool {
-    !workflow_implement_preflight_applies(step)
+    step.harness_role != Some(HarnessRole::Refactor)
+        && !workflow_implement_preflight_applies(step)
         && !matches!(
             step.kind,
             StepKind::Tool {
@@ -12877,8 +13044,10 @@ fn catalog_step_prompt(
         }
     }
     values.insert("required_artifacts", required_artifacts.clone());
-    if id == "workflow.plan_implement_review.implement"
-        && include_scheduled_tests
+    if matches!(
+        id,
+        "workflow.plan_implement_review.implement" | "workflow.plan_implement_review.refactor"
+    ) && include_scheduled_tests
         && let Some(commands) = scheduled_tests(graph, &metadata)
     {
         values.insert(
@@ -13583,11 +13752,34 @@ fn enrich_mutating_output(
 ) -> Result<Option<crate::artifacts::NoChange>> {
     let patch = GitRepo::diff_binary(cwd)?;
     let changed_files = GitRepo::changed_files(cwd)?;
+    if step.harness_role == Some(HarnessRole::Refactor) {
+        let delta = refactor::capture(store, metadata, cwd, &patch)?;
+        let files = GitRepo::patch_touched_paths_from_text(&delta)
+            .into_iter()
+            .collect();
+        let path = store.write_step_and_final_patch(&step.id, &delta, &patch)?;
+        metadata.step_mut(&step.id)?.patch = path.clone();
+        insert_patch_output_fields(value, files, path.as_deref());
+        insert_implementation_file_line_stats(value, None)?;
+        validate_json(value, &step.output_schema)?;
+        if patch.trim().is_empty() {
+            return Ok(Some(crate::artifacts::NoChange {
+                sequence: metadata
+                    .latest_step_execution(&step.id)
+                    .context("missing Refactor execution")?
+                    .sequence,
+                head: implementation_head.context("unverified head")?,
+                awaiting_approval: true,
+            }));
+        }
+        return Ok(None);
+    }
     if patch.trim().is_empty() {
         let verified_head = implementation_head.filter(|_| {
             is_implementation_result_step(step)
                 && changed_files.is_empty()
-                && value["changed_files"].as_array().is_some_and(Vec::is_empty)
+                && (step.id == "refactor"
+                    || value["changed_files"].as_array().is_some_and(Vec::is_empty))
         });
         if verified_head.is_some() || step.allow_no_changes {
             insert_patch_output_fields(value, changed_files, None);

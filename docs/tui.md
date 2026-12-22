@@ -760,7 +760,7 @@ Use **Left** and **Right** to jump between attempts. Navigation stops at either 
 
 Plan approvals and rework checkpoints open with **Why this rating?** above the plan, including when you resume a stopped checkpoint. A revised plan starts expanded. Completed Plan previews on Dashboard and Archived Tasks start collapsed. The plan has focus first. The accent border marks the focused dialog.
 
-Click the difficulty label or press **D** to expand or collapse the explanation. The label moves between the two title bars and shortens on narrow screens. While editing feedback, use **Alt+D** so you can type either case of **d**. Toggling keeps your text and cursor position. A failed assessment shows **Difficulty unavailable** and the saved warning. Without an assessment or warning there is no toggle. When classification is intentionally omitted, both the difficulty badge and rating toggle are hidden; the saved Implement and Review forecast remains available in Artifacts with Manual and Disabled labels.
+Click the difficulty label or press **D** to expand or collapse the explanation. The label moves between the two title bars and shortens on narrow screens. While editing feedback, use **Alt+D** so you can type either case of **d**. Toggling keeps your text and cursor position. A failed assessment shows **Difficulty unavailable** and the saved warning. When classification is intentionally omitted, new Plans still offer Refactor controls. Older Plans hide the difficulty badge and rating toggle. The saved Implement and Review forecast remains available in Artifacts with Manual and Disabled labels.
 
 The upper dialog uses up to 40% of the combined height. When available, **Original forecast** lists each step’s saved provider, model, effort and profile. A disabled Review shows `Review — Disabled` without a provider, model, effort or reservation. Narrow tables stack the five fields for each step. Copying preserves the Markdown table in either layout.
 
@@ -1016,11 +1016,11 @@ Onboarding preserves customized Explain settings. If Explain follows Ask, it pic
 
 ### Model presets
 
-Click **Quality** or **Balance**, or use the arrows. **Space** restores Quality. Changing the primary keeps the preset. The read-only preview below the presets updates immediately for all twelve roles. Scroll down to see the difficulty table.
+Click **Quality** or **Balance**, or use the arrows. **Space** restores Quality. Changing the primary keeps the preset. The read-only preview below the presets updates immediately for all thirteen roles. Scroll down to see the difficulty table.
 
 **Quality** starts selected. It prioritizes correctness and scales reasoning with difficulty. **Balance** reduces quota use, cost and latency by reserving the strongest models for planning, conflicts and xHigh work. Automation and approvals are independent of this choice.
 
-Full **Apply** replaces manual models and efforts for all twelve roles, including Codex, and separates shared profiles. The selected automation policy applies to each. Customized Explain stays unchanged and inherited Explain follows Ask. Existing projects keep their settings until Apply. Skip preserves the last applied choice. Forgra stores it in `.forgra/tui.json` as `onboarding.model_preset` (`quality` or `balance`). Missing values use Quality, including on version 1 projects. Global defaults carry the resulting role profiles while the preset stays local.
+Full **Apply** replaces manual models and efforts for all thirteen roles, including Codex, and separates shared profiles. The selected automation policy applies to each. Customized Explain stays unchanged and inherited Explain follows Ask. Existing projects keep their settings until Apply. Skip preserves the last applied choice. Forgra stores it in `.forgra/tui.json` as `onboarding.model_preset` (`quality` or `balance`). Missing values use Quality, including on version 1 projects. Global defaults carry the resulting role profiles while the preset stays local.
 
 Forgra saves the selections even with an empty or stale catalog. Availability checks still apply at launch. If a selection is unavailable, check the harness catalog and adjust the role in Settings. The wizard never substitutes another model or effort.
 
@@ -1115,3 +1115,9 @@ In new and resumed Codex chats, Plan, Review, Ask and workflow transcripts, info
 Interactive chats, Ask continuations and workflow previews show a separate **Model** and **You** exchange for each structured question or form field. A colored left edge runs through the exchange. ASCII mode uses `|`. The answer has the same background as your messages. Labels move above the text when fewer than 24 columns remain beside them.
 
 While a question is open, the transcript shows *Waiting for your answer*. After submission the pair appears at the answer's position, so intervening tool activity stays in order. A finished or interrupted chat can show *No answer recorded*. Select and copy an exchange to get the speaker names and original lines without the border, wrapping or waiting cue. Sensitive answers appear as `[REDACTED]`.
+
+## Refactor controls
+
+The General tab in Settings provides a separate writable Refactor profile. Its defaults match Implement xHigh. Configure Minimum refactor difficulty in Settings or onboarding and save it in portable defaults. The workflow automation control defaults to Auto.
+
+At Plan approval open the rating with D. F cycles Auto, Force and Skip unless the saved threshold is Disabled. When Refactor will run, edit its provider, model and effort in the forecast. Approval saves those choices with the Plan.

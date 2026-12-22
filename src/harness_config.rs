@@ -26,7 +26,7 @@ const CODEX_WORKFLOW_DEEP_REASONING_EFFORT: &str = "xhigh";
 pub const DEFAULT_OPENCODE_MODEL: &str = "opencode-go/deepseek-v4.1-flash";
 pub const DEFAULT_QUEUE_TEST_TIMEOUT_SECONDS: u64 = 60 * 30;
 
-pub const HARNESS_ROLE_INFOS: [HarnessRoleInfo; 13] = [
+pub const HARNESS_ROLE_INFOS: [HarnessRoleInfo; 14] = [
     HarnessRoleInfo {
         role: HarnessRole::Git,
         id: "git",
@@ -50,6 +50,11 @@ pub const HARNESS_ROLE_INFOS: [HarnessRoleInfo; 13] = [
     HarnessRoleInfo {
         role: HarnessRole::WorkflowPlan,
         id: "plan",
+        default_harness: DEFAULT_ROLE_HARNESS,
+    },
+    HarnessRoleInfo {
+        role: HarnessRole::Refactor,
+        id: "refactor",
         default_harness: DEFAULT_ROLE_HARNESS,
     },
     HarnessRoleInfo {
@@ -106,6 +111,7 @@ pub struct ForgraConfig {
     pub automation: AutomationConfig,
     pub project_environment: ProjectEnvironmentConfig,
     pub worktrees: WorktreeConfig,
+    pub refactor: RefactorConfig,
     pub review: ReviewConfig,
 }
 
@@ -330,6 +336,8 @@ struct RawForgraConfig {
     #[serde(default)]
     worktrees: WorktreeConfig,
     #[serde(default)]
+    refactor: RefactorConfig,
+    #[serde(default)]
     review: ReviewConfig,
 }
 
@@ -451,6 +459,7 @@ pub fn parse_forgra_config(text: &str) -> Result<ForgraConfig> {
         project_environment: raw.project_environment,
         worktrees: raw.worktrees,
         review: raw.review,
+        refactor: raw.refactor,
     })
 }
 
@@ -657,6 +666,60 @@ pub(crate) fn update_review_effort(base: &Utf8Path, effort: ReviewReworkEffort) 
     root["review"]["rework_effort"] = serde_json::json!(effort);
     write_config_root(&path, &root)
 }
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum RefactorMinimum {
+    Low,
+    Medium,
+    #[default]
+    High,
+    XHigh,
+    Disabled,
+}
+
+impl RefactorMinimum {
+    pub fn cycle(self, delta: isize) -> Self {
+        let values = [
+            Self::Low,
+            Self::Medium,
+            Self::High,
+            Self::XHigh,
+            Self::Disabled,
+        ];
+        values[(self as isize + delta).rem_euclid(5) as usize]
+    }
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Low => "Low",
+            Self::Medium => "Medium",
+            Self::High => "High",
+            Self::XHigh => "xHigh",
+            Self::Disabled => "Disabled",
+        }
+    }
+    pub fn allows(self, tier: crate::artifacts::Difficulty) -> bool {
+        use crate::artifacts::Difficulty::*;
+        match self {
+            Self::Low => true,
+            Self::Medium => tier != Low,
+            Self::High => matches!(tier, High | XHigh),
+            Self::XHigh => tier == XHigh,
+            Self::Disabled => false,
+        }
+    }
+}
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct RefactorConfig {
+    pub minimum_difficulty: RefactorMinimum,
+}
+
+pub(crate) fn update_refactor_minimum(base: &Utf8Path, minimum: RefactorMinimum) -> Result<()> {
+    let path = config_path(base);
+    let (mut root, _) = read_mutable_config_root(&path)?;
+    root["refactor"]["minimum_difficulty"] = serde_json::json!(minimum);
+    write_config_root(&path, &root)
+}
 pub(crate) fn update_review_minimum(
     base: &Utf8Path,
     minimum: crate::workflows::types::ReviewMinimum,
@@ -853,7 +916,8 @@ fn opencode_manual_effort(role: HarnessRole) -> Option<&'static str> {
         | HarnessRole::WorkflowAsk
         | HarnessRole::Explain
         | HarnessRole::WorkflowPlan => Some("max"),
-        HarnessRole::ImplementXHigh
+        HarnessRole::Refactor
+        | HarnessRole::ImplementXHigh
         | HarnessRole::ReviewXHigh
         | HarnessRole::ImplementHigh
         | HarnessRole::ReviewHigh => Some("max"),
@@ -888,7 +952,7 @@ pub(crate) fn onboarding_selection(
     // Columns are Codex, Antigravity and OpenCode Go.
     let choices = match (preset, role) {
         (Quality, Git) => [(SOL, "medium"), (HELIUM, "Medium"), (FLASH, "low")],
-        (Quality, ConflictResolution | WorkflowPlan | ImplementXHigh | ReviewXHigh) => {
+        (Quality, ConflictResolution | WorkflowPlan | Refactor | ImplementXHigh | ReviewXHigh) => {
             [(ASTRA, "xhigh"), (NEON, "XHigh"), (KIMI, "max")]
         }
         (Quality, WorkflowAsk) => [(ASTRA, "high"), (NEON, "High"), (FLASH, "max")],
@@ -903,7 +967,7 @@ pub(crate) fn onboarding_selection(
         (Balance, Git | ImplementLow | ReviewLow) => {
             [(SOL, "low"), (HELIUM, "Low"), (FLASH, "low")]
         }
-        (Balance, ConflictResolution | WorkflowPlan | ImplementXHigh | ReviewXHigh) => {
+        (Balance, ConflictResolution | WorkflowPlan | Refactor | ImplementXHigh | ReviewXHigh) => {
             [(ASTRA, "high"), (NEON, "High"), (KIMI, "high")]
         }
         (Balance, ImplementHigh | ReviewHigh) => [(SOL, "high"), (HELIUM, "High"), (FLASH, "max")],
@@ -1908,6 +1972,33 @@ mod tests {
     }
 
     #[test]
+    fn refactor_defaults_and_thresholds() {
+        use crate::artifacts::Difficulty;
+        use RefactorMinimum::*;
+        for (threshold, eligible) in [(Low, 4), (Medium, 3), (High, 2), (XHigh, 1), (Disabled, 0)] {
+            for (index, tier) in Difficulty::DESCENDING.into_iter().enumerate() {
+                assert_eq!(threshold.allows(tier), index < eligible);
+            }
+        }
+        for &provider in HarnessKind::REAL_HARNESSES {
+            for preset in [ModelPreset::Quality, ModelPreset::Balance] {
+                assert_eq!(
+                    onboarding_selection(provider, preset, HarnessRole::Refactor),
+                    onboarding_selection(provider, preset, HarnessRole::ImplementXHigh)
+                );
+            }
+        }
+        let (_temp, root) = temp_utf8_dir();
+        update_refactor_minimum(&root, XHigh).unwrap();
+        assert_eq!(
+            load_validated_forgra_config(&root)
+                .unwrap()
+                .refactor
+                .minimum_difficulty,
+            XHigh
+        );
+    }
+    #[test]
     fn onboarding_presets_save_all_twelve_roles() {
         use HarnessRole::*;
         use ModelPreset::*;
@@ -2557,6 +2648,7 @@ mod tests {
                 "ask",
                 "explain",
                 "plan",
+                "refactor",
                 "implement_xhigh",
                 "implement_high",
                 "implement_medium",

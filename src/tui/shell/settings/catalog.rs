@@ -44,6 +44,10 @@ pub(super) const PREFERENCES: &[PreferenceRow] = &[
     PreferenceRow::Control("Max active tasks", SettingsAction::MaxActiveTasks),
     PreferenceRow::Control("Dashboard task age", SettingsAction::DashboardTaskAge),
     PreferenceRow::Heading("Review"),
+    PreferenceRow::Control(
+        "Minimum refactor difficulty",
+        SettingsAction::MinimumRefactorDifficulty,
+    ),
     PreferenceRow::Control("Minimum review impact", SettingsAction::MinimumReviewImpact),
     PreferenceRow::Control("Review rework effort", SettingsAction::ReviewEffort),
     PreferenceRow::Control("Auto review reworks", SettingsAction::AutoReviewReworks),

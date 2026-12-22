@@ -585,15 +585,25 @@ pub fn configuration_id(id: &str) -> &str {
 }
 
 impl TaskMetadata {
+    pub(crate) fn no_change_owner(&self) -> &str {
+        if self
+            .step("refactor")
+            .is_some_and(|s| s.retry_state.no_change.is_some())
+        {
+            "refactor"
+        } else {
+            self.active_implementation()
+        }
+    }
     pub fn no_change(&self) -> Option<&NoChange> {
-        let id = self.active_implementation();
+        let id = self.no_change_owner();
         let marker = self.step(id)?.retry_state.no_change.as_ref()?;
         (self.latest_step_execution(id)?.sequence == marker.sequence).then_some(marker)
     }
 
     pub(crate) fn pending_no_change_approval(&self, step_id: &str) -> Option<&NoChange> {
         self.no_change()
-            .filter(|marker| marker.awaiting_approval && step_id == self.active_implementation())
+            .filter(|marker| marker.awaiting_approval && step_id == self.no_change_owner())
     }
 
     pub fn active_implementation(&self) -> &str {
@@ -606,6 +616,9 @@ impl TaskMetadata {
 
     pub fn runtime_graph(&self) -> Option<WorkflowGraph> {
         let mut graph = self.graph.clone()?;
+        if self.workflow_id == "plan_implement_review" && self.step("refactor").is_none() {
+            graph.omit_refactor();
+        }
         graph.bind_implementation(self.active_implementation());
         Some(graph)
     }

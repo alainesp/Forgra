@@ -1124,6 +1124,7 @@ pub(crate) fn codex_fallback_models(role: Option<HarnessRole>) -> &'static [&'st
         Some(
             HarnessRole::WorkflowImplement
             | HarnessRole::WorkflowReview
+            | HarnessRole::Refactor
             | HarnessRole::ImplementXHigh
             | HarnessRole::ImplementHigh
             | HarnessRole::ImplementMedium

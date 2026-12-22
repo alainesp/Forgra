@@ -377,7 +377,7 @@ fn workflow_composer_progressive_labels_match_every_expansion_boundary() {
             .position(|step| step.id == step_id)
             .unwrap()
     };
-    let eligible_steps = ["plan", "implement", "review", "git"];
+    let eligible_steps = ["plan", "implement", "refactor", "review", "git"];
     let resolver = app.composer_workflow_layout_resolver(&workflow_id, &graph);
     assert_eq!(
         resolver.eligible_step_indices().to_vec(),
@@ -397,7 +397,7 @@ fn workflow_composer_progressive_labels_match_every_expansion_boundary() {
             states.push(resolver.layout(&graph, &densities));
         }
     }
-    assert_eq!(states.len(), 9);
+    assert_eq!(states.len(), 11);
     let tests_index = step_index("tests");
     for state in &states {
         assert_eq!(state.nodes[tests_index].title, "TESTS");
@@ -418,19 +418,19 @@ fn workflow_composer_progressive_labels_match_every_expansion_boundary() {
     );
     assert_eq!(states[0].nodes[step_index("git")].detail, "Sol 6.2/high");
     assert_eq!(
-        states[4].nodes[step_index("plan")].detail,
+        states[5].nodes[step_index("plan")].detail,
         "Codex/Astra 6.3/xhigh"
     );
     assert_eq!(
-        states[4].nodes[step_index("git")].detail,
+        states[5].nodes[step_index("git")].detail,
         "Codex/Sol 6.2/high"
     );
     assert_eq!(
-        states[5].nodes[step_index("plan")].detail,
+        states[6].nodes[step_index("plan")].detail,
         "Codex / Astra 6.3 / xhigh"
     );
     assert_eq!(
-        states[8].nodes[step_index("git")].detail,
+        states[10].nodes[step_index("git")].detail,
         "Codex / Sol 6.2 / high"
     );
 
@@ -463,9 +463,9 @@ fn workflow_composer_progressive_labels_match_every_expansion_boundary() {
         u16::try_from(minimal_width - 1).unwrap(),
     );
     assert_eq!(below_minimal, states[0]);
-    let full_icon = composer_workflow_final_automation_icon(&graph, &states[8]).unwrap();
+    let full_icon = composer_workflow_final_automation_icon(&graph, &states[10]).unwrap();
     assert!(
-        full_icon.x.saturating_add(full_icon.width) >= states[8].layout.width,
+        full_icon.x.saturating_add(full_icon.width) >= states[10].layout.width,
         "final automation icon must be included in the fit width"
     );
 }
@@ -658,7 +658,7 @@ fn workflow_composer_progressive_labels_skip_disabled_review() {
             .position(|step| step.id == step_id)
             .unwrap()
     };
-    let eligible_steps = ["plan", "implement", "git"];
+    let eligible_steps = ["plan", "implement", "refactor", "git"];
     let resolver = app.composer_workflow_layout_resolver(&workflow_id, &graph);
     assert_eq!(
         resolver.eligible_step_indices().to_vec(),
@@ -678,7 +678,7 @@ fn workflow_composer_progressive_labels_skip_disabled_review() {
             states.push(resolver.layout(&graph, &densities));
         }
     }
-    assert_eq!(states.len(), 7);
+    assert_eq!(states.len(), 9);
     let review_index = step_index("review");
     for state in &states {
         assert_eq!(state.nodes[review_index].title, "REVIEW");
@@ -709,7 +709,7 @@ fn workflow_composer_progressive_labels_skip_disabled_review() {
             "one column below disabled-review state {index}"
         );
     }
-    let full_width = composer_workflow_preview_content_width_for_test(&graph, &states[6]);
+    let full_width = composer_workflow_preview_content_width_for_test(&graph, &states[8]);
     let terminal_width = terminal_width_for_composer_workflow_preview_content(&mut app, full_width);
     render_to_text(&mut app, terminal_width, 30);
     assert!(
@@ -1140,7 +1140,7 @@ fn workflow_composer_connector_icons_follow_automation_overrides() {
 
     let layout = app.composer_workflow_graph_layout(&workflow_id, &graph);
     assert_eq!(layout.nodes[0].connector_label, "✋");
-    assert_eq!(layout.nodes[2].connector_label, "⚡");
+    assert_eq!(layout.nodes[3].connector_label, "⚡");
 
     let overrides = app
         .workflow_overrides
@@ -1152,12 +1152,12 @@ fn workflow_composer_connector_icons_follow_automation_overrides() {
 
     let layout = app.composer_workflow_graph_layout(&workflow_id, &graph);
     assert_eq!(layout.nodes[0].connector_label, "⚡");
-    assert_eq!(layout.nodes[2].connector_label, "✋");
+    assert_eq!(layout.nodes[3].connector_label, "✋");
 
     app.icon_mode = IconMode::Ascii;
     let ascii = app.composer_workflow_graph_layout(&workflow_id, &graph);
     assert_eq!(ascii.nodes[0].connector_label, "A");
-    assert_eq!(ascii.nodes[2].connector_label, "M");
+    assert_eq!(ascii.nodes[3].connector_label, "M");
     assert!(
         ascii
             .layout
@@ -1169,7 +1169,7 @@ fn workflow_composer_connector_icons_follow_automation_overrides() {
     app.icon_mode = IconMode::Nerd;
     let nerd = app.composer_workflow_graph_layout(&workflow_id, &graph);
     assert_eq!(nerd.nodes[0].connector_label, "⚡");
-    assert_eq!(nerd.nodes[2].connector_label, "✋");
+    assert_eq!(nerd.nodes[3].connector_label, "✋");
 }
 
 #[test]

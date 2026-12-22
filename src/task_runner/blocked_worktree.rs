@@ -81,7 +81,11 @@ pub(crate) fn save_snapshot(
                 let last = meta
                     .steps
                     .iter()
-                    .rposition(|s| s.harness.is_some() && s.mode == StepMode::Mutating)
+                    .rposition(|s| {
+                        s.harness.is_some()
+                            && s.mode == StepMode::Mutating
+                            && (s.id != "refactor" || s.retry_state.no_change.is_some())
+                    })
                     .context("Missing implementation")?;
                 let implementation = &mut meta.steps[last];
                 implementation.retry_state.delivery_rework_execution = None;
@@ -93,6 +97,9 @@ pub(crate) fn save_snapshot(
                 }
                 // Reset after merging user fields and persisted question pointers.
                 for step in &mut meta.steps[last + 1..] {
+                    if step.id == "refactor" && step.status == StepStatus::Completed {
+                        continue;
+                    }
                     step.reset_for_retry();
                 }
             }
@@ -155,11 +162,11 @@ pub(crate) fn finish_release(
         store.write_final_patch(&fs::read_to_string(patch)?)?;
         // Only retire transient replay inputs after the edited snapshot is durable.
         // Both same-execution Resume and a new attempt must capture the restored files.
-        if let Some(step) = metadata
-            .steps
-            .iter()
-            .rfind(|s| s.harness.is_some() && s.mode == StepMode::Mutating)
-            && let Some(execution) = metadata.latest_step_execution(&step.id)
+        if let Some(step) = metadata.steps.iter().rfind(|s| {
+            s.harness.is_some()
+                && s.mode == StepMode::Mutating
+                && (s.id != "refactor" || s.retry_state.no_change.is_some())
+        }) && let Some(execution) = metadata.latest_step_execution(&step.id)
         {
             let dir = store.root().join(&execution.execution_dir);
             crate::artifacts::remove_file_if_exists(dir.join(RETRY_PREFLIGHT_PATCH))?;

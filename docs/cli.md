@@ -195,3 +195,7 @@ A [checkout wait](worktrees.md#checkout-delivery-coordination) concerns direct p
 Run `forgra doctor --json` to inspect executable availability, version, ACP command availability, repository trust, Full Access and cached discovery. A model list does not prove access to a provider. Sign in externally with `opencode auth login`. Forgra never requests login credentials.
 
 A writable OpenCode harness profile accepts an optional `opencode_agent` string. For example, `{"harness":"opencode","opencode_agent":"build","model":"provider/model"}` selects an advertised primary agent. Omitting the agent leaves selection to OpenCode. Changing the explicit agent or mapped roles changes the Full Access fingerprint. Existing provider-default fingerprints remain valid. See [OpenCode recovery](workflows.md#opencode-selection-and-stalled-turns).
+
+## Refactor eligibility
+
+Set `refactor.minimum_difficulty` in `.forgra/config.json` to `low` (all), `medium` (4+), `high` (7+, default), `xhigh` (9+) or `disabled`. CLI and automatic Plan approvals use the threshold saved at task preparation. Refactor defaults to Auto. For a manual checkpoint use `forgra task answer <task_id> refactor --accept`. An explicit retry is unavailable once Tests starts.

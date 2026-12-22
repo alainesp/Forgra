@@ -558,6 +558,321 @@ async fn step_execution_records_follow_step_start_order() {
     );
 }
 
+fn refactor_fixture(
+    implement: Vec<FakeAction>,
+    refactor: Vec<FakeAction>,
+) -> (TaskRunner, Arc<FakeHarnessAdapter>) {
+    let fake = Arc::new(FakeHarnessAdapter::with_actions([
+        (
+            "plan".into(),
+            vec![FakeAction::text("Update README".into())],
+        ),
+        (
+            "plan_difficulty".into(),
+            vec![FakeAction::json(difficulty_response(
+                "high",
+                "Complex change. Verify recovery.",
+            ))],
+        ),
+        ("implement".into(), implement),
+        ("refactor".into(), refactor),
+        (
+            "review".into(),
+            vec![FakeAction::json(json!({"blockers": []}))],
+        ),
+        (
+            "git".into(),
+            vec![FakeAction::json(commit_message_value("Update README"))],
+        ),
+    ]));
+    (fake_builtin_runner(fake.clone()), fake)
+}
+
+#[tokio::test]
+async fn refactor_requires_an_accepted_implementation() -> Result<()> {
+    let (_temp, target) = temp_git_repo();
+    let (runner, _) = refactor_fixture(vec![FakeAction::fail("failed".into())], vec![]);
+    let task = runner
+        .start_controlled_with_options(
+            "plan_implement_review",
+            workflow_input(&target, "edit"),
+            1,
+            TaskControl::default(),
+            TaskOptions::default().with_step_automation_overrides([
+                ("plan".into(), StepAutomationMode::Automatic),
+                ("implement".into(), StepAutomationMode::Manual),
+                ("tests".into(), StepAutomationMode::Manual),
+            ]),
+        )
+        .await?;
+    accept_plan_approval(&target, task.task_id, "implement")?;
+    runner.resume(&target, task.task_id).await?;
+    let saved = ArtifactStore::open(&target, task.task_id)?.read_metadata()?;
+    assert_eq!(saved.step("refactor").unwrap().status, StepStatus::Skipped);
+    assert!(saved.latest_step_execution("refactor").is_none());
+    assert!(saved.latest_step_execution("tests").is_some());
+    Ok(())
+}
+
+#[tokio::test]
+async fn refactor_image_validation_at_approval_and_execution() -> Result<()> {
+    let (_temp, target) = temp_git_repo();
+    let source = forgra_root(&target).join("tmp/composer-attachments/test/source.png");
+    fs::create_dir_all(source.parent().unwrap())?;
+    fs::write(&source, b"png-bytes")?;
+    let mut input = workflow_input(&target, "inspect");
+    input.image_attachments.push(HarnessImageAttachment {
+        name: "source.png".into(),
+        path: source,
+        mime_type: "image/png".into(),
+        width: 10,
+        height: 12,
+        size_bytes: 9,
+    });
+    let catalog = serde_json::from_value(json!({"harnesses":{"codex":{"models":[
+        {"value":"vision","is_default":true,"input_modalities":["text","image"]},
+        {"value":"limited","input_modalities":["text"],"efforts":["high"]}
+    ]}}}))?;
+    crate::harness_catalog::save_tui_model_catalog(&target, &catalog)?;
+    let (runner, _) = refactor_fixture(vec![implementation_edit("README.md", "accepted")], vec![]);
+    let task = runner
+        .start_controlled_with_options(
+            "plan_implement_review",
+            input,
+            1,
+            TaskControl::default(),
+            TaskOptions::default().with_step_automation_overrides([(
+                "implement".into(),
+                StepAutomationMode::Automatic,
+            )]),
+        )
+        .await?;
+    let id = task.task_id;
+    let store = ArtifactStore::open(&target, id)?;
+    let saved = store.read_metadata()?;
+    let plan = saved.latest_step_execution("plan").unwrap();
+    let mut selection = plan
+        .forecast
+        .iter()
+        .find(|s| s.step == "refactor")
+        .unwrap()
+        .clone();
+    selection.model = Some("limited".into());
+    selection.effort = Some("high".into());
+    let err = accept_with_models(
+        &target,
+        id,
+        "plan",
+        CheckpointSource::Command,
+        Some(plan_models::Submission {
+            sequence: plan.sequence,
+            markdown: "Update README",
+            refactor: None,
+            changes: &[plan_models::Change {
+                selection,
+                pinned: true,
+            }],
+        }),
+    )
+    .unwrap_err();
+    assert!(
+        format!("{err:#}").contains("refactor: Codex model 'limited'"),
+        "{err:#}"
+    );
+    accept_plan_approval(&target, id, "plan")?;
+    crate::harness_config::update_role_profile(&target, HarnessRole::Refactor, |p| {
+        p.model = Some("limited".into());
+    })?;
+    assert_eq!(
+        runner.resume(&target, id).await?.status,
+        TaskStatus::WaitingForUser
+    );
+    let saved = store.read_metadata()?;
+    let step = saved.step("refactor").unwrap();
+    assert!(step.error.as_deref().unwrap().contains("limited"));
+    assert!(step.pending_question.is_some());
+    accept_plan_approval(&target, id, "refactor")?;
+    assert!(fs::read_to_string(store.final_patch_path())?.contains("+accepted"));
+    Ok(())
+}
+
+#[tokio::test]
+async fn refactor_keeps_accepted_head_and_publishes_manual_decision() -> Result<()> {
+    let (_temp, target) = temp_git_repo();
+    write_test_skill(&target, "source-skill");
+    let (runner, fake) = refactor_fixture(
+        vec![implementation_edit("README.md", "accepted")],
+        vec![implementation_edit("README.md", "improved")],
+    );
+    let options = TaskOptions::default()
+        .with_step_harness_override(
+            "refactor".into(),
+            StepHarnessOverride {
+                skill: Some(StepSkillOverride::Skill("source-skill".into())),
+                ..Default::default()
+            },
+        )
+        .with_step_automation_overrides([
+            ("plan".into(), StepAutomationMode::Automatic),
+            ("implement".into(), StepAutomationMode::Manual),
+            ("refactor".into(), StepAutomationMode::Manual),
+        ]);
+    let task = runner
+        .start_controlled_with_options(
+            "plan_implement_review",
+            workflow_input(&target, "edit"),
+            1,
+            TaskControl::default(),
+            options,
+        )
+        .await?;
+    let id = task.task_id;
+    let store = ArtifactStore::open(&target, id)?;
+    let head = GitRepo::head_sha_at(&target)?;
+    fs::write(target.join("other"), "other")?;
+    commit_path(&target, "other", "Advance target");
+    accept_plan_approval(&target, id, "implement")?;
+    let _guard = set_before_persist_fault_hook(|path| {
+        if path.ends_with("task.json") {
+            let saved: TaskMetadata = serde_json::from_slice(&fs::read(path)?)?;
+            assert_ne!(
+                saved.step("refactor").unwrap().status,
+                StepStatus::Completed
+            );
+        }
+        Ok(())
+    });
+    assert_eq!(
+        runner.resume(&target, id).await?.status,
+        TaskStatus::WaitingForUser
+    );
+    let saved = store.read_metadata()?;
+    let step = saved.step("refactor").unwrap();
+    assert!(step.pending_question.is_some());
+    assert_eq!(GitRepo::head_sha_at(step.worktree.as_ref().unwrap())?, head);
+    let delta = fs::read_to_string(store.root().join(step.patch.as_ref().unwrap()))?;
+    assert!(
+        delta.contains("-accepted") && delta.contains("+improved"),
+        "{delta}"
+    );
+    assert!(!fs::read_to_string(store.final_patch_path())?.contains("-accepted"));
+    let requests = fake.requests();
+    let request = requests.iter().find(|r| r.step_id == "refactor").unwrap();
+    assert_eq!(request.skill_source.as_ref().unwrap().name, "source-skill");
+    Ok(())
+}
+
+#[tokio::test]
+async fn refactor_erasure_and_failure_require_a_decision() -> Result<()> {
+    for action in ["accept", "restore", "failure", "replace"] {
+        let (_temp, target) = temp_git_repo();
+        let baseline = fs::read_to_string(target.join("README.md"))?;
+        let result = if action == "failure" {
+            FakeAction::fail("refactor failed".into())
+        } else {
+            implementation_edit("README.md", &baseline)
+        };
+        let (runner, fake) = refactor_fixture(
+            vec![
+                implementation_edit("README.md", "accepted"),
+                implementation_edit("README.md", "replacement"),
+            ],
+            vec![
+                result,
+                if action == "replace" {
+                    FakeAction::fail("refactor failed".into())
+                } else {
+                    implementation_edit("README.md", "retried")
+                },
+            ],
+        );
+        let task = runner
+            .start_controlled_with_options(
+                "plan_implement_review",
+                workflow_input(&target, "edit"),
+                1,
+                TaskControl::default(),
+                TaskOptions::default().with_automation(TaskAutomationMode::Automatic),
+            )
+            .await?;
+        let store = ArtifactStore::open(&target, task.task_id)?;
+        assert_eq!(task.status, TaskStatus::WaitingForUser);
+        assert_eq!(
+            fake.calls(),
+            ["plan", "plan_difficulty", "implement", "refactor"]
+        );
+        let saved = store.read_metadata()?;
+        assert!(saved.step("refactor").unwrap().pending_question.is_some());
+        assert!(saved.latest_step_execution("tests").is_none());
+        if action == "failure" {
+            dismiss_plan_approval(&target, task.task_id, "refactor")?;
+            assert!(store.read_metadata()?.worktree_recovery.is_some());
+            accept_plan_approval(&target, task.task_id, "refactor")?;
+        } else {
+            assert!(saved.pending_no_change_approval("refactor").is_some());
+            assert!(!store.final_patch_path().exists());
+            let cwd = single_retained_worktree(&saved).unwrap();
+            fs::write(cwd.join("extra"), "user")?;
+            assert!(accept_plan_approval(&target, task.task_id, "refactor").is_err());
+            assert!(reject_plan_approval(&target, task.task_id, "refactor", "").is_err());
+            assert_eq!(fs::read_to_string(cwd.join("extra"))?, "user");
+            fs::remove_file(cwd.join("extra"))?;
+            if matches!(action, "accept" | "replace") {
+                accept_plan_approval(&target, task.task_id, "refactor")?;
+                assert_eq!(
+                    runner.resume(&target, task.task_id).await?.status,
+                    TaskStatus::Completed
+                );
+                assert!(!store.final_patch_path().exists());
+                if action == "replace" {
+                    let retry = runner
+                        .retry_step(&target, task.task_id, "implement")
+                        .await?;
+                    assert_eq!(retry.status, TaskStatus::WaitingForUser);
+                    accept_plan_approval(&target, task.task_id, "refactor")?;
+                    assert!(fs::read_to_string(store.final_patch_path())?.contains("+replacement"));
+                    continue;
+                }
+                let retry = runner.retry_step(&target, task.task_id, "refactor").await?;
+                assert_eq!(retry.status, TaskStatus::Completed);
+                assert!(fs::read_to_string(store.final_patch_path())?.contains("+retried"));
+                let saved = store.read_metadata()?;
+                for id in ["tests", "review", "git"] {
+                    assert!(saved.latest_step_execution(id).is_some(), "{id}");
+                }
+                assert!(
+                    runner
+                        .retry_step(&target, task.task_id, "refactor")
+                        .await
+                        .is_err()
+                );
+                continue;
+            }
+            dismiss_plan_approval(&target, task.task_id, "refactor")?;
+            assert!(store.read_metadata()?.worktree_recovery.is_some());
+            {
+                let _fault = set_before_persist_fault_hook(|path| {
+                    if path.ends_with("final.patch") {
+                        anyhow::bail!("interrupted after reversal");
+                    }
+                    Ok(())
+                });
+                let err = reject_plan_approval(&target, task.task_id, "refactor", "").unwrap_err();
+                assert!(
+                    format!("{err:#}").contains("interrupted after reversal"),
+                    "{err:#}"
+                );
+            }
+            reject_plan_approval(&target, task.task_id, "refactor", "")?;
+        }
+        assert!(fs::read_to_string(store.final_patch_path())?.contains("+accepted"));
+        let saved = store.read_metadata()?;
+        assert!(saved.no_change().is_none());
+        assert_eq!(saved.step("tests").unwrap().status, StepStatus::Pending);
+    }
+    Ok(())
+}
+
 #[tokio::test]
 async fn verified_no_change_completion() -> Result<()> {
     for mode in [StepAutomationMode::Manual, StepAutomationMode::Automatic] {

@@ -116,7 +116,13 @@ fn select(value: &Value, fields: &[&str]) -> Value {
 fn portable(config: &Value, tui: &Value) -> Result<Snapshot> {
     let mut config = select(
         config,
-        &["harnesses", "roles", "harness_profiles", "review"],
+        &[
+            "harnesses",
+            "roles",
+            "harness_profiles",
+            "review",
+            "refactor",
+        ],
     );
     if let Some(roles) = config.get_mut("roles").and_then(Value::as_object_mut) {
         roles.remove("fast");
@@ -314,12 +320,13 @@ mod tests {
         let (_project, base) = temp_utf8_dir();
         write_atomic_text(
             harness::config_path(&base),
-            r#"{"review":{"minimum_impact":"disabled","rework_effort":"adaptive","max_auto_reworks":3}}"#,
+            r#"{"refactor":{"minimum_difficulty":"medium"},"review":{"minimum_impact":"disabled","rework_effort":"adaptive","max_auto_reworks":3}}"#,
         )
         .unwrap();
         write_atomic_text(tui_document::tui_config_path(&base), "{}").unwrap();
         assert!(save(&base, &path, false).unwrap());
         let saved: Value = serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(saved["config"]["refactor"]["minimum_difficulty"], "medium");
         assert_eq!(
             saved["config"]["review"],
             json!({"minimum_impact":"disabled","rework_effort":"adaptive","max_auto_reworks":3})

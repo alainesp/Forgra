@@ -51,6 +51,12 @@ impl<'de> Deserialize<'de> for WorkflowGraph {
 }
 
 impl WorkflowGraph {
+    pub(crate) fn omit_refactor(&mut self) {
+        self.steps.retain(|s| s.id != "refactor");
+        for s in &mut self.steps {
+            s.run_after.retain(|id| id != "refactor");
+        }
+    }
     pub(crate) fn bind_implementation(&mut self, active: &str) {
         if active == "implement" {
             return;

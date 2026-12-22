@@ -53,6 +53,25 @@ pub(crate) enum ReplayPatch<'a> {
 }
 
 impl GitRepo {
+    pub(crate) fn refactor_delta(worktree: &Utf8Path, baseline: &Utf8Path) -> Result<String> {
+        let temp = tempfile::tempdir()?;
+        let index = utf8_path_buf(temp.path().join("index"), "baseline index")?;
+        run_git_at_with_index(worktree, ["read-tree", "HEAD"], &index)?;
+        run_git_at_with_index(worktree, ["apply", "--cached", baseline.as_str()], &index)?;
+        let tree = run_git_at_with_index(worktree, ["write-tree"], &index)?;
+        mark_untracked_intent_to_add_with_index(worktree, &index)?;
+        // Files newly created by Implement may already be tracked in the real index.
+        run_git_at_with_index(worktree, ["add", "-A", "--", "."], &index)?;
+        run_git_at_with_index(
+            worktree,
+            ["diff", "--cached", "--binary", tree.trim(), "--"],
+            &index,
+        )
+    }
+    pub(crate) fn reverse_refactor(worktree: &Utf8Path, delta: &Utf8Path) -> Result<()> {
+        run_git_status_at(worktree, ["apply", "--reverse", delta.as_str()])?;
+        Ok(())
+    }
     pub(crate) fn diff_binary(worktree: &Utf8Path) -> Result<String> {
         mark_untracked_intent_to_add(worktree)?;
         run_git_at(worktree, ["diff", "--binary", "HEAD", "--"])
@@ -952,6 +971,29 @@ mod tests {
         .unwrap()
     }
 
+    #[test]
+    fn refactor_patch_roundtrip() -> Result<()> {
+        let (_temp, repo) = temp_git_repo();
+        let root = &repo.root;
+        let baseline = root
+            .parent()
+            .unwrap()
+            .join(format!("{}.patch", uuid::Uuid::new_v4()));
+        fs::write(root.join("README.md"), "accepted\n")?;
+        let accepted = GitRepo::diff_binary(root)?;
+        fs::write(&baseline, &accepted)?;
+        assert!(GitRepo::refactor_delta(root, &baseline)?.is_empty());
+        fs::write(root.join("README.md"), "improved\n")?;
+        let delta = GitRepo::refactor_delta(root, &baseline)?;
+        assert!(delta.contains("-accepted") && delta.contains("+improved"));
+        GitRepo::reset_worktree_to(root, "HEAD")?;
+        let erased = GitRepo::refactor_delta(root, &baseline)?;
+        fs::write(&baseline, erased)?;
+        GitRepo::reverse_refactor(root, &baseline)?;
+        assert_eq!(GitRepo::diff_binary(root)?, accepted);
+        fs::remove_file(baseline)?;
+        Ok(())
+    }
     #[test]
     fn replay_reconstructs_modify_delete_and_preserves_patch_rename() {
         let (_temp, repo) = temp_git_repo();

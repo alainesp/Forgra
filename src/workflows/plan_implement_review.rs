@@ -34,6 +34,7 @@ impl Workflow for PlanImplementReviewWorkflow {
             .steps([
                 plan_step(),
                 implement_step(),
+                refactor_step(),
                 tests_step(),
                 review_step(),
                 git_step(),
@@ -73,6 +74,21 @@ fn implement_step() -> Step {
     .with_automation(StepAutomationMode::Manual)
 }
 
+fn refactor_step() -> Step {
+    static_step(Step::harness::<ImplementationResult>(
+        "refactor",
+        HarnessKind::Codex,
+        "workflow.plan_implement_review.refactor",
+        deps(&[PLAN_STEP, IMPLEMENT_STEP]),
+        StepMode::Mutating,
+        HARNESS_STEP_TIMEOUT,
+        PermissionPosture::WorkspaceWrite,
+    ))
+    .with_description("Check and improve the accepted implementation")
+    .with_harness_role(HarnessRole::Refactor)
+    .with_automation(StepAutomationMode::Automatic)
+}
+
 fn tests_step() -> Step {
     static_step(Step::tool::<RunTestsResult>(
         TESTS_STEP,
@@ -82,6 +98,7 @@ fn tests_step() -> Step {
         deps(&[IMPLEMENT_STEP]),
         StepMode::ReadOnly,
     ))
+    .with_run_after(["refactor".to_owned()])
     .with_timeout(TESTS_STEP_TIMEOUT)
     .with_description("Run the required test commands")
 }
@@ -153,7 +170,7 @@ mod tests {
                 .iter()
                 .map(|step| step.id.as_str())
                 .collect::<Vec<_>>(),
-            ["plan", "implement", "tests", "review", "git"]
+            ["plan", "implement", "refactor", "tests", "review", "git"]
         );
         assert_eq!(graph.final_step_id(), Some("git"));
         for removed in ["approve_plan", "collect_patch", "gate", "finalize"] {

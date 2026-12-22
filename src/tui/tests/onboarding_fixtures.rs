@@ -225,6 +225,7 @@ pub(super) async fn assert_onboarding_ai_requests(
         ("Conflict resolution", ConflictResolution),
         ("Ask", WorkflowAsk),
         ("Plan", WorkflowPlan),
+        ("Refactor", Refactor),
     ] {
         assert!(
             preview.contains(&format!("{label} {}", saved_cell(role))),

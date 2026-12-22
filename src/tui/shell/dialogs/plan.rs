@@ -35,9 +35,19 @@ impl CheckpointBody {
         });
         Self::Plan {
             execution: execution.map(|e| e.sequence),
-            document: fs::read_to_string(path)
-                .ok()
-                .map(|markdown| PlanDocument::new(markdown, execution)),
+            document: fs::read_to_string(path).ok().map(|markdown| {
+                let mut doc = PlanDocument::new(markdown, execution);
+                if doc.reason().is_none()
+                    && run
+                        .metadata
+                        .graph
+                        .as_ref()
+                        .is_some_and(|g| g.step("refactor").is_some())
+                {
+                    doc.unavailable = Some("No difficulty rating required.".into());
+                }
+                doc
+            }),
         }
     }
 }
@@ -488,6 +498,17 @@ impl TuiApp {
             return true;
         }
         let mods = key.modifiers - KeyModifiers::SHIFT;
+        if !preview
+            && !editing
+            && mods.is_empty()
+            && matches!(key.code, KeyCode::Char('f' | 'F'))
+            && r.editor.cycle_refactor()
+        {
+            if !r.expanded {
+                r.toggle();
+            }
+            return true;
+        }
         if (matches!(key.code, KeyCode::Char('d' | 'D'))
             && r.button.is_some()
             && (mods == KeyModifiers::ALT || (!editing && mods.is_empty())))

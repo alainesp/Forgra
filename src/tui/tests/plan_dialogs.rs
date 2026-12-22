@@ -2497,9 +2497,25 @@ fn difficulty_profile_header_keeps_automatic_control_when_manual_uses_label_fall
         node.role_selection = Some(RoleSelection::Manual);
         node.effort = Some("low".to_owned());
     });
-    app.composer.workflow_preview_scroll_x = 30;
-    let width = 40;
-    let header = composer_header_line_text(&mut app, width, 24);
+    // Exercise the narrow header independently of the expanded workflow diagram.
+    use crate::tui::composer::{ComposerWorkflowHeaderGeometry, ComposerWorkflowHeaderNode};
+    let composer = Rect::new(0, 0, 40, 1);
+    let node = |x| {
+        Some(ComposerWorkflowHeaderNode {
+            content_start: x,
+            content_center: x + 5,
+            content_end: x + 10,
+        })
+    };
+    let geometry = ComposerWorkflowHeaderGeometry {
+        scroll_x: 0,
+        preview_width: 40,
+        implement: node(12),
+        review: node(28),
+    };
+    let header = app
+        .composer_workflow_header_line(composer, 0, &geometry)
+        .to_string();
     assert!(header.contains("Manual"), "{header}");
     assert!(!header.contains("[Use profiles]"), "{header}");
     assert_eq!(
@@ -2519,7 +2535,6 @@ fn difficulty_profile_header_keeps_automatic_control_when_manual_uses_label_fall
         review.area.width,
         UnicodeWidthStr::width("[4 profiles]") as u16
     );
-    let composer = app.layout.composer.expect("composer layout");
     assert!(review.area.x >= composer.x, "{header}");
     assert!(
         review.area.x.saturating_add(review.area.width) <= composer.right(),

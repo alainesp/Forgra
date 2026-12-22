@@ -235,6 +235,15 @@ pub(super) fn required(
     if !enabled(metadata, plan) {
         return false;
     }
+    use crate::harness_config::RefactorMinimum::*;
+    if metadata
+        .graph
+        .as_ref()
+        .is_some_and(|g| g.step("refactor").is_some())
+        && !matches!(options.refactor_minimum, Low | Disabled)
+    {
+        return true;
+    }
     graph.steps().iter().any(|step| {
         if crate::task_options::builtin_review_step_disabled(
             &metadata.workflow_id,

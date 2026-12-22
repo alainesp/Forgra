@@ -35,7 +35,7 @@ Graph construction rejects empty graphs, invalid or duplicate IDs, missing artif
 | ID | Shape and result |
 | --- | --- |
 | `ask` | One read-only Markdown step using the dedicated `ask` role. By default it writes `output.md` and completes automatically. A manual step override, including the TUI Manual preset, adds a generic completion checkpoint after the answer is saved. |
-| `plan_implement_review` | `plan` -> `implement` -> `tests` -> `review` -> `git`. Plan writes `plan.md`. Plan, Implement, and Review have manual checkpoints by default. Implement edits the worktree, then Tests and Review inspect it. Git replays the patch onto the current target `HEAD` and produces commit-message JSON. |
+| `plan_implement_review` | `plan` -> `implement` -> optional `refactor` -> `tests` -> `review` -> `git`. Plan writes `plan.md`. Plan, Implement, and Review have manual checkpoints by default. Implement edits the worktree, then Tests and Review inspect it. Git replays the patch onto the current target `HEAD` and produces commit-message JSON. |
 
 The verification step is now **Tests**. This rename breaks Rust source compatibility. Use `ToolSpec::RunTests`, `RunTestsResult`, `TestCommandResult`, `run_test_commands`, `tests_step`, `tests_artifact` and `test_summary`. Test commands include formatting, linting and builds. Implement captures edits without running a formatter.
 
@@ -141,13 +141,13 @@ Each model-backed attempt can carry a list of request snapshots. The invocation 
 
 ### Plan difficulty
 
-After each Plan execution is finalized, the runner saves an immutable Implement and Review forecast on it, including the automatic fallback after a failed classification and the existing Manual and Disabled labels when classification is omitted. Approval recomputes expectations from the target profiles and saved task overrides. Resume and retry resolve settings again. Forecasts provide context only and never determine billing or delivery.
+After each Plan execution is finalized, the runner saves an immutable forecast for Implement, eligible Refactor and Review on it, including the automatic fallback after a failed classification and the existing Manual and Disabled labels when classification is omitted. Approval recomputes expectations from the target profiles and saved task overrides. Resume and retry resolve settings again. Forecasts provide context only and never determine billing or delivery.
 
 When the rating includes a forecast, Plan approval can set Manual overrides independently for Implement and enabled Review. Continue checks the Plan execution and selected values again under the execution lock. It saves only edited steps into the task options alongside the completed Plan and cleared question. These choices follow the task through resume, retry and numbered rework. The original execution forecast, workflow graph, prompts and project preferences stay unchanged.
 
 Changing providers starts with that provider's workflow settings. Changing models carries a compatible effort forward or uses the new model's default. An explicit Implement effort pins automatic review repairs. A carried effort remains a baseline that automatic repairs can raise unless it was already pinned.
 
-Classification runs only when at least one enabled downstream step uses **By difficulty** profile selection. Explicit step selections, legacy overrides that imply Manual and saved task options all apply. Manual approval checkpoints remain independent.
+Classification runs when Minimum refactor difficulty is Medium, High or xHigh, or when an enabled downstream step uses **By difficulty**. The table covers Low, Disabled and older tasks without Refactor. Explicit step selections, legacy overrides that imply Manual and saved task options all apply. Manual approval checkpoints remain independent.
 
 | Implement | Review | Classify Plan |
 | --- | --- | --- |
@@ -417,3 +417,9 @@ When validation identifies a field, the form returns to it. Otherwise, review ea
 New readable v3 transcripts store a pending question in event metadata. A submitted answer adds a Markdown blockquote containing both **Model** and **You**. The question ID links these records across a pause or restart. Separate fields and retries have their own entries. Selected labels and notes appear in the answer. Sensitive answers appear as `[REDACTED]`. The transcript is a display record. Recovery still uses the saved question and answer history.
 
 Opening an existing transcript leaves the file unchanged. Forgra groups older records only when structured markers identify the exchange. Ordinary prose, approvals, permissions and checkpoints keep their existing presentation.
+
+## Refactor after Implement
+
+New tasks freeze the editable elevated-risk prompt `workflow.plan_implement_review.refactor`. Keep `{{plan}}` in custom templates. The step receives the full approved Plan, accepted `{{implementation_result}}` and scheduled `{{test_commands}}`. A fresh writable session checks correctness, architecture, maintainability, code size and focused tests in that order.
+
+The risk-adjusted rating controls eligibility even with manually selected models. Low and Disabled alone require no classification. An unavailable rating uses xHigh. The first accepted implementation can trigger Refactor once. Rejection of Implement defers it until a round is accepted. Repairs after Tests, Review, Git or delivery go directly to Tests. A Refactor that leaves the implementation unchanged succeeds.

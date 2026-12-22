@@ -59,6 +59,7 @@ pub(super) enum OnboardingSetupFocus {
     Harnesses,
     Preset,
     MaxActive,
+    Refactor,
     Review,
     Effort,
 }
@@ -261,6 +262,7 @@ pub(super) struct OnboardingWizard {
     pub(super) tests_only: bool,
     pub(super) max_active: Option<usize>,
     pub(super) effort: ReviewReworkEffort,
+    pub(super) refactor: crate::harness_config::RefactorMinimum,
     pub(super) minimum: ReviewMinimum,
     cpu_limit: usize,
     git_request: Option<u64>,
@@ -312,6 +314,7 @@ impl OnboardingWizard {
         let mut wizard = Self {
             tests_only: false,
             max_active: None,
+            refactor: Default::default(),
             minimum: ReviewMinimum::default(),
             effort: ReviewReworkEffort::Adaptive,
             cpu_limit: crate::runtime_config::available_cpus(),
@@ -465,9 +468,9 @@ impl OnboardingWizard {
             OnboardingStep::Automation => &[Automation],
             OnboardingStep::Models => &[Preset],
             OnboardingStep::Tasks if self.review_effort_controls_enabled() => {
-                &[MaxActive, Review, Effort]
+                &[MaxActive, Review, Effort, Refactor]
             }
-            OnboardingStep::Tasks => &[MaxActive, Review],
+            OnboardingStep::Tasks => &[MaxActive, Review, Refactor],
             OnboardingStep::Tests => &[],
         }
     }
@@ -553,6 +556,7 @@ impl OnboardingWizard {
                         ReviewReworkEffort::ALL[offset_index(self.effort as usize, 3, delta)];
                 }
             }
+            OnboardingSetupFocus::Refactor => self.refactor = self.refactor.cycle(delta),
             OnboardingSetupFocus::Review => {
                 let values = ReviewMinimum::ALL;
                 let index = values.iter().position(|v| *v == self.minimum).unwrap();
@@ -1076,6 +1080,7 @@ impl TuiApp {
                 self.max_active_tasks_config,
                 self.forgra_config.review.minimum_impact,
             );
+        wizard.refactor = self.forgra_config.refactor.minimum_difficulty;
         wizard.model_preset = self.onboarding_preset;
         self.onboarding = Some(wizard);
         if let Some(tx) = self.runtime_tx.clone()
@@ -1206,6 +1211,7 @@ impl TuiApp {
                             onboarding.model_preset = ModelPreset::Quality
                         }
                         OnboardingSetupFocus::MaxActive => onboarding.max_active = None,
+                        OnboardingSetupFocus::Refactor => onboarding.refactor = Default::default(),
                         OnboardingSetupFocus::Review => {
                             onboarding.minimum = ReviewMinimum::default()
                         }
@@ -1669,6 +1675,7 @@ impl TuiApp {
             || !commands.is_empty())
         .then_some(commands);
         let minimum = onboarding.minimum;
+        let refactor = onboarding.refactor;
         let effort = onboarding.effort;
         let model_preset = onboarding.model_preset;
         let previous_review = crate::harness_config::apply_onboarding_config(
@@ -1682,6 +1689,8 @@ impl TuiApp {
             Some((minimum, effort)),
         )
         .map_err(|error| format!("Forgra config save failed: {error:#}"))?;
+        crate::harness_config::update_refactor_minimum(&self.state_dir, refactor)
+            .map_err(|e| format!("{e:#}"))?;
         self.invalidate_pending_project_refresh();
         let git = GitConfig {
             remote_push_after_task_delivery: automation.remote_push_after_task_delivery(),

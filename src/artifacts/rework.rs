@@ -113,7 +113,7 @@ pub(crate) fn reset_rework_descendants(
             }
         }
         for step_id in reset_ids {
-            if numbered && step_id == implement_step {
+            if numbered && (step_id == implement_step || step_id == "refactor") {
                 continue;
             }
             let saved = current.step_mut(&step_id)?;

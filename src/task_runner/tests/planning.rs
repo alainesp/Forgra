@@ -572,6 +572,61 @@ async fn difficulty_legacy_snapshot_skips_classification() {
 }
 
 #[tokio::test]
+async fn refactor_plan_retry_replaces_eligibility_and_override() -> Result<()> {
+    for force in [true, false] {
+        let (_temp, target) = temp_git_repo();
+        let rating = if force { "low" } else { "high" };
+        let fake = Arc::new(FakeHarnessAdapter::with_actions([
+            (
+                "plan".into(),
+                vec![
+                    FakeAction::text("First plan".into()),
+                    FakeAction::text("Replacement".into()),
+                ],
+            ),
+            (
+                "plan_difficulty".into(),
+                ["high", rating]
+                    .map(|r| FakeAction::json(difficulty_response(r, "Edit a file. Verify it.")))
+                    .into(),
+            ),
+        ]));
+        let runner = fake_builtin_runner(fake);
+        let task = runner
+            .start_controlled_with_options(
+                "plan_implement_review",
+                workflow_input(&target, "edit"),
+                1,
+                TaskControl::default(),
+                TaskOptions::default(),
+            )
+            .await?;
+        let id = task.task_id;
+        let store = ArtifactStore::open(&target, id)?;
+        let saved = store.read_metadata()?;
+        accept_with_models(
+            &target,
+            id,
+            "plan",
+            CheckpointSource::Command,
+            Some(plan_models::Submission {
+                sequence: saved.latest_step_execution("plan").unwrap().sequence,
+                markdown: "First plan",
+                refactor: Some(force),
+                changes: &[],
+            }),
+        )?;
+        assert_eq!(store.read_metadata()?.step("refactor").is_some(), force);
+        runner.retry_step(&target, id, "plan").await?;
+        accept_plan_approval(&target, id, "plan")?;
+        let saved = store.read_metadata()?;
+        assert_eq!(saved.step("refactor").is_some(), !force);
+        assert_eq!(saved.runtime_options.unwrap().refactor_override, None);
+    }
+    Ok(())
+}
+
+#[tokio::test]
 async fn difficulty_routes_both_invocations_and_keeps_structural_roles() {
     use HarnessRole::*;
     for (rating, implement, review, model, effort) in [
@@ -593,7 +648,11 @@ async fn difficulty_routes_both_invocations_and_keeps_structural_roles() {
         ("low", ImplementLow, ReviewLow, "gpt-6.2-sol", "high"),
     ] {
         let (_temp, target) = temp_git_repo();
+        if matches!(rating, "high" | "xhigh") {
+            write_test_skill(&target, "source-skill");
+        }
         let fake = Arc::new(FakeHarnessAdapter::with_actions([
+            ("refactor".into(), vec![empty_implementation()]),
             ("plan".into(), vec![FakeAction::text("Edit file".into())]),
             (
                 "plan_difficulty".into(),
@@ -625,6 +684,13 @@ async fn difficulty_routes_both_invocations_and_keeps_structural_roles() {
                 ..Default::default()
             },
         )])
+        .with_step_harness_override(
+            "refactor".into(),
+            StepHarnessOverride {
+                skill: Some(StepSkillOverride::Skill("source-skill".into())),
+                ..Default::default()
+            },
+        )
         .with_step_automation_overrides([("implement".into(), StepAutomationMode::Automatic)]);
         let outcome = runner
             .start_controlled_with_options(
@@ -645,12 +711,33 @@ async fn difficulty_routes_both_invocations_and_keeps_structural_roles() {
         runner.resume(&target, outcome.task_id).await.unwrap();
         assert_eq!(
             fake.calls(),
-            ["plan", "plan_difficulty", "implement", "review"]
+            if matches!(rating, "high" | "xhigh") {
+                vec!["plan", "plan_difficulty", "implement", "refactor", "review"]
+            } else {
+                vec!["plan", "plan_difficulty", "implement", "review"]
+            }
         );
         let audit = store.read_harness_invocations("implement").unwrap();
         assert_eq!(audit[0].role, Some(implement));
         let actual = &audit[0].selection.as_ref().unwrap().selection;
         let saved = store.read_metadata().unwrap();
+        if matches!(rating, "high" | "xhigh") {
+            assert_eq!(saved.pinned_skill_sources["refactor"].name, "source-skill");
+            assert_eq!(
+                store.read_harness_invocations("refactor").unwrap()[0].role,
+                Some(Refactor)
+            );
+            assert!(saved.step("refactor").unwrap().patch.is_none());
+            assert!(store.final_patch_path().exists());
+            assert!(
+                runner
+                    .retry_step(&target, outcome.task_id, "refactor")
+                    .await
+                    .is_err()
+            );
+        } else {
+            assert!(saved.step("refactor").is_none());
+        }
         let plan = saved.latest_step_execution("plan").unwrap();
         assert_eq!(actual.plan, Some(plan.sequence));
         assert_eq!(actual.role, plan.forecast[0].role);
@@ -719,8 +806,8 @@ async fn difficulty_classification_follows_enabled_difficulty_profiles() {
     use crate::artifacts::{Difficulty, PlanClassification};
     use crate::task_options::RoleSelection::{ByDifficulty, Manual};
     for (implement_selection, review_selection, expected_classification) in [
-        (Manual, Some(Manual), false),
-        (Manual, None, false),
+        (Manual, Some(Manual), true),
+        (Manual, None, true),
         (Manual, Some(ByDifficulty), true),
         (ByDifficulty, Some(Manual), true),
         (ByDifficulty, None, true),
@@ -933,6 +1020,11 @@ async fn rejected_interactive_import_without_classification_starts_fresh_plan() 
     use crate::task_options::RoleSelection::Manual;
     for disabled_review in [false, true] {
         let (_temp, target) = temp_git_repo();
+        crate::harness_config::update_refactor_minimum(
+            &target,
+            crate::harness_config::RefactorMinimum::Disabled,
+        )
+        .unwrap();
         if disabled_review {
             crate::harness_config::update_review_minimum(&target, ReviewMinimum::Disabled).unwrap();
         }
@@ -1105,8 +1197,9 @@ async fn difficulty_invalid_output_continues_automatic_plan() {
         &HarnessCatalog::default(),
     );
     assert_eq!(forecast[0].role, Some(HarnessRole::ImplementXHigh));
-    assert_eq!(forecast[1].role, Some(HarnessRole::ReviewHigh));
-    assert!(forecast[1].manual && !forecast[0].manual);
+    assert_eq!(forecast[1].role, Some(HarnessRole::Refactor));
+    assert_eq!(forecast[2].role, Some(HarnessRole::ReviewHigh));
+    assert!(forecast[2].manual && !forecast[0].manual);
     assert!(forecast.iter().all(|s| s.difficulty.is_none()));
     let warning = match metadata.step_executions[0].difficulty.as_ref() {
         Some(crate::artifacts::PlanClassification::Skipped { warning }) => warning,

@@ -95,6 +95,10 @@ pub struct TaskOptions {
     pub(crate) review_rework_effort: crate::harness_config::ReviewReworkEffort,
     #[serde(default = "legacy_review_minimum")]
     pub(crate) review_minimum: ReviewMinimum,
+    #[serde(default)]
+    pub(crate) refactor_minimum: crate::harness_config::RefactorMinimum,
+    #[serde(default)]
+    pub(crate) refactor_override: Option<bool>,
     #[serde(deserialize_with = "step_map")]
     step_harness_overrides: BTreeMap<String, StepHarnessOverride>,
     #[serde(deserialize_with = "step_map")]
@@ -155,9 +159,20 @@ pub(crate) fn disabled_builtin_review(metadata: &TaskMetadata, step_id: &str) ->
 }
 
 impl TaskOptions {
+    pub(crate) fn refactor_enabled(&self, tier: Option<crate::artifacts::Difficulty>) -> bool {
+        self.refactor_minimum != crate::harness_config::RefactorMinimum::Disabled
+            && self.refactor_override.unwrap_or_else(|| {
+                self.refactor_minimum
+                    .allows(tier.unwrap_or(crate::artifacts::Difficulty::XHigh))
+            })
+    }
     pub(crate) fn restore_review_settings(&mut self, metadata: &TaskMetadata) {
         let saved = metadata.runtime_options.as_ref();
         self.review_minimum = review_minimum(metadata);
+        if let Some(saved) = saved {
+            self.refactor_minimum = saved.refactor_minimum;
+            self.refactor_override = saved.refactor_override;
+        }
         self.review_rework_effort = saved.map(|o| o.review_rework_effort).unwrap_or_default();
         self.max_auto_reworks = saved.map(|o| o.max_auto_reworks).unwrap_or_default();
     }

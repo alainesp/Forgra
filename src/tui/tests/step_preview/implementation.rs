@@ -75,8 +75,16 @@ fn implement_row_approval_reuses_snapshot_and_rejects_stale_return() {
 
 #[test]
 fn numbered_rework_checkpoint_diff_pins_saved_patch_without_render_io() {
+    check_saved_checkpoint_diff("rework-2");
+}
+
+#[test]
+fn refactor_checkpoint_diff_pins_saved_patch_without_render_io() {
+    check_saved_checkpoint_diff("refactor");
+}
+
+fn check_saved_checkpoint_diff(step: &str) {
     let (_temp, root) = temp_git_root();
-    let step = "rework-2";
     let run = waiting_question_task_with_id(
         &root,
         None,
@@ -105,7 +113,7 @@ fn numbered_rework_checkpoint_diff_pins_saved_patch_without_render_io() {
     let mut metadata = store.read_metadata().unwrap();
     let repair = metadata.step_mut(step).unwrap();
     repair.worktree = Some(worktree.clone());
-    repair.retry_state.rework = Some(crate::artifacts::ReworkOrigin {
+    repair.retry_state.rework = (step != "refactor").then_some(crate::artifacts::ReworkOrigin {
         trigger: crate::artifacts::ReworkTrigger::Review,
         execution: 1,
     });
@@ -114,7 +122,25 @@ fn numbered_rework_checkpoint_diff_pins_saved_patch_without_render_io() {
     let patch = crate::git::GitRepo::diff_binary(&worktree).unwrap();
     store.write_patch_artifacts(step, &patch).unwrap();
     fs::write(worktree.join("tracked.txt"), "later-edit\n").unwrap();
+    let question_path = pending_question_path(&run, step);
+    let mut question: serde_json::Value = read_json(&question_path).unwrap();
+    question["output_schema"] = json!({"title": "ImplementationResult", "type": "object"});
+    write_json(&question_path, &question).unwrap();
     let mut app = test_app(root);
+    app.selected_task_card = Some(TaskCardSelection::Recent(run.metadata.id));
+    {
+        let _guard = crate::tui::guarded_fs::forbid_io();
+        let text = render_to_text(&mut app, 120, 36);
+        let row = text
+            .lines()
+            .position(|s| s.contains("- tracked.txt"))
+            .unwrap() as u16;
+        let column = app.layout.approval_body_hit.as_ref().unwrap().text_area.x + 3;
+        file_click(&mut app, column, row);
+    }
+    finish_diff_loads(&mut app);
+    assert!(matches!(&git_diff_tabs(&app)[0].target, GitDiffTarget::Saved(t) if t.live.is_none()));
+    app.close_active_tab();
     assert_eq!(
         app.open_implementation_checkpoint_diff_tabs(run.metadata.id, step)
             .unwrap(),
@@ -124,7 +150,9 @@ fn numbered_rework_checkpoint_diff_pins_saved_patch_without_render_io() {
     let _guard = crate::tui::guarded_fs::forbid_io();
     for _ in 0..2 {
         let text = render_to_text(&mut app, 130, 36);
-        assert!(text.contains("Rework #2 · cumulative snapshot"), "{text}");
+        if step != "refactor" {
+            assert!(text.contains("Rework #2 · cumulative snapshot"), "{text}");
+        }
         assert!(text.contains("saved-repair"), "{text}");
         assert!(!text.contains("later-edit"));
     }

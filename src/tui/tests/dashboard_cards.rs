@@ -3096,7 +3096,7 @@ fn disabled_review_dashboard_and_archived_click_shows_status_without_opening_out
     }];
     let selection = TaskCardSelection::Recent(id);
     app.open_core_tab(MainView::Dashboard);
-    app.open_dashboard_step_output(selection, 3);
+    app.open_dashboard_step_output(selection, 4);
     assert_eq!(
         app.status_message.as_deref(),
         Some("Review was disabled for this task")
@@ -3104,7 +3104,7 @@ fn disabled_review_dashboard_and_archived_click_shows_status_without_opening_out
     assert!(app.pending_completion_result_dialog().is_none());
     app.status_message = None;
     app.open_core_tab(MainView::ArchivedTasks);
-    app.open_archived_step_output(selection, 3);
+    app.open_archived_step_output(selection, 4);
     assert_eq!(
         app.status_message.as_deref(),
         Some("Review was disabled for this task")

@@ -14,6 +14,7 @@ pub(in crate::tui) type CellHit = (usize, u16, u16, Control);
 pub(in crate::tui) struct Editor {
     pub(in crate::tui) choices: Option<Arc<Choices>>,
     pub(in crate::tui) changes: Vec<Change>,
+    pub(super) refactor: Option<bool>,
     focus: Option<Control>,
     reveal_focus: bool,
     pub(in crate::tui) hits: Vec<(Rect, Control)>,
@@ -60,7 +61,29 @@ impl PlanDocument {
             return (self.rating_body(width, palette, icons), vec![]);
         };
         let mut forecast = self.forecast.clone();
-        if !editor.changes.is_empty() {
+        let mut reason = self.reason().unwrap_or_default().to_owned();
+        if let Some((min, auto)) = choices.refactor {
+            let mode = match editor.refactor {
+                None => "Auto",
+                Some(true) => "Force",
+                Some(false) => "Skip",
+            };
+            let outcome = if editor.refactor.unwrap_or(auto) {
+                "Run"
+            } else {
+                "Skip"
+            };
+            let selector = if min == crate::harness_config::RefactorMinimum::Disabled {
+                "Disabled"
+            } else {
+                "F cycles Auto / Force / Skip"
+            };
+            reason = format!(
+                "Refactor [{mode}] {outcome} - minimum {} - {selector}\n{reason}",
+                min.label()
+            );
+        }
+        if !editor.changes.is_empty() || choices.refactor.is_some() {
             forecast = model_execution::Forecast::from_rows(choices.original.iter().map(|s| {
                 choices
                     .expected
@@ -69,6 +92,10 @@ impl PlanDocument {
                     .unwrap_or(s)
             }));
             for (i, row) in choices.original.iter().enumerate() {
+                if row.step == "refactor" && !editor.runs() {
+                    forecast.disable(i);
+                    continue;
+                }
                 if let Some(change) = editor.change(&row.step) {
                     forecast.mark_manual(i, &change.selection);
                 }
@@ -76,7 +103,7 @@ impl PlanDocument {
         }
         forecast_body(
             false,
-            &model_execution::ascii(self.reason().unwrap_or_default(), icons),
+            &model_execution::ascii(&reason, icons),
             &forecast,
             width,
             palette,
@@ -91,10 +118,11 @@ impl PlanReading {
         &'a self,
         plan: &'a PlanDocument,
     ) -> Option<Submission<'a>> {
-        if self.editor.changes.is_empty() {
+        if self.editor.changes.is_empty() && self.editor.refactor.is_none() {
             return None;
         }
         Some(Submission {
+            refactor: self.editor.refactor,
             sequence: self.execution?,
             markdown: &plan.markdown,
             changes: &self.editor.changes,
@@ -103,6 +131,33 @@ impl PlanReading {
 }
 
 impl Editor {
+    fn runs(&self) -> bool {
+        self.refactor.unwrap_or_else(|| {
+            self.choices
+                .as_ref()
+                .and_then(|c| c.refactor)
+                .is_some_and(|(_, auto)| auto)
+        })
+    }
+    pub(super) fn cycle_refactor(&mut self) -> bool {
+        let Some((min, _)) = self.choices.as_ref().and_then(|c| c.refactor) else {
+            return false;
+        };
+        if min == crate::harness_config::RefactorMinimum::Disabled {
+            return false;
+        }
+        self.refactor = match self.refactor {
+            None => Some(true),
+            Some(true) => Some(false),
+            Some(false) => None,
+        };
+        if !self.runs() {
+            self.changes.retain(|c| c.selection.step != "refactor");
+            self.focus = None;
+        }
+        true
+    }
+
     fn change(&self, step: &str) -> Option<&Change> {
         self.changes.iter().find(|c| c.selection.step == step)
     }
@@ -112,7 +167,8 @@ impl Editor {
             return false;
         };
         choices.original.get(row).is_some_and(|s| {
-            choices.editable(&s.step)
+            (s.step != "refactor" || self.runs())
+                && choices.editable(&s.step)
                 && ((1..=3).contains(&col) || (col == 4 && self.change(&s.step).is_some()))
         })
     }

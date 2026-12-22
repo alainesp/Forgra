@@ -69,6 +69,11 @@ async fn difficulty_routing_survives_tests_and_review_repairs() {
         (None, Some("low"), true, ["low"; 3]),
     ] {
         let (_temp, target) = temp_git_repo();
+        crate::harness_config::update_refactor_minimum(
+            &target,
+            crate::harness_config::RefactorMinimum::Disabled,
+        )
+        .unwrap();
         crate::harness_config::update_review_effort(
             &target,
             crate::harness_config::ReviewReworkEffort::AlwaysHigher,
@@ -240,6 +245,7 @@ async fn difficulty_routing_survives_tests_and_review_repairs() {
 async fn fix_grouped_noop_implementation_reviews_entire_repair_with_saved_image() -> Result<()> {
     let (_temp, target) = temp_git_repo();
     let fake = Arc::new(FakeHarnessAdapter::with_actions([
+        ("refactor".into(), vec![empty_implementation()]),
         ("plan".into(), vec![FakeAction::text("Edit file".into())]),
         (
             "implement".into(),

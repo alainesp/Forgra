@@ -1516,16 +1516,24 @@ impl ArtifactStore {
     }
 
     pub fn write_patch_artifacts(&self, step_id: &str, patch: &str) -> Result<Option<String>> {
+        self.write_step_and_final_patch(step_id, patch, patch)
+    }
+    pub(crate) fn write_step_and_final_patch(
+        &self,
+        step_id: &str,
+        patch: &str,
+        cumulative: &str,
+    ) -> Result<Option<String>> {
         let execution = self.acquire_execution_for_write(step_id, None)?;
         let step_path = execution.patch_path();
         if patch.trim().is_empty() {
             remove_file_if_exists(&step_path)?;
-            remove_file_if_exists(self.final_patch_path())?;
+            self.write_final_patch(cumulative)?;
             self.persist_step_pointer(step_id, |step| step.patch = None)?;
             return Ok(None);
         }
         let patch_rel = self.write_optional_patch(step_path, patch)?;
-        self.write_optional_patch(self.final_patch_path(), patch)?;
+        self.write_final_patch(cumulative)?;
         self.persist_step_pointer(step_id, |step| step.patch = patch_rel.clone())?;
         Ok(patch_rel)
     }

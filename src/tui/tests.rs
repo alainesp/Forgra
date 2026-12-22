@@ -57692,6 +57692,298 @@ fn live_chat_status_click_and_repaint() {
     assert!(!text.contains("No progress reported"));
 }
 
+#[tokio::test]
+async fn chat_worktree_task_choices_keep_identity_and_use_cached_titles() {
+    let (_tmp, root) = temp_git_root();
+    let repo = crate::git::GitRepo::require(&root).unwrap();
+    let mut app = test_app(root.clone());
+    app.open_chat_draft(InteractiveHarness::Codex, InteractivePreset::Default, 0);
+    let mut task = queued_mutating_recent_task(
+        &root,
+        "plan_implement_review",
+        OffsetDateTime::UNIX_EPOCH,
+        "A very long shared prefix that would otherwise hide the ID and task status",
+        "# A plan title from disk",
+    );
+    let id = task.metadata.id;
+    task.metadata.status = TaskStatus::Stopped;
+    task.metadata.step_mut("implement").unwrap().worktree =
+        Some(repo.acquire_pooled_worktree(id, "run").unwrap());
+    ArtifactStore::open(&root, id)
+        .unwrap()
+        .replace_metadata(&task.metadata)
+        .unwrap();
+    app.recent_tasks.push(task);
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    for _ in 0..2 {
+        {
+            let _guard = super::guarded_fs::forbid_io();
+            app.open_tree(&tx);
+            let _ = render_to_buffer(&mut app, 34, 24);
+        }
+        app.handle_tui_message(receive_tui_message(&mut rx).await);
+        let _guard = super::guarded_fs::forbid_io();
+        let text = render_to_text(&mut app, 34, 24);
+        assert!(
+            text.contains(&format!("{:.8}  Stopped", id.to_string())),
+            "{text}"
+        );
+        app.tree_key(KeyCode::Esc);
+    }
+}
+
+#[tokio::test]
+async fn chat_worktree_mentions_and_writers_follow_the_current_checkout() {
+    let (_tmp, root) = temp_git_root();
+    fs::write(root.join("only-root"), "root").unwrap();
+    let mut app = test_app(root);
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    app.open_chat_draft(InteractiveHarness::Codex, InteractivePreset::Plan, 0);
+    let other = app.active_pane_tab_id().unwrap();
+    app.open_chat_draft(InteractiveHarness::Codex, InteractivePreset::Default, 0);
+    let mut review = codex_launch_options("review");
+    review.preset = InteractivePreset::Review;
+    {
+        let tab = app.codex_session_tab_mut_by_id(other).unwrap();
+        tab.status = CodexSessionStatus::Running;
+        tab.active_options = Some(review.clone());
+    }
+    app.open_tree(&tx);
+    app.handle_tui_message(receive_tui_message(&mut rx).await);
+    app.tree_key(KeyCode::Enter);
+    app.tree_key(KeyCode::Enter);
+    app.handle_tui_message(receive_tui_message(&mut rx).await);
+    let slot = app.focused_chat().unwrap().cwd.clone();
+    assert_ne!(slot, app.state_dir);
+    app.handle_tui_message(receive_tui_message(&mut rx).await);
+    fs::write(slot.join("only-slot"), "slot").unwrap();
+    app.invalidate_repository_index_projection(Some(&tx));
+    app.handle_tui_message(receive_tui_message(&mut rx).await);
+    app.composer.set_prompt("@only-".into());
+    {
+        let _guard = super::guarded_fs::forbid_io();
+        for _ in 0..2 {
+            app.refresh_file_completion(false);
+            let matches = &app.composer.file_completion.as_ref().unwrap().matches;
+            assert_eq!(matches.len(), 1);
+            assert_eq!(matches[0].path, "only-slot");
+        }
+    }
+    app.open_tree(&tx);
+    app.handle_tui_message(receive_tui_message(&mut rx).await);
+    review.harness_options.approval_policy = Some(ApprovalPolicy::FullAccess);
+    app.codex_session_tab_mut_by_id(other)
+        .unwrap()
+        .active_options = Some(review);
+    app.tree_key(KeyCode::Enter);
+    app.handle_tui_message(receive_tui_message(&mut rx).await);
+    assert!(
+        app.error_message
+            .as_deref()
+            .unwrap_or_default()
+            .contains("writable chat")
+    );
+    assert_eq!(app.focused_chat().unwrap().cwd, slot);
+    assert!(!app.state_dir.join("only-slot").exists());
+}
+
+#[test]
+fn chat_worktree_native_failure_preserves_prompt_and_offers_handoff() {
+    let (_tmp, root) = temp_git_root();
+    let (mut app, tx, _) = test_app_with_channels(root);
+    app.captured_chat_launches = Some(Vec::new());
+    app.open_chat_draft(InteractiveHarness::Codex, InteractivePreset::Default, 0);
+    let tab = app.active_pane_tab_id().unwrap();
+    let mut record = InteractiveSessionRecord::new(
+        InteractiveHarness::Codex,
+        "chat".into(),
+        app.state_dir.clone(),
+        None,
+        vec![],
+        vec![],
+        tab,
+    );
+    record.id = app.focused_chat().unwrap().session_id;
+    app.add_interactive_session(record).unwrap();
+    let chat = app.codex_session_tab_mut_by_id(tab).unwrap();
+    chat.is_draft = false;
+    chat.thread_id = Some("native".into());
+    assert!(!app.can_handoff());
+    app.composer.set_prompt("unsent".into());
+    assert!(app.submit_focused_codex_session_turn(codex_launch_options("unsent"), &tx));
+    app.composer.clear_prompt();
+    app.handle_codex_session_event(
+        tab,
+        CodexSessionEvent::Failed {
+            error: "native resume failed".into(),
+        },
+    );
+    assert!(app.can_handoff());
+    assert_eq!(app.composer.prompt, "unsent");
+    assert_eq!(app.captured_chat_launches.as_ref().unwrap().len(), 1);
+    let id = app.focused_chat().unwrap().session_id;
+    let metadata = interactive_session_metadata_path(&app.state_dir, id);
+    app.update_interactive_session(id, |r| r.pending_handoff = Some("prior exchange".into()));
+    for event in [
+        CodexSessionEvent::Failed {
+            error: "before submission".into(),
+        },
+        CodexSessionEvent::EmptyReview,
+    ] {
+        assert!(app.submit_focused_codex_session_turn(codex_launch_options("retry"), &tx));
+        app.handle_codex_session_event(tab, event);
+        assert_eq!(
+            read_interactive_session(&metadata)
+                .unwrap()
+                .pending_handoff
+                .as_deref(),
+            Some("prior exchange")
+        );
+    }
+    let mut compact = codex_launch_options("/compact");
+    compact.compact = true;
+    assert!(app.submit_focused_codex_session_turn(compact, &tx));
+    app.handle_codex_session_event(tab, CodexSessionEvent::PromptSent);
+    app.handle_codex_session_event(tab, CodexSessionEvent::Stopped);
+    assert!(
+        read_interactive_session(&metadata)
+            .unwrap()
+            .pending_handoff
+            .is_some()
+    );
+    assert!(app.submit_focused_codex_session_turn(codex_launch_options("send"), &tx));
+    app.handle_codex_session_event(tab, CodexSessionEvent::PromptSent);
+    assert!(
+        read_interactive_session(&metadata)
+            .unwrap()
+            .pending_handoff
+            .is_none()
+    );
+}
+
+#[test]
+fn chat_worktree_draft_header_is_disk_free_and_clickable() {
+    fn receive(app: &mut TuiApp, rx: &mut mpsc::UnboundedReceiver<TuiMessage>) {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+        loop {
+            if let Ok(message) = rx.try_recv() {
+                let switched = matches!(message, TuiMessage::ChatTree(_));
+                app.handle_tui_message(message);
+                if switched {
+                    return;
+                }
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "{:?}",
+                app.error_message
+            );
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+    }
+    for harness in InteractiveHarness::all() {
+        let (_temp, root) = writable_chat_root(harness);
+        let (mut app, tx, logs) = test_app_with_channels(root);
+        app.open_chat_draft(harness, InteractivePreset::Plan, 0);
+        for mode in [IconMode::Ascii, IconMode::Unicode, IconMode::Nerd] {
+            app.icon_mode = mode;
+            let _guard = super::guarded_fs::forbid_io();
+            for width in [120, 36, 36] {
+                let _ = render_to_buffer(&mut app, width, 28);
+                let hit = app.tree.hit.expect("worktree control");
+                assert_eq!(hit.right(), app.layout.composer.unwrap().right());
+                assert!(
+                    app.layout
+                        .composer_control_hits
+                        .iter()
+                        .all(|other| other.x_end < hit.x)
+                );
+            }
+            app.handle_key(
+                KeyEvent::new(KeyCode::Char('x'), KeyModifiers::NONE),
+                &tx,
+                &logs,
+            )
+            .unwrap();
+        }
+        let hit = app.tree.hit.unwrap();
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let original = app.focused_chat().unwrap().clone();
+        let prompt = app.composer.prompt.clone();
+        app.handle_mouse_event_with_channels(
+            mouse(MouseEventKind::Down(MouseButton::Left), hit.x, hit.y),
+            &tx,
+            &logs,
+        )
+        .unwrap();
+        assert!(app.tree.open);
+        receive(&mut app, &mut rx);
+        assert!(app.tree.open, "{:?}", app.error_message);
+        let generation = app.task_dashboard_projection.requested_generation();
+        app.tree.key(KeyCode::Enter);
+        receive(&mut app, &mut rx);
+        assert!(!app.tree.open, "{:?}", app.error_message);
+        assert!(app.task_dashboard_projection.requested_generation() > generation);
+        let chat = app.focused_chat().unwrap();
+        assert_eq!(chat.session_id, original.session_id);
+        assert_ne!(chat.cwd, original.cwd);
+        assert_eq!(app.composer.prompt, prompt);
+        let slot = chat.cwd.clone();
+        let tab = app.active_pane_tab_id().unwrap();
+        app.captured_chat_launches = Some(Vec::new());
+        let enter = KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE);
+        app.handle_key(enter, &tx, &logs).unwrap();
+        assert!(app.tree.open);
+        assert!(app.captured_chat_launches.as_ref().unwrap().is_empty());
+        receive(&mut app, &mut rx);
+        let first = app.focused_chat().unwrap().session_id;
+        assert!(app.in_chat_tree(first));
+        app.handle_codex_session_event(
+            tab,
+            CodexSessionEvent::Failed {
+                error: "startup failed".into(),
+            },
+        );
+        receive(&mut app, &mut rx);
+        assert_eq!(app.composer.prompt, prompt);
+        assert!(app.in_chat_tree(original.session_id));
+        app.handle_key(enter, &tx, &logs).unwrap();
+        receive(&mut app, &mut rx);
+        let second = app.focused_chat().unwrap().session_id;
+        assert_ne!(first, second);
+        assert!(app.in_chat_tree(second));
+        assert_eq!(
+            app.interactive_sessions
+                .iter()
+                .filter(|r| r.id == first)
+                .count(),
+            1
+        );
+        app.handle_codex_session_event(tab, CodexSessionEvent::EmptyReview);
+        receive(&mut app, &mut rx);
+        assert!(app.in_chat_tree(app.focused_chat().unwrap().session_id));
+        std::fs::write(slot.join("discard"), "unsaved").unwrap();
+        let tab = app.active_pane_tab_id().unwrap();
+        app.close_tab_by_id(tab);
+        receive(&mut app, &mut rx);
+        app.tree.key(KeyCode::Down);
+        app.tree.key(KeyCode::Enter);
+        app.tree.key(KeyCode::Enter);
+        assert!(!app.tree.open);
+        assert_eq!(app.focused_chat().unwrap().cwd, slot);
+        assert!(slot.join("discard").exists());
+        app.open_tree(&tx);
+        receive(&mut app, &mut rx);
+        app.tree.key(KeyCode::Down);
+        app.tree.key(KeyCode::Enter);
+        app.tree.key(KeyCode::Up);
+        app.tree.key(KeyCode::Enter);
+        receive(&mut app, &mut rx);
+        assert_eq!(app.focused_chat().unwrap().cwd, original.cwd);
+        assert!(!original.cwd.join("discard").exists());
+    }
+}
+
 #[test]
 fn chat_header_context_follows_live_status_and_right_aligned_mode() {
     for harness in InteractiveHarness::all() {
@@ -57736,7 +58028,8 @@ fn chat_header_context_follows_live_status_and_right_aligned_mode() {
             let buffer = render_to_buffer(&mut app, 120, 28);
             let area = app.layout.composer.unwrap();
             let header = buffer_row_text(&buffer, area.y, area.x, area.width);
-            assert!(header.ends_with("Ctx 95%"), "{header}");
+            assert!(header.contains("Ctx 95%  "), "{header}");
+            assert!(app.tree.hit.is_none());
             assert!(!header.contains(" · "), "{header}");
             assert!(app.layout.progress_hits.is_empty());
             assert!(
@@ -57752,7 +58045,10 @@ fn chat_header_context_follows_live_status_and_right_aligned_mode() {
             let (ctx_x, ctx_y) = text_position_in_row(&buffer, "Ctx 95%", area.y)
                 .unwrap_or_else(|| panic!("missing context in {header}"));
             assert_eq!(ctx_y, area.y);
-            assert_eq!(ctx_x + super::display_width("Ctx 95%") as u16, area.right());
+            assert_eq!(
+                ctx_x + super::display_width("Ctx 95%") as u16,
+                area.right() - 3
+            );
             assert_eq!(buffer[(ctx_x, ctx_y)].fg, app.palette.error);
             let (working_x, status_y) = text_position_in_row(&buffer, " Working", area.y)
                 .unwrap_or_else(|| panic!("missing status in {header}"));
@@ -59662,6 +59958,52 @@ fn chat_draft_fresh_attachment_recovery() {
     app.activate_tab_by_id(id);
     assert_eq!(app.composer.prompt, "/fresh second");
     assert_eq!(app.composer.text_files, [file]);
+}
+
+#[tokio::test]
+async fn chat_worktree_failed_fresh_recovers_input_in_replacement() {
+    let (_tmp, root) = temp_git_root();
+    let (mut app, tx, logs) = test_app_with_channels(root);
+    app.captured_chat_launches = Some(vec![]);
+    app.open_chat_draft(
+        InteractiveHarness::Antigravity,
+        InteractivePreset::Default,
+        0,
+    );
+    let origin = app.active_pane_tab_id().unwrap();
+    let enter = KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE);
+    app.composer.set_prompt("first".into());
+    app.handle_key(enter, &tx, &logs).unwrap();
+    app.handle_codex_session_event(origin, CodexSessionEvent::PromptSent);
+    app.codex_session_tab_mut_by_id(origin).unwrap().status = CodexSessionStatus::Idle;
+    let (switch_tx, mut rx) = mpsc::unbounded_channel();
+    app.open_tree(&switch_tx);
+    app.handle_tui_message(receive_tui_message(&mut rx).await);
+    app.tree_key(KeyCode::Enter);
+    app.handle_tui_message(receive_tui_message(&mut rx).await);
+    let slot = app.focused_chat().unwrap().cwd.clone();
+    assert_ne!(slot, app.state_dir);
+    app.composer.set_prompt("/fresh second".into());
+    app.handle_key(enter, &tx, &logs).unwrap();
+    while app.tree.open {
+        app.handle_tui_message(receive_tui_message(&mut rx).await);
+    }
+    let linked = app.active_pane_tab_id().unwrap();
+    assert_ne!(linked, origin);
+    app.handle_codex_session_event(
+        linked,
+        CodexSessionEvent::Failed {
+            error: "startup failed".into(),
+        },
+    );
+    let chat = app.focused_chat().unwrap();
+    assert_eq!(chat.cwd, slot);
+    super::chat_tree::check_launch(&app.state_dir, chat.session_id, &slot).unwrap();
+    assert_eq!(app.composer.prompt, "second");
+    assert_eq!(app.captured_chat_launches.as_ref().unwrap().len(), 2);
+    app.activate_tab_by_id(origin);
+    assert_eq!(app.focused_chat().unwrap().cwd, app.state_dir);
+    assert!(app.composer.prompt.is_empty());
 }
 
 #[test]
@@ -75061,6 +75403,8 @@ fn steering_interruption_reopens_image_only_as_a_new_codex_draft() {
     );
     drop(app);
     recover_running_interactive_sessions_on_startup(&root).unwrap();
+    // Exercise opening the transcript file independently of an auto-restored chat.
+    save_tui_state(&root, TuiState::default()).unwrap();
     let mut app = test_app(root.clone());
     app.push_tab(MainTabKind::File(read_only_file_tab(&root, path, 0, 0)));
     let mut stale = load_interactive_sessions(&root).unwrap();
@@ -75711,6 +76055,8 @@ async fn codex_reopen_compact_and_queue() {
     fs::write(&transcript, "<!-- forgra:transcript-v2 {} -->").unwrap();
     drop(app);
     let mut app = test_app(root.clone());
+    validate_restored_chat(&mut app).await;
+    assert!(app.focused_chat().is_none());
     app.interactive_sessions = load_interactive_sessions(&root).unwrap();
     app.open_interactive_session_card(session);
     assert!(app.focused_chat().is_none());
@@ -83524,6 +83870,21 @@ fn show_dashboard_for_modal(app: &mut TuiApp) {
     app.open_core_tab(MainView::Dashboard);
 }
 
+async fn validate_restored_chat(app: &mut TuiApp) {
+    // A saved layout may already have opened a placeholder. Run the same
+    // validation as startup before testing an explicit reopen of the card.
+    if app
+        .focused_chat()
+        .is_some_and(|chat| chat.restoring_history)
+    {
+        let (history_tx, mut history_rx) = mpsc::unbounded_channel();
+        app.runtime_tx = Some(history_tx);
+        app.start_restored_histories();
+        app.handle_tui_message(receive_tui_message(&mut history_rx).await);
+        app.runtime_tx = None;
+    }
+}
+
 fn test_app_with_channels(
     root: Utf8PathBuf,
 ) -> (
@@ -86542,6 +86903,7 @@ async fn background_codex_implementation_runs_while_shared_worker_is_busy() {
         composer,
         codex_launch_options("implement"),
         false,
+        None,
         &tx,
     ));
     while codex_session_tab_ref(&app, id).status.is_running() {
@@ -89407,6 +89769,50 @@ fn plan_number_blocked_warning_narrow_and_scrolled_layouts_map_displayed_rows() 
     assert!(!scrolled.contains("1. Implement"), "{scrolled}");
 }
 
+#[tokio::test]
+async fn chat_worktree_background_plan_implementation_takes_the_lease() {
+    let (_tmp, root) = temp_git_root();
+    let (mut app, tx, _logs, origin) = open_test_standalone_plan(root);
+    let (switch_tx, mut rx) = mpsc::unbounded_channel();
+    app.open_tree(&switch_tx);
+    app.handle_tui_message(receive_tui_message(&mut rx).await);
+    app.tree_key(KeyCode::Enter);
+    app.handle_tui_message(receive_tui_message(&mut rx).await);
+    let slot = app.focused_chat().unwrap().cwd.clone();
+    assert_ne!(slot, app.state_dir);
+    plan_number_key(&mut app, &tx, '2');
+    let deadline = app.pending_plan_choice.as_ref().unwrap().deadline;
+    app.open_tree(&switch_tx);
+    assert!(!app.tree.open);
+    app.open_core_tab(MainView::Dashboard);
+    app.service_pending_plan_choice(deadline, &tx).unwrap();
+    assert!(app.tree.open);
+    while app.tree.open {
+        app.handle_tui_message(receive_tui_message(&mut rx).await);
+    }
+    let source = app.codex_session_tab_ref_by_id(origin).unwrap();
+    assert_eq!(source.cwd, app.state_dir);
+    assert!(!app.in_chat_tree(source.session_id));
+    let target = app.interactive_sessions.last().unwrap();
+    assert_eq!(target.cwd, slot);
+    assert!(app.in_chat_tree(target.id));
+    super::chat_tree::check_launch(&app.state_dir, target.id, &slot).unwrap();
+    let inventory = crate::git::GitRepo::require(&app.state_dir)
+        .unwrap()
+        .worktree_inventory(false)
+        .unwrap();
+    let owner = inventory
+        .pooled_slots
+        .iter()
+        .find(|s| s.path == slot)
+        .unwrap();
+    assert_eq!(owner.lease_owner.as_ref().unwrap().chat_id, Some(target.id));
+    assert_eq!(
+        owner.metadata_owner.as_ref().unwrap().chat_id,
+        Some(target.id)
+    );
+}
+
 #[test]
 fn plan_number_clear_and_ask_implementations_run_in_background_preserving_view() {
     // Standalone clear implementation replaces the origin tab in the background.
@@ -89566,6 +89972,13 @@ async fn plan_number_background_destination_imports_and_opens_without_stealing_v
     tab.is_draft = false;
     tab.turn_generation = 1;
     tab.proposal = Some(super::shell::PlanProposal::new(1, "Plan body".into()));
+    let (switch_tx, mut rx) = mpsc::unbounded_channel();
+    app.open_tree(&switch_tx);
+    app.handle_tui_message(receive_tui_message(&mut rx).await);
+    app.tree_key(KeyCode::Enter);
+    app.tree_key(KeyCode::Enter);
+    app.handle_tui_message(receive_tui_message(&mut rx).await);
+    assert_ne!(app.focused_chat().unwrap().cwd, app.state_dir);
     let entry = app.palette_entries("Review Proposed Plan").remove(0);
     app.execute_palette_entry(entry, &tx);
     let _ = render_to_text(&mut app, 110, 32);
@@ -89601,6 +90014,15 @@ async fn plan_number_background_destination_imports_and_opens_without_stealing_v
         app.recent_tasks
             .iter()
             .any(|run| run.metadata.id == task_id)
+    );
+
+    assert_eq!(
+        ArtifactStore::open(&root, task_id)
+            .unwrap()
+            .read_metadata()
+            .unwrap()
+            .target,
+        root
     );
 
     // A later background destination opening preserves the current dashboard selection.

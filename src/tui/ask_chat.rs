@@ -164,7 +164,7 @@ fn ask_handoff_image_requires_matching_digest_even_for_same_size_png() {
     assert_eq!(context.images[0].png_bytes, original);
 }
 
-fn conversation_reply(
+pub(super) fn conversation_reply(
     turn: &InteractiveSessionTurnRecord,
     events: &[TranscriptEvent],
     harness: InteractiveHarness,

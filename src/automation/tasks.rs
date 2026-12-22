@@ -467,6 +467,25 @@ mod tests {
     }
 
     #[test]
+    fn chat_worktree_reserves_borrowed_task_without_stopping_automation() {
+        let (_temp, root) = crate::test_support::temp_utf8_dir();
+        let now = OffsetDateTime::now_utc();
+        let borrowed = task_without_manifest(&root, Some("borrowed"), TaskStatus::Stopped, now);
+        let other = task_without_manifest(&root, Some("other"), TaskStatus::Running, now);
+        crate::artifacts::write_json(
+            borrowed.task_dir.join("interactive-owner.json"),
+            &uuid::Uuid::new_v4(),
+        )
+        .unwrap();
+        let summary = assess_automation_tasks(&[borrowed, other]).unwrap();
+        assert_eq!(summary.reserved, 2);
+        assert_eq!(
+            summary.unfinished_rule_ids,
+            BTreeSet::from(["borrowed".to_owned(), "other".to_owned()])
+        );
+    }
+
+    #[test]
     fn summarizes_occupied_recovery_and_rule_state_in_one_pass() {
         let (_temp, root) = crate::test_support::temp_utf8_dir();
         let now = OffsetDateTime::from_unix_timestamp(1_700_000_000).unwrap();

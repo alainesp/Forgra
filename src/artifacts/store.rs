@@ -557,6 +557,13 @@ impl ArtifactStore {
     }
 
     pub(crate) fn try_acquire_execution_lock(&self) -> Result<Option<TaskExecutionLock>> {
+        self.try_chat_execution_lock(None)
+    }
+
+    pub(crate) fn try_chat_execution_lock(
+        &self,
+        chat: Option<Uuid>,
+    ) -> Result<Option<TaskExecutionLock>> {
         let path = self.root.join(EXECUTION_LOCK_FILE);
         let file = OpenOptions::new()
             .read(true)
@@ -567,6 +574,13 @@ impl ArtifactStore {
             .with_context(|| format!("opening task execution lock {path}"))?;
         match file.try_lock() {
             Ok(()) => {
+                let marker = self.root.join("interactive-owner.json");
+                if marker.try_exists()? {
+                    let owner: Uuid = crate::artifacts::read_json(marker)?;
+                    if Some(owner) != chat {
+                        return Ok(None);
+                    }
+                }
                 let Some(lease) =
                     Self::try_workspace_execution_lease(&self.storage_base()?, self.task_id)?
                 else {
@@ -606,12 +620,23 @@ impl ArtifactStore {
     }
 
     pub(crate) fn acquire_execution_lock(&self) -> Result<TaskExecutionLock> {
-        self.try_acquire_execution_lock()?.ok_or_else(|| {
-            anyhow!(
-                "task '{}' already has an active execution owner",
-                self.task_id
-            )
-        })
+        if let Some(lock) = self.try_acquire_execution_lock()? {
+            return Ok(lock);
+        }
+        self.ensure_not_borrowed()?;
+        Err(anyhow!(
+            "task '{}' already has an active execution owner",
+            self.task_id
+        ))
+    }
+
+    pub(crate) fn ensure_not_borrowed(&self) -> Result<()> {
+        let marker = self.root.join("interactive-owner.json");
+        if marker.try_exists()? {
+            let owner: Uuid = crate::artifacts::read_json(marker)?;
+            anyhow::bail!("Task worktree is borrowed by chat {owner}");
+        }
+        Ok(())
     }
 
     pub fn write_runtime_metadata_preserving_user_fields(
@@ -621,7 +646,7 @@ impl ArtifactStore {
         self.publish_runtime_metadata(metadata, |_| Ok(()))
     }
 
-    fn publish_runtime_metadata(
+    pub(crate) fn publish_runtime_metadata(
         &self,
         metadata: &mut TaskMetadata,
         update: impl FnOnce(&mut TaskMetadata) -> Result<()>,

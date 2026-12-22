@@ -1577,6 +1577,19 @@ enum ExistingDrainLockAction {
     RecoverStale,
 }
 
+pub(crate) fn lock_chat_transfer(base: &Utf8Path) -> Result<impl Drop> {
+    let store = QueueStore::new(base);
+    match QueueDrainLock::acquire(&store)? {
+        QueueDrainLockAttempt::Acquired(acquired) => {
+            if acquired.recovered_stale {
+                store.recover_interrupted()?;
+            }
+            Ok(acquired.lock)
+        }
+        QueueDrainLockAttempt::Busy(_) => anyhow::bail!("Queue delivery is active"),
+    }
+}
+
 impl QueueDrainLock {
     fn acquire(store: &QueueStore) -> Result<QueueDrainLockAttempt> {
         fs::create_dir_all(store.root())?;
@@ -7330,6 +7343,15 @@ mod tests {
 
     #[tokio::test]
     async fn dead_pid_drain_lock_recovers_running_items_to_interrupted() {
+        check_dead_pid_recovery(false).await;
+    }
+
+    #[tokio::test]
+    async fn chat_transfer_recovers_dead_queue_worker_before_drain() {
+        check_dead_pid_recovery(true).await;
+    }
+
+    async fn check_dead_pid_recovery(chat_first: bool) {
         let (_temp, root) = temp_git_repo();
         let store = QueueStore::new(root.clone());
         write_test_drain_lock(
@@ -7354,6 +7376,14 @@ mod tests {
         let item_id = item.id;
         store.write_item(&item).unwrap();
 
+        if chat_first {
+            let _guard = lock_chat_transfer(&root).unwrap();
+            assert!(lock_chat_transfer(&root).is_err());
+            assert_eq!(
+                store.read_item(item_id).unwrap().status,
+                QueueItemStatus::Interrupted
+            );
+        }
         let report = QueueExecutor::new(root, HarnessAdapterMap::new())
             .drain()
             .await

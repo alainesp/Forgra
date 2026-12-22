@@ -3,10 +3,21 @@ use crate::artifacts::BlockedWorktreeRecovery;
 use crate::git::recovery;
 
 /// Called under the execution lock.
-pub(super) fn save_and_release(
+pub(crate) fn save_and_release(
     store: &ArtifactStore,
     metadata: &mut TaskMetadata,
     repo: &GitRepo,
+) -> Result<()> {
+    save_snapshot(store, metadata, repo, None, None)?;
+    finish_release(store, metadata, repo)
+}
+
+pub(crate) fn save_snapshot(
+    store: &ArtifactStore,
+    metadata: &mut TaskMetadata,
+    repo: &GitRepo,
+    preview: Option<&crate::git::chat::Snapshot>,
+    changes: Option<(&str, &str)>,
 ) -> Result<()> {
     if metadata.worktree_recovery.is_none() {
         let paths: BTreeSet<_> = metadata
@@ -26,8 +37,13 @@ pub(super) fn save_and_release(
             .prefix("blocked-worktree-")
             .tempdir_in(store.root())?;
         let directory = utf8_path_buf(temp.path().to_owned(), "worktree recovery directory")?;
-        recovery::capture(&path, &directory, metadata.id)
-            .with_context(|| format!("saving blocked worktree {path}"))?;
+        if let Some((base, patch)) = changes {
+            crate::artifacts::write_atomic_text(directory.join("chat.patch"), patch)?;
+            recovery::capture_chat(&path, &directory, metadata.id, base)
+        } else {
+            recovery::capture(&path, &directory, metadata.id)
+        }
+        .with_context(|| format!("saving blocked worktree {path}"))?;
         let folder = directory.join("files");
         let steps = metadata
             .steps
@@ -57,13 +73,37 @@ pub(super) fn save_and_release(
             }
         }
         // Publish the snapshot before relinquishing either the lease or the checkout.
-        store.write_runtime_metadata_preserving_user_fields(metadata)?;
+        store.publish_runtime_metadata(metadata, |meta| {
+            if let Some(preview) = preview {
+                preview.verify(&path)?;
+            }
+            if let Some((_, patch)) = changes {
+                let last = meta
+                    .steps
+                    .iter()
+                    .rposition(|s| s.harness.is_some() && s.mode == StepMode::Mutating)
+                    .context("Missing implementation")?;
+                let implementation = &mut meta.steps[last];
+                implementation.retry_state.delivery_rework_execution = None;
+                if !patch.trim().is_empty() && implementation.retry_state.no_change.take().is_some()
+                {
+                    implementation.status = StepStatus::Completed;
+                    implementation.pending_question = None;
+                    implementation.error = None;
+                }
+                // Reset after merging user fields and persisted question pointers.
+                for step in &mut meta.steps[last + 1..] {
+                    step.reset_for_retry();
+                }
+            }
+            Ok(())
+        })?;
         let _directory = temp.keep();
     }
-    finish_release(store, metadata, repo)
+    Ok(())
 }
 
-pub(super) fn saved_directory(
+pub(crate) fn saved_directory(
     store: &ArtifactStore,
     saved: &BlockedWorktreeRecovery,
 ) -> Result<Utf8PathBuf> {
@@ -96,18 +136,36 @@ pub(super) fn saved_directory(
     Ok(directory)
 }
 
-fn finish_release(
+pub(crate) fn finish_release(
     store: &ArtifactStore,
     metadata: &mut TaskMetadata,
     repo: &GitRepo,
 ) -> Result<()> {
-    let Some(saved) = &mut metadata.worktree_recovery else {
+    let Some(saved) = &metadata.worktree_recovery else {
         return Ok(());
     };
     let Some(source) = saved.pending_release.as_ref() else {
         return Ok(());
     };
-    saved_directory(store, saved)?;
+    let directory = saved_directory(store, saved)?;
+    // The published snapshot selects the patch. Replay is idempotent if
+    // publication of the final patch or release was interrupted.
+    let patch = directory.join("chat.patch");
+    if patch.try_exists()? {
+        store.write_final_patch(&fs::read_to_string(patch)?)?;
+        // Only retire transient replay inputs after the edited snapshot is durable.
+        // Both same-execution Resume and a new attempt must capture the restored files.
+        if let Some(step) = metadata
+            .steps
+            .iter()
+            .rfind(|s| s.harness.is_some() && s.mode == StepMode::Mutating)
+            && let Some(execution) = metadata.latest_step_execution(&step.id)
+        {
+            let dir = store.root().join(&execution.execution_dir);
+            crate::artifacts::remove_file_if_exists(dir.join(RETRY_PREFLIGHT_PATCH))?;
+            crate::artifacts::remove_file_if_exists(dir.join(PENDING_CONFLICT))?;
+        }
+    }
     repo.release_saved_worktree(
         source,
         metadata.id,
@@ -121,6 +179,7 @@ fn finish_release(
             step.worktree = None;
         }
     }
+    let saved = metadata.worktree_recovery.as_mut().unwrap();
     saved.pending_release = None;
     saved.release_step = None;
     metadata.worktree_recovery_error = None;
@@ -246,7 +305,7 @@ pub(super) fn finish_without_execution(
 }
 
 /// Called under the execution lock after an isolated restore has succeeded.
-pub(super) fn reconcile_verified_snapshot(
+pub(crate) fn reconcile_verified_snapshot(
     store: &ArtifactStore,
     metadata: &mut TaskMetadata,
     repo: &GitRepo,
@@ -261,6 +320,33 @@ pub(super) fn acquire(
     repo: &GitRepo,
     config: &WorktreeConfig,
 ) -> Result<Utf8PathBuf> {
+    acquire_inner(store, metadata, repo, config, false)
+}
+
+pub(crate) fn borrow_chat(
+    store: &ArtifactStore,
+    metadata: &mut TaskMetadata,
+    repo: &GitRepo,
+) -> Result<Utf8PathBuf> {
+    if metadata.worktree_recovery.is_none() {
+        let retained = single_retained_worktree(metadata).context("No retained worktree")?;
+        retained_worktree_owner(metadata, repo, &retained)?;
+        if retained.starts_with(repo.root.join(".forgra/worktrees/pool")) {
+            return Ok(retained);
+        }
+        save_and_release(store, metadata, repo)?;
+    }
+    acquire_inner(store, metadata, repo, &WorktreeConfig { reuse: true }, true)
+}
+
+fn acquire_inner(
+    store: &ArtifactStore,
+    metadata: &mut TaskMetadata,
+    repo: &GitRepo,
+    config: &WorktreeConfig,
+    chat: bool,
+) -> Result<Utf8PathBuf> {
+    let original = metadata.status;
     if metadata.worktree_recovery.is_none() && metadata.worktree_recovery_error.is_some() {
         save_and_release(store, metadata, repo)?;
     }
@@ -284,7 +370,7 @@ pub(super) fn acquire(
     saved.restore_in_progress = true;
     saved.restore_step = Some(step.clone());
     metadata.worktree_recovery_error = None;
-    store.set_task_status(metadata, TaskStatus::Blocked)?;
+    store.set_task_status(metadata, if chat { original } else { TaskStatus::Blocked })?;
     let mut worktree = match repo.restoring_worktree(metadata.id, &step)? {
         Some(existing) => existing,
         None if config.reuse => repo.acquire_recovery_slot(metadata.id, &step)?,
@@ -315,7 +401,9 @@ pub(super) fn acquire(
     }
     metadata.worktree_recovery = None;
     metadata.worktree_recovery_error = None;
-    if let Err(error) = store.set_task_status(metadata, TaskStatus::Running) {
+    if let Err(error) =
+        store.set_task_status(metadata, if chat { original } else { TaskStatus::Running })
+    {
         *metadata = store.read_metadata()?;
         return Err(error);
     }

@@ -1,3 +1,4 @@
+pub(crate) mod chat;
 mod commands;
 mod patch;
 pub(crate) mod recovery;

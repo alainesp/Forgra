@@ -52,6 +52,18 @@ pub(crate) fn capture(worktree: &Utf8Path, directory: &Utf8Path, task: Uuid) -> 
     protect_head(worktree, task, &head)
 }
 
+// A chat may have committed the implementation. Keep its index and files, but
+// restore them against the workflow's original base, including staged deletions.
+pub(crate) fn capture_chat(
+    worktree: &Utf8Path,
+    directory: &Utf8Path,
+    task: Uuid,
+    base: &str,
+) -> Result<()> {
+    capture_files_at(worktree, directory, base)?;
+    protect_head(worktree, task, base)
+}
+
 fn protect_head(worktree: &Utf8Path, task: Uuid, head: &str) -> Result<()> {
     run_git_status_at(
         worktree,
@@ -83,6 +95,12 @@ pub(crate) fn finish_fix_head(repo: &Utf8Path, task: Uuid, head: Option<&str>) -
 
 // Private rehearsals must not replace the durable recovery ref.
 pub(crate) fn capture_files(worktree: &Utf8Path, directory: &Utf8Path) -> Result<String> {
+    let head = run_git_at(worktree, ["rev-parse", "--verify", "HEAD"])?;
+    capture_files_at(worktree, directory, &head)?;
+    Ok(head)
+}
+
+fn capture_files_at(worktree: &Utf8Path, directory: &Utf8Path, head: &str) -> Result<()> {
     let files = directory.join("files");
     fs::create_dir(&files)?;
     let stages = run_git_bytes_at(worktree, ["ls-files", "--stage", "-z"])?;
@@ -98,7 +116,6 @@ pub(crate) fn capture_files(worktree: &Utf8Path, directory: &Utf8Path) -> Result
         }
     }
     let paths = working_paths(worktree)?;
-    let head = run_git_at(worktree, ["rev-parse", "--verify", "HEAD"])?;
     let tree = run_git_bytes_at(worktree, ["ls-tree", "-r", "-z", head.trim()])?;
     let mut absent = BTreeSet::new();
     for entry in std::str::from_utf8(&tree)?.split_terminator('\0') {
@@ -165,7 +182,7 @@ pub(crate) fn capture_files(worktree: &Utf8Path, directory: &Utf8Path) -> Result
     )?;
     File::options().write(true).open(&index)?.sync_all()?;
     write_json(directory.join("absent.json"), &absent)?;
-    write_atomic_text(directory.join("head"), &head)?;
+    write_atomic_text(directory.join("head"), head)?;
     // The shared ref keeps the detached history reachable, including through git gc.
     // Only staged objects outside the captured tree need their own recovery pack.
     let mut input = tempfile::tempfile_in(directory)?;
@@ -187,7 +204,7 @@ pub(crate) fn capture_files(worktree: &Utf8Path, directory: &Utf8Path) -> Result
         String::from_utf8_lossy(&output.stderr)
     );
     pack.sync_all()?;
-    Ok(head)
+    Ok(())
 }
 
 pub(crate) fn release_head(repo: &Utf8Path, task: Uuid) -> Result<()> {

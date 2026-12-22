@@ -1182,6 +1182,7 @@ async fn run_loop(
     let probe_shutdown = CancellationToken::new();
     let _cancel_probes_on_exit = probe_shutdown.drop_guard_ref();
     let (app_tx, mut app_rx) = mpsc::unbounded_channel();
+    app.tree.tx = Some(app_tx.clone());
     let (log_tx, _log_rx) = mpsc::unbounded_channel();
     let mut next_project_refresh = Instant::now() + PROJECT_REFRESH_INTERVAL;
     let mut next_active_task_refresh = Instant::now() + ACTIVE_TASK_REFRESH_INTERVAL;
@@ -1329,7 +1330,7 @@ async fn run_loop(
             }
         }
         let now = Instant::now();
-        if app.pending_quit_should_exit(now) {
+        if app.tree.quit || app.pending_quit_should_exit(now) {
             #[cfg(unix)]
             if terminal_hung_up {
                 return Ok(RunLoopExit::Hangup);

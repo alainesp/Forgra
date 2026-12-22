@@ -141,6 +141,7 @@ mod review;
 use review::*;
 mod branch_picker;
 mod charts;
+mod chat_tree;
 mod clipboard;
 mod codex_session;
 mod composer;

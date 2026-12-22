@@ -453,6 +453,11 @@ impl CodexProcessOwner {
     pub(crate) fn shutdown_worker(&self) -> Result<()> {
         self.pool.shutdown_owner_worker(&self.key).map(drop)
     }
+
+    pub(crate) fn release_detached(self: Arc<Self>) {
+        // Dropping the last owner waits for app-server shutdown.
+        thread::spawn(move || drop(self));
+    }
 }
 
 impl Drop for CodexProcessOwner {
@@ -1710,6 +1715,32 @@ fn json_id(line: &str) -> Option<String> {
     Some(rest[..end].trim().to_owned())
 }
 "#;
+
+    #[test]
+    fn chat_worktree_owner_release_returns_before_worker_shutdown_reply() {
+        let temp = tempdir().unwrap();
+        let pool = CodexProcessPool::new();
+        let owner = pool
+            .acquire_owner(Utf8Path::from_path(temp.path()).unwrap())
+            .unwrap();
+        let (sender, mut receiver) = mpsc::unbounded_channel();
+        pool.inner
+            .lock()
+            .unwrap()
+            .get_mut(&owner.key)
+            .unwrap()
+            .worker = Some(Arc::new(CodexWorkerHandle {
+            sender,
+            lock: Arc::new(TokioMutex::new(())),
+        }));
+        owner.release_detached();
+        let Some(CodexWorkerCommand::Shutdown { reply }) = receiver.blocking_recv() else {
+            panic!("expected shutdown command")
+        };
+        // A synchronous release would have timed out and dropped this receiver.
+        reply.send(Ok(Default::default())).unwrap();
+        assert_eq!(pool.stats().entries, 0);
+    }
 
     #[test]
     fn explicit_worker_shutdown_propagates_reported_failure() {

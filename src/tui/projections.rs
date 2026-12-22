@@ -1326,6 +1326,7 @@ pub(in crate::tui) fn load_connector_config_projection(
 
 #[derive(Debug, Clone, Default)]
 pub(in crate::tui) struct RepositoryIndexProjection {
+    pub(in crate::tui) chat_candidates: Option<(Utf8PathBuf, Vec<FileMentionCandidate>)>,
     pub(in crate::tui) candidates: Vec<FileMentionCandidate>,
     pub(in crate::tui) branches: Vec<BranchCandidate>,
     pub(in crate::tui) files: Vec<RepositoryFileIndexEntry>,
@@ -1340,6 +1341,7 @@ pub(in crate::tui) fn load_repository_index_projection(
     record_projection_load();
     let branches = load_branch_candidates(allowed_root, git_status.branch.as_deref());
     RepositoryIndexProjection {
+        chat_candidates: None,
         candidates: load_file_mention_candidates(base, allowed_root, git_status),
         branches: branches.as_ref().cloned().unwrap_or_default(),
         files: load_repository_file_index(allowed_root).unwrap_or_default(),
@@ -1593,15 +1595,21 @@ impl TuiApp {
         };
         let base = self.base_dir.clone();
         let allowed_root = self.git_base_dir().to_path_buf();
+        let chat = self
+            .mention_worktree()
+            .map(|(base, root)| (base.to_owned(), root.to_owned()));
         let git_status = self.git_status.clone();
         let tx = app_tx.clone();
         tokio::spawn(async move {
             let result = tokio::task::spawn_blocking(move || {
-                Ok(load_repository_index_projection(
-                    &base,
-                    &allowed_root,
-                    &git_status,
-                ))
+                let mut projection =
+                    load_repository_index_projection(&base, &allowed_root, &git_status);
+                if let Some((cwd, root)) = chat {
+                    let status = try_load_git_status(&root).unwrap_or_default();
+                    let candidates = load_file_mention_candidates(&cwd, &root, &status);
+                    projection.chat_candidates = Some((cwd, candidates));
+                }
+                Ok(projection)
             })
             .await
             .map_err(|error| format!("{error:#}"))

@@ -26,6 +26,9 @@ impl TuiApp {
     }
 
     pub(in crate::tui) fn close_tab_by_id(&mut self, tab_id: u64) {
+        if self.return_before(chat_tree::After::Tab(tab_id)) {
+            return;
+        }
         if self.active_tab_id() == Some(tab_id)
             && self
                 .request_prompt_settings_continuation(PromptSettingsContinuation::CloseTab(tab_id))

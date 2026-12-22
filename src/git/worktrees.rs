@@ -71,6 +71,8 @@ pub enum WorktreeSlotStatus {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PooledWorktreeOwner {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub chat_id: Option<Uuid>,
     pub task_id: Uuid,
     pub step_id: String,
 }
@@ -78,6 +80,7 @@ pub struct PooledWorktreeOwner {
 impl From<&WorktreeLeaseOwner> for PooledWorktreeOwner {
     fn from(owner: &WorktreeLeaseOwner) -> Self {
         Self {
+            chat_id: (owner.step_id == "chat").then_some(owner.task_id),
             task_id: owner.task_id,
             step_id: owner.step_id.clone(),
         }
@@ -254,6 +257,28 @@ fn pooled_worktree_slot_inventory(
         return Ok(Vec::new());
     }
 
+    // Replacement chats rename their binding while keeping the pool lease.
+    #[derive(Deserialize)]
+    struct ChatLease {
+        lease: Uuid,
+        slot: Utf8PathBuf,
+    }
+    let mut borrowers = BTreeMap::new();
+    let bindings = forgra_root(base).join("chat-worktrees");
+    if bindings.try_exists()? {
+        for entry in fs::read_dir(bindings)? {
+            let path = entry?.path();
+            if path.extension().is_some_and(|ext| ext == "json")
+                && let Some(id) = path
+                    .file_stem()
+                    .and_then(|s| s.to_str())
+                    .and_then(|name| Uuid::parse_str(name).ok())
+                && let Ok(binding) = read_json::<ChatLease>(&path)
+            {
+                borrowers.insert((binding.lease, binding.slot), id);
+            }
+        }
+    }
     let mut slots = BTreeMap::<String, PooledWorktreeSlotState>::new();
     for entry in fs::read_dir(&root)? {
         let entry = entry?;
@@ -312,6 +337,24 @@ fn pooled_worktree_slot_inventory(
             } else {
                 None
             };
+            let inventory_owner = |owner: &WorktreeLeaseOwner| {
+                let mut entry = PooledWorktreeOwner::from(owner);
+                if owner.step_id == "chat" {
+                    entry.chat_id = borrowers
+                        .get(&(owner.task_id, path.clone()))
+                        .copied()
+                        .or(entry.chat_id);
+                } else {
+                    entry.chat_id = read_json(
+                        crate::artifacts::task_root(base, owner.task_id)
+                            .join("interactive-owner.json"),
+                    )
+                    .ok();
+                }
+                entry
+            };
+            let metadata_owner = slot.metadata_owner.as_ref().map(inventory_owner);
+            let lease_owner = slot.lease_owner.as_ref().map(inventory_owner);
             Ok(PooledWorktreeSlotInventory {
                 id: slot_id,
                 path,
@@ -319,8 +362,8 @@ fn pooled_worktree_slot_inventory(
                 has_dir: slot.has_dir,
                 has_metadata: slot.has_metadata,
                 has_lease: slot.has_lease,
-                metadata_owner: slot.metadata_owner.as_ref().map(PooledWorktreeOwner::from),
-                lease_owner: slot.lease_owner.as_ref().map(PooledWorktreeOwner::from),
+                metadata_owner,
+                lease_owner,
                 size_bytes,
             })
         })
@@ -726,6 +769,29 @@ impl GitRepo {
         Ok(None)
     }
 
+    // Older chat returns could roll back a copy after marking the source idle.
+    // The still-held lease is the only authority to restore that owner.
+    pub(crate) fn restore_chat_lease(&self, path: &Utf8Path, task: Uuid) -> Result<()> {
+        let slot = self
+            .pool_slot_id_for_path(path)
+            .context("Invalid chat slot")?;
+        let lease = self.read_slot_lease_owner(&slot)?;
+        anyhow::ensure!(
+            lease.task_id == task && lease.step_id == "chat",
+            "Chat lease changed"
+        );
+        let mut metadata = self.read_slot_metadata(&slot)?;
+        if metadata.owner.is_none() {
+            metadata.mark_leased(lease);
+            self.write_slot_metadata(&metadata)?;
+        }
+        anyhow::ensure!(
+            self.owns_task_worktree(path, task, "chat")?,
+            "Lost chat lease"
+        );
+        Ok(())
+    }
+
     pub fn release_pooled_worktree(
         &self,
         worktree: &Utf8Path,
@@ -1045,7 +1111,6 @@ impl GitRepo {
         write_json_noclobber(self.pool_slot_lease_path(slot_id), owner)
     }
 
-    #[cfg(test)]
     fn read_slot_lease_owner(&self, slot_id: &str) -> Result<WorktreeLeaseOwner> {
         read_json(self.pool_slot_lease_path(slot_id))
     }

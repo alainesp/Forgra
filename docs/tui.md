@@ -396,6 +396,22 @@ Readings belong to the running task or chat and survive detaching its view. A ne
 - Bracketed and clipboard pastes never submit automatically or persist draft images. Three or more physical lines render as one transient marker while preserving full prompt text; prompt history stores the expanded text. On Windows, an empty bracketed paste reads a clipboard image when an editable prompt is focused and reports `No image found on clipboard` briefly if none exists.
 - Visible live buffers are bounded while local terminal bytes and Codex/Antigravity/OpenCode session logs and metadata remain durable under `.forgra/terminal/`, `.forgra/interactive/`, and `.forgra/codex-sessions/`.
 
+### Switching chat worktrees
+
+Click the branch symbol at the right of the chat header (`@` in ASCII mode) or choose **Switch chat worktree** in the command palette. This works in standalone Codex, Antigravity and OpenCode chats, including drafts. Finish active turns, pending questions and queued messages first. Ask continuations, transcript views and passive workspaces cannot switch.
+
+Use the arrow keys and Enter to select a new pooled checkout or a recoverable stopped or blocked task. Page Up and Page Down scroll the path preview. Escape cancels a choice. With local edits, the default keeps the root unchanged. Moving edits requires confirmation and includes non-ignored untracked files across the whole repository.
+
+You can leave unresolved conflicts at the root or borrow a conflicted task to resolve them. Moving or copying changes requires resolved indexes on both sides. A workflow started from a chat Plan targets the original checkout and subdirectory.
+
+The header shows **New** or a shortened task title while away from the root. Use the same control to return before changing worktrees or using OpenCode `/fork`. Copying includes pre-existing task edits. Returning without copying saves a borrowed task's files and asks for explicit discard confirmation in a dirty fresh checkout. Closing a tab or pane, deleting an open session and quitting also request a return. Cancel to stop closing.
+
+Switching keeps the conversation open and does not send a message. The next turn attempts native continuation. If that fails, choose **Continue with saved chat context** in the palette to start a new provider session in the same tab. Review your draft before sending. The handoff includes up to 64 KiB of recent completed text exchanges. Older exchanges, files and incomplete turns may be omitted. The original transcript remains available.
+
+The handoff stays selected across restarts until a message is submitted. A startup failure, an empty review or `/compact` leaves it available for the next message.
+
+See [interactive leases and transfers](worktrees.md#interactive-leases-and-transfers) for recovery and Git behavior.
+
 ### Concurrent Codex chats
 
 Each Codex chat starts a dedicated process on its first turn and keeps it for follow-ups while the chat stays open. This uses more memory as you open more active chats. Replies within one chat run in order. Separate chats can run at the same time in the same folder, including linked chats and background implementations. Writable chats see each other's filesystem changes and can edit the same files. Coordinate overlapping edits or use separate worktrees.

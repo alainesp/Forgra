@@ -218,6 +218,7 @@ impl Host for ChatHost<'_> {
 pub(super) async fn run_acp_chat(
     mut launch: CodexSessionTurnLaunch,
     app_tx: mpsc::UnboundedSender<TuiMessage>,
+    handoff: bool,
 ) -> Result<CodexSessionEvent> {
     let writer = CodexSessionLogWriter::open(&launch.log_paths)?;
     let context = CodexSessionTurnContext {
@@ -323,7 +324,7 @@ pub(super) async fn run_acp_chat(
         host.pending_ask = Some((session.session_id, notice));
         resumed
     } else {
-        launch.thread_id.is_some() || path.try_exists()?
+        !handoff && (launch.thread_id.is_some() || path.try_exists()?)
     };
     let proposing = !options.provider_command && is_plan_request(&options);
     let mut prompt = if options.compact {
@@ -467,7 +468,7 @@ impl TuiApp {
         Ok((markdown, jsonl))
     }
 
-    fn read_chat_events(
+    pub(in crate::tui) fn read_chat_events(
         record: &InteractiveSessionRecord,
         markdown: &Utf8Path,
     ) -> Result<Vec<crate::artifacts::TranscriptEvent>> {
@@ -920,7 +921,9 @@ impl TuiApp {
         {
             tab.progress.context = Some(context);
         }
-        tab.thread_id = thread_id;
+        if record.pending_handoff.is_none() {
+            tab.thread_id = thread_id;
+        }
         tab.turn_generation = record
             .turns
             .iter()
@@ -938,7 +941,8 @@ impl TuiApp {
                     s.cwd != record.cwd
                         || s.provider().harness_kind() != record.harness.harness_kind()
                 })
-                || tab.thread_id.as_deref().is_none_or(|s| s.trim().is_empty()));
+                || (record.pending_handoff.is_none()
+                    && tab.thread_id.as_deref().is_none_or(|s| s.trim().is_empty())));
         if tab.transcript_only {
             tab.title.push_str(" (read-only)");
         } else if let Some(error) = reopen_error {

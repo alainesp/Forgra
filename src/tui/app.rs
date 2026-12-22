@@ -3,6 +3,7 @@ use super::*;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 pub struct TuiApp {
+    pub(super) tree: chat_tree::Switcher,
     pub(super) notifications: notifications::Notifications,
     pub(super) workflows: Vec<WorkflowSummary>,
     pub(super) queue_order: queue_order::QueueOrder,
@@ -390,6 +391,24 @@ impl TuiApp {
         let recent_tasks = Vec::new();
         let recent_task_cache = RecentTaskCache::default();
         let task_dashboard_projection = ProjectionStore::default();
+        let mut tree = chat_tree::Switcher::default();
+        let mut interactive_session_warning = interactive_session_warning;
+        if owns_workspace {
+            let root = state_dir.clone();
+            match std::thread::spawn(move || chat_tree::Switcher::restore(&root)).join() {
+                Ok(Ok(saved)) => {
+                    if !saved.warnings.is_empty() {
+                        interactive_session_warning = Some(saved.warnings.join("\n"));
+                    }
+                    tree = saved;
+                }
+                Ok(Err(e)) => {
+                    interactive_session_warning =
+                        Some(format!("Check chat worktree recovery: {e:#}"))
+                }
+                Err(_) => interactive_session_warning = Some("Chat recovery worker failed".into()),
+            }
+        }
         let interactive_sessions = Vec::new();
         let (usage_limit_estimate_snapshot, usage_limit_estimate_warning) =
             load_usage_limit_estimate_snapshot(&state_dir);
@@ -502,6 +521,7 @@ impl TuiApp {
             chat_drafts: BTreeMap::new(),
             review_picker: None,
             recovery_picker: None,
+            tree,
             interactive_sessions,
             interactive_session_usage_cache: BTreeMap::new(),
             base_dir,

@@ -190,6 +190,7 @@ impl TuiApp {
     }
 
     pub(in crate::tui) fn render(&mut self, frame: &mut Frame<'_>) {
+        self.tree.hit = None;
         self.notifications.pause(Instant::now());
         self.prune_explanations();
         self.finish_commit_generation_for_frame();
@@ -209,6 +210,10 @@ impl TuiApp {
         self.record_explorer_trace_frame(frame);
         self.sync_dashboard_card_text_selection_with_layout();
         self.render_footer(frame, chunks[1]);
+        if self.tree.open {
+            self.tree.render(frame, self.palette);
+            return;
+        }
         self.render_recovery_picker(frame, chunks[0]);
         if !self.notice_obstructed() && self.render_notice_details(frame) {
             return;

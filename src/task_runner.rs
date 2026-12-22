@@ -8995,7 +8995,26 @@ pub(crate) fn actionable_blocked_task_recovery(
     if dependency_blocked_without_step_blockers(metadata) {
         return Some(ActionableBlockedTaskRecovery::Dependency);
     }
-    if blocked_before_step_progress(store, metadata) {
+    // Editing a saved task invalidates downstream checks, including the
+    // original blocker. Resume at the pending checks with the saved files.
+    if blocked_before_step_progress(store, metadata)
+        || (metadata.worktree_recovery.is_some()
+            && metadata.steps.iter().any(|s| {
+                s.status == StepStatus::Completed
+                    && s.harness.is_some()
+                    && s.mode == StepMode::Mutating
+            })
+            && metadata
+                .steps
+                .iter()
+                .any(|s| s.status == StepStatus::Pending)
+            && metadata.steps.iter().all(|s| {
+                matches!(
+                    s.status,
+                    StepStatus::Pending | StepStatus::Completed | StepStatus::Skipped
+                )
+            }))
+    {
         return Some(ActionableBlockedTaskRecovery::PreExecution);
     }
     let graph = &metadata.runtime_graph()?;
@@ -12010,6 +12029,7 @@ fn ask_activity_since(
 
 fn cleanup_task_inner(base: &Utf8Path, task_id: Uuid, mode: CleanupTaskMode) -> Result<bool> {
     let store = ArtifactStore::find_from(base, task_id)?;
+    store.ensure_not_borrowed()?;
     let execution_lock = match store.try_acquire_execution_lock()? {
         Some(lock) => Some(lock),
         None if mode == CleanupTaskMode::Forced => None,
@@ -12330,7 +12350,10 @@ fn strict_read_only_step(step: &Step) -> bool {
     step.mode != StepMode::Mutating && !step.allow_read_only_mutations
 }
 
-fn latest_execution_was_strict_read_only(metadata: &TaskMetadata, graph: &WorkflowGraph) -> bool {
+pub(crate) fn latest_execution_was_strict_read_only(
+    metadata: &TaskMetadata,
+    graph: &WorkflowGraph,
+) -> bool {
     metadata
         .step_executions
         .iter()
@@ -23527,6 +23550,99 @@ exit 1
             ["review_worktree_refresh_conflict_resolution", "review"]
         );
         assert_eq!(fs::read_to_string(target.join("README.md"))?, "upstream\n");
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn chat_worktree_edits_supersede_interrupted_preflight_on_resume() -> Result<()> {
+        use crate::git::chat::Snapshot;
+        for same_attempt in [true, false] {
+            let (_temp, target) = temp_git_repo();
+            let repo = GitRepo::require(&target)?;
+            let step =
+                mutating_step::<ImplementationResult>("implement", HarnessKind::FakeCodex, vec![])?
+                    .with_harness_role(HarnessRole::WorkflowImplement);
+            let adapter = Arc::new(ScriptedHarnessAdapter::with_actions([(
+                "implement".into(),
+                vec![scripted_action(|request| {
+                    assert_eq!(fs::read_to_string(request.cwd.join("README.md"))?, "chat\n");
+                    scripted_json_response(json!({
+                        "changed_files":[], "summary":"Done", "validation_summary":"Tests"
+                    }))
+                })],
+            )]));
+            let tests = Step::tool::<RunTestsResult>(
+                "tests",
+                ToolSpec::RunTests { commands: vec![] },
+                vec![step.id.clone()],
+                StepMode::ReadOnly,
+            )?;
+            let runner = scripted_runner(
+                Box::new(StepsWorkflow {
+                    steps: vec![step.clone(), tests],
+                }),
+                adapter.clone(),
+            );
+            let prepared = runner.prepare_start_with_options(
+                "steps",
+                workflow_input(&target, "implement"),
+                1,
+                TaskOptions::default(),
+            )?;
+            let store = ArtifactStore::open(&target, prepared.task_id)?;
+            let submitted = store.acquire_execution_for_write("tests", Some(1))?;
+            let mut meta = store.read_metadata()?;
+            meta.step_mut("tests")?.attempts = 1;
+            let slot = repo.acquire_pooled_worktree(meta.id, TASK_WORKTREE_STEP_ID)?;
+            mark_step_running(&store, &mut meta, &step, &slot, Some(step.harness))?;
+            fs::write(slot.join("README.md"), "old\n")?;
+            let execution = store.latest_execution("implement")?;
+            let retry = execution.root().join(RETRY_PREFLIGHT_PATCH);
+            let old = GitRepo::diff_binary(&slot)?;
+            crate::artifacts::write_atomic_text(&retry, &old)?;
+            if !same_attempt {
+                crate::artifacts::write_atomic_text(submitted.delivery_rework_patch_path(), &old)?;
+                meta.step_mut("implement")?.reset_for_resume();
+                meta.step_mut("implement")?
+                    .retry_state
+                    .delivery_rework_execution = Some(submitted.record().sequence);
+                crate::artifacts::write_json(
+                    execution.root().join(PENDING_CONFLICT),
+                    &json!({
+                        "worktree": slot, "target_head": repo.head_sha()?,
+                        "conflicts": ["README.md"], "original_patch": old,
+                        "apply": {"status_code":1, "stdout":"", "stderr":"conflict", "success":false}
+                    }),
+                )?;
+            }
+            store.set_task_status(&mut meta, TaskStatus::Stopped)?;
+            let initial = Snapshot::read(&slot)?;
+            fs::write(slot.join("README.md"), "chat\n")?;
+            let preview = Snapshot::read(&slot)?;
+            let patch = preview.task_patch(&slot, &initial, None)?;
+            blocked_worktree::save_snapshot(
+                &store,
+                &mut meta,
+                &repo,
+                Some(&preview),
+                Some((&initial.head, &patch)),
+            )?;
+            assert!(retry.exists());
+            blocked_worktree::finish_release(&store, &mut meta, &repo)?;
+            assert!(!retry.exists());
+            if !same_attempt {
+                assert_eq!(
+                    fs::read_to_string(submitted.delivery_rework_patch_path())?,
+                    old
+                );
+            }
+            assert_eq!(
+                runner.resume(&target, meta.id).await?.status,
+                TaskStatus::Completed
+            );
+            assert_eq!(adapter.calls(), ["implement"]);
+            assert!(fs::read_to_string(store.final_patch_path())?.contains("+chat"));
+        }
         Ok(())
     }
 

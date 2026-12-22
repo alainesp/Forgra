@@ -2105,6 +2105,17 @@ impl TuiApp {
     }
 
     fn composer_interactive_chat_header_line(&mut self, area: Rect, y: u16) -> Line<'static> {
+        if let Some((inner, control)) = self.tree_header(area, y) {
+            let mut line = self.chat_header_contents(inner, y);
+            let pad = usize::from(area.width).saturating_sub(line.width() + control.width());
+            line.spans.push(Span::raw(" ".repeat(pad)));
+            line.spans.push(control);
+            return line;
+        }
+        self.chat_header_contents(area, y)
+    }
+
+    fn chat_header_contents(&mut self, area: Rect, y: u16) -> Line<'static> {
         if area.is_empty() {
             return Line::default();
         }
@@ -5105,11 +5116,20 @@ impl TuiApp {
         } else {
             0
         };
+        let index = self.repository_index_projection.snapshot();
+        let candidates = match self.mention_worktree() {
+            Some((cwd, _)) => index
+                .chat_candidates
+                .as_ref()
+                .filter(|(path, _)| path == cwd)
+                .map_or(&[][..], |(_, candidates)| candidates.as_slice()),
+            None => &self.file_mention_candidates,
+        };
         self.composer.file_completion = file_mention_completion_from_candidates(
             &self.composer.prompt,
             self.composer.cursor,
             selected,
-            &self.file_mention_candidates,
+            candidates,
         );
     }
 
@@ -5143,7 +5163,15 @@ impl TuiApp {
         let session = FileMentionCandidateRefreshSession {
             token_start: token.start,
         };
-        if self.repository_index_projection.is_loaded() {
+        if self.repository_index_projection.is_loaded()
+            && self.mention_worktree().is_none_or(|(cwd, _)| {
+                self.repository_index_projection
+                    .snapshot()
+                    .chat_candidates
+                    .as_ref()
+                    .is_some_and(|(path, _)| path == cwd)
+            })
+        {
             self.file_mention_candidate_refresh_session = Some(session);
             return;
         }
@@ -9420,6 +9448,21 @@ impl TuiApp {
             return Ok(());
         }
         self.error_message = None;
+        if clear_for_review
+            && self
+                .focused_chat()
+                .is_some_and(|c| self.in_chat_tree(c.session_id))
+        {
+            let input = self.composer.snapshot_input(0);
+            let approval = self.composer.chat_approval;
+            let tx = app_tx.clone();
+            self.clear_chat_then(move |app| {
+                app.composer.restore_input(input);
+                app.composer.chat_approval = approval;
+                app.open_native_chat(selected_harness, options, &tx, None);
+            });
+            return Ok(());
+        }
         if clear_for_review {
             // Move only this submission to the new draft for history and first-send recovery.
             let prompt = std::mem::take(&mut self.composer.prompt);
@@ -9460,6 +9503,10 @@ impl TuiApp {
             && !self.submit_focused_codex_session_turn_with_intent(options.clone(), &intent, app_tx)
         {
             self.open_native_chat(selected_harness, options, app_tx, None);
+            if self.tree.open {
+                // The replacement worker clears input only after durable publication.
+                return Ok(());
+            }
         }
         if self.error_message.is_some() {
             return Ok(());

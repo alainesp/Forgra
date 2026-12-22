@@ -850,6 +850,7 @@ async fn opencode_native_chat_proposal_steering_compaction_usage_and_restore() {
 
     drop(app);
     let mut reopened = test_app(root.clone());
+    validate_restored_chat(&mut reopened).await;
     reopened.open_interactive_session_card(session_id);
     let text = render_to_text(&mut reopened, 140, 38);
     assert!(
@@ -1676,6 +1677,7 @@ async fn opencode_writable_warning_once_across_modes_turns_and_reopen() -> anyho
 
     drop(app);
     let mut reopened = test_app(root.clone());
+    validate_restored_chat(&mut reopened).await;
     reopened.open_interactive_session_card(session_id);
     assert_eq!(reopened.focused_chat().unwrap().session_id, session_id);
     reopened.set_chat_preset(InteractivePreset::Default);

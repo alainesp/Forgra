@@ -582,6 +582,7 @@ impl TuiApp {
     pub(in crate::tui) fn pending_plan_choice_deadline(&self) -> Option<Instant> {
         self.pending_plan_choice
             .as_ref()
+            .filter(|_| !self.tree.open)
             .map(|pending| pending.deadline)
     }
 
@@ -598,7 +599,7 @@ impl TuiApp {
         let Some(pending) = self.pending_plan_choice.as_ref() else {
             return Ok(false);
         };
-        if now < pending.deadline {
+        if self.tree.open || now < pending.deadline {
             return Ok(false);
         }
         let pending = self
@@ -1031,7 +1032,7 @@ impl TuiApp {
         let draft = self.new_chat_draft(id, harness, cwd);
         let draft_session_id = draft.session_id;
         self.push_tab_with_id_background(id, MainTabKind::CodexSession(Box::new(draft)));
-        if !self.launch_background_implementation_draft(id, composer, options, false, tx) {
+        if !self.launch_background_implementation_draft(id, composer, options, false, None, tx) {
             self.discard_background_draft_tab(id);
             self.error_message
                 .get_or_insert_with(|| "Cannot start implementation".into());
@@ -1050,7 +1051,7 @@ impl TuiApp {
         }
     }
 
-    fn discard_background_draft_tab(&mut self, tab_id: u64) {
+    pub(in crate::tui) fn discard_background_draft_tab(&mut self, tab_id: u64) {
         let Some(index) = self.tab_index_by_id(tab_id) else {
             return;
         };
@@ -1093,7 +1094,7 @@ impl TuiApp {
                 ));
             }
         }
-        if foreground {
+        if foreground && !(clear && self.in_chat_tree(origin.session_id)) {
             let id = origin.tab_id;
             let tab = self.codex_session_tab_mut_by_id(id).unwrap();
             let text = tab
@@ -1188,12 +1189,9 @@ impl TuiApp {
             .chat_composer
             .as_ref()
             .is_some_and(|(id, _)| *id == origin.session_id);
-        let Some(pane_id) = self.pane_tree.pane_for_tab(origin.tab_id) else {
+        if self.pane_tree.pane_for_tab(origin.tab_id).is_none() {
             return Ok(());
-        };
-        let Some(origin_index) = self.tab_index_by_id(origin.tab_id) else {
-            return Ok(());
-        };
+        }
         let mut config = origin_composer.config();
         if harness.is_acp() && acp_settings_present {
             let effective = self.effective_composer_target_config_with(
@@ -1240,14 +1238,36 @@ impl TuiApp {
         ));
         self.error_message = None;
         self.status_message = None;
-        if !self.launch_background_implementation_draft(new_id, fresh, options, origin_loaded, tx) {
+        if !self.launch_background_implementation_draft(
+            new_id,
+            fresh,
+            options,
+            origin_loaded,
+            Some((origin, recovery)),
+            tx,
+        ) {
             self.discard_background_draft_tab(new_id);
             self.error_message
                 .get_or_insert_with(|| "Cannot start implementation".into());
             return Ok(());
         }
+        Ok(())
+    }
+
+    pub(in crate::tui) fn finish_plan_replacement(
+        &mut self,
+        origin: PlanOrigin,
+        new_id: u64,
+        recovery: ComposerState,
+    ) {
+        let Some(pane_id) = self.pane_tree.pane_for_tab(origin.tab_id) else {
+            return;
+        };
+        let Some(origin_index) = self.tab_index_by_id(origin.tab_id) else {
+            return;
+        };
         let Some(replacement_index) = self.tab_index_by_id(new_id) else {
-            return Ok(());
+            return;
         };
         let replacement = self.tabs.remove(replacement_index);
         self.clear_codex_session_transcript_selection_for_tab(origin.tab_id);
@@ -1264,7 +1284,6 @@ impl TuiApp {
         let original = std::mem::replace(&mut self.tabs[origin_index], replacement);
         self.tabs.push(original);
         self.release_saved_chat(origin.tab_id);
-        Ok(())
     }
 
     pub(in crate::tui) fn bind_implementation_session(&mut self, id: u64, session: Uuid) {
@@ -1314,8 +1333,20 @@ impl TuiApp {
             );
         }
         let record = saved.as_ref().unwrap_or(record);
-        let (input, import) =
+        let (mut input, import) =
             record.capture_plan(&tab.state_dir, proposal.generation, &proposal.text)?;
+        if record.ask.is_none() {
+            chat_tree::check_launch(&self.state_dir, record.id, &record.cwd)?;
+            if let Some(original) = self.original_chat_directory(record.id) {
+                input.target = original.to_owned();
+            }
+            anyhow::ensure!(
+                !input
+                    .target
+                    .starts_with(self.state_dir.join(".forgra/worktrees/pool")),
+                "Missing original checkout for this chat"
+            );
+        }
         let options = self.workflow_options(crate::workflows::PLAN_IMPLEMENT_REVIEW_WORKFLOW_ID);
         TaskRunner::new(built_in_registry()?, HarnessAdapterMap::real()).prepare_interactive_plan(
             &self.state_dir,

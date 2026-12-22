@@ -1213,6 +1213,12 @@ impl TuiApp {
 
 impl TuiApp {
     pub(super) fn fork_chat(&mut self, tx: &Tx) -> Result<()> {
+        anyhow::ensure!(
+            !self
+                .focused_chat()
+                .is_some_and(|c| self.in_chat_tree(c.session_id)),
+            "Return to root before /fork"
+        );
         let tab = self
             .focused_acp_session()
             .context("Open a saved OpenCode chat first")?;

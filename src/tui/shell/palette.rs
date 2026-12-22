@@ -18,6 +18,8 @@ pub(in crate::tui) struct PaletteEntry {
 
 #[derive(Debug, Clone)]
 pub(in crate::tui) enum PaletteEntryKind {
+    ChatTree,
+    Handoff,
     ReviewPlan,
     RefreshProviders,
     Core(MainView),
@@ -121,6 +123,18 @@ impl TuiApp {
     pub(in crate::tui) fn palette_entries(&self, query: &str) -> Vec<PaletteEntry> {
         let query = normalize_palette_query(query);
         let mut entries = self.default_palette_entries();
+        if self.can_handoff() {
+            entries.push(PaletteEntry::new(
+                "Continue with saved chat context",
+                PaletteEntryKind::Handoff,
+            ));
+        }
+        if self.tree_available() {
+            entries.push(PaletteEntry::new(
+                "Switch chat worktree",
+                PaletteEntryKind::ChatTree,
+            ));
+        }
         if self.plan_ready() {
             entries.push(PaletteEntry::new(
                 "Review Proposed Plan",
@@ -289,6 +303,8 @@ impl TuiApp {
         _app_tx: &mpsc::UnboundedSender<TuiMessage>,
     ) {
         match entry.kind {
+            PaletteEntryKind::Handoff => self.offer_handoff(_app_tx),
+            PaletteEntryKind::ChatTree => self.open_tree(_app_tx),
             PaletteEntryKind::RefreshProviders => {
                 self.invalidate_opencode_limits();
                 if self.ensure_workspace_owner("refresh providers")

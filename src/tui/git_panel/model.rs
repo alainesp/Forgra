@@ -660,7 +660,7 @@ impl TuiApp {
     }
 
     pub(in crate::tui) fn git_mutations_allowed(&self) -> bool {
-        self.git_view.loaded && !self.git_view.stale
+        !self.tree.open && self.git_view.loaded && !self.git_view.stale
     }
 }
 

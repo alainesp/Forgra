@@ -166,6 +166,9 @@ impl TuiApp {
     }
 
     pub(in crate::tui) fn close_active_pane(&mut self) {
+        if self.return_before(chat_tree::After::Pane) {
+            return;
+        }
         if self.request_prompt_settings_continuation(PromptSettingsContinuation::ClosePane(
             self.active_pane_id,
         )) {

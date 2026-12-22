@@ -21,6 +21,12 @@ impl TuiApp {
         app_tx: &mpsc::UnboundedSender<TuiMessage>,
         log_tx: &mpsc::UnboundedSender<TaskEvent>,
     ) -> Result<bool> {
+        if self.tree.open {
+            if key.kind == KeyEventKind::Press {
+                self.tree_key(key.code);
+            }
+            return Ok(false);
+        }
         if self.pending_quit.is_some() {
             return Ok(false);
         }
@@ -243,6 +249,9 @@ impl TuiApp {
     }
 
     pub(in crate::tui) fn handle_paste(&mut self, text: &str) -> Result<()> {
+        if self.tree.open {
+            return Ok(());
+        }
         if !self.notice_obstructed() && self.notifications.details_open() {
             return Ok(());
         }
@@ -319,6 +328,9 @@ impl TuiApp {
     }
 
     pub(in crate::tui) fn request_quit(&mut self) -> bool {
+        if self.return_before(chat_tree::After::Quit) {
+            return false;
+        }
         if self.tabs.iter().any(|tab| self.has_unsent_chat(tab)) {
             let (message, action) = if !self.active_tasks.is_empty() {
                 (
@@ -765,6 +777,20 @@ impl TuiApp {
         log_tx: &mpsc::UnboundedSender<TaskEvent>,
     ) -> Result<bool> {
         if self.pending_quit.is_some() {
+            return Ok(false);
+        }
+        if self.tree.open {
+            return Ok(false);
+        }
+        if matches!(mouse.kind, MouseEventKind::Down(MouseButton::Left))
+            && self
+                .tree
+                .hit
+                .is_some_and(|rect| point_in_rect(mouse.column, mouse.row, rect))
+            && self.select_visible_modal_dialog().is_none()
+            && self.command_palette.is_none()
+        {
+            self.open_tree(app_tx);
             return Ok(false);
         }
         if !self.notice_obstructed() && self.notifications.mouse(mouse) {

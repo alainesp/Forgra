@@ -106,6 +106,8 @@ pub(super) struct InteractiveSessionRecord {
     pub(super) acp: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(super) linked_session: Option<Uuid>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) pending_handoff: Option<String>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub(super) favorite: bool,
     pub(super) id: Uuid,
@@ -555,6 +557,7 @@ impl InteractiveSessionRecord {
             agent_selection: None,
             composer_settings: None,
             linked_session: None,
+            pending_handoff: None,
             favorite: false,
             id: Uuid::new_v4(),
             harness,
@@ -756,6 +759,13 @@ impl InteractiveSessionRecord {
             turn.interrupt_steering();
         }
         turn.status = InteractiveSessionTurnStatus::Completed;
+        if turn
+            .acp_launch
+            .as_ref()
+            .is_some_and(|launch| !launch.compact && !launch.provider_command)
+        {
+            self.pending_handoff = None;
+        }
         if let Some(launch) = &mut turn.acp_launch
             && launch.submitted == Some(false)
         {
@@ -1483,11 +1493,16 @@ impl TuiApp {
         record: InteractiveSessionRecord,
     ) -> Result<()> {
         save_interactive_session(&self.state_dir, &record)?;
+        self.publish_new_interactive_session(record);
+        Ok(())
+    }
+
+    pub(super) fn publish_new_interactive_session(&mut self, record: InteractiveSessionRecord) {
         self.invalidate_session_usage(record.id);
+        self.interactive_sessions.retain(|r| r.id != record.id);
         self.interactive_sessions.push(record);
         self.invalidate_task_dashboard_projection(None);
         self.interactive_session_warning = None;
-        Ok(())
     }
 
     pub(super) fn mark_interactive_session_running(
@@ -1633,6 +1648,9 @@ impl TuiApp {
     }
 
     pub(super) fn cleanup_interactive_session_card(&mut self, session_id: Uuid) {
+        if self.return_before(chat_tree::After::Delete(session_id)) {
+            return;
+        }
         let Some(record) = self
             .interactive_sessions
             .iter()
@@ -1710,7 +1728,7 @@ impl TuiApp {
                     .and_then(|l| l.native_thread.as_deref())
                     .is_some_and(|id| !id.trim().is_empty())
             });
-        (record.acp == Some(true) || native)
+        (record.acp == Some(true) || native || record.pending_handoff.is_some())
             && self.owns_workspace()
             && record.status != InteractiveSessionStatus::Running
             && read_terminal_result(

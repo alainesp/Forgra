@@ -72,6 +72,16 @@ An interrupted restore keeps the snapshot. On discovery, the workspace checks th
 
 With reuse disabled, tasks use `.forgra/worktrees/<task_id>/run`. If interrupted removal leaves a directory without its Git registration file, Forgra leaves those files in place and restores into a new `run-<uuid>` checkout under the same task ID. Task metadata records the current path.
 
+## Interactive leases and transfers
+
+The [chat worktree switcher](tui.md#switching-chat-worktrees) uses pooled slots even when workflow reuse is off. A fresh slot starts detached at the checkout HEAD. The chat works in the corresponding subdirectory. Borrowing uses the task execution lock and an ownership marker in the task directory. A retained pool slot can be used directly. A dedicated checkout passes through task recovery, and saved files and index state are restored into the pool. Returning saves the task before releasing its slot. A changed task refreshes the final patch and resets checks following implementation for Resume.
+
+The recovery snapshot selects the new patch and retires superseded questions together. A local commit in a borrowed worktree keeps the implementation relative to the task's original HEAD for Resume. The return dialog shows the recovery ref before release, and the operation journal records its name in `recovery-ref.json`.
+
+The transfer compares separate Git trees for the index and working files against the source HEAD. It rehearses both merges before applying binary patches. Copying excludes commits, ignored untracked files and Forgra runtime data. A conflict leaves the chat in place. Resolve conflicting paths and inspect again. A move cleans the corresponding root changes only after destination verification. Queue delivery and transfers share the drain lock.
+
+Bindings live under `.forgra/chat-worktrees/`. Operation directories under `operations/` hold intent, snapshots and recovery patches. If interrupted, keep the lease and both checkouts intact until the journal and Git status agree. Inspect the index with `git diff --cached` and working files with `git diff` in each checkout. Do not replay patches blindly or remove lease files. A changed detached HEAD is protected under `refs/forgra/chat/` before release. Use `git for-each-ref refs/forgra/chat/` to find saved commits.
+
 ## Explicit idle pruning
 
 `forgra worktree list` and the TUI Worktrees footer inventory active, retained, idle, and reclaimable state. `forgra worktree prune --dry-run` reports candidates; prune without `--dry-run` attempts removal.

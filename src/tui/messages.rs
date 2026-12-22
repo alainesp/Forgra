@@ -7,6 +7,7 @@ pub(super) struct ChatHistoryResult {
 }
 
 pub(super) enum TuiMessage {
+    ChatTree(Box<chat_tree::Update>),
     CatalogPartial(HarnessCatalog, Vec<HarnessKind>),
     CatalogError(String),
     LinkError(String),
@@ -241,6 +242,7 @@ impl TuiMessage {
             Self::Efforts(..)
             | Self::CatalogError(_)
             | Self::LinkError(_)
+            | Self::ChatTree(_)
             | Self::CatalogPartial(..)
             | Self::OpenCode(..) => TuiMessageEffects::redraw(),
             Self::QueueFinished { result: Ok(report) } if report.busy.is_some() => {
@@ -386,6 +388,7 @@ impl TuiApp {
             }
             TuiMessage::LinkError(error) => self.error_message = Some(error),
             TuiMessage::CatalogError(error) => self.model_catalog_warning = Some(error),
+            TuiMessage::ChatTree(result) => self.tree_update(*result),
             TuiMessage::CatalogPartial(catalog, fresh) => {
                 self.observe_catalog(&catalog, &fresh);
                 self.publish_catalog(catalog);

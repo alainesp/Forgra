@@ -128,6 +128,11 @@ const FALLBACK_HARNESS_CATALOGS: &[FallbackHarnessCatalogEntryInfo] = &[
         efforts: &[],
         models: &[],
     },
+    FallbackHarnessCatalogEntryInfo {
+        harness: HarnessKind::Muse,
+        efforts: &[],
+        models: &[],
+    },
 ];
 #[derive(Debug, Clone, Copy)]
 struct FallbackHarnessCatalogEntryInfo {
@@ -269,6 +274,9 @@ impl HarnessCatalog {
         _role: Option<HarnessRole>,
     ) -> Option<String> {
         let harness = harness.real_kind();
+        if harness == HarnessKind::Muse {
+            return None;
+        }
         let models = self.models_for_harness(harness);
         if harness == HarnessKind::Antigravity
             && let Some(name) = antigravity::resolve_offered_name(
@@ -471,6 +479,11 @@ impl HarnessCatalogEntry {
     pub(crate) fn model_efforts(&self, harness: HarnessKind, model: &str) -> Option<Vec<String>> {
         if harness.real_kind() == HarnessKind::Antigravity {
             return self.antigravity_model_efforts(model);
+        }
+        if harness.real_kind() == HarnessKind::Muse
+            && !self.discovered_effort_models.contains(model)
+        {
+            return None;
         }
         self.models
             .iter()
@@ -742,6 +755,10 @@ pub(crate) async fn refresh_progressively(
         let priority = priority.clone();
         let unchanged = unchanged.as_ref();
         async move {
+            #[cfg(test)]
+            if kind == HarnessKind::Muse {
+                return;
+            }
             let result = if kind == HarnessKind::OpenCode {
                 discover_opencode_catalog(&base, priority, unchanged, |entry| {
                     let _ = tx.send((kind, Ok((entry, vec![]))));
@@ -757,6 +774,7 @@ pub(crate) async fn refresh_progressively(
         discover(HarnessKind::Codex),
         discover(HarnessKind::Antigravity),
         discover(HarnessKind::OpenCode),
+        discover(HarnessKind::Muse),
     );
     drop(tx);
     let collect = async {
@@ -816,7 +834,7 @@ pub(crate) async fn refresh_progressively(
             publish(&report);
         }
     };
-    tokio::join!(workers.0, workers.1, workers.2, collect);
+    tokio::join!(workers.0, workers.1, workers.2, workers.3, collect);
     report.fresh.sort();
     report
 }
@@ -996,6 +1014,7 @@ async fn discover_harness_catalog(
                 .await?,
             Vec::new(),
         )),
+        HarnessKind::Muse => Ok((crate::muse::catalog().await?, vec![])),
         HarnessKind::OpenCode => discover_opencode_catalog(base, vec![], None, |_| {}).await,
         _ => unreachable!("real_kind normalizes fake harness variants"),
     }
@@ -1672,7 +1691,8 @@ mod tests {
             &[
                 HarnessKind::Codex,
                 HarnessKind::Antigravity,
-                HarnessKind::OpenCode
+                HarnessKind::OpenCode,
+                HarnessKind::Muse
             ]
         );
         assert_eq!(

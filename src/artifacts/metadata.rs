@@ -229,6 +229,16 @@ macro_rules! request_usage_record {
 
 request_usage_record! {
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    effective_effort: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    reasoning_tokens: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    context_used_tokens: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    context_window_tokens: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    provider_estimate_usd: Option<serde_json::Number>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     reported_turn_usd: Option<serde_json::Number>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     reported_turn_usd_partial: Option<serde_json::Number>,

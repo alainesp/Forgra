@@ -1,19 +1,19 @@
-//! Only the agy Markdown Plan contract uses this completion protocol.
+//! The shared Markdown Plan contract uses this completion protocol.
 use super::{HarnessQuestionKind, HarnessUserQuestion};
 use crate::workflows::types::UserQuestionOption;
 use pulldown_cmark::{Event, Parser, Tag, TagEnd};
 use regex::Regex;
 use std::sync::LazyLock;
 
-pub(super) const INSTRUCTIONS: &str = "Interview the user one question at a time. Prefer native ACP elicitation requests for questions. Wait for each answer before proceeding. Reserve <forgra_plan> and </forgra_plan> for the completed plan. Once all decisions are resolved, return only the complete updated Markdown plan enclosed in these markers.";
+pub(crate) const INSTRUCTIONS: &str = "Interview the user one question at a time. Prefer native ACP elicitation requests for questions. Wait for each answer before proceeding. Reserve <forgra_plan> and </forgra_plan> for the completed plan. Once all decisions are resolved, return only the complete updated Markdown plan enclosed in these markers.";
 
-pub(super) enum Reply<'a> {
+pub(crate) enum Reply<'a> {
     Plan(&'a str),
     Question(HarnessUserQuestion),
     Ambiguous,
 }
 
-pub(super) fn classify(text: &str) -> Reply<'_> {
+pub(crate) fn classify(text: &str) -> Reply<'_> {
     let text = text.trim();
     let body = text
         .strip_prefix("<forgra_plan>")

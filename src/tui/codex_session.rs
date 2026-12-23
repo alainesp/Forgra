@@ -17,6 +17,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 mod acp_chat;
 mod live_tools;
+mod muse_chat;
 pub(super) mod steering;
 use crate::acp::{Delivery, Steer};
 use acp_chat::run_acp_chat;
@@ -339,6 +340,7 @@ pub(super) enum CodexSessionEvent {
         persisted: tokio::sync::oneshot::Sender<Result<()>>,
     },
     PromptSent,
+    MuseOpened(String),
     AcpLaunchStarted,
     AcpOpened {
         session: crate::acp::Session,
@@ -1608,6 +1610,9 @@ impl TuiApp {
                     self.finish_first_send(id, *pending);
                 }
             }
+            CodexSessionEvent::MuseOpened(id) => {
+                tab.thread_id = Some(id);
+            }
             CodexSessionEvent::AcpLaunchStarted => {
                 let id = tab.session_id;
                 let index = tab.active_turn_index;
@@ -1722,7 +1727,10 @@ impl TuiApp {
             } => {
                 let key = UserQuestionKey::codex_session(tab_id, turn_generation);
                 let mut explain = explain;
-                if kind.is_acp_question() || kind == HarnessQuestionKind::AcpForm {
+                if kind.is_acp_question()
+                    || kind == HarnessQuestionKind::AcpForm
+                    || matches!(kind, HarnessQuestionKind::MuseInput { .. })
+                {
                     let id = explain.get_or_insert_with(|| {
                         let mut id = crate::user_questions::ExplainIdentity::new(false);
                         id.secret = true;
@@ -3315,7 +3323,7 @@ impl TuiApp {
         let Some(request) = &tab.pending_question else {
             bail!("Codex session is not waiting for input");
         };
-        if request.kind.is_acp()
+        if request.kind.correlated()
             && crate::acp::question_request_token(&request.question)
                 != answer.answer["acpRequest"].as_str()
         {
@@ -3328,7 +3336,9 @@ impl TuiApp {
             .explain
             .as_ref()
             .filter(|_| {
-                request.kind.is_acp_question() || request.kind == HarnessQuestionKind::AcpForm
+                request.kind.is_acp_question()
+                    || request.kind == HarnessQuestionKind::AcpForm
+                    || matches!(request.kind, HarnessQuestionKind::MuseInput { .. })
             })
             .map(|id| {
                 let indices = if answer.selected_indices.is_empty() {
@@ -3352,7 +3362,7 @@ impl TuiApp {
                 )
             });
         if !recorded_by_reader
-            && (tab.ask.is_some() || tab.harness.is_acp())
+            && (tab.ask.is_some() || tab.harness.is_acp() || exchange.is_some())
             && let Some(marker) = exchange
                 .clone()
                 .or_else(|| codex_session_answer_marker_event(turn_generation, answer_text))
@@ -3476,7 +3486,7 @@ impl TuiApp {
         let session_id = tab.session_id;
         let harness = tab.harness.label();
         tab.cancellation_token.cancel();
-        if tab.harness.is_acp() || tab.ask.is_some() {
+        if tab.harness != InteractiveHarness::Codex || tab.ask.is_some() {
             // Keep this generation attached until the provider finishes cancellation.
             // Its last usage snapshot must reach this turn before a follow-up can resume.
             tab.steer = None;
@@ -3487,7 +3497,7 @@ impl TuiApp {
         }
         tab.pending_fold_reveal = None;
         tab.follow_tail = true;
-        let stopping = tab.harness.is_acp() || tab.ask.is_some();
+        let stopping = tab.harness != InteractiveHarness::Codex || tab.ask.is_some();
         if let Some(key) = key {
             self.clear_codex_session_question_dialog_state(&key);
         }
@@ -3729,7 +3739,7 @@ fn spawn_codex_session_turn(
     app_tx: mpsc::UnboundedSender<TuiMessage>,
 ) {
     let identity = launch.identity;
-    if launch.harness.is_acp() {
+    if launch.harness != InteractiveHarness::Codex {
         let _ = app_tx.send(codex_session_event_message(
             identity,
             CodexSessionEvent::AcpLaunchStarted,
@@ -3863,6 +3873,9 @@ pub(super) async fn run_codex_session_turn(
         )?;
     }
     let handoff = apply_pending_handoff(&mut launch)?;
+    if launch.harness == InteractiveHarness::Muse {
+        return muse_chat::run(launch, app_tx, handoff).await;
+    }
     if launch.harness.is_acp() {
         return run_acp_chat(launch, app_tx, handoff).await;
     }
@@ -4380,6 +4393,12 @@ fn persist_codex_session_terminal_success(
         usage,
         request_usage.clone(),
     );
+    if context.harness == InteractiveHarness::Muse {
+        terminal_result.requested_effort = context.options.harness_options.effort.clone();
+        terminal_result.effective_effort = request_usage
+            .last()
+            .and_then(|r| r.effective_effort.clone());
+    }
     if let Some(evidence) = &context.evidence {
         terminal_result.requested_effort = Some(codex_session_effort(context.options).to_owned());
         terminal_result.effective_effort = evidence.effective();
@@ -5924,13 +5943,31 @@ fn codex_session_markdown_options_for_body_area(
     }
 }
 
+#[cfg(all(test, feature = "tui-harness-tests"))]
+#[test]
+fn muse_proposal_requires_complete_envelope() {
+    let event = crate::artifacts::TranscriptEvent::agent("<proposed_plan>Build</proposed_plan>");
+    assert!(transcript_has_proposal(
+        &[event],
+        InteractiveHarness::Muse,
+        "Build"
+    ));
+    assert!(!transcript_has_proposal(
+        &[crate::artifacts::TranscriptEvent::agent(
+            "<proposed_plan>Build"
+        )],
+        InteractiveHarness::Muse,
+        "Build"
+    ));
+}
+
 pub(super) fn transcript_has_proposal(
     events: &[crate::artifacts::TranscriptEvent],
     harness: InteractiveHarness,
     proposal: &str,
 ) -> bool {
     use crate::artifacts::TranscriptEvent;
-    if harness.is_acp() {
+    if harness != InteractiveHarness::Codex {
         // ACP saves redacted agent chunks, including the proposal delimiters.
         let text: String = events
             .iter()
@@ -6054,7 +6091,8 @@ pub(super) fn conversation_events(
             }
             _ if native_prompt_text(event).is_some() => secret_answers = 0,
             TranscriptEvent::Agent { body }
-                if harness.is_acp() && acp_chat::proposed_plan(body).is_some() =>
+                if harness != InteractiveHarness::Codex
+                    && acp_chat::proposed_plan(body).is_some() =>
             {
                 projected.to_mut()[index] = TranscriptEvent::agent(
                     body.replace("<proposed_plan>", "")

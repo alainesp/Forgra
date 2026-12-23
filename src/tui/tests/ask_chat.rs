@@ -520,6 +520,7 @@ fn ask_plan_queue_keeps_raw_skill_images_and_frozen_mode() {
         store.replace_metadata(&metadata).unwrap();
         let (mut app, tx, logs) = test_app_with_channels(root.clone());
         app.continue_ask(id);
+        assert_eq!(app.focused_chat().unwrap().harness, harness);
         let key = app.focused_ask().unwrap();
         let tab = app.active_pane_tab_id().unwrap();
         let session = app.focused_chat().unwrap().session_id;

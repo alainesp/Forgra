@@ -4,6 +4,7 @@ use crate::task_runner::{possible_step_profiles, selected_role};
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 pub(in crate::tui) enum QuotaModel {
     Codex,
+    Muse,
     Antigravity(Option<String>),
     OpenCode(Option<String>),
 }
@@ -59,10 +60,14 @@ impl QuotaModel {
 
     pub(in crate::tui) fn new(harness: HarnessKind, model: Option<String>) -> Option<Self> {
         match harness.real_kind() {
+            HarnessKind::Muse => Some(Self::Muse),
             HarnessKind::Codex => Some(Self::Codex),
             HarnessKind::Antigravity => Some(Self::Antigravity(model)),
             HarnessKind::OpenCode => Some(Self::OpenCode(Self::active_opencode_model(model))),
-            HarnessKind::FakeCodex | HarnessKind::FakeAntigravity | HarnessKind::FakeOpenCode => {
+            HarnessKind::FakeCodex
+            | HarnessKind::FakeAntigravity
+            | HarnessKind::FakeOpenCode
+            | HarnessKind::FakeMuse => {
                 unreachable!("real_kind normalizes fake harness variants")
             }
         }
@@ -71,6 +76,7 @@ impl QuotaModel {
     fn with_model(&self, model: String) -> Self {
         match self {
             Self::Codex => Self::Codex,
+            Self::Muse => Self::Muse,
             Self::Antigravity(_) => Self::Antigravity(Some(model)),
             Self::OpenCode(_) => Self::OpenCode(Self::active_opencode_model(Some(model))),
         }
@@ -110,6 +116,7 @@ impl StepQuota {
 #[derive(Default)]
 pub(in crate::tui) struct LimitRelevance {
     pub(in crate::tui) codex: bool,
+    pub(in crate::tui) muse: bool,
     pub(in crate::tui) codex_read_due: bool,
     pub(in crate::tui) opencode: bool,
     pub(in crate::tui) opencode_models: Vec<String>,
@@ -202,6 +209,7 @@ impl TuiApp {
     fn composer_quota_models(&mut self) -> Vec<QuotaModel> {
         if self.composer.mode == ComposerMode::Interactive {
             match self.composer.interactive_harness {
+                InteractiveHarness::Muse => return vec![QuotaModel::Muse],
                 InteractiveHarness::Codex => return vec![QuotaModel::Codex],
                 InteractiveHarness::OpenCode => {
                     let target = self.effective_composer_target_config(
@@ -392,6 +400,10 @@ impl TuiApp {
             if !(session.status.is_running() || active.is_some()) {
                 continue;
             }
+            if session.harness == InteractiveHarness::Muse {
+                models.push(QuotaModel::Muse);
+                continue;
+            }
             if session.harness == InteractiveHarness::OpenCode {
                 let mut pushed = false;
                 for (index, turn) in session.turns.iter().enumerate().filter(|(_, t)| {
@@ -480,6 +492,11 @@ impl TuiApp {
             }
         }
         self.limit_relevance.opencode_models = opencode_models;
+        let muse = models.contains(&QuotaModel::Muse);
+        if muse != self.limit_relevance.muse {
+            self.muse_limits.invalidate();
+            self.limit_relevance.muse = muse;
+        }
         let codex = models.contains(&QuotaModel::Codex);
         if codex != self.limit_relevance.codex {
             self.limit_relevance.codex = codex;
@@ -488,7 +505,7 @@ impl TuiApp {
         self.agy_limits.models = models
             .into_iter()
             .filter_map(|model| match model {
-                QuotaModel::Codex | QuotaModel::OpenCode(_) => None,
+                QuotaModel::Codex | QuotaModel::Muse | QuotaModel::OpenCode(_) => None,
                 QuotaModel::Antigravity(name) => Some(name),
             })
             .collect();

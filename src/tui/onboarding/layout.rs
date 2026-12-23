@@ -218,7 +218,8 @@ fn difficulty_role_headers() -> [String; 2] {
 }
 
 fn preview_cell(primary: HarnessKind, preset: ModelPreset, role: HarnessRole) -> ProfileCell {
-    let (model, effort) = onboarding_selection(primary, preset, role);
+    let (model, effort) =
+        onboarding_selection(primary, preset, role).unwrap_or(("Automatic", "Automatic"));
     ProfileCell {
         model: model_label(model.strip_prefix("opencode-go/").unwrap_or(model)),
         effort: effort.to_owned(),
@@ -1126,6 +1127,10 @@ impl Body {
                 self.model_warning();
             }
             self.permissions(w);
+            if w.enables(HarnessKind::Muse) {
+                self.warning("Muse Contributor mode can allow Meta to train on submitted content and responses. Forgra leaves your setting unchanged.");
+                self.warning("Workspace trust activates project instructions, skills and integrations. Manage independent Muse grants in Settings [m].");
+            }
             if w.uses_opencode() {
                 self.warning("Saving grants OpenCode repository trust for project configuration and plugins.");
             }
@@ -1309,8 +1314,11 @@ fn onboarding_catalog_warnings(
         let entry = raw.expect("usable catalog has an entry");
         let mut seen = BTreeSet::new();
         for info in crate::harness_config::onboarding_roles() {
-            let (model, effort) =
-                crate::harness_config::onboarding_selection(primary, preset, info.role);
+            let Some((model, effort)) =
+                crate::harness_config::onboarding_selection(primary, preset, info.role)
+            else {
+                continue;
+            };
             if !seen.insert((model, effort)) {
                 continue;
             }

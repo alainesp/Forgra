@@ -6,6 +6,26 @@ impl TuiApp {
             return;
         };
         match &popover {
+            SettingsPopover::MuseTrust { selected, grants } => {
+                let entries = crate::muse_trust::Scope::ALL
+                    .into_iter()
+                    .zip(grants)
+                    .map(|(scope, on)| {
+                        format!("{}  {}", if *on { "Saved" } else { "Off  " }, scope.label())
+                    })
+                    .collect::<Vec<_>>();
+                self.render_settings_list_popover(
+                    frame,
+                    area,
+                    ListPopoverRender {
+                        title: "Muse repository grants · + grant  - revoke  Esc close",
+                        entries: &entries,
+                        selected: *selected,
+                        hit_kind: PopoverHitKind::MuseTrustOption,
+                        hint: None,
+                    },
+                );
+            }
             SettingsPopover::AutoReviewReworks { selected } => {
                 if !self.settings_review_enabled() {
                     self.settings.popover = None;

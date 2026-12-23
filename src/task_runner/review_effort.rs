@@ -139,7 +139,8 @@ impl ReviewEffortContext {
         let levels = model
             .as_deref()
             .and_then(|m| model_levels(catalog, harness, m, role));
-        let default_only = harness.is_acp() && levels.as_ref().is_some_and(Vec::is_empty);
+        let default_only =
+            harness.uses_provider_defaults() && levels.as_ref().is_some_and(Vec::is_empty);
         let mut levels = levels.unwrap_or_default();
         // Plan also offers built-in and saved models omitted by discovery.
         if levels.is_empty() && harness == HarnessKind::Codex && opts.unpinned_implement_effort {
@@ -149,9 +150,12 @@ impl ReviewEffortContext {
         let baseline = original
             .filter(|_| !pinned && original_model == model)
             .and_then(|i| {
-                i.requested_effort
-                    .clone()
-                    .or_else(|| harness.is_acp().then(|| i.actual_effort.clone()).flatten())
+                i.requested_effort.clone().or_else(|| {
+                    harness
+                        .uses_provider_defaults()
+                        .then(|| i.actual_effort.clone())
+                        .flatten()
+                })
             })
             .or_else(|| {
                 // Legacy executions have no invocation summaries. Keep the baseline

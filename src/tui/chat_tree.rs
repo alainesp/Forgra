@@ -630,7 +630,7 @@ impl Request {
     }
 }
 
-fn handoff(
+pub(super) fn handoff(
     record: &InteractiveSessionRecord,
     events: &[crate::artifacts::TranscriptEvent],
 ) -> String {

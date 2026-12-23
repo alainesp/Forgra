@@ -966,28 +966,35 @@ fn reconcile_pinned_skill_sources(
         if !step_emits_harness_request_with_skill(step) {
             continue;
         }
-        // Pin before mutation if Plan could route this step to Codex.
-        let needs_codex = if metadata
+        // Pin before mutation if Plan could route this step to Codex or Muse.
+        let needs_pin = if metadata
             .step("plan")
             .is_some_and(|plan| plan.status != StepStatus::Completed)
             || retry_step == Some("plan")
         {
             possible_step_profiles(Some(metadata), step, run_options, harness_config, catalog)
                 .iter()
-                .any(|(_, p)| p.harness.real_kind() == HarnessKind::Codex)
+                .any(|(_, p)| {
+                    matches!(
+                        p.harness.real_kind(),
+                        HarnessKind::Codex | HarnessKind::Muse
+                    )
+                })
         } else {
-            resolved_step_harness_profile(
-                step,
-                selected_role(step, run_options, metadata),
-                run_options,
-                harness_config,
-                catalog,
+            matches!(
+                resolved_step_harness_profile(
+                    step,
+                    selected_role(step, run_options, metadata),
+                    run_options,
+                    harness_config,
+                    catalog,
+                )
+                .harness
+                .real_kind(),
+                HarnessKind::Codex | HarnessKind::Muse
             )
-            .harness
-            .real_kind()
-                == HarnessKind::Codex
         };
-        if !needs_codex {
+        if !needs_pin {
             continue;
         }
 
@@ -4178,26 +4185,30 @@ impl TaskRunner {
         }
 
         // Replaying an up-to-date retained worktree through git apply changes its index.
-        // Preserve the exact state against which a paused ACP action was reviewed.
-        let continuing_acp = resume_running_step
+        // Preserve the exact state against which a paused provider action was reviewed.
+        let continuing_provider = resume_running_step
             && delivery_rework.is_none()
-            && harness.is_acp()
-            && crate::harness_adapters::AcpRecovery::continues_in_workspace(store, &step.id, &cwd)?
+            && (if harness.real_kind() == HarnessKind::Muse {
+                crate::muse::Recovery::continuing(store, &step.id, &cwd)?
+            } else {
+                harness.is_acp()
+                    && crate::harness_adapters::AcpRecovery::continues_in_workspace(store, &step.id, &cwd)?
+            })
             // An interrupted reset can already be at target HEAD while apply is still pending.
             && !store.latest_execution(&step.id)?.root().join(RETRY_PREFLIGHT_PATCH).try_exists()?
             && GitRepo::head_sha_at(run_worktree)? == repo.head_sha()?;
-        let plan_preflight_runs = workflow_plan_preflight_applies(step) && !continuing_acp;
+        let plan_preflight_runs = workflow_plan_preflight_applies(step) && !continuing_provider;
         let implement_preflight_runs =
             workflow_implement_preflight_applies(step) || delivery_rework.is_some();
         // Fix restored and checked the exact saved index and HEAD before dispatch.
         let mut preflight_before_attempt =
-            implement_preflight_runs && !continuing_acp && !options.fix_only;
+            implement_preflight_runs && !continuing_provider && !options.fix_only;
         let mut lifecycle_refresh_before_step = workflow_lifecycle_refresh_applies(step)
             && delivery_rework.is_none()
-            && !continuing_acp;
+            && !continuing_provider;
         let mut effort_recovery = None;
         let mut step_started = false;
-        let acp_plan = harness.is_acp()
+        let acp_plan = harness.uses_provider_defaults()
             && matches!(
                 step.harness_role,
                 Some(HarnessRole::WorkflowPlan | HarnessRole::Replan)
@@ -4416,6 +4427,12 @@ impl TaskRunner {
                 &step.id,
                 options.retry_step.as_deref(),
             )?;
+            let muse = crate::muse::Recovery::task(
+                harness,
+                store,
+                &step.id,
+                options.retry_step.as_deref() == Some(&step.id),
+            );
             if acp_plan && options.retry_step.as_deref() == Some(&step.id) {
                 options.retry_step = None;
             }
@@ -4429,7 +4446,7 @@ impl TaskRunner {
                     .filter(|_| {
                         matches!(
                             harness.real_kind(),
-                            HarnessKind::Codex | HarnessKind::FakeCodex
+                            HarnessKind::Codex | HarnessKind::FakeCodex | HarnessKind::Muse
                         )
                     })
                     .and_then(|_| {
@@ -4464,6 +4481,7 @@ impl TaskRunner {
                         Some(run_worktree.to_path_buf()),
                         options.project_environment.clone(),
                     )
+                    .with_muse(muse)
                     .with_acp_recovery(acp_recovery)
                     .with_catalog_root(&options.catalog_root)
                     .with_prompt_snapshot(metadata.prompt_snapshot.clone()),
@@ -5514,7 +5532,7 @@ impl TaskRunner {
                             store, control, &step.id, attempt, stream_capture, &mut event_batcher,
                         )?;
                         pending.close(store, control, &step.id, attempt)?;
-                        if !pending.batch.first.kind.is_acp() {
+                        if !pending.batch.first.kind.correlated() {
                             live_answer_sender.take();
                         }
                     }
@@ -5895,23 +5913,28 @@ impl TaskRunner {
             // a paused ACP commit-message permission fingerprint.
             let continuing_git_acp = !resume_conflict_continuation
                 && resume_running_step
-                && crate::harness_adapters::AcpRecovery::continues_in_workspace(
-                    store,
-                    &step.id,
-                    process_cwd,
-                )?
+                && (crate::muse::Recovery::continuing(store, &step.id, process_cwd)?
+                    || crate::harness_adapters::AcpRecovery::continues_in_workspace(
+                        store,
+                        &step.id,
+                        process_cwd,
+                    )?)
                 && GitRepo::head_sha_at(cwd)? == repo.head_sha()?;
             if !resume_conflict_continuation && !continuing_git_acp {
                 let mut replay = PatchReplay::load(store, metadata, step, cwd)?;
                 let original_patch_path = git_step_original_patch_path(store, step);
                 let resume_resolver = replay.pending.is_some()
                     || (resume_running_step
-                        && crate::harness_adapters::AcpRecovery::continues_invocation(
+                        && (crate::muse::Recovery::continuing(
+                            store,
+                            &format!("{}_conflict_resolution", step.id),
+                            process_cwd,
+                        )? || crate::harness_adapters::AcpRecovery::continues_invocation(
                             store,
                             &step.id,
                             &format!("{}_conflict_resolution", step.id),
                             process_cwd,
-                        )?);
+                        )?));
                 let interrupted_replay = resume_running_step
                     && original_patch_path.starts_with(store.latest_execution(&step.id)?.root());
                 let original_patch_path = if resume_resolver
@@ -6490,7 +6513,10 @@ impl TaskRunner {
         let (event_sender, mut event_receiver) = mpsc::unbounded_channel();
         request.execution.output.event_sender = Some(event_sender);
         let (live_sender, live_receiver) = std::sync::mpsc::channel();
-        if interactive && request.harness.is_acp() && control.live_answer_receiver.is_some() {
+        if interactive
+            && request.harness.uses_provider_defaults()
+            && control.live_answer_receiver.is_some()
+        {
             request.execution.control.live_answer_receiver =
                 Some(Arc::new(std::sync::Mutex::new(live_receiver)));
         }
@@ -6650,7 +6676,7 @@ impl TaskRunner {
                             store, control, transcript_step_id, transcript_attempt, stream_capture, &mut event_batcher,
                         )?;
                         pending.close(store, control, transcript_step_id, transcript_attempt)?;
-                        if !pending.batch.first.kind.is_acp() {
+                        if !pending.batch.first.kind.correlated() {
                             live_sender.take();
                         }
                     }
@@ -6717,7 +6743,7 @@ impl TaskRunner {
                         events_open = false;
                         continue;
                     };
-                    if let HarnessStreamEvent::UserQuestion { batch, .. } = &event && interactive && request_harness.is_acp() {
+                    if let HarnessStreamEvent::UserQuestion { batch, .. } = &event && interactive && request_harness.uses_provider_defaults() {
                         let step = metadata.runtime_graph().as_ref().and_then(|graph| graph.step(parent_step_id)).context("Missing parent step for ACP question")?.clone();
                         let pending = start_live_harness_question(
                             store,
@@ -6820,6 +6846,12 @@ impl TaskRunner {
             .step(parent_step_id)
             .map(|step| step.attempts)
             .unwrap_or_default();
+        let muse = crate::muse::Recovery::task(
+            profile.harness,
+            store,
+            &step_id,
+            options.retry_step.as_deref() == Some(parent_step_id),
+        );
         let mut request = HarnessRequest {
             harness: profile.harness,
             harness_role: Some(HarnessRole::ConflictResolution),
@@ -6843,6 +6875,7 @@ impl TaskRunner {
                     Some(cwd.to_path_buf()),
                     options.project_environment.clone(),
                 )
+                .with_muse(muse)
                 .with_acp_recovery(crate::harness_adapters::AcpRecovery::for_harness(
                     profile.harness,
                     store,
@@ -7004,7 +7037,7 @@ impl TaskRunner {
                     .filter(|_| {
                         matches!(
                             harness.real_kind(),
-                            HarnessKind::Codex | HarnessKind::FakeCodex
+                            HarnessKind::Codex | HarnessKind::FakeCodex | HarnessKind::Muse
                         )
                     })
                     .and_then(|_| {
@@ -7035,6 +7068,12 @@ impl TaskRunner {
                         Some(cwd.to_path_buf()),
                         options.project_environment.clone(),
                     )
+                    .with_muse(crate::muse::Recovery::task(
+                        harness,
+                        store,
+                        &step.id,
+                        options.retry_step.as_deref() == Some(&step.id),
+                    ))
                     .with_acp_recovery(crate::harness_adapters::AcpRecovery::for_harness(
                         harness,
                         store,
@@ -7788,7 +7827,7 @@ impl PendingLiveHarnessQuestion {
 
     fn matches_answer(&self, answer: &HarnessLiveAnswer) -> bool {
         let question = &self.batch.first;
-        !question.kind.is_acp()
+        !question.kind.correlated()
             || crate::acp::question_request_token(&question.question)
                 .is_some_and(|id| answer.answer["acpRequest"] == id)
     }
@@ -7909,7 +7948,7 @@ fn complete_live_harness_question(
                 answer.notes.as_deref(),
             ),
         )?;
-    } else {
+    } else if !question.kind.is_muse() {
         append_live_harness_answer_transcript(
             store,
             control,
@@ -7930,7 +7969,11 @@ fn complete_live_harness_question(
     store.append_step_user_answer_with_kind(
         &step.id,
         &question.question,
-        answer.answer.clone(),
+        if question.kind.is_muse() {
+            Value::String("Muse decision recorded".into())
+        } else {
+            answer.answer.clone()
+        },
         kind,
     )?;
     let next = if let Some(first) = pending.batch.remaining.pop_front() {
@@ -8263,6 +8306,8 @@ fn answer_kind_for_harness_question(kind: HarnessQuestionKind) -> StepUserAnswer
         | HarnessQuestionKind::CodexAppServerUserInput => StepUserAnswerKind::Clarification,
         HarnessQuestionKind::CodexUpdate
         | HarnessQuestionKind::CodexAppServerApproval
+        | HarnessQuestionKind::MusePermission
+        | HarnessQuestionKind::MuseInput { .. }
         | HarnessQuestionKind::AcpPermission => StepUserAnswerKind::TerminalControl,
     }
 }
@@ -11282,6 +11327,27 @@ pub(crate) fn answer_user_step_if_current(
             ),
         "use the extra changes checkpoint to approve, retry or stop the resolution"
     );
+    if queued
+        .question_kind
+        .is_some_and(HarnessQuestionKind::is_muse)
+    {
+        crate::muse::Recovery::answer(
+            &crate::muse::Recovery::path(
+                &store,
+                queued.resolver_invocation.as_deref().unwrap_or(step_id),
+            ),
+            &queued.question,
+            &answer,
+        )?;
+    }
+    let answer = if queued
+        .question_kind
+        .is_some_and(HarnessQuestionKind::is_muse)
+    {
+        Value::String("Muse decision recorded".into())
+    } else {
+        answer
+    };
     let answer = crate::harness_adapters::AcpRecovery::validate_step_answer(
         &store,
         step_id,
@@ -11326,7 +11392,11 @@ pub(crate) fn answer_user_step_if_current(
                 && queued.question_kind.is_none();
             let kind = match queued.question_kind {
                 _ if control => StepUserAnswerKind::ReviewEffort,
-                Some(HarnessQuestionKind::AcpPermission) => StepUserAnswerKind::TerminalControl,
+                Some(
+                    HarnessQuestionKind::MusePermission
+                    | HarnessQuestionKind::MuseInput { .. }
+                    | HarnessQuestionKind::AcpPermission,
+                ) => StepUserAnswerKind::TerminalControl,
                 // Replay full form answers only after matching the elicitation identity.
                 Some(
                     HarnessQuestionKind::AcpForm | HarnessQuestionKind::AcpFormQuestion { .. },

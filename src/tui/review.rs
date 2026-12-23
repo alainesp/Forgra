@@ -149,7 +149,8 @@ pub(super) fn verify_review(
     harness: InteractiveHarness,
     options: &InteractiveLaunchOptions,
 ) -> Result<bool> {
-    if options.preset != InteractivePreset::Review
+    if harness == InteractiveHarness::Muse
+        || options.preset != InteractivePreset::Review
         || !options.harness_options.full_access_requested()
     {
         return Ok(false);
@@ -608,12 +609,24 @@ impl TuiApp {
         self.review_key(KeyEvent::new(code, KeyModifiers::NONE), tx)
     }
     pub(super) fn render_review(&mut self, frame: &mut Frame<'_>, area: Rect) {
-        let policy = self.review_policy();
+        let muse = self.composer.interactive_harness == InteractiveHarness::Muse;
+        let mut policy = self.review_policy();
+        if muse && policy != ApprovalPolicy::AskUser {
+            policy = ApprovalPolicy::Auto;
+        }
         let Some(p) = &mut self.review_picker else {
             return;
         };
         p.hits.clear();
-        let outer = centered_rect(74, if p.page == Page::Main { 6 } else { 15 }, area);
+        let outer = centered_rect(
+            74,
+            if p.page == Page::Main {
+                if muse { 7 } else { 6 }
+            } else {
+                15
+            },
+            area,
+        );
         frame.render_widget(Clear, outer);
         frame.render_widget(
             panel_block(
@@ -636,6 +649,15 @@ impl TuiApp {
             return;
         }
         let rows = p.matches();
+        if muse && p.page == Page::Main {
+            frame.render_widget(
+                Paragraph::new("Muse shell commands may change files without a dialog.")
+                    .style(Style::default().fg(self.palette.error)),
+                Rect { height: 1, ..inner },
+            );
+            inner.y += 1;
+            inner.height -= 1;
+        }
         if p.page != Page::Main {
             let hint = if rows.is_empty() {
                 p.notice

@@ -2015,6 +2015,7 @@ impl TuiApp {
                     self.composer.interactive_preset,
                 );
                 let unspecified = match self.composer.interactive_harness {
+                    InteractiveHarness::Muse => "Automatic",
                     InteractiveHarness::Antigravity => "Auto",
                     InteractiveHarness::OpenCode => "Default",
                     InteractiveHarness::Codex => "",
@@ -2207,6 +2208,7 @@ impl TuiApp {
             let target_config =
                 self.effective_composer_target_config(harness, self.composer.interactive_preset);
             let unspecified = match harness {
+                InteractiveHarness::Muse => "Automatic",
                 InteractiveHarness::Antigravity => "Auto",
                 InteractiveHarness::OpenCode => "Default",
                 InteractiveHarness::Codex => "",
@@ -5375,6 +5377,13 @@ impl TuiApp {
                     true,
                 ),
                 (
+                    "/fork",
+                    "Fork into a separate chat",
+                    session.harness == InteractiveHarness::Muse
+                        && !session.is_draft
+                        && !session.status.is_running(),
+                ),
+                (
                     "/compact",
                     "Compact conversation context",
                     !session.is_draft
@@ -6538,8 +6547,12 @@ impl TuiApp {
                             }
                         }
                     } else {
-                        self.composer.active_target_config_mut().model =
-                            normalized_optional_value(Some(&model));
+                        let next = normalized_optional_value(Some(&model));
+                        let target = self.composer.active_target_config_mut();
+                        if active_harness == InteractiveHarness::Muse && target.model != next {
+                            target.effort = None;
+                        }
+                        target.model = next;
                     }
                     if self.composer.active_harness() == InteractiveHarness::Codex {
                         let inherited = self.composer_role_speed();
@@ -7692,6 +7705,13 @@ impl TuiApp {
                 return Ok(false);
             }
             let (token, rest) = split_slash_command_line(&line);
+            if self.composer.interactive_harness == InteractiveHarness::Muse
+                && self.composer.mode == ComposerMode::Interactive
+                && token == "/fork"
+            {
+                self.fork_chat(app_tx)?;
+                return Ok(false);
+            }
             if self.composer.interactive_harness == InteractiveHarness::OpenCode
                 && self.composer.mode == ComposerMode::Interactive
             {
@@ -9060,7 +9080,7 @@ impl TuiApp {
             return Ok(());
         }
         if compact
-            && harness.is_acp()
+            && harness != InteractiveHarness::Codex
             && !session
                 .acp_settings
                 .as_ref()
@@ -9366,6 +9386,15 @@ impl TuiApp {
         self.resolve_review_target_config(harness, options, &config);
         let policy = requested_review_policy(&config);
         let settings = &mut options.harness_options;
+        if harness == InteractiveHarness::Muse {
+            settings.approval_policy = Some(if policy == ApprovalPolicy::AskUser {
+                policy
+            } else {
+                ApprovalPolicy::Auto
+            });
+            settings.codex_sandbox = None;
+            return Ok(None);
+        }
         settings.approval_policy = Some(policy);
         settings.codex_sandbox = Some(CodexSandboxMode::ReadOnly);
         if harness != InteractiveHarness::Antigravity && repo.is_none() {
@@ -10475,7 +10504,10 @@ impl TuiApp {
         } else {
             profile.approval_policy
         };
-        if harness == InteractiveHarness::OpenCode {
+        if matches!(
+            harness,
+            InteractiveHarness::OpenCode | InteractiveHarness::Muse
+        ) {
             options.codex_sandbox = None;
         } else {
             options.codex_sandbox = profile.codex_sandbox;

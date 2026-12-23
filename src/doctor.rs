@@ -48,7 +48,8 @@ pub(crate) enum Readiness {
 
 impl HarnessCapability {
     pub(crate) fn executable_available(&self) -> bool {
-        self.available || (self.name == "antigravity" && self.path.is_some())
+        self.available
+            || (matches!(self.name.as_str(), "antigravity" | "muse") && self.path.is_some())
     }
 
     pub(crate) fn readiness(&self) -> Readiness {
@@ -225,7 +226,13 @@ fn push_command_status(
     version: Option<&str>,
     path: Option<&str>,
 ) {
-    let status = if available { "ok" } else { "missing" };
+    let status = if available {
+        "ok"
+    } else if name == "muse" && path.is_some() {
+        "check"
+    } else {
+        "missing"
+    };
     let _ = writeln!(out, "  {status:7} {name:8} {}", version.unwrap_or("-"));
     if let Some(path) = path {
         let _ = writeln!(out, "           path: {path}");
@@ -247,6 +254,16 @@ fn check_harness(harness: HarnessKind, options: DoctorOptions) -> HarnessCapabil
         return check_codex_harness(options);
     }
     let name = harness.harness_id();
+    if harness == HarnessKind::Muse {
+        return HarnessCapability {
+            name: name.into(),
+            available: false,
+            version: None,
+            path: None,
+            auth: "unknown".into(),
+            adapter: harness_adapter_detail(harness).unwrap().into(),
+        };
+    }
     let status = command_status(harness.command_name(), VERSION_ARGS);
     let acp_available = status.version.is_some()
         && command_status(harness.command_name(), &["acp", "--help"])
@@ -395,10 +412,14 @@ fn harness_adapter_detail(harness: HarnessKind) -> Option<&'static str> {
         HarnessKind::Antigravity => Some(
             "agy acp (ACP v1), --sandbox for read-only roles unless Full Access is selected, sign in with agy acp --login",
         ),
+        HarnessKind::Muse => Some("muse serve (MSP), run CLI Doctor for a live probe"),
         HarnessKind::OpenCode => Some(
             "opencode acp (ACP v1), OPENCODE_CONFIG_CONTENT read-only agent for read-only roles, repository trust with forgra trust opencode",
         ),
-        HarnessKind::FakeCodex | HarnessKind::FakeAntigravity | HarnessKind::FakeOpenCode => None,
+        HarnessKind::FakeCodex
+        | HarnessKind::FakeAntigravity
+        | HarnessKind::FakeOpenCode
+        | HarnessKind::FakeMuse => None,
     }
 }
 
@@ -583,6 +604,11 @@ mod tests {
                     "opencode",
                     "opencode acp (ACP v1), OPENCODE_CONFIG_CONTENT read-only agent for read-only roles, repository trust with forgra trust opencode",
                 ),
+                (
+                    HarnessKind::Muse,
+                    "muse",
+                    "muse serve (MSP), run CLI Doctor for a live probe"
+                ),
             ]
         );
     }
@@ -737,6 +763,27 @@ mod tests {
 
         assert!(status.version.is_none());
         assert!(status.path.is_none());
+    }
+
+    #[test]
+    fn muse_installed_with_failed_probe_is_not_missing() {
+        let capability = HarnessCapability {
+            name: "muse".into(),
+            path: Some("bin/muse".into()),
+            available: false,
+            version: Some("1.5.4".into()),
+            auth: "unknown".into(),
+            adapter: "Muse sandbox unavailable".into(),
+        };
+        assert_eq!(capability.readiness(), Readiness::Unknown);
+        let text = format_report(&DoctorReport {
+            tools: vec![],
+            harnesses: vec![capability],
+            config_trust_warnings: vec![],
+            recent_crashes: vec![],
+        });
+        assert!(text.contains("check   muse"));
+        assert!(text.contains("sandbox unavailable"));
     }
 
     #[test]

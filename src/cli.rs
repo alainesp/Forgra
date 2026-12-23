@@ -157,6 +157,17 @@ enum WorktreeCommand {
 enum TrustCommand {
     Codex(TrustCodexArgs),
     Opencode(TrustOpencodeArgs),
+    /// Workspace trust enables project instructions, skills and integrations.
+    Muse {
+        #[arg(value_enum, default_value = "inspect")]
+        action: crate::muse_trust::Action,
+        #[arg(value_enum)]
+        scope: Option<crate::muse_trust::Scope>,
+        #[arg(long)]
+        target: Option<Utf8PathBuf>,
+        #[arg(long)]
+        json: bool,
+    },
     #[command(name = "jira-host")]
     JiraHost(TrustJiraHostArgs),
 }
@@ -514,9 +525,12 @@ where
         }
         Some(Command::Tui) => run_tui_with_crash_report(tui_launcher).await,
         Some(Command::Doctor(args)) => {
-            let report = run_doctor_with_options(DoctorOptions {
+            let mut report = run_doctor_with_options(DoctorOptions {
                 verbose_identity: args.verbose,
             });
+            if let Some(entry) = report.harnesses.iter_mut().find(|h| h.name == "muse") {
+                *entry = crate::muse::diagnose().await;
+            }
             print_value_or_text(args.json, &report, || format_report(&report))
         }
         Some(Command::Workflow { command }) => match command {
@@ -888,6 +902,17 @@ fn run_worktree_command(command: WorktreeCommand) -> Result<()> {
 
 fn run_trust_command(command: TrustCommand) -> Result<()> {
     match command {
+        TrustCommand::Muse {
+            target,
+            action,
+            scope,
+            json,
+        } => {
+            let target = target.unwrap_or(current_utf8_dir()?);
+            let report = crate::muse_trust::update(&target, action, scope)?;
+            let text = serde_json::to_string_pretty(&report)?;
+            print_value_or_text(json, &report, || text)
+        }
         TrustCommand::Codex(args) => {
             let target = args.target.unwrap_or(current_utf8_dir()?);
             let repo = GitRepo::require(&target)?;

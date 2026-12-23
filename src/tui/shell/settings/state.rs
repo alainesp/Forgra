@@ -338,6 +338,10 @@ impl PromptSettingsState {
 
 #[derive(Debug, Clone)]
 pub(in crate::tui) enum SettingsPopover {
+    MuseTrust {
+        selected: usize,
+        grants: [bool; 4],
+    },
     Harness {
         selected: usize,
     },

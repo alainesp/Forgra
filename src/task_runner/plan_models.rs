@@ -213,14 +213,14 @@ impl Choices {
             });
         // ACP can supply workflow defaults before variant discovery.
         if known
-            && s.harness.is_acp()
+            && s.harness.uses_provider_defaults()
             && self.efforts(s).is_empty()
             && !opencode_default_only(&self.catalog, s)
         {
             return Ok(());
         }
         let available = match &s.model {
-            None => s.harness.is_acp(),
+            None => s.harness.uses_provider_defaults(),
             Some(m) => {
                 self.saved
                     .iter()
@@ -234,10 +234,12 @@ impl Choices {
         };
         anyhow::ensure!(available, "Selected model is no longer available");
         anyhow::ensure!(
-            s.effort.as_ref().map_or(s.harness.is_acp(), |e| self
-                .efforts(s)
-                .iter()
-                .any(|v| v.eq_ignore_ascii_case(e))),
+            s.effort
+                .as_ref()
+                .map_or(s.harness.uses_provider_defaults(), |e| self
+                    .efforts(s)
+                    .iter()
+                    .any(|v| v.eq_ignore_ascii_case(e))),
             "Selected effort is unavailable"
         );
         Ok(())
@@ -324,7 +326,7 @@ impl Submission<'_> {
             if s.step == "implement" {
                 // An explicit ACP Automatic/Default is pinned. Both ACP profiles
                 // normalize an empty override to no effort in the request.
-                if change.pinned && s.harness.is_acp() && s.effort.is_none() {
+                if change.pinned && s.harness.uses_provider_defaults() && s.effort.is_none() {
                     node.effort = Some(String::new());
                 }
                 options.unpinned_implement_effort = !change.pinned && s.effort.is_some();

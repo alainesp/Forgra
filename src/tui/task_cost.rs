@@ -1,6 +1,7 @@
 mod anthropic;
 mod catalog;
 mod google;
+mod muse;
 mod openai;
 mod opencode;
 pub(in crate::tui) use openai::PricingPeriod;
@@ -12,6 +13,7 @@ use crate::workflows::types::HarnessKind;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Provider {
+    Muse,
     OpenAi,
     Anthropic,
     Google,
@@ -981,11 +983,18 @@ fn provider_from_harness(harness: HarnessKind) -> Option<Provider> {
         HarnessKind::Codex => Some(Provider::OpenAi),
         HarnessKind::Antigravity => Some(Provider::Antigravity),
         HarnessKind::OpenCode => Some(Provider::OpenCode),
-        HarnessKind::FakeCodex | HarnessKind::FakeAntigravity | HarnessKind::FakeOpenCode => None,
+        HarnessKind::Muse => Some(Provider::Muse),
+        HarnessKind::FakeCodex
+        | HarnessKind::FakeAntigravity
+        | HarnessKind::FakeOpenCode
+        | HarnessKind::FakeMuse => None,
     }
 }
 
 fn provider_from_id(provider: &str) -> Option<Provider> {
+    if provider == muse::BACKEND {
+        return Some(Provider::Muse);
+    }
     match provider.trim().to_ascii_lowercase().as_str() {
         "google" | "google-ai-studio" | "gemini" => Some(Provider::Google),
         "openai" | "codex" => Some(Provider::OpenAi),
@@ -1164,12 +1173,12 @@ fn has_go_usage(request: &RequestUsageRecord) -> bool {
 fn reconcile_turn_cost(
     mut estimate: UsageCostResult,
     reported: Option<UsageCostResult>,
-    go_usage: bool,
+    subscription_usage: bool,
 ) -> UsageCostResult {
     let Some(charge) = reported else {
         return estimate;
     };
-    if go_usage && charge.amount_usd == 0.0 {
+    if subscription_usage && charge.amount_usd == 0.0 {
         estimate.spend_usd = Some(0.0);
         return estimate;
     }
@@ -1221,11 +1230,15 @@ fn estimate_cost_result(
                     period,
                 ));
             }
-            if open_code || subtotal.amount().is_none() || subtotal.is_partial() {
+            let native_muse = !open_code
+                && turn
+                    .iter()
+                    .all(|r| r.provider.as_deref() == Some(muse::BACKEND));
+            if native_muse || open_code || subtotal.amount().is_none() || subtotal.is_partial() {
                 subtotal = reconcile_turn_cost(
                     subtotal,
                     reported_turn_cost(turn),
-                    open_code && turn.iter().any(has_go_usage),
+                    native_muse || (open_code && turn.iter().any(has_go_usage)),
                 );
             }
             let unknown_turn = subtotal.amount().is_none();
@@ -1438,7 +1451,9 @@ fn estimate_request_cost(
         .service_tier
         .as_deref()
         .or_else(|| same_provider.then_some(fallback_service_tier).flatten());
-    let rates = if provider == Provider::OpenAi {
+    let rates = if provider == Provider::Muse {
+        muse::rates(request, request_input, tier).map(|rates| (provider, rates))
+    } else if provider == Provider::OpenAi {
         observed_model
             .and_then(|model| {
                 openai::rates_for_request(model, tier, request_input, period, &mut result)
@@ -1511,7 +1526,8 @@ fn estimate_request_cost(
     let long_writes = long.unwrap_or_default();
     let classified = short.unwrap_or_default().saturating_add(long_writes);
     let cache_writes = request.cache_write_input_tokens.unwrap_or_else(|| {
-        if short.is_none() && long.is_none() {
+        // MSP reports total prompt and cached input without a cache-write category.
+        if provider != Provider::Muse && short.is_none() && long.is_none() {
             result.add_incomplete_reason("cache_write_tokens_missing");
         }
         classified
@@ -1595,7 +1611,7 @@ fn estimate_request_cost(
         + cache_write_cost.unwrap_or_default()
         + per_million_cost(request.output_tokens, rates.output_per_million);
     result.priced_requests = 1;
-    if open_code {
+    if open_code || provider == Provider::Muse {
         result.catalog_estimated = true;
     } else {
         result.spend_usd = Some(result.amount_usd);

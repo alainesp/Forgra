@@ -24,9 +24,10 @@ mod deps {
 
 pub(crate) const PLAN_DIFFICULTY_INVOCATION: &str = "plan_difficulty";
 
-mod acp_workflow;
+pub(crate) mod acp_workflow;
 pub(crate) mod approval;
 mod codex_app;
+mod muse_workflow;
 pub(crate) use codex_app::CodexFinalMessageTracker;
 mod codex_approval;
 pub(crate) use codex_approval::sensitive_path_within_workspace;
@@ -49,7 +50,7 @@ pub(crate) use self::codex_questions::{
     codex_user_question_options, codex_user_question_text,
 };
 pub use self::fake::{FakeAction, FakeEffect, FakeHarnessAdapter, FakeHarnessCall};
-pub use self::routing::{AntigravityAdapter, CodexAdapter, OpenCodeAdapter};
+pub use self::routing::{AntigravityAdapter, CodexAdapter, MuseAdapter, OpenCodeAdapter};
 pub(crate) use self::stream_display::{
     CodexJsonlDisplayFormatter, normalize_codex_jsonl_display_text,
 };

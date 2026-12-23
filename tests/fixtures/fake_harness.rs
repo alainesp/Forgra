@@ -1537,8 +1537,97 @@ fn run_opencode_acp_fixture(state_path: &Path) -> std::io::Result<()> {
     Ok(())
 }
 
+// This path also runs from the standalone rustc fixture, without serde.
+fn muse_chat() {
+    let args = env::args().skip(1).collect::<Vec<_>>();
+    let review = Path::new("review-test").exists();
+    let script = Path::new(".git/muse-fixture");
+    let interview = r#"{"sessionId":"chat","turnId":"t","userInputId":"form","viewCursor":"prompt","questions":[{"id":"a","question":"First?","options":[{"label":"alpha"}],"selection":{"mode":"single"}},{"id":"b","question":"Second?","options":[{"label":"left"},{"label":"right"}],"selection":{"mode":"multiple"}}]}"#;
+    if !review && !script.is_dir() {
+        assert_eq!(args, ["serve", "--disable-write", "--disable-shell"]);
+    }
+    for line in std::io::stdin().lock().lines() {
+        let line = line.unwrap();
+        let id = json_id(&line);
+        let command = json_string_field(&line, "commandId").unwrap_or_default();
+        if !line.contains("\"method\"") {
+            continue;
+        }
+        let method = json_string_field(&line, "method").unwrap();
+        if script.is_dir() {
+            let mut log = OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(script.join("requests"))
+                .unwrap();
+            writeln!(log, "{line}").unwrap();
+            if let Ok(frames) = std::fs::read_to_string(script.join(method.replace('/', "-"))) {
+                println!(
+                    "{}",
+                    frames.replace("\"$id\"", &id).replace("$command", &command)
+                );
+                continue;
+            }
+        }
+        let result=match method.as_str(){
+        "initialize"=>r#"{"serverInfo":{"name":"muse"},"schema":{"version":1,"compatibilityEpoch":2,"fingerprint":"sha256:2d615f67fd3e1a6f809d70d6943e761a0cb8c39b54315ee7be869c13c6dc9529"},"sandboxAvailability":"available","experimentalApi":false,"grantedCapabilities":[],"sessionDurability":"durable"}"#.into(),
+        "initialized"=>continue,
+        "session/read"=>format!(r#"{{"session":{{"sessionId":"chat","workspaceRoot":{},"status":"notLoaded","createdByClient":{{"name":"forgra"}}}},"lastTurn":{{"turnId":"t","terminal":"completed"}},"viewCursor":"done","pendingRequests":[]}}"#,json_string(env::current_dir().unwrap().to_str().unwrap())),
+        "session/fork"=>format!(r#"{{"session":{{"sessionId":"child","workspaceRoot":{},"status":"idle","forkedFrom":{{"sessionId":"chat","commandId":"{command}","isRewind":false}}}},"pendingRequests":[],"viewCursor":"child-head"}}"#,json_string(env::current_dir().unwrap().to_str().unwrap())),
+        "session/start"=>format!(r#"{{"viewCursor":"head","session":{{"sessionId":"chat","status":"idle","activeTurnId":null,"providerId":"meta","workspaceRoot":"{}","approvalMode":{{"mode":"onRequest"}}}}}}"#,json_string_field(&line,"workspaceRoot").unwrap()),
+        "session/setApprovalMode"=>format!(r#"{{"commandId":"{command}","status":"accepted","applyOutcome":"completed","effectiveMode":{{"mode":"{}","source":"approvalReconfigure","lastCommandId":"{command}"}}}}"#,json_string_field(&line,"mode").unwrap()),
+        "approval/listPending"=>format!(r#"{{"approvals":[],"userInputs":[{interview}]}}"#),
+        "userInput/answer"=>{
+            assert!(line.contains(r#""selectedLabel":"alpha""#));
+            assert!(line.contains(r#""selectedLabels":["right","left"]"#));
+            assert!(line.contains(r#""note":"extra""#));
+            println!(r#"{{"jsonrpc":"2.0","id":{id},"result":{{"commandId":"{command}","status":"accepted","userInputId":"form"}}}}"#);
+            println!(r#"{{"jsonrpc":"2.0","method":"item/completed","params":{{"sessionId":"chat","item":{{"turnId":"t","kind":"agentMessage","messagePhase":"finalAnswer","itemId":"agent","revision":2,"text":"Interview complete","status":"completed"}}}}}}"#);
+            println!(r#"{{"jsonrpc":"2.0","method":"turn/completed","params":{{"sessionId":"chat","turnId":"t","terminal":"completed"}}}}"#);
+            continue;
+        }
+        "turn/start"=>{
+            if line.contains("Interview test") {
+                println!(r#"{{"jsonrpc":"2.0","id":{id},"result":{{"commandId":"{command}","turnId":"t","status":"accepted","startedNewTurn":true,"disposition":"started"}}}}"#);
+                println!(r#"{{"jsonrpc":"2.0","id":99,"method":"userInput/request","params":{interview}}}"#);
+                continue;
+            }
+            let text=if review{
+                writeln!(OpenOptions::new().create(true).append(true).open("requests.jsonl").unwrap(),"{line}").unwrap();
+                if line.contains("Fix findings 1 and 2"){
+                    assert_eq!(args,["serve"]);assert!(line.contains("Second finding"));
+                }else{assert_eq!(args,["serve","--disable-write"]);}
+                "First finding. Second finding"
+            }else{
+                assert!(line.contains("Original reply") && line.contains("probe-plan"));
+                "<proposed_plan>Implement this proposal.</proposed_plan>"
+            };
+            println!(r#"{{"jsonrpc":"2.0","id":{id},"result":{{"commandId":"{command}","turnId":"t","status":"accepted","startedNewTurn":true,"disposition":"started"}}}}"#);
+            if Path::new("report-usage").exists(){
+                for line in [
+                    r#"{"jsonrpc":"2.0","method":"session/modelChanged","params":{"sessionId":"chat","modelId":"muse-ember-1.1","providerId":"meta","viewCursor":"1"}}"#,
+                    r#"{"jsonrpc":"2.0","method":"session/reasoningEffortChanged","params":{"sessionId":"chat","reasoningEffort":"low","viewCursor":"2"}}"#,
+                    r#"{"jsonrpc":"2.0","method":"item/started","params":{"sessionId":"chat","item":{"turnId":"t","kind":"toolCall","itemId":"inspect","tool":"read","revision":1,"status":"inProgress"}}}"#,
+                    r#"{"jsonrpc":"2.0","method":"item/completed","params":{"sessionId":"chat","item":{"turnId":"t","kind":"toolCall","itemId":"inspect","tool":"read","revision":2,"status":"completed"}}}"#,
+                    r#"{"jsonrpc":"2.0","method":"session/tokenUsage","params":{"sessionId":"chat","turnId":"t","viewCursor":"3","modelId":"muse-ember-1.1","promptTokens":30,"usage":{"outputTokens":10,"cachedTokens":15,"reasoningTokens":2}}}"#,
+                    r#"{"jsonrpc":"2.0","method":"session/contextUsage","params":{"sessionId":"chat","viewCursor":"4","usedTokens":27,"windowTokens":100}}"#,
+                ]{println!("{line}");}
+            }
+            println!(r#"{{"jsonrpc":"2.0","method":"item/completed","params":{{"sessionId":"chat","item":{{"turnId":"t","kind":"agentMessage","messagePhase":"finalAnswer","itemId":"agent","revision":2,"text":"{text}","status":"completed"}}}}}}"#);
+            println!(r#"{{"jsonrpc":"2.0","method":"turn/completed","params":{{"sessionId":"chat","turnId":"t","terminal":"completed","viewCursor":"done"}}}}"#);
+            continue;
+        }
+        _=>panic!("unexpected Muse request {method}"),
+        };
+        println!(r#"{{"jsonrpc":"2.0","id":{id},"result":{result}}}"#);
+    }
+}
+
 fn main() {
     let harness = harness_name();
+    if harness == "muse-chat" {
+        return muse_chat();
+    }
     let record_path =
         env::var_os("FORGRA_FAKE_AGENT_RECORD").expect("FORGRA_FAKE_AGENT_RECORD is required");
     let mode = env::var("FORGRA_FAKE_AGENT_MODE").unwrap_or_else(|_| "success-json".to_owned());

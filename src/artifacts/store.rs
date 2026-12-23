@@ -1930,6 +1930,9 @@ impl ArtifactStore {
         let mut retries = HashMap::new();
         for entry in self.root.read_dir_utf8()? {
             let entry = entry?;
+            if entry.file_name().starts_with("muse-") && entry.path().extension() == Some("json") {
+                crate::muse::Recovery::validate(entry.path())?;
+            }
             if entry.file_name().starts_with("acp-") && entry.path().extension() == Some("json") {
                 crate::harness_adapters::AcpRecovery::validate_record(entry.path())?;
             }

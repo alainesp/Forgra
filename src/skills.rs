@@ -219,7 +219,10 @@ pub fn skill_command_token(harness: HarnessKind, skill: &str) -> String {
     match harness.real_kind() {
         HarnessKind::Codex | HarnessKind::FakeCodex => format!("${skill}"),
         HarnessKind::Antigravity | HarnessKind::FakeAntigravity => format!("/{skill}"),
-        HarnessKind::OpenCode | HarnessKind::FakeOpenCode => format!("/{skill}"),
+        HarnessKind::Muse
+        | HarnessKind::OpenCode
+        | HarnessKind::FakeOpenCode
+        | HarnessKind::FakeMuse => format!("/{skill}"),
     }
 }
 

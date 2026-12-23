@@ -100,6 +100,8 @@ Task, queue item and Backlog IDs are UUIDs. Step IDs such as `plan` come from th
 
 For Antigravity, doctor checks that `agy acp --help` succeeds. For OpenCode, doctor checks `opencode acp --help`, confirms the ACP v1 handshake for readiness, reports its ACP adapter detail, and includes repository OpenCode trust warnings. A handshake that requires authentication reports attention; an unverified handshake stays unknown. See [First run](#first-run).
 
+For [Muse Code](muse.md), CLI Doctor looks on PATH and then checks `%LOCALAPPDATA%\Programs\muse\muse.cmd` on Windows. A path means the launcher was found. An available probe means a restricted MSP host returned a matching provider catalog. Check the adapter and authentication details separately. This check can contact the configured provider to read models and allowances. It submits no inference request.
+
 Codex availability and sign-in are separate. When `account/read` returns no account and `requiresOpenaiAuth` is false, the configuration can run without an OpenAI account. Inconclusive checks show unknown readiness. The owning TUI also uses the bounded `agy usage --json` quota check during onboarding and **Refresh providers**. See [Provider readiness](tui.md#provider-readiness).
 
 | Command | Purpose and class | Safety or recovery semantics |

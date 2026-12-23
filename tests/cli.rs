@@ -46,6 +46,42 @@ fn help_and_version_do_not_create_forgra_storage() {
 }
 
 #[test]
+fn muse_ask_requires_terminal_event_and_reconstructs_final_message() {
+    for disconnect in [false, true] {
+        let workspace = CliWorkspace::with_git();
+        let shims = tempdir().unwrap();
+        let paths = support::install(shims.path(), &["muse"]);
+        let dir = workspace.root().join(".forgra");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("config.json"),r#"{"harnesses":{"enabled":["muse"]},"roles":{"ask":"quick"},"harness_profiles":{"quick":{"harness":"muse"}}}"#).unwrap();
+        let mut cmd = workspace.command();
+        cmd.env("PATH", paths)
+            .env("LOCALAPPDATA", shims.path())
+            .env("FORGRA_FAKE_AGENT_MODE", "integration")
+            .env("FORGRA_FAKE_AGENT_RECORD", shims.path().join("calls.jsonl"))
+            .args(["ask", "MSP test"]);
+        if disconnect {
+            cmd.env("FORGRA_FIXTURE_DROP_MUSE", "1")
+                .assert()
+                .stdout(predicate::str::contains("Stopped"));
+            let task = std::fs::read_dir(dir.join("tasks"))
+                .unwrap()
+                .next()
+                .unwrap()
+                .unwrap()
+                .path();
+            let stderr = std::fs::read_to_string(task.join("01-ask/stderr.log")).unwrap();
+            assert!(stderr.contains("fixture host disconnected"), "{stderr}");
+            assert!(!stderr.contains("supersecret"));
+        } else {
+            cmd.assert()
+                .success()
+                .stdout(predicate::str::contains("Muse fixture answer").count(1));
+        }
+    }
+}
+
+#[test]
 fn removed_harness_settings_block_cli_launch_until_manually_corrected() {
     let workspace = CliWorkspace::with_git();
     let shims = tempdir().unwrap();
@@ -271,6 +307,20 @@ fn doctor_outputs_text_and_json_reports() {
         .clone();
     let json_report: serde_json::Value = serde_json::from_slice(&json_output).unwrap();
     let tools = json_report["tools"].as_array().unwrap();
+    let muse = json_report["harnesses"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["name"] == "muse")
+        .unwrap();
+    assert_eq!(muse["available"], false, "{muse}");
+    assert!(muse["auth"].as_str().unwrap().contains("unknown"));
+    assert!(
+        muse["adapter"]
+            .as_str()
+            .unwrap()
+            .contains("conservative mode verified")
+    );
     assert!(!tools.is_empty());
     assert!(
         tools
@@ -1388,7 +1438,7 @@ impl FakeCodex {
         let temp = tempdir().unwrap();
         let workdir = temp.path().join("work");
         std::fs::create_dir_all(&workdir).unwrap();
-        let path_env = support::install(temp.path(), &["codex"]);
+        let path_env = support::install(temp.path(), &["codex", "muse"]);
 
         Self {
             _temp: temp,
@@ -1403,6 +1453,7 @@ impl FakeCodex {
             .current_dir(&self.workdir)
             .env("PATH", &self.path_env)
             .env("FORGRA_FAKE_AGENT_MODE", "identity")
+            .env("LOCALAPPDATA", self._temp.path())
             .env(
                 "FORGRA_FAKE_AGENT_RECORD",
                 self._temp.path().join("identity.jsonl"),

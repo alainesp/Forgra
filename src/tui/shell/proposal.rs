@@ -1100,6 +1100,7 @@ impl TuiApp {
             return Ok(());
         };
         let harness = tab.harness;
+        let clear = clear || harness == InteractiveHarness::Muse;
         let mut target = self.effective_composer_target_config_with(
             &origin_composer,
             harness,
@@ -1116,7 +1117,10 @@ impl TuiApp {
             }
         }
         if foreground
-            && harness != InteractiveHarness::OpenCode
+            && !matches!(
+                harness,
+                InteractiveHarness::OpenCode | InteractiveHarness::Muse
+            )
             && !(clear && self.in_chat_tree(origin.session_id))
         {
             let id = origin.tab_id;

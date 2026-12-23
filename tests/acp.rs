@@ -126,6 +126,7 @@ impl Workspace {
         let mut cmd = Command::new(env!("CARGO_BIN_EXE_forgra"));
         cmd.current_dir(&self.root)
             .env("PATH", &self.paths)
+            .env("LOCALAPPDATA", self._temp.path())
             .env("FORGRA_FAKE_AGENT_RECORD", &self.records)
             .env("FORGRA_FAKE_AGENT_MODE", "integration")
             .env(
@@ -1044,4 +1045,140 @@ fn acp_implementation_releases_the_runner_and_preserves_partial_edits_across_res
         &[("FORGRA_FAKE_ACP_GIT_PERMISSION", "1")],
     );
     assert_eq!(completed["status"], "completed", "{completed}");
+}
+
+#[test]
+fn muse_reconstructs_gap_and_replays_only_the_pending_permission() {
+    let ws = Workspace::with_profile("muse", "native", json!({"harness":"muse"}));
+    let gap = ws.run_json(&["ask", "MSP gap", "--json"]);
+    assert_eq!(gap["status"], "completed", "{gap}");
+    let paused = ws.run_json(&["ask", "MSP permission", "--json"]);
+    assert_eq!(paused["status"], "waiting_for_user", "{paused}");
+    let dir = Path::new(paused["task_dir"].as_str().unwrap());
+    let step = &task_metadata(dir)["steps"][0];
+    let q = read_json_file(&dir.join(step["pending_question"].as_str().unwrap()));
+    let token = q["question"]
+        .as_str()
+        .unwrap()
+        .lines()
+        .last()
+        .unwrap()
+        .strip_prefix("Request ")
+        .unwrap();
+    let id = paused["task_id"].as_str().unwrap();
+    ws.run_json(&[
+        "task",
+        "answer",
+        id,
+        "ask",
+        "--answer-json",
+        &json!({"museRequest":token,"index":1}).to_string(),
+        "--json",
+    ]);
+    let resumed = ws.run_json(&["task", "resume", id, "--json"]);
+    assert_eq!(resumed["status"], "completed", "{resumed}");
+    let step = &task_metadata(dir)["steps"][0];
+    assert_eq!(step["usage"]["tool_calls"], 1);
+    assert_eq!(step["usage"]["tokens_read"], 33);
+    assert_eq!(step["request_usage"].as_array().unwrap().len(), 2);
+    let output = fs::read_to_string(dir.join(step["artifact"].as_str().unwrap())).unwrap();
+    assert_eq!(output.trim(), "Muse fixture answer");
+}
+
+#[test]
+fn muse_workflow_delivers_only_through_the_local_queue() {
+    let ws = Workspace::with_profile("muse", "native", json!({"harness":"muse"}));
+    let path = ws.root.join(".forgra/config.json");
+    let mut config = read_json_file(&path);
+    config["automation"] = json!({"enabled":true,"rules":[]});
+    let receiver = ws._temp.path().join("remote.git");
+    assert!(
+        Command::new("git")
+            .args(["init", "--bare", "-q"])
+            .arg(&receiver)
+            .status()
+            .unwrap()
+            .success()
+    );
+    assert!(
+        Command::new("git")
+            .current_dir(&ws.root)
+            .args(["remote", "add", "origin"])
+            .arg(receiver)
+            .status()
+            .unwrap()
+            .success()
+    );
+    config["queue"] = json!({"tests":[["git","diff","--cached","--check"]]});
+    fs::write(path, config.to_string()).unwrap();
+    let mut result = ws.run_json(&[
+        "task",
+        "run",
+        "plan_implement_review",
+        "--target",
+        ".",
+        "--user-prompt",
+        "Implement the fixture change",
+        "--json",
+    ]);
+    let id = result["task_id"].as_str().unwrap().to_owned();
+    let dir = Path::new(result["task_dir"].as_str().unwrap()).to_owned();
+    for _ in 0..6 {
+        if result["status"] != "waiting_for_user" {
+            break;
+        }
+        let task = task_metadata(&dir);
+        let step = task["steps"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|s| s["status"] == "waiting_for_user")
+            .unwrap();
+        result = ws.run_json(&[
+            "task",
+            "answer",
+            &id,
+            step["id"].as_str().unwrap(),
+            "--accept",
+            "--json",
+        ]);
+    }
+    assert_eq!(
+        result["status"],
+        "completed",
+        "{result} {}",
+        task_metadata(&dir)["steps"]
+    );
+    let file = ws.root.join("fixture-implementation.txt");
+    assert!(!file.exists());
+    let report = ws.run_json(&["automation", "run", "--once", "--json"]);
+    assert!(file.exists(), "{report}");
+    let items = ws.run_json(&["queue", "list", "--json"]);
+    assert!(
+        items
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|item| item["status"] == "succeeded"),
+        "{items}"
+    );
+    assert_eq!(
+        fs::read_to_string(file).unwrap(),
+        "changed by fake harness\n"
+    );
+    let git = |args: &[&str]| {
+        Command::new("git")
+            .current_dir(&ws.root)
+            .args(args)
+            .output()
+            .unwrap()
+            .stdout
+    };
+    assert!(git(&["status", "--short"]).is_empty());
+    assert_eq!(
+        String::from_utf8(git(&["rev-list", "--count", "HEAD"]))
+            .unwrap()
+            .trim(),
+        "2"
+    );
 }

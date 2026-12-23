@@ -8,6 +8,7 @@ Start with [building Forgra and running Ask](cli.md#first-run). For a guided set
 
 | Capability | Contract | Guide |
 | --- | --- | --- |
+| Muse Code | Native MSP workflow steps, interactive chats, Ask continuations and repository trust controls. CLI Doctor checks an isolated host, model discovery and available allowance windows. | [MSP baseline](muse.md) |
 | Workflow orchestration | Compiled DAGs, typed artifacts, checkpoints, durable task state, dependencies, resume, and retry | [Workflows](workflows.md) |
 | Repository isolation | One task worktree, patch capture, refresh/replay, pooling, queued delivery and retained failure state | [Worktrees](worktrees.md) |
 | Harness integration | Codex app-server, Antigravity ACP, OpenCode ACP, and deterministic fakes | [Workflows](workflows.md), [Codex workflow harness](codex-workflow-harness.md) |

@@ -1407,6 +1407,9 @@ async fn run_loop(
             if app.service_antigravity_limits(&app_tx, now, &probe_shutdown) {
                 redraw.request(RedrawRequest::StateRefresh);
             }
+            if app.limit_relevance.muse && app.owns_workspace() {
+                app.muse_limits.service(&app_tx, now);
+            }
             if app.service_opencode_limits(&app_tx, now, &probe_shutdown) {
                 redraw.request(RedrawRequest::StateRefresh);
             }
@@ -1505,7 +1508,11 @@ async fn run_loop(
             active_task_refresh: (!app.active_tasks.is_empty()).then_some(next_active_task_refresh),
             queue_refresh: Some(next_queue_refresh),
             harness_limits_refresh: Some(next_harness_limits_refresh.min(next_catalog)),
-            opencode_limits_refresh: app.next_opencode_limits_deadline(now),
+            opencode_limits_refresh: app
+                .next_opencode_limits_deadline(now)
+                .into_iter()
+                .chain(app.muse_limits.next)
+                .min(),
             github_sync: next_connector_sync,
             pending_quit: app.pending_quit_deadline(),
             composer_paste_enter_guard: composer_paste_enter_guard.pending_deadline(),

@@ -1,0 +1,455 @@
+use super::*;
+use crate::artifacts::{TaskKind, TaskMetadata};
+use crate::git::run_git_status_at;
+use crate::harness_adapters::{
+    HarnessAdapterMap, HarnessExecution, HarnessRequest, HarnessStreamEvent, approval,
+};
+use crate::workflows::types::{
+    HarnessKind, HarnessRole, PermissionPosture, StepArtifactFormat, StepMode,
+};
+use std::fs;
+
+fn request(root: &Utf8Path, step: &str) -> HarnessRequest {
+    let script = root.join(".git/muse-fixture");
+    fs::create_dir_all(&script).unwrap();
+    let mut execution = HarnessExecution::default();
+    execution.workspace.catalog_root = Some(root.to_owned());
+    execution.workspace.muse_recovery = Some(Recovery {
+        path: script.join("state.json"),
+        fresh: false,
+    });
+    HarnessRequest {
+        harness: HarnessKind::Muse,
+        harness_role: None,
+        step_id: step.into(),
+        skill: None,
+        skill_source: None,
+        prompt: "Original".into(),
+        image_attachments: vec![],
+        cwd: root.to_owned(),
+        output_schema: json!({"type":"object","properties":{"ok":{"type":"boolean"}}}),
+        output_format: StepArtifactFormat::Json,
+        timeout: Duration::from_secs(10),
+        mode: StepMode::ReadOnly,
+        permission: PermissionPosture::ReadOnly,
+        options: Default::default(),
+        execution,
+    }
+}
+
+fn reply(root: &Utf8Path, method: &str, result: Value, events: &[Value]) {
+    let mut frames = json!({"jsonrpc":"2.0","id":"$id","result":result}).to_string();
+    for event in events {
+        frames.push('\n');
+        frames.push_str(&event.to_string());
+    }
+    fs::write(
+        root.join(".git/muse-fixture")
+            .join(method.replace('/', "-")),
+        frames,
+    )
+    .unwrap();
+}
+
+fn turn(root: &Utf8Path, text: &str) {
+    reply(
+        root,
+        "turn/start",
+        json!({"commandId":"$command","turnId":"t",
+        "status":"accepted","startedNewTurn":true,"disposition":"started"}),
+        &[
+            json!({"jsonrpc":"2.0","method":"item/completed","params":{"sessionId":"chat",
+            "item":{"turnId":"t","kind":"agentMessage","messagePhase":"finalAnswer",
+            "itemId":"agent","revision":2,"text":text,"status":"completed"}}}),
+            json!({"jsonrpc":"2.0","method":"turn/completed","params":{"sessionId":"chat",
+            "turnId":"t","terminal":"completed","viewCursor":"done"}}),
+        ],
+    );
+}
+
+fn requests(root: &Utf8Path, method: &str) -> Vec<Value> {
+    fs::read_to_string(root.join(".git/muse-fixture/requests"))
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str::<Value>(line).unwrap())
+        .filter(|v| v["method"] == method)
+        .collect()
+}
+
+fn writable(req: &mut HarnessRequest, role: HarnessRole) {
+    req.harness_role = Some(role);
+    req.mode = StepMode::Mutating;
+    req.permission = PermissionPosture::WorkspaceWrite;
+}
+
+#[tokio::test]
+async fn muse_same_attempt_repairs_and_clarifications_are_distinct() -> Result<()> {
+    let (_dir, root) = crate::test_support::temp_git_repo();
+    let mut req = request(&root, "queue_conflict_resolution");
+    writable(&mut req, HarnessRole::ConflictResolution);
+    let adapters = HarnessAdapterMap::real();
+    turn(&root, "invalid");
+    assert!(adapters.execute(req.clone()).await?.output.is_none());
+    turn(&root, r#"{"ok":true}"#);
+    let repaired = crate::structured_output::execute_direct_v2::<Value, _>(
+        &adapters,
+        req.clone(),
+        &req.prompt,
+        |_| Ok(()),
+    )
+    .await?;
+    assert_eq!(repaired.parsed["ok"], true);
+    req.prompt
+        .push_str("\nLatest explicit user answer: keep both");
+    adapters.execute(req.clone()).await?;
+    adapters.execute(req).await?;
+    let calls = requests(&root, "turn/start");
+    assert_eq!(calls.len(), 3);
+    assert_ne!(
+        calls[0]["params"]["commandId"],
+        calls[1]["params"]["commandId"]
+    );
+    assert!(
+        calls[2]["params"]["input"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("keep both")
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn muse_resolver_and_parent_keep_separate_recovery_records() -> Result<()> {
+    let (_dir, root) = crate::test_support::temp_git_repo();
+    let (_owner, target) = crate::test_support::temp_utf8_dir();
+    let task = TaskMetadata::new("test", target.clone(), None, TaskKind::Workflow, 1);
+    let store = ArtifactStore::create(&target, &task)?;
+    for (resolver, parent) in [
+        ("implement_preflight_conflict_resolution", "implement"),
+        ("git_conflict_resolution", "git"),
+    ] {
+        let mut req = request(&root, resolver);
+        writable(&mut req, HarnessRole::ConflictResolution);
+        req.execution.workspace.muse_recovery =
+            Recovery::task(req.harness, &store, resolver, false);
+        turn(&root, "resolved");
+        execute(&req, "resolve", false, None).await?;
+        assert!(Recovery::continuing(&store, resolver, &root)?);
+        assert!(!Recovery::continuing(&store, parent, &root)?);
+        let mut req = request(&root, parent);
+        if parent == "implement" {
+            writable(&mut req, HarnessRole::WorkflowImplement);
+        }
+        req.execution.workspace.muse_recovery = Recovery::task(req.harness, &store, parent, false);
+        turn(&root, parent);
+        assert_eq!(execute(&req, parent, false, None).await?.text, parent);
+        assert!(Recovery::continuing(&store, resolver, &root)?);
+        assert!(Recovery::continuing(&store, parent, &root)?);
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn muse_completed_write_requires_unchanged_edits_index_and_head() -> Result<()> {
+    let (_dir, root) = crate::test_support::temp_git_repo();
+    let mut req = request(&root, "implement");
+    writable(&mut req, HarnessRole::WorkflowImplement);
+    turn(&root, "implemented");
+    let tracked = root.join("README.md");
+    let new_file = root.join("new.txt");
+    fs::write(&tracked, "edited")?;
+    fs::write(&new_file, "new")?;
+    let run = || execute(&req, "implement", false, None);
+    run().await?;
+    assert_eq!(run().await?.text, "implemented");
+    fs::write(&new_file, "changed")?;
+    assert!(run().await.is_err());
+    fs::write(&new_file, "new")?;
+    fs::write(&tracked, "changed")?;
+    assert!(run().await.is_err());
+    fs::write(&tracked, "edited")?;
+    run_git_status_at(&root, ["add", "README.md"])?;
+    assert!(run().await.is_err());
+    run_git_status_at(&root, ["restore", "--staged", "README.md"])?;
+    run().await?;
+    run_git_status_at(&root, ["commit", "--allow-empty", "-m", "advance"])?;
+    assert!(run().await.is_err());
+    assert_eq!(requests(&root, "turn/start").len(), 1);
+    Ok(())
+}
+
+fn completed(root: &Utf8Path, cursor: &str, turn: &str) -> Value {
+    json!({"session":{"sessionId":"chat","workspaceRoot":root,"createdByClient":{"name":"forgra"},
+        "providerId":"meta","activeTurnId":null,"status":"idle","approvalMode":{"mode":"onRequest"}},
+        "pendingRequests":[],"viewCursor":cursor,"lastTurn":{"turnId":turn,"terminal":"completed"}})
+}
+
+#[tokio::test]
+async fn muse_saved_markdown_plan_accepts_free_text_and_choices() -> Result<()> {
+    for (question, notes, expected) in [
+        ("What name should we use?", Some("Harbor"), "Harbor"),
+        (
+            "Which color should we use?\n\nA. Green\nB. Blue",
+            None,
+            "Green",
+        ),
+    ] {
+        let (_dir, root) = crate::test_support::temp_git_repo();
+        let req = request(&root, "plan");
+        turn(&root, question);
+        let q = execute(&req, "Plan", true, None).await?.question.unwrap();
+        let path = &req.execution.workspace.muse_recovery.as_ref().unwrap().path;
+        let token = crate::acp::question_request_token(&q.question).unwrap();
+        let answer = |text: Option<&str>| {
+            Recovery::answer(
+                path,
+                &q.question,
+                &json!({"acpRequest":token,"index":1,"notes":text}),
+            )
+        };
+        if notes.is_some() {
+            assert!(answer(Some("  ")).is_err());
+            assert!(answer(Some("api_key=supersecret")).is_err());
+            assert!(Recovery::load(path)?.pending.unwrap().answer.is_none());
+        }
+        answer(notes)?;
+        reply(&root, "session/resume", completed(&root, "done", "t"), &[]);
+        turn(&root, "<forgra_plan>Decided</forgra_plan>");
+        assert_eq!(execute(&req, "Plan", true, None).await?.text, "Decided");
+        let calls = requests(&root, "turn/start");
+        assert_eq!(calls.len(), 2);
+        assert!(
+            calls[1]["params"]["input"][0]["text"]
+                .as_str()
+                .unwrap()
+                .contains(expected)
+        );
+        assert!(!fs::read_to_string(path)?.contains(expected));
+    }
+    Ok(())
+}
+
+struct TestChat<'a>(&'a Utf8Path);
+
+#[async_trait::async_trait]
+impl Chat for TestChat<'_> {
+    fn stream(&mut self, _: HarnessStreamEvent) -> Result<()> {
+        Ok(())
+    }
+    fn approval(&self, _: approval::Resolution) -> Result<()> {
+        Ok(())
+    }
+    async fn opened(&mut self, _: &str) -> Result<()> {
+        Ok(())
+    }
+    async fn sent(&mut self) -> Result<()> {
+        Ok(())
+    }
+    async fn question(&mut self, q: HarnessUserQuestion) -> Result<Value> {
+        let token = crate::acp::question_request_token(&q.question).unwrap();
+        run_git_status_at(self.0, ["add", "README.md"])?;
+        Ok(json!({"acpRequest":token,"index":1}))
+    }
+    async fn delivery(&mut self, _: Uuid, _: crate::acp::Delivery) -> Result<()> {
+        unreachable!()
+    }
+    fn steer(&mut self) -> Option<&mut tokio::sync::mpsc::UnboundedReceiver<crate::acp::Steer>> {
+        None
+    }
+}
+
+#[tokio::test]
+async fn muse_chat_checks_the_recorded_turn_and_cursor_before_continuing() -> Result<()> {
+    let (_dir, root) = crate::test_support::temp_git_repo();
+    let req = request(&root, "chat");
+    let mut chat = TestChat(&root);
+    turn(&root, "reply");
+    execute(&req, "First", false, Some(&mut chat)).await?;
+    for (cursor, turn) in [("advanced", "t"), ("done", "external")] {
+        reply(&root, "session/read", completed(&root, cursor, turn), &[]);
+        assert!(execute(&req, "Next", false, Some(&mut chat)).await.is_err());
+    }
+    assert!(requests(&root, "session/resume").is_empty());
+    reply(&root, "session/read", completed(&root, "done", "t"), &[]);
+    reply(
+        &root,
+        "session/resume",
+        completed(&root, "branch", "external"),
+        &[],
+    );
+    assert!(execute(&req, "Next", false, Some(&mut chat)).await.is_err());
+    assert_eq!(requests(&root, "turn/start").len(), 1);
+    reply(
+        &root,
+        "session/resume",
+        completed(&root, "branch", "t"),
+        &[],
+    );
+    let suffix = |method: &str| {
+        reply(
+            &root,
+            "view/page",
+            json!({"events":[{"method":method,
+            "params":{"sessionId":"chat","viewCursor":"branch"}}],"nextCursor":null}),
+            &[],
+        );
+    };
+    suffix("item/completed");
+    assert!(execute(&req, "Next", false, Some(&mut chat)).await.is_err());
+    suffix("session/branchChanged");
+    let mut pinned = req.clone();
+    pinned.options.model = Some("unavailable".into());
+    reply(
+        &root,
+        "model/list",
+        json!({"source":"providerCatalog","providerId":"meta",
+            "models":[{"providerId":"meta","modelId":"available"}]}),
+        &[],
+    );
+    let error = execute(&pinned, "Next", false, Some(&mut chat))
+        .await
+        .err()
+        .unwrap();
+    assert!(error.to_string().contains("not available"), "{error:#}");
+    assert_eq!(requests(&root, "turn/start").len(), 1);
+    reply(&root, "session/read", completed(&root, "branch", "t"), &[]);
+    execute(&req, "Next", false, Some(&mut chat)).await?;
+    assert_eq!(requests(&root, "turn/start").len(), 2);
+    Ok(())
+}
+
+#[cfg_attr(not(feature = "full-test-suite"), ignore = "run with cargo test-all")]
+#[tokio::test]
+async fn muse_queue_replaces_a_permission_then_retries_the_waiting_conflict() -> Result<()> {
+    use crate::queue::{QueueExecutor, QueueItemStatus, QueueStore, enqueue_git_command};
+    let (_dir, root) = crate::test_support::temp_git_repo();
+    let file = root.join("README.md");
+    let branch = crate::git::run_git_at(&root, ["branch", "--show-current"])?;
+    run_git_status_at(&root, ["checkout", "-b", "incoming"])?;
+    fs::write(&file, "incoming\n")?;
+    crate::test_support::commit_all(&root, "incoming");
+    run_git_status_at(&root, ["checkout", branch.trim()])?;
+    fs::write(&file, "target\n")?;
+    crate::test_support::commit_all(&root, "target");
+    let id = enqueue_git_command(&root, vec!["merge".into(), "incoming".into()], false)?;
+    fs::write(
+        root.join(".forgra/config.json"),
+        json!({"harnesses":{"enabled":["muse"]},"roles":{"git_conflict_resolution":"native"},
+            "harness_profiles":{"native":{"harness":"muse"}}})
+        .to_string(),
+    )?;
+    fs::create_dir_all(root.join(".git/muse-fixture"))?;
+    let permission = |stage: u8| {
+        json!({"sessionId":"chat","turnId":"t","approvalId":"a","toolName":"read",
+            "currentRequirementId":{"approvalId":"a","sourceIndex":stage},
+            "availableChoices":[{"scope":"once","choiceId":"once","decision":"approved","label":"Once"}]})
+    };
+    let event =
+        |stage| json!({"jsonrpc":"2.0","method":"approval/request","params":permission(stage)});
+    reply(
+        &root,
+        "turn/start",
+        json!({"commandId":"$command","turnId":"t","status":"accepted",
+            "startedNewTurn":true,"disposition":"started"}),
+        &[event(0)],
+    );
+    let executor = QueueExecutor::new(root.clone(), HarnessAdapterMap::real());
+    let store = QueueStore::new(root.clone());
+    let path = store.logs_dir().join(format!("{id}-muse.json"));
+    let token = || -> Result<String> {
+        let item = store.read_item(id)?;
+        assert_eq!(
+            item.status,
+            QueueItemStatus::WaitingForUser,
+            "{:?}",
+            item.error
+        );
+        Ok(item.conflict_resolution.unwrap().muse_request.unwrap())
+    };
+    executor.drain().await?;
+    let first = token()?;
+    assert!(store.confirm_item(id).is_err());
+    store.answer_conflict_question(id, &json!({"museRequest":first,"index":1}).to_string())?;
+    let saved = Recovery::load(&path)?;
+    saved.verify_snapshot()?;
+    let conflicted = fs::read(&file)?;
+    fs::write(&file, "changed while waiting\n")?;
+    assert!(saved.verify_snapshot().is_err());
+    fs::write(&file, conflicted)?;
+
+    reply(
+        &root,
+        "session/resume",
+        json!({"session":{"sessionId":"chat","workspaceRoot":root,"createdByClient":{"name":"forgra"},
+            "providerId":"meta","status":"running","activeTurnId":"t"},"viewCursor":"wait",
+            "history":{"mode":"inline","items":[]},"pendingRequests":[{"kind":"approval","approvalId":"a"}]}),
+        &[],
+    );
+    reply(
+        &root,
+        "view/page",
+        json!({"events":[{"method":"approval/request",
+        "params":{"sessionId":"chat","viewCursor":"wait"}}]}),
+        &[],
+    );
+    reply(
+        &root,
+        "approval/listPending",
+        json!({"approvals":[permission(0)]}),
+        &[],
+    );
+    reply(
+        &root,
+        "approval/decide",
+        json!({"commandId":"$command","status":"accepted","approvalId":"a"}),
+        &[event(1)],
+    );
+    executor.drain().await?;
+    assert_ne!(token()?, first);
+    assert_eq!(requests(&root, "approval/decide").len(), 1);
+    assert_eq!(requests(&root, "turn/start").len(), 1);
+    store.retry_item(id)?;
+    let item = store.read_item(id)?;
+    assert_eq!(item.status, QueueItemStatus::Pending);
+    let conflict = item.conflict_resolution.unwrap();
+    assert!(conflict.muse_request.is_none() && conflict.pending_question.is_none());
+    assert!(!path.exists());
+    Ok(())
+}
+
+#[tokio::test]
+async fn muse_approval_rechecks_index_after_live_decision() -> Result<()> {
+    let (_dir, root) = crate::test_support::temp_git_repo();
+    let req = request(&root, "chat");
+    fs::write(root.join("README.md"), "unstaged")?;
+    let approval = json!({"sessionId":"chat","turnId":"t","approvalId":"a","toolName":"read",
+        "currentRequirementId":{"approvalId":"a","sourceIndex":0},
+        "availableChoices":[{"scope":"once","choiceId":"one","decision":"approved","label":"Once"}]});
+    reply(
+        &root,
+        "turn/start",
+        json!({"commandId":"$command","turnId":"t",
+        "status":"accepted","startedNewTurn":true,"disposition":"started"}),
+        &[json!({"jsonrpc":"2.0","id":99,"method":"approval/request","params":approval})],
+    );
+    reply(
+        &root,
+        "approval/listPending",
+        json!({"approvals":[approval]}),
+        &[],
+    );
+    reply(&root, "turn/interrupt", json!({}), &[]);
+    let error = execute(&req, "Read", false, Some(&mut TestChat(&root)))
+        .await
+        .err()
+        .unwrap();
+    assert!(error.to_string().contains("workspace changed"), "{error:#}");
+    assert!(requests(&root, "approval/decide").is_empty());
+    let state = Recovery::load(&req.execution.workspace.muse_recovery.unwrap().path)?;
+    assert!(state.pending.as_ref().unwrap().submitted.is_none());
+    run_git_status_at(&root, ["restore", "--staged", "README.md"])?;
+    state.verify_snapshot()?;
+    fs::write(root.join("README.md"), "different unstaged content")?;
+    assert!(state.verify_snapshot().is_err());
+    Ok(())
+}

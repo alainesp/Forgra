@@ -312,6 +312,9 @@ impl TuiApp {
         }
         self.settings_sync_selected_side();
         match key.code {
+            KeyCode::Char('m') if self.settings.page == SettingsPage::General => {
+                self.muse_grants(0, crate::muse_trust::Action::Inspect)
+            }
             KeyCode::Char('p') => self.open_prompt_settings(),
             KeyCode::Char('h') => self.settings.page = SettingsPage::GitHub,
             KeyCode::Char('g') => self.settings.page = SettingsPage::General,
@@ -551,11 +554,42 @@ impl TuiApp {
         }
     }
 
+    fn muse_grants(&mut self, selected: usize, action: crate::muse_trust::Action) {
+        use crate::muse_trust::{Action, Scope, update};
+        if !matches!(action, Action::Inspect) && !self.ensure_workspace_owner("update Muse trust") {
+            return;
+        }
+        match update(&self.state_dir, action, Scope::ALL.get(selected).copied()) {
+            Ok(record) => {
+                self.settings.popover = Some(SettingsPopover::MuseTrust {
+                    selected,
+                    grants: Scope::ALL.map(|s| record.enabled(s)),
+                })
+            }
+            Err(e) => self.error_message = Some(format!("Muse trust update failed. {e:#}")),
+        }
+    }
+
     pub(in crate::tui) fn handle_settings_popover_key(&mut self, key: KeyEvent) {
         let Some(popover) = self.settings.popover.take() else {
             return;
         };
         match popover {
+            SettingsPopover::MuseTrust {
+                mut selected,
+                grants,
+            } => {
+                use crate::muse_trust::Action;
+                match key.code {
+                    KeyCode::Esc => return,
+                    KeyCode::Up | KeyCode::BackTab => selected = (selected + 3) % 4,
+                    KeyCode::Down | KeyCode::Tab => selected = (selected + 1) % 4,
+                    KeyCode::Char('+') => return self.muse_grants(selected, Action::Grant),
+                    KeyCode::Char('-') => return self.muse_grants(selected, Action::Revoke),
+                    _ => {}
+                }
+                self.settings.popover = Some(SettingsPopover::MuseTrust { selected, grants });
+            }
             SettingsPopover::AutoReviewReworks { mut selected } => {
                 if !self.settings_review_enabled() {
                     return;

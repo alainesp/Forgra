@@ -160,7 +160,11 @@ impl HarnessProfile {
             );
         } else {
             let model = normalized_optional_value(Some(selection));
-            if self.harness.real_kind() == HarnessKind::OpenCode && self.model != model {
+            if matches!(
+                self.harness.real_kind(),
+                HarnessKind::OpenCode | HarnessKind::Muse
+            ) && self.model != model
+            {
                 self.effort = None;
             }
             self.model = model;
@@ -178,11 +182,16 @@ impl HarnessProfile {
         if model.is_some() || harness_changed {
             self.model.clone_from(model);
         }
-        // An explicit ACP model with no effort uses the provider default.
-        if effort.is_some() || harness_changed || (next.real_kind().is_acp() && model.is_some()) {
+        // Providers with automatic effort reset it when the model changes.
+        if effort.is_some() || harness_changed || (next.uses_provider_defaults() && model.is_some())
+        {
             self.effort.clone_from(effort);
         }
         if harness_changed {
+            if next.real_kind() == HarnessKind::Muse {
+                self.codex_sandbox = None;
+                self.codex_service_tier = None;
+            }
             self.opencode_agent = None;
         }
         self.harness = next;
@@ -1025,6 +1034,7 @@ pub(crate) fn preset_selection(
         Explain | WorkflowImplement | WorkflowReview | Fast => unreachable!("normalized role"),
     };
     let choices = match (harness.real_kind(), preset) {
+        (HarnessKind::Muse, _) => return None,
         (HarnessKind::Codex, Quality) => [
             (ASTRA, "medium"),
             (ASTRA, "medium"),
@@ -1088,9 +1098,8 @@ pub(crate) fn onboarding_selection(
     harness: HarnessKind,
     preset: ModelPreset,
     role: HarnessRole,
-) -> (&'static str, &'static str) {
+) -> Option<(&'static str, &'static str)> {
     preset_selection(harness, preset, Some(role))
-        .expect("onboarding selection requires a managed role")
 }
 
 fn allocated_onboarding_profile_name(
@@ -1221,10 +1230,10 @@ pub(crate) fn apply_onboarding_config(
             source_profile_name.clone()
         };
         let mut profile = profile_for_role_or_default(&config, info.role);
-        let (model, effort) = onboarding_selection(primary_harness, preset, info.role);
+        let pair = onboarding_selection(primary_harness, preset, info.role);
         profile.harness = primary_harness;
-        profile.model = Some(model.into());
-        profile.effort = Some(effort.into());
+        profile.model = pair.map(|(m, _)| m.into());
+        profile.effort = pair.map(|(_, e)| e.into());
         profile.approval_policy = Some(approval_policy);
         normalize_harness_profile_fields(&mut profile);
         assigned_profile_names.insert(profile_name.clone());
@@ -1553,7 +1562,7 @@ pub(crate) fn effective_profile_from_base_with_preset(
     let effort_absent = profile.effort.is_none();
     let explicit_model = normalized_optional_value(profile.model.as_deref());
     let explicit_effort = normalized_optional_value(profile.effort.as_deref());
-    if harness_kind.is_acp() {
+    if harness_kind != HarnessKind::Codex {
         // Empty approval overrides explicitly request Automatic or Default.
         // A model-only choice also leaves effort negotiation to the provider.
         let model =
@@ -1732,6 +1741,36 @@ mod tests {
     use crate::test_support::temp_utf8_dir;
 
     use super::*;
+
+    #[test]
+    fn muse_presets_are_automatic_and_keep_explicit_selections() {
+        let catalog = HarnessCatalog::with_static_fallbacks();
+        for preset in [
+            ModelPreset::Cheap,
+            ModelPreset::Balance,
+            ModelPreset::Quality,
+        ] {
+            for info in onboarding_roles() {
+                assert!(onboarding_selection(HarnessKind::Muse, preset, info.role).is_none());
+                let mut profile = profile_for_role_or_default(&ForgraConfig::default(), info.role);
+                profile.apply_step_model_settings(Some(HarnessKind::Muse), &None, &None);
+                let mut effective = effective_profile_from_base_with_preset(
+                    &catalog,
+                    Some(info.role),
+                    profile,
+                    preset,
+                );
+                assert_eq!(
+                    (effective.model.take(), effective.effort.take()),
+                    (None, None)
+                );
+                effective.effort = Some("high".into());
+                effective.apply_step_model_settings(None, &Some("muse-ember-1.1".into()), &None);
+                assert!(effective.effort.is_none());
+                assert_eq!(effective.model.as_deref(), Some("muse-ember-1.1"));
+            }
+        }
+    }
 
     #[test]
     fn parses_profiles_roles_and_queue_tests() {
@@ -2430,7 +2469,8 @@ mod tests {
             let profile = profile_for_role(&config, info.role).unwrap();
             assert_eq!(profile.harness, HarnessKind::OpenCode, "{}", info.id);
             let (model, effort) =
-                onboarding_selection(HarnessKind::OpenCode, ModelPreset::default(), info.role);
+                onboarding_selection(HarnessKind::OpenCode, ModelPreset::default(), info.role)
+                    .unwrap();
             assert_eq!(profile.model.as_deref(), Some(model));
             assert_eq!(profile.effort.as_deref(), Some(effort));
             assert_eq!(
@@ -2546,7 +2586,8 @@ mod tests {
             let profile = profile_for_role(&config, info.role).unwrap();
             assert_eq!(profile.harness, HarnessKind::OpenCode, "{}", info.id);
             let (model, effort) =
-                onboarding_selection(HarnessKind::OpenCode, ModelPreset::default(), info.role);
+                onboarding_selection(HarnessKind::OpenCode, ModelPreset::default(), info.role)
+                    .unwrap();
             assert_eq!(profile.model.as_deref(), Some(model));
             assert_eq!(profile.effort.as_deref(), Some(effort));
             assert_eq!(
@@ -2600,7 +2641,8 @@ mod tests {
                     HarnessKind::Antigravity,
                     ModelPreset::default(),
                     info.role,
-                );
+                )
+                .unwrap();
                 assert_eq!(profile.model.as_deref(), Some(model));
                 assert_eq!(profile.effort.as_deref(), Some(effort));
             }
@@ -2645,7 +2687,8 @@ mod tests {
             let profile = profile_for_role(&config, info.role).unwrap();
             assert_eq!(profile.harness, HarnessKind::Codex, "{}", info.id);
             let (model, effort) =
-                onboarding_selection(HarnessKind::Codex, ModelPreset::default(), info.role);
+                onboarding_selection(HarnessKind::Codex, ModelPreset::default(), info.role)
+                    .unwrap();
             assert_eq!(profile.model.as_deref(), Some(model));
             assert_eq!(profile.effort.as_deref(), Some(effort));
         }
@@ -2692,7 +2735,8 @@ mod tests {
             HarnessKind::OpenCode,
             ModelPreset::default(),
             HarnessRole::WorkflowAsk,
-        );
+        )
+        .unwrap();
         assert_eq!(ask.model.as_deref(), Some(DEFAULT_OPENCODE_MODEL));
         assert_eq!(ask.model.as_deref(), Some(expected_model));
         assert_eq!(ask.effort.as_deref(), Some(expected_effort));

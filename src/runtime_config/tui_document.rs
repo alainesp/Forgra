@@ -257,6 +257,7 @@ pub(crate) enum InteractiveHarnessId {
     Codex,
     Antigravity,
     OpenCode,
+    Muse,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -772,6 +773,7 @@ fn parse_interactive_harness(value: &str, label: &str) -> Result<InteractiveHarn
         "codex" => Ok(InteractiveHarnessId::Codex),
         "antigravity" | "agy" => Ok(InteractiveHarnessId::Antigravity),
         "opencode" => Ok(InteractiveHarnessId::OpenCode),
+        "muse" => Ok(InteractiveHarnessId::Muse),
         value => bail!("unknown {label} '{value}'"),
     }
 }

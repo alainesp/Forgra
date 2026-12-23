@@ -368,7 +368,7 @@ impl TuiApp {
         else {
             return false;
         };
-        if !tab.harness.is_acp() && tab.ask.is_none() {
+        if tab.harness == InteractiveHarness::Codex && tab.ask.is_none() {
             return false;
         }
         if let Some(generation) = tab.active_turn_generation {
@@ -862,7 +862,19 @@ impl TuiApp {
         };
         super::project_saved_commands(record, &mut events);
         let codex = record.harness == InteractiveHarness::Codex;
-        let (thread_id, reopen_error, acp_settings) = if codex {
+        let (thread_id, reopen_error, acp_settings) = if record.harness == InteractiveHarness::Muse
+        {
+            match crate::muse::Recovery::thread(
+                &interactive_session_dir(&self.state_dir, record.id).join("muse.json"),
+            ) {
+                Ok(id) => (Some(id), None, None),
+                Err(e) => (
+                    None,
+                    Some(format!("Cannot reopen Muse session: {e:#}")),
+                    None,
+                ),
+            }
+        } else if codex {
             let thread = record
                 .turns
                 .iter()

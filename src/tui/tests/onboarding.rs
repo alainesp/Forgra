@@ -2498,7 +2498,8 @@ async fn onboarding_opencode_defaults_model_efforts_and_records_trust_and_compos
             HarnessKind::OpenCode,
             crate::harness_config::ModelPreset::default(),
             info.role,
-        );
+        )
+        .unwrap();
         assert_eq!(profile.model.as_deref(), Some(model));
         assert_eq!(profile.effort.as_deref(), Some(effort));
         assert_eq!(profile.approval_policy, Some(ApprovalPolicy::FullAccess));

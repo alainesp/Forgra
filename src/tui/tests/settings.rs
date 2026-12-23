@@ -6426,3 +6426,33 @@ fn settings_wide_layout_repaints_without_io_after_in_memory_changes() {
     let profile = crate::harness_config::profile_for_role(&saved, HarnessRole::Git).unwrap();
     assert_eq!(profile.model.as_deref(), Some("saved-after-guard"));
 }
+
+#[test]
+fn muse_settings_grants_and_cached_render_are_independent() {
+    use crate::muse_trust::{Action, Scope, update};
+    let (_temp, root) = temp_git_root();
+    let mut app = test_app(root.clone());
+    app.open_core_tab(MainView::Settings);
+    app.handle_settings_key(KeyEvent::new(KeyCode::Char('m'), KeyModifiers::NONE));
+    assert!(matches!(
+        app.settings.popover,
+        Some(SettingsPopover::MuseTrust { .. })
+    ));
+    for _ in 0..2 {
+        let _guard = super::super::guarded_fs::forbid_io();
+        let _ = render_to_buffer(&mut app, 160, 45);
+        app.handle_settings_key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE));
+        let _ = render_to_buffer(&mut app, 110, 30);
+    }
+    app.handle_settings_key(KeyEvent::new(KeyCode::Char('+'), KeyModifiers::NONE));
+    let grants = update(&root, Action::Inspect, None).unwrap();
+    assert!(grants.enabled(Scope::Chat));
+    assert!(!grants.enabled(Scope::Workspace));
+    assert!(!grants.enabled(Scope::ChatFullAccess));
+    app.handle_settings_key(KeyEvent::new(KeyCode::Char('-'), KeyModifiers::NONE));
+    assert!(
+        !update(&root, Action::Inspect, None)
+            .unwrap()
+            .enabled(Scope::Chat)
+    );
+}

@@ -2152,6 +2152,14 @@ impl TuiApp {
                     }
                 }
             }
+            PopoverHitKind::MuseTrustOption(index) => {
+                if let Some(SettingsPopover::MuseTrust { selected, .. }) =
+                    &mut self.settings.popover
+                    && index < 4
+                {
+                    *selected = index;
+                }
+            }
             PopoverHitKind::AutoReviewReworksOption(index) => {
                 self.settings.popover =
                     Some(SettingsPopover::AutoReviewReworks { selected: index });

@@ -1205,7 +1205,8 @@ fn review_checklist_wraps_opencode_trust_instructions() {
     render_to_text(&mut app, 80, 24);
     for code in [
         KeyCode::Char('p'),
-        KeyCode::Up,
+        KeyCode::Up, // Muse
+        KeyCode::Up, // OpenCode
         KeyCode::Enter,
         KeyCode::Enter,
     ] {
@@ -3397,8 +3398,12 @@ fn review_once_then_fix_in_same_chat() {
             let screen = render_to_text(&mut app, 110, 32);
             assert!(!screen.contains("Enter to review"));
             assert!(!screen.contains("Esc to cancel"));
-            let mut lines = screen.lines().skip((32 - 6) / 2);
+            let muse = harness == InteractiveHarness::Muse;
+            let mut lines = screen.lines().skip((32 - if muse { 7 } else { 6 }) / 2);
             assert!(lines.next().unwrap().contains("Review"));
+            if muse {
+                assert!(lines.next().unwrap().contains("may change files"));
+            }
             assert!(lines.next().unwrap().contains("Review current changes"));
             assert!(lines.nth(2).unwrap().contains("Custom review instructions"));
         }
@@ -3408,7 +3413,7 @@ fn review_once_then_fix_in_same_chat() {
         assert_eq!(launch.review, Some(super::super::ReviewTarget::Current));
         assert_eq!(
             launch.harness_options.codex_sandbox,
-            Some(CodexSandboxMode::ReadOnly)
+            (harness != InteractiveHarness::Muse).then_some(CodexSandboxMode::ReadOnly)
         );
         assert_eq!(
             launch.harness_options.approval_policy,
@@ -3724,6 +3729,14 @@ async fn review_provider_replay_and_default_permissions() {
         let (_tmp, root) = temp_git_root();
         fs::write(root.join("tracked.txt"), "changed").unwrap();
         fs::write(root.join("review-test"), "").unwrap();
+        if harness == InteractiveHarness::Muse {
+            crate::muse_trust::update(
+                &root,
+                crate::muse_trust::Action::Grant,
+                Some(crate::muse_trust::Scope::Chat),
+            )
+            .unwrap();
+        }
         let mut app = test_app(root.clone());
         let (tx, mut rx) = mpsc::unbounded_channel();
         let (logs, _) = mpsc::unbounded_channel();

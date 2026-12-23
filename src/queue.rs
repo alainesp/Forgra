@@ -597,6 +597,8 @@ pub struct QueueConflictResolutionMetadata {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub question_answer: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub muse_request: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub direct_target: Option<DirectTargetConflict>,
 }
 
@@ -1074,6 +1076,16 @@ impl QueueStore {
                 }
             }
         }
+        let muse = self.logs_dir().join(format!("{}-muse.json", item.id));
+        if let Some(token) = item
+            .conflict_resolution
+            .as_ref()
+            .and_then(|c| c.muse_request.as_deref())
+        {
+            crate::muse::Recovery::validate_queue(&muse, token)?;
+        } else if muse.try_exists()? {
+            crate::muse::Recovery::validate(&muse)?;
+        }
         let pause = self.logs_dir().join(format!("{}-acp.json", item.id));
         for sidecar in [
             pause.with_extension("session.json"),
@@ -1294,6 +1306,10 @@ impl QueueStore {
         {
             bail!("task {task_id} already has another outstanding delivery");
         }
+        let had_muse_request = item
+            .conflict_resolution
+            .as_ref()
+            .is_some_and(|conflict| conflict.muse_request.is_some());
         let direct = item.conflict_resolution.clone().filter(|metadata| {
             metadata.direct_target.is_some()
                 && matches!(
@@ -1349,6 +1365,21 @@ impl QueueStore {
                 crate::checkout_gate::bind_item(&self.base, &metadata, id)?;
             }
         }
+        if let Some(conflict) = item.conflict_resolution.as_mut()
+            && conflict.muse_request.take().is_some()
+        {
+            conflict.pending_question = None;
+            conflict.question_answer = None;
+        }
+        if had_muse_request {
+            // Detach the old token while its sidecar still validates. Keep the
+            // item blocked until the old decision has been archived.
+            let mut paused = item.clone();
+            paused.mark_finished(QueueItemStatus::Conflict);
+            paused.phase = QueuePhase::ResolvingConflicts;
+            self.persist_item(&paused)?;
+        }
+        crate::muse::Recovery::retry(&self.logs_dir().join(format!("{id}-muse.json")))?;
         self.write_item(&item)?;
         self.append_log(id, "queued for retry")?;
         Ok(item)
@@ -1426,6 +1457,15 @@ impl QueueStore {
             .pending_question
             .take()
             .ok_or_else(|| anyhow!("queue item {id} has no pending conflict question"))?;
+        let muse = self.logs_dir().join(format!("{id}-muse.json"));
+        let answer = if conflict.muse_request.is_some() {
+            let value = serde_json::from_str(answer)
+                .context("Muse requires a structured answer with museRequest and index")?;
+            crate::muse::Recovery::answer(&muse, &question, &value)?;
+            "Muse decision recorded"
+        } else {
+            answer
+        };
         crate::harness_adapters::AcpRecovery::record_queue_answer(
             &self.logs_dir().join(format!("{id}-acp.json")),
             &question,
@@ -5560,6 +5600,7 @@ impl QueueExecutor {
         }
         if let Some(conflict_resolution) = item.conflict_resolution.as_mut() {
             conflict_resolution.failure_reason = Some(failure.to_owned());
+            conflict_resolution.muse_request = None;
             conflict_resolution.question_answer = None;
         }
         item.status = QueueItemStatus::Conflict;
@@ -5592,7 +5633,20 @@ impl QueueExecutor {
             .conflict_resolution
             .as_ref()
             .and_then(|c| c.question_answer.as_deref());
-        let (acp_recovery, clarification) = if profile.harness.is_acp() {
+        let muse = (profile.harness.real_kind() == crate::workflows::types::HarnessKind::Muse)
+            .then(|| crate::muse::Recovery {
+                path: self.store.logs_dir().join(format!("{}-muse.json", item.id)),
+                fresh: false,
+            });
+        let (acp_recovery, clarification) = if let Some(token) = item
+            .conflict_resolution
+            .as_ref()
+            .and_then(|c| c.muse_request.as_deref())
+        {
+            let owner = muse.as_ref().context("Muse conflict handler changed")?;
+            crate::muse::Recovery::validate_queue(&owner.path, token)?;
+            (None, None)
+        } else if profile.harness.is_acp() {
             let (recovery, clarification) = crate::harness_adapters::AcpRecovery::for_queue(
                 self.store.logs_dir().join(format!("{}-acp.json", item.id)),
                 answer,
@@ -5671,10 +5725,18 @@ impl QueueExecutor {
                     project_environment,
                 )
                 .with_catalog_root(&repo.root)
+                .with_muse(muse)
                 .with_acp_recovery(acp_recovery)
                 .with_prompt_snapshot(item.prompt_snapshot.clone()),
             ),
         };
+        if let Some(metadata) = item.conflict_resolution.as_mut()
+            && metadata.muse_request.take().is_some()
+        {
+            // Muse may consume or replace the validated request during execution.
+            metadata.question_answer = None;
+            self.store.persist_item(item)?;
+        }
         let execution = match crate::structured_output::execute_direct_v2::<
             ConflictResolutionResult,
             _,
@@ -5689,9 +5751,22 @@ impl QueueExecutor {
                 if let Some(q) =
                     error.downcast_ref::<crate::structured_output::PendingHarnessQuestion>()
                 {
+                    let first = &q.question.first;
+                    if first.kind.is_muse() {
+                        let token = crate::acp::question_request_token(&first.question)
+                            .context("Missing Muse request token")?;
+                        crate::muse::Recovery::validate_queue(
+                            &self.store.logs_dir().join(format!("{}-muse.json", item.id)),
+                            token,
+                        )?;
+                        item.conflict_resolution
+                            .as_mut()
+                            .context("Missing conflict state")?
+                            .muse_request = Some(token.to_owned());
+                    }
                     self.wait_for_conflict_answer(
                         item,
-                        conflict_question_text(&q.question.first),
+                        conflict_question_text(first),
                         q.question
                             .remaining
                             .iter()

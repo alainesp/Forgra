@@ -1017,6 +1017,10 @@ pub(super) fn read_interactive_session(path: &Utf8Path) -> Result<InteractiveSes
         ))
         .into());
     }
+    let muse = path.with_file_name("muse.json");
+    if record.harness == InteractiveHarness::Muse && muse.try_exists()? {
+        crate::muse::Recovery::validate(&muse)?;
+    }
     let session = path.with_file_name("acp.json");
     if record.acp == Some(true) && session.try_exists()? {
         read_json::<crate::acp::Session>(session)?;
@@ -1732,7 +1736,14 @@ impl TuiApp {
                     .and_then(|l| l.native_thread.as_deref())
                     .is_some_and(|id| !id.trim().is_empty())
             });
-        (record.acp == Some(true) || native || record.pending_handoff.is_some())
+        (record.acp == Some(true)
+            || native
+            || record.pending_handoff.is_some()
+            || (record.harness == InteractiveHarness::Muse
+                && crate::muse::Recovery::thread(
+                    &interactive_session_dir(&self.state_dir, record.id).join("muse.json"),
+                )
+                .is_ok()))
             && self.owns_workspace()
             && record.status != InteractiveSessionStatus::Running
             && read_terminal_result(

@@ -61,6 +61,7 @@ Use these entrypoints to find the owner of a change.
 | Per-request Codex usage | `src/harness_adapters/codex_app/usage.rs` captures usage. `src/artifacts/metadata.rs` defines the durable request record. |
 | ACP (Antigravity and OpenCode) | `src/acp.rs` owns the shared connection. `src/acp/provider.rs` owns provider launch specs, OpenCode read-only config/validation, and trust gating; `src/opencode_trust.rs` owns repository and Full Access trust records. `src/acp/dialog.rs` handles provider requests, `src/harness_adapters/acp_workflow.rs` handles workflow recovery, `src/harness_adapters/acp_workflow/plan.rs` owns Plan interviews, and `src/tui/codex_session/acp_chat.rs` runs native chats. |
 | Harness routing and shared adapter helpers | `src/harness_adapters/routing.rs`, `src/harness_adapters/common.rs` |
+| Muse Code diagnostics | `src/muse.rs` owns the native MSP discovery probe. See [baseline and limitations](docs/muse.md) before changing the accepted contract. |
 | TUI application and scheduler | `src/tui/app.rs`, `src/tui/mod.rs`, `src/tui/owner.rs`, `src/tui/scheduler.rs`, `src/tui/active_task.rs` |
 | Background reads and writes | `src/tui/projections.rs` owns generation checks and snapshots. `src/tui/runtime.rs` services refreshes and drains the `src/tui/workspace_state.rs` writer at shutdown. |
 | Repaint and input checks | `src/tui/shell/render.rs`, `src/tui/shell/input.rs`, `src/tui/guarded_fs.rs`, `src/tui/tests.rs` |

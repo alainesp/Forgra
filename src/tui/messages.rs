@@ -153,6 +153,7 @@ pub(super) enum TuiSessionOutputTarget {
 pub(super) enum TuiRefreshMessage {
     ModelCatalog(CatalogRefresh),
     HarnessLimits(u64, HarnessLimitsRefresh),
+    MuseLimits(u64, Option<crate::muse::usage::Allowance>),
     OpenCodeLimits(u64, Result<crate::opencode_limits::LimitsOutcome, String>),
     AntigravityLimits(Result<crate::antigravity_limits::Snapshot, String>),
     BankedResetOutcome {
@@ -1031,6 +1032,9 @@ impl TuiApp {
                 if self.model_catalog_warning.is_none() {
                     self.status_message = Some("model catalog refreshed".to_owned());
                 }
+            }
+            TuiRefreshMessage::MuseLimits(generation, result) => {
+                self.muse_limits.finish(generation, result)
             }
             TuiRefreshMessage::OpenCodeLimits(generation, result) => {
                 let at = OffsetDateTime::now_utc().unix_timestamp();

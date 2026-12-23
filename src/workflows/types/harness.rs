@@ -13,21 +13,25 @@ pub enum HarnessKind {
     Antigravity,
     #[serde(rename = "opencode")]
     OpenCode,
+    Muse,
     FakeCodex,
     #[serde(rename = "fake_antigravity")]
     FakeAntigravity,
     #[serde(rename = "fake_opencode")]
     FakeOpenCode,
+    FakeMuse,
 }
 
 impl HarnessKind {
-    pub const REAL_HARNESSES: &'static [Self] = &[Self::Codex, Self::Antigravity, Self::OpenCode];
+    pub const REAL_HARNESSES: &'static [Self] =
+        &[Self::Codex, Self::Antigravity, Self::OpenCode, Self::Muse];
 
     pub fn from_harness_id(id: &str) -> Option<Self> {
         match id {
             "codex" => Some(Self::Codex),
             "antigravity" | "agy" => Some(Self::Antigravity),
             "opencode" => Some(Self::OpenCode),
+            "muse" => Some(Self::Muse),
             _ => None,
         }
     }
@@ -37,9 +41,11 @@ impl HarnessKind {
             Self::Codex => "codex",
             Self::Antigravity => "antigravity",
             Self::OpenCode => "opencode",
+            Self::Muse => "muse",
             Self::FakeCodex => "fake-codex",
             Self::FakeAntigravity => "fake-antigravity",
             Self::FakeOpenCode => "fake-opencode",
+            Self::FakeMuse => "fake-muse",
         }
     }
 
@@ -48,6 +54,7 @@ impl HarnessKind {
             Self::Codex | Self::FakeCodex => "codex",
             Self::Antigravity | Self::FakeAntigravity => "agy",
             Self::OpenCode | Self::FakeOpenCode => "opencode",
+            Self::Muse | Self::FakeMuse => "muse",
         }
     }
 
@@ -56,9 +63,11 @@ impl HarnessKind {
             Self::Codex => "Codex",
             Self::Antigravity => "Antigravity",
             Self::OpenCode => "OpenCode",
+            Self::Muse => "Muse Code",
             Self::FakeCodex => "fake-codex",
             Self::FakeAntigravity => "fake-antigravity",
             Self::FakeOpenCode => "fake-opencode",
+            Self::FakeMuse => "fake-muse",
         }
     }
 
@@ -67,7 +76,12 @@ impl HarnessKind {
             Self::Codex | Self::FakeCodex => Self::Codex,
             Self::Antigravity | Self::FakeAntigravity => Self::Antigravity,
             Self::OpenCode | Self::FakeOpenCode => Self::OpenCode,
+            Self::Muse | Self::FakeMuse => Self::Muse,
         }
+    }
+
+    pub(crate) fn uses_provider_defaults(self) -> bool {
+        self.real_kind() != Self::Codex
     }
 
     pub fn is_acp(self) -> bool {
@@ -294,7 +308,7 @@ mod tests {
                 .iter()
                 .map(|harness| harness.harness_id())
                 .collect::<Vec<_>>(),
-            ["codex", "antigravity", "opencode"]
+            ["codex", "antigravity", "opencode", "muse"]
         );
 
         for (kind, harness_id, command_name, display_name) in [
@@ -306,6 +320,7 @@ mod tests {
                 "Antigravity",
             ),
             (HarnessKind::OpenCode, "opencode", "opencode", "OpenCode"),
+            (HarnessKind::Muse, "muse", "muse", "Muse Code"),
         ] {
             assert_eq!(kind.harness_id(), harness_id);
             assert_eq!(kind.command_name(), command_name);
@@ -366,6 +381,14 @@ mod tests {
                 "fake-antigravity",
                 HarnessKind::Antigravity,
                 "fake_antigravity",
+            ),
+            (
+                HarnessKind::FakeMuse,
+                "fake-muse",
+                "muse",
+                "fake-muse",
+                HarnessKind::Muse,
+                "fake_muse",
             ),
             (
                 HarnessKind::FakeOpenCode,

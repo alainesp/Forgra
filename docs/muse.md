@@ -1,0 +1,47 @@
+# Muse Code compatibility
+
+Forgra uses a dedicated Muse Code MSP host for workflow and automation steps, Ask, and interactive chats. Use `muse` in harness profiles or `/muse`, `/muse-plan` and `/muse-review` in the TUI. Omitted models and efforts use Automatic for all three presets. [CLI Doctor](cli.md) probes availability separately. A successful probe does not grant trust or establish that a turn will succeed.
+
+## Repository grants
+
+Use `forgra trust muse inspect --json` to see saved grants. Use `forgra trust muse grant SCOPE` or `forgra trust muse revoke SCOPE` with an optional `--target PATH`. In Settings → General, press `m` to inspect saved grants. Select a scope and press `+` to grant it or `-` to revoke it. The scopes are independent.
+
+- `workspace` enables project instructions, skills and integrations on writable runs.
+- `workflow-full-access` authorizes current Full Access Muse profiles and their role mappings. Repeat the grant after changing them.
+- `chat` allows ordinary writable chats. `chat-full-access` authorizes writable chats with Full Access selected.
+
+Ask and Plan disable direct writes and shell commands. Review disables direct writes but permits shell commands that can change files without a dialog. Review in a standalone chat operates in the checkout. Accepting a Muse plan for implementation opens a new writable session with its own trust check.
+
+## Interrupted work
+
+Forgra saves the session, turn and pending request before presenting a workflow or queue wait. For a saved permission, submit JSON such as `{"museRequest":"REQUEST_TOKEN","index":1}` with the displayed request token and the one-based number of the desired choice. Generic queue confirmation cannot grant permission. Saved answers to native Muse requests contain choice positions only. Use a live TUI session for native free-text answers, notes and multi-question interviews.
+
+For a Markdown Plan question, select **Enter answer** or **Other** and put your answer in the notes. For example, submit `{"museRequest":"REQUEST_TOKEN","index":1,"notes":"Use the existing database"}` when **Enter answer** is the first choice. Forgra stores the text in the task recovery file until it starts the next turn. Keep sensitive information out of saved answers.
+
+A changed or expired request requires a fresh decision or explicit retry. Check retained edits before retrying an interrupted submission. Use `/fork` to branch a completed chat or `/fresh` for a new conversation if chat recovery is unavailable. Clearing a pinned model starts a new session using a conversation handoff. Images and native compaction are unavailable in this execution path.
+
+Install Muse Code separately and authenticate in Muse. Run `muse --version` and `forgra doctor --json` from the same shell. Doctor sets `MUSE_NO_AUTO_UPDATE=1` and `MUSE_LOGIN=0` for its child processes. It leaves the configured backend, authentication and [Contributor mode](https://dev.meta.ai/docs/muse-code/subscriptions) unchanged. Contributor mode can allow Meta to use submitted content and responses for training.
+
+Doctor starts `muse serve --no-session-log --disable-write --disable-shell` in a temporary directory with an explicit workspace root. It never requests workspace trust, enables experimental methods, attaches to a daemon or disables the OS sandbox. Workspace trust can activate repository rules, skills and integrations. Even with direct writes disabled, a shell-enabled session can run locally permitted commands and change files without a Forgra dialog.
+
+## Windows baseline
+
+The installed release was `1.5.4-R11531.1`. The [schema inventory](../tests/fixtures/muse_schema.json) records the two fingerprints, capabilities and exported method names. Reproduce it by running `muse schema generate-json-schema --out DIR` and repeating with a separate directory and `--experimental`. Compare both exports with the live initialize response. The [MSP wire guide](https://meta-models.github.io/muse-code-sdk/next/guides/msp-wire/) describes the protocol. Method availability also depends on host configuration.
+
+| Check | Observation |
+| --- | --- |
+| Initialize | Schema version 1, compatibility epoch 2, sandbox available. Stable discovery requests no grantable capabilities. |
+| Approval | The [sanitized echo exchange](../tests/fixtures/muse_echo.jsonl) starts without an explicit mode and gets `onRequest`. Setting `promptUnmatched` returned `completed` and the requested effective mode. A matching initial mode can yield `noop`. |
+| Session | Durable echo supported read, fork and resume. The ephemeral host rejected `session/read` with -32601. A compaction attempt following interruption and fork returned -32030. |
+| Models | An unscoped list was empty. A session-scoped provider catalog returned model IDs and variants. Echo can report a Meta catalog, so compare the session provider before using the list. The stable catalog lacks input modalities. |
+| Selection | The signed-in host accepted `session/setModel` followed by `session/setReasoningEffort`. Admission alone cannot confirm execution. Permission profile listing and fallback changes require experimental API negotiation. |
+| Usage | `session/tokenUsage` describes a model call. Use `promptTokens` for counted-once input and `usage.outputTokens` for output including reasoning. Session cumulative totals overlap these events. The cumulative cost is a provider estimate and cannot establish a billed charge. See [pricing](model-pricing.md#native-muse-code). |
+| Subscription | `muse usage --json` returned schema version 1 with `allowance.asOfMs`, `window` and `weekly`. Doctor omits expired windows and rejects readings older than five minutes. |
+
+## Recovery evidence
+
+The [host lifecycle](https://meta-models.github.io/muse-code-sdk/next/guides/host-operations/) matters even for durable sessions. A turn acknowledgement precedes the terminal event. An interrupt acknowledgement alone cannot confirm cancellation.
+
+In disposable signed-in sessions a pending user-input request disappeared after closing stdin and the resumed turn was cancelled. After abrupt host termination the request remained listed but the resumed turn was failed. Neither observation establishes a resumable wait. Do not replay answers based solely on a pending list. The direct file and shell probes produced no pending approval, so approval survival remains unverified.
+
+An [approval presentation receipt](https://meta-models.github.io/muse-code-sdk/next/guides/msp-concepts/approvals/) acknowledges display only. A decision requires the session, approval, current requirement, advertised choice and a separate [command ID](https://meta-models.github.io/muse-code-sdk/next/guides/msp-concepts/commands-and-idempotency/). Doctor never issues decisions or answers.

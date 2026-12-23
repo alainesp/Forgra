@@ -137,7 +137,11 @@ pub(in crate::tui) fn preference_row_style(selected: bool, palette: ThemePalette
 }
 
 fn automatic_acp_model_entry(harness: HarnessKind) -> Option<PickerEntry> {
-    (harness.real_kind() == HarnessKind::Antigravity).then(|| PickerEntry {
+    matches!(
+        harness.real_kind(),
+        HarnessKind::Antigravity | HarnessKind::Muse
+    )
+    .then(|| PickerEntry {
         label: "Automatic".to_owned(),
         value: String::new(),
     })
@@ -145,7 +149,7 @@ fn automatic_acp_model_entry(harness: HarnessKind) -> Option<PickerEntry> {
 
 fn automatic_acp_effort_entry(harness: HarnessKind) -> Option<PickerEntry> {
     match harness.real_kind() {
-        HarnessKind::Antigravity => Some(PickerEntry {
+        HarnessKind::Antigravity | HarnessKind::Muse => Some(PickerEntry {
             label: "Automatic".to_owned(),
             value: String::new(),
         }),

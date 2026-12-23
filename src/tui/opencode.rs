@@ -885,8 +885,8 @@ impl TuiApp {
     }
     pub(super) async fn drain_opencode_fork(&mut self) -> Result<()> {
         if let Some((_, handle)) = self.opencode_fork.take() {
-            handle.await.context("OpenCode fork worker stopped")??;
-            eprintln!("OpenCode fork saved to Dashboard");
+            handle.await.context("Chat fork worker stopped")??;
+            eprintln!("Chat fork saved to Dashboard");
         }
         Ok(())
     }
@@ -1378,15 +1378,18 @@ impl TuiApp {
             "Return to root before /fork"
         );
         let tab = self
-            .focused_acp_session()
-            .context("Open a saved OpenCode chat first")?;
+            .focused_chat()
+            .context("Open a saved OpenCode or Muse chat first")?;
         ensure!(
             tab.ask.is_none()
-                && tab.harness == InteractiveHarness::OpenCode
+                && matches!(
+                    tab.harness,
+                    InteractiveHarness::OpenCode | InteractiveHarness::Muse
+                )
                 && !tab.status.is_running()
                 && !tab.is_draft
                 && tab.active_turn_generation.is_none(),
-            "Fork requires an idle standalone OpenCode chat"
+            "Fork requires an idle standalone OpenCode or Muse chat"
         );
         let parent = self
             .interactive_sessions
@@ -1395,6 +1398,7 @@ impl TuiApp {
             .context("Missing saved conversation")?;
         let path = self.chat_paths(parent)?.0;
         self.start_fork(
+            tab.harness,
             tab.thread_id.clone().context("No provider session")?,
             parent.title.clone(),
             (parent.id, path),
@@ -1403,6 +1407,7 @@ impl TuiApp {
     }
     fn start_fork(
         &mut self,
+        harness: InteractiveHarness,
         id: String,
         title: String,
         parent: (Uuid, Utf8PathBuf),
@@ -1433,7 +1438,7 @@ impl TuiApp {
                 .snapshot_for_interactive();
             let paths = codex_session::codex_session_log_paths(&state)?;
             let mut record = InteractiveSessionRecord::with_snapshot(
-                InteractiveHarness::OpenCode,
+                harness,
                 format!("Fork of {title}"),
                 root.clone(),
                 (Some(paths.markdown.clone()), vec![paths.jsonl]),
@@ -1443,7 +1448,7 @@ impl TuiApp {
             );
             record.live_tab_id = None;
             record.linked_session = Some(parent.0);
-            record.agent_selection=Some(selection);
+            record.agent_selection = (harness == InteractiveHarness::OpenCode).then_some(selection);
             record.composer_settings = Some(settings);
             record.mark_terminal(InteractiveSessionStatus::Completed);
             let mut events =
@@ -1451,6 +1456,19 @@ impl TuiApp {
                     .context("Unsupported transcript")?;
             if let Some(original) = original {
                 original.replay_steering(&mut events);
+            }
+            if harness == InteractiveHarness::Muse {
+                let source = interactive_session_dir(&state, parent.0).join("muse.json");
+                let dest = interactive_session_dir(&state, record.id).join("muse.json");
+                let path = record.transcript_path.as_deref().context("Missing Muse transcript path")?;
+                let history = fork_history(&title, &id, events)?;
+                crate::muse::fork(&source, &dest, &root, &id).await?;
+                ensure!(
+                    crate::artifacts::write_atomic_text_noclobber(path, &history)?,
+                    "Fork transcript already exists"
+                );
+                save_interactive_session(&state, &record)?;
+                return Ok(View::Forked(Box::new(record)));
             }
             let mut session = sessions::fork(&root, &id).await?;
             session.writable_agent = default_agent;

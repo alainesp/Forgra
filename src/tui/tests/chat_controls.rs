@@ -884,6 +884,7 @@ fn chat_header_orders_fields_for_every_provider_and_mode() {
             app.open_chat_draft(harness, preset, 0);
             let config = app.effective_composer_target_config(harness, preset);
             let unspecified = match harness {
+                InteractiveHarness::Muse => "Automatic",
                 InteractiveHarness::Antigravity => "Auto",
                 InteractiveHarness::OpenCode => "Default",
                 InteractiveHarness::Codex => "",
@@ -926,6 +927,11 @@ fn chat_header_orders_fields_for_every_provider_and_mode() {
                     area.right(),
                     "{harness:?} {preset:?}: {header}"
                 );
+            } else if harness == InteractiveHarness::OpenCode {
+                let left = header
+                    .strip_suffix("Ask the User")
+                    .expect("OpenCode default approval");
+                assert_eq!(left.trim_end(), expected_left);
             } else {
                 assert_eq!(header.trim_end(), expected_left, "{harness:?} {preset:?}");
             }

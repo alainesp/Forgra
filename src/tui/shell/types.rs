@@ -312,6 +312,7 @@ pub(in crate::tui) enum PopoverHitKind {
     SettingsApprovalEntry(usize),
     ReviewImpactOption(usize),
     ReviewEffortOption(usize),
+    MuseTrustOption(usize),
     AutoReviewReworksOption(usize),
     MinimumDifficultyOption(usize),
     GitHubOption(usize),
@@ -792,7 +793,7 @@ impl UserQuestionDialog {
 
     pub(in crate::tui) fn acp_request_token(&self) -> Option<&str> {
         self.question_kind
-            .filter(|kind| kind.is_acp())
+            .filter(|kind| kind.correlated())
             .and_then(|_| crate::acp::question_request_token(&self.question))
     }
 }

@@ -1,4 +1,4 @@
-mod plan;
+pub(crate) mod plan;
 
 use super::*;
 use crate::acp::{self, AcpDialog, DialogAnswer, Host, PendingAnswer, PromptAction, Session};
@@ -1009,7 +1009,7 @@ fn plan_continuation(request: &HarnessRequest, answer: &Value) -> String {
     )
 }
 
-fn workflow_prompt(request: &HarnessRequest, prompt: String) -> Result<(String, bool)> {
+pub(super) fn workflow_prompt(request: &HarnessRequest, prompt: String) -> Result<(String, bool)> {
     let markdown_plan = is_markdown_plan(request);
     let prompt = match (markdown_plan, request.permission) {
         (true, _) if request.harness_role == Some(HarnessRole::Replan) => {
@@ -1017,7 +1017,11 @@ fn workflow_prompt(request: &HarnessRequest, prompt: String) -> Result<(String, 
         }
         (true, _) => format!(
             "Prepare the implementation plan for this request. This is a read-only planning step. Leave all workspace files unchanged.\n\n{prompt}\n\n{}",
-            plan::INSTRUCTIONS
+            if request.harness.real_kind() == crate::workflows::types::HarnessKind::Muse {
+                plan::INSTRUCTIONS.replace("ACP elicitation", "Muse user input")
+            } else {
+                plan::INSTRUCTIONS.to_owned()
+            }
         ),
         (_, PermissionPosture::ReadOnly) if request.step_id == PLAN_DIFFICULTY_INVOCATION => prompt,
         (_, PermissionPosture::ReadOnly) => format!(

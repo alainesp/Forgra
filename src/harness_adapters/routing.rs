@@ -30,3 +30,13 @@ impl HarnessAdapter for OpenCodeAdapter {
         acp_workflow::execute(request).await
     }
 }
+
+#[derive(Debug, Clone, Copy)]
+pub struct MuseAdapter;
+
+#[async_trait]
+impl HarnessAdapter for MuseAdapter {
+    async fn execute(&self, request: HarnessRequest) -> Result<HarnessResponse> {
+        muse_workflow::execute(request).await
+    }
+}

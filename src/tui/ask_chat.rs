@@ -250,7 +250,7 @@ impl AskKey {
             let events = self.plan_events(base, turn.index)?;
             let mut text = conversation_reply(turn, &events, record.harness);
             let prompt = launch.display_prompt.as_deref().unwrap_or(&launch.prompt);
-            if record.harness.is_acp() {
+            if record.harness != InteractiveHarness::Codex {
                 text = text
                     .replace("<proposed_plan>", "")
                     .replace("</proposed_plan>", "");
@@ -342,6 +342,10 @@ impl AskKey {
                 && record.acp == record.harness.is_acp().then_some(true),
             "Invalid Ask chat identity in {path}"
         );
+        let muse = dir.join("muse.json");
+        if record.harness == InteractiveHarness::Muse && muse.try_exists()? {
+            crate::muse::Recovery::validate(&muse)?;
+        }
         record.live_tab_id = None;
         Ok(Some(record))
     }
@@ -1155,6 +1159,7 @@ impl TuiApp {
         {
             HarnessKind::Antigravity => InteractiveHarness::Antigravity,
             HarnessKind::OpenCode => InteractiveHarness::OpenCode,
+            HarnessKind::Muse => InteractiveHarness::Muse,
             _ => InteractiveHarness::Codex,
         };
         let cwd = metadata.target.clone();

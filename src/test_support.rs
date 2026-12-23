@@ -186,3 +186,18 @@ fn trim_git_template(root: &Utf8Path) {
         }
     }
 }
+
+// Never fall through to the installed launcher in unit or TUI tests.
+pub(crate) fn muse_fixture() -> std::io::Result<(TempDir, PathBuf)> {
+    let tmp = tempdir()?;
+    let exe = tmp
+        .path()
+        .join(format!("muse-chat{}", env::consts::EXE_SUFFIX));
+    fs::write(&exe, fixtures::FAKE_HARNESS)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&exe, fs::Permissions::from_mode(0o755))?;
+    }
+    Ok((tmp, exe))
+}

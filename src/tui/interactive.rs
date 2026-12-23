@@ -6,6 +6,7 @@ pub(super) enum InteractiveHarness {
     Codex,
     Antigravity,
     OpenCode,
+    Muse,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -27,6 +28,10 @@ const INTERACTIVE_AGENT_INFOS: &[InteractiveHarnessInfo] = &[
         harness: InteractiveHarness::OpenCode,
         kind: HarnessKind::OpenCode,
     },
+    InteractiveHarnessInfo {
+        harness: InteractiveHarness::Muse,
+        kind: HarnessKind::Muse,
+    },
 ];
 
 impl InteractiveHarness {
@@ -40,6 +45,7 @@ impl InteractiveHarness {
             "codex" => Some(Self::Codex),
             "antigravity" | "agy" => Some(Self::Antigravity),
             "opencode" => Some(Self::OpenCode),
+            "muse" => Some(Self::Muse),
             _ => None,
         }
     }

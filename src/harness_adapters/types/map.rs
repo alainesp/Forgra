@@ -5,7 +5,9 @@ use anyhow::{Result, anyhow};
 use async_trait::async_trait;
 
 use super::{HarnessRequest, HarnessResponse};
-use crate::harness_adapters::routing::{AntigravityAdapter, CodexAdapter, OpenCodeAdapter};
+use crate::harness_adapters::routing::{
+    AntigravityAdapter, CodexAdapter, MuseAdapter, OpenCodeAdapter,
+};
 use crate::workflows::types::{HarnessKind, HarnessRole, PermissionPosture, StepMode};
 
 #[async_trait]
@@ -25,6 +27,7 @@ impl HarnessAdapterMap {
 
     pub fn real() -> Self {
         let mut map = Self::new();
+        map.insert(HarnessKind::Muse, Arc::new(MuseAdapter));
         map.insert(HarnessKind::Codex, Arc::new(CodexAdapter));
         map.insert(HarnessKind::Antigravity, Arc::new(AntigravityAdapter));
         map.insert(HarnessKind::OpenCode, Arc::new(OpenCodeAdapter));
@@ -124,6 +127,215 @@ mod tests {
         }
     }
 
+    #[test]
+    fn muse_policy_distinguishes_review_ask_and_writable_trust() {
+        use crate::harness_adapters::ApprovalPolicy;
+        use crate::muse_trust::{Action, Scope, resolve, update};
+        let (_dir, root) = crate::test_support::temp_git_repo();
+        let mut r = request(HarnessKind::Muse);
+        r.execution.workspace.catalog_root = Some(root.clone());
+        r.options.approval_policy = Some(ApprovalPolicy::FullAccess);
+        r.harness_role = Some(HarnessRole::ReviewLow);
+        assert!(!resolve(&r, false).unwrap().shell);
+        r.step_id = "review".into();
+        let review = resolve(&r, false).unwrap();
+        assert!(review.shell && !review.write && !review.trusted);
+        assert_eq!(review.mode, "promptUnmatched");
+        r.harness_role = Some(HarnessRole::WorkflowAsk);
+        assert!(!resolve(&r, true).unwrap().shell);
+        r.harness_role = Some(HarnessRole::WorkflowImplement);
+        r.mode = StepMode::Mutating;
+        r.permission = PermissionPosture::WorkspaceWrite;
+        assert!(resolve(&r, true).is_err());
+        update(&root, Action::Grant, Some(Scope::Chat)).unwrap();
+        assert!(resolve(&r, true).is_err());
+        update(&root, Action::Grant, Some(Scope::ChatFullAccess)).unwrap();
+        assert_eq!(resolve(&r, true).unwrap().mode, "allowAll");
+        assert!(!resolve(&r, true).unwrap().trusted);
+        assert!(resolve(&r, false).is_err());
+        update(&root, Action::Grant, Some(Scope::Workspace)).unwrap();
+        r.options.approval_policy = None;
+        assert!(resolve(&r, true).unwrap().trusted);
+        assert_eq!(resolve(&r, false).unwrap().mode, "onRequest");
+        update(&root, Action::Revoke, Some(Scope::Chat)).unwrap();
+        assert!(resolve(&r, true).is_err());
+        r.permission = PermissionPosture::ReadOnly;
+        let restricted = resolve(&r, true).unwrap();
+        assert!(!restricted.trusted && !restricted.shell && !restricted.write);
+    }
+
+    #[tokio::test]
+    async fn muse_live_interview_submits_all_answers_together() {
+        use crate::harness_adapters::{
+            HarnessExecutionControl, HarnessLiveAnswer, HarnessStreamEvent,
+        };
+        let (_dir, root) = crate::test_support::temp_git_repo();
+        let mut req = request(HarnessKind::Muse);
+        req.cwd = root;
+        req.timeout = Duration::from_secs(10);
+        let (events, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let (answers, incoming) = std::sync::mpsc::channel();
+        req.execution.output.event_sender = Some(events);
+        req.execution.control.live_answer_receiver =
+            Some(HarnessExecutionControl::live_answer_receiver(incoming));
+        let worker =
+            tokio::spawn(
+                async move { crate::muse::execute(&req, "Interview test", false, None).await },
+            );
+        let mut questions = 0;
+        while let Some(event) = rx.recv().await {
+            let HarnessStreamEvent::UserQuestion { batch, .. } = event else {
+                continue;
+            };
+            assert!(batch.first.explain.is_some());
+            let token = crate::acp::question_request_token(&batch.first.question).unwrap();
+            let multi = batch.first.kind.is_multi_select();
+            assert_eq!(multi, questions == 1);
+            let answer = if multi {
+                json!({"acpRequest":token,"index":3,"indices":[2,1],"notes":"extra"})
+            } else {
+                json!({"acpRequest":token,"index":1})
+            };
+            answers
+                .send(HarnessLiveAnswer {
+                    selected_index: 0,
+                    selected_indices: vec![],
+                    answer,
+                    notes: None,
+                })
+                .unwrap();
+            questions += 1;
+        }
+        assert_eq!(worker.await.unwrap().unwrap().text, "Interview complete");
+        assert_eq!(questions, 2);
+    }
+
+    #[tokio::test]
+    async fn muse_completed_attempt_replays_usage_and_never_resubmits() {
+        use crate::harness_adapters::HarnessStreamEvent;
+        use crate::muse::{Recovery, execute};
+        let (_dir, root) = crate::test_support::temp_git_repo();
+        for marker in ["review-test", "report-usage"] {
+            std::fs::write(root.join(marker), "").unwrap();
+        }
+        let mut req = request(HarnessKind::Muse);
+        req.cwd = root.clone();
+        req.step_id = "review".into();
+        req.harness_role = Some(HarnessRole::WorkflowReview);
+        req.timeout = Duration::from_secs(10);
+        let path = root.join("recovery.json");
+        req.execution.workspace.muse_recovery = Some(Recovery {
+            path: path.clone(),
+            fresh: false,
+        });
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        req.execution.output.event_sender = Some(tx);
+        let first = execute(&req, "Review", false, None).await.unwrap();
+        assert_eq!(first.actual.effort.as_deref(), Some("low"));
+        assert_eq!(first.actual.model.as_deref(), Some("muse-ember-1.1"));
+        assert_eq!(first.usage.tool_calls, 1);
+        assert_eq!(first.records[0].context_used_tokens, Some(27));
+        let events = std::iter::from_fn(|| rx.try_recv().ok()).collect::<Vec<_>>();
+        assert!(
+            events
+                .iter()
+                .any(|e| matches!(e,HarnessStreamEvent::Usage{usage,..} if usage.tokens_read==30))
+        );
+        assert!(
+            events
+                .iter()
+                .any(|e| matches!(e, HarnessStreamEvent::SemanticTranscript { .. }))
+        );
+        let replay = execute(&req, "Review", false, None).await.unwrap();
+        assert_eq!(first.text, replay.text);
+        assert_eq!(first.records, replay.records);
+        assert_eq!(first.actual, replay.actual);
+        let count = || {
+            std::fs::read_to_string(root.join("requests.jsonl"))
+                .unwrap()
+                .lines()
+                .count()
+        };
+        assert_eq!(count(), 1);
+        let mut uncertain: serde_json::Value = crate::artifacts::read_json(&path).unwrap();
+        let parent = root.join("parent.json");
+        let child = root.join("child.json");
+        let mut source = uncertain.clone();
+        source["owner"] = json!(parent);
+        source["invocation"] = json!("chat");
+        source["target"] = json!(root);
+        source["model"] = json!("muse-ember-1.1");
+        crate::artifacts::write_json(&parent, &source).unwrap();
+        assert!(Recovery::clears_model(&parent, None).unwrap());
+        assert!(!Recovery::clears_model(&parent, Some("muse-ember-1.1")).unwrap());
+        assert!(
+            crate::muse::fork(&parent, &child, &root, "foreign")
+                .await
+                .is_err()
+        );
+        crate::muse::fork(&parent, &child, &root, "chat")
+            .await
+            .unwrap();
+        assert_eq!(Recovery::thread(&child).unwrap(), "child");
+        assert_eq!(Recovery::thread(&parent).unwrap(), "chat");
+        uncertain["complete"] = json!(false);
+        uncertain["result"] = serde_json::Value::Null;
+        crate::artifacts::write_json(&path, &uncertain).unwrap();
+        assert!(execute(&req, "Review", false, None).await.is_err());
+        assert_eq!(count(), 1);
+        req.execution
+            .workspace
+            .muse_recovery
+            .as_mut()
+            .unwrap()
+            .fresh = true;
+        execute(&req, "Review", false, None).await.unwrap();
+        assert_eq!(count(), 2);
+    }
+
+    #[test]
+    fn muse_full_access_is_bound_to_the_selected_workflow_profile() {
+        use crate::harness_adapters::ApprovalPolicy;
+        use crate::muse_trust::{Action, Scope, resolve, update};
+        let (_dir, root) = crate::test_support::temp_git_repo();
+        let mut req = request(HarnessKind::Muse);
+        req.execution.workspace.catalog_root = Some(root.clone());
+        req.harness_role = Some(HarnessRole::ImplementLow);
+        req.mode = StepMode::Mutating;
+        req.permission = PermissionPosture::WorkspaceWrite;
+        req.options.approval_policy = Some(ApprovalPolicy::FullAccess);
+        let configure = |role: &str, model: &str| {
+            crate::artifacts::write_json(
+                crate::harness_config::config_path(&root),
+                &json!({
+                    "roles": { (role): "trusted" },
+                    "harness_profiles": {
+                        "trusted": {"harness":"muse", "model":model, "approval_policy":"full_access"}
+                    }
+                }),
+            ).unwrap();
+        };
+        configure("implement_low", "muse-ember-1.1");
+        assert!(resolve(&req, false).is_err());
+        update(&root, Action::Grant, Some(Scope::WorkflowFullAccess)).unwrap();
+        assert!(resolve(&req, false).is_err());
+        req.options.model = Some("muse-ember-1.1".into());
+        req.options.effort = Some("high".into());
+        assert!(resolve(&req, false).is_err());
+        req.options.effort = None;
+        let policy = resolve(&req, false).unwrap();
+        assert_eq!(policy.mode, "allowAll");
+        assert!(!policy.trusted);
+        assert!(resolve(&req, true).is_err());
+        update(&root, Action::Revoke, Some(Scope::WorkflowFullAccess)).unwrap();
+        assert!(resolve(&req, false).is_err());
+        update(&root, Action::Grant, Some(Scope::WorkflowFullAccess)).unwrap();
+        configure("implement_low", "muse-spark-1.1");
+        assert!(resolve(&req, false).is_err());
+        configure("implement_high", "muse-ember-1.1");
+        assert!(resolve(&req, false).is_err());
+    }
+
     #[tokio::test]
     async fn explain_rejects_elevated_requests_before_dispatch() {
         for &kind in HarnessKind::REAL_HARNESSES {
@@ -148,6 +360,7 @@ mod tests {
     async fn real_registration_preserves_original_fake_harness_request() {
         for (real, fake) in [
             (HarnessKind::Codex, HarnessKind::FakeCodex),
+            (HarnessKind::Muse, HarnessKind::FakeMuse),
             (HarnessKind::Antigravity, HarnessKind::FakeAntigravity),
         ] {
             let mut map = HarnessAdapterMap::new();

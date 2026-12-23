@@ -168,8 +168,11 @@ async fn refresh_harness_limits_with_snapshot(
                 Some(status) => status,
                 None => read_codex_limit_status(|| collect_codex_limits(&base)).await,
             },
-            HarnessKind::Antigravity | HarnessKind::OpenCode => continue,
-            HarnessKind::FakeCodex | HarnessKind::FakeAntigravity | HarnessKind::FakeOpenCode => {
+            HarnessKind::Antigravity | HarnessKind::OpenCode | HarnessKind::Muse => continue,
+            HarnessKind::FakeCodex
+            | HarnessKind::FakeAntigravity
+            | HarnessKind::FakeOpenCode
+            | HarnessKind::FakeMuse => {
                 unreachable!("real_kind normalizes fake harness variants")
             }
         };
@@ -1007,6 +1010,73 @@ fn harness_limit_label(harness: HarnessKind) -> &'static str {
     harness.real_kind().display_name()
 }
 
+#[derive(Default)]
+pub(super) struct MuseLimits {
+    generation: u64,
+    pending: bool,
+    stale: bool,
+    snapshot: Option<crate::muse::usage::Allowance>,
+    pub(super) next: Option<Instant>,
+}
+impl MuseLimits {
+    pub(super) fn invalidate(&mut self) {
+        *self = Self {
+            generation: self.generation.wrapping_add(1),
+            ..Default::default()
+        };
+    }
+    pub(super) fn service(&mut self, tx: &mpsc::UnboundedSender<TuiMessage>, now: Instant) {
+        if self.pending || self.next.is_some_and(|t| now < t) {
+            return;
+        }
+        self.pending = true;
+        self.next = None;
+        self.generation = self.generation.wrapping_add(1);
+        let generation = self.generation;
+        let tx = tx.clone();
+        tokio::spawn(async move {
+            let result = crate::muse::usage::refresh().await;
+            let _ = tx.send(TuiMessage::Refresh(TuiRefreshMessage::MuseLimits(
+                generation, result,
+            )));
+        });
+    }
+    pub(super) fn finish(
+        &mut self,
+        generation: u64,
+        result: Option<crate::muse::usage::Allowance>,
+    ) {
+        if self.generation != generation || !self.pending {
+            return;
+        }
+        self.pending = false;
+        self.next = Some(Instant::now() + Duration::from_secs(120));
+        self.stale = result.is_none();
+        if let Some(snapshot) = result {
+            self.snapshot = Some(snapshot);
+        }
+    }
+    pub(super) fn label(&self, detail: bool) -> String {
+        let now = crate::muse::usage::now();
+        match &self.snapshot {
+            Some(a) if !a.label(now).is_empty() => {
+                let text = if detail {
+                    a.detail(now)
+                } else {
+                    format!("Muse {}", a.label(now))
+                };
+                if self.stale || a.stale(now) {
+                    format!("{text} (stale)")
+                } else {
+                    text
+                }
+            }
+            _ if self.pending => "Muse loading".into(),
+            _ => "Muse unavailable".into(),
+        }
+    }
+}
+
 #[cfg(test)]
 pub(super) fn harness_limits_detail_lines_at(
     entries: &[HarnessLimitEntry],
@@ -1035,6 +1105,32 @@ mod refresh_tests {
     use crate::rate_limits::ProviderRateLimitWindow;
 
     use super::*;
+
+    #[test]
+    fn muse_limits_ignore_late_results_and_keep_failed_refresh_stale() {
+        let now = crate::muse::usage::now();
+        let reading = || {
+            serde_json::from_value(serde_json::json!({
+                "asOfMs": now, "window":{"usedPercent":25,"resetsAtMs":now+60000}
+            }))
+            .unwrap()
+        };
+        let mut limits = MuseLimits {
+            pending: true,
+            ..Default::default()
+        };
+        limits.finish(0, Some(reading()));
+        assert_eq!(limits.label(false), "Muse 5h 25% used");
+        limits.pending = true;
+        limits.generation = 1;
+        limits.finish(1, None);
+        assert_eq!(limits.label(false), "Muse 5h 25% used (stale)");
+        limits.invalidate();
+        assert!(limits.next.is_none());
+        limits.pending = true;
+        limits.finish(1, Some(reading()));
+        assert_eq!(limits.label(false), "Muse loading");
+    }
 
     fn sample_limits() -> ProviderRateLimitDetails {
         ProviderRateLimitDetails {

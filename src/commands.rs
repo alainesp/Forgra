@@ -15,12 +15,40 @@ pub(crate) fn background_harness_command(
     executable: impl AsRef<OsStr>,
 ) -> Command {
     let mut command = Command::new(executable);
-    #[cfg(windows)]
-    command.creation_flags(windows_sys::Win32::System::Threading::CREATE_NO_WINDOW);
+    configure_background_command(&mut command);
     // agy --bg-updater launches agy --version with a new, visible console.
     if cfg!(windows) && harness.real_kind() == HarnessKind::Antigravity {
         command.env(AGY_DISABLE_AUTO_UPDATE, "true");
     }
+    command
+}
+
+fn configure_background_command(_command: &mut Command) {
+    #[cfg(windows)]
+    _command.creation_flags(windows_sys::Win32::System::Threading::CREATE_NO_WINDOW);
+}
+
+pub(crate) fn resolve_muse() -> Result<PathBuf> {
+    let resolved = resolve_command("muse");
+    #[cfg(windows)]
+    if resolved.is_err()
+        && let Some(local) = std::env::var_os("LOCALAPPDATA")
+    {
+        let fallback = PathBuf::from(local).join("Programs/muse/muse.cmd");
+        if fallback.is_absolute() && fallback.is_file() {
+            return Ok(fallback);
+        }
+    }
+    resolved
+}
+
+pub(crate) fn muse_command(executable: &std::path::Path) -> Command {
+    let mut command = Command::new(executable);
+    configure_background_command(&mut command);
+    command
+        .kill_on_drop(true)
+        .env("MUSE_NO_AUTO_UPDATE", "1")
+        .env("MUSE_LOGIN", "0");
     command
 }
 

@@ -2063,12 +2063,12 @@ impl TuiApp {
             return (enabled.is_empty() || enabled.contains(&profile.harness)).then_some(profile);
         }
         let primary_harness = wizard.primary_harness?;
-        let (model, effort) = onboarding_selection(primary_harness, wizard.model_preset, role);
+        let pair = onboarding_selection(primary_harness, wizard.model_preset, role);
         Some(HarnessProfile {
             opencode_agent: None,
             harness: primary_harness,
-            model: Some(model.into()),
-            effort: Some(effort.into()),
+            model: pair.map(|(m, _)| m.into()),
+            effort: pair.map(|(_, e)| e.into()),
             codex_service_tier: None,
             codex_sandbox: None,
             approval_policy: None,

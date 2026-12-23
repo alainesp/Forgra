@@ -11,6 +11,7 @@ const IMPLEMENTATION_CONTENT: &str = "changed by fake harness\n";
 
 pub(super) fn run(mode: &str, harness: &str, args: &[String], record: &Path) -> Result<()> {
     match (mode, harness, args.first().map(String::as_str)) {
+        ("identity", "muse", _) | ("integration", "muse", _) => muse_probe(args),
         ("integration", "agy", Some("acp")) => run_fake_acp(record),
         ("integration", "opencode", Some("acp")) => run_fake_opencode_acp(record),
         ("identity", "codex", Some("--version")) if args.len() == 1 => {
@@ -23,6 +24,208 @@ pub(super) fn run(mode: &str, harness: &str, args: &[String], record: &Path) -> 
         }
         _ => bail!("unsupported {mode} command: {harness} {args:?}"),
     }
+}
+
+fn muse_probe(args: &[String]) -> Result<()> {
+    assert_eq!(env::var("MUSE_LOGIN").as_deref(), Ok("0"));
+    assert_eq!(env::var("MUSE_NO_AUTO_UPDATE").as_deref(), Ok("1"));
+    if args == ["--version"] {
+        println!("Muse Code 1.5.4 (1.5.4-R11531.1)");
+        return Ok(());
+    }
+    if args == ["usage", "--json"] {
+        println!("{}", json!({"schemaVersion":1,"allowance":null}));
+        return Ok(());
+    }
+    let execution = !args.iter().any(|a| a == "--no-session-log");
+    if !execution {
+        assert_eq!(
+            args,
+            [
+                "serve",
+                "--no-session-log",
+                "--disable-write",
+                "--disable-shell"
+            ]
+        );
+    }
+    let mut ids = std::collections::HashSet::new();
+    let root = env::current_dir()?;
+    let session = json!({"sessionId":"probe","status":"idle","activeTurnId":null,"forkedFrom":null,"turnCount":0,"providerId":"meta",
+        "createdByClient":{"name":"forgra"},"workspaceRoot":root,"approvalMode":{"mode":"onRequest"}});
+    let request = json!({"sessionId":"probe","turnId":"t","approvalId":"approval","currentRequirementId":{"approvalId":"approval","sourceIndex":0},"toolName":"read","subject":{"kind":"fileAccess","access":"read"},"rawArgs":"{}","availableChoices":[{"scope":"once","choiceId":"one","decision":"approved","label":"Once"}]});
+    let mut terminal = None;
+    let mut resuming = false;
+    let usage = json!({"method":"session/tokenUsage","params":{"sessionId":"probe","turnId":"t",
+        "viewCursor":"usage","modelId":"muse-ember-1.1","promptTokens":23,
+        "usage":{"outputTokens":7,"cachedTokens":3,"reasoningTokens":1}}});
+    let mut earlier = usage.clone();
+    earlier["params"]["viewCursor"] = json!("before");
+    earlier["params"]["promptTokens"] = json!(10);
+    for line in std::io::stdin().lock().lines() {
+        let msg: Value = serde_json::from_str(&line?)?;
+        let Some(method) = msg["method"].as_str() else {
+            continue;
+        };
+        let params = &msg["params"];
+        if method.starts_with("session/") && method != "session/read" {
+            let command = uuid::Uuid::parse_str(params["commandId"].as_str().unwrap())?;
+            assert_eq!(command.get_version_num(), 7);
+            assert!(ids.insert(command));
+        }
+        let result = match method {
+            "initialize" => json!({"serverInfo":{"name":"muse","version":"1.5.4"},
+                "schema":{"version":1,"compatibilityEpoch":2,"fingerprint":"sha256:2d615f67fd3e1a6f809d70d6943e761a0cb8c39b54315ee7be869c13c6dc9529"},
+                "sandboxAvailability":"available","experimentalApi":false,"grantedCapabilities":[],"sessionDurability":if execution{"durable"}else{"ephemeral"}}),
+            "initialized" => continue,
+            "session/start" => {
+                assert_eq!(Path::new(params["workspaceRoot"].as_str().unwrap()), root);
+                json!({"viewCursor":"head","session":session})
+            }
+            "session/read" => json!({"session":session}),
+            "session/resume" => {
+                resuming = true;
+                assert_eq!(params["history"], "snapshot");
+                assert!(params.get("cursor").is_none());
+                let mut active = session.clone();
+                active["status"] = json!("running");
+                active["activeTurnId"] = json!("t");
+                json!({"viewCursor":"resumed","session":active,
+                "pendingRequests":[{"kind":"approval","approvalId":"approval","viewCursor":"q"}],
+                "history":{"mode":"snapshot","items":null,"snapshot":{"schemaVersion":1,
+                    "viewCursor":"resumed","state":{"tokenUsage":{"promptTokens":1000},"items":[
+                        {"turnId":"older","kind":"agentMessage","messagePhase":"finalAnswer",
+                            "itemId":"prior","revision":1,"text":"Earlier turn","status":"completed"},
+                        {"turnId":"t","kind":"toolCall","tool":"read","itemId":"tool",
+                            "revision":2,"status":"completed"},
+                        {"turnId":"t","kind":"agentMessage","messagePhase":"finalAnswer",
+                            "itemId":"response","revision":2,"text":"Muse fixture answer","status":"completed"}
+                    ]}}}})
+            }
+            "approval/listPending" => json!({"approvals":[request]}),
+            "approval/decide" => {
+                assert_eq!(params["choiceId"], "one");
+                // Only the usage event is replayed live. All completed items
+                // must be recovered from the snapshot.
+                let mut repeated = usage.clone();
+                repeated["jsonrpc"] = json!("2.0");
+                println!("{repeated}");
+                println!(
+                    "{}",
+                    json!({"jsonrpc":"2.0","method":"turn/completed","params":{"sessionId":"probe","turnId":"t","terminal":"completed","viewCursor":"end"}})
+                );
+                json!({"commandId":params["commandId"],"status":"accepted","approvalId":"approval"})
+            }
+            "session/setApprovalMode" => {
+                assert_eq!(params["sessionId"], "probe");
+                if args.iter().any(|a| a == "--disable-write") {
+                    assert_eq!(params["mode"], "promptUnmatched");
+                }
+                json!({"commandId":params["commandId"],"status":"accepted","applyOutcome":"completed",
+                    "effectiveMode":{"mode":params["mode"],"source":"approvalReconfigure","lastCommandId":params["commandId"]}})
+            }
+            "view/page" if resuming => {
+                assert_eq!(params["cursor"], "head");
+                json!({"events":[earlier,usage,{"method":"session/branchChanged",
+                        "params":{"sessionId":"probe","viewCursor":"resumed"}}],"nextCursor":null})
+            }
+            "view/page" => {
+                if params["cursor"] == "head" {
+                    json!({"events":[{"method":"item/completed","params":{
+                        "sessionId":"probe","viewCursor":"agent","item":{"turnId":"t",
+                        "kind":"agentMessage","messagePhase":"finalAnswer","itemId":"agent",
+                        "revision":2,"text":"Muse fixture answer","status":"completed"}
+                    }}],"nextCursor":"agent"})
+                } else {
+                    assert_eq!(params["cursor"], "agent");
+                    json!({"events":[
+                        {"method":"session/statusChanged","params":{"sessionId":"probe","viewCursor":"end","status":"idle"}},
+                        {"method":"turn/completed","params":{"sessionId":"probe","turnId":"t","terminal":"completed","viewCursor":"end"}}
+                    ],"nextCursor":null})
+                }
+            }
+            "turn/start" => {
+                assert_eq!(params["sessionId"], "probe");
+                let turn = &params["commandId"];
+                assert_eq!(
+                    uuid::Uuid::parse_str(turn.as_str().unwrap())?.get_version_num(),
+                    7
+                );
+                let prompt = params["input"][0]["text"].as_str().unwrap();
+                let schema = fixture_schema_title(prompt);
+                if schema.as_deref() == Some("ImplementationResult") {
+                    assert_eq!(args, ["serve"]);
+                } else if schema.as_deref() == Some("ReviewResultV3") {
+                    assert_eq!(args, ["serve", "--disable-write"]);
+                } else {
+                    assert_eq!(args, ["serve", "--disable-write", "--disable-shell"]);
+                }
+                println!(
+                    "{}",
+                    json!({"jsonrpc":"2.0","id":msg["id"],"result":{"status":"accepted","turnId":"t","commandId":turn,"startedNewTurn":true,"disposition":"started"}})
+                );
+                if env::var_os("FORGRA_FIXTURE_DROP_MUSE").is_some() {
+                    eprintln!("fixture host disconnected api_key=supersecret");
+                    return Ok(());
+                }
+                if prompt.contains("MSP permission") {
+                    println!(
+                        "{}",
+                        json!({"jsonrpc":"2.0","method":"session/tokenUsage","params":earlier["params"]})
+                    );
+                    println!(
+                        "{}",
+                        json!({"jsonrpc":"2.0","method":"item/started","params":{
+                        "sessionId":"probe","item":{"turnId":"t","kind":"toolCall",
+                        "tool":"read","itemId":"tool","revision":1,"status":"inProgress"}}})
+                    );
+                    println!(
+                        "{}",
+                        json!({"jsonrpc":"2.0","id":"ask","method":"approval/request","params":request})
+                    );
+                    continue;
+                }
+                if prompt.contains("MSP gap") {
+                    println!(
+                        "{}",
+                        json!({"jsonrpc":"2.0","method":"view/gap","params":{"sessionId":"probe","after":"head","next":"end"}})
+                    );
+                    continue;
+                }
+                terminal = Some(if prompt.contains("MSP test") {
+                    "Muse fixture answer".to_owned()
+                } else {
+                    response(&root, schema.as_deref(), prompt.contains("<forgra_plan>"))?
+                });
+                Value::Null
+            }
+            "model/list" => {
+                assert_eq!(params["sessionId"], "probe");
+                json!({"source":"providerCatalog","providerId":"meta","profileId":null,"models":[{"modelId":"muse-ember-1.1","providerId":"meta","profileId":null}]})
+            }
+            _ => unreachable!(),
+        };
+        if !result.is_null() {
+            println!(
+                "{}",
+                json!({"jsonrpc":"2.0","id":msg["id"],"result":result})
+            );
+        }
+        if let Some(text) = terminal.take() {
+            let item = json!({"jsonrpc":"2.0","method":"item/completed","params":{"sessionId":"probe","item":{"turnId":"t","kind":"agentMessage","messagePhase":"finalAnswer","itemId":"response","revision":2,"text":text,"status":"completed"}}});
+            println!("{item}");
+            println!("{item}");
+            println!(
+                "{}",
+                json!({"jsonrpc":"2.0","method":"session/statusChanged","params":{"sessionId":"probe","viewCursor":"end","status":"idle"}})
+            );
+            println!(
+                "{}",
+                json!({"jsonrpc":"2.0","method":"turn/completed","params":{"sessionId":"probe","turnId":"t","terminal":"completed","viewCursor":"end"}})
+            );
+        }
+    }
+    Ok(())
 }
 
 fn schema_title(prompt: &str) -> Option<String> {

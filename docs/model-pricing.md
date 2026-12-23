@@ -6,6 +6,20 @@ Rates are USD per million text tokens. Pairs give input/output. [Forgra’s esti
 
 See [TUI cost display](tui.md#api-equivalent-cost-estimates) for partial totals, live estimates, reported Antigravity charges, and OpenCode provider-reported and API-equivalent charges. A published API price does not establish harness access, subscription cost or quota. Tool fees, regional adjustments, non-text modalities and storage time are outside this estimate.
 
+## Native Muse Code
+
+The [native catalog](../src/tui/task_cost/muse.rs) uses [Meta standard pricing](https://dev.meta.ai/docs/pricing-rate-limits) verified December 23, 2026. It requires a confirmed model ID and the native `muse/meta` provider identity. OpenCode pricing stays separate. The [diagnostic probe](muse.md) produces no billable request records.
+
+| Model | Uncached input | Cached input | Output |
+| --- | ---: | ---: | ---: |
+| Wonder 1.0 | 4.00 | 0.20 | 20.00 |
+| Spark 1.1, 1.2, 1.3 | 1.25 | 0.15 | 4.25 |
+| Ember 1.1 | 0.07 | 0.002 | 0.35 |
+| Ember 1.0 through 200,000 input tokens | 0.10 | 0.004 | 0.50 |
+| Ember 1.0 above 200,000 input tokens | 0.30 | 0.012 | 1.50 |
+
+Ember 1.0 requires a known request boundary. Total input includes cached tokens and sets the tier for the whole request. A positive reported charge takes precedence. A reported zero remains zero spend alongside the API-equivalent estimate. Allowance readings never set a price.
+
 ## Model selection
 
 The canonical [Quality, Balance and Cheap matrix](tui.md#model-presets) lists the exact stored model and effort for each of the fourteen managed roles across Codex, Antigravity and OpenCode Go. Balance is the default for new projects, missing preferences, first-run Skip and Space reset. Quality prioritizes coding performance while scaling down for routine work; Balance matches Quality for planning, conflict resolution, refactoring and xHigh work while conserving quota elsewhere; Cheap minimizes routine consumption and increases capability starting at High difficulty. Each difficulty applies equally to Implement and Review. Hardest covers Plan, Replan, Refactor, Conflict Resolution, Implement xHigh and Review xHigh. Existing explicit selections and historical records are not rewritten when a preset is selected. Full Apply updates all fourteen managed selections even when the local catalog is incomplete; launch validation still applies and never silently substitutes another model or clears a preset effort.

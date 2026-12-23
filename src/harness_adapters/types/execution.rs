@@ -78,6 +78,11 @@ pub enum HarnessQuestionKind {
     CodexUpdate,
     CodexAppServerUserInput,
     CodexAppServerApproval,
+    MusePermission,
+    MuseInput {
+        other_index: Option<usize>,
+        multi: bool,
+    },
     AcpPermission,
     AcpForm,
     AcpFormQuestion {
@@ -101,6 +106,12 @@ pub enum HarnessQuestionKind {
 }
 
 impl HarnessQuestionKind {
+    pub fn is_muse(self) -> bool {
+        matches!(self, Self::MuseInput { .. } | Self::MusePermission)
+    }
+    pub fn correlated(self) -> bool {
+        self.is_acp() || self.is_muse()
+    }
     pub fn is_acp(self) -> bool {
         matches!(self, Self::AcpPermission | Self::AcpForm) || self.is_acp_question()
     }
@@ -116,7 +127,8 @@ impl HarnessQuestionKind {
 
     pub fn other_option_index(self) -> Option<usize> {
         match self {
-            Self::AcpFormQuestion { other_index, .. }
+            Self::MuseInput { other_index, .. }
+            | Self::AcpFormQuestion { other_index, .. }
             | Self::AcpQuestion { other_index, .. }
             | Self::AcpOpenCodeQuestion { other_index, .. } => other_index,
             _ => None,
@@ -126,7 +138,8 @@ impl HarnessQuestionKind {
     pub fn is_multi_select(self) -> bool {
         matches!(
             self,
-            Self::AcpFormQuestion { multi: true, .. }
+            Self::MuseInput { multi: true, .. }
+                | Self::AcpFormQuestion { multi: true, .. }
                 | Self::AcpQuestion { multi: true, .. }
                 | Self::AcpOpenCodeQuestion { multi: true, .. }
         )
@@ -137,6 +150,7 @@ impl HarnessQuestionKind {
             self,
             Self::CodexAppServerUserInput
                 | Self::CodexAppServerApproval
+                | Self::MusePermission
                 | Self::AcpPermission
                 | Self::AcpForm
                 | Self::AcpFormQuestion { .. }
@@ -304,6 +318,7 @@ pub struct HarnessExecutionWorkspace {
     pub(crate) diagnostic: bool,
     pub(crate) explanation: bool,
     pub(crate) provider_defaults: bool,
+    pub(crate) muse_recovery: Option<crate::muse::Recovery>,
     pub acp_recovery: Option<crate::harness_adapters::AcpRecovery>,
     pub codex_process_owner: Option<Arc<CodexProcessOwner>>,
     pub workspace_writable_root: Option<Utf8PathBuf>,
@@ -324,6 +339,7 @@ impl HarnessExecutionWorkspace {
             diagnostic: false,
             explanation: false,
             provider_defaults: false,
+            muse_recovery: None,
             acp_recovery: None,
             codex_process_owner,
             workspace_writable_root,
@@ -334,6 +350,11 @@ impl HarnessExecutionWorkspace {
 
     pub(crate) fn with_catalog_root(mut self, root: &camino::Utf8Path) -> Self {
         self.catalog_root = Some(root.to_owned());
+        self
+    }
+
+    pub(crate) fn with_muse(mut self, recovery: Option<crate::muse::Recovery>) -> Self {
+        self.muse_recovery = recovery;
         self
     }
 

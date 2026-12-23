@@ -2188,6 +2188,16 @@ impl TuiApp {
             }
 
             let mut providers = Vec::new();
+            if self.limit_relevance.muse {
+                providers.push(FooterRenderedField {
+                    field,
+                    spans: vec![Span::styled(
+                        self.muse_limits.label(false),
+                        self.palette.footer_style(FooterTone::Muted),
+                    )],
+                    view: LimitsView::Overview,
+                });
+            }
             if let Some(spans) = self.footer_field_spans(field) {
                 providers.push(FooterRenderedField {
                     field,
@@ -2404,6 +2414,9 @@ impl TuiApp {
             if entries.is_empty() {
                 detail.push(HarnessLimitsDetailRow::ResetCredits { known_empty: false });
             }
+        }
+        if self.limit_relevance.muse && view == LimitsView::Overview {
+            detail.push(HarnessLimitsDetailRow::Text(self.muse_limits.label(true)));
         }
         if self.agy_limits.shows_in(view) {
             if view == LimitsView::Overview {

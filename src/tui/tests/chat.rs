@@ -2620,7 +2620,7 @@ fn standalone_chat_options_use_launch_project_config_and_trust() {
                 crate::opencode_trust::trust_opencode_config(&owner, &owner_settings).unwrap();
                 crate::opencode_trust::trust_opencode_repository_only(&target).unwrap();
             }
-            Antigravity => unreachable!(),
+            Antigravity | Muse => unreachable!(),
         }
         let (mut app, tx, logs) = test_app_with_channels(owner);
         app.target_input = target.to_string();
@@ -3202,6 +3202,53 @@ async fn acp_compact_failure_stops_follow_up() {
         let requests = fs::read_to_string(root.join("requests.jsonl")).unwrap();
         assert_eq!(requests.matches("session/prompt").count(), 2);
     }
+}
+
+#[tokio::test]
+async fn muse_reopens_completed_chat_and_fork_after_restart() {
+    let (_temp, root) = temp_git_root();
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    let (logs, _) = mpsc::unbounded_channel();
+    let mut app = test_app(root.clone());
+    app.open_chat_draft(InteractiveHarness::Muse, InteractivePreset::Plan, 0);
+    app.composer.set_prompt("Original reply probe-plan".into());
+    app.handle_key(
+        KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
+        &tx,
+        &logs,
+    )
+    .unwrap();
+    while app.focused_chat().unwrap().status.is_running() {
+        app.handle_tui_message_with_sender(receive_tui_message(&mut rx).await, &tx);
+    }
+    let parent = app.focused_chat().unwrap().session_id;
+    app.fork_chat(&tx).unwrap();
+    app.drain_opencode_fork().await.unwrap();
+    drop(app);
+
+    let mut app = test_app(root.clone());
+    app.interactive_sessions = load_interactive_sessions(&root).unwrap();
+    let fork = app
+        .interactive_sessions
+        .iter()
+        .find(|r| r.linked_session == Some(parent))
+        .unwrap();
+    assert!(fork.turns.is_empty());
+    for (id, thread) in [(parent, "chat"), (fork.id, "child")] {
+        app.open_interactive_session_card(id);
+        let chat = app.focused_chat().unwrap();
+        assert_eq!(chat.session_id, id);
+        assert_eq!(chat.thread_id.as_deref(), Some(thread));
+        assert!(!chat.transcript_only);
+    }
+    let path = interactive_session_metadata_path(&root, parent).with_file_name("muse.json");
+    crate::muse::Recovery::retry(&path).unwrap();
+    let record = app
+        .interactive_sessions
+        .iter()
+        .find(|r| r.id == parent)
+        .unwrap();
+    assert!(!app.can_reopen_chat(record));
 }
 
 #[tokio::test]

@@ -935,12 +935,15 @@ fn interactive_proposal_dialog_and_dispatch() {
                 id,
                 CodexSessionEvent::Finished {
                     proposal: Some(plan.clone()),
-                    effective_effort: None,
-                    turn_index: index,
-                    requested_model: None,
-                    usage: StepUsageMetrics::default(),
-                    request_usage: vec![],
-                    completed_at: OffsetDateTime::now_utc(),
+                    terminal: Box::new(InteractiveSessionTerminalResult::successful(
+                        codex_session_tab_ref(&app, id).session_id,
+                        index,
+                        codex_session_tab_ref(&app, id).turn_generation,
+                        None,
+                        OffsetDateTime::now_utc(),
+                        StepUsageMetrics::default(),
+                        vec![],
+                    )),
                 },
             );
             if clear {
@@ -1099,6 +1102,7 @@ fn interactive_proposal_dialog_and_dispatch() {
             } else {
                 key(&mut app, KeyCode::Enter);
             }
+            let clear = clear || harness == InteractiveHarness::Muse;
             let prompt = if clear {
                 format!("Implement the following plan\n\n{plan}")
             } else {
@@ -1154,7 +1158,7 @@ fn interactive_proposal_dialog_and_dispatch() {
                     .unwrap()
                     .dispatch_claimed
                     .store(uncertain, std::sync::atomic::Ordering::Release);
-                if clear {
+                if clear && !uncertain {
                     app.composer.set_prompt("new draft".into());
                 }
                 app.handle_codex_session_event(
@@ -1608,6 +1612,10 @@ async fn interactive_proposal_provider_round_trip() {
         for clear in [false, true] {
             let (_tmp, root) = temp_git_root();
             fs::write(root.join("proposal-test"), "").unwrap();
+            if harness == InteractiveHarness::Muse {
+                use crate::muse_trust::{Action, Scope, update};
+                update(&root, Action::Grant, Some(Scope::Chat)).unwrap();
+            }
             let mut app = test_app(root.clone());
             let (tx, mut rx) = mpsc::unbounded_channel();
             let (logs, _) = mpsc::unbounded_channel();
@@ -1648,6 +1656,21 @@ async fn interactive_proposal_provider_round_trip() {
                     app.error_message
                 );
                 assert_eq!(app.plan_ready(), input == "probe-plan");
+                if !input.is_empty() {
+                    while app.current_reply().is_none() {
+                        app.handle_tui_message_with_sender(receive_tui_message(&mut rx).await, &tx);
+                    }
+                    let (_, reply) = app.current_reply().unwrap();
+                    assert_eq!(reply.proposal, input == "probe-plan");
+                    let expected = if reply.proposal {
+                        "Ship it"
+                    } else if harness == InteractiveHarness::Muse {
+                        "Ordinary reply"
+                    } else {
+                        "Which option?"
+                    };
+                    assert_eq!(&*reply.text, expected);
+                }
             }
             let requests = fs::read_to_string(root.join("requests.jsonl")).unwrap();
             let turns: Vec<serde_json::Value> = requests
@@ -1656,7 +1679,10 @@ async fn interactive_proposal_provider_round_trip() {
                 .map(|l| serde_json::from_str(l).unwrap())
                 .collect();
             assert_eq!(turns.len(), 3);
-            let start = if harness == InteractiveHarness::Codex {
+            let clear = clear || harness == InteractiveHarness::Muse;
+            let start = if harness == InteractiveHarness::Muse {
+                "session/start"
+            } else if harness == InteractiveHarness::Codex {
                 "thread/start"
             } else {
                 "session/new"
@@ -1681,6 +1707,13 @@ async fn interactive_proposal_provider_round_trip() {
                 for field in ["model", "serviceTier"] {
                     assert_eq!(implementation[field], turns[1]["params"][field]);
                 }
+            } else if harness == InteractiveHarness::Muse {
+                assert!(
+                    implementation["input"][0]["text"]
+                        .as_str()
+                        .unwrap()
+                        .contains(expected)
+                );
             } else {
                 assert!(
                     requests

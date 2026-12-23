@@ -16,6 +16,7 @@ use serde_json::{Value, json};
 use std::sync::atomic::{AtomicBool, Ordering};
 
 mod acp_chat;
+pub(super) use acp_chat::proposed_plan;
 mod live_tools;
 mod muse_chat;
 pub(super) mod steering;
@@ -56,6 +57,8 @@ impl PendingFirstSend {
 
 #[derive(Debug, Clone)]
 pub(super) struct CodexSessionTab {
+    pub(super) reply: Option<reply::ResolvedReply>,
+    pub(super) reply_request: Option<Uuid>,
     pub(super) progress: crate::agent_progress::Progress,
     pub(super) is_draft: bool,
     pub(super) detached_by_clear: bool,
@@ -157,6 +160,8 @@ impl CodexSessionTab {
         codex_process_owner: Option<Arc<CodexProcessOwner>>,
     ) -> Self {
         Self {
+            reply: None,
+            reply_request: None,
             is_draft: false,
             detached_by_clear: false,
             pending_first_send: None,
@@ -373,12 +378,7 @@ pub(super) enum CodexSessionEvent {
     },
     Finished {
         proposal: Option<String>,
-        effective_effort: Option<String>,
-        turn_index: u32,
-        requested_model: Option<String>,
-        usage: StepUsageMetrics,
-        request_usage: Vec<RequestUsageRecord>,
-        completed_at: OffsetDateTime,
+        terminal: Box<InteractiveSessionTerminalResult>,
     },
     EmptyReview,
     Stopped,
@@ -1764,20 +1764,13 @@ impl TuiApp {
                 self.clear_codex_session_question_dialog_state(&key);
                 self.status_message = Some(format!("{harness} session is waiting for input"));
             }
-            CodexSessionEvent::Finished {
-                proposal,
-                effective_effort,
-                turn_index,
-                requested_model,
-                usage,
-                request_usage,
-                completed_at,
-            } => {
+            CodexSessionEvent::Finished { proposal, terminal } => {
+                let turn_index = terminal.turn_index;
                 let key = UserQuestionKey::codex_session(tab_id, turn_generation);
                 let session_id = tab.session_id;
-                if tab
-                    .active_turn_index
-                    .is_some_and(|index| index != turn_index)
+                if terminal.session_id != session_id
+                    || terminal.turn_generation != turn_generation
+                    || tab.active_turn_index != Some(turn_index)
                 {
                     self.error_message = Some("ignored mismatched terminal turn index".into());
                     return;
@@ -1803,18 +1796,8 @@ impl TuiApp {
                     let session_attachments = next_options.image_attachments.clone();
                     (tab_id, session_title, session_attachments)
                 });
-                let mut terminal = InteractiveSessionTerminalResult::successful(
-                    session_id,
-                    turn_index,
-                    turn_generation,
-                    requested_model,
-                    completed_at,
-                    usage,
-                    request_usage,
-                );
-                terminal.effective_effort = effective_effort;
                 let terminal_update =
-                    self.mark_interactive_session_turn_finished(terminal, continuation);
+                    self.mark_interactive_session_turn_finished(*terminal, continuation);
                 match terminal_update {
                     Ok(true) => {}
                     Ok(false) => {
@@ -1869,6 +1852,7 @@ impl TuiApp {
                     self.status_message = Some(format!("started queued {harness} prompt"));
                     spawn_codex_session_turn(next_turn, app_tx.clone());
                 } else {
+                    self.request_reply(tab_id, app_tx);
                     self.status_message = Some(format!("{harness} session finished"));
                 }
             }
@@ -1883,6 +1867,7 @@ impl TuiApp {
                 self.update_interactive_session(session_id, |record| {
                     record.mark_terminal(InteractiveSessionStatus::Completed);
                     record.empty_review = first;
+                    record.suppress_reply = true;
                 });
                 self.recover_queued_inputs(tab_id);
                 if let Some(pending) = self
@@ -2007,6 +1992,8 @@ impl TuiApp {
             }
             let tab = app.codex_session_tab_mut_by_id(tab_id).unwrap();
             let generation = tab.turn_generation;
+            draft.reply = None;
+            draft.reply_request = None;
             *tab = draft;
             tab.turn_generation = generation;
             let draft_id = tab.session_id;
@@ -3530,6 +3517,8 @@ fn begin_codex_session_turn(
 ) -> CodexSessionTurnLaunch {
     tab.progress = Default::default();
     tab.proposal = None;
+    tab.reply = None;
+    tab.reply_request = None;
     tab.turn_generation = tab.turn_generation.saturating_add(1);
     tab.active_tools = 0;
     tab.active_turn_generation = Some(tab.turn_generation);
@@ -4361,12 +4350,37 @@ fn is_plan_request(options: &InteractiveLaunchOptions) -> bool {
     options.preset == InteractivePreset::Plan && !options.compact && options.review.is_none()
 }
 
+struct ReplyCandidate {
+    source: ReplySource,
+    bytes: usize,
+    digest: [u8; 32],
+}
+
+impl ReplyCandidate {
+    fn new(source: ReplySource, body: &str) -> Self {
+        use sha2::{Digest, Sha256};
+        Self {
+            source,
+            bytes: body.len(),
+            digest: Sha256::digest(body).into(),
+        }
+    }
+
+    fn agent(text: &str) -> Self {
+        Self::new(
+            ReplySource::Agent {},
+            &crate::log_redaction::redact_secrets(text),
+        )
+    }
+}
+
 fn persist_codex_session_terminal_success(
     context: &CodexSessionTurnContext<'_>,
     log_writer: &mut CodexSessionLogWriter,
     usage: StepUsageMetrics,
     request_usage: Vec<RequestUsageRecord>,
     proposal: Option<String>,
+    reply: Option<ReplyCandidate>,
 ) -> Result<CodexSessionEvent> {
     if context.options.compact && usage.context_window_compactions == 0 {
         let event = crate::artifacts::TranscriptEvent::agent("\n\nCompaction unconfirmed\n\n");
@@ -4388,14 +4402,32 @@ fn persist_codex_session_terminal_success(
         context.identity.session_id,
         context.identity.turn_index,
         context.identity.turn_generation,
-        requested_model.clone(),
+        requested_model,
         completed_at,
         usage,
-        request_usage.clone(),
+        request_usage,
     );
+    let boundary = log_writer.markdown.boundary()?;
+    terminal_result.reply = Some(match reply {
+        Some(ReplyCandidate {
+            source,
+            bytes,
+            digest,
+        }) if !context.options.compact && (1..=tasks::COPY_LIMIT).contains(&bytes) => {
+            ReplyMarker::Message {
+                boundary,
+                source,
+                bytes,
+                digest,
+                proposal: proposal.is_some(),
+            }
+        }
+        _ => ReplyMarker::Empty {},
+    });
     if context.harness == InteractiveHarness::Muse {
         terminal_result.requested_effort = context.options.harness_options.effort.clone();
-        terminal_result.effective_effort = request_usage
+        terminal_result.effective_effort = terminal_result
+            .request_usage
             .last()
             .and_then(|r| r.effective_effort.clone());
     }
@@ -4425,12 +4457,7 @@ fn persist_codex_session_terminal_success(
     })?;
     Ok(CodexSessionEvent::Finished {
         proposal,
-        effective_effort: terminal_result.effective_effort,
-        turn_index: context.identity.turn_index,
-        requested_model,
-        usage,
-        request_usage,
-        completed_at,
+        terminal: Box::new(terminal_result),
     })
 }
 
@@ -4461,13 +4488,14 @@ async fn wait_for_codex_session_turn(
         .await?
         {
             CodexProviderEnd::Stopped => return Ok(CodexSessionEvent::Stopped),
-            CodexProviderEnd::Complete(proposal) => {
+            CodexProviderEnd::Complete(proposal, reply) => {
                 return persist_codex_session_terminal_success(
                     &context,
                     log_writer,
                     usage_tracker.snapshot(),
                     usage_tracker.request_usage(),
                     proposal,
+                    reply,
                 );
             }
             CodexProviderEnd::Questions(batch) => *batch,
@@ -4529,7 +4557,7 @@ async fn wait_for_codex_session_turn(
 
 enum CodexProviderEnd {
     Stopped,
-    Complete(Option<String>),
+    Complete(Option<String>, Option<ReplyCandidate>),
     Questions(Box<HarnessQuestionBatch>),
 }
 
@@ -4586,7 +4614,26 @@ async fn read_codex_provider_turn(
         if turn_complete && pending.is_empty() {
             return Ok(match questions.into_batch() {
                 Some(batch) => CodexProviderEnd::Questions(Box::new(batch)),
-                None => CodexProviderEnd::Complete(proposal),
+                None => {
+                    let reply = if proposal.is_some() {
+                        Some(ReplyCandidate::new(
+                            ReplySource::Plan {
+                                turn: turn_id.to_string(),
+                                revision: stream.revision,
+                            },
+                            &stream.visible,
+                        ))
+                    } else {
+                        messages
+                            .final_reply()
+                            .map(|(key, revision, bytes, digest)| ReplyCandidate {
+                                source: ReplySource::Assistant { key, revision },
+                                bytes,
+                                digest,
+                            })
+                    };
+                    CodexProviderEnd::Complete(proposal, reply)
+                }
             });
         }
         if !turn_complete && question_deadline.is_some_and(|deadline| now >= deadline) {
@@ -4650,6 +4697,11 @@ async fn read_codex_provider_turn(
                     continue;
                 }
                 if method == "turn/completed" && params["turn"]["id"] != turn_id {
+                    continue;
+                }
+                // Steering acknowledgements can keep the reader alive after the
+                // terminal summary. Late items cannot revise that turn's answer.
+                if turn_complete && (method.starts_with("item/") || method == "turn/completed") {
                     continue;
                 }
                 if !turn_complete {
@@ -6678,18 +6730,20 @@ mod tests {
             ..StepUsageMetrics::default()
         };
 
-        let event =
-            persist_codex_session_terminal_success(&context, &mut writer, usage, Vec::new(), None)
-                .unwrap();
+        let event = persist_codex_session_terminal_success(
+            &context,
+            &mut writer,
+            usage,
+            Vec::new(),
+            None,
+            None,
+        )
+        .unwrap();
 
         assert!(matches!(
             event,
-            CodexSessionEvent::Finished {
-                turn_index: 2,
-                requested_model: Some(ref model),
-                usage: event_usage,
-                ..
-            } if model == "gpt-5.3-codex" && event_usage == usage
+            CodexSessionEvent::Finished { terminal, .. }
+                if terminal.turn_index == 2 && terminal.requested_model.as_deref() == Some("gpt-5.3-codex") && terminal.usage == usage
         ));
         assert_eq!(
             fs::read_to_string(&paths.jsonl).unwrap(),
@@ -6763,6 +6817,7 @@ mod tests {
             &mut writer,
             StepUsageMetrics::default(),
             Vec::new(),
+            None,
             None,
         )
         .unwrap_err();

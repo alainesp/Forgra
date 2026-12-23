@@ -58,6 +58,8 @@ pub(super) struct SteeringSubmission {
 #[serde(deny_unknown_fields)]
 pub(super) struct InteractiveSessionTurnRecord {
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) reply: Option<ReplyMarker>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(super) approval: Option<crate::harness_adapters::approval::Resolution>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub(super) explanation_usage: Vec<crate::artifacts::ExplanationUsage>,
@@ -91,9 +93,32 @@ pub(super) struct InteractiveSessionTurnRecord {
     pub(super) request_usage: Vec<RequestUsageRecord>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub(super) enum ReplyMarker {
+    Empty {},
+    Message {
+        boundary: u64,
+        source: ReplySource,
+        bytes: usize,
+        digest: [u8; 32],
+        proposal: bool,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
+pub(super) enum ReplySource {
+    Assistant { key: String, revision: usize },
+    Plan { turn: String, revision: usize },
+    Agent {},
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct InteractiveSessionRecord {
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub(super) suppress_reply: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(super) opencode_approval: Option<ApprovalPolicy>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -138,6 +163,8 @@ pub(super) struct InteractiveSessionRecord {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct InteractiveSessionTerminalResult {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) reply: Option<ReplyMarker>,
     pub(super) format_version: u32,
     pub(super) session_id: Uuid,
     pub(super) turn_index: u32,
@@ -214,6 +241,7 @@ impl InteractiveSessionTurnRecord {
         requested_service_tier: Option<String>,
     ) -> Self {
         Self {
+            reply: None,
             approval: None,
             steering: Vec::new(),
             acp_launch: None,
@@ -287,6 +315,7 @@ impl InteractiveSessionTerminalResult {
         request_usage: Vec<RequestUsageRecord>,
     ) -> Self {
         Self {
+            reply: None,
             format_version: INTERACTIVE_SESSION_TERMINAL_RESULT_FORMAT_VERSION,
             session_id,
             turn_index,
@@ -302,7 +331,7 @@ impl InteractiveSessionTerminalResult {
 }
 
 impl InteractiveSessionRecord {
-    fn plan_launch<'a>(
+    pub(super) fn plan_launch<'a>(
         &'a self,
         turn: &'a InteractiveSessionTurnRecord,
     ) -> Option<&'a InteractiveLaunchOptions> {
@@ -556,6 +585,7 @@ impl InteractiveSessionRecord {
             ask: None,
             acp: harness.is_acp().then_some(true),
             empty_review: false,
+            suppress_reply: false,
             agent_selection: None,
             opencode_approval: None,
             composer_settings: None,
@@ -727,6 +757,11 @@ impl InteractiveSessionRecord {
     pub(super) fn mark_terminal(&mut self, status: InteractiveSessionStatus) {
         debug_assert!(status.is_terminal());
         let now = OffsetDateTime::now_utc();
+        if status != InteractiveSessionStatus::Completed
+            && !self.turns.iter().any(|t| t.status.is_running())
+        {
+            self.suppress_reply = true;
+        }
         self.status = status;
         self.updated_at = now;
         self.completed_at = Some(now);
@@ -751,17 +786,25 @@ impl InteractiveSessionRecord {
         {
             return false;
         }
-        let Some(turn) = self.turns.iter_mut().find(|turn| {
+        let Some(position) = self.turns.iter().position(|turn| {
             turn.index == terminal_result.turn_index
                 && turn.turn_generation == Some(terminal_result.turn_generation)
                 && turn.status == InteractiveSessionTurnStatus::Running
         }) else {
             return false;
         };
+        let compact = self
+            .plan_launch(&self.turns[position])
+            .is_some_and(|l| l.compact);
+        let turn = &mut self.turns[position];
         if continuation.is_none() {
             turn.interrupt_steering();
         }
         turn.status = InteractiveSessionTurnStatus::Completed;
+        turn.reply.clone_from(&terminal_result.reply);
+        if !compact && matches!(turn.reply, Some(ReplyMarker::Message { .. })) {
+            self.suppress_reply = false;
+        }
         if turn
             .acp_launch
             .as_ref()
@@ -2653,6 +2696,17 @@ mod tests {
     }
 
     #[test]
+    fn copy_reply_marker_is_strict() {
+        for value in [
+            serde_json::json!({"kind":"empty","body":"invalid"}),
+            serde_json::json!({"kind":"message","source":{"type":"agent","path":"invalid"},"boundary":100,"bytes":1,"proposal":false,"digest":vec![0;32]}),
+            serde_json::json!({"kind":"message","source":{"type":"agent"},"boundary":100,"bytes":1,"proposal":false,"digest":[1]}),
+        ] {
+            assert!(serde_json::from_value::<ReplyMarker>(value).is_err());
+        }
+    }
+
+    #[test]
     fn startup_recovery_applies_only_matching_terminal_results() {
         let (_temp, root) = crate::test_support::temp_utf8_dir();
         let completed_at = OffsetDateTime::UNIX_EPOCH + time::Duration::hours(2);
@@ -2715,6 +2769,16 @@ mod tests {
             usage,
             request_usage.clone(),
         );
+        checkpoint.reply = Some(ReplyMarker::Message {
+            boundary: 123,
+            source: ReplySource::Assistant {
+                key: "opaque".into(),
+                revision: 2,
+            },
+            bytes: 12,
+            digest: [4; 32],
+            proposal: false,
+        });
         checkpoint.requested_effort = Some("medium".into());
         checkpoint.effective_effort = Some("high".into());
         save_interactive_session_terminal_result(&root, &checkpoint).unwrap();
@@ -2798,6 +2862,7 @@ mod tests {
             InteractiveSessionTurnStatus::Completed
         );
         assert_eq!(recovered_matching.last_replay().unwrap().prompt, "latest");
+        assert_eq!(recovered_matching.turns[0].reply, checkpoint.reply);
         assert_eq!(recovered_matching.turns[0].usage, usage);
         assert_eq!(
             recovered_matching.turns[0].requested_effort.as_deref(),

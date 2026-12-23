@@ -1514,6 +1514,7 @@ impl TuiApp {
     }
 
     pub(super) fn clear_composer_layout_hits(&mut self) {
+        self.layout.reply_hit = None;
         self.layout.plan_ready_hit = None;
         self.layout.composer_toggle = None;
         self.layout.composer = None;
@@ -2614,6 +2615,23 @@ impl TuiApp {
             spans.push(Span::raw(" ".repeat(pad.into())));
             spans.extend(status.spans);
             gap -= pad + width;
+        } else if let Some((id, reply)) = self.current_reply() {
+            let button = Span::styled(
+                format!("{} Copy", tasks::copy_icon(self.icon_mode)),
+                palette.composer_accent_style(),
+            );
+            let width = button.width() as u16;
+            if gap >= width + 2 {
+                let pad = (gap - width) / 2;
+                self.layout.reply_hit = Some((
+                    id,
+                    reply.request,
+                    Rect::new(area.x + left_width + pad, y, width, 1),
+                ));
+                spans.push(Span::raw(" ".repeat(pad.into())));
+                spans.push(button);
+                gap -= pad + width;
+            }
         }
         if right_width > 0 && gap > 0 {
             spans.push(Span::raw(" ".repeat(gap.into())));

@@ -4076,12 +4076,15 @@ fn failed_prompt_save_stops_late_completion_and_queue() {
         generation,
         CodexSessionEvent::Finished {
             proposal: None,
-            effective_effort: None,
-            turn_index,
-            requested_model: None,
-            usage: StepUsageMetrics::default(),
-            request_usage: Vec::new(),
-            completed_at: OffsetDateTime::now_utc(),
+            terminal: Box::new(InteractiveSessionTerminalResult::successful(
+                codex_session_tab_ref(&app, id).session_id,
+                turn_index,
+                codex_session_tab_ref(&app, id).turn_generation,
+                None,
+                OffsetDateTime::now_utc(),
+                StepUsageMetrics::default(),
+                Vec::new(),
+            )),
         },
         Some(&tx),
     );

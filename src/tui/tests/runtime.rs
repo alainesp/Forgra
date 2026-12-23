@@ -2420,12 +2420,15 @@ fn stale_codex_turn_events_do_not_mutate_restarted_session() {
         stale_generation,
         CodexSessionEvent::Finished {
             proposal: None,
-            effective_effort: None,
-            turn_index: 1,
-            requested_model: None,
-            usage: StepUsageMetrics::default(),
-            request_usage: Vec::new(),
-            completed_at: OffsetDateTime::now_utc(),
+            terminal: Box::new(InteractiveSessionTerminalResult::successful(
+                codex_session_tab_ref(&app, tab_id).session_id,
+                1,
+                codex_session_tab_ref(&app, tab_id).turn_generation,
+                None,
+                OffsetDateTime::now_utc(),
+                StepUsageMetrics::default(),
+                Vec::new(),
+            )),
         },
         None,
     );

@@ -7349,6 +7349,7 @@ mod tests {
         record.turns = [7, 8]
             .into_iter()
             .map(|index| InteractiveSessionTurnRecord {
+                reply: None,
                 approval: None,
                 explanation_usage: Vec::new(),
                 requested_effort: None,

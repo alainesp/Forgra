@@ -916,6 +916,8 @@ fn codex_session_stub(title: &str) -> CodexSessionTab {
         ask_boundary: None,
         saved_ask_turns: 0,
         pending_history: None,
+        reply: None,
+        reply_request: None,
         history_request: None,
         pending_settings: None,
         restoring_history: false,

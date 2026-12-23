@@ -961,6 +961,7 @@ mod tests {
             ask: None,
             acp: None,
             empty_review: false,
+            suppress_reply: false,
             opencode_approval: None,
             composer_settings: None,
             linked_session: None,
@@ -996,6 +997,7 @@ mod tests {
         timestamp: OffsetDateTime,
     ) -> InteractiveSessionTurnRecord {
         InteractiveSessionTurnRecord {
+            reply: None,
             approval: None,
             explanation_usage: Vec::new(),
             requested_effort: None,

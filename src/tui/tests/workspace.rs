@@ -2852,6 +2852,79 @@ fn non_transient_composer_tab_batch_persists_workspace_state() {
 }
 
 #[test]
+fn copy_reply_legacy_compactions_and_stale_publication() {
+    use crate::tui::{ReplyMarker, codex_session_log_paths, reply::ResolvedReply};
+    let (_temp, root) = temp_root();
+    let mut app = test_app(root.clone());
+    app.open_chat_draft(InteractiveHarness::Codex, InteractivePreset::Default, 0);
+    let id = app.active_pane_tab_id().unwrap();
+    let paths = codex_session_log_paths(&root).unwrap();
+    let path = paths.markdown;
+    let mut record = InteractiveSessionRecord::new(
+        InteractiveHarness::Codex,
+        "saved".into(),
+        root.clone(),
+        Some(path.clone()),
+        vec![paths.jsonl],
+        vec![],
+        id,
+    );
+    let mut log = String::new();
+    for generation in 1..=3 {
+        let i = record.push_running_turn(None, None);
+        record.mark_turn_running(Some(i), generation);
+        let mut options = codex_launch_options("ask");
+        options.compact = generation > 1;
+        if let Some(event) = crate::tui::launch_prompt_marker(generation, &options) {
+            log += &encode_transcript_event(&event).unwrap();
+            log += &encode_transcript_event(
+                &TranscriptEvent::tool_output(
+                    Some(crate::codex_semantic::ASSISTANT_MESSAGE.into()),
+                    None,
+                    "saved answer",
+                )
+                .with_item_id(Some("key".into()))
+                .with_status(Some("0".into())),
+            )
+            .unwrap();
+        } else {
+            log +=
+                &encode_transcript_event(&TranscriptEvent::agent("\n\nCompaction unconfirmed\n\n"))
+                    .unwrap();
+        }
+        record.turns.last_mut().unwrap().acp_launch = Some(options);
+        record.mark_terminal(InteractiveSessionStatus::Completed);
+    }
+    fs::write(&path, &log).unwrap();
+    let request = uuid::Uuid::new_v4();
+    let load =
+        |record: &InteractiveSessionRecord| ResolvedReply::load(request, 3, &root, &path, record);
+    let reply = load(&record).unwrap();
+    assert_eq!(&*reply.text, "saved answer");
+    assert_eq!(fs::read_to_string(&path).unwrap(), log);
+    record.suppress_reply = true;
+    assert!(load(&record).is_none());
+    record.suppress_reply = false;
+    record.turns[0].reply = Some(ReplyMarker::Empty {});
+    assert!(load(&record).is_none());
+    record.turns[0].reply = None;
+    let tab = app.codex_session_tab_mut_by_id(id).unwrap();
+    tab.session_id = record.id;
+    tab.is_draft = false;
+    tab.turn_generation = 3;
+    tab.reply_request = Some(uuid::Uuid::new_v4());
+    app.interactive_sessions.push(record);
+    app.publish_reply(id, reply.clone());
+    assert!(app.current_reply().is_none());
+    app.codex_session_tab_mut_by_id(id).unwrap().reply_request = Some(request);
+    app.publish_reply(id, reply);
+    assert!(app.current_reply().is_some());
+    app.interactive_sessions.last_mut().unwrap().turns[2].status =
+        InteractiveSessionTurnStatus::Failed;
+    assert!(app.current_reply().is_none());
+}
+
+#[test]
 fn workspace_restore_chat_loading_and_recovery() {
     let (_temp, root) = temp_root();
     let (mut app, tx, logs) = test_app_with_channels(root.clone());

@@ -1371,6 +1371,41 @@ fn focused_codex_session_stop_button_centers_in_expanded_prompt() {
 }
 
 #[test]
+fn copy_reply_empty_review_before_started_survives_restart() {
+    let (_temp, root) = temp_root();
+    let mut app = test_app(root.clone());
+    clear_startup_tab(&mut app);
+    let mut tab = codex_session_stub("review");
+    let session = tab.session_id;
+    tab.turn_generation = 2;
+    tab.active_turn_generation = Some(2);
+    tab.active_turn_index = Some(2);
+    let id = app.push_tab(MainTabKind::CodexSession(Box::new(tab)));
+    let mut record = InteractiveSessionRecord::new(
+        InteractiveHarness::Codex,
+        "saved".into(),
+        root.clone(),
+        None,
+        vec![],
+        vec![],
+        id,
+    );
+    record.id = session;
+    let index = record.push_running_turn(None, None);
+    record.mark_turn_running(Some(index), 1);
+    record.turns[0].acp_launch = Some(codex_launch_options("first"));
+    record.mark_terminal(InteractiveSessionStatus::Completed);
+    record.push_pending_turn(None, None);
+    record.mark_running(None, vec![]);
+    app.add_interactive_session(record).unwrap();
+    app.handle_codex_session_event(id, CodexSessionEvent::EmptyReview);
+    let saved = load_interactive_sessions(&root).unwrap().pop().unwrap();
+    assert!(saved.suppress_reply && !saved.empty_review);
+    assert_eq!(saved.turns.len(), 1);
+    assert_eq!(saved.status, InteractiveSessionStatus::Completed);
+}
+
+#[test]
 fn codex_session_terminal_event_atomically_updates_only_active_turn_record() {
     let (_temp, root) = temp_root();
     let mut app = test_app(root);
@@ -1394,15 +1429,18 @@ fn codex_session_terminal_event_atomically_updates_only_active_turn_record() {
         turn_generation.saturating_add(1),
         CodexSessionEvent::Finished {
             proposal: None,
-            effective_effort: None,
-            turn_index,
-            requested_model: Some("gpt-5.3-codex".to_owned()),
-            usage: StepUsageMetrics {
-                tokens_read: 9_999,
-                ..StepUsageMetrics::default()
-            },
-            request_usage: Vec::new(),
-            completed_at: OffsetDateTime::now_utc(),
+            terminal: Box::new(InteractiveSessionTerminalResult::successful(
+                codex_session_tab_ref(&app, tab_id).session_id,
+                turn_index,
+                codex_session_tab_ref(&app, tab_id).turn_generation,
+                Some("gpt-5.3-codex".to_owned()),
+                OffsetDateTime::now_utc(),
+                StepUsageMetrics {
+                    tokens_read: 9_999,
+                    ..StepUsageMetrics::default()
+                },
+                Vec::new(),
+            )),
         },
         None,
     );
@@ -1428,16 +1466,19 @@ fn codex_session_terminal_event_atomically_updates_only_active_turn_record() {
         turn_generation,
         CodexSessionEvent::Finished {
             proposal: None,
-            effective_effort: None,
-            turn_index,
-            requested_model: Some("gpt-5.3-codex".to_owned()),
-            usage: StepUsageMetrics {
-                tokens_read: 1_000,
-                tokens_written: 200,
-                ..StepUsageMetrics::default()
-            },
-            request_usage: Vec::new(),
-            completed_at,
+            terminal: Box::new(InteractiveSessionTerminalResult::successful(
+                codex_session_tab_ref(&app, tab_id).session_id,
+                turn_index,
+                codex_session_tab_ref(&app, tab_id).turn_generation,
+                Some("gpt-5.3-codex".to_owned()),
+                completed_at,
+                StepUsageMetrics {
+                    tokens_read: 1_000,
+                    tokens_written: 200,
+                    ..StepUsageMetrics::default()
+                },
+                Vec::new(),
+            )),
         },
         None,
     );

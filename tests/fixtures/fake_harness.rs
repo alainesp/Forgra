@@ -1543,7 +1543,8 @@ fn muse_chat() {
     let review = Path::new("review-test").exists();
     let script = Path::new(".git/muse-fixture");
     let interview = r#"{"sessionId":"chat","turnId":"t","userInputId":"form","viewCursor":"prompt","questions":[{"id":"a","question":"First?","options":[{"label":"alpha"}],"selection":{"mode":"single"}},{"id":"b","question":"Second?","options":[{"label":"left"},{"label":"right"}],"selection":{"mode":"multiple"}}]}"#;
-    if !review && !script.is_dir() {
+    let proposal = Path::new("proposal-test").exists();
+    if !review && !script.is_dir() && !proposal {
         assert_eq!(args, ["serve", "--disable-write", "--disable-shell"]);
     }
     for line in std::io::stdin().lock().lines() {
@@ -1569,10 +1570,22 @@ fn muse_chat() {
                 continue;
             }
         }
+        if proposal {
+            writeln!(
+                OpenOptions::new()
+                    .create(true)
+                    .append(true)
+                    .open("requests.jsonl")
+                    .unwrap(),
+                "{line}"
+            )
+            .unwrap();
+        }
         let result=match method.as_str(){
         "initialize"=>r#"{"serverInfo":{"name":"muse"},"schema":{"version":1,"compatibilityEpoch":2,"fingerprint":"sha256:2d615f67fd3e1a6f809d70d6943e761a0cb8c39b54315ee7be869c13c6dc9529"},"sandboxAvailability":"available","experimentalApi":false,"grantedCapabilities":[],"sessionDurability":"durable"}"#.into(),
         "initialized"=>continue,
         "session/read"=>format!(r#"{{"session":{{"sessionId":"chat","workspaceRoot":{},"status":"notLoaded","createdByClient":{{"name":"forgra"}}}},"lastTurn":{{"turnId":"t","terminal":"completed"}},"viewCursor":"done","pendingRequests":[]}}"#,json_string(env::current_dir().unwrap().to_str().unwrap())),
+        "session/resume" if proposal=>format!(r#"{{"session":{{"sessionId":"chat","workspaceRoot":{},"createdByClient":{{"name":"forgra"}},"providerId":"meta","activeTurnId":null,"status":"idle","approvalMode":{{"mode":"onRequest"}}}},"pendingRequests":[],"viewCursor":"done","lastTurn":{{"turnId":"t","terminal":"completed"}}}}"#,json_string(env::current_dir().unwrap().to_str().unwrap())),
         "session/fork"=>format!(r#"{{"session":{{"sessionId":"child","workspaceRoot":{},"status":"idle","forkedFrom":{{"sessionId":"chat","commandId":"{command}","isRewind":false}}}},"pendingRequests":[],"viewCursor":"child-head"}}"#,json_string(env::current_dir().unwrap().to_str().unwrap())),
         "session/start"=>format!(r#"{{"viewCursor":"head","session":{{"sessionId":"chat","status":"idle","activeTurnId":null,"providerId":"meta","workspaceRoot":"{}","approvalMode":{{"mode":"onRequest"}}}}}}"#,json_string_field(&line,"workspaceRoot").unwrap()),
         "session/setApprovalMode"=>format!(r#"{{"commandId":"{command}","status":"accepted","applyOutcome":"completed","effectiveMode":{{"mode":"{}","source":"approvalReconfigure","lastCommandId":"{command}"}}}}"#,json_string_field(&line,"mode").unwrap()),
@@ -1598,6 +1611,14 @@ fn muse_chat() {
                     assert_eq!(args,["serve"]);assert!(line.contains("Second finding"));
                 }else{assert_eq!(args,["serve","--disable-write"]);}
                 "First finding. Second finding"
+            }else if proposal{
+                if line.contains("Implement the following plan"){
+                    assert_eq!(args,["serve"]);
+                    "Implemented"
+                }else{
+                    assert_eq!(args,["serve","--disable-write","--disable-shell"]);
+                    if line.contains("probe-plan-question"){"Ordinary reply"}else{"<proposed_plan>Ship it</proposed_plan>"}
+                }
             }else{
                 assert!(line.contains("Original reply") && line.contains("probe-plan"));
                 "<proposed_plan>Implement this proposal.</proposed_plan>"

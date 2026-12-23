@@ -443,6 +443,7 @@ fn dashboard_interactive_codex_session_turns_show_totals_details_and_pending() {
     record.updated_at = base + time::Duration::seconds(100);
     record.turns = vec![
         InteractiveSessionTurnRecord {
+            reply: None,
             approval: None,
             explanation_usage: Vec::new(),
             requested_effort: None,
@@ -465,6 +466,7 @@ fn dashboard_interactive_codex_session_turns_show_totals_details_and_pending() {
             request_usage: Vec::new(),
         },
         InteractiveSessionTurnRecord {
+            reply: None,
             approval: None,
             explanation_usage: Vec::new(),
             requested_effort: None,
@@ -487,6 +489,7 @@ fn dashboard_interactive_codex_session_turns_show_totals_details_and_pending() {
             request_usage: Vec::new(),
         },
         InteractiveSessionTurnRecord {
+            reply: None,
             approval: None,
             explanation_usage: Vec::new(),
             requested_effort: None,
@@ -597,6 +600,7 @@ fn dashboard_interactive_turns_truncate_to_first_ellipsis_and_latest() {
     record.updated_at = base;
     record.turns = (1..=10)
         .map(|index| InteractiveSessionTurnRecord {
+            reply: None,
             approval: None,
             explanation_usage: Vec::new(),
             requested_effort: None,

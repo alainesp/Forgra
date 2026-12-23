@@ -2,6 +2,27 @@ use super::*;
 use crate::tui::ask_chat::{ask_execution, ask_turn_paths};
 
 #[test]
+fn copy_reply_ask_original_worker() {
+    let (_temp, root) = temp_root();
+    let text = "  **Answer**\n";
+    let (id, dir) = write_completed_ask_task(&root, "ask", "Original", text);
+    fs::write(dir.join("01-ask/output.md"), text).unwrap();
+    let mut app = test_app(root);
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    app.runtime_tx = Some(tx);
+    app.continue_ask(id);
+    loop {
+        let message = rx.blocking_recv().unwrap();
+        let ready = matches!(message, TuiMessage::ChatHistory(..));
+        app.handle_tui_message(message);
+        if ready {
+            break;
+        }
+    }
+    assert_eq!(&*app.current_reply().unwrap().1.text, text);
+}
+
+#[test]
 fn indexed_transcript_ask_partial_replies_reach_earlier_sections_and_failed_tail() {
     let (_temp, root) = temp_root();
     let (id, _) = write_completed_ask_task(&root, "ask", "Original", "Answer");
@@ -1936,6 +1957,16 @@ async fn clarification_and_final_answer_survive_restart_for_both_providers() {
         }
         assert!(app.error_message.is_none(), "{:?}", app.error_message);
         let log = fs::read_to_string(root.join("requests.jsonl")).unwrap();
+        while app.current_reply().is_none() {
+            app.handle_tui_message_with_sender(receive_tui_message(&mut rx).await, &tx);
+        }
+        // The shim appends the steering response to the same ACP message.
+        let expected = if provider == HarnessKind::Codex {
+            "Final answer"
+        } else {
+            "Final answerACP reply"
+        };
+        assert_eq!(&*app.current_reply().unwrap().1.text, expected);
         let mut sent = log.lines().filter(|line| line.contains("clarification"));
         assert!(sent.next().unwrap().contains("First result"));
         assert!(sent.next().is_none());
@@ -1978,5 +2009,22 @@ async fn clarification_and_final_answer_survive_restart_for_both_providers() {
                 options.prompt
             );
         }
+        let turn = record.turns.last().unwrap();
+        let path = ask_turn_paths(&key.dir(&root), turn.index).markdown;
+        let load = |record| {
+            crate::tui::reply::ResolvedReply::load(
+                uuid::Uuid::new_v4(),
+                turn.turn_generation.unwrap(),
+                &root,
+                &path,
+                record,
+            )
+        };
+        assert_eq!(&*load(&record).unwrap().text, expected);
+        let mut failed = record.clone();
+        failed.turns.last_mut().unwrap().status = InteractiveSessionTurnStatus::Failed;
+        assert!(load(&failed).is_none());
+        fs::rename(&path, path.with_extension("partial")).unwrap();
+        assert!(load(&record).is_none());
     }
 }

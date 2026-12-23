@@ -8,7 +8,7 @@ pub(in crate::tui::tasks) fn artifacts_folder_icon(mode: IconMode) -> &'static s
     }
 }
 
-pub(in crate::tui::tasks) fn copy_icon(mode: IconMode) -> &'static str {
+pub(in crate::tui) fn copy_icon(mode: IconMode) -> &'static str {
     match mode {
         IconMode::Ascii => "c",
         IconMode::Unicode => "⧉",

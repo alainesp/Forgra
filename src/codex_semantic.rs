@@ -527,6 +527,7 @@ pub(crate) fn async_message(item: &Value) -> bool {
 #[derive(Default)]
 pub(crate) struct AssistantMessages {
     items: std::collections::HashMap<AssistantKey, AssistantItem>,
+    order: Vec<AssistantKey>,
     anonymous: usize,
     last: Option<AssistantKey>,
 }
@@ -556,12 +557,36 @@ struct AssistantItem {
     bytes: usize,
     revision: usize,
     notification: bool,
+    commentary: bool,
     question: bool,
     completed: bool,
     fragmented: bool,
 }
 
 impl AssistantMessages {
+    pub(crate) fn final_reply(&self) -> Option<(String, usize, usize, [u8; 32])> {
+        let item = self
+            .order
+            .iter()
+            .rev()
+            .map(|k| &self.items[k])
+            .find(|i| !i.notification && !i.question && !i.commentary)?;
+        (item.bytes > 0).then(|| {
+            (
+                item.key.clone(),
+                item.revision,
+                item.bytes,
+                item.digest.clone().finalize().into(),
+            )
+        })
+    }
+
+    fn register(&mut self, key: &AssistantKey) {
+        if !self.items.contains_key(key) {
+            self.order.push(key.clone());
+        }
+    }
+
     pub(crate) fn current_key(&self, item: &Value) -> AssistantKey {
         codex_item_id(item).map_or(AssistantKey::Anonymous(self.anonymous), AssistantKey::Named)
     }
@@ -574,6 +599,7 @@ impl AssistantMessages {
         match method {
             "item/agentMessage/delta" => {
                 let key = self.current_key(params);
+                self.register(&key);
                 let state = self.items.entry(key.clone()).or_default();
                 if !state.completed
                     && !state.question
@@ -602,12 +628,44 @@ impl AssistantMessages {
                 // Replay anonymous assistant items in provider order, independently
                 // of named items and non-assistant records.
                 let mut ordinal = 0;
-                return params["turn"]["items"]
-                    .as_array()
-                    .into_iter()
-                    .flatten()
-                    .filter_map(|item| self.item(item, false, &mut ordinal))
-                    .collect();
+                let streamed = self.order.len();
+                let mut summary = Vec::new();
+                let mut seen = std::collections::HashSet::new();
+                let mut events = Vec::new();
+                for item in params["turn"]["items"].as_array().into_iter().flatten() {
+                    if !matches!(
+                        codex_item_type(item),
+                        Some("agentMessage" | "agent_message")
+                    ) {
+                        continue;
+                    }
+                    let key = codex_item_id(item)
+                        .map_or(AssistantKey::Anonymous(ordinal), AssistantKey::Named);
+                    if seen.insert(key.clone()) {
+                        summary.push((self.items.contains_key(&key), key));
+                    }
+                    events.extend(self.item(item, false, &mut ordinal));
+                }
+                // Reorder only the streamed slots present in the summary.
+                // Insert summary-only items before their next streamed anchor
+                // so they cannot displace a later, omitted completion.
+                let mut summary = summary.into_iter();
+                let mut order = Vec::with_capacity(self.order.len());
+                for key in self.order.drain(..streamed) {
+                    if !seen.contains(&key) {
+                        order.push(key);
+                        continue;
+                    }
+                    for (anchor, item) in summary.by_ref() {
+                        order.push(item);
+                        if anchor {
+                            break;
+                        }
+                    }
+                }
+                order.extend(summary.map(|(_, key)| key));
+                self.order = order;
+                return events;
             }
             "item/plan/delta" | "warning" | "guardianWarning" | "configWarning"
             | "deprecationNotice" | "error" => self.last = None,
@@ -630,7 +688,11 @@ impl AssistantMessages {
             return None;
         }
         let key = AssistantKey::next(item, ordinal);
+        self.register(&key);
         let state = self.items.entry(key.clone()).or_default();
+        if let Some(phase) = item["phase"].as_str() {
+            state.commentary = matches!(phase, "commentary" | "progress");
+        }
         let was_notification = state.notification;
         state.notification |= async_message(item);
         state.question |= codex_async_questions(item).is_some();
@@ -785,6 +847,46 @@ mod tests {
     use super::*;
     use crate::artifacts::{TranscriptEvent, decode_transcript_events, encode_transcript_event};
     use serde_json::json;
+
+    #[test]
+    fn copy_reply_summary_insertions_preserve_omitted_final_item() {
+        let mut messages = AssistantMessages::default();
+        let item = |id: &str| json!({"type":"agentMessage","id":id,"text":id});
+        messages.observe("item/completed", &json!({"item":item("first")}));
+        let last = messages.observe("item/completed", &json!({"item":item("last")}));
+        messages.observe(
+            "turn/completed",
+            &json!({"turn":{"items":[item("intro"), item("first")]}}),
+        );
+        assert_eq!(
+            messages.final_reply().unwrap().0,
+            last[0].item_id().unwrap()
+        );
+    }
+
+    #[test]
+    fn copy_reply_codex_message_order_and_late_classification() {
+        let mut messages = AssistantMessages::default();
+        for id in ["old", "new", "progress"] {
+            messages.observe(
+                "item/completed",
+                &json!({"item":{"type":"agentMessage","id":id,"text":"same"}}),
+            );
+        }
+        let events = messages.observe(
+            "turn/completed",
+            &json!({"turn":{"items":[
+                {"type":"agentMessage","id":"new","text":"  corrected\r\n"},
+                {"type":"agentMessage","id":"progress","phase":"commentary","text":"other"},
+                {"type":"agentMessage","delivery":"async","text":"notice"}
+            ]}}),
+        );
+        let (key, rev, len, digest) = messages.final_reply().unwrap();
+        assert_eq!(events[0].item_id(), Some(key.as_str()));
+        assert_eq!(rev, 1);
+        assert_eq!(len, events[0].body().len());
+        assert_eq!(&digest[..], &Sha256::digest(events[0].body())[..]);
+    }
 
     #[test]
     fn codex_message_reconciles_each_item_in_one_provider_turn() {

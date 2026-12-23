@@ -241,6 +241,7 @@ pub(super) async fn run(
     let event = crate::artifacts::TranscriptEvent::agent(crate::log_redaction::redact_secrets(
         &outcome.text,
     ));
+    let reply = ReplyCandidate::new(ReplySource::Agent {}, event.body());
     host.writer.write_semantic_event(&event)?;
     host.writer.flush()?;
     push_persisted_event(
@@ -258,5 +259,6 @@ pub(super) async fn run(
         outcome.usage,
         outcome.records,
         proposal,
+        Some(reply),
     )
 }

@@ -359,6 +359,7 @@ pub(super) async fn run_acp_chat(
         outcome.usage,
         outcome.request_usage,
         proposing.then(|| proposed_plan(&outcome.text)).flatten(),
+        Some(ReplyCandidate::agent(&outcome.text)),
     )
 }
 
@@ -613,6 +614,7 @@ impl TuiApp {
             return None;
         }
         let path = tab.markdown_log_path.clone();
+        let generation = tab.turn_generation;
         let session = tab.session_id;
         let base = tab.state_dir.clone();
         let ask_boundary = tab.ask_boundary;
@@ -631,6 +633,9 @@ impl TuiApp {
         self.codex_session_tab_mut_by_id(id)
             .unwrap()
             .history_request = Some((request, version));
+        if initial {
+            self.codex_session_tab_mut_by_id(id)?.reply_request = Some(request);
+        }
         Some(move || {
             let mut recovered = None;
             let mut load = || {
@@ -650,7 +655,9 @@ impl TuiApp {
                     recovered = Some(saved.clone());
                     record = saved;
                 }
-                record.turns.truncate(turns);
+                if !initial {
+                    record.turns.truncate(turns);
+                }
                 let history = crate::tui::ask_chat::bounded_ask_history(
                     &base,
                     &record,
@@ -672,6 +679,11 @@ impl TuiApp {
                 request,
                 id,
                 Box::new(crate::tui::messages::ChatHistoryResult {
+                    reply: (initial && result.is_ok())
+                        .then(|| {
+                            reply::ResolvedReply::load(request, generation, &base, &path, &record)
+                        })
+                        .flatten(),
                     history: result,
                     recovered,
                 }),
@@ -1039,7 +1051,7 @@ impl TuiApp {
     }
 }
 
-pub(super) fn proposed_plan(text: &str) -> Option<String> {
+pub(in crate::tui) fn proposed_plan(text: &str) -> Option<String> {
     let (before, rest) = text.split_once("<proposed_plan>")?;
     let (plan, after) = rest.split_once("</proposed_plan>")?;
     let plan = plan.trim();

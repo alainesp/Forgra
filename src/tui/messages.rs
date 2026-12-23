@@ -2,6 +2,7 @@ use super::app::PendingFinish;
 use super::*;
 
 pub(super) struct ChatHistoryResult {
+    pub reply: Option<reply::ResolvedReply>,
     pub history: Result<(u64, tasks::SemanticTranscriptSource), String>,
     pub recovered: Option<InteractiveSessionRecord>,
 }
@@ -26,6 +27,7 @@ pub(super) enum TuiMessage {
         TaskKey,
         Box<Result<tasks::SemanticTranscriptSource, String>>,
     ),
+    ChatReply(u64, Box<reply::ResolvedReply>),
     ChatHistory(Uuid, u64, Box<ChatHistoryResult>),
     TranscriptLoaded(
         Uuid,
@@ -272,6 +274,7 @@ impl TuiMessage {
             | Self::Explanation(..)
             | Self::ArtifactEntries(..)
             | Self::StepHistory(..)
+            | Self::ChatReply(..)
             | Self::ChatHistory(..)
             | Self::TranscriptLoaded(..)
             | Self::TranscriptCopy(..)
@@ -487,6 +490,7 @@ impl TuiApp {
                     }
                 }
             }
+            TuiMessage::ChatReply(id, reply) => self.publish_reply(id, *reply),
             TuiMessage::ChatHistory(request, tab, result) => {
                 if let Some(mut recovered) = result.recovered
                     && let Some(chat) = self.codex_session_tab_mut_by_id(tab)
@@ -506,7 +510,14 @@ impl TuiApp {
                     }
                     self.sync_chat_composer();
                 }
-                self.publish_chat_history(request, tab, result.history)
+                let valid = result.history.is_ok()
+                    && self
+                        .codex_session_tab_mut_by_id(tab)
+                        .is_some_and(|t| t.history_request.is_some_and(|(r, _)| r == request));
+                self.publish_chat_history(request, tab, result.history);
+                if valid && let Some(reply) = result.reply {
+                    self.publish_reply(tab, reply);
+                }
             }
             TuiMessage::TranscriptLoaded(request, tab, path, result) => {
                 self.publish_transcript(request, tab, path, *result)

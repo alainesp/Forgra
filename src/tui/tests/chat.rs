@@ -2929,12 +2929,15 @@ fn codex_terminal_metadata_save_failure_blocks_queued_turn_and_preserves_recover
         turn_generation,
         CodexSessionEvent::Finished {
             proposal: None,
-            effective_effort: None,
-            turn_index,
-            requested_model: Some("gpt-5.3-codex".to_owned()),
-            usage,
-            request_usage: Vec::new(),
-            completed_at,
+            terminal: Box::new(InteractiveSessionTerminalResult::successful(
+                codex_session_tab_ref(&app, tab_id).session_id,
+                turn_index,
+                codex_session_tab_ref(&app, tab_id).turn_generation,
+                Some("gpt-5.3-codex".to_owned()),
+                completed_at,
+                usage,
+                Vec::new(),
+            )),
         },
         Some(&app_tx),
     );
@@ -3222,6 +3225,13 @@ async fn muse_reopens_completed_chat_and_fork_after_restart() {
         app.handle_tui_message_with_sender(receive_tui_message(&mut rx).await, &tx);
     }
     let parent = app.focused_chat().unwrap().session_id;
+    while app.current_reply().is_none() {
+        app.handle_tui_message_with_sender(receive_tui_message(&mut rx).await, &tx);
+    }
+    assert_eq!(
+        &*app.current_reply().unwrap().1.text,
+        "Implement this proposal."
+    );
     app.fork_chat(&tx).unwrap();
     app.drain_opencode_fork().await.unwrap();
     drop(app);
@@ -3234,12 +3244,26 @@ async fn muse_reopens_completed_chat_and_fork_after_restart() {
         .find(|r| r.linked_session == Some(parent))
         .unwrap();
     assert!(fork.turns.is_empty());
+    app.runtime_tx = Some(tx.clone());
     for (id, thread) in [(parent, "chat"), (fork.id, "child")] {
         app.open_interactive_session_card(id);
         let chat = app.focused_chat().unwrap();
         assert_eq!(chat.session_id, id);
         assert_eq!(chat.thread_id.as_deref(), Some(thread));
         assert!(!chat.transcript_only);
+        loop {
+            let message = receive_tui_message(&mut rx).await;
+            let loaded = matches!(message, TuiMessage::ChatHistory(..));
+            app.handle_tui_message_with_sender(message, &tx);
+            if loaded {
+                break;
+            }
+        }
+        assert_eq!(
+            app.current_reply().map(|(_, r)| r.text.as_ref()),
+            (id == parent).then_some("Implement this proposal.")
+        );
+        assert!(!app.plan_ready());
     }
     let path = interactive_session_metadata_path(&root, parent).with_file_name("muse.json");
     crate::muse::Recovery::retry(&path).unwrap();

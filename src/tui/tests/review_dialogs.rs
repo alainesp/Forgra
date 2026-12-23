@@ -3440,12 +3440,15 @@ fn review_once_then_fix_in_same_chat() {
             id,
             CodexSessionEvent::Finished {
                 proposal: None,
-                effective_effort: None,
-                turn_index: index,
-                requested_model: None,
-                usage: StepUsageMetrics::default(),
-                request_usage: vec![],
-                completed_at: OffsetDateTime::now_utc(),
+                terminal: Box::new(InteractiveSessionTerminalResult::successful(
+                    codex_session_tab_ref(&app, id).session_id,
+                    index,
+                    codex_session_tab_ref(&app, id).turn_generation,
+                    None,
+                    OffsetDateTime::now_utc(),
+                    StepUsageMetrics::default(),
+                    vec![],
+                )),
             },
         );
         assert_eq!(app.composer.interactive_preset, InteractivePreset::Default);

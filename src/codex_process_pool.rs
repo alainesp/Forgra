@@ -1460,6 +1460,7 @@ fn main() {
                 }
                 "turn/steer" if line.contains("complete-and-close")=>{
                     stdout.write_all(b"{\"method\":\"turn/completed\",\"params\":{\"turn\":{\"id\":\"reply\",\"status\":\"completed\"}}}\n").unwrap();
+                    stdout.write_all(b"{\"method\":\"item/completed\",\"params\":{\"item\":{\"type\":\"agentMessage\",\"text\":\"Late reply\"}}}\n").unwrap();
                     stdout.flush().unwrap();
                     return;
                 }
@@ -1523,7 +1524,8 @@ fn main() {
                         stdout.write_all(b"{\"method\":\"session/update\",\"params\":{\"sessionId\":\"saved\",\"update\":{\"sessionUpdate\":\"agent_message_chunk\",\"content\":{\"type\":\"text\",\"text\":\"Which option?\"}}}}\n").unwrap();
                         stdout.write_all(b"{\"method\":\"session/update\",\"params\":{\"sessionId\":\"saved\",\"update\":{\"sessionUpdate\":\"agent_message_chunk\",\"promptId\":99999,\"content\":{\"type\":\"text\",\"text\":\"<proposed_plan>old</proposed_plan>\"}}}}\n").unwrap();
                     } else {
-                        stdout.write_all(b"{\"method\":\"session/update\",\"params\":{\"sessionId\":\"saved\",\"update\":{\"sessionUpdate\":\"agent_message_chunk\",\"content\":{\"type\":\"text\",\"text\":\"<proposed_\"}}}}\n").unwrap();
+                        stdout.write_all(b"{\"method\":\"session/update\",\"params\":{\"sessionId\":\"saved\",\"update\":{\"sessionUpdate\":\"agent_message_chunk\",\"messageId\":\"progress\",\"content\":{\"type\":\"text\",\"text\":\"Preparing\"}}}}\n").unwrap();
+                        stdout.write_all(b"{\"method\":\"session/update\",\"params\":{\"sessionId\":\"saved\",\"update\":{\"sessionUpdate\":\"agent_message_chunk\",\"messageId\":\"proposal\",\"content\":{\"type\":\"text\",\"text\":\"<proposed_\"}}}}\n").unwrap();
                         stdout.write_all(b"{\"method\":\"session/update\",\"params\":{\"sessionId\":\"saved\",\"update\":{\"sessionUpdate\":\"agent_message_chunk\",\"content\":{\"type\":\"text\",\"text\":\"plan>Ship it</proposed_plan>\"}}}}\n").unwrap();
                     }
                     "{\"stopReason\":\"end_turn\"}"
@@ -1557,7 +1559,7 @@ fn main() {
                             stdout.write_all(b"{\"method\":\"item/agentMessage/delta\",\"params\":{\"delta\":\"Which option?\"}}\n").unwrap();
                         } else {
                             stdout.write_all(b"{\"method\":\"item/plan/delta\",\"params\":{\"delta\":\"Ship \"}}\n").unwrap();
-                            stdout.write_all(b"{\"method\":\"item/plan/delta\",\"params\":{\"delta\":\"it\"}}\n").unwrap();
+                            stdout.write_all(b"{\"method\":\"item/plan/delta\",\"params\":{\"delta\":\"draft\"}}\n").unwrap();
                             stdout.write_all(b"{\"method\":\"item/completed\",\"params\":{\"item\":{\"type\":\"plan\",\"text\":\"Ship it\"}}}\n").unwrap();
                         }
                         stdout.write_all(b"{\"method\":\"turn/completed\",\"params\":{\"turn\":{\"id\":\"reply\",\"status\":\"completed\"}}}\n").unwrap();

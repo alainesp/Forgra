@@ -903,6 +903,31 @@ impl TuiApp {
                 && !self.non_footer_transient_overlay_open()
                 && self.harness_limits_overlay.is_none()
             {
+                if !self.plan_visible()
+                    && let Some((id, request, rect)) = self.layout.reply_hit
+                    && point_in_rect(mouse.column, mouse.row, rect)
+                {
+                    if let Some((active, reply)) = self.current_reply()
+                        && active == id
+                        && reply.request == request
+                    {
+                        let text = reply.text.clone();
+                        let plan = reply.proposal;
+                        self.pending_transcript_copy = None;
+                        match set_clipboard_text(&text) {
+                            Ok(()) => {
+                                self.clear_error_message();
+                                self.status_message =
+                                    Some(if plan { "Copied plan" } else { "Copied reply" }.into());
+                            }
+                            Err(error) => {
+                                self.error_message =
+                                    Some(format!("clipboard unavailable: {error:#}"))
+                            }
+                        }
+                    }
+                    return Ok(false);
+                }
                 let hit = self
                     .layout
                     .progress_hits

@@ -197,7 +197,7 @@ pub(in crate::tui) fn read_transcript_aware_tail(
     ))
 }
 
-const COPY_LIMIT: usize = 16 * 1024 * 1024;
+pub(in crate::tui) const COPY_LIMIT: usize = 16 * 1024 * 1024;
 
 const CHUNK_BYTES: usize = 64 * 1024;
 const CACHE_BYTES: usize = 16 * 1024 * 1024;
@@ -598,6 +598,262 @@ pub(in crate::tui) fn streamed_message(event: &TranscriptEvent) -> bool {
         || crate::codex_semantic::assistant_marker(event)
         || matches!(event, TranscriptEvent::ToolOutput { method: Some(method), .. }
             if method == codex_session::PLAN_STREAM)
+}
+
+// Read physical v3 bodies, before folding, revision projection or pagination.
+pub(in crate::tui) fn read_reply(
+    path: &Utf8Path,
+    generation: u64,
+    harness: InteractiveHarness,
+    plan_mode: bool,
+    marker: Option<&ReplyMarker>,
+    legacy_launch: Option<&InteractiveLaunchOptions>,
+) -> anyhow::Result<(bool, String)> {
+    use anyhow::ensure;
+    use sha2::{Digest, Sha256};
+    let mut file = fs::File::open(path)?;
+    let len = file.metadata()?.len();
+    let end = match marker {
+        Some(ReplyMarker::Empty {}) => anyhow::bail!("No response"),
+        Some(ReplyMarker::Message {
+            boundary, bytes, ..
+        }) => {
+            ensure!(
+                *boundary <= len && (1..=COPY_LIMIT).contains(bytes),
+                "Invalid reply bounds"
+            );
+            *boundary
+        }
+        None => len,
+    };
+    let mut index = TranscriptIndex::default();
+    index.extend(&file, path, 0..end)?;
+    let events = &index.events;
+    let mut start = 0;
+    if events
+        .first()
+        .is_some_and(|e| transcript::is_fork_boundary(e, "forgra/fork"))
+    {
+        start = events
+            .iter()
+            .position(|e| transcript::is_fork_boundary(e, "forgra/fork-end"))
+            .context("Incomplete fork")?
+            + 1;
+    }
+    let key = format!("codex-turn:{generation}");
+    let mut prompts = events
+        .iter()
+        .enumerate()
+        .skip(start)
+        .filter(|(_, e)| transcript::native_prompt_text(e).is_some())
+        .rev();
+    let (prompt, event) = prompts.next().context("Missing reply prompt")?;
+    ensure!(
+        index.gaps.range(prompt..).next().is_none() && !index.bodies[prompt].is_empty(),
+        "Incomplete prompt"
+    );
+    if event.item_id().is_none() && marker.is_none() {
+        // Before generation keys, only a single independently identifiable
+        // request can establish a safe boundary. Never copy the prompt itself.
+        let launch = legacy_launch.context("Uncertain legacy request")?;
+        ensure!(
+            prompts.next().is_none() && index.body_len(prompt) <= COPY_LIMIT,
+            "Ambiguous prompt"
+        );
+        let expected = codex_session::launch_prompt_marker(generation, launch)
+            .context("Missing launch prompt")?;
+        ensure!(
+            index.body_len(prompt) == expected.body().len(),
+            "Unexpected prompt size"
+        );
+        file.seek(SeekFrom::Start(index.bodies[prompt].start))?;
+        let mut saved = vec![0; index.body_len(prompt)];
+        file.read_exact(&mut saved)?;
+        ensure!(saved == expected.body().as_bytes(), "Unexpected prompt");
+    } else {
+        ensure!(
+            event.item_id() == Some(&key) && !prompts.any(|(_, e)| e.item_id() == Some(&key)),
+            "Uncertain prompt boundary"
+        );
+    }
+    let last = index.bodies.last().context("No transcript")?.end;
+    ensure!(
+        end > 0 && end.checked_sub(last).is_some_and(|n| n <= 1),
+        "Incomplete transcript"
+    );
+    file.seek(SeekFrom::Start(end - 1))?;
+    let mut newline = [0];
+    file.read_exact(&mut newline)?;
+    ensure!(newline == [b'\n'], "Torn transcript");
+    let candidates = || (prompt + 1..events.len()).rev();
+    let native = |e: &TranscriptEvent| matches!(e, TranscriptEvent::ToolOutput { method: Some(m), .. } if m == codex_session::PLAN_STREAM);
+    let mut selected = Vec::new();
+    let mut size = 0usize;
+    let mut include = |selected: &mut Vec<usize>, i: usize| -> anyhow::Result<()> {
+        let body = &index.bodies[i];
+        size = size
+            .checked_add(usize::try_from(body.end - body.start)?)
+            .context("Reply overflow")?;
+        ensure!(size <= COPY_LIMIT && !body.is_empty(), "Invalid reply size");
+        selected.push(i);
+        Ok(())
+    };
+    let mut proposal = matches!(marker, Some(ReplyMarker::Message { proposal: true, .. }));
+    ensure!(!proposal || plan_mode, "Unexpected proposal");
+    if harness == InteractiveHarness::Codex {
+        let source = match marker {
+            Some(ReplyMarker::Message { source, .. }) => source.clone(),
+            _ => {
+                let plan = plan_mode
+                    .then(|| candidates().find(|&i| native(&events[i])))
+                    .flatten();
+                let i = plan
+                    .or_else(|| {
+                        candidates().find(|&i| {
+                            crate::codex_semantic::assistant_marker(&events[i])
+                                && index.owners[i] != usize::MAX
+                                && !matches!(
+                                    events[i],
+                                    TranscriptEvent::ToolOutput { name: Some(_), .. }
+                                )
+                        })
+                    })
+                    .context("No final message")?;
+                let id = events[i].item_id().context("Missing identity")?.to_owned();
+                let revision = events[i].status().context("Missing revision")?.parse()?;
+                proposal = plan.is_some();
+                if proposal {
+                    ReplySource::Plan { turn: id, revision }
+                } else {
+                    ReplySource::Assistant { key: id, revision }
+                }
+            }
+        };
+        let (id, revision) = match source {
+            ReplySource::Plan { turn, revision } if proposal => (turn, revision),
+            ReplySource::Assistant { key, revision } if !proposal => (key, revision),
+            _ => anyhow::bail!("Inconsistent source"),
+        };
+        ensure!(!id.is_empty(), "Missing identity");
+        let mut latest = revision;
+        for i in candidates() {
+            let e = &events[i];
+            if !(if proposal {
+                native(e)
+            } else {
+                crate::codex_semantic::assistant_marker(e)
+            }) {
+                continue;
+            }
+            if e.item_id() != Some(&id) {
+                ensure!(!proposal || !selected.is_empty(), "Conflicting plan");
+                continue;
+            }
+            let rev = e.status().context("Missing revision")?.parse::<usize>()?;
+            ensure!(rev <= latest, "Out-of-order revision");
+            latest = rev;
+            if rev == revision {
+                ensure!(
+                    !matches!(e, TranscriptEvent::ToolOutput { name: Some(_), .. }),
+                    "Excluded message"
+                );
+                include(&mut selected, i)?;
+            } else {
+                ensure!(!selected.is_empty(), "Conflicting revision");
+            }
+        }
+    } else {
+        let target = match marker {
+            Some(ReplyMarker::Message {
+                source: ReplySource::Agent {},
+                bytes,
+                ..
+            }) => Some(*bytes),
+            None => None,
+            _ => anyhow::bail!("Inconsistent agent source"),
+        };
+        let mut remaining = target;
+        for i in candidates() {
+            if !matches!(events[i], TranscriptEvent::Agent { .. }) {
+                continue;
+            }
+            if remaining == Some(0) {
+                break;
+            }
+            ensure!(
+                target.is_some() || selected.is_empty(),
+                "Ambiguous legacy agent messages"
+            );
+            include(&mut selected, i)?;
+            if let Some(n) = &mut remaining {
+                *n = n
+                    .checked_sub(usize::try_from(
+                        index.bodies[i].end - index.bodies[i].start,
+                    )?)
+                    .context("Partial agent event")?;
+                if harness == InteractiveHarness::Muse {
+                    break;
+                }
+            }
+        }
+    }
+    ensure!(size > 0, "Empty response");
+    // A legacy interview may span several provider turns under one prompt.
+    // Never copy an earlier answer or just the fragments after an exchange.
+    if marker.is_none() {
+        let first = *selected.last().context("Missing reply")?;
+        ensure!(
+            !events[first..].iter().any(|event| match event {
+                TranscriptEvent::ToolCall { method, .. } =>
+                    method == crate::user_questions::EXCHANGE,
+                TranscriptEvent::ToolOutput {
+                    method: Some(method),
+                    ..
+                } => matches!(
+                    method.as_str(),
+                    CODEX_SESSION_ANSWER_METHOD
+                        | crate::artifacts::TRANSCRIPT_HARNESS_ANSWER_METHOD
+                ),
+                _ => false,
+            }),
+            "Reply predates the final question"
+        );
+    }
+    if let Some(ReplyMarker::Message { bytes, .. }) = marker {
+        ensure!(size == *bytes, "Incomplete reply");
+    }
+    let mut buf = vec![0; size];
+    let mut remaining = buf.as_mut_slice();
+    for i in selected.into_iter().rev() {
+        let body = &index.bodies[i];
+        file.seek(SeekFrom::Start(body.start))?;
+        let (chunk, rest) = remaining.split_at_mut(usize::try_from(body.end - body.start)?);
+        file.read_exact(chunk)?;
+        std::str::from_utf8(chunk)?;
+        remaining = rest;
+    }
+    if let Some(ReplyMarker::Message { digest, .. }) = marker {
+        ensure!(Sha256::digest(&buf)[..] == digest[..], "Reply changed");
+    }
+    let text = String::from_utf8(buf)?;
+    ensure!(!text.trim().is_empty(), "Blank reply");
+    if harness == InteractiveHarness::Codex {
+        return Ok((
+            proposal,
+            if proposal {
+                text.trim().to_owned()
+            } else {
+                text
+            },
+        ));
+    }
+    if proposal || (marker.is_none() && plan_mode) {
+        if let Some(plan) = codex_session::proposed_plan(&text) {
+            return Ok((true, plan));
+        }
+        ensure!(!proposal, "Missing proposal");
+    }
+    Ok((false, text))
 }
 
 impl TranscriptIndex {
@@ -1792,6 +2048,149 @@ mod tests {
             body,
         ))
         .unwrap()
+    }
+
+    #[test]
+    fn copy_reply_physical_ranges_and_integrity() {
+        let (_temp, root) = temp_utf8_dir();
+        let path = root.join("reply.md");
+        let encode = |event| encode_transcript_event(&event).unwrap();
+        let prompt = encode(codex_session_prompt_marker_event(7, "ask").unwrap());
+        let text = "  **Hello**\r\n~~~\n<!-- forgra:transcript-v3 -->\n~~~  \n";
+        let mut log = prompt.clone() + &encode(TranscriptEvent::agent("previous"));
+        log += &encode(TranscriptEvent::agent(&text[..5]));
+        log += &notice(&"ignored".repeat(50000));
+        log += &encode(TranscriptEvent::agent(&text[5..]));
+        let boundary = log.len() as u64;
+        use sha2::{Digest, Sha256};
+        let marker = ReplyMarker::Message {
+            boundary,
+            source: ReplySource::Agent {},
+            proposal: false,
+            bytes: text.len(),
+            digest: Sha256::digest(text).into(),
+        };
+        let read = |h, m| read_reply(&path, 7, h, false, m, None);
+        fs::write(&path, &log).unwrap();
+        assert!(read(InteractiveHarness::OpenCode, None).is_err());
+        fs::write(&path, log.clone() + &prompt).unwrap();
+        for h in [
+            InteractiveHarness::Antigravity,
+            InteractiveHarness::OpenCode,
+        ] {
+            assert_eq!(read(h, Some(&marker)).unwrap(), (false, text.to_owned()));
+        }
+        assert!(read(InteractiveHarness::Muse, Some(&marker)).is_err());
+        for damaged in [
+            log.replace("ello", "allo"),
+            log[..log.len() - 1].to_string(),
+        ] {
+            fs::write(&path, damaged).unwrap();
+            assert!(read(InteractiveHarness::OpenCode, Some(&marker)).is_err());
+        }
+        let mut invalid = log.into_bytes();
+        invalid[boundary as usize - 2] = 255;
+        fs::write(&path, invalid).unwrap();
+        assert!(read(InteractiveHarness::OpenCode, Some(&marker)).is_err());
+    }
+
+    #[test]
+    fn copy_reply_plan_and_assistant_revisions() {
+        let (_temp, root) = temp_utf8_dir();
+        let path = root.join("reply.md");
+        let encode = |event| encode_transcript_event(&event).unwrap();
+        let prompt = encode(codex_session_prompt_marker_event(1, "ask").unwrap());
+        for method in [
+            codex_session::PLAN_STREAM,
+            crate::codex_semantic::ASSISTANT_MESSAGE,
+        ] {
+            let event = |rev: &str, text: &str| {
+                encode(
+                    TranscriptEvent::tool_output(Some(method.into()), None, text)
+                        .with_item_id(Some("key".into()))
+                        .with_status(Some(rev.into())),
+                )
+            };
+            let mut log = prompt.clone() + &event("0", "discard") + &event("1", "  final");
+            for _ in 0..300 {
+                log += &notice("tool");
+            }
+            log += &event("1", "!  ");
+            fs::write(&path, log).unwrap();
+            let plan = method == codex_session::PLAN_STREAM;
+            assert_eq!(
+                read_reply(&path, 1, InteractiveHarness::Codex, true, None, None).unwrap(),
+                (plan, if plan { "final!" } else { "  final!  " }.into())
+            );
+        }
+        fs::write(
+            &path,
+            prompt
+                + &encode(TranscriptEvent::agent(
+                    "intro <proposed_plan> # Plan </proposed_plan>",
+                )),
+        )
+        .unwrap();
+        assert_eq!(
+            read_reply(&path, 1, InteractiveHarness::Muse, true, None, None).unwrap(),
+            (true, "# Plan".into())
+        );
+    }
+
+    #[test]
+    fn copy_reply_legacy_interview_requires_a_final_continuation() {
+        use crate::user_questions::{ExplainIdentity, exchange};
+        let (_temp, root) = temp_utf8_dir();
+        let path = root.join("reply.md");
+        let read = || read_reply(&path, 1, InteractiveHarness::Codex, false, None, None);
+        let encode = |event| encode_transcript_event(&event).unwrap();
+        let message = |id: &str, revision: &str, text: &str| {
+            encode(
+                TranscriptEvent::tool_output(
+                    Some(crate::codex_semantic::ASSISTANT_MESSAGE.into()),
+                    None,
+                    text,
+                )
+                .with_item_id(Some(id.into()))
+                .with_status(Some(revision.into())),
+            )
+        };
+        let mut log = encode(codex_session_prompt_marker_event(1, "ask").unwrap())
+            + &message("early", "0", "before")
+            + &encode(exchange(
+                &ExplainIdentity::new(false),
+                "Which?",
+                Some("one"),
+                false,
+            ));
+        fs::write(&path, &log).unwrap();
+        assert!(read().is_err());
+        log += &message("final", "1", "after");
+        fs::write(&path, &log).unwrap();
+        assert_eq!(read().unwrap().1, "after");
+        log += &message("final", "0", "old");
+        log += &message("final", "1", "ambiguous");
+        fs::write(&path, log).unwrap();
+        assert!(read().is_err());
+    }
+
+    #[test]
+    fn copy_reply_size_limit() {
+        let (_temp, root) = temp_utf8_dir();
+        let path = root.join("reply.md");
+        for n in [COPY_LIMIT, COPY_LIMIT + 1] {
+            let mut log =
+                encode_transcript_event(&codex_session_prompt_marker_event(7, "ask").unwrap())
+                    .unwrap();
+            log += &encode_transcript_event(&TranscriptEvent::agent("x".repeat(n))).unwrap();
+            fs::write(&path, log).unwrap();
+            let result = read_reply(&path, 7, InteractiveHarness::Muse, false, None, None);
+            if n == COPY_LIMIT {
+                assert_eq!(result.unwrap().1.len(), n);
+            } else {
+                assert!(result.is_err());
+            }
+        }
     }
 
     #[test]

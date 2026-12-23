@@ -304,7 +304,7 @@ impl AskKey {
         Ok(context)
     }
 
-    pub(super) fn answer(self, store: &ArtifactStore) -> Result<String> {
+    fn answer_path(self, store: &ArtifactStore) -> Result<Utf8PathBuf> {
         if report_execution(store, &store.read_metadata()?) == Some(self) {
             let roots =
                 ContainmentRoots::from_existing_dirs([(store.root(), "Fix investigation")])?;
@@ -313,11 +313,31 @@ impl AskKey {
                 Utf8Path::new(crate::task_runner::fix::REPORT),
                 "Fix report",
             )?;
-            return Ok(fs::read_to_string(path)?);
+            return Ok(path);
         }
         let path = store
             .execution(self.sequence)?
             .output_path(StepArtifactFormat::Markdown);
+        let roots = ContainmentRoots::from_existing_dirs([(store.root(), "Ask task")])?;
+        roots.resolve_existing_file(store.root(), &path, "Ask answer")
+    }
+
+    pub(super) fn copy_answer(self, store: &ArtifactStore) -> Result<String> {
+        use std::io::Read;
+        let file = fs::File::open(self.answer_path(store)?)?;
+        let size = file.metadata()?.len();
+        anyhow::ensure!(size <= tasks::COPY_LIMIT as u64, "Oversized Ask answer");
+        let mut answer = String::new();
+        file.take(size + 1).read_to_string(&mut answer)?;
+        anyhow::ensure!(
+            answer.len() as u64 == size && !answer.trim().is_empty(),
+            "Invalid Ask answer"
+        );
+        Ok(crate::log_redaction::redact_transcript_text(&answer))
+    }
+
+    pub(super) fn answer(self, store: &ArtifactStore) -> Result<String> {
+        let path = self.answer_path(store)?;
         let answer =
             fs::read_to_string(&path).with_context(|| format!("Reading Ask answer {path}"))?;
         anyhow::ensure!(!answer.trim().is_empty(), "Empty Ask answer in {path}");

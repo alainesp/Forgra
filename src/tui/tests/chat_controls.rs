@@ -729,6 +729,94 @@ fn chat_modes_skill_completion_preserves_prefix() {
 }
 
 #[test]
+fn copy_reply_header_and_click() {
+    use crate::tui::{reply, tasks};
+    use uuid::Uuid;
+    for harness in InteractiveHarness::all() {
+        let (_temp, root) = writable_chat_root(harness);
+        let (mut app, tx, logs) = test_app_with_channels(root.clone());
+        app.open_chat_draft(harness, InteractivePreset::Default, 0);
+        let id = app.active_pane_tab_id().unwrap();
+        let tab = app.codex_session_tab_mut_by_id(id).unwrap();
+        tab.is_draft = false;
+        tab.turn_generation = 1;
+        let session = tab.session_id;
+        let mut record =
+            InteractiveSessionRecord::new(harness, "test".into(), root, None, vec![], vec![], id);
+        record.id = session;
+        let index = record.push_running_turn(None, None);
+        record.mark_turn_running(Some(index), 1);
+        record.turns[0].acp_launch = Some(codex_launch_options("ask"));
+        record.mark_terminal(InteractiveSessionStatus::Completed);
+        app.interactive_sessions.push(record);
+        app.composer.set_prompt("keep".into());
+        let request = Uuid::new_v4();
+        app.codex_session_tab_mut_by_id(id).unwrap().reply_request = Some(request);
+        let text = "  **Exact**\r\n";
+        let _guard = crate::tui::guarded_fs::forbid_io();
+        render_to_text(&mut app, 120, 30);
+        assert!(app.layout.reply_hit.is_none());
+        app.publish_reply(
+            id,
+            reply::ResolvedReply {
+                request,
+                session,
+                generation: 1,
+                ask: None,
+                turn: Some((index, 1, None)),
+                proposal: false,
+                text: text.into(),
+            },
+        );
+        for mode in [IconMode::Nerd, IconMode::Unicode, IconMode::Ascii] {
+            app.icon_mode = mode;
+            for width in [120, 121] {
+                let buffer = render_to_buffer(&mut app, width, 30);
+                let (_, _, area) = app.layout.reply_hit.unwrap();
+                let label = format!("{} Copy", tasks::copy_icon(mode));
+                assert_eq!(buffer_row_text(&buffer, area.y, area.x, area.width), label);
+                let focus = app.focus_pane;
+                for x in [area.x, area.x + 1, area.right() - 1] {
+                    let delayed = Uuid::new_v4();
+                    app.pending_transcript_copy = Some(delayed);
+                    app.handle_mouse_event_with_channels(
+                        mouse(MouseEventKind::Down(MouseButton::Left), x, area.y),
+                        &tx,
+                        &logs,
+                    )
+                    .unwrap();
+                    app.handle_tui_message(TuiMessage::TranscriptCopy(
+                        delayed,
+                        id,
+                        Ok("stale".into()),
+                    ));
+                    assert_eq!(take_test_clipboard_text().as_deref(), Some(text));
+                    assert_eq!(app.status_message.as_deref(), Some("Copied reply"));
+                    assert_eq!(app.focus_pane, focus);
+                    assert_eq!(app.composer.prompt, "keep");
+                }
+            }
+        }
+        let (_, _, area) = app.layout.reply_hit.unwrap();
+        let click = mouse(MouseEventKind::Down(MouseButton::Left), area.x, area.y);
+        set_test_clipboard_error(Some("offline".into()));
+        app.handle_mouse_event(click);
+        set_test_clipboard_error(None);
+        assert!(
+            app.error_message
+                .as_deref()
+                .unwrap()
+                .contains("clipboard unavailable")
+        );
+        app.codex_session_tab_mut_by_id(id).unwrap().turn_generation += 1;
+        app.handle_mouse_event(click);
+        assert!(take_test_clipboard_text().is_none());
+        render_to_text(&mut app, 90, 30);
+        assert!(app.layout.reply_hit.is_none());
+    }
+}
+
+#[test]
 fn chat_header_context_follows_live_status_and_right_aligned_mode() {
     for harness in InteractiveHarness::all() {
         for preset in InteractivePreset::all() {
@@ -1677,6 +1765,7 @@ async fn steering_disconnect_after_completion_keeps_the_queue() {
         turns[0].steering[0].status,
         crate::acp::Delivery::Unconfirmed
     );
+    assert_eq!(turns[0].reply, Some(crate::tui::ReplyMarker::Empty {}));
     assert_eq!(turns[1].status, InteractiveSessionTurnStatus::Completed);
 }
 
@@ -1810,12 +1899,15 @@ fn steering_resolution_failure_persists_recoverable_input() {
         id,
         CodexSessionEvent::Finished {
             proposal: None,
-            effective_effort: None,
-            turn_index,
-            requested_model: None,
-            usage: StepUsageMetrics::default(),
-            request_usage: Vec::new(),
-            completed_at: OffsetDateTime::now_utc(),
+            terminal: Box::new(InteractiveSessionTerminalResult::successful(
+                codex_session_tab_ref(&app, id).session_id,
+                turn_index,
+                codex_session_tab_ref(&app, id).turn_generation,
+                None,
+                OffsetDateTime::now_utc(),
+                StepUsageMetrics::default(),
+                Vec::new(),
+            )),
         },
     );
     let records = load_interactive_sessions(&root).unwrap();

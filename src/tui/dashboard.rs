@@ -19,6 +19,9 @@ const DASHBOARD_ACTIVE_TASK_IDLE_WARNING_SECS: u64 = 180;
 const DASHBOARD_ACTIVE_TASK_IDLE_ERROR_SECS: u64 = 300;
 const STEP_LABEL_CAP: usize = 12;
 const DASHBOARD_REWORK_GROUP: usize = usize::MAX - 1;
+const DASHBOARD_REWORK_GROUP_RANGE_FLAG: usize = 1usize << (usize::BITS - 1);
+const DASHBOARD_REWORK_GROUP_RANGE_BITS: u32 = usize::BITS / 2 - 1;
+const DASHBOARD_REWORK_GROUP_RANGE_MASK: usize = (1usize << DASHBOARD_REWORK_GROUP_RANGE_BITS) - 1;
 
 #[derive(Debug, Clone)]
 pub(in crate::tui) struct DashboardCard {
@@ -460,6 +463,13 @@ pub(super) struct DashboardCardStepTargets {
     selection: TaskCardSelection,
     task_id: Uuid,
     steps: Vec<DashboardStepSelection>,
+    rework_groups: Vec<DashboardStepReworkGroup>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct DashboardStepReworkGroup {
+    target: usize,
+    range: std::ops::Range<usize>,
 }
 
 #[derive(Debug, Clone)]
@@ -495,6 +505,7 @@ struct DashboardStepToken {
     timer: Option<String>,
     cost: Option<String>,
     style: Style,
+    rework_group: Option<std::ops::Range<usize>>,
 }
 
 impl DashboardStepToken {
@@ -2949,7 +2960,13 @@ impl TuiApp {
         };
         let task_id = run.metadata.id;
         let steps = dashboard_step_selection(run);
-        let grouped = step_index == DASHBOARD_REWORK_GROUP;
+        let grouped = is_dashboard_rework_group_target(step_index);
+        let group_range = grouped
+            .then(|| dashboard_rework_group_range(&run.metadata, &steps, step_index))
+            .flatten();
+        if grouped && group_range.is_none() {
+            return;
+        }
         if let Some(rendered) = self
             .layout
             .dashboard_step_targets
@@ -2958,6 +2975,12 @@ impl TuiApp {
         {
             let same_step = if grouped {
                 rendered.steps == steps
+                    && group_range.as_ref().is_some_and(|range| {
+                        rendered
+                            .rework_groups
+                            .iter()
+                            .any(|group| group.target == step_index && &group.range == range)
+                    })
             } else {
                 rendered.steps.get(step_index) == steps.get(step_index)
             };
@@ -2981,6 +3004,7 @@ impl TuiApp {
             return;
         }
         if grouped {
+            let range = group_range.expect("validated rework group range");
             let mut dialog = CompletionResultDialog::for_step(
                 run,
                 step_id,
@@ -2990,6 +3014,8 @@ impl TuiApp {
             let rows = self
                 .dashboard_step_summaries_for_task(run)
                 .into_iter()
+                .skip(range.start)
+                .take(range.end.saturating_sub(range.start))
                 .filter_map(|summary| {
                     let round = summary.rework?;
                     Some(format!(
@@ -4021,6 +4047,22 @@ impl TuiApp {
             return;
         }
         if let Some(task_id) = card.task_id {
+            let mut rework_groups = Vec::new();
+            for token in rows.iter().flatten() {
+                let Some(range) = token.rework_group.clone() else {
+                    continue;
+                };
+                if rework_groups
+                    .iter()
+                    .any(|group: &DashboardStepReworkGroup| group.target == token.step_index)
+                {
+                    continue;
+                }
+                rework_groups.push(DashboardStepReworkGroup {
+                    target: token.step_index,
+                    range,
+                });
+            }
             self.layout
                 .dashboard_step_targets
                 .push(DashboardCardStepTargets {
@@ -4032,6 +4074,7 @@ impl TuiApp {
                         .iter()
                         .filter_map(|step| step.selection.clone())
                         .collect(),
+                    rework_groups,
                 });
         }
         let content_right = dashboard_card_content_right(inner);
@@ -5226,6 +5269,113 @@ fn is_optional_plan_step(id: &str) -> bool {
     matches!(id, "replan" | "refactor")
 }
 
+fn dashboard_reorder_rework_around_refactor(
+    metadata: &crate::artifacts::TaskMetadata,
+    steps: &mut Vec<DashboardStepSelection>,
+) {
+    if !steps.iter().any(|step| step.id == "refactor") {
+        return;
+    }
+    let Some(refactor_sequence) = metadata
+        .latest_step_execution("refactor")
+        .map(|execution| execution.sequence)
+    else {
+        return;
+    };
+    let mut before = Vec::new();
+    let mut after = Vec::new();
+    let mut remaining = Vec::with_capacity(steps.len());
+    for step in std::mem::take(steps) {
+        let origin = if step.id == "refactor" {
+            None
+        } else {
+            metadata
+                .step(&step.id)
+                .and_then(|metadata_step| metadata_step.retry_state.rework)
+        };
+        match origin {
+            Some(origin) if origin.execution < refactor_sequence => before.push(step),
+            Some(_) => after.push(step),
+            None => remaining.push(step),
+        }
+    }
+    let Some(position) = remaining.iter().position(|step| step.id == "refactor") else {
+        remaining.extend(before);
+        remaining.extend(after);
+        *steps = remaining;
+        return;
+    };
+    let before_count = before.len();
+    remaining.splice(position..position, before);
+    let after_position = position.saturating_add(before_count).saturating_add(1);
+    remaining.splice(after_position..after_position, after);
+    *steps = remaining;
+}
+
+fn dashboard_rework_group_target(start: usize, end: usize) -> usize {
+    DASHBOARD_REWORK_GROUP_RANGE_FLAG
+        | ((start & DASHBOARD_REWORK_GROUP_RANGE_MASK) << DASHBOARD_REWORK_GROUP_RANGE_BITS)
+        | (end & DASHBOARD_REWORK_GROUP_RANGE_MASK)
+}
+
+fn dashboard_rework_group_range_target(target: usize) -> Option<std::ops::Range<usize>> {
+    if target == DASHBOARD_REWORK_GROUP || target & DASHBOARD_REWORK_GROUP_RANGE_FLAG == 0 {
+        return None;
+    }
+    let start = (target >> DASHBOARD_REWORK_GROUP_RANGE_BITS) & DASHBOARD_REWORK_GROUP_RANGE_MASK;
+    let end = target & DASHBOARD_REWORK_GROUP_RANGE_MASK;
+    (start < end).then_some(start..end)
+}
+
+fn is_dashboard_rework_group_target(target: usize) -> bool {
+    target == DASHBOARD_REWORK_GROUP || target & DASHBOARD_REWORK_GROUP_RANGE_FLAG != 0
+}
+
+fn dashboard_rework_group_range(
+    metadata: &crate::artifacts::TaskMetadata,
+    steps: &[DashboardStepSelection],
+    target: usize,
+) -> Option<std::ops::Range<usize>> {
+    let is_rework = |index: usize| {
+        steps
+            .get(index)
+            .and_then(|step| metadata.step(&step.id))
+            .is_some_and(|step| step.retry_state.rework.is_some())
+    };
+    let range = if target == DASHBOARD_REWORK_GROUP {
+        let mut found = None;
+        let mut index = 0;
+        while index < steps.len() {
+            if is_rework(index) {
+                let start = index;
+                while index < steps.len() && is_rework(index) {
+                    index += 1;
+                }
+                if index - start >= 2 {
+                    if found.is_some() {
+                        return None;
+                    }
+                    found = Some(start..index);
+                }
+            } else {
+                index += 1;
+            }
+        }
+        found?
+    } else {
+        dashboard_rework_group_range_target(target)?
+    };
+    if range.len() < 2
+        || range.end > steps.len()
+        || !(range.start..range.end).all(is_rework)
+        || (range.start > 0 && is_rework(range.start - 1))
+        || is_rework(range.end)
+    {
+        return None;
+    }
+    Some(range)
+}
+
 fn dashboard_step_selection(run: &RecentTask) -> Vec<DashboardStepSelection> {
     let metadata = &run.metadata;
     let ids = match &metadata.graph {
@@ -5263,6 +5413,9 @@ fn dashboard_step_selection(run: &RecentTask) -> Vec<DashboardStepSelection> {
                 historical_replan: true,
             },
         );
+    }
+    if scoped {
+        dashboard_reorder_rework_around_refactor(metadata, &mut steps);
     }
     steps
 }
@@ -5619,6 +5772,7 @@ fn dashboard_step_tokens(
                         palette,
                     )
                 },
+                rework_group: None,
             }
         })
         .collect()
@@ -5630,7 +5784,7 @@ fn dashboard_step_token_rows(
     icon_mode: IconMode,
     palette: ThemePalette,
 ) -> Vec<Vec<DashboardStepToken>> {
-    let mut tokens = dashboard_step_tokens(steps, icon_mode, palette);
+    let tokens = dashboard_step_tokens(steps, icon_mode, palette);
     let arrow = dashboard_step_arrow(icon_mode);
     if dashboard_step_tokens_width(&tokens, arrow, icon_mode, false) <= usize::from(width)
         || tokens.is_empty()
@@ -5656,32 +5810,53 @@ fn dashboard_step_token_rows(
         return rows;
     }
 
-    // The runner inserts each repair immediately after the previous round.
     // Use visible summaries, since a hidden step or historical Replan shifts the indices.
-    let Some(start) = steps.iter().position(|step| step.rework.is_some()) else {
-        return rows;
-    };
-    let mut elapsed = 0_u64;
-    let mut cost = DashboardCostSummary::default();
-    let mut count = 0;
-    for round in steps[start..].iter().map_while(|step| step.rework) {
-        elapsed = elapsed.saturating_add(round.elapsed_ms);
-        cost.merge(round.cost);
-        count += 1;
+    // Repairs on opposite sides of Refactor form separate runs and group independently.
+    let mut runs = Vec::new();
+    let mut index = 0;
+    while index < steps.len() {
+        if steps[index].rework.is_some() {
+            let start = index;
+            while index < steps.len() && steps[index].rework.is_some() {
+                index += 1;
+            }
+            if index - start >= 2 {
+                runs.push(start..index);
+            }
+        } else {
+            index += 1;
+        }
     }
-    if count < 2 {
+    if runs.is_empty() {
         return rows;
     }
-    let end = start + count;
-    let group = DashboardStepToken {
-        step_index: DASHBOARD_REWORK_GROUP,
-        label: format!("rework ×{count}"),
-        timer: Some(compact_duration(elapsed / 1_000)),
-        cost: Some(cost.text()),
-        ..tokens[end - 1].clone()
-    };
-    tokens.splice(start..end, [group]);
-    dashboard_wrapped_step_rows(&tokens, width, icon_mode, palette.muted_style())
+    let mut grouped = Vec::with_capacity(tokens.len());
+    let mut cursor = 0;
+    for range in &runs {
+        grouped.extend(tokens[cursor..range.start].iter().cloned());
+        let mut elapsed = 0_u64;
+        let mut cost = DashboardCostSummary::default();
+        for step in &steps[range.clone()] {
+            let round = step.rework.expect("grouped rework round");
+            elapsed = elapsed.saturating_add(round.elapsed_ms);
+            cost.merge(round.cost);
+        }
+        let target = if runs.len() == 1 {
+            DASHBOARD_REWORK_GROUP
+        } else {
+            dashboard_rework_group_target(range.start, range.end)
+        };
+        let mut group = tokens[range.end - 1].clone();
+        group.step_index = target;
+        group.label = format!("rework ×{}", range.len());
+        group.timer = Some(compact_duration(elapsed / 1_000));
+        group.cost = Some(cost.text());
+        group.rework_group = Some(range.clone());
+        grouped.push(group);
+        cursor = range.end;
+    }
+    grouped.extend(tokens[cursor..].iter().cloned());
+    dashboard_wrapped_step_rows(&grouped, width, icon_mode, palette.muted_style())
 }
 
 fn dashboard_step_line(
@@ -5869,6 +6044,7 @@ fn dashboard_wrapped_step_rows(
             timer: None,
             cost: None,
             style: truncated_style,
+            rework_group: None,
         };
         // Account for the marker when deciding how many real steps fit.
         remaining.push(ellipsis);
@@ -5902,6 +6078,7 @@ fn dashboard_first_plus_latest_step_rows(
         timer: None,
         cost: None,
         style: truncated_style,
+        rework_group: None,
     };
     let mut one_row = vec![tokens[0].clone(), ellipsis.clone()];
     for start in 1..tokens.len() {
@@ -8771,6 +8948,714 @@ mod tests {
             assert_eq!(narrow.len(), 2);
             assert!(!narrow[1].last().unwrap().is_real_step());
             assert!(dashboard_step_tokens_width(&narrow[1], arrow, mode, true) <= 32);
+        }
+    }
+
+    fn rework_round_step(
+        round: u32,
+        trigger: crate::artifacts::ReworkTrigger,
+        execution: u32,
+        status: crate::artifacts::StepStatus,
+    ) -> crate::artifacts::StepTaskMetadata {
+        let mut step = dashboard_idle_test_step(status);
+        step.id = format!("rework-{round}");
+        step.attempts = 1;
+        step.retry_state.rework = Some(crate::artifacts::ReworkOrigin { trigger, execution });
+        step
+    }
+
+    fn insert_reworks_after_implement(
+        run: &mut RecentTask,
+        reworks: impl IntoIterator<Item = crate::artifacts::StepTaskMetadata>,
+    ) {
+        let position = run
+            .metadata
+            .steps
+            .iter()
+            .position(|step| step.id == "implement")
+            .expect("implement step")
+            + 1;
+        run.metadata.steps.splice(position..position, reworks);
+    }
+
+    fn rework_around_refactor_test_run(
+        root: &Utf8Path,
+        title: &str,
+        status: TaskStatus,
+        updated_at: OffsetDateTime,
+    ) -> (RecentTask, DashboardTaskProjection) {
+        use crate::artifacts::{ReworkTrigger, StepStatus};
+
+        let mut run = plan_review_test_run(
+            root,
+            &["plan", "implement", "refactor", "tests", "review", "git"],
+        );
+        run.metadata.title = title.to_owned();
+        let epoch = OffsetDateTime::UNIX_EPOCH;
+        let _ = run.metadata.record_step_execution_start("plan", 1, epoch); // 1
+        let _ = run
+            .metadata
+            .record_step_execution_start("implement", 1, epoch); // 2
+        let _ = run.metadata.record_step_execution_start("tests", 1, epoch); // 3
+        let _ = run
+            .metadata
+            .record_step_execution_start("refactor", 1, epoch); // 4
+        let _ = run.metadata.record_step_execution_start("tests", 2, epoch); // 5
+        let _ = run.metadata.record_step_execution_start("review", 1, epoch); // 6
+        let _ = run.metadata.record_step_execution_start("git", 1, epoch); // 7
+        for step in &mut run.metadata.steps {
+            step.status = StepStatus::Completed;
+            step.attempts = if step.id == "tests" { 2 } else { 1 };
+        }
+        let reworks = [
+            rework_round_step(1, ReworkTrigger::Checkpoint, 2, StepStatus::Completed),
+            rework_round_step(2, ReworkTrigger::DeliveryTests, 3, StepStatus::Completed),
+            rework_round_step(3, ReworkTrigger::Tests, 5, StepStatus::Completed),
+            rework_round_step(4, ReworkTrigger::Review, 6, StepStatus::Completed),
+            rework_round_step(5, ReworkTrigger::GitTests, 7, StepStatus::Completed),
+        ];
+        let elapsed = [1_000, 2_000, 4_000, 5_000, 6_000];
+        let mut projection = DashboardTaskProjection::default();
+        for (index, (mut step, elapsed_ms)) in reworks.into_iter().zip(elapsed).enumerate() {
+            step.accumulated_elapsed_ms = elapsed_ms;
+            let cost = &mut projection.steps.entry(step.id.clone()).or_default().cost;
+            cost.known_usd = (index + 1) as f64;
+            cost.priceable_attempts = 1;
+            run.metadata.steps.push(step);
+        }
+        let inserted = run.metadata.steps.split_off(run.metadata.steps.len() - 5);
+        insert_reworks_after_implement(&mut run, inserted);
+        run.metadata.status = status;
+        run.metadata.updated_at = updated_at;
+        (run, projection)
+    }
+
+    #[test]
+    fn plan_implement_rework_order_follows_task_99b9fc1a_execution_sequence() {
+        use crate::artifacts::{ReworkTrigger, StepStatus};
+
+        let (_temp, root) = crate::test_support::temp_utf8_dir();
+        let mut run = plan_review_test_run(
+            &root,
+            &[
+                "plan",
+                "replan",
+                "implement",
+                "refactor",
+                "tests",
+                "review",
+                "git",
+            ],
+        );
+        run.metadata.status = TaskStatus::Running;
+        let epoch = OffsetDateTime::UNIX_EPOCH;
+        let _ = run.metadata.record_step_execution_start("plan", 1, epoch); // 1
+        let _ = run.metadata.record_step_execution_start("replan", 1, epoch); // 2
+        let _ = run
+            .metadata
+            .record_step_execution_start("implement", 1, epoch); // 3
+        let _ = run
+            .metadata
+            .record_step_execution_start("refactor", 1, epoch); // 4
+        let _ = run.metadata.record_step_execution_start("tests", 1, epoch); // 5
+        let _ = run
+            .metadata
+            .record_step_execution_start("rework-1", 1, epoch); // 6
+        let _ = run.metadata.record_step_execution_start("tests", 2, epoch); // 7
+        let _ = run.metadata.record_step_execution_start("review", 1, epoch); // 8
+        let _ = run
+            .metadata
+            .record_step_execution_start("rework-2", 1, epoch); // 9
+        for step in &mut run.metadata.steps {
+            step.status = StepStatus::Completed;
+            step.attempts = 1;
+        }
+        let tests = run.metadata.step_mut("tests").unwrap();
+        tests.status = StepStatus::Pending;
+        tests.attempts = 2;
+        let reworks = [
+            rework_round_step(1, ReworkTrigger::Tests, 5, StepStatus::Completed),
+            rework_round_step(2, ReworkTrigger::Review, 8, StepStatus::Running),
+        ];
+        insert_reworks_after_implement(&mut run, reworks);
+        assert_eq!(
+            dashboard_step_ids(&run),
+            [
+                "plan",
+                "replan",
+                "implement",
+                "refactor",
+                "rework-1",
+                "rework-2",
+                "tests",
+                "review",
+                "git"
+            ]
+        );
+        let summaries = dashboard_step_summaries_for_task_with_projection(&run, None, None);
+        let tests = summaries
+            .iter()
+            .filter(|summary| {
+                summary
+                    .selection
+                    .as_ref()
+                    .is_some_and(|selection| selection.id == "tests")
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(tests.len(), 1);
+        assert_eq!(tests[0].state.attempts, 2);
+        assert_eq!(tests[0].label, "tests");
+    }
+
+    #[test]
+    fn plan_implement_rework_order_uses_all_five_triggers_around_refactor() {
+        use crate::artifacts::{ReworkTrigger, StepStatus};
+
+        let (_temp, root) = crate::test_support::temp_utf8_dir();
+        let mut run = plan_review_test_run(
+            &root,
+            &["plan", "implement", "refactor", "tests", "review", "git"],
+        );
+        let epoch = OffsetDateTime::UNIX_EPOCH;
+        let _ = run.metadata.record_step_execution_start("plan", 1, epoch); // 1
+        let _ = run
+            .metadata
+            .record_step_execution_start("implement", 1, epoch); // 2
+        let _ = run.metadata.record_step_execution_start("git", 1, epoch); // 3
+        let _ = run.metadata.record_step_execution_start("tests", 1, epoch); // 4
+        let _ = run
+            .metadata
+            .record_step_execution_start("refactor", 1, epoch); // 5
+        let _ = run.metadata.record_step_execution_start("tests", 2, epoch); // 6
+        let _ = run.metadata.record_step_execution_start("review", 1, epoch); // 7
+        let _ = run.metadata.record_step_execution_start("tests", 3, epoch); // 8
+        let reworks = [
+            rework_round_step(1, ReworkTrigger::Checkpoint, 2, StepStatus::Completed),
+            rework_round_step(2, ReworkTrigger::GitTests, 3, StepStatus::Completed),
+            rework_round_step(3, ReworkTrigger::Tests, 6, StepStatus::Completed),
+            rework_round_step(4, ReworkTrigger::Review, 7, StepStatus::Completed),
+            rework_round_step(5, ReworkTrigger::DeliveryTests, 8, StepStatus::Completed),
+        ];
+        insert_reworks_after_implement(&mut run, reworks);
+        let expected = [
+            "plan",
+            "implement",
+            "rework-1",
+            "rework-2",
+            "refactor",
+            "rework-3",
+            "rework-4",
+            "rework-5",
+            "tests",
+            "review",
+            "git",
+        ];
+        assert_eq!(dashboard_step_ids(&run), expected);
+        let summaries = dashboard_step_summaries_for_task_with_projection(&run, None, None);
+        let triggers = summaries
+            .iter()
+            .filter_map(|summary| summary.rework.map(|round| round.trigger))
+            .collect::<Vec<_>>();
+        assert_eq!(
+            triggers,
+            [
+                ReworkTrigger::Checkpoint,
+                ReworkTrigger::GitTests,
+                ReworkTrigger::Tests,
+                ReworkTrigger::Review,
+                ReworkTrigger::DeliveryTests,
+            ]
+        );
+    }
+
+    #[test]
+    fn plan_implement_pending_rework_uses_latest_refactor_execution() {
+        use crate::artifacts::{ReworkTrigger, StepStatus};
+
+        let (_temp, root) = crate::test_support::temp_utf8_dir();
+        let mut run = plan_review_test_run(
+            &root,
+            &["plan", "implement", "refactor", "tests", "review", "git"],
+        );
+        let epoch = OffsetDateTime::UNIX_EPOCH;
+        let _ = run.metadata.record_step_execution_start("plan", 1, epoch); // 1
+        let _ = run
+            .metadata
+            .record_step_execution_start("implement", 1, epoch); // 2
+        let _ = run
+            .metadata
+            .record_step_execution_start("refactor", 1, epoch); // 3
+        let _ = run.metadata.record_step_execution_start("tests", 1, epoch); // 4
+        let _ = run
+            .metadata
+            .record_step_execution_start("refactor", 2, epoch); // 5 latest
+        let _ = run.metadata.record_step_execution_start("review", 1, epoch); // 6
+        let reworks = [
+            rework_round_step(1, ReworkTrigger::Tests, 4, StepStatus::Pending),
+            rework_round_step(2, ReworkTrigger::Review, 6, StepStatus::Pending),
+        ];
+        insert_reworks_after_implement(&mut run, reworks);
+        for step in &mut run.metadata.steps {
+            if step.id.starts_with("rework-") {
+                step.attempts = 0;
+            }
+        }
+        assert_eq!(
+            dashboard_step_ids(&run),
+            [
+                "plan",
+                "implement",
+                "rework-1",
+                "refactor",
+                "rework-2",
+                "tests",
+                "review",
+                "git"
+            ]
+        );
+        let summaries = dashboard_step_summaries_for_task_with_projection(&run, None, None);
+        let pending = summaries
+            .iter()
+            .filter(|summary| summary.label == "rework")
+            .collect::<Vec<_>>();
+        assert_eq!(pending.len(), 2);
+        assert!(
+            pending
+                .iter()
+                .all(|summary| summary.state.step_status == StepStatus::Pending
+                    && summary.state.attempts == 0)
+        );
+    }
+
+    #[test]
+    fn plan_implement_rework_keeps_order_without_recorded_refactor() {
+        use crate::artifacts::{ReworkTrigger, StepStatus};
+
+        let (_temp, root) = crate::test_support::temp_utf8_dir();
+        let epoch = OffsetDateTime::UNIX_EPOCH;
+        let reworks = || {
+            [
+                rework_round_step(1, ReworkTrigger::Review, 2, StepStatus::Completed),
+                rework_round_step(2, ReworkTrigger::Tests, 3, StepStatus::Completed),
+            ]
+        };
+
+        let mut visible_without_execution = plan_review_test_run(
+            &root,
+            &["plan", "implement", "refactor", "tests", "review", "git"],
+        );
+        insert_reworks_after_implement(&mut visible_without_execution, reworks());
+        assert_eq!(
+            dashboard_step_ids(&visible_without_execution),
+            [
+                "plan",
+                "implement",
+                "rework-1",
+                "rework-2",
+                "refactor",
+                "tests",
+                "review",
+                "git"
+            ]
+        );
+
+        let mut absent =
+            plan_review_test_run(&root, &["plan", "implement", "tests", "review", "git"]);
+        let _ = absent
+            .metadata
+            .record_step_execution_start("refactor", 1, epoch);
+        insert_reworks_after_implement(&mut absent, reworks());
+        assert_eq!(
+            dashboard_step_ids(&absent),
+            [
+                "plan",
+                "implement",
+                "rework-1",
+                "rework-2",
+                "tests",
+                "review",
+                "git"
+            ]
+        );
+
+        let mut hidden = plan_review_test_run(
+            &root,
+            &["plan", "implement", "refactor", "tests", "review", "git"],
+        );
+        hidden.metadata.step_mut("refactor").unwrap().status = StepStatus::Skipped;
+        insert_reworks_after_implement(&mut hidden, reworks());
+        assert_eq!(
+            dashboard_step_ids(&hidden),
+            [
+                "plan",
+                "implement",
+                "rework-1",
+                "rework-2",
+                "tests",
+                "review",
+                "git"
+            ]
+        );
+    }
+
+    #[test]
+    fn plan_implement_rework_order_keeps_historical_replan_after_plan() {
+        use crate::artifacts::{ReworkTrigger, StepStatus};
+
+        let (_temp, root) = crate::test_support::temp_utf8_dir();
+        let mut run = plan_review_test_run(
+            &root,
+            &["plan", "implement", "refactor", "tests", "review", "git"],
+        );
+        let epoch = OffsetDateTime::UNIX_EPOCH;
+        let _ = run.metadata.record_step_execution_start("replan", 1, epoch); // 1
+        let _ = run.metadata.record_step_execution_start("plan", 1, epoch); // 2
+        let _ = run
+            .metadata
+            .record_step_execution_start("implement", 1, epoch); // 3
+        let _ = run.metadata.record_step_execution_start("tests", 1, epoch); // 4
+        let _ = run
+            .metadata
+            .record_step_execution_start("refactor", 1, epoch); // 5
+        let _ = run.metadata.record_step_execution_start("review", 1, epoch); // 6
+        let reworks = [
+            rework_round_step(1, ReworkTrigger::Review, 4, StepStatus::Completed),
+            rework_round_step(2, ReworkTrigger::Review, 6, StepStatus::Completed),
+        ];
+        insert_reworks_after_implement(&mut run, reworks);
+        assert_eq!(
+            dashboard_step_ids(&run),
+            [
+                "plan",
+                "replan",
+                "implement",
+                "rework-1",
+                "refactor",
+                "rework-2",
+                "tests",
+                "review",
+                "git"
+            ]
+        );
+        let summaries = dashboard_step_summaries_for_task_with_projection(&run, None, None);
+        assert!(summaries[1].historical_replan());
+        assert_eq!(summaries[1].label, "replan");
+    }
+
+    #[test]
+    fn numbered_rework_groups_collapse_independently_on_each_refactor_side() {
+        let (_temp, root) = crate::test_support::temp_utf8_dir();
+        let epoch = OffsetDateTime::UNIX_EPOCH + time::Duration::seconds(100);
+        let (mut run, projection) = rework_around_refactor_test_run(
+            &root,
+            "Execution order task",
+            TaskStatus::Completed,
+            epoch,
+        );
+        run.metadata.step_mut("rework-1").unwrap().status = crate::artifacts::StepStatus::Failed;
+        run.metadata.step_mut("rework-5").unwrap().status = crate::artifacts::StepStatus::Failed;
+        assert_eq!(
+            dashboard_step_ids(&run),
+            [
+                "plan",
+                "implement",
+                "rework-1",
+                "rework-2",
+                "refactor",
+                "rework-3",
+                "rework-4",
+                "rework-5",
+                "tests",
+                "review",
+                "git"
+            ]
+        );
+        let steps =
+            dashboard_step_summaries_for_task_with_projection(&run, Some(&projection), None);
+        let palette = ThemePalette::default_theme();
+        for mode in [IconMode::Ascii, IconMode::Unicode] {
+            let wide = dashboard_step_token_rows(&steps, 300, mode, palette);
+            assert_eq!(wide.len(), 1);
+            let wide = &wide[0];
+            assert_eq!(wide.len(), 11);
+            assert_eq!(wide[3].timer.as_deref(), Some("2s"));
+            assert_eq!(wide[7].timer.as_deref(), Some("6s"));
+            let rows = dashboard_step_token_rows(&steps, 52, mode, palette);
+            let tokens = rows.iter().flatten().collect::<Vec<_>>();
+            let before = tokens
+                .iter()
+                .find(|token| token.rework_group == Some(2..4))
+                .expect("before group");
+            let after = tokens
+                .iter()
+                .find(|token| token.rework_group == Some(5..8))
+                .expect("after group");
+            assert_eq!(before.label, "rework ×2");
+            assert_eq!(before.timer.as_deref(), Some("3s"));
+            assert_eq!(before.cost.as_deref(), Some("$3.00"));
+            assert_eq!(before.symbol, wide[3].symbol);
+            assert_eq!(before.style, wide[3].style);
+            assert_eq!(after.label, "rework ×3");
+            assert_eq!(after.timer.as_deref(), Some("15s"));
+            assert_eq!(after.cost.as_deref(), Some("$12.00"));
+            assert_eq!(after.symbol, wide[7].symbol);
+            assert_eq!(after.style, wide[7].style);
+            assert_ne!(before.style, after.style);
+            assert_ne!(before.step_index, after.step_index);
+            assert_eq!(
+                dashboard_rework_group_range_target(before.step_index),
+                Some(2..4)
+            );
+            assert_eq!(
+                dashboard_rework_group_range_target(after.step_index),
+                Some(5..8)
+            );
+            assert_eq!(
+                dashboard_step_summary_line_count(&steps, 52, mode),
+                dashboard_step_row_pair_lines(&rows, dashboard_step_arrow(mode), mode, palette)
+                    .len()
+            );
+        }
+    }
+
+    #[test]
+    fn dashboard_and_archived_cards_render_rework_around_refactor_and_grouped_previews() {
+        use crate::artifacts::{ReworkTrigger, StepStatus};
+
+        for archived in [false, true] {
+            let (_temp, root) = crate::test_support::temp_utf8_dir();
+            let mut app = TuiApp::new(root.clone()).unwrap();
+            app.onboarding = None;
+            app.dashboard_max_age_hours = 1;
+            app.dashboard_max_age_hours_config = Some(1);
+            app.set_side_panel_visible(false);
+            let updated_at = if archived {
+                OffsetDateTime::now_utc() - time::Duration::hours(2)
+            } else {
+                OffsetDateTime::now_utc()
+            };
+            let (run, projection) = rework_around_refactor_test_run(
+                &root,
+                "Execution order task",
+                TaskStatus::Completed,
+                updated_at,
+            );
+            let id = run.metadata.id;
+            app.dashboard_task_projections.insert(id, projection);
+            app.recent_tasks = vec![run];
+            let (view, scope) = if archived {
+                app.open_core_tab(MainView::ArchivedTasks);
+                (MainView::ArchivedTasks, TaskDetailHitScope::ArchivedTasks)
+            } else {
+                app.open_core_tab(MainView::Dashboard);
+                (MainView::Dashboard, TaskDetailHitScope::Dashboard)
+            };
+            let card = TaskCardSelection::Recent(id);
+            let step_hits = |app: &TuiApp| {
+                app.layout
+                    .main_content_hits
+                    .iter()
+                    .filter_map(|hit| {
+                        if hit.scope != scope {
+                            return None;
+                        }
+                        match hit.kind {
+                            MainContentHitKind::DashboardStepOutput {
+                                selection,
+                                step_index,
+                            } if selection == card => Some(step_index),
+                            _ => None,
+                        }
+                    })
+                    .collect::<Vec<_>>()
+            };
+            let step_hit = |app: &TuiApp, step_index: usize| {
+                app.layout
+                    .main_content_hits
+                    .iter()
+                    .find(|hit| {
+                        hit.scope == scope
+                            && matches!(
+                                hit.kind,
+                                MainContentHitKind::DashboardStepOutput {
+                                    selection,
+                                    step_index: index,
+                                } if selection == card && index == step_index
+                            )
+                    })
+                    .cloned()
+                    .unwrap_or_else(|| panic!("missing step hit {step_index}"))
+            };
+            let (app_tx, _app_rx) = mpsc::unbounded_channel();
+            let (log_tx, _log_rx) = mpsc::unbounded_channel();
+            let click_step = |app: &mut TuiApp, hit: &MainContentHit| {
+                app.handle_mouse_event_with_channels(
+                    MouseEvent {
+                        kind: MouseEventKind::Down(MouseButton::Left),
+                        column: hit.area.x,
+                        row: hit.area.y,
+                        modifiers: KeyModifiers::NONE,
+                    },
+                    &app_tx,
+                    &log_tx,
+                )
+                .unwrap();
+            };
+            let close_dialog = |app: &mut TuiApp| {
+                app.handle_completion_result_dialog_key(KeyEvent::new(
+                    KeyCode::Esc,
+                    KeyModifiers::NONE,
+                ));
+                assert!(app.pending_completion_result_dialog().is_none());
+            };
+            #[cfg(feature = "tui-harness-tests")]
+            let _guard = crate::tui::guarded_fs::forbid_io();
+            for mode in [IconMode::Ascii, IconMode::Unicode] {
+                app.icon_mode = mode;
+                for (width, grouped) in [(52u16, true), (260u16, false)] {
+                    let cold =
+                        dashboard_buffer_text(&render_dashboard_test_buffer(&mut app, width, 40));
+                    let warm =
+                        dashboard_buffer_text(&render_dashboard_test_buffer(&mut app, width, 40));
+                    assert_eq!(cold, warm);
+                    if grouped {
+                        assert!(
+                            cold.contains("rework ×2"),
+                            "view={view:?} mode={mode:?}\n{cold}"
+                        );
+                        assert!(
+                            cold.contains("rework ×3"),
+                            "view={view:?} mode={mode:?}\n{cold}"
+                        );
+                        let before = cold.find("rework ×2").unwrap();
+                        let refactor = cold.find("refactor").unwrap();
+                        let after = cold.find("rework ×3").unwrap();
+                        assert!(before < refactor && refactor < after, "{cold}");
+                        assert!(cold.contains("3s"), "{cold}");
+                        assert!(cold.contains("$3.00"), "{cold}");
+                        assert!(cold.contains("15s"), "{cold}");
+                        assert!(cold.contains("$12.00"), "{cold}");
+                        let hits = step_hits(&app);
+                        let groups = hits
+                            .iter()
+                            .copied()
+                            .filter(|index| is_dashboard_rework_group_target(*index))
+                            .collect::<Vec<_>>();
+                        assert_eq!(groups.len(), 2, "{groups:?}");
+                        assert_ne!(groups[0], groups[1]);
+                        let ranges = hits
+                            .iter()
+                            .copied()
+                            .filter_map(dashboard_rework_group_range_target)
+                            .collect::<Vec<_>>();
+                        assert_eq!(ranges.len(), 2);
+                        assert!(ranges.contains(&(2..4)));
+                        assert!(ranges.contains(&(5..8)));
+                    } else {
+                        assert!(cold.contains("rework"), "{cold}");
+                        assert!(!cold.contains("rework ×"), "{cold}");
+                        assert_eq!(step_hits(&app), (0..11).collect::<Vec<_>>());
+                    }
+                }
+            }
+
+            app.icon_mode = IconMode::Ascii;
+            dashboard_buffer_text(&render_dashboard_test_buffer(&mut app, 52, 40));
+            let rows = if archived {
+                app.archived_task_cards()
+            } else {
+                app.dashboard_cards()
+            };
+            let card_data = rows
+                .iter()
+                .find(|card_data| card_data.selection == card)
+                .expect("task card");
+            assert_eq!(card_data.steps.len(), 11);
+            let narrow =
+                dashboard_step_token_rows(&card_data.steps, 52, app.icon_mode, app.palette);
+            let before_target = narrow
+                .iter()
+                .flatten()
+                .find(|token| token.rework_group == Some(2..4))
+                .unwrap()
+                .step_index;
+            let after_target = narrow
+                .iter()
+                .flatten()
+                .find(|token| token.rework_group == Some(5..8))
+                .unwrap()
+                .step_index;
+            for (target, expected) in [
+                (
+                    before_target,
+                    &[
+                        ("Checkpoint", "1s", "$1.00"),
+                        ("DeliveryTests", "2s", "$2.00"),
+                    ][..],
+                ),
+                (
+                    after_target,
+                    &[
+                        ("Tests", "4s", "$3.00"),
+                        ("Review", "5s", "$4.00"),
+                        ("GitTests", "6s", "$5.00"),
+                    ][..],
+                ),
+            ] {
+                let hit = step_hit(&app, target);
+                click_step(&mut app, &hit);
+                let dialog = app
+                    .pending_completion_result_dialog()
+                    .expect("rework group dialog");
+                assert_eq!(dialog.step_id, "rework");
+                assert_eq!(dialog.title, "Rework");
+                let CompletionResult::Markdown(body) = &dialog.result else {
+                    panic!("expected rework breakdown markdown");
+                };
+                let rows = body.split("\n\n").collect::<Vec<_>>();
+                assert_eq!(rows.len(), expected.len(), "{body}");
+                for (row, (trigger, timer, cost)) in rows.iter().zip(expected) {
+                    assert_eq!(
+                        *row,
+                        format!("rework · {trigger} · Completed · {timer} · {cost}")
+                    );
+                }
+                close_dialog(&mut app);
+            }
+
+            let wide_round_indexes = [(1usize, 2usize), (2, 3), (3, 5), (4, 6), (5, 7)];
+            for (round, index) in wide_round_indexes {
+                dashboard_buffer_text(&render_dashboard_test_buffer(&mut app, 260, 40));
+                let hit = step_hit(&app, index);
+                click_step(&mut app, &hit);
+                let dialog = app
+                    .pending_completion_result_dialog()
+                    .expect("numbered rework preview");
+                assert_eq!(dialog.step_id, format!("rework-{round}"));
+                assert_eq!(dialog.title, format!("Rework #{round} · cumulative"));
+                close_dialog(&mut app);
+            }
+
+            // Refresh changes invalidate old group and individual targets.
+            dashboard_buffer_text(&render_dashboard_test_buffer(&mut app, 52, 40));
+            let stale_group_hit = step_hit(&app, after_target);
+            let added = rework_round_step(6, ReworkTrigger::Review, 7, StepStatus::Completed);
+            app.recent_tasks[0].metadata.steps.insert(8, added);
+            click_step(&mut app, &stale_group_hit);
+            assert!(app.pending_completion_result_dialog().is_none());
+
+            app.recent_tasks[0]
+                .metadata
+                .steps
+                .retain(|step| step.id != "rework-6");
+            dashboard_buffer_text(&render_dashboard_test_buffer(&mut app, 260, 40));
+            let stale_round_hit = step_hit(&app, 2);
+            app.recent_tasks[0]
+                .metadata
+                .steps
+                .retain(|step| step.id != "rework-1");
+            click_step(&mut app, &stale_round_hit);
+            assert!(app.pending_completion_result_dialog().is_none());
         }
     }
 

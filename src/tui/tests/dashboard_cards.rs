@@ -3053,63 +3053,477 @@ fn task_dialog_selects_owner_and_scrolls_dashboard_card_into_view() {
     );
 }
 
-#[test]
-fn disabled_review_dashboard_and_archived_click_shows_status_without_opening_output() {
-    let (_temp, root) = temp_root();
+fn plan_review_card(root: &Utf8Path) -> RecentTask {
+    let workflow = crate::workflows::PLAN_IMPLEMENT_REVIEW_WORKFLOW_ID;
+    let mut metadata = TaskMetadata::new(workflow, root.to_owned(), None, TaskKind::Workflow, 1);
     let graph = crate::workflows::built_in_registry()
         .unwrap()
-        .require("plan_implement_review")
+        .require(workflow)
         .unwrap()
-        .graph(&crate::workflows::types::WorkflowInput {
-            user_prompt: "disabled".to_owned(),
-            target: root.clone(),
+        .graph(&WorkflowInput {
+            user_prompt: "plan".to_owned(),
+            target: root.to_owned(),
             input: None,
             image_attachments: Vec::new(),
         })
         .unwrap();
-    let mut metadata =
-        TaskMetadata::new("Disabled review", root.clone(), None, TaskKind::Workflow, 1);
-    metadata.workflow_id = "plan_implement_review".to_owned();
-    metadata.status = TaskStatus::Completed;
-    let mut options = TaskOptions::default();
-    options.review_minimum = ReviewMinimum::Disabled;
-    metadata.runtime_options = Some(options);
-    metadata.steps = graph
-        .steps()
-        .iter()
-        .map(|step| {
-            let mut state = crate::artifacts::StepTaskMetadata::pending(step);
-            state.status = if step.id == "review" {
-                StepStatus::Skipped
-            } else {
-                StepStatus::Completed
-            };
-            state
-        })
+    metadata.steps = ["plan", "implement", "tests", "review", "git"]
+        .into_iter()
+        .map(|id| StepTaskMetadata::pending(graph.step(id).unwrap()))
         .collect();
     metadata.set_test_graph(graph);
-    let id = metadata.id;
-    let mut app = test_app(root.clone());
-    app.recent_tasks = vec![RecentTask {
+    metadata.status = TaskStatus::Completed;
+    RecentTask {
+        task_dir: task_root(root, metadata.id),
         metadata,
-        task_dir: root.join("task"),
-    }];
+    }
+}
+
+fn rendered_step_hit(
+    app: &mut TuiApp,
+    scope: TaskDetailHitScope,
+    selection: TaskCardSelection,
+    label: &str,
+) -> MainContentHit {
+    app.open_core_tab(match scope {
+        TaskDetailHitScope::ArchivedTasks => MainView::ArchivedTasks,
+        TaskDetailHitScope::Dashboard => MainView::Dashboard,
+        TaskDetailHitScope::Tab => unreachable!(),
+    });
+    let buffer = render_to_buffer(app, 160, 40);
+    app.layout.main_content_hits.iter().find(|hit| {
+        hit.scope == scope
+            && matches!(hit.kind, MainContentHitKind::DashboardStepOutput { selection: hit_selection, .. }
+                if hit_selection == selection)
+            && buffer_area_text(&buffer, hit.area).split_whitespace().last() == Some(label)
+    }).cloned().unwrap_or_else(|| panic!("missing {label} hit in {}", buffer_to_text(&buffer)))
+}
+
+fn click_card_step(app: &mut TuiApp, hit: &MainContentHit) {
+    app.handle_mouse_event(mouse(
+        MouseEventKind::Down(MouseButton::Left),
+        hit.area.x,
+        hit.area.y,
+    ));
+}
+
+#[test]
+fn disabled_review_dashboard_and_archived_click_shows_status_without_opening_output() {
+    let (_temp, root) = temp_root();
+    let mut run = plan_review_card(&root);
+    run.metadata
+        .runtime_options
+        .as_mut()
+        .unwrap()
+        .review_minimum = ReviewMinimum::Disabled;
+    for step in &mut run.metadata.steps {
+        step.status = if step.id == "review" {
+            StepStatus::Skipped
+        } else {
+            StepStatus::Completed
+        };
+    }
+    let selection = TaskCardSelection::Recent(run.metadata.id);
+    let mut app = test_app(root);
+    app.recent_tasks = vec![run];
+    app.dashboard_max_age_hours = 1;
+    app.dashboard_max_age_hours_config = Some(1);
+    for scope in [
+        TaskDetailHitScope::Dashboard,
+        TaskDetailHitScope::ArchivedTasks,
+    ] {
+        if scope == TaskDetailHitScope::ArchivedTasks {
+            app.recent_tasks[0].metadata.updated_at =
+                OffsetDateTime::now_utc() - time::Duration::hours(24);
+        }
+        let hit = rendered_step_hit(&mut app, scope, selection, "review");
+        click_card_step(&mut app, &hit);
+        assert_eq!(
+            app.status_message.take().as_deref(),
+            Some("Review was disabled for this task")
+        );
+        assert!(app.pending_completion_result_dialog().is_none());
+    }
+}
+
+#[test]
+fn dashboard_historical_replan_hit_opens_latest_artifact_and_reuses_transcript_tab() {
+    let (_temp, root) = temp_root();
+    let mut run = plan_review_card(&root);
+    let now = OffsetDateTime::UNIX_EPOCH;
+    let id = run.metadata.id;
     let selection = TaskCardSelection::Recent(id);
+    for attempt in 1..=2 {
+        let sequence = run
+            .metadata
+            .record_step_execution_start("replan", attempt, now);
+        run.metadata
+            .complete_step_execution(sequence, now + time::Duration::seconds(5));
+    }
+    run.metadata.step_mut("implement").unwrap().status = StepStatus::Completed;
+    let store = ArtifactStore::create(&root, &run.metadata).unwrap();
+    for sequence in 1..=2 {
+        let dir = store.execution(sequence).unwrap().root();
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(
+            dir.join("transcript.md"),
+            encoded_transcript(&TranscriptEvent::agent("Revision")),
+        )
+        .unwrap();
+    }
+    fs::write(
+        store.execution(1).unwrap().root().join("replan.md"),
+        "Older revision",
+    )
+    .unwrap();
+    let mut app = test_app(root);
+    app.dashboard_max_age_hours = 1;
+    app.dashboard_max_age_hours_config = Some(1);
+    app.refresh_tasks();
+    let mut browser = None;
+    for (scope, expected) in [
+        (TaskDetailHitScope::Dashboard, "02-replan/transcript.md"),
+        (TaskDetailHitScope::Dashboard, "02-replan/replan.md"),
+        (TaskDetailHitScope::ArchivedTasks, "02-replan/replan.md"),
+    ] {
+        if scope == TaskDetailHitScope::ArchivedTasks {
+            app.recent_tasks[0].metadata.updated_at =
+                OffsetDateTime::now_utc() - time::Duration::hours(24);
+        }
+        let hit = rendered_step_hit(&mut app, scope, selection, "replan");
+        click_card_step(&mut app, &hit);
+        let tab = app.active_tab_id().unwrap();
+        assert_eq!(*browser.get_or_insert(tab), tab);
+        let state = app.task_output_state_for_tab(tab).unwrap();
+        assert!(
+            matches!(&state.entries[state.selected_output], TaskOutputEntry::File { step_id, path, .. }
+            if step_id == "replan" && path == expected),
+            "{:?}",
+            state.entries
+        );
+        fs::write(
+            store.execution(2).unwrap().root().join("replan.md"),
+            "New revision",
+        )
+        .unwrap();
+    }
+    let hit = rendered_step_hit(
+        &mut app,
+        TaskDetailHitScope::ArchivedTasks,
+        selection,
+        "implement",
+    );
+    click_card_step(&mut app, &hit);
+    assert_eq!(
+        app.pending_completion_result_dialog().unwrap().step_id,
+        "implement"
+    );
+}
+
+#[test]
+fn dashboard_optional_step_hit_rejects_shifted_step_and_replaced_child() {
+    let (_temp, root) = temp_root();
+    let (parent, mut first, mut second) = dashboard_subtask_group_tasks(
+        &root,
+        TaskStatus::Running,
+        TaskStatus::Running,
+        TaskStatus::Running,
+    );
+    let selection = TaskCardSelection::Recent(parent.metadata.id);
+    for child in [&mut first, &mut second] {
+        let mut run = plan_review_card(&root);
+        run.metadata.id = child.metadata.id;
+        run.metadata.parent_subtask = child.metadata.parent_subtask.take();
+        run.metadata.status = TaskStatus::Running;
+        run.metadata.step_mut("implement").unwrap().status = StepStatus::Completed;
+        child.metadata = run.metadata;
+    }
+    let mut app = test_app(root);
+    app.recent_tasks = vec![parent, first, second];
+    let hit = rendered_step_hit(
+        &mut app,
+        TaskDetailHitScope::Dashboard,
+        selection,
+        "implement",
+    );
+    let tab = app.active_tab_id();
+    app.recent_tasks[1].metadata.record_step_execution_start(
+        "replan",
+        1,
+        OffsetDateTime::UNIX_EPOCH,
+    );
+    click_card_step(&mut app, &hit);
+    assert_eq!(app.active_tab_id(), tab);
+    assert!(app.pending_completion_result_dialog().is_none());
+    app.recent_tasks[2].metadata.record_step_execution_start(
+        "replan",
+        1,
+        OffsetDateTime::UNIX_EPOCH,
+    );
+    let hit = rendered_step_hit(&mut app, TaskDetailHitScope::Dashboard, selection, "replan");
+    app.recent_tasks[1].metadata.status = TaskStatus::Completed;
+    click_card_step(&mut app, &hit);
+    assert_eq!(app.active_tab_id(), tab);
+    let hit = rendered_step_hit(&mut app, TaskDetailHitScope::Dashboard, selection, "replan");
+    click_card_step(&mut app, &hit);
+    assert!(
+        matches!(active_tab_kind(&app), Some(MainTabKind::Task(tab)) if tab.task_id == app.recent_tasks[2].metadata.id)
+    );
+}
+
+#[test]
+fn dashboard_replan_projection_retains_history_and_recovers_without_repaint_io() {
+    let (_temp, root) = temp_root();
+    let mut app = test_app(root.clone());
+    app.set_side_panel_visible(false);
+    app.icon_mode = IconMode::Ascii;
     app.open_core_tab(MainView::Dashboard);
-    app.open_dashboard_step_output(selection, 4);
-    assert_eq!(
-        app.status_message.as_deref(),
-        Some("Review was disabled for this task")
+    let mut run = plan_review_card(&root);
+    run.metadata.favorite = true;
+    let epoch = OffsetDateTime::UNIX_EPOCH;
+    let id = run.metadata.id;
+    let first = run.metadata.record_step_execution_start("replan", 1, epoch);
+    run.metadata
+        .complete_step_execution(first, epoch + time::Duration::seconds(5));
+    let second = run.metadata.record_step_execution_start("replan", 2, epoch);
+    run.metadata
+        .complete_step_execution(second, epoch - time::Duration::seconds(1));
+    let store = ArtifactStore::create(&root, &run.metadata).unwrap();
+    let audit_path = |sequence| {
+        let dir = store
+            .root()
+            .join(&run.metadata.execution(sequence).unwrap().execution_dir);
+        fs::create_dir_all(&dir).unwrap();
+        dir.join("harness-invocations.json")
+    };
+    let write_audit = |sequence, tokens_read| {
+        let mut audit = dashboard_harness_invocation_audit(
+            "replan",
+            1,
+            HarnessInvocationStatus::Completed,
+            "gpt-5.3-codex",
+            StepUsageMetrics {
+                tokens_read,
+                ..Default::default()
+            },
+        );
+        audit.attempt = sequence;
+        audit.completed_at = Some(epoch + time::Duration::seconds(7));
+        write_json(audit_path(sequence), &[audit]).unwrap();
+    };
+    let snapshot = |app: &TuiApp| {
+        load_task_dashboard_snapshot(
+            &root,
+            app.recent_task_cache.clone(),
+            app.dashboard_audit_cache.clone(),
+            Vec::new(),
+            crate::tui::task_cost::PricingPeriod::current(),
+        )
+        .unwrap()
+    };
+    let publish = |app: &mut TuiApp, result, stale| {
+        let generation = app.task_dashboard_projection.begin_refresh().unwrap();
+        if stale {
+            app.task_dashboard_projection.invalidate();
+        }
+        app.handle_projection_message(
+            TuiProjectionMessage::TaskDashboard { generation, result },
+            None,
+        );
+    };
+    let check = |app: &mut TuiApp, timer: &str, cost: &str| {
+        reset_projection_load_counts();
+        let _guard = crate::tui::guarded_fs::forbid_io();
+        for width in [160, 160, 85, 160] {
+            let text = render_to_text(app, width, 40);
+            assert!(text.contains("H replan") && text.contains(timer), "{text}");
+            assert_eq!(text.matches(cost).count(), 2, "{text}");
+        }
+        assert_eq!(projection_load_count(), 0);
+        assert_eq!(dashboard_audit_load_count(), 0);
+    };
+    let missing = snapshot(&app);
+    assert_eq!(missing.tasks.len(), 1);
+    publish(&mut app, Ok(Box::new(missing)), false);
+    check(&mut app, "5s+", "$--");
+    // Cold admission validates all retained records. Exercise an audit that
+    // becomes unreadable after the metadata has been accepted and cached.
+    fs::write(audit_path(second), "broken").unwrap();
+    write_audit(first, 1_000_000);
+    let partial = snapshot(&app);
+    publish(&mut app, Ok(Box::new(partial)), false);
+    check(&mut app, "5s+", "$1.75+");
+    write_audit(second, 2_000_000);
+    let ready = snapshot(&app);
+    publish(&mut app, Ok(Box::new(ready.clone())), true);
+    check(&mut app, "5s+", "$1.75+");
+    publish(&mut app, Err("projection failure".into()), false);
+    assert!(app.task_dashboard_projection.warning().is_some());
+    check(&mut app, "5s+", "$1.75+");
+    publish(&mut app, Ok(Box::new(ready)), false);
+    assert!(app.task_dashboard_projection.warning().is_none());
+    check(&mut app, "12s", "$5.25");
+    let projection = &app.dashboard_task_projections[&id];
+    assert_eq!(projection.cost.known_usd, 5.25);
+    assert_eq!(projection.steps["replan"].cost.known_usd, 5.25);
+}
+
+#[test]
+fn dashboard_replan_live_and_recorded_costs_count_once_in_folded_card() {
+    use crate::acp::live_usage::{InvocationKey, LiveSegment};
+    let (_temp, root) = temp_root();
+    let mut app = test_app(root.clone());
+    let (parent, mut first, second) = dashboard_subtask_group_tasks(
+        &root,
+        TaskStatus::Running,
+        TaskStatus::Completed,
+        TaskStatus::Running,
     );
-    assert!(app.pending_completion_result_dialog().is_none());
-    app.status_message = None;
-    app.open_core_tab(MainView::ArchivedTasks);
-    app.open_archived_step_output(selection, 4);
-    assert_eq!(
-        app.status_message.as_deref(),
-        Some("Review was disabled for this task")
+    first.metadata.steps = vec![dashboard_priced_step(
+        "done",
+        Some(HarnessKind::FakeCodex),
+        "gpt-5.3-codex",
+        StepUsageMetrics {
+            tokens_read: 1_000_000,
+            ..Default::default()
+        },
+    )];
+    let mut run = plan_review_card(&root);
+    let id = second.metadata.id;
+    run.metadata.id = id;
+    run.metadata.parent_subtask = second.metadata.parent_subtask;
+    run.task_dir = second.task_dir;
+    run.metadata.status = TaskStatus::Running;
+    let epoch = OffsetDateTime::UNIX_EPOCH;
+    let write_audit = |dir: &Utf8Path, attempt, tokens_read| {
+        let mut audit = dashboard_harness_invocation_audit(
+            "replan",
+            1,
+            HarnessInvocationStatus::Completed,
+            "Gemini Neon",
+            StepUsageMetrics {
+                tokens_read,
+                ..Default::default()
+            },
+        );
+        audit.attempt = attempt;
+        audit.harness = HarnessKind::Antigravity;
+        audit.actual = None;
+        fs::create_dir_all(dir).unwrap();
+        write_json(dir.join("harness-invocations.json"), &[audit]).unwrap();
+    };
+    for (attempt, seconds) in [(1, 5), (2, 7)] {
+        let sequence = run
+            .metadata
+            .record_step_execution_start("replan", attempt, epoch);
+        run.metadata
+            .complete_step_execution(sequence, epoch + time::Duration::seconds(seconds));
+        let dir = run
+            .task_dir
+            .join(&run.metadata.execution(sequence).unwrap().execution_dir);
+        write_audit(&dir, attempt, 40_000 * u64::from(attempt));
+    }
+    app.recent_tasks = vec![parent, first, run];
+    app.set_side_panel_visible(false);
+    app.open_core_tab(MainView::Dashboard);
+    let check = |app: &mut TuiApp, step: &str, group: &str| {
+        project_fixture_tasks(app);
+        let text = render_to_text(app, 160, 40);
+        assert!(text.contains(step) && text.contains(group), "{text}");
+    };
+    // The sibling costs $1.75. Historical Replan costs $0.12 + $0.24.
+    check(&mut app, "$0.36", "$2.11");
+    let run = &mut app.recent_tasks[2];
+    let boundary = run.metadata.record_step_execution_start("plan", 2, epoch);
+    let mut replan =
+        StepTaskMetadata::pending(run.metadata.graph.as_ref().unwrap().step("replan").unwrap());
+    replan.attempts = 3;
+    replan.status = StepStatus::Running;
+    replan.retry_state.original_plan = Some(boundary);
+    run.metadata.steps.insert(1, replan);
+    let execution = run.metadata.record_step_execution_start("replan", 3, epoch);
+    let dir = run
+        .task_dir
+        .join(&run.metadata.execution(execution).unwrap().execution_dir);
+    let entry = app.live_acp_usage.register(
+        InvocationKey {
+            task: id,
+            step: "replan".into(),
+            execution,
+            invocation: 1,
+        },
+        None,
     );
-    assert!(app.pending_completion_result_dialog().is_none());
+    entry.handle.lock().prompts.insert(
+        1,
+        vec![LiveSegment {
+            model: Some("Gemini Neon".into()),
+            input_chars: 160_000,
+            ..Default::default()
+        }],
+    );
+    check(&mut app, "≈$0.48", "≈$2.23");
+    write_audit(&dir, 3, 80_000);
+    check(&mut app, "$0.60", "$2.35");
+    assert!(!app.live_step_costs.contains_key(&id));
+}
+
+#[test]
+fn dashboard_optional_schedule_changes_invalidate_warm_frames_without_io() {
+    let (_temp, root) = temp_root();
+    let mut app = test_app(root.clone());
+    let run = plan_review_card(&root);
+    let graph = run.metadata.graph.as_ref().unwrap();
+    let mut replan = StepTaskMetadata::pending(graph.step("replan").unwrap());
+    let refactor = StepTaskMetadata::pending(graph.step("refactor").unwrap());
+    let invocation = dashboard_priced_step(
+        "refactor",
+        Some(HarnessKind::FakeCodex),
+        "gpt-5.3-codex",
+        Default::default(),
+    )
+    .latest_harness_invocation;
+    app.recent_tasks = vec![run];
+    app.icon_mode = IconMode::Ascii;
+    app.open_core_tab(MainView::Dashboard);
+    reset_projection_load_counts();
+    let _guard = crate::tui::guarded_fs::forbid_io();
+    let check = |app: &mut TuiApp, symbol: Option<&str>, refactor: bool| {
+        for width in [160, 160, 100, 160] {
+            let text = render_to_text(app, width, 40);
+            assert_eq!(
+                text.matches(" replan").count(),
+                usize::from(symbol.is_some()),
+                "{text}"
+            );
+            if let Some(symbol) = symbol {
+                assert!(text.contains(&format!("{symbol} replan")), "{text}");
+            }
+            assert_eq!(text.contains(" refactor"), refactor, "{text}");
+        }
+    };
+    check(&mut app, None, false);
+    app.recent_tasks[0].metadata.steps.insert(1, replan.clone());
+    check(&mut app, Some("."), false);
+    app.recent_tasks[0].metadata.steps.insert(3, refactor);
+    check(&mut app, Some("."), true);
+    app.recent_tasks[0].metadata.steps[3].status = StepStatus::Skipped;
+    check(&mut app, Some("."), false);
+    app.recent_tasks[0].metadata.steps[3].latest_harness_invocation = invocation;
+    check(&mut app, Some("."), true);
+    let metadata = &mut app.recent_tasks[0].metadata;
+    metadata.steps.remove(3);
+    metadata.steps.remove(1);
+    metadata.record_step_execution_start("replan", 1, OffsetDateTime::UNIX_EPOCH);
+    check(&mut app, Some("H"), false);
+    let metadata = &mut app.recent_tasks[0].metadata;
+    replan.retry_state.original_plan =
+        Some(metadata.record_step_execution_start("plan", 2, OffsetDateTime::UNIX_EPOCH));
+    replan.attempts = 1;
+    metadata.steps.insert(1, replan);
+    check(&mut app, Some("R"), false);
+    assert_eq!(projection_load_count(), 0);
+    assert_eq!(dashboard_audit_load_count(), 0);
 }
 
 #[test]

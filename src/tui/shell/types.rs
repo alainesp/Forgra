@@ -965,6 +965,7 @@ pub(in crate::tui) struct UiLayout {
     pub(in crate::tui) role_panels: Vec<Rect>,
     pub(in crate::tui) preference_panels: Vec<Rect>,
     pub(in crate::tui) main_content_hits: Vec<MainContentHit>,
+    pub(in crate::tui) dashboard_step_targets: Vec<crate::tui::dashboard::DashboardCardStepTargets>,
     pub(in crate::tui) warning_close_hits: Vec<WarningCloseHit>,
     pub(in crate::tui) prompt_hits: Vec<PromptHit>,
     pub(in crate::tui) dashboard_card_text_body_hits: Vec<DashboardCardTextBodyHit>,

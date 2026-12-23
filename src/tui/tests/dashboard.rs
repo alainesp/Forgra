@@ -2415,7 +2415,11 @@ async fn dashboard_running_step_transcript_keeps_artifact_styles_and_scroll() {
     // Drive the launched task's artifact writes synchronously, before yielding to the worker.
     let mut metadata = read_active_task_metadata(active);
     let store = ArtifactStore::open(&root, metadata.id).unwrap();
-    let steps = metadata.graph.as_ref().unwrap().topological_order();
+    let steps = metadata
+        .steps
+        .iter()
+        .map(|step| step.id.clone())
+        .collect::<Vec<_>>();
     let step_id = &steps[0];
     metadata.status = TaskStatus::Running;
     for id in &steps[..2] {

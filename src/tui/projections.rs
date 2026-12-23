@@ -221,7 +221,7 @@ pub(in crate::tui) struct DashboardStepProjection {
     pub(in crate::tui) cost: DashboardCostProjection,
     // Keep the boundaries of active tasks in the audit cache. The sampled
     // overlay is never put into this cache or into task metadata.
-    explanations: UsageCostResult,
+    non_live_cost: UsageCostResult,
     active_execution: Option<u32>,
     invocations: BTreeMap<InvocationKey, DashboardInvocationCost>,
     historical_acp_aggregates: Vec<RequestUsageRecord>,
@@ -281,15 +281,70 @@ struct ExecutionUsageParts {
     unavailable: bool,
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(in crate::tui) struct DashboardExecutionTiming {
+    pub(in crate::tui) elapsed_ms: Option<u64>,
+    pub(in crate::tui) incomplete: bool,
+}
+
 #[derive(Debug, Clone, Default)]
 pub(in crate::tui) struct DashboardExecutionProjection {
     pub(in crate::tui) usage: task_cost::AttemptUsage,
+    pub(in crate::tui) replan_audit_timing: DashboardExecutionTiming,
     parts: ExecutionUsageParts,
 }
 
 impl DashboardExecutionProjection {
     fn refresh_usage(&mut self) {
         self.usage = recorded_execution_usage(&self.parts);
+    }
+}
+
+impl DashboardExecutionTiming {
+    pub(super) fn from_timestamps(
+        execution: &crate::artifacts::StepExecutionRecord,
+    ) -> Option<Self> {
+        let end = execution.completed_at?;
+        (end >= execution.started_at).then(|| Self {
+            elapsed_ms: Some((end - execution.started_at).whole_milliseconds() as u64),
+            incomplete: false,
+        })
+    }
+}
+
+fn replan_audit_timing(
+    execution: &crate::artifacts::StepExecutionRecord,
+    invocations: &[crate::artifacts::HarnessInvocationAudit],
+) -> DashboardExecutionTiming {
+    let mut intervals = Vec::new();
+    let mut incomplete = false;
+    for invocation in invocations {
+        if invocation.step_id != execution.step_id || invocation.attempt != execution.attempt {
+            continue;
+        }
+        if let Some(end) = invocation.completed_at
+            && invocation.status != crate::artifacts::HarnessInvocationStatus::Running
+            && end >= invocation.started_at
+        {
+            intervals.push((invocation.started_at, end));
+        } else {
+            incomplete = true;
+        }
+    }
+    // Only count the portion of each interval beyond the previous covered end.
+    intervals.sort_unstable();
+    let mut covered_until = None;
+    let mut total = time::Duration::ZERO;
+    for (start, end) in intervals {
+        let start = start.max(covered_until.unwrap_or(start));
+        if end >= start {
+            total = total.saturating_add(end - start);
+            covered_until = Some(end);
+        }
+    }
+    DashboardExecutionTiming {
+        elapsed_ms: covered_until.map(|_| total.whole_milliseconds() as u64),
+        incomplete: incomplete || covered_until.is_none(),
     }
 }
 
@@ -712,6 +767,7 @@ pub(super) fn project_fixture_tasks(app: &mut TuiApp) {
     }
     app.refresh_live_costs();
     app.refresh_step_preview_histories();
+    app.dashboard_frame_cache.clear();
 }
 
 fn dashboard_audit_signature(task: &RecentTask) -> Vec<AuditFileSignature> {
@@ -760,6 +816,9 @@ fn load_dashboard_task_projection(
         TaskStatus::Running | TaskStatus::WaitingForUser
     );
     let mut loaded_steps = BTreeSet::new();
+    let plan_review =
+        task.metadata.workflow_id == crate::workflows::PLAN_IMPLEMENT_REVIEW_WORKFLOW_ID;
+    let mut missing_replan_audits = 0_usize;
     let explanation_by_id: BTreeMap<Uuid, &crate::artifacts::ExplanationUsage> = task
         .metadata
         .steps
@@ -821,20 +880,31 @@ fn load_dashboard_task_projection(
         // A new execution supersedes the prior attempt even before its audit exists.
         projection.step_quota_models.remove(&execution.step_id);
         projection.live_quota_keys.remove(&execution.step_id);
-        let Ok(invocations) =
+        let invocations =
             read_json::<Vec<crate::artifacts::HarnessInvocationAudit>>(&signature.path)
-        else {
-            continue;
-        };
+                .unwrap_or_default();
+        let execution_projection = projection.executions.entry(execution.sequence).or_default();
+        if plan_review && execution.step_id == "replan" {
+            if DashboardExecutionTiming::from_timestamps(execution).is_none() {
+                execution_projection.replan_audit_timing =
+                    replan_audit_timing(execution, &invocations);
+            }
+            // A new Plan resets the step aggregate. It cannot stand in for a
+            // missing audit from a previous planning cycle.
+            if invocations.is_empty()
+                && task.metadata.step("replan").is_none_or(|step| {
+                    step.retry_state
+                        .original_plan
+                        .is_some_and(|plan| execution.sequence < plan)
+                })
+            {
+                missing_replan_audits += 1;
+            }
+        }
         if invocations.is_empty() {
             continue;
         }
-        projection
-            .executions
-            .entry(execution.sequence)
-            .or_default()
-            .parts
-            .own_audit_loaded = true;
+        execution_projection.parts.own_audit_loaded = true;
         // Unaccepted Fix executions have their own audits but belong to
         // the diagnostic Ask for task totals. Keep per-execution costs separate.
         let owner = if crate::diagnostic::origin(&task.metadata).is_some() {
@@ -1067,7 +1137,7 @@ fn load_dashboard_task_projection(
                 .map(|execution| execution.sequence);
         }
         for record in &step_metadata.explanation_usage {
-            step.explanations
+            step.non_live_cost
                 .merge_invocation(explanation_cost(record, period));
         }
         if loaded_steps.contains(&step_metadata.id) {
@@ -1119,12 +1189,40 @@ fn load_dashboard_task_projection(
                 }
             }
         }
-        projection.cost.merge(&step.cost);
         projection.context_window_compactions = projection
             .context_window_compactions
             .saturating_add(step.context_window_compactions);
     }
+    if missing_replan_audits > 0 {
+        let step = projection.steps.entry("replan".into()).or_default();
+        step.cost.unpriceable_attempts = step
+            .cost
+            .unpriceable_attempts
+            .saturating_add(missing_replan_audits);
+        step.non_live_cost.merge_invocation(None);
+    }
+    for id in dashboard_cost_step_ids(&task.metadata) {
+        if let Some(step) = projection.steps.get(id) {
+            projection.cost.merge(&step.cost);
+        }
+    }
     projection
+}
+
+// A Plan retry removes Replan from the schedule, but its executions still
+// belong to the card and contribute to both recorded and live totals.
+pub(super) fn dashboard_has_historical_replan(metadata: &TaskMetadata) -> bool {
+    metadata.workflow_id == crate::workflows::PLAN_IMPLEMENT_REVIEW_WORKFLOW_ID
+        && metadata.step("replan").is_none()
+        && metadata.latest_step_execution("replan").is_some()
+}
+
+pub(super) fn dashboard_cost_step_ids(metadata: &TaskMetadata) -> impl Iterator<Item = &str> {
+    metadata
+        .steps
+        .iter()
+        .map(|step| step.id.as_str())
+        .chain(dashboard_has_historical_replan(metadata).then_some("replan"))
 }
 
 impl TuiApp {
@@ -1181,7 +1279,7 @@ impl TuiApp {
                 .or_default()
                 .entry(key.step.clone())
                 .or_insert_with(|| {
-                    let mut total = step.explanations.clone();
+                    let mut total = step.non_live_cost.clone();
                     for (audited, invocation) in &step.invocations {
                         if !invocation.running_acp
                             || invocation.finalized
@@ -1803,6 +1901,131 @@ impl TuiApp {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn replan_execution_timing_prefers_timestamps_and_unions_audit_intervals() {
+        fn invocation(
+            step_id: &str,
+            attempt: u32,
+            started_at: OffsetDateTime,
+            completed_at: Option<OffsetDateTime>,
+            status: crate::artifacts::HarnessInvocationStatus,
+        ) -> crate::artifacts::HarnessInvocationAudit {
+            crate::artifacts::HarnessInvocationAudit {
+                selection: None,
+                step_id: step_id.to_owned(),
+                invocation_index: 1,
+                attempt,
+                harness: HarnessKind::FakeCodex,
+                role: None,
+                mode: StepMode::ReadOnly,
+                cwd: Utf8PathBuf::from("."),
+                requested_model: None,
+                requested_effort: None,
+                requested_service_tier: None,
+                requested_sandbox: None,
+                requested_approval: None,
+                image_attachments: Vec::new(),
+                started_at,
+                completed_at,
+                status,
+                error: None,
+                actual: None,
+                usage: Default::default(),
+                request_usage: Vec::new(),
+                idle_recoveries: 0,
+                idle_recovery_notes: Vec::new(),
+            }
+        }
+
+        let epoch = OffsetDateTime::UNIX_EPOCH;
+        let mut metadata = TaskMetadata::new(
+            "replan timing",
+            Utf8PathBuf::from("."),
+            None,
+            TaskKind::Workflow,
+            1,
+        );
+        let sequence = metadata.record_step_execution_start("replan", 1, epoch);
+        metadata.complete_step_execution(sequence, epoch + time::Duration::seconds(12));
+        let execution = metadata.execution(sequence).unwrap();
+        assert_eq!(
+            DashboardExecutionTiming::from_timestamps(execution).unwrap(),
+            DashboardExecutionTiming {
+                elapsed_ms: Some(12_000),
+                incomplete: false,
+            }
+        );
+
+        let mut unfinished = execution.clone();
+        unfinished.completed_at = None;
+        let audits = vec![
+            invocation(
+                "replan",
+                1,
+                epoch,
+                Some(epoch + time::Duration::seconds(5)),
+                crate::artifacts::HarnessInvocationStatus::Completed,
+            ),
+            invocation(
+                "replan",
+                1,
+                epoch + time::Duration::seconds(4),
+                Some(epoch + time::Duration::seconds(12)),
+                crate::artifacts::HarnessInvocationStatus::Completed,
+            ),
+            invocation(
+                "plan_difficulty",
+                1,
+                epoch,
+                Some(epoch + time::Duration::seconds(100)),
+                crate::artifacts::HarnessInvocationStatus::Completed,
+            ),
+            invocation(
+                "replan",
+                2,
+                epoch,
+                Some(epoch + time::Duration::seconds(100)),
+                crate::artifacts::HarnessInvocationStatus::Completed,
+            ),
+        ];
+        assert_eq!(
+            replan_audit_timing(&unfinished, &audits),
+            DashboardExecutionTiming {
+                elapsed_ms: Some(12_000),
+                incomplete: false,
+            }
+        );
+        let mut with_unfinished = audits.clone();
+        with_unfinished.push(invocation(
+            "replan",
+            1,
+            epoch + time::Duration::seconds(12),
+            None,
+            crate::artifacts::HarnessInvocationStatus::Running,
+        ));
+        assert_eq!(
+            replan_audit_timing(&unfinished, &with_unfinished),
+            DashboardExecutionTiming {
+                elapsed_ms: Some(12_000),
+                incomplete: true,
+            }
+        );
+        let reversed = vec![invocation(
+            "replan",
+            1,
+            epoch + time::Duration::seconds(12),
+            Some(epoch),
+            crate::artifacts::HarnessInvocationStatus::Completed,
+        )];
+        assert_eq!(
+            replan_audit_timing(&unfinished, &reversed),
+            DashboardExecutionTiming {
+                elapsed_ms: None,
+                incomplete: true,
+            }
+        );
+    }
 
     #[test]
     fn routed_estimate_has_one_destination() {

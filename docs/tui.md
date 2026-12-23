@@ -8,6 +8,16 @@ Forgra's TUI is a restorable terminal workspace over the task runner, queue, rep
 
 Dashboard and Archived Tasks label every individual numbered repair `rework` on cards, regardless of its round number or trigger, while keeping separate timing and costs. When the repairs do not fit in the two step rows, the card collapses them into **rework ×N**; opening it shows a breakdown whose rows also read `rework` under a **Rework** dialog title. Numbered step IDs, execution history and diff titles keep their round numbers, while artifact folders follow execution order and label rework executions with their zero-padded sequence, such as `04-rework`. Each repair preview is titled **Rework #N · cumulative**. Artifacts follow execution order. Each repair snapshot includes all changes through that round. Charts filter individual rounds before grouping them under Rework and count the final patch once.
 
+## Scheduled optional steps
+
+On Dashboard and Archived Tasks, `plan_implement_review` cards show Replan after Plan and Refactor after Implement as soon as the runner schedules each step. A folded group follows the displayed child’s saved schedule. Eligibility alone does not add a step. For example, Refactor stays hidden while planning approval is pending.
+
+Cards hide optional steps skipped before any attempt. An attempted step stays visible even if it was later skipped. Required steps stay visible, including disabled Review.
+
+If a Plan retry removes a previously attempted Replan, the card shows one muted `↶ replan` (`H replan` in ASCII) for its recorded executions. Click it to open the latest `replan.md` in the task output tab. If that file is unavailable, Forgra looks for the transcript and falls back to the usual task output.
+
+Rescheduling Replan restores its normal status icon in the same position. Each execution counts once toward Replan’s cumulative cost and the task and group totals. The timer adds earlier planning cycles to the current cycle’s elapsed time when the originating Plan is known. For earlier executions, Forgra uses saved timestamps or completed Replan invocation intervals, counting overlaps once. A trailing plus sign marks a known subtotal with missing time, such as `12s+`. A measured zero appears as `0s`. If all durations are unknown, the timer is blank.
+
 ## macOS desktop checklist
 
 After [installing from source](cli.md#apple-silicon-on-macos-26), use two disposable Git checkouts with commits. The owning TUI can start queued work on launch. Record the OS, terminal app, commit and results separately from CI. Automated tests use PTYs, fake harnesses, simulated clipboard contents and substitute launch commands. They cannot establish whether a desktop window appeared or permission was granted.

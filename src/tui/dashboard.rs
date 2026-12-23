@@ -18,6 +18,7 @@ const DASHBOARD_ACTIVE_TASK_IDLE_VISIBLE_AFTER_SECS: u64 = 60;
 const DASHBOARD_ACTIVE_TASK_IDLE_WARNING_SECS: u64 = 180;
 const DASHBOARD_ACTIVE_TASK_IDLE_ERROR_SECS: u64 = 300;
 const STEP_LABEL_CAP: usize = 12;
+const DASHBOARD_REWORK_GROUP: usize = usize::MAX - 1;
 
 #[derive(Debug, Clone)]
 pub(in crate::tui) struct DashboardCard {
@@ -39,7 +40,6 @@ pub(in crate::tui) struct DashboardCard {
     done: bool,
     actions: Vec<DashboardCardAction>,
     steps: Vec<DashboardStepSummary>,
-    synthetic_step_state: Option<DashboardSyntheticStepState>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -447,17 +447,41 @@ impl DashboardStyledTextSegment {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct DashboardStepSelection {
+    id: String,
+    historical_replan: bool,
+}
+
+// All step hits on a card share the displayed task and visible step order.
+#[derive(Debug, Clone)]
+pub(super) struct DashboardCardStepTargets {
+    scope: TaskDetailHitScope,
+    selection: TaskCardSelection,
+    task_id: Uuid,
+    steps: Vec<DashboardStepSelection>,
+}
+
 #[derive(Debug, Clone)]
 struct DashboardStepSummary {
+    // Interactive turns open their session and have no workflow step.
+    selection: Option<DashboardStepSelection>,
+    state: DashboardStepState,
     label: String,
     timer: Option<String>,
     cost: Option<String>,
-    round_cost: DashboardCostSummary,
-    synthetic_state: Option<DashboardSyntheticStepState>,
+    rework: Option<DashboardReworkRound>,
 }
 
 #[derive(Debug, Clone, Copy)]
-struct DashboardSyntheticStepState {
+struct DashboardReworkRound {
+    elapsed_ms: u64,
+    cost: DashboardCostSummary,
+    trigger: crate::artifacts::ReworkTrigger,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct DashboardStepState {
     task_status: TaskStatus,
     step_status: crate::artifacts::StepStatus,
     attempts: u32,
@@ -1083,11 +1107,19 @@ impl TuiApp {
                 .as_ref()
                 .map(|pull_request| pull_request.created_at.unix_timestamp_nanos())
                 .hash(&mut hasher);
+            run.metadata.steps.len().hash(&mut hasher);
             for step in &run.metadata.steps {
                 step.id.hash(&mut hasher);
                 format!("{:?}", step.status).hash(&mut hasher);
                 step.attempts.hash(&mut hasher);
+                step.latest_harness_invocation.is_some().hash(&mut hasher);
                 step.pending_question.hash(&mut hasher);
+                step.accumulated_elapsed_ms.hash(&mut hasher);
+                step.retry_state.original_plan.hash(&mut hasher);
+                step.retry_state
+                    .rework
+                    .map(|rework| rework.execution)
+                    .hash(&mut hasher);
                 step.started_at
                     .map(|started_at| started_at.unix_timestamp_nanos())
                     .hash(&mut hasher);
@@ -1097,6 +1129,17 @@ impl TuiApp {
                 step.usage.tokens_read.hash(&mut hasher);
                 step.usage.tokens_written.hash(&mut hasher);
                 step.usage.context_window_compactions.hash(&mut hasher);
+            }
+            if run.metadata.workflow_id == crate::workflows::PLAN_IMPLEMENT_REVIEW_WORKFLOW_ID {
+                for execution in &run.metadata.step_executions {
+                    if is_optional_plan_step(&execution.step_id) {
+                        execution.sequence.hash(&mut hasher);
+                        execution.step_id.hash(&mut hasher);
+                        execution.attempt.hash(&mut hasher);
+                        execution.started_at.hash(&mut hasher);
+                        execution.completed_at.hash(&mut hasher);
+                    }
+                }
             }
         }
         for (task_key, active) in &self.active_tasks {
@@ -1223,55 +1266,28 @@ impl TuiApp {
         let action_segments =
             dashboard_action_segments(&card.actions, self.icon_mode, content_width);
         lines.push(self.dashboard_action_line(card, content_width, &action_segments));
-        let mut step_rows = None;
-        let mut diagram_lines = match (run, card.synthetic_step_state) {
-            (None, Some(state)) => {
-                let rows = dashboard_synthetic_step_token_rows(
-                    state,
-                    &card.steps,
-                    content_width,
-                    self.icon_mode,
-                    self.palette,
-                );
-                let arrow = if self.icon_mode == IconMode::Ascii {
-                    " -> "
-                } else {
-                    " → "
-                };
-                let lines =
-                    dashboard_step_row_pair_lines(&rows, arrow, self.icon_mode, self.palette);
-                step_rows = Some(rows);
-                lines
-            }
-            (Some(run), _) if dashboard_step_ids(run).is_empty() => vec![Line::from(vec![
+        let step_rows = if card.steps.is_empty() {
+            let message = if run.is_some() {
+                "no steps"
+            } else {
+                "metadata pending"
+            };
+            lines.push(Line::from(vec![
                 Span::raw(dashboard_card_padding()),
-                Span::styled("no steps", self.palette.muted_style()),
-            ])],
-            (Some(run), _) => {
-                let rows = dashboard_step_token_rows(
-                    run,
-                    &card.steps,
-                    content_width,
-                    self.icon_mode,
-                    self.palette,
-                );
-                let arrow = if self.icon_mode == IconMode::Ascii {
-                    " -> "
-                } else {
-                    " → "
-                };
-                let lines =
-                    dashboard_step_row_pair_lines(&rows, arrow, self.icon_mode, self.palette);
-                step_rows = Some(rows);
-                lines
-            }
-            (None, None) => vec![Line::from(vec![
-                Span::raw(dashboard_card_padding()),
-                Span::styled("metadata pending", self.palette.muted_style()),
-            ])],
+                Span::styled(message, self.palette.muted_style()),
+            ]));
+            None
+        } else {
+            let rows =
+                dashboard_step_token_rows(&card.steps, content_width, self.icon_mode, self.palette);
+            lines.extend(dashboard_step_row_pair_lines(
+                &rows,
+                dashboard_step_arrow(self.icon_mode),
+                self.icon_mode,
+                self.palette,
+            ));
+            Some(rows)
         };
-        diagram_lines.truncate(DASHBOARD_CARD_MAX_STEP_LINES);
-        lines.extend(diagram_lines);
         DashboardVisibleCardRenderParts {
             lines,
             title_favorite,
@@ -1856,7 +1872,6 @@ impl TuiApp {
             done,
             actions,
             steps: interactive_session_step_summaries_with_live(record, now, &live_snapshots),
-            synthetic_step_state: Some(interactive_session_step_state(record.status)),
         }
     }
 
@@ -1940,7 +1955,6 @@ impl TuiApp {
                         steps: recent
                             .map(|run| self.dashboard_step_summaries_for_task(run))
                             .unwrap_or_default(),
-                        synthetic_step_state: None,
                     },
                 ))
             })
@@ -2144,7 +2158,6 @@ impl TuiApp {
             done,
             actions,
             steps: self.dashboard_step_summaries_for_task(snapshot.display),
-            synthetic_step_state: None,
         };
         DashboardCardEntry::with_done_tie_key(
             self.recent_card_sort_key(snapshot),
@@ -2407,29 +2420,31 @@ impl TuiApp {
 
     fn dashboard_task_cost_summary(&self, run: &RecentTask) -> DashboardCostSummary {
         let live_snapshots = self.live_acp_usage.snapshots();
-        if let Some(live) = self.live_step_costs.get(&run.metadata.id)
-            && let Some(projection) = self.dashboard_task_projection(run)
-        {
-            let mut summary = DashboardCostSummary::default();
-            for (id, step) in &projection.steps {
-                if let Some(cost) = live.get(id) {
-                    summary.add_cost_result(cost.clone());
+        let mut summary = match (
+            self.dashboard_task_projection(run),
+            self.live_step_costs.get(&run.metadata.id),
+        ) {
+            (Some(projection), Some(live)) => {
+                let mut total = DashboardCostSummary::default();
+                let mut merge_step = |id: &str| {
+                    if let Some(cost) = live.get(id) {
+                        total.add_cost_result(cost.clone());
+                    } else if let Some(step) = projection.steps.get(id) {
+                        total.merge(DashboardCostSummary::from_projection(&step.cost));
+                    }
+                };
+                if run.metadata.workflow_id == crate::workflows::PLAN_IMPLEMENT_REVIEW_WORKFLOW_ID {
+                    dashboard_cost_step_ids(&run.metadata).for_each(merge_step);
                 } else {
-                    summary.merge(DashboardCostSummary::from_projection(&step.cost));
+                    for id in projection.steps.keys() {
+                        merge_step(id);
+                    }
                 }
+                total
             }
-            for chat in self.asks_for_task(run.metadata.id) {
-                summary.merge(interactive_session_cost_summary_with_live(
-                    chat,
-                    &live_snapshots,
-                ));
-            }
-            return summary;
-        }
-        let mut summary = self
-            .dashboard_task_projection(run)
-            .map(|projection| DashboardCostSummary::from_projection(&projection.cost))
-            .unwrap_or_else(|| dashboard_task_cost_summary(run));
+            (Some(projection), None) => DashboardCostSummary::from_projection(&projection.cost),
+            (None, _) => dashboard_task_cost_summary(run),
+        };
         for chat in self.asks_for_task(run.metadata.id) {
             summary.merge(interactive_session_cost_summary_with_live(
                 chat,
@@ -2480,16 +2495,23 @@ impl TuiApp {
 
     fn dashboard_step_summaries_for_task(&self, run: &RecentTask) -> Vec<DashboardStepSummary> {
         if let Some(chat) = self.ask_for_task(run.metadata.id) {
-            return vec![DashboardStepSummary {
-                label: dashboard_step_label("ask"),
-                timer: Some(ask_elapsed_text(self, run, OffsetDateTime::now_utc())),
-                cost: Some(self.dashboard_task_cost_summary(run).text()),
-                round_cost: DashboardCostSummary::default(),
-                synthetic_state: chat
-                    .status
-                    .is_running()
-                    .then(|| interactive_session_step_state(chat.status)),
-            }];
+            let now = OffsetDateTime::now_utc();
+            let mut summary = dashboard_step_summary(
+                run,
+                DashboardStepSelection {
+                    id: "ask".into(),
+                    historical_replan: false,
+                },
+                None,
+                None,
+                now,
+            );
+            if chat.status.is_running() {
+                summary.state = interactive_session_step_state(chat.status);
+            }
+            summary.timer = Some(ask_elapsed_text(self, run, now));
+            summary.cost = Some(self.dashboard_task_cost_summary(run).text());
+            return vec![summary];
         }
         let projection = self.dashboard_task_projection(run);
         dashboard_step_summaries_for_task_with_projection(
@@ -2917,38 +2939,64 @@ impl TuiApp {
         selection: TaskCardSelection,
         step_index: usize,
     ) {
-        self.select_task_card_in_scope(scope, selection);
         if let TaskCardSelection::Session(session_id) = selection {
+            self.select_task_card_in_scope(scope, selection);
             self.open_interactive_session_card(session_id);
             return;
         }
-        let Some((run, step_id)) = self.task_card_step_output_target(selection, step_index) else {
+        let Some(run) = self.task_card_step_output_run(selection) else {
             return;
         };
-        if crate::task_options::disabled_builtin_review(&run.metadata, &step_id) {
+        let task_id = run.metadata.id;
+        let steps = dashboard_step_selection(run);
+        let grouped = step_index == DASHBOARD_REWORK_GROUP;
+        if let Some(rendered) = self
+            .layout
+            .dashboard_step_targets
+            .iter()
+            .find(|target| target.scope == scope && target.selection == selection)
+        {
+            let same_step = if grouped {
+                rendered.steps == steps
+            } else {
+                rendered.steps.get(step_index) == steps.get(step_index)
+            };
+            if rendered.task_id != task_id || !same_step {
+                return;
+            }
+        }
+        let step_id = if grouped {
+            "rework"
+        } else if let Some(step) = steps.get(step_index) {
+            &step.id
+        } else {
+            return;
+        };
+        self.select_task_card_in_scope(scope, selection);
+        let Some(run) = self.recent_task(task_id) else {
+            return;
+        };
+        if crate::task_options::disabled_builtin_review(&run.metadata, step_id) {
             self.status_message = Some("Review was disabled for this task".to_owned());
             return;
         }
-        if step_id == "rework" && run.metadata.active_implementation() != "implement" {
+        if grouped {
             let mut dialog = CompletionResultDialog::for_step(
                 run,
-                &step_id,
+                step_id,
                 None,
                 Some(TaskCardDialogOwner { scope, selection }),
             );
-            let summaries = self.dashboard_step_summaries_for_task(run);
-            let rows = run
-                .metadata
-                .steps
-                .iter()
-                .zip(summaries)
-                .filter_map(|(s, summary)| {
-                    let cause = s.retry_state.rework?.trigger;
+            let rows = self
+                .dashboard_step_summaries_for_task(run)
+                .into_iter()
+                .filter_map(|summary| {
+                    let round = summary.rework?;
                     Some(format!(
                         "{} · {:?} · {:?} · {} · {}",
                         summary.label,
-                        cause,
-                        s.status,
+                        round.trigger,
+                        summary.state.step_status,
                         summary.timer.unwrap_or_default(),
                         summary.cost.unwrap_or_default()
                     ))
@@ -2956,21 +3004,21 @@ impl TuiApp {
                 .collect::<Vec<_>>();
             dialog.result = CompletionResult::Markdown(rows.join("\n\n"));
             self.show_step_preview(dialog);
-        } else if let Some(step) = run.metadata.step(&step_id)
+        } else if let Some(step) = run.metadata.step(step_id)
             && step.status == crate::artifacts::StepStatus::Completed
         {
-            let execution = run.metadata.latest_step_execution(&step_id);
+            let execution = run.metadata.latest_step_execution(step_id);
             let usage = self.execution_usage_map(run.metadata.id);
             let dialog = CompletionResultDialog::for_step_with_usage(
                 run,
-                &step_id,
+                step_id,
                 execution,
                 Some(TaskCardDialogOwner { scope, selection }),
                 &usage,
             );
             self.show_step_preview(dialog);
         } else {
-            self.open_dashboard_task_step_output_tab(run.metadata.id, &step_id);
+            self.open_dashboard_task_step_output_tab(run.metadata.id, step_id);
         }
     }
 
@@ -3088,12 +3136,8 @@ impl TuiApp {
         store.toggle_favorite()
     }
 
-    fn task_card_step_output_target(
-        &self,
-        selection: TaskCardSelection,
-        step_index: usize,
-    ) -> Option<(&RecentTask, String)> {
-        let run = match selection {
+    fn task_card_step_output_run(&self, selection: TaskCardSelection) -> Option<&RecentTask> {
+        match selection {
             TaskCardSelection::Active(task_key) => self
                 .active_tasks
                 .get(&task_key)
@@ -3105,12 +3149,7 @@ impl TuiApp {
                 Some(DashboardRecentCardSnapshot::new(parent, &indexes).display)
             }
             TaskCardSelection::Session(_) => None,
-        }?;
-        if step_index == usize::MAX - 1 {
-            return Some((run, "rework".into()));
         }
-        let step_id = dashboard_step_ids(run).get(step_index).cloned()?;
-        Some((run, step_id))
     }
 
     pub(super) fn open_selected_dashboard_terminal(&mut self) {
@@ -3981,12 +4020,22 @@ impl TuiApp {
         if inner.width == 0 || inner.height <= static_lines as u16 {
             return;
         }
+        if let Some(task_id) = card.task_id {
+            self.layout
+                .dashboard_step_targets
+                .push(DashboardCardStepTargets {
+                    scope: hit.scope,
+                    selection: card.selection,
+                    task_id,
+                    steps: card
+                        .steps
+                        .iter()
+                        .filter_map(|step| step.selection.clone())
+                        .collect(),
+                });
+        }
         let content_right = dashboard_card_content_right(inner);
-        let arrow = if self.icon_mode == IconMode::Ascii {
-            " -> "
-        } else {
-            " → "
-        };
+        let arrow = dashboard_step_arrow(self.icon_mode);
         let mut y = inner.y.saturating_add(static_lines as u16);
         for (row_index, row) in rows.iter().take(2).enumerate() {
             if y >= inner.y.saturating_add(inner.height) {
@@ -4992,11 +5041,12 @@ fn interactive_session_step_summaries_with_live(
 ) -> Vec<DashboardStepSummary> {
     if record.turns.is_empty() {
         return vec![DashboardStepSummary {
+            selection: None,
             label: record.harness.label().to_owned(),
             timer: None,
             cost: Some("$--".to_owned()),
-            round_cost: DashboardCostSummary::default(),
-            synthetic_state: Some(interactive_session_step_state(record.status)),
+            rework: None,
+            state: interactive_session_step_state(record.status),
         }];
     }
     record
@@ -5023,6 +5073,7 @@ fn interactive_session_step_summaries_with_live(
                 }
             };
             DashboardStepSummary {
+                selection: None,
                 label,
                 timer: started.then(|| {
                     compact_duration(interactive_session_turn_elapsed_seconds_for(
@@ -5033,8 +5084,8 @@ fn interactive_session_step_summaries_with_live(
                     cost.and_then(|result| result.text())
                         .unwrap_or_else(|| "$--".into())
                 }),
-                round_cost: DashboardCostSummary::default(),
-                synthetic_state: Some(interactive_session_turn_step_state(turn.status)),
+                rework: None,
+                state: interactive_session_turn_step_state(turn.status),
             }
         })
         .collect()
@@ -5051,49 +5102,45 @@ fn interactive_session_status_color(
     }
 }
 
-fn interactive_session_step_state(status: InteractiveSessionStatus) -> DashboardSyntheticStepState {
+fn interactive_session_step_state(status: InteractiveSessionStatus) -> DashboardStepState {
     match status {
-        InteractiveSessionStatus::Running => DashboardSyntheticStepState {
+        InteractiveSessionStatus::Running => DashboardStepState {
             task_status: TaskStatus::Running,
             step_status: crate::artifacts::StepStatus::Running,
             attempts: 1,
         },
-        InteractiveSessionStatus::Completed => DashboardSyntheticStepState {
+        InteractiveSessionStatus::Completed => DashboardStepState {
             task_status: TaskStatus::Completed,
             step_status: crate::artifacts::StepStatus::Completed,
             attempts: 1,
         },
-        InteractiveSessionStatus::Failed | InteractiveSessionStatus::Killed => {
-            DashboardSyntheticStepState {
-                task_status: TaskStatus::Failed,
-                step_status: crate::artifacts::StepStatus::Failed,
-                attempts: 1,
-            }
-        }
+        InteractiveSessionStatus::Failed | InteractiveSessionStatus::Killed => DashboardStepState {
+            task_status: TaskStatus::Failed,
+            step_status: crate::artifacts::StepStatus::Failed,
+            attempts: 1,
+        },
     }
 }
 
-fn interactive_session_turn_step_state(
-    status: InteractiveSessionTurnStatus,
-) -> DashboardSyntheticStepState {
+fn interactive_session_turn_step_state(status: InteractiveSessionTurnStatus) -> DashboardStepState {
     match status {
-        InteractiveSessionTurnStatus::Pending => DashboardSyntheticStepState {
+        InteractiveSessionTurnStatus::Pending => DashboardStepState {
             task_status: TaskStatus::Queued,
             step_status: crate::artifacts::StepStatus::Pending,
             attempts: 0,
         },
-        InteractiveSessionTurnStatus::Running => DashboardSyntheticStepState {
+        InteractiveSessionTurnStatus::Running => DashboardStepState {
             task_status: TaskStatus::Running,
             step_status: crate::artifacts::StepStatus::Running,
             attempts: 1,
         },
-        InteractiveSessionTurnStatus::Completed => DashboardSyntheticStepState {
+        InteractiveSessionTurnStatus::Completed => DashboardStepState {
             task_status: TaskStatus::Completed,
             step_status: crate::artifacts::StepStatus::Completed,
             attempts: 1,
         },
         InteractiveSessionTurnStatus::Failed | InteractiveSessionTurnStatus::Killed => {
-            DashboardSyntheticStepState {
+            DashboardStepState {
                 task_status: TaskStatus::Failed,
                 step_status: crate::artifacts::StepStatus::Failed,
                 attempts: 1,
@@ -5175,70 +5222,188 @@ fn dashboard_step_end_time(run: &RecentTask) -> OffsetDateTime {
     }
 }
 
+fn is_optional_plan_step(id: &str) -> bool {
+    matches!(id, "replan" | "refactor")
+}
+
+fn dashboard_step_selection(run: &RecentTask) -> Vec<DashboardStepSelection> {
+    let metadata = &run.metadata;
+    let ids = match &metadata.graph {
+        Some(graph) if metadata.active_implementation() == "implement" => graph.topological_order(),
+        _ => metadata.steps.iter().map(|step| step.id.clone()).collect(),
+    };
+    let scoped = metadata.workflow_id == crate::workflows::PLAN_IMPLEMENT_REVIEW_WORKFLOW_ID;
+    let mut steps = ids
+        .into_iter()
+        .filter(|id| {
+            if !scoped || !is_optional_plan_step(id) {
+                return true;
+            }
+            metadata.step(id).is_some_and(|step| {
+                step.status != crate::artifacts::StepStatus::Skipped
+                    || step.attempts > 0
+                    || step.latest_harness_invocation.is_some()
+                    || metadata.latest_step_execution(id).is_some()
+            })
+        })
+        .map(|id| DashboardStepSelection {
+            id,
+            historical_replan: false,
+        })
+        .collect::<Vec<_>>();
+    if dashboard_has_historical_replan(metadata) {
+        let position = steps
+            .iter()
+            .position(|step| step.id == "plan")
+            .map_or(0, |index| index + 1);
+        steps.insert(
+            position,
+            DashboardStepSelection {
+                id: "replan".into(),
+                historical_replan: true,
+            },
+        );
+    }
+    steps
+}
+
+fn dashboard_replan_timer(
+    run: &RecentTask,
+    current: Option<&crate::artifacts::StepTaskMetadata>,
+    projection: Option<&DashboardTaskProjection>,
+    now: OffsetDateTime,
+) -> Option<String> {
+    // Attempts carry over when Replan is rescheduled. Only the originating Plan
+    // separates history from retries already included in total_elapsed_ms.
+    let mut elapsed = current.and_then(|step| dashboard_step_elapsed_ms(step, now));
+    let boundary = current.and_then(|step| step.retry_state.original_plan);
+    if current.is_some() && boundary.is_none() {
+        return elapsed.map(|ms| compact_duration(ms / 1_000));
+    }
+    let mut incomplete = false;
+    for execution in &run.metadata.step_executions {
+        if execution.step_id != "replan"
+            || boundary.is_some_and(|limit| execution.sequence >= limit)
+        {
+            continue;
+        }
+        let timing = DashboardExecutionTiming::from_timestamps(execution)
+            .or_else(|| {
+                projection?
+                    .executions
+                    .get(&execution.sequence)
+                    .map(|e| e.replan_audit_timing)
+            })
+            .unwrap_or_default();
+        if let Some(ms) = timing.elapsed_ms {
+            elapsed = Some(elapsed.unwrap_or_default().saturating_add(ms));
+        }
+        incomplete |= timing.incomplete || timing.elapsed_ms.is_none();
+    }
+    let mut text = compact_duration(elapsed? / 1_000);
+    if incomplete {
+        text.push('+');
+    }
+    Some(text)
+}
+
+fn dashboard_step_cost_text(
+    step: Option<&crate::artifacts::StepTaskMetadata>,
+    saved: Option<&DashboardStepProjection>,
+    live: Option<&UsageCostResult>,
+    cumulative_replan: bool,
+) -> Option<String> {
+    if let Some(cost) = live {
+        return Some(cost.text().unwrap_or_else(|| "$--".into()));
+    }
+    if let Some(saved) = saved
+        && (saved.cost.priceable_attempts > 0
+            || (cumulative_replan
+                && (saved.cost.unpriceable_attempts > 0 || saved.cost.incomplete)))
+    {
+        return Some(DashboardCostSummary::from_projection(&saved.cost).text());
+    }
+    let step = step?;
+    estimate_step_cost_text(step).or_else(|| {
+        let harness = step
+            .latest_harness_invocation
+            .as_ref()
+            .map(|invocation| invocation.harness)
+            .or(step.harness);
+        (dashboard_step_has_attempted_harness(step) && harness.is_some_and(|h| h.is_acp()))
+            .then(|| "$--".to_owned())
+    })
+}
+
 fn dashboard_step_summaries_for_task_with_projection(
     run: &RecentTask,
     projection: Option<&DashboardTaskProjection>,
     live: Option<&BTreeMap<String, UsageCostResult>>,
 ) -> Vec<DashboardStepSummary> {
-    let missing_completed_at = dashboard_step_end_time(run);
-    dashboard_step_ids(run)
+    let now = dashboard_step_end_time(run);
+    dashboard_step_selection(run)
         .into_iter()
-        .map(|id| {
-            run.metadata.step(&id).map_or_else(
-                || DashboardStepSummary {
-                    label: dashboard_step_label(&id),
-                    timer: None,
-                    cost: None,
-                    round_cost: DashboardCostSummary::default(),
-                    synthetic_state: None,
-                },
-                |step| DashboardStepSummary {
-                    label: dashboard_step_label(&step.id),
-                    timer: dashboard_step_timer(step, missing_completed_at),
-                    cost: live
-                        .and_then(|steps| steps.get(&step.id))
-                        .map(|cost| cost.text().unwrap_or_else(|| "$--".into()))
-                        .or_else(|| {
-                            projection
-                                .and_then(|projection| projection.steps.get(&step.id))
-                                .filter(|step| step.cost.priceable_attempts > 0)
-                                .map(|step| {
-                                    DashboardCostSummary::from_projection(&step.cost).text()
-                                })
-                        })
-                        .or_else(|| estimate_step_cost_text(step))
-                        .or_else(|| {
-                            let harness = step
-                                .latest_harness_invocation
-                                .as_ref()
-                                .map(|i| i.harness)
-                                .or(step.harness);
-                            (dashboard_step_has_attempted_harness(step)
-                                && harness.is_some_and(|h| h.is_acp()))
-                            .then(|| "$--".to_owned())
-                        }),
-                    round_cost: {
-                        let mut cost = DashboardCostSummary::default();
-                        if step.retry_state.rework.is_some() {
-                            if let Some(live) = live.and_then(|map| map.get(&step.id)) {
-                                cost.add_cost_result(live.clone());
-                            } else if let Some(saved) =
-                                projection.and_then(|p| p.steps.get(&step.id))
-                            {
-                                cost = DashboardCostSummary::from_projection(&saved.cost);
-                            } else if let Some(result) = estimate_step_cost_result(step) {
-                                cost.add_cost_result(result);
-                            } else if dashboard_step_has_attempted_harness(step) {
-                                cost.add_unpriceable_attempt();
-                            }
-                        }
-                        cost
-                    },
-                    synthetic_state: None,
-                },
-            )
-        })
+        .map(|selected| dashboard_step_summary(run, selected, projection, live, now))
         .collect()
+}
+
+fn dashboard_step_summary(
+    run: &RecentTask,
+    selected: DashboardStepSelection,
+    projection: Option<&DashboardTaskProjection>,
+    live: Option<&BTreeMap<String, UsageCostResult>>,
+    now: OffsetDateTime,
+) -> DashboardStepSummary {
+    let id = &selected.id;
+    let replan = id == "replan"
+        && run.metadata.workflow_id == crate::workflows::PLAN_IMPLEMENT_REVIEW_WORKFLOW_ID;
+    let step = run
+        .metadata
+        .step(id)
+        .filter(|_| !crate::task_options::disabled_builtin_review(&run.metadata, id));
+    let saved = projection.and_then(|p| p.steps.get(id));
+    let live = step.and_then(|_| live?.get(id));
+    let timer = if replan {
+        dashboard_replan_timer(run, step, projection, now)
+    } else {
+        step.and_then(|step| dashboard_step_elapsed_ms(step, now))
+            .map(|ms| compact_duration(ms / 1_000))
+    };
+    let cost = if step.is_some() || selected.historical_replan {
+        dashboard_step_cost_text(step, saved, live, replan)
+    } else {
+        None
+    };
+    let rework = step.and_then(|step| {
+        let trigger = step.retry_state.rework?.trigger;
+        let mut cost = DashboardCostSummary::default();
+        if let Some(live) = live {
+            cost.add_cost_result(live.clone());
+        } else if let Some(saved) = saved {
+            cost = DashboardCostSummary::from_projection(&saved.cost);
+        } else if let Some(result) = estimate_step_cost_result(step) {
+            cost.add_cost_result(result);
+        } else if dashboard_step_has_attempted_harness(step) {
+            cost.add_unpriceable_attempt();
+        }
+        Some(DashboardReworkRound {
+            trigger,
+            elapsed_ms: step.total_elapsed_ms(now),
+            cost,
+        })
+    });
+    DashboardStepSummary {
+        label: dashboard_step_label(id),
+        state: DashboardStepState {
+            task_status: run.metadata.status,
+            step_status: step.map_or(crate::artifacts::StepStatus::Pending, |s| s.status),
+            attempts: step.map_or(0, |s| s.attempts),
+        },
+        selection: Some(selected),
+        timer,
+        cost,
+        rework,
+    }
 }
 
 fn dashboard_subtask_badge(parent: &RecentTask, display_run: &RecentTask) -> Option<String> {
@@ -5260,15 +5425,12 @@ fn dashboard_subtask_badge(parent: &RecentTask, display_run: &RecentTask) -> Opt
     Some(format!("{index}/{total}"))
 }
 
-fn dashboard_step_timer(
+fn dashboard_step_elapsed_ms(
     step: &crate::artifacts::StepTaskMetadata,
     now: OffsetDateTime,
-) -> Option<String> {
-    if step.started_at.is_none() && step.accumulated_elapsed_ms == 0 {
-        return None;
-    }
-    let seconds = step.total_elapsed_ms(now) / 1_000;
-    Some(compact_duration(seconds))
+) -> Option<u64> {
+    (step.started_at.is_some() || step.accumulated_elapsed_ms > 0)
+        .then(|| step.total_elapsed_ms(now))
 }
 
 pub(super) fn compact_duration(seconds: u64) -> String {
@@ -5395,92 +5557,43 @@ fn dashboard_action_style(action: DashboardCardAction, palette: ThemePalette) ->
         .add_modifier(Modifier::BOLD)
 }
 
-fn dashboard_step_token_rows(
-    run: &RecentTask,
-    steps: &[DashboardStepSummary],
-    width: u16,
-    icon_mode: IconMode,
-    palette: ThemePalette,
-) -> Vec<Vec<DashboardStepToken>> {
-    let arrow = if icon_mode == IconMode::Ascii {
-        " -> "
-    } else {
-        " → "
-    };
-    let mut tokens = dashboard_step_tokens(run, steps, icon_mode, palette);
-    let rounds = run
-        .metadata
-        .steps
-        .iter()
-        .filter(|s| s.retry_state.rework.is_some())
-        .count();
-    if rounds > 1
-        && dashboard_wrapped_step_rows(&tokens, width, icon_mode, palette.muted_style())
-            .iter()
-            .flatten()
-            .filter(|t| t.step_index != usize::MAX)
-            .count()
-            < tokens.len()
-        && let Some(start) = run
-            .metadata
-            .steps
-            .iter()
-            .position(|s| s.retry_state.rework.is_some())
-        && let Some(last) = tokens.get(start + rounds - 1)
-    {
-        let mut group = last.clone();
-        group.step_index = usize::MAX - 1;
-        group.label = format!("rework ×{rounds}");
-        let mut cost = DashboardCostSummary::default();
-        let mut elapsed = 0u64;
-        let now = dashboard_step_end_time(run);
-        for (i, step) in run
-            .metadata
-            .steps
-            .iter()
-            .enumerate()
-            .filter(|(_, s)| s.retry_state.rework.is_some())
-        {
-            elapsed = elapsed.saturating_add(step.total_elapsed_ms(now));
-            if let Some(summary) = steps.get(i) {
-                cost.merge(summary.round_cost);
-            }
+fn historical_replan_icon(icon_mode: IconMode) -> &'static str {
+    match icon_mode {
+        IconMode::Ascii => "H",
+        IconMode::Unicode | IconMode::Nerd => "↶",
+    }
+}
+
+impl DashboardStepSummary {
+    fn historical_replan(&self) -> bool {
+        self.selection
+            .as_ref()
+            .is_some_and(|step| step.historical_replan)
+    }
+
+    fn symbol(&self, mode: IconMode) -> &'static str {
+        if self.historical_replan() {
+            historical_replan_icon(mode)
+        } else {
+            dashboard_step_icon(
+                self.state.task_status,
+                self.state.step_status,
+                self.state.attempts,
+                mode,
+            )
         }
-        group.timer = Some(compact_duration(elapsed / 1000));
-        group.cost = Some(cost.text());
-        tokens.splice(start..start + rounds, [group]);
-    }
-    let horizontal_width = dashboard_step_tokens_width(&tokens, arrow, icon_mode, false);
-    if horizontal_width <= usize::from(width) {
-        vec![tokens]
-    } else {
-        dashboard_wrapped_step_rows(&tokens, width, icon_mode, palette.muted_style())
     }
 }
 
-fn dashboard_synthetic_step_token_rows(
-    state: DashboardSyntheticStepState,
-    steps: &[DashboardStepSummary],
-    width: u16,
-    icon_mode: IconMode,
-    palette: ThemePalette,
-) -> Vec<Vec<DashboardStepToken>> {
-    let arrow = if icon_mode == IconMode::Ascii {
+fn dashboard_step_arrow(mode: IconMode) -> &'static str {
+    if mode == IconMode::Ascii {
         " -> "
     } else {
         " → "
-    };
-    let tokens = dashboard_synthetic_step_tokens(state, steps, icon_mode, palette);
-    let horizontal_width = dashboard_step_tokens_width(&tokens, arrow, icon_mode, false);
-    if horizontal_width <= usize::from(width) {
-        vec![tokens]
-    } else {
-        dashboard_first_plus_latest_step_rows(&tokens, width, icon_mode, palette.muted_style())
     }
 }
 
-fn dashboard_synthetic_step_tokens(
-    state: DashboardSyntheticStepState,
+fn dashboard_step_tokens(
     steps: &[DashboardStepSummary],
     icon_mode: IconMode,
     palette: ThemePalette,
@@ -5488,98 +5601,87 @@ fn dashboard_synthetic_step_tokens(
     steps
         .iter()
         .enumerate()
-        .map(|(index, summary)| {
-            let state = summary.synthetic_state.unwrap_or(state);
+        .map(|(step_index, step)| {
+            let state = step.state;
             DashboardStepToken {
-                step_index: index,
-                symbol: dashboard_step_icon(
-                    state.task_status,
-                    state.step_status,
-                    state.attempts,
-                    icon_mode,
-                )
-                .to_owned(),
-                label: summary.label.clone(),
-                timer: summary.timer.clone(),
-                cost: summary.cost.clone(),
-                style: dashboard_step_style(
-                    state.task_status,
-                    state.step_status,
-                    state.attempts,
-                    palette,
-                ),
+                step_index,
+                symbol: step.symbol(icon_mode).to_owned(),
+                label: step.label.clone(),
+                timer: step.timer.clone(),
+                cost: step.cost.clone(),
+                style: if step.historical_replan() {
+                    palette.muted_style()
+                } else {
+                    dashboard_step_style(
+                        state.task_status,
+                        state.step_status,
+                        state.attempts,
+                        palette,
+                    )
+                },
             }
         })
         .collect()
 }
 
-fn dashboard_step_tokens(
-    run: &RecentTask,
+fn dashboard_step_token_rows(
     steps: &[DashboardStepSummary],
+    width: u16,
     icon_mode: IconMode,
     palette: ThemePalette,
-) -> Vec<DashboardStepToken> {
-    dashboard_step_ids(run)
-        .iter()
-        .enumerate()
-        .map(|(index, id)| {
-            let disabled_review = crate::task_options::disabled_builtin_review(&run.metadata, id);
-            let status = if disabled_review {
-                (crate::artifacts::StepStatus::Pending, 0)
-            } else {
-                run.metadata
-                    .step(id)
-                    .map(|step| (step.status, step.attempts))
-                    .unwrap_or((crate::artifacts::StepStatus::Pending, 0))
-            };
-            let mut summary = steps
-                .get(index)
-                .cloned()
-                .unwrap_or_else(|| DashboardStepSummary {
-                    label: dashboard_step_label(id),
-                    timer: None,
-                    cost: None,
-                    round_cost: DashboardCostSummary::default(),
-                    synthetic_state: None,
-                });
-            if disabled_review {
-                summary.timer = None;
-                summary.cost = None;
-                summary.synthetic_state = None;
-            }
-            let (task_status, step_status, attempts) = if disabled_review {
-                (run.metadata.status, status.0, status.1)
-            } else {
-                summary
-                    .synthetic_state
-                    .map_or((run.metadata.status, status.0, status.1), |state| {
-                        (state.task_status, state.step_status, state.attempts)
-                    })
-            };
-            DashboardStepToken {
-                step_index: index,
-                symbol: dashboard_step_icon(task_status, step_status, attempts, icon_mode)
-                    .to_owned(),
-                label: summary.label,
-                timer: summary.timer,
-                cost: summary.cost,
-                style: dashboard_step_style(task_status, step_status, attempts, palette),
-            }
-        })
-        .collect()
-}
-
-fn dashboard_step_ids(run: &RecentTask) -> Vec<String> {
-    if let Some(graph) = &run.metadata.graph
-        && run.metadata.active_implementation() == "implement"
+) -> Vec<Vec<DashboardStepToken>> {
+    let mut tokens = dashboard_step_tokens(steps, icon_mode, palette);
+    let arrow = dashboard_step_arrow(icon_mode);
+    if dashboard_step_tokens_width(&tokens, arrow, icon_mode, false) <= usize::from(width)
+        || tokens.is_empty()
     {
-        return graph.topological_order();
+        return vec![tokens];
     }
-    run.metadata
-        .steps
+    if steps[0].selection.is_none() {
+        return dashboard_first_plus_latest_step_rows(
+            &tokens,
+            width,
+            icon_mode,
+            palette.muted_style(),
+        );
+    }
+    let rows = dashboard_wrapped_step_rows(&tokens, width, icon_mode, palette.muted_style());
+    if rows
         .iter()
-        .map(|step| step.id.clone())
-        .collect()
+        .flatten()
+        .filter(|token| token.is_real_step())
+        .count()
+        == steps.len()
+    {
+        return rows;
+    }
+
+    // The runner inserts each repair immediately after the previous round.
+    // Use visible summaries, since a hidden step or historical Replan shifts the indices.
+    let Some(start) = steps.iter().position(|step| step.rework.is_some()) else {
+        return rows;
+    };
+    let mut elapsed = 0_u64;
+    let mut cost = DashboardCostSummary::default();
+    let mut count = 0;
+    for round in steps[start..].iter().map_while(|step| step.rework) {
+        elapsed = elapsed.saturating_add(round.elapsed_ms);
+        cost.merge(round.cost);
+        count += 1;
+    }
+    if count < 2 {
+        return rows;
+    }
+    let end = start + count;
+    let group = DashboardStepToken {
+        step_index: DASHBOARD_REWORK_GROUP,
+        label: format!("rework ×{count}"),
+        timer: Some(compact_duration(elapsed / 1_000)),
+        cost: Some(cost.text()),
+        ..tokens[end - 1].clone()
+    };
+    tokens.splice(start..end, [group]);
+    dashboard_wrapped_step_rows(&tokens, width, icon_mode, palette.muted_style())
 }
 
 fn dashboard_step_line(
@@ -5715,41 +5817,19 @@ fn dashboard_step_summary_line_count(
     width: u16,
     icon_mode: IconMode,
 ) -> usize {
-    if steps.is_empty() {
-        return 1;
-    }
-    let tokens = steps
-        .iter()
-        .enumerate()
-        .map(|(index, step)| DashboardStepToken {
-            step_index: index,
-            symbol: pending_step_icon(icon_mode).to_owned(),
-            label: step.label.clone(),
-            timer: step.timer.clone(),
-            cost: step.cost.clone(),
-            style: Style::default(),
-        })
-        .collect::<Vec<_>>();
-    let arrow = if icon_mode == IconMode::Ascii {
-        " -> "
-    } else {
-        " → "
-    };
-    let rows = if dashboard_step_tokens_width(&tokens, arrow, icon_mode, false)
-        <= usize::from(width.max(1))
-    {
-        vec![tokens]
-    } else {
-        dashboard_wrapped_step_rows(&tokens, width.max(1), icon_mode, Style::default())
-    };
-    rows.iter()
-        .take(2)
-        .map(|row| {
-            1 + usize::from(row.iter().any(|token| token.timer.is_some()))
-                + usize::from(row.iter().any(|token| token.cost.is_some()))
-        })
-        .sum::<usize>()
-        .clamp(1, DASHBOARD_CARD_MAX_STEP_LINES)
+    dashboard_step_token_rows(
+        steps,
+        width.max(1),
+        icon_mode,
+        ThemePalette::default_theme(),
+    )
+    .iter()
+    .map(|row| {
+        1 + usize::from(row.iter().any(|token| token.timer.is_some()))
+            + usize::from(row.iter().any(|token| token.cost.is_some()))
+    })
+    .sum::<usize>()
+    .clamp(1, DASHBOARD_CARD_MAX_STEP_LINES)
 }
 
 fn dashboard_wrapped_step_rows(
@@ -5758,11 +5838,7 @@ fn dashboard_wrapped_step_rows(
     icon_mode: IconMode,
     truncated_style: Style,
 ) -> Vec<Vec<DashboardStepToken>> {
-    let arrow = if icon_mode == IconMode::Ascii {
-        " -> "
-    } else {
-        " → "
-    };
+    let arrow = dashboard_step_arrow(icon_mode);
     let mut first = Vec::new();
     let mut used = usize::from(DASHBOARD_CARD_HORIZONTAL_PADDING);
     for token in tokens {
@@ -5785,25 +5861,25 @@ fn dashboard_wrapped_step_rows(
         first.push(tokens[0].clone());
     }
     let mut remaining = tokens[first.len()..].to_vec();
-    let mut truncated = false;
-    while !remaining.is_empty()
-        && dashboard_step_tokens_width(&remaining, arrow, icon_mode, true) > usize::from(width)
-    {
-        remaining.pop();
-        truncated = true;
+    if dashboard_step_tokens_width(&remaining, arrow, icon_mode, true) > usize::from(width) {
+        let ellipsis = DashboardStepToken {
+            step_index: usize::MAX,
+            symbol: pending_step_icon(icon_mode).to_owned(),
+            label: "...".to_owned(),
+            timer: None,
+            cost: None,
+            style: truncated_style,
+        };
+        // Account for the marker when deciding how many real steps fit.
+        remaining.push(ellipsis);
+        while remaining.len() > 1
+            && dashboard_step_tokens_width(&remaining, arrow, icon_mode, true) > usize::from(width)
+        {
+            remaining.remove(remaining.len() - 2);
+        }
     }
     let mut rows = vec![first];
     if !remaining.is_empty() {
-        if truncated {
-            remaining.push(DashboardStepToken {
-                step_index: usize::MAX,
-                symbol: pending_step_icon(icon_mode).to_owned(),
-                label: "...".to_owned(),
-                timer: None,
-                cost: None,
-                style: truncated_style,
-            });
-        }
         rows.push(remaining);
     }
     rows
@@ -5818,11 +5894,7 @@ fn dashboard_first_plus_latest_step_rows(
     if tokens.len() <= 1 {
         return vec![tokens.to_vec()];
     }
-    let arrow = if icon_mode == IconMode::Ascii {
-        " -> "
-    } else {
-        " → "
-    };
+    let arrow = dashboard_step_arrow(icon_mode);
     let ellipsis = DashboardStepToken {
         step_index: usize::MAX,
         symbol: String::new(),
@@ -6307,24 +6379,18 @@ fn dashboard_title_separator_line(width: u16, border_style: Style) -> Line<'stat
 }
 
 fn dashboard_step_strip_width(steps: &[DashboardStepSummary], icon_mode: IconMode) -> usize {
-    let arrow = if icon_mode == IconMode::Ascii {
-        " -> "
-    } else {
-        " → "
-    };
+    let arrow = dashboard_step_arrow(icon_mode);
     usize::from(DASHBOARD_CARD_HORIZONTAL_PADDING)
         + steps
             .iter()
             .enumerate()
             .map(|(index, step)| {
                 let prefix = if index == 0 { "" } else { arrow };
+                let symbol = step.symbol(icon_mode);
                 let label_width = display_width(&step.label)
                     .max(step.timer.as_deref().map(display_width).unwrap_or_default())
                     .max(step.cost.as_deref().map(display_width).unwrap_or_default());
-                display_width(prefix)
-                    + display_width(pending_step_icon(icon_mode))
-                    + 1
-                    + label_width
+                display_width(prefix) + display_width(symbol) + 1 + label_width
             })
             .sum::<usize>()
 }
@@ -6673,7 +6739,7 @@ mod tests {
         assert_eq!(running_card.steps.len(), 1);
         assert_eq!(running_card.steps[0].label, "Antigravity");
         assert!(running_card.aggregate_metadata.text().contains("$--"));
-        let running_step = running_card.synthetic_step_state.unwrap();
+        let running_step = running_card.steps[0].state;
         assert_eq!(running_step.task_status, TaskStatus::Running);
         assert_eq!(
             running_step.step_status,
@@ -6706,7 +6772,7 @@ mod tests {
         assert!(!failed_card.done);
         assert_eq!(failed_card.steps[0].label, "Antigravity");
         assert_eq!(
-            failed_card.synthetic_step_state.unwrap().step_status,
+            failed_card.steps[0].state.step_status,
             crate::artifacts::StepStatus::Failed
         );
 
@@ -6721,10 +6787,7 @@ mod tests {
             ]
         );
         assert_eq!(killed_card.steps[0].label, "Antigravity");
-        assert_eq!(
-            killed_card.synthetic_step_state.unwrap().task_status,
-            TaskStatus::Failed
-        );
+        assert_eq!(killed_card.steps[0].state.task_status, TaskStatus::Failed);
 
         let archived_cards = app.archived_task_cards();
         assert_eq!(
@@ -7910,7 +7973,11 @@ mod tests {
         run.metadata.set_test_graph(graph);
         let palette = ThemePalette::default_theme();
         for mode in [IconMode::Unicode, IconMode::Ascii] {
-            let tokens = dashboard_step_tokens(&run, &[], mode, palette);
+            let tokens = dashboard_step_tokens(
+                &dashboard_step_summaries_for_task_with_projection(&run, None, None),
+                mode,
+                palette,
+            );
             let review = tokens.iter().find(|token| token.label == "review").unwrap();
             assert_eq!(
                 review.symbol,
@@ -7935,8 +8002,320 @@ mod tests {
         }
     }
 
+    fn dashboard_step_ids(run: &RecentTask) -> Vec<String> {
+        dashboard_step_selection(run)
+            .into_iter()
+            .map(|step| step.id)
+            .collect()
+    }
+
+    fn plan_review_test_run(root: &Utf8Path, steps: &[&str]) -> RecentTask {
+        use crate::artifacts::StepTaskMetadata;
+        let mut run = dashboard_test_task(root, "plan", TaskStatus::Completed);
+        run.metadata.workflow_id = "plan_implement_review".to_owned();
+        let graph = crate::workflows::built_in_registry()
+            .unwrap()
+            .require("plan_implement_review")
+            .unwrap()
+            .graph(&crate::workflows::types::WorkflowInput {
+                user_prompt: "plan".to_owned(),
+                target: root.to_path_buf(),
+                input: None,
+                image_attachments: Vec::new(),
+            })
+            .unwrap();
+        run.metadata.steps = graph
+            .steps()
+            .iter()
+            .filter(|step| steps.contains(&step.id.as_str()))
+            .map(StepTaskMetadata::pending)
+            .collect();
+        run.metadata.set_test_graph(graph);
+        run
+    }
+
     #[test]
-    fn dashboard_step_tokens_without_summaries_use_card_labels() {
+    fn plan_implement_cards_follow_saved_optional_schedule() {
+        use crate::artifacts::{StepStatus, StepTaskMetadata};
+        let (_temp, root) = crate::test_support::temp_utf8_dir();
+        let required = ["plan", "implement", "tests", "review", "git"];
+        let mut run = plan_review_test_run(&root, &required);
+        assert_eq!(run.metadata.graph.as_ref().unwrap().steps().len(), 7);
+        run.metadata.status = TaskStatus::Queued;
+        assert_eq!(dashboard_step_ids(&run), required);
+        run.metadata.status = TaskStatus::WaitingForUser;
+        let plan = run
+            .metadata
+            .record_step_execution_start("plan", 1, OffsetDateTime::UNIX_EPOCH);
+        run.metadata.step_executions[0].interactive_import = true;
+        use crate::artifacts::{Difficulty, PlanClassification};
+        for classification in [
+            None,
+            Some(PlanClassification::Pending),
+            Some(PlanClassification::Classified {
+                difficulty: Difficulty::Low,
+                reason: "Small change".into(),
+            }),
+            Some(PlanClassification::Skipped {
+                warning: "Unavailable".into(),
+            }),
+        ] {
+            run.metadata.step_executions[0].difficulty = classification;
+            assert_eq!(dashboard_step_ids(&run), required);
+        }
+        let options = run.metadata.runtime_options.as_mut().unwrap();
+        options.replan_minimum = crate::harness_config::RefactorMinimum::Disabled;
+        options.refactor_minimum = crate::harness_config::RefactorMinimum::Disabled;
+        assert_eq!(dashboard_step_ids(&run), required);
+
+        for (extra, expected) in [
+            (
+                "replan",
+                vec!["plan", "replan", "implement", "tests", "review", "git"],
+            ),
+            (
+                "refactor",
+                vec!["plan", "implement", "refactor", "tests", "review", "git"],
+            ),
+        ] {
+            let mut run = run.clone();
+            run.metadata.runtime_options = Some(TaskOptions::default());
+            let mut pending = StepTaskMetadata::pending(
+                run.metadata.graph.as_ref().unwrap().step(extra).unwrap(),
+            );
+            if extra == "refactor" {
+                run.metadata
+                    .runtime_options
+                    .as_mut()
+                    .unwrap()
+                    .refactor_override = Some(true);
+            } else {
+                pending.retry_state.original_plan = Some(plan);
+            }
+            let position = if extra == "replan" { 1 } else { 2 };
+            run.metadata.steps.insert(position, pending);
+            for status in [
+                StepStatus::Pending,
+                StepStatus::Running,
+                StepStatus::WaitingForUser,
+                StepStatus::Blocked,
+                StepStatus::Failed,
+                StepStatus::Completed,
+            ] {
+                run.metadata.steps[position].status = status;
+                assert_eq!(dashboard_step_ids(&run), expected);
+                let summaries = dashboard_step_summaries_for_task_with_projection(&run, None, None);
+                assert_eq!(summaries[position].state.step_status, status);
+            }
+            run.metadata.steps[position].status = StepStatus::Skipped;
+            assert_eq!(dashboard_step_ids(&run), required);
+            run.metadata.steps[position].attempts = 1;
+            assert_eq!(dashboard_step_ids(&run), expected);
+            run.metadata.steps[position].attempts = 0;
+            run.metadata
+                .record_step_execution_start(extra, 1, OffsetDateTime::UNIX_EPOCH);
+            let summaries = dashboard_step_summaries_for_task_with_projection(&run, None, None);
+            assert_eq!(dashboard_step_ids(&run), expected);
+            assert_eq!(summaries[position].symbol(IconMode::Ascii), "-");
+            run.metadata.steps[position].attempts = 1;
+            run.metadata.steps[position].status = StepStatus::Pending;
+            let retry = dashboard_step_summaries_for_task_with_projection(&run, None, None);
+            assert_eq!(retry[position].symbol(IconMode::Ascii), "R");
+        }
+
+        let mut run = plan_review_test_run(&root, &required);
+        let graph = run.metadata.graph.clone().unwrap();
+        let replan = StepTaskMetadata::pending(graph.step("replan").unwrap());
+        let refactor = StepTaskMetadata::pending(graph.step("refactor").unwrap());
+        run.metadata.steps.insert(1, replan);
+        run.metadata.steps.insert(3, refactor);
+        assert_eq!(
+            dashboard_step_ids(&run),
+            vec![
+                "plan",
+                "replan",
+                "implement",
+                "refactor",
+                "tests",
+                "review",
+                "git"
+            ]
+        );
+    }
+
+    #[test]
+    fn plan_implement_optional_filter_is_scoped_and_preserves_graphless_order() {
+        use crate::artifacts::StepStatus;
+
+        let (_temp, root) = crate::test_support::temp_utf8_dir();
+        let mut run = plan_review_test_run(
+            &root,
+            &["plan", "implement", "refactor", "tests", "review", "git"],
+        );
+        run.metadata.step_mut("review").unwrap().status = StepStatus::Skipped;
+        run.metadata.step_mut("refactor").unwrap().status = StepStatus::Skipped;
+        run.metadata
+            .runtime_options
+            .as_mut()
+            .unwrap()
+            .refactor_override = Some(false);
+        assert_eq!(
+            dashboard_step_ids(&run),
+            ["plan", "implement", "tests", "review", "git"]
+        );
+        run.metadata.workflow_id = "other".into();
+        assert_eq!(
+            dashboard_step_ids(&run),
+            run.metadata.graph.as_ref().unwrap().topological_order()
+        );
+        run.metadata.workflow_id = crate::workflows::PLAN_IMPLEMENT_REVIEW_WORKFLOW_ID.into();
+        run.metadata.graph = None;
+        run.metadata.steps.swap(0, 1);
+        run.metadata
+            .record_step_execution_start("replan", 1, OffsetDateTime::UNIX_EPOCH);
+        assert_eq!(
+            dashboard_step_ids(&run),
+            ["implement", "plan", "replan", "tests", "review", "git"]
+        );
+        run.metadata.steps.retain(|s| s.id != "refactor");
+        run.metadata
+            .record_step_execution_start("refactor", 1, OffsetDateTime::UNIX_EPOCH);
+        assert_eq!(
+            dashboard_step_ids(&run),
+            ["implement", "plan", "replan", "tests", "review", "git"]
+        );
+    }
+
+    #[test]
+    fn dashboard_live_cost_filter_is_scoped_to_plan_implement_review() {
+        let (_temp, root) = crate::test_support::temp_utf8_dir();
+        let mut app = TuiApp::new(root.clone()).unwrap();
+        let mut run = plan_review_test_run(&root, &["plan", "implement", "tests", "review", "git"]);
+        let id = run.metadata.id;
+        let projection = app.dashboard_task_projections.entry(id).or_default();
+        for (step, usd) in [("plan", 1.0), ("refactor", 2.0)] {
+            let cost = &mut projection.steps.entry(step.to_owned()).or_default().cost;
+            cost.priceable_attempts = 1;
+            cost.known_usd = usd;
+        }
+        projection.steps.entry("implement".into()).or_default();
+        app.live_step_costs
+            .entry(id)
+            .or_default()
+            .insert("implement".into(), UsageCostResult::default());
+        assert_eq!(app.dashboard_task_cost_summary(&run).text(), "$1.00+");
+        run.metadata.workflow_id = "other".into();
+        assert_eq!(app.dashboard_task_cost_summary(&run).text(), "$3.00+");
+    }
+
+    #[test]
+    fn plan_implement_historical_replan_uses_muted_symbols_and_cumulative_timing() {
+        let (_temp, root) = crate::test_support::temp_utf8_dir();
+        let mut run = plan_review_test_run(&root, &["plan", "implement", "tests", "review", "git"]);
+        run.metadata.status = TaskStatus::Completed;
+        let now = OffsetDateTime::UNIX_EPOCH + time::Duration::seconds(100);
+        run.metadata.updated_at = now;
+        let first = run.metadata.record_step_execution_start(
+            "replan",
+            1,
+            now - time::Duration::seconds(20),
+        );
+        run.metadata
+            .complete_step_execution(first, now - time::Duration::seconds(15));
+        let second = run.metadata.record_step_execution_start(
+            "replan",
+            2,
+            now - time::Duration::seconds(12),
+        );
+        run.metadata
+            .complete_step_execution(second, now - time::Duration::seconds(5));
+        let summaries = dashboard_step_summaries_for_task_with_projection(&run, None, None);
+        assert_eq!(
+            summaries
+                .iter()
+                .map(|summary| summary.label.as_str())
+                .collect::<Vec<_>>(),
+            ["plan", "replan", "implement", "tests", "review", "git"]
+        );
+        assert!(summaries[1].historical_replan());
+        assert_eq!(summaries[1].timer.as_deref(), Some("12s"));
+        let palette = ThemePalette::default_theme();
+        for (mode, icon) in [
+            (IconMode::Ascii, "H"),
+            (IconMode::Unicode, "↶"),
+            (IconMode::Nerd, "↶"),
+        ] {
+            let tokens = dashboard_step_tokens(&summaries, mode, palette);
+            assert_eq!(tokens[1].symbol, icon);
+            assert_eq!(tokens[1].label, "replan");
+            assert_eq!(tokens[1].style, palette.muted_style());
+            assert_eq!(tokens[1].timer.as_deref(), Some("12s"));
+        }
+        let missing = run.metadata.record_step_execution_start("replan", 3, now);
+        run.metadata.updated_at = now + time::Duration::days(5);
+        let summaries = dashboard_step_summaries_for_task_with_projection(&run, None, None);
+        assert_eq!(summaries[1].timer.as_deref(), Some("12s+"));
+        run.metadata
+            .step_executions
+            .retain(|execution| execution.sequence == missing);
+        let unknown = dashboard_step_summaries_for_task_with_projection(&run, None, None);
+        assert_eq!(unknown[1].timer, None);
+        run.metadata.complete_step_execution(missing, now);
+        let zero = dashboard_step_summaries_for_task_with_projection(&run, None, None);
+        assert_eq!(zero[1].timer.as_deref(), Some("0s"));
+    }
+
+    #[test]
+    fn plan_implement_rescheduled_replan_combines_history_by_original_plan() {
+        use crate::artifacts::StepTaskMetadata;
+        let (_temp, root) = crate::test_support::temp_utf8_dir();
+        let mut run = plan_review_test_run(&root, &["plan", "implement", "tests", "review", "git"]);
+        run.metadata.status = TaskStatus::Stopped;
+        let now = OffsetDateTime::UNIX_EPOCH + time::Duration::seconds(100);
+        run.metadata.updated_at = now;
+        let old_one = run.metadata.record_step_execution_start(
+            "replan",
+            1,
+            now - time::Duration::seconds(20),
+        );
+        run.metadata
+            .complete_step_execution(old_one, now - time::Duration::seconds(15));
+        let old_two = run.metadata.record_step_execution_start(
+            "replan",
+            2,
+            now - time::Duration::seconds(18),
+        );
+        run.metadata
+            .complete_step_execution(old_two, now - time::Duration::seconds(11));
+        let boundary =
+            run.metadata
+                .record_step_execution_start("plan", 2, now - time::Duration::seconds(10));
+        let mut pending =
+            StepTaskMetadata::pending(run.metadata.graph.as_ref().unwrap().step("replan").unwrap());
+        pending.attempts = 2;
+        pending.retry_state.original_plan = Some(boundary);
+        run.metadata.steps.insert(1, pending);
+        let rescheduled = dashboard_step_summaries_for_task_with_projection(&run, None, None);
+        assert_eq!(rescheduled[1].timer.as_deref(), Some("12s"));
+        assert_eq!(rescheduled[1].symbol(IconMode::Ascii), "R");
+        run.metadata.steps[1].accumulated_elapsed_ms = 3_000;
+        let retry =
+            run.metadata
+                .record_step_execution_start("replan", 3, now - time::Duration::seconds(3));
+        run.metadata.complete_step_execution(retry, now);
+        run.metadata.steps[1].attempts = 3;
+        let summaries = dashboard_step_summaries_for_task_with_projection(&run, None, None);
+        assert_eq!(summaries[1].label, "replan");
+        assert!(!summaries[1].historical_replan());
+        assert_eq!(summaries[1].timer.as_deref(), Some("15s"));
+        assert_eq!(summaries[1].cost, None);
+        run.metadata.steps[1].retry_state.original_plan = None;
+        let summaries = dashboard_step_summaries_for_task_with_projection(&run, None, None);
+        assert_eq!(summaries[1].timer.as_deref(), Some("3s"));
+    }
+
+    #[test]
+    fn dashboard_step_tokens_for_graph_without_saved_steps_use_card_labels() {
         let (_temp, root) = crate::test_support::temp_utf8_dir();
         let mut run = dashboard_test_task(&root, "Tests", TaskStatus::Running);
         let palette = ThemePalette::default_theme();
@@ -7948,7 +8327,11 @@ mod tests {
         ] {
             run.metadata
                 .set_test_graph(WorkflowGraph::new(vec![run_tests_step(id)]).unwrap());
-            let tokens = dashboard_step_tokens(&run, &[], IconMode::Ascii, palette);
+            let tokens = dashboard_step_tokens(
+                &dashboard_step_summaries_for_task_with_projection(&run, None, None),
+                IconMode::Ascii,
+                palette,
+            );
             assert_eq!(tokens[0].label, expected);
         }
     }
@@ -8336,6 +8719,62 @@ mod tests {
     }
 
     #[test]
+    fn numbered_rework_group_uses_only_visible_rounds_after_historical_replan() {
+        use crate::artifacts::StepStatus;
+        let (_temp, root) = crate::test_support::temp_utf8_dir();
+        let mut run = plan_review_test_run(
+            &root,
+            &["plan", "implement", "refactor", "tests", "review", "git"],
+        );
+        let epoch = OffsetDateTime::UNIX_EPOCH;
+        let sequence = run.metadata.record_step_execution_start("replan", 1, epoch);
+        run.metadata
+            .complete_step_execution(sequence, epoch + time::Duration::seconds(50));
+        run.metadata.step_mut("refactor").unwrap().status = StepStatus::Skipped;
+        let mut rounds =
+            numbered_rework_test_task(&root, "rounds", TaskStatus::Completed, epoch, 6);
+        let mut projection = DashboardTaskProjection::default();
+        for (index, step) in rounds.metadata.steps.iter_mut().enumerate() {
+            step.accumulated_elapsed_ms = (index as u64 + 1) * 1_000;
+            let cost = &mut projection.steps.entry(step.id.clone()).or_default().cost;
+            cost.known_usd = (index + 1) as f64;
+            cost.priceable_attempts = 1;
+        }
+        rounds.metadata.steps[5].status = StepStatus::Failed;
+        run.metadata.steps.splice(2..2, rounds.metadata.steps);
+        let steps =
+            dashboard_step_summaries_for_task_with_projection(&run, Some(&projection), None);
+        assert!(!steps.iter().any(|step| step.label == "refactor"));
+        let palette = ThemePalette::default_theme();
+        for mode in [IconMode::Ascii, IconMode::Unicode, IconMode::Nerd] {
+            let wide = dashboard_step_token_rows(&steps, 250, mode, palette);
+            assert_eq!(wide[0][3].step_index, 3);
+            assert_eq!(wide[0][3].timer.as_deref(), Some("1s"));
+            assert_eq!(wide[0][8].timer.as_deref(), Some("6s"));
+            let rows = dashboard_step_token_rows(&steps, 55, mode, palette);
+            let group = rows
+                .iter()
+                .flatten()
+                .find(|t| t.step_index == DASHBOARD_REWORK_GROUP)
+                .unwrap();
+            assert_eq!(group.label, "rework ×6");
+            assert_eq!(group.timer.as_deref(), Some("21s"));
+            assert_eq!(group.cost.as_deref(), Some("$21.00"));
+            assert_eq!(group.style, wide[0][8].style);
+            let arrow = dashboard_step_arrow(mode);
+            let lines = dashboard_step_row_pair_lines(&rows, arrow, mode, palette);
+            assert_eq!(
+                dashboard_step_summary_line_count(&steps, 55, mode),
+                lines.len()
+            );
+            let narrow = dashboard_step_token_rows(&steps, 32, mode, palette);
+            assert_eq!(narrow.len(), 2);
+            assert!(!narrow[1].last().unwrap().is_real_step());
+            assert!(dashboard_step_tokens_width(&narrow[1], arrow, mode, true) <= 32);
+        }
+    }
+
+    #[test]
     fn numbered_rework_dashboard_overflow_is_disk_free() {
         use crate::artifacts::ReworkTrigger;
 
@@ -8378,8 +8817,7 @@ mod tests {
             assert!(summaries.iter().all(|summary| summary.label == "rework"));
             for mode in [IconMode::Ascii, IconMode::Unicode] {
                 let palette = ThemePalette::default_theme();
-                let rows =
-                    |width| dashboard_step_token_rows(&run, &summaries, width, mode, palette);
+                let rows = |width| dashboard_step_token_rows(&summaries, width, mode, palette);
                 let history = crate::tui::model_execution::history_markdown(&run.metadata);
                 assert!(history.contains("Rework #1"));
                 assert!(history.contains("Rework #2 · attempt 2"));
@@ -8400,7 +8838,11 @@ mod tests {
                         .all(|(index, token)| token.step_index == index && token.label == "rework")
                 );
                 assert_eq!(wide[0][9].timer.as_deref(), Some("7s"));
-                let fallback = dashboard_step_tokens(&run, &[], mode, palette);
+                let fallback = dashboard_step_tokens(
+                    &dashboard_step_summaries_for_task_with_projection(&run, None, None),
+                    mode,
+                    palette,
+                );
                 assert!(
                     fallback
                         .iter()

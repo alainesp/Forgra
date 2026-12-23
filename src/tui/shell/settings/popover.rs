@@ -57,6 +57,28 @@ impl TuiApp {
                     },
                 );
             }
+            SettingsPopover::MinimumDifficulty { action, selected } => {
+                let title = match *action {
+                    SettingsAction::MinimumReplanDifficulty => "Minimum replan difficulty",
+                    SettingsAction::MinimumRefactorDifficulty => "Minimum refactor difficulty",
+                    _ => "Minimum difficulty",
+                };
+                let entries = MINIMUM_DIFFICULTIES
+                    .iter()
+                    .map(|minimum| minimum.label().to_owned())
+                    .collect::<Vec<_>>();
+                self.render_settings_list_popover(
+                    frame,
+                    area,
+                    ListPopoverRender {
+                        title,
+                        entries: &entries,
+                        selected: *selected,
+                        hit_kind: PopoverHitKind::MinimumDifficultyOption,
+                        hint: None,
+                    },
+                );
+            }
             SettingsPopover::GitHubPicker { action, selected } => {
                 let entries = self.github_picker_labels(*action);
                 self.render_settings_list_popover(
@@ -312,17 +334,20 @@ impl TuiApp {
         height: u16,
         area: Rect,
     ) -> Rect {
-        let anchor = if matches!(
-            self.settings.popover,
-            Some(
-                SettingsPopover::AutoReviewReworks { .. }
-                    | SettingsPopover::ReviewImpact { .. }
-                    | SettingsPopover::ReviewEffort { .. }
-            )
-        ) {
-            self.review_impact_anchor()
-        } else {
-            self.selected_settings_cell_hit().map(|hit| hit.area)
+        let anchor = match self.settings.popover {
+            Some(SettingsPopover::AutoReviewReworks { .. }) => {
+                self.preference_action_anchor(SettingsAction::AutoReviewReworks)
+            }
+            Some(SettingsPopover::ReviewImpact { .. }) => {
+                self.preference_action_anchor(SettingsAction::MinimumReviewImpact)
+            }
+            Some(SettingsPopover::ReviewEffort { .. }) => {
+                self.preference_action_anchor(SettingsAction::ReviewEffort)
+            }
+            Some(SettingsPopover::MinimumDifficulty { action, .. }) => {
+                self.preference_action_anchor(action)
+            }
+            _ => self.selected_settings_cell_hit().map(|hit| hit.area),
         };
         let Some(anchor) = anchor else {
             return centered_rect(width.min(area.width), height.min(area.height), area);
@@ -330,12 +355,7 @@ impl TuiApp {
         anchored_rect(anchor, width, height, area)
     }
 
-    fn review_impact_anchor(&self) -> Option<Rect> {
-        let action = match self.settings.popover {
-            Some(SettingsPopover::ReviewEffort { .. }) => SettingsAction::ReviewEffort,
-            Some(SettingsPopover::AutoReviewReworks { .. }) => SettingsAction::AutoReviewReworks,
-            _ => SettingsAction::MinimumReviewImpact,
-        };
+    fn preference_action_anchor(&self, action: SettingsAction) -> Option<Rect> {
         let tab_id = self.active_pane_tab_id()?;
         let mut row = self
             .layout
@@ -346,13 +366,13 @@ impl TuiApp {
                     && hit.tab_id == tab_id
                     && matches!(
                         hit.kind,
-                        MainContentHitKind::SettingsAction(a) if a==action
+                        MainContentHitKind::SettingsAction(a) if a == action
                     )
             })?
             .area;
         let offset = super::render::preference_column(row.width);
-        row.x += offset;
-        row.width -= offset;
+        row.x = row.x.saturating_add(offset);
+        row.width = row.width.saturating_sub(offset);
         Some(row)
     }
 

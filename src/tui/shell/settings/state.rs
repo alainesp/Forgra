@@ -367,6 +367,10 @@ pub(in crate::tui) enum SettingsPopover {
     ReviewImpact {
         selected: usize,
     },
+    MinimumDifficulty {
+        action: SettingsAction,
+        selected: usize,
+    },
     GitHubPicker {
         action: SettingsAction,
         selected: usize,

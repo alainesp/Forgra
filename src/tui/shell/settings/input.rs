@@ -398,31 +398,22 @@ impl TuiApp {
                     .unwrap_or(1);
                 self.settings.popover = Some(SettingsPopover::ReviewEffort { selected });
             }
-            SettingsAction::MinimumReplanDifficulty => {
-                let value = self.forgra_config.replan.minimum_difficulty.cycle(1);
-                match crate::harness_config::update_replan_minimum(&self.state_dir, value) {
-                    Ok(()) => {
-                        self.invalidate_pending_project_refresh();
-                        self.forgra_config.replan.minimum_difficulty = value;
+            SettingsAction::MinimumReplanDifficulty | SettingsAction::MinimumRefactorDifficulty => {
+                let minimum = match action {
+                    SettingsAction::MinimumReplanDifficulty => {
+                        self.forgra_config.replan.minimum_difficulty
                     }
-                    Err(e) => {
-                        self.status_message =
-                            Some(format!("Saving replan difficulty failed: {e:#}"))
+                    SettingsAction::MinimumRefactorDifficulty => {
+                        self.forgra_config.refactor.minimum_difficulty
                     }
-                }
-            }
-            SettingsAction::MinimumRefactorDifficulty => {
-                let value = self.forgra_config.refactor.minimum_difficulty.cycle(1);
-                match crate::harness_config::update_refactor_minimum(&self.state_dir, value) {
-                    Ok(()) => {
-                        self.invalidate_pending_project_refresh();
-                        self.forgra_config.refactor.minimum_difficulty = value;
-                    }
-                    Err(e) => {
-                        self.status_message =
-                            Some(format!("Saving refactor difficulty failed: {e:#}"))
-                    }
-                }
+                    _ => unreachable!("difficulty action"),
+                };
+                let selected = MINIMUM_DIFFICULTIES
+                    .iter()
+                    .position(|&value| value == minimum)
+                    .unwrap_or(2);
+                self.settings.popover =
+                    Some(SettingsPopover::MinimumDifficulty { action, selected });
             }
             SettingsAction::MinimumReviewImpact => {
                 let selected = REVIEW_IMPACTS
@@ -519,6 +510,47 @@ impl TuiApp {
         }
     }
 
+    fn apply_minimum_difficulty(&mut self, action: SettingsAction, selected: usize) {
+        let Some(step) = difficulty_minimum_step(action) else {
+            return;
+        };
+        let Some(&minimum) = MINIMUM_DIFFICULTIES.get(selected) else {
+            return;
+        };
+        if !self.ensure_workspace_owner("update TUI settings") {
+            return;
+        }
+        let result = match action {
+            SettingsAction::MinimumReplanDifficulty => {
+                crate::harness_config::update_replan_minimum(&self.state_dir, minimum)
+            }
+            SettingsAction::MinimumRefactorDifficulty => {
+                crate::harness_config::update_refactor_minimum(&self.state_dir, minimum)
+            }
+            _ => return,
+        };
+        match result {
+            Ok(()) => {
+                self.invalidate_pending_project_refresh();
+                match action {
+                    SettingsAction::MinimumReplanDifficulty => {
+                        self.forgra_config.replan.minimum_difficulty = minimum;
+                    }
+                    SettingsAction::MinimumRefactorDifficulty => {
+                        self.forgra_config.refactor.minimum_difficulty = minimum;
+                    }
+                    _ => {}
+                }
+            }
+            Err(error) => {
+                self.error_message = Some(format!(
+                    "Saving {} difficulty failed: {error:#}",
+                    step.to_ascii_lowercase()
+                ));
+            }
+        }
+    }
+
     pub(in crate::tui) fn handle_settings_popover_key(&mut self, key: KeyEvent) {
         let Some(popover) = self.settings.popover.take() else {
             return;
@@ -607,6 +639,24 @@ impl TuiApp {
                     _ => {}
                 }
                 self.settings.popover = Some(SettingsPopover::ReviewImpact { selected });
+            }
+            SettingsPopover::MinimumDifficulty {
+                action,
+                mut selected,
+            } => {
+                let count = MINIMUM_DIFFICULTIES.len();
+                match key.code {
+                    KeyCode::Esc => return,
+                    KeyCode::Up | KeyCode::BackTab => selected = (selected + count - 1) % count,
+                    KeyCode::Down | KeyCode::Tab => selected = (selected + 1) % count,
+                    KeyCode::Enter => {
+                        self.apply_minimum_difficulty(action, selected);
+                        return;
+                    }
+                    _ => {}
+                }
+                self.settings.popover =
+                    Some(SettingsPopover::MinimumDifficulty { action, selected });
             }
             SettingsPopover::GitHubPicker { action, selected } => {
                 self.github_picker_key(action, selected, key.code)

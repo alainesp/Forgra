@@ -793,7 +793,9 @@ impl TuiApp {
                         .to_string(),
                 ),
                 false,
-                self.max_active_tasks_config.is_none().then_some("default"),
+                self.max_active_tasks_config
+                    .is_none()
+                    .then_some("default".to_owned()),
             ),
             SettingsAction::DashboardTaskAge => (
                 PreferenceValue::Plain(dashboard_max_age_summary_label(
@@ -802,7 +804,7 @@ impl TuiApp {
                 false,
                 self.dashboard_max_age_hours_config
                     .is_none()
-                    .then_some("default"),
+                    .then_some("default".to_owned()),
             ),
             SettingsAction::AutoReviewReworks => (
                 PreferenceValue::Plain(
@@ -824,36 +826,34 @@ impl TuiApp {
                 !review_disabled,
                 None,
             ),
-            SettingsAction::MinimumReplanDifficulty => (
-                PreferenceValue::Plain(
-                    self.forgra_config
-                        .replan
-                        .minimum_difficulty
-                        .label()
-                        .to_owned(),
-                ),
-                true,
-                Some("Enter cycles Low, Medium, High, xHigh and Disabled."),
-            ),
-            SettingsAction::MinimumRefactorDifficulty => (
-                PreferenceValue::Plain(
-                    self.forgra_config
-                        .refactor
-                        .minimum_difficulty
-                        .label()
-                        .to_owned(),
-                ),
-                true,
-                Some("Enter cycles Low, Medium, High, xHigh and Disabled."),
-            ),
+            SettingsAction::MinimumReplanDifficulty | SettingsAction::MinimumRefactorDifficulty => {
+                let minimum = match action {
+                    SettingsAction::MinimumReplanDifficulty => {
+                        self.forgra_config.replan.minimum_difficulty
+                    }
+                    SettingsAction::MinimumRefactorDifficulty => {
+                        self.forgra_config.refactor.minimum_difficulty
+                    }
+                    _ => unreachable!("difficulty action"),
+                };
+                let step = difficulty_minimum_step(action).expect("difficulty step");
+                (
+                    PreferenceValue::Plain(minimum.label().to_owned()),
+                    true,
+                    Some(difficulty_minimum_hint(step, minimum)),
+                )
+            }
             SettingsAction::MinimumReviewImpact => (
                 PreferenceValue::Plain(self.forgra_config.review.minimum_impact.label().to_owned()),
                 true,
-                Some(if self.forgra_config.review.minimum_impact.is_disabled() {
-                    "Tests proceed directly to Git."
-                } else {
-                    "Findings below the minimum are optional."
-                }),
+                Some(
+                    if self.forgra_config.review.minimum_impact.is_disabled() {
+                        "Tests proceed directly to Git."
+                    } else {
+                        "Findings below the minimum are optional."
+                    }
+                    .to_owned(),
+                ),
             ),
             SettingsAction::SaveGlobalDefaults => {
                 let title = truncate_display_width(label, width.saturating_sub(4));
@@ -894,7 +894,7 @@ impl TuiApp {
         spans.push(Span::styled(format!("{arrow}]"), style));
         let mut line = Line::from(spans);
         if let Some(hint) = hint
-            && line.width() + 2 + display_width(hint) <= width
+            && line.width() + 2 + display_width(&hint) <= width
         {
             line.push_span(Span::styled(
                 format!("  {hint}"),

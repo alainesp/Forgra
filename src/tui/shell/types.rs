@@ -313,6 +313,7 @@ pub(in crate::tui) enum PopoverHitKind {
     ReviewImpactOption(usize),
     ReviewEffortOption(usize),
     AutoReviewReworksOption(usize),
+    MinimumDifficultyOption(usize),
     GitHubOption(usize),
     ChartsPickerEntry(usize),
     ChartPickerAction(ChartPickerAction),

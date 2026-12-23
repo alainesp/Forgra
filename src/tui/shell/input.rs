@@ -2116,6 +2116,22 @@ impl TuiApp {
                 self.settings.popover = Some(SettingsPopover::ReviewImpact { selected: index });
                 self.handle_settings_popover_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
             }
+            PopoverHitKind::MinimumDifficultyOption(index) => {
+                let action = match &self.settings.popover {
+                    Some(SettingsPopover::MinimumDifficulty { action, .. }) => Some(*action),
+                    _ => None,
+                };
+                if let Some(action) = action {
+                    self.settings.popover = Some(SettingsPopover::MinimumDifficulty {
+                        action,
+                        selected: index,
+                    });
+                    self.handle_settings_popover_key(KeyEvent::new(
+                        KeyCode::Enter,
+                        KeyModifiers::NONE,
+                    ));
+                }
+            }
             PopoverHitKind::GitHubOption(index) => {
                 if let Some(SettingsPopover::GitHubPicker { selected, .. }) =
                     &mut self.settings.popover

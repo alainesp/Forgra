@@ -372,6 +372,7 @@ struct Body {
     ascii: bool,
     p: ThemePalette,
     rows: Vec<Row>,
+    has_warnings: bool,
     focus: Range<usize>,
     commands: Vec<Range<usize>>,
 }
@@ -420,6 +421,7 @@ impl Body {
         }
     }
     fn warning(&mut self, text: &str) {
+        self.has_warnings = true;
         self.wrap(0, text, Style::default().fg(self.p.warning))
     }
     fn permissions(&mut self, w: &OnboardingWizard) {
@@ -1133,6 +1135,9 @@ impl Body {
             .as_ref()
             .map(|s| s.display_label().to_string())
             .unwrap_or_default();
+        if self.has_warnings {
+            self.rows.push(Row::default());
+        }
         for (label, value) in [
             ("Project", &d.project_type_label),
             ("Defaults", &defaults),
@@ -1500,6 +1505,7 @@ impl TuiApp {
                 ascii,
                 p,
                 rows: vec![],
+                has_warnings: false,
                 focus: 0..0,
                 commands: vec![],
             };

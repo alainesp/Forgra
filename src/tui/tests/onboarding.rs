@@ -3490,10 +3490,233 @@ fn onboarding_overflowing_tests_show_range_and_keep_chrome_visible() {
     );
     assert_eq!(
         row_containing(&buffer, "Project   Unknown"),
-        Some(hit.body_area.y + 1)
+        Some(hit.body_area.y + 2)
     );
     assert!(row_containing(&buffer, "[Backspace Back]").unwrap() >= hit.body_area.bottom());
     assert!(row_containing(&buffer, "5 Project Tests").unwrap() < hit.body_area.y);
+}
+
+#[test]
+fn onboarding_project_separates_final_warning_by_one_blank_row_without_io() {
+    let body_rows = |app: &mut TuiApp, width: u16, height: u16| -> Vec<String> {
+        let buffer = render_to_buffer(app, width, height);
+        let body = onboarding_body_hit(app).body_area;
+        (body.y..body.bottom())
+            .map(|y| {
+                buffer_row_text(&buffer, y, body.x, body.width)
+                    .trim_end()
+                    .to_owned()
+            })
+            .collect()
+    };
+    for (label, automation, opencode, width, warning_rows) in [
+        (
+            "no warnings",
+            OnboardingAutomationChoice::Manual,
+            false,
+            140,
+            0usize,
+        ),
+        (
+            "single warning",
+            OnboardingAutomationChoice::SemiAuto,
+            false,
+            140,
+            1,
+        ),
+        (
+            "multiple warnings",
+            OnboardingAutomationChoice::SemiAuto,
+            true,
+            140,
+            4,
+        ),
+        (
+            "wrapped warning",
+            OnboardingAutomationChoice::Auto,
+            false,
+            60,
+            2,
+        ),
+    ] {
+        let (_temp, root) = temp_root();
+        let mut app = TuiApp::new(root).unwrap();
+        app.icon_mode = IconMode::Ascii;
+        {
+            let onboarding = app.onboarding.as_mut().unwrap();
+            onboarding.step = OnboardingStep::Tests;
+            onboarding.detection_started = true;
+            onboarding.primary_harness = None;
+            onboarding.automation = automation;
+            for choice in &mut onboarding.harnesses {
+                choice.available = false;
+                choice.enabled = false;
+            }
+            if opencode {
+                for harness in [HarnessKind::Antigravity, HarnessKind::OpenCode] {
+                    let choice = onboarding
+                        .harnesses
+                        .iter_mut()
+                        .find(|choice| choice.harness.real_kind() == harness.real_kind())
+                        .expect("harness choice");
+                    choice.available = true;
+                    choice.enabled = true;
+                }
+            }
+        }
+        let _guard = super::super::guarded_fs::forbid_io();
+        for _ in 0..2 {
+            let rows = body_rows(&mut app, width, 60);
+            let project = rows
+                .iter()
+                .position(|line| line.trim_start().starts_with("Project"))
+                .unwrap_or_else(|| panic!("{label}: missing Project in {rows:#?}"));
+            if warning_rows == 0 {
+                assert_eq!(project, 0, "{label}: {rows:#?}");
+            } else {
+                assert_eq!(
+                    project - 1,
+                    warning_rows,
+                    "{label}: expected {warning_rows} warning rows before the gap in {rows:#?}"
+                );
+                assert_eq!(
+                    rows[project - 1].trim(),
+                    "",
+                    "{label}: expected one blank row before Project in {rows:#?}"
+                );
+                assert_eq!(
+                    rows[..project]
+                        .iter()
+                        .filter(|line| line.trim().is_empty())
+                        .count(),
+                    1,
+                    "{label}: expected exactly one blank row before Project in {rows:#?}"
+                );
+                assert!(
+                    rows[..warning_rows]
+                        .iter()
+                        .all(|line| !line.trim().is_empty()),
+                    "{label}: warnings must stay together in {rows:#?}"
+                );
+                let warnings = rows[..warning_rows].join(" ");
+                if automation == OnboardingAutomationChoice::Auto {
+                    assert!(warnings.contains("Full Access"), "{label}: {rows:#?}");
+                } else {
+                    assert!(warnings.contains("Auto (Native)"), "{label}: {rows:#?}");
+                }
+                if opencode {
+                    assert!(
+                        warnings.contains("Antigravity may edit other repositories."),
+                        "{label}: {rows:#?}"
+                    );
+                    assert!(
+                        warnings.contains("OpenCode repository trust"),
+                        "{label}: {rows:#?}"
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn onboarding_project_tests_dialog_gap_follows_warnings_only_without_io() {
+    let body_rows = |app: &mut TuiApp, width: u16, height: u16| -> Vec<String> {
+        let buffer = render_to_buffer(app, width, height);
+        let body = onboarding_body_hit(app).body_area;
+        (body.y..body.bottom())
+            .map(|y| {
+                buffer_row_text(&buffer, y, body.x, body.width)
+                    .trim_end()
+                    .to_owned()
+            })
+            .collect()
+    };
+    for (label, warning, detection_warning, width, warning_rows) in [
+        ("standalone without warnings", false, None, 140, 0usize),
+        ("standalone with warning", true, None, 140, 1),
+        ("standalone with wrapped warning", true, None, 60, 2),
+        (
+            "standalone detection warning below details",
+            false,
+            Some("No primary harness selected; using local detection."),
+            140,
+            0,
+        ),
+    ] {
+        let (_temp, root) = temp_root();
+        let mut app = TuiApp::new(root).unwrap();
+        app.icon_mode = IconMode::Ascii;
+        {
+            let onboarding = app.onboarding.as_mut().unwrap();
+            onboarding.tests_only = true;
+            onboarding.step = OnboardingStep::Tests;
+            onboarding.detection_started = true;
+            onboarding.detection_warning = detection_warning.map(str::to_owned);
+            onboarding.test_commands = vec![vec!["cargo".to_owned(), "test".to_owned()]];
+        }
+        if warning {
+            app.workspace_owner = None;
+        }
+        let _guard = super::super::guarded_fs::forbid_io();
+        for _ in 0..2 {
+            let rows = body_rows(&mut app, width, 60);
+            let project = rows
+                .iter()
+                .position(|line| line.trim_start().starts_with("Project"))
+                .unwrap_or_else(|| panic!("{label}: missing Project in {rows:#?}"));
+            if warning_rows == 0 {
+                assert_eq!(project, 0, "{label}: {rows:#?}");
+            } else {
+                assert_eq!(
+                    project - 1,
+                    warning_rows,
+                    "{label}: expected {warning_rows} warning rows before the gap in {rows:#?}"
+                );
+                assert_eq!(
+                    rows[project - 1].trim(),
+                    "",
+                    "{label}: expected one blank row before Project in {rows:#?}"
+                );
+                assert_eq!(
+                    rows[..project]
+                        .iter()
+                        .filter(|line| line.trim().is_empty())
+                        .count(),
+                    1,
+                    "{label}: expected exactly one blank row before Project in {rows:#?}"
+                );
+                assert!(
+                    rows[..warning_rows]
+                        .iter()
+                        .all(|line| !line.trim().is_empty()),
+                    "{label}: warnings must stay together in {rows:#?}"
+                );
+                let warnings = rows[..warning_rows].join(" ");
+                assert!(
+                    warnings.contains("workspace ownership"),
+                    "{label}: {rows:#?}"
+                );
+                assert!(
+                    warnings.contains("dismisses onboarding for this session."),
+                    "{label}: {rows:#?}"
+                );
+            }
+            if let Some(message) = detection_warning {
+                let detection = rows
+                    .iter()
+                    .position(|line| line.contains(message))
+                    .unwrap_or_else(|| panic!("{label}: missing detection warning in {rows:#?}"));
+                assert!(detection > project, "{label}: {rows:#?}");
+                assert!(
+                    rows[project..detection]
+                        .iter()
+                        .all(|line| !line.trim().is_empty()),
+                    "{label}: project details must stay together in {rows:#?}"
+                );
+            }
+        }
+    }
 }
 
 #[test]
@@ -3567,7 +3790,7 @@ fn onboarding_tabs_revalidate_primary_and_keep_layout_without_io() {
                 ('1', Harnesses, 4),
                 ('2', Automation, 3),
                 ('3', Models, 2),
-                ('4', Tasks, 12),
+                ('4', Tasks, 15),
             ] {
                 key(&mut app, KeyCode::Char(digit));
                 assert_eq!(app.onboarding.as_ref().unwrap().step, step);

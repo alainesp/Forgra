@@ -428,6 +428,6 @@ Plan keeps `plan.md`. Eligible tasks write `replan.md` in a separate execution a
 
 ## Refactor after Implement
 
-New tasks freeze the editable elevated-risk prompt `workflow.plan_implement_review.refactor`. Keep `{{plan}}` in custom templates. The step receives the full approved Plan, accepted `{{implementation_result}}` and scheduled `{{test_commands}}`. A fresh writable session checks correctness, architecture, maintainability, code size and focused tests in that order.
+New tasks freeze the editable elevated-risk prompt `workflow.plan_implement_review.refactor`. Its default contains only Objective, Authoritative Context with the full approved plan via `{{plan}}`, and Output Contract. Keep `{{plan}}` in custom templates. Project overrides and frozen snapshots can optionally use `{{implementation_result}}` for the accepted implementation artifact and `{{test_commands}}` for scheduled commands with sensitive arguments redacted. A fresh writable session checks correctness, architecture, maintainability, code size and focused tests in that order.
 
 The risk-adjusted rating controls eligibility even with manually selected models. Low and Disabled alone require no classification. An unavailable rating uses xHigh. The first accepted implementation can trigger Refactor once. Rejection of Implement defers it until a round is accepted. Repairs after Tests, Review, Git or delivery go directly to Tests. A Refactor that leaves the implementation unchanged succeeds.

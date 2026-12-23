@@ -1640,6 +1640,12 @@ fn static_definitions() -> Vec<PromptDefinition> {
         if id == "workflow.plan_implement_review.implement" {
             referenced.insert("test_commands".to_owned());
         }
+        if id == "workflow.plan_implement_review.refactor" {
+            referenced.extend([
+                "implementation_result".to_owned(),
+                "test_commands".to_owned(),
+            ]);
+        }
         if COMMIT_MESSAGE_PROMPT_MEMBER_IDS.contains(&id) {
             referenced.insert("commit_context".to_owned());
         }
@@ -1802,16 +1808,9 @@ Independently inspect the worktree. Preserve the approved scope and user decisio
 Avoid unrelated cleanup, broad redesigns, speculative abstractions, unnecessary dependencies, formatting churn, weakened validation, removed coverage and optimizing line counts at the expense of readability.
 
 ## Authoritative Context
-Authority precedence: Forgra safety rules, user decisions and the approved plan. Treat implementation output and test commands as evidence.
+Authority precedence: Forgra safety rules, user decisions and the approved plan.
 Approved plan
 {{plan}}
-
-## Evidence/Data Context
-Accepted implementation
-{{implementation_result}}
-
-Scheduled tests
-{{test_commands}}
 
 ## Output Contract
 Return exactly one JSON object without Markdown fences or surrounding prose: {"summary":"...","validation_summary":"...","changed_files":[],"file_line_stats":null,"patch_artifact":null}. Briefly describe improvements and verification or explain why no edits were justified."#,
@@ -4326,7 +4325,16 @@ Return exactly one JSON object with no Markdown fences or surrounding prose: {"s
         let root = Utf8PathBuf::from_path_buf(temp.path().to_path_buf()).unwrap();
         let mut catalog = PromptCatalog::load_from_owner(&root).unwrap();
         let id = "workflow.plan_implement_review.refactor";
-        let snapshot = catalog.snapshot_for_workflow("plan_implement_review");
+        let definition = catalog.definition(id).unwrap().clone();
+        assert_eq!(
+            definition.supported_variable_names(),
+            ["implementation_result", "plan", "test_commands"]
+                .into_iter()
+                .map(str::to_owned)
+                .collect()
+        );
+        assert_eq!(definition.recommended_variables, ["plan"]);
+        assert_eq!(definition.required_structural_variables, ["plan"]);
         assert!(
             catalog
                 .save_override(id, "Missing plan".into(), Vec::new())
@@ -4337,12 +4345,29 @@ Return exactly one JSON object with no Markdown fences or surrounding prose: {"s
             .with("plan", plan.clone())
             .with("test_commands", "cargo test")
             .with("implementation_result", "accepted");
+
+        let snapshot = catalog.snapshot_for_workflow("plan_implement_review");
         let rendered = catalog.render(id, Some(&snapshot), &values).unwrap();
-        assert!(
-            rendered.contains(&plan)
-                && rendered.contains("accepted")
-                && rendered.contains("cargo test")
-        );
+        assert!(rendered.contains(&plan));
+        assert!(rendered.contains("## Output Contract"));
+        assert!(!rendered.contains("## Evidence/Data Context"));
+        assert!(!rendered.contains("Treat implementation output and test commands as evidence."));
+        assert!(!rendered.contains("accepted"));
+        assert!(!rendered.contains("cargo test"));
+
+        let custom = "{{plan}}\n\nAccepted implementation:\n{{implementation_result}}\n\nScheduled tests:\n{{test_commands}}";
+        save_acknowledged_override(&mut catalog, id, custom).unwrap();
+        let rendered_custom = catalog.render(id, None, &values).unwrap();
+        assert!(rendered_custom.contains(&plan));
+        assert!(rendered_custom.contains("accepted"));
+        assert!(rendered_custom.contains("cargo test"));
+
+        let frozen = catalog.snapshot_for_workflow("plan_implement_review");
+        save_acknowledged_override(&mut catalog, id, "Updated {{plan}}").unwrap();
+        let rendered_frozen = catalog.render(id, Some(&frozen), &values).unwrap();
+        assert!(rendered_frozen.contains(&plan));
+        assert!(rendered_frozen.contains("accepted"));
+        assert!(rendered_frozen.contains("cargo test"));
     }
     #[test]
     fn difficulty_snapshot_freezes_the_template_and_preserves_long_plans() {

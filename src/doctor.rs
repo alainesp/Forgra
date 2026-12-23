@@ -1,4 +1,6 @@
 use std::fmt::Write as _;
+#[cfg(windows)]
+use std::os::windows::process::CommandExt;
 use std::path::Path;
 use std::process::Command;
 use std::time::{Duration, Instant};
@@ -427,6 +429,8 @@ fn command_version_with_timeout(
 ) -> Option<String> {
     let mut command = Command::new(executable);
     command.args(args);
+    #[cfg(windows)]
+    command.creation_flags(windows_sys::Win32::System::Threading::CREATE_NO_WINDOW);
     let label = format!("{} {}", executable.display(), args.join(" "));
     let output = run_blocking_command(
         command,
@@ -857,6 +861,73 @@ mod tests {
         assert_eq!(std::io::read_to_string(lock).unwrap(), "ready");
     }
 
+    #[cfg(windows)]
+    #[test]
+    fn command_version_and_help_preserve_console_title_in_isolated_process() {
+        let temp = tempdir().unwrap();
+        let probe = write_title_probe_script(temp.path(), "title-probe");
+        let test_binary = std::env::current_exe().unwrap();
+        let mut child = std::process::Command::new(test_binary);
+        {
+            use std::os::windows::process::CommandExt;
+            child.creation_flags(windows_sys::Win32::System::Threading::CREATE_NO_WINDOW);
+        }
+        let output = child
+            .args([
+                "--ignored",
+                "--exact",
+                "doctor::tests::console_title_probe_descendant",
+            ])
+            .env("FORGRA_TEST_TITLE_PROBE_SCRIPT", &probe)
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            output.status.success() && stdout.contains("1 passed"),
+            "{stdout}\n{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    #[ignore = "spawned by the console title probe test"]
+    fn console_title_probe_descendant() {
+        use windows_sys::Win32::System::Console::{GetConsoleTitleW, SetConsoleTitleW};
+
+        let Some(script) = std::env::var_os("FORGRA_TEST_TITLE_PROBE_SCRIPT") else {
+            return;
+        };
+        let script = PathBuf::from(script);
+        let expected_title = "Forgra Doctor title probe";
+        let wide_title = expected_title
+            .encode_utf16()
+            .chain(std::iter::once(0))
+            .collect::<Vec<_>>();
+        // SAFETY: the title is NUL-terminated and lives for the duration of the call.
+        assert_ne!(unsafe { SetConsoleTitleW(wide_title.as_ptr()) }, 0);
+        let console_title = || {
+            let mut buffer = [0u16; 256];
+            // SAFETY: the buffer holds the supplied count of UTF-16 code units.
+            let len = unsafe { GetConsoleTitleW(buffer.as_mut_ptr(), buffer.len() as u32) };
+            assert!(len > 0 && (len as usize) < buffer.len());
+            String::from_utf16(&buffer[..len as usize]).unwrap()
+        };
+        assert_eq!(console_title(), expected_title);
+
+        assert_eq!(
+            command_version(&script, &["--version"]).as_deref(),
+            Some("title-probe 1.0")
+        );
+        assert_eq!(console_title(), expected_title);
+
+        assert_eq!(
+            command_version(&script, &["acp", "--help"]).as_deref(),
+            Some("title-probe help")
+        );
+        assert_eq!(console_title(), expected_title);
+    }
+
     #[test]
     #[ignore = "spawned by the hanging version probe"]
     fn version_probe_descendant() {
@@ -895,6 +966,19 @@ mod tests {
         fn drop(&mut self) {
             std::env::set_current_dir(&self.previous).unwrap();
         }
+    }
+
+    #[cfg(windows)]
+    fn write_title_probe_script(dir: &Path, name: &str) -> PathBuf {
+        let path = dir.join(format!("{name}.cmd"));
+        let body = concat!(
+            "@echo off\r\n",
+            "title %COMSPEC%\r\n",
+            "if \"%~1\"==\"--version\" echo title-probe 1.0\r\n",
+            "if \"%~1\"==\"acp\" echo title-probe help\r\n",
+        );
+        fs::write(&path, body).unwrap();
+        path
     }
 
     #[cfg(windows)]

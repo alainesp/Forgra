@@ -319,6 +319,15 @@ impl Step {
         self
     }
 
+    /// Replan has its own model selection but shares Plan's approval policy.
+    pub(crate) fn automation_owner(&self) -> &str {
+        if self.harness_role == Some(HarnessRole::Replan) {
+            "plan"
+        } else {
+            &self.id
+        }
+    }
+
     pub fn with_allow_no_changes(mut self, allow: bool) -> Self {
         self.allow_no_changes = allow;
         self
@@ -355,8 +364,10 @@ impl Step {
         if !self.checkpoint_enabled {
             return None;
         }
-        if self.harness_role == Some(HarnessRole::WorkflowPlan)
-            && self.artifact_format == StepArtifactFormat::Markdown
+        if matches!(
+            self.harness_role,
+            Some(HarnessRole::WorkflowPlan | HarnessRole::Replan)
+        ) && self.artifact_format == StepArtifactFormat::Markdown
         {
             return Some(StepCheckpointKind::WorkflowPlan);
         }

@@ -95,6 +95,7 @@ pub enum HarnessRole {
     WorkflowReview,
     #[serde(rename = "implement_xhigh")]
     ImplementXHigh,
+    Replan,
     Refactor,
     ImplementHigh,
     ImplementMedium,

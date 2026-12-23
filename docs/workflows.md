@@ -35,7 +35,7 @@ Graph construction rejects empty graphs, invalid or duplicate IDs, missing artif
 | ID | Shape and result |
 | --- | --- |
 | `ask` | One read-only Markdown step using the dedicated `ask` role. By default it writes `output.md` and completes automatically. A manual step override, including the TUI Manual preset, adds a generic completion checkpoint after the answer is saved. |
-| `plan_implement_review` | `plan` -> `implement` -> optional `refactor` -> `tests` -> `review` -> `git`. Plan writes `plan.md`. Plan, Implement, and Review have manual checkpoints by default. Implement edits the worktree, then Tests and Review inspect it. Git replays the patch onto the current target `HEAD` and produces commit-message JSON. |
+| `plan_implement_review` | `plan` -> optional `replan` -> `implement` -> optional `refactor` -> `tests` -> `review` -> `git`. Plan writes `plan.md`. Plan, Implement, and Review have manual checkpoints by default. Implement edits the worktree, then Tests and Review inspect it. Git replays the patch onto the current target `HEAD` and produces commit-message JSON. |
 
 The verification step is now **Tests**. This rename breaks Rust source compatibility. Use `ToolSpec::RunTests`, `RunTestsResult`, `TestCommandResult`, `run_test_commands`, `tests_step`, `tests_artifact` and `test_summary`. Test commands include formatting, linting and builds. Implement captures edits without running a formatter.
 
@@ -147,7 +147,7 @@ When the rating includes a forecast, Plan approval can set Manual overrides inde
 
 Changing providers starts with that provider's workflow settings. Changing models carries a compatible effort forward or uses the new model's default. An explicit Implement effort pins automatic review repairs. A carried effort remains a baseline that automatic repairs can raise unless it was already pinned.
 
-Classification runs when Minimum refactor difficulty is Medium, High or xHigh, or when an enabled downstream step uses **By difficulty**. The table covers Low, Disabled and older tasks without Refactor. Explicit step selections, legacy overrides that imply Manual and saved task options all apply. Manual approval checkpoints remain independent.
+Classification runs when either Minimum replan difficulty or Minimum refactor difficulty is Medium, High or xHigh, or when an enabled downstream step uses **By difficulty**. The table covers Low, Disabled and older tasks without Refactor. Explicit step selections, legacy overrides that imply Manual and saved task options all apply. Manual approval checkpoints remain independent.
 
 | Implement | Review | Classify Plan |
 | --- | --- | --- |
@@ -258,7 +258,7 @@ Task state lives under `.forgra/tasks/<task_id>/` in the execution-v1 layout.
 | `task.json` | Required current task metadata, including the layout marker, graph and prompt snapshots, execution records, statuses, options projection, source metadata, usage, and delivery state. New OpenCode ACP tasks also record `acp_backed: true`; pre-removal OpenCode records without it are rejected as unsupported. |
 | `final.patch` | Optional stable cumulative delivery selector for a non-empty mutating result. |
 | `tui-launch.json` | Optional durable launch metadata. OpenCode ACP launches record `acp_backed: true`; legacy OpenCode manifests without it are rejected as unsupported. |
-| `<sequence>-<label>/` | One flat execution directory, created by its first non-empty write. Canonical names are `prompt.md`, plan `plan.md`, other Markdown `output.md`, structured `output.json`, `transcript.md`, `patch.patch`, `stdout.log`, `stderr.log`, and `harness-invocations.json`. Descriptive numbered questions, answers, revisions, reworks, retry feedback, and diagnostics stay with that execution. |
+| `<sequence>-<label>/` | One flat execution directory, created by its first non-empty write. Canonical names are `prompt.md`, original plan `plan.md`, revised plan `replan.md`, other Markdown `output.md`, structured `output.json`, `transcript.md`, `patch.patch`, `stdout.log`, `stderr.log`, and `harness-invocations.json`. Descriptive numbered questions, answers, revisions, reworks, retry feedback, and diagnostics stay with that execution. |
 | `attachments/` | Optional task attachments, created by the first attachment write. |
 | `history/` | Optional dependency audits, queue/recovery activity, and other records outside an execution, created by the first such write. |
 
@@ -417,6 +417,14 @@ When validation identifies a field, the form returns to it. Otherwise, review ea
 New readable v3 transcripts store a pending question in event metadata. A submitted answer adds a Markdown blockquote containing both **Model** and **You**. The question ID links these records across a pause or restart. Separate fields and retries have their own entries. Selected labels and notes appear in the answer. Sensitive answers appear as `[REDACTED]`. The transcript is a display record. Recovery still uses the saved question and answer history.
 
 Opening an existing transcript leaves the file unchanged. Forgra groups older records only when structured markers identify the exchange. Ordinary prose, approvals, permissions and checkpoints keep their existing presentation.
+
+## Replan before approval
+
+New tasks and imported proposals use the target project's saved Replan threshold. The original risk-adjusted rating governs both optional steps and downstream model routing. An unavailable assessment keeps its warning and counts as xHigh. Tasks created without Replan keep their stored workflow.
+
+The editable prompt `workflow.plan_implement_review.replan` requires `{{plan}}`. A fresh read-only session receives the complete original Markdown and repository access. It checks repository references and ownership, traces correctness through callers, examines edge cases, specifies deterministic regression tests and simplifies implementation choices, in that order. It preserves scope and user decisions, asks only about blocking decisions and returns a complete plan, unchanged if warranted. It never implements changes or runs scheduled validation.
+
+Plan keeps `plan.md`. Eligible tasks write `replan.md` in a separate execution and pause only for the final planning decision in Manual mode. Feedback reruns Replan with the original, previous revision and feedback. The accepted revision supplies `{{plan}}` during implementation, rework, refactoring and review. Explicit fallback keeps the original.
 
 ## Refactor after Implement
 

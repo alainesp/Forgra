@@ -7,10 +7,34 @@ pub(super) use editor::{CellHit, Editor};
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(in crate::tui) struct PlanDocument {
     markdown: String,
+    origin: Option<(u32, String)>,
+    changes: Option<String>,
     forecast: model_execution::Forecast,
     unavailable: Option<String>,
     classification: Option<(Difficulty, String)>,
     score: Option<u8>,
+}
+
+fn plan_diff(original: &str, revised: &str) -> String {
+    use crate::tui::diff_view::{DiffRowKind, align_diff_lines};
+    let lines = |s: &str| s.lines().map(str::to_owned).collect::<Vec<_>>();
+    let mut text = String::from("~~~~diff\n");
+    for row in align_diff_lines(&lines(original), &lines(revised)) {
+        if row.kind == DiffRowKind::Unchanged {
+            if let Some(line) = row.left {
+                text.push_str(&format!("  {}\n", line.text));
+            }
+            continue;
+        }
+        if let Some(line) = row.left {
+            text.push_str(&format!("- {}\n", line.text));
+        }
+        if let Some(line) = row.right {
+            text.push_str(&format!("+ {}\n", line.text));
+        }
+    }
+    text.push_str("~~~~");
+    text
 }
 
 impl UserQuestionDialog {
@@ -31,12 +55,35 @@ impl CheckpointBody {
             run.metadata
                 .step(step)
                 .is_some_and(|s| s.attempts == e.attempt)
-                && run.task_dir.join(&e.execution_dir).join("plan.md") == path
+                && run
+                    .task_dir
+                    .join(&e.execution_dir)
+                    .join(if step == "replan" {
+                        "replan.md"
+                    } else {
+                        "plan.md"
+                    })
+                    == path
         });
         Self::Plan {
             execution: execution.map(|e| e.sequence),
             document: fs::read_to_string(path).ok().map(|markdown| {
-                let mut doc = PlanDocument::new(markdown, execution);
+                let mut doc = PlanDocument::new(
+                    markdown,
+                    if step == "replan" {
+                        run.metadata.latest_step_execution("plan")
+                    } else {
+                        execution
+                    },
+                );
+                if step == "replan"
+                    && let Some(plan) = run.metadata.latest_step_execution("plan")
+                    && let Ok(original) =
+                        fs::read_to_string(run.task_dir.join(&plan.execution_dir).join("plan.md"))
+                {
+                    doc.changes = Some(plan_diff(&original, &doc.markdown));
+                    doc.origin = Some((plan.sequence, original));
+                }
                 if doc.reason().is_none()
                     && run
                         .metadata
@@ -66,6 +113,8 @@ impl PlanDocument {
             forecast: model_execution::Forecast::new(execution),
             unavailable,
             markdown,
+            origin: None,
+            changes: None,
             classification,
         }
     }
@@ -79,6 +128,29 @@ impl PlanDocument {
         let mut body = completion_markdown_body(&self.markdown, width, palette, icons);
         body.preserve_markdown_on_select_all();
         body
+    }
+
+    pub(super) fn approval_body(
+        &self,
+        show: bool,
+        width: u16,
+        palette: ThemePalette,
+        icons: IconMode,
+    ) -> SelectableDialogBody {
+        let Some(diff) = &self.changes else {
+            return self.body(width, palette, icons);
+        };
+        let (label, content) = if show {
+            ("View plan", diff)
+        } else {
+            ("View changes", &self.markdown)
+        };
+        completion_markdown_body(
+            &format!("**[V] {label}**\n\n{content}"),
+            width,
+            palette,
+            icons,
+        )
     }
 
     fn reason(&self) -> Option<&str> {
@@ -359,6 +431,7 @@ impl PlanDocument {
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(in crate::tui) struct PlanReading {
+    pub(super) show_changes: bool,
     pub(in crate::tui) editor: Editor,
     pub(super) execution: Option<u32>,
     pub(super) current: DialogReading,
@@ -551,8 +624,18 @@ mod tests {
     use super::*;
 
     #[test]
+    fn replan_diff_preserves_context_and_both_sides() {
+        assert_eq!(
+            plan_diff("same\nold", "same\nnew"),
+            "~~~~diff\n  same\n- old\n+ new\n~~~~"
+        );
+    }
+
+    #[test]
     fn plan_difficulty_narrow_titles_keep_a_collapse_target() {
         let plan = PlanDocument {
+            origin: None,
+            changes: None,
             unavailable: None,
             forecast: Default::default(),
             markdown: "# Plan".into(),

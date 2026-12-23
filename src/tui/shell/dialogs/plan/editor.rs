@@ -118,12 +118,18 @@ impl PlanReading {
         &'a self,
         plan: &'a PlanDocument,
     ) -> Option<Submission<'a>> {
-        if self.editor.changes.is_empty() && self.editor.refactor.is_none() {
+        if plan.origin.is_none() && self.editor.changes.is_empty() && self.editor.refactor.is_none()
+        {
             return None;
         }
+        let execution = self.execution?;
         Some(Submission {
             refactor: self.editor.refactor,
-            sequence: self.execution?,
+            sequence: plan.origin.as_ref().map_or(execution, |(id, _)| *id),
+            revision: plan
+                .origin
+                .as_ref()
+                .map(|(_, original)| (execution, original.as_str())),
             markdown: &plan.markdown,
             changes: &self.editor.changes,
         })

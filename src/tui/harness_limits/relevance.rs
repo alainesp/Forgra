@@ -136,9 +136,9 @@ fn workflow_models(
         .iter()
         .filter(|step| composer_workflow_step_has_profile(step))
         .filter(|step| {
-            (step.id != "refactor"
+            (!matches!(step.id.as_str(), "refactor" | "replan")
                 || metadata
-                    .step("refactor")
+                    .step(&step.id)
                     .is_some_and(|s| s.status != crate::artifacts::StepStatus::Skipped))
                 && !crate::task_options::builtin_review_step_disabled(
                     &metadata.workflow_id,
@@ -267,7 +267,7 @@ impl TuiApp {
                     .iter()
                     .filter(|step| composer_workflow_step_has_profile(step))
                     .filter(|step| {
-                        step.id != "refactor"
+                        !matches!(step.id.as_str(), "refactor" | "replan")
                             && !crate::task_options::builtin_review_step_disabled(
                                 id,
                                 &step.id,

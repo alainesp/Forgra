@@ -377,7 +377,7 @@ fn workflow_composer_progressive_labels_match_every_expansion_boundary() {
             .position(|step| step.id == step_id)
             .unwrap()
     };
-    let eligible_steps = ["plan", "implement", "refactor", "review", "git"];
+    let eligible_steps = ["plan", "replan", "implement", "refactor", "review", "git"];
     let resolver = app.composer_workflow_layout_resolver(&workflow_id, &graph);
     assert_eq!(
         resolver.eligible_step_indices().to_vec(),
@@ -397,7 +397,7 @@ fn workflow_composer_progressive_labels_match_every_expansion_boundary() {
             states.push(resolver.layout(&graph, &densities));
         }
     }
-    assert_eq!(states.len(), 11);
+    assert_eq!(states.len(), 13);
     let tests_index = step_index("tests");
     for state in &states {
         assert_eq!(state.nodes[tests_index].title, "TESTS");
@@ -418,19 +418,19 @@ fn workflow_composer_progressive_labels_match_every_expansion_boundary() {
     );
     assert_eq!(states[0].nodes[step_index("git")].detail, "Sol 6.2/high");
     assert_eq!(
-        states[5].nodes[step_index("plan")].detail,
+        states[6].nodes[step_index("plan")].detail,
         "Codex/Astra 6.3/xhigh"
     );
     assert_eq!(
-        states[5].nodes[step_index("git")].detail,
+        states[6].nodes[step_index("git")].detail,
         "Codex/Sol 6.2/high"
     );
     assert_eq!(
-        states[6].nodes[step_index("plan")].detail,
+        states[7].nodes[step_index("plan")].detail,
         "Codex / Astra 6.3 / xhigh"
     );
     assert_eq!(
-        states[10].nodes[step_index("git")].detail,
+        states[12].nodes[step_index("git")].detail,
         "Codex / Sol 6.2 / high"
     );
 
@@ -645,6 +645,27 @@ fn workflow_composer_progressive_labels_do_not_bypass_blocked_providers_or_space
 }
 
 #[test]
+fn replan_disabled_has_no_controls_on_cold_or_warm_render() {
+    let (_temp, root) = temp_root();
+    let mut app = test_app(root);
+    app.forgra_config.replan.minimum_difficulty = crate::harness_config::RefactorMinimum::Disabled;
+    let id = app.composer.workflow_id.clone();
+    let graph = app.workflow_graph_for_id(&id).unwrap();
+    let step = graph.step("replan").unwrap();
+    let _guard = super::super::guarded_fs::forbid_io();
+    for width in [80, 260] {
+        for _ in 0..2 {
+            render_to_buffer(&mut app, width, 30);
+            let layout = app.composer_workflow_graph_layout(&id, &graph);
+            let node = layout.nodes.iter().find(|n| n.step_id == "replan").unwrap();
+            assert!(node.disabled && node.detail_segments.is_empty());
+            assert!(app.workflow_effort_entries_for_step(&id, step).is_empty());
+            assert!(app.workflow_model_entries_for_step(&id, step).is_empty());
+        }
+    }
+}
+
+#[test]
 fn workflow_composer_progressive_labels_skip_disabled_review() {
     let (_temp, root) = temp_root();
     let mut app = test_app(root);
@@ -658,7 +679,7 @@ fn workflow_composer_progressive_labels_skip_disabled_review() {
             .position(|step| step.id == step_id)
             .unwrap()
     };
-    let eligible_steps = ["plan", "implement", "refactor", "git"];
+    let eligible_steps = ["plan", "replan", "implement", "refactor", "git"];
     let resolver = app.composer_workflow_layout_resolver(&workflow_id, &graph);
     assert_eq!(
         resolver.eligible_step_indices().to_vec(),
@@ -678,7 +699,7 @@ fn workflow_composer_progressive_labels_skip_disabled_review() {
             states.push(resolver.layout(&graph, &densities));
         }
     }
-    assert_eq!(states.len(), 9);
+    assert_eq!(states.len(), 11);
     let review_index = step_index("review");
     for state in &states {
         assert_eq!(state.nodes[review_index].title, "REVIEW");
@@ -888,6 +909,7 @@ fn workflow_composer_progressive_layout_keeps_icon_modes_and_truncation() {
                 ComposerWorkflowLabelDensity::Minimal,
                 &[
                     ("plan", ComposerWorkflowLabelDensity::Tight),
+                    ("replan", ComposerWorkflowLabelDensity::Tight),
                     ("implement", ComposerWorkflowLabelDensity::Tight),
                 ],
             ),
@@ -1139,8 +1161,9 @@ fn workflow_composer_connector_icons_follow_automation_overrides() {
     let graph = app.workflow_graph_for_id(&workflow_id).unwrap();
 
     let layout = app.composer_workflow_graph_layout(&workflow_id, &graph);
+    assert!(layout.nodes[1].title.contains("Follows Plan"));
     assert_eq!(layout.nodes[0].connector_label, "✋");
-    assert_eq!(layout.nodes[3].connector_label, "⚡");
+    assert_eq!(layout.nodes[4].connector_label, "⚡");
 
     let overrides = app
         .workflow_overrides
@@ -1151,13 +1174,14 @@ fn workflow_composer_connector_icons_follow_automation_overrides() {
     overrides.entry("tests".to_owned()).or_default().automation = Some(StepAutomationMode::Manual);
 
     let layout = app.composer_workflow_graph_layout(&workflow_id, &graph);
+    assert!(layout.nodes[1].title.contains("Follows Plan"));
     assert_eq!(layout.nodes[0].connector_label, "⚡");
-    assert_eq!(layout.nodes[3].connector_label, "✋");
+    assert_eq!(layout.nodes[4].connector_label, "✋");
 
     app.icon_mode = IconMode::Ascii;
     let ascii = app.composer_workflow_graph_layout(&workflow_id, &graph);
     assert_eq!(ascii.nodes[0].connector_label, "A");
-    assert_eq!(ascii.nodes[3].connector_label, "M");
+    assert_eq!(ascii.nodes[4].connector_label, "M");
     assert!(
         ascii
             .layout
@@ -1169,7 +1193,7 @@ fn workflow_composer_connector_icons_follow_automation_overrides() {
     app.icon_mode = IconMode::Nerd;
     let nerd = app.composer_workflow_graph_layout(&workflow_id, &graph);
     assert_eq!(nerd.nodes[0].connector_label, "⚡");
-    assert_eq!(nerd.nodes[3].connector_label, "✋");
+    assert_eq!(nerd.nodes[4].connector_label, "✋");
 }
 
 #[test]
@@ -1189,7 +1213,8 @@ fn workflow_composer_automation_hits_follow_icon_modes() {
         let graph = app.workflow_graph_for_id(&workflow_id).unwrap();
         let layout = app.composer_workflow_graph_layout(&workflow_id, &graph);
         let hits = composer_workflow_field_hits(&app, ComposerWorkflowField::Automation);
-        assert_eq!(hits.len(), layout.layout.edges.len() + 1);
+        assert_eq!(hits.len(), layout.layout.edges.len());
+        assert!(!hits.iter().any(|hit| hit.step_id == "replan"));
         assert!(hits.iter().any(|hit| hit.step_id == "plan"));
         assert!(hits.iter().any(|hit| hit.step_id == "tests"));
         assert!(hits.iter().any(|hit| hit.step_id == "git"));
@@ -2244,14 +2269,14 @@ fn workflow_composer_git_title_menu_mouse_clicks_keep_delivery_rows_open() {
     app.github_settings.pr_mode = GitHubPrMode::DirectApply;
     app.remote_push_after_task_delivery = false;
 
-    render_to_text(&mut app, 220, 30);
+    render_to_text(&mut app, 280, 30);
     let title = composer_workflow_title_hit(&app, "git");
     app.handle_mouse_event(mouse(
         MouseEventKind::Down(MouseButton::Left),
         title.area.x,
         title.area.y,
     ));
-    render_to_text(&mut app, 220, 30);
+    render_to_text(&mut app, 280, 30);
 
     let pr = popover_hit(&app, |kind| {
         matches!(kind, PopoverHitKind::ComposerWorkflowTitleMenuEntry(3))
@@ -2272,7 +2297,7 @@ fn workflow_composer_git_title_menu_mouse_clicks_keep_delivery_rows_open() {
             selected: 3,
         }) if step_id == "git"
     ));
-    let text = render_to_text(&mut app, 220, 30);
+    let text = render_to_text(&mut app, 280, 30);
     assert!(text.contains("Commit to: task branch"));
     assert!(text.contains("Push: on"));
     assert!(text.contains("PR: on"));
@@ -2296,7 +2321,7 @@ fn workflow_composer_git_title_menu_mouse_clicks_keep_delivery_rows_open() {
             selected: 1,
         }) if step_id == "git"
     ));
-    let text = render_to_text(&mut app, 220, 30);
+    let text = render_to_text(&mut app, 280, 30);
     assert!(text.contains("Commit to: current branch"));
     assert!(text.contains("Push: on"));
     assert!(text.contains("PR: off"));
@@ -2320,7 +2345,7 @@ fn workflow_composer_git_title_menu_mouse_clicks_keep_delivery_rows_open() {
             selected: 2,
         }) if step_id == "git"
     ));
-    let text = render_to_text(&mut app, 220, 30);
+    let text = render_to_text(&mut app, 280, 30);
     assert!(text.contains("Commit to: current branch"));
     assert!(text.contains("Push: off"));
     assert!(text.contains("PR: off"));
@@ -2341,14 +2366,14 @@ fn workflow_composer_git_title_menu_toggles_delivery_options() {
     assert!(entries.contains("Push: on"), "{entries}");
     assert!(entries.contains("PR: off"), "{entries}");
 
-    render_to_text(&mut app, 220, 30);
+    render_to_text(&mut app, 280, 30);
     let title = composer_workflow_title_hit(&app, "git");
     app.handle_mouse_event(mouse(
         MouseEventKind::Down(MouseButton::Left),
         title.area.x,
         title.area.y,
     ));
-    render_to_text(&mut app, 220, 30);
+    render_to_text(&mut app, 280, 30);
 
     let pr = popover_hit(&app, |kind| {
         matches!(kind, PopoverHitKind::ComposerWorkflowTitleMenuEntry(3))

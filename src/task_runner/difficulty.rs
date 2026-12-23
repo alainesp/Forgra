@@ -236,6 +236,9 @@ pub(super) fn required(
         return false;
     }
     use crate::harness_config::RefactorMinimum::*;
+    if metadata.has_replan() && !matches!(options.replan_minimum, Low | Disabled) {
+        return true;
+    }
     if metadata
         .graph
         .as_ref()
@@ -797,6 +800,27 @@ impl TaskRunner {
         let output = HarnessOutput::Markdown(plan);
         metadata.update_step("plan", |step| step.mark_completed(artifact))?;
         update_completed_step_task_title(metadata, step, &output);
+        if let Some(replan) = metadata.graph.as_ref().and_then(|g| g.step("replan"))
+            && options
+                .run_options
+                .replan_minimum
+                .allows(current(metadata).unwrap_or(Difficulty::XHigh))
+        {
+            let index = metadata
+                .steps
+                .iter()
+                .position(|s| s.id == "implement")
+                .context("missing Implement")?;
+            let mut pending = StepTaskMetadata::pending(replan);
+            pending.attempts = metadata
+                .latest_step_execution("replan")
+                .map_or(0, |e| e.attempt);
+            pending.retry_state.original_plan =
+                metadata.latest_step_execution("plan").map(|e| e.sequence);
+            metadata.steps.insert(index, pending);
+            store.write_runtime_metadata_preserving_user_fields(metadata)?;
+            return Ok(StepDisposition::Continue);
+        }
         // Manual completion is published together with the approval question.
         let decision = control.decision(&metadata.workflow_id, step, &options.run_options);
         if decision.automation == StepAutomationMode::Automatic {

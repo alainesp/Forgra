@@ -582,10 +582,14 @@ async fn run_task_command(command: TaskCommand) -> Result<()> {
         TaskCommand::Status(args) => {
             let metadata = read_task_metadata_from_cwd(args.task_id)?;
             print_value_or_text(args.json, &metadata, || {
-                format!(
+                let mut text = format!(
                     "{}\t{}\t{:?}\t{}",
                     metadata.id, metadata.workflow_id, metadata.status, metadata.target
-                )
+                );
+                if let Some(step) = pending_step_id(&metadata) {
+                    let _ = write!(text, "\tpending step {step}");
+                }
+                text
             })
         }
         TaskCommand::Show(args) => {
@@ -931,7 +935,30 @@ fn print_help_and_exit() -> ! {
 }
 
 fn print_outcome(json: bool, outcome: &TaskOutcome) -> Result<()> {
+    if json && let Some(step) = outcome_pending_step(outcome) {
+        let mut payload = serde_json::to_value(outcome)?;
+        payload["pending_step_id"] = step.into();
+        return print_json(&payload);
+    }
     print_value_or_text(json, outcome, || format_outcome_text(outcome))
+}
+
+fn pending_step_id(metadata: &TaskMetadata) -> Option<&str> {
+    metadata
+        .steps
+        .iter()
+        .find(|s| {
+            s.status == crate::artifacts::StepStatus::WaitingForUser && s.pending_question.is_some()
+        })
+        .map(|s| s.id.as_str())
+}
+
+fn outcome_pending_step(outcome: &TaskOutcome) -> Option<String> {
+    if outcome.status != crate::artifacts::TaskStatus::WaitingForUser {
+        return None;
+    }
+    let metadata = read_json::<TaskMetadata>(task_metadata_path(&outcome.task_dir)).ok()?;
+    pending_step_id(&metadata).map(str::to_owned)
 }
 
 fn print_label_metadata(json: bool, metadata: &TaskMetadata) -> Result<()> {
@@ -966,6 +993,9 @@ fn format_outcome_with_review(outcome: &TaskOutcome, include_dismissed: bool) ->
             "\nReview Extra Changes\n{review}\nforgra task answer {} {} --accept | --reject [feedback] | --dismiss",
             outcome.task_id, step
         );
+    }
+    if let Some(step) = outcome_pending_step(outcome) {
+        let _ = write!(text, "\npending step {step}");
     }
     for warning in task_outcome_warnings(outcome) {
         let _ = write!(text, "\nwarning: {warning}");

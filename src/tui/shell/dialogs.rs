@@ -5763,6 +5763,9 @@ fn approval_button_label(question: &UserQuestionDialog, button: ApprovalButton) 
         {
             "[ Approve ]"
         }
+        ApprovalButton::Continue if matches!(&question.presentation, UserQuestionPresentation::Failure { step } if step == "replan") => {
+            "[ Use original plan ]"
+        }
         ApprovalButton::Continue if question.finish_without_patch => "[ Finish without patch ]",
         ApprovalButton::Continue => APPROVAL_CONTINUE_LABEL,
         ApprovalButton::ViewDiffs => APPROVAL_VIEW_DIFFS_LABEL,
@@ -6094,11 +6097,12 @@ pub(in crate::tui) fn render_approval_dialog(
             state.as_deref(),
         );
 
-        let button_rows = if checklist.is_some() && feedback.is_none() {
-            wrapped_approval_buttons(question, content_width)
-        } else {
-            Vec::new()
-        };
+        let button_rows =
+            if (checklist.is_some() || question.step_id == "replan") && feedback.is_none() {
+                wrapped_approval_buttons(question, content_width)
+            } else {
+                Vec::new()
+            };
         let extra = button_rows.len().saturating_sub(1) as u16;
         let controls = approval_dialog_footer_height(feedback.is_some(), show_question) + extra;
         let limit = area
@@ -6911,7 +6915,12 @@ fn approval_dialog_body(
         Some(CheckpointBody::Plan {
             document: Some(plan),
             ..
-        }) => plan.body(body_width, palette, icon_mode),
+        }) => plan.approval_body(
+            state.is_some_and(|s| s.plan_reading.show_changes),
+            body_width,
+            palette,
+            icon_mode,
+        ),
         Some(CheckpointBody::Implementation(result)) => {
             implementation_checkpoint_body(result, body_width, palette, icon_mode)
         }
@@ -11267,6 +11276,19 @@ impl TuiApp {
         if question.plan().is_some() && self.plan_dialog_key(false, key) {
             return Ok(());
         }
+        if question.step_id == "replan"
+            && question.plan().is_some()
+            && self.plan_approval_feedback.is_none()
+            && (key.modifiers - KeyModifiers::SHIFT).is_empty()
+            && matches!(key.code, KeyCode::Char('v' | 'V'))
+        {
+            self.clear_dialog_body_selection();
+            let state = self.ensure_user_question_state(&question);
+            state.plan_reading.show_changes = !state.plan_reading.show_changes;
+            state.plan_reading.current = Default::default();
+            state.approval_body_scroll = 0;
+            return Ok(());
+        }
         if let Some(id) = question.explain_id()
             && !self.user_question_submission_pending_for(&question.key)
         {
@@ -11459,7 +11481,7 @@ impl TuiApp {
                         question.task_id,
                         &question.step_id,
                         &feedback_text,
-                        CheckpointSource::Dashboard(self.layout.displayed_conflict_review),
+                        CheckpointSource::Dashboard(self.layout.displayed_conflict_review, None),
                     )?;
                 }
                 self.plan_approval_feedback = None;
@@ -12221,7 +12243,14 @@ impl TuiApp {
                         &self.state_dir,
                         question.task_id,
                         &question.step_id,
-                        CheckpointSource::Dashboard(self.layout.displayed_conflict_review),
+                        CheckpointSource::Dashboard(
+                            self.layout.displayed_conflict_review,
+                            self.live_automation
+                                .borrow()
+                                .get("plan_implement_review")
+                                .and_then(|m| m.get("plan"))
+                                .copied(),
+                        ),
                         changes,
                     )
                 };

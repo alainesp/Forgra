@@ -590,8 +590,11 @@ async fn wait_for_codex_turn(runtime: &mut CodexTurnRuntime<'_>) -> Result<Codex
                     runtime.request.prompt.clone_from(runtime.original_prompt);
                     continue;
                 }
-                let native_plan = runtime.request.harness_role == Some(HarnessRole::WorkflowPlan)
-                    && runtime.request.output_format == StepArtifactFormat::Markdown;
+                let native_plan = matches!(
+                    runtime.request.harness_role,
+                    Some(HarnessRole::WorkflowPlan | HarnessRole::Replan)
+                ) && runtime.request.output_format
+                    == StepArtifactFormat::Markdown;
                 let text = runtime.final_message.finish(&turn, native_plan);
                 return Ok(CodexTurnOutcome::Completed(text));
             }

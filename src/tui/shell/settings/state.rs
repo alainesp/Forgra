@@ -16,6 +16,7 @@ fn cycle_value<T: Copy + Eq>(values: &[T], current: T, delta: isize) -> T {
 pub(in crate::tui) enum SettingsAction {
     MaxActiveTasks,
     DashboardTaskAge,
+    MinimumReplanDifficulty,
     MinimumRefactorDifficulty,
     MinimumReviewImpact,
     ReviewEffort,

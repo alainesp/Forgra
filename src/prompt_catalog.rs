@@ -675,6 +675,7 @@ impl PromptCatalog {
             .ok_or_else(|| anyhow!("prompt catalog entry '{id}' has no effective template"))?;
         let mut limits = definition.value_limits();
         if definition_id == crate::artifacts::NUMERIC_PROMPT
+            || id == "workflow.plan_implement_review.replan"
             || id == "workflow.plan_implement_review.refactor"
         {
             limits.insert("plan".to_owned(), usize::MAX);
@@ -684,6 +685,7 @@ impl PromptCatalog {
             // its contract and diagnostics through every envelope on the way to the harness.
             limits.insert("prompt".to_owned(), usize::MAX);
             let rework_values: &[&str] = match id {
+                "callsite.task.plan_revision" => &["previous_plan", "plan_revision_feedback"],
                 "callsite.task.tests_rework" => &["tests_rework_feedback", "tests_result"],
                 "callsite.task.review_rework" => {
                     &["review_rework_feedback", "review_result", "review_history"]
@@ -1762,6 +1764,31 @@ Return exactly one JSON object with no Markdown fences or surrounding prose: {"s
         &["plan"],
     );
     add(
+        "workflow.plan_implement_review.replan",
+        "Replan",
+        "Workflows",
+        r#"## Objective
+Independently verify the original implementation plan against this repository. Work in priority order.
+1. Check files, symbols, interfaces, data flows and ownership. Correct stale assumptions and missing integrations.
+2. Trace callers and dependencies for contradictions, missing requirements and incorrect sequencing.
+3. Cover relevant boundaries, invalid input, partial failures, concurrency, compatibility, persistence and recovery.
+4. Locate existing test facilities. Specify deterministic regression cases with concrete preconditions, expected behavior and assertions for failures and preserved behavior.
+5. Simplify using established abstractions and minimal changes. Remove redundant work and unsupported assumptions.
+
+## Authoritative Context
+Preserve scope and recorded user decisions. Make substantial technical corrections when repository evidence warrants them. Avoid speculative features, unrelated refactoring, unnecessary dependencies and stylistic rewrites.
+Never implement changes, edit files, run scheduled validation or claim unperformed verification. Do not restart the interview. Ask one targeted question only for a genuinely blocking decision unresolved by evidence, even in Auto mode.
+
+## Evidence/Data Context
+Original plan
+{{plan}}
+
+## Output Contract
+Return only the complete self-contained Markdown implementation plan without critiques, change logs or commentary. Return the original unchanged if no improvement is justified."#,
+        PromptRiskLevel::Elevated,
+        &["plan"],
+    );
+    add(
         "workflow.plan_implement_review.refactor",
         "Refactor",
         "Workflows",
@@ -2273,6 +2300,7 @@ fn make_definition(
                     || (matches!(
                         id,
                         "workflow.plan_implement_review.difficulty_numeric"
+                            | "workflow.plan_implement_review.replan"
                             | "workflow.plan_implement_review.refactor"
                     ) && *name == "plan")
             })
@@ -4267,6 +4295,29 @@ Return exactly one JSON object with no Markdown fences or surrounding prose: {"s
                 .render_preview(review_id, "patch={{patch}}")
                 .is_err()
         );
+    }
+
+    #[test]
+    fn replan_prompt_requires_full_plan_and_excludes_private_context() {
+        let temp = tempdir().unwrap();
+        let root = Utf8PathBuf::from_path_buf(temp.path().to_path_buf()).unwrap();
+        let mut catalog = PromptCatalog::load_from_owner(&root).unwrap();
+        let id = "workflow.plan_implement_review.replan";
+        assert!(
+            catalog
+                .save_override(id, "Missing plan".into(), Vec::new())
+                .is_err()
+        );
+        let snapshot = catalog.snapshot_for_workflow("plan_implement_review");
+        assert!(snapshot.templates.contains_key(id));
+        let plan = "Long plan. ".repeat(10000);
+        let values = PromptValues::new()
+            .with("plan", plan.clone())
+            .with("user_prompt", "private")
+            .with("test_commands", "scheduled command");
+        let rendered = catalog.render(id, Some(&snapshot), &values).unwrap();
+        assert!(rendered.contains(&plan));
+        assert!(!rendered.contains("private") && !rendered.contains("scheduled command"));
     }
 
     #[test]

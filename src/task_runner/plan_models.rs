@@ -250,6 +250,7 @@ impl Choices {
 pub(crate) struct Submission<'a> {
     pub sequence: u32,
     pub markdown: &'a str,
+    pub revision: Option<(u32, &'a str)>,
     pub refactor: Option<bool>,
     pub changes: &'a [Change],
 }
@@ -263,6 +264,16 @@ impl Submission<'_> {
         graph: &WorkflowGraph,
     ) -> Result<()> {
         let plan = meta.latest_step_execution("plan").context("Missing Plan")?;
+        if let Some((sequence, original)) = self.revision {
+            anyhow::ensure!(
+                meta.effective_artifact_id("plan") == "replan"
+                    && meta
+                        .latest_step_execution("replan")
+                        .is_some_and(|e| e.sequence == sequence && e.sequence > plan.sequence)
+                    && store.read_markdown_artifact("plan")? == original,
+                "Replan changed. Reopen the approval."
+            );
+        }
         anyhow::ensure!(
             plan.sequence == self.sequence
                 && (plan.difficulty.is_some()
@@ -273,7 +284,8 @@ impl Submission<'_> {
                 && meta
                     .step("plan")
                     .is_some_and(|s| s.attempts == plan.attempt)
-                && store.read_markdown_artifact("plan")? == self.markdown,
+                && store.read_markdown_artifact(meta.effective_artifact_id("plan"))?
+                    == self.markdown,
             "Plan changed. Reopen the approval."
         );
         let root = review_effort::config_root(meta)?;

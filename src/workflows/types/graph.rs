@@ -51,10 +51,10 @@ impl<'de> Deserialize<'de> for WorkflowGraph {
 }
 
 impl WorkflowGraph {
-    pub(crate) fn omit_refactor(&mut self) {
-        self.steps.retain(|s| s.id != "refactor");
+    pub(crate) fn omit_optional(&mut self, optional: &str) {
+        self.steps.retain(|s| s.id != optional);
         for s in &mut self.steps {
-            s.run_after.retain(|id| id != "refactor");
+            s.run_after.retain(|id| id != optional);
         }
     }
     pub(crate) fn bind_implementation(&mut self, active: &str) {

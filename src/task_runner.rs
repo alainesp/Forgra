@@ -858,7 +858,7 @@ fn resolved_role_profile(
 }
 
 fn resolved_step_skill(step: &Step, run_options: &TaskOptions) -> Option<String> {
-    if run_options.uses_explain() {
+    if run_options.uses_explain() || step.harness_role == Some(HarnessRole::Replan) {
         return None;
     }
     let mut skill = step.skill.clone();
@@ -1050,6 +1050,7 @@ impl GraphExecutionSettings {
     ) -> Result<TaskOptions> {
         options.max_auto_reworks = self.harness_config.review.max_auto_reworks;
         options.review_minimum = self.harness_config.review.minimum_impact;
+        options.replan_minimum = self.harness_config.replan.minimum_difficulty;
         options.refactor_minimum = self.harness_config.refactor.minimum_difficulty;
         options.review_rework_effort = self.harness_config.review.rework_effort.unwrap_or_default();
         // Preserve the request before provider-specific gates downgrade the default profile.
@@ -1185,6 +1186,7 @@ fn validate_image_profiles(
                     crate::task_options::disabled_builtin_review(metadata, &step.id)
                 }));
         if disabled_review
+            || step.id == "replan"
             || (step.harness_role == Some(HarnessRole::Refactor)
                 && task.is_none_or(|m| m.step("refactor").is_none()))
         {
@@ -2508,12 +2510,7 @@ impl TaskRunner {
         capture_prompt_snapshot(&mut metadata, &graph)?;
         let options = settings.snapshot_options(options, &mut metadata, &graph)?;
         validate_task_dependencies(&repo_root, &target, metadata.id, &metadata.depends_on)?;
-        metadata.steps = graph
-            .steps()
-            .iter()
-            .filter(|s| s.harness_role != Some(HarnessRole::Refactor))
-            .map(StepTaskMetadata::pending)
-            .collect();
+        metadata.steps = initial_steps(&graph);
         metadata.graph = Some(graph.clone());
         reconcile_pinned_skill_sources(
             Some(&target),
@@ -2597,12 +2594,7 @@ impl TaskRunner {
         capture_prompt_snapshot(&mut metadata, &graph)?;
         let options = settings.snapshot_options(options, &mut metadata, &graph)?;
         validate_task_dependencies(&repo.root, &target, metadata.id, &metadata.depends_on)?;
-        metadata.steps = graph
-            .steps()
-            .iter()
-            .filter(|s| s.harness_role != Some(HarnessRole::Refactor))
-            .map(StepTaskMetadata::pending)
-            .collect();
+        metadata.steps = initial_steps(&graph);
         metadata.graph = Some(graph.clone());
         reconcile_pinned_skill_sources(
             Some(&target),
@@ -2803,12 +2795,7 @@ impl TaskRunner {
         capture_prompt_snapshot(&mut metadata, &graph)?;
         let options = settings.snapshot_options(options, &mut metadata, &graph)?;
         validate_task_dependencies(&storage_base, &target, metadata.id, &metadata.depends_on)?;
-        metadata.steps = graph
-            .steps()
-            .iter()
-            .filter(|s| s.harness_role != Some(HarnessRole::Refactor))
-            .map(StepTaskMetadata::pending)
-            .collect();
+        metadata.steps = initial_steps(&graph);
         metadata.graph = Some(graph.clone());
         reconcile_pinned_skill_sources(
             Some(&target),
@@ -2947,12 +2934,7 @@ impl TaskRunner {
             metadata.id,
             &metadata.depends_on,
         )?;
-        metadata.steps = graph
-            .steps()
-            .iter()
-            .filter(|s| s.harness_role != Some(HarnessRole::Refactor))
-            .map(StepTaskMetadata::pending)
-            .collect();
+        metadata.steps = initial_steps(&graph);
         metadata.step_executions.clear();
         metadata.graph = Some(graph.clone());
         let metadata_target = metadata.target.clone();
@@ -3330,6 +3312,12 @@ impl TaskRunner {
         let _execution_lock = execution_store.acquire_execution_lock()?;
         let saved = execution_store.read_metadata()?;
         let saved_action = saved.action_id(step_id)?;
+        if matches!(saved_action.as_str(), "plan" | "replan") && saved.has_replan() {
+            anyhow::ensure!(
+                saved.latest_step_execution("implement").is_none(),
+                "Cannot retry planning after Implement started"
+            );
+        }
         require_saved_step(&saved, &saved_action)?;
         anyhow::ensure!(
             saved_action != "refactor" || saved.latest_step_execution("tests").is_none(),
@@ -3399,14 +3387,9 @@ impl TaskRunner {
                     let reset = metadata.no_change().is_some();
                     metadata.step_mut(step_id)?.reset_for_retry();
                     if metadata.workflow_id == "plan_implement_review" {
-                        if step_id == "plan" && metadata.latest_step_execution("refactor").is_none()
-                        {
-                            // Eligibility and the approval override belong to the replaced Plan.
-                            metadata
-                                .steps
-                                .retain(|s| s.id != "refactor" || s.status != StepStatus::Pending);
-                            run_options.refactor_override = None;
-                            metadata.runtime_options = Some(run_options.clone());
+                        if step_id == "plan" {
+                            invalidate_plan_decisions(&mut metadata);
+                            run_options = restore_task_options(&metadata);
                         }
                         let implement = step_id == metadata.active_implementation();
                         if implement {
@@ -3427,7 +3410,7 @@ impl TaskRunner {
                 outcome => bail!("unexpected explicit test-rework outcome: {outcome:?}"),
             }
         };
-        if reconcile_pinned_skill_sources(
+        let pins_changed = reconcile_pinned_skill_sources(
             None,
             &graph,
             &run_options,
@@ -3435,7 +3418,10 @@ impl TaskRunner {
             &settings.model_catalog,
             &mut metadata,
             Some(&effective_retry_step),
-        )? {
+        )?;
+        if matches!(step_id, "plan" | "replan") && metadata.has_replan() {
+            store.publish_checkpoint_approval(&mut metadata, step_id)?;
+        } else if pins_changed {
             store.write_runtime_metadata_preserving_user_fields(&mut metadata)?;
         }
 
@@ -3768,7 +3754,8 @@ impl TaskRunner {
                             }
                             let message = format!("{error:#}");
                             if control.cancellation_token.is_cancelled()
-                                || error.is::<crate::harness_adapters::AmbiguousAcpPlan>()
+                                || (step.id != "replan"
+                                    && error.is::<crate::harness_adapters::AmbiguousAcpPlan>())
                                 || error.is::<crate::harness_adapters::LiveAcpPermissionRequired>()
                                 || error.is::<crate::harness_adapters::approval::ApprovalStop>()
                                 || is_user_abort_error(&message)
@@ -3794,8 +3781,9 @@ impl TaskRunner {
                 match disposition {
                     StepDisposition::Continue => {
                         restore_after_strict_read_only = restore_after_this_step;
-                        if step.id == "plan"
-                            && materialize_refactor(&store, &mut metadata, &options)?
+                        if matches!(step.id.as_str(), "plan" | "replan")
+                            && (materialize_refactor(&store, &mut metadata, &options)?
+                                || metadata.step("replan").is_some())
                         {
                             graph = metadata.runtime_graph().context("missing graph")?;
                             order = graph.topological_order();
@@ -4019,6 +4007,9 @@ impl TaskRunner {
             &options.model_catalog,
         );
         let (harness, mut harness_options) = (profile.harness, profile.harness_options());
+        if step.harness_role == Some(HarnessRole::Replan) {
+            harness_options.force_codex_read_only_without_full_access();
+        }
         if harness.real_kind() == HarnessKind::OpenCode
             && role == Some(HarnessRole::WorkflowAsk)
             && harness_options.full_access_requested()
@@ -4026,6 +4017,30 @@ impl TaskRunner {
         {
             crate::opencode_trust::ask::require(&repo.root, false)
                 .context(crate::harness_adapters::approval::ApprovalStop)?;
+        }
+        // A crash can leave the validated Markdown on disk before the checkpoint
+        // transaction. Resume the decision without submitting another request.
+        if step.harness_role == Some(HarnessRole::Replan)
+            && metadata
+                .step(&step.id)
+                .is_some_and(|s| s.status == StepStatus::Running)
+        {
+            let path = store
+                .latest_execution(&step.id)?
+                .output_path(step.artifact_format);
+            if path.try_exists()? {
+                let artifact = path.strip_prefix(store.root())?.as_str().replace('\\', "/");
+                let markdown = store.read_markdown_artifact(&step.id)?;
+                let decision = control.decision(&metadata.workflow_id, step, &options.run_options);
+                return finish_replan(
+                    store,
+                    metadata,
+                    step,
+                    artifact,
+                    markdown,
+                    decision.automation,
+                );
+            }
         }
         let plan_step = difficulty::plan_step(metadata, step);
         if plan_step
@@ -4113,7 +4128,11 @@ impl TaskRunner {
             },
         };
         let skill = resolved_step_skill(step, &options.run_options);
-        let image_attachments = workflow_image_attachments_for_request(store, metadata)?;
+        let image_attachments = if step.id == "replan" {
+            Vec::new()
+        } else {
+            workflow_image_attachments_for_request(store, metadata)?
+        };
         if !image_attachments.is_empty() {
             options
                 .model_catalog
@@ -4141,7 +4160,10 @@ impl TaskRunner {
         let mut effort_recovery = None;
         let mut step_started = false;
         let acp_plan = harness.is_acp()
-            && step.harness_role == Some(HarnessRole::WorkflowPlan)
+            && matches!(
+                step.harness_role,
+                Some(HarnessRole::WorkflowPlan | HarnessRole::Replan)
+            )
             && step.artifact_format == StepArtifactFormat::Markdown;
 
         loop {
@@ -4523,7 +4545,7 @@ impl TaskRunner {
                         .filter(|_| review_effort::rejected(&error));
                     if recovery.is_some()
                         || error.is::<crate::acp::Stalled>()
-                        || error.is::<crate::harness_adapters::AmbiguousAcpPlan>()
+                        || (step.id != "replan" && error.is::<crate::harness_adapters::AmbiguousAcpPlan>())
                         || error.is::<crate::harness_adapters::LiveAcpPermissionRequired>()
                         || error.is::<crate::harness_adapters::approval::ApprovalStop>()
                         // A failed native invocation may already have submitted work.
@@ -4697,6 +4719,21 @@ impl TaskRunner {
                             selection,
                         )
                         .await;
+                }
+                Ok((HarnessOutput::Markdown(markdown), _))
+                    if step.harness_role == Some(HarnessRole::Replan) =>
+                {
+                    let artifact = store.stage_markdown_artifact(&step.id, &markdown)?;
+                    let decision =
+                        control.decision(&metadata.workflow_id, step, &options.run_options);
+                    return finish_replan(
+                        store,
+                        metadata,
+                        step,
+                        artifact,
+                        markdown,
+                        decision.automation,
+                    );
                 }
                 Ok((output, no_change)) => {
                     let mut decision =
@@ -7181,7 +7218,7 @@ impl TaskControl {
                 .and_then(|rx| {
                     rx.borrow()
                         .get(workflow)?
-                        .get(crate::artifacts::configuration_id(&step.id))
+                        .get(crate::artifacts::configuration_id(step.automation_owner()))
                         .copied()
                 })
                 .unwrap_or_else(|| run_options.resolved_step_automation(step)),
@@ -7523,7 +7560,9 @@ fn queue_failure_checkpoint(
     step: &Step,
     error: &str,
 ) -> Result<StepDisposition> {
-    let question = if step.harness_role == Some(HarnessRole::Refactor) {
+    let question = if step.id == "replan" {
+        "Replan failed. Retry, Use original plan, or Stop.".to_owned()
+    } else if step.harness_role == Some(HarnessRole::Refactor) {
         "Refactor failed. Continue restores the accepted implementation. Retry or Stop to keep the current edits.".to_owned()
     } else {
         format!(
@@ -7546,16 +7585,7 @@ fn queue_failure_checkpoint(
         output_schema: step.output_schema.clone(),
         restored_indices: Vec::new(),
     };
-    let question_path = store.write_question(&step.id, &queued)?;
-    metadata.update_step(&step.id, |step_meta| {
-        step_meta.status = StepStatus::WaitingForUser;
-        step_meta.error = Some(error.to_owned());
-        step_meta.pending_question = Some(question_path);
-        if step_meta.started_at.is_some() {
-            step_meta.completed_at = Some(OffsetDateTime::now_utc());
-        }
-    })?;
-    store.set_task_status(metadata, TaskStatus::WaitingForUser)?;
+    store.publish_question_with_error(metadata, &step.id, &queued, Some(error))?;
     Ok(StepDisposition::WaitingForUser)
 }
 
@@ -9268,6 +9298,77 @@ fn dependency_stopped_without_step_progress(metadata: &TaskMetadata) -> bool {
             .all(|step| matches!(step.status, StepStatus::Pending | StepStatus::Skipped))
 }
 
+// Both an explicit retry and feedback after fallback replace the original Plan.
+// Keep the execution history, including attempts of an earlier, now ineligible Replan.
+fn invalidate_plan_decisions(metadata: &mut TaskMetadata) {
+    if metadata.workflow_id != "plan_implement_review"
+        || metadata.latest_step_execution("refactor").is_some()
+    {
+        return;
+    }
+    metadata.steps.retain(|step| {
+        step.id != "replan" && (step.id != "refactor" || step.status != StepStatus::Pending)
+    });
+    if let Some(plan) = metadata.steps.iter_mut().find(|s| s.id == "plan") {
+        plan.retry_state.planning_revision = None;
+    }
+    if let Some(options) = &mut metadata.runtime_options {
+        options.refactor_override = None;
+    }
+}
+
+fn validate_replan_execution(metadata: &TaskMetadata) -> Result<()> {
+    let original = metadata
+        .latest_step_execution("plan")
+        .context("Missing Plan")?;
+    let revised = metadata
+        .latest_step_execution("replan")
+        .context("Missing Replan")?;
+    let current = metadata.step("replan").context("Missing Replan step")?;
+    anyhow::ensure!(
+        current.retry_state.original_plan == Some(original.sequence)
+            && current.attempts == revised.attempt
+            && revised.sequence > original.sequence
+            && metadata.step("plan").is_some_and(
+                |s| s.status == StepStatus::Completed && s.attempts == original.attempt
+            ),
+        "Planning execution changed. Reopen the approval."
+    );
+    Ok(())
+}
+
+fn finish_replan(
+    store: &ArtifactStore,
+    metadata: &mut TaskMetadata,
+    step: &Step,
+    artifact: String,
+    markdown: String,
+    automation: StepAutomationMode,
+) -> Result<StepDisposition> {
+    validate_replan_execution(metadata)?;
+    metadata.step_mut(&step.id)?.mark_completed(artifact);
+    update_completed_step_task_title(metadata, step, &HarnessOutput::Markdown(markdown));
+    if automation == StepAutomationMode::Manual {
+        return queue_checkpoint(store, metadata, step, "", checkpoint_presentation(step));
+    }
+    store.write_runtime_metadata_preserving_user_fields(metadata)?;
+    Ok(StepDisposition::Continue)
+}
+
+fn initial_steps(graph: &WorkflowGraph) -> Vec<StepTaskMetadata> {
+    graph
+        .steps()
+        .iter()
+        .filter(|step| {
+            !matches!(
+                step.harness_role,
+                Some(HarnessRole::Refactor | HarnessRole::Replan)
+            )
+        })
+        .map(StepTaskMetadata::pending)
+        .collect()
+}
+
 fn materialize_refactor(
     store: &ArtifactStore,
     meta: &mut TaskMetadata,
@@ -9291,6 +9392,9 @@ fn materialize_refactor(
 
 fn resolve_refactor(meta: &mut TaskMetadata) -> Result<bool> {
     if meta.workflow_id != "plan_implement_review"
+        || meta
+            .step("replan")
+            .is_some_and(|s| !matches!(s.status, StepStatus::Completed | StepStatus::Skipped))
         || meta.step("refactor").is_some()
         || meta.latest_step_execution("tests").is_some()
         || meta
@@ -11125,6 +11229,12 @@ pub(crate) fn answer_user_step_if_current(
         );
     }
     let mut queued = read_queued_user_question(&store, step_id)?;
+    if matches!(step_id, "plan" | "replan") && metadata.has_replan() {
+        anyhow::ensure!(
+            matches!(queued.presentation, UserQuestionPresentation::Question),
+            "Use a checkpoint decision to answer this planning step"
+        );
+    }
     anyhow::ensure!(
         !conflict_scope::pending(&metadata, step_id)
             && !matches!(
@@ -11287,12 +11397,12 @@ pub(crate) struct DisplayedConflictReview {
 
 pub(crate) enum CheckpointSource {
     Command,
-    Dashboard(Option<DisplayedConflictReview>),
+    Dashboard(Option<DisplayedConflictReview>, Option<StepAutomationMode>),
 }
 
 impl CheckpointSource {
     fn validate(&self, metadata: &TaskMetadata, step: &str, accepting: bool) -> Result<()> {
-        if let Self::Dashboard(displayed) = self {
+        if let Self::Dashboard(displayed, _) = self {
             let current = metadata
                 .step(step)
                 .and_then(|s| s.retry_state.conflict_review);
@@ -11352,9 +11462,18 @@ pub(crate) fn accept_with_models(
     let action = metadata.action_id(step_id)?;
     let step_id = action.as_str();
     source.validate(&metadata, step_id, true)?;
+    if step_id == "replan" && matches!(approval, WaitingCheckpointStep::Plan { .. }) {
+        validate_replan_execution(&metadata)?;
+        anyhow::ensure!(
+            matches!(source, CheckpointSource::Command)
+                || changes.as_ref().is_some_and(|c| c.revision.is_some()),
+            "Planning execution changed. Reopen the approval."
+        );
+    }
     if let Some(changes) = changes {
         anyhow::ensure!(
-            matches!(approval, WaitingCheckpointStep::Plan { .. }) && step_id == "plan",
+            matches!(approval, WaitingCheckpointStep::Plan { .. })
+                && matches!(step_id, "plan" | "replan"),
             "Expected Plan approval"
         );
         // The validated Markdown already belongs to this execution. Do not
@@ -11380,6 +11499,24 @@ pub(crate) fn accept_with_models(
         finish_no_change(&mut metadata, step_id)?;
     }
     match approval {
+        WaitingCheckpointStep::Plan { step } if step.id == "replan" => {
+            // CLI approval has no displayed copy to compare. Require both durable
+            // inputs and keep the validated revision immutable.
+            store.read_markdown_artifact("plan")?;
+            let markdown = store.read_markdown_artifact(step_id)?;
+            let current = metadata.step_mut(step_id)?;
+            current.mark_completed(
+                current
+                    .artifact
+                    .clone()
+                    .context("Missing Replan artifact")?,
+            );
+            update_completed_step_task_title(
+                &mut metadata,
+                &step,
+                &HarnessOutput::Markdown(markdown),
+            );
+        }
         WaitingCheckpointStep::Plan { step }
         | WaitingCheckpointStep::Tests { step, .. }
         | WaitingCheckpointStep::Generic { step } => {
@@ -11400,6 +11537,30 @@ pub(crate) fn accept_with_models(
                 refactor::restore(base, &store, &mut metadata)?;
             }
             metadata.update_step(&step.id, StepTaskMetadata::mark_skipped)?;
+            if step.id == "replan" {
+                store.read_markdown_artifact("plan")?;
+                let plan = graph.step("plan").context("Missing Plan")?;
+                let options = restore_task_options(&metadata);
+                let mode = match source {
+                    CheckpointSource::Dashboard(_, Some(live))
+                        if options.automation()
+                            == crate::workflows::types::TaskAutomationMode::Default =>
+                    {
+                        live
+                    }
+                    _ => options.resolved_step_automation(plan),
+                };
+                if mode == StepAutomationMode::Manual {
+                    queue_checkpoint(
+                        &store,
+                        &mut metadata,
+                        plan,
+                        "",
+                        checkpoint_presentation(plan),
+                    )?;
+                    return Ok(TaskOutcome::from_store(&store, &metadata));
+                }
+            }
         }
         WaitingCheckpointStep::ConflictScopeApproval { step } => {
             conflict_scope::decide(&store, &mut metadata, &step, None)?;
@@ -11411,7 +11572,7 @@ pub(crate) fn accept_with_models(
         WaitingCheckpointStep::GitConflictRecovery { .. } => {}
     }
     // A no-change approval clears the question and skips descendants in one durable write.
-    if step_id == "plan" && resolve_refactor(&mut metadata)? {
+    if matches!(step_id, "plan" | "replan") && resolve_refactor(&mut metadata)? {
         let settings =
             load_graph_execution_settings(&review_effort::config_root(&metadata)?, base)?;
         reconcile_pinned_skill_sources(
@@ -11424,7 +11585,7 @@ pub(crate) fn accept_with_models(
             None,
         )?;
     }
-    if no_change || step_id == "plan" || step_id == "refactor" {
+    if no_change || matches!(step_id, "plan" | "replan") || step_id == "refactor" {
         store.publish_checkpoint_approval(&mut metadata, step_id)?;
     } else {
         store.remove_question(step_id)?;
@@ -11660,13 +11821,24 @@ pub(crate) fn reject_checkpoint(
     source.validate(&metadata, step_id, false)?;
     match approval {
         WaitingCheckpointStep::Plan { step } => {
-            if !feedback.is_empty() {
-                store.append_plan_revision(&step.id, step_id, feedback)?;
+            if step.id == "plan" {
+                invalidate_plan_decisions(&mut metadata);
             }
+            let revision = if !feedback.is_empty() || step.id == "replan" {
+                Some(
+                    store
+                        .append_plan_revision(&step.id, step_id, feedback)?
+                        .index,
+                )
+            } else {
+                None
+            };
             metadata.update_step(&step.id, |step_meta| {
                 step_meta.reset_for_retry();
+                step_meta.retry_state.planning_revision = revision;
             })?;
-            store.remove_question(&step.id)?;
+            store.publish_checkpoint_approval(&mut metadata, step_id)?;
+            return Ok(TaskOutcome::from_store(&store, &metadata));
         }
         WaitingCheckpointStep::Review {
             step,
@@ -11731,7 +11903,8 @@ pub(crate) fn reject_checkpoint(
             metadata.update_step(&step.id, |step_meta| {
                 step_meta.reset_for_retry();
             })?;
-            store.remove_question(&step.id)?;
+            store.publish_checkpoint_approval(&mut metadata, step_id)?;
+            return Ok(TaskOutcome::from_store(&store, &metadata));
         }
         WaitingCheckpointStep::Generic { step } => {
             if step.id == "refactor" && metadata.pending_no_change_approval("refactor").is_some() {
@@ -11775,7 +11948,7 @@ pub(crate) fn dismiss_checkpoint_for_dashboard(
         base,
         task_id,
         step_id,
-        CheckpointSource::Dashboard(displayed),
+        CheckpointSource::Dashboard(displayed, None),
     )?;
     // The dashboard reconciliation worker performs the potentially long capture.
     metadata.worktree_recovery_error = None;
@@ -11980,6 +12153,11 @@ fn load_waiting_approval_step(
         ));
     }
     match step.checkpoint_kind() {
+        Some(StepCheckpointKind::WorkflowPlan)
+            if matches!(presentation, UserQuestionPresentation::Question) =>
+        {
+            bail!("step '{step_id}' requires an answer to the planning question")
+        }
         Some(StepCheckpointKind::WorkflowPlan) => Ok((
             store,
             metadata,
@@ -12734,7 +12912,7 @@ fn render_lifecycle_prompt(
     let latest_review_at = latest_review.map(|rework| rework.requested_at);
     let rework_at = latest_test.max(latest_review_at);
     let mut prompt = catalog_step_prompt(step, graph, store, rework_at.is_none())?;
-    if let Some(revision) = store.latest_plan_revision(&step.id)? {
+    if let Some(revision) = store.active_plan_revision(&task_metadata, &step.id)? {
         prompt = catalog.render(
             "callsite.task.plan_revision",
             snapshot,
@@ -12861,7 +13039,7 @@ fn prompt_with_user_answers(
     after: usize,
 ) -> Result<(String, usize)> {
     let user_answers = store
-        .step_user_answers(&step.id)?
+        .replayable_step_answers(&step.id)?
         .into_iter()
         .filter(|answer| answer.index > after && answer.kind.replays_to_prompt())
         .collect::<Vec<_>>();
@@ -12987,6 +13165,13 @@ fn catalog_step_prompt(
     if catalog.definition(id).is_none() {
         bail!("unregistered production prompt catalog id '{id}'");
     }
+    if step.harness_role == Some(HarnessRole::Replan) {
+        return catalog.render(
+            id,
+            metadata.prompt_snapshot.as_deref(),
+            &PromptValues::new().with("plan", store.read_markdown_artifact("plan")?),
+        );
+    }
     let mut values = PromptValues::new()
         .with("user_prompt", saved_user_prompt(&metadata))
         .with("target", metadata.target.to_string())
@@ -13110,7 +13295,9 @@ fn render_required_artifact(
             let value = store.read_artifact(&step.id)?;
             Ok(serde_json::to_string_pretty(&value)?)
         }
-        StepArtifactFormat::Markdown => store.read_markdown_artifact(&step.id),
+        StepArtifactFormat::Markdown => {
+            store.read_markdown_artifact(metadata.effective_artifact_id(&step.id))
+        }
     }
 }
 

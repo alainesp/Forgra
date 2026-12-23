@@ -4,6 +4,7 @@ use crate::path_containment::ContainmentRoots;
 const CANONICAL_VISIBLE_FILES: &[&str] = &[
     "prompt.md",
     "transcript.md",
+    "replan.md",
     "plan.md",
     "output.md",
     "output.json",
@@ -501,7 +502,7 @@ fn step_id_is_running_or_waiting(run: &RecentTask, step_id: &str) -> bool {
 }
 
 pub(in crate::tui::tasks) fn is_primary_output_label(label: &str) -> bool {
-    matches!(label, "output.md" | "output.json" | "plan.md")
+    matches!(label, "output.md" | "output.json" | "plan.md" | "replan.md")
 }
 
 pub(in crate::tui::tasks) fn execution_folder_key(sequence: u32) -> String {

@@ -51,7 +51,9 @@ pub(crate) fn task_conflict_context(
     task_patch: Option<&str>,
 ) -> ConflictTaskContext {
     let approved_plan_excerpt = graph
-        .and_then(plan_context_step)
+        .and_then(|g| {
+            plan_context_step(g).and_then(|s| g.step(metadata.effective_artifact_id(&s.id)))
+        })
         .and_then(|step| render_step_artifact(store, step).ok())
         .map(|text| truncate_for_prompt(&text, PLAN_CONTEXT_LIMIT, "plan truncated"));
 

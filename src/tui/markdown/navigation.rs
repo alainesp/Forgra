@@ -476,6 +476,7 @@ impl TuiApp {
                         && matches!(
                             (crate::artifacts::configuration_id(&record.step_id), *file),
                             ("plan", "plan.md" | "transcript.md")
+                                | ("replan", "replan.md" | "transcript.md")
                                 | ("implement", "transcript.md")
                                 | ("review" | "tests", "output.json")
                         )

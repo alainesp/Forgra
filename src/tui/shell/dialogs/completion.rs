@@ -22,6 +22,7 @@ pub(super) fn result_title(step_id: &str) -> String {
     match step_id {
         "ask" => "Ask",
         "plan" => "Plan",
+        "replan" => "Replan",
         "implement" => "Implement",
         "review" => "Review",
         "git" => GIT_COMMIT_MESSAGE_TITLE,
@@ -213,7 +214,11 @@ impl CompletionResult {
             .graph
             .as_ref()
             .and_then(|graph| graph.step(crate::artifacts::configuration_id(id)));
-        let markdown_name = if id == "plan" { "plan.md" } else { "output.md" };
+        let markdown_name = match id {
+            "plan" => "plan.md",
+            "replan" => "replan.md",
+            _ => "output.md",
+        };
         let markdown = step.map_or_else(
             || {
                 matches!(id, "ask" | "plan")

@@ -26,7 +26,7 @@ const CODEX_WORKFLOW_DEEP_REASONING_EFFORT: &str = "xhigh";
 pub const DEFAULT_OPENCODE_MODEL: &str = "opencode-go/deepseek-v4.1-flash";
 pub const DEFAULT_QUEUE_TEST_TIMEOUT_SECONDS: u64 = 60 * 30;
 
-pub const HARNESS_ROLE_INFOS: [HarnessRoleInfo; 14] = [
+pub const HARNESS_ROLE_INFOS: [HarnessRoleInfo; 15] = [
     HarnessRoleInfo {
         role: HarnessRole::Git,
         id: "git",
@@ -50,6 +50,11 @@ pub const HARNESS_ROLE_INFOS: [HarnessRoleInfo; 14] = [
     HarnessRoleInfo {
         role: HarnessRole::WorkflowPlan,
         id: "plan",
+        default_harness: DEFAULT_ROLE_HARNESS,
+    },
+    HarnessRoleInfo {
+        role: HarnessRole::Replan,
+        id: "replan",
         default_harness: DEFAULT_ROLE_HARNESS,
     },
     HarnessRoleInfo {
@@ -111,6 +116,7 @@ pub struct ForgraConfig {
     pub automation: AutomationConfig,
     pub project_environment: ProjectEnvironmentConfig,
     pub worktrees: WorktreeConfig,
+    pub replan: RefactorConfig,
     pub refactor: RefactorConfig,
     pub review: ReviewConfig,
 }
@@ -336,6 +342,8 @@ struct RawForgraConfig {
     #[serde(default)]
     worktrees: WorktreeConfig,
     #[serde(default)]
+    replan: RefactorConfig,
+    #[serde(default)]
     refactor: RefactorConfig,
     #[serde(default)]
     review: ReviewConfig,
@@ -459,6 +467,7 @@ pub fn parse_forgra_config(text: &str) -> Result<ForgraConfig> {
         project_environment: raw.project_environment,
         worktrees: raw.worktrees,
         review: raw.review,
+        replan: raw.replan,
         refactor: raw.refactor,
     })
 }
@@ -714,6 +723,12 @@ pub struct RefactorConfig {
     pub minimum_difficulty: RefactorMinimum,
 }
 
+pub(crate) fn update_replan_minimum(base: &Utf8Path, minimum: RefactorMinimum) -> Result<()> {
+    let path = config_path(base);
+    let (mut root, _) = read_mutable_config_root(&path)?;
+    root["replan"]["minimum_difficulty"] = serde_json::json!(minimum);
+    write_config_root(&path, &root)
+}
 pub(crate) fn update_refactor_minimum(base: &Utf8Path, minimum: RefactorMinimum) -> Result<()> {
     let path = config_path(base);
     let (mut root, _) = read_mutable_config_root(&path)?;
@@ -915,7 +930,8 @@ fn opencode_manual_effort(role: HarnessRole) -> Option<&'static str> {
         HarnessRole::ConflictResolution
         | HarnessRole::WorkflowAsk
         | HarnessRole::Explain
-        | HarnessRole::WorkflowPlan => Some("max"),
+        | HarnessRole::WorkflowPlan
+        | HarnessRole::Replan => Some("max"),
         HarnessRole::Refactor
         | HarnessRole::ImplementXHigh
         | HarnessRole::ReviewXHigh
@@ -952,9 +968,10 @@ pub(crate) fn onboarding_selection(
     // Columns are Codex, Antigravity and OpenCode Go.
     let choices = match (preset, role) {
         (Quality, Git) => [(SOL, "medium"), (HELIUM, "Medium"), (FLASH, "low")],
-        (Quality, ConflictResolution | WorkflowPlan | Refactor | ImplementXHigh | ReviewXHigh) => {
-            [(ASTRA, "xhigh"), (NEON, "XHigh"), (KIMI, "max")]
-        }
+        (
+            Quality,
+            ConflictResolution | WorkflowPlan | Replan | Refactor | ImplementXHigh | ReviewXHigh,
+        ) => [(ASTRA, "xhigh"), (NEON, "XHigh"), (KIMI, "max")],
         (Quality, WorkflowAsk) => [(ASTRA, "high"), (NEON, "High"), (FLASH, "max")],
         (Quality, ImplementHigh | ReviewHigh) => [(ASTRA, "high"), (NEON, "High"), (KIMI, "high")],
         (Quality, ImplementMedium | ReviewMedium) => {
@@ -967,9 +984,10 @@ pub(crate) fn onboarding_selection(
         (Balance, Git | ImplementLow | ReviewLow) => {
             [(SOL, "low"), (HELIUM, "Low"), (FLASH, "low")]
         }
-        (Balance, ConflictResolution | WorkflowPlan | Refactor | ImplementXHigh | ReviewXHigh) => {
-            [(ASTRA, "high"), (NEON, "High"), (KIMI, "high")]
-        }
+        (
+            Balance,
+            ConflictResolution | WorkflowPlan | Replan | Refactor | ImplementXHigh | ReviewXHigh,
+        ) => [(ASTRA, "high"), (NEON, "High"), (KIMI, "high")],
         (Balance, ImplementHigh | ReviewHigh) => [(SOL, "high"), (HELIUM, "High"), (FLASH, "max")],
         (_, Explain | WorkflowImplement | WorkflowReview | Fast) => {
             unreachable!("unmanaged onboarding role")
@@ -1449,9 +1467,10 @@ pub fn default_effort_for_role(role: HarnessRole) -> &'static str {
 
 pub fn codex_default_effort_for_role(role: HarnessRole) -> &'static str {
     match role {
-        HarnessRole::WorkflowAsk | HarnessRole::Explain | HarnessRole::WorkflowPlan => {
-            CODEX_WORKFLOW_DEEP_REASONING_EFFORT
-        }
+        HarnessRole::WorkflowAsk
+        | HarnessRole::Explain
+        | HarnessRole::WorkflowPlan
+        | HarnessRole::Replan => CODEX_WORKFLOW_DEEP_REASONING_EFFORT,
         HarnessRole::WorkflowImplement | HarnessRole::ImplementMedium => "medium",
         HarnessRole::ConflictResolution => GIT_CONFLICT_REASONING_EFFORT,
         _ => "high",
@@ -1972,7 +1991,7 @@ mod tests {
     }
 
     #[test]
-    fn refactor_defaults_and_thresholds() {
+    fn replan_and_refactor_defaults_and_thresholds() {
         use crate::artifacts::Difficulty;
         use RefactorMinimum::*;
         for (threshold, eligible) in [(Low, 4), (Medium, 3), (High, 2), (XHigh, 1), (Disabled, 0)] {
@@ -1983,13 +2002,32 @@ mod tests {
         for &provider in HarnessKind::REAL_HARNESSES {
             for preset in [ModelPreset::Quality, ModelPreset::Balance] {
                 assert_eq!(
+                    onboarding_selection(provider, preset, HarnessRole::Replan),
+                    onboarding_selection(provider, preset, HarnessRole::WorkflowPlan)
+                );
+                assert_eq!(
                     onboarding_selection(provider, preset, HarnessRole::Refactor),
                     onboarding_selection(provider, preset, HarnessRole::ImplementXHigh)
                 );
             }
         }
         let (_temp, root) = temp_utf8_dir();
+        assert_eq!(
+            load_validated_forgra_config(&root)
+                .unwrap()
+                .replan
+                .minimum_difficulty,
+            High
+        );
+        update_replan_minimum(&root, Medium).unwrap();
         update_refactor_minimum(&root, XHigh).unwrap();
+        assert_eq!(
+            load_validated_forgra_config(&root)
+                .unwrap()
+                .replan
+                .minimum_difficulty,
+            Medium
+        );
         assert_eq!(
             load_validated_forgra_config(&root)
                 .unwrap()
@@ -2145,6 +2183,7 @@ mod tests {
             )
             .unwrap();
             let config = load_validated_forgra_config(&root).unwrap();
+            assert_ne!(config.roles[&WorkflowPlan], config.roles[&Replan]);
             let mut names = BTreeSet::new();
             for (role, (model, effort)) in roles.into_iter().zip(expected) {
                 assert!(names.insert(&config.roles[&role]));
@@ -2648,6 +2687,7 @@ mod tests {
                 "ask",
                 "explain",
                 "plan",
+                "replan",
                 "refactor",
                 "implement_xhigh",
                 "implement_high",

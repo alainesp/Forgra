@@ -115,6 +115,7 @@ impl ExecutionArtifactStore {
     pub fn output_path(&self, format: StepArtifactFormat) -> Utf8PathBuf {
         let file_name = match format {
             StepArtifactFormat::Json => "output.json",
+            StepArtifactFormat::Markdown if self.record.step_id == "replan" => "replan.md",
             StepArtifactFormat::Markdown if self.record.step_id == "plan" => "plan.md",
             StepArtifactFormat::Markdown => "output.md",
         };
@@ -1173,6 +1174,13 @@ impl ArtifactStore {
     }
 
     pub fn write_markdown_artifact(&self, step_id: &str, markdown: &str) -> Result<String> {
+        let relative = self.stage_markdown_artifact(step_id, markdown)?;
+        self.persist_step_pointer(step_id, |step| step.artifact = Some(relative.clone()))?;
+        Ok(relative)
+    }
+
+    /// The caller publishes the pointer with the checkpoint in one metadata write.
+    pub(crate) fn stage_markdown_artifact(&self, step_id: &str, markdown: &str) -> Result<String> {
         validate_step_id(step_id)?;
         let markdown = markdown.trim();
         if markdown.is_empty() {
@@ -1181,9 +1189,7 @@ impl ArtifactStore {
         let execution = self.acquire_execution_for_write(step_id, None)?;
         let path = execution.output_path(StepArtifactFormat::Markdown);
         write_atomic_text(&path, markdown)?;
-        let relative = relative_to_task(&self.root, &path);
-        self.persist_step_pointer(step_id, |step| step.artifact = Some(relative.clone()))?;
-        Ok(relative)
+        Ok(relative_to_task(&self.root, &path))
     }
 
     pub fn read_markdown_artifact(&self, step_id: &str) -> Result<String> {
@@ -1212,10 +1218,33 @@ impl ArtifactStore {
         step_id: &str,
         value: &T,
     ) -> Result<()> {
+        self.publish_question_with_error(metadata, step_id, value, None)
+    }
+
+    pub(crate) fn publish_question_with_error<T: Serialize>(
+        &self,
+        metadata: &mut TaskMetadata,
+        step_id: &str,
+        value: &T,
+        error: Option<&str>,
+    ) -> Result<()> {
         let dir = self.acquire_execution_for_write(step_id, None)?.root();
         self.publish_runtime_metadata(metadata, |metadata| {
+            if step_id == "plan"
+                && metadata
+                    .step("replan")
+                    .is_some_and(|s| s.status == StepStatus::Skipped)
+            {
+                metadata.step_mut("replan")?.pending_question = None;
+            }
             let step = metadata.step_mut(step_id)?;
             step.mark_waiting_for_user();
+            if let Some(error) = error {
+                step.error = Some(error.to_owned());
+                if step.started_at.is_some() {
+                    step.completed_at = Some(OffsetDateTime::now_utc());
+                }
+            }
             step.pending_question = Some(self.append_question_locked(&dir, value)?);
             metadata.set_status(TaskStatus::WaitingForUser);
             Ok(())
@@ -1279,6 +1308,26 @@ impl ArtifactStore {
     pub fn latest_plan_revision(&self, plan_step: &str) -> Result<Option<PlanRevision>> {
         validate_step_id(plan_step)?;
         self.latest_numbered_entry(|revision: &PlanRevision| revision.plan_step == plan_step)
+    }
+
+    pub(crate) fn active_plan_revision(
+        &self,
+        metadata: &TaskMetadata,
+        step: &str,
+    ) -> Result<Option<PlanRevision>> {
+        if !metadata.has_replan() {
+            return self.latest_plan_revision(step);
+        }
+        // A crash before publishing a send-back may leave a newer, uncommitted entry.
+        let Some(index) = metadata
+            .step(step)
+            .and_then(|s| s.retry_state.planning_revision)
+        else {
+            return Ok(None);
+        };
+        self.latest_numbered_entry(|r: &PlanRevision| r.plan_step == step && r.index == index)?
+            .with_context(|| format!("Missing {step} revision {index}"))
+            .map(Some)
     }
 
     pub fn append_review_rework(
@@ -1513,6 +1562,24 @@ impl ArtifactStore {
     pub fn step_user_answers(&self, step: &str) -> Result<Vec<StepUserAnswer>> {
         validate_step_id(step)?;
         self.matching_numbered_entries(|entry: &StepUserAnswer| entry.step == step)
+    }
+
+    /// Scope replay by execution sequence. A resumed Plan can have its start time
+    /// adjusted, and an earlier Replan's answers must stay in history only.
+    pub(crate) fn replayable_step_answers(&self, step: &str) -> Result<Vec<StepUserAnswer>> {
+        if step != "replan" {
+            return self.step_user_answers(step);
+        }
+        let origin = self
+            .read_metadata()?
+            .step(step)
+            .and_then(|s| s.retry_state.original_plan)
+            .context("Missing originating Plan execution")?;
+        Ok(self
+            .matching_numbered_entries_with_sequence(|a: &StepUserAnswer| a.step == step)?
+            .into_iter()
+            .filter_map(|(sequence, answer)| (sequence > Some(origin)).then_some(answer))
+            .collect())
     }
 
     pub fn write_patch_artifacts(&self, step_id: &str, patch: &str) -> Result<Option<String>> {

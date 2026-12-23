@@ -166,7 +166,7 @@ impl AcpRecovery {
 
     pub(crate) fn for_step(store: &ArtifactStore, step: &str, fresh: bool) -> Result<Self> {
         let answer = store
-            .step_user_answers(step)?
+            .replayable_step_answers(step)?
             .pop()
             .map(|a| (a.question, a.answer));
         Ok(Self {
@@ -888,7 +888,7 @@ impl Host for WorkflowHost<'_> {
                     (!pause.pending_permissions.is_empty()).then(|| Arc::new(Mutex::new(pause)));
                 let message = format!(
                     "Your previous reply was unclear. Ask the next necessary question or provide the completed plan. {}",
-                    plan::INSTRUCTIONS
+                    planning_instructions(self.request)
                 );
                 self.event(TranscriptEvent::tool_output(
                     Some("acp/clarification".into()),
@@ -911,7 +911,7 @@ impl Host for WorkflowHost<'_> {
                     let answer = live.ask(&pause, question).await?;
                     self.prior = Some(pause);
                     Ok(PromptAction::Continue(
-                        plan_continuation(&answer.answer),
+                        plan_continuation(self.request, &answer.answer),
                         crate::agent_progress::Update::AnswerContinuation,
                     ))
                 } else {
@@ -984,24 +984,37 @@ fn permission_selection(options: &Value, answer: &Value) -> Option<usize> {
 }
 
 fn is_markdown_plan(request: &HarnessRequest) -> bool {
-    request.harness_role == Some(HarnessRole::WorkflowPlan)
-        && request.output_format == StepArtifactFormat::Markdown
+    matches!(
+        request.harness_role,
+        Some(HarnessRole::WorkflowPlan | HarnessRole::Replan)
+    ) && request.output_format == StepArtifactFormat::Markdown
 }
 
-fn plan_continuation(answer: &Value) -> String {
+fn planning_instructions(request: &HarnessRequest) -> &'static str {
+    if request.harness_role == Some(HarnessRole::Replan) {
+        "Leave all workspace files unchanged. Do not restart the interview. Use native elicitation only for a blocking question. Return the complete revised Markdown inside <forgra_plan> and </forgra_plan>."
+    } else {
+        plan::INSTRUCTIONS
+    }
+}
+
+fn plan_continuation(request: &HarnessRequest, answer: &Value) -> String {
     let mut answer = answer.clone();
     if let Some(fields) = answer.as_object_mut() {
         fields.remove("acpRequest");
     }
     format!(
         "User answer to the previous planning question: {answer}\nIncorporate this answer before continuing. {}",
-        plan::INSTRUCTIONS
+        planning_instructions(request)
     )
 }
 
 fn workflow_prompt(request: &HarnessRequest, prompt: String) -> Result<(String, bool)> {
     let markdown_plan = is_markdown_plan(request);
     let prompt = match (markdown_plan, request.permission) {
+        (true, _) if request.harness_role == Some(HarnessRole::Replan) => {
+            format!("{}\n\n{prompt}", planning_instructions(request))
+        }
         (true, _) => format!(
             "Prepare the implementation plan for this request. This is a read-only planning step. Leave all workspace files unchanged.\n\n{prompt}\n\n{}",
             plan::INSTRUCTIONS
@@ -1135,7 +1148,7 @@ pub(super) async fn execute(request: HarnessRequest) -> Result<HarnessResponse> 
                 request_usage: Vec::new(),
             });
         };
-        continuation = Some(plan_continuation(answer));
+        continuation = Some(plan_continuation(&request, answer));
     }
     let mut options = request.options.clone();
     let approval = workflow_approval(&request, prior.as_ref());
@@ -1393,6 +1406,24 @@ mod tests {
             }]));
             assert_eq!(observed.fallback.as_deref(), expected_fallback, "{label}");
         }
+    }
+
+    #[test]
+    fn acp_replan_retains_markdown_contract_after_blocking_question() {
+        let (_temp, cwd) = crate::test_support::temp_utf8_dir();
+        let mut request = extraction_request(cwd);
+        request.harness_role = Some(HarnessRole::Replan);
+        request.output_format = StepArtifactFormat::Markdown;
+        let (prompt, planning) = workflow_prompt(&request, "Original".into()).unwrap();
+        assert!(planning && prompt.contains("Original"));
+        for message in [prompt, plan_continuation(&request, &json!("Use option A"))] {
+            assert!(message.contains("<forgra_plan>"));
+            assert!(!message.contains("Interview the user"));
+        }
+        assert!(matches!(
+            plan::classify("<forgra_plan>Revised</forgra_plan>"),
+            plan::Reply::Plan("Revised")
+        ));
     }
 
     #[test]

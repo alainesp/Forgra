@@ -83,8 +83,8 @@ fn difficulty_quota_and_preview_follow_possible_providers_without_io() {
     let _guard = super::super::guarded_fs::forbid_io();
     for _ in 0..2 {
         let preview = app.composer_workflow_graph_layout(&id, &graph);
-        assert_eq!(preview.nodes[4].detail, "Multiple / Multiple / High");
-        assert_eq!(preview.nodes[1].detail, "Codex / Multiple / Multiple");
+        assert_eq!(preview.nodes[5].detail, "Multiple / Multiple / High");
+        assert_eq!(preview.nodes[2].detail, "Codex / Multiple / Multiple");
         assert_eq!(models_footer(&mut app, 100), ["Agy 3P loading"]);
     }
     app.workflow_overrides
@@ -99,7 +99,7 @@ fn difficulty_quota_and_preview_follow_possible_providers_without_io() {
         );
     assert!(models_footer(&mut app, 100).is_empty());
     assert_eq!(
-        app.composer_workflow_graph_layout(&id, &graph).nodes[4].detail,
+        app.composer_workflow_graph_layout(&id, &graph).nodes[5].detail,
         "Codex / Astra 6.3 / high"
     );
 }

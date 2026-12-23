@@ -289,6 +289,11 @@ fn prepare_subtask_group_rejects_child_target_mismatch() {
 async fn plan_difficulty_follows_provider_and_revision() {
     for harness in [HarnessKind::Codex, HarnessKind::Antigravity] {
         let (_temp, target) = temp_git_repo();
+        crate::harness_config::update_replan_minimum(
+            &target,
+            crate::harness_config::RefactorMinimum::Disabled,
+        )
+        .unwrap();
         let fake = Arc::new(FakeHarnessAdapter::with_actions([
             (
                 "plan".into(),
@@ -401,6 +406,11 @@ async fn plan_difficulty_follows_provider_and_revision() {
 async fn interactive_proposal_classifies_first_and_revises() {
     for automatic in [false, true] {
         let (_temp, target) = temp_git_repo();
+        crate::harness_config::update_replan_minimum(
+            &target,
+            crate::harness_config::RefactorMinimum::Disabled,
+        )
+        .unwrap();
         let rating = FakeAction::json(difficulty_response(
             "low",
             "One local edit is needed. Check the file directly.",
@@ -528,6 +538,7 @@ async fn difficulty_legacy_snapshot_skips_classification() {
         .unwrap();
     let store = ArtifactStore::open(&target, prepared.task_id).unwrap();
     let mut metadata = store.read_metadata().unwrap();
+    metadata.graph.as_mut().unwrap().omit_optional("replan");
     metadata
         .prompt_snapshot
         .as_mut()
@@ -575,6 +586,10 @@ async fn difficulty_legacy_snapshot_skips_classification() {
 async fn refactor_plan_retry_replaces_eligibility_and_override() -> Result<()> {
     for force in [true, false] {
         let (_temp, target) = temp_git_repo();
+        crate::harness_config::update_replan_minimum(
+            &target,
+            crate::harness_config::RefactorMinimum::Disabled,
+        )?;
         let rating = if force { "low" } else { "high" };
         let fake = Arc::new(FakeHarnessAdapter::with_actions([
             (
@@ -610,6 +625,7 @@ async fn refactor_plan_retry_replaces_eligibility_and_override() -> Result<()> {
             "plan",
             CheckpointSource::Command,
             Some(plan_models::Submission {
+                revision: None,
                 sequence: saved.latest_step_execution("plan").unwrap().sequence,
                 markdown: "First plan",
                 refactor: Some(force),
@@ -648,6 +664,11 @@ async fn difficulty_routes_both_invocations_and_keeps_structural_roles() {
         ("low", ImplementLow, ReviewLow, "gpt-6.2-sol", "high"),
     ] {
         let (_temp, target) = temp_git_repo();
+        crate::harness_config::update_replan_minimum(
+            &target,
+            crate::harness_config::RefactorMinimum::Disabled,
+        )
+        .unwrap();
         if matches!(rating, "high" | "xhigh") {
             write_test_skill(&target, "source-skill");
         }
@@ -1020,6 +1041,11 @@ async fn rejected_interactive_import_without_classification_starts_fresh_plan() 
     use crate::task_options::RoleSelection::Manual;
     for disabled_review in [false, true] {
         let (_temp, target) = temp_git_repo();
+        crate::harness_config::update_replan_minimum(
+            &target,
+            crate::harness_config::RefactorMinimum::Disabled,
+        )
+        .unwrap();
         crate::harness_config::update_refactor_minimum(
             &target,
             crate::harness_config::RefactorMinimum::Disabled,
@@ -1140,6 +1166,7 @@ async fn difficulty_invalid_output_continues_automatic_plan() {
     let (_temp, target) = temp_git_repo();
     let fake = Arc::new(FakeHarnessAdapter::with_actions([
         ("plan".into(), vec![FakeAction::text("Add a file".into())]),
+        ("replan".into(), vec![FakeAction::text("Add a file".into())]),
         (
             "plan_difficulty".into(),
             vec![
@@ -1170,7 +1197,13 @@ async fn difficulty_invalid_output_continues_automatic_plan() {
     let metadata = store.read_metadata().unwrap();
     assert_eq!(
         fake.calls(),
-        ["plan", "plan_difficulty", "plan_difficulty", "implement"]
+        [
+            "plan",
+            "plan_difficulty",
+            "plan_difficulty",
+            "replan",
+            "implement"
+        ]
     );
     assert_eq!(metadata.step("plan").unwrap().status, StepStatus::Completed);
     assert_eq!(
@@ -1178,7 +1211,7 @@ async fn difficulty_invalid_output_continues_automatic_plan() {
         StepStatus::WaitingForUser
     );
     assert_eq!(
-        fake.requests()[3].harness_role,
+        fake.requests()[4].harness_role,
         Some(HarnessRole::ImplementXHigh)
     );
     let graph = metadata.graph.as_ref().unwrap();
@@ -1243,6 +1276,11 @@ async fn difficulty_invalid_output_continues_automatic_plan() {
 #[tokio::test]
 async fn difficulty_schema_echo_classifies_without_repair() {
     let (_temp, target) = temp_git_repo();
+    crate::harness_config::update_replan_minimum(
+        &target,
+        crate::harness_config::RefactorMinimum::XHigh,
+    )
+    .unwrap();
     let fake = Arc::new(FakeHarnessAdapter::with_actions([
         ("plan".into(), vec![FakeAction::text("Echo plan".into())]),
         (
@@ -1403,6 +1441,11 @@ async fn difficulty_repair_succeeds_with_same_profile_and_audits_both_requests()
 async fn difficulty_repair_provider_failure_or_timeout_stops_without_third_attempt() {
     for (message, timed_out) in [("offline", false), ("request timed out", true)] {
         let (_temp, target) = temp_git_repo();
+        crate::harness_config::update_replan_minimum(
+            &target,
+            crate::harness_config::RefactorMinimum::Disabled,
+        )
+        .unwrap();
         let fake = Arc::new(FakeHarnessAdapter::with_actions([
             ("plan".into(), vec![FakeAction::text("Edit file".into())]),
             (
@@ -1472,6 +1515,11 @@ async fn difficulty_repair_provider_failure_or_timeout_stops_without_third_attem
 async fn difficulty_initial_provider_failure_or_timeout_does_not_repair() {
     for (message, timed_out) in [("offline", false), ("request timed out", true)] {
         let (_temp, target) = temp_git_repo();
+        crate::harness_config::update_replan_minimum(
+            &target,
+            crate::harness_config::RefactorMinimum::Disabled,
+        )
+        .unwrap();
         let fake = Arc::new(FakeHarnessAdapter::with_actions([
             ("plan".into(), vec![FakeAction::text("Edit file".into())]),
             (
@@ -2530,4 +2578,430 @@ fn catalog_default_does_not_replace_runtime_derived_audit_module_limit() {
     let prompt = catalog_step_prompt(step, &graph, &store, true).unwrap();
     assert!(prompt.contains("\"max_modules\": 7"));
     assert!(!prompt.contains("\"max_modules\": 2"));
+}
+
+#[tokio::test]
+async fn replan_revises_without_reclassifying() -> Result<()> {
+    let (_temp, target) = temp_git_repo();
+    let original = format!("{}tail", "long plan ".repeat(9000));
+    let fake = Arc::new(FakeHarnessAdapter::with_actions([
+        ("plan".into(), vec![FakeAction::text(original.clone())]),
+        (
+            "plan_difficulty".into(),
+            vec![FakeAction::json(difficulty_response(
+                "high",
+                "Edit a file. Verify it.",
+            ))],
+        ),
+        (
+            "replan".into(),
+            vec![
+                FakeAction::text("Revised".into()),
+                FakeAction::text("Final".into()),
+            ],
+        ),
+    ]));
+    let runner = fake_builtin_runner(fake.clone());
+    let task = runner
+        .start_controlled_with_options(
+            "plan_implement_review",
+            workflow_input(&target, "private interview"),
+            1,
+            TaskControl::default(),
+            TaskOptions::with_step_harness_overrides([(
+                "replan".into(),
+                StepHarnessOverride {
+                    codex_sandbox: Some(crate::harness_adapters::CodexSandboxMode::WorkspaceWrite),
+                    ..Default::default()
+                },
+            )]),
+        )
+        .await?;
+    let id = task.task_id;
+    let store = ArtifactStore::open(&target, id)?;
+    let saved = store.read_metadata()?;
+    assert_eq!(saved.step("plan").unwrap().status, StepStatus::Completed);
+    assert_eq!(
+        saved.step("replan").unwrap().status,
+        StepStatus::WaitingForUser
+    );
+    assert_eq!(store.read_markdown_artifact("plan")?, original);
+    reject_plan_approval(&target, id, "replan", "fix details")?;
+    store.append_plan_revision("replan", "replan", "uncommitted feedback")?;
+    runner.resume(&target, id).await?;
+    let approve = |revision| {
+        accept_with_models(
+            &target,
+            id,
+            "replan",
+            CheckpointSource::Dashboard(None, None),
+            Some(plan_models::Submission {
+                sequence: saved.latest_step_execution("plan").unwrap().sequence,
+                revision: Some((revision, &original)),
+                markdown: "Final",
+                refactor: Some(false),
+                changes: &[],
+            }),
+        )
+    };
+    assert!(approve(saved.latest_step_execution("replan").unwrap().sequence).is_err());
+    let current = store.read_metadata()?;
+    approve(current.latest_step_execution("replan").unwrap().sequence)?;
+    assert!(store.read_metadata()?.step("refactor").is_none());
+    let saved = store.read_metadata()?;
+    assert_eq!(
+        store.read_markdown_artifact(saved.effective_artifact_id("plan"))?,
+        "Final"
+    );
+    let graph = saved.runtime_graph().unwrap();
+    let implementation = render_prompt(graph.step("implement").unwrap(), &graph, &store)?;
+    assert!(implementation.contains("Final"));
+    assert!(!implementation.contains("long plan"));
+    let conflict = crate::conflict_resolution_prompt::task_conflict_context(
+        &store,
+        &saved,
+        Some(&graph),
+        &Default::default(),
+        None,
+    );
+    assert_eq!(conflict.approved_plan_excerpt.as_deref(), Some("Final"));
+    let requests = fake.requests();
+    let revisions = requests
+        .iter()
+        .filter(|r| r.step_id == "replan")
+        .collect::<Vec<_>>();
+    assert_eq!(revisions.len(), 2);
+    for request in &revisions {
+        assert_eq!(
+            request.options.codex_sandbox,
+            Some(crate::harness_adapters::CodexSandboxMode::ReadOnly)
+        );
+    }
+    assert!(revisions[0].prompt.contains(&original));
+    assert!(!revisions[0].prompt.contains("private interview"));
+    assert!(revisions[1].prompt.contains("fix details"));
+    assert!(!revisions[1].prompt.contains("uncommitted feedback"));
+    assert!(revisions[1].prompt.contains("Revised"));
+    assert_eq!(
+        requests
+            .iter()
+            .filter(|r| r.step_id == "plan_difficulty")
+            .count(),
+        1
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn replan_failure_requires_explicit_fallback() -> Result<()> {
+    for automatic in [true, false] {
+        let (_temp, target) = temp_git_repo();
+        let fake = Arc::new(FakeHarnessAdapter::with_actions([
+            ("plan".into(), vec![FakeAction::text("Original".into())]),
+            (
+                "plan_difficulty".into(),
+                vec![FakeAction::fail("offline".into())],
+            ),
+            (
+                "replan".into(),
+                vec![
+                    FakeAction::fail("offline".into()),
+                    FakeAction::fail("offline".into()),
+                ],
+            ),
+        ]));
+        let runner = fake_builtin_runner(fake.clone());
+        let mode = if automatic {
+            StepAutomationMode::Automatic
+        } else {
+            StepAutomationMode::Manual
+        };
+        let options =
+            TaskOptions::default().with_step_automation_overrides([("plan".into(), mode)]);
+        let task = runner
+            .start_controlled_with_options(
+                "plan_implement_review",
+                workflow_input(&target, "edit"),
+                1,
+                TaskControl::default(),
+                options,
+            )
+            .await?;
+        let id = task.task_id;
+        let store = ArtifactStore::open(&target, id)?;
+        let saved = store.read_metadata()?;
+        assert_eq!(
+            saved.step("replan").unwrap().status,
+            StepStatus::WaitingForUser
+        );
+        assert!(saved.latest_step_execution("implement").is_none());
+        accept_plan_approval(&target, id, "replan")?;
+        let saved = store.read_metadata()?;
+        assert_eq!(saved.step("replan").unwrap().status, StepStatus::Skipped);
+        assert_eq!(saved.effective_artifact_id("plan"), "plan");
+        if !automatic {
+            assert_eq!(
+                saved.step("plan").unwrap().status,
+                StepStatus::WaitingForUser
+            );
+            accept_plan_approval(&target, id, "plan")?;
+        }
+        assert_eq!(
+            store.read_metadata()?.step("plan").unwrap().status,
+            StepStatus::Completed
+        );
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn replan_import_freezes_threshold_and_locks_after_implementation() -> Result<()> {
+    use crate::harness_config::{RefactorMinimum, update_refactor_minimum, update_replan_minimum};
+    let (_temp, target) = temp_git_repo();
+    update_replan_minimum(&target, RefactorMinimum::Low)?;
+    update_refactor_minimum(&target, RefactorMinimum::Disabled)?;
+    let fake = Arc::new(FakeHarnessAdapter::with_actions([
+        (
+            "replan".into(),
+            vec![FakeAction::text("Unchanged".into()).with_usage(2, 4)],
+        ),
+        (
+            "implement".into(),
+            vec![implementation_edit("new.txt", "added")],
+        ),
+    ]));
+    let runner = fake_builtin_runner(fake.clone());
+    let options = TaskOptions::with_step_harness_overrides(["implement", "review"].map(|step| {
+        (
+            step.into(),
+            StepHarnessOverride {
+                role_selection: Some(crate::task_options::RoleSelection::Manual),
+                ..Default::default()
+            },
+        )
+    }));
+    let import = InteractivePlan {
+        plan: "Unchanged".into(),
+        transcript: crate::artifacts::encode_transcript_event(
+            &crate::artifacts::TranscriptEvent::agent("private chat"),
+        )?,
+        source: json!({"turns":[]}),
+        attachments: Vec::new(),
+    };
+    let id = runner.prepare_interactive_plan(
+        &target,
+        workflow_input(&target, "private interview"),
+        options,
+        import,
+    )?;
+    update_replan_minimum(&target, RefactorMinimum::Disabled)?;
+    runner
+        .start_prepared(&target, id, TaskControl::default())
+        .await?;
+    assert_eq!(fake.calls(), ["replan"]);
+    let requests = fake.requests();
+    assert!(!requests[0].prompt.contains("private"));
+    assert_eq!(requests[0].harness_role, Some(HarnessRole::Replan));
+    let store = ArtifactStore::open(&target, id)?;
+    let saved = store.read_metadata()?;
+    assert_eq!(
+        saved
+            .latest_step_execution("replan")
+            .unwrap()
+            .requests
+            .len(),
+        1
+    );
+    accept_plan_approval(&target, id, "replan")?;
+    runner.resume(&target, id).await?;
+    assert_eq!(fake.calls(), ["replan", "implement"]);
+    for step in ["plan", "replan"] {
+        assert!(
+            runner
+                .retry_step(&target, id, step)
+                .await
+                .unwrap_err()
+                .to_string()
+                .contains("after Implement")
+        );
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn replan_fallback_send_back_replaces_eligibility_and_recovers_saved_revision() -> Result<()>
+{
+    let (_temp, target) = temp_git_repo();
+    let fake = Arc::new(FakeHarnessAdapter::with_actions([
+        (
+            "plan".into(),
+            ["First", "Replacement"]
+                .map(|s| FakeAction::text(s.into()))
+                .into(),
+        ),
+        (
+            "plan_difficulty".into(),
+            ["high", "high"]
+                .map(|s| FakeAction::json(difficulty_response(s, "Edit a file. Verify it.")))
+                .into(),
+        ),
+        (
+            "replan".into(),
+            vec![
+                FakeAction::fail("offline".into()),
+                FakeAction::text("Revised".into()),
+            ],
+        ),
+    ]));
+    let runner = fake_builtin_runner(fake.clone());
+    let id = runner
+        .start("plan_implement_review", workflow_input(&target, "edit"), 1)
+        .await?
+        .task_id;
+    let store = ArtifactStore::open(&target, id)?;
+    accept_plan_approval(&target, id, "replan")?;
+    reject_plan_approval(&target, id, "plan", "change scope")?;
+    assert!(store.read_metadata()?.step("replan").is_none());
+    runner.resume(&target, id).await?;
+    let saved = store.read_metadata()?;
+    assert_eq!(saved.steps.iter().filter(|s| s.id == "replan").count(), 1);
+    assert_eq!(store.read_markdown_artifact("replan")?, "Revised");
+    assert!(answer_user_step(&target, id, "replan", json!("yes")).is_err());
+
+    // Simulate a crash after writing the Markdown, before publishing its question.
+    let calls = fake.calls();
+    store.mutate_current_metadata(|m| {
+        let step = m.step_mut("replan")?;
+        step.status = StepStatus::Running;
+        step.pending_question = None;
+        step.artifact = None;
+        step.completed_at = None;
+        m.step_executions.last_mut().unwrap().completed_at = None;
+        m.set_status(TaskStatus::Stopped);
+        Ok(true)
+    })?;
+    for _ in 0..2 {
+        assert_eq!(
+            runner.resume(&target, id).await?.status,
+            TaskStatus::WaitingForUser
+        );
+        assert_eq!(fake.calls(), calls);
+    }
+    accept_plan_approval(&target, id, "replan")?;
+    assert_eq!(
+        store.read_metadata()?.effective_artifact_id("plan"),
+        "replan"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn replan_auto_waits_for_blocking_question_then_uses_revision() -> Result<()> {
+    let (_temp, target) = temp_git_repo();
+    let fake = Arc::new(FakeHarnessAdapter::with_actions([
+        ("plan".into(), vec![FakeAction::text("Original".into())]),
+        (
+            "plan_difficulty".into(),
+            vec![FakeAction::json(difficulty_response(
+                "high",
+                "Edit a file. Verify it.",
+            ))],
+        ),
+        (
+            "replan".into(),
+            vec![
+                FakeAction::ask_user(HarnessUserQuestion {
+                    explain: None,
+                    question: "Which file?".into(),
+                    options: Vec::new(),
+                    kind: HarnessQuestionKind::Clarification,
+                    restored_indices: Vec::new(),
+                }),
+                FakeAction::text("Revised instructions".into()),
+            ],
+        ),
+        (
+            "implement".into(),
+            vec![implementation_edit("new.txt", "added")],
+        ),
+    ]));
+    let runner = fake_builtin_runner(fake.clone());
+    let id = runner
+        .start_controlled_with_options(
+            "plan_implement_review",
+            workflow_input(&target, "edit"),
+            1,
+            TaskControl::default(),
+            TaskOptions::default()
+                .with_step_automation_overrides([("plan".into(), StepAutomationMode::Automatic)]),
+        )
+        .await?
+        .task_id;
+    assert!(reject_plan_approval(&target, id, "replan", "").is_err());
+    answer_user_step(&target, id, "replan", json!("new.txt"))?;
+    runner.resume(&target, id).await?;
+    assert_eq!(
+        fake.calls(),
+        ["plan", "plan_difficulty", "replan", "replan", "implement"]
+    );
+    let requests = fake.requests();
+    assert!(requests[3].prompt.contains("new.txt"));
+    assert!(requests[4].prompt.contains("Revised instructions"));
+    Ok(())
+}
+
+#[tokio::test]
+async fn replan_retry_plan_detaches_revision_history() -> Result<()> {
+    let (_temp, target) = temp_git_repo();
+    let fake = Arc::new(FakeHarnessAdapter::with_actions([
+        (
+            "plan".into(),
+            ["First", "Replacement"]
+                .map(|s| FakeAction::text(s.into()))
+                .into(),
+        ),
+        (
+            "plan_difficulty".into(),
+            ["high", "high"]
+                .map(|s| FakeAction::json(difficulty_response(s, "Edit a file. Verify it.")))
+                .into(),
+        ),
+        (
+            "replan".into(),
+            ["Old proposal", "Old revision", "New proposal"]
+                .map(|s| FakeAction::text(s.into()))
+                .into(),
+        ),
+    ]));
+    let runner = fake_builtin_runner(fake.clone());
+    let id = runner
+        .start_controlled_with_options(
+            "plan_implement_review",
+            workflow_input(&target, "edit"),
+            1,
+            TaskControl::default(),
+            TaskOptions::default(),
+        )
+        .await?
+        .task_id;
+    reject_plan_approval(&target, id, "replan", "outdated feedback")?;
+    runner.resume(&target, id).await?;
+    runner.retry_step(&target, id, "plan").await?;
+    let requests = fake.requests();
+    let last = requests.last().unwrap();
+    assert_eq!(last.step_id, "replan");
+    assert!(last.prompt.contains("Replacement"));
+    assert!(!last.prompt.contains("outdated feedback"));
+    let store = ArtifactStore::open(&target, id)?;
+    assert_eq!(
+        store
+            .read_metadata()?
+            .step_executions
+            .iter()
+            .filter(|e| e.step_id == "replan")
+            .count(),
+        3
+    );
+    accept_plan_approval(&target, id, "replan")?;
+    Ok(())
 }

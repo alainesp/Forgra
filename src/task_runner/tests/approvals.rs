@@ -699,6 +699,7 @@ async fn plan_approval_models_respect_opencode_discovery_and_managed_effort() ->
     let apply = |selection, pinned| {
         let mut meta = before.clone();
         Submission {
+            revision: None,
             refactor: None,
             sequence: plan.sequence,
             markdown: "Edit file",
@@ -758,6 +759,11 @@ async fn difficulty_recovery_applies_manual_rule_to_pending_and_submitted_state(
     use crate::artifacts::PlanClassification;
     for submitted in [false, true] {
         let (_temp, target) = temp_git_repo();
+        crate::harness_config::update_replan_minimum(
+            &target,
+            crate::harness_config::RefactorMinimum::Disabled,
+        )
+        .unwrap();
         crate::harness_config::update_refactor_minimum(
             &target,
             crate::harness_config::RefactorMinimum::Disabled,
@@ -834,6 +840,8 @@ async fn difficulty_recovery_applies_manual_rule_to_pending_and_submitted_state(
                 ("review".into(), StepAutomationMode::Automatic),
             ]),
         );
+        stopped.runtime_options.as_mut().unwrap().replan_minimum =
+            crate::harness_config::RefactorMinimum::Disabled;
         stopped.runtime_options.as_mut().unwrap().refactor_minimum =
             crate::harness_config::RefactorMinimum::Disabled;
         if submitted {
@@ -901,6 +909,11 @@ async fn interactive_import_manual_profiles_reuse_plan_without_classification() 
     for automatic in [false, true] {
         for legacy_pending in [false, true] {
             let (_temp, target) = temp_git_repo();
+            crate::harness_config::update_replan_minimum(
+                &target,
+                crate::harness_config::RefactorMinimum::Disabled,
+            )
+            .unwrap();
             crate::harness_config::update_refactor_minimum(
                 &target,
                 crate::harness_config::RefactorMinimum::Disabled,
@@ -1047,6 +1060,11 @@ async fn interactive_import_manual_profiles_reuse_plan_without_classification() 
 #[tokio::test]
 async fn manual_plan_revisions_skip_classification() {
     let (_temp, target) = temp_git_repo();
+    crate::harness_config::update_replan_minimum(
+        &target,
+        crate::harness_config::RefactorMinimum::Disabled,
+    )
+    .unwrap();
     crate::harness_config::update_refactor_minimum(
         &target,
         crate::harness_config::RefactorMinimum::Disabled,

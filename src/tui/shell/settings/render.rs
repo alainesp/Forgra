@@ -824,6 +824,17 @@ impl TuiApp {
                 !review_disabled,
                 None,
             ),
+            SettingsAction::MinimumReplanDifficulty => (
+                PreferenceValue::Plain(
+                    self.forgra_config
+                        .replan
+                        .minimum_difficulty
+                        .label()
+                        .to_owned(),
+                ),
+                true,
+                Some("Enter cycles Low, Medium, High, xHigh and Disabled."),
+            ),
             SettingsAction::MinimumRefactorDifficulty => (
                 PreferenceValue::Plain(
                     self.forgra_config

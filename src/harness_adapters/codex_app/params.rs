@@ -24,6 +24,11 @@ pub(in crate::harness_adapters) fn codex_turn_start_params(
             codex_collaboration_mode_kind(request),
         );
     }
+    if request.harness_role == Some(HarnessRole::Replan) {
+        params["collaborationMode"]["settings"]["developer_instructions"] = json!(
+            "Verify the supplied plan without restarting the interview. Ask only a genuinely blocking question. Return the complete revised plan in <proposed_plan> tags."
+        );
+    }
     params["serviceTier"] = request.options.codex_speed().wire_value();
     if request.output_format == StepArtifactFormat::Json {
         params["outputSchema"] = codex_strict_output_schema(&request.output_schema);
@@ -51,7 +56,10 @@ pub(in crate::harness_adapters) fn codex_thread_start_params(request: &HarnessRe
 }
 
 fn codex_collaboration_mode_kind(request: &HarnessRequest) -> &'static str {
-    if request.harness_role == Some(HarnessRole::WorkflowPlan) {
+    if matches!(
+        request.harness_role,
+        Some(HarnessRole::WorkflowPlan | HarnessRole::Replan)
+    ) {
         "plan"
     } else {
         "default"

@@ -96,6 +96,8 @@ pub struct TaskOptions {
     #[serde(default = "legacy_review_minimum")]
     pub(crate) review_minimum: ReviewMinimum,
     #[serde(default)]
+    pub(crate) replan_minimum: crate::harness_config::RefactorMinimum,
+    #[serde(default)]
     pub(crate) refactor_minimum: crate::harness_config::RefactorMinimum,
     #[serde(default)]
     pub(crate) refactor_override: Option<bool>,
@@ -170,6 +172,7 @@ impl TaskOptions {
         let saved = metadata.runtime_options.as_ref();
         self.review_minimum = review_minimum(metadata);
         if let Some(saved) = saved {
+            self.replan_minimum = saved.replan_minimum;
             self.refactor_minimum = saved.refactor_minimum;
             self.refactor_override = saved.refactor_override;
         }
@@ -401,7 +404,7 @@ impl TaskOptions {
 
     pub fn resolved_step_automation(&self, step: &Step) -> StepAutomationMode {
         let configured = self
-            .step_automation_override(&step.id)
+            .step_automation_override(step.automation_owner())
             .unwrap_or(step.automation);
         match self.automation {
             TaskAutomationMode::Default => configured,

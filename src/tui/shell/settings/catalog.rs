@@ -45,6 +45,10 @@ pub(super) const PREFERENCES: &[PreferenceRow] = &[
     PreferenceRow::Control("Dashboard task age", SettingsAction::DashboardTaskAge),
     PreferenceRow::Heading("Review"),
     PreferenceRow::Control(
+        "Minimum replan difficulty",
+        SettingsAction::MinimumReplanDifficulty,
+    ),
+    PreferenceRow::Control(
         "Minimum refactor difficulty",
         SettingsAction::MinimumRefactorDifficulty,
     ),

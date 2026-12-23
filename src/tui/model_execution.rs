@@ -171,6 +171,7 @@ fn profile_label(s: &ModelSelection) -> &'static str {
         Some(Git) => "Git",
         Some(WorkflowAsk) => "Ask",
         Some(Explain) => "Explain",
+        Some(Replan) => "Replan",
         Some(WorkflowPlan) => "Plan",
         _ => "Workflow",
     }
@@ -449,7 +450,7 @@ pub(super) fn attempts(meta: &TaskMetadata) -> impl Iterator<Item = &Execution> 
                     || {
                         matches!(
                             crate::artifacts::configuration_id(&e.step_id),
-                            "plan" | "review" | "git" | "ask" | "implement" | "refactor"
+                            "plan" | "replan" | "review" | "git" | "ask" | "implement" | "refactor"
                         )
                     },
                     |s| {

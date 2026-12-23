@@ -33,6 +33,18 @@ impl Workflow for PlanImplementReviewWorkflow {
         WorkflowGraph::builder()
             .steps([
                 plan_step(),
+                static_step(Step::harness_markdown(
+                    "replan",
+                    HarnessKind::Codex,
+                    "workflow.plan_implement_review.replan",
+                    deps(&[PLAN_STEP]),
+                    StepMode::ReadOnly,
+                    HARNESS_STEP_TIMEOUT,
+                    PermissionPosture::ReadOnly,
+                ))
+                .with_description("Verify and revise the plan before approval")
+                .with_harness_role(HarnessRole::Replan)
+                .with_automation(StepAutomationMode::Manual),
                 implement_step(),
                 refactor_step(),
                 tests_step(),
@@ -69,6 +81,7 @@ fn implement_step() -> Step {
         HARNESS_STEP_TIMEOUT,
         PermissionPosture::WorkspaceWrite,
     ))
+    .with_run_after(["replan".to_owned()])
     .with_description("Apply the approved plan in an isolated worktree")
     .with_harness_role(HarnessRole::WorkflowImplement)
     .with_automation(StepAutomationMode::Manual)
@@ -170,7 +183,15 @@ mod tests {
                 .iter()
                 .map(|step| step.id.as_str())
                 .collect::<Vec<_>>(),
-            ["plan", "implement", "refactor", "tests", "review", "git"]
+            [
+                "plan",
+                "replan",
+                "implement",
+                "refactor",
+                "tests",
+                "review",
+                "git"
+            ]
         );
         assert_eq!(graph.final_step_id(), Some("git"));
         for removed in ["approve_plan", "collect_patch", "gate", "finalize"] {

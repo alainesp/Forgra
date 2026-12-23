@@ -2342,6 +2342,10 @@ mod tests {
             .execute(codex_markdown_request(&shim, HarnessRole::WorkflowPlan))
             .await?;
         assert_eq!(plan.output, Some(HarnessOutput::Markdown(String::new())));
+        let revised = CodexAdapter
+            .execute(codex_markdown_request(&shim, HarnessRole::Replan))
+            .await?;
+        assert_eq!(revised.output, Some(HarnessOutput::Markdown(String::new())));
         let ask = CodexAdapter
             .execute(codex_markdown_request(&shim, HarnessRole::WorkflowAsk))
             .await?;

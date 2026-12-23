@@ -340,6 +340,19 @@ mod tests {
                             let score = if risk.is_some() { raw.max(7) } else { raw };
                             assert_eq!(result.score(), Some(score));
                             assert_eq!(result.tier(), Some(expected[usize::from(score - 1)]));
+                            use crate::harness_config::RefactorMinimum as Minimum;
+                            for (threshold, start) in [
+                                (Minimum::Low, 1),
+                                (Minimum::Medium, 4),
+                                (Minimum::High, 7),
+                                (Minimum::XHigh, 9),
+                                (Minimum::Disabled, 11),
+                            ] {
+                                assert_eq!(
+                                    threshold.allows(result.tier().unwrap()),
+                                    score >= start
+                                );
+                            }
                             let saved = serde_json::to_value(&result).unwrap();
                             assert_eq!(saved["raw_difficulty"], raw);
                             assert_eq!(saved["status"], "scored");

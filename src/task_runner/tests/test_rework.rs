@@ -3,8 +3,20 @@ use super::*;
 #[tokio::test]
 async fn plan_approval_models_survive_resume_rework_and_retry() -> Result<()> {
     use plan_models::{Change, Submission};
-    for pinned in [true, false] {
+    for (pinned, revised) in [(true, false), (false, false), (false, true)] {
         let (_temp, target) = temp_git_repo();
+        if revised {
+            crate::harness_config::update_replan_minimum(
+                &target,
+                crate::harness_config::RefactorMinimum::Low,
+            )?;
+        }
+        let approval = if revised { "replan" } else { "plan" };
+        let accepted = if revised {
+            "Edit revised file"
+        } else {
+            "Edit file"
+        };
         // Discovery omits the built-in model selected at approval.
         let catalog = serde_json::from_value(json!({"harnesses":{"codex":{"models":[
             {"value":"other","efforts":["low"]}
@@ -16,6 +28,7 @@ async fn plan_approval_models_survive_resume_rework_and_retry() -> Result<()> {
         )?;
         let fake = Arc::new(FakeHarnessAdapter::with_actions([
             ("plan".into(), vec![FakeAction::text("Edit file".into())]),
+            ("replan".into(), vec![FakeAction::text(accepted.into())]),
             (
                 "plan_difficulty".into(),
                 vec![FakeAction::json(difficulty_response(
@@ -91,12 +104,15 @@ async fn plan_approval_models_survive_resume_rework_and_retry() -> Result<()> {
             accept_with_models(
                 &target,
                 id,
-                "plan",
+                approval,
                 CheckpointSource::Command,
                 Some(Submission {
+                    revision: before
+                        .latest_step_execution("replan")
+                        .map(|e| (e.sequence, "Edit file")),
                     refactor: None,
                     sequence,
-                    markdown: "Edit file",
+                    markdown: accepted,
                     changes,
                 }),
             )
@@ -142,10 +158,10 @@ async fn plan_approval_models_survive_resume_rework_and_retry() -> Result<()> {
         }
         let unchanged = store.read_metadata()?;
         assert_eq!(unchanged.runtime_options, before.runtime_options);
-        assert!(unchanged.step("plan").unwrap().pending_question.is_some());
+        assert!(unchanged.step(approval).unwrap().pending_question.is_some());
         accept(plan.sequence, &changes)?;
         let saved = store.read_metadata()?;
-        assert!(saved.step("plan").unwrap().pending_question.is_none());
+        assert!(saved.step(approval).unwrap().pending_question.is_none());
         assert_eq!(saved.pinned_skill_sources["implement"].name, "source-skill");
         assert!(saved.runtime_options.unwrap().is_serial());
         runner.resume(&target, id).await?;
@@ -170,6 +186,10 @@ async fn plan_approval_models_survive_resume_rework_and_retry() -> Result<()> {
             let calls: Vec<_> = requests.iter().filter(|c| c.step_id == step).collect();
             assert_eq!(calls.len(), if step == "review" { 3 } else { 1 }, "{step}");
             for call in calls {
+                assert!(
+                    call.prompt.contains(accepted),
+                    "{step} lost the accepted plan"
+                );
                 assert_eq!(call.options.model.as_deref(), Some("gpt-6.3-astra"));
                 assert_eq!(
                     call.options.effort.as_deref(),

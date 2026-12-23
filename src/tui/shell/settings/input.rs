@@ -398,6 +398,19 @@ impl TuiApp {
                     .unwrap_or(1);
                 self.settings.popover = Some(SettingsPopover::ReviewEffort { selected });
             }
+            SettingsAction::MinimumReplanDifficulty => {
+                let value = self.forgra_config.replan.minimum_difficulty.cycle(1);
+                match crate::harness_config::update_replan_minimum(&self.state_dir, value) {
+                    Ok(()) => {
+                        self.invalidate_pending_project_refresh();
+                        self.forgra_config.replan.minimum_difficulty = value;
+                    }
+                    Err(e) => {
+                        self.status_message =
+                            Some(format!("Saving replan difficulty failed: {e:#}"))
+                    }
+                }
+            }
             SettingsAction::MinimumRefactorDifficulty => {
                 let value = self.forgra_config.refactor.minimum_difficulty.cycle(1);
                 match crate::harness_config::update_refactor_minimum(&self.state_dir, value) {
@@ -956,6 +969,7 @@ fn settings_owner_action(
     match action {
         SettingsAction::AutoReviewReworks
         | SettingsAction::ReviewEffort
+        | SettingsAction::MinimumReplanDifficulty
         | SettingsAction::MinimumRefactorDifficulty
         | SettingsAction::MinimumReviewImpact
         | SettingsAction::GitRemotePushAfterTaskDelivery => Some("update TUI settings"),

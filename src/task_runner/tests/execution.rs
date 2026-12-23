@@ -591,6 +591,10 @@ fn refactor_fixture(
 #[tokio::test]
 async fn refactor_requires_an_accepted_implementation() -> Result<()> {
     let (_temp, target) = temp_git_repo();
+    crate::harness_config::update_replan_minimum(
+        &target,
+        crate::harness_config::RefactorMinimum::Disabled,
+    )?;
     let (runner, _) = refactor_fixture(vec![FakeAction::fail("failed".into())], vec![]);
     let task = runner
         .start_controlled_with_options(
@@ -617,6 +621,10 @@ async fn refactor_requires_an_accepted_implementation() -> Result<()> {
 #[tokio::test]
 async fn refactor_image_validation_at_approval_and_execution() -> Result<()> {
     let (_temp, target) = temp_git_repo();
+    crate::harness_config::update_replan_minimum(
+        &target,
+        crate::harness_config::RefactorMinimum::Disabled,
+    )?;
     let source = forgra_root(&target).join("tmp/composer-attachments/test/source.png");
     fs::create_dir_all(source.parent().unwrap())?;
     fs::write(&source, b"png-bytes")?;
@@ -665,6 +673,7 @@ async fn refactor_image_validation_at_approval_and_execution() -> Result<()> {
         "plan",
         CheckpointSource::Command,
         Some(plan_models::Submission {
+            revision: None,
             sequence: plan.sequence,
             markdown: "Update README",
             refactor: None,
@@ -699,6 +708,10 @@ async fn refactor_image_validation_at_approval_and_execution() -> Result<()> {
 #[tokio::test]
 async fn refactor_keeps_accepted_head_and_publishes_manual_decision() -> Result<()> {
     let (_temp, target) = temp_git_repo();
+    crate::harness_config::update_replan_minimum(
+        &target,
+        crate::harness_config::RefactorMinimum::Disabled,
+    )?;
     write_test_skill(&target, "source-skill");
     let (runner, fake) = refactor_fixture(
         vec![implementation_edit("README.md", "accepted")],
@@ -766,6 +779,10 @@ async fn refactor_keeps_accepted_head_and_publishes_manual_decision() -> Result<
 async fn refactor_erasure_and_failure_require_a_decision() -> Result<()> {
     for action in ["accept", "restore", "failure", "replace"] {
         let (_temp, target) = temp_git_repo();
+        crate::harness_config::update_replan_minimum(
+            &target,
+            crate::harness_config::RefactorMinimum::Disabled,
+        )?;
         let baseline = fs::read_to_string(target.join("README.md"))?;
         let result = if action == "failure" {
             FakeAction::fail("refactor failed".into())
@@ -1449,7 +1466,7 @@ async fn conflict_scope_stale_dialog_cannot_decide_a_new_proposal() {
             .unwrap(),
         verified: true,
     };
-    let source = || CheckpointSource::Dashboard(Some(displayed));
+    let source = || CheckpointSource::Dashboard(Some(displayed), None);
     accept_checkpoint(&target, id, "tests", source()).unwrap();
     advance_target(&target, "other", "moved\n", "advance HEAD").unwrap();
     let next = runner.resume(&target, id).await.unwrap();

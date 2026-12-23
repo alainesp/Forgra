@@ -3192,7 +3192,7 @@ async fn exercise_delivery_test_rework() -> Result<()> {
     fs::create_dir_all(config_path(&target).parent().unwrap())?;
     fs::write(
         config_path(&target),
-        r#"{"queue":{"tests":[["git","grep","--quiet","repaired","--","repair.txt"]]}}"#,
+        r#"{"replan":{"minimum_difficulty":"disabled"},"queue":{"tests":[["git","grep","--quiet","repaired","--","repair.txt"]]}}"#,
     )?;
     let implemented = || {
         scripted_json_response(json!({

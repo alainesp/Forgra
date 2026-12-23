@@ -1016,11 +1016,11 @@ Onboarding preserves customized Explain settings. If Explain follows Ask, it pic
 
 ### Model presets
 
-Click **Quality** or **Balance**, or use the arrows. **Space** restores Quality. Changing the primary keeps the preset. The read-only preview below the presets updates immediately for all thirteen roles. Scroll down to see the difficulty table.
+Click **Quality** or **Balance**, or use the arrows. **Space** restores Quality. Changing the primary keeps the preset. The read-only preview below the presets updates immediately for all fourteen roles. Scroll down to see the difficulty table.
 
 **Quality** starts selected. It prioritizes correctness and scales reasoning with difficulty. **Balance** reduces quota use, cost and latency by reserving the strongest models for planning, conflicts and xHigh work. Automation and approvals are independent of this choice.
 
-Full **Apply** replaces manual models and efforts for all thirteen roles, including Codex, and separates shared profiles. The selected automation policy applies to each. Customized Explain stays unchanged and inherited Explain follows Ask. Existing projects keep their settings until Apply. Skip preserves the last applied choice. Forgra stores it in `.forgra/tui.json` as `onboarding.model_preset` (`quality` or `balance`). Missing values use Quality, including on version 1 projects. Global defaults carry the resulting role profiles while the preset stays local.
+Full **Apply** replaces manual models and efforts for all fourteen roles, including Codex, and separates shared profiles. The selected automation policy applies to each. Customized Explain stays unchanged and inherited Explain follows Ask. Existing projects keep their settings until Apply. Skip preserves the last applied choice. Forgra stores it in `.forgra/tui.json` as `onboarding.model_preset` (`quality` or `balance`). Missing values use Quality, including on version 1 projects. Global defaults carry the resulting role profiles while the preset stays local.
 
 Forgra saves the selections even with an empty or stale catalog. Availability checks still apply at launch. If a selection is unavailable, check the harness catalog and adjust the role in Settings. The wizard never substitutes another model or effort.
 
@@ -1115,6 +1115,12 @@ In new and resumed Codex chats, Plan, Review, Ask and workflow transcripts, info
 Interactive chats, Ask continuations and workflow previews show a separate **Model** and **You** exchange for each structured question or form field. A colored left edge runs through the exchange. ASCII mode uses `|`. The answer has the same background as your messages. Labels move above the text when fewer than 24 columns remain beside them.
 
 While a question is open, the transcript shows *Waiting for your answer*. After submission the pair appears at the answer's position, so intervening tool activity stays in order. A finished or interrupted chat can show *No answer recorded*. Select and copy an exchange to get the speaker names and original lines without the border, wrapping or waiting cue. Sensitive answers appear as `[REDACTED]`.
+
+## Replan controls
+
+In Settings, Replan follows Plan in the role list. It starts with matching defaults and has independent provider, model and effort controls. Set **Minimum replan difficulty** in Settings or onboarding and save it with portable defaults. Disabled dims the composer node. **Follows Plan** means the final planning checkpoint uses Plan's automation setting.
+
+Press **V** for **View changes** and again to return to the revision. **D** shows the original difficulty explanation and downstream choices. Request changes to revise only Replan. After failure choose **Retry**, **Use original plan** or **Stop**. Auto also waits for this decision.
 
 ## Refactor controls
 

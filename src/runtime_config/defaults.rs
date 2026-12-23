@@ -121,6 +121,7 @@ fn portable(config: &Value, tui: &Value) -> Result<Snapshot> {
             "roles",
             "harness_profiles",
             "review",
+            "replan",
             "refactor",
         ],
     );
@@ -320,12 +321,13 @@ mod tests {
         let (_project, base) = temp_utf8_dir();
         write_atomic_text(
             harness::config_path(&base),
-            r#"{"refactor":{"minimum_difficulty":"medium"},"review":{"minimum_impact":"disabled","rework_effort":"adaptive","max_auto_reworks":3}}"#,
+            r#"{"replan":{"minimum_difficulty":"xhigh"},"refactor":{"minimum_difficulty":"medium"},"review":{"minimum_impact":"disabled","rework_effort":"adaptive","max_auto_reworks":3}}"#,
         )
         .unwrap();
         write_atomic_text(tui_document::tui_config_path(&base), "{}").unwrap();
         assert!(save(&base, &path, false).unwrap());
         let saved: Value = serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(saved["config"]["replan"]["minimum_difficulty"], "xhigh");
         assert_eq!(saved["config"]["refactor"]["minimum_difficulty"], "medium");
         assert_eq!(
             saved["config"]["review"],

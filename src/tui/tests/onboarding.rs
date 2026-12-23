@@ -100,7 +100,7 @@ fn disabled_review_onboarding_gray_effort_and_help_without_io() {
         .unwrap();
     assert_eq!(
         app.onboarding.as_ref().unwrap().setup_focus,
-        OnboardingSetupFocus::Refactor
+        OnboardingSetupFocus::Replan
     );
     app.onboarding.as_mut().unwrap().setup_focus = OnboardingSetupFocus::Review;
     app.handle_onboarding_key(KeyEvent::new(KeyCode::BackTab, KeyModifiers::NONE), &tx)
@@ -221,11 +221,11 @@ fn onboarding_warning_tracks_primary_without_io() {
         for _ in 0..2 {
             let text = render_to_text(&mut app, 52, 48);
             assert!(text.contains("Applying onboarding"), "{text}");
-            assert!(text.contains("13 roles."), "{text}");
+            assert!(text.contains("14 roles."), "{text}");
             assert!(
                 !text
                     .lines()
-                    .any(|line| line.contains("Applying onboarding") && line.contains("13 roles."))
+                    .any(|line| line.contains("Applying onboarding") && line.contains("14 roles."))
             );
         }
     }
@@ -254,6 +254,7 @@ async fn onboarding_antigravity_apply_saves_exact_roles_with_incomplete_catalog(
         (HarnessRole::ConflictResolution, "Gemini Neon", "XHigh"),
         (HarnessRole::WorkflowAsk, "Gemini Neon", "High"),
         (HarnessRole::WorkflowPlan, "Gemini Neon", "XHigh"),
+        (HarnessRole::Replan, "Gemini Neon", "XHigh"),
         (HarnessRole::Refactor, "Gemini Neon", "XHigh"),
         (HarnessRole::ImplementXHigh, "Gemini Neon", "XHigh"),
         (HarnessRole::ImplementHigh, "Gemini Neon", "High"),
@@ -457,6 +458,7 @@ fn onboarding_controls_scroll_reset_and_navigate_without_io() {
         for key in [
             KeyCode::Char(' '),
             KeyCode::BackTab,
+            KeyCode::Tab,
             KeyCode::Tab,
             KeyCode::Tab,
             KeyCode::Tab,
@@ -1132,6 +1134,7 @@ fn onboarding_role_profiles_adapt_responsive_layouts_in_order_without_io() {
             "  Conflict resolution  kimi-k3.1-pro       / max",
             "  Ask                  deepseek-v4.1-flash / max",
             "  Plan                 kimi-k3.1-pro       / max",
+            "  Replan               kimi-k3.1-pro       / max",
             "  Refactor             kimi-k3.1-pro       / max",
         ]
     );
@@ -1152,6 +1155,8 @@ fn onboarding_role_profiles_adapt_responsive_layouts_in_order_without_io() {
             format!("{}max", " ".repeat(23)),
             "  Plan                 kimi-k3.1-pro".to_owned(),
             format!("{}max", " ".repeat(23)),
+            "  Replan               kimi-k3.1-pro".to_owned(),
+            format!("{}max", " ".repeat(23)),
             "  Refactor             kimi-k3.1-pro".to_owned(),
             format!("{}max", " ".repeat(23)),
         ]
@@ -1169,6 +1174,7 @@ fn onboarding_role_profiles_adapt_responsive_layouts_in_order_without_io() {
             "  Conflict resolution  kimi-k3.1-pro       / max",
             "  Ask                  deepseek-v4.1-flash / max",
             "  Plan                 kimi-k3.1-pro       / max",
+            "  Replan               kimi-k3.1-pro       / max",
             "  Refactor             kimi-k3.1-pro       / max",
         ]
     );
@@ -1189,6 +1195,8 @@ fn onboarding_role_profiles_adapt_responsive_layouts_in_order_without_io() {
             "  Ask         deepseek-v4.1-flash".to_owned(),
             format!("{}max", " ".repeat(14)),
             "  Plan        kimi-k3.1-pro".to_owned(),
+            format!("{}max", " ".repeat(14)),
+            "  Replan      kimi-k3.1-pro".to_owned(),
             format!("{}max", " ".repeat(14)),
             "  Refactor    kimi-k3.1-pro".to_owned(),
             format!("{}max", " ".repeat(14)),
@@ -1240,6 +1248,9 @@ fn onboarding_role_profiles_adapt_responsive_layouts_in_order_without_io() {
             "    deepseek-v4.1-flash",
             "    max",
             "  Plan",
+            "    kimi-k3.1-pro",
+            "    max",
+            "  Replan",
             "    kimi-k3.1-pro",
             "    max",
             "  Refactor",
@@ -3335,7 +3346,7 @@ async fn onboarding_tests_only_shows_enter_footer_and_applies() {
     assert!(text.contains("Project Tests"), "{text}");
     assert!(!text.contains("1 Harnesses"), "{text}");
     assert!(
-        !text.contains("Primary Codex") && !text.contains("13 roles"),
+        !text.contains("Primary Codex") && !text.contains("14 roles"),
         "{text}"
     );
     assert!(text.contains("[Enter Run tests & save]"), "{text}");
@@ -3685,7 +3696,7 @@ fn onboarding_summary_and_tab_locks_without_io() {
         "Primary Codex",
         "Full Access",
         "Balance",
-        "13 roles",
+        "14 roles",
         "OpenCode repository trust",
         "without approval",
     ] {

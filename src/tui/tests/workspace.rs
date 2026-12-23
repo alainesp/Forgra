@@ -1455,6 +1455,7 @@ fn difficulty_composer_modes_restore_selections_and_render_without_io() {
             )
             .unwrap();
             render_to_text(&mut app, 240, 30);
+            composer_workflow_field_hit(&app, "replan", ComposerWorkflowField::Effort);
             let hit = composer_workflow_field_hit(&app, "implement", ComposerWorkflowField::Effort);
             app.handle_mouse_event(mouse(
                 MouseEventKind::Down(MouseButton::Left),
@@ -1535,10 +1536,10 @@ fn difficulty_composer_modes_restore_selections_and_render_without_io() {
     );
     assert!(opts.harness_override_for_step("review").unwrap().manual());
     let layout = app.composer_workflow_graph_layout(&workflow, &graph);
-    assert_eq!(layout.nodes[1].detail, "Codex / Multiple / Multiple");
+    assert_eq!(layout.nodes[2].detail, "Codex / Multiple / Multiple");
     toggle(&mut app);
     assert_eq!(
-        app.composer_workflow_graph_layout(&workflow, &graph).nodes[1].detail,
+        app.composer_workflow_graph_layout(&workflow, &graph).nodes[2].detail,
         "Codex / Astra 6.3 / low"
     );
     assert_eq!(

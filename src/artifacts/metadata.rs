@@ -339,6 +339,11 @@ pub(crate) struct ConflictReview {
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct StepRetryState {
+    /// Only a committed send-back can select a numbered planning revision.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) planning_revision: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) original_plan: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub no_change: Option<NoChange>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -614,10 +619,33 @@ impl TaskMetadata {
             .map_or("implement", |s| &s.id)
     }
 
+    /// Inspect the frozen graph even before eligibility has been determined.
+    pub(crate) fn has_replan(&self) -> bool {
+        self.graph
+            .as_ref()
+            .is_some_and(|g| g.step("replan").is_some())
+    }
+
+    pub(crate) fn effective_artifact_id<'a>(&self, id: &'a str) -> &'a str {
+        if id == "plan"
+            && self
+                .step("replan")
+                .is_some_and(|s| s.status == StepStatus::Completed)
+        {
+            "replan"
+        } else {
+            id
+        }
+    }
+
     pub fn runtime_graph(&self) -> Option<WorkflowGraph> {
         let mut graph = self.graph.clone()?;
-        if self.workflow_id == "plan_implement_review" && self.step("refactor").is_none() {
-            graph.omit_refactor();
+        if self.workflow_id == "plan_implement_review" {
+            for optional in ["replan", "refactor"] {
+                if self.step(optional).is_none() {
+                    graph.omit_optional(optional);
+                }
+            }
         }
         graph.bind_implementation(self.active_implementation());
         Some(graph)

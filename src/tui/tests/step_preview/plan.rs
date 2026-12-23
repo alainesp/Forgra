@@ -559,6 +559,81 @@ fn classifier_repair_history_counts_one_classification() {
 }
 
 #[test]
+fn replan_approval_toggles_saved_diff_without_io() {
+    let (_temp, root) = temp_git_root();
+    let mut run = waiting_question_task_with_id(
+        &root,
+        None,
+        "checkpoint",
+        "plan",
+        "Approve?",
+        UserQuestionPresentation::PlanApproval {
+            plan_step: "plan".into(),
+        },
+        OffsetDateTime::now_utc(),
+    );
+    let store = ArtifactStore::open(&root, run.metadata.id).unwrap();
+    let plan = plan_approval_test_graph().steps()[0].clone();
+    let mut replan = plan.clone();
+    replan.id = "replan".into();
+    replan.harness_role = Some(HarnessRole::Replan);
+    replan.required_artifacts.push("plan".into());
+    let meta = &mut run.metadata;
+    meta.set_test_graph(WorkflowGraph::new(vec![plan, replan.clone()]).unwrap());
+    meta.steps[0].mark_completed(
+        store
+            .write_markdown_artifact("plan", "Old instructions")
+            .unwrap(),
+    );
+    let mut pending = StepTaskMetadata::pending(&replan);
+    pending.attempts = 1;
+    pending.retry_state.original_plan = Some(1);
+    pending.mark_waiting_for_user();
+    meta.steps.push(pending);
+    record_test_step_executions(meta);
+    meta.step_executions[0].difficulty = Some(classification(Difficulty::High));
+    store.replace_metadata(meta).unwrap();
+    store
+        .write_markdown_artifact("replan", "New instructions")
+        .unwrap();
+    store
+        .write_question(
+            "replan",
+            &json!({
+                "task_id": meta.id, "step_id": "replan", "question": "",
+                "presentation": {"kind":"plan_approval", "plan_step":"replan"},
+                "output_schema": {}
+            }),
+        )
+        .unwrap();
+    run.metadata = store.read_metadata().unwrap();
+    let (mut app, tx, logs) = test_app_with_channels(root);
+    app.selected_task_card = Some(TaskCardSelection::Recent(run.metadata.id));
+    app.recent_tasks = vec![run];
+    project_fixture_tasks(&mut app);
+    let _guard = crate::tui::guarded_fs::forbid_io();
+    for (w, h) in [(130, 46), (42, 18)] {
+        let frame = render_to_text(&mut app, w, h);
+        assert!(
+            frame.contains("View changes") && frame.contains("New instructions"),
+            "{frame}"
+        );
+        assert!(!frame.contains("- Old instructions"), "{frame}");
+        for key in ['v', 'V'] {
+            app.handle_key(
+                KeyEvent::new(KeyCode::Char(key), KeyModifiers::NONE),
+                &tx,
+                &logs,
+            )
+            .unwrap();
+            let frame = render_to_text(&mut app, w, h);
+            assert_eq!(frame.contains("View plan"), key == 'v', "{frame}");
+            assert_eq!(frame.contains("- Old instructions"), key == 'v', "{frame}");
+        }
+    }
+}
+
+#[test]
 fn refactor_plan_selector_cold_and_warm_without_io() {
     let (_temp, root) = temp_git_root();
     let mut run = waiting_question_task_with_id(

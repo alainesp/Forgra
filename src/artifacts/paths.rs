@@ -188,6 +188,7 @@ pub(super) fn validate_auxiliary_name(name: &str) -> Result<()> {
             | "harness-invocations.json"
             | "output.json"
             | "output.md"
+            | "replan.md"
             | "plan.md"
             | "patch.patch"
             | "delivery-rework.patch"

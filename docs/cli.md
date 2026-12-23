@@ -196,6 +196,22 @@ Run `forgra doctor --json` to inspect executable availability, version, ACP comm
 
 A writable OpenCode harness profile accepts an optional `opencode_agent` string. For example, `{"harness":"opencode","opencode_agent":"build","model":"provider/model"}` selects an advertised primary agent. Omitting the agent leaves selection to OpenCode. Changing the explicit agent or mapped roles changes the Full Access fingerprint. Existing provider-default fingerprints remain valid. See [OpenCode recovery](workflows.md#opencode-selection-and-stalled-turns).
 
+## Replan eligibility
+
+Set the threshold in `.forgra/config.json` before preparing a task.
+
+```json
+{
+  "replan": {
+    "minimum_difficulty": "high"
+  }
+}
+```
+
+Choose `low` for every plan, `medium` for scores 4–10, `high` for 7–10 (default), `xhigh` for 9–10 or `disabled` to skip Replan.
+
+Waiting command results expose `pending_step_id` in JSON. In task metadata, use the ID of the step with a pending question. Run `forgra task answer <task_id> replan --accept` to accept a revised plan. At a Replan failure the same command explicitly selects the original plan. Manual approval then uses `plan`. Retrying Plan reassesses eligibility. Both planning steps lock when Implement starts.
+
 ## Refactor eligibility
 
 Set `refactor.minimum_difficulty` in `.forgra/config.json` to `low` (all), `medium` (4+), `high` (7+, default), `xhigh` (9+) or `disabled`. CLI and automatic Plan approvals use the threshold saved at task preparation. Refactor defaults to Auto. For a manual checkpoint use `forgra task answer <task_id> refactor --accept`. An explicit retry is unavailable once Tests starts.

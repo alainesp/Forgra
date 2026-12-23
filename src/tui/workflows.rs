@@ -118,6 +118,17 @@ impl WorkflowPreviewProfiles<'_> {
         profile
     }
 
+    pub(super) fn disabled(&self, workflow: &str, step: &str) -> bool {
+        (step == "replan"
+            && self.config.replan.minimum_difficulty
+                == crate::harness_config::RefactorMinimum::Disabled)
+            || crate::task_options::builtin_review_step_disabled(
+                workflow,
+                step,
+                self.review_minimum(),
+            )
+    }
+
     pub(super) fn review_minimum(&self) -> ReviewMinimum {
         self.config.review.minimum_impact
     }
@@ -307,16 +318,11 @@ impl TuiApp {
         graph: &WorkflowGraph,
     ) -> ComposerWorkflowLayoutResolver {
         let profiles = self.workflow_preview_profiles(workflow_id);
-        let review_minimum = profiles.review_minimum();
         let mut steps = Vec::with_capacity(graph.steps().len());
         let mut eligible_steps = Vec::new();
         for (index, step) in graph.steps().iter().enumerate() {
             let automation = self.effective_workflow_step_automation(workflow_id, step);
-            let disabled = crate::task_options::builtin_review_step_disabled(
-                workflow_id,
-                &step.id,
-                review_minimum,
-            );
+            let disabled = profiles.disabled(workflow_id, &step.id);
             let has_profile = composer_workflow_step_has_profile(step);
             let candidates = if !disabled && has_profile {
                 profiles.candidates(step)
@@ -413,7 +419,7 @@ impl TuiApp {
         workflow_id: &str,
         step: &Step,
     ) -> StepAutomationMode {
-        self.workflow_node_override(workflow_id, &step.id)
+        self.workflow_node_override(workflow_id, step.automation_owner())
             .and_then(|override_config| override_config.automation)
             .unwrap_or(step.automation)
     }
@@ -553,6 +559,9 @@ impl TuiApp {
     }
 
     pub(super) fn toggle_workflow_automation(&mut self, workflow_id: &str, step: &Step) {
+        if step.id == "replan" {
+            return;
+        }
         let next = match self.effective_workflow_step_automation(workflow_id, step) {
             StepAutomationMode::Manual => StepAutomationMode::Automatic,
             StepAutomationMode::Automatic => StepAutomationMode::Manual,
@@ -738,11 +747,7 @@ impl TuiApp {
         step: &Step,
     ) -> Vec<PickerEntry> {
         let profiles = self.workflow_preview_profiles(workflow_id);
-        if crate::task_options::builtin_review_step_disabled(
-            workflow_id,
-            &step.id,
-            profiles.review_minimum(),
-        ) {
+        if profiles.disabled(workflow_id, &step.id) {
             return Vec::new();
         }
         let profile = profiles.display_profile(step);
@@ -777,11 +782,7 @@ impl TuiApp {
         step: &Step,
     ) -> Vec<PickerEntry> {
         let profiles = self.workflow_preview_profiles(workflow_id);
-        if crate::task_options::builtin_review_step_disabled(
-            workflow_id,
-            &step.id,
-            profiles.review_minimum(),
-        ) {
+        if profiles.disabled(workflow_id, &step.id) {
             return Vec::new();
         }
         let profile = profiles.display_profile(step);
@@ -1193,7 +1194,12 @@ impl ResolvedComposerWorkflowStep {
             let row = ComposerWorkflowDetailRow { detail, segments };
             [row.clone(), row.clone(), row]
         };
-        let title = composer_workflow_title_row(step_display_name(&step.id));
+        // Long Mermaid edge labels spill below the four-row composer preview.
+        let title = if step.id == "replan" {
+            "REPLAN  Follows Plan".to_owned()
+        } else {
+            composer_workflow_title_row(step_display_name(&step.id))
+        };
         let style = if disabled {
             WorkflowNodeStyle::Disabled
         } else if step.mode == StepMode::Mutating {
@@ -1205,7 +1211,11 @@ impl ResolvedComposerWorkflowStep {
         Self {
             step_id: step.id.clone(),
             title,
-            connector_label: workflow_connector_automation_icon(automation, icon_mode).to_owned(),
+            connector_label: if step.id == "replan" {
+                String::new()
+            } else {
+                workflow_connector_automation_icon(automation, icon_mode).to_owned()
+            },
             disabled,
             style,
             details,

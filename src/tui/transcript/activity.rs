@@ -7,7 +7,7 @@ pub(super) enum ConversationBlock<'a> {
         offset: usize,
         event: usize,
     },
-    JoinedAgent(String),
+    JoinedAgent(usize, String),
     Activity(Vec<Call<'a>>),
 }
 
@@ -294,7 +294,10 @@ pub(in crate::tui) fn expanded_records(
         if let ConversationBlock::Activity(calls) = block {
             // Copy sees the whole group, including calls whose headers were
             // expanded in a later display section.
-            let mut open = false;
+            let mut open = folds
+                .groups
+                .get(&calls[0].offset)
+                .is_some_and(|g| folds.is_expanded(FoldId::Group(g.first)));
             for call in calls {
                 open |= folds.is_expanded(FoldId::Group(call.offset));
                 if open && folds.is_expanded(FoldId::Call(call.offset)) {
@@ -333,6 +336,14 @@ pub(in crate::tui) fn record_owners(events: &[TranscriptEvent]) -> Vec<usize> {
     owners
 }
 
+pub(in crate::tui) fn hidden_initialization(event: &TranscriptEvent) -> bool {
+    let (method, _) = labels(event);
+    matches!(method, "initialize" | "initialized" | "acp/initialize")
+        || event.body().starts_with("Codex app-server initialized:")
+            && matches!(method, "harness/stdout" | "workflow/stdout")
+            && event.body().lines().count() == 1
+}
+
 fn group_events<'a>(
     events: &'a [TranscriptEvent],
     offset: &dyn Fn(usize) -> usize,
@@ -346,14 +357,10 @@ fn group_events<'a>(
     let mut folded_update = false;
     for (i, event) in events.iter().enumerate() {
         let follows_update = std::mem::take(&mut folded_update);
-        let (method, _) = labels(event);
-        if matches!(method, "initialize" | "initialized" | "acp/initialize")
-            || event.body().starts_with("Codex app-server initialized:")
-                && matches!(method, "harness/stdout" | "workflow/stdout")
-                && event.body().lines().count() == 1
-        {
+        if hidden_initialization(event) {
             continue;
         }
+        let (method, _) = labels(event);
         if method.starts_with("item/autoApprovalReview/")
             && let Some(key) = event.item_id()
         {
@@ -388,9 +395,9 @@ fn group_events<'a>(
                 if let ConversationBlock::Message(previous) = last
                     && let TranscriptEvent::Agent { body } = &events[*previous]
                 {
-                    *last = ConversationBlock::JoinedAgent(body.clone());
+                    *last = ConversationBlock::JoinedAgent(offset(*previous), body.clone());
                 }
-                if let ConversationBlock::JoinedAgent(joined) = last {
+                if let ConversationBlock::JoinedAgent(_, joined) = last {
                     joined.push_str(body);
                     continue;
                 }
@@ -525,18 +532,36 @@ impl TranscriptFoldState {
         let mut remapped_pending = pending.filter(|id| id.offset() < dropped);
         state.expanded.retain(|id| id.offset() < dropped);
         state.selected = state.selected.filter(|id| id.offset() < dropped);
-        state.pages.retain(|&id, _| id < dropped);
+        state
+            .pages
+            .retain(|&id, focus| id < dropped || (id == usize::MAX && *focus < dropped));
+        let mut remap = |old: FoldId, new: FoldId| {
+            if let Some((id, within)) = self.anchor
+                && id == old
+            {
+                state.anchor = Some((new, within));
+            }
+            if let FoldId::Call(id) = old {
+                if self.pages.get(&usize::MAX) == Some(&id) {
+                    state.pages.insert(usize::MAX, new.offset());
+                }
+                if let Some(page) = self.pages.get(&id) {
+                    state.pages.insert(new.offset(), *page);
+                }
+            }
+            if pending == Some(old) {
+                remapped_pending = Some(new);
+            }
+            if self.is_expanded(old) {
+                state.expanded.insert(new);
+            }
+            if self.selected == Some(old) {
+                state.selected = Some(new);
+            }
+        };
         for (key, old) in live_reviews {
             if let Some(&new) = saved_reviews.get(key) {
-                if pending == Some(FoldId::Call(old)) {
-                    remapped_pending = Some(FoldId::Call(new));
-                }
-                if self.is_expanded(FoldId::Call(old)) {
-                    state.expanded.insert(FoldId::Call(new));
-                }
-                if self.selected == Some(FoldId::Call(old)) {
-                    state.selected = Some(FoldId::Call(new));
-                }
+                remap(FoldId::Call(old), FoldId::Call(new));
             }
         }
         for ((group, call), (target_group, target)) in live.iter().rev().zip(saved.iter().rev()) {
@@ -546,25 +571,8 @@ impl TranscriptFoldState {
             {
                 break;
             }
-            for (old, new) in [
-                (FoldId::Group(*group), FoldId::Group(*target_group)),
-                (FoldId::Call(call.offset), FoldId::Call(target.offset)),
-            ] {
-                if let FoldId::Call(id) = old
-                    && let Some(page) = self.pages.get(&id)
-                {
-                    state.pages.insert(new.offset(), *page);
-                }
-                if pending == Some(old) {
-                    remapped_pending = Some(new);
-                }
-                if self.is_expanded(old) {
-                    state.expanded.insert(new);
-                }
-                if self.selected == Some(old) {
-                    state.selected = Some(new);
-                }
-            }
+            remap(FoldId::Group(*group), FoldId::Group(*target_group));
+            remap(FoldId::Call(call.offset), FoldId::Call(target.offset));
         }
         (state, remapped_pending)
     }
@@ -695,29 +703,113 @@ fn executable(word: &str) -> Option<String> {
     .then(|| name.to_owned())
 }
 
-fn running_names(running: &[&Call], mode: IconMode, budget: usize) -> String {
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(in crate::tui) struct GroupSummary {
+    pub(in crate::tui) first: usize,
+    pub(in crate::tui) approvals: BTreeMap<usize, std::sync::Arc<TranscriptEvent>>,
+    pub(in crate::tui) interrupted: BTreeSet<usize>,
+    counts: BTreeMap<&'static str, usize>,
+    failures: usize,
+    running: usize,
+    names: Vec<(&'static str, Option<String>)>,
+}
+
+impl GroupSummary {
+    fn collect(calls: &[Call]) -> Self {
+        let mut result = Self {
+            first: calls[0].offset,
+            ..Default::default()
+        };
+        for call in calls {
+            *result.counts.entry(call.category).or_default() += 1;
+            match call.lifecycle() {
+                CommandLifecycle::Failed => result.failures += 1,
+                CommandLifecycle::Running => {
+                    result.running += 1;
+                    if result.names.len() < 3 {
+                        result
+                            .names
+                            .push((call.category, call.recorded_command().map(str::to_owned)));
+                    }
+                }
+                _ => {}
+            }
+        }
+        result
+    }
+}
+
+#[derive(Debug, Default)]
+pub(in crate::tui) struct ActivityIndex {
+    pub(in crate::tui) groups: Vec<(GroupSummary, Vec<usize>)>,
+    pub(in crate::tui) reviews: Vec<usize>,
+    pub(in crate::tui) approvals: BTreeMap<usize, usize>,
+    pub(in crate::tui) interrupted: BTreeSet<usize>,
+}
+
+pub(in crate::tui) fn workflow_groups(
+    events: &[TranscriptEvent],
+    offsets: &[usize],
+    ended: bool,
+) -> ActivityIndex {
+    let mut index = ActivityIndex::default();
+    let approvals: std::collections::HashMap<_, _> = events
+        .iter()
+        .enumerate()
+        .filter(|(_, e)| labels(e).0.ends_with("requestApproval"))
+        .map(|(i, e)| (std::ptr::from_ref(e), i))
+        .collect();
+    for block in conversation_blocks(events, &|i| offsets[i]) {
+        match block {
+            ConversationBlock::Review { offset, .. } => index.reviews.push(offset),
+            ConversationBlock::Activity(mut calls) => {
+                if ended {
+                    interrupt_unfinished(&mut calls);
+                }
+                for call in &calls {
+                    if call.status == Some("interrupted") {
+                        index.interrupted.insert(call.offset);
+                    }
+                    if let Some(approval) = call.approval {
+                        index
+                            .approvals
+                            .insert(call.offset, approvals[&std::ptr::from_ref(approval)]);
+                    }
+                }
+                index.groups.push((
+                    GroupSummary::collect(&calls),
+                    calls.iter().map(|c| c.offset).collect(),
+                ));
+            }
+            _ => {}
+        }
+    }
+    index
+}
+
+fn running_names(summary: &GroupSummary, mode: IconMode, budget: usize) -> String {
     let (arrow, more) = if mode == IconMode::Ascii {
         (" -> ", "...")
     } else {
         (" → ", "…")
     };
-    let mut spare = 3usize.saturating_sub(running.len());
+    let mut spare = 3usize.saturating_sub(summary.running);
     let mut groups = Vec::new();
     let mut expanded = None;
-    for call in running.iter().take(3) {
-        let names = call
-            .recorded_command()
-            .filter(|_| call.category == "command")
+    for (category, command) in &summary.names {
+        let names = command
+            .as_deref()
+            .filter(|_| *category == "command")
             .and_then(|command| executable_names(&normalize_shell_command_display(command)));
         let Some(names) = names else {
-            if running.len() > 1 {
-                groups.push(call.category.to_owned());
+            if summary.running > 1 {
+                groups.push((*category).to_owned());
             }
             continue;
         };
         let count = names.len().min(1 + spare);
         // With two calls only one chain can use the third slot.
-        if running.len() == 2 && count > 1 {
+        if summary.running == 2 && count > 1 {
             expanded = Some((groups.len(), format!("{}{more}", names[0])));
         }
         spare -= count - 1;
@@ -734,16 +826,15 @@ fn running_names(running: &[&Call], mode: IconMode, budget: usize) -> String {
         groups[index] = compact;
         result = groups.join(", ");
     }
-    if running.len() > 3 && !result.ends_with(more) {
+    if summary.running > 3 && !result.ends_with(more) {
         result.push_str(more);
     }
     result
 }
 
 fn summary_spans(
-    calls: &[Call],
+    stats: &GroupSummary,
     connected: bool,
-    running: &[&Call],
     open: bool,
     width: usize,
     palette: ThemePalette,
@@ -755,29 +846,27 @@ fn summary_spans(
     } else {
         " · "
     };
-    let failures = calls
-        .iter()
-        .filter(|call| call.lifecycle() == CommandLifecycle::Failed)
-        .count();
+    let failures = stats.failures;
+    let total = stats.counts.values().sum::<usize>();
     let spinner = tui_running_status_icon(mode, options.animation_frame);
     let indent = match (connected, mode) {
         (false, _) => "  ",
         (true, IconMode::Ascii) => "\\ ",
         (true, _) => "└ ",
     };
-    let active = !running.is_empty();
+    let active = stats.running != 0;
     let icon = if active { spinner } else { marker(mode, open) };
-    let label = match running {
-        [] => String::new(),
-        [call] => {
-            let article = if matches!(call.category, "edit" | "other tool") {
+    let label = match stats.running {
+        0 => String::new(),
+        1 => {
+            let article = if matches!(stats.names[0].0, "edit" | "other tool") {
                 "an"
             } else {
                 "a"
             };
-            format!(" Running {article} {}", call.category)
+            format!(" Running {article} {}", stats.names[0].0)
         }
-        calls => format!(" Running {} tools", calls.len()),
+        count => format!(" Running {count} tools"),
     };
     let mut full = Vec::new();
     let mut short = Vec::new();
@@ -788,7 +877,7 @@ fn summary_spans(
         ("search", "find"),
         ("other tool", "other"),
     ] {
-        let n = calls.iter().filter(|c| c.category == kind).count();
+        let n = stats.counts.get(kind).copied().unwrap_or_default();
         if n > 0 {
             let suffix = match (n, kind) {
                 (1, _) => "",
@@ -818,19 +907,15 @@ fn summary_spans(
     let gap = if active { sep } else { " " };
     let prefix = format!("{indent}{icon}{label}");
     let fixed = display_width(&prefix) + display_width(gap) + suffix_width;
-    if let Some(counts) = [
-        full.join(sep),
-        short.join(sep),
-        format!("{} total", calls.len()),
-    ]
-    .into_iter()
-    .find(|counts| fixed + display_width(counts) <= width)
+    if let Some(counts) = [full.join(sep), short.join(sep), format!("{} total", total)]
+        .into_iter()
+        .find(|counts| fixed + display_width(counts) <= width)
     {
         spans.push(Span::styled(indent, summary));
         spans.push(Span::styled(format!("{icon}{label}"), highlight));
         let budget = width.saturating_sub(fixed + display_width(&counts) + display_width(sep));
         if active && budget > if mode == IconMode::Ascii { 3 } else { 1 } {
-            let names = running_names(running, mode, budget);
+            let names = running_names(stats, mode, budget);
             if !names.is_empty() {
                 let names = if mode == IconMode::Ascii {
                     truncate_display_width_ascii(&names, budget)
@@ -842,7 +927,7 @@ fn summary_spans(
         }
         spans.push(Span::styled(format!("{gap}{counts}{failure_sep}"), summary));
     } else {
-        let compact_width = display_width(icon) + 1 + calls.len().to_string().len();
+        let compact_width = display_width(icon) + 1 + total.to_string().len();
         let connector_width = if connected { display_width(indent) } else { 0 };
         if failures > 0 && connector_width + compact_width + suffix_width > width {
             failure_sep = " ";
@@ -854,14 +939,11 @@ fn summary_spans(
                 spans.push(Span::styled(indent, summary));
             }
             spans.push(Span::styled(icon, highlight));
-            spans.push(Span::styled(
-                format!(" {}{failure_sep}", calls.len()),
-                summary,
-            ));
+            spans.push(Span::styled(format!(" {}{failure_sep}", total), summary));
         } else if active {
             spans.push(Span::styled(icon, highlight));
         } else if failures == 0 {
-            spans.push(Span::styled(calls.len().to_string(), summary));
+            spans.push(Span::styled(total.to_string(), summary));
         }
     }
     if !failure.is_empty() {
@@ -876,13 +958,13 @@ fn summary_spans(
 }
 
 #[allow(clippy::too_many_arguments)]
-pub(super) fn render_activity(
+pub(super) fn render_activity<'a>(
     lines: &mut Vec<Line<'static>>,
     headers: &mut Vec<(usize, FoldId)>,
     fold_lines: &mut Vec<(FoldId, std::ops::Range<usize>)>,
-    calls: &[Call],
+    calls: &mut [Call<'a>],
     connected: bool,
-    state: &TranscriptFoldState,
+    state: &'a TranscriptFoldState,
     palette: ThemePalette,
     options: SemanticTranscriptRenderOptions,
 ) -> bool {
@@ -897,16 +979,30 @@ pub(super) fn render_activity(
     } else {
         " · "
     };
-    let group = FoldId::Group(calls[0].offset);
-    let open = calls
-        .iter()
-        .any(|call| state.is_expanded(FoldId::Group(call.offset)));
-    let running = calls
-        .iter()
-        .filter(|call| call.lifecycle() == CommandLifecycle::Running)
-        .collect::<Vec<_>>();
+    let local;
+    let stats = if let Some(stats) = state.groups.get(&calls[0].offset) {
+        for call in calls.iter_mut() {
+            if stats.interrupted.contains(&call.offset) {
+                call.status = Some("interrupted");
+            }
+            if let Some(approval) = stats.approvals.get(&call.offset) {
+                call.approval = Some(approval);
+            }
+            if call.category == "command" && call.command.is_none() {
+                call.command = call.approval.and_then(command_text);
+            }
+        }
+        stats
+    } else {
+        local = GroupSummary::collect(calls);
+        &local
+    };
+    let group = FoldId::Group(stats.first);
+    let open = state.is_expanded(group)
+        || calls
+            .iter()
+            .any(|call| state.is_expanded(FoldId::Group(call.offset)));
     let spinner = tui_running_status_icon(mode, options.animation_frame);
-    let spans = summary_spans(calls, connected, &running, open, width, palette, options);
     let mut header = |lines: &mut Vec<Line<'static>>, id, spans| {
         headers.push((lines.len(), id));
         let mut line = Line::from(truncate_spans_to_width(
@@ -921,7 +1017,13 @@ pub(super) fn render_activity(
         lines.push(line);
     };
     let group_start = lines.len();
-    header(lines, group, spans);
+    if stats.first == calls[0].offset {
+        header(
+            lines,
+            group,
+            summary_spans(stats, connected, open, width, palette, options),
+        );
+    }
     if open {
         for call in calls {
             let id = FoldId::Call(call.offset);
@@ -973,5 +1075,5 @@ pub(super) fn render_activity(
         }
     }
     fold_lines.push((group, group_start..lines.len()));
-    !running.is_empty()
+    stats.running != 0
 }

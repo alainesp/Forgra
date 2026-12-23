@@ -68,6 +68,9 @@ impl TaskOutputEntry {
             },
             Self::Folder { key, .. } => TaskOutputSelectionKey::Folder { key: key.clone() },
             Self::File { path, .. } => TaskOutputSelectionKey::File { path: path.clone() },
+            Self::LiveTranscript {
+                path: Some(path), ..
+            } => TaskOutputSelectionKey::File { path: path.clone() },
             Self::LiveTranscript { step_id, .. } => TaskOutputSelectionKey::LiveTranscript {
                 step_id: step_id.clone(),
             },
@@ -430,7 +433,8 @@ pub(in crate::tui::tasks) fn selected_output_for_key(
 ) -> Option<usize> {
     entries
         .iter()
-        .position(|entry| entry.selection_key() == *key)
+        .position(|entry| entry.selection_key() == *key || matches!((entry,key),
+            (TaskOutputEntry::LiveTranscript {step_id,..}, TaskOutputSelectionKey::LiveTranscript {step_id: saved}) if step_id == saved))
 }
 
 pub(in crate::tui::tasks) fn default_task_output_step_id(run: &RecentTask) -> Option<String> {

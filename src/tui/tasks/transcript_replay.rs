@@ -80,7 +80,7 @@ pub(super) fn replay_at_width(
                 };
             }
             let (text, has_running_commands) = semantic_transcript_replay_text(
-                semantic,
+                *semantic,
                 source
                     .truncated
                     .then_some((source.read_size, source.total_size)),
@@ -325,7 +325,7 @@ fn read_transcript_file(path: &Utf8Path) -> String {
     match source.content {
         TranscriptAwareContent::Semantic(semantic) => {
             semantic_transcript_replay_text(
-                semantic,
+                *semantic,
                 source
                     .truncated
                     .then_some((source.read_size, source.total_size)),

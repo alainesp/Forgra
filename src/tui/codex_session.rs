@@ -6089,6 +6089,7 @@ fn codex_session_transcript_text(
 ) -> SemanticTranscriptRender {
     if tab.is_draft {
         return SemanticTranscriptRender {
+            positions: WorkflowRows::default(),
             documents: vec![],
             messages: Vec::new(),
             text: Text::from(format!("Target: {}", tab.cwd)),
@@ -6103,6 +6104,7 @@ fn codex_session_transcript_text(
         && (tab.history_request.is_some() || tab.history_error.is_some())
     {
         return SemanticTranscriptRender {
+            positions: WorkflowRows::default(),
             documents: vec![],
             messages: Vec::new(),
             text: Text::from(
@@ -6118,6 +6120,7 @@ fn codex_session_transcript_text(
     }
     if tab.semantic_transcript.is_empty() && tab.history.is_none() {
         return SemanticTranscriptRender {
+            positions: WorkflowRows::default(),
             documents: vec![],
             messages: Vec::new(),
             text: Text::from(

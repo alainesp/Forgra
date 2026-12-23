@@ -2162,3 +2162,22 @@ fn agent_progress_survives_detach_resets_on_retry_and_stays_out_of_artifacts() {
     let reopened = app.push_tab(MainTabKind::Task(TaskTab::output(id)));
     assert_artifacts(&mut app, reopened);
 }
+
+#[test]
+fn workflow_transcript_selection_survives_live_to_file_and_added_rows() {
+    let live = TaskOutputEntry::LiveTranscript {
+        step_id: "plan".into(),
+        path: Some("01-plan/transcript.md".into()),
+    };
+    let saved = |path: &str| TaskOutputEntry::File {
+        step_id: "plan".into(),
+        label: "transcript.md".into(),
+        path: path.into(),
+    };
+    let entries = [
+        saved("02-plan/transcript.md"),
+        saved("01-plan/transcript.md"),
+    ];
+    assert_ne!(live.selection_key(), entries[0].selection_key());
+    assert_eq!(live.selection_key(), entries[1].selection_key());
+}

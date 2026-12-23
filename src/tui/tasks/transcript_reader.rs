@@ -93,6 +93,7 @@ impl SteeringSpan {
 
 #[derive(Debug, Clone)]
 pub(in crate::tui) struct SemanticTranscriptSource {
+    pub(in crate::tui) window: Option<WorkflowWindow>,
     pub(in crate::tui) answer_part: Option<AnswerPart>,
     pub(in crate::tui) preceding_prompt: Option<String>,
     pub(in crate::tui) preceding_bytes: usize,
@@ -107,8 +108,17 @@ pub(in crate::tui) struct SemanticTranscriptSource {
 }
 
 impl SemanticTranscriptSource {
+    pub(super) fn saved_records(&self) -> (&[TranscriptEvent], &[usize]) {
+        if let Some(file) = self.indexes.first() {
+            (&file.index.events, &file.index.offsets)
+        } else {
+            (&self.events, &self.event_offsets)
+        }
+    }
+
     pub(in crate::tui) fn from_replay(events: Vec<TranscriptEvent>) -> Self {
         Self {
+            window: None,
             answer_part: None,
             preceding_prompt: None,
             preceding_bytes: 0,
@@ -126,7 +136,7 @@ impl SemanticTranscriptSource {
 
 #[derive(Debug)]
 pub(in crate::tui) enum TranscriptAwareContent {
-    Semantic(SemanticTranscriptSource),
+    Semantic(Box<SemanticTranscriptSource>),
     Plain(Vec<u8>),
 }
 
@@ -206,6 +216,7 @@ pub(in crate::tui) struct IndexedFile {
     id: std::sync::Arc<ChunkOwner>,
     // Reuse the final Ask window, including its lookback, for output.md comparison.
     answer_tail: std::sync::OnceLock<Vec<u8>>,
+    activity: [std::sync::OnceLock<ActivityIndex>; 2],
     #[cfg(test)]
     detail_reads: std::sync::atomic::AtomicUsize,
     #[cfg(test)]
@@ -377,6 +388,7 @@ impl IndexedFile {
         let source = Arc::new(Self {
             id,
             answer_tail: Default::default(),
+            activity: Default::default(),
             #[cfg(test)]
             detail_reads: Default::default(),
             #[cfg(test)]
@@ -533,6 +545,7 @@ pub(super) struct TranscriptIndex {
     redacted: BTreeSet<usize>,
     long_commands: BTreeMap<usize, usize>,
     parameters: BTreeMap<usize, Vec<std::ops::Range<u64>>>,
+    starts: Vec<usize>,
     sections: Vec<Section>,
     totals: TranscriptTotals,
     // Prefix sums over physical records. Folded updates occupy no answer bytes.
@@ -712,9 +725,19 @@ impl TranscriptIndex {
             previous = streamed.then_some(event);
         }
         starts.push(self.events.len());
+        self.starts = starts;
+        (self.sections, self.totals) = self.pack_sections(&BTreeSet::new());
+    }
+
+    fn pack_sections(&self, omitted: &BTreeSet<usize>) -> (Vec<Section>, TranscriptTotals) {
+        let mut sections = Vec::new();
+        let mut totals = TranscriptTotals::default();
         let mut used = TranscriptTotals::default();
-        for pair in starts.windows(2) {
+        for pair in self.starts.windows(2) {
             let (start, end) = (pair[0], pair[1]);
+            if omitted.contains(&start) {
+                continue;
+            }
             let event = &self.events[start];
             let streamed = streamed_message(event);
             let bytes = if streamed {
@@ -728,10 +751,10 @@ impl TranscriptIndex {
                 0
             };
             let item = TranscriptTotals { items: 1, bytes };
-            self.totals.include(item);
+            totals.include(item);
             if streamed && bytes > SECTION_BYTES {
                 let count = bytes.div_ceil(CHUNK_BYTES);
-                self.sections.extend((1..=count).map(|number| Section {
+                sections.extend((1..=count).map(|number| Section {
                     records: start..end,
                     part: Some(AnswerPart {
                         number: NonZeroUsize::new(number).unwrap(),
@@ -743,15 +766,16 @@ impl TranscriptIndex {
             }
             used.include(item);
             if used.items == 1 || !used.fits() {
-                self.sections.push(Section {
+                sections.push(Section {
                     records: start..end,
                     part: None,
                 });
                 used = item;
             } else {
-                self.sections.last_mut().unwrap().records.end = end;
+                sections.last_mut().unwrap().records.end = end;
             }
         }
+        (sections, totals)
     }
 
     fn load(
@@ -824,7 +848,9 @@ fn indexed_copy(path: &Utf8Path, folds: &TranscriptFoldState) -> anyhow::Result<
             TranscriptAwareContent::Plain(bytes) => Ok(String::from_utf8(bytes)?),
         };
     };
-    copy_history(&source, folds, InteractiveHarness::Codex)
+    let mut complete = folds.clone();
+    complete.groups.clear();
+    copy_history(&source, &complete, InteractiveHarness::Codex)
 }
 
 pub(in crate::tui) fn copy_history(
@@ -865,13 +891,215 @@ pub(in crate::tui) fn copy_history(
     Ok(output)
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(in crate::tui) struct WorkflowWindow {
+    pub(in crate::tui) groups: BTreeMap<usize, GroupSummary>,
+    pub(in crate::tui) size: u64,
+    pub(in crate::tui) extent: (usize, usize),
+    pub(in crate::tui) remote_change: Option<usize>,
+    pub(in crate::tui) earlier_header: Option<(usize, FoldId)>,
+    pub(in crate::tui) later_header: Option<(usize, FoldId)>,
+    pub(in crate::tui) previous: Option<usize>,
+    pub(in crate::tui) next: Option<usize>,
+    pub(in crate::tui) explicit: bool,
+    pub(in crate::tui) before_part: bool,
+    pub(in crate::tui) after_part: bool,
+}
+
+impl TranscriptFoldState {
+    fn for_workflow(&self) -> Self {
+        let mut state = self.clone();
+        state.workflow = true;
+        state
+    }
+}
+
+impl TranscriptIndex {
+    fn workflow_window(
+        &self,
+        activity: &ActivityIndex,
+        folds: &TranscriptFoldState,
+        size: u64,
+        omitted: &mut BTreeSet<usize>,
+    ) -> (Section, WorkflowWindow) {
+        for (summary, calls) in &activity.groups {
+            if !folds.is_expanded(FoldId::Group(summary.first)) {
+                for offset in calls.iter().skip(1) {
+                    omitted.insert(self.offsets.binary_search(offset).unwrap());
+                }
+            }
+        }
+        // Start with neighboring budgets. The renderer can request more once
+        // it knows which records produced rows and how far they wrapped.
+        let packed;
+        let budgets = if omitted.is_empty() {
+            &self.sections
+        } else {
+            packed = self.pack_sections(omitted).0;
+            &packed
+        };
+        let locate = |offset| {
+            budgets
+                .partition_point(|s| self.offsets[s.records.end - 1] < offset)
+                .min(budgets.len() - 1)
+        };
+        let mut center = folds.section.unwrap_or(usize::MAX).min(budgets.len() - 1);
+        let overlap = folds.overlap.filter(|_| folds.seen_size == Some(size));
+        if let Some(id) = folds.header_jump {
+            center = locate(id.offset());
+        } else if folds.overlap.is_some() && overlap.is_none() && folds.anchor.is_none() {
+            // A following viewport may have grown backwards to fill its height.
+            center = budgets.len() - 1;
+        } else if overlap.is_none()
+            && let Some((id, _)) = folds.anchor
+        {
+            let anchored = locate(id.offset());
+            // Keep an intentional overlapping shift or a specific part of the
+            // same answer. A repacked section number alone cannot locate a row.
+            let overlaps = center.abs_diff(anchored) == 1
+                && budgets[center].part.is_none()
+                && budgets[anchored].part.is_none();
+            if !overlaps && budgets[center].records != budgets[anchored].records {
+                center = anchored;
+            }
+        }
+        let mut left = center;
+        let mut right = center;
+        let mut section = budgets[center].clone();
+        if section.part.is_none() {
+            if left > 0 && budgets[left - 1].part.is_none() {
+                left -= 1;
+            }
+            if right + 1 < budgets.len() && budgets[right + 1].part.is_none() {
+                right += 1;
+            }
+            if let Some(offset) = overlap {
+                let keep = locate(offset);
+                left = left.min(keep);
+                right = right.max(keep);
+            }
+            section.records = budgets[left].records.start..budgets[right].records.end;
+        }
+        let first = self.offsets[section.records.start];
+        let last = self.offsets[section.records.end - 1];
+        let mut visible = BTreeMap::new();
+        let mut earlier_header = None;
+        let mut later_header = None;
+        for (summary, calls) in &activity.groups {
+            let open = folds.is_expanded(FoldId::Group(summary.first));
+            if summary.first < first {
+                let id = if open {
+                    FoldId::Call(calls[calls.partition_point(|&o| o < first) - 1])
+                } else {
+                    FoldId::Group(summary.first)
+                };
+                earlier_header = Some((locate(id.offset()), id));
+            }
+            if later_header.is_none() {
+                if summary.first > last {
+                    later_header = Some((locate(summary.first), FoldId::Group(summary.first)));
+                } else if open
+                    && let Some(&offset) = calls.get(calls.partition_point(|&o| o <= last))
+                {
+                    later_header = Some((locate(offset), FoldId::Call(offset)));
+                }
+            }
+            if let Some(&offset) = calls.get(calls.partition_point(|&o| o < first))
+                && offset <= last
+                && !omitted.contains(&self.offsets.binary_search(&offset).unwrap())
+            {
+                let mut summary = summary.clone();
+                if open {
+                    for &call in &calls[calls.partition_point(|&o| o < first)
+                        ..calls.partition_point(|&o| o <= last)]
+                    {
+                        if activity.interrupted.contains(&call) {
+                            summary.interrupted.insert(call);
+                        }
+                        if let Some(&approval) = activity.approvals.get(&call)
+                            && !section.records.contains(&approval)
+                        {
+                            summary
+                                .approvals
+                                .insert(call, self.events[approval].clone().into());
+                        }
+                    }
+                }
+                visible.insert(offset, summary);
+            }
+        }
+        let reviews = &activity.reviews;
+        if let Some(&offset) = reviews[..reviews.partition_point(|&o| o < first)].last()
+            && earlier_header.is_none_or(|(_, id)| id.offset() < offset)
+        {
+            earlier_header = Some((locate(offset), FoldId::Call(offset)));
+        }
+        if let Some(&offset) = reviews.get(reviews.partition_point(|&o| o <= last))
+            && later_header.is_none_or(|(_, id)| id.offset() > offset)
+        {
+            later_header = Some((locate(offset), FoldId::Call(offset)));
+        }
+        let before = left.checked_sub(1);
+        let after = (right + 1 < budgets.len()).then_some(right + 1);
+        let explicit = section.part.is_some();
+        let before_part = before.is_some_and(|i| budgets[i].part.is_some());
+        let after_part = after.is_some_and(|i| budgets[i].part.is_some());
+        // A late update belongs where its call is displayed, regardless of
+        // the physical position of the update in the appended bytes.
+        let remote_change = folds
+            .seen_size
+            .filter(|&n| n < size && after.is_some())
+            .and_then(|n| {
+                let start = self.offsets.partition_point(|&o| o < n as usize);
+                self.owners[start..]
+                    .iter()
+                    .copied()
+                    .filter(|&i| i >= section.records.end && i < self.events.len())
+                    .filter(|&i| !hidden_initialization(&self.events[i]))
+                    .map(|i| {
+                        let offset = self.offsets[i];
+                        if omitted.contains(&i) {
+                            let group = activity.groups.partition_point(|(s, _)| s.first <= offset);
+                            activity.groups[group - 1].0.first
+                        } else {
+                            offset
+                        }
+                    })
+                    .filter(|&offset| offset > last)
+                    .max()
+            });
+        // Sparse windows can cover many budgets. Keep header-only hidden
+        // records out of the resident event buffer.
+        omitted.extend(
+            section
+                .records
+                .clone()
+                .filter(|&i| hidden_initialization(&self.events[i])),
+        );
+        let window = WorkflowWindow {
+            groups: visible,
+            size,
+            extent: (first, last),
+            remote_change,
+            earlier_header,
+            later_header,
+            previous: before,
+            next: after,
+            explicit,
+            before_part,
+            after_part,
+        };
+        (section, window)
+    }
+}
+
 pub(super) fn read_step_history(
     path: &Utf8Path,
     boundary: u64,
     folds: &TranscriptFoldState,
 ) -> Result<SemanticTranscriptSource, String> {
-    if let Some(history) =
-        indexed_history(path, folds, false, Some(boundary)).map_err(|e| format!("{e:#}"))?
+    if let Some(history) = indexed_history(path, &folds.for_workflow(), false, Some(boundary))
+        .map_err(|e| format!("{e:#}"))?
     {
         return Ok(history);
     }
@@ -956,6 +1184,8 @@ pub(in crate::tui) fn indexed_session_history(
     } else {
         0
     };
+    let mut window = None;
+    let mut omitted = BTreeSet::new();
     let Section {
         records: range,
         part: answer_part,
@@ -964,6 +1194,12 @@ pub(in crate::tui) fn indexed_session_history(
             records: 0..full.events.len(),
             part: None,
         }
+    } else if folds.workflow {
+        let groups = shared.activity[usize::from(folds.turn_ended)]
+            .get_or_init(|| workflow_groups(&full.events, &full.offsets, folds.turn_ended));
+        let (section, extent) = full.workflow_window(groups, folds, size, &mut omitted);
+        window = Some(extent);
+        section
     } else {
         let first = full
             .sections
@@ -1035,6 +1271,7 @@ pub(in crate::tui) fn indexed_session_history(
             event_offsets.insert(0, base);
         }
         return Ok(Some(SemanticTranscriptSource {
+            window,
             answer_part,
             preceding_prompt,
             preceding_bytes,
@@ -1054,7 +1291,7 @@ pub(in crate::tui) fn indexed_session_history(
         .iter()
         .any(|e| native_prompt_text(e).is_some());
     for (i, &owner) in full.owners.iter().enumerate() {
-        if range.contains(&owner) {
+        if range.contains(&owner) && !omitted.contains(&owner) {
             index.events.push(full.events[i].clone());
             index.offsets.push(full.offsets[i]);
             index.bodies.push(full.bodies[i].clone());
@@ -1116,7 +1353,35 @@ pub(in crate::tui) fn indexed_session_history(
         .iter()
         .map(|offset| base + offset)
         .collect::<Vec<_>>();
-    let expanded = expanded_records(&index.events, &offsets, folds);
+    let mut display = folds.clone();
+    display.groups = window
+        .as_ref()
+        .map(|w| w.groups.clone())
+        .unwrap_or_default();
+    let mut expanded = expanded_records(&index.events, &offsets, &display);
+    // An approval is a message at its own position and also supplies details
+    // to a call. Page an offscreen approval with that call, without emitting
+    // a second copy of the message in this window.
+    let mut approval_details = Vec::new();
+    if let Some(window) = &mut window {
+        let activity = shared.activity[usize::from(folds.turn_ended)]
+            .get()
+            .unwrap();
+        for group in window.groups.values_mut() {
+            for (call, approval) in &mut group.approvals {
+                let Ok(slot) = expanded.binary_search_by_key(call, |(offset, _)| *offset) else {
+                    continue;
+                };
+                let i = activity.approvals[call];
+                let detail = index.events.len();
+                index.events.push(full.events[i].clone());
+                index.offsets.push(full.offsets[i]);
+                index.bodies.push(full.bodies[i].clone());
+                expanded[slot].1.insert(0, detail);
+                approval_details.push((approval, detail));
+            }
+        }
+    }
     // Bound the combined working set, even with every call expanded.
     // Deferred calls keep their headers and load as scrolling reaches them.
     let focus = folds
@@ -1127,7 +1392,7 @@ pub(in crate::tui) fn indexed_session_history(
             Some(FoldId::Call(id)) => Some(id),
             _ => None,
         });
-    let mut window = 0;
+    let mut detail = 0;
     let mut used = 0;
     let mut selected_window = 0;
     let mut windows = Vec::new();
@@ -1141,14 +1406,14 @@ pub(in crate::tui) fn indexed_session_history(
             .sum::<usize>()
             .min(CHUNK_BYTES);
         if used + bytes > CHUNK_BYTES {
-            window += 1;
+            detail += 1;
             used = 0;
         }
         used += bytes;
         if Some(*call) == focus {
-            selected_window = window;
+            selected_window = detail;
         }
-        windows.push(window);
+        windows.push(detail);
     }
     for ((call, records), window) in expanded.into_iter().zip(windows) {
         if !copying && window != selected_window {
@@ -1170,7 +1435,7 @@ pub(in crate::tui) fn indexed_session_history(
             if copying {
                 break;
             }
-            if transcript_message(&index.events[i])
+            if (i < offsets.len() && transcript_message(&index.events[i]))
                 || matches!(&index.events[i], TranscriptEvent::ToolOutput {method: Some(m),..} if m=="item/commandExecution/approved")
             {
                 continue;
@@ -1274,11 +1539,14 @@ pub(in crate::tui) fn indexed_session_history(
     let mut events: Vec<TranscriptEvent> = Vec::new();
     let mut event_offsets = Vec::new();
     let mut body_lengths: Vec<SteeringSpan> = Vec::new();
+    for (approval, detail) in approval_details {
+        *approval = index.events[detail].clone().into();
+    }
     let mut records = index.events.into_iter().zip(offsets);
     let mut gap = false;
     for (i, &owner) in full.owners.iter().enumerate().skip(range.start) {
         gap |= full.gaps.contains(&i);
-        if !range.contains(&owner) {
+        if !range.contains(&owner) || omitted.contains(&owner) {
             // Updates shown on an earlier page consume steering positions
             // here, where they occurred in the physical stream.
             if range.contains(&i) {
@@ -1328,6 +1596,7 @@ pub(in crate::tui) fn indexed_session_history(
         }
     }
     Ok(Some(SemanticTranscriptSource {
+        window,
         answer_part,
         preceding_prompt,
         preceding_bytes,
@@ -1400,7 +1669,7 @@ fn transcript_aware_read(
                 bytes.drain(..skip);
                 TranscriptAwareContent::Plain(bytes)
             },
-            TranscriptAwareContent::Semantic,
+            |source| TranscriptAwareContent::Semantic(Box::new(source)),
         );
     TranscriptAwareRead {
         content,
@@ -1480,6 +1749,7 @@ fn semantic_transcript_content(
         *event.body_mut() = sanitize_plain_text(event.body());
     }
     Some(SemanticTranscriptSource {
+        window: None,
         answer_part: None,
         preceding_prompt: None,
         preceding_bytes: 0,
@@ -1522,6 +1792,262 @@ mod tests {
             body,
         ))
         .unwrap()
+    }
+
+    #[test]
+    fn workflow_transcript_sparse_windows_scroll_by_visible_message_rows() {
+        let (_temp, root) = temp_utf8_dir();
+        let path = root.join("transcript.md");
+        let hidden = encode_transcript_event(&TranscriptEvent::tool_output(
+            Some("initialize".into()),
+            None,
+            "",
+        ))
+        .unwrap()
+        .repeat(SECTION_ITEMS - 1);
+        let data: String = (0..12)
+            .map(|i| notice(&format!("row {i}")) + &hidden)
+            .collect();
+        fs::write(&path, &data).unwrap();
+        let mut folds = TranscriptFoldState::default().for_workflow();
+        let mut current = None;
+        let mut scroll = |delta: isize, height: usize| {
+            folds.movement.shift(delta, delta.unsigned_abs());
+            for _ in 0..15 {
+                let history = read_step_history(&path, data.len() as u64, &folds).unwrap();
+                assert!(history.events.len() <= 12);
+                let mut render = render_semantic_at(
+                    &history.events,
+                    &folds,
+                    ThemePalette::default(),
+                    Default::default(),
+                    |i| history.event_offsets[i],
+                );
+                let (text, _) = wrap_calls(
+                    &render.text,
+                    &[],
+                    &[],
+                    80,
+                    &mut [],
+                    &mut [],
+                    &mut render.positions,
+                );
+                let old = (folds.section, folds.overlap);
+                let max = text.lines.len().saturating_sub(height);
+                current = folds.position_workflow(
+                    history.window.as_ref().unwrap(),
+                    &render.positions,
+                    DetailPages {
+                        headers: &[],
+                        calls: &[],
+                        counts: &history.page_counts,
+                        height,
+                    },
+                    current,
+                    max,
+                    false,
+                );
+                if old == (folds.section, folds.overlap) {
+                    assert!(!folds.movement.pending());
+                    let top = current.unwrap_or(max);
+                    return text.lines[top..top + height]
+                        .iter()
+                        .map(Line::to_string)
+                        .collect::<Vec<_>>();
+                }
+            }
+            panic!("window did not advance for {delta} at height {height}");
+        };
+        assert_eq!(scroll(0, 9)[0], "row 7");
+        assert_eq!(scroll(-1, 9)[..2], ["", "row 7"]);
+        assert_eq!(scroll(-1, 9)[0], "row 6");
+        assert_eq!(scroll(-11, 9)[..2], ["", "row 1"]);
+        assert_eq!(scroll(9, 9)[0], "row 5");
+        assert_eq!(scroll(4, 9)[8], "row 11");
+        assert_eq!(scroll(-22, 1)[0], "row 0");
+        assert_eq!(scroll(22, 1)[0], "row 11");
+    }
+
+    #[test]
+    fn workflow_transcript_distant_approval_turn_end_and_review_headers() {
+        let (_temp, root) = temp_utf8_dir();
+        let path = root.join("transcript.md");
+        let approval = encode_transcript_event(
+            &TranscriptEvent::tool_call(
+                "item/commandExecution/requestApproval",
+                Some("command_approval".into()),
+                serde_json::json!({"reason": "from approval"}),
+                "approved body",
+            )
+            .with_command(Some("cargo check".into()))
+            .with_item_id(Some("cmd".into())),
+        )
+        .unwrap();
+        let call = encode_transcript_event(
+            &TranscriptEvent::tool_output(
+                Some("item/started".into()),
+                Some("command".into()),
+                "call body",
+            )
+            .with_item_id(Some("cmd".into()))
+            .with_status(Some("running".into())),
+        )
+        .unwrap();
+        let review = |key: &str| {
+            encode_transcript_event(
+                &TranscriptEvent::tool_output(
+                    Some("item/autoApprovalReview/completed".into()),
+                    None,
+                    "review\nwhy",
+                )
+                .with_item_id(Some(key.into())),
+            )
+            .unwrap()
+        };
+        let filler = notice("space").repeat(SECTION_ITEMS * 3);
+        let mut data = approval;
+        let earlier = data.len();
+        data += &(review("first") + &filler);
+        let id = data.len();
+        data += &(call + &filler);
+        let later = data.len();
+        data += &review("last");
+        let boundary = data.len() as u64;
+        data += &encode_transcript_event(&TranscriptEvent::tool_output(
+            Some("turn/completed".into()),
+            None,
+            "done",
+        ))
+        .unwrap();
+        fs::write(&path, &data).unwrap();
+        let mut folds = TranscriptFoldState::default().for_workflow();
+        folds.toggle(FoldId::Group(id));
+        folds.toggle(FoldId::Call(id));
+        folds.anchor = Some((FoldId::Call(id), 0));
+        for limit in [Some(boundary), Some(data.len() as u64), None] {
+            let source = indexed_history(&path, &folds, false, limit)
+                .unwrap()
+                .unwrap();
+            let window = source.window.unwrap();
+            assert_eq!(window.earlier_header.unwrap().1, FoldId::Call(earlier));
+            assert_eq!(window.later_header.unwrap().1, FoldId::Call(later));
+            assert!(!source.event_offsets.contains(&0));
+            folds.groups = window.groups;
+            let rendered = render_semantic_at(
+                &source.events,
+                &folds,
+                ThemePalette::default(),
+                Default::default(),
+                |i| source.event_offsets[i],
+            );
+            let text = rendered.text.to_string();
+            assert!(text.contains("cargo check") && text.contains("from approval"));
+            assert_eq!(text.matches("approved body").count(), 1);
+            assert!(text.contains("call body"));
+            assert_eq!(rendered.has_running_commands, limit == Some(boundary));
+            assert_eq!(text.contains("interrupted"), limit != Some(boundary));
+        }
+    }
+
+    #[test]
+    fn workflow_transcript_revision_repacks_around_paused_record() {
+        let (_temp, root) = temp_utf8_dir();
+        let path = root.join("transcript.md");
+        let mut messages = crate::codex_semantic::AssistantMessages::default();
+        let mut revision = |text: String| {
+            let params = serde_json::json!({"item":{"type":"agentMessage","id":"a","text":text}});
+            messages
+                .observe("item/completed", &params)
+                .iter()
+                .map(|event| encode_transcript_event(event).unwrap())
+                .collect::<String>()
+        };
+        let mut data = revision("old".repeat(SECTION_BYTES));
+        data.push_str(&notice("before").repeat(SECTION_ITEMS));
+        let anchor = data.len();
+        data.push_str(&notice("keep reading"));
+        data.push_str(&notice("after").repeat(SECTION_ITEMS * 5));
+        let boundary = data.len() as u64;
+        data.push_str(&revision("replacement".into()));
+        fs::write(&path, &data).unwrap();
+
+        let mut folds = TranscriptFoldState::default().for_workflow();
+        folds.section = Some(1);
+        folds.anchor = Some((FoldId::Call(0), 0));
+        let part = read_step_history(&path, boundary, &folds).unwrap();
+        assert_eq!(part.answer_part.unwrap().number.get(), 2);
+
+        folds.section = Some(7);
+        folds.anchor = Some((FoldId::Call(anchor), 0));
+        for limit in [Some(boundary), Some(data.len() as u64), None] {
+            let source = indexed_history(&path, &folds, false, limit)
+                .unwrap()
+                .unwrap();
+            assert!(source.event_offsets.contains(&anchor), "{limit:?}");
+            assert!(source.events.len() <= SECTION_ITEMS * 3);
+        }
+    }
+
+    #[test]
+    fn workflow_transcript_overlapping_windows_keep_original_group() {
+        let (_temp, root) = temp_utf8_dir();
+        let path = root.join("transcript.md");
+        let mut text = String::new();
+        let mut offsets = Vec::new();
+        for i in 0..1550 {
+            offsets.push(text.len());
+            text.push_str(
+                &encode_transcript_event(
+                    &TranscriptEvent::tool_output(
+                        Some("acp/tool".into()),
+                        Some(format!("task {i}")),
+                        format!("result {i}"),
+                    )
+                    .with_item_id(Some(format!("id-{i}"))),
+                )
+                .unwrap(),
+            );
+        }
+        fs::write(&path, &text).unwrap();
+        let mut folds = TranscriptFoldState::default();
+        let read =
+            |f: &TranscriptFoldState| read_step_history(&path, text.len() as u64, f).unwrap();
+        let collapsed = read(&folds);
+        assert_eq!(
+            collapsed.indexes[0]
+                .body_reads
+                .load(std::sync::atomic::Ordering::Relaxed),
+            0
+        );
+        assert_eq!(collapsed.events.len(), 1);
+        assert!(collapsed.events[0].body().is_empty());
+        folds.toggle(FoldId::Group(0));
+        folds.toggle(FoldId::Call(offsets[900]));
+        folds.section = Some(0);
+        let mut visited = Vec::new();
+        loop {
+            let history = read(&folds);
+            assert!(history.events.len() <= SECTION_ITEMS * 3);
+            assert!(!history.page_counts.contains_key(&usize::MAX));
+            let window = history.window.unwrap();
+            assert_eq!(window.groups.values().next().unwrap().first, 0);
+            if let Ok(i) = history.event_offsets.binary_search(&offsets[900]) {
+                assert_eq!(history.events[i].body(), "result 900");
+            }
+            let count = visited.len();
+            visited.extend(
+                history
+                    .event_offsets
+                    .into_iter()
+                    .filter(|&o| o >= offsets[count]),
+            );
+            if window.next.is_none() {
+                break;
+            }
+            folds.section = window.next;
+        }
+        assert_eq!(visited, offsets);
+        assert!(indexed_copy(&path, &folds).unwrap().contains("result 900"));
     }
 
     #[test]
@@ -2210,14 +2736,15 @@ mod tests {
         assert!(below.page_counts.is_empty());
         assert_eq!(below.events[1].body().len(), SECTION_BYTES - 1);
         let exact = load(&second);
-        assert_eq!(exact.page_counts[&usize::MAX], 2);
-        assert_eq!(exact.events.len(), 1);
-        assert_eq!(exact.events[0].body().len(), SECTION_BYTES);
-        assert!(exact.events[0].body().ends_with('b'));
+        assert_eq!(exact.indexes[0].section_count(), 2);
+        assert!(!exact.page_counts.contains_key(&usize::MAX));
+        assert_eq!(exact.events.len(), 2);
+        assert_eq!(exact.events[1].body().len(), SECTION_BYTES);
+        assert!(exact.events[1].body().ends_with('b'));
         assert!(exact.answer_part.is_none());
         let over = load(&third);
         assert_eq!(over.indexes[0].id, below.indexes[0].id);
-        assert_eq!(over.page_counts[&usize::MAX], 4);
+        assert_eq!(over.indexes[0].section_count(), 4);
         assert_eq!(
             over.answer_part,
             Some(AnswerPart {
@@ -2552,7 +3079,7 @@ mod tests {
         let TranscriptAwareContent::Semantic(source) = read.content else {
             panic!("expected a semantic transcript");
         };
-        source
+        *source
     }
 
     #[test]

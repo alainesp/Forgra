@@ -19,16 +19,33 @@ pub(super) enum FoldId {
 }
 
 impl FoldId {
-    fn offset(self) -> usize {
+    pub(super) fn offset(self) -> usize {
         match self {
             Self::Group(i) | Self::Call(i) => i,
         }
     }
 }
 
+#[derive(Debug, Clone, Default)]
+pub(super) struct WorkflowRows {
+    pub(super) blocks: Vec<(usize, FoldId)>,
+    // Character position at each soft wrap, including one separator per source line.
+    pub(super) offsets: Vec<usize>,
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(super) struct TranscriptFoldState {
     expanded: BTreeSet<FoldId>,
+    pub(super) workflow: bool,
+    pub(super) groups: BTreeMap<usize, GroupSummary>,
+    pub(super) movement: preview_layout::Navigation,
+    pub(super) anchor: Option<(FoldId, usize)>,
+    // Source position at the opposite edge of the viewport during a shift.
+    pub(super) overlap: Option<usize>,
+    pub(super) seen_size: Option<u64>,
+    seen_extent: Option<(usize, usize)>,
+    remote_output: Option<usize>,
+    pub(super) header_jump: Option<FoldId>,
     pub(super) section: Option<usize>,
     pub(super) page_jump: Option<(usize, bool)>,
     pub(super) pages: BTreeMap<usize, usize>,
@@ -89,6 +106,20 @@ pub(super) fn visible_call_headers(
 pub(super) const DEFERRED_BEFORE: usize = usize::MAX;
 pub(super) const DEFERRED_AFTER: usize = usize::MAX - 1;
 
+#[derive(Clone, Copy)]
+pub(super) struct DetailPages<'a> {
+    pub(super) headers: &'a [(usize, FoldId)],
+    pub(super) calls: &'a [std::ops::Range<usize>],
+    pub(super) counts: &'a BTreeMap<usize, usize>,
+    pub(super) height: usize,
+}
+
+struct DetailEdge {
+    top: usize,
+    id: usize,
+    page: Option<usize>,
+}
+
 impl TranscriptFoldState {
     pub(super) fn at_tail(&self, counts: &BTreeMap<usize, usize>) -> bool {
         self.section
@@ -96,6 +127,9 @@ impl TranscriptFoldState {
     }
 
     pub(super) fn pin_section(&mut self, counts: &BTreeMap<usize, usize>) {
+        if self.workflow {
+            return;
+        }
         self.section
             .get_or_insert(counts.get(&usize::MAX).copied().unwrap_or(1) - 1);
     }
@@ -109,60 +143,24 @@ impl TranscriptFoldState {
         viewport: std::ops::Range<usize>,
         delta: isize,
     ) -> bool {
-        let top = viewport.start;
-        let height = viewport.len();
         if delta < 0 {
             self.pin_section(counts);
         }
         if counts.is_empty() || delta == isize::MIN || delta == 0 {
             return false;
         }
-        let mut ranges = calls.iter().collect::<Vec<_>>();
-        if delta < 0 {
-            ranges.reverse();
-        }
-        for range in ranges {
-            let Some(&(_, FoldId::Call(id))) = headers.iter().find(|h| h.0 == range.start) else {
-                continue;
-            };
-            let Some(&count) = counts.get(&id) else {
-                continue;
-            };
-            if matches!(count, DEFERRED_BEFORE | DEFERRED_AFTER) {
-                if (count == DEFERRED_AFTER
-                    && delta > 0
-                    && top < range.end
-                    && top.saturating_add(height) >= range.start)
-                    || (count == DEFERRED_BEFORE
-                        && delta < 0
-                        && top <= range.end
-                        && top.saturating_add(height) > range.start)
-                {
-                    self.pages.insert(usize::MAX, id);
-                    self.page_jump = Some((id, delta > 0));
-                    return true;
-                }
-                continue;
-            }
-            let current = self.pages.get(&id).copied().unwrap_or_default();
-            let next = if delta > 0
-                && current + 1 < count
-                && top < range.end
-                && top.saturating_add(height) >= range.end
-            {
-                current + 1
-            } else if delta < 0
-                && current > 0
-                && top <= range.start
-                && top.saturating_add(height) > range.start
-            {
-                current - 1
-            } else {
-                continue;
-            };
-            self.pages.insert(usize::MAX, id);
-            self.pages.insert(id, next);
-            self.page_jump = Some((id, delta > 0));
+        let top = viewport.start;
+        let height = viewport.len();
+        let details = DetailPages {
+            headers,
+            calls,
+            counts,
+            height,
+        };
+        if let Some(edge) = self.detail_edge(details, top, delta > 0)
+            && edge.top == top
+        {
+            self.open_detail(edge, delta > 0);
             return true;
         }
         // No record can begin at usize::MAX. Reserve it for history sections.
@@ -180,6 +178,57 @@ impl TranscriptFoldState {
         self.section = Some(next);
         self.page_jump = Some((usize::MAX, delta > 0));
         true
+    }
+
+    // First viewport position where the next detail page can be opened.
+    // Deferred calls load as their headers enter the viewport.
+    fn detail_edge(
+        &self,
+        details: DetailPages<'_>,
+        top: usize,
+        forward: bool,
+    ) -> Option<DetailEdge> {
+        let bottom = top.saturating_add(details.height);
+        let edge = |range: &std::ops::Range<usize>| {
+            if (forward && top >= range.end) || (!forward && bottom <= range.start) {
+                return None;
+            }
+            let FoldId::Call(id) = details.headers.iter().find(|h| h.0 == range.start)?.1 else {
+                return None;
+            };
+            let count = *details.counts.get(&id)?;
+            let current = self.pages.get(&id).copied().unwrap_or_default();
+            let (row, page) = match count {
+                DEFERRED_AFTER if forward => (range.start, None),
+                DEFERRED_BEFORE if !forward => (range.end, None),
+                DEFERRED_AFTER | DEFERRED_BEFORE => return None,
+                _ if forward && current + 1 < count => (range.end, Some(current + 1)),
+                _ if !forward && current > 0 => (range.start, Some(current - 1)),
+                _ => return None,
+            };
+            Some(DetailEdge {
+                top: if forward {
+                    row.saturating_sub(details.height).max(top)
+                } else {
+                    row.min(top)
+                },
+                id,
+                page,
+            })
+        };
+        if forward {
+            details.calls.iter().find_map(edge)
+        } else {
+            details.calls.iter().rev().find_map(edge)
+        }
+    }
+
+    fn open_detail(&mut self, edge: DetailEdge, forward: bool) {
+        self.pages.insert(usize::MAX, edge.id);
+        if let Some(page) = edge.page {
+            self.pages.insert(edge.id, page);
+        }
+        self.page_jump = Some((edge.id, forward));
     }
 
     pub(super) fn page_top(
@@ -201,10 +250,204 @@ impl TranscriptFoldState {
         })
     }
 
+    pub(super) fn workflow_edge(&mut self, end: bool) {
+        self.anchor = None;
+        self.overlap = None;
+        self.header_jump = None;
+        self.section = (!end).then_some(0);
+        self.page_jump = None;
+        self.movement.edge(end);
+        self.remote_output = None;
+        self.below_signature = None;
+    }
+
+    // The same offset may identify both a group and its first call. Keep
+    // the discriminator as well as the wrapped displacement within the block.
+    pub(super) fn remember_row(&mut self, positions: &WorkflowRows, top: usize) {
+        self.anchor = positions
+            .blocks
+            .iter()
+            .rev()
+            .find(|p| p.0 <= top)
+            .map(|&(row, id)| {
+                let within = positions
+                    .offsets
+                    .get(top)
+                    .map_or(top - row, |offset| offset - positions.offsets[row]);
+                (id, within)
+            });
+    }
+
+    pub(super) fn position_workflow(
+        &mut self,
+        window: &tasks::WorkflowWindow,
+        positions: &WorkflowRows,
+        details: DetailPages<'_>,
+        current: Option<usize>,
+        max: usize,
+        loading: bool,
+    ) -> Option<usize> {
+        self.workflow = true;
+        if loading {
+            return current;
+        }
+        if self.seen_extent.is_some_and(|(first, last)| {
+            first != window.extent.0
+                || (last != window.extent.1 && self.seen_size == Some(window.size))
+        }) {
+            self.below_signature = None;
+        }
+        if current.is_none() || self.seen_size.is_some_and(|n| n > window.size) {
+            self.remote_output = None;
+        } else if self.seen_size.is_some_and(|n| n < window.size) {
+            self.remote_output = self.remote_output.max(window.remote_change);
+        }
+        self.seen_size = Some(window.size);
+        self.seen_extent = Some(window.extent);
+        // Keep painting the previous position until the destination is resident.
+        let current = match self.movement.take_destination() {
+            Some(usize::MAX) => None,
+            Some(row) => Some(row),
+            None => current,
+        };
+        let restored = self.anchor.and_then(|(id, within)| {
+            let Some(index) = positions.blocks.iter().position(|p| p.1 == id) else {
+                let &(row, _) = positions
+                    .blocks
+                    .iter()
+                    .min_by_key(|p| p.1.offset().abs_diff(id.offset()))?;
+                self.remember_row(positions, row);
+                return Some(row);
+            };
+            let start = positions.blocks[index].0;
+            let end = positions
+                .blocks
+                .get(index + 1)
+                .map_or(positions.offsets.len(), |p| p.0);
+            if start >= end {
+                return Some(start);
+            }
+            let target = positions.offsets[start] + within;
+            let count = positions.offsets[start..end].partition_point(|&offset| offset <= target);
+            Some(start + count.saturating_sub(1))
+        });
+        let jump = self
+            .header_jump
+            .take()
+            .and_then(|id| positions.blocks.iter().find(|p| p.1 == id).map(|p| p.0));
+        let requested = jump.unwrap_or_else(|| current.map_or(max, |row| restored.unwrap_or(row)));
+        let top = requested.min(max);
+        let visible_end = |row: usize| {
+            positions
+                .blocks
+                .iter()
+                .rev()
+                .find(|p| p.0 < row.saturating_add(details.height))
+                .map(|p| p.1.offset())
+        };
+        // A tall or sparse window can run out of rows even before a scroll.
+        // Retain the opposite edge and the entire pending delta while filling.
+        let short = positions.offsets.len() < details.height;
+        if !window.explicit && (short || requested > max) {
+            let extend =
+                if current.or(jump).is_some() && !window.after_part && window.next.is_some() {
+                    window.next.map(|next| (next, window.extent.0))
+                } else if short && !window.before_part {
+                    window.previous.map(|prev| (prev, window.extent.1))
+                } else {
+                    None
+                };
+            if let Some((section, keep)) = extend {
+                self.section = Some(section);
+                self.overlap = Some(keep);
+                if jump.is_some() || (current.is_some() && self.anchor.is_none()) {
+                    // A backward page jump requests the end with a sentinel.
+                    // Only a real source row can survive the next prepend.
+                    self.remember_row(
+                        positions,
+                        requested.min(positions.offsets.len().saturating_sub(1)),
+                    );
+                }
+                return current.or(jump).map(|_| top);
+            }
+        }
+        let delta = std::mem::take(&mut self.movement.delta);
+        let target = top.saturating_add_signed(delta).min(max);
+        let forward = delta > 0;
+        if delta != 0
+            && !details.counts.is_empty()
+            && let Some(edge) = self.detail_edge(details, top, forward)
+            && top.abs_diff(edge.top) <= top.abs_diff(target)
+        {
+            if edge.top == top {
+                self.open_detail(edge, forward);
+                return Some(top);
+            }
+            self.remember_row(positions, edge.top);
+            return Some(edge.top);
+        }
+        if self.remote_output.is_some() && visible_end(target) >= self.remote_output {
+            self.remote_output = None;
+        }
+        let (neighbor, part) = if forward {
+            (window.next, window.after_part)
+        } else {
+            (window.previous, window.before_part)
+        };
+        let moved = target as isize - top as isize;
+        if moved != delta
+            && let Some(next) = neighbor
+        {
+            if window.explicit || part {
+                if moved == 0 {
+                    self.page_jump = Some((usize::MAX, forward));
+                    self.section = Some(next);
+                    self.overlap = None;
+                    self.anchor = None;
+                    return Some(top);
+                }
+            } else {
+                self.section = Some(next);
+                self.movement.delta = delta - moved;
+                if current.is_none() && moved == 0 && !forward {
+                    self.overlap = Some(window.extent.1);
+                    return None;
+                }
+                self.remember_row(positions, target);
+                self.overlap = Some(if forward {
+                    self.anchor.map_or(window.extent.0, |(id, _)| id.offset())
+                } else {
+                    visible_end(target).unwrap_or(window.extent.1)
+                });
+                return Some(target);
+            }
+        }
+        if (forward && target == max && window.next.is_none())
+            || (current.is_none() && moved == 0 && jump.is_none())
+        {
+            self.anchor = None;
+            self.remote_output = None;
+            if current.is_some() {
+                self.section = None;
+                self.overlap = None;
+            }
+            return None;
+        }
+        if jump.is_some() || restored.is_none() || delta != 0 {
+            self.remember_row(positions, target);
+        }
+        Some(target)
+    }
+
     pub(super) fn toggle(&mut self, event_index: FoldId) {
         self.below_signature = None;
+        self.overlap = None;
         self.page_jump = None;
         self.selected = Some(event_index);
+        if self.workflow && matches!(event_index, FoldId::Group(_)) && self.anchor.is_some() {
+            // Repacking after a group toggle can change every subsequent section.
+            self.section = None;
+        }
         if let FoldId::Call(id) = event_index {
             self.pages.insert(usize::MAX, id);
             self.pages.remove(&id);
@@ -323,6 +566,7 @@ impl TranscriptFoldState {
         signature: impl FnOnce() -> u64,
     ) -> bool {
         if !paused {
+            self.remote_output = None;
             self.paused_version = None;
             self.paused_top = None;
             self.below_signature = None;
@@ -333,7 +577,7 @@ impl TranscriptFoldState {
             && self.below_signature.is_some()
             && self.below_rows == rows
         {
-            return self.unseen;
+            return self.unseen || self.remote_output.is_some();
         }
         self.below_rows = rows;
         let signature = signature();
@@ -348,7 +592,7 @@ impl TranscriptFoldState {
         }
         self.paused_version = Some(version);
         self.below_signature = Some(signature);
-        self.unseen
+        self.unseen || self.remote_output.is_some()
     }
 
     pub(super) fn signature(&self) -> u64 {
@@ -356,7 +600,9 @@ impl TranscriptFoldState {
         self.turn_ended.hash(&mut hasher);
         self.selected.hash(&mut hasher);
         self.expanded.hash(&mut hasher);
+        self.workflow.hash(&mut hasher);
         self.section.hash(&mut hasher);
+        self.overlap.hash(&mut hasher);
         self.pages.hash(&mut hasher);
         hasher.finish()
     }
@@ -452,6 +698,7 @@ fn render_new_output(
 }
 #[derive(Debug, Clone)]
 pub(super) struct SemanticTranscriptRender {
+    pub(super) positions: WorkflowRows,
     pub(super) documents: Vec<(usize, MarkdownPreviewText)>,
     pub(super) call_lines: Vec<std::ops::Range<usize>>,
     pub(super) fold_lines: Vec<(FoldId, std::ops::Range<usize>)>,
@@ -709,6 +956,7 @@ fn render_blocks(
         Some(offset) => conversation_blocks(events, offset),
         None => (0..events.len()).map(ConversationBlock::Message).collect(),
     };
+    let mut positions = WorkflowRows::default();
     let mut follows_comment = false;
     let resolved = resolved_questions(events);
     let last_prompt = events.iter().rposition(|e| native_prompt_text(e).is_some());
@@ -716,6 +964,7 @@ fn render_blocks(
     while let Some(block) = blocks.next() {
         let connected = std::mem::take(&mut follows_comment);
         let joined;
+        let message_offset;
         let event = match block {
             ConversationBlock::Activity(mut calls) => {
                 if fold_state.turn_ended {
@@ -726,7 +975,7 @@ fn render_blocks(
                     &mut lines,
                     &mut header_lines,
                     &mut fold_lines,
-                    &calls,
+                    &mut calls,
                     connected,
                     fold_state,
                     palette,
@@ -760,9 +1009,13 @@ fn render_blocks(
                 continue;
             }
             ConversationBlock::Message(i) => {
+                message_offset = offset.filter(|_| fold_state.workflow).map(|f| f(i));
                 if matches!(&events[i], TranscriptEvent::ToolCall { method, status: Some(status), .. } if method == crate::user_questions::EXCHANGE && status == "resolved")
                 {
                     if !events[i].body().is_empty() {
+                        if let Some(id) = message_offset {
+                            positions.blocks.push((lines.len(), FoldId::Call(id)));
+                        }
                         lines.push(Line::styled(
                             "Validation failed",
                             Style::default().fg(palette.error),
@@ -795,6 +1048,9 @@ fn render_blocks(
                     }
                     if !lines.is_empty() {
                         lines.push(Line::raw(""));
+                    }
+                    if let Some(id) = message_offset {
+                        positions.blocks.push((lines.len(), FoldId::Call(id)));
                     }
                     let edge = Span::styled(
                         if options.icon_mode == IconMode::Ascii {
@@ -894,13 +1150,17 @@ fn render_blocks(
                     &events[i]
                 }
             }
-            ConversationBlock::JoinedAgent(body) => {
+            ConversationBlock::JoinedAgent(first, body) => {
+                message_offset = fold_state.workflow.then_some(first);
                 joined = TranscriptEvent::agent(body);
                 &joined
             }
         };
         if !lines.is_empty() {
             lines.push(Line::raw(""));
+        }
+        if let Some(id) = message_offset {
+            positions.blocks.push((lines.len(), FoldId::Call(id)));
         }
         if let Some((marker, body)) = codex_session_user_marker(event, options.icon_mode) {
             messages.push(push_user_message(&mut lines, marker, body, palette, false));
@@ -1007,7 +1267,11 @@ fn render_blocks(
     if lines.is_empty() {
         lines.push(Line::raw(""));
     }
+    if fold_state.workflow {
+        positions.blocks.extend(header_lines.iter().copied());
+    }
     SemanticTranscriptRender {
+        positions,
         documents,
         call_lines,
         fold_lines,
@@ -1236,7 +1500,8 @@ fn parse_command_exit_code(status: &str) -> Option<i64> {
 mod activity;
 use activity::*;
 pub(super) use activity::{
-    expanded_records, folded_tool_updates, is_message as transcript_message, record_owners,
+    ActivityIndex, GroupSummary, expanded_records, folded_tool_updates, hidden_initialization,
+    is_message as transcript_message, record_owners, workflow_groups,
 };
 
 fn command_failure_icon(mode: IconMode) -> &'static str {
@@ -3009,5 +3274,227 @@ mod tests {
             Some(palette.error)
         );
         assert!(!render.has_running_commands);
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn workflow_transcript_navigation_preserves_net_distance_across_replacements() {
+    let mut folds = TranscriptFoldState::default();
+    let window = tasks::WorkflowWindow {
+        groups: Default::default(),
+        size: 1024,
+        extent: (0, 511),
+        remote_change: None,
+        previous: None,
+        next: Some(1),
+        earlier_header: None,
+        later_header: None,
+        explicit: false,
+        before_part: false,
+        after_part: false,
+    };
+    let positions = |start| WorkflowRows {
+        blocks: (0..512).map(|i| (i, FoldId::Call(start + i))).collect(),
+        offsets: (0..512).collect(),
+    };
+    let details = DetailPages {
+        headers: &[],
+        calls: &[],
+        counts: &BTreeMap::new(),
+        height: 12,
+    };
+    let first = positions(0);
+    let wrapped = |width| {
+        let mut rows = WorkflowRows {
+            blocks: vec![(0, FoldId::Call(42))],
+            ..Default::default()
+        };
+        tasks::wrap_calls(
+            &Text::from("abcdefghijklmnopqrstuvwxyz"),
+            &[],
+            &[],
+            width,
+            &mut [],
+            &mut [],
+            &mut rows,
+        );
+        rows
+    };
+    let narrow = wrapped(4);
+    let body = (0..100).map(|i| format!("part{i:02} ")).collect::<String>();
+    for event in [
+        TranscriptEvent::tool_output(
+            Some(CODEX_SESSION_PROMPT_METHOD.into()),
+            Some(CODEX_SESSION_PROMPT_NAME.into()),
+            body.clone(),
+        ),
+        crate::user_questions::exchange(
+            &crate::user_questions::ExplainIdentity::new(false),
+            &body,
+            Some("ok"),
+            false,
+        ),
+    ] {
+        let mut state = TranscriptFoldState {
+            workflow: true,
+            ..Default::default()
+        };
+        let layout = |width| {
+            let mut render = render_semantic_transcript(
+                std::slice::from_ref(&event),
+                &state,
+                ThemePalette::default(),
+            );
+            let (text, _) = tasks::wrap_calls(
+                &render.text,
+                &[],
+                &render.messages,
+                width,
+                &mut [],
+                &mut [],
+                &mut render.positions,
+            );
+            (text, render.positions)
+        };
+        let (small, rows) = layout(24);
+        let (large, wide) = layout(58);
+        let marker = small.lines[6]
+            .to_string()
+            .split_whitespace()
+            .find(|s| s.starts_with("part"))
+            .unwrap()
+            .to_owned();
+        state.remember_row(&rows, 6);
+        let top = state
+            .position_workflow(
+                &window,
+                &wide,
+                DetailPages {
+                    height: 1,
+                    ..details
+                },
+                Some(6),
+                large.lines.len() - 1,
+                false,
+            )
+            .unwrap();
+        assert!(
+            large.lines[top].to_string().contains(&marker),
+            "{marker} at {top}"
+        );
+    }
+    folds.remember_row(&narrow, 3);
+    assert_eq!(
+        folds.position_workflow(&window, &wrapped(10), details, Some(3), 2, false),
+        Some(1)
+    );
+    assert_eq!(
+        folds.position_workflow(&window, &narrow, details, Some(1), 6, false),
+        Some(3)
+    );
+    folds.workflow_edge(false);
+    folds.movement.shift(1, 800);
+    folds.movement.shift(-1, 25);
+    assert_eq!(
+        folds.position_workflow(&window, &first, details, Some(0), 500, true),
+        Some(0)
+    );
+    assert_eq!(
+        folds.position_workflow(&window, &first, details, Some(0), 500, false),
+        Some(500)
+    );
+    assert_eq!(folds.movement.delta, 275);
+    folds.movement.shift(-1, 100);
+    let next = tasks::WorkflowWindow {
+        previous: Some(0),
+        next: None,
+        ..window.clone()
+    };
+    let second = positions(256);
+    let before_answer = tasks::WorkflowWindow {
+        extent: (767, 767),
+        previous: Some(1),
+        after_part: true,
+        ..window.clone()
+    };
+    let mut backward = TranscriptFoldState {
+        page_jump: Some((usize::MAX, false)),
+        ..Default::default()
+    };
+    let end = backward.page_top(&[], &[], details.height);
+    let short = WorkflowRows {
+        blocks: vec![(0, FoldId::Call(767))],
+        offsets: vec![0],
+    };
+    let top = backward.position_workflow(&before_answer, &short, details, end, 0, false);
+    assert_eq!(backward.anchor, Some((FoldId::Call(767), 0)));
+    assert_eq!(
+        backward.position_workflow(&before_answer, &second, details, top, 500, false),
+        Some(500)
+    );
+    let mut paused = TranscriptFoldState::default();
+    paused.position_workflow(&window, &first, details, Some(490), 500, false);
+    let growth = tasks::WorkflowWindow {
+        size: 2048,
+        remote_change: Some(545),
+        ..window.clone()
+    };
+    paused.position_workflow(&growth, &first, details, Some(490), 500, false);
+    assert!(paused.cached_new_output(1, true, &[123]));
+    let shifted = tasks::WorkflowWindow {
+        extent: (256, 767),
+        remote_change: None,
+        ..growth
+    };
+    paused.movement.shift(1, 45);
+    assert_eq!(
+        paused.position_workflow(&shifted, &second, details, Some(490), 500, false),
+        Some(279)
+    );
+    assert!(!paused.cached_new_output(2, true, &[456]));
+    assert_eq!(
+        folds.position_workflow(&next, &second, details, Some(500), 500, false),
+        Some(419)
+    );
+    assert_eq!(folds.anchor, Some((FoldId::Call(675), 0)));
+    let replacement = positions(700);
+    assert_eq!(
+        folds.position_workflow(&next, &replacement, details, Some(419), 500, false),
+        Some(0)
+    );
+    assert_eq!(folds.anchor, Some((FoldId::Call(700), 0)));
+    folds.movement.shift(-1, 30);
+    folds.workflow_edge(true);
+    assert_eq!(
+        folds.position_workflow(&next, &second, details, None, 500, false),
+        None
+    );
+    folds.movement.shift(-1, 1);
+    assert_eq!(
+        folds.position_workflow(&window, &first, details, None, 0, false),
+        None
+    );
+
+    let deferred = [(DEFERRED_AFTER, 1, 0, 28), (DEFERRED_BEFORE, -1, 80, 41)];
+    for (count, direction, start, edge) in deferred {
+        let call = 40..41;
+        let details = DetailPages {
+            headers: &[(40, FoldId::Call(40))],
+            calls: std::slice::from_ref(&call),
+            counts: &BTreeMap::from([(40, count)]),
+            height: 12,
+        };
+        let mut folds = TranscriptFoldState::default();
+        folds.movement.shift(direction, 100);
+        assert_eq!(
+            folds.position_workflow(&window, &first, details, Some(start), 500, false),
+            Some(edge)
+        );
+        assert!(folds.page_jump.is_none());
+        folds.movement.shift(direction, 1);
+        folds.position_workflow(&window, &first, details, Some(edge), 500, false);
+        assert_eq!(folds.pages[&usize::MAX], 40);
+        assert_eq!(folds.page_jump, Some((40, direction > 0)));
     }
 }

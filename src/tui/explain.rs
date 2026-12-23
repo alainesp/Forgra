@@ -169,6 +169,9 @@ impl TuiApp {
         }
         // A published page can belong to an older turn when the user has scrolled back.
         let at_tail = |history: &&tasks::SemanticTranscriptSource| {
+            if history.window.as_ref().is_some_and(|w| w.next.is_some()) {
+                return false;
+            }
             self.tabs.iter().all(|tab| {
                 let owns_history = match q.key {
                     UserQuestionKey::CodexSession { tab_id, .. } => tab.id == tab_id,

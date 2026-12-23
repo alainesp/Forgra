@@ -1014,9 +1014,23 @@ pub(super) fn exchange_preview(
     width: usize,
     edge: &Span<'static>,
 ) -> Vec<Line<'static>> {
+    exchange_preview_with_offsets(line, width, edge, |_| {})
+}
+
+pub(super) fn exchange_preview_with_offsets(
+    line: &Line<'static>,
+    width: usize,
+    edge: &Span<'static>,
+    mut record: impl FnMut(usize),
+) -> Vec<Line<'static>> {
     exchange_rows(line.clone(), width, edge, 0)
         .into_iter()
-        .map(|r| Line::from(r.spans).style(line.style))
+        .map(|r| {
+            if let SelectableTextRowSource::Exact { start_column, .. } = r.source {
+                record(start_column);
+            }
+            Line::from(r.spans).style(line.style)
+        })
         .collect()
 }
 
@@ -1025,11 +1039,13 @@ pub(super) fn wrap_user_preview(
     width: usize,
     indent: usize,
     first: bool,
+    mut record: impl FnMut(usize),
 ) -> Vec<Line<'static>> {
     let indents = Some(hanging_indents(width, indent, first));
     selectable_wrap_styled_line(line.clone(), width, indents)
         .into_iter()
         .map(|mut row| {
+            record(row.source_start_column);
             row.spans.push(Span::raw(
                 " ".repeat(width.saturating_sub(row.display_width)),
             ));

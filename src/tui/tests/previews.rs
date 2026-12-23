@@ -1437,3 +1437,86 @@ fn large_preview_artifact_worker_and_refresh_failure_without_io() {
     assert_eq!(app.task_artifact_preview(1, &path, area).line_count, count);
     assert_eq!(app.error_message.as_deref(), Some("failed refresh"));
 }
+
+#[test]
+fn workflow_transcript_dashboard_holds_navigation_until_windows_publish() {
+    let (_temp, root) = temp_root();
+    let (run, store) = active_transcript_recent_task(&root, &[("plan", StepStatus::Running)]);
+    let task = run.metadata.id;
+    let path = store.transcript_artifact_path("plan");
+    let body = (0..1600)
+        .map(|i| {
+            encoded_transcript(
+                &TranscriptEvent::tool_output(
+                    Some("acp/tool".into()),
+                    Some(format!("entry-{i:04}")),
+                    format!("body-{i}"),
+                )
+                .with_item_id(Some(i.to_string())),
+            )
+        })
+        .collect::<String>();
+    write_test_execution_transcript(&store, "plan", &body);
+    let mut app = test_app(root);
+    app.recent_tasks = vec![run];
+    app.open_dashboard_task_step_output_tab(task, "plan");
+    let tab = app.active_tab_id().unwrap();
+    app.set_task_output_focus(tab, TaskOutputFocus::Content);
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    app.runtime_tx = Some(tx);
+    let _guard = super::super::guarded_fs::forbid_io();
+    let render = |app: &mut TuiApp| render_to_text(app, 130, 24);
+    let mut publish = |app: &mut TuiApp| loop {
+        let message = rx.blocking_recv().unwrap();
+        let loaded = matches!(message, TuiMessage::TranscriptLoaded(..));
+        app.handle_tui_message(message);
+        let text = render(app);
+        if loaded {
+            break text;
+        }
+    };
+    render(&mut app);
+    let first = publish(&mut app);
+    assert!(first.contains("1600 other tools"), "{first}");
+    app.scroll_task_output_content_by_id(tab, -1, 3);
+    render(&mut app);
+    assert!(app.task_artifact_views[&tab][&path].folds.anchor.is_none());
+    app.toggle_transcript_fold(tab, FoldId::Group(0));
+    render(&mut app);
+    assert!(app.task_artifact_views[&tab][&path].request.is_some());
+    for (dir, amount) in [(1, 650), (1, 450), (-1, 100)] {
+        app.scroll_task_output_content_by_id(tab, dir, amount);
+        assert!(render(&mut app).contains("1600 other tools"));
+    }
+    let mut text = publish(&mut app);
+    for _ in 0..8 {
+        if app.task_artifact_views[&tab][&path].request.is_none() {
+            break;
+        }
+        text = publish(&mut app);
+    }
+    assert!(text.contains("entry-0999"), "{text}");
+    assert!(!text.contains("entry-0998"));
+    app.scroll_task_output_content_by_id(tab, -1, 700);
+    text = render(&mut app);
+    for _ in 0..8 {
+        if app.task_artifact_views[&tab][&path].request.is_none() {
+            break;
+        }
+        text = publish(&mut app);
+    }
+    assert!(text.contains("entry-0299"), "{text}");
+    assert!(!text.contains("entry-0298"));
+    for (key, needle) in [(KeyCode::End, "entry-1599"), (KeyCode::Home, "entry-0000")] {
+        let previous = text.lines().find(|line| line.contains("entry-")).unwrap();
+        app.handle_task_output_key(tab, KeyEvent::new(key, KeyModifiers::NONE));
+        let pending = render(&mut app);
+        assert_eq!(
+            pending.lines().find(|line| line.contains("entry-")),
+            Some(previous)
+        );
+        assert!(app.task_artifact_views[&tab][&path].request.is_some());
+        text = publish(&mut app);
+        assert!(text.contains(needle), "{text}");
+    }
+}

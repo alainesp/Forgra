@@ -119,7 +119,7 @@ impl<K: PartialEq, T: Send + 'static> Job<K, T> {
     }
 }
 
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(super) struct Navigation {
     destination: Option<usize>,
     pub delta: isize,
@@ -132,6 +132,9 @@ impl Navigation {
     pub fn go_to(&mut self, row: usize) {
         self.destination = Some(row);
         self.delta = 0;
+    }
+    pub fn take_destination(&mut self) -> Option<usize> {
+        self.destination.take()
     }
     pub fn pending(&self) -> bool {
         self.destination.is_some() || self.delta != 0

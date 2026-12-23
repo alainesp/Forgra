@@ -458,6 +458,10 @@ impl TuiApp {
                     && active.semantic_transcript.request == Some(request)
                 {
                     active.semantic_transcript.request = None;
+                    if let Some(folds) = active.semantic_transcript.queued_history.take() {
+                        self.request_step_history(key, folds);
+                        return;
+                    }
                     match *result {
                         Ok(history) => {
                             if let Some(warning) = &history.warning {
@@ -465,7 +469,11 @@ impl TuiApp {
                             }
                             active.semantic_transcript.publish_history(history);
                         }
-                        Err(error) => self.error_message = Some(error),
+                        Err(error) => {
+                            active.semantic_transcript.retry_history =
+                                Some(std::time::Instant::now() + std::time::Duration::from_secs(1));
+                            self.error_message = Some(error);
+                        }
                     }
                     if active.semantic_transcript.boundary > boundary {
                         let folds = active
@@ -1333,9 +1341,10 @@ impl TuiApp {
 
     pub(super) fn replace_active_task_tab(&mut self, task_key: TaskKey, task_id: Uuid) {
         self.save_live_transcript_view(task_key);
-        if !self.active_tasks.contains_key(&task_key) {
+        let Some(active) = self.active_tasks.get_mut(&task_key) else {
             return;
-        }
+        };
+        active.semantic_transcript.detach_history();
         for tab in &mut self.tabs {
             if let MainTabKind::ActiveTask(view) = &tab.kind
                 && view.task_key == Some(task_key)

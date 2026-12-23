@@ -1,4 +1,5 @@
 use super::*;
+use crate::artifacts::TranscriptEvent;
 
 impl AnswerPart {
     pub(in crate::tui) fn render(self, frame: &mut Frame<'_>, area: Rect, palette: ThemePalette) {
@@ -27,12 +28,19 @@ pub(in crate::tui) struct TaskArtifactView {
     pub(super) source: Option<std::sync::Arc<ArtifactPreviewSource>>,
     pub(super) revision: u64,
     pub(super) navigation: preview_layout::Navigation,
+    pub(super) live_suffix: Option<(usize, std::sync::Arc<[TranscriptEvent]>)>,
     // None follows the tail. A paused view remembers its top wrapped row.
     pub(in crate::tui::tasks) scroll: Option<usize>,
     pub(in crate::tui) folds: TranscriptFoldState,
 }
 
 impl TaskArtifactView {
+    pub(super) fn indexed_workflow(&self) -> bool {
+        matches!(self.source.as_deref(), Some(ArtifactPreviewSource {
+            content: TranscriptAwareContent::Semantic(source), ..
+        }) if source.window.is_some())
+    }
+
     pub(in crate::tui) fn toggle(&mut self, id: FoldId) {
         if let Some(ArtifactPreviewSource {
             content: TranscriptAwareContent::Semantic(source),
@@ -59,20 +67,29 @@ impl TaskArtifactView {
         else {
             return false;
         };
+        if source.window.is_some() && self.request.is_some() {
+            self.folds.movement.delta = self.folds.movement.delta.saturating_add(delta);
+            return true;
+        }
         if self.request.is_some() {
             if delta < 0 {
                 self.folds.pin_section(&source.page_counts);
             }
             return false;
         }
-        self.folds.change_page(
+        let paged = self.folds.change_page(
             &cache.semantic_header_lines,
             &cache.call_rows,
             &source.page_counts,
             cache.line_count,
             top..top.saturating_add(height),
             delta,
-        )
+        );
+        if !paged && source.window.is_some() {
+            self.folds.movement.delta = self.folds.movement.delta.saturating_add(delta);
+            return true;
+        }
+        paged
     }
 
     pub(in crate::tui) fn page_top(
@@ -102,6 +119,7 @@ pub(in crate::tui) struct TaskArtifactPreviewCacheKey {
 }
 
 pub(in crate::tui) struct TaskArtifactPreviewCache {
+    pub(super) positions: WorkflowRows,
     pub(super) suffix_signatures: Vec<u64>,
     pub(super) terminal: Option<Box<vt100::Parser>>,
     pub(in crate::tui) links: Vec<DocumentLink>,
@@ -125,6 +143,7 @@ impl TaskArtifactPreviewCache {
 }
 
 pub(in crate::tui::tasks) struct ArtifactPreviewRender {
+    positions: WorkflowRows,
     pub(super) links: Vec<DocumentLink>,
     pub(super) answer_part: Option<AnswerPart>,
     pub(super) calls: Vec<std::ops::Range<usize>>,
@@ -137,6 +156,7 @@ pub(in crate::tui::tasks) struct ArtifactPreviewRender {
 
 #[derive(Debug)]
 pub(in crate::tui) struct ArtifactPreviewSource {
+    pub(super) translated: Option<Box<TranscriptFoldState>>,
     pub(in crate::tui::tasks) content: TranscriptAwareContent,
     pub(super) replay: Option<Vec<u8>>,
     pub(super) total_size: u64,
@@ -151,7 +171,8 @@ impl ArtifactPreviewSource {
             && match (&self.content, &other.content) {
                 (TranscriptAwareContent::Plain(a), TranscriptAwareContent::Plain(b)) => a == b,
                 (TranscriptAwareContent::Semantic(a), TranscriptAwareContent::Semantic(b)) => {
-                    a.events == b.events
+                    a.window == b.window
+                        && a.events == b.events
                         && a.event_offsets == b.event_offsets
                         && a.answer_part == b.answer_part
                         && a.warning == b.warning
@@ -172,6 +193,7 @@ impl ArtifactPreviewSource {
 
     pub(super) fn notice(message: String) -> Self {
         Self {
+            translated: None,
             content: TranscriptAwareContent::Plain(message.into_bytes()),
             replay: None,
             total_size: 0,
@@ -189,7 +211,8 @@ impl ArtifactPreviewSource {
             .map_err(|error| format!("{error:#}"))?
         {
             return Ok(Self {
-                content: TranscriptAwareContent::Semantic(history),
+                translated: None,
+                content: TranscriptAwareContent::Semantic(Box::new(history)),
                 replay: None,
                 total_size,
                 tail_bytes: None,
@@ -247,6 +270,7 @@ pub(in crate::tui::tasks) fn renderable_artifact_text(
 ) -> ArtifactPreviewRender {
     fn plain(text: Text<'static>) -> ArtifactPreviewRender {
         ArtifactPreviewRender {
+            positions: WorkflowRows::default(),
             links: vec![],
             answer_part: None,
             text,
@@ -280,6 +304,11 @@ pub(in crate::tui::tasks) fn renderable_artifact_text(
                 fold_state.retain_from(start, previous);
             }
             warning = semantic.warning.clone();
+            fold_state.groups = semantic
+                .window
+                .as_ref()
+                .map(|w| w.groups.clone())
+                .unwrap_or_default();
             let rendered = render_semantic_at(
                 &semantic.events,
                 fold_state,
@@ -294,6 +323,7 @@ pub(in crate::tui::tasks) fn renderable_artifact_text(
                 |index| semantic.event_offsets[index],
             );
             ArtifactPreviewRender {
+                positions: rendered.positions,
                 links: document_links(&rendered.documents),
                 answer_part: semantic.answer_part,
                 calls: rendered.call_lines,
@@ -388,6 +418,7 @@ fn legacy_prompt_replacement_preserves_preview_offsets() {
     });
     assert!(record.needs_transcript_replay());
     let mut source = SemanticTranscriptSource {
+        window: None,
         answer_part: None,
         preceding_prompt: None,
         preceding_bytes: 0,
@@ -468,6 +499,7 @@ pub(in crate::tui::tasks) fn read_artifact_preview_source(
     let source =
         read_transcript_aware_tail(path, size_limit, SAVED_TASK_REPLAY_HEADER_PROBE_LIMIT)?;
     Ok(ArtifactPreviewSource {
+        translated: None,
         content: source.content,
         replay: None,
         total_size: source.total_size,
@@ -484,6 +516,9 @@ fn prepend_artifact_preview_banner(
         0,
         Line::from(Span::styled(banner, Style::default().fg(color))),
     );
+    for (row, _) in &mut render.positions.blocks {
+        *row += 1;
+    }
     for link in &mut render.links {
         link.row += 1;
         if let Some(row) = &mut link.anchor_row {
@@ -512,7 +547,15 @@ pub(in crate::tui) fn wrap_artifact_preview(
     messages: &[UserMessage],
     width: u16,
 ) -> (Text<'static>, Vec<(usize, FoldId)>) {
-    wrap_calls(text, headers, messages, width, &mut [], &mut [])
+    wrap_calls(
+        text,
+        headers,
+        messages,
+        width,
+        &mut [],
+        &mut [],
+        &mut WorkflowRows::default(),
+    )
 }
 
 pub(in crate::tui) fn wrap_calls(
@@ -522,9 +565,12 @@ pub(in crate::tui) fn wrap_calls(
     width: u16,
     calls: &mut [std::ops::Range<usize>],
     links: &mut [DocumentLink],
+    positions: &mut WorkflowRows,
 ) -> (Text<'static>, Vec<(usize, FoldId)>) {
     let mut row_map = Vec::new();
-    let map_links = !links.is_empty();
+    let track = !positions.blocks.is_empty();
+    let map_links = !links.is_empty() || track;
+    let mut source_offset = 0;
     let mut calls = calls.iter_mut().peekable();
     let mut inside = false;
     let mut lines = Vec::new();
@@ -536,25 +582,45 @@ pub(in crate::tui) fn wrap_calls(
         if map_links {
             row_map.push(visual_line);
         }
+        let mut record = |start| {
+            if track {
+                positions.offsets.push(source_offset + start);
+            }
+        };
         let wrapped =
             if let Some(message) = messages.peek().filter(|m| m.lines.contains(&source_line)) {
                 let rows = if let Some(edge) = &message.edge {
-                    exchange_preview(line, usize::from(width), edge)
+                    exchange_preview_with_offsets(line, usize::from(width), edge, &mut record)
                 } else {
                     wrap_user_preview(
                         line,
                         usize::from(width),
                         message.indent,
                         source_line == message.lines.start,
+                        &mut record,
                     )
                 };
                 if source_line + 1 == message.lines.end {
                     messages.next();
                 }
                 rows
+            } else if track {
+                soft_wrap_with_offsets(line, width, record)
             } else {
                 soft_wrap_line(line, width)
             };
+        if track {
+            // Empty lines have no wrap callback.
+            let length = line
+                .spans
+                .iter()
+                .map(|s| s.content.chars().count())
+                .sum::<usize>();
+            positions
+                .offsets
+                .resize(visual_line + wrapped.len(), source_offset);
+            source_offset += length + 1;
+        }
         while headers
             .peek()
             .is_some_and(|(header_line, _)| *header_line == source_line)
@@ -580,6 +646,10 @@ pub(in crate::tui) fn wrap_calls(
         }
         lines.extend(wrapped);
     }
+    for (row, _) in &mut positions.blocks {
+        *row = row_map.get(*row).copied().unwrap_or(visual_line);
+    }
+    positions.blocks.sort_by_key(|p| p.0);
     for link in links {
         link.row = row_map[link.row];
         link.anchor_row = link.anchor_row.and_then(|r| row_map.get(r).copied());
@@ -699,6 +769,7 @@ pub(super) fn prepare_artifact(
         width,
         &mut render.calls,
         &mut render.links,
+        &mut render.positions,
     );
     let line_count = text.lines.len();
     let terminal = if render.terminal_stream
@@ -712,6 +783,7 @@ pub(super) fn prepare_artifact(
         None
     };
     TaskArtifactPreviewCache {
+        positions: render.positions,
         suffix_signatures: if artifact_name_is_transcript(key.path.as_str()) {
             transcript_suffix_signatures(&text)
         } else {

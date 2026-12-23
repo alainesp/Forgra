@@ -3002,3 +3002,380 @@ fn markdown_workspace_report_task_permissions() {
     assert_eq!(app.active_tab_id(), origin);
     assert!(app.error_message.is_some());
 }
+
+#[test]
+fn workflow_transcript_activity_crosses_section_in_both_artifacts_views() {
+    let mut text = String::new();
+    for method in ["workflow/stdout", "workflow/stdout", "approval"] {
+        text.push_str(&encoded_transcript(&TranscriptEvent::tool_output(
+            Some(method.into()),
+            None,
+            format!("intro {method}"),
+        )));
+    }
+    let mut offsets = Vec::new();
+    for i in 1..=444 {
+        if i == 282 {
+            text.push_str(&encoded_transcript(&TranscriptEvent::context_compaction()));
+        }
+        offsets.push(text.len());
+        for status in ["running", "completed"] {
+            text.push_str(&encoded_transcript(
+                &TranscriptEvent::tool_output(
+                    Some("acp/tool".into()),
+                    Some(format!("operation-{i}")),
+                    if i == 253 && status == "completed" {
+                        "x".repeat(64 * 1024) + "last detail page"
+                    } else {
+                        format!("output-{i}-{status}")
+                    },
+                )
+                .with_item_id(Some(format!("id-{i}")))
+                .with_status(Some(status.into())),
+            ));
+        }
+    }
+    for live in [true, false] {
+        let (_temp, root) = temp_root();
+        let (run, store) = active_transcript_recent_task(&root, &[("plan", StepStatus::Running)]);
+        write_test_execution_transcript(&store, "plan", &text);
+        let path = store.transcript_artifact_path("plan");
+        let mut app = test_app(root);
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let id = if live {
+            let (key, tab) = seed_active_task_tab(&mut app, "test");
+            app.runtime_tx = Some(tx);
+            let state = &mut app.active_tasks.get_mut(&key).unwrap().semantic_transcript;
+            state.bind("plan".into(), Some(path.clone()), None);
+            state.boundary = text.len() as u64;
+            app.request_step_history(key, Default::default());
+            tab
+        } else {
+            let task = run.metadata.id;
+            app.recent_tasks = vec![run];
+            app.open_dashboard_task_step_output_tab(task, "plan");
+            let tab = app.active_tab_id().unwrap();
+            app.set_task_output_focus(tab, TaskOutputFocus::Content);
+            app.runtime_tx = Some(tx);
+            tab
+        };
+        let _guard = super::super::guarded_fs::forbid_io();
+        let render = |app: &mut TuiApp| render_to_text(app, 140, 32);
+        let mut publish = |app: &mut TuiApp| loop {
+            let message = rx.blocking_recv().unwrap();
+            let loaded = matches!(
+                message,
+                TuiMessage::StepHistory(..) | TuiMessage::TranscriptLoaded(..)
+            );
+            app.handle_tui_message(message);
+            if loaded {
+                break;
+            }
+            render(app);
+        };
+        render(&mut app);
+        publish(&mut app);
+        let collapsed = render(&mut app);
+        for needle in [
+            "281 other tools",
+            "Context compacted",
+            "163 other tools",
+            "intro workflow",
+        ] {
+            assert!(collapsed.contains(needle), "{live} {collapsed}");
+        }
+        app.toggle_transcript_fold(id, FoldId::Group(offsets[0]));
+        render(&mut app);
+        publish(&mut app);
+        render(&mut app);
+        let scroll = |app: &mut TuiApp, direction, amount| {
+            if live {
+                app.scroll_task_transcript_by_id(id, direction, amount);
+            } else {
+                app.scroll_task_output_content_by_id(id, direction, amount);
+            }
+        };
+        scroll(&mut app, 1, 250);
+        let before = render(&mut app);
+        assert!(
+            before.contains("operation-253") && before.contains("operation-254"),
+            "{live} {before}"
+        );
+        scroll(&mut app, -1, 3);
+        let after = render(&mut app);
+        let row = |text: &str| {
+            text.lines()
+                .position(|line| line.contains("operation-254"))
+                .unwrap()
+        };
+        assert_eq!(row(&after), row(&before) + 3);
+
+        // Cross the first output page while its read is still outstanding.
+        app.toggle_transcript_fold(id, FoldId::Call(offsets[252]));
+        render(&mut app);
+        scroll(&mut app, 1, 2000);
+        publish(&mut app);
+        let edge = render(&mut app);
+        assert!(edge.contains("operation-253"), "{live} {edge}");
+        assert!(!edge.contains("operation-254"), "{live} {edge}");
+        scroll(&mut app, 1, 1);
+        render(&mut app);
+        // The backward input arrives before the second page is published.
+        scroll(&mut app, -1, 1);
+        publish(&mut app);
+        let last = render(&mut app);
+        assert!(last.contains("last detail page"), "{live} {last}");
+        let pending = if live {
+            app.transcript_fold_states[&id].page_jump
+        } else {
+            app.task_artifact_views[&id][&path].folds.page_jump
+        };
+        assert_eq!(pending, Some((offsets[252], false)), "{live}");
+        publish(&mut app);
+        let returned = render(&mut app);
+        assert!(returned.contains("operation-253") && returned.contains("xxxxxxxx"));
+        assert!(!returned.contains("operation-254"));
+    }
+}
+
+#[test]
+fn workflow_transcript_new_output_tracks_logical_suffix_and_replacements() {
+    let (_temp, root) = temp_root();
+    let path = root.join("transcript.md");
+    let call = |status: &str| {
+        encoded_transcript(
+            &TranscriptEvent::tool_output(Some("acp/tool".into()), Some("above".into()), "")
+                .with_item_id(Some("call".into()))
+                .with_status(Some(status.into())),
+        )
+    };
+    let notice = |s: &str| {
+        encoded_transcript(&TranscriptEvent::tool_output(
+            Some("warning".into()),
+            None,
+            s,
+        ))
+    };
+    let mut data = call("running")
+        + &notice("middle").repeat(60)
+        + &notice("old text")
+        + &notice("more").repeat(1200);
+    let mut app = test_app(root);
+    let (key, tab) = seed_active_task_tab(&mut app, "test");
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    app.runtime_tx = Some(tx);
+    app.active_tasks
+        .get_mut(&key)
+        .unwrap()
+        .semantic_transcript
+        .bind("plan".into(), Some(path.clone()), None);
+    app.transcript_fold_states
+        .entry(tab)
+        .or_default()
+        .workflow_edge(false);
+    let mut refresh = |app: &mut TuiApp, data: &str| {
+        fs::write(&path, data).unwrap();
+        app.active_tasks
+            .get_mut(&key)
+            .unwrap()
+            .semantic_transcript
+            .boundary = data.len() as u64;
+        let _guard = super::super::guarded_fs::forbid_io();
+        app.request_step_history(key, app.transcript_fold_states[&tab].clone());
+        while app.active_tasks[&key].semantic_transcript.request.is_some() {
+            app.handle_tui_message(rx.blocking_recv().unwrap());
+        }
+        render_to_text(app, 120, 20)
+    };
+    refresh(&mut app, &data);
+    app.scroll_task_transcript_by_id(tab, 1, 10);
+    assert!(!render_to_text(&mut app, 120, 20).contains("New output"));
+    data += &call("failed");
+    let late = refresh(&mut app, &data);
+    assert!(!late.contains("New output"), "{late}");
+    data = data.replace("old text", "new text");
+    let replaced = refresh(&mut app, &data);
+    assert!(replaced.contains("New output"), "{replaced}");
+    app.transcript_fold_states
+        .get_mut(&tab)
+        .unwrap()
+        .workflow_edge(true);
+    assert!(!refresh(&mut app, &data).contains("New output"));
+    app.transcript_fold_states
+        .get_mut(&tab)
+        .unwrap()
+        .workflow_edge(false);
+    assert!(!refresh(&mut app, &data).contains("New output"));
+    data += &notice("remote");
+    assert!(refresh(&mut app, &data).contains("New output"));
+}
+
+#[test]
+fn workflow_transcript_recovered_history_consumes_home_and_end() {
+    let (_temp, root) = temp_root();
+    let path = root.join("transcript.md");
+    let data = format!(
+        "\n{}",
+        encoded_transcript(&TranscriptEvent::agent(format!(
+            "first recovered\n\n{}last recovered",
+            "middle\n\n".repeat(60)
+        )))
+    );
+    fs::write(&path, &data).unwrap();
+    let mut app = test_app(root);
+    let (key, tab) = seed_active_task_tab(&mut app, "test");
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    app.runtime_tx = Some(tx);
+    let live = &mut app.active_tasks.get_mut(&key).unwrap().semantic_transcript;
+    live.bind("plan".into(), Some(path), None);
+    live.boundary = data.len() as u64;
+    let _guard = super::super::guarded_fs::forbid_io();
+    app.request_step_history(key, Default::default());
+    app.handle_task_transcript_key(KeyEvent::new(KeyCode::Home, KeyModifiers::NONE));
+    while app.active_tasks[&key].semantic_transcript.request.is_some() {
+        app.handle_tui_message(rx.blocking_recv().unwrap());
+    }
+    assert!(
+        app.active_tasks[&key]
+            .semantic_transcript
+            .history
+            .as_ref()
+            .unwrap()
+            .window
+            .is_none()
+    );
+    let first = render_to_text(&mut app, 120, 20);
+    assert!(
+        first.contains("first recovered") && !first.contains("last recovered"),
+        "{first}"
+    );
+    for (code, needle) in [
+        (KeyCode::End, "last recovered"),
+        (KeyCode::Home, "first recovered"),
+    ] {
+        app.handle_task_transcript_key(KeyEvent::new(code, KeyModifiers::NONE));
+        let text = render_to_text(&mut app, 120, 20);
+        assert!(text.contains(needle), "{tab} {text}");
+        assert!(app.active_tasks[&key].semantic_transcript.request.is_none());
+    }
+}
+
+#[test]
+fn workflow_transcript_mixed_live_calls_translate_only_the_suffix() {
+    let (_temp, root) = temp_root();
+    let path = root.join("transcript.md");
+    let call = |id: &str| {
+        TranscriptEvent::tool_output(
+            Some("acp/tool".into()),
+            Some(id.into()),
+            format!("{id} body"),
+        )
+        .with_item_id(Some(id.into()))
+    };
+    let prefix = encoded_transcript(&call("indexed"));
+    let suffix = [TranscriptEvent::agent("between"), call("fallback")];
+    let saved_id = prefix.len() + encoded_transcript(&suffix[0]).len();
+    let live_id = prefix.len() + 1;
+    fs::write(
+        &path,
+        format!(
+            "{prefix}{}{}",
+            encoded_transcript(&suffix[0]),
+            encoded_transcript(&suffix[1])
+        ),
+    )
+    .unwrap();
+    let mut app = test_app(root);
+    let (key, tab) = seed_active_task_tab(&mut app, "test");
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    app.runtime_tx = Some(tx);
+    let live = &mut app.active_tasks.get_mut(&key).unwrap().semantic_transcript;
+    live.bind("plan".into(), Some(path.clone()), None);
+    live.boundary = prefix.len() as u64;
+    for event in suffix {
+        live.append_event(event, path.as_str());
+    }
+    let _guard = super::super::guarded_fs::forbid_io();
+    app.request_step_history(key, Default::default());
+    app.handle_tui_message(rx.blocking_recv().unwrap());
+    let state = app.transcript_fold_states.entry(tab).or_default();
+    for offset in [0, live_id] {
+        state.toggle(FoldId::Group(offset));
+        state.toggle(FoldId::Call(offset));
+    }
+    assert!(render_to_text(&mut app, 120, 24).contains("fallback body"));
+    let state = app.transcript_fold_states.get_mut(&tab).unwrap();
+    state.anchor = Some((FoldId::Call(live_id), 3));
+    state.paused_top = Some(4);
+    app.active_tasks
+        .get_mut(&key)
+        .unwrap()
+        .semantic_transcript
+        .boundary = saved_id as u64;
+    app.save_live_transcript_view(key);
+    let area = Rect::new(0, 0, 120, 24);
+    app.task_artifact_preview(tab, &path, area);
+    loop {
+        let message = rx.blocking_recv().unwrap();
+        let loaded = matches!(message, TuiMessage::TranscriptLoaded(..));
+        app.handle_tui_message(message);
+        if loaded {
+            break;
+        }
+    }
+    let text = app.task_artifact_preview(tab, &path, area).text.to_string();
+    assert!(
+        text.contains("indexed body") && text.contains("fallback body"),
+        "{text}"
+    );
+    let saved = &app.task_artifact_views[&tab][&path].folds;
+    assert_eq!(saved.selected, Some(FoldId::Call(saved_id)));
+    assert_eq!(saved.anchor, Some((FoldId::Call(saved_id), 3)));
+    assert_eq!(saved.pages[&usize::MAX], saved_id);
+    assert!(!saved.is_expanded(FoldId::Call(live_id)));
+}
+
+#[test]
+fn workflow_transcript_live_failed_refresh_retries_and_rejects_retired_result() {
+    let (_temp, root) = temp_root();
+    let path = root.join("transcript.md");
+    let first = encoded_transcript(&TranscriptEvent::agent("retained body"));
+    fs::write(&path, &first).unwrap();
+    let mut app = test_app(root);
+    let (key, tab) = seed_active_task_tab(&mut app, "test");
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    app.runtime_tx = Some(tx);
+    let state = &mut app.active_tasks.get_mut(&key).unwrap().semantic_transcript;
+    state.bind("plan".into(), Some(path.clone()), None);
+    state.boundary = first.len() as u64;
+    app.request_step_history(key, Default::default());
+    app.handle_tui_message(rx.blocking_recv().unwrap());
+    fs::write(&path, "").unwrap();
+    app.request_step_history(key, Default::default());
+    app.handle_tui_message(rx.blocking_recv().unwrap());
+    assert!(
+        app.active_tasks[&key]
+            .semantic_transcript
+            .retry_history
+            .is_some()
+    );
+    fs::write(&path, &first).unwrap();
+    app.active_tasks
+        .get_mut(&key)
+        .unwrap()
+        .semantic_transcript
+        .retry_history = Some(std::time::Instant::now());
+    let _guard = super::super::guarded_fs::forbid_io();
+    assert!(render_to_text(&mut app, 130, 26).contains("retained body"));
+    assert!(app.active_tasks[&key].semantic_transcript.request.is_some());
+    let delayed = rx.blocking_recv().unwrap();
+    app.active_tasks
+        .get_mut(&key)
+        .unwrap()
+        .semantic_transcript
+        .bind("implement".into(), None, None);
+    app.handle_tui_message(delayed);
+    assert!(app.active_tasks[&key].semantic_transcript.history.is_none());
+    assert!(!render_to_text(&mut app, 130, 26).contains("retained body"));
+    assert_eq!(app.active_tab_id(), Some(tab));
+}

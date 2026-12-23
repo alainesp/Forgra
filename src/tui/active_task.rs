@@ -65,6 +65,7 @@ pub(super) struct LiveSemanticTranscriptRenderCacheKey {
 
 #[derive(Debug, Clone)]
 pub(super) struct LiveSemanticTranscriptRenderCache {
+    pub(super) positions: WorkflowRows,
     pub(super) links: Vec<DocumentLink>,
     pub(super) call_rows: Vec<std::ops::Range<usize>>,
     pub(super) key: LiveSemanticTranscriptRenderCacheKey,
@@ -194,6 +195,8 @@ impl ActiveTaskTerminalState {
 pub(super) struct ActiveTaskSemanticTranscriptState {
     pub(super) boundary: u64,
     pub(super) request: Option<Uuid>,
+    pub(super) queued_history: Option<TranscriptFoldState>,
+    pub(super) retry_history: Option<std::time::Instant>,
     pub(super) history: Option<SemanticTranscriptSource>,
     events: Vec<crate::artifacts::TranscriptEvent>,
     overflow: SemanticOverflowStats,
@@ -208,6 +211,8 @@ impl ActiveTaskSemanticTranscriptState {
         Self {
             boundary: 0,
             request: None,
+            queued_history: None,
+            retry_history: None,
             history: None,
             events: Vec::new(),
             overflow: SemanticOverflowStats::default(),
@@ -226,6 +231,8 @@ impl ActiveTaskSemanticTranscriptState {
     ) {
         self.boundary = 0;
         self.request = None;
+        self.queued_history = None;
+        self.retry_history = None;
         self.history = None;
         self.events.clear();
         self.overflow = SemanticOverflowStats::default();
@@ -278,6 +285,15 @@ impl ActiveTaskSemanticTranscriptState {
         self.version = self.version.wrapping_add(1);
     }
 
+    pub(super) fn detach_history(&mut self) {
+        self.request = None;
+        self.queued_history = None;
+        self.retry_history = None;
+        self.history = None;
+        self.render_cache = None;
+        self.version = self.version.wrapping_add(1);
+    }
+
     pub(super) fn publish_history(&mut self, history: SemanticTranscriptSource) {
         self.history = Some(history);
         self.version = self.version.wrapping_add(1);
@@ -289,6 +305,18 @@ impl ActiveTaskSemanticTranscriptState {
 
     pub(super) fn events(&self) -> &[crate::artifacts::TranscriptEvent] {
         &self.events
+    }
+
+    // A newer announced boundary can still be loading when the tab is saved.
+    // Number fallback events from the same persisted prefix we rendered.
+    pub(super) fn live_event_start(&self) -> usize {
+        let prefix = self.history.as_ref().map_or(0, |history| {
+            history
+                .window
+                .as_ref()
+                .map_or(self.boundary, |window| window.size)
+        });
+        prefix as usize + self.overflow.dropped_events
     }
 
     pub(super) fn version(&self) -> u64 {

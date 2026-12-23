@@ -29,6 +29,7 @@ impl TuiApp {
             && let Some(active) = self.active_tasks.get_mut(&task_key)
             && active.tab_id == Some(tab_id)
         {
+            active.semantic_transcript.detach_history();
             active.tab_id = None;
             active.detached = true;
         }

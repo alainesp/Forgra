@@ -2856,6 +2856,25 @@ fn difficulty_composer_focus_tracks_resize_and_clipped_clicks() {
     }
     key(&mut app, KeyCode::Enter);
     assert!(render_to_text(&mut app, 48, 30).contains("> Disabled"));
+    let narrow = render_to_buffer(&mut app, 14, 30);
+    let mut annotation_column = None;
+    for (option_index, label) in ["Low    (all)", "Medium (4+)", "High   (7+)", "xHigh  (9+)"]
+        .into_iter()
+        .enumerate()
+    {
+        let row = popover_hit(
+            &app,
+            |kind| matches!(kind, PopoverHitKind::ComposerWorkflowDifficulty(i) if *i == option_index),
+        );
+        let row_text = buffer_area_text(&narrow, row.area);
+        let relative = row_text
+            .find('(')
+            .expect("annotation is visible when clipped");
+        assert_eq!(relative, label.find('(').unwrap() + 2);
+        assert_eq!(relative, 9);
+        let column = row.area.x + u16::try_from(relative).unwrap();
+        assert_eq!(*annotation_column.get_or_insert(column), column);
+    }
     key(&mut app, KeyCode::Char('r'));
     app.handle_paste("ignored").unwrap();
     key(&mut app, KeyCode::Up);
@@ -2957,22 +2976,42 @@ fn difficulty_composer_columns_disabled_and_cancel() {
                     hit.right() - 1,
                     hit.y,
                 ));
-                let text = render_to_text(&mut app, 300, 32);
+                let buffer = render_to_buffer(&mut app, 300, 32);
+                let text = buffer_to_text(&buffer);
                 assert!(text.contains(&format!("Minimum {step} difficulty")));
                 let selected = popover_hit(
                     &app,
                     |kind| matches!(kind, PopoverHitKind::ComposerWorkflowDifficulty(i) if *i == index),
                 );
-                let buffer = render_to_buffer(&mut app, 300, 32);
                 assert!(buffer_area_text(&buffer, selected.area).starts_with("> "));
-                for label in [
-                    "Low (all)",
+                let labels = [
+                    "Low    (all)",
                     "Medium (4+)",
-                    "High (7+)",
-                    "xHigh (9+)",
+                    "High   (7+)",
+                    "xHigh  (9+)",
                     "Disabled",
-                ] {
+                ];
+                let mut annotation_column = None;
+                for (option_index, label) in labels.into_iter().enumerate() {
                     assert!(text.contains(label));
+                    let row = popover_hit(&app, |kind| {
+                        matches!(
+                            kind,
+                            PopoverHitKind::ComposerWorkflowDifficulty(i) if *i == option_index
+                        )
+                    });
+                    let row_text = buffer_area_text(&buffer, row.area);
+                    let marker = if option_index == index { "> " } else { "  " };
+                    assert_eq!(row_text.trim_end(), format!("{marker}{label}"));
+                    if let Some(annotation) = label.find('(') {
+                        let relative = row_text.find('(').expect("annotation is visible");
+                        assert_eq!(relative, annotation + 2);
+                        assert_eq!(relative, 9);
+                        let column = row.area.x + u16::try_from(relative).unwrap();
+                        assert_eq!(*annotation_column.get_or_insert(column), column);
+                    } else {
+                        assert_eq!(label, "Disabled");
+                    }
                 }
                 app.handle_composer_paste("ignored");
                 app.handle_composer_popover_key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE));
@@ -3223,7 +3262,7 @@ fn difficulty_composer_unresolved_target_cannot_write_preview_defaults() {
     app.confirm_difficulty(0);
     let text = render_to_text(&mut app, 160, 30);
     assert!(text.contains("Git target unavailable"));
-    assert!(text.contains("> Low (all)"));
+    assert!(text.contains("> Low    (all)"));
     assert_eq!(fs::read(&path).ok(), original);
 }
 
@@ -3272,6 +3311,26 @@ fn difficulty_composer_short_picker_mouse_and_passive_owner() {
     })
     .area;
     assert_eq!(last.y, 3);
+    let buffer = terminal.backend().buffer().clone();
+    let mut annotation_column = None;
+    for (option_index, marker, label) in [
+        (2, "  ", "High   (7+)"),
+        (3, "  ", "xHigh  (9+)"),
+        (4, "> ", "Disabled"),
+    ] {
+        let row = popover_hit(&app, |kind| {
+            matches!(kind, PopoverHitKind::ComposerWorkflowDifficulty(i) if *i == option_index)
+        })
+        .area;
+        let row_text = buffer_area_text(&buffer, row);
+        assert_eq!(row_text.trim_end(), format!("{marker}{label}"));
+        if let Some(annotation) = label.find('(') {
+            let relative = row_text.find('(').expect("annotation is visible");
+            assert_eq!(relative, annotation + 2);
+            let column = row.x + u16::try_from(relative).unwrap();
+            assert_eq!(*annotation_column.get_or_insert(column), column);
+        }
+    }
     click(&mut app, last.x, last.y);
     assert!(app.composer.popover.is_none());
     assert_eq!(

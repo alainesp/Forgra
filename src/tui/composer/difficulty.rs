@@ -3,10 +3,10 @@ use crate::harness_config::{self, RefactorMinimum};
 use anyhow::ensure;
 
 const OPTIONS: [(RefactorMinimum, &str); 5] = [
-    (RefactorMinimum::Low, "Low (all)"),
+    (RefactorMinimum::Low, "Low    (all)"),
     (RefactorMinimum::Medium, "Medium (4+)"),
-    (RefactorMinimum::High, "High (7+)"),
-    (RefactorMinimum::XHigh, "xHigh (9+)"),
+    (RefactorMinimum::High, "High   (7+)"),
+    (RefactorMinimum::XHigh, "xHigh  (9+)"),
     (RefactorMinimum::Disabled, "Disabled"),
 ];
 

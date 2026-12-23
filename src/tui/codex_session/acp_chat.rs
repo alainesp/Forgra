@@ -965,6 +965,7 @@ impl TuiApp {
             tab.acp_edits.model.clone_from(&targets.model);
             tab.acp_edits.effort.clone_from(&targets.effort);
         }
+        let opencode = record.opencode_approval;
         let selection = record.agent_selection.clone();
         let mut record = record.clone();
         record.attach_live_tab(id);
@@ -986,6 +987,7 @@ impl TuiApp {
         let apply_settings = |composer: &mut ComposerState,
                               settings: &Option<(InteractivePreset, HarnessOptions)>,
                               selection: &Option<AgentSelection>| {
+            composer.opencode_approval = opencode;
             if let Some((preset, settings)) = settings {
                 composer.chat_approval = settings.approval_policy;
                 composer.interactive_preset = preset.persistent();

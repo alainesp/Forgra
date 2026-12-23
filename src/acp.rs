@@ -799,6 +799,27 @@ pub(crate) fn command_args(read_only: bool, options: &HarnessOptions) -> Vec<&'s
 fn writable_opencode_scope(turn: &Turn<'_>, host: &impl Host) -> Result<(Utf8PathBuf, String)> {
     let target = host.trust_root().context("No trusted repository")?;
     if let Some(role) = host.role() {
+        if let Some(expected) = host.opencode_scope() {
+            let scope = crate::opencode_trust::chat::Scope::load(
+                &target,
+                role,
+                turn.options.opencode_agent.as_deref(),
+            )?;
+            let id = scope.launch_id();
+            ensure!(
+                id == expected,
+                "OpenCode repository, profile or agent changed. Retry submission."
+            );
+            ensure!(
+                scope.repository,
+                "OpenCode writable execution requires repository trust"
+            );
+            ensure!(
+                !turn.options.full_access_requested() || scope.authorized(),
+                "OpenCode Full Access is not trusted. Retry submission."
+            );
+            return Ok((scope.profile.root, id));
+        }
         let scope = crate::opencode_trust::AgentScope::load(
             &target,
             role,
@@ -808,10 +829,7 @@ fn writable_opencode_scope(turn: &Turn<'_>, host: &impl Host) -> Result<(Utf8Pat
             scope.require_full_access()?;
         }
         let id = scope.launch_id();
-        ensure!(
-            host.opencode_scope().is_none_or(|expected| expected == id),
-            "OpenCode repository, profile or agent changed. Retry submission."
-        );
+
         Ok((scope.root, id))
     } else {
         ensure!(
@@ -850,7 +868,12 @@ impl Connection {
             root = Some(resolved);
             writable_scope = Some(scope);
         }
-        let spec = provider::launch_spec(provider, turn, root.as_deref(), review)?;
+        let spec = provider::launch_spec(
+            provider,
+            turn,
+            root.as_deref(),
+            review || writable_scope.is_some(),
+        )?;
         let mut command =
             crate::commands::background_harness_command(provider.harness_kind(), &spec.executable);
         command.args(&spec.args);

@@ -945,6 +945,7 @@ fn codex_session_stub(title: &str) -> CodexSessionTab {
 
 fn codex_launch_options(prompt: &str) -> InteractiveLaunchOptions {
     InteractiveLaunchOptions {
+        opencode_approval: None,
         opencode_scope: None,
         agent_selection: None,
         provider_command: false,

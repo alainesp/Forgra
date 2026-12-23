@@ -961,6 +961,7 @@ mod tests {
             ask: None,
             acp: None,
             empty_review: false,
+            opencode_approval: None,
             composer_settings: None,
             linked_session: None,
             pending_handoff: None,

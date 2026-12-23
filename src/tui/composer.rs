@@ -393,6 +393,7 @@ pub(super) struct FailedChatInput {
 #[derive(Debug, Clone)]
 pub(super) struct ComposerState {
     pub(super) text_files: Vec<opencode::Snapshot>,
+    pub(super) opencode_approval: Option<ApprovalPolicy>,
     pub(super) chat_approval: Option<ApprovalPolicy>,
     // Retain the private prompt through trust checks and failed first sends.
     // An edited or unrelated draft must never inherit the hidden conversation.
@@ -458,6 +459,13 @@ fn interactive_builtin(command: &SlashCommandMetadata) -> bool {
 }
 
 impl ComposerState {
+    fn opencode_chat_policy(&self, profile: Option<ApprovalPolicy>) -> ApprovalPolicy {
+        self.opencode_approval
+            .or(self.chat_approval)
+            .or(profile)
+            .unwrap_or(ApprovalPolicy::AskUser)
+    }
+
     pub(super) fn chat_selections(&self) -> HarnessOptions {
         let mut settings = self.active_target_config().harness_options();
         settings.approval_policy = self.chat_approval;
@@ -475,6 +483,7 @@ impl ComposerState {
             selection_preferred_column: None,
             ask_implementation: None,
             implementation_target: None,
+            opencode_approval: None,
             chat_approval: None,
             failed_inputs: Vec::new(),
             collapsed_pastes: Vec::new(),
@@ -1183,6 +1192,11 @@ pub(super) struct CollapsedPasteBlock {
     pub(super) line_count: usize,
 }
 
+enum ChatApprovalAction {
+    Select(Option<ApprovalPolicy>),
+    Forget,
+}
+
 #[derive(Debug, Clone)]
 pub(super) enum ComposerPopover {
     Difficulty(difficulty::DifficultyPicker),
@@ -1284,12 +1298,15 @@ enum ComposerWorkflowTitleMenuAction {
 pub(super) struct PlanImplementation<'a> {
     pub origin: PlanOrigin,
     pub choice: PlanChoice,
-    pub confirmation: Option<(&'a crate::opencode_trust::AgentScope, ApprovalPolicy)>,
+    pub foreground: bool,
+    pub confirmation: Option<opencode::Confirmation<'a>>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct InteractiveLaunchOptions {
+    #[serde(skip)]
+    pub(super) opencode_approval: Option<ApprovalPolicy>,
     #[serde(skip)]
     pub(super) opencode_scope: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -2667,8 +2684,7 @@ impl TuiApp {
         {
             Some(self.review_policy())
         } else {
-            self.composer
-                .chat_approval
+            self.displayed_chat_policy()
                 .filter(|_| self.composer.interactive_preset == InteractivePreset::Default)
         }?;
         Some((policy.display_label(), palette.muted_style()))
@@ -3346,12 +3362,10 @@ impl TuiApp {
                 );
             }
             ComposerPopover::ChatApproval { selected } => {
-                let labels = std::iter::once("Use profile".to_owned())
-                    .chain(
-                        settings_approval_entries()
-                            .iter()
-                            .map(|p| p.display_label().to_owned()),
-                    )
+                let labels = self
+                    .chat_approval_entries()
+                    .into_iter()
+                    .map(|(label, _)| label.to_owned())
                     .collect::<Vec<_>>();
                 self.render_composer_list_popover(
                     frame,
@@ -5561,20 +5575,55 @@ impl TuiApp {
         }
     }
 
-    fn chat_approval_available(&self) -> bool {
+    pub(super) fn chat_approval_available(&self) -> bool {
         self.composer.interactive_preset == InteractivePreset::Default
             && self
                 .focused_chat()
                 .is_some_and(|tab| tab.ask.is_none() && (tab.is_draft || !tab.status.is_running()))
     }
 
+    fn chat_approval_entries(&self) -> Vec<(&'static str, ChatApprovalAction)> {
+        let mut entries = vec![("Use profile", ChatApprovalAction::Select(None))];
+        entries.extend(
+            settings_approval_entries()
+                .iter()
+                .map(|p| (p.display_label(), ChatApprovalAction::Select(Some(*p)))),
+        );
+        if self.composer.interactive_harness == InteractiveHarness::OpenCode
+            && self.chat_approval_available()
+        {
+            entries.push((
+                "Forget Full Access for this agent",
+                ChatApprovalAction::Forget,
+            ));
+        }
+        entries
+    }
+    fn displayed_chat_policy(&self) -> Option<ApprovalPolicy> {
+        if self.composer.interactive_harness == InteractiveHarness::OpenCode {
+            let profile = profile_for_role_or_default(
+                self.composer_profiles(),
+                interactive_preset_role(InteractivePreset::Default),
+            );
+            Some(self.composer.opencode_chat_policy(profile.approval_policy))
+        } else {
+            self.composer.chat_approval
+        }
+    }
     fn choose_chat_approval(&mut self, index: usize) {
-        if self.chat_approval_available() && self.ensure_workspace_owner("update chat approval") {
-            self.composer.chat_approval = index
-                .checked_sub(1)
-                .and_then(|i| settings_approval_entries().get(i).copied());
+        if self.chat_approval_available()
+            && self.ensure_workspace_owner("update chat approval")
+            && let Some((_, action)) = self.chat_approval_entries().get(index)
+        {
             self.composer.popover = None;
-            self.persist_composer_config();
+            match action {
+                ChatApprovalAction::Forget => self.forget_chat_access(),
+                ChatApprovalAction::Select(policy) => {
+                    self.composer.opencode_approval = None;
+                    self.composer.chat_approval = *policy;
+                    self.persist_composer_config();
+                }
+            }
         }
     }
 
@@ -5591,10 +5640,13 @@ impl TuiApp {
         self.focus_pane = FocusPane::Composer;
         self.composer.popover = match picker {
             ChatPicker::Approval => Some(ComposerPopover::ChatApproval {
-                selected: settings_approval_entries()
-                    .iter()
-                    .position(|p| Some(*p) == self.composer.chat_approval)
-                    .map_or(0, |i| i + 1),
+                selected: {
+                    let policy = self.displayed_chat_policy();
+                    self.chat_approval_entries()
+                        .iter()
+                        .position(|(_, action)| matches!(action, ChatApprovalAction::Select(p) if *p == policy))
+                        .unwrap_or(0)
+                },
             }),
             ChatPicker::Model => Some(self.model_popover(true)),
             ChatPicker::Effort => self.effort_popover(false),
@@ -6597,7 +6649,7 @@ impl TuiApp {
                 }
             }
             ComposerPopover::ChatApproval { mut selected } => {
-                let count = settings_approval_entries().len() + 1;
+                let count = self.chat_approval_entries().len();
                 match key.code {
                     KeyCode::Esc => return,
                     KeyCode::Enter => return self.choose_chat_approval(selected),
@@ -8968,7 +9020,7 @@ impl TuiApp {
         rest: &str,
         app_tx: &mpsc::UnboundedSender<TuiMessage>,
         intent: SubmissionIntent,
-        opencode_scope: Option<String>,
+        confirmation: Option<opencode::Confirmation<'_>>,
         config_root: &Utf8Path,
         config: &crate::harness_config::ForgraConfig,
     ) -> Result<()> {
@@ -9018,7 +9070,8 @@ impl TuiApp {
             return Ok(());
         }
         let mut options = InteractiveLaunchOptions {
-            opencode_scope,
+            opencode_scope: None,
+            opencode_approval: self.composer.opencode_approval,
             agent_selection: (harness == InteractiveHarness::OpenCode)
                 .then(|| self.composer.active_target_config().agent_selection),
             provider_command: false,
@@ -9055,7 +9108,9 @@ impl TuiApp {
             && preset == InteractivePreset::Default
             && session.ask.is_none();
         if compact {
-            if check_trust && !self.check_opencode_chat(&mut options, rest, intent) {
+            if check_trust
+                && !self.check_opencode_chat(&mut options, rest, intent, confirmation, &[])
+            {
                 return Ok(());
             }
             self.error_message = None;
@@ -9175,9 +9230,19 @@ impl TuiApp {
         ) {
             return Ok(());
         }
+        if confirmation.is_some() && (!check_trust || options.review.is_some()) {
+            self.error_message = Some("Replay changed. Retry submission.".into());
+            return Ok(());
+        }
         if check_trust
             && options.review.is_none()
-            && !self.check_opencode_chat(&mut options, rest, intent)
+            && !self.check_opencode_chat(
+                &mut options,
+                rest,
+                intent,
+                confirmation,
+                if replay { &recovery.images } else { &[] },
+            )
         {
             return Ok(());
         }
@@ -9319,46 +9384,80 @@ impl TuiApp {
         Ok(None)
     }
 
+    fn preflight_opencode_chat(
+        &mut self,
+        cwd: &Utf8Path,
+        options: &mut InteractiveLaunchOptions,
+        confirmation: Option<opencode::Confirmation<'_>>,
+        pending: impl FnOnce(&Self, &InteractiveLaunchOptions) -> (opencode::TrustAction, String),
+    ) -> Result<bool> {
+        let scope = opencode::ChatScope::load(
+            cwd,
+            interactive_preset_role(InteractivePreset::Default),
+            options.harness_options.opencode_agent.as_deref(),
+        )?;
+        if let Some(decision) = confirmation {
+            let (_, key) = pending(self, options);
+            if let Some(policy) = self.apply_chat_decision(&scope, &key, decision)? {
+                options.opencode_approval = Some(policy);
+                options.harness_options.approval_policy = Some(policy);
+            }
+        } else if scope.needs_confirmation(options.harness_options.full_access_requested()) {
+            if self.opencode_view.is_none() {
+                let (action, key) = pending(self, options);
+                self.opencode_view = Some(opencode::View::trust(
+                    scope,
+                    action,
+                    key,
+                    options.harness_options.approval_policy,
+                ));
+            }
+            return Ok(false);
+        }
+        options.opencode_scope = Some(scope.launch_id());
+        Ok(true)
+    }
+
     fn check_opencode_chat(
         &mut self,
         options: &mut InteractiveLaunchOptions,
         prompt: &str,
         intent: SubmissionIntent,
+        confirmation: Option<opencode::Confirmation<'_>>,
+        replay_images: &[ComposerImageAttachment],
     ) -> bool {
-        let scope = self.chat_launch_cwd().and_then(|cwd| {
-            crate::opencode_trust::AgentScope::load(
-                &cwd,
-                interactive_preset_role(InteractivePreset::Default),
-                options.harness_options.opencode_agent.as_deref(),
-            )
-        });
-        match scope {
-            Err(error) => self.error_message = Some(format!("{error:#}")),
-            Ok(scope)
-                if options
-                    .opencode_scope
-                    .as_ref()
-                    .is_some_and(|id| *id != scope.launch_id()) =>
-            {
-                self.error_message =
-                    Some("OpenCode repository, profile or agent changed. Retry submission.".into());
-            }
-            Ok(scope) if options.harness_options.full_access_requested() && !scope.trusted() => {
-                self.opencode_view = Some(opencode::View::trust(
-                    scope,
+        let linked = matches!(
+            intent,
+            SubmissionIntent::Replay | SubmissionIntent::Replacement
+        );
+        let result = self.chat_launch_cwd().and_then(|cwd| {
+            self.preflight_opencode_chat(&cwd, options, confirmation, |app, options| {
+                let images = replay_images
+                    .iter()
+                    .map(|image| crate::trust_store::sha256_hex(&image.png_bytes))
+                    .collect::<Vec<_>>();
+                (
                     opencode::TrustAction::Chat {
                         skill: options.skill.clone(),
                         prompt: prompt.into(),
                         intent,
                     },
-                ));
+                    app.chat_confirmation_key(&(options, images)),
+                )
+            })
+        });
+        match result {
+            Ok(ready) => {
+                if ready && !linked {
+                    self.composer.opencode_approval = options.opencode_approval;
+                }
+                ready
             }
-            Ok(scope) => {
-                options.opencode_scope = Some(scope.launch_id());
-                return true;
+            Err(error) => {
+                self.error_message = Some(format!("{error:#}"));
+                false
             }
         }
-        false
     }
 
     pub(super) fn submit_interactive_launch(
@@ -9377,7 +9476,7 @@ impl TuiApp {
         raw_prompt: &str,
         app_tx: &mpsc::UnboundedSender<TuiMessage>,
         intent: SubmissionIntent,
-        opencode_scope: Option<String>,
+        confirmation: Option<opencode::Confirmation<'_>>,
     ) -> Result<()> {
         let chat = self.focused_chat();
         let clear_for_review = matches!(intent, SubmissionIntent::Review(_))
@@ -9407,7 +9506,7 @@ impl TuiApp {
                 raw_prompt,
                 app_tx,
                 intent,
-                opencode_scope,
+                confirmation,
                 &config_root,
                 &config,
             );
@@ -9488,7 +9587,8 @@ impl TuiApp {
                     && !prompt.trim_start().starts_with('/')
             });
         let mut options = InteractiveLaunchOptions {
-            opencode_scope,
+            opencode_scope: None,
+            opencode_approval: self.composer.opencode_approval,
             agent_selection: (selected_harness == InteractiveHarness::OpenCode)
                 .then(|| self.composer.active_target_config().agent_selection),
             provider_command: intent == SubmissionIntent::ProviderCommand,
@@ -9517,14 +9617,6 @@ impl TuiApp {
             options.preset = active.preset;
             options.harness_options = active.harness_options.clone();
         }
-        if selected_harness == InteractiveHarness::OpenCode
-            && options.preset == InteractivePreset::Default
-            && options.review.is_none()
-            && self.focused_ask().is_none()
-            && !self.check_opencode_chat(&mut options, original_prompt, intent.clone())
-        {
-            return Ok(());
-        }
         let image_model = options.harness_options.model.clone();
         let active_images = intent == SubmissionIntent::Automatic
             && !self.composer.image_attachments.is_empty()
@@ -9533,6 +9625,26 @@ impl TuiApp {
             && !self.validate_composer_image_input(
                 selected_harness.harness_kind(),
                 image_model.as_deref(),
+            )
+        {
+            return Ok(());
+        }
+        if confirmation.is_some()
+            && (options.preset != InteractivePreset::Default || options.review.is_some())
+        {
+            self.error_message = Some("OpenCode turn changed. Retry submission.".into());
+            return Ok(());
+        }
+        if selected_harness == InteractiveHarness::OpenCode
+            && options.preset == InteractivePreset::Default
+            && options.review.is_none()
+            && self.focused_ask().is_none()
+            && !self.check_opencode_chat(
+                &mut options,
+                original_prompt,
+                intent.clone(),
+                confirmation,
+                &[],
             )
         {
             return Ok(());
@@ -9765,7 +9877,7 @@ impl TuiApp {
         {
             return Ok(None);
         }
-        let mut harness_options = self.interactive_harness_options_for_project(
+        let harness_options = self.interactive_harness_options_for_project(
             composer,
             harness,
             preset,
@@ -9773,39 +9885,12 @@ impl TuiApp {
             &config_root,
             &config,
         );
-        let mut opencode_scope = None;
         let writable =
             harness == InteractiveHarness::OpenCode && preset == InteractivePreset::Default;
         anyhow::ensure!(
-            plan.confirmation.is_none() || (writable && harness_options.full_access_requested()),
+            plan.confirmation.is_none() || writable,
             "OpenCode plan settings changed. Retry implementation."
         );
-        if writable {
-            let scope = crate::opencode_trust::AgentScope::load(
-                cwd,
-                interactive_preset_role(preset),
-                harness_options.opencode_agent.as_deref(),
-            )?;
-            if let Some((expected, approval)) = plan.confirmation {
-                anyhow::ensure!(
-                    &scope == expected,
-                    "OpenCode repository, profile or agent changed. Retry implementation."
-                );
-                if approval == ApprovalPolicy::FullAccess {
-                    scope.grant(cwd)?;
-                } else {
-                    composer.chat_approval = Some(ApprovalPolicy::AskUser);
-                    harness_options.approval_policy = composer.chat_approval;
-                }
-            } else if harness_options.full_access_requested() && !scope.trusted() {
-                self.opencode_view = Some(opencode::View::trust(
-                    scope,
-                    opencode::TrustAction::BackgroundPlan(plan.origin, plan.choice),
-                ));
-                return Ok(None);
-            }
-            opencode_scope = Some(scope.launch_id());
-        }
         if !composer.image_attachments.is_empty()
             && let Err(error) = self
                 .composer_catalog()
@@ -9815,7 +9900,8 @@ impl TuiApp {
             return Ok(None);
         }
         let mut options = InteractiveLaunchOptions {
-            opencode_scope,
+            opencode_scope: None,
+            opencode_approval: composer.opencode_approval,
             agent_selection: (harness == InteractiveHarness::OpenCode)
                 .then(|| composer.active_target_config().agent_selection),
             provider_command: false,
@@ -9832,6 +9918,32 @@ impl TuiApp {
             harness_options,
             image_attachments: Vec::new(),
         };
+        if writable {
+            let ready = self.preflight_opencode_chat(
+                cwd,
+                &mut options,
+                plan.confirmation,
+                |app, options| {
+                    let source = app
+                        .codex_session_tab_ref_by_id(plan.origin.tab_id)
+                        .map(|tab| {
+                            (
+                                tab.ask,
+                                &tab.acp_edits,
+                                tab.proposal.as_ref().map(|p| &p.text),
+                            )
+                        });
+                    (
+                        opencode::TrustAction::Plan(plan.origin, plan.choice, plan.foreground),
+                        opencode::draft_key(composer, &(options, source)),
+                    )
+                },
+            )?;
+            if !ready {
+                return Ok(None);
+            }
+            composer.opencode_approval = options.opencode_approval;
+        }
         if harness == InteractiveHarness::OpenCode {
             options.text_files.clone_from(&composer.text_files);
             crate::tui::opencode::persist(&mut options.text_files, &self.state_dir, None)?;
@@ -10355,7 +10467,11 @@ impl TuiApp {
             .harness_options();
         let profile = profile_for_role_or_default(&config, interactive_preset_role(preset));
         options.approval_policy = if preset == InteractivePreset::Default {
-            composer.chat_approval.or(profile.approval_policy)
+            if harness == InteractiveHarness::OpenCode {
+                Some(composer.opencode_chat_policy(profile.approval_policy))
+            } else {
+                composer.chat_approval.or(profile.approval_policy)
+            }
         } else {
             profile.approval_policy
         };
@@ -10538,9 +10654,11 @@ impl TuiApp {
             });
         } else {
             let selections = (composer.interactive_preset, composer.chat_selections());
+            let opencode = composer.opencode_approval;
             let selection = composer.active_target_config().agent_selection;
             self.update_interactive_session(id, |record| {
                 if record.harness == InteractiveHarness::OpenCode {
+                    record.opencode_approval = opencode;
                     record.agent_selection = Some(selection);
                 }
                 record.composer_settings = Some(selections);

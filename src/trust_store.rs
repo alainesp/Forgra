@@ -24,6 +24,12 @@ pub(crate) fn trust_path(root: &Utf8Path, harness: HarnessKind) -> Result<Utf8Pa
 }
 
 pub(crate) fn read_trust_json(path: &Utf8Path) -> Result<Option<Value>> {
+    read_optional_trust(path)
+}
+
+pub(crate) fn read_optional_trust<T: serde::de::DeserializeOwned>(
+    path: &Utf8Path,
+) -> Result<Option<T>> {
     match read_json(path) {
         Err(error)
             if error

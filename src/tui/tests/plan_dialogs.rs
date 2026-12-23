@@ -3545,3 +3545,32 @@ fn difficulty_profile_header_lays_out_scrolls_resizes_and_icon_modes() {
     let review = profile_header_hit(&app, "review", ComposerWorkflowProfileAction::OpenProfiles);
     assert!(implement.area.x.saturating_add(implement.area.width) <= review.area.x);
 }
+
+#[test]
+fn opencode_chat_foreground_plan_waits_for_consent() -> anyhow::Result<()> {
+    for choice in ['1', '2'] {
+        let (_temp, root) = temp_git_root();
+        let (mut app, tx, logs, id) =
+            open_test_plan_for(root.clone(), InteractiveHarness::OpenCode);
+        let key = |code| KeyEvent::new(code, KeyModifiers::NONE);
+        plan_number_key(&mut app, &tx, choice);
+        if let Some(pending) = app.pending_plan_choice.clone() {
+            app.service_pending_plan_choice(pending.deadline, &tx)?;
+        }
+        assert!(render_to_text(&mut app, 150, 40).contains("OpenCode Repository Trust"));
+        assert!(
+            app.codex_session_tab_ref_by_id(id)
+                .unwrap()
+                .proposal
+                .is_some()
+        );
+        assert!(app.captured_chat_launches.as_ref().unwrap().is_empty());
+        app.handle_key(key(KeyCode::Down), &tx, &logs)?;
+        app.handle_key(key(KeyCode::Enter), &tx, &logs)?;
+        let launches = app.captured_chat_launches.unwrap();
+        assert_eq!(launches.len(), 1, "{:?}", app.error_message);
+        assert_eq!(launches[0].prompt.contains("Plan body"), choice == '2');
+        assert!(crate::opencode_trust::repo_is_trusted(&root));
+    }
+    Ok(())
+}

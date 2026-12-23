@@ -190,6 +190,7 @@ impl TuiApp {
     }
 
     pub(in crate::tui) fn render(&mut self, frame: &mut Frame<'_>) {
+        self.invalidate_chat_dialog(false);
         self.tree.hit = None;
         self.tree.anchor = None;
         self.notifications.pause(Instant::now());

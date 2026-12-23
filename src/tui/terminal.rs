@@ -887,14 +887,17 @@ pub(super) fn draw_tui_frame<B>(
 where
     B: ratatui::backend::Backend,
 {
-    terminal.hide_cursor()?;
-    terminal.draw(|frame| app.render(frame))?;
-    if let Some(target) = app.cursor_target() {
-        terminal.set_cursor_position(target)?;
-        terminal.show_cursor()?;
-        terminal.backend_mut().flush()?;
-    }
-    Ok(())
+    (|| {
+        terminal.hide_cursor()?;
+        terminal.draw(|frame| app.render(frame))?;
+        if let Some(target) = app.cursor_target() {
+            terminal.set_cursor_position(target)?;
+            terminal.show_cursor()?;
+            terminal.backend_mut().flush()?;
+        }
+        Ok(())
+    })()
+    .inspect_err(|_| app.invalidate_chat_dialog(true))
 }
 
 #[cfg(windows)]
@@ -913,31 +916,34 @@ pub(super) fn draw_console_frame<B: ratatui::backend::Backend<Error = io::Error>
     repaint: bool,
     viewport: impl FnOnce() -> Result<Rect>,
 ) -> Result<()> {
-    terminal
-        .hide_cursor()
-        .context("hide cursor before redraw")?;
-    let area = viewport().context("measure console viewport")?;
-    // Use Ratatui's manual draw path to avoid a second size query. A failed
-    // flush may have swapped buffers already, or left a partial frame in either.
-    if repaint || area != terminal.get_frame().area() {
-        terminal.resize(area).context("resize and clear console")?;
-        terminal.current_buffer_mut().reset();
-    }
-    app.render(&mut terminal.get_frame());
-    terminal
-        .apply_buffer()
-        .context("draw and flush console frame")?;
-    if let Some(target) = app.cursor_target() {
+    (|| {
         terminal
-            .set_cursor_position(target)
-            .context("position console cursor")?;
-        terminal.show_cursor().context("show console cursor")?;
+            .hide_cursor()
+            .context("hide cursor before redraw")?;
+        let area = viewport().context("measure console viewport")?;
+        // Use Ratatui's manual draw path to avoid a second size query. A failed
+        // flush may have swapped buffers already, or left a partial frame in either.
+        if repaint || area != terminal.get_frame().area() {
+            terminal.resize(area).context("resize and clear console")?;
+            terminal.current_buffer_mut().reset();
+        }
+        app.render(&mut terminal.get_frame());
         terminal
-            .backend_mut()
-            .flush()
-            .context("flush console cursor")?;
-    }
-    Ok(())
+            .apply_buffer()
+            .context("draw and flush console frame")?;
+        if let Some(target) = app.cursor_target() {
+            terminal
+                .set_cursor_position(target)
+                .context("position console cursor")?;
+            terminal.show_cursor().context("show console cursor")?;
+            terminal
+                .backend_mut()
+                .flush()
+                .context("flush console cursor")?;
+        }
+        Ok(())
+    })()
+    .inspect_err(|_| app.invalidate_chat_dialog(true))
 }
 
 pub(super) trait TerminalEventSource {

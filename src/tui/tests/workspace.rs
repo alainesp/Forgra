@@ -4166,3 +4166,28 @@ fn difficulty_profile_title_menus_and_header_restore_steps_independently() {
     assert_eq!(restored.effort.as_deref(), Some("low"));
     assert_eq!(app.composer.prompt, "draft stays");
 }
+
+#[test]
+fn opencode_chat_failed_redraw_disables_consent() -> anyhow::Result<()> {
+    use super::super::terminal::draw_console_frame;
+    let (_temp, root) = temp_git_root();
+    let (mut app, tx, logs) = test_app_with_channels(root.clone());
+    app.open_chat_draft(InteractiveHarness::OpenCode, InteractivePreset::Default, 0);
+    app.composer.set_prompt("keep".into());
+    let key = |code| KeyEvent::new(code, KeyModifiers::NONE);
+    app.handle_key(key(KeyCode::Enter), &tx, &logs)?;
+    let mut terminal = Terminal::new(RecordingBackend::new(120, 36))?;
+    let viewport = || Ok(Rect::new(0, 0, 120, 36));
+    draw_console_frame(&mut terminal, &mut app, false, viewport)?;
+    app.handle_key(key(KeyCode::Down), &tx, &logs)?;
+    terminal.backend_mut().fail_next = Some(RecordingBackendCall::Flush);
+    assert!(draw_console_frame(&mut terminal, &mut app, false, viewport).is_err());
+    app.handle_key(key(KeyCode::Enter), &tx, &logs)?;
+    assert!(app.opencode_view.is_some());
+    assert!(!crate::opencode_trust::repo_is_trusted(&root));
+    draw_console_frame(&mut terminal, &mut app, true, viewport)?;
+    app.handle_key(key(KeyCode::Enter), &tx, &logs)?;
+    assert!(app.opencode_view.is_none());
+    assert_eq!(app.composer.prompt, "keep");
+    Ok(())
+}

@@ -100,7 +100,7 @@ pub(crate) fn launch_spec(
     provider: Provider,
     turn: &Turn<'_>,
     trust_root: Option<&Utf8Path>,
-    verified_full_review: bool,
+    verified_full_access: bool,
 ) -> Result<LaunchSpec> {
     let mut env = Vec::new();
     let args = match provider {
@@ -130,7 +130,7 @@ pub(crate) fn launch_spec(
                 ensure!(
                     !turn.options.full_access_requested()
                         || trust.full_access
-                        || verified_full_review,
+                        || verified_full_access,
                     "OpenCode Full Access requires separate explicit trust. Run `forgra trust opencode` in the target repository to acknowledge Full Access"
                 );
             }

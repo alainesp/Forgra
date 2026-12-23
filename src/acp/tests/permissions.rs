@@ -24,7 +24,9 @@ async fn writable_opencode_rejects_remapped_queue_and_revocation_during_open() -
         ..test_turn(&root, &env, &opts)
     };
     grant("first")?;
-    host.scope = Some(writable_opencode_scope(&turn, &host)?.1);
+    host.scope = Some(
+        crate::opencode_trust::chat::Scope::load(&root, host.role().unwrap(), None)?.launch_id(),
+    );
     writable_opencode_scope(&turn, &host)?;
     grant("second")?;
     let error = writable_opencode_scope(&turn, &host).unwrap_err();
@@ -70,10 +72,22 @@ async fn writable_opencode_revoked_steering_is_not_sent() -> Result<()> {
         approval_policy: Some(ApprovalPolicy::FullAccess),
         ..Default::default()
     };
-    for during_dispatch in [false, true] {
-        crate::opencode_trust::trust_opencode_config(&root, &settings)?;
+    for (chat, during_dispatch) in [(false, false), (false, true), (true, false), (true, true)] {
         let (mut host, _) = test_host();
         host.trust_root = Some(root.clone());
+        let scope = || {
+            crate::opencode_trust::chat::Scope::load(
+                &root,
+                crate::workflows::types::HarnessRole::ImplementMedium,
+                None,
+            )
+        };
+        if chat {
+            scope()?.grant(true)?;
+            host.scope = Some(scope()?.launch_id());
+        } else {
+            crate::opencode_trust::trust_opencode_config(&root, &settings)?;
+        }
         host.revoke_on_dispatch = during_dispatch.then_some("work");
         let deliveries = DeliveryLog::default();
         host.deliveries = Some(deliveries.clone());
@@ -99,7 +113,11 @@ async fn writable_opencode_revoked_steering_is_not_sent() -> Result<()> {
             opencode_open_reply(&mut server, &open).await;
             assert_eq!(server.read().await.unwrap()["method"], "session/prompt");
             if !during_dispatch {
-                crate::opencode_trust::revoke_opencode_profile_trust(&root, "work").unwrap();
+                if chat {
+                    scope().unwrap().forget().unwrap();
+                } else {
+                    crate::opencode_trust::revoke_opencode_profile_trust(&root, "work").unwrap();
+                }
             }
             steer.send(request).unwrap();
         };
@@ -973,4 +991,34 @@ fn permission_decision_supports_absolute_path_and_normalized_locations() {
         dialog.automatic,
         Some(json!({"outcome":{"outcome":"selected","optionId":"ok"}}))
     );
+}
+
+#[test]
+fn writable_opencode_chat_grant_requires_runtime_scope() -> Result<()> {
+    let (_temp, root) = crate::test_support::temp_git_repo();
+    let (mut host, _) = test_host();
+    host.trust_root = Some(root.clone());
+    let env = ProjectCommandEnvironment::default();
+    let options = HarnessOptions {
+        approval_policy: Some(ApprovalPolicy::FullAccess),
+        ..Default::default()
+    };
+    let turn = Turn {
+        read_only: false,
+        ..test_turn(&root, &env, &options)
+    };
+    let load = || {
+        crate::opencode_trust::chat::Scope::load(
+            &root,
+            crate::workflows::types::HarnessRole::ImplementMedium,
+            None,
+        )
+    };
+    load()?.grant(true)?;
+    assert!(writable_opencode_scope(&turn, &host).is_err());
+    host.scope = Some(load()?.launch_id());
+    writable_opencode_scope(&turn, &host)?;
+    load()?.forget()?;
+    assert!(writable_opencode_scope(&turn, &host).is_err());
+    Ok(())
 }

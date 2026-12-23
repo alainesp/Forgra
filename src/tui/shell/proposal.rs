@@ -686,22 +686,38 @@ impl TuiApp {
         origin: PlanOrigin,
         choice: PlanChoice,
         foreground: bool,
-        confirmation: Option<(&crate::opencode_trust::AgentScope, ApprovalPolicy)>,
+        confirmation: Option<opencode::Confirmation<'_>>,
         tx: &mpsc::UnboundedSender<TuiMessage>,
     ) -> Result<()> {
-        let Some(snapshot) = self.resolve_plan_origin(origin) else {
+        let Some(snapshot) = self.resolve_plan_origin(origin).filter(|s| {
+            s.rows()
+                .iter()
+                .any(|row| row.choice == choice && row.enabled)
+        }) else {
+            if confirmation.is_some() {
+                self.error_message =
+                    Some("Plan changed or is unavailable. Reopen the proposal and retry.".into());
+            }
             return Ok(());
         };
-        let rows = snapshot.rows();
-        let Some(row) = rows.iter().find(|row| row.choice == choice).copied() else {
-            return Ok(());
-        };
-        if !row.enabled {
-            return Ok(());
+        if confirmation.is_some() {
+            let tab = self
+                .codex_session_tab_ref_by_id(origin.tab_id)
+                .context("Plan tab closed")?;
+            anyhow::ensure!(
+                tab.harness == InteractiveHarness::OpenCode
+                    && !snapshot.blocked
+                    && !tab.transcript_only
+                    && !tab.awaiting_validation(),
+                "Plan changed. Reopen the proposal and retry."
+            );
+            chat_tree::check_launch(&self.state_dir, origin.session_id, &tab.cwd)?;
         }
+        let foreground = foreground && self.focused_plan_origin() == Some(origin);
         let implementation = PlanImplementation {
             origin,
             choice,
+            foreground,
             confirmation,
         };
         if snapshot.missing > 0 {
@@ -966,7 +982,7 @@ impl TuiApp {
         } else {
             display.clone()
         };
-        if foreground {
+        if foreground && harness != InteractiveHarness::OpenCode {
             let id = self.next_tab_id;
             let draft = self.new_chat_draft(id, harness, cwd);
             if let Some(plan) = self.plan_proposal_mut(origin) {
@@ -1031,8 +1047,13 @@ impl TuiApp {
         let id = self.next_tab_id;
         let draft = self.new_chat_draft(id, harness, cwd);
         let draft_session_id = draft.session_id;
-        self.push_tab_with_id_background(id, MainTabKind::CodexSession(Box::new(draft)));
-        if !self.launch_background_implementation_draft(id, composer, options, false, None, tx) {
+        if foreground {
+            self.push_tab_with_id_dashboard_pane(id, MainTabKind::CodexSession(Box::new(draft)));
+        } else {
+            self.push_tab_with_id_background(id, MainTabKind::CodexSession(Box::new(draft)));
+        }
+        if !self.launch_background_implementation_draft(id, composer, options, foreground, None, tx)
+        {
             self.discard_background_draft_tab(id);
             self.error_message
                 .get_or_insert_with(|| "Cannot start implementation".into());
@@ -1094,7 +1115,10 @@ impl TuiApp {
                 ));
             }
         }
-        if foreground && !(clear && self.in_chat_tree(origin.session_id)) {
+        if foreground
+            && harness != InteractiveHarness::OpenCode
+            && !(clear && self.in_chat_tree(origin.session_id))
+        {
             let id = origin.tab_id;
             let tab = self.codex_session_tab_mut_by_id(id).unwrap();
             let text = tab
@@ -1214,6 +1238,7 @@ impl TuiApp {
             fresh.focus = origin_composer.focus;
         }
         fresh.interactive_preset = InteractivePreset::Default;
+        fresh.opencode_approval = origin_composer.opencode_approval;
         fresh.chat_approval = origin_composer.chat_approval;
         fresh.implementation_target = Some((harness, target.clone()));
         *fresh.active_target_config_mut() = target;

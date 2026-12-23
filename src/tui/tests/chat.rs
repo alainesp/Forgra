@@ -2684,6 +2684,7 @@ fn plan_handoff_options_use_managed_worktree_config() -> anyhow::Result<()> {
     composer.interactive_harness = InteractiveHarness::Codex;
     composer.interactive_preset = InteractivePreset::Default;
     let plan = PlanImplementation {
+        foreground: false,
         origin: PlanOrigin {
             tab_id: 1,
             session_id: uuid::Uuid::new_v4(),
@@ -3510,6 +3511,7 @@ fn live_antigravity_native_chat_lifecycle() {
     let (tx, mut rx) = mpsc::unbounded_channel();
     app.composer.interactive_harness = InteractiveHarness::Antigravity;
     let options = |prompt: &str| InteractiveLaunchOptions {
+        opencode_approval: None,
         opencode_scope: None,
         agent_selection: None,
         provider_command: false,

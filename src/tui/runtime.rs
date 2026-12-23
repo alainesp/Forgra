@@ -405,6 +405,7 @@ pub(super) fn handle_terminal_event(
         Event::Key(key) if key.kind == KeyEventKind::Press => app.handle_key(key, app_tx, log_tx),
         Event::Resize(width, _) => {
             app.layout.banked_reset_hits.clear();
+            app.invalidate_chat_dialog(true);
             if let Some(opencode::View::AskTrust(dialog)) = &mut app.opencode_view {
                 dialog.visible = false;
             }

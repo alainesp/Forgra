@@ -810,6 +810,14 @@ impl TuiApp {
             }
             return Ok(false);
         }
+        if matches!(self.opencode_view, Some(opencode::View::Trust(..)))
+            && self.select_visible_modal_dialog().is_none()
+        {
+            if let Err(e) = self.chat_dialog_mouse(mouse, app_tx) {
+                self.error_message = Some(format!("{e:#}"));
+            }
+            return Ok(false);
+        }
         if matches!(mouse.kind, MouseEventKind::Down(MouseButton::Left))
             && self
                 .tree

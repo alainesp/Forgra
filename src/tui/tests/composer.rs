@@ -2023,6 +2023,7 @@ fn interactive_composer_plan_and_review_presets_use_read_only_intent() {
     let (plan, _) = catalog_interactive_launch_options(
         &root,
         InteractiveLaunchOptions {
+            opencode_approval: None,
             opencode_scope: None,
             agent_selection: None,
             provider_command: false,
@@ -2051,6 +2052,7 @@ fn interactive_composer_plan_and_review_presets_use_read_only_intent() {
     let (review, _) = catalog_interactive_launch_options(
         &root,
         InteractiveLaunchOptions {
+            opencode_approval: None,
             opencode_scope: None,
             agent_selection: None,
             provider_command: false,

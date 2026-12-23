@@ -4,6 +4,7 @@ use crate::harness_config::{
     load_validated_forgra_config, profile_for_role_or_default, profile_name_for_role_or_default,
 };
 use crate::task_options::TaskOptions;
+use crate::trust_store::read_trust_json;
 use anyhow::ensure;
 
 const ROLE: HarnessRole = HarnessRole::WorkflowAsk;

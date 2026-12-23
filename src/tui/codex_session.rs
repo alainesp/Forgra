@@ -712,8 +712,10 @@ impl TuiApp {
                 options.preset,
                 self.composer.targets.clone(),
                 self.composer.chat_approval,
+                options.opencode_approval,
             )
         });
+        record.opencode_approval = options.opencode_approval;
         record.agent_selection.clone_from(&options.agent_selection);
         record.linked_session = linked_startup.as_ref().map(|linked| linked.origin);
         let turn_index = record.push_pending_turn(
@@ -783,10 +785,11 @@ impl TuiApp {
                     tab_id,
                     MainTabKind::CodexSession(Box::new(tab)),
                 );
-                if let Some((preset, targets, approval)) = linked_settings {
+                if let Some((preset, targets, approval, opencode)) = linked_settings {
                     app.composer.interactive_preset = preset.persistent();
                     app.composer.targets = targets;
                     app.composer.chat_approval = approval;
+                    app.composer.opencode_approval = opencode;
                     app.composer.focus = ComposerFocus::Prompt;
                     app.focus_pane = FocusPane::Composer;
                 }
@@ -1260,6 +1263,7 @@ impl TuiApp {
             tab_id,
             prompt_snapshot,
         );
+        record.opencode_approval = options.opencode_approval;
         record.agent_selection.clone_from(&options.agent_selection);
         let turn_index = record.push_pending_turn(
             options.harness_options.model.clone(),
@@ -6207,6 +6211,7 @@ mod tests {
 
     fn test_codex_launch_options(prompt: &str) -> InteractiveLaunchOptions {
         InteractiveLaunchOptions {
+            opencode_approval: None,
             opencode_scope: None,
             agent_selection: None,
             provider_command: false,

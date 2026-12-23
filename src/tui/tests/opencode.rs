@@ -1218,11 +1218,9 @@ async fn opencode_chat_confirmation_tracks_target_and_preserves_draft() -> anyho
     let down = KeyEvent::new(KeyCode::Down, KeyModifiers::NONE);
     app.composer.set_prompt("keep this".into());
     app.handle_key(enter, &tx, &logs)?;
-    let error = app.error_message.take().unwrap();
-    assert!(
-        error.contains("forgra trust opencode") && error.contains("implement_medium"),
-        "{error}"
-    );
+    assert!(render_to_text(&mut app, 160, 40).contains("OpenCode Repository Trust"));
+    app.handle_key(enter, &tx, &logs)?;
+    assert!(!repo_is_trusted(&target));
     assert_eq!(app.composer.prompt, "keep this");
     trust_opencode_repository_only(&target)?;
     app.handle_key(enter, &tx, &logs)?;
@@ -1254,12 +1252,8 @@ async fn opencode_chat_confirmation_tracks_target_and_preserves_draft() -> anyho
     app.composer.chat_approval = Some(ApprovalPolicy::FullAccess);
     app.handle_key(enter, &tx, &logs)?;
     let text = render_to_text(&mut app, 160, 40);
-    assert!(
-        text.contains("Settings") && !text.contains("Trust Full Access"),
-        "{text}"
-    );
-    app.handle_key(down, &tx, &logs)?;
-    app.handle_key(enter, &tx, &logs)?;
+    assert!(text.contains("Trust Full Access for this agent"), "{text}");
+    app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE), &tx, &logs)?;
     write_forgra_config(&target, "{");
     app.handle_key(enter, &tx, &logs)?;
     assert!(app.error_message.take().unwrap().contains("config.json"));
@@ -1337,7 +1331,7 @@ fn opencode_background_plan_rechecks_consent_without_switching_tabs() -> anyhow:
             text.contains("Ask User") && text.contains("Cancel"),
             "{text}"
         );
-        assert_eq!(text.contains("Trust Full Access"), eligible);
+        assert!(text.contains("Trust Full Access"));
         let enter = KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE);
         if eligible {
             app.handle_key(down, &tx, &logs)?;
@@ -1361,7 +1355,7 @@ fn opencode_background_plan_rechecks_consent_without_switching_tabs() -> anyhow:
             ApprovalPolicy::AskUser
         };
         assert_eq!(launches[0].harness_options.approval_policy, Some(expected));
-        assert_eq!(launch_trust_for_repo(&root).full_access, eligible);
+        assert!(!launch_trust_for_repo(&root).full_access);
     }
     Ok(())
 }
@@ -1399,6 +1393,10 @@ fn opencode_agent_grant_follows_workspace_ownership() -> anyhow::Result<()> {
     fs::create_dir_all(&nested)?;
     let scope = AgentScope::load(&nested, role, Some("build"))?;
     scope.grant(&nested)?;
+    let chat = |cwd: &Utf8Path| chat::Scope::load(cwd, role, Some("chat-agent"));
+    chat(&nested)?.grant(true)?;
+    assert!(chat(&root)?.authorized());
+    assert_ne!(chat(&nested)?.launch_id(), chat(&root)?.launch_id());
     assert!(AgentScope::load(&root, role, Some("build"))?.trusted());
     assert!(!AgentScope::load(&nested, role, None)?.trusted());
     assert!(!AgentScope::load(&root, role, Some("other"))?.trusted());
@@ -1412,6 +1410,8 @@ fn opencode_agent_grant_follows_workspace_ownership() -> anyhow::Result<()> {
         ["worktree", "add", "--detach", linked.as_str(), "HEAD"],
     )?;
     assert!(!AgentScope::load(&linked, role, Some("build"))?.eligible());
+    assert!(chat(&linked)?.authorized());
+    assert!(!chat(&nested)?.authorized());
     let unrelated = managed.parent().unwrap().join("unrelated");
     let separate = root.join("unrelated-metadata");
     crate::git::run_git_status_at(
@@ -1423,10 +1423,12 @@ fn opencode_agent_grant_follows_workspace_ownership() -> anyhow::Result<()> {
             unrelated.as_str(),
         ],
     )?;
+    assert!(chat(&unrelated).is_err());
     let error = AgentScope::load(&unrelated, role, Some("build")).unwrap_err();
     assert!(format!("{error:#}").contains("Cannot verify Forgra-managed worktree owner"));
     assert!(AgentScope::load(&managed, role, Some("build"))?.trusted());
     revoke_opencode_profile_trust(&root, "work")?;
+    assert!(chat(&managed)?.authorized());
     assert!(!AgentScope::load(&root, role, Some("build"))?.trusted());
     Ok(())
 }
@@ -1465,8 +1467,8 @@ fn opencode_running_chat_queues_a_newly_trusted_agent() -> anyhow::Result<()> {
         queue[0].harness_options.opencode_agent.as_deref(),
         Some("builder")
     );
-    let scope = AgentScope::load(&root, HarnessRole::ImplementMedium, Some("builder"))?;
-    assert!(scope.trusted());
+    let scope = chat::Scope::load(&root, HarnessRole::ImplementMedium, Some("builder"))?;
+    assert!(scope.authorized());
     assert_eq!(queue[0].opencode_scope, Some(scope.launch_id()));
     // Trust can change while the same-agent correction's dispatch is being saved.
     let record = &app.interactive_sessions[0];
@@ -1573,8 +1575,8 @@ fn opencode_cross_repository_chat_grants_only_selected_agent() -> anyhow::Result
         launches[0].harness_options.opencode_agent.as_deref(),
         Some("builder")
     );
-    let granted = AgentScope::load(&target, role, Some("builder"))?;
-    assert!(granted.trusted());
+    let granted = chat::Scope::load(&target, role, Some("builder"))?;
+    assert!(granted.authorized());
     assert_eq!(launches[0].opencode_scope, Some(granted.launch_id()));
     assert!(!AgentScope::load(&target, role, None)?.trusted());
     assert!(!AgentScope::load(&root, role, Some("builder"))?.trusted());
@@ -1593,7 +1595,7 @@ fn opencode_chat_ask_user_without_eligible_profile() -> anyhow::Result<()> {
     app.handle_key(enter, &tx, &logs)?;
     let text = render_to_text(&mut app, 160, 40);
     assert!(
-        text.contains("Ask User") && !text.contains("Trust Full Access"),
+        text.contains("Ask User") && text.contains("Trust Full Access"),
         "{text}"
     );
     app.handle_key(enter, &tx, &logs)?;
@@ -1943,6 +1945,311 @@ async fn opencode_fork_receives_its_own_warning_once() -> anyhow::Result<()> {
     assert_ne!(
         saved_opencode_approval(&app, child, 0).sandbox,
         CodexSandboxMode::ReadOnly
+    );
+    Ok(())
+}
+
+#[test]
+fn opencode_chat_first_use_mouse_and_forget() -> anyhow::Result<()> {
+    for fail_save in [false, true] {
+        let (_temp, root) = temp_git_root();
+        let (mut app, tx, logs) = test_app_with_channels(root.clone());
+        app.captured_chat_launches = Some(vec![]);
+        app.open_chat_draft(InteractiveHarness::OpenCode, InteractivePreset::Default, 0);
+        let key = |code| KeyEvent::new(code, KeyModifiers::NONE);
+        let enter = key(KeyCode::Enter);
+        app.composer.set_prompt("send once".into());
+        app.handle_key(enter, &tx, &logs)?;
+        {
+            let _guard = super::super::guarded_fs::forbid_io();
+            app.handle_key(enter, &tx, &logs)?;
+            assert!(render_to_text(&mut app, 60, 10).contains("Resize to confirm"));
+            app.handle_key(key(KeyCode::Down), &tx, &logs)?;
+            app.handle_key(enter, &tx, &logs)?;
+        }
+        let text = render_to_text(&mut app, 160, 40);
+        let (y, row) = text
+            .lines()
+            .enumerate()
+            .find(|(_, s)| s.contains("Trust Repository & Send with Full Access"))
+            .unwrap();
+        let x = row.chars().take_while(|c| *c != '&').count();
+        let click = mouse(MouseEventKind::Down(MouseButton::Left), x as u16, y as u16);
+        {
+            let _guard = super::super::guarded_fs::forbid_io();
+            app.handle_key(key(KeyCode::BackTab), &tx, &logs)?;
+            super::super::runtime::handle_terminal_event(
+                &mut app,
+                &tx,
+                &logs,
+                Event::Resize(42, 58),
+            )?;
+            app.handle_mouse_event_with_channels(click, &tx, &logs)?;
+            app.handle_key(enter, &tx, &logs)?;
+            let wrapped = render_to_text(&mut app, 42, 58);
+            assert!(wrapped.contains("› Cancel"), "{wrapped}");
+            render_to_text(&mut app, 160, 40);
+        }
+        app.handle_mouse_event_with_channels(
+            mouse(MouseEventKind::Down(MouseButton::Left), x as u16, y as u16),
+            &tx,
+            &logs,
+        )?;
+        assert_eq!(
+            app.captured_chat_launches.as_ref().unwrap().len(),
+            1,
+            "{:?}",
+            app.error_message
+        );
+        assert_eq!(
+            app.interactive_sessions[0].opencode_approval,
+            Some(ApprovalPolicy::FullAccess)
+        );
+        let scope =
+            || crate::opencode_trust::chat::Scope::load(&root, HarnessRole::ImplementMedium, None);
+        assert!(scope()?.authorized());
+        assert!(!scope()?.profile.trusted());
+        let tab = app.active_pane_tab_id().unwrap();
+        app.handle_codex_session_event(tab, CodexSessionEvent::PromptSent);
+        app.codex_session_tab_mut_by_id(tab).unwrap().status = CodexSessionStatus::Idle;
+        app.composer.set_prompt("/approval".into());
+        app.handle_key(enter, &tx, &logs)?;
+        app.handle_composer_popover_key(key(KeyCode::Down));
+        app.handle_composer_popover_key(enter);
+        assert!(render_to_text(&mut app, 160, 40).contains("Forget OpenCode Full Access"));
+        let metadata = interactive_session_metadata_path(&root, app.interactive_sessions[0].id);
+        let _guard = crate::artifacts::set_before_persist_fault_hook(move |path| {
+            anyhow::ensure!(
+                !fail_save || path != metadata.as_std_path(),
+                "injected session failure"
+            );
+            Ok(())
+        });
+        app.handle_key(key(KeyCode::Down), &tx, &logs)?;
+        app.handle_key(enter, &tx, &logs)?;
+        assert_eq!(
+            app.composer.opencode_approval,
+            Some(ApprovalPolicy::AskUser)
+        );
+        if fail_save {
+            assert!(
+                app.error_message
+                    .as_deref()
+                    .is_some_and(|e| e.contains("injected session failure")),
+                "{:?}",
+                app.error_message
+            );
+        } else {
+            assert_eq!(
+                app.interactive_sessions[0].opencode_approval,
+                Some(ApprovalPolicy::AskUser)
+            );
+        }
+        assert!(!scope()?.authorized());
+        assert!(scope()?.repository);
+    }
+    Ok(())
+}
+
+#[test]
+fn opencode_chat_first_use_regular_policies() -> anyhow::Result<()> {
+    use ApprovalPolicy::*;
+    for policy in [AskUser, Auto, ProviderAuto, FullAccess] {
+        let (_temp, root) = temp_git_root();
+        let (mut app, tx, logs) = test_app_with_channels(root.clone());
+        app.captured_chat_launches = Some(vec![]);
+        app.open_chat_draft(InteractiveHarness::OpenCode, InteractivePreset::Default, 0);
+        app.composer.chat_approval = Some(policy);
+        app.composer.set_prompt("original".into());
+        let enter = KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE);
+        for stale in [true, false] {
+            app.handle_key(enter, &tx, &logs)?;
+            let text = render_to_text(&mut app, 150, 40);
+            assert!(text.contains("Trust Repository & Send with"));
+            app.handle_key(KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE), &tx, &logs)?;
+            if stale {
+                app.composer.set_prompt("edited".into());
+            }
+            app.handle_key(enter, &tx, &logs)?;
+            assert_eq!(crate::opencode_trust::repo_is_trusted(&root), !stale);
+        }
+        let launches = app.captured_chat_launches.unwrap();
+        assert_eq!(launches.len(), 1);
+        assert_eq!(
+            launches[0].harness_options.approval_policy,
+            Some(if policy == FullAccess {
+                AskUser
+            } else {
+                policy
+            })
+        );
+        assert!(!crate::opencode_trust::launch_trust_for_repo(&root).full_access);
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn opencode_chat_confirmed_override_survives_restart() -> anyhow::Result<()> {
+    let _shim = crate::harness_adapters::opencode_acp_shim();
+    let (_temp, root) = temp_git_root();
+    let mut app = test_app(root.clone());
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    let (logs, _) = mpsc::unbounded_channel();
+    app.open_chat_draft(InteractiveHarness::OpenCode, InteractivePreset::Default, 0);
+    let enter = KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE);
+    app.composer.set_prompt("first".into());
+    app.handle_key(enter, &tx, &logs)?;
+    assert!(render_to_text(&mut app, 120, 32).contains("OpenCode Repository Trust"));
+    app.handle_key(
+        KeyEvent::new(KeyCode::BackTab, KeyModifiers::SHIFT),
+        &tx,
+        &logs,
+    )?;
+    app.handle_key(enter, &tx, &logs)?;
+    wait_for_chat_idle(&mut app, &mut rx, &tx).await;
+    assert!(app.error_message.is_none(), "{:?}", app.error_message);
+    let id = app.focused_chat().unwrap().session_id;
+    assert!(!crate::opencode_trust::launch_trust_for_repo(&root).full_access);
+    drop(app);
+    let mut app = test_app(root.clone());
+    validate_restored_chat(&mut app).await;
+    app.open_interactive_session_card(id);
+    assert_eq!(
+        app.composer.opencode_approval,
+        Some(ApprovalPolicy::FullAccess)
+    );
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    app.focus_pane = FocusPane::Composer;
+    app.composer.focus = ComposerFocus::Prompt;
+    app.composer.set_prompt("second".into());
+    app.handle_key(enter, &tx, &logs)?;
+    assert!(app.error_message.is_none(), "{:?}", app.error_message);
+    assert!(app.opencode_view.is_none());
+    wait_for_chat_idle(&mut app, &mut rx, &tx).await;
+    assert_eq!(
+        app.interactive_sessions
+            .iter()
+            .find(|r| r.id == id)
+            .unwrap()
+            .turns
+            .len(),
+        2
+    );
+    assert_eq!(
+        saved_opencode_approval(&app, id, 1).effective,
+        ApprovalPolicy::FullAccess
+    );
+    assert!(render_to_text(&mut app, 140, 38).contains("OpenCode chat reply"));
+    Ok(())
+}
+
+#[test]
+fn opencode_fresh_rejects_same_size_image_change_during_consent() -> anyhow::Result<()> {
+    let (_temp, root) = writable_chat_root(InteractiveHarness::OpenCode);
+    let (mut app, tx, logs) = test_app_with_channels(root.clone());
+    app.captured_chat_launches = Some(vec![]);
+    app.open_chat_draft(InteractiveHarness::OpenCode, InteractivePreset::Default, 0);
+    let id = app.active_pane_tab_id().unwrap();
+    let enter = KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE);
+    app.add_composer_png_attachment(composer_png_attachment("image.png", 2, 1, 4))?;
+    app.handle_key(enter, &tx, &logs)?;
+    app.handle_codex_session_event(id, CodexSessionEvent::PromptSent);
+    app.codex_session_tab_mut_by_id(id).unwrap().status = CodexSessionStatus::Idle;
+    app.composer.chat_approval = Some(ApprovalPolicy::FullAccess);
+    app.composer.set_prompt("/fresh".into());
+    app.handle_key(enter, &tx, &logs)?;
+    assert!(render_to_text(&mut app, 160, 40).contains("Trust Full Access"));
+    let image = &app.interactive_sessions[0]
+        .last_replay()
+        .unwrap()
+        .image_attachments[0];
+    let mut bytes = fs::read(&image.path)?;
+    bytes[0] ^= 1;
+    fs::write(&image.path, bytes)?;
+    app.handle_key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE), &tx, &logs)?;
+    app.handle_key(enter, &tx, &logs)?;
+    assert!(app.error_message.unwrap().contains("changed"));
+    assert_eq!(app.composer.prompt, "/fresh");
+    assert_eq!(app.captured_chat_launches.unwrap().len(), 1);
+    assert!(
+        !crate::opencode_trust::chat::Scope::load(&root, HarnessRole::ImplementMedium, None)?
+            .authorized()
+    );
+    Ok(())
+}
+
+#[test]
+fn opencode_chat_plan_rejects_changed_ask_origin() -> anyhow::Result<()> {
+    let (_temp, root) = temp_git_root();
+    let (mut app, tx, logs, id) = open_test_plan_for(root.clone(), InteractiveHarness::OpenCode);
+    app.codex_session_tab_mut_by_id(id).unwrap().ask = Some(super::super::AskKey {
+        task: Uuid::new_v4(),
+        sequence: 0,
+    });
+    plan_number_key(&mut app, &tx, '2');
+    if let Some(pending) = app.pending_plan_choice.clone() {
+        app.service_pending_plan_choice(pending.deadline, &tx)?;
+    }
+    assert!(render_to_text(&mut app, 150, 40).contains("OpenCode Repository Trust"));
+    app.codex_session_tab_mut_by_id(id)
+        .unwrap()
+        .ask
+        .as_mut()
+        .unwrap()
+        .sequence += 1;
+    for code in [KeyCode::Down, KeyCode::Enter] {
+        app.handle_key(KeyEvent::new(code, KeyModifiers::NONE), &tx, &logs)?;
+    }
+    assert!(
+        app.codex_session_tab_ref_by_id(id)
+            .unwrap()
+            .proposal
+            .is_some()
+    );
+    assert!(app.error_message.unwrap().contains("changed"));
+    assert!(app.captured_chat_launches.unwrap().is_empty());
+    assert!(!crate::opencode_trust::repo_is_trusted(&root));
+    Ok(())
+}
+
+#[test]
+fn opencode_chat_override_is_local_and_use_profile_clears_it() -> anyhow::Result<()> {
+    let (_temp, root) = temp_git_root();
+    let (mut app, tx, logs) = test_app_with_channels(root);
+    let open = InteractiveHarness::OpenCode;
+    let preset = InteractivePreset::Default;
+    app.open_chat_draft(open, preset, 0);
+    app.composer.chat_approval = Some(ApprovalPolicy::Auto);
+    app.composer.opencode_approval = Some(ApprovalPolicy::FullAccess);
+    for harness in InteractiveHarness::all() {
+        let expected = if harness == open {
+            ApprovalPolicy::FullAccess
+        } else {
+            ApprovalPolicy::Auto
+        };
+        assert_eq!(
+            app.interactive_harness_options(harness, preset)
+                .approval_policy,
+            Some(expected)
+        );
+    }
+    app.composer.set_prompt("/approval".into());
+    let key = |code| KeyEvent::new(code, KeyModifiers::NONE);
+    app.handle_key(key(KeyCode::Enter), &tx, &logs)?;
+    {
+        let _guard = super::super::guarded_fs::forbid_io();
+        // Move from Full Access to Use profile.
+        for _ in 0..4 {
+            app.handle_composer_popover_key(key(KeyCode::Up));
+        }
+    }
+    app.handle_composer_popover_key(key(KeyCode::Enter));
+    assert_eq!(app.composer.chat_approval, None);
+    assert_eq!(app.composer.opencode_approval, None);
+    assert_eq!(
+        app.interactive_harness_options(open, preset)
+            .approval_policy,
+        Some(ApprovalPolicy::AskUser)
     );
     Ok(())
 }

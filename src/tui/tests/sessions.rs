@@ -561,6 +561,7 @@ fn codex_session_scrolling_back_to_end_resumes_follow_tail() {
 fn codex_session_start_params_default_to_implement_effort() {
     let (_temp, root) = temp_root();
     let options = InteractiveLaunchOptions {
+        opencode_approval: None,
         opencode_scope: None,
         agent_selection: None,
         provider_command: false,
@@ -608,6 +609,7 @@ fn codex_session_service_tier_params_override_global_defaults() {
         (Some(CodexServiceTierOverride::Fast), Some(json!("fast"))),
     ] {
         let options = InteractiveLaunchOptions {
+            opencode_approval: None,
             opencode_scope: None,
             agent_selection: None,
             provider_command: false,
@@ -639,6 +641,7 @@ fn codex_session_service_tier_params_override_global_defaults() {
 fn codex_session_start_params_infer_plan_and_preserve_explicit_effort() {
     let (_temp, root) = temp_root();
     let plan = InteractiveLaunchOptions {
+        opencode_approval: None,
         opencode_scope: None,
         agent_selection: None,
         provider_command: false,
@@ -656,6 +659,7 @@ fn codex_session_start_params_infer_plan_and_preserve_explicit_effort() {
         image_attachments: Vec::new(),
     };
     let review = InteractiveLaunchOptions {
+        opencode_approval: None,
         opencode_scope: None,
         agent_selection: None,
         provider_command: false,
@@ -699,6 +703,7 @@ fn codex_session_turn_input_includes_local_images_after_text() {
     let (_temp, root) = temp_root();
     let image_path = root.join("attachments/image-01.png");
     let options = InteractiveLaunchOptions {
+        opencode_approval: None,
         opencode_scope: None,
         agent_selection: None,
         provider_command: false,

@@ -6,10 +6,11 @@ use std::collections::{BTreeMap, BTreeSet};
 use crate::artifacts::write_json;
 use crate::harness_adapters::ApprovalPolicy;
 use crate::harness_config::{ForgraConfig, parse_harness_role, role_id};
-use crate::trust_store::{lock_trust, read_trust_json, sha256_hex, trust_path};
+use crate::trust_store::{lock_trust, sha256_hex, trust_path};
 use crate::workflows::types::{HarnessKind, HarnessRole};
 
 pub(crate) mod ask;
+pub(crate) mod chat;
 
 const TRUST_VERSION: u8 = 1;
 pub(crate) const UNTRUSTED_OPENCODE_WARNING_PREFIX: &str =
@@ -105,11 +106,12 @@ pub fn trust_path_for_repo(repo_root: &Utf8Path) -> Result<Utf8PathBuf> {
 }
 
 fn read_trust_record(path: &Utf8Path) -> Result<Option<OpenCodeTrustRecord>> {
-    let Some(value) = read_trust_json(path)? else {
+    let Some(record): Option<OpenCodeTrustRecord> =
+        crate::trust_store::read_optional_trust(path)
+            .with_context(|| format!("parsing OpenCode trust acknowledgement at {path}"))?
+    else {
         return Ok(None);
     };
-    let record: OpenCodeTrustRecord = serde_json::from_value(value)
-        .with_context(|| format!("parsing OpenCode trust acknowledgement at {path}"))?;
     if record.version != TRUST_VERSION {
         bail!("unsupported OpenCode trust record version at {path}");
     }
@@ -273,6 +275,16 @@ impl AgentScope {
         let path = trust_path(root, HarnessKind::OpenCode)?;
         let record = read_trust_record(&path)?
             .context("OpenCode writable execution requires repository trust")?;
+        Self::from_record(root, role, agent, path, record)
+    }
+
+    fn from_record(
+        root: &Utf8Path,
+        role: HarnessRole,
+        agent: Option<&str>,
+        path: Utf8PathBuf,
+        record: OpenCodeTrustRecord,
+    ) -> Result<Self> {
         let mut config = crate::harness_config::load_validated_forgra_config(root)?;
         let name = config.roles.get(&role).cloned();
         let profile = name
@@ -347,6 +359,7 @@ impl AgentScope {
         Ok(())
     }
 
+    #[cfg(all(test, feature = "tui-harness-tests"))]
     pub fn grant(&self, cwd: &Utf8Path) -> Result<()> {
         let _lock = lock_trust(&self.path, "OpenCode")?;
         let mut current = Self::load(cwd, self.role, self.agent.as_deref())?;
@@ -410,6 +423,13 @@ pub fn trust_opencode_repository_only(repo_root: &Utf8Path) -> Result<OpenCodeTr
     let trust_path = trust_path_for_repo(repo_root)?;
     let _lock = lock_trust(&trust_path, "OpenCode")?;
     let existing = read_trust_record(&trust_path)?;
+    repository_only_locked(trust_path, existing)
+}
+
+fn repository_only_locked(
+    trust_path: Utf8PathBuf,
+    existing: Option<OpenCodeTrustRecord>,
+) -> Result<OpenCodeTrustCommandReport> {
     let written = existing.is_none();
     let record = existing.unwrap_or_else(OpenCodeTrustRecord::empty);
     if written {

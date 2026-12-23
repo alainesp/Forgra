@@ -349,12 +349,161 @@ pub(super) struct AskTrust {
     pub(super) visible: bool,
 }
 
+pub(super) use crate::opencode_trust::chat::Scope as ChatScope;
+
+#[derive(Clone, Copy)]
+pub(super) enum Decision {
+    Cancel,
+    Regular,
+    Full,
+    Forget,
+}
+pub(super) type Confirmation<'a> = (&'a Trust, Decision);
+
 pub(super) struct Trust {
-    scope: crate::opencode_trust::AgentScope,
-    choices: Vec<String>,
+    scope: ChatScope,
+    choices: Vec<(String, Decision)>,
     visible: bool,
+    hits: Vec<Rect>,
     action: TrustAction,
-    label: String,
+    key: String,
+    requested: ApprovalPolicy,
+}
+
+pub(super) fn draft_key(c: &ComposerState, launch: &impl std::fmt::Debug) -> String {
+    let state = (
+        &c.prompt,
+        &c.collapsed_pastes,
+        &c.text_files,
+        c.image_attachments
+            .iter()
+            .map(|image| {
+                (
+                    &image.name,
+                    image.width,
+                    image.height,
+                    image.size_bytes,
+                    crate::trust_store::sha256_hex(&image.png_bytes),
+                )
+            })
+            .collect::<Vec<_>>(),
+        &c.ask_implementation,
+        c.active_target_config(),
+        c.chat_approval,
+        c.opencode_approval,
+        c.interactive_harness,
+        c.interactive_preset,
+    );
+    crate::trust_store::sha256_hex(format!("{state:?} {launch:?}").as_bytes())
+}
+
+impl Trust {
+    fn render(&mut self, frame: &mut Frame<'_>, selected: &mut usize) {
+        let area = frame.area();
+        let forget = matches!(self.action, TrustAction::Forget);
+        let title = if forget {
+            "Forget OpenCode Full Access"
+        } else if !self.scope.repository {
+            "OpenCode Repository Trust"
+        } else {
+            "OpenCode Full Access"
+        };
+        let profile = &self.scope.profile;
+        let agent = profile
+            .agent
+            .as_ref()
+            .map_or_else(|| "Provider default".into(), |id| format!("{id:?}"));
+        let mut body = vec![
+            format!("Repository  {}", profile.root),
+            format!("Agent       {agent}"),
+            String::new(),
+        ];
+        if forget {
+            body.push("Remove this chat grant and switch to Ask User.".into());
+            body.push("Profile grants from Settings or the CLI remain valid.".into());
+        } else {
+            if !self.scope.repository {
+                body.push("Trust enables repository configuration and plugins.".into());
+            }
+            body.push("Full Access allows actions without tool prompts.".into());
+            body.push("Full Access is remembered for writable chats with this agent.".into());
+            body.push(
+                "Local OpenCode permissions may allow actions without consulting Forgra.".into(),
+            );
+        }
+        if profile.agent.is_none() {
+            body.push("Provider default follows OpenCode's configured default.".into());
+        }
+        body.push(String::new());
+        let width = body
+            .iter()
+            .map(|s| shared::display_width(s))
+            .chain(
+                self.choices
+                    .iter()
+                    .map(|(s, _)| shared::display_width(s) + 2),
+            )
+            .max()
+            .unwrap()
+            .max(shared::display_width(title) + 2);
+        let width = (width + 4).min(80).min(area.width as usize) as u16;
+        let inner = width.saturating_sub(4).max(1);
+        let mut lines: Vec<_> = body
+            .into_iter()
+            .flat_map(|s| shared::soft_wrap_line(&Line::from(s), inner))
+            .collect();
+        self.hits.clear();
+        for (i, (choice, _)) in self.choices.iter().enumerate() {
+            let start = lines.len();
+            for (j, mut row) in
+                shared::soft_wrap_line(&Line::from(choice.clone()), inner.saturating_sub(2).max(1))
+                    .into_iter()
+                    .enumerate()
+            {
+                row.spans.insert(
+                    0,
+                    Span::raw(if i == *selected && j == 0 {
+                        "› "
+                    } else {
+                        "  "
+                    }),
+                );
+                lines.push(row);
+            }
+            self.hits.push(Rect::new(
+                1,
+                (start as u16).saturating_add(1),
+                width.saturating_sub(2),
+                (lines.len() - start) as u16,
+            ));
+        }
+        self.visible = lines.len() + 2 <= area.height as usize
+            && width as usize >= shared::display_width(title) + 4;
+        if !self.visible {
+            *selected = 0;
+            self.hits.clear();
+            lines = shared::soft_wrap_line(&Line::from("Resize to confirm · Esc cancels"), inner);
+        }
+        let rect = centered_rect(
+            width,
+            ((lines.len() + 2).min(area.height as usize)) as u16,
+            area,
+        );
+        for hit in &mut self.hits {
+            hit.x += rect.x;
+            hit.y += rect.y;
+        }
+        frame.render_widget(Clear, rect);
+        frame.render_widget(
+            Paragraph::new(lines).block(
+                Block::default()
+                    .borders(Borders::ALL)
+                    .padding(ratatui::widgets::Padding::horizontal(1))
+                    .title(title),
+            ),
+            rect,
+        );
+    }
 }
 
 pub(super) enum TrustAction {
@@ -363,7 +512,8 @@ pub(super) enum TrustAction {
         prompt: String,
         intent: SubmissionIntent,
     },
-    BackgroundPlan(PlanOrigin, PlanChoice),
+    Plan(PlanOrigin, PlanChoice, bool),
+    Forget,
 }
 
 fn filter(items: &[String], q: &str) -> Vec<String> {
@@ -430,29 +580,43 @@ impl View {
         }))
     }
 
-    pub(super) fn trust(scope: crate::opencode_trust::AgentScope, action: TrustAction) -> Self {
-        let mut choices = vec!["Ask User".into()];
-        let guidance = if scope.eligible() {
-            choices.push("Trust Full Access".into());
-            "OpenCode local permissions may allow actions without a dialog."
+    pub(super) fn trust(
+        scope: ChatScope,
+        action: TrustAction,
+        key: String,
+        policy: Option<ApprovalPolicy>,
+    ) -> Self {
+        use Decision::*;
+        let requested = policy.unwrap_or(ApprovalPolicy::AskUser);
+        let cancel = ("Cancel".into(), Cancel);
+        let choices = if matches!(action, TrustAction::Forget) {
+            vec![cancel, ("Forget Full Access for this agent".into(), Forget)]
+        } else if !scope.repository {
+            let regular = match requested {
+                ApprovalPolicy::Auto | ApprovalPolicy::ProviderAuto => requested.display_label(),
+                _ => "Ask User",
+            };
+            vec![
+                cancel,
+                (format!("Trust Repository & Send with {regular}"), Regular),
+                ("Trust Repository & Send with Full Access".into(), Full),
+            ]
         } else {
-            "Configure an OpenCode Full Access profile for this role in Settings."
+            vec![
+                ("Ask User".into(), Regular),
+                ("Trust Full Access for this agent".into(), Full),
+                cancel,
+            ]
         };
-        choices.push("Cancel".into());
-        let label = format!(
-            "{} · {} · {} · {}\n{guidance}",
-            scope.root,
-            crate::harness_config::role_id(scope.role),
-            scope.name.as_deref().unwrap_or("No mapped profile"),
-            scope.agent.as_deref().unwrap_or("Provider default")
-        );
         Self::Trust(
             Box::new(Trust {
                 scope,
                 choices,
                 visible: false,
+                hits: vec![],
                 action,
-                label,
+                key,
+                requested,
             }),
             0,
         )
@@ -537,20 +701,7 @@ impl View {
                 }
                 return;
             }
-            Self::Trust(t, i) => {
-                let mut body = Text::default();
-                for (index, choice) in t.choices.iter().enumerate() {
-                    let cursor = if index == *i { ">" } else { " " };
-                    body.push_line(format!("{cursor} {choice}"));
-                }
-                body.push_line("");
-                body.extend(Text::from(t.label.clone()));
-                t.visible = render_trust_confirmation(frame, area, "OpenCode Full Access", body);
-                if !t.visible {
-                    *i = 0;
-                }
-                return;
-            }
+            Self::Trust(t, i) => return t.render(frame, i),
             Self::Forked(_) => return,
         };
         frame.render_widget(Clear, area);
@@ -804,6 +955,199 @@ impl TuiApp {
             async move { snapshot(&root, &path, range).await },
         );
     }
+    pub(super) fn invalidate_chat_dialog(&mut self, reset: bool) {
+        if let Some(View::Trust(t, i)) = &mut self.opencode_view {
+            t.visible = false;
+            t.hits.clear();
+            if reset {
+                *i = 0;
+            }
+        }
+    }
+    pub(super) fn chat_dialog_mouse(&mut self, mouse: MouseEvent, tx: &Tx) -> Result<()> {
+        if let Some(View::Trust(t, i)) = &mut self.opencode_view
+            && t.visible
+            && mouse.kind == MouseEventKind::Down(MouseButton::Left)
+            && let Some(hit) = t
+                .hits
+                .iter()
+                .position(|r| point_in_rect(mouse.column, mouse.row, *r))
+        {
+            *i = hit;
+            self.opencode_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE), tx)?;
+        }
+        Ok(())
+    }
+    pub(super) fn chat_confirmation_key(&self, options: &impl std::fmt::Debug) -> String {
+        draft_key(
+            &self.composer,
+            &(
+                self.focused_chat().map(|c| {
+                    (
+                        c.session_id,
+                        c.turn_generation,
+                        c.active_turn_generation,
+                        c.is_draft,
+                        &c.acp_edits,
+                        c.resolve_acp_defaults,
+                        c.harness,
+                    )
+                }),
+                options,
+            ),
+        )
+    }
+    pub(super) fn apply_chat_decision(
+        &mut self,
+        scope: &ChatScope,
+        key: &str,
+        (t, d): Confirmation<'_>,
+    ) -> Result<Option<ApprovalPolicy>> {
+        ensure!(
+            scope.launch_id() == t.scope.launch_id() && key == t.key,
+            "OpenCode repository, draft, profile or agent changed. Retry submission."
+        );
+        let full = matches!(d, Decision::Full);
+        if matches!(d, Decision::Forget) {
+            let changed = t.scope.forget()?;
+            self.status_message = Some(format!(
+                "{}. Using Ask User. {}",
+                if changed {
+                    "Chat grant removed"
+                } else {
+                    "No chat grant existed"
+                },
+                if scope.profile.trusted() {
+                    "An independent profile grant remains valid."
+                } else {
+                    ""
+                }
+            ));
+            return Ok(None);
+        }
+        t.scope.grant(full)?;
+        if !scope.repository {
+            self.invalidate_pending_project_refresh();
+            self.opencode_trust_evaluation = crate::opencode_trust::evaluate_opencode_trust(
+                &self.state_dir,
+                &self.forgra_config,
+            )
+            .ok();
+            self.invalidate_opencode_limits();
+        }
+        Ok(if full {
+            Some(ApprovalPolicy::FullAccess)
+        } else if t.requested == ApprovalPolicy::FullAccess {
+            Some(ApprovalPolicy::AskUser)
+        } else {
+            None
+        })
+    }
+    fn forget_scope(&self) -> Result<(ChatScope, String)> {
+        let cwd = self.chat_launch_cwd()?;
+        let preset = InteractivePreset::Default;
+        let opts = self.interactive_harness_options_for_launch(
+            &cwd,
+            InteractiveHarness::OpenCode,
+            preset,
+        )?;
+        Ok((
+            ChatScope::load(
+                &cwd,
+                composer::interactive_preset_role(preset),
+                opts.opencode_agent.as_deref(),
+            )?,
+            self.chat_confirmation_key(&opts),
+        ))
+    }
+    pub(super) fn forget_chat_access(&mut self) {
+        match self.forget_scope() {
+            Ok((scope, key)) => {
+                self.opencode_view = Some(View::trust(scope, TrustAction::Forget, key, None))
+            }
+            Err(e) => self.error_message = Some(format!("{e:#}")),
+        }
+    }
+    fn confirm_chat(&mut self, t: &Trust, i: usize, tx: &Tx) -> Result<()> {
+        let decision = t.choices[i].1;
+        if matches!(decision, Decision::Cancel)
+            || !self.ensure_workspace_owner("confirm OpenCode trust")
+        {
+            return Ok(());
+        }
+        let confirmation = (t, decision);
+        if let TrustAction::Plan(origin, choice, foreground) = t.action {
+            return self.perform_plan_choice(origin, choice, foreground, Some(confirmation), tx);
+        }
+        ensure!(
+            self.composer.interactive_harness == InteractiveHarness::OpenCode
+                && self.composer.interactive_preset.persistent() == InteractivePreset::Default
+                && self.focused_ask().is_none(),
+            "OpenCode chat changed. Retry submission."
+        );
+        if let Some(tab) = self.focused_chat() {
+            ensure!(
+                !tab.transcript_only
+                    && !tab.awaiting_validation()
+                    && tab.harness == InteractiveHarness::OpenCode
+                    && (tab.is_draft
+                        || self
+                            .interactive_sessions
+                            .iter()
+                            .any(|r| r.id == tab.session_id)),
+                "OpenCode chat changed or is unavailable. Retry submission."
+            );
+            chat_tree::check_launch(&self.state_dir, tab.session_id, &tab.cwd)?;
+        }
+        match &t.action {
+            TrustAction::Chat {
+                skill,
+                prompt,
+                intent,
+            } => {
+                if *intent == SubmissionIntent::ProviderCommand {
+                    let name = prompt
+                        .strip_prefix("/provider ")
+                        .unwrap_or_default()
+                        .split_whitespace()
+                        .next()
+                        .unwrap_or_default();
+                    ensure!(
+                        self.focused_acp_session()
+                            .and_then(|s| s.acp_settings.as_ref())
+                            .is_some_and(|s| s.available_commands().iter().any(|(n, _)| n == name)),
+                        "Provider command unavailable. Retry submission."
+                    );
+                }
+                self.submit_scoped_launch(
+                    skill.clone(),
+                    prompt,
+                    tx,
+                    intent.clone(),
+                    Some(confirmation),
+                )
+            }
+            TrustAction::Forget => {
+                ensure!(
+                    self.chat_approval_available(),
+                    "Chat changed. Retry revocation."
+                );
+                let (scope, key) = self.forget_scope()?;
+                self.apply_chat_decision(&scope, &key, confirmation)?;
+                self.composer.opencode_approval = Some(ApprovalPolicy::AskUser);
+                if let Some(chat) = self.focused_chat().filter(|c| !c.is_draft) {
+                    self.persist_chat_selection(chat.session_id, false, false);
+                    if let Some(warning) = &self.interactive_session_warning {
+                        self.error_message = Some(format!(
+                            "Chat grant is absent. Ask User is active in memory. {warning}"
+                        ));
+                    }
+                }
+                Ok(())
+            }
+            TrustAction::Plan(..) => unreachable!(),
+        }
+    }
     pub(super) fn opencode_key(&mut self, key: KeyEvent, tx: &Tx) -> Result<()> {
         let mut view = self.opencode_view.take().unwrap();
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
@@ -893,79 +1237,13 @@ impl TuiApp {
                 }
                 _ => {}
             },
-            View::Trust(t, i) => match key.code {
-                KeyCode::Down => *i = (*i + 1).min(t.choices.len() - 1),
-                KeyCode::Up => *i = i.saturating_sub(1),
-                KeyCode::Enter => {
-                    if *i == t.choices.len() - 1 {
-                        return Ok(());
-                    }
-                    if !t.visible {
-                        self.opencode_view = Some(view);
-                        return Ok(());
-                    }
-                    let (skill, prompt, intent) = match &mut t.action {
-                        TrustAction::Chat {
-                            skill,
-                            prompt,
-                            intent,
-                        } => (skill.take(), prompt, intent.clone()),
-                        TrustAction::BackgroundPlan(origin, choice) => {
-                            let approval = if *i == 0 {
-                                ApprovalPolicy::AskUser
-                            } else {
-                                ApprovalPolicy::FullAccess
-                            };
-                            return self.perform_plan_choice(
-                                *origin,
-                                *choice,
-                                false,
-                                Some((&t.scope, approval)),
-                                tx,
-                            );
-                        }
-                    };
-                    let result = (|| -> Result<()> {
-                        crate::runtime_config::check_launch_harness_settings(&self.state_dir)?;
-                        let cwd = self.chat_launch_cwd()?;
-                        let harness = self.composer.interactive_harness;
-                        let preset = self.composer.interactive_preset.persistent();
-                        let options =
-                            self.interactive_harness_options_for_launch(&cwd, harness, preset)?;
-                        ensure!(
-                            harness == InteractiveHarness::OpenCode
-                                && preset == InteractivePreset::Default
-                                && self.focused_ask().is_none()
-                                && options.full_access_requested()
-                                && crate::opencode_trust::AgentScope::load(
-                                    &cwd,
-                                    t.scope.role,
-                                    options.opencode_agent.as_deref(),
-                                )? == t.scope,
-                            "OpenCode repository, profile or agent changed. Retry submission."
-                        );
-                        if *i == 1 {
-                            t.scope.grant(&cwd)?;
-                        }
-                        Ok(())
-                    })();
-                    if let Err(error) = result {
-                        self.error_message = Some(format!("{error:#}"));
-                        return Ok(());
-                    }
-                    if *i == 0 {
-                        self.composer.chat_approval = Some(ApprovalPolicy::AskUser);
-                    }
-                    return self.submit_scoped_launch(
-                        skill,
-                        prompt,
-                        tx,
-                        intent,
-                        Some(t.scope.launch_id()),
-                    );
-                }
+            View::Trust(t, i) if t.visible => match key.code {
+                KeyCode::Down | KeyCode::Tab => *i = (*i + 1) % t.choices.len(),
+                KeyCode::Up | KeyCode::BackTab => *i = (*i + t.choices.len() - 1) % t.choices.len(),
+                KeyCode::Enter => return self.confirm_chat(t, *i, tx),
                 _ => {}
             },
+            View::Trust(..) => {}
             View::Range(path, q, _) => match key.code {
                 KeyCode::Char(c) if c.is_ascii_digit() || c == '-' => q.push(c),
                 KeyCode::Backspace => {

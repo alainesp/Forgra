@@ -149,10 +149,13 @@ impl Host for TestHost {
         if state == Delivery::Dispatched
             && let Some(profile) = self.revoke_on_dispatch.take()
         {
-            crate::opencode_trust::revoke_opencode_profile_trust(
-                self.trust_root.as_ref().unwrap(),
-                profile,
-            )?;
+            let root = self.trust_root.as_ref().unwrap();
+            if self.scope.is_some() {
+                crate::opencode_trust::chat::Scope::load(root, self.role().unwrap(), None)?
+                    .forget()?;
+            } else {
+                crate::opencode_trust::revoke_opencode_profile_trust(root, profile)?;
+            }
         }
         Ok(())
     }

@@ -3824,9 +3824,15 @@ fn native_approval_chat_picker_cold_and_warm_render_is_disk_free() {
                 );
             }
         }
-        for code in [KeyCode::Down, KeyCode::Down, KeyCode::Down, KeyCode::Enter] {
-            app.handle_composer_popover_key(KeyEvent::new(code, KeyModifiers::NONE));
+        let open = harness == InteractiveHarness::OpenCode;
+        assert_eq!(
+            render_to_text(&mut app, 120, 30).contains("Forget Full Access"),
+            open
+        );
+        for _ in 0..if open { 2 } else { 3 } {
+            app.handle_composer_popover_key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE));
         }
+        app.handle_composer_popover_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
         for provider in InteractiveHarness::all() {
             let opts = app.interactive_harness_options(provider, InteractivePreset::Default);
             assert_eq!(opts.approval_policy, Some(ApprovalPolicy::ProviderAuto));

@@ -1555,17 +1555,79 @@ fn difficulty_composer_modes_restore_selections_and_render_without_io() {
 #[test]
 fn difficulty_settings_wide_restores_labels_ranges_and_expands_models() {
     let (_temp, root) = temp_git_root();
+    write_forgra_config(
+        &root,
+        r#"{
+            "harness_profiles": {
+                "implement_high": {
+                    "harness": "codex",
+                    "model": "implement-test-model",
+                    "effort": "high"
+                },
+                "review_high": {
+                    "harness": "codex",
+                    "model": "review-test-model",
+                    "effort": "high"
+                }
+            },
+            "roles": {
+                "implement_high": "implement_high",
+                "review_high": "review_high"
+            }
+        }"#,
+    );
     let mut app = test_app(root);
     app.open_core_tab(MainView::Settings);
     let implement_high = settings_roles()
         .iter()
         .position(|info| info.role == HarnessRole::ImplementHigh)
         .unwrap();
-    render_to_text(&mut app, 120, 44);
+    let review_high = settings_roles()
+        .iter()
+        .position(|info| info.role == HarnessRole::ReviewHigh)
+        .unwrap();
+    let measured_model_width = UnicodeWidthStr::width("implement-test-model") as u16;
+    render_to_buffer(&mut app, 120, 50);
     let compact_model_width = settings_cell_hit(&app, implement_high, SettingsColumn::Model)
         .area
         .width;
-    let buffer = render_to_buffer(&mut app, 180, 50);
+    assert_eq!(compact_model_width, 8);
+    assert!(compact_model_width < measured_model_width);
+
+    let group_layout = |app: &TuiApp, role_index| {
+        let cells = super::settings::settings_role_cell_areas(app, role_index);
+        let group_x = cells[0].x;
+        cells.map(|area| (area.x - group_x, area.width))
+    };
+    let mut previous = compact_model_width;
+    let mut saw_intermediate = false;
+    let mut stable_layouts = None;
+    for terminal_width in (122..=240).step_by(2) {
+        render_to_buffer(&mut app, terminal_width, 50);
+        let implement = group_layout(&app, implement_high);
+        let model_width = implement[1].1;
+        assert!(
+            (previous..=measured_model_width).contains(&model_width),
+            "model width changed from {previous} to {model_width} at {terminal_width}"
+        );
+        previous = model_width;
+        if model_width < measured_model_width {
+            saw_intermediate |= model_width > compact_model_width;
+            continue;
+        }
+        let layouts = (implement, group_layout(&app, review_high));
+        if let Some(expected) = stable_layouts {
+            assert_eq!(layouts, expected, "terminal width {terminal_width}");
+        } else {
+            assert!(terminal_width < 240, "must exercise further widening");
+            stable_layouts = Some(layouts);
+        }
+    }
+    assert!(
+        saw_intermediate,
+        "model should grow through intermediate widths"
+    );
+    let buffer = render_to_buffer(&mut app, 240, 50);
     let panel = app.layout.role_panels[1];
     assert_eq!(app.settings.layout_mode, SettingsLayoutMode::Paired);
     assert_eq!(panel.height, 8);
@@ -1603,16 +1665,15 @@ fn difficulty_settings_wide_restores_labels_ranges_and_expands_models() {
             "{line}"
         );
     }
-    let wide_model_width = settings_cell_hit(&app, implement_high, SettingsColumn::Model)
-        .area
-        .width;
-    assert!(
-        wide_model_width > compact_model_width,
-        "wide {wide_model_width} <= compact {compact_model_width}"
-    );
     let text = buffer_to_text(&buffer);
     assert!(text.contains("Ask the User"), "{text}");
     assert!(text.contains("Standard"), "{text}");
+    assert_eq!(
+        settings_cell_hit(&app, implement_high, SettingsColumn::Model)
+            .area
+            .width,
+        measured_model_width
+    );
 }
 
 #[test]

@@ -4860,3 +4860,1566 @@ fn review_inherits_negotiated_antigravity_settings() {
     assert_eq!(options.model.as_deref(), Some("Gemini 4 Carbon"));
     assert_eq!(options.effort.as_deref(), Some("Low"));
 }
+
+fn settings_role_index_for(role: HarnessRole) -> usize {
+    settings_roles()
+        .iter()
+        .position(|info| info.role == role)
+        .expect("settings role")
+}
+
+fn render_settings_at_usable_width(app: &mut TuiApp, target: u16, height: u16) -> Buffer {
+    let mut tried = Vec::new();
+    for terminal_width in [target.saturating_add(40), target.saturating_add(7)] {
+        if terminal_width < 20 {
+            continue;
+        }
+        let buffer = render_to_buffer(app, terminal_width, height);
+        let usable = app.layout.role_panels[0].width.saturating_sub(2);
+        tried.push((terminal_width, usable));
+        if usable == target {
+            assert_eq!(app.layout.role_panels[1].width.saturating_sub(2), target);
+            return buffer;
+        }
+    }
+    for terminal_width in 20..=target.saturating_add(100) {
+        if tried.iter().any(|(width, _)| *width == terminal_width) {
+            continue;
+        }
+        let buffer = render_to_buffer(app, terminal_width, height);
+        let usable = app.layout.role_panels[0].width.saturating_sub(2);
+        if usable == target {
+            assert_eq!(app.layout.role_panels[1].width.saturating_sub(2), target);
+            return buffer;
+        }
+    }
+    panic!("no settings layout with usable width {target}; tried {tried:?}");
+}
+
+fn settings_relative_cell(
+    app: &TuiApp,
+    panel: Rect,
+    role_index: usize,
+    column: SettingsColumn,
+) -> (u16, u16) {
+    let hit = settings_cell_hit(app, role_index, column);
+    (hit.area.x.saturating_sub(panel.x + 1), hit.area.width)
+}
+
+pub(super) fn settings_role_cell_areas(app: &TuiApp, role_index: usize) -> [Rect; 5] {
+    [
+        SettingsColumn::Harness,
+        SettingsColumn::Model,
+        SettingsColumn::Effort,
+        SettingsColumn::Speed,
+        SettingsColumn::Approval,
+    ]
+    .map(|column| settings_cell_hit(app, role_index, column).area)
+}
+
+fn write_shared_settings_profile(root: &camino::Utf8Path, profile: serde_json::Value) {
+    let mut roles = json!({});
+    for info in settings_roles() {
+        roles[info.id] = json!("shared");
+    }
+    write_forgra_config(
+        root,
+        &json!({"harness_profiles": {"shared": profile}, "roles": roles}).to_string(),
+    );
+}
+
+fn write_wide_group_fixture(root: &camino::Utf8Path) {
+    write_forgra_config(
+        root,
+        r#"{
+            "harness_profiles": {
+                "general_wide": {
+                    "harness": "codex",
+                    "model": "general-model-wide",
+                    "effort": "xhigh",
+                    "codex_service_tier": "ultrafast",
+                    "approval_policy": "ask_user"
+                },
+                "implement_wide": {
+                    "harness": "codex",
+                    "model": "impl-mode",
+                    "effort": "xhigh",
+                    "codex_service_tier": "fast",
+                    "approval_policy": "ask_user"
+                },
+                "review_wide": {
+                    "harness": "codex",
+                    "model": "rev",
+                    "effort": "medium",
+                    "codex_service_tier": "standard",
+                    "approval_policy": "ask_user"
+                }
+            },
+            "roles": {
+                "git": "general_wide",
+                "git_conflict_resolution": "general_wide",
+                "ask": "general_wide",
+                "explain": "general_wide",
+                "plan": "general_wide",
+                "replan": "general_wide",
+                "refactor": "general_wide",
+                "implement_xhigh": "implement_wide",
+                "implement_high": "implement_wide",
+                "implement_medium": "implement_wide",
+                "implement_low": "implement_wide",
+                "review_xhigh": "review_wide",
+                "review_high": "review_wide",
+                "review_medium": "review_wide",
+                "review_low": "review_wide"
+            }
+        }"#,
+    );
+}
+
+#[test]
+fn settings_layouts_preserve_baseline_below_wide_breakpoint() {
+    let (_temp, root) = temp_git_root();
+    let mut app = test_app(root);
+    app.open_core_tab(MainView::Settings);
+    let implement_xhigh = settings_role_index_for(HarnessRole::ImplementXHigh);
+    let review_xhigh = settings_role_index_for(HarnessRole::ReviewXHigh);
+    let _guard = super::super::guarded_fs::forbid_io();
+    struct LayoutCase {
+        target: u16,
+        mode: SettingsLayoutMode,
+        score_visible: bool,
+        general: [(u16, u16); 5],
+        implement: [(u16, u16); 5],
+        review: [(u16, u16); 5],
+    }
+    let cases = [
+        LayoutCase {
+            target: 54,
+            mode: SettingsLayoutMode::Stacked,
+            score_visible: false,
+            general: [(1, 8), (10, 5), (16, 6), (23, 9), (33, 21)],
+            implement: [(17, 7), (25, 8), (34, 6), (41, 5), (47, 7)],
+            review: [(17, 7), (25, 8), (34, 6), (41, 5), (47, 7)],
+        },
+        LayoutCase {
+            target: 55,
+            mode: SettingsLayoutMode::Stacked,
+            score_visible: true,
+            general: [(1, 9), (11, 5), (17, 6), (24, 9), (34, 21)],
+            implement: [(23, 5), (29, 8), (38, 6), (45, 4), (50, 5)],
+            review: [(23, 5), (29, 8), (38, 6), (45, 4), (50, 5)],
+        },
+        LayoutCase {
+            target: 79,
+            mode: SettingsLayoutMode::Stacked,
+            score_visible: true,
+            general: [(23, 11), (35, 5), (41, 6), (48, 9), (58, 21)],
+            implement: [(23, 11), (35, 13), (49, 6), (56, 9), (66, 13)],
+            review: [(23, 11), (35, 13), (49, 6), (56, 9), (66, 13)],
+        },
+        LayoutCase {
+            target: 80,
+            mode: SettingsLayoutMode::Paired,
+            score_visible: true,
+            general: [(24, 11), (36, 5), (42, 6), (49, 9), (59, 21)],
+            implement: [(13, 5), (19, 8), (28, 6), (35, 4), (40, 5)],
+            review: [(48, 5), (54, 8), (63, 6), (70, 4), (75, 5)],
+        },
+        LayoutCase {
+            target: 81,
+            mode: SettingsLayoutMode::Paired,
+            score_visible: true,
+            general: [(25, 11), (37, 5), (43, 6), (50, 9), (60, 21)],
+            implement: [(13, 5), (19, 8), (28, 6), (35, 4), (40, 5)],
+            review: [(48, 5), (54, 8), (63, 6), (70, 4), (75, 5)],
+        },
+        LayoutCase {
+            target: 109,
+            mode: SettingsLayoutMode::Paired,
+            score_visible: true,
+            general: [(25, 11), (37, 5), (43, 6), (50, 9), (60, 21)],
+            implement: [(13, 11), (25, 8), (34, 6), (41, 9), (51, 8)],
+            review: [(62, 11), (74, 8), (83, 6), (90, 9), (100, 8)],
+        },
+    ];
+    let columns = [
+        SettingsColumn::Harness,
+        SettingsColumn::Model,
+        SettingsColumn::Effort,
+        SettingsColumn::Speed,
+        SettingsColumn::Approval,
+    ];
+    for LayoutCase {
+        target,
+        mode: expected_mode,
+        score_visible,
+        general: expected_general,
+        implement: expected_implement,
+        review: expected_review,
+    } in cases
+    {
+        let buffer = render_settings_at_usable_width(&mut app, target, 44);
+        assert_eq!(app.settings.layout_mode, expected_mode, "usable {target}");
+        let general_panel = app.layout.role_panels[0];
+        let difficulty_panel = app.layout.role_panels[1];
+        assert_eq!(general_panel.width - 2, target);
+        assert_eq!(difficulty_panel.width - 2, target);
+        for (column, expected) in columns.into_iter().zip(expected_general) {
+            assert_eq!(
+                settings_relative_cell(&app, general_panel, 0, column),
+                expected,
+                "general {column:?} at usable {target}"
+            );
+        }
+        for (column, expected) in columns.into_iter().zip(expected_implement) {
+            assert_eq!(
+                settings_relative_cell(&app, difficulty_panel, implement_xhigh, column),
+                expected,
+                "implement {column:?} at usable {target}"
+            );
+        }
+        for (column, expected) in columns.into_iter().zip(expected_review) {
+            assert_eq!(
+                settings_relative_cell(&app, difficulty_panel, review_xhigh, column),
+                expected,
+                "review {column:?} at usable {target}"
+            );
+        }
+        let inner_y = difficulty_panel.y + 1;
+        let fields_y = match expected_mode {
+            SettingsLayoutMode::Paired => inner_y + 1,
+            SettingsLayoutMode::Stacked => inner_y,
+        };
+        let header_fields = buffer_row_text(
+            &buffer,
+            fields_y,
+            difficulty_panel.x + 1,
+            difficulty_panel.width - 2,
+        );
+        assert_eq!(
+            header_fields.contains("Score"),
+            score_visible,
+            "usable {target}: {header_fields}"
+        );
+        match expected_mode {
+            SettingsLayoutMode::Paired => {
+                assert_eq!(header_fields.find("Score"), Some(7), "{header_fields}");
+                let divider_x = header_fields
+                    .chars()
+                    .position(|ch| ch == '│')
+                    .expect("paired divider") as u16;
+                let expected_divider = 13
+                    + expected_implement
+                        .iter()
+                        .map(|(_, width)| *width)
+                        .sum::<u16>()
+                    + 5;
+                assert_eq!(divider_x, expected_divider, "usable {target}");
+                assert_eq!(expected_review[0].0, divider_x + 2);
+                let header_top = buffer_row_text(
+                    &buffer,
+                    inner_y,
+                    difficulty_panel.x + 1,
+                    difficulty_panel.width - 2,
+                );
+                assert!(header_top.contains("Implement"), "{header_top}");
+                assert!(header_top.contains("Review"), "{header_top}");
+                assert!(header_top.contains('│'), "{header_top}");
+            }
+            SettingsLayoutMode::Stacked => {
+                assert!(!header_fields.contains('│'), "{header_fields}");
+            }
+        }
+        match target {
+            54 if expected_mode == SettingsLayoutMode::Stacked => {
+                assert_eq!(header_fields.matches("Harness").count(), 1);
+                assert_eq!(header_fields.matches("Speed").count(), 1);
+                assert_eq!(header_fields.matches("Appr.").count(), 1);
+            }
+            55 if expected_mode == SettingsLayoutMode::Stacked => {
+                assert_eq!(header_fields.matches("Harn.").count(), 1);
+                assert_eq!(header_fields.matches("Spd").count(), 1);
+                assert_eq!(header_fields.matches("Appr.").count(), 1);
+            }
+            79 | 109 if expected_mode == SettingsLayoutMode::Paired => {
+                for label in ["Harness", "Model", "Effort", "Speed", "Approval"] {
+                    assert_eq!(
+                        header_fields.matches(label).count(),
+                        2,
+                        "usable {target} {label}: {header_fields}"
+                    );
+                }
+            }
+            79 if expected_mode == SettingsLayoutMode::Stacked => {
+                for label in ["Harness", "Model", "Effort", "Speed", "Approval"] {
+                    assert_eq!(
+                        header_fields.matches(label).count(),
+                        1,
+                        "usable {target} {label}: {header_fields}"
+                    );
+                }
+            }
+            80 | 81 => {
+                for label in ["Harn.", "Spd", "Appr."] {
+                    assert_eq!(
+                        header_fields.matches(label).count(),
+                        2,
+                        "usable {target} {label}: {header_fields}"
+                    );
+                }
+            }
+            _ => unreachable!(),
+        }
+    }
+}
+
+#[test]
+fn settings_wide_layout_sizes_groups_from_displayed_content() {
+    let (_temp, root) = temp_git_root();
+    write_wide_group_fixture(&root);
+    let mut app = test_app(root);
+    app.open_core_tab(MainView::Settings);
+    let general_role = settings_role_index_for(HarnessRole::Git);
+    let implement_high = settings_role_index_for(HarnessRole::ImplementHigh);
+    let review_high = settings_role_index_for(HarnessRole::ReviewHigh);
+    let _guard = super::super::guarded_fs::forbid_io();
+    for target in [110u16, 111, 150] {
+        let buffer = render_settings_at_usable_width(&mut app, target, 44);
+        let general_panel = app.layout.role_panels[0];
+        let difficulty_panel = app.layout.role_panels[1];
+        assert_eq!(app.settings.layout_mode, SettingsLayoutMode::Paired);
+        assert_eq!(
+            settings_relative_cell(&app, general_panel, general_role, SettingsColumn::Harness),
+            (25, 12),
+            "wide general Harness stays fixed at usable {target}"
+        );
+        for (column, expected) in [
+            (SettingsColumn::Model, (38, 18)),
+            (SettingsColumn::Effort, (57, 6)),
+            (SettingsColumn::Speed, (64, 9)),
+            (SettingsColumn::Approval, (74, 12)),
+        ] {
+            assert_eq!(
+                settings_relative_cell(&app, general_panel, general_role, column),
+                expected,
+                "general {column:?} at usable {target}"
+            );
+        }
+        assert_eq!(
+            settings_relative_cell(
+                &app,
+                difficulty_panel,
+                implement_high,
+                SettingsColumn::Harness
+            ),
+            (13, 11)
+        );
+        for (column, expected) in [
+            (SettingsColumn::Model, (25, 9)),
+            (SettingsColumn::Effort, (35, 6)),
+            (SettingsColumn::Speed, (42, 5)),
+            (SettingsColumn::Approval, (48, 12)),
+        ] {
+            assert_eq!(
+                settings_relative_cell(&app, difficulty_panel, implement_high, column),
+                expected,
+                "implement {column:?} at usable {target}"
+            );
+        }
+        let inner_y = difficulty_panel.y + 1;
+        let header_fields = buffer_row_text(
+            &buffer,
+            inner_y + 1,
+            difficulty_panel.x + 1,
+            difficulty_panel.width - 2,
+        );
+        let divider_x = header_fields
+            .chars()
+            .position(|ch| ch == '│')
+            .expect("paired divider") as u16;
+        let expected_divider = if target <= 111 { 61 } else { 81 };
+        assert_eq!(
+            divider_x, expected_divider,
+            "paired divider at usable {target}"
+        );
+        let review_start = divider_x + 2;
+        assert_eq!(
+            settings_relative_cell(&app, difficulty_panel, review_high, SettingsColumn::Harness),
+            (review_start, 11)
+        );
+        let review_model_x = review_start + 12;
+        for (column, expected) in [
+            (SettingsColumn::Model, (review_model_x, 5)),
+            (SettingsColumn::Effort, (review_model_x + 6, 6)),
+            (SettingsColumn::Speed, (review_model_x + 13, 8)),
+            (SettingsColumn::Approval, (review_model_x + 22, 12)),
+        ] {
+            assert_eq!(
+                settings_relative_cell(&app, difficulty_panel, review_high, column),
+                expected,
+                "review {column:?} at usable {target}"
+            );
+        }
+        let general_approval_end = 74 + 12;
+        let implement_approval_end = 48 + 12;
+        let review_approval_end = review_model_x + 22 + 12;
+        assert!(
+            general_approval_end < target,
+            "general trailing surplus at usable {target}"
+        );
+        assert!(
+            implement_approval_end < divider_x,
+            "implement trailing surplus at usable {target}"
+        );
+        assert!(
+            review_approval_end < target,
+            "review trailing surplus at usable {target}"
+        );
+        for label in ["Harness", "Model", "Effort", "Speed", "Approval"] {
+            assert_eq!(
+                header_fields.matches(label).count(),
+                2,
+                "{label} at usable {target}: {header_fields}"
+            );
+        }
+        let header_top = buffer_row_text(
+            &buffer,
+            inner_y,
+            difficulty_panel.x + 1,
+            difficulty_panel.width - 2,
+        );
+        let column_of = |text: &str| {
+            header_top
+                .find(text)
+                .map(|index| header_top[..index].chars().count() as u16)
+        };
+        let implement_width = 60u16 - 13;
+        let implement_text = crate::tui::display_width("Implement") as u16;
+        assert_eq!(
+            column_of("Implement"),
+            Some(13 + implement_width.saturating_sub(implement_text) / 2),
+            "implement heading center at usable {target}: {header_top}"
+        );
+        let review_width = review_approval_end - review_start;
+        let review_text = crate::tui::display_width("Review") as u16;
+        assert_eq!(
+            column_of("Review"),
+            Some(review_start + review_width.saturating_sub(review_text) / 2),
+            "review heading center at usable {target}: {header_top}"
+        );
+    }
+}
+
+#[test]
+fn settings_wide_layout_sizes_groups_independently() {
+    let (_temp, root) = temp_git_root();
+    write_wide_group_fixture(&root);
+    let mut app = test_app(root);
+    app.open_core_tab(MainView::Settings);
+    let general_role = settings_role_index_for(HarnessRole::Git);
+    let implement_high = settings_role_index_for(HarnessRole::ImplementHigh);
+    let review_high = settings_role_index_for(HarnessRole::ReviewHigh);
+    let _guard = super::super::guarded_fs::forbid_io();
+    render_settings_at_usable_width(&mut app, 150, 44);
+    let general_before = settings_role_cell_areas(&app, general_role);
+    let implement_before = settings_role_cell_areas(&app, implement_high);
+    let review_before = settings_role_cell_areas(&app, review_high);
+    assert_eq!(implement_before.map(|area| area.width), [11, 9, 6, 5, 12]);
+    assert_ne!(
+        general_before.map(|area| area.width),
+        review_before.map(|area| area.width)
+    );
+
+    for role in [
+        HarnessRole::ImplementXHigh,
+        HarnessRole::ImplementHigh,
+        HarnessRole::ImplementMedium,
+        HarnessRole::ImplementLow,
+    ] {
+        let profile = app
+            .forgra_config
+            .roles
+            .get(&role)
+            .expect("implement role profile")
+            .clone();
+        app.forgra_config
+            .harness_profiles
+            .get_mut(&profile)
+            .unwrap()
+            .model = Some("i".to_owned());
+    }
+    render_settings_at_usable_width(&mut app, 150, 44);
+    assert_eq!(settings_role_cell_areas(&app, general_role), general_before);
+    assert_eq!(settings_role_cell_areas(&app, review_high), review_before);
+    let implement_after = settings_role_cell_areas(&app, implement_high);
+    assert_ne!(implement_after, implement_before);
+    assert_eq!(implement_after.map(|area| area.width), [11, 5, 6, 5, 12]);
+
+    app.forgra_config
+        .harness_profiles
+        .get_mut("general_wide")
+        .unwrap()
+        .model = Some("g".to_owned());
+    render_settings_at_usable_width(&mut app, 150, 44);
+    assert_eq!(
+        settings_role_cell_areas(&app, implement_high),
+        implement_after
+    );
+    assert_eq!(settings_role_cell_areas(&app, review_high), review_before);
+    assert_eq!(
+        settings_role_cell_areas(&app, general_role).map(|area| area.width),
+        [12, 5, 6, 9, 12]
+    );
+}
+
+#[test]
+fn settings_wide_layout_measures_short_and_empty_values() {
+    let (_temp, root) = temp_git_root();
+    write_shared_settings_profile(
+        &root,
+        json!({
+            "harness": "antigravity",
+            "model": "x",
+            "effort": "y",
+            "approval_policy": "full_access"
+        }),
+    );
+    let mut app = test_app(root);
+    app.open_core_tab(MainView::Settings);
+    let implement_high = settings_role_index_for(HarnessRole::ImplementHigh);
+    let review_high = settings_role_index_for(HarnessRole::ReviewHigh);
+    let _guard = super::super::guarded_fs::forbid_io();
+    let buffer = render_settings_at_usable_width(&mut app, 110, 44);
+    let general_panel = app.layout.role_panels[0];
+    let difficulty_panel = app.layout.role_panels[1];
+    for (column, expected) in [
+        (SettingsColumn::Harness, (25, 12)),
+        (SettingsColumn::Model, (38, 5)),
+        (SettingsColumn::Effort, (44, 6)),
+        (SettingsColumn::Speed, (51, 5)),
+        (SettingsColumn::Approval, (57, 11)),
+    ] {
+        assert_eq!(
+            settings_relative_cell(&app, general_panel, 0, column),
+            expected,
+            "general {column:?}"
+        );
+    }
+    for (column, expected) in [
+        (SettingsColumn::Harness, (13, 11)),
+        (SettingsColumn::Model, (25, 5)),
+        (SettingsColumn::Effort, (31, 6)),
+        (SettingsColumn::Speed, (38, 5)),
+        (SettingsColumn::Approval, (44, 11)),
+    ] {
+        assert_eq!(
+            settings_relative_cell(&app, difficulty_panel, implement_high, column),
+            expected,
+            "implement {column:?}"
+        );
+    }
+    let review_model = settings_cell_hit(&app, review_high, SettingsColumn::Model);
+    assert_eq!(review_model.area.width, 5);
+    let speed = settings_cell_hit(&app, 0, SettingsColumn::Speed);
+    assert!(
+        buffer_row_text(&buffer, speed.area.y, speed.area.x, speed.area.width)
+            .trim()
+            .is_empty(),
+        "empty Speed value must stay blank at header width"
+    );
+    let text = buffer_to_text(&buffer);
+    assert!(text.contains("Full Access"), "{text}");
+    assert!(text.contains("x"), "{text}");
+}
+
+#[test]
+fn settings_wide_layout_measures_double_width_values() {
+    let (_temp2, unicode_root) = temp_git_root();
+    write_shared_settings_profile(
+        &unicode_root,
+        json!({
+            "harness": "antigravity",
+            "model": "界面模型",
+            "effort": "y",
+            "approval_policy": "full_access"
+        }),
+    );
+    let mut unicode_app = test_app(unicode_root);
+    unicode_app.open_core_tab(MainView::Settings);
+    let implement_high = settings_role_index_for(HarnessRole::ImplementHigh);
+    let review_high = settings_role_index_for(HarnessRole::ReviewHigh);
+    let _guard = super::super::guarded_fs::forbid_io();
+    let unicode_buffer = render_settings_at_usable_width(&mut unicode_app, 110, 44);
+    let unicode_general = unicode_app.layout.role_panels[0];
+    let unicode_difficulty = unicode_app.layout.role_panels[1];
+    assert_eq!(crate::tui::display_width("界面模型"), 8);
+    assert_eq!(
+        settings_relative_cell(&unicode_app, unicode_general, 0, SettingsColumn::Model),
+        (38, 8)
+    );
+    assert_eq!(
+        settings_relative_cell(&unicode_app, unicode_general, 0, SettingsColumn::Effort),
+        (47, 6)
+    );
+    assert_eq!(
+        settings_relative_cell(
+            &unicode_app,
+            unicode_difficulty,
+            implement_high,
+            SettingsColumn::Model
+        ),
+        (25, 8)
+    );
+    assert_eq!(
+        settings_relative_cell(
+            &unicode_app,
+            unicode_difficulty,
+            implement_high,
+            SettingsColumn::Approval
+        ),
+        (47, 11)
+    );
+    assert_eq!(
+        settings_relative_cell(
+            &unicode_app,
+            unicode_difficulty,
+            review_high,
+            SettingsColumn::Model
+        )
+        .1,
+        8
+    );
+    let model_hit = settings_cell_hit(&unicode_app, 0, SettingsColumn::Model);
+    let rendered: String = (model_hit.area.x
+        ..model_hit.area.x.saturating_add(model_hit.area.width))
+        .map(|x| unicode_buffer[(x, model_hit.area.y)].symbol())
+        .filter(|symbol| !symbol.trim().is_empty())
+        .collect();
+    assert_eq!(
+        rendered, "界面模型",
+        "double-width model label should render across its measured cells"
+    );
+    assert_eq!(UnicodeWidthStr::width(rendered.as_str()), 8);
+}
+
+#[test]
+fn settings_wide_layout_clamps_oversized_custom_models_without_wrapping() {
+    let (_temp, root) = temp_git_root();
+    let huge = "m".repeat(65_536);
+    write_forgra_config(
+        &root,
+        &json!({
+            "harness_profiles": {
+                "base": {"harness": "codex", "model": "base-model", "effort": "high"},
+                "huge": {"harness": "codex", "model": huge, "effort": "high"}
+            },
+            "roles": {
+                "git": "base",
+                "git_conflict_resolution": "base",
+                "ask": "base",
+                "explain": "base",
+                "plan": "base",
+                "replan": "huge",
+                "refactor": "base",
+                "implement_xhigh": "base",
+                "implement_high": "base",
+                "implement_medium": "base",
+                "implement_low": "base",
+                "review_xhigh": "base",
+                "review_high": "base",
+                "review_medium": "base",
+                "review_low": "base"
+            }
+        })
+        .to_string(),
+    );
+    let mut app = test_app(root);
+    app.open_core_tab(MainView::Settings);
+    let _guard = super::super::guarded_fs::forbid_io();
+    render_settings_at_usable_width(&mut app, 110, 44);
+    let general_panel = app.layout.role_panels[0];
+    let replan = settings_role_index_for(HarnessRole::Replan);
+    assert_eq!(
+        settings_relative_cell(&app, general_panel, replan, SettingsColumn::Model),
+        (38, 43),
+        "oversized requirement clamps into the available group width"
+    );
+    for (column, expected) in [
+        (SettingsColumn::Harness, (25, 12)),
+        (SettingsColumn::Effort, (82, 6)),
+        (SettingsColumn::Speed, (89, 8)),
+        (SettingsColumn::Approval, (98, 12)),
+    ] {
+        assert_eq!(
+            settings_relative_cell(&app, general_panel, replan, column),
+            expected,
+            "general {column:?}"
+        );
+    }
+    let approval = settings_cell_hit(&app, replan, SettingsColumn::Approval);
+    assert!(approval.area.x + approval.area.width <= general_panel.x + 1 + 110);
+}
+
+#[test]
+fn settings_wide_layout_measures_shortened_and_opencode_values() {
+    let (_temp, root) = temp_git_root();
+    write_shared_settings_profile(
+        &root,
+        json!({
+            "harness": "opencode",
+            "model": "opencode-go/gpt-6-luna",
+            "effort": "high",
+            "opencode_agent": "agent-builder-name",
+            "approval_policy": "ask_user"
+        }),
+    );
+    let mut app = test_app(root);
+    app.open_core_tab(MainView::Settings);
+    let implement_high = settings_role_index_for(HarnessRole::ImplementHigh);
+    let review_high = settings_role_index_for(HarnessRole::ReviewHigh);
+    let _guard = super::super::guarded_fs::forbid_io();
+    let buffer = render_settings_at_usable_width(&mut app, 150, 44);
+    let general_panel = app.layout.role_panels[0];
+    let difficulty_panel = app.layout.role_panels[1];
+    assert_eq!(
+        settings_relative_cell(&app, general_panel, 0, SettingsColumn::Model),
+        (38, 10)
+    );
+    assert_eq!(
+        settings_relative_cell(&app, general_panel, 0, SettingsColumn::Speed),
+        (56, 18)
+    );
+    assert_eq!(
+        settings_relative_cell(&app, general_panel, 0, SettingsColumn::Approval),
+        (75, 12)
+    );
+    assert_eq!(
+        settings_relative_cell(
+            &app,
+            difficulty_panel,
+            implement_high,
+            SettingsColumn::Model
+        ),
+        (25, 10)
+    );
+    assert_eq!(
+        settings_relative_cell(
+            &app,
+            difficulty_panel,
+            implement_high,
+            SettingsColumn::Speed
+        ),
+        (43, 18)
+    );
+    assert_eq!(
+        settings_relative_cell(&app, difficulty_panel, review_high, SettingsColumn::Model).1,
+        10
+    );
+    let text = buffer_to_text(&buffer);
+    assert!(text.contains("gpt-6-luna"), "{text}");
+    assert!(text.contains("agent-builder-name"), "{text}");
+    assert!(!text.contains("opencode-go/"), "{text}");
+}
+
+#[test]
+fn settings_wide_layout_disambiguates_colliding_model_ids() {
+    let (_temp2, collision_root) = temp_git_root();
+    write_forgra_config(
+        &collision_root,
+        r#"{
+            "harness_profiles": {
+                "go_glm": {
+                    "harness": "opencode",
+                    "model": "opencode-go/glm-5.4",
+                    "effort": "high",
+                    "opencode_agent": "x",
+                    "approval_policy": "ask_user"
+                },
+                "plain_glm": {
+                    "harness": "opencode",
+                    "model": "glm-5.4",
+                    "effort": "high",
+                    "opencode_agent": "x",
+                    "approval_policy": "ask_user"
+                }
+            },
+            "roles": {"git": "go_glm", "ask": "plain_glm"}
+        }"#,
+    );
+    let mut collision_app = test_app(collision_root);
+    collision_app.open_core_tab(MainView::Settings);
+    let _guard = super::super::guarded_fs::forbid_io();
+    let collision_buffer = render_settings_at_usable_width(&mut collision_app, 110, 44);
+    let collision_general = collision_app.layout.role_panels[0];
+    let git = settings_role_index_for(HarnessRole::Git);
+    let ask = settings_role_index_for(HarnessRole::WorkflowAsk);
+    assert_eq!(
+        settings_relative_cell(
+            &collision_app,
+            collision_general,
+            git,
+            SettingsColumn::Model
+        ),
+        (38, 19)
+    );
+    assert_eq!(
+        settings_relative_cell(
+            &collision_app,
+            collision_general,
+            ask,
+            SettingsColumn::Model
+        )
+        .1,
+        19
+    );
+    let collision_text = buffer_to_text(&collision_buffer);
+    assert!(
+        collision_text
+            .lines()
+            .any(|line| { line.contains("git") && line.contains("opencode-go/glm-5.4") }),
+        "{collision_text}"
+    );
+    assert!(
+        collision_text
+            .lines()
+            .any(|line| line.contains("ask") && line.contains("glm-5.4")),
+        "{collision_text}"
+    );
+}
+
+#[test]
+fn settings_wide_layout_measures_full_access_warning_and_trusting() {
+    let (_temp3, warning_root) = temp_git_root();
+    write_forgra_config(
+        &warning_root,
+        r#"{
+            "harness_profiles": {
+                "danger": {
+                    "harness": "codex",
+                    "model": "short-model",
+                    "effort": "high",
+                    "approval_policy": "full_access"
+                }
+            },
+            "roles": {"plan": "danger"}
+        }"#,
+    );
+    let mut warning_app = test_app(warning_root.clone());
+    warning_app.open_core_tab(MainView::Settings);
+    let plan = settings_role_index_for(HarnessRole::WorkflowPlan);
+    let warning_buffer = {
+        let _guard = super::super::guarded_fs::forbid_io();
+        render_settings_at_usable_width(&mut warning_app, 110, 44)
+    };
+    assert_eq!(
+        settings_cell_hit(&warning_app, plan, SettingsColumn::Approval)
+            .area
+            .width,
+        21
+    );
+    let warning_text = buffer_to_text(&warning_buffer);
+    assert!(
+        warning_text.contains("Full Access (ignored)"),
+        "{warning_text}"
+    );
+
+    let config = crate::harness_config::load_validated_forgra_config(&warning_root).unwrap();
+    crate::codex_trust::trust_codex_profile(&warning_root, &config, "danger").unwrap();
+    let mut trusted_app = test_app(warning_root);
+    trusted_app.open_core_tab(MainView::Settings);
+    let trusted_buffer = {
+        let _guard = super::super::guarded_fs::forbid_io();
+        render_settings_at_usable_width(&mut trusted_app, 110, 44)
+    };
+    assert_eq!(
+        settings_cell_hit(&trusted_app, plan, SettingsColumn::Approval)
+            .area
+            .width,
+        12
+    );
+    let trusted_text = buffer_to_text(&trusted_buffer);
+    assert!(trusted_text.contains("Full Access"), "{trusted_text}");
+    assert!(
+        !trusted_text.contains("Full Access (ignored)"),
+        "{trusted_text}"
+    );
+}
+
+#[test]
+fn settings_wide_layout_expands_truncated_titles_recovers_and_updates_after_edit() {
+    let (_temp, root) = temp_git_root();
+    let model = "difficulty-long-model";
+    write_forgra_config(
+        &root,
+        r#"{
+            "harness_profiles": {
+                "short": {
+                    "harness": "antigravity",
+                    "model": "x",
+                    "effort": "a",
+                    "approval_policy": "full_access"
+                },
+                "long": {
+                    "harness": "antigravity",
+                    "model": "difficulty-long-model",
+                    "effort": "a",
+                    "approval_policy": "full_access"
+                }
+            },
+            "roles": {
+                "git": "short",
+                "git_conflict_resolution": "short",
+                "ask": "short",
+                "explain": "short",
+                "plan": "short",
+                "replan": "short",
+                "refactor": "short",
+                "implement_xhigh": "short",
+                "implement_high": "long",
+                "implement_medium": "short",
+                "implement_low": "short",
+                "review_xhigh": "short",
+                "review_high": "short",
+                "review_medium": "short",
+                "review_low": "short"
+            }
+        }"#,
+    );
+    let mut app = test_app(root.clone());
+    app.open_core_tab(MainView::Settings);
+    let implement_high = settings_role_index_for(HarnessRole::ImplementHigh);
+    app.settings.selection = SettingsSelection::Role(implement_high);
+    app.settings.selected_column = SettingsColumn::Model;
+    let buffer = render_settings_at_usable_width(&mut app, 110, 44);
+    let difficulty_panel = app.layout.role_panels[1];
+    assert_eq!(
+        settings_relative_cell(
+            &app,
+            difficulty_panel,
+            implement_high,
+            SettingsColumn::Model
+        )
+        .1,
+        12
+    );
+    assert_eq!(
+        settings_relative_cell(
+            &app,
+            difficulty_panel,
+            implement_high,
+            SettingsColumn::Approval
+        )
+        .1,
+        9
+    );
+    let title = buffer_row_text(
+        &buffer,
+        difficulty_panel.y,
+        difficulty_panel.x + 1,
+        difficulty_panel.width - 2,
+    );
+    assert!(title.contains("Plan Difficulty"), "{title}");
+    assert!(
+        title.contains(&format!("Implement · High · Model: {model}")),
+        "{title}"
+    );
+
+    let wide_buffer = render_settings_at_usable_width(&mut app, 140, 44);
+    let wide_panel = app.layout.role_panels[1];
+    assert_eq!(
+        settings_relative_cell(&app, wide_panel, implement_high, SettingsColumn::Model).1,
+        crate::tui::display_width(model) as u16
+    );
+    let wide_title = buffer_row_text(
+        &wide_buffer,
+        wide_panel.y,
+        wide_panel.x + 1,
+        wide_panel.width - 2,
+    );
+    assert!(wide_title.contains("Plan Difficulty"), "{wide_title}");
+    assert!(!wide_title.contains("Model:"), "{wide_title}");
+    assert!(!wide_title.contains(model), "{wide_title}");
+    assert!(buffer_to_text(&wide_buffer).contains(model));
+
+    render_settings_at_usable_width(&mut app, 110, 44);
+    app.settings.popover = Some(SettingsPopover::Model {
+        value: "xy".to_owned(),
+        selected_entry: None,
+    });
+    app.handle_settings_popover_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+    assert!(app.settings.popover.is_none());
+    let edited_buffer = render_settings_at_usable_width(&mut app, 110, 44);
+    let edited_panel = app.layout.role_panels[1];
+    assert_eq!(
+        settings_relative_cell(&app, edited_panel, implement_high, SettingsColumn::Model).1,
+        5
+    );
+    assert_eq!(
+        settings_relative_cell(&app, edited_panel, implement_high, SettingsColumn::Approval).1,
+        11
+    );
+    let edited_title = buffer_row_text(
+        &edited_buffer,
+        edited_panel.y,
+        edited_panel.x + 1,
+        edited_panel.width - 2,
+    );
+    assert!(!edited_title.contains("Model:"), "{edited_title}");
+    let edited_text = buffer_to_text(&edited_buffer);
+    assert!(edited_text.contains("xy"), "{edited_text}");
+    let saved = crate::harness_config::load_validated_forgra_config(&root).unwrap();
+    let profile =
+        crate::harness_config::profile_for_role(&saved, HarnessRole::ImplementHigh).unwrap();
+    assert_eq!(profile.model.as_deref(), Some("xy"));
+}
+
+fn write_scroll_settings_fixture(root: &camino::Utf8Path) {
+    write_forgra_config(
+        root,
+        r#"{
+            "harness_profiles": {
+                "short": {
+                    "harness": "antigravity",
+                    "model": "x",
+                    "effort": "a",
+                    "approval_policy": "full_access"
+                },
+                "general_long": {
+                    "harness": "antigravity",
+                    "model": "general-scroll-model",
+                    "effort": "a",
+                    "approval_policy": "full_access"
+                },
+                "impl_long": {
+                    "harness": "antigravity",
+                    "model": "impl-scroll-model",
+                    "effort": "a",
+                    "approval_policy": "full_access"
+                },
+                "review_long": {
+                    "harness": "antigravity",
+                    "model": "review-scroll-model",
+                    "effort": "a",
+                    "approval_policy": "full_access"
+                }
+            },
+            "roles": {
+                "git": "short",
+                "git_conflict_resolution": "short",
+                "ask": "short",
+                "explain": "short",
+                "plan": "short",
+                "replan": "short",
+                "refactor": "general_long",
+                "implement_xhigh": "short",
+                "implement_high": "short",
+                "implement_medium": "short",
+                "implement_low": "impl_long",
+                "review_xhigh": "short",
+                "review_high": "short",
+                "review_medium": "short",
+                "review_low": "review_long"
+            }
+        }"#,
+    );
+}
+
+#[test]
+fn settings_wide_layout_scrolls_and_resizes_with_stable_alignment() {
+    let (_temp, root) = temp_git_root();
+    write_scroll_settings_fixture(&root);
+    let mut app = test_app(root);
+    app.open_core_tab(MainView::Settings);
+    let refactor = settings_role_index_for(HarnessRole::Refactor);
+    let implement_xhigh = settings_role_index_for(HarnessRole::ImplementXHigh);
+    let implement_low = settings_role_index_for(HarnessRole::ImplementLow);
+    let review_xhigh = settings_role_index_for(HarnessRole::ReviewXHigh);
+    let review_high = settings_role_index_for(HarnessRole::ReviewHigh);
+    let review_low = settings_role_index_for(HarnessRole::ReviewLow);
+    app.settings.selection = SettingsSelection::Role(0);
+    app.settings.selected_column = SettingsColumn::Model;
+    let _guard = super::super::guarded_fs::forbid_io();
+    let buffer = render_settings_at_usable_width(&mut app, 150, 20);
+    let general_panel = app.layout.role_panels[0];
+    let difficulty_panel = app.layout.role_panels[1];
+    assert_eq!(app.settings.layout_mode, SettingsLayoutMode::Paired);
+    for hidden in [refactor, implement_low, review_low] {
+        assert!(
+            !app.layout.main_content_hits.iter().any(|hit| matches!(
+                hit.kind,
+                MainContentHitKind::SettingsCell { role_index, .. } if role_index == hidden
+            )),
+            "role {hidden} should start offscreen"
+        );
+    }
+    assert_eq!(
+        settings_relative_cell(&app, general_panel, 0, SettingsColumn::Model),
+        (38, 20)
+    );
+    assert_eq!(
+        settings_relative_cell(
+            &app,
+            difficulty_panel,
+            implement_xhigh,
+            SettingsColumn::Model
+        ),
+        (25, 17)
+    );
+    assert_eq!(
+        settings_relative_cell(&app, difficulty_panel, review_xhigh, SettingsColumn::Model).1,
+        19
+    );
+    assert!(!buffer_to_text(&buffer).contains("general-scroll-model"));
+
+    for _ in 0..6 {
+        app.handle_settings_key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE));
+    }
+    let scrolled = render_settings_at_usable_width(&mut app, 150, 20);
+    assert_eq!(app.settings.selection, SettingsSelection::Role(refactor));
+    assert_eq!(app.settings.selected_column, SettingsColumn::Model);
+    let general_panel = app.layout.role_panels[0];
+    assert_eq!(
+        settings_relative_cell(&app, general_panel, refactor, SettingsColumn::Model),
+        (38, 20)
+    );
+    assert!(
+        buffer_to_text(&scrolled).contains("general-scroll-model"),
+        "offscreen widest general row should render once scrolled into view"
+    );
+    for _ in 0..6 {
+        app.handle_settings_key(KeyEvent::new(KeyCode::Up, KeyModifiers::NONE));
+    }
+    render_settings_at_usable_width(&mut app, 150, 20);
+    assert_eq!(app.settings.selection, SettingsSelection::Role(0));
+    assert_eq!(
+        settings_relative_cell(&app, general_panel, 0, SettingsColumn::Model).1,
+        20
+    );
+
+    app.settings.selection = SettingsSelection::Role(implement_xhigh);
+    render_settings_at_usable_width(&mut app, 150, 20);
+    let difficulty_panel = app.layout.role_panels[1];
+    assert_eq!(
+        settings_relative_cell(
+            &app,
+            difficulty_panel,
+            implement_xhigh,
+            SettingsColumn::Model
+        )
+        .1,
+        17
+    );
+    assert_eq!(
+        settings_relative_cell(&app, difficulty_panel, review_xhigh, SettingsColumn::Model).1,
+        19
+    );
+    assert!(!app.layout.main_content_hits.iter().any(|hit| matches!(
+        hit.kind,
+        MainContentHitKind::SettingsCell { role_index, .. }
+            if role_index == implement_low || role_index == review_low
+    )));
+    for _ in 0..3 {
+        app.handle_settings_key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE));
+    }
+    let scrolled = render_settings_at_usable_width(&mut app, 150, 20);
+    assert_eq!(
+        app.settings.selection,
+        SettingsSelection::Role(implement_low)
+    );
+    let difficulty_panel = app.layout.role_panels[1];
+    assert_eq!(
+        settings_relative_cell(&app, difficulty_panel, implement_low, SettingsColumn::Model).1,
+        17
+    );
+    assert_eq!(
+        settings_relative_cell(&app, difficulty_panel, review_low, SettingsColumn::Model).1,
+        19
+    );
+    let scrolled_text = buffer_to_text(&scrolled);
+    assert!(
+        scrolled_text.contains("impl-scroll-model"),
+        "{scrolled_text}"
+    );
+    assert!(
+        scrolled_text.contains("review-scroll-model"),
+        "{scrolled_text}"
+    );
+    for _ in 0..3 {
+        app.handle_settings_key(KeyEvent::new(KeyCode::Up, KeyModifiers::NONE));
+    }
+    render_settings_at_usable_width(&mut app, 150, 20);
+    assert_eq!(
+        app.settings.selection,
+        SettingsSelection::Role(implement_xhigh)
+    );
+    assert_eq!(
+        settings_relative_cell(
+            &app,
+            difficulty_panel,
+            implement_xhigh,
+            SettingsColumn::Model
+        )
+        .1,
+        17
+    );
+    assert_eq!(
+        settings_relative_cell(&app, difficulty_panel, review_xhigh, SettingsColumn::Model).1,
+        19
+    );
+    assert!(!app.layout.main_content_hits.iter().any(|hit| matches!(
+        hit.kind,
+        MainContentHitKind::SettingsCell { role_index, .. }
+            if role_index == implement_low || role_index == review_low
+    )));
+
+    app.settings.selection = SettingsSelection::Role(review_high);
+    app.settings.selected_column = SettingsColumn::Model;
+    render_settings_at_usable_width(&mut app, 110, 44);
+    assert_eq!(app.settings.selection, SettingsSelection::Role(review_high));
+    assert_eq!(app.settings.selected_side, PlanDifficultySide::Review);
+    assert_eq!(app.settings.selected_column, SettingsColumn::Model);
+    let difficulty_panel = app.layout.role_panels[1];
+    assert_eq!(
+        settings_relative_cell(&app, difficulty_panel, review_high, SettingsColumn::Model).1,
+        12
+    );
+    render_settings_at_usable_width(&mut app, 109, 44);
+    assert_eq!(app.settings.layout_mode, SettingsLayoutMode::Paired);
+    assert_eq!(app.settings.selection, SettingsSelection::Role(review_high));
+    assert_eq!(app.settings.selected_side, PlanDifficultySide::Review);
+    assert_eq!(app.settings.selected_column, SettingsColumn::Model);
+    let narrow_panel = app.layout.role_panels[1];
+    assert_eq!(
+        settings_relative_cell(&app, narrow_panel, review_high, SettingsColumn::Model).1,
+        8
+    );
+    render_settings_at_usable_width(&mut app, 110, 44);
+    assert_eq!(app.settings.selection, SettingsSelection::Role(review_high));
+    assert_eq!(app.settings.selected_side, PlanDifficultySide::Review);
+    assert_eq!(app.settings.selected_column, SettingsColumn::Model);
+    let wide_panel = app.layout.role_panels[1];
+    assert_eq!(
+        settings_relative_cell(&app, wide_panel, review_high, SettingsColumn::Model).1,
+        12
+    );
+}
+
+#[test]
+fn settings_wide_layout_clicks_gaps_and_navigation_keep_pickers_aligned() {
+    let (_temp, root) = temp_git_root();
+    write_wide_group_fixture(&root);
+    let mut app = test_app(root);
+    app.open_core_tab(MainView::Settings);
+    let general_role = settings_role_index_for(HarnessRole::Git);
+    let implement_high = settings_role_index_for(HarnessRole::ImplementHigh);
+    let review_high = settings_role_index_for(HarnessRole::ReviewHigh);
+    let _guard = super::super::guarded_fs::forbid_io();
+    let buffer = render_settings_at_usable_width(&mut app, 110, 44);
+    let root_area = buffer.area;
+    let general_panel = app.layout.role_panels[0];
+    let model_hit = settings_cell_hit(&app, general_role, SettingsColumn::Model);
+    let model_area = model_hit.area;
+
+    app.handle_mouse_event(mouse(
+        MouseEventKind::Down(MouseButton::Left),
+        model_area.x,
+        model_area.y,
+    ));
+    assert_eq!(
+        app.settings.selection,
+        SettingsSelection::Role(general_role)
+    );
+    assert_eq!(app.settings.selected_column, SettingsColumn::Model);
+    assert!(matches!(
+        &app.settings.popover,
+        Some(SettingsPopover::Model { value, .. }) if value == "general-model-wide"
+    ));
+
+    let buffer = render_to_buffer(&mut app, root_area.width, root_area.height);
+    let model_hit = settings_cell_hit(&app, general_role, SettingsColumn::Model);
+    for x in model_hit.area.x..model_hit.area.x.saturating_add(model_hit.area.width) {
+        let cell = &buffer[(x, model_hit.area.y)];
+        assert_eq!(
+            cell.bg, app.palette.selection_bg,
+            "selected cell background at x={x}"
+        );
+        assert_eq!(
+            cell.fg, app.palette.selection_fg,
+            "selected cell foreground at x={x}"
+        );
+    }
+    let model_entry = popover_hit(&app, |kind| {
+        matches!(kind, PopoverHitKind::SettingsModelEntry(_))
+    });
+    assert!(model_entry.area.x > model_hit.area.x);
+    assert!(model_entry.area.y > model_hit.area.y);
+    let anchored = app.settings_popover_rect(40, 6, root_area);
+    assert_eq!(anchored.x, model_hit.area.x);
+    assert_eq!(anchored.y, model_hit.area.y + model_hit.area.height);
+    app.handle_settings_popover_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+    assert!(app.settings.popover.is_none());
+
+    app.settings.selection = SettingsSelection::Role(general_role);
+    app.settings.selected_column = SettingsColumn::Harness;
+    let effort_hit = settings_cell_hit(&app, general_role, SettingsColumn::Effort);
+    let gap_x = model_hit.area.x + model_hit.area.width;
+    assert_eq!(effort_hit.area.x, gap_x + 1);
+    let approval_hit = settings_cell_hit(&app, general_role, SettingsColumn::Approval);
+    let trailing_x = approval_hit.area.x + approval_hit.area.width + 2;
+    assert!(trailing_x < general_panel.x + general_panel.width - 1);
+    for click_x in [gap_x, trailing_x] {
+        app.handle_mouse_event(mouse(
+            MouseEventKind::Down(MouseButton::Left),
+            click_x,
+            model_hit.area.y,
+        ));
+        assert_eq!(
+            app.settings.selection,
+            SettingsSelection::Role(general_role),
+            "gap click at {click_x} must not select a cell"
+        );
+        assert_eq!(
+            app.settings.selected_column,
+            SettingsColumn::Harness,
+            "gap click at {click_x} must not select a field"
+        );
+        assert!(app.settings.popover.is_none());
+    }
+
+    let review_approval = settings_cell_hit(&app, review_high, SettingsColumn::Approval);
+    app.handle_mouse_event(mouse(
+        MouseEventKind::Down(MouseButton::Left),
+        review_approval.area.x,
+        review_approval.area.y,
+    ));
+    assert_eq!(app.settings.selection, SettingsSelection::Role(review_high));
+    assert_eq!(app.settings.selected_column, SettingsColumn::Approval);
+    assert!(matches!(
+        app.settings.popover,
+        Some(SettingsPopover::Approval { .. })
+    ));
+    render_to_buffer(&mut app, root_area.width, root_area.height);
+    let approval_entry = popover_hit(&app, |kind| {
+        matches!(kind, PopoverHitKind::SettingsApprovalEntry(0))
+    });
+    let actual_popup = app.settings_popover_rect(27, 6, root_area);
+    assert_eq!(actual_popup.x, root_area.width - 27);
+    assert_eq!(actual_popup.x + actual_popup.width, root_area.width);
+    assert_eq!(approval_entry.area.x, actual_popup.x + 1);
+    for hit in &app.layout.popover_hits {
+        assert!(
+            hit.area.x.saturating_add(hit.area.width) <= root_area.width,
+            "popover hit should stay inside terminal"
+        );
+    }
+    app.handle_settings_popover_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+    assert!(app.settings.popover.is_none());
+
+    app.settings.selection = SettingsSelection::Role(implement_high);
+    app.settings.selected_column = SettingsColumn::Harness;
+    let press =
+        |app: &mut TuiApp, code| app.handle_settings_key(KeyEvent::new(code, KeyModifiers::NONE));
+    for column in [
+        SettingsColumn::Model,
+        SettingsColumn::Effort,
+        SettingsColumn::Speed,
+        SettingsColumn::Approval,
+    ] {
+        press(&mut app, KeyCode::Tab);
+        assert_eq!(
+            app.settings.selection,
+            SettingsSelection::Role(implement_high)
+        );
+        assert_eq!(app.settings.selected_column, column);
+        assert_eq!(app.settings.selected_side, PlanDifficultySide::Implement);
+    }
+    press(&mut app, KeyCode::Tab);
+    assert_eq!(app.settings.selection, SettingsSelection::Role(review_high));
+    assert_eq!(app.settings.selected_column, SettingsColumn::Harness);
+    assert_eq!(app.settings.selected_side, PlanDifficultySide::Review);
+    press(&mut app, KeyCode::BackTab);
+    assert_eq!(
+        app.settings.selection,
+        SettingsSelection::Role(implement_high)
+    );
+    assert_eq!(app.settings.selected_column, SettingsColumn::Approval);
+    assert_eq!(app.settings.selected_side, PlanDifficultySide::Implement);
+
+    app.settings.selection = SettingsSelection::Role(implement_high);
+    app.settings.selected_column = SettingsColumn::Model;
+    app.settings.selected_side = PlanDifficultySide::Implement;
+    press(&mut app, KeyCode::Right);
+    assert_eq!(app.settings.selection, SettingsSelection::Role(review_high));
+    assert_eq!(app.settings.selected_column, SettingsColumn::Model);
+    assert_eq!(app.settings.selected_side, PlanDifficultySide::Review);
+    press(&mut app, KeyCode::Left);
+    assert_eq!(
+        app.settings.selection,
+        SettingsSelection::Role(implement_high)
+    );
+    assert_eq!(app.settings.selected_column, SettingsColumn::Model);
+    assert_eq!(app.settings.selected_side, PlanDifficultySide::Implement);
+}
+
+#[test]
+fn settings_wide_layout_repaints_without_io_after_in_memory_changes() {
+    let (_temp, root) = temp_git_root();
+    write_forgra_config(
+        &root,
+        r#"{
+            "harness_profiles": {
+                "base": {
+                    "harness": "codex",
+                    "model": "base-model",
+                    "effort": "high",
+                    "approval_policy": "ask_user"
+                },
+                "danger": {
+                    "harness": "codex",
+                    "model": "danger-model-longer",
+                    "effort": "high",
+                    "approval_policy": "full_access"
+                }
+            },
+            "roles": {
+                "git": "base",
+                "git_conflict_resolution": "base",
+                "ask": "base",
+                "explain": "base",
+                "plan": "danger",
+                "replan": "base",
+                "refactor": "base",
+                "implement_xhigh": "base",
+                "implement_high": "base",
+                "implement_medium": "base",
+                "implement_low": "base",
+                "review_xhigh": "base",
+                "review_high": "base",
+                "review_medium": "base",
+                "review_low": "base"
+            }
+        }"#,
+    );
+    let mut app = test_app(root.clone());
+    app.open_core_tab(MainView::Settings);
+    let untrusted_eval = app
+        .codex_trust_evaluation
+        .clone()
+        .expect("untrusted evaluation");
+    let config = crate::harness_config::load_validated_forgra_config(&root).unwrap();
+    crate::codex_trust::trust_codex_profile(&root, &config, "danger").unwrap();
+    let trusted_eval = crate::codex_trust::evaluate_codex_trust(&root, &config).unwrap();
+    assert!(!trusted_eval.has_untrusted_dangerous_config());
+    app.codex_trust_evaluation = Some(untrusted_eval);
+    let plan = settings_role_index_for(HarnessRole::WorkflowPlan);
+    let git = settings_role_index_for(HarnessRole::Git);
+
+    let _guard = super::super::guarded_fs::forbid_io();
+    let cold = render_to_buffer(&mut app, 150, 44);
+    let warm = render_to_buffer(&mut app, 150, 44);
+    assert_eq!(buffer_to_text(&cold), buffer_to_text(&warm));
+    assert_eq!(app.layout.role_panels[0].width - 2, 110);
+    assert_eq!(
+        settings_cell_hit(&app, plan, SettingsColumn::Model)
+            .area
+            .width,
+        19
+    );
+    assert_eq!(
+        settings_cell_hit(&app, plan, SettingsColumn::Approval)
+            .area
+            .width,
+        21
+    );
+    let text = buffer_to_text(&warm);
+    assert!(text.contains("Full Access (ignored)"), "{text}");
+
+    app.settings.selection = SettingsSelection::Role(git);
+    app.settings.selected_column = SettingsColumn::Model;
+    for _ in 0..6 {
+        app.handle_settings_key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE));
+    }
+    assert_eq!(
+        app.settings.selection,
+        SettingsSelection::Role(settings_role_index_for(HarnessRole::Refactor))
+    );
+    render_to_buffer(&mut app, 150, 20);
+    for _ in 0..6 {
+        app.handle_settings_key(KeyEvent::new(KeyCode::Up, KeyModifiers::NONE));
+    }
+    assert_eq!(app.settings.selection, SettingsSelection::Role(git));
+    assert_eq!(app.settings.selected_column, SettingsColumn::Model);
+    render_to_buffer(&mut app, 150, 20);
+
+    render_to_buffer(&mut app, 149, 44);
+    assert_eq!(app.layout.role_panels[0].width - 2, 109);
+    assert_eq!(
+        settings_cell_hit(&app, plan, SettingsColumn::Model)
+            .area
+            .width,
+        5
+    );
+    render_to_buffer(&mut app, 150, 44);
+    assert_eq!(app.layout.role_panels[0].width - 2, 110);
+    assert_eq!(
+        settings_cell_hit(&app, plan, SettingsColumn::Model)
+            .area
+            .width,
+        19
+    );
+    assert_eq!(app.settings.selection, SettingsSelection::Role(git));
+    assert_eq!(app.settings.selected_column, SettingsColumn::Model);
+
+    app.settings.popover = Some(SettingsPopover::Model {
+        value: "t".to_owned(),
+        selected_entry: None,
+    });
+    render_to_buffer(&mut app, 150, 44);
+    app.handle_settings_popover_key(KeyEvent::new(KeyCode::Char('y'), KeyModifiers::NONE));
+    let typed = render_to_buffer(&mut app, 150, 44);
+    assert!(buffer_to_text(&typed).contains("ty"));
+    app.handle_settings_popover_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+    assert!(app.settings.popover.is_none());
+
+    app.codex_trust_evaluation = Some(trusted_eval);
+    let trusted = render_to_buffer(&mut app, 150, 44);
+    assert_eq!(
+        settings_cell_hit(&app, plan, SettingsColumn::Approval)
+            .area
+            .width,
+        12
+    );
+    let trusted_text = buffer_to_text(&trusted);
+    assert!(trusted_text.contains("Full Access"), "{trusted_text}");
+    assert!(
+        !trusted_text.contains("Full Access (ignored)"),
+        "{trusted_text}"
+    );
+
+    app.forgra_config
+        .harness_profiles
+        .get_mut("danger")
+        .unwrap()
+        .model = Some("d".to_owned());
+    let edited = render_to_buffer(&mut app, 150, 44);
+    assert_eq!(
+        settings_cell_hit(&app, plan, SettingsColumn::Model)
+            .area
+            .width,
+        10
+    );
+    assert!(buffer_to_text(&edited).contains("base-model"));
+    drop(_guard);
+
+    app.settings.selection = SettingsSelection::Role(git);
+    app.settings.selected_column = SettingsColumn::Model;
+    app.settings.popover = Some(SettingsPopover::Model {
+        value: "saved-after-guard".to_owned(),
+        selected_entry: None,
+    });
+    app.handle_settings_popover_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+    assert!(app.settings.popover.is_none());
+    let saved = crate::harness_config::load_validated_forgra_config(&root).unwrap();
+    let profile = crate::harness_config::profile_for_role(&saved, HarnessRole::Git).unwrap();
+    assert_eq!(profile.model.as_deref(), Some("saved-after-guard"));
+}

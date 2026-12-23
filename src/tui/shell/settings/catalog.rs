@@ -18,8 +18,10 @@ const SETTINGS_TABLE_COLUMNS_NARROW: [Constraint; 6] = [
     Constraint::Length(21),
 ];
 
+pub(in crate::tui) const SETTINGS_WIDE_MIN_USABLE_WIDTH: u16 = 110;
+
 pub(in crate::tui) fn settings_table_columns(width: u16) -> [Constraint; 6] {
-    if width < 110 {
+    if width < SETTINGS_WIDE_MIN_USABLE_WIDTH {
         SETTINGS_TABLE_COLUMNS_NARROW
     } else {
         SETTINGS_TABLE_COLUMNS_WIDE

@@ -48,6 +48,40 @@ impl SettingsRoleDisplay {
     }
 }
 
+const SETTINGS_ADJUSTABLE_COLUMNS: [SettingsColumn; 4] = [
+    SettingsColumn::Model,
+    SettingsColumn::Effort,
+    SettingsColumn::Speed,
+    SettingsColumn::Approval,
+];
+
+fn settings_group_requirements(displays: &[SettingsRoleDisplay]) -> SettingsGroupRequirements {
+    let headers = SETTINGS_ADJUSTABLE_COLUMNS.map(|column| display_width(column.label()));
+    let include = |widths: &mut [usize; 4], role_index: usize| {
+        let display = &displays[role_index];
+        for (width, column) in widths.iter_mut().zip(SETTINGS_ADJUSTABLE_COLUMNS) {
+            *width = (*width).max(display_width(display.value(column)));
+        }
+    };
+
+    let mut general = headers;
+    for index in settings_general_role_indices() {
+        include(&mut general, index);
+    }
+    let mut implement = headers;
+    let mut review = headers;
+    for difficulty in crate::artifacts::Difficulty::DESCENDING {
+        let (implement_index, review_index) = settings_difficulty_role_indices(difficulty);
+        include(&mut implement, implement_index);
+        include(&mut review, review_index);
+    }
+    SettingsGroupRequirements {
+        general,
+        implement,
+        review,
+    }
+}
+
 fn compact_speed_label(full: &str, width: usize) -> Option<&'static str> {
     match full {
         "Standard" if width >= 3 => Some("Std"),
@@ -631,15 +665,12 @@ impl TuiApp {
             return;
         }
         let content = settings_chunks[1];
-        let layout_mode = settings_layout_mode(content.width.saturating_sub(2));
-        self.settings.layout_mode = layout_mode;
+        let usable_width = content.width.saturating_sub(2);
         self.settings_sync_selected_side();
         let displays = self.settings_role_displays();
-        let layout = SettingsTableFrame::compute(
-            content,
-            self.settings.selection,
-            self.settings.selected_side,
-        );
+        let requirements = (usable_width >= SETTINGS_WIDE_MIN_USABLE_WIDTH)
+            .then(|| settings_group_requirements(&displays));
+        let layout = SettingsTableFrame::compute(content, self.settings.selection, requirements);
         self.settings.layout_mode = layout.mode;
         let (general_title, difficulty_title) = self.settings_panel_titles(&layout, &displays);
         let selected_is_general = matches!(

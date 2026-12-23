@@ -35,6 +35,13 @@ impl SettingsColumnRect {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(in crate::tui) struct SettingsGroupRequirements {
+    pub(in crate::tui) general: [usize; 4],
+    pub(in crate::tui) implement: [usize; 4],
+    pub(in crate::tui) review: [usize; 4],
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(in crate::tui) struct SettingsGeneralColumns {
     pub(in crate::tui) cells: [SettingsColumnRect; 6],
 }
@@ -277,6 +284,27 @@ fn grow_stacked_profile_columns(widths: &mut [u16], remaining: &mut u16) {
         } else {
             prefer_model = !prefer_model;
         }
+    }
+}
+
+fn compact_settings_columns(columns: &mut [SettingsColumnRect], requirements: [usize; 4]) {
+    debug_assert_eq!(columns.len(), requirements.len());
+    let requirements = requirements.map(|width| u16::try_from(width).unwrap_or(u16::MAX));
+
+    // The pool is bounded by the original group span. Leave any surplus after Approval.
+    let mut reclaimed = 0;
+    for (column, required) in columns.iter_mut().zip(requirements) {
+        reclaimed += column.width.saturating_sub(required);
+        column.width = column.width.min(required);
+    }
+
+    let mut x = columns[0].x;
+    for (column, required) in columns.iter_mut().zip(requirements) {
+        let extra = (required - column.width).min(reclaimed);
+        reclaimed -= extra;
+        column.width += extra;
+        column.x = x;
+        x = x.saturating_add(column.width).saturating_add(1);
     }
 }
 
@@ -666,13 +694,20 @@ impl SettingsTableFrame {
     pub(in crate::tui) fn compute(
         content: Rect,
         selection: SettingsSelection,
-        _selected_side: PlanDifficultySide,
+        requirements: Option<SettingsGroupRequirements>,
     ) -> Self {
         let usable_width = content.width.saturating_sub(2);
         let mode = settings_layout_mode(usable_width);
-        let general = settings_general_columns(usable_width);
-        let paired = (mode == SettingsLayoutMode::Paired).then(|| paired_columns(usable_width));
+        let mut general = settings_general_columns(usable_width);
+        let mut paired = (mode == SettingsLayoutMode::Paired).then(|| paired_columns(usable_width));
         let stacked = (mode == SettingsLayoutMode::Stacked).then(|| stacked_columns(usable_width));
+        if let Some(requirements) = requirements {
+            compact_settings_columns(&mut general.cells[2..], requirements.general);
+            if let Some(columns) = paired.as_mut() {
+                compact_settings_columns(&mut columns.implement[1..], requirements.implement);
+                compact_settings_columns(&mut columns.review[1..], requirements.review);
+            }
+        }
         let heights = allocate_panel_heights(content.height, selection, mode);
         let mut y = content.y;
         let general_area = Rect {
@@ -815,6 +850,110 @@ impl SettingsTableFrame {
             general_rows: rows_general,
             difficulty_rows: rows_difficulty,
             cells,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn rects(origin: u16, widths: [u16; 4]) -> [SettingsColumnRect; 4] {
+        let mut x = origin;
+        widths.map(|width| {
+            let rect = SettingsColumnRect::new(x, width);
+            x = x.saturating_add(width).saturating_add(1);
+            rect
+        })
+    }
+
+    #[test]
+    fn compact_settings_columns_reclaims_and_redistributes_in_column_order() {
+        let mut columns = rects(25, [8, 6, 9, 9]);
+        compact_settings_columns(&mut columns, [10, 9, 5, 12]);
+        assert_eq!(columns.map(|column| column.width), [10, 8, 5, 9]);
+        assert_eq!(
+            columns.map(|column| column.x),
+            [25, 36, 45, 51],
+            "origin stays fixed and gaps remain one column"
+        );
+    }
+
+    #[test]
+    fn compact_settings_columns_keeps_existing_widths_without_reclaimable_padding() {
+        let baseline = rects(25, [8, 6, 9, 9]);
+        let mut columns = baseline;
+        compact_settings_columns(&mut columns, [10, 10, 10, 10]);
+        assert_eq!(columns, baseline);
+    }
+
+    #[test]
+    fn compact_settings_columns_uses_requirements_when_they_all_fit() {
+        let mut columns = rects(25, [8, 6, 9, 9]);
+        compact_settings_columns(&mut columns, [5, 6, 5, 8]);
+        assert_eq!(columns.map(|column| column.width), [5, 6, 5, 8]);
+        assert_eq!(columns.map(|column| column.x), [25, 31, 38, 44]);
+    }
+
+    #[test]
+    fn compact_settings_columns_clamps_oversized_requirements_without_wrapping() {
+        let baseline = rects(25, [8, 6, 9, 9]);
+        let mut columns = baseline;
+        compact_settings_columns(
+            &mut columns,
+            [usize::MAX, usize::MAX, usize::MAX, usize::MAX],
+        );
+        assert_eq!(columns, baseline);
+    }
+
+    #[test]
+    fn compact_settings_columns_does_not_consume_extra_odd_paired_column() {
+        let baseline = paired_columns(111);
+        let mut implement = baseline.implement;
+        compact_settings_columns(&mut implement[1..], [10, 6, 5, 12]);
+        assert_eq!(implement.map(|column| column.width), [11, 10, 6, 5, 11]);
+    }
+
+    #[test]
+    fn compact_settings_columns_preserves_fixed_geometry_across_widths() {
+        for width in [110u16, 111, 120, 140, 200] {
+            let baseline_general = settings_general_columns(width);
+            let mut general = baseline_general;
+            compact_settings_columns(&mut general.cells[2..], [18, 6, 9, 12]);
+            assert_eq!(general.cells[..2], baseline_general.cells[..2]);
+            assert_eq!(general.cells[2].x, baseline_general.cells[2].x);
+            for index in 3..6 {
+                assert_eq!(
+                    general.cells[index].x,
+                    general.cells[index - 1]
+                        .x
+                        .saturating_add(general.cells[index - 1].width)
+                        .saturating_add(1)
+                );
+            }
+
+            let baseline_paired = paired_columns(width);
+            let mut paired = baseline_paired;
+            compact_settings_columns(&mut paired.implement[1..], [9, 6, 5, 12]);
+            compact_settings_columns(&mut paired.review[1..], [5, 6, 8, 12]);
+            assert_eq!(paired.tier, baseline_paired.tier);
+            assert_eq!(paired.score, baseline_paired.score);
+            assert_eq!(paired.divider_x, baseline_paired.divider_x);
+            assert_eq!(paired.implement[0], baseline_paired.implement[0]);
+            assert_eq!(paired.review[0], baseline_paired.review[0]);
+            assert_eq!(paired.implement[1].x, baseline_paired.implement[1].x);
+            assert_eq!(paired.review[1].x, baseline_paired.review[1].x);
+            for side in [&paired.implement, &paired.review] {
+                for index in 2..5 {
+                    assert_eq!(
+                        side[index].x,
+                        side[index - 1]
+                            .x
+                            .saturating_add(side[index - 1].width)
+                            .saturating_add(1)
+                    );
+                }
+            }
         }
     }
 }

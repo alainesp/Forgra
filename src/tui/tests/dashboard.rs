@@ -67,6 +67,87 @@ fn ordinary_character_input_and_dashboard_redraw_do_not_cross_projection_loaders
     assert_eq!(dashboard_audit_load_count(), 0);
 }
 
+#[test]
+fn terminal_title_tracks_cold_warm_and_refreshed_dashboard_draws() {
+    let (_temp, root) = temp_root();
+    let mut app = test_app(root.clone());
+    let (app_tx, _log_tx) = test_channels();
+    app.open_core_tab(MainView::Dashboard);
+    app.focus_pane = FocusPane::Composer;
+    app.runtime_tx = Some(app_tx);
+
+    let mut parent = dashboard_recent_task(&root, "parent", TaskStatus::Running);
+    parent.metadata.kind = TaskKind::SubtaskGroup {
+        title: "parent".to_owned(),
+    };
+    let active_snapshot = TaskDashboardSnapshot {
+        tasks: vec![
+            dashboard_recent_task(&root, "running-one", TaskStatus::Running),
+            dashboard_recent_task(&root, "running-two", TaskStatus::Running),
+            dashboard_recent_task(&root, "queued-one", TaskStatus::Queued),
+            dashboard_recent_task(&root, "queued-two", TaskStatus::Queued),
+            dashboard_recent_task(&root, "waiting", TaskStatus::WaitingForDependencies),
+            dashboard_recent_task(&root, "completed", TaskStatus::Completed),
+            parent,
+        ],
+        ..TaskDashboardSnapshot::default()
+    };
+
+    let mut emitter = TerminalTitleEmitter::default();
+    let mut written = Vec::new();
+    let mut draw_and_check = |app: &mut TuiApp, expected: &[&str]| {
+        let _ = render_to_buffer(app, 120, 32);
+        emitter
+            .sync(app.terminal_title_counts, |title| {
+                written.push(title.to_owned());
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(written, expected);
+    };
+
+    reset_projection_load_counts();
+    let _guard = super::super::guarded_fs::forbid_io();
+    draw_and_check(&mut app, &["Forgra"]);
+    draw_and_check(&mut app, &["Forgra"]);
+
+    let active = "Forgra \u{2014} 2 running, 3 queued";
+    let active_counts = TerminalTitleCounts {
+        running: 2,
+        queued: 3,
+    };
+    for (stale, result) in [
+        (false, Ok(Box::new(active_snapshot))),
+        (true, Ok(Box::default())),
+        (false, Err("simulated refresh failure".to_owned())),
+    ] {
+        let generation = app.task_dashboard_projection.begin_refresh().unwrap();
+        if stale {
+            app.invalidate_task_dashboard_projection(None);
+        }
+        app.handle_projection_message(
+            TuiProjectionMessage::TaskDashboard { generation, result },
+            None,
+        );
+        assert_eq!(app.terminal_title_counts, active_counts);
+        draw_and_check(&mut app, &["Forgra", active]);
+        draw_and_check(&mut app, &["Forgra", active]);
+    }
+
+    let generation = app.task_dashboard_projection.begin_refresh().unwrap();
+    app.handle_projection_message(
+        TuiProjectionMessage::TaskDashboard {
+            generation,
+            result: Ok(Box::default()),
+        },
+        None,
+    );
+    assert_eq!(app.terminal_title_counts, TerminalTitleCounts::default());
+    draw_and_check(&mut app, &["Forgra", active, "Forgra"]);
+    assert_eq!(projection_load_count(), 0);
+    assert_eq!(dashboard_audit_load_count(), 0);
+}
+
 #[tokio::test]
 async fn charts_waits_for_the_initial_dashboard_snapshot() {
     let (_temp, root) = temp_root();

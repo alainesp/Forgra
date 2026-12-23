@@ -178,6 +178,7 @@ use super::tabs::*;
 use super::task_labels::*;
 use super::tasks::*;
 use super::terminal::{WindowsVtInputConverter, draw_tui_frame};
+use super::terminal_title::*;
 use super::transcript::*;
 use super::usage_limit_estimates::*;
 use super::workflows::*;

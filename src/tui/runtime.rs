@@ -1174,6 +1174,16 @@ fn enabled_connector_sync_intervals(app: &TuiApp) -> BTreeMap<String, Duration> 
         .collect()
 }
 
+fn sync_terminal_title<W: std::io::Write>(
+    emitter: &mut TerminalTitleEmitter,
+    app: &TuiApp,
+    writer: &mut W,
+) {
+    let _ = emitter.sync(app.terminal_title_counts, |title| {
+        write_terminal_title(writer, title)
+    });
+}
+
 async fn run_loop(
     terminal: &mut TuiTerminal,
     app: &mut TuiApp,
@@ -1222,7 +1232,7 @@ async fn run_loop(
 
     let mut redraw = RedrawScheduler::new(app.next_animation_redraw_at(Instant::now()));
     let mut terminal_events = TerminalEventReader::new()?;
-    let mut terminal_title = TerminalTitleEmitter::new(TerminalTitleCounts::default());
+    let mut terminal_title = TerminalTitleEmitter::default();
     let mut composer_paste_enter_guard = ComposerPlainEnterPasteGuard::default();
     let mut check_work_queues = false;
     #[cfg(unix)]
@@ -1308,6 +1318,7 @@ async fn run_loop(
                 }
                 return Err(error);
             }
+            sync_terminal_title(&mut terminal_title, app, terminal.backend_mut());
             redraw.mark_drawn();
             redraw.set_animation_deadline(app.next_animation_redraw_at(Instant::now()));
         }
@@ -1486,9 +1497,7 @@ async fn run_loop(
             redraw.set_animation_deadline(app.next_animation_redraw_at(now));
         }
         redraw.request_due_stream(now);
-        let _ = terminal_title.sync(app.terminal_title_counts, |title| {
-            write_terminal_title(terminal.backend_mut(), title)
-        });
+        sync_terminal_title(&mut terminal_title, app, terminal.backend_mut());
         let next_connector_sync = connector_sync_schedule.next_due(app, now);
         let deadlines = RedrawDeadlines {
             project_refresh: Some(next_project_refresh),

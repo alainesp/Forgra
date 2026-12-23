@@ -1746,12 +1746,47 @@ fn unix_tui_hangup_restores_terminal_and_removes_owner_file() {
 
 #[cfg(unix)]
 fn check_unix_tui_shutdown(signal: libc::c_int) {
+    for args in [&[][..], &["tui"][..]] {
+        check_unix_tui_shutdown_case(signal, args);
+    }
+}
+
+#[cfg(unix)]
+fn check_unix_tui_shutdown_case(signal: libc::c_int, args: &[&str]) {
     use std::io::{Read as _, Write as _};
     use std::sync::{Arc, Mutex};
     use std::time::{Duration, Instant};
 
     use portable_pty::{CommandBuilder, PtySize, native_pty_system};
 
+    const IDLE_TITLE: &[u8] = b"\x1b]0;Forgra\x07";
+    const EMPTY_TITLE: &[u8] = b"\x1b]0;\x07";
+    const ONBOARDING: &[u8] = b"Onboarding";
+
+    fn find_bytes(haystack: &[u8], needle: &[u8], start: usize) -> Option<usize> {
+        haystack[start..]
+            .windows(needle.len())
+            .position(|window| window == needle)
+            .map(|offset| start + offset)
+    }
+
+    fn post_frame_title(bytes: &[u8]) -> Option<usize> {
+        let onboarding = find_bytes(bytes, ONBOARDING, 0)?;
+        find_bytes(bytes, IDLE_TITLE, onboarding + ONBOARDING.len())
+    }
+
+    fn count_bytes(haystack: &[u8], needle: &[u8]) -> usize {
+        haystack
+            .windows(needle.len())
+            .filter(|window| *window == needle)
+            .count()
+    }
+
+    let launch = if args.is_empty() {
+        "forgra".to_owned()
+    } else {
+        format!("forgra {}", args.join(" "))
+    };
     let temp = tempdir().unwrap();
     let root = utf8_path_buf(temp.path().to_path_buf(), "temp root").unwrap();
     run_git_status_at(&root, ["init", "--initial-branch=main"]).unwrap();
@@ -1769,7 +1804,7 @@ fn check_unix_tui_shutdown(signal: libc::c_int) {
         })
         .unwrap();
     let mut command = CommandBuilder::new(env!("CARGO_BIN_EXE_forgra"));
-    command.arg("tui");
+    command.args(args);
     command.cwd(root.as_str());
     command.env("TERM", "xterm-256color");
     command.env("COLORTERM", "truecolor");
@@ -1787,21 +1822,29 @@ fn check_unix_tui_shutdown(signal: libc::c_int) {
     let reader_handle = std::thread::spawn(move || {
         let mut buf = [0_u8; 4096];
         let mut pending = Vec::new();
-        let mut skipped_setup = false;
+        let mut escaped_setup = false;
         while let Ok(count) = reader.read(&mut buf) {
             if count == 0 {
                 break;
             }
             let chunk = &buf[..count];
-            let mut bytes = reader_captured.lock().unwrap();
-            bytes.extend_from_slice(chunk);
-            if !skipped_setup && bytes.windows(10).any(|window| window == b"Onboarding") {
-                // The first-run overlay covers the Dashboard at this PTY size.
+            let send_escape = {
+                let mut bytes = reader_captured.lock().unwrap();
+                bytes.extend_from_slice(chunk);
+                if !escaped_setup && post_frame_title(&bytes).is_some() {
+                    // Delay dismissing the first-run overlay until the initial
+                    // frame has emitted its own Forgra title. The overlay covers
+                    // the Dashboard at this PTY size.
+                    escaped_setup = true;
+                    true
+                } else {
+                    false
+                }
+            };
+            if send_escape {
                 writer.write_all(b"\x1b").unwrap();
                 writer.flush().unwrap();
-                skipped_setup = true;
             }
-            drop(bytes);
             pending.extend_from_slice(chunk);
             while let Some(pos) = pending.windows(4).position(|window| window == b"\x1b[6n") {
                 let _ = writer.write_all(b"\x1b[1;1R");
@@ -1818,27 +1861,35 @@ fn check_unix_tui_shutdown(signal: libc::c_int) {
     let owner_path = root.join(".forgra").join("tui-owner.json");
     let startup_deadline = Instant::now() + Duration::from_secs(10);
     loop {
-        let saw_dashboard = {
+        let (saw_post_frame_title, idle_titles, saw_onboarding, saw_dashboard) = {
             let bytes = captured.lock().unwrap();
-            bytes
-                .windows(b"Dashboard".len())
-                .any(|window| window == b"Dashboard")
+            let post_frame_title = post_frame_title(&bytes);
+            (
+                post_frame_title.is_some(),
+                count_bytes(&bytes, IDLE_TITLE),
+                find_bytes(&bytes, ONBOARDING, 0).is_some(),
+                post_frame_title
+                    .and_then(|title| find_bytes(&bytes, b"Dashboard", title))
+                    .is_some(),
+            )
         };
         if owner_path.is_file() && saw_dashboard {
             break;
         }
         if let Some(status) = child.try_wait().unwrap() {
             panic!(
-                "TUI exited early during startup: code={} signal={:?}",
+                "TUI ({launch}) exited early during startup: code={} signal={:?} idle_titles={idle_titles} onboarding={saw_onboarding} post_frame_title={saw_post_frame_title} dashboard={saw_dashboard}",
                 status.exit_code(),
                 status.signal()
             );
         }
-        assert!(
-            Instant::now() < startup_deadline,
-            "TUI did not initialize before timeout; owner_exists={}",
-            owner_path.is_file()
-        );
+        if Instant::now() >= startup_deadline {
+            let _ = child.kill();
+            panic!(
+                "TUI ({launch}) did not initialize before timeout; owner_exists={} idle_titles={idle_titles} onboarding={saw_onboarding} post_frame_title={saw_post_frame_title} dashboard={saw_dashboard}",
+                owner_path.is_file()
+            );
+        }
         std::thread::sleep(Duration::from_millis(25));
     }
 
@@ -1849,24 +1900,24 @@ fn check_unix_tui_shutdown(signal: libc::c_int) {
         if let Some(status) = child.try_wait().unwrap() {
             break status;
         }
-        assert!(
-            Instant::now() < exit_deadline,
-            "TUI did not exit cleanly after signal {signal}"
-        );
+        if Instant::now() >= exit_deadline {
+            let _ = child.kill();
+            panic!("TUI ({launch}) did not exit cleanly after signal {signal}");
+        }
         std::thread::sleep(Duration::from_millis(25));
     };
     drop(pair.master);
-    let _ = reader_handle.join();
+    reader_handle.join().expect("PTY reader panicked");
 
     assert!(
         exit_status.success(),
-        "expected clean exit after signal {signal}, got code={} signal={:?}",
+        "expected clean exit for {launch} after signal {signal}, got code={} signal={:?}",
         exit_status.exit_code(),
         exit_status.signal()
     );
     assert!(
         !owner_path.exists(),
-        "expected .forgra/tui-owner.json to be removed on signal {signal}"
+        "expected .forgra/tui-owner.json to be removed for {launch} on signal {signal}"
     );
 
     let crashes_dir = root.join(".forgra").join("crashes");
@@ -1877,39 +1928,47 @@ fn check_unix_tui_shutdown(signal: libc::c_int) {
             .collect();
         assert!(
             crash_files.is_empty(),
-            "unexpected crash reports written after signal {signal}: {crash_files:?}"
+            "unexpected crash reports written for {launch} after signal {signal}: {crash_files:?}"
         );
     }
 
     let bytes = captured.lock().unwrap();
     assert!(
-        bytes
-            .windows(b"\x1b[?1049l".len())
-            .any(|window| window == b"\x1b[?1049l"),
-        "expected LeaveAlternateScreen restore sequence in PTY output"
+        find_bytes(&bytes, b"\x1b[?1049l", 0).is_some(),
+        "expected LeaveAlternateScreen restore sequence in PTY output for {launch}"
     );
     assert!(
-        bytes
-            .windows(b"\x1b[?1006l".len())
-            .any(|window| window == b"\x1b[?1006l"),
-        "expected mouse capture disable sequence in PTY output"
+        find_bytes(&bytes, b"\x1b[?1006l", 0).is_some(),
+        "expected mouse capture disable sequence in PTY output for {launch}"
     );
     assert!(
-        bytes
-            .windows(b"\x1b[?2004l".len())
-            .any(|window| window == b"\x1b[?2004l"),
-        "expected bracketed paste disable sequence in PTY output"
+        find_bytes(&bytes, b"\x1b[?2004l", 0).is_some(),
+        "expected bracketed paste disable sequence in PTY output for {launch}"
+    );
+    let first_title = find_bytes(&bytes, IDLE_TITLE, 0)
+        .unwrap_or_else(|| panic!("expected setup Forgra title in PTY output for {launch}"));
+    let onboarding = find_bytes(&bytes, ONBOARDING, 0)
+        .unwrap_or_else(|| panic!("expected Onboarding marker in PTY output for {launch}"));
+    let second_title = post_frame_title(&bytes)
+        .unwrap_or_else(|| panic!("expected title after Onboarding for {launch}"));
+    let dashboard = find_bytes(&bytes, b"Dashboard", second_title)
+        .unwrap_or_else(|| panic!("expected Dashboard redraw after post-frame title for {launch}"));
+    assert!(
+        first_title < onboarding,
+        "expected setup Forgra title before Onboarding for {launch}"
     );
     assert!(
-        bytes
-            .windows(b"\x1b]0;Forgra\x07".len())
-            .any(|window| window == b"\x1b]0;Forgra\x07"),
-        "expected initial Forgra terminal title sequence in PTY output"
+        find_bytes(&bytes, EMPTY_TITLE, dashboard).is_some(),
+        "expected terminal title clear after Dashboard redraw for {launch}"
     );
-    assert!(
-        bytes
-            .windows(b"\x1b]0;\x07".len())
-            .any(|window| window == b"\x1b]0;\x07"),
-        "expected empty terminal title clear sequence in PTY output"
+    assert_eq!(
+        count_bytes(&bytes, IDLE_TITLE),
+        2,
+        "expected exactly two idle Forgra titles across startup and redraws for {launch}"
+    );
+    assert_eq!(
+        count_bytes(&bytes, EMPTY_TITLE),
+        1,
+        "expected exactly one empty terminal title clear sequence for {launch}"
     );
 }

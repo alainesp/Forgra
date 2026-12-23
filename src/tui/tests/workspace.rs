@@ -3415,6 +3415,80 @@ fn preview_tab_render_keep_close_and_restore() {
 }
 
 #[test]
+fn redraw_recovery_frame_success_syncs_terminal_title_only_after_repaint() {
+    use super::super::terminal::draw_console_frame;
+    use RecordingBackendCall::*;
+    let (_temp, root) = temp_root();
+    let mut app = test_app(root);
+    app.terminal_focused = true;
+    app.focus_pane = FocusPane::Composer;
+    app.composer.focus = ComposerFocus::Prompt;
+    app.composer.caret_epoch = Instant::now() + Duration::from_secs(60);
+    app.recent_tasks = vec![dashboard_recent_task(
+        &app.base_dir,
+        "redraw",
+        TaskStatus::Completed,
+    )];
+    let mut terminal = Terminal::new(RecordingBackend::new(100, 24)).unwrap();
+    let viewport = || Ok(Rect::new(0, 0, 100, 24));
+    let mut emitter = TerminalTitleEmitter::default();
+    let mut written = Vec::new();
+    let mut draw =
+        |terminal: &mut Terminal<RecordingBackend>, repaint, written: &mut Vec<String>| {
+            draw_console_frame(terminal, &mut app, repaint, viewport)?;
+            emitter.sync(app.terminal_title_counts, |title| {
+                written.push(title.to_owned());
+                Ok(())
+            })
+        };
+
+    terminal.backend_mut().fail_next = Some(Draw);
+    let error = draw(&mut terminal, false, &mut written).unwrap_err();
+    assert!(error.to_string().contains("draw and flush"), "{error:#}");
+    assert!(
+        written.is_empty(),
+        "a failed initial draw must not synchronize the terminal title"
+    );
+    assert!(
+        terminal
+            .backend()
+            .calls()
+            .iter()
+            .all(|call| *call != ShowCursor)
+    );
+
+    // A successful recovery repaint permits the initial title write and still
+    // restores the composer cursor.
+    terminal.backend_mut().clear().unwrap();
+    terminal.backend_mut().clear_calls();
+    draw(&mut terminal, true, &mut written).unwrap();
+    assert_eq!(written, vec!["Forgra"]);
+    emitter
+        .sync(app.terminal_title_counts, |_| panic!("duplicate title"))
+        .unwrap();
+
+    let cursor = app.cursor_target().unwrap();
+    let backend = &terminal.backend().inner;
+    assert!(backend.cursor_visible());
+    assert_eq!(backend.cursor_position(), cursor);
+    let calls = terminal.backend().calls();
+    let repaint_flush = calls
+        .iter()
+        .position(|call| *call == Flush)
+        .expect("recovery repaint flush");
+    let set_cursor = calls
+        .iter()
+        .position(|call| matches!(call, SetCursorPosition(_, _)))
+        .expect("recovery cursor position");
+    let show_cursor = calls
+        .iter()
+        .position(|call| *call == ShowCursor)
+        .expect("recovery cursor visibility");
+    assert!(repaint_flush < set_cursor);
+    assert!(set_cursor < show_cursor);
+}
+
+#[test]
 fn redraw_recovery_restores_frame_and_cursor_after_console_failures() {
     use super::super::terminal::draw_console_frame;
     use RecordingBackendCall::*;

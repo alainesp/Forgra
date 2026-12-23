@@ -46,25 +46,21 @@ pub(super) fn write_terminal_title(writer: &mut impl Write, title: &str) -> Resu
     execute!(writer, SetTitle(title)).context("set terminal title")
 }
 
-#[derive(Debug)]
+#[derive(Debug, Default)]
 pub(super) struct TerminalTitleEmitter {
-    last_attempted: TerminalTitleCounts,
+    last_attempted: Option<TerminalTitleCounts>,
 }
 
 impl TerminalTitleEmitter {
-    pub(super) fn new(last_attempted: TerminalTitleCounts) -> Self {
-        Self { last_attempted }
-    }
-
     pub(super) fn sync(
         &mut self,
         counts: TerminalTitleCounts,
         mut write: impl FnMut(&str) -> Result<()>,
     ) -> Result<()> {
-        if self.last_attempted == counts {
+        if self.last_attempted == Some(counts) {
             return Ok(());
         }
-        self.last_attempted = counts;
+        self.last_attempted = Some(counts);
         let title = format_terminal_title(counts);
         write(&title)
     }
@@ -153,8 +149,8 @@ mod tests {
     }
 
     #[test]
-    fn emitter_skips_duplicates_and_writes_count_transitions() {
-        let mut emitter = TerminalTitleEmitter::new(counts(0, 0));
+    fn fresh_emitter_writes_initial_idle_title_once() {
+        let mut emitter = TerminalTitleEmitter::default();
         let mut written = Vec::new();
         let mut write = |title: &str| -> Result<()> {
             written.push(title.to_owned());
@@ -162,39 +158,84 @@ mod tests {
         };
 
         emitter.sync(counts(0, 0), &mut write).unwrap();
-        emitter.sync(counts(2, 0), &mut write).unwrap();
-        emitter.sync(counts(2, 0), &mut write).unwrap();
-        emitter.sync(counts(2, 3), &mut write).unwrap();
-        emitter.sync(counts(2, 3), &mut write).unwrap();
         emitter.sync(counts(0, 0), &mut write).unwrap();
+
+        assert_eq!(written, vec!["Forgra"]);
+    }
+
+    #[test]
+    fn fresh_emitter_writes_nonzero_title_without_intermediate_idle_title() {
+        let mut emitter = TerminalTitleEmitter::default();
+        let mut written = Vec::new();
+
+        emitter
+            .sync(counts(2, 0), |title| {
+                written.push(title.to_owned());
+                Ok(())
+            })
+            .unwrap();
+
+        assert_eq!(written, vec!["Forgra \u{2014} 2 running"]);
+    }
+
+    #[test]
+    fn emitter_skips_duplicates_and_writes_count_transitions() {
+        let mut emitter = TerminalTitleEmitter::default();
+        let mut written = Vec::new();
+        let mut write = |title: &str| -> Result<()> {
+            written.push(title.to_owned());
+            Ok(())
+        };
+
+        for next_counts in [
+            counts(0, 0),
+            counts(0, 0),
+            counts(2, 0),
+            counts(2, 0),
+            counts(2, 3),
+            counts(2, 3),
+            counts(0, 3),
+            counts(0, 3),
+            counts(0, 0),
+            counts(0, 0),
+        ] {
+            emitter.sync(next_counts, &mut write).unwrap();
+        }
 
         assert_eq!(
             written,
             vec![
+                "Forgra",
                 "Forgra \u{2014} 2 running",
                 "Forgra \u{2014} 2 running, 3 queued",
+                "Forgra \u{2014} 3 queued",
                 "Forgra",
             ]
         );
     }
 
     #[test]
-    fn emitter_caches_failed_write_attempts() {
-        let mut emitter = TerminalTitleEmitter::new(counts(0, 0));
-        let mut attempts = 0;
-
-        let result = emitter.sync(counts(1, 0), |_| {
-            attempts += 1;
-            Err(anyhow!("terminal title unsupported"))
-        });
-        assert!(result.is_err());
-        emitter
-            .sync(counts(1, 0), |_| {
+    fn emitter_caches_failed_attempts_until_counts_change() {
+        let idle = counts(0, 0);
+        let running = counts(1, 0);
+        for (initial, changed) in [(idle, running), (running, idle)] {
+            let mut emitter = TerminalTitleEmitter::default();
+            let mut attempts = 0;
+            let result = emitter.sync(initial, |_| {
                 attempts += 1;
-                Ok(())
-            })
-            .unwrap();
-
-        assert_eq!(attempts, 1);
+                Err(anyhow!("terminal title unsupported"))
+            });
+            assert!(result.is_err());
+            emitter
+                .sync(initial, |_| panic!("must not retry identical counts"))
+                .unwrap();
+            emitter
+                .sync(changed, |_| {
+                    attempts += 1;
+                    Ok(())
+                })
+                .unwrap();
+            assert_eq!(attempts, 2);
+        }
     }
 }

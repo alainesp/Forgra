@@ -1102,7 +1102,7 @@ fn interactive_proposal_dialog_and_dispatch() {
                 assert_eq!(app.composer.active_target_config().effort, explicit);
                 assert_eq!(
                     launch.harness_options.effort.as_deref(),
-                    Some(explicit.as_deref().unwrap_or("medium"))
+                    Some(explicit.as_deref().unwrap_or("low"))
                 );
             } else {
                 assert_eq!(launch.harness_options.effort, displayed.effort);
@@ -1652,11 +1652,11 @@ async fn interactive_proposal_provider_round_trip() {
                 assert_eq!(implementation["input"][0]["text"], expected);
                 assert_eq!(implementation["sandboxPolicy"]["type"], "workspaceWrite");
                 assert_eq!(implementation["collaborationMode"]["mode"], "default");
-                assert_eq!(turns[1]["params"]["effort"], "xhigh");
-                assert_eq!(implementation["effort"], "medium");
+                assert_eq!(turns[1]["params"]["effort"], "high");
+                assert_eq!(implementation["effort"], "low");
                 assert_eq!(
                     implementation["collaborationMode"]["settings"]["reasoning_effort"],
-                    "medium"
+                    "low"
                 );
                 for field in ["model", "serviceTier"] {
                     assert_eq!(implementation[field], turns[1]["params"][field]);

@@ -3717,8 +3717,8 @@ async fn check_git_step_pause(mixed: bool) {
     let git = metadata.step("git").unwrap();
     let requests = fake.requests();
     for (role, model, effort) in [
-        (HarnessRole::ConflictResolution, "gpt-6.3-astra", "xhigh"),
-        (HarnessRole::Git, "gpt-6.2-sol", "high"),
+        (HarnessRole::ConflictResolution, "gpt-6.3-astra", "high"),
+        (HarnessRole::Git, "gpt-6.3-astra", "low"),
     ] {
         let request = requests
             .iter()

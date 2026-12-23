@@ -386,7 +386,9 @@ impl Session {
             return Ok((requested.map(|_| id.clone()), effort));
         }
         if let Some(effort) = effort {
-            bail!("ACP model '{name}' does not offer effort '{effort}'");
+            bail!(
+                "ACP model '{name}' does not offer effort '{effort}'. Change the model or effort in the composer or Settings."
+            );
         }
         let id = matching
             .into_iter()
@@ -1389,15 +1391,20 @@ impl<W: tokio::io::AsyncWrite + Unpin, R: tokio::io::AsyncRead + Unpin> Connecti
                         .as_str()
                         .filter(|model| !model.trim().is_empty())
                         .context(
-                            "OpenCode session has no selected model; select one before submission",
+                            "OpenCode session has no selected model; select one in the composer or Settings before submission",
                         )?
                         .to_owned()
+                };
+                let deepseek = if model.contains("deepseek-v4.1-flash") {
+                    " DeepSeek Flash requires Global in the OpenCode workspace privacy region settings."
+                } else {
+                    ""
                 };
                 ensure!(
                     offered
                         .iter()
                         .any(|choice| choice["value"].as_str() == Some(model.as_str())),
-                    "OpenCode model '{model}' is unavailable. Offered models: {}",
+                    "OpenCode model '{model}' is unavailable. Offered models: {}. Change the model in the composer or Settings.{deepseek}",
                     offered_choices(option)
                 );
                 (option, json!(model), format!("model '{model}'"))
@@ -1410,12 +1417,14 @@ impl<W: tokio::io::AsyncWrite + Unpin, R: tokio::io::AsyncRead + Unpin> Connecti
                 }
                 let model = session.current_value("model").unwrap_or_default();
                 let option = session.config_option(category).with_context(|| {
-                    format!("OpenCode model '{model}' does not offer effort '{effort}'")
+                    format!(
+                        "OpenCode model '{model}' does not offer effort '{effort}'. Change the effort in the composer or Settings."
+                    )
                 })?;
                 let choice = select_options(option).into_iter()
                     .find(|choice| choice_matches(choice, |value| value.eq_ignore_ascii_case(effort)))
                     .with_context(|| format!(
-                        "OpenCode model '{model}' does not offer effort '{effort}'. Offered variants: {}",
+                        "OpenCode model '{model}' does not offer effort '{effort}'. Offered variants: {}. Change the effort in the composer or Settings.",
                         offered_choices(option)
                     ))?;
                 (
@@ -1444,7 +1453,7 @@ impl<W: tokio::io::AsyncWrite + Unpin, R: tokio::io::AsyncRead + Unpin> Connecti
             })?;
             ensure!(
                 after["currentValue"] == chosen,
-                "OpenCode did not confirm {selection} before submission"
+                "OpenCode did not confirm {selection} before submission. Change the model or effort in the composer or Settings."
             );
         }
         Ok(changed)
@@ -1619,7 +1628,7 @@ impl<W: tokio::io::AsyncWrite + Unpin, R: tokio::io::AsyncRead + Unpin> Connecti
                 let Some(value) = explicit.or(preference) else {
                     continue;
                 };
-                let updated = if let Some(option) = session.config_option(category) {
+                let selection = if let Some(option) = session.config_option(category) {
                     let choices = select_options(option);
                     let chosen = choices
                         .iter()
@@ -1635,7 +1644,7 @@ impl<W: tokio::io::AsyncWrite + Unpin, R: tokio::io::AsyncRead + Unpin> Connecti
                             continue;
                         }
                         bail!(
-                            "ACP {category} selection '{value}' is unavailable. Offered choices: {}",
+                            "ACP {category} selection '{value}' is unavailable. Offered choices: {}. Change the model or effort in the composer or Settings.",
                             option["options"]
                         );
                     };
@@ -1651,15 +1660,43 @@ impl<W: tokio::io::AsyncWrite + Unpin, R: tokio::io::AsyncRead + Unpin> Connecti
                     if chosen["value"] == option["currentValue"] {
                         continue;
                     }
-                    let selection = json!({"sessionId": session.session_id, "configId": option["id"], "value": chosen["value"]});
-                    self.call("session/set_config_option", selection).await?
+                    json!({"sessionId": session.session_id, "configId": option["id"], "value": chosen["value"]})
                 } else if explicit.is_some() {
-                    bail!("ACP session does not offer {category} '{value}'");
+                    bail!(
+                        "ACP session does not offer {category} '{value}'. Change the model or effort in the composer or Settings."
+                    );
                 } else {
                     continue;
                 };
+                let requested = selection["value"].clone();
+                let updated = self.call("session/set_config_option", selection).await?;
+                // Empty acknowledgements are supported. A returned configuration
+                // or session notification must agree with the requested choice.
+                let reported = updated["configOptions"].is_array()
+                    || self
+                        .setup
+                        .get(&session.session_id)
+                        .is_some_and(|updates| updates.config.is_some());
                 config_changed |=
                     self.apply_config_update(&mut session, &updated, &mut mode_updates);
+                if reported && explicit.is_some() {
+                    ensure!(
+                        session
+                            .config_option(category)
+                            .is_some_and(|option| option["currentValue"] == requested),
+                        "Antigravity did not confirm {category} '{value}' for model '{}' and effort '{}'. Change the model or effort in the composer or Settings.",
+                        turn.options
+                            .model
+                            .as_deref()
+                            .or(model.as_deref())
+                            .unwrap_or("Automatic"),
+                        turn.options
+                            .effort
+                            .as_deref()
+                            .or(effort.as_deref())
+                            .unwrap_or("Default"),
+                    );
+                }
             }
         }
         // ACP may advertise commands immediately after the resume response.

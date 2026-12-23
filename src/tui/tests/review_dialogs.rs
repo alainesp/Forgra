@@ -3478,7 +3478,7 @@ fn review_once_then_fix_in_same_chat() {
         if harness == InteractiveHarness::Codex {
             assert_eq!(app.composer.active_target_config().effort, None);
             let launches = app.captured_chat_launches.as_ref().unwrap();
-            for (launch, effort) in [(&launches[0], "high"), (fix, "medium")] {
+            for (launch, effort) in [(&launches[0], "medium"), (fix, "low")] {
                 let thread = codex_session_thread_start_params(&root, launch);
                 let turn = codex_session_turn_start_params(&root, launch, "thread_fake").unwrap();
                 assert_eq!(thread["config"]["model_reasoning_effort"], effort);

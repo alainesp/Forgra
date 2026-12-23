@@ -55,7 +55,9 @@ impl TuiApp {
                 if w.model_preset == preset {
                     return Ok(());
                 }
-                KeyCode::Right
+                w.model_preset = preset;
+                self.reset_onboarding_detection();
+                return Ok(());
             }
             Action::Automation(choice) => {
                 w.setup_focus = Focus::Automation;
@@ -602,38 +604,49 @@ impl Body {
         }
     }
 
-    fn models(&mut self, w: &OnboardingWizard) {
+    fn models(&mut self, w: &OnboardingWizard, catalog: &crate::harness_catalog::HarnessCatalog) {
         let p = self.p;
         self.wrap(
             0,
             "Choose how to balance model quality, speed and quota usage.",
             p.text_style(),
         );
-        for (preset, label) in [
-            (ModelPreset::Quality, "Quality"),
-            (ModelPreset::Balance, "Balance"),
-        ] {
+        for preset in ModelPreset::ALL {
+            let label = preset.label();
             let selected = preset == w.model_preset;
             let focused = selected && w.setup_focus == Focus::Preset;
-            if focused {
-                self.focus = self.rows.len()..self.rows.len() + 1;
-            }
+            let start = self.rows.len();
             let mut row = self.row(focused);
             row.control(
                 &format!("{} {label}", self.marker(selected)),
-                p.text_style(),
+                if selected {
+                    primary_dialog_button_style(p)
+                } else {
+                    p.text_style()
+                },
                 Some(Action::Preset(preset)),
             );
             self.rows.push(row);
+            self.wrap(
+                if self.ascii { 6 } else { 4 },
+                preset.description(),
+                p.muted_style(),
+            );
+            if focused {
+                self.focus = start..self.rows.len();
+            }
         }
-        self.wrap(2, match w.model_preset {
-            ModelPreset::Quality => "Prioritize correctness with more reasoning for difficult work. Uses more quota.",
-            ModelPreset::Balance => "Save time and quota. Keep top models for planning, conflicts and xHigh work.",
-        }, p.muted_style());
         if let Some(primary) = w.primary_harness {
             self.role_profiles(w.model_preset, primary);
             self.difficulty_profiles(w.model_preset, primary);
             self.model_warning();
+            for warning in
+                onboarding_catalog_warnings(catalog, primary, w.model_preset, w.uses_opencode())
+            {
+                self.warning(&warning);
+            }
+        } else if w.uses_opencode() {
+            self.warning(DEEPSEEK_REGION_WARNING);
         }
     }
 
@@ -1267,6 +1280,90 @@ fn command_parts(mut text: &str, width: usize) -> impl Iterator<Item = &str> {
     })
 }
 
+const DEEPSEEK_REGION_WARNING: &str = "OpenCode Go DeepSeek Flash requires Global in the OpenCode workspace privacy region settings. Forgra leaves workspace privacy settings unchanged.";
+
+fn onboarding_catalog_warnings(
+    catalog: &crate::harness_catalog::HarnessCatalog,
+    primary: HarnessKind,
+    preset: ModelPreset,
+    opencode_enabled: bool,
+) -> Vec<String> {
+    use std::collections::BTreeSet;
+    let mut warnings = BTreeSet::new();
+    let harness = primary.real_kind();
+    let raw = catalog.harnesses.get(&harness);
+    let static_catalog = crate::harness_catalog::HarnessCatalog::with_static_fallbacks();
+    let static_entry = static_catalog.harnesses.get(&harness);
+    let usable = raw.is_some_and(|entry| {
+        if entry.models.is_empty() {
+            return false;
+        }
+        // Static fallback entries are never proof of provider access.
+        let Some(static_entry) = static_entry else {
+            return true;
+        };
+        !(entry.models == static_entry.models
+            && entry.antigravity_model_labels == static_entry.antigravity_model_labels)
+    });
+    if usable {
+        let entry = raw.expect("usable catalog has an entry");
+        let mut seen = BTreeSet::new();
+        for info in crate::harness_config::onboarding_roles() {
+            let (model, effort) =
+                crate::harness_config::onboarding_selection(primary, preset, info.role);
+            if !seen.insert((model, effort)) {
+                continue;
+            }
+            let found = entry.models.iter().find(|candidate| {
+                candidate.value == model
+                    || (harness == HarnessKind::Antigravity
+                        && crate::harness_catalog::antigravity::model_family(&candidate.value)
+                            == crate::harness_catalog::antigravity::model_family(model))
+            });
+            let Some(found) = found else {
+                warnings.insert(format!(
+                    "Preset model '{model}' is not advertised in the cached {} catalog; verify provider access.",
+                    primary.display_name()
+                ));
+                continue;
+            };
+            let requested_supported = found
+                .efforts
+                .iter()
+                .any(|known| known.eq_ignore_ascii_case(effort));
+            if !found.efforts.is_empty() && !requested_supported {
+                warnings.insert(format!(
+                    "Preset effort '{effort}' is not offered for model '{}' in the cached {} catalog (offered: {}).",
+                    found.value,
+                    primary.display_name(),
+                    found.efforts.join(", ")
+                ));
+            } else if found.efforts.is_empty() {
+                let probed = harness == HarnessKind::OpenCode
+                    && entry
+                        .discovered_effort_models
+                        .iter()
+                        .any(|probed| probed == &found.value || probed == model);
+                if probed && harness == HarnessKind::OpenCode {
+                    warnings.insert(format!(
+                        "Model '{}' was confirmed with no effort variants (Default only); preset effort '{effort}' is unavailable. Change it in Settings before launch.",
+                        found.value
+                    ));
+                } else {
+                    warnings.insert(format!(
+                        "Model '{}' has not been probed for effort variants yet; preset effort '{effort}' is unverified.",
+                        found.value
+                    ));
+                }
+            }
+        }
+    }
+    if opencode_enabled || harness == HarnessKind::OpenCode {
+        warnings.insert(DEEPSEEK_REGION_WARNING.to_owned());
+    }
+    warnings.into_iter().collect()
+}
+
 pub(super) fn failure_detail(result: &TestCommandResult) -> Option<String> {
     first_output_line(&result.stderr)
         .or_else(|| first_output_line(&result.stdout))
@@ -1331,14 +1428,14 @@ fn footer(w: &OnboardingWizard, width: usize, p: ThemePalette, owner: bool) -> V
                     match w.setup_focus {
                         Focus::Harnesses => "Arrows  Space Toggle  P Primary",
                         Focus::Automation => "Arrows Change",
-                        Focus::Preset => "Arrows Change  Space Quality",
+                        Focus::Preset => "Arrows Change  Space Balance",
                         _ => "Tab Focus  Arrows Change  Space Reset",
                     }
                 } else {
                     match w.setup_focus {
                         Focus::Harnesses => "Tab Focus  Arrows Move  Space Toggle  P Primary",
                         Focus::Automation => "Arrows Change  N Next",
-                        Focus::Preset => "Arrows Change  Space Quality  N Next",
+                        Focus::Preset => "Arrows Change  Space Balance  N Next",
                         _ => "Tab Focus  Arrows Change  Space Reset",
                     }
                 },
@@ -1526,7 +1623,7 @@ impl TuiApp {
             match step {
                 OnboardingStep::Harnesses => body.harnesses(w, self),
                 OnboardingStep::Automation => body.automation(w),
-                OnboardingStep::Models => body.models(w),
+                OnboardingStep::Models => body.models(w, &self.model_catalog),
                 OnboardingStep::Tasks => body.tasks(w),
                 OnboardingStep::Tests => body.tests(w, self, &commands),
             }

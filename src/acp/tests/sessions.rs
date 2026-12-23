@@ -272,13 +272,17 @@ async fn manual_acp_reselects_default_after_setup_mode_changes() {
                 .send(json!({"id":init["id"],"result":{"protocolVersion":1}}))
                 .await
                 .unwrap();
-            let config = json!([
+            let mut config = json!([
                 {"id":"model","currentValue":"first","options":[{"value":"second"}]},
                 {"id":"thought_level","currentValue":"low","options":[{"value":"high"}]},
                 {"id":"mode","currentValue":"default","options":[{"value":"default"},{"value":"auto"}]}
             ]);
             for step in ["opening", "model", "thought_level"] {
                 let request = server.read().await.unwrap();
+                if step != "opening" {
+                    let index = usize::from(step == "thought_level");
+                    config[index]["currentValue"] = request["params"]["value"].clone();
+                }
                 let mut reply = json!({"sessionId":"s","configOptions":config});
                 if legacy_reply {
                     reply["modes"] =

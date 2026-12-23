@@ -1225,8 +1225,10 @@ fn opencode_settings_remember_roles_and_reset_shared_blank_profile() {
     assert_eq!(git.model.as_deref(), Some(DEFAULT_OPENCODE_MODEL));
     assert_eq!(git.effort.as_deref(), Some("high"));
     assert_eq!(
-        app.effective_role_profile(HarnessRole::WorkflowPlan).model,
-        None
+        app.effective_role_profile(HarnessRole::WorkflowPlan)
+            .model
+            .as_deref(),
+        Some(DEFAULT_OPENCODE_MODEL)
     );
     model(&mut app, "custom/model");
     select(&mut app, HarnessKind::Codex);
@@ -1243,7 +1245,7 @@ fn opencode_settings_remember_roles_and_reset_shared_blank_profile() {
         app.effective_role_profile(HarnessRole::Git)
             .effort
             .as_deref(),
-        Some("low")
+        Some("high")
     );
 }
 
@@ -2879,9 +2881,9 @@ fn settings_antigravity_switch_previews_neon_high_and_leaves_overrides_unset() {
     let text = render_to_text(&mut app, 160, 32);
     let row = text
         .lines()
-        .find(|line| line.contains("Antigravity") && line.contains("Neon"))
+        .find(|line| line.contains("Antigravity") && line.contains("Helium"))
         .unwrap();
-    assert!(row.contains("High"), "{row}");
+    assert!(row.contains("Medium"), "{row}");
     assert_eq!(
         app.settings_model_entries(HarnessRole::Git)
             .iter()
@@ -3036,15 +3038,15 @@ fn settings_clicking_different_cell_switches_open_popover() {
         app.settings.popover,
         Some(SettingsPopover::Model {
             ref value,
-            selected_entry: Some(0),
-        }) if value == "gpt-6.2-sol"
+            selected_entry: Some(1),
+        }) if value == "gpt-6.3-astra"
     ));
     assert_eq!(
         app.settings_model_entries(HarnessRole::Git)
             .iter()
             .map(|entry| entry.value.as_str())
             .collect::<Vec<_>>(),
-        ["gpt-6.2-sol", "gpt-6.3-astra"]
+        ["gpt-6.2-sol", "gpt-6.3-astra", "gpt-6-luna"]
     );
     let popup = render_to_text(&mut app, 160, 32);
     assert!(popup.contains("Astra 6.3"));
@@ -3113,7 +3115,7 @@ fn settings_git_model_and_effort_edits_preserve_the_other_default() {
     assert!(saved.model.is_none());
     assert_eq!(saved.effort.as_deref(), Some("medium"));
     let profile = app.effective_role_profile(HarnessRole::Git);
-    assert_eq!(profile.model.as_deref(), Some("gpt-6.2-sol"));
+    assert_eq!(profile.model.as_deref(), Some("gpt-6.3-astra"));
     assert_eq!(profile.effort.as_deref(), Some("medium"));
 }
 
@@ -4130,7 +4132,7 @@ fn difficulty_settings_width_boundaries_align_tiers_and_scores() {
         title_line.contains("Settings · General · git · Model:"),
         "{title_line}"
     );
-    assert!(title_line.contains("Sol"), "{title_line}");
+    assert!(title_line.contains("Astra 6.3"), "{title_line}");
 }
 
 #[test]
@@ -4440,8 +4442,8 @@ fn workflow_composer_codex_switch_keeps_effort_inherited_and_caches_target_setti
     assert_eq!(saved.effort, None);
     let switched = app.effective_workflow_step_profile(&workflow_id, git_step);
     assert_eq!(switched.harness, HarnessKind::Codex);
-    assert_eq!(switched.model.as_deref(), Some("gpt-6.2-sol"));
-    assert_eq!(switched.effort.as_deref(), Some("high"));
+    assert_eq!(switched.model.as_deref(), Some("gpt-6.3-astra"));
+    assert_eq!(switched.effort.as_deref(), Some("low"));
 
     // Now pick a model supporting only "medium": because effort remained inherited, it falls back to "medium".
     app.composer.popover = Some(ComposerPopover::WorkflowModel {
@@ -4501,11 +4503,11 @@ fn settings_shared_codex_profile_keeps_git_defaults_when_editing_review_approval
     assert!(saved["harness_profiles"]["shared"].get("effort").is_none());
 
     let git_effective = app.effective_role_profile(HarnessRole::Git);
-    assert_eq!(git_effective.model.as_deref(), Some("gpt-6.2-sol"));
-    assert_eq!(git_effective.effort.as_deref(), Some("high"));
+    assert_eq!(git_effective.model.as_deref(), Some("gpt-6.3-astra"));
+    assert_eq!(git_effective.effort.as_deref(), Some("low"));
     let review_effective = app.effective_role_profile(HarnessRole::ReviewHigh);
     assert_eq!(review_effective.model.as_deref(), Some("gpt-6.3-astra"));
-    assert_eq!(review_effective.effort.as_deref(), Some("high"));
+    assert_eq!(review_effective.effort.as_deref(), Some("medium"));
 }
 
 #[test]

@@ -727,7 +727,7 @@ fn project_task_actions(
                     && !review.artifact.blockers.is_empty()
                     && let Ok(root) = crate::task_runner::review_effort::config_root(&task.metadata)
                 {
-                    let (config, _) = crate::harness_config::load_forgra_config(&root);
+                    let (config, _) = crate::runtime_config::load_forgra_config(&root);
                     let (catalog, _) = crate::harness_catalog::load_tui_model_catalog(&root);
                     if let Some(context) = crate::task_runner::review_effort::preview(
                         &task.metadata,

@@ -844,7 +844,7 @@ async fn opencode_native_chat_proposal_steering_compaction_usage_and_restore() {
         Some(crate::acp::OpenCodeContext {
             used: 100,
             capacity: Some(1000),
-            model_id: "opencode/deepseek-v4.1-flash-free".into(),
+            model_id: "opencode-go/deepseek-v4.1-flash".into(),
         })
     );
 
@@ -1249,6 +1249,9 @@ async fn opencode_chat_confirmation_tracks_target_and_preserves_draft() -> anyho
     assert!(app.error_message.take().unwrap().contains("changed"));
     assert!(!launch_trust_for_repo(&target).full_access);
     write_forgra_config(&target, "{}");
+    // Explicit Full Access still asks for trust guidance when the target
+    // repository defines no eligible profile.
+    app.composer.chat_approval = Some(ApprovalPolicy::FullAccess);
     app.handle_key(enter, &tx, &logs)?;
     let text = render_to_text(&mut app, 160, 40);
     assert!(

@@ -372,8 +372,15 @@ impl Editor {
                             .defaults
                             .iter()
                             .find(|s| s.step == row.step && s.harness == row.harness)
-                            .and_then(|s| s.role)
-                            .map(crate::harness_config::codex_default_effort_for_role)
+                            .and_then(|s| s.effort.as_deref())
+                            .or_else(|| {
+                                choices
+                                    .defaults
+                                    .iter()
+                                    .find(|s| s.step == row.step)
+                                    .and_then(|s| s.role)
+                                    .map(crate::harness_config::codex_default_effort_for_role)
+                            })
                             .unwrap_or(crate::harness_catalog::DEFAULT_REASONING_EFFORT);
                         let default = choices
                             .catalog

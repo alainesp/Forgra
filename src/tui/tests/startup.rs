@@ -21,7 +21,7 @@ fn startup_opens_welcome_with_focused_composer() {
     assert!(text.contains("Dashboard"));
     assert!(!text.contains("Architecture"));
     assert!(text.contains("Ask Forgra to work on this repository"));
-    assert!(text.contains("Workflow: plan_implement_…"));
+    assert!(text.contains("Workflow: plan_implement_review"), "{text}");
     assert!(text.contains("[4 profiles]"));
     assert!(!text.contains("[Workflow]"));
     assert!(!text.contains("[plan_implement_review]"));
@@ -1335,8 +1335,11 @@ fn review_during_startup_recovers_both_inputs_independently() {
         assert_eq!(launch.image_attachments.len(), 1);
         assert_eq!(launch.display_prompt.as_deref(), Some(input.as_str()));
         if harness == InteractiveHarness::Antigravity {
-            assert_eq!(launch.harness_options.model, None);
-            assert_eq!(launch.harness_options.effort, None);
+            assert_eq!(
+                launch.harness_options.model.as_deref(),
+                Some("Gemini Hydrogen")
+            );
+            assert_eq!(launch.harness_options.effort.as_deref(), Some("High"));
         }
         for id in [old_id, review_id] {
             app.handle_codex_session_event(

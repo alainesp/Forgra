@@ -75,8 +75,7 @@ mod deps {
     };
     pub(super) use crate::harness_config::{
         HARNESS_ROLE_INFOS, HarnessProfile, HarnessRoleInfo, ProjectEnvironmentConfig,
-        ProjectEnvironmentSetup, default_effort_for_harness_role, default_profile_for_role,
-        effective_profile_for_role, load_forgra_config, load_validated_forgra_config,
+        ProjectEnvironmentSetup, default_profile_for_role, effective_profile_for_role,
         normalized_optional_value, profile_for_role_or_default, profile_name_for_role_or_default,
         update_role_profile_with_split,
     };
@@ -100,6 +99,7 @@ mod deps {
         reconcile_pending_task_deliveries,
     };
     pub(super) use crate::registry::WorkflowSummary;
+    pub(super) use crate::runtime_config::{load_forgra_config, load_validated_forgra_config};
     pub(super) use crate::skills::SkillRegistry;
     pub(super) use crate::task_dependencies::evaluate_task_dependencies;
     pub(super) use crate::task_runner::{

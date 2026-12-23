@@ -1,6 +1,7 @@
 use super::*;
 
-use crate::harness_config::{load_validated_forgra_config, profile_name_for_role_or_default};
+use crate::harness_config::profile_name_for_role_or_default;
+use crate::runtime_config::load_validated_forgra_config;
 use crate::trust_store::{lock_trust, read_trust_json, sha256_hex, trust_path};
 
 const ROLE: HarnessRole = HarnessRole::ReviewHigh;

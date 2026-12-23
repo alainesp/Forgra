@@ -653,15 +653,15 @@ async fn difficulty_routes_both_invocations_and_keeps_structural_roles() {
             "gpt-6.3-astra",
             "high",
         ),
-        ("high", ImplementHigh, ReviewHigh, "gpt-6.3-astra", "high"),
+        ("high", ImplementHigh, ReviewHigh, "gpt-6.3-astra", "medium"),
         (
             "medium",
             ImplementMedium,
             ReviewMedium,
             "gpt-6.3-astra",
-            "medium",
+            "low",
         ),
-        ("low", ImplementLow, ReviewLow, "gpt-6.2-sol", "high"),
+        ("low", ImplementLow, ReviewLow, "gpt-6.3-astra", "low"),
     ] {
         let (_temp, target) = temp_git_repo();
         crate::harness_config::update_replan_minimum(
@@ -2353,7 +2353,7 @@ async fn ask_workflow_uses_ask_default_without_plan_profile_fallback() {
         requests[0].options.model.as_deref(),
         Some(crate::harness_catalog::CODEX_FALLBACK_MODEL)
     );
-    assert_eq!(requests[0].options.effort.as_deref(), Some("xhigh"));
+    assert_eq!(requests[0].options.effort.as_deref(), Some("low"));
     assert_eq!(
         requests[0].options.approval_policy,
         Some(ApprovalPolicy::AskUser)
@@ -2368,7 +2368,7 @@ async fn ask_workflow_uses_ask_default_without_plan_profile_fallback() {
         audit[0].requested_model.as_deref(),
         Some(crate::harness_catalog::CODEX_FALLBACK_MODEL)
     );
-    assert_eq!(audit[0].requested_effort.as_deref(), Some("xhigh"));
+    assert_eq!(audit[0].requested_effort.as_deref(), Some("low"));
     assert_eq!(audit[0].requested_approval.as_deref(), Some("ask_user"));
     assert_eq!(audit[0].status, HarnessInvocationStatus::Completed);
 }

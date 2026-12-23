@@ -202,6 +202,11 @@ async fn task_delivery_rehearses_tests_and_commit_message_in_pool_before_target_
     let (_store, metadata) = completed_task_delivery_fixture(&root, "rehearsed happy\n");
     let command = assert_target_clean_and_print_cwd_command(&root, "target-clean-check");
     write_queue_tests_config(&root, vec![command]);
+    fs::write(
+        root.join(".forgra/tui.json"),
+        r#"{"onboarding":{"model_preset":"cheap"}}"#,
+    )
+    .unwrap();
     enqueue_task_commit(&root, metadata.id, crate::artifacts::FINAL_PATCH_SELECTOR).unwrap();
 
     let fake = Arc::new(FakeHarnessAdapter::with_actions([(
@@ -263,6 +268,8 @@ async fn task_delivery_rehearses_tests_and_commit_message_in_pool_before_target_
     let requests = fake.requests();
     assert_eq!(requests.len(), 1);
     assert_eq!(requests[0].step_id, "queue_commit_message");
+    assert_eq!(requests[0].options.model.as_deref(), Some("gpt-6-luna"));
+    assert_eq!(requests[0].options.effort.as_deref(), Some("high"));
     assert!(requests[0].prompt.contains("subject must agree"));
     assert!(requests[0].prompt.contains("README.md"));
     assert_eq!(&requests[0].cwd, rehearsal_worktree);

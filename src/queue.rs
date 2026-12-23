@@ -44,12 +44,12 @@ use crate::harness_adapters::{
 };
 use crate::harness_catalog::{HarnessCatalog, load_tui_model_catalog};
 use crate::harness_config::{
-    ForgraConfig, HarnessProfile, effective_profile_for_role, effective_profile_from_base,
-    load_validated_forgra_config,
+    ForgraConfig, HarnessProfile, effective_profile_for_role, load_validated_forgra_config,
 };
 use crate::log_redaction::{redact_command_args, redact_secrets};
 use crate::project_environment::{ProjectCommandEnvironment, resolve_project_environment};
 use crate::prompt_catalog::{PromptCatalog, PromptSnapshot, PromptValues};
+use crate::runtime_config::load_repo_launch_config;
 use crate::task_delivery::{
     DeliveryChannel, TaskDeliveryState, classify_task_delivery_for_metadata,
     delivery_queue_item_matches, final_patch_path_is_real, task_delivery_status_ready,
@@ -4233,9 +4233,7 @@ impl QueueExecutor {
         let staged = self.require_selected_staged_paths(item, &repo, &allowlist, true)?;
         let source = format!("selected paths: {}", paths.join(", "));
         let message = self
-            .prepare_commit_message(
-                item, &repo, &staged, &source, None, &config, &repo.root, &repo.root,
-            )
+            .prepare_commit_message(item, &repo, &staged, &source, None, &repo.root, &repo.root)
             .await?;
         self.require_selected_staged_paths(item, &repo, &allowlist, true)?;
         self.commit_prepared_message(item, &repo, &message)
@@ -5352,7 +5350,6 @@ impl QueueExecutor {
                 &files,
                 source,
                 preferred_message,
-                config,
                 &repo.root,
                 &rehearsal_process_cwd,
             )
@@ -5581,9 +5578,8 @@ impl QueueExecutor {
         process_cwd: &Utf8Path,
         context: &QueueConflictResolutionContext,
     ) -> Result<()> {
-        crate::runtime_config::check_repo_launch_harness_settings(&repo.root, self.store.base())?;
+        let config = load_repo_launch_config(&repo.root, self.store.base())?;
         let (model_catalog, _model_catalog_warning) = load_tui_model_catalog(&repo.root);
-        let config = load_validated_forgra_config(&repo.root)?;
         let (config, _) = crate::opencode_trust::gate_repo_opencode_config(&repo.root, config)?;
         let project_environment =
             self.project_environment_for_config(process_cwd, &config, item.id)?;
@@ -5846,7 +5842,6 @@ impl QueueExecutor {
                 files,
                 source,
                 preferred_message,
-                &config,
                 &repo.root,
                 &repo.root,
             )
@@ -5862,7 +5857,6 @@ impl QueueExecutor {
         files: &[String],
         source: &str,
         preferred_message: Option<QueueCommitMessage>,
-        config: &ForgraConfig,
         config_root: &Utf8Path,
         process_cwd: &Utf8Path,
     ) -> Result<QueueCommitMessage> {
@@ -5883,7 +5877,6 @@ impl QueueExecutor {
                         repo,
                         files,
                         source,
-                        config,
                         config_root,
                         process_cwd,
                     )
@@ -5891,16 +5884,8 @@ impl QueueExecutor {
                 }
             },
             None => {
-                self.generate_commit_message(
-                    item,
-                    repo,
-                    files,
-                    source,
-                    config,
-                    config_root,
-                    process_cwd,
-                )
-                .await?
+                self.generate_commit_message(item, repo, files, source, config_root, process_cwd)
+                    .await?
             }
         };
         item.generated_commit_message = Some(message.clone());
@@ -6153,23 +6138,21 @@ impl QueueExecutor {
         Ok(resolution.environment)
     }
 
-    #[allow(clippy::too_many_arguments)]
     async fn generate_commit_message(
         &self,
         item: &mut QueueItem,
         repo: &GitRepo,
         files: &[String],
         source: &str,
-        config: &ForgraConfig,
         config_root: &Utf8Path,
         process_cwd: &Utf8Path,
     ) -> Result<QueueCommitMessage> {
-        crate::runtime_config::check_repo_launch_harness_settings(config_root, self.store.base())?;
+        let config = load_repo_launch_config(config_root, self.store.base())?;
         self.set_phase(item, QueuePhase::GeneratingCommitMessage)?;
         let (model_catalog, _model_catalog_warning) = load_tui_model_catalog(config_root);
-        let profile = self.profile_for_role_or_default(config, &model_catalog, HarnessRole::Git);
+        let profile = self.profile_for_role_or_default(&config, &model_catalog, HarnessRole::Git);
         let project_environment =
-            self.project_environment_for_config(process_cwd, config, item.id)?;
+            self.project_environment_for_config(process_cwd, &config, item.id)?;
         let diff = staged_diff(repo, files)?;
         let bounded_diff =
             truncate_for_prompt(&crate::log_redaction::redact_secrets(&diff), DIFF_LIMIT);
@@ -6253,7 +6236,14 @@ impl QueueExecutor {
         self.role_overrides
             .get(&role)
             .cloned()
-            .map(|profile| effective_profile_from_base(catalog, Some(role), profile))
+            .map(|profile| {
+                crate::harness_config::effective_profile_from_base_with_preset(
+                    catalog,
+                    Some(role),
+                    profile,
+                    config.model_preset,
+                )
+            })
             .unwrap_or_else(|| effective_profile_for_role(config, catalog, role))
     }
 

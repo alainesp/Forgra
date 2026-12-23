@@ -548,7 +548,7 @@ fn prepare(
         None,
         &crate::prompt_catalog::PromptValues::new().with("question_context", context.to_string()),
     )?;
-    let config = crate::harness_config::load_validated_forgra_config(&config_root)?;
+    let config = crate::runtime_config::load_validated_forgra_config(&config_root)?;
     let (catalog, _) = crate::harness_catalog::load_tui_model_catalog(&config_root);
     let profile = effective_profile_for_role(&config, &catalog, HarnessRole::Explain);
     let harness = profile.harness;

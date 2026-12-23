@@ -342,7 +342,7 @@ fn model_picker_wheel_from_no_selection_starts_at_endpoints() {
     assert!(matches!(
         app.composer.popover,
         Some(ComposerPopover::Model {
-            selected_preset: Some(14),
+            selected_preset: Some(15),
             ..
         })
     ));

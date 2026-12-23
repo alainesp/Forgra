@@ -1215,7 +1215,10 @@ fn composer_slash_enter_records_fully_typed_selector_command() {
     .unwrap();
     let launches = app.captured_chat_launches.unwrap();
     assert_eq!(launches[0].preset, InteractivePreset::Review);
-    assert_eq!(launches[0].harness_options.effort.as_deref(), Some("high"));
+    assert_eq!(
+        launches[0].harness_options.effort.as_deref(),
+        Some("medium")
+    );
 }
 
 #[test]

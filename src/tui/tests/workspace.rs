@@ -960,7 +960,8 @@ fn doctor_pane_renders_delete_button_per_recent_crash() {
 #[tokio::test]
 async fn onboarding_failed_apply_restores_review_before_skip() {
     use crate::workflows::types::ReviewMinimum;
-    for fail_trust in [true, false] {
+    for failure in ["config", "trust", "tui", "concurrent"] {
+        let fail_trust = failure == "trust";
         let (_temp, root) = temp_root();
         init_git_repo(&root);
         let path = crate::harness_config::config_path(&root);
@@ -975,15 +976,22 @@ async fn onboarding_failed_apply_restores_review_before_skip() {
         )));
         let wizard = app.onboarding.as_mut().unwrap();
         wizard.automation = OnboardingAutomationChoice::Auto;
+        wizard.model_preset = crate::harness_config::ModelPreset::Cheap;
         wizard.minimum = ReviewMinimum::Low;
         wizard.test_commands = vec![passing_onboarding_test_command(&root, "save-check")];
-        let target = if fail_trust {
+        let target = if failure == "config" {
+            path.clone()
+        } else if fail_trust {
             crate::codex_trust::trust_path_for_repo(&root).unwrap()
         } else {
             tui_config_path(&root)
         };
+        let config_path = path.clone();
         let fault = set_before_persist_fault_hook(move |path| {
             if path == target.as_std_path() {
+                if failure == "concurrent" {
+                    fs::write(&config_path, r#"{"review":{"minimum_impact":"high"}}"#)?;
+                }
                 anyhow::bail!("injected onboarding failure");
             }
             Ok(())
@@ -994,12 +1002,32 @@ async fn onboarding_failed_apply_restores_review_before_skip() {
         assert_eq!(app.onboarding.as_ref().unwrap().minimum, ReviewMinimum::Low);
         let error = app.error_message.as_deref().unwrap();
         assert!(error.contains("injected onboarding failure"), "{error}");
+        if failure == "concurrent" {
+            assert!(error.contains("changed during onboarding"), "{error}");
+        }
         let wizard = app.onboarding.as_ref().unwrap();
         assert!(wizard.last_test_result.as_ref().unwrap().passed);
         assert_eq!(
             wizard.test_run_command_statuses,
             [OnboardingCommandStatus::Success]
         );
+        assert!(!tui_config_path(&root).exists());
+        assert_eq!(
+            app.forgra_config.model_preset,
+            crate::harness_config::ModelPreset::Balance
+        );
+        if failure == "config" {
+            app.apply_onboarding_with_adapters(&tx, HarnessAdapterMap::new());
+            if app.onboarding.is_some() {
+                receive_and_handle_onboarding_test_run_finished(&mut app, &mut rx).await;
+            }
+            assert!(app.onboarding.is_none(), "{:?}", app.error_message);
+            assert_eq!(
+                app.forgra_config.model_preset,
+                crate::harness_config::ModelPreset::Cheap
+            );
+            continue;
+        }
         let expected = if fail_trust {
             "Codex trust update failed"
         } else {
@@ -1012,11 +1040,15 @@ async fn onboarding_failed_apply_restores_review_before_skip() {
         );
         app.skip_onboarding();
         assert!(app.onboarding.is_none());
-        let saved: serde_json::Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
-        if fail_trust {
-            assert_eq!(saved["review"]["minimum_impact"], "high");
+        if fail_trust || failure == "concurrent" {
+            let saved: serde_json::Value =
+                serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+            assert_eq!(
+                saved,
+                serde_json::json!({"review":{"minimum_impact":"high"}})
+            );
         } else {
-            assert!(saved.get("review").is_none());
+            assert!(!path.exists());
         }
     }
 }
@@ -1522,7 +1554,7 @@ fn difficulty_composer_modes_restore_selections_and_render_without_io() {
         app.effective_workflow_step_profile(&workflow, graph.step("implement").unwrap())
             .effort
             .as_deref(),
-        Some("medium")
+        Some("low")
     );
     app.update_workflow_node_override(&workflow, "implement", |o| o.effort = Some("low".into()));
     toggle(&mut app);
@@ -1537,7 +1569,7 @@ fn difficulty_composer_modes_restore_selections_and_render_without_io() {
     );
     assert!(opts.harness_override_for_step("review").unwrap().manual());
     let layout = app.composer_workflow_graph_layout(&workflow, &graph);
-    assert_eq!(layout.nodes[2].detail, "Codex / Multiple / Multiple");
+    assert_eq!(layout.nodes[2].detail, "Codex / Astra 6.3 / Multiple");
     toggle(&mut app);
     assert_eq!(
         app.composer_workflow_graph_layout(&workflow, &graph).nodes[2].detail,
@@ -3632,7 +3664,7 @@ fn review_detached_fresh_failure_restores_read_only_submission() {
                 for launch in &launches[..2] {
                     assert_eq!(
                         launch.harness_options.effort.as_deref(),
-                        Some(explicit.as_deref().unwrap_or("high"))
+                        Some(explicit.as_deref().unwrap_or("medium"))
                     );
                 }
             }

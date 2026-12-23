@@ -1240,6 +1240,22 @@ fn json_string(value: &str) -> String {
     escaped
 }
 
+fn json_field_string(line: &str, field: &str) -> Option<String> {
+    let marker = format!("\"{}\":\"", field);
+    let start = line.find(&marker)? + marker.len();
+    let rest = &line[start..];
+    let end = rest.find('"')?;
+    Some(rest[..end].to_owned())
+}
+
+fn acp_config_options(model: &str, effort: &str) -> String {
+    format!(
+        "[{{\"id\":\"model\",\"category\":\"model\",\"type\":\"select\",\"currentValue\":{},\"options\":[{{\"value\":\"gemini-4-neon\",\"name\":\"Gemini Neon\"}},{{\"value\":\"gemini-4-helium\",\"name\":\"Gemini Helium\"}},{{\"value\":\"gemini-4-hydrogen\",\"name\":\"Gemini Hydrogen\"}},{{\"value\":\"gemini-4-carbon\",\"name\":\"Gemini Carbon\"}},{{\"value\":\"gemini-4-argon\",\"name\":\"Gemini Argon\"}}]}},{{\"id\":\"thought_level\",\"category\":\"thought_level\",\"type\":\"select\",\"currentValue\":{},\"options\":[{{\"value\":\"low\",\"name\":\"Low\"}},{{\"value\":\"medium\",\"name\":\"Medium\"}},{{\"value\":\"high\",\"name\":\"High\"}},{{\"value\":\"xhigh\",\"name\":\"XHigh\"}}]}}]",
+        json_string(model),
+        json_string(effort)
+    )
+}
+
 fn main() {
     let args = env::args().skip(1).collect::<Vec<_>>();
     let ask = env::var("FORGRA_CODEX_PROCESS_POOL_MODE").as_deref()==Ok("ask-chat");
@@ -1267,6 +1283,8 @@ fn main() {
     let mut pending_ask = None::<String>;
     let mut loaded_settings = None;
     let mut first_steer = None::<String>;
+    let mut acp_model = "gemini-4-neon".to_owned();
+    let mut acp_effort = "high".to_owned();
     for line in stdin.lock().lines() {
         let line = line.expect("read stdin");
         if full_review && line.contains("\"id\":\"review-permission\"") {
@@ -1320,6 +1338,46 @@ fn main() {
         if ask {
             let mut log=OpenOptions::new().append(true).create(true).open("requests.jsonl").unwrap();
             writeln!(log,"{line}").unwrap();
+            if acp {
+                match method.as_str() {
+                    "session/set_config_option" => {
+                        let value = json_field_string(&line, "value").unwrap_or_default();
+                        if line.contains("\"configId\":\"model\"") {
+                            acp_model = value;
+                        } else if line.contains("\"configId\":\"thought_level\"") {
+                            acp_effort = value;
+                        }
+                        let result = format!(
+                            "{{\"configOptions\":{}}}",
+                            acp_config_options(&acp_model, &acp_effort)
+                        );
+                        write_response(&mut stdout, &id, &result);
+                        stdout.flush().unwrap();
+                        continue;
+                    }
+                    "session/new" | "session/resume" if !line.contains("expired") => {
+                        let modes = if proposal_test {
+                            "{\"currentModeId\":\"plan\",\"availableModes\":[{\"id\":\"plan\"},{\"id\":\"default\"}]}"
+                        } else if std::path::Path::new("plan-mode").exists() {
+                            "{\"currentModeId\":\"plan\",\"availableModes\":[{\"id\":\"plan\"}]}"
+                        } else {
+                            "{\"currentModeId\":\"default\",\"availableModes\":[{\"id\":\"default\"}]}"
+                        };
+                        let result = format!(
+                            "{{\"sessionId\":\"saved\",\"modes\":{},\"configOptions\":{}}}",
+                            modes,
+                            acp_config_options(&acp_model, &acp_effort)
+                        );
+                        write_response(&mut stdout, &id, &result);
+                        if method == "session/resume" && std::path::Path::new("advertise-compact").exists() {
+                            stdout.write_all(b"{\"method\":\"session/update\",\"params\":{\"sessionId\":\"saved\",\"update\":{\"sessionUpdate\":\"available_commands_update\",\"availableCommands\":[{\"name\":\"compact\"}]}}}\n").unwrap();
+                        }
+                        stdout.flush().unwrap();
+                        continue;
+                    }
+                    _ => {}
+                }
+            }
             let reply=match method.as_str() {
                 "initialize" if args[0]=="acp"=>"{\"protocolVersion\":1,\"agentCapabilities\":{\"sessionCapabilities\":{\"resume\":{}}}}",
                 "thread/start"|"thread/resume" if std::path::Path::new("native-policy").exists()=>{

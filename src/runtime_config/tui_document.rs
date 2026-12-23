@@ -1243,8 +1243,18 @@ mod tests {
         assert_eq!(legacy.onboarding.completed_version, Some(1));
         assert_eq!(
             legacy.onboarding.model_preset,
-            crate::harness_config::ModelPreset::Quality
+            crate::harness_config::ModelPreset::Balance
         );
+        for (text, expected) in [
+            ("quality", crate::harness_config::ModelPreset::Quality),
+            ("balance", crate::harness_config::ModelPreset::Balance),
+            ("cheap", crate::harness_config::ModelPreset::Cheap),
+        ] {
+            let parsed =
+                parse_and_validate_strict(&json!({"onboarding":{"model_preset":text}}).to_string())
+                    .unwrap();
+            assert_eq!(parsed.onboarding.model_preset, expected);
+        }
         for invalid in [json!("Balance"), json!("fast"), json!(null), json!(1)] {
             let raw = json!({"onboarding":{"model_preset":invalid}});
             assert!(parse_and_validate_strict(&raw.to_string()).is_err());

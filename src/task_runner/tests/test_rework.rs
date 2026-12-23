@@ -725,8 +725,11 @@ async fn review_automatic_reworks_once_then_continues() {
     assert_eq!(git_audit.len(), 1);
     assert_eq!(git_audit[0].step_id, "git");
     assert_eq!(git_audit[0].role, Some(HarnessRole::Git));
-    assert_eq!(git_audit[0].requested_model.as_deref(), Some("gpt-6.2-sol"));
-    assert_eq!(git_audit[0].requested_effort.as_deref(), Some("high"));
+    assert_eq!(
+        git_audit[0].requested_model.as_deref(),
+        Some("gpt-6.3-astra")
+    );
+    assert_eq!(git_audit[0].requested_effort.as_deref(), Some("low"));
     assert_eq!(git_audit[0].status, HarnessInvocationStatus::Completed);
 }
 
@@ -2155,6 +2158,13 @@ async fn numbered_rework_checkpoint_rejection_preserves_previous_rounds() -> Res
 async fn review_rework_waits_for_implement_approval_before_tests_and_fresh_review() -> Result<()> {
     let (_temp, target) = temp_git_repo();
     let fake = Arc::new(FakeHarnessAdapter::with_actions([
+        (
+            "plan_difficulty".into(),
+            vec![FakeAction::json(difficulty_response(
+                "low",
+                "Edit a file. Verify it.",
+            ))],
+        ),
         ("refactor".into(), vec![empty_implementation()]),
         ("plan".into(), vec![FakeAction::text("Edit file".into())]),
         (

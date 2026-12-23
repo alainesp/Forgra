@@ -1782,7 +1782,7 @@ Independently verify the original implementation plan against this repository. W
 5. Simplify using established abstractions and minimal changes. Remove redundant work and unsupported assumptions.
 
 ## Authoritative Context
-Preserve scope and recorded user decisions. Make substantial technical corrections when repository evidence warrants them. Avoid speculative features, unrelated refactoring, unnecessary dependencies and stylistic rewrites.
+Authority precedence: Forgra safety rules, recorded user decisions and repository evidence. Preserve scope and recorded user decisions. Make substantial technical corrections when repository evidence warrants them. Avoid speculative features, unrelated refactoring, unnecessary dependencies and stylistic rewrites.
 Never implement changes, edit files, run scheduled validation or claim unperformed verification. Do not restart the interview. Ask one targeted question only for a genuinely blocking decision unresolved by evidence, even in Auto mode.
 
 ## Evidence/Data Context
@@ -2927,7 +2927,7 @@ mod tests {
         let temp = tempdir().unwrap();
         let root = Utf8PathBuf::from_path_buf(temp.path().to_path_buf()).unwrap();
         let catalog = PromptCatalog::load_from_owner(&root).unwrap();
-        assert_eq!(catalog.definitions().count(), 39);
+        assert_eq!(catalog.definitions().count(), 40);
         assert_eq!(catalog.family_entries().len(), 34);
         let expected = [
             (

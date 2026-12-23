@@ -254,7 +254,8 @@ async fn acp_live_plan_interview_keeps_one_worker_and_resets_clarification_after
     assert_eq!(plan.forecast[0].role, Some(HarnessRole::ImplementLow));
     let evidence = plan.requests[0].evidence.as_ref().unwrap();
     assert_eq!(evidence.provider, Some(HarnessKind::Antigravity));
-    assert!(evidence.model.is_none() && evidence.effort.is_none());
+    assert_eq!(evidence.model.as_deref(), Some("Gemini Neon"));
+    assert_eq!(evidence.effort.as_deref(), Some("XHigh"));
     let prompts = requests(&shim, "session/prompt");
     assert_eq!(prompts.len(), 6);
     assert!(prompts[0].to_string().contains("<forgra_plan>"));

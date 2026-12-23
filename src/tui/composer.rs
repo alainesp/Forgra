@@ -5614,7 +5614,7 @@ impl TuiApp {
         if after_model
             && harness == InteractiveHarness::Codex
             && let Some(model) = self
-                .model_catalog
+                .composer_catalog()
                 .harness(HarnessKind::Codex)
                 .models
                 .into_iter()
@@ -6495,7 +6495,7 @@ impl TuiApp {
                             InteractiveHarness::Codex,
                             self.composer.interactive_preset,
                         );
-                        if let Some(speed) = self.model_catalog.speed_downgrade(
+                        if let Some(speed) = self.composer_catalog().speed_downgrade(
                             active.model.as_deref(),
                             active.codex_service_tier.unwrap_or(inherited),
                         ) {
@@ -8969,6 +8969,8 @@ impl TuiApp {
         app_tx: &mpsc::UnboundedSender<TuiMessage>,
         intent: SubmissionIntent,
         opencode_scope: Option<String>,
+        config_root: &Utf8Path,
+        config: &crate::harness_config::ForgraConfig,
     ) -> Result<()> {
         let Some(session) = self.focused_chat() else {
             return Ok(());
@@ -9034,7 +9036,14 @@ impl TuiApp {
             },
             skill: None,
             preset,
-            harness_options: self.interactive_harness_options(harness, preset),
+            harness_options: self.interactive_harness_options_for_project(
+                &self.composer,
+                harness,
+                preset,
+                self.focused_ask_role(),
+                config_root,
+                config,
+            ),
             image_attachments: vec![],
         };
         if !compact && harness.is_acp() {
@@ -9104,6 +9113,8 @@ impl TuiApp {
             );
             if saved.preset == InteractivePreset::Review {
                 options.review = Some(saved.review.clone().unwrap_or(ReviewTarget::Custom));
+                let (_, config) = self.chat_launch_config(&session.cwd)?;
+                self.resolve_review_target_config(harness, &mut options, &config);
             }
             options.prompt = saved.prompt.clone();
             recovery.text_files = match opencode::recover(&saved.text_files, &self.state_dir) {
@@ -9261,22 +9272,33 @@ impl TuiApp {
         false
     }
 
+    fn resolve_review_target_config(
+        &self,
+        harness: InteractiveHarness,
+        options: &mut InteractiveLaunchOptions,
+        config: &crate::harness_config::ForgraConfig,
+    ) {
+        options.preset = InteractivePreset::Review;
+        let target = if harness.is_acp() && self.focused_acp_settings().is_some() {
+            self.effective_composer_target_config(harness, InteractivePreset::Review)
+        } else {
+            self.composer_launch_target_config(harness, InteractivePreset::Review, config)
+        };
+        options.harness_options.model = target.model;
+        options.harness_options.effort = target.effort;
+    }
+
     fn apply_review_preset(
         &mut self,
         harness: InteractiveHarness,
         options: &mut InteractiveLaunchOptions,
     ) -> Result<Option<ReviewScope>> {
-        options.preset = InteractivePreset::Review;
-        if harness == InteractiveHarness::Codex {
-            options.harness_options.effort = self
-                .effective_composer_target_config(harness, options.preset)
-                .effort;
-        }
         let cwd = self.chat_launch_cwd()?;
         let repo = crate::git::GitRepo::discover(&cwd)?;
-        let config = crate::harness_config::load_validated_forgra_config(
+        let config = crate::runtime_config::load_validated_forgra_config(
             repo.as_ref().map_or(&cwd, |r| &r.root),
         )?;
+        self.resolve_review_target_config(harness, options, &config);
         let policy = requested_review_policy(&config);
         let settings = &mut options.harness_options;
         settings.approval_policy = Some(policy);
@@ -9367,15 +9389,28 @@ impl TuiApp {
             self.status_message = Some("Still sending".into());
             return Ok(());
         }
-        if let Err(error) = crate::runtime_config::check_launch_harness_settings(&self.state_dir) {
-            self.error_message = Some(error.to_string());
-            return Ok(());
-        }
+        let (config_root, config) = match self
+            .chat_launch_cwd()
+            .and_then(|cwd| self.chat_launch_config(&cwd))
+        {
+            Ok(settings) => settings,
+            Err(error) => {
+                self.error_message = Some(error.to_string());
+                return Ok(());
+            }
+        };
         if matches!(
             intent,
             SubmissionIntent::Replay | SubmissionIntent::Replacement | SubmissionIntent::Compact
         ) {
-            return self.submit_session_command(raw_prompt, app_tx, intent, opencode_scope);
+            return self.submit_session_command(
+                raw_prompt,
+                app_tx,
+                intent,
+                opencode_scope,
+                &config_root,
+                &config,
+            );
         }
         let selected_harness = self.composer.interactive_harness;
         let preset = self.composer.interactive_preset.persistent();
@@ -9411,7 +9446,14 @@ impl TuiApp {
         {
             return Ok(());
         }
-        let mut harness_options = self.interactive_harness_options(selected_harness, preset);
+        let harness_options = self.interactive_harness_options_for_project(
+            &self.composer,
+            selected_harness,
+            preset,
+            self.focused_ask_role(),
+            &config_root,
+            &config,
+        );
         if selected_harness == InteractiveHarness::OpenCode
             && let Some(key) = self.focused_ask()
         {
@@ -9445,18 +9487,6 @@ impl TuiApp {
                     && intent == SubmissionIntent::Automatic
                     && !prompt.trim_start().starts_with('/')
             });
-        let image_model = if selected_harness.is_acp() {
-            let effective = self.effective_composer_target_config(selected_harness, preset);
-            if clear_for_review && self.focused_acp_settings().is_some() {
-                // Carry native choices across sessions, but leave Automatic
-                // negotiable while the original session is still starting.
-                harness_options.model.clone_from(&effective.model);
-                harness_options.effort = effective.effort;
-            }
-            effective.model
-        } else {
-            harness_options.model.clone()
-        };
         let mut options = InteractiveLaunchOptions {
             opencode_scope,
             agent_selection: (selected_harness == InteractiveHarness::OpenCode)
@@ -9495,6 +9525,7 @@ impl TuiApp {
         {
             return Ok(());
         }
+        let image_model = options.harness_options.model.clone();
         let active_images = intent == SubmissionIntent::Automatic
             && !self.composer.image_attachments.is_empty()
             && self.can_steer_images(&options);
@@ -9718,10 +9749,13 @@ impl TuiApp {
         display: &str,
         raw_prompt: &str,
     ) -> Result<Option<InteractiveLaunchOptions>> {
-        if let Err(error) = crate::runtime_config::check_launch_harness_settings(&self.state_dir) {
-            self.error_message = Some(error.to_string());
-            return Ok(None);
-        }
+        let (config_root, config) = match self.chat_launch_config(cwd) {
+            Ok(settings) => settings,
+            Err(error) => {
+                self.error_message = Some(error.to_string());
+                return Ok(None);
+            }
+        };
         let harness = composer.interactive_harness;
         let preset = composer.interactive_preset.persistent();
         let prompt = raw_prompt.to_owned();
@@ -9731,8 +9765,14 @@ impl TuiApp {
         {
             return Ok(None);
         }
-        let mut harness_options =
-            self.interactive_harness_options_with(composer, harness, preset, None);
+        let mut harness_options = self.interactive_harness_options_for_project(
+            composer,
+            harness,
+            preset,
+            None,
+            &config_root,
+            &config,
+        );
         let mut opencode_scope = None;
         let writable =
             harness == InteractiveHarness::OpenCode && preset == InteractivePreset::Default;
@@ -9766,16 +9806,10 @@ impl TuiApp {
             }
             opencode_scope = Some(scope.launch_id());
         }
-        let image_model = if harness.is_acp() {
-            self.effective_composer_target_config_with(composer, harness, preset, false, None)
-                .model
-        } else {
-            harness_options.model.clone()
-        };
         if !composer.image_attachments.is_empty()
             && let Err(error) = self
-                .model_catalog
-                .validate_image_input(harness.harness_kind(), image_model.as_deref())
+                .composer_catalog()
+                .validate_image_input(harness.harness_kind(), harness_options.model.as_deref())
         {
             self.error_message = Some(image_input_message(error));
             return Ok(None);
@@ -9830,7 +9864,7 @@ impl TuiApp {
             ));
             return false;
         }
-        if let Err(error) = self.model_catalog.validate_image_input(harness, model) {
+        if let Err(error) = self.composer_catalog().validate_image_input(harness, model) {
             self.error_message = Some(image_input_message(error));
             return false;
         }
@@ -9878,7 +9912,7 @@ impl TuiApp {
         &self,
         harness: InteractiveHarness,
     ) -> (crate::harness_catalog::HarnessCatalogEntry, &'static str) {
-        let discovered = self.model_catalog.harness(harness.harness_kind());
+        let discovered = self.composer_catalog().harness(harness.harness_kind());
         if let Some(tab) = self
             .focused_acp_session()
             .filter(|tab| tab.harness == harness)
@@ -9892,7 +9926,10 @@ impl TuiApp {
             };
             return (catalog, source);
         }
-        (discovered, self.model_source(harness.harness_kind()))
+        (
+            discovered,
+            self.catalog_model_source(self.composer_catalog(), harness.harness_kind()),
+        )
     }
 
     pub(super) fn model_source(&self, h: HarnessKind) -> &'static str {
@@ -10013,25 +10050,38 @@ impl TuiApp {
     pub(super) fn composer_model_entries(&self) -> Vec<PickerEntry> {
         let harness = self.composer.active_harness();
         let target_config = self.composer.active_target_config();
+        let effective_model = self
+            .effective_composer_target_config(harness, self.composer.interactive_preset)
+            .model;
+        let automatic_model = (target_config.model.is_none()
+            || effective_model != target_config.model)
+            .then_some(effective_model)
+            .flatten();
         if harness.is_acp() {
             let (catalog, source) = self.composer_acp_catalog(harness);
             let saved = self.composer_launch_target_config(
                 harness,
                 self.composer.interactive_preset,
-                &self.forgra_config,
+                self.composer_profiles(),
             );
             let in_session = self.focused_acp_settings().is_some();
             let presets = target_config
                 .model_presets
                 .iter()
-                .chain(saved.model.iter().filter(|_| !in_session))
+                .cloned()
+                .chain(
+                    saved
+                        .model
+                        .filter(|model| !in_session || Some(model) == automatic_model.as_ref()),
+                )
                 .filter_map(|preset| match harness {
                     InteractiveHarness::Antigravity if in_session => None,
                     InteractiveHarness::Antigravity => {
-                        catalog.antigravity_selection(Some(preset), None).0
+                        catalog.antigravity_selection(Some(&preset), None).0
                     }
-                    _ => Some(preset.clone()),
-                });
+                    _ => Some(preset),
+                })
+                .chain(automatic_model);
             let entries =
                 picker_entries_for_models(harness.harness_kind(), catalog.models.clone(), presets);
             return self.label_model_entries(harness.harness_kind(), entries, source, &catalog);
@@ -10040,17 +10090,47 @@ impl TuiApp {
             .model
             .filter(|_| self.focused_chat().is_some());
         let entries = model_picker_entries(
-            &self.model_catalog,
+            self.composer_catalog(),
             harness.harness_kind(),
             Some(interactive_preset_role(self.composer.interactive_preset)),
-            target_config.model_presets.into_iter().chain(saved_model),
+            target_config
+                .model_presets
+                .into_iter()
+                .chain(saved_model)
+                .chain(automatic_model),
         );
         self.with_model_status(
-            &self.model_catalog,
+            self.composer_catalog(),
             harness.harness_kind(),
             Some(interactive_preset_role(self.composer.interactive_preset)),
             entries,
         )
+    }
+
+    fn composer_profile_cache(&self) -> Option<&CachedWorkflowTargetSettings> {
+        let root = self
+            .workflow_target_git_root
+            .as_deref()
+            .filter(|root| *root != self.state_dir)?;
+        self.workflow_target_settings_cache
+            .as_ref()
+            .filter(|cached| cached.root == root)
+    }
+
+    fn composer_catalog(&self) -> &HarnessCatalog {
+        self.composer_profile_cache()
+            .map_or(&self.model_catalog, |cached| &cached.catalog)
+    }
+
+    fn composer_profiles(&self) -> &crate::harness_config::ForgraConfig {
+        self.composer_profile_cache()
+            .map_or(&self.forgra_config, |cached| &cached.config)
+    }
+
+    #[cfg(all(test, feature = "tui-harness-tests"))]
+    fn composer_profiles_root(&self) -> &Utf8Path {
+        self.composer_profile_cache()
+            .map_or(self.state_dir.as_path(), |cached| cached.root.as_path())
     }
 
     pub(super) fn effective_composer_target_config(
@@ -10081,10 +10161,14 @@ impl TuiApp {
         if harness.is_acp() && acp_tab.is_some_and(|tab| tab.acp_settings.is_some()) {
             return self.composer_picker_config_for(composer, harness, preset, acp_tab);
         }
-        let mut config =
-            self.composer_launch_target_config_for(composer, harness, preset, &self.forgra_config);
+        let mut config = self.composer_launch_target_config_for(
+            composer,
+            harness,
+            preset,
+            self.composer_profiles(),
+        );
         if harness == InteractiveHarness::Antigravity {
-            self.model_catalog
+            self.composer_catalog()
                 .preview_antigravity_selection(&mut config.model, &mut config.effort);
         }
         config
@@ -10115,7 +10199,7 @@ impl TuiApp {
                 composer,
                 harness,
                 preset,
-                &self.forgra_config,
+                self.composer_profiles(),
             );
         }
         let mut config = composer.targets.get(&harness).cloned().unwrap_or_default();
@@ -10155,62 +10239,41 @@ impl TuiApp {
     ) -> ComposerTargetConfig {
         let mut config = composer.targets.get(&harness).cloned().unwrap_or_default();
         let harness_kind = harness.harness_kind();
+        let role = interactive_preset_role(preset);
         if harness_kind != HarnessKind::Codex {
             config.codex_service_tier = None;
         }
-        if harness_kind == HarnessKind::Antigravity {
-            let catalog = self.model_catalog.harness(harness_kind);
-            (config.model, config.effort) =
-                catalog.antigravity_selection(config.model.as_deref(), config.effort.as_deref());
-            if config.model.is_none()
-                && let Some(profile) = crate::harness_config::profile_for_role(
-                    profiles,
-                    interactive_preset_role(preset),
-                )
-                && profile.harness.real_kind() == harness_kind
-            {
-                (config.model, config.effort) = catalog.antigravity_selection(
-                    profile.model.as_deref(),
-                    config.effort.as_deref().or(profile.effort.as_deref()),
-                );
-            }
-            return config;
+        if harness_kind == HarnessKind::OpenCode
+            && config.agent_selection == AgentSelection::Inherit
+            && let Some(profile) = crate::harness_config::profile_for_role(profiles, role)
+        {
+            config.agent_selection = profile
+                .opencode_agent
+                .clone()
+                .map(AgentSelection::Explicit)
+                .unwrap_or_default();
         }
-        let role = interactive_preset_role(preset);
-        if harness_kind == HarnessKind::OpenCode {
-            if config.agent_selection == AgentSelection::Inherit
-                && let Some(profile) = crate::harness_config::profile_for_role(profiles, role)
-            {
-                config.agent_selection = profile
-                    .opencode_agent
-                    .clone()
-                    .map(AgentSelection::Explicit)
-                    .unwrap_or_default();
-            }
-            if config.model.is_none()
-                && config.effort.is_none()
-                && let Some(profile) = crate::harness_config::profile_for_role(profiles, role)
-                && profile.harness.real_kind() == HarnessKind::OpenCode
-            {
-                config.model = profile.model.clone();
-                config.effort = profile.effort.clone();
-            }
-            return config;
-        }
-        if config.model.is_none() {
-            config.model = self
-                .model_catalog
-                .default_model_for_harness(harness_kind, Some(role));
-        }
-        if config.effort.is_none() {
-            config.effort = Some(self.model_catalog.codex_default_effort_for_model(
-                config.model.as_deref(),
-                default_effort_for_harness_role(harness_kind, role),
-            ));
-        }
+        let profile = crate::harness_config::HarnessProfile {
+            opencode_agent: None,
+            harness: harness_kind,
+            model: config.model.clone(),
+            effort: config.effort.clone(),
+            codex_service_tier: config.codex_service_tier,
+            codex_sandbox: None,
+            approval_policy: None,
+        };
+        let resolved = crate::harness_config::effective_profile_from_base_with_preset(
+            self.composer_catalog(),
+            Some(role),
+            profile,
+            profiles.model_preset,
+        );
+        config.model = resolved.model;
+        config.effort = resolved.effort;
         config
     }
 
+    #[cfg(all(test, feature = "tui-harness-tests"))]
     pub(super) fn interactive_harness_options(
         &self,
         harness: InteractiveHarness,
@@ -10224,12 +10287,49 @@ impl TuiApp {
         )
     }
 
+    pub(super) fn interactive_harness_options_for_launch(
+        &self,
+        cwd: &Utf8Path,
+        harness: InteractiveHarness,
+        preset: InteractivePreset,
+    ) -> Result<HarnessOptions> {
+        let (config_root, config) = self.chat_launch_config(cwd)?;
+        Ok(self.interactive_harness_options_for_project(
+            &self.composer,
+            harness,
+            preset,
+            self.focused_ask_role(),
+            &config_root,
+            &config,
+        ))
+    }
+
+    #[cfg(all(test, feature = "tui-harness-tests"))]
     pub(super) fn interactive_harness_options_with(
         &self,
         composer: &ComposerState,
         harness: InteractiveHarness,
         preset: InteractivePreset,
         ask: Option<HarnessRole>,
+    ) -> HarnessOptions {
+        self.interactive_harness_options_for_project(
+            composer,
+            harness,
+            preset,
+            ask,
+            self.composer_profiles_root(),
+            self.composer_profiles(),
+        )
+    }
+
+    fn interactive_harness_options_for_project(
+        &self,
+        composer: &ComposerState,
+        harness: InteractiveHarness,
+        preset: InteractivePreset,
+        ask: Option<HarnessRole>,
+        project_root: &Utf8Path,
+        project: &crate::harness_config::ForgraConfig,
     ) -> HarnessOptions {
         if let Some(role) = ask {
             let mut options = composer.active_target_config().harness_options();
@@ -10239,15 +10339,14 @@ impl TuiApp {
             restrict_ask(&mut options);
             return options;
         }
-        let (config, _warning) = load_forgra_config(&self.state_dir);
-        let config = gate_repo_codex_config(&self.state_dir, config.clone())
+        let config = gate_repo_codex_config(project_root, project.clone())
             .map(|(config, _trust)| config)
-            .unwrap_or(config);
+            .unwrap_or_else(|_| project.clone());
         let config =
             if harness == InteractiveHarness::OpenCode && preset == InteractivePreset::Default {
                 config
             } else {
-                crate::opencode_trust::gate_repo_opencode_config(&self.state_dir, config.clone())
+                crate::opencode_trust::gate_repo_opencode_config(project_root, config.clone())
                     .map(|(config, _trust)| config)
                     .unwrap_or(config)
             };
@@ -10271,6 +10370,16 @@ impl TuiApp {
         options
     }
 
+    fn chat_launch_config(
+        &self,
+        cwd: &Utf8Path,
+    ) -> Result<(Utf8PathBuf, crate::harness_config::ForgraConfig)> {
+        let root = crate::git::GitRepo::discover(cwd)?
+            .map_or_else(|| self.state_dir.clone(), |repo| repo.root);
+        let config = crate::runtime_config::load_repo_launch_config(&root, &self.state_dir)?;
+        Ok((root, config))
+    }
+
     fn composer_effort_entries(&self) -> Vec<PickerEntry> {
         let harness = self.composer.active_harness();
         let target_config =
@@ -10289,7 +10398,7 @@ impl TuiApp {
             );
         }
         effort_picker_entries(
-            &self.model_catalog,
+            self.composer_catalog(),
             harness.harness_kind(),
             target_config.model.as_deref(),
             target_config.effort.as_deref(),
@@ -10305,7 +10414,7 @@ impl TuiApp {
             self.composer.interactive_preset,
         );
         Self::speed_entries(
-            &self.model_catalog,
+            self.composer_catalog(),
             target.model.as_deref(),
             Some(self.composer_role_speed()),
         )

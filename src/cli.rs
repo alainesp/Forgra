@@ -891,7 +891,7 @@ fn run_trust_command(command: TrustCommand) -> Result<()> {
         TrustCommand::Codex(args) => {
             let target = args.target.unwrap_or(current_utf8_dir()?);
             let repo = GitRepo::require(&target)?;
-            let config = crate::harness_config::load_validated_forgra_config(&repo.root)
+            let config = crate::runtime_config::load_validated_forgra_config(&repo.root)
                 .with_context(|| format!("loading Forgra config from git root '{}'", repo.root))?;
             let report = trust_codex_config(&repo.root, &config)?;
             print_value_or_text(args.json, &report, || format_codex_trust_report(&report))
@@ -899,7 +899,7 @@ fn run_trust_command(command: TrustCommand) -> Result<()> {
         TrustCommand::Opencode(args) => {
             let target = args.target.unwrap_or(current_utf8_dir()?);
             let repo = GitRepo::require(&target)?;
-            let config = crate::harness_config::load_validated_forgra_config(&repo.root)
+            let config = crate::runtime_config::load_validated_forgra_config(&repo.root)
                 .with_context(|| format!("loading Forgra config from git root '{}'", repo.root))?;
             let report = trust_opencode_config(&repo.root, &config)?;
             print_value_or_text(args.json, &report, || format_opencode_trust_report(&report))

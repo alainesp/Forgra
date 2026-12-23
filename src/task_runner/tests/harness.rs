@@ -755,37 +755,40 @@ async fn run_options_role_overrides_replace_role_profile_for_one_run() {
 
 #[tokio::test]
 async fn codex_role_default_effort_applies_to_workflow_launch() {
-    let (_temp, target) = temp_git_repo();
-    let fake = Arc::new(FakeHarnessAdapter::with_actions([(
-        "plan".into(),
-        vec![FakeAction::json(json!({"passed": true, "summary": "ok"}))],
-    )]));
-    let runner = fake_runner(Box::new(RoleWorkflow), fake.clone());
+    for (preset, effort) in [("cheap", "low"), ("balance", "high"), ("quality", "high")] {
+        let (_temp, target) = temp_git_repo();
+        write_tui_config(
+            &target,
+            &json!({"onboarding":{"model_preset":preset}}).to_string(),
+        );
+        let fake = Arc::new(FakeHarnessAdapter::with_actions([(
+            "plan".into(),
+            vec![FakeAction::json(json!({"passed": true, "summary": "ok"}))],
+        )]));
+        let runner = fake_runner(Box::new(RoleWorkflow), fake.clone());
 
-    let outcome = runner
-        .start_controlled(
-            "role_workflow",
-            workflow_input(&target, "test"),
-            1,
-            TaskControl::default(),
-        )
-        .await
-        .unwrap();
+        let outcome = runner
+            .start_controlled(
+                "role_workflow",
+                workflow_input(&target, "test"),
+                1,
+                TaskControl::default(),
+            )
+            .await
+            .unwrap();
 
-    assert_eq!(outcome.status, TaskStatus::Completed);
-    let requests = fake.requests();
-    assert_eq!(requests.len(), 1);
-    assert_eq!(requests[0].harness, HarnessKind::Codex);
-    assert_eq!(requests[0].harness_role, Some(HarnessRole::WorkflowPlan));
-    assert_eq!(
-        requests[0].options.model.as_deref(),
-        Some(crate::harness_catalog::CODEX_FALLBACK_MODEL)
-    );
-    assert_eq!(requests[0].options.effort.as_deref(), Some("xhigh"));
+        assert_eq!(outcome.status, TaskStatus::Completed);
+        let requests = fake.requests();
+        assert_eq!(requests.len(), 1);
+        assert_eq!(requests[0].harness, HarnessKind::Codex);
+        assert_eq!(requests[0].harness_role, Some(HarnessRole::WorkflowPlan));
+        assert_eq!(requests[0].options.model.as_deref(), Some("gpt-6.3-astra"));
+        assert_eq!(requests[0].options.effort.as_deref(), Some(effort));
 
-    let store = ArtifactStore::open(&target, outcome.task_id).unwrap();
-    let audit = store.read_harness_invocations("plan").unwrap();
-    assert_eq!(audit[0].requested_effort.as_deref(), Some("xhigh"));
+        let store = ArtifactStore::open(&target, outcome.task_id).unwrap();
+        let audit = store.read_harness_invocations("plan").unwrap();
+        assert_eq!(audit[0].requested_effort.as_deref(), Some(effort));
+    }
 }
 
 #[tokio::test]

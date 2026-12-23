@@ -130,7 +130,7 @@ async fn dashboard_live_acp_cost_tracks_held_workflow_across_detach_and_final_re
     .await
     .unwrap();
     assert_eq!(prices.len(), 2, "{:?}", app.error_message);
-    assert!((prices[1] - prices[0] - 0.12).abs() < 1e-9);
+    assert!((prices[1] - prices[0] - 0.06).abs() < 1e-9, "{prices:?}");
     assert!(app.live_acp_usage.snapshots().is_empty());
     assert!(app.live_step_costs.is_empty());
     let metadata = store.read_metadata().unwrap();

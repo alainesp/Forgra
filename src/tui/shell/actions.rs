@@ -907,7 +907,7 @@ fn load_project_refresh_snapshot(
     workflow_target_git_root: Option<&Utf8Path>,
 ) -> ProjectRefreshSnapshot {
     crate::tui::projections::record_projection_load();
-    let forgra_config = crate::harness_config::load_validated_forgra_config(state_dir)
+    let forgra_config = crate::runtime_config::load_validated_forgra_config(state_dir)
         .ok()
         .map(|config| {
             let trust = evaluate_codex_trust(state_dir, &config).ok();

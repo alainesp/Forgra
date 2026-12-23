@@ -128,7 +128,7 @@ fn plan_approval_models_edit_from_rating_without_io() {
     assert_eq!(editor.changes.len(), 1);
     assert!(!editor.changes[0].pinned);
     assert_eq!(editor.changes[0].selection.effort.as_deref(), Some("high"));
-    for (model, expected) in [("no-default", "medium"), ("explicit-default", "high")] {
+    for (model, expected) in [("no-default", "low"), ("explicit-default", "low")] {
         key(&mut app, KeyCode::Enter);
         app.handle_paste(model).unwrap();
         key(&mut app, KeyCode::Enter);

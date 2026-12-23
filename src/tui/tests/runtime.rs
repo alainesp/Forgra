@@ -356,8 +356,8 @@ fn clearing_model_checks_speed_against_inherited_and_catalog_models() {
     });
     app.handle_key(enter, &tx, &log_tx).unwrap();
     let git = app.effective_role_profile(HarnessRole::Git);
-    assert_eq!(git.model.as_deref(), Some("basic"));
-    assert_eq!(git.codex_service_tier, Some(CodexServiceTier::Standard));
+    assert_eq!(git.model.as_deref(), Some("gpt-6.3-astra"));
+    assert_eq!(git.codex_service_tier, Some(CodexServiceTier::Fast));
 }
 
 #[test]
@@ -2235,8 +2235,8 @@ async fn generated_commit_prefill_uses_stage_all_for_unstaged_and_untracked_scop
     assert_eq!(args, vec!["commit", "--stage-all", "-m", "Update files"]);
     let request = fake.requests().pop().unwrap();
     assert!(request.timeout.is_zero());
-    assert_eq!(request.options.model.as_deref(), Some("gpt-6.2-sol"));
-    assert_eq!(request.options.effort.as_deref(), Some("high"));
+    assert_eq!(request.options.model.as_deref(), Some("gpt-6.3-astra"));
+    assert_eq!(request.options.effort.as_deref(), Some("low"));
     assert!(
         request
             .prompt
@@ -2946,4 +2946,84 @@ fn manually_typed_builtin_implementation_prompt_keeps_ordinary_label() {
         assert!(steps.contains("turn 2"), "{harness:?}\n{text}");
         assert!(!steps.contains("implement"), "{harness:?}\n{text}");
     }
+}
+
+#[test]
+fn project_preset_targeting_uses_owner_for_managed_worktrees_and_isolation_elsewhere() {
+    use crate::harness_config::ModelPreset;
+    let (_temp, root) = temp_git_root();
+    write_tui_config(&root, r#"{"onboarding":{"model_preset":"cheap"}}"#);
+    let repo = GitRepo::require(&root).unwrap();
+    let managed = repo
+        .acquire_pooled_worktree(uuid::Uuid::new_v4(), "implement")
+        .unwrap();
+    // Target-rooted profile configuration still comes from the managed checkout,
+    // while the owning workspace supplies the preset and a local file is ignored.
+    write_forgra_config(&managed, r#"{"replan":{"minimum_difficulty":"disabled"}}"#);
+    write_tui_config(&managed, r#"{"onboarding":{"model_preset":"quality"}}"#);
+    let managed_config = crate::runtime_config::load_validated_forgra_config(&managed).unwrap();
+    assert_eq!(managed_config.model_preset, ModelPreset::Cheap);
+    assert_eq!(
+        managed_config.replan.minimum_difficulty,
+        crate::harness_config::RefactorMinimum::Disabled
+    );
+
+    // Ordinary linked worktrees remain independent from the main checkout.
+    let (_linked_temp, container) = temp_root();
+    let main = container.join("main");
+    fs::create_dir_all(&main).unwrap();
+    init_git_repo(&main);
+    fs::write(main.join("README.md"), "initial\n").unwrap();
+    commit_all(&main, "initial");
+    write_tui_config(&main, r#"{"onboarding":{"model_preset":"cheap"}}"#);
+    let linked = container.join("linked");
+    crate::git::run_git_status_at(
+        &main,
+        ["worktree", "add", "--detach", linked.as_str(), "HEAD"],
+    )
+    .unwrap();
+    write_tui_config(&linked, r#"{"onboarding":{"model_preset":"quality"}}"#);
+    assert_eq!(
+        crate::runtime_config::load_validated_forgra_config(&main)
+            .unwrap()
+            .model_preset,
+        ModelPreset::Cheap
+    );
+    assert_eq!(
+        crate::runtime_config::load_validated_forgra_config(&linked)
+            .unwrap()
+            .model_preset,
+        ModelPreset::Quality
+    );
+
+    // Independently nested repositories keep their own preference.
+    let nested = root.join("nested-repo");
+    fs::create_dir_all(&nested).unwrap();
+    init_git_repo(&nested);
+    write_tui_config(&nested, r#"{"onboarding":{"model_preset":"quality"}}"#);
+    assert_eq!(
+        crate::runtime_config::load_validated_forgra_config(&nested)
+            .unwrap()
+            .model_preset,
+        ModelPreset::Quality
+    );
+
+    // An unrelated storage workspace never supplies the target's preset.
+    let (_storage_temp, storage) = temp_root();
+    write_tui_config(&storage, r#"{"onboarding":{"model_preset":"balance"}}"#);
+    let (_target_temp, target) = temp_root();
+    init_git_repo(&target);
+    write_tui_config(&target, r#"{"onboarding":{"model_preset":"cheap"}}"#);
+    assert_eq!(
+        crate::runtime_config::load_repo_launch_config(&target, &storage)
+            .unwrap()
+            .model_preset,
+        ModelPreset::Cheap
+    );
+    assert_eq!(
+        crate::runtime_config::load_repo_launch_config(&managed, &storage)
+            .unwrap()
+            .model_preset,
+        ModelPreset::Cheap
+    );
 }

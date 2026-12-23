@@ -83,8 +83,8 @@ fn difficulty_quota_and_preview_follow_possible_providers_without_io() {
     let _guard = super::super::guarded_fs::forbid_io();
     for _ in 0..2 {
         let preview = app.composer_workflow_graph_layout(&id, &graph);
-        assert_eq!(preview.nodes[5].detail, "Multiple / Multiple / High");
-        assert_eq!(preview.nodes[2].detail, "Codex / Multiple / Multiple");
+        assert_eq!(preview.nodes[5].detail, "Multiple / Multiple / Multiple");
+        assert_eq!(preview.nodes[2].detail, "Codex / Astra 6.3 / Multiple");
         assert_eq!(models_footer(&mut app, 100), ["Agy 3P loading"]);
     }
     app.workflow_overrides
@@ -100,7 +100,7 @@ fn difficulty_quota_and_preview_follow_possible_providers_without_io() {
     assert!(models_footer(&mut app, 100).is_empty());
     assert_eq!(
         app.composer_workflow_graph_layout(&id, &graph).nodes[5].detail,
-        "Codex / Astra 6.3 / high"
+        "Codex / Astra 6.3 / medium"
     );
 }
 
@@ -148,6 +148,8 @@ fn harness_limits_preview_and_cancel_without_io() {
         HarnessKind::Antigravity,
         crate::harness_catalog::parse_antigravity_models("Other model (High)").unwrap(),
     );
+    assert_eq!(models_footer(&mut app, 100), ["Agy 5h 82% wk 64%"]);
+    select_chat(&mut app, Some("Other model"));
     assert!(models_footer(&mut app, 100).is_empty());
 }
 
@@ -993,8 +995,17 @@ fn harness_limits_empty_selection_hides_both_zones_and_only_provider_warnings() 
     for model in [None, Some("Auto"), Some("unknown")] {
         select_chat(&mut app, model);
         let text = render_to_text(&mut app, 120, 14);
-        assert!(text.lines().last().unwrap().trim().is_empty());
-        assert!(app.layout.footer_field_hits.is_empty());
+        if model.is_none() {
+            assert_eq!(
+                text.lines().last().unwrap().matches("Agy loading").count(),
+                2,
+                "{text}"
+            );
+            assert_eq!(app.layout.footer_field_hits.len(), 2);
+        } else {
+            assert!(text.lines().last().unwrap().trim().is_empty());
+            assert!(app.layout.footer_field_hits.is_empty());
+        }
         assert_eq!(app.footer_message().unwrap().0, "configuration warning");
     }
     assert!(

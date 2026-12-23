@@ -38,6 +38,7 @@ const OPENCODE_DISCOVERY_ATTEMPTS: usize = 3;
 const OPENCODE_DISCOVERY_RETRY_DELAY: Duration = Duration::from_millis(100);
 pub const CODEX_FALLBACK_MODEL: &str = "gpt-6.3-astra";
 const CODEX_GIT_FALLBACK_MODEL: &str = "gpt-6.2-sol";
+pub const CODEX_LUNA_FALLBACK_MODEL: &str = "gpt-6-luna";
 pub(crate) const ANTIGRAVITY_DEFAULT_MODEL: &str = "Gemini Neon";
 pub(crate) const ANTIGRAVITY_DEFAULT_EFFORT: &str = "High";
 
@@ -265,7 +266,7 @@ impl HarnessCatalog {
     pub fn default_model_for_harness(
         &self,
         harness: HarnessKind,
-        role: Option<HarnessRole>,
+        _role: Option<HarnessRole>,
     ) -> Option<String> {
         let harness = harness.real_kind();
         let models = self.models_for_harness(harness);
@@ -277,14 +278,15 @@ impl HarnessCatalog {
         {
             return Some(name.to_owned());
         }
-        let preferred = codex_fallback_models(role)[0];
+        // Picker fallback ordering is intentionally separate from runtime
+        // preset resolution. Without a discovered catalog, use only the
+        // static Codex runtime fallback.
         models
             .iter()
-            .find(|model| harness == HarnessKind::Codex && model.value == preferred)
-            .or_else(|| models.iter().find(|model| model.is_default))
+            .find(|model| model.is_default)
             .or_else(|| models.first())
             .map(|model| model.value.clone())
-            .or_else(|| (harness == HarnessKind::Codex).then(|| preferred.to_owned()))
+            .or_else(|| (harness == HarnessKind::Codex).then(|| CODEX_FALLBACK_MODEL.to_owned()))
     }
 
     pub fn fallback_efforts_for_harness(&self, harness: HarnessKind) -> Vec<String> {
@@ -1118,22 +1120,16 @@ async fn discover_command_catalog(
 
 pub(crate) fn codex_fallback_models(role: Option<HarnessRole>) -> &'static [&'static str] {
     match role {
-        Some(HarnessRole::Git | HarnessRole::ImplementLow) => {
-            &[CODEX_GIT_FALLBACK_MODEL, CODEX_FALLBACK_MODEL]
-        }
-        Some(
-            HarnessRole::WorkflowImplement
-            | HarnessRole::WorkflowReview
-            | HarnessRole::Refactor
-            | HarnessRole::ImplementXHigh
-            | HarnessRole::ImplementHigh
-            | HarnessRole::ImplementMedium
-            | HarnessRole::ReviewXHigh
-            | HarnessRole::ReviewHigh
-            | HarnessRole::ReviewMedium
-            | HarnessRole::ReviewLow,
-        ) => &[CODEX_FALLBACK_MODEL, CODEX_GIT_FALLBACK_MODEL],
-        _ => &[CODEX_FALLBACK_MODEL],
+        Some(HarnessRole::Git | HarnessRole::ImplementLow) => &[
+            CODEX_GIT_FALLBACK_MODEL,
+            CODEX_FALLBACK_MODEL,
+            CODEX_LUNA_FALLBACK_MODEL,
+        ],
+        _ => &[
+            CODEX_FALLBACK_MODEL,
+            CODEX_GIT_FALLBACK_MODEL,
+            CODEX_LUNA_FALLBACK_MODEL,
+        ],
     }
 }
 
@@ -1838,7 +1834,17 @@ mod tests {
 
         let models = catalog.selectable_models_for_harness(HarnessKind::Codex, None);
 
-        assert_eq!(models.len(), 1);
+        assert_eq!(
+            models
+                .iter()
+                .map(|model| model.value.as_str())
+                .collect::<Vec<_>>(),
+            [
+                CODEX_FALLBACK_MODEL,
+                CODEX_GIT_FALLBACK_MODEL,
+                CODEX_LUNA_FALLBACK_MODEL
+            ]
+        );
         let model = &models[0];
         assert_eq!(model.value, CODEX_FALLBACK_MODEL);
         assert!(model.is_default);
@@ -1852,6 +1858,11 @@ mod tests {
         assert!(model.input_modalities.is_none());
         assert_eq!(model.codex_fast, CodexFastCapability::Unknown);
         assert_eq!(model.codex_ultrafast, CodexFastCapability::Unknown);
+        for other in &models[1..] {
+            assert!(!other.is_default);
+            assert_eq!(other.efforts, model.efforts);
+            assert_eq!(other.default_effort, model.default_effort);
+        }
     }
 
     #[test]
@@ -1939,7 +1950,7 @@ mod tests {
     }
 
     #[test]
-    fn codex_default_model_prefers_the_role_model_over_the_advertised_default() {
+    fn codex_default_model_uses_the_advertised_or_static_default_independent_of_role() {
         let mut advertised_default = HarnessModel::plain("gpt-6.2-astra");
         advertised_default.is_default = true;
         let catalog = HarnessCatalog {
@@ -1957,15 +1968,17 @@ mod tests {
             )]),
         };
 
-        let resolver = Some(HarnessRole::ConflictResolution);
-        assert_eq!(
-            catalog.default_model_for_harness(HarnessKind::Codex, resolver),
-            Some("gpt-6.3-astra".to_owned())
-        );
-        assert_eq!(
-            catalog.default_model_for_harness(HarnessKind::Codex, Some(HarnessRole::Git)),
-            Some("gpt-6.2-sol".to_owned())
-        );
+        for role in [
+            None,
+            Some(HarnessRole::ConflictResolution),
+            Some(HarnessRole::Git),
+        ] {
+            assert_eq!(
+                catalog.default_model_for_harness(HarnessKind::Codex, role),
+                Some("gpt-6.2-astra".to_owned()),
+                "{role:?}"
+            );
+        }
     }
 
     #[test]
@@ -1999,16 +2012,19 @@ mod tests {
     }
 
     #[test]
-    fn codex_default_model_uses_role_fallback_when_catalog_is_empty() {
+    fn codex_default_model_uses_static_fallback_when_catalog_is_empty() {
         let catalog = HarnessCatalog::default();
-        assert_eq!(
-            catalog.default_model_for_harness(HarnessKind::Codex, None),
-            Some(CODEX_FALLBACK_MODEL.to_owned())
-        );
-        assert_eq!(
-            catalog.default_model_for_harness(HarnessKind::Codex, Some(HarnessRole::Git)),
-            Some("gpt-6.2-sol".to_owned())
-        );
+        for role in [
+            None,
+            Some(HarnessRole::Git),
+            Some(HarnessRole::WorkflowPlan),
+        ] {
+            assert_eq!(
+                catalog.default_model_for_harness(HarnessKind::Codex, role),
+                Some(CODEX_FALLBACK_MODEL.to_owned()),
+                "{role:?}"
+            );
+        }
     }
 
     #[test]

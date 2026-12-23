@@ -5,7 +5,7 @@ fn snapshot(home: &Utf8Path) -> std::path::PathBuf {
     crate::artifacts::write_atomic_text(&path,&json!({
         "version":1,
         "config":{"harness_profiles":{"helper":{"harness":"codex","model":"gpt-5.4","approval_policy":"auto","codex_sandbox":"workspace_write"}},"roles":{"ask":"helper","git_conflict_resolution":"helper"}},
-        "tui":{"icons":"ascii","git":{"remote_push_after_task_delivery":false},"labels":[]}
+        "tui":{"onboarding":{"model_preset":"cheap"},"icons":"ascii","git":{"remote_push_after_task_delivery":false},"labels":[]}
     }).to_string()).unwrap();
     path.into_std_path_buf()
 }
@@ -35,6 +35,10 @@ fn owner_initializes_only_git_projects_and_uses_managed_owner() {
     assert!(tui_config_path(&root).exists());
     assert!(!tui_config_path(&worktree).exists());
     assert_eq!(app.icon_mode, IconMode::Ascii);
+    assert_eq!(
+        app.forgra_config.model_preset,
+        crate::harness_config::ModelPreset::Cheap
+    );
     assert!(app.onboarding.unwrap().tests_only);
 }
 

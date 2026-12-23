@@ -306,7 +306,7 @@ pub(super) fn snapshot(
     manual: Option<&str>,
 ) -> Result<Decision> {
     let root = config_root(meta)?;
-    let config = load_validated_forgra_config(&root)?;
+    let config = crate::runtime_config::load_validated_forgra_config(&root)?;
     let (catalog, _) = load_tui_model_catalog(&root);
     let step = graph.step(implement).context("missing Implement step")?;
     Ok(
@@ -324,13 +324,19 @@ fn repair_models(
 ) -> (Vec<crate::harness_catalog::HarnessModel>, Option<String>) {
     let mut models = catalog.selectable_models_for_harness(harness, role);
     let preferred = role.and_then(|role| {
-        let profile = configured_role_profile(role, opts, config);
+        let configured = configured_role_profile(role, opts, config);
         if harness == HarnessKind::OpenCode {
-            Some(config.opencode_selection(role, &profile).model)
-        } else if profile.harness.real_kind() == harness {
-            profile.model
+            Some(config.opencode_selection(role, &configured).model)
         } else {
-            None
+            let profile = crate::harness_config::effective_profile_from_base_with_preset(
+                catalog,
+                Some(role),
+                configured,
+                config.model_preset,
+            );
+            (profile.harness.real_kind() == harness)
+                .then_some(profile.model)
+                .flatten()
         }
     });
     // OpenCode has no static catalog. Use the workflow's configured preset
@@ -356,7 +362,7 @@ pub(super) fn submission_context(
     choice: Option<&RepairModel>,
 ) -> Result<ReviewEffortContext> {
     let root = config_root(meta)?;
-    let config = load_validated_forgra_config(&root)?;
+    let config = crate::runtime_config::load_validated_forgra_config(&root)?;
     let (catalog, warning) = load_tui_model_catalog(&root);
     let id = crate::artifacts::configuration_id(&step.id);
     if let Some(choice) = choice {

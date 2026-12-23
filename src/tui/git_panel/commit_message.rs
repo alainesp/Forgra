@@ -113,9 +113,8 @@ pub(in crate::tui) async fn generate_git_commit_prefill(
     cancellation_token: CancellationToken,
 ) -> Result<GeneratedGitCommitPrefill> {
     let repo = GitRepo::require(base)?;
-    crate::runtime_config::check_repo_launch_harness_settings(&repo.root, &repo.root)?;
+    let config = crate::runtime_config::load_repo_launch_config(&repo.root, &repo.root)?;
     let scope = git_commit_generation_scope(&repo.root)?;
-    let config = crate::harness_config::load_validated_forgra_config(&repo.root)?;
     let (model_catalog, _model_catalog_warning) =
         crate::harness_catalog::load_tui_model_catalog(&repo.root);
     let profile = crate::harness_config::effective_profile_for_role(

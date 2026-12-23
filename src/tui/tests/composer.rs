@@ -840,7 +840,7 @@ fn composer_workflow_image_submit_checks_nested_target_default_before_queueing()
         r#"{"harness_profiles":{"plan":{"harness":"antigravity"},"implement":{"harness":"antigravity"},"review":{"harness":"codex"}},"roles":{"plan":"plan","implement":"implement","review":"review"}}"#,
     );
     let models = crate::harness_catalog::parse_codex_debug_models(
-        r#"{"id":"provider/text","capabilities":{"input":{"text":true,"image":false}}}
+        r#"{"id":"gpt-6.3-astra","capabilities":{"input":{"text":true,"image":false}}}
            {"id":"provider/vision","capabilities":{"input":{"text":true,"image":true}}}"#,
     )
     .unwrap();
@@ -862,7 +862,7 @@ fn composer_workflow_image_submit_checks_nested_target_default_before_queueing()
     for role in ["review_xhigh", "review_high", "review_medium", "review_low"] {
         assert!(
             message.contains(&format!(
-                "{role}: Codex model 'provider/text' is advertised as text-only"
+                "{role}: Codex model 'gpt-6.3-astra' is advertised as text-only"
             )),
             "{message}"
         );
@@ -1526,7 +1526,7 @@ fn difficulty_composer_pickers_follow_displayed_policy_and_preserve_inheritance(
 }
 
 #[test]
-fn interactive_composer_model_chip_uses_discovered_default_without_args() {
+fn interactive_composer_model_chip_uses_preset_default_without_args() {
     let (_temp, root) = temp_root();
     let mut app = test_app(root);
     app.composer.mode = ComposerMode::Interactive;
@@ -1569,17 +1569,17 @@ fn interactive_composer_model_chip_uses_discovered_default_without_args() {
     let lines = text.lines().collect::<Vec<_>>();
     let header_line = lines[composer.y as usize];
 
-    assert!(header_line.contains("gpt-default"));
-    assert!(!header_line.contains("Default"));
-    assert!(header_line.contains("medium"));
+    assert!(header_line.contains("Astra 6.3"), "{header_line}");
+    assert!(!header_line.contains("gpt-default"), "{header_line}");
+    assert!(header_line.contains("low"), "{header_line}");
     assert_eq!(
         app.composer.active_target_config().harness_options(),
         HarnessOptions::default()
     );
     let options =
         app.interactive_harness_options(InteractiveHarness::Codex, InteractivePreset::Default);
-    assert_eq!(options.model.as_deref(), Some("gpt-default"));
-    assert_eq!(options.effort.as_deref(), Some("medium"));
+    assert_eq!(options.model.as_deref(), Some("gpt-6.3-astra"));
+    assert_eq!(options.effort.as_deref(), Some("low"));
 }
 
 #[test]
@@ -1596,23 +1596,23 @@ fn interactive_composer_codex_presets_use_role_default_efforts() {
     let plan_text = render_to_text(&mut app, 120, 20);
     let composer = app.layout.composer.unwrap();
     let plan_header = plan_text.lines().nth(composer.y as usize).unwrap();
-    assert!(plan_header.contains("Interactive: Codex / Astra 6.3 / xhigh"));
+    assert!(plan_header.contains("Interactive: Codex / Astra 6.3 / high"));
     let plan_options =
         app.interactive_harness_options(InteractiveHarness::Codex, InteractivePreset::Plan);
-    assert_eq!(plan_options.effort.as_deref(), Some("xhigh"));
+    assert_eq!(plan_options.effort.as_deref(), Some("high"));
 
     app.composer.interactive_preset = InteractivePreset::Review;
     let review_text = render_to_text(&mut app, 120, 20);
     let composer = app.layout.composer.unwrap();
     let review_header = review_text.lines().nth(composer.y as usize).unwrap();
-    assert!(review_header.contains("Interactive: Codex / Astra 6.3 / high"));
+    assert!(review_header.contains("Interactive: Codex / Astra 6.3 / medium"));
     let review_options =
         app.interactive_harness_options(InteractiveHarness::Codex, InteractivePreset::Review);
-    assert_eq!(review_options.effort.as_deref(), Some("high"));
+    assert_eq!(review_options.effort.as_deref(), Some("medium"));
 }
 
 #[test]
-fn interactive_composer_switch_to_antigravity_previews_neon_high_without_pinning() {
+fn interactive_composer_switch_to_antigravity_previews_helium_high_without_pinning() {
     let (_temp, root) = temp_root();
     let mut app = test_app(root);
     app.composer.mode = ComposerMode::Interactive;
@@ -1630,13 +1630,14 @@ fn interactive_composer_switch_to_antigravity_previews_neon_high_without_pinning
     let header_line = lines[composer.y as usize];
 
     assert!(
-        header_line.contains("Interactive: Antigravity / Neon / High"),
+        header_line.contains("Interactive: Antigravity / Helium / High"),
         "{header_line}"
     );
+    app.composer.interactive_harness = InteractiveHarness::Antigravity;
     let options = app
         .interactive_harness_options(InteractiveHarness::Antigravity, InteractivePreset::Default);
-    assert!(options.model.is_none());
-    assert!(options.effort.is_none());
+    assert_eq!(options.model.as_deref(), Some("Gemini Helium"));
+    assert_eq!(options.effort.as_deref(), Some("High"));
     assert_eq!(
         crate::acp::command_args(InteractivePreset::Default.read_only_intent(), &options),
         ["acp"]

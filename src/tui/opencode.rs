@@ -927,10 +927,11 @@ impl TuiApp {
                     };
                     let result = (|| -> Result<()> {
                         crate::runtime_config::check_launch_harness_settings(&self.state_dir)?;
+                        let cwd = self.chat_launch_cwd()?;
                         let harness = self.composer.interactive_harness;
                         let preset = self.composer.interactive_preset.persistent();
-                        let options = self.interactive_harness_options(harness, preset);
-                        let cwd = self.chat_launch_cwd()?;
+                        let options =
+                            self.interactive_harness_options_for_launch(&cwd, harness, preset)?;
                         ensure!(
                             harness == InteractiveHarness::OpenCode
                                 && preset == InteractivePreset::Default

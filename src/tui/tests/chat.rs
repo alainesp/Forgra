@@ -1065,7 +1065,7 @@ fn opencode_diagram_inherits_and_remembers_step_pairs() {
         value: value.into(),
         selected_entry: None,
     };
-    for (id, effort) in [("implement", "high"), ("review", "max")] {
+    for (id, effort) in [("implement", "high"), ("review", "high")] {
         enter(&mut app, provider(id, HarnessKind::OpenCode));
         let step = graph.step(id).unwrap();
         let preview = app.effective_workflow_step_profile(&workflow, step);
@@ -2392,7 +2392,7 @@ fn antigravity_automatic_pickers_preserve_inherited_chat_and_step_choices() {
     app.composer.mode = ComposerMode::Interactive;
     app.composer.interactive_harness = InteractiveHarness::Antigravity;
     app.focus_pane = FocusPane::Composer;
-    assert!(render_to_text(&mut app, 200, 30).contains("Flash 3.5 / Medium"));
+    assert!(render_to_text(&mut app, 200, 30).contains("Helium / High"));
     for focus in [ComposerFocus::Model, ComposerFocus::Effort] {
         app.composer.focus = focus;
         app.handle_key(enter, &app_tx, &log_tx).unwrap();
@@ -2416,7 +2416,7 @@ fn antigravity_automatic_pickers_preserve_inherited_chat_and_step_choices() {
     app.set_role_profile(HarnessRole::ImplementMedium, profile);
     let options = app
         .interactive_harness_options(InteractiveHarness::Antigravity, InteractivePreset::Default);
-    assert_eq!(options.model.as_deref(), Some("Gemini Neon"));
+    assert_eq!(options.model.as_deref(), Some("Gemini Helium"));
     assert_eq!(options.effort.as_deref(), Some("High"));
     let profile = app
         .workflow_preview_profiles(&workflow)
@@ -2437,7 +2437,7 @@ fn interactive_image_submit_checks_antigravity_default_after_paste() {
     app.model_catalog.harnesses.insert(
         HarnessKind::Antigravity,
         crate::harness_catalog::parse_codex_debug_models(
-            r#"{"id":"Gemini 4 Neon","capabilities":{"input":{"text":true,"image":false}}}"#,
+            r#"{"id":"Gemini Helium","capabilities":{"input":{"text":true,"image":false}}}"#,
         )
         .unwrap(),
     );
@@ -2464,7 +2464,7 @@ fn interactive_image_submit_checks_antigravity_default_after_paste() {
         app.error_message
             .as_deref()
             .unwrap()
-            .contains("Antigravity model 'Neon'")
+            .contains("Antigravity model 'Helium'")
     );
     assert_eq!(app.composer.image_attachments.len(), 1);
 }
@@ -2570,6 +2570,149 @@ fn interactive_codex_options_gate_untrusted_repo_full_access_profile() {
 
     assert_eq!(options.approval_policy, Some(ApprovalPolicy::AskUser));
     assert_eq!(options.codex_sandbox, None);
+}
+
+#[test]
+fn standalone_chat_options_use_launch_project_config_and_trust() {
+    use crate::harness_adapters::CodexServiceTier;
+    use crate::runtime_config::load_validated_forgra_config;
+    use InteractiveHarness::*;
+    use InteractivePreset as Mode;
+    let cases = [
+        (
+            Codex,
+            Mode::Default,
+            r#"{"harness_profiles":{"work":{"harness":"codex","approval_policy":"full_access","codex_sandbox":"danger_full_access","codex_service_tier":"standard"}},"roles":{"implement_medium":"work"}}"#,
+            r#"{"harness_profiles":{"work":{"harness":"codex","approval_policy":"full_access","codex_sandbox":"danger_full_access","codex_service_tier":"fast"}},"roles":{"implement_medium":"work"}}"#,
+            None,
+            Some(CodexServiceTier::Fast),
+        ),
+        (
+            OpenCode,
+            Mode::Default,
+            r#"{"harness_profiles":{"work":{"harness":"opencode","approval_policy":"full_access","opencode_agent":"owner-agent"}},"roles":{"implement_medium":"work"}}"#,
+            r#"{"harness_profiles":{"work":{"harness":"opencode","approval_policy":"ask_user","opencode_agent":"target-agent"}},"roles":{"implement_medium":"work"}}"#,
+            Some("target-agent"),
+            None,
+        ),
+        (
+            OpenCode,
+            Mode::Plan,
+            r#"{"harness_profiles":{"work":{"harness":"opencode","approval_policy":"full_access","opencode_agent":"owner-agent"}},"roles":{"plan":"work"}}"#,
+            r#"{"harness_profiles":{"work":{"harness":"opencode","approval_policy":"full_access","opencode_agent":"target-agent"}},"roles":{"plan":"work"}}"#,
+            Some("target-agent"),
+            None,
+        ),
+    ];
+    for (harness, preset, owner_config, target_config, expected_agent, expected_tier) in cases {
+        let (_temp, owner) = temp_git_root();
+        let target = owner.join("nested-target");
+        fs::create_dir_all(&target).unwrap();
+        init_git_repo(&target);
+        write_forgra_config(&owner, owner_config);
+        write_forgra_config(&target, target_config);
+        let owner_settings = load_validated_forgra_config(&owner).unwrap();
+        match harness {
+            Codex => {
+                crate::codex_trust::trust_codex_config(&owner, &owner_settings).unwrap();
+            }
+            OpenCode => {
+                crate::opencode_trust::trust_opencode_config(&owner, &owner_settings).unwrap();
+                crate::opencode_trust::trust_opencode_repository_only(&target).unwrap();
+            }
+            Antigravity => unreachable!(),
+        }
+        let (mut app, tx, logs) = test_app_with_channels(owner);
+        app.target_input = target.to_string();
+        app.captured_chat_launches = Some(Vec::new());
+        app.open_chat_draft(harness, preset, 0);
+        assert_eq!(app.focused_chat().unwrap().cwd, target);
+        app.composer.set_prompt("hello".into());
+        app.handle_key(
+            KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
+            &tx,
+            &logs,
+        )
+        .unwrap();
+
+        let launches = app.captured_chat_launches.as_ref().unwrap();
+        assert_eq!(
+            launches.len(),
+            1,
+            "{harness:?} {preset:?}: {:?}",
+            app.error_message
+        );
+        let options = &launches[0].harness_options;
+        assert_eq!(
+            options.approval_policy,
+            Some(ApprovalPolicy::AskUser),
+            "{harness:?} {preset:?}"
+        );
+        assert_eq!(options.codex_sandbox, None, "{harness:?} {preset:?}");
+        assert_eq!(
+            options.opencode_agent.as_deref(),
+            expected_agent,
+            "{harness:?} {preset:?}"
+        );
+        assert_eq!(
+            options.codex_service_tier, expected_tier,
+            "{harness:?} {preset:?}"
+        );
+    }
+}
+
+#[test]
+fn plan_handoff_options_use_managed_worktree_config() -> anyhow::Result<()> {
+    use crate::harness_adapters::CodexServiceTier;
+    use crate::runtime_config::load_validated_forgra_config;
+    let (_temp, owner) = temp_git_root();
+    write_forgra_config(
+        &owner,
+        r#"{"harness_profiles":{"work":{"harness":"codex","approval_policy":"full_access","codex_sandbox":"danger_full_access","codex_service_tier":"standard"}},"roles":{"implement_medium":"work"}}"#,
+    );
+    let repo = GitRepo::require(&owner)?;
+    let managed = repo.acquire_pooled_worktree(uuid::Uuid::new_v4(), "implement")?;
+    write_forgra_config(
+        &managed,
+        r#"{"harness_profiles":{"work":{"harness":"codex","approval_policy":"ask_user","codex_service_tier":"fast"}},"roles":{"implement_medium":"work"}}"#,
+    );
+    let owner_settings = load_validated_forgra_config(&owner)?;
+    crate::codex_trust::trust_codex_config(&owner, &owner_settings)?;
+    let (mut app, _tx, _logs) = test_app_with_channels(owner);
+    let mut composer = app.composer.clone();
+    composer.mode = ComposerMode::Interactive;
+    composer.interactive_harness = InteractiveHarness::Codex;
+    composer.interactive_preset = InteractivePreset::Default;
+    let plan = PlanImplementation {
+        origin: PlanOrigin {
+            tab_id: 1,
+            session_id: uuid::Uuid::new_v4(),
+            generation: 0,
+        },
+        choice: PlanChoice::ImplementCurrent,
+        confirmation: None,
+    };
+
+    let options = app
+        .build_plan_implementation_options(
+            plan,
+            &managed,
+            &mut composer,
+            "Implement the plan",
+            "Implement the plan",
+        )?
+        .expect("plan implementation options");
+
+    assert_eq!(
+        options.harness_options.approval_policy,
+        Some(ApprovalPolicy::AskUser)
+    );
+    assert_eq!(options.harness_options.codex_sandbox, None);
+    assert_eq!(
+        options.harness_options.codex_service_tier,
+        Some(CodexServiceTier::Fast)
+    );
+    Ok(())
 }
 
 #[test]
@@ -2999,8 +3142,8 @@ async fn acp_compact_requires_advertisement_and_skips_plan_wrapping() {
         .as_ref()
         .unwrap()
         .harness_options;
-    assert_eq!(launch.model.as_deref(), Some("Gemini 3.5 Flash"));
-    assert_eq!(launch.effort.as_deref(), Some("Medium"));
+    assert_eq!(launch.model.as_deref(), Some("Gemini Helium"));
+    assert_eq!(launch.effort.as_deref(), Some("High"));
     while app.focused_chat().unwrap().status.is_running() {
         let msg = receive_tui_message(&mut rx).await;
         app.handle_tui_message_with_sender(msg, &tx);

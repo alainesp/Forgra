@@ -18,7 +18,7 @@ pub(super) fn load_workflow_target_settings(
     let root = target_git_root.filter(|root| *root != state_dir)?;
     Some(CachedWorkflowTargetSettings {
         root: root.to_owned(),
-        config: crate::harness_config::load_validated_forgra_config(root).ok()?,
+        config: crate::runtime_config::load_validated_forgra_config(root).ok()?,
         catalog: load_tui_model_catalog(root).0,
     })
 }

@@ -1,7 +1,6 @@
 use super::*;
 use crate::harness_config::{ModelPreset, onboarding_selection};
 
-use crate::harness_config::DEFAULT_OPENCODE_MODEL;
 use crate::harness_config::ForgraConfig;
 use crate::harness_config::ReviewReworkEffort;
 use crate::task_tests::{
@@ -540,9 +539,10 @@ impl OnboardingWizard {
                 }
             }
             OnboardingSetupFocus::Preset => {
-                self.model_preset = match self.model_preset {
-                    ModelPreset::Quality => ModelPreset::Balance,
-                    ModelPreset::Balance => ModelPreset::Quality,
+                self.model_preset = if delta < 0 {
+                    self.model_preset.previous()
+                } else {
+                    self.model_preset.next()
                 };
             }
             OnboardingSetupFocus::Harnesses => self.move_selected_harness(delta),
@@ -1213,7 +1213,7 @@ impl TuiApp {
                             reset_detection = onboarding.toggle_selected_harness()
                         }
                         OnboardingSetupFocus::Preset => {
-                            onboarding.model_preset = ModelPreset::Quality
+                            onboarding.model_preset = ModelPreset::default()
                         }
                         OnboardingSetupFocus::MaxActive => onboarding.max_active = None,
                         OnboardingSetupFocus::Replan => onboarding.replan = Default::default(),
@@ -1673,7 +1673,6 @@ impl TuiApp {
             .primary_harness
             .expect("apply_enabled checked primary harness");
         let uses_opencode = onboarding.uses_opencode();
-        let opencode_model = uses_opencode.then_some(DEFAULT_OPENCODE_MODEL);
         let automation = onboarding.automation;
         let approval_policy = automation.approval_policy();
         let max_active = onboarding.max_active;
@@ -1685,95 +1684,168 @@ impl TuiApp {
         let refactor = onboarding.refactor;
         let effort = onboarding.effort;
         let model_preset = onboarding.model_preset;
-        let previous_review = crate::harness_config::apply_onboarding_config(
-            &self.state_dir,
-            &enabled_harnesses,
-            primary_harness,
-            model_preset,
-            approval_policy,
-            commands,
-            onboarding.detection_result.environment_setup.as_ref(),
-            Some((minimum, effort)),
-        )
-        .map_err(|error| format!("Forgra config save failed: {error:#}"))?;
-        crate::harness_config::update_replan_minimum(&self.state_dir, replan)
-            .map_err(|e| format!("{e:#}"))?;
-        crate::harness_config::update_refactor_minimum(&self.state_dir, refactor)
-            .map_err(|e| format!("{e:#}"))?;
-        self.invalidate_pending_project_refresh();
+        let config_path = crate::harness_config::config_path(&self.state_dir);
+        let previous_config = snapshot_optional_file(&config_path)
+            .map_err(|error| format!("Reading onboarding configuration failed: {error:#}"))?;
+        let mut config_write = None;
+        let codex_trust_path = crate::codex_trust::trust_path_for_repo(&self.state_dir).ok();
+        let opencode_trust_path = crate::opencode_trust::trust_path_for_repo(&self.state_dir).ok();
+        let previous_codex_trust = match &codex_trust_path {
+            Some(path) => snapshot_optional_file(path)
+                .map_err(|error| format!("Reading Codex trust failed: {error:#}"))?,
+            None => None,
+        };
+        let previous_opencode_trust = match &opencode_trust_path {
+            Some(path) => snapshot_optional_file(path)
+                .map_err(|error| format!("Reading OpenCode trust failed: {error:#}"))?,
+            None => None,
+        };
+        let mut expected_codex_trust = previous_codex_trust.clone();
+        let mut expected_opencode_trust = previous_opencode_trust.clone();
+        let persist_result =
+            (|| -> std::result::Result<(ForgraConfig, WorkflowOverrides), String> {
+                let written = crate::harness_config::apply_onboarding_config(
+                    &self.state_dir,
+                    &enabled_harnesses,
+                    primary_harness,
+                    model_preset,
+                    approval_policy,
+                    commands,
+                    onboarding.detection_result.environment_setup.as_ref(),
+                    Some(crate::harness_config::OnboardingThresholds {
+                        review: minimum,
+                        effort,
+                        replan,
+                        refactor,
+                    }),
+                )
+                .map_err(|error| format!("Forgra config save failed: {error:#}"))?;
+                config_write = Some(written);
+                let git = GitConfig {
+                    remote_push_after_task_delivery: automation.remote_push_after_task_delivery(),
+                };
+                let config = load_validated_forgra_config(&self.state_dir)
+                    .map_err(|error| format!("Forgra config reload failed: {error:#}"))?;
+                if primary_harness == HarnessKind::Codex
+                    && approval_policy == ApprovalPolicy::FullAccess
+                {
+                    trust_onboarding_profiles(&config, |name| {
+                        let result = trust_codex_profile(&self.state_dir, &config, name);
+                        if result.is_ok()
+                            && let Some(path) = &codex_trust_path
+                        {
+                            expected_codex_trust = snapshot_optional_file(path)?;
+                        }
+                        result
+                    })
+                    .map_err(|error| format!("Codex trust update failed: {error:#}"))?;
+                }
+                if uses_opencode {
+                    crate::opencode_trust::trust_opencode_repository_only(&self.state_dir)
+                        .map_err(|error| format!("OpenCode trust update failed: {error:#}"))?;
+                    if let Some(path) = &opencode_trust_path {
+                        expected_opencode_trust = snapshot_optional_file(path)
+                            .map_err(|error| format!("Reading OpenCode trust failed: {error:#}"))?;
+                    }
+                    if approval_policy == ApprovalPolicy::FullAccess {
+                        trust_onboarding_profiles(&config, |name| {
+                            let result = crate::opencode_trust::sync_opencode_profile_trust(
+                                &self.state_dir,
+                                &config,
+                                name,
+                            );
+                            if result.is_ok()
+                                && let Some(path) = &opencode_trust_path
+                            {
+                                expected_opencode_trust = snapshot_optional_file(path)?;
+                            }
+                            result
+                        })
+                        .map_err(|error| format!("OpenCode trust update failed: {error:#}"))?;
+                    }
+                }
+                let (current, warning) = load_tui_config(&self.state_dir);
+                if let Some(error) = warning {
+                    return Err(format!("TUI config save failed: {error}"));
+                }
+                let mut overrides = current.workflow_overrides;
+                apply_onboarding_workflow_overrides(
+                    &mut overrides,
+                    &self.base_dir,
+                    automation,
+                    commands,
+                )
+                .map_err(|error| format!("TUI config save failed: {error:#}"))?;
+                let marker = OnboardingConfig {
+                    model_preset,
+                    completed_version: Some(ONBOARDING_VERSION),
+                    completed_at: Some(onboarding_completed_at()),
+                    skipped: false,
+                };
+                save_tui_onboarding_apply_config(
+                    &self.state_dir,
+                    marker,
+                    &overrides,
+                    git,
+                    max_active,
+                )
+                .map_err(|error| format!("TUI config save failed: {error:#}"))?;
+                Ok::<_, String>((config, overrides))
+            })();
+        let (mut config, overrides) = match persist_result {
+            Ok(result) => result,
+            Err(error) => {
+                let mut message = error;
+                if let Some(written) = config_write
+                    && let Err(restore) = restore_optional_file_if_unchanged(
+                        &config_path,
+                        previous_config.as_deref(),
+                        Some(&written.bytes),
+                    )
+                {
+                    message.push_str(&format!(
+                        ". Restoring onboarding configuration failed: {restore:#}"
+                    ));
+                    if let Err(restore) = crate::harness_config::restore_onboarding_review(
+                        &self.state_dir,
+                        (minimum, effort),
+                        written.previous_review,
+                    ) {
+                        message
+                            .push_str(&format!(". Restoring review settings failed: {restore:#}"));
+                    }
+                }
+                let codex_trust_restore = match &codex_trust_path {
+                    Some(path) => restore_optional_file_if_unchanged(
+                        path,
+                        previous_codex_trust.as_deref(),
+                        expected_codex_trust.as_deref(),
+                    ),
+                    None => Ok(()),
+                };
+                let opencode_trust_restore = match &opencode_trust_path {
+                    Some(path) => restore_optional_file_if_unchanged(
+                        path,
+                        previous_opencode_trust.as_deref(),
+                        expected_opencode_trust.as_deref(),
+                    ),
+                    None => Ok(()),
+                };
+                if let Err(restore) = codex_trust_restore {
+                    message.push_str(&format!(". Restoring Codex trust failed: {restore:#}"));
+                }
+                if let Err(restore) = opencode_trust_restore {
+                    message.push_str(&format!(". Restoring OpenCode trust failed: {restore:#}"));
+                }
+                return Err(message);
+            }
+        };
+        // Persistence succeeded; publish the new runtime preference immediately.
+        config.model_preset = model_preset;
         let git = GitConfig {
             remote_push_after_task_delivery: automation.remote_push_after_task_delivery(),
         };
-        let (config, overrides) = (|| {
-            let config = load_validated_forgra_config(&self.state_dir)
-                .map_err(|error| format!("Forgra config reload failed: {error:#}"))?;
-            if primary_harness == HarnessKind::Codex
-                && approval_policy == ApprovalPolicy::FullAccess
-            {
-                trust_onboarding_profiles(&config, |name| {
-                    trust_codex_profile(&self.state_dir, &config, name)
-                })
-                .map_err(|error| format!("Codex trust update failed: {error:#}"))?;
-            }
-            if uses_opencode {
-                crate::opencode_trust::trust_opencode_repository_only(&self.state_dir)
-                    .map_err(|error| format!("OpenCode trust update failed: {error:#}"))?;
-                if approval_policy == ApprovalPolicy::FullAccess {
-                    trust_onboarding_profiles(&config, |name| {
-                        crate::opencode_trust::sync_opencode_profile_trust(
-                            &self.state_dir,
-                            &config,
-                            name,
-                        )
-                    })
-                    .map_err(|error| format!("OpenCode trust update failed: {error:#}"))?;
-                }
-            }
-            let (current, warning) = load_tui_config(&self.state_dir);
-            if let Some(error) = warning {
-                return Err(format!("TUI config save failed: {error}"));
-            }
-            let mut overrides = current.workflow_overrides;
-            apply_onboarding_workflow_overrides(
-                &mut overrides,
-                &self.base_dir,
-                automation,
-                commands,
-            )
-            .map_err(|error| format!("TUI config save failed: {error:#}"))?;
-            let marker = OnboardingConfig {
-                model_preset,
-                completed_version: Some(ONBOARDING_VERSION),
-                completed_at: Some(onboarding_completed_at()),
-                skipped: false,
-            };
-            save_tui_onboarding_apply_config(&self.state_dir, marker, &overrides, git, max_active)
-                .map_err(|error| format!("TUI config save failed: {error:#}"))?;
-            if let Some(model) = opencode_model {
-                let target = self
-                    .composer
-                    .targets
-                    .entry(InteractiveHarness::OpenCode)
-                    .or_default();
-                if target.model.is_none() {
-                    target.select_opencode_model(Some(model.to_owned()));
-                }
-            }
-            save_tui_composer_config(&self.state_dir, &self.composer.config())
-                .map_err(|error| format!("TUI config save failed: {error:#}"))?;
-            Ok::<_, String>((config, overrides))
-        })()
-        .map_err(|error| {
-            match crate::harness_config::restore_onboarding_review(
-                &self.state_dir,
-                (minimum, effort),
-                previous_review,
-            ) {
-                Ok(()) => error,
-                Err(restore) => format!("{error}. Restoring review settings failed: {restore:#}"),
-            }
-        })?;
-
+        self.invalidate_pending_project_refresh();
         self.codex_trust_evaluation = evaluate_codex_trust(&self.state_dir, &config).ok();
         self.opencode_trust_evaluation =
             crate::opencode_trust::evaluate_opencode_trust(&self.state_dir, &config).ok();
@@ -1814,6 +1886,37 @@ impl TuiApp {
                 Style::default().fg(self.palette.error),
             ),
         }
+    }
+}
+
+fn snapshot_optional_file(path: &Utf8Path) -> Result<Option<Vec<u8>>> {
+    match fs::read(path) {
+        Ok(bytes) => Ok(Some(bytes)),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error).with_context(|| format!("reading {path}")),
+    }
+}
+
+fn restore_optional_file_if_unchanged(
+    path: &Utf8Path,
+    previous: Option<&[u8]>,
+    expected: Option<&[u8]>,
+) -> Result<()> {
+    let current = snapshot_optional_file(path)?;
+    if current.as_deref() == previous {
+        return Ok(());
+    }
+    if current.as_deref() != expected {
+        bail!("{path} changed during onboarding");
+    }
+    match previous {
+        Some(bytes) => crate::artifacts::write_atomic_bytes(path.as_std_path(), bytes)
+            .with_context(|| format!("restoring {path}")),
+        None => match fs::remove_file(path) {
+            Ok(()) => Ok(()),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(error) => Err(error).with_context(|| format!("removing {path}")),
+        },
     }
 }
 
@@ -3061,7 +3164,7 @@ fn set_onboarding_test_commands(overrides: &mut WorkflowOverrides, commands: &[V
 
 fn trust_onboarding_profiles(
     config: &ForgraConfig,
-    sync: impl Fn(&str) -> Result<bool>,
+    mut sync: impl FnMut(&str) -> Result<bool>,
 ) -> Result<()> {
     let profile_names = crate::harness_config::onboarding_roles()
         .map(|info| profile_name_for_role_or_default(config, info.role))
@@ -3132,7 +3235,7 @@ mod tests {
         assert!(token.is_cancelled());
         app.handle_onboarding_detection_finished(id, stale);
         let wizard = app.onboarding.as_ref().unwrap();
-        assert_eq!(wizard.model_preset, ModelPreset::Balance);
+        assert_eq!(wizard.model_preset, ModelPreset::Quality);
         assert_ne!(wizard.detection_result.source, "stale");
         assert!(!wizard.detection_started);
         assert_eq!(wizard.test_commands, commands);
@@ -3140,7 +3243,7 @@ mod tests {
             .unwrap();
         assert_eq!(
             app.onboarding.as_ref().unwrap().model_preset,
-            ModelPreset::Quality
+            ModelPreset::Balance
         );
     }
 

@@ -1156,7 +1156,7 @@ fn chat_header_responsive_layout_preserves_priorities_and_recalculates_hits() {
     let header = buffer_row_text(&buffer, area.y, area.x, area.width);
     assert!(header.contains("Codex"), "{header}");
     assert!(header.contains('…'), "{header}");
-    assert!(header.contains("xhigh"), "{header}");
+    assert!(header.contains("high"), "{header}");
     assert!(header.contains("Standard"), "{header}");
     assert!(
         header.trim_end().ends_with("Plan / Full Access"),
@@ -1994,5 +1994,103 @@ async fn queued_chat_speed_and_model_are_sent_together_on_resume_and_turn_start(
             json!("ultrafast")
         };
         assert_eq!(params.get("serviceTier"), Some(&speed));
+    }
+}
+#[test]
+fn standalone_chat_preset_launches_keep_inherited_selections_unset() {
+    use InteractiveHarness::*;
+    use InteractivePreset::{Default, Plan, Review};
+    let astra = "gpt-6.3-astra";
+    let flash = "opencode-go/deepseek-v4.1-flash";
+    let helium = "Gemini Helium";
+    let hydrogen = "Gemini Hydrogen";
+    let neon = "Gemini Neon";
+    for (harness, preset, expected) in [
+        (
+            Codex,
+            "quality",
+            [(astra, "medium"), (astra, "high"), (astra, "high")],
+        ),
+        (
+            Codex,
+            "balance",
+            [(astra, "low"), (astra, "high"), (astra, "medium")],
+        ),
+        (
+            Codex,
+            "cheap",
+            [("gpt-6-luna", "high"), (astra, "low"), (astra, "low")],
+        ),
+        (
+            Antigravity,
+            "quality",
+            [(hydrogen, "High"), (neon, "XHigh"), (neon, "XHigh")],
+        ),
+        (
+            Antigravity,
+            "balance",
+            [(helium, "High"), (neon, "XHigh"), (hydrogen, "High")],
+        ),
+        (
+            Antigravity,
+            "cheap",
+            [(helium, "Medium"), (hydrogen, "High"), (helium, "High")],
+        ),
+        (OpenCode, "quality", [(flash, "max"); 3]),
+        (
+            OpenCode,
+            "balance",
+            [(flash, "high"), (flash, "max"), (flash, "high")],
+        ),
+        (
+            OpenCode,
+            "cheap",
+            [(flash, "low"), (flash, "high"), (flash, "high")],
+        ),
+    ] {
+        let (_temp, root) = writable_chat_root(harness);
+        write_tui_config(
+            &root,
+            &serde_json::json!({"onboarding":{"model_preset":preset}}).to_string(),
+        );
+        for (mode, (model, effort)) in [Default, Plan, Review].into_iter().zip(expected) {
+            let (mut app, tx, logs) = test_app_with_channels(root.clone());
+            app.captured_chat_launches = Some(Vec::new());
+            app.open_chat_draft(harness, if mode == Review { Plan } else { mode }, 0);
+            app.composer.set_prompt(
+                if mode == Review {
+                    "/review initial"
+                } else {
+                    "initial"
+                }
+                .into(),
+            );
+            app.handle_key(
+                KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
+                &tx,
+                &logs,
+            )
+            .unwrap();
+            let launches = app.captured_chat_launches.as_ref().unwrap();
+            assert_eq!(
+                launches.len(),
+                1,
+                "{harness:?} {preset} {mode:?} {:?}",
+                app.error_message
+            );
+            let launch = &launches[0];
+            assert_eq!(launch.preset, mode);
+            assert_eq!(
+                (
+                    launch.harness_options.model.as_deref(),
+                    launch.harness_options.effort.as_deref()
+                ),
+                (Some(model), Some(effort)),
+                "{harness:?} {preset} {mode:?}"
+            );
+            if let Some(raw) = &launch.selections {
+                assert!(raw.model.is_none() && raw.effort.is_none());
+            }
+        }
     }
 }

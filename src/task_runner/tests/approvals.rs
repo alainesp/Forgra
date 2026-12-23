@@ -715,8 +715,12 @@ async fn plan_approval_models_respect_opencode_discovery_and_managed_effort() ->
         .iter()
         .find(|s| s.model == saved.model)
         .unwrap();
-    assert!(managed.effort.is_none());
-    refreshed.validate(managed)?;
+    // Keep the unavailable saved choice visible until the operator selects Default.
+    assert_eq!(managed.effort, saved.effort);
+    assert!(refreshed.validate(managed).is_err());
+    let mut provider_default = managed.clone();
+    provider_default.effort = None;
+    refreshed.validate(&provider_default)?;
 
     let entry = catalog.harnesses.get_mut(&HarnessKind::OpenCode).unwrap();
     entry.models[0].efforts = vec!["low".into(), "high".into()];

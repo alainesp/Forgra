@@ -206,8 +206,8 @@ fn workflow_composer_preview_uses_tight_labels_when_full_does_not_fit() {
     assert_eq!(app.composer.workflow_preview_scroll_x, 0);
 
     let strip_text = composer_workflow_preview_strip_text(&app, &text);
-    assert!(strip_text.contains("Codex/Astra 6.3/xhigh"));
-    assert!(!strip_text.contains("Codex / Astra 6.3 / xhigh"));
+    assert!(strip_text.contains("Codex/Astra 6.3/high"));
+    assert!(!strip_text.contains("Codex / Astra 6.3 / high"));
     for step_title in ["PLAN", "IMPLEMENT", "TESTS", "REVIEW", "GIT"] {
         assert!(strip_text.contains(step_title), "missing {step_title}");
     }
@@ -228,7 +228,7 @@ fn workflow_composer_preview_uses_tight_labels_when_full_does_not_fit() {
     let menu = render_to_text(&mut app, terminal_width, 30);
     assert!(!menu.contains("Harness: Codex"));
     assert!(!menu.contains("Model: Astra 6.3"));
-    assert!(!menu.contains("Effort: xhigh"));
+    assert!(!menu.contains("Effort: high"));
     assert!(menu.contains("Skill:"));
 }
 
@@ -262,9 +262,9 @@ fn workflow_composer_preview_uses_minimal_labels_and_title_menu_edits_hidden_har
     assert_eq!(app.composer.workflow_preview_scroll_x, 0);
 
     let strip_text = composer_workflow_preview_strip_text(&app, &text);
-    assert!(strip_text.contains("Astra 6.3/xhigh"));
-    assert!(!strip_text.contains("Codex/Astra 6.3/xhigh"));
-    assert!(!strip_text.contains("Codex / Astra 6.3 / xhigh"));
+    assert!(strip_text.contains("Astra 6.3/high"));
+    assert!(!strip_text.contains("Codex/Astra 6.3/high"));
+    assert!(!strip_text.contains("Codex / Astra 6.3 / high"));
     assert!(
         !app.layout
             .composer_workflow_field_hits
@@ -281,7 +281,7 @@ fn workflow_composer_preview_uses_minimal_labels_and_title_menu_edits_hidden_har
     let text = render_to_text(&mut app, terminal_width, 30);
     assert!(text.contains("Harness: Codex"));
     assert!(!text.contains("Model: Astra 6.3"));
-    assert!(!text.contains("Effort: xhigh"));
+    assert!(!text.contains("Effort: high"));
     assert!(text.contains("Approval: Ask the User"));
     assert!(text.contains("Skill:"));
 
@@ -292,7 +292,7 @@ fn workflow_composer_preview_uses_minimal_labels_and_title_menu_edits_hidden_har
     let wide = render_to_text(&mut app, 260, 30);
     assert!(!wide.contains("Harness: Codex"));
     assert!(!wide.contains("Model: Astra 6.3"));
-    assert!(!wide.contains("Effort: xhigh"));
+    assert!(!wide.contains("Effort: high"));
     assert!(wide.contains("Skill:"));
     assert!(matches!(
         app.composer.popover,
@@ -308,7 +308,7 @@ fn workflow_composer_preview_uses_minimal_labels_and_title_menu_edits_hidden_har
     let narrow = render_to_text(&mut app, terminal_width, 30);
     assert!(narrow.contains("Harness: Codex"));
     assert!(!narrow.contains("Model: Astra 6.3"));
-    assert!(!narrow.contains("Effort: xhigh"));
+    assert!(!narrow.contains("Effort: high"));
     popover_hit(&app, |kind| {
         matches!(kind, PopoverHitKind::ComposerWorkflowTitleMenuEntry(1))
     });
@@ -405,34 +405,31 @@ fn workflow_composer_progressive_labels_match_every_expansion_boundary() {
         assert_eq!(state.nodes[tests_index].detail, "run tests");
         assert!(state.nodes[tests_index].detail_segments.is_empty());
     }
-    assert_eq!(
-        states[0].nodes[step_index("plan")].detail,
-        "Astra 6.3/xhigh"
-    );
+    assert_eq!(states[0].nodes[step_index("plan")].detail, "Astra 6.3/high");
     assert_eq!(
         states[0].nodes[step_index("implement")].detail,
-        "Multiple/Multiple"
+        "Astra 6.3/Multiple"
     );
     assert_eq!(
         states[0].nodes[step_index("review")].detail,
-        "Astra 6.3/High"
+        "Astra 6.3/Multiple"
     );
-    assert_eq!(states[0].nodes[step_index("git")].detail, "Sol 6.2/high");
+    assert_eq!(states[0].nodes[step_index("git")].detail, "Astra 6.3/low");
     assert_eq!(
         states[6].nodes[step_index("plan")].detail,
-        "Codex/Astra 6.3/xhigh"
+        "Codex/Astra 6.3/high"
     );
     assert_eq!(
         states[6].nodes[step_index("git")].detail,
-        "Codex/Sol 6.2/high"
+        "Codex/Astra 6.3/low"
     );
     assert_eq!(
         states[7].nodes[step_index("plan")].detail,
-        "Codex / Astra 6.3 / xhigh"
+        "Codex / Astra 6.3 / high"
     );
     assert_eq!(
         states[12].nodes[step_index("git")].detail,
-        "Codex / Sol 6.2 / high"
+        "Codex / Astra 6.3 / low"
     );
 
     for (index, state) in states.iter().enumerate().skip(1) {
@@ -783,13 +780,13 @@ fn workflow_composer_partial_expansion_controls_follow_selected_layout() {
     assert_eq!(preview.height, COMPOSER_WORKFLOW_PREVIEW_ROWS);
     assert_eq!(app.composer.workflow_preview_scroll_x, 0);
     let strip_text = composer_workflow_preview_strip_text(&app, &text);
-    assert!(strip_text.contains("Codex/Astra 6.3/xhigh"), "{strip_text}");
-    assert!(strip_text.contains("Multiple/Multiple"), "{strip_text}");
+    assert!(strip_text.contains("Codex/Astra 6.3/high"), "{strip_text}");
+    assert!(strip_text.contains("Astra 6.3/Multiple"), "{strip_text}");
     assert!(
         !strip_text.contains("Codex/Multiple/Multiple"),
         "{strip_text}"
     );
-    assert!(strip_text.contains("Sol 6.2/high"), "{strip_text}");
+    assert!(strip_text.contains("Astra 6.3/low"), "{strip_text}");
 
     let plan_harness = composer_workflow_field_hit(&app, "plan", ComposerWorkflowField::Harness);
     app.handle_mouse_event(mouse(
@@ -1079,7 +1076,7 @@ fn workflow_composer_title_menu_treats_partial_field_hits_as_visible() {
     );
     assert!(entries.contains("Harness: Codex"), "{entries}");
     assert!(!entries.contains("Model: Astra 6.3"), "{entries}");
-    assert!(entries.contains("Effort: xhigh"), "{entries}");
+    assert!(entries.contains("Effort: high"), "{entries}");
     assert!(entries.contains("Skill:"), "{entries}");
 }
 
@@ -1560,11 +1557,11 @@ fn workflow_composer_step_fields_open_popovers() {
         Some(ComposerPopover::WorkflowEffort {
             ref step_id,
             ref value,
-            selected_entry: Some(3),
-        }) if step_id == "plan" && value == "xhigh"
+            selected_entry: Some(2),
+        }) if step_id == "plan" && value == "high"
     ));
     let picker = render_to_text(&mut app, 260, 24);
-    assert!(picker.contains("xhigh"));
+    assert!(picker.contains("high"));
 
     app.composer.popover = None;
     render_to_text(&mut app, 260, 30);
@@ -1592,8 +1589,8 @@ fn workflow_composer_step_fields_open_popovers() {
         Some(ComposerPopover::WorkflowModel {
             ref step_id,
             ref value,
-            selected_entry: Some(0),
-        }) if step_id == "git" && value == "gpt-6.2-sol"
+            selected_entry: Some(1),
+        }) if step_id == "git" && value == "gpt-6.3-astra"
     ));
     let graph = app.workflow_graph_for_id(&workflow_id).unwrap();
     assert_eq!(
@@ -1601,7 +1598,7 @@ fn workflow_composer_step_fields_open_popovers() {
             .iter()
             .map(|entry| entry.value.as_str())
             .collect::<Vec<_>>(),
-        ["gpt-6.2-sol", "gpt-6.3-astra"]
+        ["gpt-6.2-sol", "gpt-6.3-astra", "gpt-6-luna"]
     );
 
     app.composer.popover = None;
@@ -1617,8 +1614,8 @@ fn workflow_composer_step_fields_open_popovers() {
         Some(ComposerPopover::WorkflowEffort {
             ref step_id,
             ref value,
-            selected_entry: Some(2),
-        }) if step_id == "git" && value == "high"
+            selected_entry: Some(0),
+        }) if step_id == "git" && value == "low"
     ));
 }
 
@@ -1677,10 +1674,10 @@ fn workflow_composer_git_preview_matches_target_repo_launch_with_partial_overrid
             },
             None,
             None,
-            "high",
+            "medium",
         ),
         (model_picker(Some(2)), Some("limited"), None, "medium"),
-        (model_picker(None), None, None, "high"),
+        (model_picker(None), None, None, "medium"),
         (
             ComposerPopover::WorkflowEffort {
                 step_id: "git".to_owned(),
@@ -1759,7 +1756,10 @@ fn workflow_composer_harness_selection_clears_stale_model_for_acp() {
         &app.model_catalog,
     );
     assert_eq!(harness, HarnessKind::Antigravity);
-    assert_eq!((options.model, options.effort), (None, None));
+    assert_eq!(
+        (options.model, options.effort),
+        (Some("Gemini Neon".to_owned()), Some("XHigh".to_owned()))
+    );
 
     let buffer = render_to_buffer(&mut app, 220, 30);
     let harness = composer_workflow_field_hit(&app, "plan", ComposerWorkflowField::Harness);
@@ -1775,7 +1775,7 @@ fn workflow_composer_harness_selection_clears_stale_model_for_acp() {
     );
     assert_eq!(
         buffer_row_text(&buffer, effort.area.y, effort.area.x, effort.area.width),
-        "High"
+        "XHigh"
     );
 }
 
@@ -1826,7 +1826,7 @@ fn workflow_composer_diagram_picker_mouse_clicks_commit_and_close() {
     );
     assert_eq!(
         buffer_row_text(&buffer, effort.area.y, effort.area.x, effort.area.width),
-        "High"
+        "XHigh"
     );
 
     let graph = app.workflow_graph_for_id(&workflow_id).unwrap();
@@ -1984,7 +1984,7 @@ fn workflow_composer_step_title_menu_hides_visible_profile_fields_and_keeps_othe
     assert!(!text.contains("Strategy:"));
     assert!(!text.contains("Harness: Codex"));
     assert!(!text.contains("Model: Astra 6.3"));
-    assert!(!text.contains("Effort: xhigh"));
+    assert!(!text.contains("Effort: high"));
     assert!(text.contains("Approval: Ask the User"));
     assert!(text.contains("Skill:"));
     assert!(!text.contains("bypass"));
@@ -2375,8 +2375,8 @@ fn workflow_composer_git_title_menu_toggles_delivery_options() {
     let entries = app.composer_workflow_title_menu_entries_for_step_id("git");
     let entries = format!("{entries:?}");
     assert!(entries.contains("Harness: Codex"), "{entries}");
-    assert!(entries.contains("Model: Sol 6.2"), "{entries}");
-    assert!(entries.contains("Effort: high"), "{entries}");
+    assert!(entries.contains("Model: Astra 6.3"), "{entries}");
+    assert!(entries.contains("Effort: low"), "{entries}");
     assert!(entries.contains("Approval: Ask the User"), "{entries}");
     assert!(entries.contains("Commit to: current branch"), "{entries}");
     assert!(entries.contains("Push: on"), "{entries}");

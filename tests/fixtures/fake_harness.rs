@@ -947,11 +947,36 @@ fn run_fake_codex_app_server(mode: &str) {
     }
 }
 
+fn antigravity_acp_config_options(model: &str, effort: &str) -> String {
+    format!(
+        r#"[{{"id":"model","category":"model","type":"select","currentValue":{},"options":[{{"value":"gemini-4-neon","name":"Gemini Neon"}},{{"value":"gemini-4-helium","name":"Gemini Helium"}},{{"value":"gemini-4-hydrogen","name":"Gemini Hydrogen"}},{{"value":"gemini-4-carbon","name":"Gemini Carbon"}},{{"value":"gemini-4-argon","name":"Gemini Argon"}}]}},{{"id":"thought_level","category":"thought_level","type":"select","currentValue":{},"options":[{{"value":"low","name":"Low"}},{{"value":"medium","name":"Medium"}},{{"value":"high","name":"High"}},{{"value":"xhigh","name":"XHigh"}}]}}]"#,
+        json_string(model),
+        json_string(effort)
+    )
+}
+
+fn apply_acp_config_option(request: &str, model: &mut String, effort: &mut String) {
+    let value = json_string_field(request, "value").unwrap_or_default();
+    match json_string_field(request, "configId").as_deref() {
+        Some("model") => *model = value,
+        Some("thought_level" | "effort") => *effort = value,
+        _ => {}
+    }
+}
+
 // Each line is a completed assistant reply, or null to exit mid-prompt.
 fn scripted_acp_plan(record_path: &Path) {
     let script = std::fs::read_to_string(record_path.with_extension("script")).unwrap();
     let path = record_path.with_extension("requests");
     let previous = std::fs::read_to_string(&path).unwrap_or_default();
+    let mut model = "gemini-4-neon".to_owned();
+    let mut effort = "high".to_owned();
+    for line in previous
+        .lines()
+        .filter(|line| line.contains("\"method\":\"session/set_config_option\""))
+    {
+        apply_acp_config_option(line, &mut model, &mut effort);
+    }
     let mut replies = script.lines().skip(
         previous
             .lines()
@@ -967,14 +992,24 @@ fn scripted_acp_plan(record_path: &Path) {
         let request = request.unwrap();
         writeln!(requests, "{request}").unwrap();
         let id = json_id(&request);
-        let result = match json_string_field(&request, "method").as_deref() {
+        let method = json_string_field(&request, "method");
+        let result = match method.as_deref() {
             Some("initialize") => {
                 r#"{"protocolVersion":1,"agentCapabilities":{"sessionCapabilities":{"resume":{}}}}"#
+                    .to_owned()
             }
-            Some("session/new" | "session/resume") => {
-                r#"{"sessionId":"interview","modes":{"currentModeId":"plan","availableModes":[{"id":"plan"},{"id":"default"}]}}"#
+            Some("session/new" | "session/resume") => format!(
+                r#"{{"sessionId":"interview","modes":{{"currentModeId":"plan","availableModes":[{{"id":"plan"}},{{"id":"default"}}]}},"configOptions":{}}}"#,
+                antigravity_acp_config_options(&model, &effort)
+            ),
+            Some("session/set_mode") => r#"{"currentModeId":"default"}"#.to_owned(),
+            Some("session/set_config_option") => {
+                apply_acp_config_option(&request, &mut model, &mut effort);
+                format!(
+                    r#"{{"configOptions":{}}}"#,
+                    antigravity_acp_config_options(&model, &effort)
+                )
             }
-            Some("session/set_mode") => r#"{"currentModeId":"default"}"#,
             Some("session/prompt") => {
                 let reply = replies.next().expect("unexpected automatic retry");
                 if reply == "null" {
@@ -986,7 +1021,7 @@ fn scripted_acp_plan(record_path: &Path) {
                 println!(
                     r#"{{"method":"session/update","params":{{"sessionId":"interview","update":{{"sessionUpdate":"usage_update","usage":{{"inputTokens":7,"outputTokens":3}}}}}}}}"#
                 );
-                r#"{"stopReason":"end_turn"}"#
+                r#"{"stopReason":"end_turn"}"#.to_owned()
             }
             Some("session/cancel") => break,
             _ => panic!("unexpected ACP message: {request}"),
@@ -998,18 +1033,30 @@ fn scripted_acp_plan(record_path: &Path) {
 fn replay_acp_questions(record_path: &Path) {
     let mut lines = std::io::stdin().lock().lines().map(Result::unwrap);
     let stream = std::fs::read_to_string(record_path.with_extension("stream")).ok();
+    let mut model = "gemini-4-neon".to_owned();
+    let mut effort = "high".to_owned();
     let mut replies = std::fs::File::create(record_path.with_extension("replies")).unwrap();
     while let Some(request) = lines.next() {
         let id = json_id(&request);
-        let result = match json_string_field(&request, "method").as_deref() {
-            Some("initialize") => r#"{"protocolVersion":1,"agentCapabilities":{}}"#,
-            Some("session/new") if stream.is_some() => {
-                r#"{"sessionId":"plan","modes":{"currentModeId":"default","availableModes":[{"id":"default"}]},"configOptions":[{"id":"model","currentValue":"gemini-4-neon"}]}"#
+        let method = json_string_field(&request, "method");
+        let result = match method.as_deref() {
+            Some("initialize") => r#"{"protocolVersion":1,"agentCapabilities":{}}"#.to_owned(),
+            Some("session/new") if stream.is_some() => format!(
+                r#"{{"sessionId":"plan","modes":{{"currentModeId":"default","availableModes":[{{"id":"default"}}]}},"configOptions":{}}}"#,
+                antigravity_acp_config_options(&model, &effort)
+            ),
+            Some("session/new") => format!(
+                r#"{{"sessionId":"plan","modes":{{"currentModeId":"plan","availableModes":[{{"id":"plan"}},{{"id":"default"}}]}},"configOptions":{}}}"#,
+                antigravity_acp_config_options(&model, &effort)
+            ),
+            Some("session/set_mode") => r#"{"currentModeId":"default"}"#.to_owned(),
+            Some("session/set_config_option") => {
+                apply_acp_config_option(&request, &mut model, &mut effort);
+                format!(
+                    r#"{{"configOptions":{}}}"#,
+                    antigravity_acp_config_options(&model, &effort)
+                )
             }
-            Some("session/new") => {
-                r#"{"sessionId":"plan","modes":{"currentModeId":"plan","availableModes":[{"id":"plan"},{"id":"default"}]}}"#
-            }
-            Some("session/set_mode") => r#"{"currentModeId":"default"}"#,
             Some("session/prompt") => {
                 for (index, form) in include_str!("antigravity-plan-questions.jsonl")
                     .lines()
@@ -1031,7 +1078,7 @@ fn replay_acp_questions(record_path: &Path) {
                 println!(
                     r#"{{"method":"session/update","params":{{"sessionId":"plan","update":{{"sessionUpdate":"agent_message_chunk","content":{{"type":"text","text":"Questions answered."}}}}}}}}"#
                 );
-                r#"{"stopReason":"end_turn"}"#
+                r#"{"stopReason":"end_turn"}"#.to_owned()
             }
             _ => panic!("unexpected ACP message: {request}"),
         };

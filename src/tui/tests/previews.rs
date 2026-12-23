@@ -697,9 +697,9 @@ fn antigravity_chat_previews_role_overrides_and_resumes_with_the_session_selecti
         .effort = Some("Low".into());
     let options = app
         .interactive_harness_options(InteractiveHarness::Antigravity, InteractivePreset::Default);
-    assert_eq!(options.model.as_deref(), Some("Gemini 3.5 Flash"));
+    assert_eq!(options.model.as_deref(), Some("Gemini Helium"));
     assert_eq!(options.effort.as_deref(), Some("Low"));
-    assert!(render_to_text(&mut app, 160, 30).contains("Flash 3.5 / Low"));
+    assert!(render_to_text(&mut app, 160, 30).contains("Helium / Low"));
 
     let mut session = codex_session_stub("Reopened ACP chat");
     session.harness = InteractiveHarness::Antigravity;

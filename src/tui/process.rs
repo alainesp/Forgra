@@ -257,7 +257,7 @@ impl TuiApp {
         &mut self,
         cwd: &Utf8Path,
     ) -> ProjectCommandEnvironment {
-        let (config, warning) = load_forgra_config(&self.state_dir);
+        let (config, warning) = crate::harness_config::load_forgra_config(&self.state_dir);
         if let Some(warning) = warning {
             self.config_warning = Some(warning);
             return ProjectCommandEnvironment::default();

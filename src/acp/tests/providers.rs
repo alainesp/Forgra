@@ -482,7 +482,17 @@ async fn antigravity_selects_only_advertised_defaults_before_the_first_prompt() 
         json!({"id":"thought_level","currentValue":"low","options":choices})
     };
     let neon = "gemini-4-neon";
+    let rejected = "Antigravity did not confirm thought_level";
     let cases = [
+        (
+            true,
+            true,
+            Some("Gemini Neon"),
+            Some("High"),
+            false,
+            vec![neon, "high"],
+            Some(rejected),
+        ),
         (true, true, None, None, false, vec![neon, "high"], None),
         (true, false, None, None, false, vec![neon], None),
         (false, false, None, None, false, vec![], None),
@@ -625,7 +635,9 @@ async fn antigravity_selects_only_advertised_defaults_before_the_first_prompt() 
                     }
                 } else {
                     assert_eq!(set["params"]["configId"], "thought_level");
-                    config[1]["currentValue"] = json!(value);
+                    if error != Some(rejected) {
+                        config[1]["currentValue"] = json!(value);
+                    }
                 }
                 server
                     .send(json!({"id":set["id"],"result":{"configOptions":config}}))
@@ -655,6 +667,11 @@ async fn antigravity_selects_only_advertised_defaults_before_the_first_prompt() 
                 .expect("explicit choice should fail")
                 .to_string();
             assert!(message.contains(expected), "{message}");
+            if expected == rejected {
+                for detail in ["Gemini Neon", "High", "Settings"] {
+                    assert!(message.contains(detail), "{message}");
+                }
+            }
             if resume {
                 let saved = read_json::<Session>(&path).unwrap();
                 assert_eq!(saved.current_value("model"), Some("other"));

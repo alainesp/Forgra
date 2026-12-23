@@ -43,7 +43,7 @@ pub(crate) fn preview(meta: &TaskMetadata) -> Option<Choices> {
         return None;
     }
     let root = review_effort::config_root(meta).ok()?;
-    let config = load_validated_forgra_config(&root).ok()?;
+    let config = crate::runtime_config::load_validated_forgra_config(&root).ok()?;
     let (catalog, _) = load_tui_model_catalog(&root);
     Some(Choices::new(meta, &meta.runtime_graph()?, &config, catalog))
 }
@@ -131,8 +131,6 @@ impl Choices {
                 if harness == HarnessKind::Antigravity {
                     catalog
                         .preview_antigravity_selection(&mut selection.model, &mut selection.effort);
-                } else if opencode_default_only(&catalog, &selection) {
-                    selection.effort = None;
                 }
                 defaults.push(selection);
             }

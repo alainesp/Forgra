@@ -58,13 +58,8 @@ async fn difficulty_prepared_images_recheck_changed_review_profile_before_plan()
 #[tokio::test]
 async fn difficulty_routing_survives_tests_and_review_repairs() {
     for (model, effort, manual_review, efforts) in [
-        (None, None, false, ["high", "high", "xhigh"]),
-        (
-            Some("gpt-6.3-astra"),
-            None,
-            false,
-            ["medium", "medium", "high"],
-        ),
+        (None, None, false, ["low", "low", "medium"]),
+        (Some("gpt-6.3-astra"), None, false, ["low", "low", "medium"]),
         (None, Some("low"), false, ["low"; 3]),
         (None, Some("low"), true, ["low"; 3]),
     ] {
@@ -1528,7 +1523,7 @@ async fn review_selection_survives_resume_retry_and_custom_templates() {
         None,
     )
     .unwrap();
-    assert_eq!(next.requested.as_deref(), Some("medium"));
+    assert_eq!(next.requested.as_deref(), Some("low"));
     assert_eq!(review_minimum(&current), ReviewMinimum::High);
     assert_ne!(current.step("review").unwrap().pending_question, question);
     assert_eq!(store.read_artifact("review").unwrap(), original);

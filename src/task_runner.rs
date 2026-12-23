@@ -54,8 +54,7 @@ use crate::harness_adapters::{
 };
 use crate::harness_catalog::{HarnessCatalog, load_tui_model_catalog};
 use crate::harness_config::{
-    ForgraConfig, HarnessProfile, WorktreeConfig, effective_profile_from_base,
-    load_validated_forgra_config,
+    ForgraConfig, HarnessProfile, WorktreeConfig, effective_profile_from_base_with_preset,
 };
 use crate::launch_manifest::TUI_LAUNCH_MANIFEST;
 use crate::log_redaction::{redact_command_args, redact_secrets};
@@ -73,6 +72,8 @@ use crate::rate_limits::{
     provider_rate_limit_error_details,
 };
 use crate::registry::WorkflowRegistry;
+#[cfg(test)]
+use crate::runtime_config::load_validated_forgra_config;
 use crate::skills::{PinnedSkillSource, SkillRegistry, validate_skill_name};
 use crate::task_dependencies::{
     DEPENDENCY_POLL_INTERVAL, EffectivePrerequisites, evaluate_task_dependencies,
@@ -533,9 +534,21 @@ fn explained_profile(
     if run_options.uses_explain() || profile_role == Some(HarnessRole::Explain) {
         let role = Some(HarnessRole::Explain);
         let base = crate::harness_config::profile_for_role_or_default(config, HarnessRole::Explain);
-        let mut profile = effective_profile_from_base(catalog, role, base.clone());
+        let mut profile = effective_profile_from_base_with_preset(
+            catalog,
+            role,
+            base.clone(),
+            config.model_preset,
+        );
         profile.approval_policy = Some(ApprovalPolicy::Auto);
-        let selection = explain_base(&step.id, role, &TaskOptions::default(), &base, &profile);
+        let selection = explain_base(
+            &step.id,
+            role,
+            &TaskOptions::default(),
+            &base,
+            &profile,
+            config.model_preset,
+        );
         return (profile, selection);
     }
 
@@ -590,10 +603,6 @@ fn explained_profile(
                     &explicit.model,
                     &explicit.effort,
                 );
-                // An empty Automatic selection clears an inherited ACP model.
-                if profile.harness.is_acp() && profile.model.as_deref() == Some("") {
-                    profile.model = None;
-                }
             }
             // The repository trust gate evaluated the original provider only.
             if previous != HarnessKind::Codex
@@ -661,7 +670,12 @@ fn explained_profile(
         }
     }
     let base = profile.clone();
-    let mut profile = effective_profile_from_base(catalog, profile_role, profile);
+    let mut profile = effective_profile_from_base_with_preset(
+        catalog,
+        profile_role,
+        profile,
+        config.model_preset,
+    );
     if difficulty_step
         && let Some(speed) = profile.codex_service_tier
         && let Some(compatible) = catalog.speed_downgrade(profile.model.as_deref(), speed)
@@ -686,7 +700,14 @@ fn explained_profile(
             profile.approval_policy = Some(ApprovalPolicy::Auto);
         }
     }
-    let mut selection = explain_base(&step.id, profile_role, run_options, &base, &profile);
+    let mut selection = explain_base(
+        &step.id,
+        profile_role,
+        run_options,
+        &base,
+        &profile,
+        config.model_preset,
+    );
     use crate::artifacts::SelectionOrigin::*;
     if let Some(original) = step.harness_role.filter(|r| Some(*r) != profile_role)
         && let Some(legacy) = run_options.role_override(original)
@@ -728,36 +749,55 @@ fn explain_base(
     opts: &TaskOptions,
     base: &HarnessProfile,
     profile: &HarnessProfile,
+    preset: crate::harness_config::ModelPreset,
 ) -> crate::artifacts::ModelSelection {
     use crate::artifacts::SelectionOrigin::*;
     let manual = role.and_then(|r| opts.role_override(r)).is_some();
     let origin = if manual { RoleOverride } else { Profile };
-    let codex = profile.harness.real_kind() == HarnessKind::Codex;
+    let harness_kind = profile.harness.real_kind();
+    let codex = harness_kind == HarnessKind::Codex;
     let default = if codex { Catalog } else { Provider };
-    let preferred = crate::harness_catalog::codex_fallback_models(role)[0];
-    let fallback = (codex && base.model.is_none() && profile.model.as_deref() != Some(preferred))
-        .then(|| format!("Preferred model unavailable ({preferred})"));
+    let preset_pair = crate::harness_config::preset_selection(harness_kind, preset, role);
+    let model_origin = if base.model.is_some() {
+        origin
+    } else if preset_pair.is_some() {
+        Profile
+    } else {
+        default
+    };
+    let effort_origin = if base.effort.is_some() {
+        origin
+    } else if let Some((_, preset_effort)) = preset_pair {
+        if profile.harness.is_acp() && base.model.is_some() {
+            // An explicit ACP model without effort uses provider-managed effort.
+            Provider
+        } else if codex
+            && base.model.is_some()
+            && profile
+                .effort
+                .as_deref()
+                .is_some_and(|effort| !effort.eq_ignore_ascii_case(preset_effort))
+        {
+            Catalog
+        } else {
+            Profile
+        }
+    } else {
+        default
+    };
     crate::artifacts::ModelSelection {
         step: id.into(),
         role,
         manual,
         plan: None,
         difficulty: None,
-        harness: profile.harness.real_kind(),
+        harness: harness_kind,
         model: profile.model.clone(),
         effort: profile.effort.clone(),
         provider_origin: origin,
-        model_origin: if base.model.is_some() {
-            origin
-        } else {
-            default
-        },
-        effort_origin: if base.effort.is_some() {
-            origin
-        } else {
-            default
-        },
-        fallback,
+        model_origin,
+        effort_origin,
+        fallback: None,
         rework: None,
         disabled: false,
     }
@@ -849,10 +889,11 @@ fn resolved_role_profile(
     config: &ForgraConfig,
     catalog: &HarnessCatalog,
 ) -> HarnessProfile {
-    effective_profile_from_base(
+    effective_profile_from_base_with_preset(
         catalog,
         Some(role),
         configured_role_profile(role, run_options, config),
+        config.model_preset,
     )
 }
 
@@ -1117,9 +1158,7 @@ fn load_graph_execution_settings(
     config_base: &Utf8Path,
     storage_base: &Utf8Path,
 ) -> Result<GraphExecutionSettings> {
-    crate::runtime_config::check_repo_launch_harness_settings(config_base, storage_base)?;
-    let harness_config = load_validated_forgra_config(config_base)
-        .with_context(|| format!("loading Forgra config from git root '{config_base}'"))?;
+    let harness_config = crate::runtime_config::load_repo_launch_config(config_base, storage_base)?;
     let ask_profile = crate::harness_config::profile_for_role_or_default(
         &harness_config,
         HarnessRole::WorkflowAsk,
@@ -6824,6 +6863,7 @@ impl TaskRunner {
                 &options.harness_config,
             ),
             &profile,
+            options.harness_config.model_preset,
         )));
         let mut repaired = false;
         loop {

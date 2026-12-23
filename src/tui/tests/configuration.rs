@@ -1268,11 +1268,14 @@ fn workflow_composer_progressive_layout_recalculates_on_resize_and_config_withou
     );
     let cold_text = buffer_to_text(&cold);
     let cold_strip = composer_workflow_preview_strip_text(&app, &cold_text);
-    assert!(cold_strip.contains("Codex/Astra 6.3/xhigh"), "{cold_strip}");
-    assert!(cold_strip.contains("Sol 6.2/high"), "{cold_strip}");
-    assert!(!cold_strip.contains("Codex/Sol 6.2/high"), "{cold_strip}");
+    assert!(cold_strip.contains("Codex/Astra 6.3/high"), "{cold_strip}");
+    assert!(cold_strip.contains("Astra 6.3/Multiple"), "{cold_strip}");
     assert!(
-        !cold_strip.contains("Codex / Astra 6.3 / xhigh"),
+        !cold_strip.contains("Codex/Astra 6.3/xhigh"),
+        "{cold_strip}"
+    );
+    assert!(
+        !cold_strip.contains("Codex / Astra 6.3 / high"),
         "{cold_strip}"
     );
     let warm = render_to_buffer(&mut app, plan_tight_terminal, 30);
@@ -1284,9 +1287,12 @@ fn workflow_composer_progressive_layout_recalculates_on_resize_and_config_withou
         all_tight_width
     );
     let tight_strip = composer_workflow_preview_strip_text(&app, &tight_text);
-    assert!(tight_strip.contains("Codex/Sol 6.2/high"), "{tight_strip}");
     assert!(
-        !tight_strip.contains("Codex / Astra 6.3 / xhigh"),
+        tight_strip.contains("Codex/Astra 6.3/high"),
+        "{tight_strip}"
+    );
+    assert!(
+        !tight_strip.contains("Codex / Astra 6.3 / high"),
         "{tight_strip}"
     );
 
@@ -1297,22 +1303,19 @@ fn workflow_composer_progressive_layout_recalculates_on_resize_and_config_withou
     );
     let full_strip = composer_workflow_preview_strip_text(&app, &full_text);
     assert!(
-        full_strip.contains("Codex / Astra 6.3 / xhigh"),
+        full_strip.contains("Codex / Astra 6.3 / high"),
         "{full_strip}"
     );
-    assert!(
-        full_strip.contains("Codex / Sol 6.2 / high"),
-        "{full_strip}"
-    );
+    assert!(full_strip.contains("Astra 6.3 / Multiple"), "{full_strip}");
 
     let resized_back = render_to_text(&mut app, plan_tight_terminal, 30);
     let resized_back_strip = composer_workflow_preview_strip_text(&app, &resized_back);
     assert!(
-        resized_back_strip.contains("Codex/Astra 6.3/xhigh"),
+        resized_back_strip.contains("Codex/Astra 6.3/high"),
         "{resized_back_strip}"
     );
     assert!(
-        !resized_back_strip.contains("Codex / Astra 6.3 / xhigh"),
+        !resized_back_strip.contains("Codex / Astra 6.3 / high"),
         "{resized_back_strip}"
     );
 
@@ -1322,15 +1325,18 @@ fn workflow_composer_progressive_layout_recalculates_on_resize_and_config_withou
         minimal_width
     );
     let minimal_strip = composer_workflow_preview_strip_text(&app, &minimal_text);
-    assert!(minimal_strip.contains("Astra 6.3/xhigh"), "{minimal_strip}");
-    assert!(minimal_strip.contains("Sol 6.2/high"), "{minimal_strip}");
+    assert!(minimal_strip.contains("Astra 6.3/high"), "{minimal_strip}");
     assert!(
-        !minimal_strip.contains("Codex/Sol 6.2/high"),
+        minimal_strip.contains("Astra 6.3/Multiple"),
+        "{minimal_strip}"
+    );
+    assert!(
+        !minimal_strip.contains("Codex/Astra 6.3/high"),
         "{minimal_strip}"
     );
     let full_again = render_to_text(&mut app, full_terminal, 30);
     assert!(
-        full_again.contains("Codex / Astra 6.3 / xhigh"),
+        full_again.contains("Codex / Astra 6.3 / high"),
         "{full_again}"
     );
     assert!(app.composer.workflow_preview_scroll_x == 0);

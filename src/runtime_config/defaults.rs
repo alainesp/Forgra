@@ -163,6 +163,11 @@ fn portable(config: &Value, tui: &Value) -> Result<Snapshot> {
             "footer", "icons", "theme", "colors", "panes", "tasks", "git", "labels",
         ],
     );
+    if let Some(preset) = tui.pointer("/onboarding/model_preset")
+        && !preset.is_null()
+    {
+        preferences["onboarding"] = json!({"model_preset": preset});
+    }
     if let Some(targets) = tui.pointer("/composer/targets") {
         preferences["composer"] = json!({"targets": targets});
     }
@@ -229,7 +234,19 @@ pub(crate) fn initialize(base: &Utf8Path, path: &Path) -> Result<bool> {
             .remove("max_active");
     }
     validate(&snapshot.config.to_string(), &snapshot.tui.to_string())?;
-    snapshot.tui["onboarding"] = json!({"project_tests_pending":true});
+    let onboarding = snapshot
+        .tui
+        .as_object_mut()
+        .expect("validated TUI snapshot object")
+        .entry("onboarding".to_owned())
+        .or_insert_with(|| json!({}));
+    if !onboarding.is_object() {
+        *onboarding = json!({});
+    }
+    onboarding
+        .as_object_mut()
+        .expect("onboarding snapshot object")
+        .insert("project_tests_pending".to_owned(), json!(true));
     if !config_path.try_exists()? {
         write_atomic_text_noclobber(
             config_path,
@@ -283,7 +300,7 @@ mod tests {
         );
         assert_eq!(
             saved["tui"],
-            json!({"labels":[],"tasks":{"max_active":null},"composer":{"targets":{"codex":{"model_presets":[]}}}})
+            json!({"labels":[],"tasks":{"max_active":null},"onboarding":{"model_preset":"balance"},"composer":{"targets":{"codex":{"model_presets":[]}}}})
         );
         for ambiguous in [
             r#"{"harness_profiles":{"a":{"harness":"codex"},"a":{"harness":"agy"}}}"#,

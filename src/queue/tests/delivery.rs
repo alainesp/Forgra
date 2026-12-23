@@ -868,8 +868,8 @@ async fn selected_paths_commit_runs_and_commits() {
     assert_eq!(requests.len(), 1);
     assert_eq!(requests[0].harness_role, Some(HarnessRole::Git));
     assert!(requests[0].timeout.is_zero());
-    assert_eq!(requests[0].options.model.as_deref(), Some("gpt-6.2-sol"));
-    assert_eq!(requests[0].options.effort.as_deref(), Some("high"));
+    assert_eq!(requests[0].options.model.as_deref(), Some("gpt-6.3-astra"));
+    assert_eq!(requests[0].options.effort.as_deref(), Some("low"));
 }
 
 #[cfg_attr(not(feature = "full-test-suite"), ignore = "run with cargo test-all")]

@@ -870,6 +870,19 @@ where
     })
 }
 
+impl TuiApp {
+    pub(in crate::tui) fn service_muse_limits(
+        &mut self,
+        tx: &mpsc::UnboundedSender<TuiMessage>,
+        now: Instant,
+    ) -> bool {
+        if !self.limit_relevance.muse || !self.owns_workspace() {
+            return false;
+        }
+        self.muse_limits.service(tx, now)
+    }
+}
+
 pub(super) fn service_harness_limits_refresh(
     app: &mut TuiApp,
     app_tx: &mpsc::UnboundedSender<TuiMessage>,
@@ -1407,8 +1420,8 @@ async fn run_loop(
             if app.service_antigravity_limits(&app_tx, now, &probe_shutdown) {
                 redraw.request(RedrawRequest::StateRefresh);
             }
-            if app.limit_relevance.muse && app.owns_workspace() {
-                app.muse_limits.service(&app_tx, now);
+            if app.service_muse_limits(&app_tx, now) {
+                redraw.request(RedrawRequest::StateRefresh);
             }
             if app.service_opencode_limits(&app_tx, now, &probe_shutdown) {
                 redraw.request(RedrawRequest::StateRefresh);

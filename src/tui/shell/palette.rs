@@ -177,6 +177,7 @@ impl TuiApp {
                 PaletteEntryKind::HarnessLimits,
                 [
                     "Codex Harness Limits",
+                    "Muse Harness Limits",
                     "Antigravity Harness Limits",
                     "OpenCode Harness Limits",
                 ],

@@ -2201,11 +2201,10 @@ impl TuiApp {
             if self.limit_relevance.muse {
                 providers.push(FooterRenderedField {
                     field,
-                    spans: vec![Span::styled(
-                        self.muse_limits.label(false),
-                        self.palette.footer_style(FooterTone::Muted),
-                    )],
-                    view: LimitsView::Overview,
+                    spans: self
+                        .muse_limits
+                        .footer_spans_at(crate::muse::usage::now(), self.palette),
+                    view: LimitsView::Muse,
                 });
             }
             if let Some(spans) = self.footer_field_spans(field) {
@@ -2404,6 +2403,7 @@ impl TuiApp {
             return;
         }
         let now_epoch = OffsetDateTime::now_utc().unix_timestamp();
+        let now_ms = crate::muse::usage::now();
         let view = overlay.view;
         let mut detail = Vec::new();
         if view == LimitsView::Overview {
@@ -2425,8 +2425,12 @@ impl TuiApp {
                 detail.push(HarnessLimitsDetailRow::ResetCredits { known_empty: false });
             }
         }
-        if self.limit_relevance.muse && view == LimitsView::Overview {
-            detail.push(HarnessLimitsDetailRow::Text(self.muse_limits.label(true)));
+        if view == LimitsView::Muse || (view == LimitsView::Overview && self.limit_relevance.muse) {
+            if view == LimitsView::Overview {
+                detail.push(HarnessLimitsDetailRow::Text(String::new()));
+                detail.push(HarnessLimitsDetailRow::Text("Muse".into()));
+            }
+            detail.extend(self.muse_limits_detail_rows(now_ms));
         }
         if self.agy_limits.shows_in(view) {
             if view == LimitsView::Overview {
@@ -2518,6 +2522,7 @@ impl TuiApp {
         let mut title = Line::from(match overlay.view {
             LimitsView::Overview => "Harness Limits",
             LimitsView::Codex => "Codex Harness Limits",
+            LimitsView::Muse => "Muse Harness Limits",
             LimitsView::Antigravity => "Antigravity Harness Limits",
             LimitsView::OpenCode => "OpenCode Harness Limits",
         });

@@ -29,6 +29,7 @@ mod input;
 mod limit_fixtures;
 mod limits;
 mod model_picker;
+mod muse_limits;
 mod onboarding;
 mod onboarding_fixtures;
 mod opencode;

@@ -1397,6 +1397,9 @@ impl TuiApp {
     pub(in crate::tui) fn open_limits_view(&mut self, anchor: Rect, view: LimitsView) {
         self.clear_transient_overlays();
         self.layout.banked_reset_hits.clear();
+        if self.owns_workspace() && self.limit_relevance.muse && self.muse_limits.shows_in(view) {
+            self.muse_limits.on_open(crate::muse::usage::now());
+        }
         if self.agy_limits.shows_in(view) {
             self.agy_limits.on_open();
         }

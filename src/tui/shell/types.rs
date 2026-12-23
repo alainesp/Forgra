@@ -853,6 +853,7 @@ pub(in crate::tui) enum LimitsView {
     #[default]
     Overview,
     Codex,
+    Muse,
     Antigravity,
     OpenCode,
 }

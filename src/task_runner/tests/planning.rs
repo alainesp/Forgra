@@ -343,6 +343,7 @@ async fn plan_difficulty_follows_provider_and_revision() {
             Some(crate::artifacts::PlanClassification::Scored(
                 crate::artifacts::Assessment {
                     tier: crate::artifacts::Difficulty::Low,
+                    breakdown: Some(crate::artifacts::Breakdown::Unavailable {}),
                     ..
                 }
             ))
@@ -1295,6 +1296,7 @@ async fn difficulty_schema_echo_classifies_without_repair() {
                 },
                 "required":["difficulty","reason"],
                 "difficulty":7,"architectural_interactions":2,"implementation_complexity":2,"defect_risk":1,"verification_difficulty":1,"material_risks":[],
+                "subtasks":[{"id":"cli","title":"Add CLI","scope":"Use parser","verification":"Run CLI","complexity":"low","depends_on":[{"id":"parser","reason":"Uses parser"}]},{"id":"parser","title":"Parse","scope":"Read tokens","verification":"Check output","complexity":"medium","depends_on":[]}],"no_split_reason":null,
                 "reason":"The echo includes metadata. Verify the strict fields."
             }))],
         ),
@@ -1320,10 +1322,10 @@ async fn difficulty_schema_echo_classifies_without_repair() {
         metadata.step_executions[0].difficulty,
         Some(crate::artifacts::PlanClassification::Scored(
             crate::artifacts::Assessment {
-                tier: crate::artifacts::Difficulty::High,
+                tier: crate::artifacts::Difficulty::High, breakdown:Some(crate::artifacts::Breakdown::Split{ref subtasks}),
                 ..
             }
-        ))
+        )) if subtasks[0].id=="parser" && subtasks[1].id=="cli"
     ));
     assert_eq!(metadata.step_executions[0].transcripts.len(), 1);
     assert_eq!(
@@ -1367,6 +1369,9 @@ async fn difficulty_repair_succeeds_with_same_profile_and_audits_both_requests()
     let (initial, repair) = (&requests[1], &requests[2]);
     assert_eq!(initial.step_id, "plan_difficulty");
     assert_eq!(repair.step_id, "plan_difficulty");
+    assert_eq!(initial.output_schema, repair.output_schema);
+    assert!(initial.prompt.contains("smallest meaningful outcomes"));
+    assert!(repair.prompt.contains(crate::artifacts::SUBTASKS_CONTRACT));
     assert_eq!(initial.cwd, repair.cwd);
     assert_eq!(initial.harness, repair.harness);
     assert_eq!(initial.harness_role, repair.harness_role);
@@ -2584,15 +2589,12 @@ fn catalog_default_does_not_replace_runtime_derived_audit_module_limit() {
 async fn replan_revises_without_reclassifying() -> Result<()> {
     let (_temp, target) = temp_git_repo();
     let original = format!("{}tail", "long plan ".repeat(9000));
+    let mut assessment = difficulty_response("high", "Edit a file. Verify it.");
+    assessment["subtasks"] = json!([]);
+    assessment["no_split_reason"] = json!("One coordinated change.");
     let fake = Arc::new(FakeHarnessAdapter::with_actions([
         ("plan".into(), vec![FakeAction::text(original.clone())]),
-        (
-            "plan_difficulty".into(),
-            vec![FakeAction::json(difficulty_response(
-                "high",
-                "Edit a file. Verify it.",
-            ))],
-        ),
+        ("plan_difficulty".into(), vec![FakeAction::json(assessment)]),
         (
             "replan".into(),
             vec![
@@ -2626,6 +2628,13 @@ async fn replan_revises_without_reclassifying() -> Result<()> {
         StepStatus::WaitingForUser
     );
     assert_eq!(store.read_markdown_artifact("plan")?, original);
+    let rating = &saved.latest_step_execution("plan").unwrap().difficulty;
+    assert!(matches!(
+        rating,
+        Some(crate::artifacts::PlanClassification::Scored(score))
+            if matches!(&score.breakdown, Some(crate::artifacts::Breakdown::Indivisible { reason })
+                if reason == "One coordinated change.")
+    ));
     reject_plan_approval(&target, id, "replan", "fix details")?;
     store.append_plan_revision("replan", "replan", "uncommitted feedback")?;
     runner.resume(&target, id).await?;
@@ -2646,6 +2655,17 @@ async fn replan_revises_without_reclassifying() -> Result<()> {
     };
     assert!(approve(saved.latest_step_execution("replan").unwrap().sequence).is_err());
     let current = store.read_metadata()?;
+    assert_eq!(
+        &current.latest_step_execution("plan").unwrap().difficulty,
+        rating
+    );
+    assert!(
+        current
+            .step_executions
+            .iter()
+            .filter(|step| step.step_id == "replan")
+            .all(|step| step.difficulty.is_none())
+    );
     approve(current.latest_step_execution("replan").unwrap().sequence)?;
     assert!(store.read_metadata()?.step("refactor").is_none());
     let saved = store.read_metadata()?;

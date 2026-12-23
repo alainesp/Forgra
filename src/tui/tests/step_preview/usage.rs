@@ -22,6 +22,12 @@ fn plan_preview_difficulty_title_and_copy_without_io() {
                 classification(rating)
             });
             let execution = &mut run.metadata.step_executions[0];
+            if let Some(PlanClassification::Scored(score)) = &mut execution.difficulty {
+                let PlanClassification::Scored(example) = subtasks_classification() else {
+                    panic!()
+                };
+                score.breakdown = example.breakdown;
+            }
             execution.requests.push(recorded_request());
             let mut selection = recorded_request().selection;
             selection.step = "implement".into();
@@ -106,8 +112,17 @@ fn plan_preview_difficulty_title_and_copy_without_io() {
                         );
                     }
                     let text = buffer_area_text(&buffer, area);
+                    assert_eq!(text.contains("Subtasks (2)"), rating == Difficulty::XHigh);
                     assert_eq!(text.contains("Why this rating?"), expanded);
                     assert_eq!(text.contains("Several subsystems."), expanded);
+                }
+                if rating == Difficulty::XHigh {
+                    for code in [KeyCode::Char('t'), KeyCode::Esc] {
+                        app.handle_key(KeyEvent::new(code, KeyModifiers::NONE), &tx, &logs)
+                            .unwrap();
+                        let frame = render_to_text(&mut app, 140, 44);
+                        assert_eq!(frame.contains("Needs parser"), code != KeyCode::Esc);
+                    }
                 }
                 if expanded {
                     app.handle_key(KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE), &tx, &logs)
@@ -1046,6 +1061,51 @@ fn plan_preview_difficulty_focus_scroll_and_compact_resize() {
 }
 
 #[test]
+fn plan_preview_difficulty_explains_missing_subtasks_without_changing_score() {
+    use crate::artifacts::Breakdown;
+    let (_temp, root) = temp_root();
+    let (mut run, _) = single_artifact_recent_task(&root, "plan", "plan.md", "# Plan");
+    let (mut app, tx, logs) = test_app_with_channels(root);
+    for (breakdown, message) in [
+        (
+            Breakdown::Indivisible {
+                reason: "One coordinated change.".into(),
+            },
+            "No split suggested. One coordinated change.",
+        ),
+        (Breakdown::Unavailable {}, "Subtask suggestions unavailable"),
+    ] {
+        let mut rating = xhigh_classification(9);
+        if let PlanClassification::Scored(score) = &mut rating {
+            score.breakdown = Some(breakdown);
+        }
+        run.metadata.step_executions[0].difficulty = Some(rating);
+        app.show_step_preview(CompletionResultDialog::for_step(
+            &run,
+            "plan",
+            Some(&run.metadata.step_executions[0]),
+            None,
+        ));
+        let _guard = crate::tui::guarded_fs::forbid_io();
+        render_to_text(&mut app, 140, 44);
+        for code in [
+            KeyCode::Char('d'),
+            KeyCode::Tab,
+            KeyCode::End,
+            KeyCode::Char('t'),
+        ] {
+            app.handle_key(KeyEvent::new(code, KeyModifiers::NONE), &tx, &logs)
+                .unwrap();
+            render_to_text(&mut app, 140, 44);
+        }
+        assert!(app.subtasks.is_none());
+        let frame = render_to_text(&mut app, 140, 44);
+        assert!(frame.contains("9/10") && frame.contains(message), "{frame}");
+        assert!(!frame.contains("Subtasks ("));
+    }
+}
+
+#[test]
 fn plan_preview_difficulty_is_pinned_and_reopens_collapsed() {
     let (_temp, root) = temp_root();
     let (mut run, _) =
@@ -1121,7 +1181,7 @@ fn stopped_plan_approval_difficulty_matches_only_the_projected_attempt() {
     run.metadata.steps[0].attempts = 1;
     run.metadata.steps[0].status = StepStatus::Blocked;
     run.metadata.steps[0].error = Some("plan approval dismissed".into());
-    run.metadata.step_executions[0].difficulty = Some(classification(Difficulty::Medium));
+    run.metadata.step_executions[0].difficulty = Some(subtasks_classification());
     ArtifactStore::find_from(&root, run.metadata.id)
         .unwrap()
         .replace_metadata(&run.metadata)
@@ -1133,7 +1193,7 @@ fn stopped_plan_approval_difficulty_matches_only_the_projected_attempt() {
         let _guard = crate::tui::guarded_fs::forbid_io();
         for _ in 0..2 {
             let text = render_to_text(&mut app, 140, 44);
-            assert!(text.contains("Difficulty: Medium"), "{text}");
+            assert!(text.contains("Subtasks (2)"), "{text}");
         }
         let popup = app
             .user_question_state
@@ -1144,7 +1204,7 @@ fn stopped_plan_approval_difficulty_matches_only_the_projected_attempt() {
             .as_ref()
             .unwrap()
             .dialog_area;
-        click_title(&mut app, popup, "Medium");
+        click_title(&mut app, popup, "xHigh");
         assert!(!render_to_text(&mut app, 140, 44).contains("Why this rating?"));
     }
     let run = &mut app.recent_tasks[0];

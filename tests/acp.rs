@@ -361,6 +361,10 @@ fn opencode_plan_interview_pauses_for_form_and_resumes() {
         "Plan for README.md"
     );
     assert_eq!(
+        after["step_executions"].as_array().unwrap().last().unwrap()["difficulty"]["breakdown"]["kind"],
+        "indivisible"
+    );
+    assert_eq!(
         after["step_executions"].as_array().unwrap().last().unwrap()["difficulty"]["tier"],
         "low"
     );
@@ -538,6 +542,7 @@ fn acp_full_access_plan_grants_ten_commands_and_pauses_only_for_the_planning_que
     let plan = &after["steps"][0];
     let classification =
         &after["step_executions"].as_array().unwrap().last().unwrap()["difficulty"];
+    assert_eq!(classification["breakdown"]["kind"], "indivisible");
     assert_eq!(classification["tier"], "low", "{classification}");
     assert_eq!(
         plan["latest_harness_invocation"]["status"], "completed",

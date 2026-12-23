@@ -498,6 +498,11 @@ async fn difficulty_usage_and_elapsed_include_each_request_once_even_on_question
     };
     let classify = || {
         scripted_action(|request| {
+            assert!(
+                request.output_schema["properties"]
+                    .get("subtasks")
+                    .is_some()
+            );
             let policy = request.execution.idle_recovery.policy;
             assert!(policy.enabled());
             assert_eq!(policy.max_recoveries, 0);
@@ -506,10 +511,10 @@ async fn difficulty_usage_and_elapsed_include_each_request_once_even_on_question
                 .prompt
                 .contains("The previous response failed validation")
             {
-                scripted_json_response(difficulty_response(
-                    "low",
-                    "Change one key. Verify the cache.",
-                ))?
+                let mut value = difficulty_response("low", "Change one key. Verify the cache.");
+                value["subtasks"] = json!([]);
+                value["no_split_reason"] = json!("One cache key.");
+                scripted_json_response(value)?
             } else {
                 scripted_user_question_response("Need details?")
             };
@@ -553,6 +558,9 @@ async fn difficulty_usage_and_elapsed_include_each_request_once_even_on_question
             .iter()
             .zip(audits.as_chunks::<3>().0)
         {
+            assert!(
+                matches!(&execution.difficulty,Some(crate::artifacts::PlanClassification::Scored(a)) if matches!(a.breakdown,Some(crate::artifacts::Breakdown::Indivisible{..})))
+            );
             assert_eq!(execution.transcripts.len(), 1);
             assert_eq!(
                 execution.transcripts[0].request,

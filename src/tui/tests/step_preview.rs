@@ -273,3 +273,14 @@ fn file_click(app: &mut TuiApp, x: u16, y: u16) {
         app.handle_mouse_event(mouse(kind, x, y));
     }
 }
+
+pub(super) fn subtasks_classification() -> PlanClassification {
+    let mut score = xhigh_classification(9);
+    let PlanClassification::Scored(a) = &mut score else {
+        panic!()
+    };
+    a.breakdown = Some(crate::artifacts::Breakdown::parse(&json!({"subtasks":[
+ {"id":"cli","title":"Add CLI","scope":"Use parser","verification":"Run CLI","complexity":"low","depends_on":[{"id":"parser","reason":"Needs parser"}]},
+ {"id":"parser","title":"Parse","scope":"Read tokens","verification":"Check output","complexity":"medium","depends_on":[]}],"no_split_reason":null})));
+    score
+}

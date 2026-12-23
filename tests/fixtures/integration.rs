@@ -41,7 +41,13 @@ fn fixture_schema_title(prompt: &str) -> Option<String> {
         .or_else(|| {
             (prompt.contains("Include only integer fields `difficulty`")
                 && prompt.contains("`material_risks`"))
-            .then(|| "NumericDifficulty".to_owned())
+            .then(|| {
+                if prompt.contains("`no_split_reason`") {
+                    "SubtaskDifficulty".to_owned()
+                } else {
+                    "NumericDifficulty".to_owned()
+                }
+            })
         })
         .or_else(|| is_plan_difficulty_prompt(prompt).then(|| "PlanDifficulty".to_owned()))
 }
@@ -628,6 +634,12 @@ fn request_planning_commands(
 
 fn fake_json_value_for_schema(schema_title: Option<&str>) -> Value {
     match schema_title {
+        Some("SubtaskDifficulty") => {
+            let mut value = fake_json_value_for_schema(Some("NumericDifficulty"));
+            value["subtasks"] = json!([]);
+            value["no_split_reason"] = json!("One local edit.");
+            value
+        }
         Some("NumericDifficulty") => {
             json!({"difficulty":2,"architectural_interactions":1,"implementation_complexity":0,"defect_risk":0,"verification_difficulty":0,"material_risks":[],"reason":"The plan describes a local edit. Its output can be checked directly."})
         }
@@ -711,6 +723,16 @@ mod tests {
 ## Output Contract
 Return exactly one JSON object with no Markdown fences or surrounding prose. Include only `difficulty` and `reason`. `difficulty` is one of `high`, `medium`, or `low`; `reason` is a non-empty string containing two or three complete sentences grounded in specific details of this plan. Do not include extra keys or schema metadata such as `title`, `type`, `properties`, or `additionalProperties`."#;
         assert!(schema_title(prompt).is_none());
+        for extended in [false, true] {
+            let mut text =
+                "Include only integer fields `difficulty` and `material_risks`".to_owned();
+            if extended {
+                text.push_str(" `no_split_reason`")
+            }
+            let title = fixture_schema_title(&text);
+            let value = fake_json_value_for_schema(title.as_deref());
+            assert_eq!(value.get("subtasks").is_some(), extended);
+        }
         assert!(is_plan_difficulty_prompt(prompt));
         assert_eq!(
             fixture_schema_title(prompt).as_deref(),

@@ -1040,6 +1040,7 @@ pub(in crate::tui) struct CodexSessionFoldClick {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(in crate::tui) enum DialogBodySelectionTarget {
+    Subtasks(Box<DialogBodySelectionTarget>, u32),
     Rating(Box<DialogBodySelectionTarget>),
     Approval { task_id: Uuid, step_id: String },
     StepFailure { task_id: Uuid, step_id: String },

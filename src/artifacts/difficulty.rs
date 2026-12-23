@@ -28,6 +28,34 @@ pub enum Difficulty {
 pub(crate) const NUMERIC_PROMPT: &str = "workflow.plan_implement_review.difficulty_numeric";
 pub(crate) const LEGACY_PROMPT: &str = "workflow.plan_implement_review.difficulty";
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum DifficultyContract {
+    Legacy,
+    Numeric,
+    Subtasks,
+}
+
+impl DifficultyContract {
+    pub(crate) fn from_schema(schema: &serde_json::Value) -> Self {
+        let fields = &schema["properties"];
+        if fields.get("subtasks").is_some() {
+            Self::Subtasks
+        } else if fields["difficulty"]["type"] == "integer" {
+            Self::Numeric
+        } else {
+            Self::Legacy
+        }
+    }
+
+    pub(crate) fn instruction(self, legacy: &'static str) -> &'static str {
+        match self {
+            Self::Legacy => legacy,
+            Self::Numeric => NUMERIC_CONTRACT,
+            Self::Subtasks => SUBTASKS_CONTRACT,
+        }
+    }
+}
+
 impl TaskMetadata {
     pub(crate) fn difficulty_prompt(&self) -> Option<&'static str> {
         let templates = &self.prompt_snapshot.as_ref()?.templates;
@@ -86,6 +114,8 @@ impl MaterialRisk {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Assessment {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub breakdown: Option<Breakdown>,
     pub difficulty: u8,
     pub raw_difficulty: u8,
     pub tier: Difficulty,
@@ -95,6 +125,141 @@ pub struct Assessment {
     pub verification_difficulty: u8,
     pub material_risks: Vec<MaterialRisk>,
     pub reason: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Prerequisite {
+    pub id: String,
+    pub reason: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Outcome {
+    pub id: String,
+    pub title: String,
+    pub scope: String,
+    pub verification: String,
+    pub complexity: Difficulty,
+    pub depends_on: Vec<Prerequisite>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum Breakdown {
+    Split { subtasks: Vec<Outcome> },
+    Indivisible { reason: String },
+    Unavailable {},
+}
+
+impl Breakdown {
+    pub(crate) fn parse(value: &serde_json::Value) -> Self {
+        let Some(items) = value.get("subtasks").and_then(|v| v.as_array()) else {
+            return Self::Unavailable {};
+        };
+        if items.is_empty() {
+            if let Some(reason) = value["no_split_reason"]
+                .as_str()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                return Self::Indivisible {
+                    reason: reason.into(),
+                };
+            }
+        } else if value.get("no_split_reason").is_some_and(|v| v.is_null())
+            && items.iter().all(|item| {
+                item.is_object()
+                    && item["complexity"].is_string()
+                    && item["depends_on"]
+                        .as_array()
+                        .is_some_and(|edges| edges.iter().all(serde_json::Value::is_object))
+            })
+            && let Ok(tasks) = Vec::<Outcome>::deserialize(&value["subtasks"])
+            && let Some(subtasks) = Self::ordered(tasks)
+        {
+            return Self::Split { subtasks };
+        }
+        Self::Unavailable {}
+    }
+
+    fn ordered(mut tasks: Vec<Outcome>) -> Option<Vec<Outcome>> {
+        for task in &mut tasks {
+            for field in [
+                &mut task.id,
+                &mut task.title,
+                &mut task.scope,
+                &mut task.verification,
+            ] {
+                *field = field.trim().to_owned();
+            }
+            for edge in &mut task.depends_on {
+                edge.id = edge.id.trim().into();
+                edge.reason = edge.reason.trim().into();
+            }
+        }
+        let order = Self::prerequisite_order(&tasks)?;
+        let mut tasks: Vec<_> = tasks.into_iter().map(Some).collect();
+        order.into_iter().map(|i| tasks[i].take()).collect()
+    }
+
+    fn prerequisite_order(tasks: &[Outcome]) -> Option<Vec<usize>> {
+        use std::collections::{BTreeSet, HashMap, HashSet};
+        let canonical = |s: &str| !s.is_empty() && s.trim() == s;
+        if tasks.len() < 2 {
+            return None;
+        }
+        let mut ids = HashMap::new();
+        for (i, t) in tasks.iter().enumerate() {
+            if !canonical(&t.id)
+                || !canonical(&t.title)
+                || !canonical(&t.scope)
+                || !canonical(&t.verification)
+                || ids.insert(t.id.as_str(), i).is_some()
+            {
+                return None;
+            }
+        }
+        let mut next = vec![vec![]; tasks.len()];
+        let mut degree = vec![];
+        let mut ready = BTreeSet::new();
+        for (i, t) in tasks.iter().enumerate() {
+            let mut seen = HashSet::new();
+            for edge in &t.depends_on {
+                let &j = ids.get(edge.id.as_str())?;
+                if j == i || !seen.insert(j) || !canonical(&edge.reason) {
+                    return None;
+                }
+                next[j].push(i);
+            }
+            degree.push(seen.len());
+            if seen.is_empty() {
+                ready.insert(i);
+            }
+        }
+        let mut result = Vec::new();
+        while let Some(i) = ready.pop_first() {
+            result.push(i);
+            for &j in &next[i] {
+                degree[j] -= 1;
+                if degree[j] == 0 {
+                    ready.insert(j);
+                }
+            }
+        }
+        (result.len() == tasks.len()).then_some(result)
+    }
+
+    pub(crate) fn valid(&self) -> bool {
+        match self {
+            // Saved numbers are stable only if the stored order is already topological.
+            Self::Split { subtasks } => Self::prerequisite_order(subtasks)
+                .is_some_and(|order| order.into_iter().eq(0..subtasks.len())),
+            Self::Indivisible { reason } => !reason.trim().is_empty(),
+            Self::Unavailable {} => true,
+        }
+    }
 }
 
 impl Assessment {
@@ -161,6 +326,7 @@ impl Assessment {
             })
             .ok_or("material_risks must be an array of distinct risk names")?;
         let mut assessment = Self {
+            breakdown: None,
             raw_difficulty: integer("difficulty")?,
             architectural_interactions: integer("architectural_interactions")?,
             implementation_complexity: integer("implementation_complexity")?,
@@ -300,6 +466,8 @@ pub(crate) fn valid_reason(reason: &str) -> bool {
             .ends_with(['.', '!', '?'])
 }
 
+pub(crate) const SUBTASKS_CONTRACT: &str = "Return exactly one JSON object with no Markdown fences or surrounding prose. Include only integer fields `difficulty` (1-10), `architectural_interactions` (0-3), `implementation_complexity` (0-2), `defect_risk` (0-2), `verification_difficulty` (0-2), array `material_risks`, string `reason`, array `subtasks` and nullable string `no_split_reason`. Report raw difficulty = 1 + architectural_interactions + implementation_complexity + defect_risk + verification_difficulty. Do not apply a minimum. List distinct applicable risks (security_permissions, sensitive_information, data_integrity, durable_execution_recovery, git_isolation_delivery), or []. Give two or three complete sentences grounded in the plan, explaining any material risks. For an indivisible plan return [] and a short nonblank explanation. Otherwise return at least two outcomes and null. Each outcome requires a unique string `id`, short action-oriented `title`, self-contained implementation `scope`, concrete acceptance check `verification`, `complexity` (low, medium, high or xhigh), and `depends_on`, an array of objects with prerequisite `id` and `reason` explaining why it is required. All text must be nonblank. Do not include extra keys or schema metadata.";
+
 pub(crate) const NUMERIC_CONTRACT: &str = "Return exactly one JSON object with no Markdown fences or surrounding prose. Include only integer fields `difficulty` (1-10), `architectural_interactions` (0-3), `implementation_complexity` (0-2), `defect_risk` (0-2), `verification_difficulty` (0-2), the array `material_risks` and the string `reason`. Report raw difficulty = 1 + architectural_interactions + implementation_complexity + defect_risk + verification_difficulty. Do not apply a minimum. List distinct applicable risks (security_permissions, sensitive_information, data_integrity, durable_execution_recovery, git_isolation_delivery), or []. Give two or three complete sentences grounded in the plan, explaining any material risks. Do not include extra keys or schema metadata.";
 
 #[cfg(test)]
@@ -422,5 +590,104 @@ mod tests {
         let mut unsupported = saved;
         unsupported["future"] = json!(true);
         assert!(serde_json::from_value::<PlanClassification>(unsupported).is_err());
+    }
+
+    #[test]
+    fn difficulty_subtasks_order_validate_and_roundtrip() {
+        fn task(id: usize, deps: &[usize]) -> serde_json::Value {
+            json!({"id":id.to_string(),"title":"Edit","scope":"Implement","verification":"Check","complexity":"low","depends_on":deps.iter().map(|d|json!({"id":d.to_string(),"reason":"Needs parser"})).collect::<Vec<_>>()})
+        }
+        let mut response = json!({"difficulty":5,"architectural_interactions":1,"implementation_complexity":1,"defect_risk":1,"verification_difficulty":1,"material_risks":["data_integrity"],"reason":"Writes durable records. Verify recovery.","subtasks":[task(4,&[2,3]),task(3,&[1]),task(1,&[]),task(2,&[1]),task(5,&[])],"no_split_reason":null});
+        let mut score = Assessment::parse(&response).unwrap();
+        let PlanClassification::Scored(a) = &mut score else {
+            panic!()
+        };
+        assert!(
+            serde_json::to_value(&*a)
+                .unwrap()
+                .get("breakdown")
+                .is_none()
+        );
+        a.breakdown = Some(Breakdown::parse(&response));
+        let Some(Breakdown::Split { subtasks }) = &a.breakdown else {
+            panic!()
+        };
+        assert_eq!(
+            subtasks.iter().map(|t| t.id.as_str()).collect::<Vec<_>>(),
+            ["1", "3", "2", "4", "5"]
+        );
+        assert_eq!(subtasks[3].depends_on[0].reason, "Needs parser");
+        let mut reordered = subtasks.clone();
+        reordered.swap(0, 1);
+        assert!(
+            !Breakdown::Split {
+                subtasks: reordered
+            }
+            .valid()
+        );
+        assert_eq!(score.score(), Some(7));
+        assert_eq!(score.tier(), Some(Difficulty::High));
+        let mut saved = serde_json::to_value(&score).unwrap();
+        assert_eq!(
+            serde_json::from_value::<PlanClassification>(saved.clone()).unwrap(),
+            score
+        );
+        saved["breakdown"]["subtasks"][0]["bad"] = json!(true);
+        assert!(serde_json::from_value::<PlanClassification>(saved).is_err());
+        for items in [
+            vec![],
+            vec![task(1, &[])],
+            vec![task(1, &[]), task(1, &[])],
+            vec![task(1, &[2, 2]), task(2, &[])],
+            vec![task(1, &[1]), task(2, &[])],
+            vec![task(1, &[3]), task(2, &[])],
+            vec![task(1, &[2]), task(2, &[1])],
+        ] {
+            response["subtasks"] = json!(items);
+            assert_eq!(Breakdown::parse(&response), Breakdown::Unavailable {});
+        }
+        for reason in [json!("  "), json!(null), json!(42)] {
+            response["subtasks"] = json!([task(1, &[]), task(2, &[1])]);
+            response["subtasks"][1]["depends_on"][0]["reason"] = reason;
+            assert_eq!(Breakdown::parse(&response), Breakdown::Unavailable {});
+        }
+        for field in [
+            "id",
+            "scope",
+            "title",
+            "verification",
+            "complexity",
+            "depends_on",
+        ] {
+            response["subtasks"] = json!([task(1, &[]), task(2, &[1])]);
+            response["subtasks"][0][field] = json!(" ");
+            assert_eq!(Breakdown::parse(&response), Breakdown::Unavailable {});
+            response["subtasks"][0]
+                .as_object_mut()
+                .unwrap()
+                .remove(field);
+            assert_eq!(Breakdown::parse(&response), Breakdown::Unavailable {});
+        }
+        response["subtasks"] = json!(
+            (0..1000)
+                .rev()
+                .map(|i| task(i, &(1..=i).rev().take(1).map(|x| x - 1).collect::<Vec<_>>()))
+                .collect::<Vec<_>>()
+        );
+        let b = Breakdown::parse(&response);
+        assert!(
+            matches!(&b,Breakdown::Split{subtasks} if subtasks.len()==1000 && subtasks[999].id=="999")
+        );
+        assert_eq!(
+            serde_json::from_value::<Breakdown>(serde_json::to_value(&b).unwrap()).unwrap(),
+            b
+        );
+        response["no_split_reason"] = json!("One change");
+        assert_eq!(Breakdown::parse(&response), Breakdown::Unavailable {});
+        response["subtasks"] = json!([]);
+        assert!(matches!(
+            Breakdown::parse(&response),
+            Breakdown::Indivisible { .. }
+        ));
     }
 }

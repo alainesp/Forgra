@@ -46,7 +46,7 @@ pub(super) fn mermaid_render_options(
     render_options
 }
 
-fn is_complex_flowchart(source: &str) -> bool {
+pub(super) fn is_complex_flowchart(source: &str) -> bool {
     matches!(
         mermaid_text::detect::detect(source),
         Ok(mermaid_text::detect::DiagramKind::Flowchart | mermaid_text::detect::DiagramKind::State)

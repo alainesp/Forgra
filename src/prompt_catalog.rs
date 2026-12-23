@@ -25,6 +25,7 @@ pub const COMMON_VARIABLES: &[&str] = &[
     "task_id",
     "input_json",
     "step_prompt",
+    "plan_subtasks_contract_v1",
     "plan",
     "implementation_result",
     "changed_files",
@@ -1260,6 +1261,23 @@ fn flush_text(nodes: &mut Vec<TemplateNode>, text: &mut String) {
     }
 }
 
+pub(crate) fn expands_subtasks(template: &str, values: &PromptValues) -> bool {
+    fn contains(nodes: &[TemplateNode], values: &PromptValues) -> bool {
+        nodes.iter().any(|node| match node {
+            TemplateNode::Variable(name) => name == "plan_subtasks_contract_v1",
+            TemplateNode::Conditional { variable, children } => {
+                values.get(variable).is_some_and(template_truthy) && contains(children, values)
+            }
+            _ => false,
+        })
+    }
+    parse_template(
+        template,
+        &COMMON_VARIABLES.iter().map(|s| s.to_string()).collect(),
+    )
+    .is_ok_and(|nodes| contains(&nodes, values))
+}
+
 fn render_ast(nodes: &[TemplateNode], values: &PromptValues) -> String {
     let mut rendered = String::new();
     for node in nodes {
@@ -1714,7 +1732,7 @@ Return a non-empty Markdown answer."#,
         "workflow.plan_implement_review.difficulty_numeric",
         "Plan/implement/review · difficulty",
         "Workflows",
-        &[r#"## Objective
+        r#"## Objective
 Assess the difficulty of implementing the saved plan.
 
 ## Authoritative Context
@@ -1753,8 +1771,11 @@ Flag only material changes to enforcement or behavior where a mistake could caus
 - git_isolation_delivery: worktree separation, patch application, merging or publication safety.
 Exclude incidental mentions, documentation, display-only formatting, ordinary reads and tests that do not change these guarantees. Using Git or a file alone does not qualify.
 
+Cover the entire saved plan with the smallest meaningful outcomes that can be implemented and verified independently once prerequisites exist. Set no target count. Extract shared foundations to unlock independent work. For example, implement and test a shared parser first, then let CLI and TUI integration each depend only on the parser. Keep focused tests with implementation. Separate integration work only for a distinct verifiable outcome. Keep tightly coupled changes together. Never split by file, function or phase alone.
+Explain each required direct prerequisite and omit redundant transitive edges. Estimate complexity independently of the whole-plan score assuming prerequisites are complete: low for straightforward local changes, medium for bounded logic or adaptation, high for coordination across components, xhigh for intrinsically difficult algorithms, concurrency or lifecycle work.
+
 ## Output Contract
-"#,crate::artifacts::NUMERIC_CONTRACT].concat(),
+{{plan_subtasks_contract_v1}}"#,
         PromptRiskLevel::Low,
         &["plan"],
     );
@@ -2312,6 +2333,9 @@ fn make_definition(
 
 fn variable_description(name: &str) -> &'static str {
     match name {
+        "plan_subtasks_contract_v1" => {
+            "Numeric assessment with advisory outcomes and prerequisites."
+        }
         "question_context" => "Sanitized question, choices and bounded context.",
         "user_prompt" => "Original user-authored request.",
         "prompt" => "Prompt produced by the preceding catalog layer.",
@@ -2354,6 +2378,7 @@ fn sample_value(name: &str) -> String {
         "test_commands" => "- cargo fmt --check\n- cargo nextest run".to_owned(),
         "commit_context" => "Scope: sample changes\nEvidence: src/queue.rs".to_owned(),
         "repair_instruction" => "Reply again with the required artifact.".to_owned(),
+        "plan_subtasks_contract_v1" => crate::artifacts::SUBTASKS_CONTRACT.into(),
         _ => format!("sample {name}"),
     }
 }
@@ -4381,26 +4406,44 @@ Return exactly one JSON object with no Markdown fences or surrounding prose: {"s
         );
         let id = "workflow.plan_implement_review.difficulty_numeric";
         let definition = catalog.definition(id).unwrap();
+        let values = definition.sample_values();
+        assert!(expands_subtasks(&definition.default_template, &values));
+        assert!(!expands_subtasks(
+            r"{{plan}} \{{plan_subtasks_contract_v1}}",
+            &values
+        ));
+        assert!(!expands_subtasks(
+            "{{#if plan_subtasks_contract_v1}}{{plan}}{{/if}}",
+            &values
+        ));
+        assert!(catalog.validate_draft(id, "{{plan}}").unwrap().is_empty());
         assert!(
-            definition
-                .default_template
-                .contains("Include only integer fields `difficulty`")
-        );
-        assert!(
-            definition
-                .default_template
-                .contains("Do not include extra keys or schema metadata")
-        );
-        assert!(
-            !definition
-                .default_template
-                .contains("\"additionalProperties\": false")
+            catalog
+                .render_preview(id, &definition.default_template)
+                .unwrap()
+                .contains(crate::artifacts::SUBTASKS_CONTRACT)
         );
         let snapshot = catalog.snapshot_for_workflow("plan_implement_review");
         let original = snapshot.templates[id].template.clone();
         catalog
             .save_override(id, format!("Updated {original}"), Vec::new())
             .unwrap();
+        catalog
+            .save_override(id, "{{plan}}".to_owned(), Vec::new())
+            .unwrap();
+        let scoring = catalog.snapshot_for_workflow("plan_implement_review");
+        catalog.reset(id).unwrap();
+        assert!(!expands_subtasks(
+            &scoring.templates[id].template,
+            &PromptValues::new().with("plan", "{{plan_subtasks_contract_v1}}")
+        ));
+        assert!(expands_subtasks(
+            &catalog
+                .snapshot_for_workflow("plan_implement_review")
+                .templates[id]
+                .template,
+            &values
+        ));
         let plan = "Long plan. ".repeat(10000);
         let mut old = snapshot.clone();
         let mut entry = old.templates.remove(id).unwrap();

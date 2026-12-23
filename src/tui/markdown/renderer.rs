@@ -18,6 +18,7 @@ use crate::tui::diff_view::highlight_code_lines;
 pub(super) struct MarkdownRenderer {
     palette: ThemePalette,
     pub(super) forecast: bool,
+    pub(super) diagram_height: Option<usize>,
     options: MarkdownPreviewOptions,
     lines: Vec<Line<'static>>,
     line_source_spans: Vec<Option<MarkdownSourceLineSpan>>,
@@ -91,6 +92,7 @@ impl MarkdownRenderer {
     pub(super) fn new(palette: ThemePalette, options: MarkdownPreviewOptions) -> Self {
         Self {
             forecast: false,
+            diagram_height: None,
             palette: palette.document(),
             layout: vec![],
             range: 0..0,
@@ -928,8 +930,19 @@ impl MarkdownRenderer {
 
     fn render_mermaid_block(&mut self, source: &str, source_span: Option<MarkdownSourceLineSpan>) {
         self.push_blank_line();
+        if self.diagram_height.is_some() && mermaid::is_complex_flowchart(source) {
+            return;
+        }
         match render_mermaid_lines(source, self.palette, self.options) {
             Ok(lines) => {
+                if let Some(height) = self.diagram_height
+                    && (lines.len() > height
+                        || lines
+                            .iter()
+                            .any(|l| l.width() > self.options.max_width.unwrap_or(usize::MAX)))
+                {
+                    return;
+                }
                 for line in lines {
                     let mut runs = self.line_prefix();
                     for span in line.spans {
@@ -941,6 +954,7 @@ impl MarkdownRenderer {
                     self.push_runs(runs, source_span);
                 }
             }
+            Err(_) if self.diagram_height.is_some() => return,
             Err(error) => {
                 self.push_mapped_line(
                     Line::from(Span::styled(

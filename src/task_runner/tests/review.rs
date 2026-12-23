@@ -105,6 +105,12 @@ async fn difficulty_routing_survives_tests_and_review_repairs() {
         ]));
         let runner = fake_builtin_runner(fake.clone())
             .with_rate_limit_reader(Arc::new(ScriptedRateLimitReader::default()));
+        // Isolate classification from threshold-driven follow-up steps.
+        crate::harness_config::update_replan_minimum(
+            &target,
+            crate::harness_config::RefactorMinimum::Disabled,
+        )
+        .unwrap();
         let options = TaskOptions::with_runtime_overrides(
             [
                 (

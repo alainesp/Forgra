@@ -239,6 +239,11 @@ impl TuiApp {
             self.clear_dialog_body_selection();
         }
         let visible_modal_dialog = self.select_visible_modal_dialog();
+        if self.check_subtasks() {
+            self.set_cursor_target(None);
+            self.render_subtasks(frame, root);
+            return;
+        }
         if matches!(
             visible_modal_dialog,
             Some(VisibleModalDialog::ProtectedUserQuestion)

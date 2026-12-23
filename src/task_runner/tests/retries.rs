@@ -377,7 +377,8 @@ async fn difficulty_safeguard_violation_during_repair_stops_without_another_retr
                 scripted_action(|_| {
                     scripted_json_response(difficulty_response("low", "Incomplete."))
                 }),
-                scripted_action(move |_| {
+                scripted_action(move |request| {
+                    assert!(request.prompt.contains(crate::artifacts::SUBTASKS_CONTRACT));
                     let (target, task_id) = driver
                         .lock()
                         .unwrap()

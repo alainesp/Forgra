@@ -17,7 +17,9 @@ use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 mod completion;
 mod plan;
+mod subtasks;
 pub(in crate::tui) use plan::{PlanDocument, PlanReading};
+pub(in crate::tui) use subtasks::SubtasksDialog;
 
 const GIT_COMMIT_MESSAGE_TITLE: &str = "Git Commit Message";
 const CONFIRM_LABEL: &str = "[ Confirm ]";
@@ -8263,7 +8265,9 @@ impl TuiApp {
     }
 
     pub(in crate::tui) fn copy_dialog_body_selection(&mut self, target: DialogBodySelectionTarget) {
-        self.refresh_step_preview_histories();
+        if self.subtasks.is_none() {
+            self.refresh_step_preview_histories();
+        }
         let Some((active_target, body, _, _, _)) =
             self.visible_dialog_body_model_for_target(&target)
         else {
@@ -8446,6 +8450,16 @@ impl TuiApp {
         usize,
         usize,
     )> {
+        if let Some(child) = &self.subtasks {
+            let body = child.body.as_ref()?;
+            return Some((
+                child.target.clone(),
+                body.clone(),
+                child.area,
+                child.scroll,
+                body.row_count(),
+            ));
+        }
         match self.current_visible_modal_dialog()? {
             VisibleModalDialog::ProtectedUserQuestion | VisibleModalDialog::UserQuestion => {
                 if let Some(question) = self.pending_user_question_dialog()

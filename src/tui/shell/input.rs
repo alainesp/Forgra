@@ -37,6 +37,13 @@ impl TuiApp {
         {
             return Ok(false);
         }
+        if self.route_subtasks_input(|app| {
+            if key.kind == KeyEventKind::Press {
+                app.subtasks_key(key);
+            }
+        }) {
+            return Ok(false);
+        }
         self.clear_error_message();
         if self.opencode_view.is_some() && self.select_visible_modal_dialog().is_none() {
             if key.kind == KeyEventKind::Press
@@ -253,6 +260,9 @@ impl TuiApp {
     }
 
     pub(in crate::tui) fn handle_paste(&mut self, text: &str) -> Result<()> {
+        if self.route_subtasks_input(|_| {}) {
+            return Ok(());
+        }
         if self.tree.open {
             return Ok(());
         }
@@ -784,6 +794,9 @@ impl TuiApp {
             return Ok(false);
         }
         if self.tree.open {
+            return Ok(false);
+        }
+        if self.route_subtasks_input(|app| app.subtasks_mouse(mouse)) {
             return Ok(false);
         }
         // Dismiss before testing any underlying controls, including the tree

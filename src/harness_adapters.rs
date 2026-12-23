@@ -2009,6 +2009,9 @@ mod tests {
             );
             let metadata = store.read_metadata()?;
             let plan = metadata.latest_step_execution("plan").unwrap();
+            assert!(
+                matches!(&plan.difficulty,Some(crate::artifacts::PlanClassification::Scored(a)) if matches!(a.breakdown,Some(crate::artifacts::Breakdown::Indivisible{..})))
+            );
             let classifier = plan.requests.last().unwrap();
             assert_eq!(classifier.selection.step, PLAN_DIFFICULTY_INVOCATION);
             let evidence = classifier.evidence.as_ref().unwrap();

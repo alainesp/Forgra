@@ -200,6 +200,7 @@ impl CompletionResultDialog {
         usage: &std::collections::BTreeMap<u32, crate::tui::task_cost::AttemptUsage>,
     ) -> Self {
         let title = result_title(step_id);
+        let execution = execution.filter(|record| record.step_id == step_id);
         let result = execution
             .context("No execution was recorded for this step.")
             .and_then(|execution| CompletionResult::load(run, execution))

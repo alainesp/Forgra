@@ -162,6 +162,7 @@ pub struct FakeHarnessAdapter {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FakeHarnessCall {
+    pub output_schema: serde_json::Value,
     pub effective_approval: ApprovalPolicy,
     pub catalog_root: Option<Utf8PathBuf>,
     pub step_id: String,
@@ -216,6 +217,7 @@ impl HarnessAdapter for FakeHarnessAdapter {
             .lock()
             .expect("fake requests lock")
             .push(FakeHarnessCall {
+                output_schema: request.output_schema.clone(),
                 effective_approval: super::approval::Resolution::workflow(&request).effective,
                 catalog_root: request.execution.workspace.catalog_root.clone(),
                 step_id: request.step_id.clone(),

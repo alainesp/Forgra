@@ -934,3 +934,26 @@ fn markdown_wrapped_urls_and_stacked_headers() {
         );
     }
 }
+
+#[test]
+fn subtask_mermaid_fallback_keeps_details_and_original_source() {
+    for graph in [
+        "invalid".to_owned(),
+        "flowchart TD\nA --> B".into(),
+        format!("flowchart TD\n{}", "A --> B\n".repeat(50)),
+    ] {
+        let source = format!("```mermaid\n{graph}\n```\n\n## Details");
+        let preview = subtask_preview(
+            &source,
+            ThemePalette::default(),
+            MarkdownPreviewOptions {
+                max_width: Some(30),
+                ascii: true,
+                ..Default::default()
+            },
+            1,
+        );
+        assert_eq!(plain_text(&preview.text).trim(), "Details");
+        assert_eq!(preview.source_lines.join("\n"), source);
+    }
+}

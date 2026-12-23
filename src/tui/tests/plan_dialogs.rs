@@ -659,7 +659,7 @@ fn plan_approval_dialog_right_click_copies_body_and_ignores_buttons_and_backgrou
 #[test]
 fn plan_approval_feedback_mode_keeps_body_copy_and_typing() {
     let (_temp, root) = temp_root();
-    let run = waiting_question_task_with_id(
+    let mut run = waiting_question_task_with_id(
         &root,
         None,
         "checkpoint",
@@ -673,6 +673,12 @@ fn plan_approval_feedback_mode_keeps_body_copy_and_typing() {
     let plan = "# Feedback Plan\n- body";
     fs::write(step_artifact_path(&run, "plan"), plan).unwrap();
 
+    run.metadata.step_executions[0].difficulty =
+        Some(super::step_preview::subtasks_classification());
+    ArtifactStore::find_from(&root, run.metadata.id)
+        .unwrap()
+        .replace_metadata(&run.metadata)
+        .unwrap();
     take_test_clipboard_text();
     let (mut app, app_tx, log_tx) = test_app_with_channels(root);
     app.selected_task_card = Some(TaskCardSelection::Recent(run.metadata.id));
@@ -690,7 +696,7 @@ fn plan_approval_feedback_mode_keeps_body_copy_and_typing() {
     .unwrap();
     let _guard = super::super::guarded_fs::forbid_io();
     render_to_text(&mut app, 90, 20);
-    for ch in "needs body changes".chars() {
+    for ch in "test T changes".chars() {
         app.handle_key(
             KeyEvent::new(KeyCode::Char(ch), KeyModifiers::NONE),
             &app_tx,
@@ -699,6 +705,20 @@ fn plan_approval_feedback_mode_keeps_body_copy_and_typing() {
         .unwrap();
     }
 
+    app.handle_key(
+        KeyEvent::new(KeyCode::Char('t'), KeyModifiers::ALT),
+        &app_tx,
+        &log_tx,
+    )
+    .unwrap();
+    assert!(render_to_text(&mut app, 90, 20).contains("Subtasks"));
+    assert!(app.subtasks.is_some());
+    app.handle_paste("ignored").unwrap();
+    for code in [KeyCode::Enter, KeyCode::Char('s'), KeyCode::Esc] {
+        app.handle_key(KeyEvent::new(code, KeyModifiers::NONE), &app_tx, &log_tx)
+            .unwrap();
+    }
+    render_to_text(&mut app, 90, 20);
     app.handle_key(ctrl_key('a'), &app_tx, &log_tx).unwrap();
     render_to_text(&mut app, 180, 48);
     render_to_text(&mut app, 180, 48);
@@ -708,7 +728,7 @@ fn plan_approval_feedback_mode_keeps_body_copy_and_typing() {
         app.plan_approval_feedback
             .as_ref()
             .map(|feedback| feedback.edit.text.as_str()),
-        Some("needs body changes")
+        Some("test T changes")
     );
 }
 

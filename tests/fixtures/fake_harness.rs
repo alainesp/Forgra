@@ -617,7 +617,9 @@ fn run_fake_codex_app_server(mode: &str) {
                 continue;
             }
             if mode == "async-workflow" && line.contains("Assess the difficulty") {
-                let output = json_string(if line.contains("architectural_interactions") {
+                let output = json_string(if line.contains("no_split_reason") {
+                    r#"{"difficulty":4,"architectural_interactions":1,"implementation_complexity":1,"defect_risk":1,"verification_difficulty":0,"subtasks":[],"no_split_reason":"One local edit.","material_risks":[],"reason":"The change affects greeting output. Verify the punctuation."}"#
+                } else if line.contains("architectural_interactions") {
                     r#"{"difficulty":4,"architectural_interactions":1,"implementation_complexity":1,"defect_risk":1,"verification_difficulty":0,"material_risks":[],"reason":"The change affects greeting output. Verify the punctuation."}"#
                 } else {
                     r#"{"difficulty":"medium","reason":"The change affects greeting output. Verify the punctuation."}"#

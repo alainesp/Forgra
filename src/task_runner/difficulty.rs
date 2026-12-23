@@ -1,6 +1,7 @@
 use super::*;
 use crate::artifacts::{
-    Assessment, Difficulty, MaterialRisk, PlanClassification as Progress, valid_reason,
+    Assessment, Difficulty, DifficultyContract, MaterialRisk, PlanClassification as Progress,
+    valid_reason,
 };
 
 use crate::artifacts::{AuxiliaryTranscript, TranscriptRequest, TranscriptStatus};
@@ -344,9 +345,9 @@ pub(super) fn clear(metadata: &mut TaskMetadata) -> Result<()> {
     Ok(())
 }
 
-fn numeric_schema() -> serde_json::Value {
+fn numeric_schema(extended: bool) -> serde_json::Value {
     let component = serde_json::json!({"type":"integer","minimum":0,"maximum":2});
-    serde_json::json!({
+    let mut schema = serde_json::json!({
         "type":"object","additionalProperties":false,
         "properties":{
             "difficulty":{"type":"integer","minimum":1,"maximum":10},
@@ -356,7 +357,23 @@ fn numeric_schema() -> serde_json::Value {
             "reason":{"type":"string","minLength":1}
         },
         "required":["difficulty","architectural_interactions","implementation_complexity","defect_risk","verification_difficulty","material_risks","reason"]
-    })
+    });
+    if extended {
+        let text = serde_json::json!({"type":"string","minLength":1});
+        schema["properties"]["subtasks"] = serde_json::json!({"type":"array","items":{
+            "type":"object","additionalProperties":false,
+            "required":["id","title","scope","verification","complexity","depends_on"],
+            "properties":{"id":text,"title":text,"scope":text,"verification":text,
+            "complexity":{"type":"string","enum":Difficulty::DESCENDING},
+            "depends_on":{"type":"array","items":{"type":"object","additionalProperties":false,"required":["id","reason"],"properties":{"id":text,"reason":text}}}}
+        }});
+        schema["properties"]["no_split_reason"] = serde_json::json!({"type":["string","null"]});
+        schema["required"]
+            .as_array_mut()
+            .unwrap()
+            .extend(["subtasks".into(), "no_split_reason".into()]);
+    }
+    schema
 }
 
 fn schema() -> serde_json::Value {
@@ -440,7 +457,7 @@ fn response_text(response: &HarnessResponse) -> Option<String> {
 }
 
 fn classify_response(
-    numeric: bool,
+    contract: DifficultyContract,
     response: HarnessResponse,
 ) -> Result<Progress, ClassificationFailure> {
     if response.user_question.is_some() {
@@ -475,8 +492,15 @@ fn classify_response(
             });
         }
     };
-    (if numeric {
-        Assessment::parse(&value)
+    (if contract != DifficultyContract::Legacy {
+        Assessment::parse(&value).map(|mut score| {
+            if contract == DifficultyContract::Subtasks
+                && let Progress::Scored(a) = &mut score
+            {
+                a.breakdown = Some(crate::artifacts::Breakdown::parse(&value));
+            }
+            score
+        })
     } else {
         parse(&value)
     })
@@ -487,6 +511,7 @@ fn classify_response(
 }
 
 fn repair_prompt(
+    contract: DifficultyContract,
     metadata: &TaskMetadata,
     original_prompt: &str,
     cause: &str,
@@ -501,11 +526,7 @@ fn repair_prompt(
             .with("previous_output", rejected_output)
             .with(
                 "repair_instruction",
-                if metadata.numeric_difficulty() {
-                    crate::artifacts::NUMERIC_CONTRACT
-                } else {
-                    REPAIR_INSTRUCTION
-                },
+                contract.instruction(REPAIR_INSTRUCTION),
             ),
     )
 }
@@ -524,6 +545,7 @@ impl TaskRunner {
         capture: &mut TranscriptStreamCapture,
     ) -> Result<ClassificationAttempt> {
         use ClassificationAttempt::*;
+        let contract = DifficultyContract::from_schema(&request.output_schema);
         if control.cancellation_token.is_cancelled() {
             return Ok(Cancelled);
         }
@@ -541,12 +563,10 @@ impl TaskRunner {
             return Ok(Cancelled);
         }
         match response {
-            Ok(value) => Ok(
-                match classify_response(metadata.numeric_difficulty(), value) {
-                    Ok(result) => Success(result),
-                    Err(invalid) => Invalid(invalid),
-                },
-            ),
+            Ok(value) => Ok(match classify_response(contract, value) {
+                Ok(result) => Success(result),
+                Err(invalid) => Invalid(invalid),
+            }),
             Err(error) => {
                 if let Some(provider) = error.downcast_ref::<ProviderError>()
                     && !is_user_abort_error(&error.to_string())
@@ -617,12 +637,30 @@ impl TaskRunner {
                 if control.cancellation_token.is_cancelled() {
                     bail!("cancelled before difficulty classification");
                 }
+                let id = metadata
+                    .difficulty_prompt()
+                    .context("missing frozen classifier")?;
+                let snapshot = metadata
+                    .prompt_snapshot
+                    .as_deref()
+                    .context("missing frozen prompts")?;
+                let mut values = PromptValues::new().with("plan", &plan);
+                let output_schema = if metadata.numeric_difficulty() {
+                    values.insert(
+                        "plan_subtasks_contract_v1",
+                        crate::artifacts::SUBTASKS_CONTRACT,
+                    );
+                    numeric_schema(crate::prompt_catalog::expands_subtasks(
+                        &snapshot.templates[id].template,
+                        &values,
+                    ))
+                } else {
+                    schema()
+                };
                 let prompt = PromptCatalog::load_for_target(&metadata.target)?.render(
-                    metadata
-                        .difficulty_prompt()
-                        .context("missing frozen classifier")?,
-                    metadata.prompt_snapshot.as_deref(),
-                    &PromptValues::new().with("plan", &plan),
+                    id,
+                    Some(snapshot),
+                    &values,
                 )?;
                 if harness.real_kind() == HarnessKind::Codex {
                     profile.effort =
@@ -656,11 +694,7 @@ impl TaskRunner {
                     image_attachments: Vec::new(),
                     prompt: prompt.clone(),
                     cwd: cwd.to_owned(),
-                    output_schema: if metadata.numeric_difficulty() {
-                        numeric_schema()
-                    } else {
-                        schema()
-                    },
+                    output_schema,
                     output_format: StepArtifactFormat::Json,
                     timeout: step.timeout(),
                     mode: StepMode::ReadOnly,
@@ -714,8 +748,13 @@ impl TaskRunner {
                             )?;
                             if number == 1 {
                                 initial_cause = Some(cause);
-                                request.prompt =
-                                    repair_prompt(metadata, &prompt, cause, &evidence)?;
+                                request.prompt = repair_prompt(
+                                    DifficultyContract::from_schema(&request.output_schema),
+                                    metadata,
+                                    &prompt,
+                                    cause,
+                                    &evidence,
+                                )?;
                                 continue;
                             }
                             let first =
@@ -844,7 +883,24 @@ mod tests {
 
     #[test]
     fn difficulty_numeric_schema_is_strict_and_title_free() {
-        let schema = numeric_schema();
+        let extended = numeric_schema(true);
+        assert!(extended.get("title").is_none());
+        assert_eq!(extended["required"].as_array().unwrap().len(), 9);
+        let item = &extended["properties"]["subtasks"]["items"];
+        assert_eq!(
+            item["properties"]["complexity"]["enum"],
+            serde_json::json!(["xhigh", "high", "medium", "low"])
+        );
+        assert_eq!(item["additionalProperties"], false);
+        assert_eq!(
+            item["properties"]["depends_on"]["items"]["additionalProperties"],
+            false
+        );
+        assert_eq!(
+            extended["properties"]["no_split_reason"]["type"],
+            serde_json::json!(["string", "null"])
+        );
+        let schema = numeric_schema(false);
         assert!(schema.get("title").is_none());
         assert_eq!(schema["additionalProperties"], false);
         let required = schema["required"].as_array().unwrap();
@@ -992,18 +1048,52 @@ mod tests {
     }
 
     #[test]
+    fn difficulty_only_extended_contract_reads_suggestions() {
+        let mut value = serde_json::json!({
+            "difficulty": 5, "architectural_interactions": 1, "implementation_complexity": 1,
+            "defect_risk": 1, "verification_difficulty": 1, "material_risks": ["data_integrity"],
+            "reason": "Writes durable records. Verify recovery.",
+            "subtasks": [], "no_split_reason": "One atomic change."
+        });
+        let classify = |contract, value: &serde_json::Value| {
+            let response = response_with(Some(HarnessOutput::Json(value.clone())), "", false);
+            let score = classify_response(contract, response).unwrap();
+            assert_eq!(score.score(), Some(7));
+            assert_eq!(score.tier(), Some(Difficulty::High));
+            let Progress::Scored(assessment) = score else {
+                panic!()
+            };
+            assessment.breakdown
+        };
+        assert_eq!(classify(DifficultyContract::Numeric, &value), None);
+        assert!(matches!(
+            classify(DifficultyContract::Subtasks, &value),
+            Some(crate::artifacts::Breakdown::Indivisible { .. })
+        ));
+        value["subtasks"] = serde_json::json!({"invalid": true});
+        assert_eq!(
+            classify(DifficultyContract::Subtasks, &value),
+            Some(crate::artifacts::Breakdown::Unavailable {})
+        );
+    }
+
+    #[test]
     fn classify_response_distinguishes_failure_causes() {
-        let missing = classify_response(false, response_with(None, "", false)).unwrap_err();
+        let missing = classify_response(DifficultyContract::Legacy, response_with(None, "", false))
+            .unwrap_err();
         assert_eq!(missing.cause, "missing output");
         assert_eq!(missing.rejected_evidence(), "<no output returned>");
 
-        let non_json =
-            classify_response(false, response_with(None, "not json", false)).unwrap_err();
+        let non_json = classify_response(
+            DifficultyContract::Legacy,
+            response_with(None, "not json", false),
+        )
+        .unwrap_err();
         assert_eq!(non_json.cause, "non-JSON output");
         assert_eq!(non_json.rejected_evidence(), "not json");
 
         let shape = classify_response(
-            false,
+            DifficultyContract::Legacy,
             response_with(
                 Some(HarnessOutput::Json(serde_json::json!({"difficulty":"low"}))),
                 "",
@@ -1014,7 +1104,7 @@ mod tests {
         assert_eq!(shape.cause, CAUSE_REASON);
 
         let question = classify_response(
-            false,
+            DifficultyContract::Legacy,
             response_with(
                 Some(HarnessOutput::Json(serde_json::json!({"secret":"value"}))),
                 "secret question payload",
@@ -1037,7 +1127,7 @@ mod tests {
             false,
         );
         response.usage.tool_calls = 1;
-        let tool = classify_response(false, response).unwrap_err();
+        let tool = classify_response(DifficultyContract::Legacy, response).unwrap_err();
         assert_eq!(tool.cause, "unexpected tool use");
         assert!(tool.rejected_evidence().contains("\"difficulty\""));
     }

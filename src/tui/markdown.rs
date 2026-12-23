@@ -97,6 +97,17 @@ pub(super) fn markdown_preview_text(
     renderer::MarkdownRenderer::new(palette, options).render(&source)
 }
 
+pub(super) fn subtask_preview(
+    source: &str,
+    palette: ThemePalette,
+    options: MarkdownPreviewOptions,
+    height: usize,
+) -> MarkdownPreviewText {
+    let mut renderer = renderer::MarkdownRenderer::new(palette, options);
+    renderer.diagram_height = Some(height);
+    renderer.render_with_source_spans(source)
+}
+
 pub(super) fn forecast_preview(
     source: &str,
     palette: ThemePalette,
@@ -117,7 +128,7 @@ pub(super) fn markdown_preview_text_with_source_map(
 }
 
 pub(super) fn markdown_preview_cache_key(
-    lines: &[String],
+    lines: &[impl Hash],
     palette: ThemePalette,
     options: MarkdownPreviewOptions,
 ) -> MarkdownPreviewCacheKey {

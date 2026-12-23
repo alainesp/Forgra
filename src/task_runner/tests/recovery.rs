@@ -406,6 +406,12 @@ async fn difficulty_recovery_keeps_saved_plan_and_never_replays_uncertain_reques
             reached_rate_limit(HarnessKind::Codex),
         ]),
     ));
+    // Isolate classification from threshold-driven follow-up steps.
+    crate::harness_config::update_replan_minimum(
+        &target,
+        crate::harness_config::RefactorMinimum::Disabled,
+    )
+    .unwrap();
     let task = runner
         .start(
             "plan_implement_review",
@@ -1357,4 +1363,60 @@ async fn idle_recovery_is_internal_to_invocation_and_preserves_mutating_edits() 
     assert!(transcript.contains("simulated recovery"));
     let patch = fs::read_to_string(store.final_patch_path()).unwrap();
     assert!(patch.contains("changed after idle recovery"));
+}
+
+#[tokio::test]
+async fn difficulty_subtasks_failed_publication_keeps_submitted_record() -> Result<()> {
+    use crate::artifacts::{PlanClassification, TranscriptStatus};
+    let (_temp, target) = temp_git_repo();
+    let mut response = difficulty_response("low", "Edit one key. Verify the cache.");
+    response["subtasks"] = json!([]);
+    response["no_split_reason"] = json!("One local change.");
+    let fake = Arc::new(FakeHarnessAdapter::with_actions([
+        (
+            "plan".into(),
+            vec![FakeAction::text("Edit the cache".into())],
+        ),
+        ("plan_difficulty".into(), vec![FakeAction::json(response)]),
+    ]));
+    let runner = fake_builtin_runner(fake.clone())
+        .with_rate_limit_reader(Arc::new(ScriptedRateLimitReader::default()));
+    let prepared = runner.prepare_start_with_options(
+        "plan_implement_review",
+        workflow_input(&target, "request"),
+        1,
+        TaskOptions::default(),
+    )?;
+    let store = ArtifactStore::open(&target, prepared.task_id)?;
+    let guard = set_before_persist_fault_hook(|path| {
+        if path.ends_with("task.json")
+            && let Ok(bytes) = fs::read(path)
+            && let Ok(saved) = serde_json::from_slice::<TaskMetadata>(&bytes)
+            && let Some(e) = saved.latest_step_execution("plan")
+            && e.difficulty == Some(PlanClassification::Submitted)
+            && e.transcripts
+                .last()
+                .is_some_and(|t| t.status == TranscriptStatus::Completed)
+        {
+            bail!("injected assessment publication failure")
+        }
+        Ok(())
+    });
+    let err = runner
+        .start_prepared(&target, prepared.task_id, TaskControl::default())
+        .await
+        .unwrap_err();
+    drop(guard);
+    assert!(
+        format!("{err:#}").contains("injected assessment publication failure"),
+        "{err:#}"
+    );
+    let saved = store.read_metadata()?;
+    assert_eq!(
+        saved.step_executions[0].difficulty,
+        Some(PlanClassification::Submitted)
+    );
+    assert!(!store.question_path("plan").exists());
+    assert_eq!(fake.calls(), ["plan", "plan_difficulty"]);
+    Ok(())
 }

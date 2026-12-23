@@ -23,7 +23,7 @@ fn plan_approval_models_edit_from_rating_without_io() {
     run.metadata.serial = true;
     run.metadata.runtime_options = Some(TaskOptions::serial());
     let plan = &mut run.metadata.step_executions[0];
-    plan.difficulty = Some(classification(Difficulty::High));
+    plan.difficulty = Some(subtasks_classification());
     for step in ["implement", "review"] {
         let mut s = recorded_request().selection;
         s.step = step.into();
@@ -56,6 +56,12 @@ fn plan_approval_models_edit_from_rating_without_io() {
         let frame = render_to_text(&mut app, 130, 46);
         assert!(frame.contains("Original forecast"), "{frame}");
     }
+    assert!(render_to_text(&mut app, 130, 46).contains("Subtasks (2)"));
+    key(&mut app, KeyCode::Char('t'));
+    key(&mut app, KeyCode::Enter);
+    app.handle_paste("ignore").unwrap();
+    assert!(render_to_text(&mut app, 130, 46).contains("Needs parser"));
+    key(&mut app, KeyCode::Esc);
     for code in [KeyCode::Tab, KeyCode::Left, KeyCode::Enter] {
         key(&mut app, code);
     }
@@ -591,7 +597,7 @@ fn replan_approval_toggles_saved_diff_without_io() {
     pending.mark_waiting_for_user();
     meta.steps.push(pending);
     record_test_step_executions(meta);
-    meta.step_executions[0].difficulty = Some(classification(Difficulty::High));
+    meta.step_executions[0].difficulty = Some(subtasks_classification());
     store.replace_metadata(meta).unwrap();
     store
         .write_markdown_artifact("replan", "New instructions")
@@ -618,6 +624,7 @@ fn replan_approval_toggles_saved_diff_without_io() {
             frame.contains("View changes") && frame.contains("New instructions"),
             "{frame}"
         );
+        assert!(!frame.contains("Subtasks"));
         assert!(!frame.contains("- Old instructions"), "{frame}");
         for key in ['v', 'V'] {
             app.handle_key(
@@ -695,4 +702,128 @@ fn refactor_plan_selector_cold_and_warm_without_io() {
         assert!(frame.contains(&format!("Refactor [{mode}]")), "{frame}");
         key(&mut app, KeyCode::Char('f'));
     }
+}
+
+#[test]
+fn subtasks_dismissal_cannot_reach_a_replacement_plan_preview() {
+    let (_temp, root) = temp_root();
+    let (mut run, _) = single_artifact_recent_task(&root, "plan", "plan.md", "First plan");
+    run.metadata.step_executions[0].difficulty = Some(subtasks_classification());
+    run.metadata
+        .record_step_execution_start("plan", 2, OffsetDateTime::now_utc());
+    let later = &mut run.metadata.step_executions[1];
+    later.difficulty = Some(subtasks_classification());
+    let dir = run.task_dir.join(&later.execution_dir);
+    fs::create_dir_all(&dir).unwrap();
+    fs::write(dir.join("plan.md"), "Replacement plan").unwrap();
+    let preview = |step: &str, index: usize| {
+        CompletionResultDialog::for_step(
+            &run,
+            step,
+            Some(&run.metadata.step_executions[index]),
+            None,
+        )
+    };
+    assert!(matches!(
+        preview("replan", 0).result,
+        CompletionResult::Unavailable(_)
+    ));
+    let (mut app, tx, logs) = test_app_with_channels(root);
+    app.show_step_preview(preview("plan", 0));
+    render_to_text(&mut app, 100, 40);
+    app.handle_key(
+        KeyEvent::new(KeyCode::Char('t'), KeyModifiers::NONE),
+        &tx,
+        &logs,
+    )
+    .unwrap();
+    render_to_text(&mut app, 100, 40);
+    assert!(app.subtasks.is_some());
+    app.show_step_preview(preview("plan", 1));
+    app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE), &tx, &logs)
+        .unwrap();
+    assert!(app.subtasks.is_none());
+    assert!(render_to_text(&mut app, 100, 40).contains("Replacement plan"));
+}
+
+#[test]
+fn difficulty_subtasks_preview_copies_source_without_io() {
+    let (_temp, root) = temp_root();
+    let (mut run, _) = single_artifact_recent_task(&root, "plan", "plan.md", "## My plan");
+    run.metadata.step_executions[0].difficulty = Some(subtasks_classification());
+    run.metadata
+        .record_step_execution_start("plan", 2, OffsetDateTime::now_utc());
+    let mut later = subtasks_classification();
+    if let PlanClassification::Scored(a) = &mut later
+        && let Some(crate::artifacts::Breakdown::Split { subtasks }) = &mut a.breakdown
+    {
+        subtasks[0].title = "Later title".into();
+    }
+    run.metadata.step_executions[1].difficulty = Some(later);
+    let (mut app, tx, logs) = test_app_with_channels(root);
+    app.show_step_preview(CompletionResultDialog::for_step(
+        &run,
+        "plan",
+        Some(&run.metadata.step_executions[0]),
+        None,
+    ));
+    reset_projection_load_counts();
+    let _guard = crate::tui::guarded_fs::forbid_io();
+    let frame = render_to_text(&mut app, 130, 46);
+    assert!(frame.contains("Subtasks (2)"), "{frame}");
+    let key = |app: &mut TuiApp, c| {
+        app.handle_key(KeyEvent::new(c, KeyModifiers::NONE), &tx, &logs)
+            .unwrap()
+    };
+    let buffer = render_to_buffer(&mut app, 130, 46);
+    let (x, y) = text_position(&buffer, "Subtasks (2)").unwrap();
+    app.handle_mouse_event(mouse(MouseEventKind::Down(MouseButton::Left), x, y));
+    for (w, h, layouts) in [(130, 46, 1), (130, 46, 1), (24, 9, 2), (130, 46, 3)] {
+        let frame = render_to_text(&mut app, w, h);
+        assert!(
+            frame.contains("Subtasks") && !frame.contains("render failed"),
+            "{frame}"
+        );
+        assert_eq!(app.subtasks.as_ref().unwrap().layouts, layouts);
+        if w == 130 {
+            assert!(frame.matches("Parse").count() >= 2, "{frame}");
+            let buffer = render_to_buffer(&mut app, w, h);
+            let (x, y) = text_position(&buffer, "Needs parser").unwrap();
+            app.handle_mouse_event(mouse(MouseEventKind::Down(MouseButton::Left), x, y));
+            app.handle_mouse_event(mouse(MouseEventKind::Drag(MouseButton::Left), x + 4, y));
+            app.handle_mouse_event(mouse(MouseEventKind::Up(MouseButton::Left), x + 4, y));
+            app.handle_mouse_event(mouse(MouseEventKind::Down(MouseButton::Right), x, y));
+            assert_eq!(take_test_clipboard_text().as_deref(), Some("Needs"));
+        } else {
+            app.handle_mouse_event(mouse(MouseEventKind::ScrollDown, 10, 4));
+            assert_ne!(render_to_text(&mut app, w, h), frame);
+            app.handle_mouse_event(mouse(MouseEventKind::ScrollUp, 10, 4));
+            assert_eq!(render_to_text(&mut app, w, h), frame);
+        }
+        for c in [
+            KeyCode::Enter,
+            KeyCode::Char('s'),
+            KeyCode::End,
+            KeyCode::Home,
+        ] {
+            key(&mut app, c);
+        }
+        app.handle_key(ctrl_key('a'), &tx, &logs).unwrap();
+        app.handle_key(ctrl_key('c'), &tx, &logs).unwrap();
+        let copy = take_test_clipboard_text().unwrap();
+        assert!(!copy.contains("Later title"));
+        app.handle_mouse_event(mouse(MouseEventKind::Down(MouseButton::Right), 10, 4));
+        assert_eq!(take_test_clipboard_text().as_deref(), Some(copy.as_str()));
+        assert!(
+            copy.starts_with("```mermaid")
+                && copy.contains("N1 --> N2")
+                && copy.contains("Needs parser"),
+            "{copy}"
+        );
+    }
+    let buffer = render_to_buffer(&mut app, 130, 46);
+    let (x, y) = text_position(&buffer, "[ Close ]").unwrap();
+    app.handle_mouse_event(mouse(MouseEventKind::Down(MouseButton::Left), x, y));
+    assert!(render_to_text(&mut app, 130, 46).contains("My plan"));
+    assert_eq!(projection_load_count(), 0);
 }

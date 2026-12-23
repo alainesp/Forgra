@@ -6,6 +6,7 @@ pub(super) use editor::{CellHit, Editor};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(in crate::tui) struct PlanDocument {
+    pub(super) suggestions: Option<(usize, std::sync::Arc<str>)>,
     markdown: String,
     origin: Option<(u32, String)>,
     changes: Option<String>,
@@ -68,7 +69,8 @@ impl CheckpointBody {
         Self::Plan {
             execution: execution.map(|e| e.sequence),
             document: fs::read_to_string(path).ok().map(|markdown| {
-                let mut doc = PlanDocument::new(
+                let mut doc = PlanDocument::load(
+                    step == "plan",
                     markdown,
                     if step == "replan" {
                         run.metadata.latest_step_execution("plan")
@@ -101,14 +103,36 @@ impl CheckpointBody {
 
 impl PlanDocument {
     pub(super) fn new(markdown: String, execution: Option<&StepExecutionRecord>) -> Self {
+        Self::load(true, markdown, execution)
+    }
+    fn load(original: bool, markdown: String, execution: Option<&StepExecutionRecord>) -> Self {
         let assessment = execution
             .filter(|e| e.step_id == "plan")
             .and_then(|e| e.difficulty.as_ref());
-        let classification = assessment.and_then(|a| Some((a.tier()?, a.details(false)?)));
+        let mut classification = assessment.and_then(|a| Some((a.tier()?, a.details(false)?)));
         let unavailable = assessment
             .filter(|a| a.tier().is_none())
             .and_then(|a| a.details(false));
+        let mut suggestions = None;
+        if original
+            && !markdown.trim().is_empty()
+            && let Some((_, reason)) = &mut classification
+            && let Some(crate::artifacts::PlanClassification::Scored(a)) = assessment
+            && let Some(b) = a.breakdown.as_ref().filter(|b| b.valid())
+        {
+            use crate::artifacts::Breakdown;
+            match b {
+                Breakdown::Split { subtasks: tasks } => {
+                    suggestions = Some((tasks.len(), subtasks::document(tasks).into()))
+                }
+                Breakdown::Indivisible { reason: r } => {
+                    reason.push_str(&format!("\nNo split suggested. {}", subtasks::escape(r)))
+                }
+                Breakdown::Unavailable {} => reason.push_str("\nSubtask suggestions unavailable"),
+            }
+        }
         Self {
+            suggestions,
             score: assessment.and_then(|a| a.score()),
             forecast: model_execution::Forecast::new(execution),
             unavailable,
@@ -222,6 +246,7 @@ impl PlanDocument {
         reading.editor.hits.clear();
         reading.hit = None;
         reading.button = None;
+        reading.subtask_button = None;
         let cap =
             ((u32::from(popup.height) * 2 / 5) as u16).min(popup.height.saturating_sub(minimum));
         if cap < 3 && !reading.compact && reading.focus_rating {
@@ -425,6 +450,29 @@ impl PlanDocument {
         }
         let width = right.width() as u16;
         reading.button = Some(Rect::new(popup.right() - 1 - width, popup.y, width, 1));
+        if let Some((count, _)) = &self.suggestions {
+            let space = inner.saturating_sub(left.width() + right.width() + 2);
+            let full = format!("Subtasks ({count})");
+            let label = if space >= full.len() {
+                full
+            } else if space >= 3 {
+                "[T]".into()
+            } else {
+                String::new()
+            };
+            if !label.is_empty() {
+                reading.subtask_button = Some(Rect::new(
+                    popup.x + 2 + left.width() as u16,
+                    popup.y,
+                    label.len() as u16,
+                    1,
+                ));
+                left.spans.push(Span::styled(
+                    format!(" {label}"),
+                    palette.text_style().add_modifier(Modifier::BOLD),
+                ));
+            }
+        }
         border.title(left).title_top(right.right_aligned())
     }
 }
@@ -443,6 +491,7 @@ pub(in crate::tui) struct PlanReading {
     at_end: bool,
     pub(in crate::tui) hit: Option<DialogBodyHit>,
     pub(super) button: Option<Rect>,
+    subtask_button: Option<Rect>,
 }
 
 impl PlanReading {
@@ -550,6 +599,11 @@ impl TuiApp {
             }
             return rating;
         }
+        if r.subtask_button
+            .is_some_and(|area| point_in_rect(x, y, area))
+        {
+            return self.open_subtasks();
+        }
         let toggle = r.button.is_some_and(|area| point_in_rect(x, y, area));
         if toggle {
             r.toggle();
@@ -571,6 +625,12 @@ impl TuiApp {
             return true;
         }
         let mods = key.modifiers - KeyModifiers::SHIFT;
+        if key.kind == KeyEventKind::Press
+            && matches!(key.code, KeyCode::Char('t' | 'T'))
+            && (mods == KeyModifiers::ALT || (!editing && mods.is_empty()))
+        {
+            return self.open_subtasks();
+        }
         if !preview
             && !editing
             && mods.is_empty()
@@ -634,6 +694,7 @@ mod tests {
     #[test]
     fn plan_difficulty_narrow_titles_keep_a_collapse_target() {
         let plan = PlanDocument {
+            suggestions: None,
             origin: None,
             changes: None,
             unavailable: None,

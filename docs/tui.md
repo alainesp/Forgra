@@ -1173,7 +1173,7 @@ Saving updates only the selected minimum in `.forgra/config.json` at the target 
 
 When the target Git root differs from the workspace, the picker shows the destination repository. If saving fails, the picker stays open so you can retry or cancel. Settings, onboarding and portable defaults remain available separately.
 
-Press **V** for **View changes** and again to return to the revision. **D** shows the original difficulty explanation and downstream choices. Request changes to revise only Replan. After failure choose **Retry**, **Use original plan** or **Stop**. Auto also waits for this decision.
+The replan title action reads **[V] Compare plan to replan** while viewing the revision and **[V] View replan** while viewing the comparison. Click it or press **V** to switch; it shortens to **[V] Compare**, **[V] Replan** and finally **[V]** on narrow screens. When Difficulty shares the title bar the action is centered and shifts only enough to avoid overlap. While editing feedback the shortcut is omitted and only clicks switch, preserving the feedback text and cursor. Toggling clears body selection, resets scroll to the top and focuses the replan pane while preserving an expanded difficulty explanation. **D** shows the original difficulty explanation and downstream choices. Request changes to revise only Replan. After failure choose **Retry**, **Use original plan** or **Stop**. Auto also waits for this decision.
 
 ## Refactor controls
 

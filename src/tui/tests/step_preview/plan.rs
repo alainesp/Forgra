@@ -621,26 +621,447 @@ fn replan_approval_toggles_saved_diff_without_io() {
     app.recent_tasks = vec![run];
     project_fixture_tasks(&mut app);
     let _guard = crate::tui::guarded_fs::forbid_io();
-    for (w, h) in [(130, 46), (42, 18)] {
-        let frame = render_to_text(&mut app, w, h);
-        assert!(
-            frame.contains("View changes") && frame.contains("New instructions"),
-            "{frame}"
+    let press = |app: &mut TuiApp, code| {
+        app.handle_key(KeyEvent::new(code, KeyModifiers::NONE), &tx, &logs)
+            .unwrap();
+    };
+    let click = |app: &mut TuiApp, x: u16, y: u16| {
+        app.handle_mouse_event(mouse(MouseEventKind::Down(MouseButton::Left), x, y));
+    };
+    for (w, h, label) in [
+        (130, 46, "[V] Compare plan to replan"),
+        (42, 18, "[V] Compare"),
+    ] {
+        for _ in 0..2 {
+            let buffer = render_to_buffer(&mut app, w, h);
+            let text = buffer_to_text(&buffer);
+            assert!(text.contains("Why this rating?"), "{text}");
+            assert!(text.contains("New instructions"), "{text}");
+            assert!(!text.contains("- Old instructions"), "{text}");
+            let state = app.user_question_state.as_ref().expect("question state");
+            assert!(state.plan_reading.expanded);
+            assert!(!state.plan_reading.focus_rating);
+            let button = state
+                .plan_reading
+                .compare_button
+                .expect("expanded comparison action");
+            let area = app
+                .layout
+                .approval_body_hit
+                .as_ref()
+                .expect("approval body")
+                .dialog_area;
+            assert_eq!(button.y, area.y);
+            assert_eq!(
+                button.right(),
+                area.right() - 1,
+                "right-aligned title action"
+            );
+            assert_eq!(
+                buffer_row_text(&buffer, button.y, button.x, button.width),
+                label
+            );
+            for x in button.x..button.right() {
+                assert!(
+                    buffer[(x, button.y)].modifier.contains(Modifier::BOLD),
+                    "bold title action at {x}"
+                );
+            }
+            assert!(!text.contains("[V] View replan"), "{text}");
+        }
+    }
+
+    render_to_buffer(&mut app, 130, 46);
+    press(&mut app, KeyCode::Char('d'));
+    let buffer = render_to_buffer(&mut app, 130, 46);
+    let text = buffer_to_text(&buffer);
+    assert!(!text.contains("Why this rating?"), "{text}");
+    assert!(text.contains("Difficulty:"), "{text}");
+    let state = app.user_question_state.as_mut().unwrap();
+    assert!(!state.plan_reading.expanded);
+    let button = state
+        .plan_reading
+        .compare_button
+        .expect("centered comparison action");
+    let area = app
+        .layout
+        .approval_body_hit
+        .as_ref()
+        .expect("approval body")
+        .dialog_area;
+    let label = "[V] Compare plan to replan";
+    assert_eq!(
+        buffer_row_text(&buffer, button.y, button.x, button.width),
+        label
+    );
+    assert_eq!(
+        button.x,
+        area.x + area.width / 2 - button.width / 2,
+        "centered with difficulty"
+    );
+    let row = buffer_row_text(&buffer, area.y, area.x + 1, area.width - 2);
+    assert!(row.contains("Plan Checkpoint"), "{row}");
+    assert!(row.contains(label), "{row}");
+    assert!(row.contains("Difficulty:"), "{row}");
+    assert!(!state.plan_reading.show_changes);
+    click(&mut app, button.x - 1, button.y);
+    assert!(
+        !app.user_question_state
+            .as_ref()
+            .unwrap()
+            .plan_reading
+            .show_changes
+    );
+    click(&mut app, button.right(), button.y);
+    assert!(
+        !app.user_question_state
+            .as_ref()
+            .unwrap()
+            .plan_reading
+            .show_changes
+    );
+    click(&mut app, button.x, button.y);
+    let buffer = render_to_buffer(&mut app, 130, 46);
+    let text = buffer_to_text(&buffer);
+    assert!(text.contains("- Old instructions"), "{text}");
+    assert!(text.contains("+ New instructions"), "{text}");
+    let state = app.user_question_state.as_ref().unwrap();
+    assert!(state.plan_reading.show_changes);
+    assert!(!state.plan_reading.expanded);
+    let button = match state.plan_reading.compare_button {
+        Some(button) => button,
+        None => panic!(
+            "no view replan action: {:?} area {:?}\n{text}",
+            state.plan_reading,
+            app.layout.approval_body_hit.as_ref().unwrap().dialog_area
+        ),
+    };
+    assert_eq!(
+        buffer_row_text(&buffer, button.y, button.x, button.width),
+        "[V] View replan"
+    );
+    assert_eq!(
+        button.x,
+        area.x + area.width / 2 - button.width / 2,
+        "centered comparison action"
+    );
+    app.dialog_body_selection = None;
+    take_test_clipboard_text();
+    app.handle_key(ctrl_key('a'), &tx, &logs).unwrap();
+    app.handle_key(ctrl_key('c'), &tx, &logs).unwrap();
+    let copied = take_test_clipboard_text().expect("replan comparison copy");
+    assert!(copied.contains("- Old instructions"), "{copied}");
+    assert!(copied.contains("+ New instructions"), "{copied}");
+    assert!(!copied.contains("[V]"), "{copied}");
+    assert!(!copied.contains(label), "{copied}");
+    app.user_question_state
+        .as_mut()
+        .unwrap()
+        .approval_body_scroll = 5;
+    app.handle_key(ctrl_key('a'), &tx, &logs).unwrap();
+    assert!(app.dialog_body_selection.is_some());
+    click(&mut app, button.right() - 1, button.y);
+    let state = app.user_question_state.as_ref().unwrap();
+    assert!(!state.plan_reading.show_changes);
+    assert!(!state.plan_reading.expanded);
+    assert!(!state.plan_reading.focus_rating);
+    assert_eq!(state.approval_body_scroll, 0);
+    assert!(app.dialog_body_selection.is_none());
+    let text = render_to_text(&mut app, 130, 46);
+    assert!(text.contains("New instructions") && !text.contains("- Old instructions"));
+    assert!(
+        !app.user_question_state
+            .as_ref()
+            .unwrap()
+            .plan_reading
+            .expanded
+    );
+
+    press(&mut app, KeyCode::Char('d'));
+    render_to_text(&mut app, 130, 46);
+    assert!(
+        app.user_question_state
+            .as_ref()
+            .unwrap()
+            .plan_reading
+            .expanded
+    );
+    press(&mut app, KeyCode::Tab);
+    assert!(
+        app.user_question_state
+            .as_ref()
+            .unwrap()
+            .plan_reading
+            .focus_rating
+    );
+    press(&mut app, KeyCode::Char('V'));
+    let text = render_to_text(&mut app, 130, 46);
+    assert!(text.contains("- Old instructions"), "{text}");
+    assert!(text.contains("Why this rating?"), "{text}");
+    let state = app.user_question_state.as_ref().unwrap();
+    assert!(state.plan_reading.show_changes);
+    assert!(state.plan_reading.expanded);
+    assert!(!state.plan_reading.focus_rating);
+    assert!(app.dialog_body_selection.is_none());
+
+    for (w, h, label) in [
+        (130, 46, "[V] View replan"),
+        (42, 18, "[V] View replan"),
+        (32, 18, "[V] Replan"),
+        (27, 18, "[V]"),
+    ] {
+        let buffer = render_to_buffer(&mut app, w, h);
+        let text = buffer_to_text(&buffer);
+        assert!(text.contains("- Old instructions"), "{text}");
+        let state = app.user_question_state.as_ref().unwrap();
+        let button = state
+            .plan_reading
+            .compare_button
+            .expect("narrow view replan");
+        assert_eq!(
+            buffer_row_text(&buffer, button.y, button.x, button.width),
+            label
         );
-        assert!(!frame.contains("Subtasks"));
-        assert!(!frame.contains("- Old instructions"), "{frame}");
-        for key in ['v', 'V'] {
+        let area = app.layout.approval_body_hit.as_ref().unwrap().dialog_area;
+        assert_eq!(button.right(), area.right() - 1);
+    }
+    press(&mut app, KeyCode::Char('v'));
+    let text = render_to_text(&mut app, 130, 46);
+    assert!(text.contains("New instructions") && !text.contains("- Old instructions"));
+    assert!(
+        !app.user_question_state
+            .as_ref()
+            .unwrap()
+            .plan_reading
+            .show_changes
+    );
+
+    for (w, h, label) in [(130, 46, "Compare plan to replan"), (32, 18, "Compare")] {
+        let _ = render_to_text(&mut app, w, h);
+        let question = app.pending_user_question_dialog().expect("replan question");
+        app.plan_approval_feedback = Some(PlanApprovalFeedback {
+            original: question.clone(),
+            key: question.key.clone(),
+            edit: DialogTextEditState::new(),
+        });
+        render_to_text(&mut app, w, h);
+        for ch in "keep V".chars() {
             app.handle_key(
-                KeyEvent::new(KeyCode::Char(key), KeyModifiers::NONE),
+                KeyEvent::new(KeyCode::Char(ch), KeyModifiers::NONE),
                 &tx,
                 &logs,
             )
             .unwrap();
-            let frame = render_to_text(&mut app, w, h);
-            assert_eq!(frame.contains("View plan"), key == 'v', "{frame}");
-            assert_eq!(frame.contains("- Old instructions"), key == 'v', "{frame}");
         }
+        assert!(app.plan_approval_feedback.is_some());
+        assert!(
+            !app.user_question_state
+                .as_ref()
+                .unwrap()
+                .plan_reading
+                .show_changes
+        );
+        for code in [KeyCode::Left, KeyCode::Left] {
+            press(&mut app, code);
+        }
+        let before = app.plan_approval_feedback.as_ref().unwrap().edit.clone();
+        let buffer = render_to_buffer(&mut app, w, h);
+        let state = app.user_question_state.as_ref().unwrap();
+        let button = state.plan_reading.compare_button.expect("feedback action");
+        assert_eq!(
+            buffer_row_text(&buffer, button.y, button.x, button.width),
+            label
+        );
+        let area = app.layout.approval_body_hit.as_ref().unwrap().dialog_area;
+        let row = buffer_row_text(&buffer, area.y, area.x + 1, area.width - 2);
+        assert!(!row.contains("[V]"), "{row}");
+        click(&mut app, button.x + button.width / 2, button.y);
+        let after = app.plan_approval_feedback.as_ref().expect("feedback kept");
+        assert_eq!(after.edit.text, before.text);
+        assert_eq!(after.edit.cursor, before.cursor);
+        assert!(
+            app.user_question_state
+                .as_ref()
+                .unwrap()
+                .plan_reading
+                .show_changes
+        );
+        let buffer = render_to_buffer(&mut app, w, h);
+        let state = app.user_question_state.as_ref().unwrap();
+        let button = state
+            .plan_reading
+            .compare_button
+            .expect("feedback view replan");
+        let view_label = if w == 130 { "View replan" } else { "Replan" };
+        assert_eq!(
+            buffer_row_text(&buffer, button.y, button.x, button.width),
+            view_label
+        );
+        assert!(!view_label.contains("[V]"));
+        let before_v = app
+            .plan_approval_feedback
+            .as_ref()
+            .unwrap()
+            .edit
+            .text
+            .clone();
+        press(&mut app, KeyCode::Char('v'));
+        assert!(
+            app.user_question_state
+                .as_ref()
+                .unwrap()
+                .plan_reading
+                .show_changes
+        );
+        let edited = &app.plan_approval_feedback.as_ref().unwrap().edit;
+        assert_eq!(edited.text.len(), before_v.len() + 1);
+        assert!(edited.text.contains('v'));
+        click(&mut app, button.x, button.y);
+        assert!(
+            !app.user_question_state
+                .as_ref()
+                .unwrap()
+                .plan_reading
+                .show_changes
+        );
+        assert!(app.plan_approval_feedback.is_some());
+        app.plan_approval_feedback = None;
+        app.user_question_state = None;
+        app.saved_user_question_drafts.clear();
     }
+
+    let text = render_to_text(&mut app, 60, 9);
+    assert!(text.contains("New instructions"), "{text}");
+    press(&mut app, KeyCode::Char('d'));
+    let text = render_to_text(&mut app, 60, 9);
+    assert!(text.contains("Why this rating?"), "{text}");
+    assert!(!text.contains("[V]"), "{text}");
+    assert!(
+        app.user_question_state
+            .as_ref()
+            .unwrap()
+            .plan_reading
+            .compare_button
+            .is_none()
+    );
+    press(&mut app, KeyCode::Char('V'));
+    let text = render_to_text(&mut app, 60, 9);
+    assert!(text.contains("- Old instructions"), "{text}");
+    let state = app.user_question_state.as_ref().unwrap();
+    assert!(state.plan_reading.show_changes);
+    assert!(!state.plan_reading.focus_rating);
+    assert!(state.plan_reading.expanded);
+    let text = render_to_text(&mut app, 100, 30);
+    assert!(text.contains("Why this rating?"), "{text}");
+    assert!(text.contains("- Old instructions"), "{text}");
+    let state = app.user_question_state.as_ref().unwrap();
+    let button = state
+        .plan_reading
+        .compare_button
+        .expect("comparison action");
+    assert!(state.plan_reading.expanded);
+    let area = app.layout.approval_body_hit.as_ref().unwrap().dialog_area;
+    assert_eq!(
+        buffer_row_text(
+            &render_to_buffer(&mut app, 100, 30),
+            button.y,
+            button.x,
+            button.width
+        ),
+        "[V] View replan"
+    );
+    assert_eq!(button.right(), area.right() - 1);
+}
+
+#[test]
+fn replan_approval_without_saved_comparison_hides_action_without_io() {
+    let (_temp, root) = temp_git_root();
+    let mut run = waiting_question_task_with_id(
+        &root,
+        None,
+        "checkpoint",
+        "plan",
+        "Approve?",
+        UserQuestionPresentation::PlanApproval {
+            plan_step: "plan".into(),
+        },
+        OffsetDateTime::now_utc(),
+    );
+    let store = ArtifactStore::open(&root, run.metadata.id).unwrap();
+    let plan = plan_approval_test_graph().steps()[0].clone();
+    let mut replan = plan.clone();
+    replan.id = "replan".into();
+    replan.harness_role = Some(HarnessRole::Replan);
+    replan.required_artifacts.push("plan".into());
+    let meta = &mut run.metadata;
+    meta.set_test_graph(WorkflowGraph::new(vec![plan, replan.clone()]).unwrap());
+    meta.steps[0].mark_completed(
+        store
+            .write_markdown_artifact("plan", "Old instructions")
+            .unwrap(),
+    );
+    let mut pending = StepTaskMetadata::pending(&replan);
+    pending.attempts = 1;
+    pending.retry_state.original_plan = Some(1);
+    pending.mark_waiting_for_user();
+    meta.steps.push(pending);
+    record_test_step_executions(meta);
+    meta.step_executions[0].difficulty = Some(subtasks_classification());
+    store.replace_metadata(meta).unwrap();
+    store
+        .write_markdown_artifact("replan", "New instructions")
+        .unwrap();
+    store
+        .write_question(
+            "replan",
+            &json!({
+                "task_id": meta.id, "step_id": "replan", "question": "",
+                "presentation": {"kind":"plan_approval", "plan_step":"replan"},
+                "output_schema": {}
+            }),
+        )
+        .unwrap();
+    run.metadata = store.read_metadata().unwrap();
+    let plan_execution_dir = run
+        .metadata
+        .latest_step_execution("plan")
+        .unwrap()
+        .execution_dir
+        .clone();
+    fs::remove_file(run.task_dir.join(plan_execution_dir).join("plan.md")).unwrap();
+    let (mut app, tx, logs) = test_app_with_channels(root);
+    app.selected_task_card = Some(TaskCardSelection::Recent(run.metadata.id));
+    app.recent_tasks = vec![run];
+    project_fixture_tasks(&mut app);
+    let _guard = crate::tui::guarded_fs::forbid_io();
+    for (w, h) in [(130, 46), (42, 18)] {
+        let text = render_to_text(&mut app, w, h);
+        assert!(text.contains("New instructions"), "{text}");
+        assert!(!text.contains("[V]"), "{text}");
+        assert!(!text.contains("Compare plan"), "{text}");
+        assert!(!text.contains("View replan"), "{text}");
+        let state = app.user_question_state.as_ref().unwrap();
+        assert!(state.plan_reading.compare_button.is_none());
+        assert!(!state.plan_reading.show_changes);
+    }
+    app.handle_key(
+        KeyEvent::new(KeyCode::Char('V'), KeyModifiers::NONE),
+        &tx,
+        &logs,
+    )
+    .unwrap();
+    let text = render_to_text(&mut app, 130, 46);
+    assert!(
+        text.contains("New instructions") && !text.contains("- Old instructions"),
+        "{text}"
+    );
+    assert!(
+        !app.user_question_state
+            .as_ref()
+            .unwrap()
+            .plan_reading
+            .show_changes
+    );
 }
 
 #[test]

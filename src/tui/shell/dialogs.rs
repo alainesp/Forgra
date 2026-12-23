@@ -1028,6 +1028,7 @@ pub(in crate::tui) fn render_completion_result_dialog(
     if matches!(dialog.result, CompletionResult::Plan(_)) {
         *reading = dialog.plan_reading.current;
         dialog.plan_reading.button = None;
+        dialog.plan_reading.compare_button = None;
     }
     let (labels, gap): (&[&str], u16) = match width.saturating_sub(2) {
         _ if dialog.fix_approval.is_some() => (&["[ Close ]", "[ Approve ]"], 1),
@@ -1200,6 +1201,7 @@ pub(in crate::tui) fn render_completion_result_dialog(
             &mut dialog.plan_reading,
             palette,
             icon_mode,
+            false,
         )
     } else {
         border.title(title)
@@ -6492,6 +6494,7 @@ pub(in crate::tui) fn render_approval_dialog(
         // Keep the plan's reading position independent of the temporary error message.
         if let Some(state) = state.as_deref_mut() {
             state.plan_reading.button = None;
+            state.plan_reading.compare_button = None;
             state.plan_reading.hit = None;
             state.plan_reading.focus_rating = false;
         }
@@ -6616,6 +6619,7 @@ pub(in crate::tui) fn render_approval_dialog(
             &mut state.plan_reading,
             palette,
             icon_mode,
+            feedback.is_some(),
         )
     } else {
         border.title(title)
@@ -9295,7 +9299,7 @@ impl TuiApp {
     }
 
     pub(in crate::tui) fn handle_completion_result_dialog_key(&mut self, key: KeyEvent) {
-        if self.plan_dialog_key(true, key) {
+        if self.plan_dialog_key(true, key, false) {
             return;
         }
         self.handle_task_step_dialog_key(TaskStepDialogKind::CompletionResult, key);
@@ -11597,8 +11601,12 @@ impl TuiApp {
         let Some(question) = self.pending_user_question_dialog() else {
             return Ok(());
         };
-        if question.plan().is_some() && self.plan_dialog_key(false, key) {
-            return Ok(());
+        if question.plan().is_some() {
+            let comparison_available = question.step_id == "replan"
+                && question.plan().is_some_and(|plan| plan.has_comparison());
+            if self.plan_dialog_key(false, key, comparison_available) {
+                return Ok(());
+            }
         }
         if question.step_id == "replan"
             && question.plan().is_some()
@@ -11606,11 +11614,10 @@ impl TuiApp {
             && (key.modifiers - KeyModifiers::SHIFT).is_empty()
             && matches!(key.code, KeyCode::Char('v' | 'V'))
         {
-            self.clear_dialog_body_selection();
-            let state = self.ensure_user_question_state(&question);
-            state.plan_reading.show_changes = !state.plan_reading.show_changes;
-            state.plan_reading.current = Default::default();
-            state.approval_body_scroll = 0;
+            if question.plan().is_some_and(|plan| plan.has_comparison()) {
+                self.ensure_user_question_state(&question);
+                self.toggle_replan_comparison(false);
+            }
             return Ok(());
         }
         if let Some(id) = question.explain_id()

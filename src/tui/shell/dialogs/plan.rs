@@ -164,17 +164,14 @@ impl PlanDocument {
         let Some(diff) = &self.changes else {
             return self.body(width, palette, icons);
         };
-        let (label, content) = if show {
-            ("View plan", diff)
-        } else {
-            ("View changes", &self.markdown)
-        };
-        completion_markdown_body(
-            &format!("**[V] {label}**\n\n{content}"),
-            width,
-            palette,
-            icons,
-        )
+        let content = if show { diff } else { &self.markdown };
+        let mut body = completion_markdown_body(content, width, palette, icons);
+        body.preserve_markdown_on_select_all();
+        body
+    }
+
+    pub(super) fn has_comparison(&self) -> bool {
+        self.changes.is_some()
     }
 
     fn reason(&self) -> Option<&str> {
@@ -246,6 +243,7 @@ impl PlanDocument {
         reading.editor.hits.clear();
         reading.hit = None;
         reading.button = None;
+        reading.compare_button = None;
         reading.subtask_button = None;
         let cap =
             ((u32::from(popup.height) * 2 / 5) as u16).min(popup.height.saturating_sub(minimum));
@@ -331,7 +329,7 @@ impl PlanDocument {
         }
         let title = Line::styled("Why this rating?", palette.text_style());
         frame.render_widget(
-            self.title(border, title, upper, reading, palette, icons),
+            self.title(border, title, upper, reading, palette, icons, false),
             upper,
         );
         render_selectable_body(
@@ -356,6 +354,7 @@ impl PlanDocument {
         })
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn title(
         &self,
         mut border: Block<'static>,
@@ -364,19 +363,47 @@ impl PlanDocument {
         reading: &mut PlanReading,
         palette: ThemePalette,
         icons: IconMode,
+        editing_feedback: bool,
     ) -> Block<'static> {
+        reading.compare_button = None;
         if reading
             .hit
             .as_ref()
             .is_some_and(|hit| hit.dialog_area != popup)
         {
+            if self.changes.is_some() {
+                append_comparison_action(
+                    &mut left,
+                    popup,
+                    &mut reading.compare_button,
+                    reading.show_changes,
+                    editing_feedback,
+                    None,
+                    palette,
+                );
+            }
             return border
                 .border_style(reading.style(false, palette))
                 .title(left);
         }
         if self.reason().is_none() {
+            if self.changes.is_some() {
+                append_comparison_action(
+                    &mut left,
+                    popup,
+                    &mut reading.compare_button,
+                    reading.show_changes,
+                    editing_feedback,
+                    None,
+                    palette,
+                );
+            }
             return border.title(left);
         }
+        let rating_panel = reading
+            .hit
+            .as_ref()
+            .is_some_and(|hit| hit.dialog_area == popup);
         if reading.hit.is_none() {
             border = border.border_style(reading.style(false, palette));
         }
@@ -473,24 +500,102 @@ impl PlanDocument {
                 ));
             }
         }
+        if self.changes.is_some() && !rating_panel {
+            let difficulty_x = reading.button.map(|rect| rect.x);
+            append_comparison_action(
+                &mut left,
+                popup,
+                &mut reading.compare_button,
+                reading.show_changes,
+                editing_feedback,
+                difficulty_x,
+                palette,
+            );
+        }
         border.title(left).title_top(right.right_aligned())
+    }
+}
+
+fn append_comparison_action(
+    left: &mut Line<'static>,
+    popup: Rect,
+    compare_button: &mut Option<Rect>,
+    show_changes: bool,
+    editing_feedback: bool,
+    difficulty_x: Option<u16>,
+    palette: ThemePalette,
+) {
+    let inner_x = popup.x.saturating_add(1);
+    let inner_right = popup.right().saturating_sub(1);
+    let inner_width = popup.width.saturating_sub(2);
+    let (long, short) = if show_changes {
+        ("View replan", "Replan")
+    } else {
+        ("Compare plan to replan", "Compare")
+    };
+    for tier in 0..3 {
+        let label = match (editing_feedback, tier) {
+            (true, 0) => long.to_owned(),
+            (true, 1) => short.to_owned(),
+            (true, _) => continue,
+            (false, 0) => format!("[V] {long}"),
+            (false, 1) => format!("[V] {short}"),
+            (false, _) => "[V]".to_owned(),
+        };
+        let width = u16::try_from(UnicodeWidthStr::width(label.as_str())).unwrap_or(u16::MAX);
+        if width == 0 || width > inner_width {
+            continue;
+        }
+        let left_width = u16::try_from(left.width()).unwrap_or(u16::MAX);
+        let left_end = inner_x.saturating_add(left_width);
+        let min_x = left_end.saturating_add(1);
+        let x = if let Some(difficulty_x) = difficulty_x {
+            let max_x = difficulty_x.saturating_sub(1).saturating_sub(width);
+            if min_x > max_x {
+                continue;
+            }
+            centered_paragraph_x(popup.x, popup.width, width).clamp(min_x, max_x)
+        } else {
+            let x = inner_right.saturating_sub(width);
+            if x < min_x {
+                continue;
+            }
+            x
+        };
+        if x.saturating_add(width) > inner_right {
+            continue;
+        }
+        let gap = x.saturating_sub(left_end);
+        if gap > 0 {
+            left.spans.push(Span::styled(
+                "─".repeat(usize::from(gap)),
+                palette.border_style(),
+            ));
+        }
+        left.spans.push(Span::styled(
+            label,
+            palette.text_style().add_modifier(Modifier::BOLD),
+        ));
+        *compare_button = Some(Rect::new(x, popup.y, width, 1));
+        return;
     }
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(in crate::tui) struct PlanReading {
-    pub(super) show_changes: bool,
+    pub(in crate::tui) show_changes: bool,
     pub(in crate::tui) editor: Editor,
     pub(super) execution: Option<u32>,
     pub(super) current: DialogReading,
     rating: DialogReading,
     scroll: usize,
-    pub(super) expanded: bool,
+    pub(in crate::tui) expanded: bool,
     pub(in crate::tui) focus_rating: bool,
     compact: bool,
     at_end: bool,
     pub(in crate::tui) hit: Option<DialogBodyHit>,
     pub(super) button: Option<Rect>,
+    pub(in crate::tui) compare_button: Option<Rect>,
     subtask_button: Option<Rect>,
 }
 
@@ -604,6 +709,12 @@ impl TuiApp {
         {
             return self.open_subtasks();
         }
+        if r.compare_button
+            .is_some_and(|area| point_in_rect(x, y, area))
+        {
+            self.toggle_replan_comparison(preview);
+            return true;
+        }
         let toggle = r.button.is_some_and(|area| point_in_rect(x, y, area));
         if toggle {
             r.toggle();
@@ -616,13 +727,48 @@ impl TuiApp {
         toggle
     }
 
-    pub(super) fn plan_dialog_key(&mut self, preview: bool, key: KeyEvent) -> bool {
+    pub(super) fn toggle_replan_comparison(&mut self, preview: bool) -> bool {
+        self.clear_dialog_body_selection();
+        if preview {
+            let Some(dialog) = self.pending_completion_result_dialog_mut() else {
+                return false;
+            };
+            let reading = &mut dialog.plan_reading;
+            reading.show_changes = !reading.show_changes;
+            reading.current = Default::default();
+            reading.focus_rating = false;
+            dialog.body_scroll = 0;
+        } else {
+            let Some(state) = self.user_question_state.as_mut() else {
+                return false;
+            };
+            state.plan_reading.show_changes = !state.plan_reading.show_changes;
+            state.plan_reading.current = Default::default();
+            state.plan_reading.focus_rating = false;
+            state.approval_body_scroll = 0;
+        }
+        true
+    }
+
+    pub(super) fn plan_dialog_key(
+        &mut self,
+        preview: bool,
+        key: KeyEvent,
+        comparison_available: bool,
+    ) -> bool {
         let editing = !preview && self.plan_approval_feedback.is_some();
         let Some(r) = self.plan_state_mut(preview) else {
             return false;
         };
         if r.editor.picker_key(key) {
             return true;
+        }
+        if editing
+            && key.kind == KeyEventKind::Press
+            && (key.modifiers - KeyModifiers::SHIFT).is_empty()
+            && matches!(key.code, KeyCode::Char('v' | 'V'))
+        {
+            return false;
         }
         let mods = key.modifiers - KeyModifiers::SHIFT;
         if key.kind == KeyEventKind::Press
@@ -666,6 +812,14 @@ impl TuiApp {
                 KeyCode::PageDown => r.scroll_by(page),
                 KeyCode::Home => r.scroll_by(isize::MIN),
                 KeyCode::End => r.scroll_by(isize::MAX),
+                KeyCode::Char('v' | 'V')
+                    if comparison_available
+                        && !editing
+                        && mods.is_empty()
+                        && key.kind == KeyEventKind::Press =>
+                {
+                    return false;
+                }
                 _ => {
                     self.handle_dialog_body_selection_key(key);
                 }
@@ -737,6 +891,7 @@ mod tests {
                 &mut reading,
                 ThemePalette::default(),
                 IconMode::Unicode,
+                false,
             );
             let mut buffer = Buffer::empty(area);
             ratatui::widgets::Widget::render(block, area, &mut buffer);

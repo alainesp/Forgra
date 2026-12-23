@@ -408,14 +408,7 @@ impl TuiApp {
         }
         for &kind in fresh {
             // The report accumulates successful providers across effort updates.
-            if self.notifications.accepted.contains(&kind)
-                || self
-                    .model_catalog
-                    .harnesses
-                    .get(&kind)
-                    .and_then(|e| e.generation)
-                    > catalog.harnesses.get(&kind).and_then(|e| e.generation)
-            {
+            if self.notifications.accepted.contains(&kind) {
                 continue;
             }
             let ids = identities(catalog, kind);

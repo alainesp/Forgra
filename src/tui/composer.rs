@@ -10078,7 +10078,9 @@ impl TuiApp {
     }
 
     fn catalog_model_source(&self, catalog: &HarnessCatalog, h: HarnessKind) -> &'static str {
-        if std::ptr::eq(catalog, &self.model_catalog) && self.fresh_catalogs.contains(&h) {
+        if h == HarnessKind::Muse && catalog.harness(h).models.is_empty() {
+            "no discovered"
+        } else if std::ptr::eq(catalog, &self.model_catalog) && self.fresh_catalogs.contains(&h) {
             "fresh"
         } else if catalog.harness(h) == HarnessCatalog::with_static_fallbacks().harness(h) {
             "built-in"

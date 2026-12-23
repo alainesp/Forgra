@@ -368,6 +368,8 @@ Choose **Refresh providers** in the owning window's command palette to refresh D
 
 Discovery runs independently for each provider. Chat, workflow and role model pickers show the provider status and catalog source. A custom preset absent from the provider's list is marked **saved**. When discovery fails, the picker retains cached choices or uses built-in models when there is no cache. For sign-in and workspace trust failures, review Doctor and follow the CLI instructions in the launch directory.
 
+For [Muse Code](muse.md#model-discovery), Doctor checks PATH and the Windows launcher fallback. An installed launcher counts toward availability and can be selected during onboarding. Its readiness stays **Unknown**. The independent MSP refresh shows fresh models after a successful cache save, cached models after a failed refresh with previous choices, or no discovered models. Authentication and repository trust remain unconfirmed in all three cases.
+
 If Forgra finds `agy` but cannot verify its version or ACP support, Doctor shows **ACP unverified** alongside the independent account check. A successful account check alone leaves readiness unknown. In a reopened Antigravity chat, saved ACP model choices stay labeled **cached** until the session supplies live choices. Refreshing the global catalog does not refresh the session.
 
 OpenCode discovery runs `opencode models --standalone` with project configuration disabled until the repository is trusted, then probes an ephemeral, deleted ACP session to learn each model's effort variants for the cached catalog. Empty or failed cold-start discoveries retry and then preserve the previous cached catalog; ACP session config options remain authoritative for validation and newly learned variants. OpenCode model pickers keep the status and catalog source while showing provider-qualified IDs, omitting one leading `opencode-go/` from displayed names while retaining the full identifier for selection. OpenCode becomes ready after the command probe and ACP v1 handshake succeed; an authentication-required handshake shows attention and an unverified handshake stays unknown. OpenCode cost displays prefer positive provider-reported USD per turn and can estimate the API cost of zero-charge Go usage (see [API-equivalent cost estimates](#api-equivalent-cost-estimates)). Limits reported by OpenCode itself appear in the [Harness Limits](#provider-quotas) footer and dialogs.
@@ -1033,7 +1035,7 @@ When defaults create `tui.json`, **Project Tests** opens directly. Imported Proj
 
 ## Onboarding and validation
 
-On first launch without a [Project Tests import](#global-defaults) and each time you choose **Settings → Rerun Onboarding**, the wizard enables every harness Doctor detects as available, regardless of saved preferences. The primary starts as the enabled harness with the best readiness-ready, then unknown, then attention; ties keep Codex, then Antigravity, then OpenCode. Missing harnesses stay disabled.
+On first launch without a [Project Tests import](#global-defaults) and each time you choose **Settings → Rerun Onboarding**, the wizard enables every harness Doctor detects as available, regardless of saved preferences. The primary starts as the enabled harness with the best readiness-ready, then unknown, then attention; ties keep Codex, then Antigravity, then OpenCode, then Muse. Missing harnesses stay disabled.
 
 The full wizard has five tabs. Choices stay temporary until you apply them.
 

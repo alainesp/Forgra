@@ -405,3 +405,102 @@ fn ascii_icon_mode_uses_ascii_fallbacks() {
     assert!(text.contains("|E "));
     assert!(text.contains("[F] README.md"));
 }
+
+#[test]
+fn muse_doctor_catalog_publication_and_resize_without_io() {
+    let muse = HarnessKind::Muse;
+    for doctor_first in [true, false] {
+        let (_temp, root) = temp_root();
+        let mut app = test_app(root);
+        app.open_core_tab(MainView::Doctor);
+        app.set_side_panel_visible(false);
+        app.model_catalog_pending = true;
+        let mut report = onboarding_doctor_report(muse, false);
+        report.harnesses[0].path = Some("fake-muse".into());
+        let doctor = TuiMessage::DoctorFinished(report);
+        let mut catalog = app.model_catalog.clone();
+        let entry = catalog.harnesses.entry(muse).or_default();
+        entry.models.push(HarnessModel::plain("ember"));
+        entry.generation = Some(1);
+        let partial = TuiMessage::CatalogPartial(catalog.clone(), vec![]);
+        assert!(doctor.effects().redraw && partial.effects().redraw);
+        let render = |app: &mut TuiApp, width| {
+            let _guard = super::super::guarded_fs::forbid_io();
+            render_to_text(app, width, 45)
+        };
+        render(&mut app, 140);
+        if doctor_first {
+            app.handle_tui_message(doctor);
+            let text = render(&mut app, 160);
+            assert!(text.contains("MSP / no discovered models"), "{text}");
+            app.handle_tui_message(partial);
+        } else {
+            app.handle_tui_message(partial);
+            render(&mut app, 160);
+            app.handle_tui_message(doctor);
+        }
+        assert!(app.model_catalog_pending);
+        assert_eq!(
+            app.footer_field(FooterField::DoctorStatus).unwrap().1,
+            FooterTone::Success
+        );
+        let text = render(&mut app, 150);
+        assert!(text.contains("MSP / cached models"), "{text}");
+        assert!(!app.notifications.accepted.contains(&muse));
+        let mut stale = catalog.clone();
+        stale.harnesses.get_mut(&muse).unwrap().generation = Some(0);
+        app.handle_tui_message(TuiMessage::CatalogPartial(stale.clone(), vec![muse]));
+        assert!(!app.fresh_catalogs.contains(&muse));
+        app.handle_tui_message(TuiMessage::Refresh(TuiRefreshMessage::ModelCatalog(
+            CatalogRefresh {
+                catalog: stale,
+                fresh: vec![muse],
+                warnings: vec!["Muse returned no models.".into()],
+            },
+        )));
+        assert!(!app.notifications.accepted.contains(&muse));
+        assert!(!app.fresh_catalogs.contains(&muse));
+        assert_eq!(app.model_catalog.harness(muse).generation, Some(1));
+        assert!(app.model_catalog_warning.is_some());
+        app.model_catalog_pending = true;
+        app.handle_tui_message(TuiMessage::CatalogPartial(catalog.clone(), vec![muse]));
+        assert!(app.notifications.accepted.contains(&muse));
+        app.handle_tui_message(TuiMessage::Refresh(TuiRefreshMessage::ModelCatalog(
+            CatalogRefresh {
+                catalog,
+                fresh: vec![muse],
+                warnings: vec![],
+            },
+        )));
+        assert!(!app.model_catalog_pending && app.model_catalog_warning.is_none());
+        assert_eq!(app.notifications.accepted.len(), 1);
+        let text = render(&mut app, 160);
+        assert!(text.contains("MSP / fresh models"), "{text}");
+        assert!(text.contains("authentication and repository trust unconfirmed"));
+        assert!(!text.contains("ACP unverified"));
+    }
+}
+
+#[test]
+fn muse_warning_does_not_mark_opencode_discovery_failed() {
+    let (_temp, root) = temp_root();
+    let mut app = test_app(root);
+    let kind = HarnessKind::OpenCode;
+    app.model_catalog
+        .harnesses
+        .entry(kind)
+        .or_default()
+        .opencode_agents = vec!["build".into()];
+    app.handle_tui_message(TuiMessage::Refresh(TuiRefreshMessage::ModelCatalog(
+        CatalogRefresh {
+            catalog: app.model_catalog.clone(),
+            fresh: vec![kind],
+            warnings: vec!["Muse returned no models. Showing cached models.".into()],
+        },
+    )));
+    app.pick_agent();
+    assert!(matches!(
+        app.opencode_view,
+        Some(super::super::opencode::View::Agent(_, _, _, ref status)) if status == "Fresh"
+    ));
+}

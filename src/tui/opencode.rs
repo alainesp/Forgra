@@ -768,7 +768,19 @@ impl TuiApp {
         });
     }
 
-    pub(super) fn publish_catalog(&mut self, mut catalog: HarnessCatalog) {
+    pub(super) fn publish_catalog(
+        &mut self,
+        mut catalog: HarnessCatalog,
+        mut fresh: Vec<HarnessKind>,
+    ) {
+        fresh.retain(|kind| {
+            self.model_catalog
+                .harnesses
+                .get(kind)
+                .and_then(|e| e.generation)
+                <= catalog.harnesses.get(kind).and_then(|e| e.generation)
+        });
+        self.observe_catalog(&catalog, &fresh);
         for (kind, entry) in &self.model_catalog.harnesses {
             if *kind == HarnessKind::OpenCode {
                 let incoming = catalog.harnesses.entry(*kind).or_default();
@@ -779,6 +791,7 @@ impl TuiApp {
                 catalog.harnesses.insert(*kind, entry.clone());
             }
         }
+        self.fresh_catalogs = fresh;
         self.model_catalog = catalog;
     }
     pub(super) fn probe_opencode_model(&mut self, model: &str) {
@@ -834,7 +847,11 @@ impl TuiApp {
         }
         let state = if self.model_catalog_pending {
             "Loading"
-        } else if self.model_catalog_warning.is_some() {
+        } else if self
+            .model_catalog_warning
+            .as_ref()
+            .is_some_and(|warnings| warnings.split("; ").any(|w| w.starts_with("OpenCode")))
+        {
             "Discovery failed · cached"
         } else if self.fresh_catalogs.contains(&HarnessKind::OpenCode) {
             "Fresh"

@@ -25,9 +25,9 @@ impl<R: AsyncBufRead + Unpin, W: AsyncWrite + Unpin> Connection<R, W> {
         }
     }
 
-    pub(super) async fn finish(mut self) {
+    pub(super) async fn finish(mut self) -> std::io::Result<u64> {
         drop(self.writer);
-        let _ = tokio::io::copy(&mut self.reader, &mut tokio::io::sink()).await;
+        tokio::io::copy(&mut self.reader, &mut tokio::io::sink()).await
     }
 
     pub(super) async fn send(&mut self, message: Value) -> Result<()> {
@@ -46,10 +46,17 @@ impl<R: AsyncBufRead + Unpin, W: AsyncWrite + Unpin> Connection<R, W> {
 
     async fn read(&mut self) -> Result<Value> {
         let remaining = MAX_FRAME - self.frame.len();
-        (&mut self.reader)
+        let read = (&mut self.reader)
             .take(remaining as u64)
             .read_until(b'\n', &mut self.frame)
-            .await?;
+            .await;
+        if read.is_err() && !self.frame.is_empty() {
+            bail!("MSP frame truncated");
+        }
+        let read = read?;
+        if read == 0 && self.frame.is_empty() {
+            return Err(std::io::Error::from(std::io::ErrorKind::UnexpectedEof).into());
+        }
         ensure!(
             self.frame.last() == Some(&b'\n'),
             "MSP frame truncated or too large"
@@ -128,6 +135,25 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn muse_finish_propagates_failed_drain() {
+        struct Failed;
+        impl tokio::io::AsyncRead for Failed {
+            fn poll_read(
+                self: std::pin::Pin<&mut Self>,
+                _: &mut std::task::Context<'_>,
+                _: &mut tokio::io::ReadBuf<'_>,
+            ) -> std::task::Poll<std::io::Result<()>> {
+                std::task::Poll::Ready(Err(std::io::ErrorKind::BrokenPipe.into()))
+            }
+        }
+        let error = Connection::new(BufReader::new(Failed), tokio::io::sink())
+            .finish()
+            .await
+            .unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::BrokenPipe);
+    }
+
+    #[tokio::test]
     async fn muse_fragmented_frames_and_interleaved_notifications() {
         let frames = concat!(
             r#"{"jsonrpc":"2.0","method":"session/started","params":{}}"#,
@@ -150,7 +176,8 @@ mod tests {
             let err = probe(format!("{frame}\n").as_bytes()).await.unwrap_err();
             assert!(!err.to_string().contains("secret"));
         }
-        assert!(probe(b"").await.is_err());
+        assert!(probe(b"").await.unwrap_err().is::<std::io::Error>());
+        assert!(!probe(b"{").await.unwrap_err().is::<std::io::Error>());
         assert!(probe(&vec![b' '; MAX_FRAME + 1]).await.is_err());
     }
 }

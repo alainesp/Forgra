@@ -29,10 +29,16 @@ fn configure_background_command(_command: &mut Command) {
 }
 
 pub(crate) fn resolve_muse() -> Result<PathBuf> {
-    let resolved = resolve_command("muse");
+    resolve_muse_with(resolve_command("muse"), std::env::var_os("LOCALAPPDATA"))
+}
+
+fn resolve_muse_with(
+    resolved: Result<PathBuf>,
+    _local: Option<std::ffi::OsString>,
+) -> Result<PathBuf> {
     #[cfg(windows)]
     if resolved.is_err()
-        && let Some(local) = std::env::var_os("LOCALAPPDATA")
+        && let Some(local) = _local
     {
         let fallback = PathBuf::from(local).join("Programs/muse/muse.cmd");
         if fallback.is_absolute() && fallback.is_file() {
@@ -58,6 +64,24 @@ pub fn resolve_command(name: &str) -> Result<PathBuf> {
 
 #[cfg(test)]
 mod tests {
+    #[cfg(windows)]
+    #[test]
+    fn muse_uses_windows_fallback_only_when_missing_on_path() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("Programs/muse/muse.cmd");
+        let resolve =
+            || super::resolve_muse_with(Err(anyhow::anyhow!("missing")), Some(temp.path().into()));
+        assert!(resolve().is_err());
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, "").unwrap();
+        assert_eq!(resolve().unwrap(), path);
+        let preferred = temp.path().join("preferred.exe");
+        assert_eq!(
+            super::resolve_muse_with(Ok(preferred.clone()), Some(temp.path().into())).unwrap(),
+            preferred
+        );
+    }
+
     use std::fs;
     use std::path::Path;
 

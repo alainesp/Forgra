@@ -394,9 +394,7 @@ impl TuiApp {
             TuiMessage::CatalogError(error) => self.model_catalog_warning = Some(error),
             TuiMessage::ChatTree(result) => self.tree_update(*result),
             TuiMessage::CatalogPartial(catalog, fresh) => {
-                self.observe_catalog(&catalog, &fresh);
-                self.publish_catalog(catalog);
-                self.fresh_catalogs = fresh;
+                self.publish_catalog(catalog, fresh);
             }
             TuiMessage::DoctorFinished(report) => {
                 self.doctor_pending = false;
@@ -1020,9 +1018,7 @@ impl TuiApp {
     fn handle_refresh_message(&mut self, message: TuiRefreshMessage) {
         match message {
             TuiRefreshMessage::ModelCatalog(refresh) => {
-                self.observe_catalog(&refresh.catalog, &refresh.fresh);
-                self.fresh_catalogs = refresh.fresh;
-                self.publish_catalog(refresh.catalog);
+                self.publish_catalog(refresh.catalog, refresh.fresh);
                 self.model_catalog_pending = false;
                 self.model_catalog_warning = if refresh.warnings.is_empty() {
                     None

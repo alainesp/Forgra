@@ -4555,3 +4555,45 @@ fn pending_onboarding_work_schedules_animation_redraws() {
     app.onboarding.as_mut().unwrap().test_run_pending = true;
     assert!(app.next_animation_redraw_at(now).is_some());
 }
+
+#[test]
+fn muse_onboarding_prefers_ready_and_preserves_manual_primary_without_io() {
+    let (_temp, root) = temp_root();
+    let mut app = TuiApp::new(root).unwrap();
+    let muse = HarnessKind::Muse;
+    let mut report = onboarding_doctor_report(muse, false);
+    let render = |app: &mut TuiApp, width| {
+        let _guard = super::super::guarded_fs::forbid_io();
+        render_to_text(app, width, 35)
+    };
+    render(&mut app, 120);
+    app.handle_tui_message(TuiMessage::DoctorFinished(report.clone()));
+    assert_eq!(app.onboarding.as_ref().unwrap().primary_harness, None);
+    report.harnesses[0].path = Some("fake-muse".into());
+    app.handle_tui_message(TuiMessage::DoctorFinished(report.clone()));
+    assert_eq!(app.onboarding.as_ref().unwrap().primary_harness, Some(muse));
+    let text = render(&mut app, 130);
+    assert!(
+        text.lines()
+            .any(|line| line.contains("Muse") && line.contains("Unknown")),
+        "{text}"
+    );
+    let mut ready = onboarding_doctor_report(HarnessKind::Codex, true);
+    ready.harnesses[0].auth = "signed in".into();
+    report.harnesses.extend(ready.harnesses);
+    app.handle_tui_message(TuiMessage::DoctorFinished(report.clone()));
+    let wizard = app.onboarding.as_mut().unwrap();
+    assert_eq!(wizard.primary_harness, Some(HarnessKind::Codex));
+    wizard.setup_focus = OnboardingSetupFocus::Harnesses;
+    wizard.selected_harness = wizard
+        .harnesses
+        .iter()
+        .position(|h| h.harness == muse)
+        .unwrap();
+    let (tx, _rx) = mpsc::unbounded_channel();
+    app.handle_onboarding_key(KeyEvent::new(KeyCode::Char('p'), KeyModifiers::NONE), &tx)
+        .unwrap();
+    app.handle_tui_message(TuiMessage::DoctorFinished(report));
+    assert_eq!(app.onboarding.as_ref().unwrap().primary_harness, Some(muse));
+    render(&mut app, 120);
+}

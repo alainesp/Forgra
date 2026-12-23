@@ -1645,10 +1645,20 @@ impl TuiApp {
                     .iter()
                     .find(|cap| cap.name == h.harness_id())
                 {
+                    if *h == HarnessKind::Muse {
+                        lines.push(Line::from(format!(
+                            "muse: MSP / {} models / authentication and repository trust unconfirmed",
+                            self.model_source(*h)
+                        )));
+                        continue;
+                    }
                     lines.push(Line::from(format!(
                         "{}: {} / {} models",
                         cap.name,
-                        if !cap.available && cap.executable_available() {
+                        if matches!(h, HarnessKind::Antigravity | HarnessKind::OpenCode)
+                            && !cap.available
+                            && cap.executable_available()
+                        {
                             format!("ACP unverified / {}", cap.auth)
                         } else {
                             cap.auth.clone()

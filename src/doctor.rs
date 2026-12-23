@@ -249,20 +249,24 @@ fn check_tool(spec: &CommandSpec<'_>) -> ToolCheck {
     }
 }
 
+fn muse_launcher(path: Option<std::path::PathBuf>) -> HarnessCapability {
+    HarnessCapability {
+        name: HarnessKind::Muse.harness_id().into(),
+        available: false,
+        version: None,
+        path: path.map(|p| p.display().to_string()),
+        auth: "unknown".into(),
+        adapter: harness_adapter_detail(HarnessKind::Muse).unwrap().into(),
+    }
+}
+
 fn check_harness(harness: HarnessKind, options: DoctorOptions) -> HarnessCapability {
     if harness == HarnessKind::Codex {
         return check_codex_harness(options);
     }
     let name = harness.harness_id();
     if harness == HarnessKind::Muse {
-        return HarnessCapability {
-            name: name.into(),
-            available: false,
-            version: None,
-            path: None,
-            auth: "unknown".into(),
-            adapter: harness_adapter_detail(harness).unwrap().into(),
-        };
+        return muse_launcher(crate::commands::resolve_muse().ok());
     }
     let status = command_status(harness.command_name(), VERSION_ARGS);
     let acp_available = status.version.is_some()
@@ -763,6 +767,16 @@ mod tests {
 
         assert!(status.version.is_none());
         assert!(status.path.is_none());
+    }
+
+    #[test]
+    fn muse_launcher_detection_never_verifies_access() {
+        let installed = muse_launcher(Some("fake-muse".into()));
+        assert_eq!(installed.path.as_deref(), Some("fake-muse"));
+        assert!(installed.executable_available() && !installed.available);
+        assert_eq!(installed.version, None);
+        assert_eq!(installed.readiness(), Readiness::Unknown);
+        assert_eq!(muse_launcher(None).readiness(), Readiness::Unavailable);
     }
 
     #[test]

@@ -278,11 +278,43 @@ fn workflow_list_text_output_still_works() {
 }
 
 #[test]
+fn muse_doctor_rejects_failed_or_stalled_shutdown_without_retry() {
+    for (mode, reason) in [("fail", "shutdown failed"), ("stall", "timed out")] {
+        let fake = FakeCodex::new();
+        let count = fake.workdir.join("count");
+        let output = fake
+            .forgra()
+            .env("FORGRA_FIXTURE_MUSE_COUNT", &count)
+            .env("FORGRA_FIXTURE_MUSE_SHUTDOWN", mode)
+            .args(["doctor", "--json"])
+            .timeout(std::time::Duration::from_secs(15))
+            .assert()
+            .success()
+            .stdout(predicate::str::contains("sensitive-fixture").not())
+            .stderr(predicate::str::contains("sensitive-fixture").not())
+            .get_output()
+            .stdout
+            .clone();
+        let report: serde_json::Value = serde_json::from_slice(&output).unwrap();
+        let muse = report["harnesses"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|row| row["name"] == "muse")
+            .unwrap();
+        assert!(muse["adapter"].as_str().unwrap().contains(reason), "{muse}");
+        assert_eq!(std::fs::read_to_string(count).unwrap(), "probe\n");
+    }
+}
+
+#[test]
 fn doctor_outputs_text_and_json_reports() {
     let fake_codex = FakeCodex::new();
+    let count = fake_codex.workdir.join("probe-count");
 
     fake_codex
         .forgra()
+        .env("FORGRA_FIXTURE_MUSE_COUNT", &count)
         .arg("doctor")
         .assert()
         .success()
@@ -292,8 +324,10 @@ fn doctor_outputs_text_and_json_reports() {
         .stdout(predicate::str::contains(FAKE_CODEX_EMAIL).not())
         .stdout(predicate::str::contains(FAKE_CODEX_PLAN).not());
 
+    assert_eq!(std::fs::read_to_string(&count).unwrap(), "probe\n");
     let json_output = fake_codex
         .forgra()
+        .env("FORGRA_FIXTURE_MUSE_COUNT", &count)
         .args(["doctor", "--json"])
         .assert()
         .success()
@@ -306,6 +340,7 @@ fn doctor_outputs_text_and_json_reports() {
         .stdout
         .clone();
     let json_report: serde_json::Value = serde_json::from_slice(&json_output).unwrap();
+    assert_eq!(std::fs::read_to_string(count).unwrap(), "probe\nprobe\n");
     let tools = json_report["tools"].as_array().unwrap();
     let muse = json_report["harnesses"]
         .as_array()

@@ -39,6 +39,13 @@ fn muse_probe(args: &[String]) -> Result<()> {
     }
     let execution = !args.iter().any(|a| a == "--no-session-log");
     if !execution {
+        if let Some(path) = env::var_os("FORGRA_FIXTURE_MUSE_COUNT") {
+            std::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(path)?
+                .write_all(b"probe\n")?;
+        }
         assert_eq!(
             args,
             [
@@ -67,6 +74,16 @@ fn muse_probe(args: &[String]) -> Result<()> {
         let Some(method) = msg["method"].as_str() else {
             continue;
         };
+        if !execution {
+            assert!(matches!(
+                method,
+                "initialize"
+                    | "initialized"
+                    | "session/start"
+                    | "session/setApprovalMode"
+                    | "model/list"
+            ));
+        }
         let params = &msg["params"];
         if method.starts_with("session/") && method != "session/read" {
             let command = uuid::Uuid::parse_str(params["commandId"].as_str().unwrap())?;
@@ -223,6 +240,19 @@ fn muse_probe(args: &[String]) -> Result<()> {
                 "{}",
                 json!({"jsonrpc":"2.0","method":"turn/completed","params":{"sessionId":"probe","turnId":"t","terminal":"completed","viewCursor":"end"}})
             );
+        }
+    }
+    if !execution {
+        // Wait for client EOF before writing more than either pipe can buffer.
+        let trailer = json!({"jsonrpc":"2.0","method":"session/closed","params":{}});
+        for _ in 0..4096 {
+            eprintln!("sensitive-fixture-stderr");
+            println!("{trailer}");
+        }
+        match env::var("FORGRA_FIXTURE_MUSE_SHUTDOWN").as_deref() {
+            Ok("fail") => anyhow::bail!("sensitive-fixture-exit"),
+            Ok("stall") => std::thread::park(),
+            _ => {}
         }
     }
     Ok(())

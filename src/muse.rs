@@ -57,10 +57,78 @@ fn validate_host(init: &Value, durability: &str) -> Result<()> {
     Ok(())
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Stage {
+    Launcher,
+    Startup,
+    Initialization,
+    Session,
+    Approval,
+    Listing,
+    Shutdown,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+enum Failure {
+    #[error("Muse timed out during model discovery.")]
+    Timeout,
+    #[error("Muse disconnected during model discovery.")]
+    Disconnect,
+    #[error("Muse returned no models.")]
+    Empty,
+    #[error("Muse launcher unavailable.")]
+    Launcher,
+    #[error("Muse discovery could not start.")]
+    Startup,
+    #[error("Muse initialization failed.")]
+    Initialization,
+    #[error("Muse discovery session failed.")]
+    Session,
+    #[error("Muse rejected the discovery approval mode.")]
+    Approval,
+    #[error("Muse returned an invalid model catalog or reply.")]
+    Listing,
+    #[error("Muse host shutdown failed.")]
+    Shutdown,
+    #[error("Muse process cleanup failed.")]
+    Cleanup,
+}
+
+impl Failure {
+    fn classify(stage: Stage, error: &anyhow::Error) -> Self {
+        if let Some(reason) = error.downcast_ref::<Self>() {
+            return *reason;
+        }
+        if !matches!(stage, Stage::Launcher | Stage::Startup)
+            && let Some(io) = error.downcast_ref::<std::io::Error>()
+        {
+            use std::io::ErrorKind::*;
+            if matches!(
+                io.kind(),
+                UnexpectedEof | BrokenPipe | ConnectionReset | ConnectionAborted | NotConnected
+            ) || (cfg!(windows) && matches!(io.raw_os_error(), Some(232 | 233)))
+            {
+                return Self::Disconnect;
+            }
+        }
+        match stage {
+            Stage::Launcher => Self::Launcher,
+            Stage::Startup => Self::Startup,
+            Stage::Initialization => Self::Initialization,
+            Stage::Session => Self::Session,
+            Stage::Approval => Self::Approval,
+            Stage::Listing => Self::Listing,
+            Stage::Shutdown => Self::Shutdown,
+        }
+    }
+}
+
 async fn discover<R: tokio::io::AsyncBufRead + Unpin, W: tokio::io::AsyncWrite + Unpin>(
     mut rpc: Connection<R, W>,
     root: &Path,
-) -> Result<HarnessCatalogEntry> {
+    stage: &mut Stage,
+) -> Result<Option<HarnessCatalogEntry>> {
+    *stage = Stage::Initialization;
     let init = rpc
         .call(
             "initialize",
@@ -75,6 +143,7 @@ async fn discover<R: tokio::io::AsyncBufRead + Unpin, W: tokio::io::AsyncWrite +
     rpc.initialized()
         .await
         .context("MSP initialization failed")?;
+    *stage = Stage::Session;
     let start = rpc
         .call(
             "session/start",
@@ -102,6 +171,7 @@ async fn discover<R: tokio::io::AsyncBufRead + Unpin, W: tokio::io::AsyncWrite +
                 .is_some_and(|s| !s.trim().is_empty()),
         "unexpected Muse workspace or session state"
     );
+    *stage = Stage::Approval;
     let command = Uuid::now_v7().to_string();
     let result = rpc
         .call(
@@ -111,11 +181,20 @@ async fn discover<R: tokio::io::AsyncBufRead + Unpin, W: tokio::io::AsyncWrite +
         .await
         .context("Muse approval configuration failed")?;
     verify_approval(session, &result, &command)?;
+    *stage = Stage::Listing;
     let catalog = rpc
         .call("model/list", json!({"sessionId":id}))
         .await
         .context("Muse model discovery failed")?;
-    parse_catalog(&catalog, session)
+    // Even an empty provider response must pass shutdown checks before retry.
+    let entry = match parse_catalog(&catalog, session) {
+        Ok(entry) => Some(entry),
+        Err(e) if e.downcast_ref::<Failure>() == Some(&Failure::Empty) => None,
+        Err(e) => return Err(e),
+    };
+    *stage = Stage::Shutdown;
+    rpc.finish().await?;
+    Ok(entry)
 }
 
 fn parse_catalog(catalog: &Value, session: &Value) -> Result<HarnessCatalogEntry> {
@@ -129,8 +208,13 @@ fn parse_catalog(catalog: &Value, session: &Value) -> Result<HarnessCatalogEntry
                 .as_str()
                 .is_some_and(|s| !s.trim().is_empty())
             && catalog["providerId"] == session["providerId"]
-            && (catalog["profileId"].is_null() || catalog["profileId"].is_string())
-            && !models.is_empty()
+            && (catalog["profileId"].is_null()
+                || catalog["profileId"]
+                    .as_str()
+                    .is_some_and(|s| !s.trim().is_empty()))
+            && session
+                .get("profileId")
+                .is_none_or(|id| id == &catalog["profileId"])
             && models
                 .iter()
                 .all(|m| m["providerId"] == catalog["providerId"]
@@ -138,8 +222,11 @@ fn parse_catalog(catalog: &Value, session: &Value) -> Result<HarnessCatalogEntry
                     && m["modelId"]
                         .as_str()
                         .is_some_and(|s| !s.trim().is_empty() && ids.insert(s))),
-        "empty or inconsistent Muse provider catalog"
+        "inconsistent Muse provider catalog"
     );
+    if models.is_empty() {
+        return Err(Failure::Empty.into());
+    }
     let mut result = HarnessCatalogEntry::default();
     for row in models {
         let mut model = HarnessModel::plain(run::string(row, "modelId")?);
@@ -149,8 +236,8 @@ fn parse_catalog(catalog: &Value, session: &Value) -> Result<HarnessCatalogEntry
             None => {}
             Some(v) if v == "unknown" => {}
             Some(v) => {
-                model.efforts =
-                    serde_json::from_value(v.clone()).context("Invalid Muse effort list")?;
+                model.efforts = serde_json::from_value(v.clone())
+                    .map_err(|_| anyhow::anyhow!("Invalid Muse effort list"))?;
                 let mut seen = std::collections::HashSet::new();
                 ensure!(
                     model
@@ -198,7 +285,7 @@ fn verify_approval(session: &Value, result: &Value, command: &str) -> Result<()>
     Ok(())
 }
 
-async fn probe(exe: &Path, root: &Path) -> Result<HarnessCatalogEntry> {
+async fn probe(exe: &Path, root: &Path, stage: &mut Stage) -> Result<HarnessCatalogEntry> {
     let mut cmd = muse_command(exe);
     cmd.current_dir(root)
         .args([
@@ -218,7 +305,7 @@ async fn probe(exe: &Path, root: &Path) -> Result<HarnessCatalogEntry> {
     let reader = BufReader::new(child.stdout.take().unwrap());
     let writer = child.stdin.take().unwrap();
     let check = async {
-        let count = discover(Connection::new(reader, writer), root).await?;
+        let entry = discover(Connection::new(reader, writer), root, stage).await?;
         ensure!(
             child
                 .wait()
@@ -227,7 +314,7 @@ async fn probe(exe: &Path, root: &Path) -> Result<HarnessCatalogEntry> {
                 .success(),
             "Muse host exited unsuccessfully"
         );
-        Ok(count)
+        Ok(entry)
     };
     let drain = async {
         tokio::io::copy(&mut stderr, &mut tokio::io::sink())
@@ -235,28 +322,85 @@ async fn probe(exe: &Path, root: &Path) -> Result<HarnessCatalogEntry> {
             .context("Muse diagnostics pipe failed")?;
         Ok(())
     };
-    match timeout(DOCTOR_PROBE_TIMEOUT, async {
+    let failure = match timeout(DOCTOR_PROBE_TIMEOUT, async {
         tokio::try_join!(check, drain)
     })
     .await
     {
-        Ok(Ok((count, ()))) => {
-            tree.root_exited().context("Muse process cleanup failed")?;
-            Ok(count)
+        Ok(Ok((entry, ()))) => {
+            tree.root_exited().context(Failure::Cleanup)?;
+            if entry.is_none() {
+                *stage = Stage::Listing;
+            }
+            return entry.context(Failure::Empty);
         }
-        failure => {
-            let _ = tree.terminate(&mut child, "Muse discovery");
-            let _ = timeout(Duration::from_secs(1), child.wait()).await;
-            failure
-                .context("Muse discovery timed out")?
-                .map(|(count, ())| count)
+        Ok(Err(error)) => error,
+        Err(_) => Failure::Timeout.into(),
+    };
+    let terminated = tree.terminate(&mut child, "Muse discovery");
+    let reaped = timeout(Duration::from_secs(1), child.wait()).await;
+    terminated.context(Failure::Cleanup)?;
+    reaped
+        .context(Failure::Cleanup)?
+        .context(Failure::Cleanup)?;
+    Err(failure)
+}
+
+fn log_failure(
+    attempt: u8,
+    stage: Stage,
+    started: tokio::time::Instant,
+    reason: Failure,
+    retry: bool,
+) {
+    tracing::warn!(
+        attempt,
+        ?stage,
+        elapsed_ms = started.elapsed().as_millis() as u64,
+        category = ?reason,
+        retry,
+        "Muse discovery failed"
+    );
+}
+
+async fn retry_catalog(
+    mut run: impl AsyncFnMut(&mut Stage, &Path) -> Result<HarnessCatalogEntry>,
+) -> Result<HarnessCatalogEntry> {
+    let mut attempt = 1;
+    loop {
+        let started = tokio::time::Instant::now();
+        let mut stage = Stage::Startup;
+        let result = match tempfile::tempdir() {
+            Ok(dir) => run(&mut stage, dir.path()).await,
+            Err(error) => Err(error.into()),
+        };
+        let error = match result {
+            Ok(entry) => return Ok(entry),
+            Err(error) => error,
+        };
+        let reason = Failure::classify(stage, &error);
+        let retry = attempt == 1
+            && matches!(
+                reason,
+                Failure::Timeout | Failure::Disconnect | Failure::Empty
+            );
+        log_failure(attempt, stage, started, reason, retry);
+        if !retry {
+            return Err(reason.into());
         }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        attempt += 1;
     }
 }
 
 pub(crate) async fn catalog() -> Result<HarnessCatalogEntry> {
-    let dir = tempfile::tempdir()?;
-    probe(&resolve_muse()?, dir.path()).await
+    retry_catalog(async |stage, root| {
+        *stage = Stage::Launcher;
+        let exe = resolve_muse()?;
+        *stage = Stage::Startup;
+        probe(&exe, root, stage).await
+    })
+    .await
 }
 
 pub(crate) async fn diagnose() -> HarnessCapability {
@@ -268,17 +412,22 @@ pub(crate) async fn diagnose() -> HarnessCapability {
         auth: "unknown".into(),
         adapter: "Muse Code launcher unavailable".into(),
     };
+    let started = tokio::time::Instant::now();
     let Ok(exe) = resolve_muse() else {
+        log_failure(1, Stage::Launcher, started, Failure::Launcher, false);
         return report;
     };
     report.path = Some(exe.display().to_string());
     let Ok(dir) = tempfile::tempdir() else {
+        log_failure(1, Stage::Startup, started, Failure::Startup, false);
         report.adapter = "cannot isolate Muse discovery".into();
         return report;
     };
     let root = dir.path();
     report.version = usage::version(&exe, root).await;
-    match probe(&exe, root).await {
+    let mut stage = Stage::Startup;
+    let started = tokio::time::Instant::now();
+    match probe(&exe, root, &mut stage).await {
         Ok(entry) => {
             let n = entry.models.len();
             let trust = std::env::current_dir()
@@ -304,7 +453,11 @@ pub(crate) async fn diagnose() -> HarnessCapability {
                     .unwrap_or_else(|| "No current allowance".into())
             );
         }
-        Err(e) => report.adapter = e.to_string(),
+        Err(e) => {
+            let reason = Failure::classify(stage, &e);
+            log_failure(1, stage, started, reason, false);
+            report.adapter = reason.to_string();
+        }
     }
     report
 }
@@ -319,6 +472,91 @@ mod tests {
             .map(|s| serde_json::from_str::<Value>(s).unwrap())
             .find(|msg| msg["id"] == id && msg.get("result").is_some())
             .unwrap()
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn muse_retry_is_bounded_and_uses_new_workspaces() {
+        for reason in [Failure::Timeout, Failure::Disconnect, Failure::Empty] {
+            let mut roots = Vec::new();
+            let started = tokio::time::Instant::now();
+            let result = retry_catalog(async |_, root| {
+                roots.push(root.to_owned());
+                if roots.len() == 1 {
+                    return Err(reason.into());
+                }
+                assert!(!roots[0].exists());
+                parse_catalog(&echo_reply(5)["result"], &json!({"providerId":"meta"}))
+            })
+            .await
+            .unwrap();
+            assert!(!result.models.is_empty());
+            assert_eq!(roots.len(), 2);
+            assert_ne!(roots[0], roots[1]);
+            assert_eq!(started.elapsed(), Duration::from_millis(100));
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn muse_diagnostics_only_log_safe_attempt_fields() {
+        let output = tempfile::NamedTempFile::new().unwrap();
+        let subscriber = tracing_subscriber::fmt()
+            .without_time()
+            .with_ansi(false)
+            .with_writer(output.reopen().unwrap())
+            .finish();
+        let _guard = tracing::subscriber::set_default(subscriber);
+        for invalid_second in [true, false] {
+            let mut calls = 0;
+            let error = retry_catalog(async |stage, _| {
+                calls += 1;
+                *stage = Stage::Listing;
+                let mut catalog =
+                    json!({"source":"providerCatalog","providerId":"meta","models":[]});
+                if calls > 1 && invalid_second {
+                    catalog["models"] =
+                        json!([{"providerId":"meta","modelId":"a","variants":"secret"}]);
+                }
+                parse_catalog(&catalog, &json!({"providerId":"meta"}))
+            })
+            .await
+            .unwrap_err();
+            assert_eq!(calls, 2);
+            let expected = if invalid_second {
+                Failure::Listing
+            } else {
+                Failure::Empty
+            };
+            assert_eq!(error.downcast_ref::<Failure>(), Some(&expected));
+        }
+        let mut calls = 0;
+        retry_catalog(async |stage, _| {
+            calls += 1;
+            *stage = Stage::Listing;
+            parse_catalog(
+                &json!({"source":"providerCatalog","providerId":"secret","models":[]}),
+                &json!({"providerId":"meta"}),
+            )
+        })
+        .await
+        .unwrap_err();
+        assert_eq!(calls, 1);
+        let error = retry_catalog(async |stage, root| {
+            let frame = b"{\"jsonrpc\":\"2.0\",\"id\":1,\"error\":{\"message\":\"secret\"}}\n";
+            let rpc = Connection::new(BufReader::new(&frame[..]), tokio::io::sink());
+            discover(rpc, root, stage).await?.context(Failure::Empty)
+        })
+        .await
+        .unwrap_err();
+        assert_eq!(
+            error.downcast_ref::<Failure>(),
+            Some(&Failure::Initialization)
+        );
+        assert!(!error.to_string().contains("secret"));
+        let log = std::fs::read_to_string(output.path()).unwrap();
+        assert_eq!(log.matches("Muse discovery failed").count(), 6, "{log}");
+        assert_eq!(log.matches("retry=true").count(), 2);
+        assert!(log.contains("stage=Listing") && log.contains("category=Empty"));
+        assert!(!log.contains("secret"));
     }
 
     #[test]
@@ -419,10 +657,12 @@ mod tests {
             }
             assert!(lines.next_line().await.unwrap().is_none());
         };
+        let mut stage = Stage::Startup;
         let (res, ()) = tokio::join!(
             discover(
                 Connection::new(BufReader::new(input), output),
-                Path::new(r"C:\workspace")
+                Path::new(r"C:\workspace"),
+                &mut stage
             ),
             fake
         );

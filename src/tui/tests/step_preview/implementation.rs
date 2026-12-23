@@ -428,6 +428,128 @@ fn implement_row_stopped_checkpoint_opens_saved_binary_and_rejects_truncation() 
 }
 
 #[test]
+fn implementation_preview_refactor_title_and_rework_baseline_without_render_io() {
+    let (_temp, root) = temp_root();
+    let (mut run, _) = single_artifact_recent_task(
+        &root,
+        "refactor",
+        "output.json",
+        &json!({
+            "summary": "Tightened implementation",
+            "validation_summary": "checked",
+            "changed_files": ["src/main.rs", "src/lib.rs"],
+            "file_line_stats": [
+                {"path": "src/main.rs", "deleted": 1, "added": 3, "modified": 2},
+                {"path": "src/lib.rs", "deleted": 0, "added": 0, "modified": 0}
+            ],
+            "patch_artifact": null
+        })
+        .to_string(),
+    );
+    let mut refactor = run.metadata.step_executions[0].clone();
+    refactor.sequence = 3;
+    refactor.step_id = "refactor".into();
+    refactor.role = Some(HarnessRole::Refactor);
+    let mut implement = refactor.clone();
+    implement.sequence = 1;
+    implement.step_id = "implement".into();
+    implement.role = Some(HarnessRole::WorkflowImplement);
+    implement.execution_dir = "00-implement".into();
+    let mut rework = refactor.clone();
+    rework.sequence = 2;
+    rework.step_id = "rework-1".into();
+    rework.role = Some(HarnessRole::WorkflowImplement);
+    rework.execution_dir = "02-rework-1".into();
+    let mut later = refactor.clone();
+    later.sequence = 4;
+    later.step_id = "rework-2".into();
+    later.role = Some(HarnessRole::WorkflowImplement);
+    later.execution_dir = "04-rework-2".into();
+    run.metadata.step_executions = vec![implement, rework, refactor.clone(), later];
+
+    let dialog = CompletionResultDialog::for_step(&run, "refactor", Some(&refactor), None);
+    assert_eq!(dialog.title, "Refactor");
+    let mut app = test_app(root);
+    app.recent_tasks = vec![run];
+    app.open_core_tab(MainView::Dashboard);
+    app.show_step_preview(dialog);
+    let _guard = crate::tui::guarded_fs::forbid_io();
+    let text = render_to_text(&mut app, 110, 32);
+    assert!(text.contains("Refactor"), "{text}");
+    assert!(
+        text.contains("Changed files (2) · vs Rework #1  -1  +3  ~2"),
+        "{text}"
+    );
+    assert!(text.contains("- src/main.rs"), "{text}");
+    assert!(text.contains("- src/lib.rs"), "{text}");
+    render_to_text(&mut app, 52, 30);
+    let wide = render_to_text(&mut app, 110, 32);
+    let click_text = |app: &mut TuiApp, label: &str, badge: &str| {
+        let (y, line) = wide
+            .lines()
+            .enumerate()
+            .find(|(_, line)| line.contains(label))
+            .unwrap();
+        let x = line[..line.find(badge).unwrap()].chars().count();
+        file_click(app, x as u16, y as u16);
+    };
+    click_text(&mut app, "Changed files", "+3");
+    assert!(git_diff_tabs(&app).is_empty());
+    click_text(&mut app, "- src/main.rs", "+3");
+    assert!(matches!(
+        &git_diff_tabs(&app)[0].target,
+        GitDiffTarget::Saved(target)
+            if target.sequence == refactor.sequence && target.path == "src/main.rs"
+    ));
+    drop(_guard);
+    finish_diff_loads(&mut app);
+}
+
+#[test]
+fn implementation_approval_refactor_title_and_fallback_comparison() {
+    let (_temp, root) = temp_root();
+    let run = waiting_question_task_with_id(
+        &root,
+        None,
+        "plan_implement_review",
+        "refactor",
+        "Refactor completed. Continue?",
+        UserQuestionPresentation::Checkpoint {
+            step: "refactor".to_owned(),
+        },
+        OffsetDateTime::UNIX_EPOCH + time::Duration::days(1),
+    );
+    write_json(
+        step_artifact_path(&run, "refactor"),
+        &json!({
+            "summary": "Refactored",
+            "validation_summary": "checked",
+            "changed_files": ["src/lib.rs"],
+            "file_line_stats": null,
+            "patch_artifact": null
+        }),
+    )
+    .unwrap();
+    let question_path = pending_question_path(&run, "refactor");
+    let mut question: serde_json::Value = read_json(&question_path).unwrap();
+    question["output_schema"] = json!({"title": "ImplementationResult", "type": "object"});
+    write_json(&question_path, &question).unwrap();
+
+    let mut app = test_app(root);
+    app.selected_task_card = Some(TaskCardSelection::Recent(run.metadata.id));
+    let _guard = crate::tui::guarded_fs::forbid_io();
+    let text = render_to_text(&mut app, 110, 32);
+    assert!(text.contains("Refactor Results"), "{text}");
+    assert!(!text.contains("Implementation Result"), "{text}");
+    assert!(
+        text.contains("Changed files (1) · vs accepted implementation"),
+        "{text}"
+    );
+    assert!(text.contains("stats unavailable"), "{text}");
+    assert!(text.contains("- src/lib.rs"), "{text}");
+}
+
+#[test]
 fn implement_row_live_modes_and_binary_rename_aliases() {
     let (_temp, root) = temp_git_root();
     fs::write(root.join("old.bin"), [0, 1, 2]).unwrap();

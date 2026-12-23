@@ -94,7 +94,7 @@ Patches are always captured from the task worktree. Before diffing, Forgra lists
 
 An oversized set is rejected before any index mutation. The typed diagnostic reports the path count, measured bytes, 24 KiB limit, and first ten sorted repository-relative paths. The running step becomes technically blocked immediately without consuming an automatic retry; the diagnostic points to the editable recovery folder. Remove or ignore generated files there and resume the task to retry capture. Strict read-only recovery normally removes partial read-only output through durable-patch restoration before capture; edits allowed by `allow_read_only_mutations = true` remain live and can therefore hit the same limit.
 
-Each mutating execution stores its cumulative snapshot as `<sequence>-<label>/patch.patch`. The same paired write updates the stable root `.forgra/tasks/<task_id>/final.patch` selector used by delivery. Parent directories are created only by the first non-empty write; later mutating progress replaces root `final.patch` while preserving historical execution snapshots.
+Each mutating execution normally stores its cumulative snapshot as `<sequence>-<label>/patch.patch`. Refactor is the exception: its execution patch is the delta against the accepted implementation tree, while root `final.patch` stays cumulative. The same paired write updates the stable root `.forgra/tasks/<task_id>/final.patch` selector used by delivery. Parent directories are created only by the first non-empty write; later mutating progress replaces root `final.patch` while preserving historical execution snapshots.
 
 ## Delivery phases
 
@@ -193,6 +193,8 @@ Commit generation uses the task worktree or its captured patch for workflow Git 
 
 ## Refactor recovery
 
-Refactor runs in the implementation worktree. Forgra saves the accepted cumulative patch and HEAD before the request. Its execution patch shows only Refactor changes. Tests, Review, Git and delivery use the cumulative result.
+Refactor runs in the implementation worktree. Forgra saves the accepted cumulative patch and HEAD before the request under the accepted Implement or numbered Rework execution; repeated Refactor attempts reuse that frozen baseline and preserve earlier execution artifacts. Its execution `patch.patch` shows only the Refactor delta, while Tests, Review, Git and delivery use the cumulative result in root `final.patch`. Refactor approvals and previews open the selected execution’s saved delta, including historical executions after later retries or repairs; renamed paths reuse aliases for both names.
+
+Refactor statistics are captured from the accepted tree and the populated temporary index alongside the delta. Coverage is complete when every changed path has counts, partial for a unique subset of changed paths, empty when no changed path was countable, and `null` when unavailable or historical. Unchanged content, mode-only changes and pure renames record zero counts; edited renames attribute zero to the source and the comparison once to the destination. Binary, invalid UTF-8 and unreadable entries are omitted without fabricating zeros. An unchanged Refactor keeps the cumulative delivery patch with no Refactor execution patch reference.
 
 Removing all changes requires confirmation even in Auto. Accept ends without delivery. Reject restores the accepted implementation and continues to Tests. On ordinary failure choose Retry, Stop or Continue. Continue restores the accepted patch. Restoration checks HEAD and the captured worktree diff before reversing edits. If they differ, inspect the retained worktree before proceeding.

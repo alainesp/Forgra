@@ -11,7 +11,8 @@ mod test_support;
 mod worktrees;
 
 pub(crate) use patch::{
-    ReplayPatch, UntrackedPathCaptureBudgetExceeded, decode_git_c_style_quoted_path,
+    ReplayPatch, UntrackedPathCaptureBudgetExceeded, bytes_to_text_lines,
+    decode_git_c_style_quoted_path, implementation_file_line_stats_from_lines,
 };
 
 pub(crate) use commands::{

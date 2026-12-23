@@ -3809,7 +3809,13 @@ mod tests {
             "soft\nbreak and explicit  \nhard break and backslash\\\nnext line",
             "second field",
         );
-        let body = implementation_checkpoint_body(&result, 100, palette, IconMode::Unicode);
+        let body = implementation_checkpoint_body(
+            &result,
+            ImplementationPresentation::Cumulative,
+            100,
+            palette,
+            IconMode::Unicode,
+        );
         let rows = body_rows(&body);
         assert!(
             rows.iter()
@@ -3829,7 +3835,13 @@ mod tests {
         );
 
         let nested = implementation_result_for_body("- parent\n  - child\n    - grandchild", "");
-        let body = implementation_checkpoint_body(&nested, 80, palette, IconMode::Unicode);
+        let body = implementation_checkpoint_body(
+            &nested,
+            ImplementationPresentation::Cumulative,
+            80,
+            palette,
+            IconMode::Unicode,
+        );
         let rows = body_rows(&body);
         let parent = rows.iter().position(|row| row.contains("parent")).unwrap();
         let child = rows.iter().position(|row| row.contains("child")).unwrap();
@@ -3847,7 +3859,13 @@ mod tests {
         let palette = ThemePalette::default();
         let mut result = implementation_result_for_body("```\nunclosed fence", "validation okay");
         result.changed_files = vec!["src/lib.rs".to_owned()];
-        let body = implementation_checkpoint_body(&result, 80, palette, IconMode::Unicode);
+        let body = implementation_checkpoint_body(
+            &result,
+            ImplementationPresentation::Cumulative,
+            80,
+            palette,
+            IconMode::Unicode,
+        );
         let rows = body_rows(&body);
         assert!(
             rows.iter().any(|row| row.contains("unclosed fence")),
@@ -3881,8 +3899,20 @@ mod tests {
             "Intro\n\n| A | B |\n|---|---|\n| one | two |",
             "Intro\n\nSecond\n\nFourth",
         );
-        let wide = implementation_checkpoint_body(&result, 80, palette, IconMode::Unicode);
-        let narrow = implementation_checkpoint_body(&result, 10, palette, IconMode::Unicode);
+        let wide = implementation_checkpoint_body(
+            &result,
+            ImplementationPresentation::Cumulative,
+            80,
+            palette,
+            IconMode::Unicode,
+        );
+        let narrow = implementation_checkpoint_body(
+            &result,
+            ImplementationPresentation::Cumulative,
+            10,
+            palette,
+            IconMode::Unicode,
+        );
         let wide_doc_range = |index: usize| {
             let (base, doc) = &wide.documents[index];
             *base..*base + doc.layout.len()
@@ -3937,7 +3967,15 @@ mod tests {
                 &mut reading,
                 10,
                 &narrow,
-                |w| implementation_checkpoint_body(&result, w, palette, IconMode::Unicode),
+                |w| {
+                    implementation_checkpoint_body(
+                        &result,
+                        ImplementationPresentation::Cumulative,
+                        w,
+                        palette,
+                        IconMode::Unicode,
+                    )
+                },
                 &mut scroll,
                 Some(&mut selection),
             );
@@ -3980,11 +4018,201 @@ mod tests {
         assert!(!validation_range.contains(&selection.anchor.row));
     }
 
+    fn implementation_refactor_result(
+        changed_files: &[&str],
+        stats: Option<Vec<ImplementationFileLineStats>>,
+    ) -> ImplementationResult {
+        ImplementationResult {
+            summary: "Refactored".to_owned(),
+            validation_summary: "checked".to_owned(),
+            changed_files: changed_files.iter().map(|s| (*s).to_owned()).collect(),
+            file_line_stats: stats,
+            patch_artifact: None,
+        }
+    }
+
+    fn line_stats(
+        path: &str,
+        deleted: u32,
+        added: u32,
+        modified: u32,
+    ) -> ImplementationFileLineStats {
+        ImplementationFileLineStats {
+            path: path.to_owned(),
+            deleted,
+            added,
+            modified,
+        }
+    }
+
+    #[test]
+    fn implementation_checkpoint_refactor_renders_comparison_heading_and_rows() {
+        let palette = ThemePalette::default();
+        let result = implementation_refactor_result(
+            &["src/main.rs", "src/lib.rs", "src/config.rs"],
+            Some(vec![
+                line_stats("src/main.rs", 2, 3, 1),
+                line_stats("src/lib.rs", 0, 2, 3),
+                line_stats("src/config.rs", 0, 0, 0),
+            ]),
+        );
+        let body = implementation_checkpoint_body(
+            &result,
+            ImplementationPresentation::Refactor(ImplementationBaseline::Implement),
+            90,
+            palette,
+            IconMode::Unicode,
+        );
+        let rows = body_rows(&body);
+        let heading = rows
+            .iter()
+            .find(|row| row.starts_with("Changed files"))
+            .expect("heading");
+        assert_eq!(heading, "Changed files (3) · vs Implement  -2  +5  ~4");
+        let heading_row = body
+            .rows
+            .iter()
+            .find(|row| row.text == *heading)
+            .expect("heading row");
+        let badge_style = |text: &str| {
+            heading_row
+                .spans
+                .iter()
+                .find(|span| span.content == text)
+                .unwrap_or_else(|| panic!("missing badge {text}"))
+                .style
+        };
+        assert_eq!(badge_style("-2"), Style::default().fg(palette.error));
+        assert_eq!(badge_style("+5"), Style::default().fg(palette.success));
+        assert_eq!(badge_style("~4"), Style::default().fg(palette.warning));
+        let config_row = rows
+            .iter()
+            .find(|row| row.contains("src/config.rs"))
+            .expect("zero row");
+        assert!(!config_row.contains("-0"));
+        assert!(!config_row.contains("+0"));
+        assert!(!config_row.contains("~0"));
+        assert!(!config_row.contains("line stats unavailable"));
+        assert!(rows.iter().all(|row| !row.contains("-0")));
+
+        let rework = implementation_checkpoint_body(
+            &result,
+            ImplementationPresentation::Refactor(ImplementationBaseline::Rework(2)),
+            90,
+            palette,
+            IconMode::Unicode,
+        );
+        assert!(
+            body_rows(&rework)
+                .iter()
+                .any(|row| row.starts_with("Changed files (3) · vs Rework #2  -2  +5  ~4"))
+        );
+    }
+
+    #[test]
+    fn implementation_checkpoint_refactor_renders_coverage_states() {
+        let palette = ThemePalette::default();
+        let render = |result: &ImplementationResult, baseline| {
+            let body = implementation_checkpoint_body(
+                result,
+                ImplementationPresentation::Refactor(baseline),
+                80,
+                palette,
+                IconMode::Unicode,
+            );
+            (body_rows(&body), body)
+        };
+
+        let partial = implementation_refactor_result(
+            &["a.txt", "b.txt"],
+            Some(vec![line_stats("a.txt", 1, 2, 3)]),
+        );
+        let (rows, _) = render(&partial, ImplementationBaseline::Rework(1));
+        assert!(
+            rows.iter()
+                .any(|row| { row == "Changed files (2) · vs Rework #1  -1  +2  ~3  partial" }),
+            "{rows:?}"
+        );
+        let missing_row = rows.iter().position(|row| row.contains("b.txt")).unwrap();
+        let missing = rows[missing_row].as_str();
+        assert!(missing.contains("line stats unavailable"), "{missing}");
+        assert!(
+            rows.iter()
+                .any(|row| row.contains("a.txt") && !row.contains("unavailable"))
+        );
+
+        let none_countable = implementation_refactor_result(&["a.txt", "b.txt"], Some(Vec::new()));
+        let (rows, body) = render(&none_countable, ImplementationBaseline::Implement);
+        assert!(
+            rows.iter()
+                .any(|row| { row == "Changed files (2) · vs Implement  line stats unavailable" }),
+            "{rows:?}"
+        );
+        let notice_rows = body
+            .rows
+            .iter()
+            .filter(|row| row.text.contains("line stats unavailable"))
+            .collect::<Vec<_>>();
+        assert!(notice_rows.len() >= 3, "{rows:?}");
+        let notice_style = body
+            .rows
+            .iter()
+            .find(|row| row.text.contains("- a.txt"))
+            .and_then(|row| {
+                row.spans
+                    .iter()
+                    .find(|span| span.content == "line stats unavailable")
+            })
+            .map(|span| span.style)
+            .expect("muted notice");
+        assert_eq!(notice_style, palette.muted_style());
+
+        let empty = implementation_refactor_result(&[], Some(Vec::new()));
+        let (rows, _) = render(&empty, ImplementationBaseline::Implement);
+        assert!(
+            rows.iter()
+                .any(|row| { row == "Changed files (0) · vs Implement  -0  +0  ~0" }),
+            "{rows:?}"
+        );
+        assert!(rows.iter().any(|row| row == "No changed files reported."));
+        assert!(
+            !rows
+                .iter()
+                .any(|row| row.contains("line stats unavailable"))
+        );
+
+        let historical = implementation_refactor_result(&["a.txt"], None);
+        let (rows, _) = render(&historical, ImplementationBaseline::Unknown);
+        assert_eq!(
+            rows.iter()
+                .filter(|row| row.contains("line stats unavailable"))
+                .count(),
+            1,
+            "{rows:?}"
+        );
+        assert!(
+            rows.iter().any(|row| row
+                == "Changed files (1) · vs accepted implementation  line stats unavailable"),
+            "{rows:?}"
+        );
+        let file_row = rows
+            .iter()
+            .find(|row| row.contains("a.txt"))
+            .expect("historical filename row");
+        assert!(!file_row.contains("unavailable"), "{file_row}");
+    }
+
     #[test]
     fn implementation_checkpoint_body_uses_muted_fallbacks_for_empty_fields() {
         let palette = ThemePalette::default();
         let result = implementation_result_for_body(" \n\t", "");
-        let body = implementation_checkpoint_body(&result, 80, palette, IconMode::Unicode);
+        let body = implementation_checkpoint_body(
+            &result,
+            ImplementationPresentation::Cumulative,
+            80,
+            palette,
+            IconMode::Unicode,
+        );
         for message in ["No summary reported.", "No validation summary reported."] {
             let row = body
                 .rows
@@ -5724,7 +5952,7 @@ fn approval_question_supports_view_diffs(question: &UserQuestionDialog) -> bool 
         (&question.presentation, question.checkpoint_body.as_ref()),
         (
             UserQuestionPresentation::Checkpoint { .. },
-            Some(CheckpointBody::Implementation(result))
+            Some(CheckpointBody::Implementation(result, _))
         ) if !implementation_changed_files(result).is_empty()
     )
 }
@@ -6815,7 +7043,10 @@ fn approval_dialog_title_line(
 ) -> (Line<'static>, Option<Line<'static>>) {
     let mut bottom = None;
     let mut title = match question.checkpoint_body.as_ref() {
-        Some(CheckpointBody::Implementation(_)) => Line::from("Implementation Result"),
+        Some(CheckpointBody::Implementation(_, ImplementationPresentation::Refactor(_))) => {
+            Line::from("Refactor Results")
+        }
+        Some(CheckpointBody::Implementation(..)) => Line::from("Implementation Result"),
         Some(CheckpointBody::Tests(_)) => tests_checkpoint_title(question),
         Some(CheckpointBody::CommitMessage(_)) => Line::from(GIT_COMMIT_MESSAGE_TITLE),
         Some(CheckpointBody::GitConflictResolution(_)) => Line::from("Conflict Resolution"),
@@ -6921,8 +7152,8 @@ fn approval_dialog_body(
             palette,
             icon_mode,
         ),
-        Some(CheckpointBody::Implementation(result)) => {
-            implementation_checkpoint_body(result, body_width, palette, icon_mode)
+        Some(CheckpointBody::Implementation(result, presentation)) => {
+            implementation_checkpoint_body(result, *presentation, body_width, palette, icon_mode)
         }
         Some(CheckpointBody::Tests(result)) => SelectableDialogBody::from_exact_text(
             completion::tests_checkpoint_text(&question.question, result, palette),
@@ -7128,10 +7359,12 @@ fn checkpoint_subsection_heading(text: impl Into<String>, palette: ThemePalette)
 
 fn implementation_checkpoint_body(
     result: &ImplementationResult,
+    presentation: impl std::borrow::Borrow<ImplementationPresentation>,
     width: u16,
     palette: ThemePalette,
     icon_mode: IconMode,
 ) -> SelectableDialogBody {
+    let presentation = *presentation.borrow();
     let mut lines = Vec::new();
     let mut documents = Vec::new();
     lines.push(checkpoint_subsection_heading("Summary", palette));
@@ -7157,13 +7390,31 @@ fn implementation_checkpoint_body(
     );
     lines.push(Line::from(""));
 
-    lines.push(checkpoint_subsection_heading(
-        format!(
-            "Changed files ({}) · cumulative",
-            result.changed_files.len()
-        ),
-        palette,
-    ));
+    let stats_by_path = result.file_line_stats.as_ref().map(|stats| {
+        stats
+            .iter()
+            .map(|stats| (stats.path.as_str(), stats))
+            .collect::<BTreeMap<_, _>>()
+    });
+    match presentation {
+        ImplementationPresentation::Cumulative => {
+            lines.push(checkpoint_subsection_heading(
+                format!(
+                    "Changed files ({}) · cumulative",
+                    result.changed_files.len()
+                ),
+                palette,
+            ));
+        }
+        ImplementationPresentation::Refactor(baseline) => {
+            lines.push(refactor_changed_files_heading(
+                &result.changed_files,
+                stats_by_path.as_ref(),
+                baseline,
+                palette,
+            ));
+        }
+    }
     if result.changed_files.is_empty() {
         lines.push(Line::from(Span::styled(
             "No changed files reported.",
@@ -7181,12 +7432,6 @@ fn implementation_checkpoint_body(
             .as_deref()
             .map(line_stat_slot_widths)
             .unwrap_or_default();
-        let stats_by_path = result.file_line_stats.as_ref().map(|stats| {
-            stats
-                .iter()
-                .map(|stats| (stats.path.as_str(), stats))
-                .collect::<BTreeMap<_, _>>()
-        });
         for file in &result.changed_files {
             let filename_width = UnicodeWidthStr::width(file.as_str());
             let mut row = vec![
@@ -7252,6 +7497,65 @@ fn implementation_checkpoint_body(
         }
     }
     body
+}
+
+fn refactor_changed_files_heading(
+    files: &[String],
+    stats: Option<&BTreeMap<&str, &ImplementationFileLineStats>>,
+    baseline: ImplementationBaseline,
+    palette: ThemePalette,
+) -> Line<'static> {
+    let comparison = match baseline {
+        ImplementationBaseline::Implement => "vs Implement".to_owned(),
+        ImplementationBaseline::Rework(number) => format!("vs Rework #{number}"),
+        ImplementationBaseline::Unknown => "vs accepted implementation".to_owned(),
+    };
+    let mut spans = vec![Span::styled(
+        format!("Changed files ({}) · {comparison}", files.len()),
+        Style::default()
+            .fg(palette.accent)
+            .add_modifier(Modifier::BOLD),
+    )];
+    let mut seen = BTreeSet::new();
+    let (mut deleted, mut added, mut modified) = (0_u64, 0_u64, 0_u64);
+    let mut matched = 0;
+    if let Some(stats) = stats {
+        for path in files {
+            if seen.insert(path.as_str())
+                && let Some(file) = stats.get(path.as_str())
+            {
+                matched += 1;
+                deleted += u64::from(file.deleted);
+                added += u64::from(file.added);
+                modified += u64::from(file.modified);
+            }
+        }
+    }
+    if stats.is_none() || (matched == 0 && !files.is_empty()) {
+        spans.push(Span::styled(
+            "  line stats unavailable",
+            palette.muted_style(),
+        ));
+    } else {
+        append_refactor_heading_totals(&mut spans, (deleted, added, modified), palette);
+        if matched < seen.len() {
+            spans.push(Span::styled("  partial", palette.muted_style()));
+        }
+    }
+    Line::from(spans)
+}
+
+fn append_refactor_heading_totals(
+    spans: &mut Vec<Span<'static>>,
+    (deleted, added, modified): (u64, u64, u64),
+    palette: ThemePalette,
+) {
+    spans.push(Span::raw("  "));
+    spans.push(line_stat_badge(format!("-{deleted}"), palette.error));
+    spans.push(Span::raw("  "));
+    spans.push(line_stat_badge(format!("+{added}"), palette.success));
+    spans.push(Span::raw("  "));
+    spans.push(line_stat_badge(format!("~{modified}"), palette.warning));
 }
 
 fn push_implementation_markdown_field(
@@ -10960,11 +11264,9 @@ impl TuiApp {
                     .and_then(|graph| graph.step(crate::artifacts::configuration_id(step)));
                 let queued_schema_title =
                     value.as_ref().and_then(queued_question_output_schema_title);
+                let execution = run.metadata.latest_step_execution(step);
                 if completion::is_tests_result(graph_step, step, queued_schema_title) {
-                    let result = match completion::load_tests_result(
-                        run,
-                        run.metadata.latest_step_execution(step),
-                    ) {
+                    let result = match completion::load_tests_result(run, execution) {
                         Ok(result) => TestsDialogResult::Available(result),
                         Err(error) => {
                             TestsDialogResult::Unavailable(format!("Result unavailable. {error:#}"))
@@ -10981,7 +11283,15 @@ impl TuiApp {
                     match output_type_title.as_deref() {
                         Some("ImplementationResult") => {
                             match read_json::<ImplementationResult>(&artifact_path) {
-                                Ok(result) => Some(CheckpointBody::Implementation(result)),
+                                Ok(result) => {
+                                    let presentation =
+                                        completion::implementation_presentation_for_execution(
+                                            &run.metadata,
+                                            step,
+                                            execution,
+                                        );
+                                    Some(CheckpointBody::Implementation(result, presentation))
+                                }
                                 Err(_) => checkpoint_artifact_text(&artifact_path)
                                     .map(CheckpointBody::Text),
                             }
@@ -12284,7 +12594,7 @@ impl TuiApp {
                     .checkpoint_body
                     .as_ref()
                     .and_then(|body| match body {
-                        CheckpointBody::Implementation(result) => {
+                        CheckpointBody::Implementation(result, _) => {
                             Some(implementation_changed_files(result))
                         }
                         _ => None,

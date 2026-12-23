@@ -58,7 +58,6 @@ use crate::harness_config::{
     load_validated_forgra_config,
 };
 use crate::launch_manifest::TUI_LAUNCH_MANIFEST;
-use crate::line_diff::line_diff_stats;
 use crate::log_redaction::{redact_command_args, redact_secrets};
 use crate::opencode_trust::{OpenCodeTrustEvaluation, gate_repo_opencode_config};
 use crate::path_containment::ContainmentRoots;
@@ -13356,7 +13355,7 @@ fn validate_workflow_output_semantics(
     context: &WorkflowOutputSemanticContext<'_>,
 ) -> Result<()> {
     match step.output_type_title() {
-        Some("ImplementationResult") => validate_implementation_result_semantics(value),
+        Some("ImplementationResult") => validate_implementation_result_semantics(step, value),
         Some("ReviewResultV3") => parse_review_artifact(step, value.clone()).map(|_| ()),
         Some("FeatureSuggestionsResult") => validate_feature_suggestions_semantics(value),
         Some("ForEachItemsResult") => validate_for_each_items_semantics(value, context),
@@ -13371,7 +13370,7 @@ fn validate_workflow_output_semantics(
     }
 }
 
-fn validate_implementation_result_semantics(value: &Value) -> Result<()> {
+fn validate_implementation_result_semantics(step: &Step, value: &Value) -> Result<()> {
     let output: crate::workflows::types::ImplementationResult =
         serde_json::from_value(value.clone())
             .with_context(|| "parsing ImplementationResult after schema validation")?;
@@ -13387,9 +13386,15 @@ fn validate_implementation_result_semantics(value: &Value) -> Result<()> {
             .map(|stat| stat.path.clone())
             .collect::<Vec<_>>();
         validate_unique_repo_paths("ImplementationResult.file_line_stats", &stat_paths)?;
-        if stat_paths.iter().collect::<BTreeSet<_>>()
-            != output.changed_files.iter().collect::<BTreeSet<_>>()
-        {
+        let changed_paths = output.changed_files.iter().collect::<BTreeSet<_>>();
+        let stat_path_set = stat_paths.iter().collect::<BTreeSet<_>>();
+        if step.harness_role == Some(HarnessRole::Refactor) {
+            if !stat_path_set.is_subset(&changed_paths) {
+                bail!(
+                    "ImplementationResult.file_line_stats must be a subset of changed_files for Refactor"
+                );
+            }
+        } else if stat_path_set != changed_paths {
             bail!("ImplementationResult.file_line_stats must exactly cover changed_files");
         }
     }
@@ -13938,16 +13943,15 @@ fn enrich_mutating_output(
     implementation_head: Option<String>,
 ) -> Result<Option<crate::artifacts::NoChange>> {
     let patch = GitRepo::diff_binary(cwd)?;
-    let changed_files = GitRepo::changed_files(cwd)?;
     if step.harness_role == Some(HarnessRole::Refactor) {
-        let delta = refactor::capture(store, metadata, cwd, &patch)?;
+        let (delta, file_line_stats) = refactor::capture(store, metadata, cwd, &patch)?;
         let files = GitRepo::patch_touched_paths_from_text(&delta)
             .into_iter()
             .collect();
         let path = store.write_step_and_final_patch(&step.id, &delta, &patch)?;
         metadata.step_mut(&step.id)?.patch = path.clone();
         insert_patch_output_fields(value, files, path.as_deref());
-        insert_implementation_file_line_stats(value, None)?;
+        insert_implementation_file_line_stats(value, file_line_stats)?;
         validate_json(value, &step.output_schema)?;
         if patch.trim().is_empty() {
             return Ok(Some(crate::artifacts::NoChange {
@@ -13961,6 +13965,7 @@ fn enrich_mutating_output(
         }
         return Ok(None);
     }
+    let changed_files = GitRepo::changed_files(cwd)?;
     if patch.trim().is_empty() {
         let verified_head = implementation_head.filter(|_| {
             is_implementation_result_step(step)
@@ -14107,38 +14112,25 @@ fn implementation_file_line_stats_for_path(
 ) -> Option<ImplementationFileLineStats> {
     let old_lines = read_head_text_lines(cwd, old_path)?;
     let new_lines = read_worktree_text_lines(cwd, path)?;
-    let stats = line_diff_stats(&old_lines, &new_lines);
-    Some(ImplementationFileLineStats {
-        path: path.to_owned(),
-        deleted: stats.deleted,
-        added: stats.added,
-        modified: stats.modified,
-    })
+    Some(crate::git::implementation_file_line_stats_from_lines(
+        path, &old_lines, &new_lines,
+    ))
 }
 
 fn read_head_text_lines(cwd: &Utf8Path, path: &str) -> Option<Vec<String>> {
     let spec = format!("HEAD:{path}");
     match crate::git::run_git_bytes_at(cwd, ["show", spec.as_str()]) {
-        Ok(bytes) => bytes_to_text_lines(bytes),
+        Ok(bytes) => crate::git::bytes_to_text_lines(bytes),
         Err(_) => Some(Vec::new()),
     }
 }
 
 fn read_worktree_text_lines(cwd: &Utf8Path, path: &str) -> Option<Vec<String>> {
     match fs::read(cwd.join(path)) {
-        Ok(bytes) => bytes_to_text_lines(bytes),
+        Ok(bytes) => crate::git::bytes_to_text_lines(bytes),
         Err(error) if error.kind() == io::ErrorKind::NotFound => Some(Vec::new()),
         Err(_) => None,
     }
-}
-
-fn bytes_to_text_lines(bytes: Vec<u8>) -> Option<Vec<String>> {
-    if bytes.contains(&0) {
-        return None;
-    }
-    String::from_utf8(bytes)
-        .ok()
-        .map(|text| text.lines().map(str::to_owned).collect())
 }
 
 fn diff_old_path_by_changed_path(cwd: &Utf8Path) -> Result<BTreeMap<String, String>> {

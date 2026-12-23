@@ -850,9 +850,21 @@ async fn refactor_erasure_and_failure_require_a_decision() -> Result<()> {
                     assert!(fs::read_to_string(store.final_patch_path())?.contains("+replacement"));
                     continue;
                 }
+                let original = store.patch_path("refactor");
+                let reversal = fs::read_to_string(&original)?;
+                let output = original.with_file_name("output.json");
+                let original_result = fs::read(&output)?;
                 let retry = runner.retry_step(&target, task.task_id, "refactor").await?;
                 assert_eq!(retry.status, TaskStatus::Completed);
                 assert!(fs::read_to_string(store.final_patch_path())?.contains("+retried"));
+                assert_eq!(fs::read_to_string(original)?, reversal);
+                assert_eq!(fs::read(output)?, original_result);
+                let delta = fs::read_to_string(store.patch_path("refactor"))?;
+                assert!(delta.contains("-accepted") && delta.contains("+retried"));
+                assert_eq!(
+                    store.read_artifact("refactor")?["file_line_stats"],
+                    json!([{"path": "README.md", "deleted": 0, "added": 0, "modified": 1}])
+                );
                 let saved = store.read_metadata()?;
                 for id in ["tests", "review", "git"] {
                     assert!(saved.latest_step_execution(id).is_some(), "{id}");
@@ -887,6 +899,327 @@ async fn refactor_erasure_and_failure_require_a_decision() -> Result<()> {
         assert!(saved.no_change().is_none());
         assert_eq!(saved.step("tests").unwrap().status, StepStatus::Pending);
     }
+    Ok(())
+}
+
+#[tokio::test]
+async fn refactor_captures_delta_line_stats_and_preserves_cumulative_patch() -> Result<()> {
+    let (_temp, target) = temp_git_repo();
+    crate::harness_config::update_replan_minimum(
+        &target,
+        crate::harness_config::RefactorMinimum::Disabled,
+    )?;
+    fs::write(target.join("README.md"), "base\n")?;
+    crate::test_support::commit_all(&target, "base readme");
+    let (runner, _) = refactor_fixture(
+        vec![implementation_edit("README.md", "accepted\nkeep\n")],
+        vec![implementation_edit("README.md", "changed\nkeep\nadded\n")],
+    );
+    let task = runner
+        .start_controlled_with_options(
+            "plan_implement_review",
+            workflow_input(&target, "edit"),
+            1,
+            TaskControl::default(),
+            TaskOptions::default().with_step_automation_overrides([
+                ("plan".into(), StepAutomationMode::Automatic),
+                ("implement".into(), StepAutomationMode::Automatic),
+                ("refactor".into(), StepAutomationMode::Manual),
+            ]),
+        )
+        .await?;
+    assert_eq!(task.status, TaskStatus::WaitingForUser);
+    let store = ArtifactStore::open(&target, task.task_id)?;
+    let saved = store.read_metadata()?;
+    let step = saved.step("refactor").unwrap();
+    assert!(step.patch.is_some());
+    let artifact = store.read_artifact("refactor")?;
+    assert_eq!(artifact["changed_files"], json!(["README.md"]));
+    assert_eq!(
+        artifact["file_line_stats"],
+        json!([{"path": "README.md", "deleted": 0, "added": 1, "modified": 1}])
+    );
+    let delta = fs::read_to_string(store.root().join(step.patch.as_deref().unwrap()))?;
+    assert!(
+        delta.contains("-accepted") && delta.contains("+changed") && delta.contains("+added"),
+        "{delta}"
+    );
+    assert!(!delta.contains("-base"), "{delta}");
+    let cumulative = fs::read_to_string(store.final_patch_path())?;
+    assert!(cumulative.contains("-base"), "{cumulative}");
+    assert!(cumulative.contains("+changed"), "{cumulative}");
+    assert_ne!(cumulative, delta);
+    Ok(())
+}
+
+#[tokio::test]
+async fn refactor_unchanged_keeps_cumulative_patch_and_records_empty_stats() -> Result<()> {
+    let (_temp, target) = temp_git_repo();
+    crate::harness_config::update_replan_minimum(
+        &target,
+        crate::harness_config::RefactorMinimum::Disabled,
+    )?;
+    let (runner, _) = refactor_fixture(
+        vec![implementation_edit("README.md", "accepted\nkeep\n")],
+        vec![implementation_edit("README.md", "accepted\nkeep\n")],
+    );
+    let task = runner
+        .start_controlled_with_options(
+            "plan_implement_review",
+            workflow_input(&target, "edit"),
+            1,
+            TaskControl::default(),
+            TaskOptions::default().with_step_automation_overrides([
+                ("plan".into(), StepAutomationMode::Automatic),
+                ("implement".into(), StepAutomationMode::Automatic),
+                ("refactor".into(), StepAutomationMode::Manual),
+            ]),
+        )
+        .await?;
+    assert_eq!(task.status, TaskStatus::WaitingForUser);
+    let store = ArtifactStore::open(&target, task.task_id)?;
+    let saved = store.read_metadata()?;
+    let step = saved.step("refactor").unwrap();
+    assert!(step.patch.is_none());
+    assert!(!store.patch_path("refactor").exists());
+    assert!(saved.pending_no_change_approval("refactor").is_none());
+    let artifact = store.read_artifact("refactor")?;
+    assert_eq!(artifact["changed_files"], json!([]));
+    assert_eq!(artifact["file_line_stats"], json!([]));
+    assert!(artifact["patch_artifact"].is_null());
+    let cumulative = fs::read_to_string(store.final_patch_path())?;
+    assert!(cumulative.contains("+accepted") && cumulative.contains("+keep"));
+    Ok(())
+}
+
+#[tokio::test]
+async fn refactor_reversal_records_delta_stats_and_confirms_in_auto() -> Result<()> {
+    let (_temp, target) = temp_git_repo();
+    crate::harness_config::update_replan_minimum(
+        &target,
+        crate::harness_config::RefactorMinimum::Disabled,
+    )?;
+    fs::write(target.join("README.md"), "base\n")?;
+    crate::test_support::commit_all(&target, "base readme");
+    let (runner, _) = refactor_fixture(
+        vec![implementation_edit("README.md", "accepted\n")],
+        vec![implementation_edit("README.md", "base\n")],
+    );
+    let task = runner
+        .start_controlled_with_options(
+            "plan_implement_review",
+            workflow_input(&target, "edit"),
+            1,
+            TaskControl::default(),
+            TaskOptions::default().with_step_automation_overrides([
+                ("plan".into(), StepAutomationMode::Automatic),
+                ("implement".into(), StepAutomationMode::Automatic),
+                ("refactor".into(), StepAutomationMode::Automatic),
+            ]),
+        )
+        .await?;
+    assert_eq!(task.status, TaskStatus::WaitingForUser);
+    let store = ArtifactStore::open(&target, task.task_id)?;
+    let saved = store.read_metadata()?;
+    let step = saved.step("refactor").unwrap();
+    assert!(saved.pending_no_change_approval("refactor").is_some());
+    assert!(!store.final_patch_path().exists());
+    let delta = fs::read_to_string(store.root().join(step.patch.as_deref().unwrap()))?;
+    assert!(
+        delta.contains("-accepted") && delta.contains("+base"),
+        "{delta}"
+    );
+    let artifact = store.read_artifact("refactor")?;
+    assert_eq!(artifact["changed_files"], json!(["README.md"]));
+    assert_eq!(
+        artifact["file_line_stats"],
+        json!([{"path": "README.md", "deleted": 0, "added": 0, "modified": 1}])
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn refactor_rework_baseline_uses_accepted_numbered_rework() -> Result<()> {
+    let (_temp, target) = temp_git_repo();
+    crate::harness_config::update_replan_minimum(
+        &target,
+        crate::harness_config::RefactorMinimum::Disabled,
+    )?;
+    let fake = Arc::new(FakeHarnessAdapter::with_actions([
+        (
+            "plan".into(),
+            vec![FakeAction::text("Update README".into())],
+        ),
+        (
+            "plan_difficulty".into(),
+            vec![FakeAction::json(difficulty_response(
+                "high",
+                "Complex change. Verify recovery.",
+            ))],
+        ),
+        (
+            "implement".into(),
+            vec![implementation_edit("README.md", "rejected\n")],
+        ),
+        (
+            "rework-1".into(),
+            vec![implementation_edit("README.md", "accepted\nkeep\n")],
+        ),
+        (
+            "refactor".into(),
+            vec![implementation_edit("README.md", "refactored\nkeep\n")],
+        ),
+        (
+            "review".into(),
+            vec![FakeAction::json(json!({"blockers": []}))],
+        ),
+        (
+            "git".into(),
+            vec![FakeAction::json(commit_message_value("Update README"))],
+        ),
+    ]));
+    let runner = fake_builtin_runner(fake);
+    let options = TaskOptions::default().with_step_automation_overrides([
+        ("plan".into(), StepAutomationMode::Automatic),
+        ("implement".into(), StepAutomationMode::Manual),
+        ("refactor".into(), StepAutomationMode::Manual),
+    ]);
+    let task = runner
+        .start_controlled_with_options(
+            "plan_implement_review",
+            workflow_input(&target, "edit"),
+            1,
+            TaskControl::default(),
+            options,
+        )
+        .await?;
+    assert_eq!(task.status, TaskStatus::WaitingForUser);
+    let store = ArtifactStore::open(&target, task.task_id)?;
+    let mut saved = store.read_metadata()?;
+    assert_eq!(
+        saved.step("implement").unwrap().status,
+        StepStatus::WaitingForUser
+    );
+    reject_plan_approval(&target, task.task_id, "implement", "")?;
+    saved = store.read_metadata()?;
+    assert_eq!(saved.active_implementation(), "rework-1");
+    assert_eq!(
+        runner.resume(&target, task.task_id).await?.status,
+        TaskStatus::WaitingForUser
+    );
+    saved = store.read_metadata()?;
+    assert_eq!(
+        saved.step("rework-1").unwrap().status,
+        StepStatus::WaitingForUser
+    );
+    accept_plan_approval(&target, task.task_id, "rework-1")?;
+    assert_eq!(
+        runner.resume(&target, task.task_id).await?.status,
+        TaskStatus::WaitingForUser
+    );
+    saved = store.read_metadata()?;
+    let refactor = saved.latest_step_execution("refactor").unwrap();
+    let rework = saved.latest_step_execution("rework-1").unwrap();
+    assert!(saved.step("refactor").unwrap().pending_question.is_some());
+    let baseline_dir = store.root().join(&rework.execution_dir);
+    assert!(baseline_dir.join("accepted.patch").is_file());
+    assert!(
+        !store
+            .root()
+            .join(
+                &saved
+                    .latest_step_execution("implement")
+                    .unwrap()
+                    .execution_dir
+            )
+            .join("accepted.patch")
+            .exists()
+    );
+    let artifact = store.read_artifact("refactor")?;
+    assert_eq!(
+        artifact["file_line_stats"],
+        json!([{"path": "README.md", "deleted": 0, "added": 0, "modified": 1}])
+    );
+    let delta = fs::read_to_string(store.patch_path("refactor"))?;
+    assert!(
+        delta.contains("-accepted") && delta.contains("+refactored"),
+        "{delta}"
+    );
+    assert!(!delta.contains("-rejected"), "{delta}");
+    assert!(refactor.sequence > rework.sequence);
+    Ok(())
+}
+
+#[test]
+fn implementation_result_line_stats_validation_allows_refactor_subset_only() -> Result<()> {
+    let implement =
+        mutating_step::<ImplementationResult>("implement", HarnessKind::FakeCodex, Vec::new())?
+            .with_harness_role(HarnessRole::WorkflowImplement);
+    let refactor =
+        mutating_step::<ImplementationResult>("refactor", HarnessKind::FakeCodex, Vec::new())?
+            .with_harness_role(HarnessRole::Refactor);
+    let mut rework = implement.clone();
+    rework.id = "rework-1".into();
+    let partial = json!({
+        "summary": "done",
+        "validation_summary": "checked",
+        "changed_files": ["a.rs", "b.rs"],
+        "file_line_stats": [{"path": "a.rs", "deleted": 1, "added": 2, "modified": 3}],
+        "patch_artifact": null
+    });
+    assert!(validate_implementation_result_semantics(&refactor, &partial).is_ok());
+    assert!(validate_implementation_result_semantics(&implement, &partial).is_err());
+    assert!(validate_implementation_result_semantics(&rework, &partial).is_err());
+
+    let mut complete = partial.clone();
+    complete["file_line_stats"] = json!([
+        {"path": "a.rs", "deleted": 1, "added": 2, "modified": 3},
+        {"path": "b.rs", "deleted": 0, "added": 0, "modified": 0}
+    ]);
+    assert!(validate_implementation_result_semantics(&refactor, &complete).is_ok());
+    assert!(validate_implementation_result_semantics(&implement, &complete).is_ok());
+    assert!(validate_implementation_result_semantics(&rework, &complete).is_ok());
+
+    for stats in [
+        json!([
+            {"path": "a.rs", "deleted": 1, "added": 2, "modified": 3},
+            {"path": "a.rs", "deleted": 0, "added": 0, "modified": 0}
+        ]),
+        json!([{"path": "../a.rs", "deleted": 1, "added": 2, "modified": 3}]),
+        json!([{"path": "outside.rs", "deleted": 1, "added": 2, "modified": 3}]),
+    ] {
+        let mut invalid = partial.clone();
+        invalid["file_line_stats"] = stats;
+        assert!(validate_implementation_result_semantics(&refactor, &invalid).is_err());
+    }
+    let mut null_stats = partial.clone();
+    null_stats["file_line_stats"] = Value::Null;
+    assert!(validate_implementation_result_semantics(&refactor, &null_stats).is_ok());
+
+    let mut harness_value = partial.clone();
+    harness_value["file_line_stats"] = json!([
+        {"path": "duplicate.rs", "deleted": 1, "added": 2, "modified": 3},
+        {"path": "duplicate.rs", "deleted": 0, "added": 0, "modified": 0}
+    ]);
+    harness_value["patch_artifact"] = json!("harness-supplied.patch");
+    let response = HarnessResponse {
+        stdout: String::new(),
+        stderr: String::new(),
+        final_prompt: None,
+        output: Some(HarnessOutput::Json(harness_value)),
+        user_question: None,
+        actual_invocation: None,
+        usage: StepUsageMetrics::default(),
+        request_usage: Vec::new(),
+    };
+    let output = validate_response(
+        &refactor,
+        &response,
+        &WorkflowOutputSemanticContext::empty(),
+    )?;
+    let value = output.as_json()?;
+    assert!(value["file_line_stats"].is_null());
+    assert!(value["patch_artifact"].is_null());
     Ok(())
 }
 

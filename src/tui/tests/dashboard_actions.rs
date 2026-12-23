@@ -880,7 +880,7 @@ fn dashboard_review_rework_opens_latest_implement_output_and_original_review() {
     assert_eq!(preview.title, "Implement");
     assert!(matches!(
         &preview.result,
-        CompletionResult::Implementation(result) if result.summary == "Revised implementation"
+        CompletionResult::Implementation(result, _) if result.summary == "Revised implementation"
     ));
     app.handle_completion_result_dialog_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
     assert_eq!(app.active_tab_id(), Some(browser));

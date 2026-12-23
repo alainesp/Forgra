@@ -24,7 +24,7 @@ impl TuiApp {
         match self.current_visible_modal_dialog()? {
             VisibleModalDialog::CompletionResult => {
                 let d = self.pending_completion_result_dialog()?;
-                let CompletionResult::Implementation(result) = &d.result else {
+                let CompletionResult::Implementation(result, _) = &d.result else {
                     return None;
                 };
                 Some(SavedDiff {
@@ -40,7 +40,7 @@ impl TuiApp {
                 let UserQuestionPresentation::Checkpoint { step } = q.presentation else {
                     return None;
                 };
-                let CheckpointBody::Implementation(result) = q.checkpoint_body? else {
+                let CheckpointBody::Implementation(result, _) = q.checkpoint_body? else {
                     return None;
                 };
                 let path = path_at(body, row, &result)?;

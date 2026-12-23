@@ -25,28 +25,30 @@ pub(super) fn prepare(store: &ArtifactStore, meta: &TaskMetadata, cwd: &Utf8Path
     )
 }
 
+fn save_cumulative_patch(store: &ArtifactStore, dir: &Utf8Path, patch: &str) -> Result<()> {
+    write_atomic_text(dir.join("refactor-current.patch"), patch)?;
+    store.write_execution_patch_file("refactor", "cumulative.patch", patch)?;
+    Ok(())
+}
+
 pub(super) fn capture(
     store: &ArtifactStore,
     meta: &TaskMetadata,
     cwd: &Utf8Path,
     patch: &str,
-) -> Result<String> {
+) -> Result<(String, Option<Vec<ImplementationFileLineStats>>)> {
     let dir = baseline_dir(store, meta)?;
-    let delta = GitRepo::refactor_delta(cwd, &dir.join("accepted.patch"))?;
-    write_atomic_text(dir.join("refactor-current.patch"), patch)?;
-    store.write_execution_patch_file("refactor", "cumulative.patch", patch)?;
-    Ok(delta)
+    let capture = GitRepo::refactor_capture(cwd, &dir.join("accepted.patch"))?;
+    save_cumulative_patch(store, &dir, patch)?;
+    Ok(capture)
 }
 
 pub(super) fn freeze_failure(store: &ArtifactStore, meta: &TaskMetadata) -> Result<()> {
     let cwd = single_retained_worktree(meta).context("missing Refactor worktree")?;
-    capture(
-        store,
-        meta,
-        &cwd,
-        &GitRepo::diff_binary_without_index_mutation(&cwd)?,
-    )?;
-    Ok(())
+    let patch = GitRepo::diff_binary_without_index_mutation(&cwd)?;
+    let dir = baseline_dir(store, meta)?;
+    GitRepo::refactor_delta(&cwd, &dir.join("accepted.patch"))?;
+    save_cumulative_patch(store, &dir, &patch)
 }
 
 pub(super) fn restore(

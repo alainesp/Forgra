@@ -748,6 +748,16 @@ fn fallback_implementation_loc_stats(
     let mut found = false;
     let active = run.metadata.active_implementation();
     for step in &run.metadata.steps {
+        let refactor_step = step.id == "refactor"
+            || run
+                .metadata
+                .graph
+                .as_ref()
+                .and_then(|graph| graph.step(crate::artifacts::configuration_id(&step.id)))
+                .is_some_and(|step| step.harness_role == Some(HarnessRole::Refactor));
+        if refactor_step {
+            continue;
+        }
         if active != "implement"
             && step.id != active
             && (step.id == "implement" || step.retry_state.rework.is_some())

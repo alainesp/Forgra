@@ -25,7 +25,7 @@ Start with [building Forgra and running Ask](cli.md#first-run). For a guided set
 - Workflow graphs come from Rust source; configuration selects harness/runtime policy without replacing the graph.
 - All workflow tasks require a git repository and run away from the target checkout.
 - Harness output becomes validated artifacts and, for mutating work, an inspectable root `final.patch`.
-- Task records use the execution-v1 layout: required root metadata plus flat execution-ordered directories such as `01-plan/` and `02-implement/`. Execution, attachment, and history directories appear only when their first non-empty file is written; mutating executions retain cumulative `patch.patch` snapshots.
+- Task records use the execution-v1 layout: required root metadata plus flat execution-ordered directories such as `01-plan/` and `02-implement/`. Execution, attachment, and history directories appear only when their first non-empty file is written; mutating executions normally retain cumulative `patch.patch` snapshots, except Refactor execution patches which store the delta against the accepted implementation while root `final.patch` stays cumulative.
 - The task runner enqueues normal delivery; queue workers own normal target apply and branch or pull-request publication.
 - A completed Ask can continue read-only in the original target checkout. Its conversation belongs to the selected answer execution and survives worktree release.
 - Direct-target paths are explicit: TUI Git actions and target-rooted terminal sessions use the interaction safeguards described in [TUI](tui.md).

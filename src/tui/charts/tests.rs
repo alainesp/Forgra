@@ -758,6 +758,139 @@ fn implementation_artifact_stats_are_fallback_loc_source() {
 }
 
 #[test]
+fn charts_exclude_refactor_and_use_active_implementation_fallback() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = Utf8PathBuf::from_path_buf(temp.path().to_path_buf()).unwrap();
+    let mut run = recent_task(
+        &root,
+        "plan_implement_review",
+        TaskStatus::Completed,
+        OffsetDateTime::UNIX_EPOCH,
+        vec![
+            step(
+                "implement",
+                HarnessKind::Codex,
+                "gpt-5.5",
+                StepUsageMetrics::default(),
+                0,
+            ),
+            step(
+                "rework-1",
+                HarnessKind::Codex,
+                "gpt-5.5",
+                StepUsageMetrics::default(),
+                0,
+            ),
+            step(
+                "refactor",
+                HarnessKind::Codex,
+                "gpt-5.5",
+                StepUsageMetrics::default(),
+                0,
+            ),
+        ],
+    );
+    let write_artifact =
+        |run: &mut RecentTask, step_index: usize, artifact: &str, added, modified, deleted| {
+            run.metadata.steps[step_index].artifact = Some(artifact.to_owned());
+            let path = run.task_dir.join(artifact);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            write_json(
+                path,
+                &ImplementationResult {
+                    summary: "changed".to_owned(),
+                    validation_summary: "checked".to_owned(),
+                    changed_files: vec!["src/lib.rs".to_owned()],
+                    file_line_stats: Some(vec![
+                        crate::workflows::types::ImplementationFileLineStats {
+                            path: "src/lib.rs".to_owned(),
+                            deleted,
+                            added,
+                            modified,
+                        },
+                    ]),
+                    patch_artifact: None,
+                },
+            )
+            .unwrap();
+        };
+    write_artifact(&mut run, 0, "artifacts/implement.json", 100, 5, 10);
+    run.metadata.steps[1].retry_state.rework = Some(crate::artifacts::ReworkOrigin {
+        trigger: crate::artifacts::ReworkTrigger::Review,
+        execution: 1,
+    });
+    write_artifact(&mut run, 1, "artifacts/rework-1.json", 40, 2, 4);
+    write_artifact(&mut run, 2, "artifacts/refactor.json", 7, 1, 3);
+
+    assert_eq!(
+        fallback_implementation_loc_stats(&run, &CancellationToken::new()),
+        Some(ChartLocStats {
+            added: 40,
+            modified: 2,
+            deleted: 4,
+        }),
+        "active numbered Rework supplies fallback LOC; Refactor is excluded"
+    );
+    write_chart_patch(&run, &added_lines_patch(3));
+    assert_eq!(
+        task_loc_stats(&run, &CancellationToken::new()),
+        Some(ChartLocStats {
+            added: 3,
+            modified: 0,
+            deleted: 0,
+        }),
+        "usable root final.patch takes precedence"
+    );
+    fs::remove_file(run.task_dir.join("final.patch")).unwrap();
+    assert_eq!(
+        task_loc_stats(&run, &CancellationToken::new()),
+        Some(ChartLocStats {
+            added: 40,
+            modified: 2,
+            deleted: 4,
+        })
+    );
+    assert_eq!(
+        fallback_implementation_loc_stats(&run, &CancellationToken::new().child_token()),
+        Some(ChartLocStats {
+            added: 40,
+            modified: 2,
+            deleted: 4,
+        })
+    );
+    let cancelled = CancellationToken::new();
+    cancelled.cancel();
+    assert_eq!(fallback_implementation_loc_stats(&run, &cancelled), None);
+
+    let mut refactor_only = recent_task(
+        &root,
+        "plan_implement_review",
+        TaskStatus::Completed,
+        OffsetDateTime::UNIX_EPOCH,
+        vec![step(
+            "refactor",
+            HarnessKind::Codex,
+            "gpt-5.5",
+            StepUsageMetrics::default(),
+            0,
+        )],
+    );
+    write_artifact(
+        &mut refactor_only,
+        0,
+        "artifacts/refactor-only.json",
+        9,
+        0,
+        0,
+    );
+    assert_eq!(
+        fallback_implementation_loc_stats(&refactor_only, &CancellationToken::new()),
+        None,
+        "Refactor alone supplies no fallback LOC"
+    );
+}
+
+#[test]
 fn aggregation_reports_cost_per_1k_changed_loc() {
     let temp = tempfile::tempdir().unwrap();
     let root = Utf8PathBuf::from_path_buf(temp.path().to_path_buf()).unwrap();

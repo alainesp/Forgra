@@ -405,12 +405,26 @@ pub(in crate::tui) enum CompletionResult {
     Plan(PlanDocument),
     Difficulty(String, crate::tui::model_execution::Forecast),
     Markdown(String),
-    Implementation(ImplementationResult),
+    Implementation(ImplementationResult, ImplementationPresentation),
     Tests(TestsDialogResult),
     Review(ReviewResultV3, crate::workflows::types::ReviewMinimum),
     Git(crate::workflows::types::CommitMessage),
     Json(String),
     Unavailable(String),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(in crate::tui) enum ImplementationBaseline {
+    Implement,
+    Rework(u32),
+    Unknown,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(in crate::tui) enum ImplementationPresentation {
+    #[default]
+    Cumulative,
+    Refactor(ImplementationBaseline),
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -797,7 +811,7 @@ pub(in crate::tui) enum CheckpointBody {
     },
     ConflictScope(String, DisplayedConflictReview),
     Text(String),
-    Implementation(ImplementationResult),
+    Implementation(ImplementationResult, ImplementationPresentation),
     Tests(TestsDialogResult),
     CommitMessage(crate::workflows::types::CommitMessage),
     Review(crate::task_runner::ReviewCheckpoint),

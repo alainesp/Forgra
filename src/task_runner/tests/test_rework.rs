@@ -2061,6 +2061,13 @@ async fn numbered_rework_checkpoint_rejection_preserves_previous_rounds() -> Res
     let fake = Arc::new(FakeHarnessAdapter::with_actions([
         ("plan".into(), vec![FakeAction::text("Edit file".into())]),
         (
+            "plan_difficulty".into(),
+            vec![FakeAction::json(difficulty_response(
+                "low",
+                "Edit a file. Verify it.",
+            ))],
+        ),
+        (
             "implement".into(),
             vec![
                 implementation_edit("README.md", "legacy attempt"),

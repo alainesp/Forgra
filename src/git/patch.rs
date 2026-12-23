@@ -8,6 +8,8 @@ use anyhow::{Context, Result, anyhow, bail, ensure};
 use camino::{Utf8Path, Utf8PathBuf};
 
 use crate::artifacts::utf8_path_buf;
+use crate::line_diff::line_diff_stats;
+use crate::workflows::types::ImplementationFileLineStats;
 
 use super::commands::{
     GitCommandOutput, checked_git_output_with_index, git_command, git_output, git_with_input_file,
@@ -16,7 +18,8 @@ use super::commands::{
 };
 use super::repo::GitRepo;
 use super::status::{
-    parse_git_name_status_z_paths, parse_nul_terminated_paths, run_git_nul_path_list,
+    parse_git_name_status_z, parse_git_name_status_z_paths, parse_nul_terminated_paths,
+    run_git_nul_path_list,
 };
 
 pub(crate) const UNTRACKED_PATH_CAPTURE_BUDGET_BYTES: usize = 24 * 1024;
@@ -52,22 +55,67 @@ pub(crate) enum ReplayPatch<'a> {
     File(&'a Utf8Path),
 }
 
+struct PreparedRefactorIndex {
+    _temp: tempfile::TempDir,
+    index: Utf8PathBuf,
+    accepted_tree: String,
+}
+
 impl GitRepo {
-    pub(crate) fn refactor_delta(worktree: &Utf8Path, baseline: &Utf8Path) -> Result<String> {
+    fn prepare_refactor_index(
+        worktree: &Utf8Path,
+        baseline: &Utf8Path,
+    ) -> Result<PreparedRefactorIndex> {
         let temp = tempfile::tempdir()?;
         let index = utf8_path_buf(temp.path().join("index"), "baseline index")?;
         run_git_at_with_index(worktree, ["read-tree", "HEAD"], &index)?;
         run_git_at_with_index(worktree, ["apply", "--cached", baseline.as_str()], &index)?;
-        let tree = run_git_at_with_index(worktree, ["write-tree"], &index)?;
+        let accepted_tree = run_git_at_with_index(worktree, ["write-tree"], &index)?
+            .trim()
+            .to_owned();
         mark_untracked_intent_to_add_with_index(worktree, &index)?;
         // Files newly created by Implement may already be tracked in the real index.
         run_git_at_with_index(worktree, ["add", "-A", "--", "."], &index)?;
+        Ok(PreparedRefactorIndex {
+            _temp: temp,
+            index,
+            accepted_tree,
+        })
+    }
+
+    fn refactor_patch_from_index(
+        worktree: &Utf8Path,
+        prepared: &PreparedRefactorIndex,
+    ) -> Result<String> {
         run_git_at_with_index(
             worktree,
-            ["diff", "--cached", "--binary", tree.trim(), "--"],
-            &index,
+            [
+                "diff",
+                "--cached",
+                "--binary",
+                "--find-renames",
+                prepared.accepted_tree.as_str(),
+                "--",
+            ],
+            &prepared.index,
         )
     }
+
+    pub(crate) fn refactor_delta(worktree: &Utf8Path, baseline: &Utf8Path) -> Result<String> {
+        let prepared = Self::prepare_refactor_index(worktree, baseline)?;
+        Self::refactor_patch_from_index(worktree, &prepared)
+    }
+
+    pub(crate) fn refactor_capture(
+        worktree: &Utf8Path,
+        baseline: &Utf8Path,
+    ) -> Result<(String, Option<Vec<ImplementationFileLineStats>>)> {
+        let prepared = Self::prepare_refactor_index(worktree, baseline)?;
+        let patch = Self::refactor_patch_from_index(worktree, &prepared)?;
+        let file_line_stats = collect_refactor_file_line_stats(worktree, &prepared, &patch).ok();
+        Ok((patch, file_line_stats))
+    }
+
     pub(crate) fn reverse_refactor(worktree: &Utf8Path, delta: &Utf8Path) -> Result<()> {
         run_git_status_at(worktree, ["apply", "--reverse", delta.as_str()])?;
         Ok(())
@@ -660,6 +708,122 @@ fn enforce_untracked_path_capture_budget(untracked: &[String]) -> Result<()> {
     .into())
 }
 
+fn read_refactor_accepted_blob(
+    worktree: &Utf8Path,
+    accepted_tree: &str,
+    path: &str,
+) -> Result<Vec<u8>> {
+    let spec = format!("{accepted_tree}:{path}");
+    run_git_bytes_at(worktree, ["cat-file", "blob", spec.as_str()])
+}
+
+fn read_refactor_index_blob(worktree: &Utf8Path, index: &Utf8Path, path: &str) -> Result<Vec<u8>> {
+    let spec = format!(":0:{path}");
+    Ok(checked_git_output_with_index(worktree, ["cat-file", "blob", spec.as_str()], index)?.stdout)
+}
+
+pub(crate) fn bytes_to_text_lines(bytes: Vec<u8>) -> Option<Vec<String>> {
+    if bytes.contains(&0) {
+        return None;
+    }
+    String::from_utf8(bytes)
+        .ok()
+        .map(|text| text.lines().map(str::to_owned).collect())
+}
+
+pub(crate) fn implementation_file_line_stats_from_lines(
+    path: &str,
+    old_lines: &[String],
+    new_lines: &[String],
+) -> ImplementationFileLineStats {
+    let stats = line_diff_stats(old_lines, new_lines);
+    ImplementationFileLineStats {
+        path: path.to_owned(),
+        deleted: stats.deleted,
+        added: stats.added,
+        modified: stats.modified,
+    }
+}
+
+fn zero_line_stats(path: &str) -> ImplementationFileLineStats {
+    ImplementationFileLineStats {
+        path: path.to_owned(),
+        deleted: 0,
+        added: 0,
+        modified: 0,
+    }
+}
+
+fn refactor_line_stats(
+    worktree: &Utf8Path,
+    prepared: &PreparedRefactorIndex,
+    old_path: Option<&str>,
+    new_path: Option<&str>,
+) -> Option<ImplementationFileLineStats> {
+    // Only an absent side in the change record means empty content.
+    let old = match old_path {
+        Some(path) => read_refactor_accepted_blob(worktree, &prepared.accepted_tree, path).ok()?,
+        None => Vec::new(),
+    };
+    let new = match new_path {
+        Some(path) => read_refactor_index_blob(worktree, &prepared.index, path).ok()?,
+        None => Vec::new(),
+    };
+    let path = new_path.or(old_path)?;
+    if old == new {
+        return Some(zero_line_stats(path));
+    }
+    Some(implementation_file_line_stats_from_lines(
+        path,
+        &bytes_to_text_lines(old)?,
+        &bytes_to_text_lines(new)?,
+    ))
+}
+
+fn collect_refactor_file_line_stats(
+    worktree: &Utf8Path,
+    prepared: &PreparedRefactorIndex,
+    patch: &str,
+) -> Result<Vec<ImplementationFileLineStats>> {
+    let output = checked_git_output_with_index(
+        worktree,
+        [
+            "diff",
+            "--cached",
+            "--name-status",
+            "-z",
+            "--find-renames",
+            prepared.accepted_tree.as_str(),
+            "--",
+        ],
+        &prepared.index,
+    )?;
+    let entries = parse_git_name_status_z(&output.stdout);
+    let mut stats_by_path = BTreeMap::new();
+    for entry in entries {
+        let (old, new) = match (entry.status.as_bytes().first(), entry.paths.as_slice()) {
+            (Some(b'A'), [path]) => (None, Some(path.as_str())),
+            (Some(b'D'), [path]) => (Some(path.as_str()), None),
+            (Some(b'M' | b'T'), [path]) => (Some(path.as_str()), Some(path.as_str())),
+            (Some(b'R'), [from, to]) => (Some(from.as_str()), Some(to.as_str())),
+            _ => continue,
+        };
+        if let Some(stats) = refactor_line_stats(worktree, prepared, old, new) {
+            if let (Some(from), Some(to)) = (old, new)
+                && from != to
+            {
+                stats_by_path.insert(from.to_owned(), zero_line_stats(from));
+            }
+            stats_by_path.insert(stats.path.clone(), stats);
+        }
+    }
+    let changed_files = GitRepo::patch_touched_paths_from_text(patch);
+    Ok(changed_files
+        .into_iter()
+        .filter_map(|path| stats_by_path.remove(&path))
+        .collect())
+}
+
 pub(super) fn mark_untracked_intent_to_add(worktree: &Utf8Path) -> Result<()> {
     let untracked = untracked_paths(worktree)?;
     enforce_untracked_path_capture_budget(&untracked)?;
@@ -971,6 +1135,20 @@ mod tests {
         .unwrap()
     }
 
+    fn stats_tuples(stats: &[ImplementationFileLineStats]) -> Vec<(&str, u32, u32, u32)> {
+        stats
+            .iter()
+            .map(|stats| {
+                (
+                    stats.path.as_str(),
+                    stats.deleted,
+                    stats.added,
+                    stats.modified,
+                )
+            })
+            .collect()
+    }
+
     #[test]
     fn refactor_patch_roundtrip() -> Result<()> {
         let (_temp, repo) = temp_git_repo();
@@ -980,9 +1158,24 @@ mod tests {
             .unwrap()
             .join(format!("{}.patch", uuid::Uuid::new_v4()));
         fs::write(root.join("README.md"), "accepted\n")?;
-        let accepted = GitRepo::diff_binary(root)?;
+        let accepted = GitRepo::diff_binary_without_index_mutation(root)?;
         fs::write(&baseline, &accepted)?;
         assert!(GitRepo::refactor_delta(root, &baseline)?.is_empty());
+        let (delta, stats) = GitRepo::refactor_capture(root, &baseline)?;
+        assert!(delta.is_empty());
+        assert_eq!(stats, Some(Vec::new()));
+        fs::write(root.join("README.md"), "accepted\nadded\n")?;
+        let (delta, stats) = GitRepo::refactor_capture(root, &baseline)?;
+        assert!(delta.contains("+added"));
+        assert_eq!(
+            stats.expect("stats").as_slice(),
+            &[ImplementationFileLineStats {
+                path: "README.md".to_owned(),
+                deleted: 0,
+                added: 1,
+                modified: 0,
+            }]
+        );
         fs::write(root.join("README.md"), "improved\n")?;
         let delta = GitRepo::refactor_delta(root, &baseline)?;
         assert!(delta.contains("-accepted") && delta.contains("+improved"));
@@ -991,6 +1184,163 @@ mod tests {
         fs::write(&baseline, erased)?;
         GitRepo::reverse_refactor(root, &baseline)?;
         assert_eq!(GitRepo::diff_binary(root)?, accepted);
+        fs::remove_file(baseline)?;
+        Ok(())
+    }
+
+    #[test]
+    fn refactor_stats_compare_accepted_tree_and_index_for_all_change_kinds() -> Result<()> {
+        let (_temp, repo) = temp_git_repo();
+        let root = &repo.root;
+        let baseline = root
+            .parent()
+            .unwrap()
+            .join(format!("{}.patch", uuid::Uuid::new_v4()));
+        fs::write(root.join("modify.txt"), "keep\nold-a\nold-b\n")?;
+        fs::create_dir_all(root.join("dir"))?;
+        fs::write(root.join("dir/caf\u{e9} name.txt"), "one\ntwo\n")?;
+        fs::write(root.join("delete.txt"), "gone\nline\n")?;
+        fs::write(
+            root.join("old name.txt"),
+            (0..10).map(|i| format!("line {i}\n")).collect::<String>(),
+        )?;
+        fs::write(root.join("pure-old.txt"), "same\ncontent\n")?;
+        fs::write(root.join("empty.txt"), "")?;
+        let accepted = GitRepo::diff_binary_without_index_mutation(root)?;
+        fs::write(&baseline, &accepted)?;
+
+        fs::write(root.join("modify.txt"), "keep\nold-a updated\n")?;
+        fs::write(root.join("dir/caf\u{e9} name.txt"), "one\ntwo\nthree\n")?;
+        fs::remove_file(root.join("delete.txt"))?;
+        fs::write(root.join("added.txt"), "new one\nnew two\n")?;
+        fs::write(root.join("empty-new.txt"), "")?;
+        fs::write(root.join("empty.txt"), "filled\n")?;
+        let mut renamed = (0..10).map(|i| format!("line {i}\n")).collect::<String>();
+        renamed = renamed.replace("line 4", "changed line 4");
+        fs::remove_file(root.join("old name.txt"))?;
+        fs::write(root.join("new name.txt"), renamed)?;
+        fs::rename(root.join("pure-old.txt"), root.join("pure-new.txt"))?;
+
+        let (patch, stats) = GitRepo::refactor_capture(root, &baseline)?;
+        assert!(patch.contains("rename from old name.txt"), "{patch}");
+        assert!(patch.contains("rename to new name.txt"), "{patch}");
+        assert!(patch.contains("rename from pure-old.txt"), "{patch}");
+        let stats = stats.expect("stats");
+        let paths = stats.iter().map(|s| s.path.as_str()).collect::<Vec<_>>();
+        let mut sorted = paths.clone();
+        sorted.sort();
+        sorted.dedup();
+        assert_eq!(paths, sorted, "stats follow sorted changed paths");
+        let by_path = |path: &str| {
+            stats
+                .iter()
+                .find(|stats| stats.path == path)
+                .unwrap_or_else(|| panic!("missing stats for {path}: {stats:?}"))
+        };
+        let modify = by_path("modify.txt");
+        assert_eq!((modify.deleted, modify.added, modify.modified), (1, 0, 1));
+        let unicode = by_path("dir/caf\u{e9} name.txt");
+        assert_eq!(
+            (unicode.deleted, unicode.added, unicode.modified),
+            (0, 1, 0)
+        );
+        let deleted = by_path("delete.txt");
+        assert_eq!(
+            (deleted.deleted, deleted.added, deleted.modified),
+            (2, 0, 0)
+        );
+        let added = by_path("added.txt");
+        assert_eq!((added.deleted, added.added, added.modified), (0, 2, 0));
+        let empty = by_path("empty-new.txt");
+        assert_eq!((empty.deleted, empty.added, empty.modified), (0, 0, 0));
+        let filled = by_path("empty.txt");
+        assert_eq!((filled.deleted, filled.added, filled.modified), (0, 1, 0));
+        let old = by_path("old name.txt");
+        assert_eq!((old.deleted, old.added, old.modified), (0, 0, 0));
+        let new = by_path("new name.txt");
+        assert_eq!((new.deleted, new.added, new.modified), (0, 0, 1));
+        let pure_old = by_path("pure-old.txt");
+        assert_eq!(
+            (pure_old.deleted, pure_old.added, pure_old.modified),
+            (0, 0, 0)
+        );
+        let pure_new = by_path("pure-new.txt");
+        assert_eq!(
+            (pure_new.deleted, pure_new.added, pure_new.modified),
+            (0, 0, 0)
+        );
+        fs::remove_file(baseline)?;
+        Ok(())
+    }
+
+    #[test]
+    fn refactor_stats_omit_uncountable_entries_without_fabricated_zeros() -> Result<()> {
+        let (_temp, repo) = temp_git_repo();
+        let root = &repo.root;
+        let baseline = root
+            .parent()
+            .unwrap()
+            .join(format!("{}.patch", uuid::Uuid::new_v4()));
+        fs::write(root.join("text.txt"), "accepted\n")?;
+        fs::write(root.join("binary.dat"), [0_u8, 1, 2])?;
+        fs::write(root.join("invalid.txt"), [0xff_u8, 0xfe])?;
+        let accepted = GitRepo::diff_binary_without_index_mutation(root)?;
+        fs::write(&baseline, &accepted)?;
+
+        fs::write(root.join("text.txt"), "accepted\nrefactored\n")?;
+        fs::write(root.join("binary.dat"), [0_u8, 1, 2, 3])?;
+        fs::write(root.join("invalid.txt"), [0xff_u8, 0xfe, 0xfd])?;
+        let prepared = GitRepo::prepare_refactor_index(root, &baseline)?;
+        for (old, new) in [("missing", "text.txt"), ("text.txt", "missing")] {
+            assert!(refactor_line_stats(root, &prepared, Some(old), Some(new)).is_none());
+        }
+        let (patch, stats) = GitRepo::refactor_capture(root, &baseline)?;
+        assert!(patch.contains("binary.dat"));
+        assert!(patch.contains("invalid.txt"));
+        let stats = stats.expect("partial stats remain available");
+        assert_eq!(
+            stats_tuples(&stats),
+            vec![("text.txt", 0, 1, 0)],
+            "binary and invalid UTF-8 entries are omitted"
+        );
+
+        fs::write(root.join("text.txt"), "accepted\n")?;
+        let (patch, stats) = GitRepo::refactor_capture(root, &baseline)?;
+        assert!(patch.contains("binary.dat") && patch.contains("invalid.txt"));
+        assert_eq!(stats, Some(Vec::new()), "no fabricated zero counts");
+        fs::remove_file(baseline)?;
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn refactor_stats_record_zero_for_mode_only_changes() -> Result<()> {
+        use std::os::unix::fs::PermissionsExt;
+
+        let (_temp, repo) = temp_git_repo();
+        let root = &repo.root;
+        let baseline = root
+            .parent()
+            .unwrap()
+            .join(format!("{}.patch", uuid::Uuid::new_v4()));
+        fs::write(root.join("script.sh"), "echo hi\n")?;
+        let accepted = GitRepo::diff_binary_without_index_mutation(root)?;
+        fs::write(&baseline, &accepted)?;
+        fs::set_permissions(root.join("script.sh"), fs::Permissions::from_mode(0o755))?;
+        let (patch, stats) = GitRepo::refactor_capture(root, &baseline)?;
+        assert!(
+            patch.contains("100644") && patch.contains("100755"),
+            "{patch}"
+        );
+        assert_eq!(
+            stats.expect("mode-only stats").as_slice(),
+            &[ImplementationFileLineStats {
+                path: "script.sh".to_owned(),
+                deleted: 0,
+                added: 0,
+                modified: 0,
+            }]
+        );
         fs::remove_file(baseline)?;
         Ok(())
     }

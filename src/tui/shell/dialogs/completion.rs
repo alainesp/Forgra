@@ -24,11 +24,51 @@ pub(super) fn result_title(step_id: &str) -> String {
         "plan" => "Plan",
         "replan" => "Replan",
         "implement" => "Implement",
+        "refactor" => "Refactor",
         "review" => "Review",
         "git" => GIT_COMMIT_MESSAGE_TITLE,
         _ => step_display_name(step_id),
     }
     .to_owned()
+}
+
+pub(super) fn implementation_presentation_for_execution(
+    metadata: &crate::artifacts::TaskMetadata,
+    step_id: &str,
+    execution: Option<&StepExecutionRecord>,
+) -> ImplementationPresentation {
+    let configured_step = metadata
+        .graph
+        .as_ref()
+        .and_then(|graph| graph.step(crate::artifacts::configuration_id(step_id)));
+    let refactor = step_id == "refactor"
+        || configured_step.is_some_and(|step| step.harness_role == Some(HarnessRole::Refactor))
+        || execution.is_some_and(|execution| {
+            execution.step_id == "refactor" || execution.role == Some(HarnessRole::Refactor)
+        });
+    if !refactor {
+        return ImplementationPresentation::Cumulative;
+    }
+    let Some(execution) = execution else {
+        return ImplementationPresentation::Refactor(ImplementationBaseline::Unknown);
+    };
+    let baseline = metadata
+        .step_executions
+        .iter()
+        .filter(|candidate| {
+            candidate.sequence < execution.sequence
+                && (candidate.step_id == "implement"
+                    || crate::artifacts::rework_number(&candidate.step_id).is_some())
+        })
+        .max_by_key(|candidate| candidate.sequence)
+        .map_or(
+            ImplementationBaseline::Unknown,
+            |candidate| match crate::artifacts::rework_number(&candidate.step_id) {
+                Some(number) => ImplementationBaseline::Rework(number),
+                None => ImplementationBaseline::Implement,
+            },
+        );
+    ImplementationPresentation::Refactor(baseline)
 }
 
 pub(super) fn is_tests_result(
@@ -260,6 +300,7 @@ impl CompletionResult {
             step,
             id,
             crate::task_options::review_minimum(&run.metadata),
+            implementation_presentation_for_execution(&run.metadata, id, Some(execution)),
         )
         .with_context(|| format!("Invalid result artifact '{relative}'"))
     }
@@ -269,6 +310,7 @@ impl CompletionResult {
         step: Option<&Step>,
         id: &str,
         minimum: crate::workflows::types::ReviewMinimum,
+        presentation: ImplementationPresentation,
     ) -> Result<Self> {
         let value = serde_json::from_str(text)?;
         if is_tests_result(step, id, None) {
@@ -279,7 +321,7 @@ impl CompletionResult {
         let title = match step {
             Some(step) => step.output_type_title(),
             None => match id {
-                "implement" => Some("ImplementationResult"),
+                "implement" | "refactor" => Some("ImplementationResult"),
                 "tests" => Some("RunTestsResult"),
                 "review" => Some("ReviewResultV3"),
                 "git" => Some("CommitMessage"),
@@ -292,7 +334,7 @@ impl CompletionResult {
                 if result.summary.trim().is_empty() || result.validation_summary.trim().is_empty() {
                     bail!("Implementation and validation summaries must be non-empty.");
                 }
-                Self::Implementation(result)
+                Self::Implementation(result, presentation)
             }
             Some("RunTestsResult") => Self::Tests(TestsDialogResult::Available(parse_tests_value(
                 value, step,
@@ -327,8 +369,14 @@ impl CompletionResult {
             Self::Markdown(markdown) => {
                 return completion_markdown_body(markdown, width, palette, icon_mode);
             }
-            Self::Implementation(result) => {
-                return implementation_checkpoint_body(result, width, palette, icon_mode);
+            Self::Implementation(result, presentation) => {
+                return implementation_checkpoint_body(
+                    result,
+                    *presentation,
+                    width,
+                    palette,
+                    icon_mode,
+                );
             }
             Self::Tests(result) => result.text(palette),
             Self::Review(review, _) => {

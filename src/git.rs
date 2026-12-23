@@ -29,6 +29,7 @@ pub(crate) use status::{
 };
 pub(crate) use task_cwd::{
     ensure_task_process_cwd, existing_task_process_cwd, mirrored_task_process_cwd,
+    task_target_relative_path,
 };
 pub(crate) use worktrees::worktree_inventory;
 pub use worktrees::{

@@ -2790,7 +2790,7 @@ fn markdown_reopened_transcript_links_and_heading_scroll() {
     assert!(render_to_text(&mut app, 100, 20).contains("Details"));
 }
 
-fn click_report_link(app: &mut TuiApp, label: &str) -> Option<String> {
+fn prepare_report_links(app: &mut TuiApp) {
     let (tx, mut rx) = mpsc::unbounded_channel();
     app.runtime_tx = Some(tx);
     {
@@ -2801,6 +2801,11 @@ fn click_report_link(app: &mut TuiApp, label: &str) -> Option<String> {
     while let Some(message) = rx.blocking_recv() {
         app.handle_tui_message(message);
     }
+    render_to_buffer(app, 92, 32);
+}
+
+fn click_report_link(app: &mut TuiApp, label: &str) -> Option<String> {
+    prepare_report_links(app);
     let (tx, mut rx) = mpsc::unbounded_channel();
     app.runtime_tx = Some(tx);
     let (x, y) = {
@@ -2809,11 +2814,132 @@ fn click_report_link(app: &mut TuiApp, label: &str) -> Option<String> {
         text_position(&buffer, label)
             .unwrap_or_else(|| panic!("{label}: {}", buffer_to_text(&buffer)))
     };
-    assert!(app.activate_document_link_with(x, y, |url| anyhow::bail!("fake browser {url}")));
+    let (calls, recorded) = std::sync::mpsc::channel();
+    let input = std::thread::current().id();
+    assert!(app.activate_document_link_with(x, y, move |request| {
+        assert_ne!(input, std::thread::current().id());
+        calls.send(request.clone()).unwrap();
+        Ok(())
+    }));
     app.runtime_tx = None;
-    match rx.blocking_recv() {
-        Some(TuiMessage::LinkError(message)) => Some(message),
-        _ => None,
+    while let Some(message) = rx.blocking_recv() {
+        app.handle_tui_message(message);
+    }
+    let calls = recorded.into_iter().collect::<Vec<_>>();
+    assert!(calls.len() <= 1);
+    calls.into_iter().next().map(|r| match r {
+        super::super::markdown::navigation::Request::Html(url) => url,
+        other => format!("{other:?}"),
+    })
+}
+
+#[test]
+fn markdown_workspace_generated_outputs_live_and_indexed() {
+    let (_temp, root) = temp_root();
+    let cwd = root.join("nested/chat");
+    fs::create_dir_all(&cwd).unwrap();
+    for (folder, name) in [
+        ("replan-comparison", "original-six"),
+        ("Other results", "Résumé #2"),
+    ] {
+        let dir = root.join(".forgra").join(folder);
+        let report = dir.join(format!("{name}.md"));
+        let zip = dir.join(format!(
+            "{name}.{}",
+            if name == "original-six" { "zip" } else { "ZiP" }
+        ));
+        let mut table = String::from("| Plan | Contents |\n|---|---|\n");
+        for i in 1..=6 {
+            let child = dir.join(format!("item-{i}"));
+            fs::create_dir_all(&child).unwrap();
+            fs::write(child.join("replan.md"), format!("Document {i}")).unwrap();
+            table.push_str(&format!("| {i} | [entry{i}](item-{i}/replan.md) |\n"));
+        }
+        fs::write(&report, &table).unwrap();
+        fs::write(&zip, b"PK\0\0").unwrap();
+        let absolute = |p: &Utf8Path| p.as_str().replace('\\', "/").replace('#', "%23");
+        let source = format!(
+            "[Comparison](<{}>)\n\n[Download](<{}>)",
+            absolute(&report),
+            absolute(&zip)
+        );
+        let mut messages = crate::codex_semantic::AssistantMessages::default();
+        let events = source
+            .split_inclusive('/')
+            .flat_map(|delta| {
+                messages.observe(
+                    "item/agentMessage/delta",
+                    &serde_json::json!({"itemId":"answer","delta":delta}),
+                )
+            })
+            .collect::<Vec<_>>();
+        let bytes = events.iter().map(encoded_transcript).collect::<String>();
+        let path = root.join("transcript.md");
+        fs::write(&path, &bytes).unwrap();
+        let mut app = test_app(root.clone());
+        clear_startup_tab(&mut app);
+        app.set_side_panel_visible(false);
+        let mut chat = codex_session_stub("Chat");
+        chat.cwd = cwd.clone();
+        for event in events {
+            super::super::codex_session::append_codex_session_semantic_event(&mut chat, event);
+        }
+        push_chat_fold_session(&mut app, chat);
+        for reopened in [false, true] {
+            if reopened {
+                app.interactive_sessions.push(InteractiveSessionRecord::new(
+                    InteractiveHarness::Codex,
+                    "Chat".into(),
+                    cwd.clone(),
+                    Some(path.clone()),
+                    vec![],
+                    vec![],
+                    1,
+                ));
+                app.open_file_tab(path.clone());
+            }
+            let origin = app.active_tab_id();
+            prepare_report_links(&mut app);
+            let saved = serde_json::to_value(capture_tui_state(&app).tabs).unwrap();
+            let records = serde_json::to_value(&app.interactive_sessions).unwrap();
+            for label in ["Comparison", report.file_name().unwrap()] {
+                assert!(click_report_link(&mut app, label).is_none());
+                assert!(
+                    matches!(active_tab_kind(&app),Some(MainTabKind::File(f)) if f.path==report&&f.view_mode==FileViewMode::Preview),
+                    "{:?}",
+                    app.error_message
+                );
+                let parent = app.active_tab_id();
+                for i in 1..=6 {
+                    click_report_link(&mut app, &format!("entry{i}"));
+                    assert!(
+                        matches!(active_tab_kind(&app),Some(MainTabKind::File(f)) if f.content.lines().unwrap()==[format!("Document {i}")]),
+                        "{:?}",
+                        app.error_message
+                    );
+                    app.close_active_tab();
+                    assert_eq!(app.active_tab_id(), parent);
+                }
+                app.close_active_tab();
+                assert_eq!(app.active_tab_id(), origin);
+            }
+            for label in ["Download", zip.file_name().unwrap()] {
+                assert_eq!(
+                    click_report_link(&mut app, label),
+                    Some(format!("Registered({zip:?})"))
+                );
+                assert_eq!(app.active_tab_id(), origin);
+            }
+            assert_eq!(fs::read_to_string(&path).unwrap(), bytes);
+            assert_eq!(
+                serde_json::to_value(&app.interactive_sessions).unwrap(),
+                records
+            );
+            assert_eq!(
+                serde_json::to_value(capture_tui_state(&app).tabs).unwrap(),
+                saved
+            );
+        }
     }
 }
 
@@ -2927,7 +3053,7 @@ fn markdown_workspace_report_task_permissions() {
     );
     let store = ArtifactStore::open(&root, id).unwrap();
     let mut meta = store.read_metadata().unwrap();
-    for name in ["implement", "review", "tests"] {
+    for name in ["implement", "review", "tests", "replan"] {
         let mut step = meta.steps[0].clone();
         step.id = name.into();
         meta.steps.push(step);
@@ -2945,12 +3071,15 @@ fn markdown_workspace_report_task_permissions() {
         "02-implement/transcript.md",
         "03-review/output.json",
         "04-tests/output.json",
+        "05-replan/replan.md",
+        "05-replan/transcript.md",
     ];
     let denied = [
         "02-implement/plan.md",
         "01-plan/output.json",
         "99-plan/plan.md",
         "03-review/secret.md",
+        "05-replan/prompt.md",
     ];
     for (idx, name) in allowed.iter().chain(&denied).enumerate() {
         let path = dir.join(name);
@@ -2963,7 +3092,7 @@ fn markdown_workspace_report_task_permissions() {
             };
             fs::write(path, content).unwrap();
         }
-        source.push_str(&format!("[item{idx}](../tasks/{id}/{name})\n\n"));
+        source.push_str(&format!("[item{idx}](../tasks/{id}/{name})  \n"));
     }
     let (_foreign, other) = temp_root();
     let outside = other.join(".forgra/reports/other.md");
@@ -2991,12 +3120,29 @@ fn markdown_workspace_report_task_permissions() {
         assert_eq!(app.active_tab_id(), origin);
     }
     for label in [
-        "item6", "item7", "item8", "item9", "escape", "foreign", "internal",
+        "item8", "item9", "item10", "item11", "item12", "escape", "foreign", "internal",
     ] {
         click_report_link(&mut app, label);
         assert_eq!(app.active_tab_id(), origin, "{label}");
         assert!(app.error_message.take().is_some());
     }
+    fs::write(
+        dir.join("05-replan/replan.md"),
+        vec![0; FILE_SIZE_LIMIT as usize + 1],
+    )
+    .unwrap();
+    assert!(click_report_link(&mut app, "item6").is_none());
+    assert_eq!(app.active_tab_id(), origin);
+    assert!(app.error_message.take().is_some());
+    let ordinary = root.join(".forgra/replan-comparison/summary.md");
+    fs::create_dir_all(ordinary.parent().unwrap()).unwrap();
+    fs::write(&ordinary, format!("[denied](../tasks/{id}/task.json)")).unwrap();
+    app.open_file_tab(ordinary);
+    let other = app.active_tab_id();
+    assert!(click_report_link(&mut app, "denied").is_none());
+    assert_eq!(app.active_tab_id(), other);
+    assert!(app.error_message.take().is_some());
+    app.close_active_tab();
     fs::write(store.metadata_path(), "{}").unwrap();
     click_report_link(&mut app, "item0");
     assert_eq!(app.active_tab_id(), origin);

@@ -505,7 +505,7 @@ impl TuiApp {
                 diff.replace_for_branch(fresh);
             }
             if let MainTabKind::File(file) = &mut tab.kind
-                && file.link_task.is_none()
+                && file.link_origin.is_none()
             {
                 file.begin_branch_reload();
                 if app_tx.is_none() {
@@ -549,8 +549,8 @@ impl TuiApp {
             .tabs
             .iter()
             .filter_map(|tab| match &tab.kind {
-                // Task links are snapshots. The worktree may have a new owner by now.
-                MainTabKind::File(file) if file.link_task.is_none() => {
+                // Temporary snapshots must never bypass link authorization on reload.
+                MainTabKind::File(file) if file.link_origin.is_none() => {
                     Some((tab.id, file.path.clone()))
                 }
                 _ => None,

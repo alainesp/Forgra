@@ -37,7 +37,10 @@ pub(crate) fn existing_task_process_cwd(
     Ok(cwd)
 }
 
-fn task_target_relative_path(repo_root: &Utf8Path, target: &Utf8Path) -> Result<Utf8PathBuf> {
+pub(crate) fn task_target_relative_path(
+    repo_root: &Utf8Path,
+    target: &Utf8Path,
+) -> Result<Utf8PathBuf> {
     // Stored targets may use a temporary directory alias while Git reports its
     // physical path. Keep the lexical mapping for missing subdirectories.
     if let Ok(relative) = target.strip_prefix(repo_root)

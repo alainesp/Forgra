@@ -11,6 +11,7 @@ pub(super) enum TuiMessage {
     CatalogPartial(HarnessCatalog, Vec<HarnessKind>),
     CatalogError(String),
     LinkError(String),
+    LinkStatus(String),
     Efforts(
         String,
         Box<Result<crate::harness_catalog::HarnessCatalogEntry>>,
@@ -241,6 +242,7 @@ impl TuiMessage {
         match self {
             Self::Efforts(..)
             | Self::CatalogError(_)
+            | Self::LinkStatus(_)
             | Self::LinkError(_)
             | Self::ChatTree(_)
             | Self::CatalogPartial(..)
@@ -386,6 +388,7 @@ impl TuiApp {
                     }
                 }
             }
+            TuiMessage::LinkStatus(status) => self.status_message = Some(status),
             TuiMessage::LinkError(error) => self.error_message = Some(error),
             TuiMessage::CatalogError(error) => self.model_catalog_warning = Some(error),
             TuiMessage::ChatTree(result) => self.tree_update(*result),

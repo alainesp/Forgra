@@ -95,23 +95,63 @@ fn suffix(label: &str, destination: &str) -> Option<String> {
     let (path, fragment) = path.split_once('#').unwrap_or((path, ""));
     let path = path.split('?').next()?;
     let file = path.rsplit(['/', '\\']).next()?;
-    let (file, line) = split_location(file);
-    let file = percent_decode_str(file).decode_utf8().ok()?;
-    if matches!(file.as_ref(), "" | "." | "..")
+    let decoded = percent_decode_str(file).decode_utf8().ok()?;
+    let fragment = percent_decode_str(fragment).decode_utf8().ok()?;
+    let (file, line, _) = location(&decoded, &fragment).ok()?;
+    if matches!(file, "" | "." | "..")
         || file.contains(char::is_control)
         || file.contains(['/', '\\', ':'])
     {
         return None;
     }
-    let line = source_line(fragment).or(line);
-    annotation(label, &file, line)
+    annotation(label, file, line)
 }
 
-pub(super) fn source_line(fragment: &str) -> Option<&str> {
+fn source_match(fragment: &str) -> Option<regex::Captures<'_>> {
     static SOURCE: LazyLock<Regex> = LazyLock::new(|| {
-        Regex::new(r"^[Ll]([0-9]+)(?:[C:][0-9]+)?(?:-[Ll]?[0-9]+(?:[C:][0-9]+)?)?$").unwrap()
+        Regex::new(r"^[Ll]([0-9]+)(?:[Cc:][0-9]+)?(?:-[Ll]?([0-9]+)(?:[Cc:][0-9]+)?)?$").unwrap()
     });
-    SOURCE.captures(fragment)?.get(1).map(|line| line.as_str())
+    SOURCE.captures(fragment)
+}
+
+pub(super) fn location<'a>(
+    path: &'a str,
+    fragment: &'a str,
+) -> anyhow::Result<(&'a str, Option<&'a str>, Option<usize>)> {
+    let (base, line) = split_location(path);
+    let positive = |n: &str| -> anyhow::Result<usize> {
+        let value = n.parse::<usize>()?;
+        anyhow::ensure!(value > 0, "Invalid source location");
+        Ok(value)
+    };
+    if let Some(n) = line {
+        positive(n)?;
+        positive(path.rsplit(':').next().unwrap())?;
+    }
+    if let Some(m) = source_match(fragment) {
+        anyhow::ensure!(line.is_none(), "Conflicting source locations");
+        for number in fragment
+            .split(|c: char| !c.is_ascii_digit())
+            .filter(|s| !s.is_empty())
+        {
+            positive(number)?;
+        }
+        let start = m.get(1).unwrap().as_str();
+        let end = m.get(2).map(|n| positive(n.as_str())).transpose()?;
+        let first = positive(start)?;
+        anyhow::ensure!(end.is_none_or(|n| n >= first), "Invalid source range");
+        return Ok((base, Some(start), end));
+    }
+    anyhow::ensure!(
+        !(fragment.starts_with(['L', 'l'])
+            && fragment.as_bytes().get(1).is_some_and(u8::is_ascii_digit)),
+        "Invalid source reference"
+    );
+    anyhow::ensure!(
+        line.is_none() || fragment.is_empty(),
+        "Conflicting source locations"
+    );
+    Ok((base, line, None))
 }
 
 fn number(value: &str) -> Option<&str> {

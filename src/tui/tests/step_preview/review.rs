@@ -1211,7 +1211,7 @@ fn implementation_preview_markdown_history_copy_preserves_fields_without_io() {
 
 #[test]
 fn implementation_preview_markdown_narrow_resize_links_and_partial_copy_without_io() {
-    let (_temp, root) = temp_root();
+    let (_temp, root) = temp_git_root();
     fs::write(root.join("guide.md"), "# Guide\n\nDetails").unwrap();
     let summary = format!(
         "[jump](#checks) [guide](guide.md)\n\nRendered **bold** verification.\n\n{}\n\n## Checks",

@@ -281,7 +281,10 @@ fn markdown_plan_links_use_clicked_section_and_task_target() {
         let Some(MainTabKind::File(tab)) = active_tab_kind(&app) else {
             panic!("{label} {:?}", app.error_message)
         };
-        assert_eq!(tab.link_task.as_ref().unwrap().0, run.metadata.id);
+        assert_eq!(
+            tab.link_scope.as_ref().unwrap().0.task_id(),
+            Some(run.metadata.id)
+        );
         app.close_active_tab();
     }
 }

@@ -29,7 +29,7 @@ pub(super) struct GitDiffTab {
     active: bool,
     warning: Option<String>,
     syntax: Option<Arc<DiffSyntax>>,
-    recolor: Option<PendingSyntax>,
+    recolor: Option<Box<PendingSyntax>>,
     failed_palette: Option<Box<ThemePalette>>,
     continuation: usize,
     reading_position: Option<(usize, usize)>,
@@ -1517,7 +1517,7 @@ impl TuiApp {
                 let doc = doc.clone();
                 let result = Arc::new(OnceLock::new());
                 let weak = Arc::downgrade(&result);
-                diff.recolor = Some(PendingSyntax { palette, result });
+                diff.recolor = Some(Box::new(PendingSyntax { palette, result }));
                 submit_diff(Box::new(move || {
                     if weak.strong_count() == 0 {
                         return;
@@ -5152,10 +5152,10 @@ impl GitDiffTab {
         self.syntax = None;
         self.active = true;
         let result = Arc::new(OnceLock::new());
-        self.recolor = Some(PendingSyntax {
+        self.recolor = Some(Box::new(PendingSyntax {
             palette,
             result: result.clone(),
-        });
+        }));
         let GitDiffContent::Diff(doc) = self.content.clone() else {
             panic!()
         };

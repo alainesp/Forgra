@@ -2089,6 +2089,24 @@ async fn chat_worktree_mentions_and_writers_follow_the_current_checkout() {
     assert_ne!(slot, app.state_dir);
     app.handle_tui_message(receive_tui_message(&mut rx).await);
     fs::write(slot.join("only-slot"), "slot").unwrap();
+    {
+        let mut chat = codex_session_stub("Linked chat");
+        chat.session_id = app.focused_chat().unwrap().session_id;
+        chat.cwd = slot.clone();
+        chat.semantic_transcript = vec![TranscriptEvent::agent("[view-slot](only-slot)")];
+        chat.semantic_transcript_version = 1;
+        let mut app = test_app(app.state_dir.clone());
+        push_chat_fold_session(&mut app, chat);
+        let buffer = render_to_buffer(&mut app, 110, 32);
+        let (x, y) = text_position(&buffer, "view-slot").unwrap();
+        assert!(app.activate_document_link(x, y));
+        assert!(
+            matches!(active_tab_kind(&app),Some(MainTabKind::File(f)) if f.path==slot.join("only-slot")&&f.link_scope.is_some()),
+            "{:?}",
+            app.error_message
+        );
+        app.close_active_tab();
+    }
     app.invalidate_repository_index_projection(Some(&tx));
     app.handle_tui_message(receive_tui_message(&mut rx).await);
     app.composer.set_prompt("@only-".into());
@@ -2853,6 +2871,46 @@ fn markdown_task_link_requires_worktree_until_completed_from_subdirectory() {
 }
 
 #[test]
+fn markdown_ask_link_from_managed_checkout_requires_owned_task_worktree() {
+    let (_temp, root) = temp_git_root();
+    let repo = GitRepo::require(&root).unwrap();
+    let checkout = repo
+        .acquire_pooled_worktree(uuid::Uuid::new_v4(), "run")
+        .unwrap();
+    let (id, _) = write_completed_ask_task(&root, "ask", "Question", "Answer");
+    let tree = repo.acquire_pooled_worktree(id, "run").unwrap();
+    let store = ArtifactStore::find_from(&root, id).unwrap();
+    let mut metadata = store.read_metadata().unwrap();
+    metadata.steps[0].worktree = Some(tree.clone());
+    store.replace_metadata(&metadata).unwrap();
+
+    let mut app = test_app(checkout.clone());
+    assert_same_path(&app.state_dir, &root);
+    assert_same_path(app.git_base_dir(), &checkout);
+    let mut session = codex_session_stub("Ask");
+    session.cwd = root;
+    session.ask = crate::tui::ask_chat::ask_execution(&metadata);
+    assert!(session.ask.is_some());
+    session.semantic_transcript = vec![TranscriptEvent::agent("[taskfile](tracked.txt)")];
+    session.semantic_transcript_version = 1;
+    let origin = push_chat_fold_session(&mut app, session);
+    let buffer = render_to_buffer(&mut app, 100, 24);
+    let (x, y) = text_position(&buffer, "taskfile").unwrap();
+    assert!(app.activate_document_link(x, y));
+    let Some(MainTabKind::File(tab)) = active_tab_kind(&app) else {
+        panic!("{:?}", app.error_message)
+    };
+    assert_same_path(&tab.path, &tree.join("tracked.txt"));
+    app.close_active_tab();
+    repo.release_pooled_worktree(&tree, id, "run").unwrap();
+    let buffer = render_to_buffer(&mut app, 100, 24);
+    let (x, y) = text_position(&buffer, "taskfile").unwrap();
+    assert!(app.activate_document_link(x, y));
+    assert_eq!(app.active_tab_id(), Some(origin));
+    assert!(app.error_message.is_some());
+}
+
+#[test]
 fn markdown_reused_task_worktree_opens_current_checkout() {
     let (_temp, root) = temp_git_root();
     let (id, task_dir) =
@@ -2988,5 +3046,81 @@ fn markdown_task_worktree_chained_links_keep_document_directory() {
             app.close_active_tab();
         }
     }
+    repo.release_pooled_worktree(&tree, id, "run").unwrap();
+    let next = repo
+        .acquire_pooled_worktree(uuid::Uuid::new_v4(), "run")
+        .unwrap();
+    assert_same_path(&tree, &next);
+    fs::create_dir_all(next.join("docs")).unwrap();
+    fs::write(next.join("docs/other.md"), "Replacement").unwrap();
+    fs::write(next.join("docs/read.md"), "## Replacement").unwrap();
+    app.reload_branch_tabs(None);
     assert!(render_to_text(&mut app, 100, 24).contains("Worktree"));
+    app.close_active_tab();
+    let origin = app.active_tab_id();
+    for label in ["section", "sibling"] {
+        let buffer = render_to_buffer(&mut app, 100, 24);
+        let (x, y) = text_position(&buffer, label).unwrap();
+        assert!(app.activate_document_link(x, y));
+        if label == "section" {
+            assert_ne!(app.active_tab_id(), origin);
+            assert!(render_to_text(&mut app, 100, 24).contains("Details"));
+            app.close_active_tab();
+        } else {
+            assert_eq!(app.active_tab_id(), origin);
+            assert!(app.error_message.take().is_some());
+        }
+    }
+}
+
+#[test]
+fn markdown_pending_delivery_lease_change_cancels_reveal() {
+    use super::super::markdown::navigation::Request;
+    let (_temp, root) = temp_git_root();
+    let (id, task_dir) = write_completed_ask_task(&root, "ask", "Question", "[package](build.zip)");
+    let repo = GitRepo::require(&root).unwrap();
+    let tree = repo.acquire_pooled_worktree(id, "run").unwrap();
+    let store = ArtifactStore::find_from(&root, id).unwrap();
+    let mut meta = store.read_metadata().unwrap();
+    meta.steps[0].worktree = Some(tree.clone());
+    meta.status = TaskStatus::CompletedPendingDelivery;
+    write_json(task_metadata_path(&task_dir), &meta).unwrap();
+    fs::write(tree.join("build.zip"), b"PK\0").unwrap();
+    let mut app = test_app(root);
+    let key = seed_active_task_for_finished_task(&mut app, id, task_dir.clone());
+    finish_task_ok(&mut app, key, id, task_dir, TaskStatus::Completed);
+    show_dashboard_for_modal(&mut app);
+    let origin = app.active_tab_id();
+    let (x, y) = text_position(&render_to_buffer(&mut app, 100, 24), "package").unwrap();
+    store.replace_metadata(&meta).unwrap();
+    let bytes = fs::read(store.metadata_path()).unwrap();
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    app.runtime_tx = Some(tx);
+    let (send, calls) = std::sync::mpsc::channel();
+    let (resume, wait) = std::sync::mpsc::channel();
+    assert!(app.activate_document_link_with(x, y, move |request| {
+        send.send(request.clone()).unwrap();
+        if matches!(request, Request::Registered(_)) {
+            wait.recv().unwrap();
+        }
+        anyhow::bail!("failed open")
+    }));
+    assert_eq!(
+        calls.recv().unwrap(),
+        Request::Registered(tree.join("build.zip"))
+    );
+    repo.release_pooled_worktree(&tree, id, "run").unwrap();
+    let next = repo
+        .acquire_pooled_worktree(uuid::Uuid::new_v4(), "run")
+        .unwrap();
+    assert_same_path(&tree, &next);
+    fs::write(next.join("build.zip"), "new owner").unwrap();
+    resume.send(()).unwrap();
+    app.runtime_tx = None;
+    assert!(
+        matches!(rx.blocking_recv(),Some(TuiMessage::LinkError(e)) if e.contains("Reveal failed"))
+    );
+    assert!(calls.recv().is_err());
+    assert_eq!(app.active_tab_id(), origin);
+    assert_eq!(fs::read(store.metadata_path()).unwrap(), bytes);
 }

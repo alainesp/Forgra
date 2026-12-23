@@ -26,6 +26,18 @@ impl ContainmentRoots {
         })
     }
 
+    pub(crate) fn resolve_existing_dir(
+        &self,
+        input: &Utf8Path,
+        label: &str,
+    ) -> Result<Utf8PathBuf> {
+        let path = normalize_untrusted_path_allowing_absolute(input)?;
+        anyhow::ensure!(path.is_absolute(), "Expected absolute directory");
+        let dir = canonicalize_existing_dir(&path, label)?;
+        anyhow::ensure!(self.contains(&dir), "{label} escapes allowed root");
+        Ok(dir)
+    }
+
     pub(crate) fn resolve_existing_file(
         &self,
         base: &Utf8Path,

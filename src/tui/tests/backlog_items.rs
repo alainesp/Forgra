@@ -3241,3 +3241,35 @@ fn completed_suggest_features_valid_output_sorts_and_skips_generic_dialog() {
         "Strong signal."
     );
 }
+
+#[test]
+fn markdown_backlog_detail_generated_link() {
+    let (_tmp, root) = temp_root();
+    let folder = root.join(".forgra/notes");
+    fs::create_dir_all(&folder).unwrap();
+    fs::write(folder.join("output.md"), "# Result").unwrap();
+    add_backlog_item(
+        &root,
+        "Check notes\n\n[Read output](.forgra/notes/output.md)".into(),
+        "ask".into(),
+        Vec::new(),
+        &[],
+    )
+    .unwrap();
+    let mut app = test_app(root);
+    app.set_side_panel_visible(false);
+    app.open_selected_backlog_detail();
+    let origin = app.active_tab_id();
+    let (x, y) = {
+        let _guard = super::super::guarded_fs::forbid_io();
+        render_to_buffer(&mut app, 95, 40);
+        let buffer = render_to_buffer(&mut app, 72, 40);
+        text_position(&buffer, "output.md").unwrap()
+    };
+    assert!(app.activate_document_link(x, y));
+    assert!(
+        matches!(active_tab_kind(&app),Some(MainTabKind::File(f)) if f.path==folder.join("output.md"))
+    );
+    app.close_active_tab();
+    assert_eq!(app.active_tab_id(), origin);
+}

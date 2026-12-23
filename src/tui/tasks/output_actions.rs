@@ -193,12 +193,27 @@ fn finder_command(path: &Utf8Path) -> std::process::Command {
 }
 
 #[cfg(all(target_os = "macos", not(test)))]
-fn launch_file_manager(path: &Utf8Path) -> Result<()> {
+pub(in crate::tui) fn launch_file_manager(path: &Utf8Path) -> Result<()> {
     run_mac_launch(finder_command(path), MacLaunch::Finder, MAC_LAUNCH_TIMEOUT)
 }
 
+#[cfg(all(unix, not(target_os = "macos"), not(test)))]
+pub(in crate::tui) fn linux_open_command(path: &Utf8Path) -> Result<Command> {
+    let spec = resolve_linux_file_manager_launch(
+        path,
+        is_wsl_environment(),
+        has_linux_desktop_session(),
+        |name| which::which(name).ok(),
+        resolve_wsl_windows_path,
+    )?;
+    let mut command = Command::new(spec.program);
+    command.args(spec.args);
+
+    Ok(command)
+}
+
 #[cfg(not(any(test, target_os = "macos")))]
-pub(in crate::tui::tasks) fn launch_file_manager(path: &Utf8Path) -> Result<()> {
+pub(in crate::tui) fn launch_file_manager(path: &Utf8Path) -> Result<()> {
     #[cfg(target_os = "windows")]
     let mut command = {
         let mut command = Command::new("explorer.exe");
@@ -206,18 +221,7 @@ pub(in crate::tui::tasks) fn launch_file_manager(path: &Utf8Path) -> Result<()> 
         command
     };
     #[cfg(all(unix, not(target_os = "macos")))]
-    let mut command = {
-        let spec = resolve_linux_file_manager_launch(
-            path,
-            is_wsl_environment(),
-            has_linux_desktop_session(),
-            |name| which::which(name).ok(),
-            resolve_wsl_windows_path,
-        )?;
-        let mut command = Command::new(spec.program);
-        command.args(spec.args);
-        command
-    };
+    let mut command = linux_open_command(path)?;
 
     command
         .stdin(std::process::Stdio::null())
@@ -240,7 +244,7 @@ pub(in crate::tui::tasks) fn launch_file_manager(path: &Utf8Path) -> Result<()> 
 }
 
 #[cfg(test)]
-pub(in crate::tui::tasks) fn launch_file_manager(path: &Utf8Path) -> Result<()> {
+pub(in crate::tui) fn launch_file_manager(path: &Utf8Path) -> Result<()> {
     TEST_OPENED_ARTIFACTS_FOLDER.with(|opened| {
         *opened.borrow_mut() = Some(path.to_path_buf());
     });

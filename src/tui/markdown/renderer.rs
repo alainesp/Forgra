@@ -997,8 +997,9 @@ impl MarkdownRenderer {
     }
 }
 
-static URL: std::sync::LazyLock<regex::Regex> =
-    std::sync::LazyLock::new(|| regex::Regex::new(r"(?i)\bhttps?://[^\s<>]+").unwrap());
+static URL: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+    regex::Regex::new(r"(?i)\b(?:https?://|file:///)[^\s<>]+").unwrap()
+});
 
 fn markdown_options() -> Options {
     Options::ENABLE_TABLES

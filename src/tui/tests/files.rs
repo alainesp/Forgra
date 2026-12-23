@@ -527,17 +527,22 @@ fn markdown_source_fragments_validate_columns_and_ranges() {
     fs::write(root.join("main.rs"), "one\ntwo\nthree").unwrap();
     fs::write(
         &file,
-        "[lower](main.rs#l2) [column](main.rs#L2:3) [range](main.rs#L2C1-L3C2)\n\n[broken](main.rs#L2-invalid) [bogus](main.rs#L2Cwrong)",
+        "[lower](main.rs#l2) [column](main.rs#L2:3) [range](main.rs#L2C1-L3C2)\n\n[broken](main.rs#L2-invalid) [bogus](main.rs#L2Cwrong)\n\n[zero](main.rs:0) [overflow](main.rs#L18446744073709551616) [outside](main.rs#L2-L4) [past](main.rs:4)",
     )
     .unwrap();
     let mut app = test_app(root);
     app.open_file_tab(file);
     let id = app.active_tab_id();
-    for label in ["lower", "column", "range", "broken", "bogus"] {
+    for label in [
+        "lower", "column", "range", "broken", "bogus", "zero", "overflow", "outside", "past",
+    ] {
         let buffer = render_to_buffer(&mut app, 120, 24);
         let (x, y) = text_position(&buffer, label).unwrap();
         assert!(app.activate_document_link(x, y));
-        if matches!(label, "broken" | "bogus") {
+        if matches!(
+            label,
+            "broken" | "bogus" | "zero" | "overflow" | "outside" | "past"
+        ) {
             assert_eq!(app.active_tab_id(), id);
             assert!(app.error_message.take().is_some());
         } else {
@@ -546,4 +551,141 @@ fn markdown_source_fragments_validate_columns_and_ranges() {
             app.close_active_tab();
         }
     }
+}
+
+#[test]
+fn markdown_local_launch_and_fallback() {
+    use super::super::markdown::navigation::Request;
+    let (_tmp, root) = temp_root();
+    let doc = root.join("origin.md");
+    let html = root.join("a #1.hTm");
+    fs::write(&html, "one\ntwo").unwrap();
+    fs::write(root.join("script.ps1"), "echo ok").unwrap();
+    fs::write(root.join("small"), "x".repeat(FILE_SIZE_LIMIT as usize)).unwrap();
+    fs::write(root.join("big"), "x".repeat(FILE_SIZE_LIMIT as usize + 1)).unwrap();
+    for name in [
+        "app.exe",
+        "shortcut.LNK",
+        "unknown",
+        "archive.ZIP",
+        "movie.Mp4",
+        "text.PDF",
+        "image.jpg",
+        "sheet.ODS",
+        "file.docx",
+    ] {
+        fs::write(root.join(name), b"data\0").unwrap();
+    }
+    fs::write(root.join("unsafe.zip"), b"MZ\0").unwrap();
+    fs::OpenOptions::new()
+        .write(true)
+        .open(root.join("archive.ZIP"))
+        .unwrap()
+        .set_len(FILE_SIZE_LIMIT + 1)
+        .unwrap();
+    fs::create_dir(root.join("folder")).unwrap();
+    let url = url::Url::from_file_path(&html).unwrap();
+    let mut body =
+        format!("[browse]({url}#first%20part) [source]({url}#l2) [web](https://example.org/) \n\n");
+    for name in [
+        "script.ps1",
+        "small",
+        "big",
+        "app.exe",
+        "shortcut.LNK",
+        "unknown",
+        "archive.ZIP",
+        "movie.Mp4",
+        "text.PDF",
+        "image.jpg",
+        "sheet.ODS",
+        "file.docx",
+        "unsafe.zip",
+        "folder",
+    ] {
+        body.push_str(&format!("[{name}]({name}) "));
+    }
+    body.push_str("\n\n[badexe](app.exe#missing) [badzip](unsafe.zip#missing)");
+    fs::write(&doc, body).unwrap();
+    let mut app = test_app(root.clone());
+    app.set_side_panel_visible(false);
+    app.open_file_tab(doc);
+    let origin = app.active_tab_id();
+    let click = |app: &mut TuiApp, label: &str, fail: usize| {
+        let buffer = {
+            let _guard = super::super::guarded_fs::forbid_io();
+            render_to_buffer(app, 110, 30)
+        };
+        let (x, y) = text_position(&buffer, label).unwrap();
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        app.runtime_tx = Some(tx);
+        let (send, calls) = std::sync::mpsc::channel();
+        let counter = std::sync::atomic::AtomicUsize::new(0);
+        assert!(app.activate_document_link_with(x, y, move |r| {
+            send.send(r.clone()).unwrap();
+            anyhow::ensure!(
+                counter.fetch_add(1, std::sync::atomic::Ordering::Relaxed) >= fail,
+                "failure {r:?}"
+            );
+            Ok(())
+        }));
+        app.runtime_tx = None;
+        while let Some(m) = rx.blocking_recv() {
+            app.handle_tui_message(m);
+        }
+        calls.into_iter().collect::<Vec<_>>()
+    };
+    for label in ["source", "script.ps1", "small"] {
+        assert!(click(&mut app, label, 0).is_empty());
+        assert!(
+            matches!(active_tab_kind(&app),Some(MainTabKind::File(f)) if f.link_origin==origin&&f.view_mode==FileViewMode::Source),
+            "{:?}",
+            app.error_message
+        );
+        app.close_active_tab();
+    }
+    for label in ["badexe", "badzip"] {
+        assert!(click(&mut app, label, 0).is_empty());
+        assert!(app.error_message.take().is_some());
+        assert_eq!(app.active_tab_id(), origin);
+    }
+    let reveal = Request::Reveal(root.clone());
+    for name in ["big", "app.exe", "shortcut.LNK", "unknown", "unsafe.zip"] {
+        assert_eq!(click(&mut app, name, 0), [reveal.clone()]);
+    }
+    for name in [
+        "archive.ZIP",
+        "movie.Mp4",
+        "text.PDF",
+        "image.jpg",
+        "sheet.ODS",
+        "file.docx",
+    ] {
+        assert_eq!(
+            click(&mut app, name, 0),
+            [Request::Registered(root.join(name))]
+        );
+    }
+    let browser = Request::Html(format!("{url}#first%20part"));
+    assert_eq!(click(&mut app, "browse", 1), [browser, reveal.clone()]);
+    assert!(
+        app.status_message
+            .as_ref()
+            .unwrap()
+            .contains("containing folder")
+    );
+    assert_eq!(
+        click(&mut app, "archive.ZIP", 2),
+        [Request::Registered(root.join("archive.ZIP")), reveal]
+    );
+    assert!(app.error_message.take().unwrap().contains("Reveal failed"));
+    assert_eq!(
+        click(&mut app, "web", 1),
+        [Request::Web("https://example.org/".into())]
+    );
+    assert_eq!(
+        click(&mut app, "folder", 1),
+        [Request::Directory(root.join("folder"))]
+    );
+    assert_eq!(app.active_tab_id(), origin);
 }

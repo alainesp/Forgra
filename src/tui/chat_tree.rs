@@ -138,6 +138,16 @@ fn check_recovery(root: &Utf8Path, id: Uuid) -> Result<()> {
 }
 
 pub(super) fn check_launch(root: &Utf8Path, id: Uuid, cwd: &Utf8Path) -> Result<()> {
+    link_binding(root, id, cwd).map(|_| ())
+}
+
+pub(super) type LinkBinding = (Utf8PathBuf, Uuid, Option<Uuid>);
+
+pub(super) fn link_binding(
+    root: &Utf8Path,
+    id: Uuid,
+    cwd: &Utf8Path,
+) -> Result<Option<LinkBinding>> {
     check_recovery(root, id)?;
     let path = binding_path(root, id);
     if path.try_exists()? {
@@ -147,13 +157,14 @@ pub(super) fn check_launch(root: &Utf8Path, id: Uuid, cwd: &Utf8Path) -> Result<
             GitRepo::require(cwd)?.root == binding.slot,
             "Chat directory changed. Inspect the saved lease before continuing."
         );
+        return Ok(Some((binding.slot, binding.lease, binding.task)));
     } else {
         ensure!(
             !cwd.starts_with(root.join(".forgra/worktrees/pool")),
             "Chat has no verified lease for {cwd}"
         );
     }
-    Ok(())
+    Ok(None)
 }
 
 impl Binding {
@@ -2425,7 +2436,10 @@ mod tests {
                 .trim()
                 .is_empty()
         );
-        check_launch(&repo.root, req.id, &cwd)?;
+        assert_eq!(
+            link_binding(&repo.root, req.id, &cwd)?,
+            Some((b.slot.clone(), b.lease, b.task))
+        );
         assert!(check_launch(&repo.root, Uuid::new_v4(), &cwd).is_err());
         let mut saved = Switcher::restore(&repo.root)?;
         req.binding = saved.bindings.remove(&req.id);

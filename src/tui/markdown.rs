@@ -5,7 +5,7 @@ use std::hash::{Hash, Hasher};
 
 mod ansi;
 mod layout;
-mod navigation;
+pub(super) mod navigation;
 pub(super) use layout::*;
 mod mermaid;
 mod reference;

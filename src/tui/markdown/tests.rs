@@ -681,6 +681,7 @@ fn markdown_shared_hints_and_bare_url_delimiters() {
         assert_eq!(doc.link_at(0, 6).as_deref(), Some(dest));
     }
     for url in [
+        "file:///C:/docs/a%23b(1).md#part",
         "https://ex.org/_abc_/foo",
         "http://ex.org/**abc**/foo",
         "https://ex.org/~abc~/foo",

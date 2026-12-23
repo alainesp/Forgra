@@ -590,7 +590,7 @@ pub(super) fn read_only_file_tab(
         scroll,
         horizontal_scroll,
         link_origin: None,
-        link_task: None,
+        link_scope: None,
         markdown_preview_cache: None,
     }
 }

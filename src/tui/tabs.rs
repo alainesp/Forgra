@@ -39,9 +39,8 @@ pub(super) enum MainTabKind {
 
 #[derive(Debug, Clone)]
 pub(super) struct FileTab {
+    pub(super) link_scope: Option<Box<(markdown::navigation::Scope, Utf8PathBuf)>>,
     pub(super) link_origin: Option<u64>,
-    // Task, step and document relative to its verified root, even after pool reuse.
-    pub(super) link_task: Option<(Uuid, String, Utf8PathBuf)>,
     pub(super) path: Utf8PathBuf,
     pub(super) title: String,
     pub(super) content: FileContent,

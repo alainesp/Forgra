@@ -601,6 +601,24 @@ impl GitRepo {
         Ok(path)
     }
 
+    /// Distinguish a released slot from missing or inconsistent ownership records.
+    pub(crate) fn released_or_reassigned(&self, path: &Utf8Path, task: Uuid) -> Result<bool> {
+        let Some(slot) = self.pool_slot_id_for_path(path) else {
+            return Ok(false);
+        };
+        let Some(metadata) = self.read_slot_metadata_if_exists(&slot)? else {
+            return Ok(false);
+        };
+        if metadata.id != slot || metadata.reset_error.is_some() {
+            return Ok(false);
+        }
+        if !self.pool_slot_lease_path(&slot).try_exists()? {
+            return Ok(metadata.owner.is_none());
+        }
+        let owner = self.read_slot_lease_owner(&slot)?;
+        Ok(owner.task_id != task && metadata.owner.as_ref() == Some(&owner))
+    }
+
     /// Verify both on-disk ownership records while the caller holds the task execution lock.
     pub(crate) fn owns_task_worktree(
         &self,

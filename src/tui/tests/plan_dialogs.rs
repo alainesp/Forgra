@@ -2424,6 +2424,8 @@ fn difficulty_profile_header_controls_center_and_shorten_without_io() {
     }
     {
         let _guard = super::super::guarded_fs::forbid_io();
+        // Scroll Implement toward the workflow selector to exercise name truncation.
+        app.composer.workflow_preview_scroll_x = 36;
         let header = composer_header_line_text(&mut app, 116, 24);
         assert!(header.contains('…'), "{header}");
         assert!(!header.contains("plan_implement_review"), "{header}");
@@ -2456,6 +2458,7 @@ fn difficulty_profile_header_falls_back_to_manual_label_and_keeps_title_menu() {
     });
     let mut fallback_width = None;
     for width in (16..=140).rev() {
+        app.composer.workflow_preview_scroll_x = 45;
         render_to_text(&mut app, width, 24);
         let header = composer_header_line_text(&mut app, width, 24);
         if header.contains("Manual") && !header.contains("[Use profiles]") {
@@ -2763,6 +2766,8 @@ fn difficulty_profile_tab_navigation_focuses_reveals_and_opens_titles() {
     app.handle_key(tab, &app_tx, &log_tx).unwrap();
     assert_eq!(app.composer.focus, ComposerFocus::Target);
     app.handle_key(tab, &app_tx, &log_tx).unwrap();
+    assert_eq!(app.composer.focus, ComposerFocus::ReplanDifficulty);
+    app.handle_key(tab, &app_tx, &log_tx).unwrap();
     assert_eq!(app.composer.focus, ComposerFocus::Implement);
     let buffer = render_to_buffer(&mut app, 260, 32);
     let title = composer_workflow_title_hit(&app, "implement");
@@ -2832,6 +2837,31 @@ fn difficulty_profile_tab_navigation_focuses_reveals_and_opens_titles() {
         Some(ComposerPopover::WorkflowTitleMenu { ref step_id, .. }) if step_id == "review"
     ));
     app.handle_composer_popover_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+    let _guard = super::super::guarded_fs::forbid_io();
+    for (step, focus) in [
+        ("refactor", ComposerFocus::RefactorDifficulty),
+        ("replan", ComposerFocus::ReplanDifficulty),
+    ] {
+        app.handle_key(backtab, &app_tx, &log_tx).unwrap();
+        assert_eq!(app.composer.focus, focus);
+        let buffer = render_to_buffer(&mut app, narrow, 26);
+        let hit = composer_workflow_field_hit(&app, step, ComposerWorkflowField::Difficulty).area;
+        assert_eq!(hit.width, 6);
+        for x in hit.x..hit.right() {
+            assert!(buffer[(x, hit.y)].modifier.contains(Modifier::UNDERLINED));
+        }
+        app.handle_key(enter, &app_tx, &log_tx).unwrap();
+        assert!(matches!(
+            app.composer.popover,
+            Some(ComposerPopover::Difficulty(_))
+        ));
+        app.handle_composer_popover_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+        assert_eq!(app.composer.focus, focus);
+        if step == "refactor" {
+            app.handle_key(backtab, &app_tx, &log_tx).unwrap();
+        }
+    }
+    drop(_guard);
 
     app.composer.workflow_id = "ask".to_owned();
     app.composer.focus = ComposerFocus::Target;
@@ -3392,25 +3422,20 @@ fn difficulty_profile_typing_dialog_and_navigation_are_cold_warm_disk_free() {
         )
         .unwrap();
         assert!(app.composer.popover.is_none());
-        app.handle_key(
-            KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE),
-            &app_tx,
-            &log_tx,
-        )
-        .unwrap();
-        app.handle_key(
-            KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE),
-            &app_tx,
-            &log_tx,
-        )
-        .unwrap();
-        app.handle_key(
-            KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE),
-            &app_tx,
-            &log_tx,
-        )
-        .unwrap();
-        assert_eq!(app.composer.focus, ComposerFocus::Implement);
+        for focus in [
+            ComposerFocus::Mode,
+            ComposerFocus::Target,
+            ComposerFocus::ReplanDifficulty,
+            ComposerFocus::Implement,
+        ] {
+            app.handle_key(
+                KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE),
+                &app_tx,
+                &log_tx,
+            )
+            .unwrap();
+            assert_eq!(app.composer.focus, focus);
+        }
         for _ in 0..2 {
             let _ = render_to_text(&mut app, 120, 30);
         }

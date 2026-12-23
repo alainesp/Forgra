@@ -354,12 +354,7 @@ impl TuiApp {
                 spans.push(Span::raw(" ".repeat(usize::from(placement_x - x))));
                 x = placement_x;
             }
-            let focused = focus_active
-                && match spec.step_id {
-                    "implement" => self.composer.focus == ComposerFocus::Implement,
-                    "review" => self.composer.focus == ComposerFocus::Review,
-                    _ => false,
-                };
+            let focused = focus_active && self.composer.focus.workflow_step() == Some(spec.step_id);
             match spec.kind {
                 HeaderProfileControl::AutoProfiles => {
                     let label = "[4 profiles]";
@@ -472,14 +467,6 @@ impl TuiApp {
         });
     }
 
-    fn restore_composer_focus_after_profiles_dialog(&mut self, return_focus: ComposerFocus) {
-        if self.composer_visible() {
-            self.focus_pane = FocusPane::Composer;
-        }
-        self.composer.focus = return_focus;
-        self.composer.reset_caret_blink();
-    }
-
     pub(in crate::tui) fn dismiss_composer_workflow_profiles_dialog(&mut self) -> bool {
         let Some(ComposerPopover::WorkflowProfiles { return_focus, .. }) =
             self.composer.popover.clone()
@@ -487,7 +474,7 @@ impl TuiApp {
             return false;
         };
         self.composer.popover = None;
-        self.restore_composer_focus_after_profiles_dialog(return_focus);
+        self.restore_workflow_dialog_focus(return_focus);
         true
     }
 
@@ -510,7 +497,7 @@ impl TuiApp {
     ) {
         let next_scroll = match key.code {
             KeyCode::Esc | KeyCode::Enter => {
-                self.restore_composer_focus_after_profiles_dialog(return_focus);
+                self.restore_workflow_dialog_focus(return_focus);
                 return;
             }
             KeyCode::Up => scroll.saturating_sub(1),

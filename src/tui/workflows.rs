@@ -1,5 +1,5 @@
 use super::*;
-use crate::harness_config::ForgraConfig;
+use crate::harness_config::{ForgraConfig, RefactorMinimum};
 use crate::task_runner::resolved_step_harness_profile;
 use std::borrow::Cow;
 
@@ -18,7 +18,7 @@ pub(super) fn load_workflow_target_settings(
     let root = target_git_root.filter(|root| *root != state_dir)?;
     Some(CachedWorkflowTargetSettings {
         root: root.to_owned(),
-        config: load_forgra_config(root).0,
+        config: crate::harness_config::load_validated_forgra_config(root).ok()?,
         catalog: load_tui_model_catalog(root).0,
     })
 }
@@ -118,10 +118,19 @@ impl WorkflowPreviewProfiles<'_> {
         profile
     }
 
+    pub(super) fn minimum(&self, workflow: &str, step: &str) -> Option<RefactorMinimum> {
+        if workflow != crate::workflows::PLAN_IMPLEMENT_REVIEW_WORKFLOW_ID {
+            return None;
+        }
+        match step {
+            "replan" => Some(self.config.replan.minimum_difficulty),
+            "refactor" => Some(self.config.refactor.minimum_difficulty),
+            _ => None,
+        }
+    }
+
     pub(super) fn disabled(&self, workflow: &str, step: &str) -> bool {
-        (step == "replan"
-            && self.config.replan.minimum_difficulty
-                == crate::harness_config::RefactorMinimum::Disabled)
+        self.minimum(workflow, step) == Some(RefactorMinimum::Disabled)
             || crate::task_options::builtin_review_step_disabled(
                 workflow,
                 step,
@@ -323,21 +332,22 @@ impl TuiApp {
         for (index, step) in graph.steps().iter().enumerate() {
             let automation = self.effective_workflow_step_automation(workflow_id, step);
             let disabled = profiles.disabled(workflow_id, &step.id);
-            let has_profile = composer_workflow_step_has_profile(step);
-            let candidates = if !disabled && has_profile {
-                profiles.candidates(step)
-            } else {
-                Vec::new()
-            };
-            if !disabled && has_profile {
-                eligible_steps.push(index);
-            }
+            let minimum = profiles.minimum(workflow_id, &step.id);
+            // Disabled Review replaces the profile. Optional steps retain it.
+            let candidates =
+                if composer_workflow_step_has_profile(step) && (!disabled || minimum.is_some()) {
+                    eligible_steps.push(index);
+                    profiles.candidates(step)
+                } else {
+                    Vec::new()
+                };
             steps.push(ResolvedComposerWorkflowStep::new(
                 step,
                 automation,
                 self.icon_mode,
                 &candidates,
                 disabled,
+                minimum,
             ));
         }
         ComposerWorkflowLayoutResolver {
@@ -559,7 +569,7 @@ impl TuiApp {
     }
 
     pub(super) fn toggle_workflow_automation(&mut self, workflow_id: &str, step: &Step) {
-        if step.id == "replan" {
+        if step.automation_owner() != step.id {
             return;
         }
         let next = match self.effective_workflow_step_automation(workflow_id, step) {
@@ -887,6 +897,8 @@ struct ComposerWorkflowDetailRow {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct ResolvedComposerWorkflowStep {
+    name: std::ops::Range<usize>,
+    difficulty: Option<std::ops::Range<usize>>,
     step_id: String,
     title: String,
     connector_label: String,
@@ -931,6 +943,8 @@ impl ComposerWorkflowLayoutResolver {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct ComposerWorkflowNodeVisual {
+    pub(super) name: std::ops::Range<usize>,
+    pub(super) difficulty: Option<std::ops::Range<usize>>,
     pub(super) step_id: String,
     pub(super) title: String,
     pub(super) detail: String,
@@ -1172,8 +1186,9 @@ impl ResolvedComposerWorkflowStep {
         icon_mode: IconMode,
         profiles: &[HarnessProfile],
         disabled: bool,
+        minimum: Option<RefactorMinimum>,
     ) -> Self {
-        let details = if disabled {
+        let details = if disabled && minimum.is_none() {
             let row = ComposerWorkflowDetailRow {
                 detail: "Disabled".to_owned(),
                 segments: Vec::new(),
@@ -1194,12 +1209,15 @@ impl ResolvedComposerWorkflowStep {
             let row = ComposerWorkflowDetailRow { detail, segments };
             [row.clone(), row.clone(), row]
         };
-        // Long Mermaid edge labels spill below the four-row composer preview.
-        let title = if step.id == "replan" {
-            "REPLAN  Follows Plan".to_owned()
-        } else {
-            composer_workflow_title_row(step_display_name(&step.id))
-        };
+        let mut title = composer_workflow_title_row(step_display_name(&step.id));
+        let name = 0..display_width(&title);
+        let difficulty = minimum.map(|value| {
+            // Mermaid stores one glyph per cell. Omit the zero-width text selector.
+            let icon =
+                activity_icon(ActivityRailItem::Settings, icon_mode).trim_end_matches('\u{fe0e}');
+            title.push_str(&format!(" {icon} {}", value.label()));
+            name.end + 1..display_width(&title)
+        });
         let style = if disabled {
             WorkflowNodeStyle::Disabled
         } else if step.mode == StepMode::Mutating {
@@ -1211,7 +1229,10 @@ impl ResolvedComposerWorkflowStep {
         Self {
             step_id: step.id.clone(),
             title,
-            connector_label: if step.id == "replan" {
+            name,
+            difficulty,
+            // Plan owns the planning checkpoint, so Replan has no separate toggle.
+            connector_label: if step.automation_owner() != step.id {
                 String::new()
             } else {
                 workflow_connector_automation_icon(automation, icon_mode).to_owned()
@@ -1227,6 +1248,8 @@ impl ResolvedComposerWorkflowStep {
         ComposerWorkflowNodeVisual {
             step_id: self.step_id.clone(),
             title: self.title.clone(),
+            name: self.name.clone(),
+            difficulty: self.difficulty.clone(),
             detail: row.detail.clone(),
             detail_segments: row.segments.clone(),
             connector_label: self.connector_label.clone(),

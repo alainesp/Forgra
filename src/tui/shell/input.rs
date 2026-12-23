@@ -178,6 +178,10 @@ impl TuiApp {
         if self.handle_recovery_key(key) {
             return Ok(false);
         }
+        if matches!(self.composer.popover, Some(ComposerPopover::Difficulty(_))) {
+            self.handle_composer_popover_key(key);
+            return Ok(false);
+        }
         if self.focus_pane == FocusPane::Main
             && self.active_core_view() == Some(MainView::Settings)
             && matches!(key.code, KeyCode::Char(_))
@@ -780,6 +784,30 @@ impl TuiApp {
             return Ok(false);
         }
         if self.tree.open {
+            return Ok(false);
+        }
+        // Dismiss before testing any underlying controls, including the tree
+        // button and the pending-dialog notice in the composer header.
+        if matches!(self.composer.popover, Some(ComposerPopover::Difficulty(_)))
+            && self.select_visible_modal_dialog().is_none()
+        {
+            if let MouseEventKind::Down(button) = mouse.kind {
+                match self
+                    .popover_hit_at(mouse.column, mouse.row)
+                    .map(|hit| hit.kind)
+                {
+                    Some(PopoverHitKind::ComposerWorkflowDifficulty(index)) => {
+                        if button == MouseButton::Left {
+                            self.confirm_difficulty(index);
+                        }
+                    }
+                    Some(PopoverHitKind::ComposerWorkflowDifficultyBody) => {}
+                    _ => self.handle_composer_popover_key(KeyEvent::new(
+                        KeyCode::Esc,
+                        KeyModifiers::NONE,
+                    )),
+                }
+            }
             return Ok(false);
         }
         if matches!(mouse.kind, MouseEventKind::Down(MouseButton::Left))
@@ -2236,7 +2264,9 @@ impl TuiApp {
             | PopoverHitKind::ComposerWorkflowSkillEntry(_)) => {
                 self.handle_composer_workflow_popover_mouse_commit(kind);
             }
-            PopoverHitKind::ComposerWorkflowProfilesBody => {}
+            PopoverHitKind::ComposerWorkflowDifficulty(_)
+            | PopoverHitKind::ComposerWorkflowDifficultyBody
+            | PopoverHitKind::ComposerWorkflowProfilesBody => {}
             PopoverHitKind::ComposerSlashCommand(index) => {
                 if let Some(command) = self.composer_slash_command_matches().get(index) {
                     self.click_slash_command(command);

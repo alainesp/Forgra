@@ -439,15 +439,25 @@ fn workflow_composer_progressive_labels_match_every_expansion_boundary() {
         let width = composer_workflow_preview_content_width_for_test(&graph, state);
         let previous_width = composer_workflow_preview_content_width_for_test(&graph, previous);
         assert!(
-            width > previous_width,
-            "state {index}: width {width} should exceed {previous_width}"
+            width >= previous_width,
+            "state {index}: width {width} should be at least {previous_width}"
         );
         let exact = app.composer_workflow_graph_layout_for_preview(
             &workflow_id,
             &graph,
             u16::try_from(width).unwrap(),
         );
-        assert_eq!(exact, *state, "exact fit for state {index}");
+        let best = states
+            .iter()
+            .rev()
+            .find(|candidate| {
+                composer_workflow_preview_content_width_for_test(&graph, candidate) <= width
+            })
+            .unwrap();
+        assert_eq!(exact, *best, "exact fit for state {index}");
+        if width == previous_width {
+            continue;
+        }
         let below = app.composer_workflow_graph_layout_for_preview(
             &workflow_id,
             &graph,
@@ -645,7 +655,7 @@ fn workflow_composer_progressive_labels_do_not_bypass_blocked_providers_or_space
 }
 
 #[test]
-fn replan_disabled_has_no_controls_on_cold_or_warm_render() {
+fn workflow_composer_disabled_replan_keeps_profile_on_cold_or_warm_render() {
     let (_temp, root) = temp_root();
     let mut app = test_app(root);
     app.forgra_config.replan.minimum_difficulty = crate::harness_config::RefactorMinimum::Disabled;
@@ -658,7 +668,7 @@ fn replan_disabled_has_no_controls_on_cold_or_warm_render() {
             render_to_buffer(&mut app, width, 30);
             let layout = app.composer_workflow_graph_layout(&id, &graph);
             let node = layout.nodes.iter().find(|n| n.step_id == "replan").unwrap();
-            assert!(node.disabled && node.detail_segments.is_empty());
+            assert!(node.disabled && !node.detail_segments.is_empty());
             assert!(app.workflow_effort_entries_for_step(&id, step).is_empty());
             assert!(app.workflow_model_entries_for_step(&id, step).is_empty());
         }
@@ -1161,7 +1171,8 @@ fn workflow_composer_connector_icons_follow_automation_overrides() {
     let graph = app.workflow_graph_for_id(&workflow_id).unwrap();
 
     let layout = app.composer_workflow_graph_layout(&workflow_id, &graph);
-    assert!(layout.nodes[1].title.contains("Follows Plan"));
+    assert!(layout.nodes[1].title.ends_with(" High"));
+    assert!(layout.nodes[1].connector_label.is_empty());
     assert_eq!(layout.nodes[0].connector_label, "✋");
     assert_eq!(layout.nodes[4].connector_label, "⚡");
 
@@ -1174,7 +1185,8 @@ fn workflow_composer_connector_icons_follow_automation_overrides() {
     overrides.entry("tests".to_owned()).or_default().automation = Some(StepAutomationMode::Manual);
 
     let layout = app.composer_workflow_graph_layout(&workflow_id, &graph);
-    assert!(layout.nodes[1].title.contains("Follows Plan"));
+    assert!(layout.nodes[1].title.ends_with(" High"));
+    assert!(layout.nodes[1].connector_label.is_empty());
     assert_eq!(layout.nodes[0].connector_label, "⚡");
     assert_eq!(layout.nodes[4].connector_label, "✋");
 
@@ -2792,4 +2804,555 @@ fn workflow_composer_launch_snapshots_git_delivery_in_metadata_and_manifest() {
             Some(expected)
         );
     }
+}
+
+fn open_minimum(app: &mut TuiApp, step: &str) {
+    render_to_text(app, 300, 32);
+    let hit = composer_workflow_field_hit(app, step, ComposerWorkflowField::Difficulty);
+    app.handle_mouse_event(mouse(
+        MouseEventKind::Down(MouseButton::Left),
+        hit.area.x,
+        hit.area.y,
+    ));
+    assert!(matches!(
+        app.composer.popover,
+        Some(ComposerPopover::Difficulty(_))
+    ));
+}
+
+#[test]
+fn difficulty_composer_focus_tracks_resize_and_clipped_clicks() {
+    use crate::harness_config::RefactorMinimum::Disabled;
+    let (_temp, root) = temp_git_root();
+    let (mut app, tx, logs) = test_app_with_channels(root);
+    app.focus_pane = FocusPane::Composer;
+    app.composer.focus = ComposerFocus::Implement;
+    app.forgra_config.refactor.minimum_difficulty = Disabled;
+    let key = |app: &mut TuiApp, code| {
+        app.handle_key(KeyEvent::new(code, KeyModifiers::NONE), &tx, &logs)
+            .unwrap()
+    };
+    let click = |app: &mut TuiApp, x, y| {
+        app.handle_mouse_event(mouse(MouseEventKind::Down(MouseButton::Left), x, y))
+    };
+    let _guard = super::super::guarded_fs::forbid_io();
+    render_to_text(&mut app, 300, 30);
+    key(&mut app, KeyCode::Tab);
+    assert_eq!(app.composer.focus, ComposerFocus::RefactorDifficulty);
+    let field = ComposerWorkflowField::Difficulty;
+    for width in [300, 48, 36] {
+        let buffer = render_to_buffer(&mut app, width, 30);
+        let hit = composer_workflow_field_hit(&app, "refactor", field).area;
+        assert_eq!(hit.width, 10);
+        assert!(buffer_area_text(&buffer, hit).ends_with(" Disabled"));
+        assert!(
+            !buffer[(hit.x - 1, hit.y)]
+                .modifier
+                .contains(Modifier::UNDERLINED)
+        );
+        for x in hit.x..hit.right() {
+            assert!(buffer[(x, hit.y)].modifier.contains(Modifier::UNDERLINED));
+        }
+    }
+    key(&mut app, KeyCode::Enter);
+    assert!(render_to_text(&mut app, 48, 30).contains("> Disabled"));
+    key(&mut app, KeyCode::Char('r'));
+    app.handle_paste("ignored").unwrap();
+    key(&mut app, KeyCode::Up);
+    assert!(render_to_text(&mut app, 48, 30).contains("> xHigh"));
+    key(&mut app, KeyCode::Esc);
+    assert!(app.composer.prompt.is_empty());
+    assert_eq!(app.forgra_config.refactor.minimum_difficulty, Disabled);
+
+    // Scroll until only the last letter is visible, then click it.
+    let preview = app.layout.composer_workflow_preview_area.unwrap();
+    let hit = composer_workflow_field_hit(&app, "refactor", field).area;
+    let last_column =
+        app.composer.workflow_preview_scroll_x + usize::from(hit.right() - preview.x) - 1;
+    app.scroll_composer_workflow_preview(1);
+    app.composer.workflow_preview_scroll_x = last_column;
+    let buffer = render_to_buffer(&mut app, 48, 30);
+    let clipped = composer_workflow_field_hit(&app, "refactor", field).area;
+    assert_eq!(clipped, Rect::new(preview.x, hit.y, 1, 1));
+    assert_eq!(buffer_area_text(&buffer, clipped), "d");
+    click(&mut app, clipped.x, clipped.y);
+    assert!(matches!(
+        app.composer.popover,
+        Some(ComposerPopover::Difficulty(_))
+    ));
+    key(&mut app, KeyCode::Esc);
+
+    render_to_text(&mut app, 300, 30);
+    let name = composer_workflow_title_hit(&app, "replan").area;
+    click(&mut app, name.right(), name.y);
+    assert!(app.composer.popover.is_none());
+    click(&mut app, name.right() - 1, name.y);
+    assert!(
+        matches!(app.composer.popover, Some(ComposerPopover::WorkflowTitleMenu { ref step_id, .. }) if step_id == "replan")
+    );
+}
+
+#[test]
+fn difficulty_composer_columns_disabled_and_cancel() {
+    use crate::harness_config::RefactorMinimum::*;
+    let (_temp, root) = temp_git_root();
+    let mut app = test_app(root);
+    app.composer.set_prompt("draft".into());
+    app.composer.cursor = 2;
+    let image = ComposerImageAttachment {
+        name: "example.png".into(),
+        width: 1,
+        height: 1,
+        size_bytes: 1,
+        png_bytes: vec![1],
+    };
+    app.composer.image_attachments.push(image.clone());
+    app.composer.focus = ComposerFocus::Target;
+    let _guard = super::super::guarded_fs::forbid_io();
+    for mode in [IconMode::Ascii, IconMode::Unicode, IconMode::Nerd] {
+        app.icon_mode = mode;
+        for (index, value) in [Low, Medium, High, XHigh, Disabled].into_iter().enumerate() {
+            app.forgra_config.replan.minimum_difficulty = value;
+            app.forgra_config.refactor.minimum_difficulty = value;
+            let buffer = render_to_buffer(&mut app, 300, 32);
+            let preview = app.layout.composer_workflow_preview_area.unwrap();
+            assert_eq!(preview.height, 4);
+            let strip = buffer_area_text(&buffer, preview);
+            assert!(!strip.contains("Follows Plan"));
+            if mode == IconMode::Ascii {
+                assert!(strip.is_ascii(), "{strip}");
+            }
+            for step in ["replan", "refactor"] {
+                let hit =
+                    composer_workflow_field_hit(&app, step, ComposerWorkflowField::Difficulty).area;
+                let icon = activity_icon(ActivityRailItem::Settings, mode)
+                    .chars()
+                    .next()
+                    .unwrap();
+                let expected = format!("{icon} {}", value.label());
+                assert_eq!(usize::from(hit.width), crate::tui::display_width(&expected));
+                assert_eq!(buffer_area_text(&buffer, hit), expected);
+                assert!(strip.contains(&format!("{} {expected}", step.to_uppercase())));
+                if value == Disabled {
+                    assert!(
+                        app.layout
+                            .composer_workflow_field_hits
+                            .iter()
+                            .all(|h| h.step_id != step
+                                || h.field == ComposerWorkflowField::Difficulty)
+                    );
+                    assert!(
+                        !app.layout
+                            .composer_workflow_title_hits
+                            .iter()
+                            .any(|h| h.step_id == step)
+                    );
+                } else {
+                    let name = composer_workflow_title_hit(&app, step).area;
+                    assert_eq!(name.right() + 1, hit.x);
+                    assert_eq!(name.width as usize, step.len());
+                }
+                app.handle_mouse_event(mouse(
+                    MouseEventKind::Down(MouseButton::Left),
+                    hit.right() - 1,
+                    hit.y,
+                ));
+                let text = render_to_text(&mut app, 300, 32);
+                assert!(text.contains(&format!("Minimum {step} difficulty")));
+                let selected = popover_hit(
+                    &app,
+                    |kind| matches!(kind, PopoverHitKind::ComposerWorkflowDifficulty(i) if *i == index),
+                );
+                let buffer = render_to_buffer(&mut app, 300, 32);
+                assert!(buffer_area_text(&buffer, selected.area).starts_with("> "));
+                for label in [
+                    "Low (all)",
+                    "Medium (4+)",
+                    "High (7+)",
+                    "xHigh (9+)",
+                    "Disabled",
+                ] {
+                    assert!(text.contains(label));
+                }
+                app.handle_composer_paste("ignored");
+                app.handle_composer_popover_key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE));
+                render_to_text(&mut app, 60, 12);
+                app.handle_composer_popover_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+                assert_eq!(app.composer.focus, ComposerFocus::Target);
+                assert_eq!(app.composer.prompt, "draft");
+                assert_eq!(app.composer.cursor, 2);
+                assert_eq!(app.composer.image_attachments, std::slice::from_ref(&image));
+                render_to_text(&mut app, 300, 32);
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn difficulty_composer_nested_owner_validation_retry() {
+    use crate::harness_config::{RefactorMinimum::*, config_path};
+    let (_temp, root) = temp_git_root();
+    let nested = root.join("nested");
+    let sub = nested.join("src");
+    fs::create_dir_all(&sub).unwrap();
+    init_git_repo(&nested);
+    let initial = r#"{"refactor":{"minimum_difficulty":"medium"}}"#;
+    write_forgra_config(&nested, initial);
+    let catalog = serde_json::from_value(json!({"harnesses":{"codex":{"models":[
+        {"value":"target-model","efforts":["medium"]}
+    ]}}}))
+    .unwrap();
+    crate::harness_catalog::save_tui_model_catalog(&nested, &catalog).unwrap();
+    let mut app = test_app(root.clone());
+    app.explorer.replace_rows(vec![ExplorerRow {
+        name: "src".into(),
+        path: sub.clone(),
+        depth: 0,
+        is_dir: true,
+        expanded: false,
+    }]);
+    app.set_target_from_selected_explorer();
+    let path = config_path(&nested);
+    let original_catalog = app
+        .workflow_target_settings_cache
+        .as_ref()
+        .unwrap()
+        .catalog
+        .clone();
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    assert!(app.start_project_refresh_worker_if_needed(&tx, Instant::now()));
+    let stale = rx.recv().await.unwrap();
+    {
+        let _guard = super::super::guarded_fs::forbid_io();
+        open_minimum(&mut app, "refactor");
+        let buffer = render_to_buffer(&mut app, 160, 30);
+        let (x, y) = text_position(&buffer, "Saves to nested for new tasks").unwrap();
+        assert!(buffer_to_text(&buffer).contains("> Medium (4+)"));
+        app.handle_mouse_event(mouse(MouseEventKind::Down(MouseButton::Left), x, y));
+        assert!(app.composer.popover.is_some());
+    }
+    let lock = TuiOwnerLock::acquire(&nested, &sub).owner.unwrap();
+    app.confirm_difficulty(4);
+    let error = render_to_text(&mut app, 160, 30);
+    assert!(error.contains("Another TUI owns the target workspace"));
+    assert!(error.contains("> Disabled"));
+    assert!(app.owns_workspace());
+    assert_eq!(fs::read_to_string(&path).unwrap(), initial);
+    drop(lock);
+    for invalid in [
+        "{",
+        r#"{"refactor":1}"#,
+        r#"{"refactor":["low"]}"#,
+        r#"{"refactor":{"minimum_difficulty":"bad"}}"#,
+        r#"{"queue":{"tests":[[]]}}"#,
+    ] {
+        fs::write(&path, invalid).unwrap();
+        app.confirm_difficulty(4);
+        assert!(app.composer.popover.is_some());
+        assert_eq!(fs::read_to_string(&path).unwrap(), invalid);
+        assert_eq!(
+            app.workflow_target_settings_cache
+                .as_ref()
+                .unwrap()
+                .config
+                .refactor
+                .minimum_difficulty,
+            Medium
+        );
+        assert!(TuiOwnerLock::acquire(&nested, &sub).owner.is_some());
+    }
+    let valid = r#"{"queue":{"tests":[["cargo","test"]]}}"#;
+    fs::write(&path, valid).unwrap();
+    {
+        let _fault = crate::artifacts::set_before_persist_fault_hook(|path| {
+            if path.ends_with("config.json") {
+                anyhow::bail!("injected failure");
+            }
+            Ok(())
+        });
+        app.confirm_difficulty(4);
+        assert_eq!(fs::read_to_string(&path).unwrap(), valid);
+        assert!(app.composer.popover.is_some());
+    }
+    app.handle_composer_popover_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+    assert!(app.composer.popover.is_none());
+    assert!(TuiOwnerLock::acquire(&nested, &sub).owner.is_some());
+    assert!(
+        fs::read_to_string(nested.join(".git/info/exclude"))
+            .unwrap()
+            .lines()
+            .any(|line| line == ".forgra/")
+    );
+    assert!(!nested.join(".gitignore").exists());
+    assert_eq!(
+        app.workflow_target_settings_cache
+            .as_ref()
+            .unwrap()
+            .config
+            .refactor
+            .minimum_difficulty,
+        Disabled
+    );
+    assert_eq!(app.forgra_config.refactor.minimum_difficulty, High);
+    let saved = crate::harness_config::load_validated_forgra_config(&nested).unwrap();
+    assert_eq!(saved.refactor.minimum_difficulty, Disabled);
+    assert_eq!(saved.queue.tests[0][1], "test");
+    assert!(!config_path(&sub).exists());
+    open_minimum(&mut app, "replan");
+    app.confirm_difficulty(0);
+    assert!(app.composer.popover.is_none());
+    app.handle_tui_message(stale);
+    let cached = app.workflow_target_settings_cache.as_ref().unwrap();
+    assert_eq!(cached.catalog, original_catalog);
+    assert_eq!(cached.config.replan.minimum_difficulty, Low);
+    assert_eq!(cached.config.refactor.minimum_difficulty, Disabled);
+    assert_eq!(app.forgra_config.replan.minimum_difficulty, High);
+    write_forgra_config(&nested, "{");
+    app.refresh_project_state();
+    assert_eq!(
+        app.workflow_target_settings_cache
+            .as_ref()
+            .unwrap()
+            .config
+            .refactor
+            .minimum_difficulty,
+        Disabled
+    );
+    fs::write(&path, valid).unwrap();
+    open_minimum(&mut app, "refactor");
+    let cache = app.workflow_target_settings_cache.take();
+    app.confirm_difficulty(1);
+    assert!(app.composer.popover.is_some());
+    app.workflow_target_settings_cache = cache;
+    app.target_input = root.to_string();
+    app.confirm_difficulty(1);
+    assert!(app.composer.popover.is_some());
+    app.target_input = sub.to_string();
+    fs::remove_dir(&sub).unwrap();
+    app.confirm_difficulty(1);
+    assert!(app.composer.popover.is_some());
+    assert_eq!(fs::read_to_string(&path).unwrap(), valid);
+    fs::create_dir(&sub).unwrap();
+    init_git_repo(&sub);
+    app.confirm_difficulty(1);
+    assert!(render_to_text(&mut app, 160, 30).contains("Git repository changed"));
+    assert!(!config_path(&sub).exists());
+    assert_eq!(fs::read_to_string(&path).unwrap(), valid);
+}
+
+#[test]
+fn difficulty_composer_managed_worktree_shares_owner() {
+    let (_temp, root) = temp_git_root();
+    let tree = GitRepo::require(&root)
+        .unwrap()
+        .acquire_pooled_worktree(uuid::Uuid::new_v4(), "implement")
+        .unwrap();
+    let mut app = test_app(tree.clone());
+    assert_eq!(app.state_dir, root);
+    open_minimum(&mut app, "replan");
+    app.confirm_difficulty(0);
+    assert!(app.composer.popover.is_none());
+    let saved: serde_json::Value = serde_json::from_str(
+        &fs::read_to_string(crate::harness_config::config_path(&tree)).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(saved, json!({"replan":{"minimum_difficulty":"low"}}));
+}
+
+#[tokio::test]
+async fn difficulty_composer_refresh_and_task_snapshots() {
+    use crate::harness_config::RefactorMinimum::*;
+    let (_temp, root) = temp_git_root();
+    let (mut app, tx, logs) = test_app_with_channels(root.clone());
+    app.max_active_tasks = 0;
+    let launch = |app: &mut TuiApp| {
+        app.composer.set_prompt("snapshot".into());
+        app.composer.focus = ComposerFocus::Prompt;
+        app.focus_pane = FocusPane::Composer;
+        app.handle_key(
+            KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
+            &tx,
+            &logs,
+        )
+        .unwrap();
+    };
+    launch(&mut app);
+    let first = *app.active_tasks.keys().next().unwrap();
+    let (refresh, mut rx) = mpsc::unbounded_channel();
+    assert!(app.start_project_refresh_worker_if_needed(&refresh, Instant::now()));
+    let stale = rx.recv().await.unwrap();
+    open_minimum(&mut app, "replan");
+    app.confirm_difficulty(1);
+    open_minimum(&mut app, "refactor");
+    app.confirm_difficulty(4);
+    app.handle_tui_message(stale);
+    assert_eq!(app.forgra_config.replan.minimum_difficulty, Medium);
+    assert_eq!(app.forgra_config.refactor.minimum_difficulty, Disabled);
+    launch(&mut app);
+    assert_eq!(app.active_tasks.len(), 2);
+    for (id, task) in &app.active_tasks {
+        let options = read_active_task_metadata(task).runtime_options.unwrap();
+        assert_eq!(
+            (options.replan_minimum, options.refactor_minimum),
+            if *id == first {
+                (High, High)
+            } else {
+                (Medium, Disabled)
+            }
+        );
+    }
+    write_forgra_config(&root, "{");
+    app.refresh_project_state();
+    assert_eq!(app.forgra_config.replan.minimum_difficulty, Medium);
+}
+
+#[test]
+fn difficulty_composer_unresolved_target_cannot_write_preview_defaults() {
+    let (_temp, root) = temp_root();
+    let mut app = test_app(root.clone());
+    let path = crate::harness_config::config_path(&root);
+    let original = fs::read(&path).ok();
+    {
+        let _guard = super::super::guarded_fs::forbid_io();
+        open_minimum(&mut app, "replan");
+        let buffer = render_to_buffer(&mut app, 160, 30);
+        let (x, y) = text_position(&buffer, "Git target settings unavailable").unwrap();
+        app.handle_mouse_event(mouse(MouseEventKind::Down(MouseButton::Left), x, y));
+        assert!(app.composer.popover.is_some());
+    }
+    app.confirm_difficulty(0);
+    let text = render_to_text(&mut app, 160, 30);
+    assert!(text.contains("Git target unavailable"));
+    assert!(text.contains("> Low (all)"));
+    assert_eq!(fs::read(&path).ok(), original);
+}
+
+#[test]
+fn difficulty_composer_short_picker_mouse_and_passive_owner() {
+    let (_temp, root) = temp_git_root();
+    let mut app = test_app(root.clone());
+    let mut passive = test_app(root.clone());
+    open_minimum(&mut passive, "replan");
+    passive.confirm_difficulty(4);
+    assert!(render_to_text(&mut passive, 180, 30).contains("Passive TUI"));
+    app.composer.focus = ComposerFocus::Mode;
+    open_minimum(&mut app, "replan");
+    app.handle_composer_popover_key(KeyEvent::new_with_kind(
+        KeyCode::Enter,
+        KeyModifiers::NONE,
+        KeyEventKind::Release,
+    ));
+    assert!(app.composer.popover.is_some());
+    render_to_text(&mut app, 180, 30);
+    let body = popover_hit(&app, |kind| {
+        matches!(kind, PopoverHitKind::ComposerWorkflowDifficultyBody)
+    })
+    .area;
+    let click = |app: &mut TuiApp, x, y| {
+        app.handle_mouse_event(mouse(MouseEventKind::Down(MouseButton::Left), x, y))
+    };
+    click(&mut app, body.x, body.y);
+    assert!(app.composer.popover.is_some());
+    app.tree.hit = Some(Rect::new(0, 0, 1, 1));
+    click(&mut app, 0, 0);
+    assert!(!app.tree.open);
+    assert!(app.composer.popover.is_none());
+    assert_eq!(app.composer.focus, ComposerFocus::Mode);
+    open_minimum(&mut app, "replan");
+    for _ in 0..2 {
+        app.handle_composer_popover_key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE));
+    }
+    let mut terminal = Terminal::new(TestBackend::new(35, 5)).unwrap();
+    app.layout.popover_hits.clear();
+    terminal
+        .draw(|frame| app.render_composer_popover(frame, frame.area()))
+        .unwrap();
+    let last = popover_hit(&app, |kind| {
+        matches!(kind, PopoverHitKind::ComposerWorkflowDifficulty(4))
+    })
+    .area;
+    assert_eq!(last.y, 3);
+    click(&mut app, last.x, last.y);
+    assert!(app.composer.popover.is_none());
+    assert_eq!(
+        app.forgra_config.replan.minimum_difficulty,
+        crate::harness_config::RefactorMinimum::Disabled
+    );
+}
+
+#[test]
+fn difficulty_composer_disabled_profiles_restore_overrides_and_block_stale_editor() {
+    use crate::harness_config::RefactorMinimum::*;
+    let (_temp, root) = temp_git_root();
+    let mut app = test_app(root);
+    app.palette.muted = Color::Rgb(121, 122, 123);
+    let workflow = app.composer.workflow_id.clone();
+    let graph = app.workflow_graph_for_id(&workflow).unwrap();
+    for step in ["replan", "refactor"] {
+        app.update_workflow_node_override(&workflow, step, |node| {
+            node.harness = Some(HarnessKind::Codex);
+            node.model = Some("custom-model".into());
+            node.effort = Some("medium".into());
+            node.automation = Some(StepAutomationMode::Manual);
+        });
+    }
+    let overrides = app.workflow_overrides.clone();
+    let enabled = app.composer_workflow_graph_layout(&workflow, &graph);
+    for step in ["replan", "refactor"] {
+        render_to_text(&mut app, 300, 32);
+        let hit = composer_workflow_field_hit(&app, step, ComposerWorkflowField::Model).area;
+        app.handle_mouse_event(mouse(MouseEventKind::Down(MouseButton::Left), hit.x, hit.y));
+        assert!(matches!(
+            app.composer.popover,
+            Some(ComposerPopover::WorkflowModel { .. })
+        ));
+        if step == "replan" {
+            app.forgra_config.replan.minimum_difficulty = Disabled;
+        } else {
+            app.forgra_config.refactor.minimum_difficulty = Disabled;
+        }
+        app.handle_composer_popover_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        app.composer.popover = None;
+        assert_eq!(app.workflow_overrides, overrides);
+        // A refresh can also disable the step while its skill picker is open.
+        app.composer.popover = Some(ComposerPopover::WorkflowSkill {
+            step_id: step.into(),
+            selected: 1,
+        });
+        app.handle_composer_popover_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        assert_eq!(app.workflow_overrides, overrides);
+        app.composer.popover = None;
+        let layout = app.composer_workflow_graph_layout(&workflow, &graph);
+        for (old, node) in enabled.nodes.iter().zip(&layout.nodes) {
+            assert_eq!(old.detail, node.detail);
+            assert_eq!(node.disabled, node.step_id == step);
+        }
+        let buffer = render_to_buffer(&mut app, 300, 32);
+        let control =
+            composer_workflow_field_hit(&app, step, ComposerWorkflowField::Difficulty).area;
+        assert_eq!(buffer_area_text(&buffer, hit), "custom-model");
+        assert_eq!(buffer[(control.x, control.y)].fg, app.palette.muted);
+        assert_eq!(buffer[(hit.x, hit.y)].fg, app.palette.muted);
+        assert!(
+            app.layout
+                .composer_workflow_field_hits
+                .iter()
+                .all(|hit| hit.step_id != step || hit.field == ComposerWorkflowField::Difficulty)
+        );
+        app.forgra_config.replan.minimum_difficulty = High;
+        app.forgra_config.refactor.minimum_difficulty = High;
+        assert_eq!(
+            enabled,
+            app.composer_workflow_graph_layout(&workflow, &graph)
+        );
+    }
+    click_live_icon(&mut app, "refactor");
+    assert_eq!(
+        workflow_step_automation_override(&app, &workflow, "refactor"),
+        None
+    );
+    assert_eq!(
+        workflow_step_automation_override(&app, &workflow, "replan"),
+        Some(StepAutomationMode::Manual)
+    );
 }

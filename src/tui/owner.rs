@@ -51,7 +51,7 @@ impl TuiOwnerLock {
         }
     }
 
-    fn try_acquire(base: &Utf8Path, cwd: &Utf8Path) -> Result<Option<Self>> {
+    pub(super) fn try_acquire(base: &Utf8Path, cwd: &Utf8Path) -> Result<Option<Self>> {
         ensure_forgra_runtime_ignored(base)?;
         let dir = forgra_root(base);
         fs::create_dir_all(&dir).with_context(|| format!("creating TUI owner directory {dir}"))?;

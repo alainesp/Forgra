@@ -28,22 +28,26 @@ fn composer_focus_cycles_by_mode_order() {
         previous_composer_focus_for_mode(ComposerFocus::Prompt, ComposerMode::Interactive),
         ComposerFocus::Speed
     );
-    assert_eq!(
-        next_composer_focus_for_mode(ComposerFocus::Target, ComposerMode::Workflow),
-        ComposerFocus::Implement
-    );
-    assert_eq!(
-        next_composer_focus_for_mode(ComposerFocus::Review, ComposerMode::Workflow),
-        ComposerFocus::Prompt
-    );
-    assert_eq!(
-        previous_composer_focus_for_mode(ComposerFocus::Prompt, ComposerMode::Workflow),
-        ComposerFocus::Review
-    );
-    assert_eq!(
-        previous_composer_focus_for_mode(ComposerFocus::Implement, ComposerMode::Workflow),
-        ComposerFocus::Target
-    );
+    let order = [
+        ComposerFocus::Prompt,
+        ComposerFocus::Mode,
+        ComposerFocus::Target,
+        ComposerFocus::ReplanDifficulty,
+        ComposerFocus::Implement,
+        ComposerFocus::RefactorDifficulty,
+        ComposerFocus::Review,
+        ComposerFocus::Prompt,
+    ];
+    for pair in order.windows(2) {
+        assert_eq!(
+            next_composer_focus_for_mode(pair[0], ComposerMode::Workflow),
+            pair[1]
+        );
+        assert_eq!(
+            previous_composer_focus_for_mode(pair[1], ComposerMode::Workflow),
+            pair[0]
+        );
+    }
     assert_eq!(
         next_composer_focus_for_mode(ComposerFocus::Model, ComposerMode::Workflow),
         ComposerFocus::Prompt

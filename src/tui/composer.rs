@@ -1,7 +1,9 @@
 use super::*;
+use std::ops::Range;
 use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::UnicodeWidthChar;
 
+mod difficulty;
 mod file_mentions;
 mod prompt;
 mod slash;
@@ -169,8 +171,22 @@ pub(super) enum ComposerFocus {
     Model,
     Effort,
     Speed,
+    ReplanDifficulty,
     Implement,
+    RefactorDifficulty,
     Review,
+}
+
+impl ComposerFocus {
+    fn workflow_step(self) -> Option<&'static str> {
+        match self {
+            Self::ReplanDifficulty => Some("replan"),
+            Self::Implement => Some("implement"),
+            Self::RefactorDifficulty => Some("refactor"),
+            Self::Review => Some("review"),
+            _ => None,
+        }
+    }
 }
 
 const INTERACTIVE_COMPOSER_FOCUS_ORDER: &[ComposerFocus] = &[
@@ -185,7 +201,9 @@ const WORKFLOW_COMPOSER_FOCUS_ORDER: &[ComposerFocus] = &[
     ComposerFocus::Prompt,
     ComposerFocus::Mode,
     ComposerFocus::Target,
+    ComposerFocus::ReplanDifficulty,
     ComposerFocus::Implement,
+    ComposerFocus::RefactorDifficulty,
     ComposerFocus::Review,
 ];
 
@@ -226,6 +244,7 @@ struct InteractiveHeaderField {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum ComposerWorkflowField {
+    Difficulty,
     Automation,
     Harness,
     Model,
@@ -252,6 +271,24 @@ struct ComposerWorkflowPreviewRender<'a> {
     area: Rect,
     scroll_x: usize,
     scroll_y: usize,
+}
+
+impl ComposerWorkflowPreviewRender<'_> {
+    fn visible_row(&self, columns: Range<usize>, row: usize) -> Option<Rect> {
+        let start = columns.start.max(self.scroll_x);
+        let end = columns
+            .end
+            .min(self.scroll_x + usize::from(self.area.width));
+        if start >= end || row >= usize::from(self.area.height) {
+            return None;
+        }
+        Some(Rect::new(
+            self.area.x + (start - self.scroll_x) as u16,
+            self.area.y + row as u16,
+            (end - start) as u16,
+            1,
+        ))
+    }
 }
 
 struct ComposerWorkflowPreviewData {
@@ -373,6 +410,7 @@ pub(super) struct ComposerState {
     pub(super) targets: BTreeMap<InteractiveHarness, ComposerTargetConfig>,
     pub(super) role_overrides: BTreeMap<HarnessRole, HarnessProfile>,
     pub(super) workflow_preview_scroll_x: usize,
+    workflow_preview_manual_scroll: bool,
     pub(super) popover: Option<ComposerPopover>,
     pub(super) slash_completion: Option<SlashCommandCompletion>,
     pub(super) file_completion: Option<FileMentionCompletion>,
@@ -444,6 +482,7 @@ impl ComposerState {
             targets: config.targets,
             role_overrides: config.role_overrides,
             workflow_preview_scroll_x: 0,
+            workflow_preview_manual_scroll: false,
             popover: None,
             slash_completion: None,
             file_completion: None,
@@ -1135,6 +1174,7 @@ pub(super) struct CollapsedPasteBlock {
 
 #[derive(Debug, Clone)]
 pub(super) enum ComposerPopover {
+    Difficulty(difficulty::DifficultyPicker),
     Mode {
         selected: usize,
     },
@@ -2739,14 +2779,19 @@ impl TuiApp {
         let composer_layout =
             self.composer_workflow_graph_layout_for_preview(workflow_id, &graph, area_width);
         let content_width = composer_workflow_preview_content_width(&graph, &composer_layout);
-        let max_scroll = content_width.saturating_sub(usize::from(area_width));
-        if max_scroll == 0 {
-            self.composer.workflow_preview_scroll_x = 0;
-        } else {
-            self.composer.workflow_preview_scroll_x =
-                self.composer.workflow_preview_scroll_x.min(max_scroll);
+        let width = usize::from(area_width);
+        let max_scroll = content_width.saturating_sub(width);
+        let mut scroll_x = self.composer.workflow_preview_scroll_x.min(max_scroll);
+        // Follow keyboard focus across resizes and threshold changes, but let
+        // the user scroll away until the next Tab or Shift+Tab.
+        if !self.composer.workflow_preview_manual_scroll
+            && self.composer.popover.is_none()
+            && let Some((columns, _)) = self.focused_workflow_title(&composer_layout)
+        {
+            let first = columns.end.saturating_sub(width).min(columns.start);
+            scroll_x = scroll_x.clamp(first, columns.start).min(max_scroll);
         }
-        let scroll_x = self.composer.workflow_preview_scroll_x;
+        self.composer.workflow_preview_scroll_x = scroll_x;
         let scroll_y = composer_workflow_preview_scroll_y(&composer_layout.layout);
         Ok(ComposerWorkflowPreviewData {
             workflow_id: workflow_id.to_owned(),
@@ -2788,94 +2833,33 @@ impl TuiApp {
             &prepared.graph,
             &prepared.composer_layout,
         );
-        self.render_composer_workflow_focused_title(frame, &preview, prepared);
-    }
-
-    fn render_composer_workflow_focused_title(
-        &self,
-        frame: &mut Frame<'_>,
-        preview: &ComposerWorkflowPreviewRender<'_>,
-        prepared: &ComposerWorkflowPreviewData,
-    ) {
-        let focused_step = if self.focus_pane == FocusPane::Composer {
-            match self.composer.focus {
-                ComposerFocus::Implement => Some("implement"),
-                ComposerFocus::Review => Some("review"),
-                _ => None,
-            }
-        } else {
-            None
-        };
-        let Some(focused_step) = focused_step else {
-            return;
-        };
-        let Some(step_index) = prepared
-            .graph
-            .steps()
-            .iter()
-            .position(|step| step.id == focused_step)
-        else {
-            return;
-        };
-        let Some(node) = prepared.composer_layout.nodes.get(step_index) else {
-            return;
-        };
-        let Some(node_layout) = prepared
-            .composer_layout
-            .layout
-            .nodes
-            .iter()
-            .find(|node| node.step_index == step_index)
-        else {
-            return;
-        };
-        let Some(row_index) = node_layout
-            .y
-            .saturating_add(1)
-            .checked_sub(preview.scroll_y)
-        else {
-            return;
-        };
-        if row_index >= usize::from(preview.area.height) {
-            return;
-        }
-        let title_x = workflow_graph_node_label_x(node_layout, display_width(&node.title));
-        let title_end = title_x.saturating_add(display_width(&node.title));
-        let visible_start = title_x.max(preview.scroll_x);
-        let visible_end = title_end.min(
-            preview
-                .scroll_x
-                .saturating_add(usize::from(preview.area.width)),
-        );
-        if visible_start >= visible_end {
-            return;
-        }
-        let title = display_width_range(
-            &node.title,
-            visible_start.saturating_sub(title_x),
-            visible_end.saturating_sub(title_x),
-        );
-        if title.is_empty() {
-            return;
-        }
-        let area = Rect {
-            x: preview
-                .area
-                .x
-                .saturating_add(visible_start.saturating_sub(preview.scroll_x) as u16),
-            y: preview.area.y.saturating_add(row_index as u16),
-            width: visible_end.saturating_sub(visible_start) as u16,
-            height: 1,
-        };
-        frame.render_widget(
-            Paragraph::new(Span::styled(
-                title,
+        if let Some((columns, y)) = self.focused_workflow_title(&prepared.composer_layout)
+            && let Some(row) = y.checked_sub(preview.scroll_y)
+            && let Some(area) = preview.visible_row(columns, row)
+        {
+            frame.buffer_mut().set_style(
+                area,
                 Style::default()
                     .fg(self.palette.accent)
                     .add_modifier(Modifier::BOLD | Modifier::UNDERLINED),
-            )),
-            area,
-        );
+            );
+        }
+    }
+
+    fn focused_workflow_title(
+        &self,
+        layout: &ComposerWorkflowGraphLayout,
+    ) -> Option<(Range<usize>, usize)> {
+        if self.focus_pane != FocusPane::Composer {
+            return None;
+        }
+        let step = self.composer.focus.workflow_step()?;
+        let index = layout.nodes.iter().position(|node| node.step_id == step)?;
+        let node = &layout.nodes[index];
+        let position = layout.layout.nodes.iter().find(|n| n.step_index == index)?;
+        let x = workflow_graph_node_label_x(position, display_width(&node.title));
+        let range = node.difficulty.as_ref().unwrap_or(&node.name);
+        Some((x + range.start..x + range.end, position.y + 1))
     }
 
     pub(super) fn composer_workflow_graph_layout_for_preview(
@@ -2971,23 +2955,33 @@ impl TuiApp {
             let Some(node) = composer_layout.nodes.get(node_layout.step_index) else {
                 continue;
             };
-            if node.disabled {
-                continue;
-            }
             let Some(node_y) = node_layout.y.checked_sub(preview.scroll_y) else {
                 continue;
             };
             let title_y = node_y.saturating_add(1);
-            if let Some((title_start, title_end)) = composer_workflow_title_text_range(&node.title)
-            {
-                let title_x = workflow_graph_node_label_x(node_layout, display_width(&node.title));
-                self.push_visible_workflow_title_hit(
+            let title_x = workflow_graph_node_label_x(node_layout, display_width(&node.title));
+            if let Some(range) = &node.difficulty {
+                self.push_visible_workflow_field_hit(
                     preview,
                     &node.step_id,
-                    title_x.saturating_add(title_start),
-                    title_x.saturating_add(title_end).saturating_sub(1),
+                    ComposerWorkflowField::Difficulty,
+                    title_x + range.start..title_x + range.end,
                     title_y,
                 );
+            }
+            if node.disabled {
+                continue;
+            }
+            if let Some(area) =
+                preview.visible_row(title_x + node.name.start..title_x + node.name.end, title_y)
+            {
+                self.layout
+                    .composer_workflow_title_hits
+                    .push(ComposerWorkflowTitleHit {
+                        workflow_id: preview.workflow_id.to_owned(),
+                        step_id: node.step_id.clone(),
+                        area,
+                    });
             }
 
             let detail_x = workflow_graph_node_label_x(node_layout, display_width(&node.detail));
@@ -3002,8 +2996,7 @@ impl TuiApp {
                     preview,
                     &node.step_id,
                     field,
-                    detail_x.saturating_add(segment.start),
-                    detail_x.saturating_add(segment.end).saturating_sub(1),
+                    detail_x + segment.start..detail_x + segment.end,
                     detail_y,
                 );
             }
@@ -3022,7 +3015,7 @@ impl TuiApp {
             let Some(source_node) = composer_layout.nodes.get(edge.from) else {
                 continue;
             };
-            if source_node.disabled || source_node.step_id == "replan" {
+            if source_node.disabled || source_node.connector_label.is_empty() {
                 continue;
             }
             let candidates = composer_workflow_connector_label_candidates(
@@ -3057,8 +3050,7 @@ impl TuiApp {
                 preview,
                 &source_node.step_id,
                 ComposerWorkflowField::Automation,
-                candidate.x_start,
-                candidate.x_end_exclusive.saturating_sub(1),
+                candidate.x_start..candidate.x_end_exclusive,
                 row_index,
             );
         }
@@ -3087,8 +3079,7 @@ impl TuiApp {
             preview,
             &icon.step_id,
             ComposerWorkflowField::Automation,
-            icon.x,
-            icon.x.saturating_add(icon.width).saturating_sub(1),
+            icon.x..icon.x + icon.width,
             row_index,
         );
     }
@@ -3153,69 +3144,19 @@ impl TuiApp {
         preview: &ComposerWorkflowPreviewRender<'_>,
         step_id: &str,
         field: ComposerWorkflowField,
-        content_x_start: usize,
-        content_x_end: usize,
+        columns: Range<usize>,
         row_index: usize,
     ) {
-        let area = preview.area;
-        let visible_start = content_x_start.max(preview.scroll_x);
-        let visible_end_exclusive = content_x_end
-            .saturating_add(1)
-            .min(preview.scroll_x.saturating_add(usize::from(area.width)));
-        if visible_start >= visible_end_exclusive || row_index >= usize::from(area.height) {
-            return;
+        if let Some(area) = preview.visible_row(columns, row_index) {
+            self.layout
+                .composer_workflow_field_hits
+                .push(ComposerWorkflowFieldHit {
+                    workflow_id: preview.workflow_id.to_owned(),
+                    step_id: step_id.to_owned(),
+                    field,
+                    area,
+                });
         }
-        let x = area
-            .x
-            .saturating_add(visible_start.saturating_sub(preview.scroll_x) as u16);
-        let width = visible_end_exclusive.saturating_sub(visible_start) as u16;
-        self.layout
-            .composer_workflow_field_hits
-            .push(ComposerWorkflowFieldHit {
-                workflow_id: preview.workflow_id.to_owned(),
-                step_id: step_id.to_owned(),
-                field,
-                area: Rect {
-                    x,
-                    y: area.y.saturating_add(row_index as u16),
-                    width,
-                    height: 1,
-                },
-            });
-    }
-
-    fn push_visible_workflow_title_hit(
-        &mut self,
-        preview: &ComposerWorkflowPreviewRender<'_>,
-        step_id: &str,
-        content_x_start: usize,
-        content_x_end: usize,
-        row_index: usize,
-    ) {
-        let area = preview.area;
-        let visible_start = content_x_start.max(preview.scroll_x);
-        let visible_end_exclusive = content_x_end
-            .saturating_add(1)
-            .min(preview.scroll_x.saturating_add(usize::from(area.width)));
-        if visible_start >= visible_end_exclusive || row_index >= usize::from(area.height) {
-            return;
-        }
-        let x = area
-            .x
-            .saturating_add(visible_start.saturating_sub(preview.scroll_x) as u16);
-        let width = visible_end_exclusive.saturating_sub(visible_start) as u16;
-        self.layout
-            .composer_workflow_title_hits
-            .push(ComposerWorkflowTitleHit {
-                workflow_id: preview.workflow_id.to_owned(),
-                step_id: step_id.to_owned(),
-                area: Rect {
-                    x,
-                    y: area.y.saturating_add(row_index as u16),
-                    width,
-                    height: 1,
-                },
-            });
     }
 
     pub(super) fn render_composer_popover(&mut self, frame: &mut Frame<'_>, area: Rect) {
@@ -3488,6 +3429,7 @@ impl TuiApp {
                     },
                 );
             }
+            ComposerPopover::Difficulty(picker) => self.render_difficulty(frame, area, picker),
             ComposerPopover::WorkflowProfiles {
                 step_id, scroll, ..
             } => {
@@ -4017,7 +3959,8 @@ impl TuiApp {
             .composer_workflow_field_hits
             .iter()
             .find(|hit| hit.step_id == step_id && hit.field == field)
-            .map(|hit| hit.area)
+            .map(|hit| hit.area.intersection(area))
+            .filter(|anchor| !anchor.is_empty())
         else {
             return self.composer_workflow_title_dropdown_rect(step_id, width, height, area);
         };
@@ -4036,7 +3979,8 @@ impl TuiApp {
             .composer_workflow_title_hits
             .iter()
             .find(|hit| hit.step_id == step_id)
-            .map(|hit| hit.area)
+            .map(|hit| hit.area.intersection(area))
+            .filter(|anchor| !anchor.is_empty())
         else {
             return centered_rect(width.min(area.width), height.min(area.height), area);
         };
@@ -4512,7 +4456,7 @@ impl TuiApp {
                     self.composer.focus =
                         next_composer_focus_for_mode(self.composer.focus, self.composer.mode);
                 }
-                self.reveal_composer_workflow_focus_step();
+                self.composer.workflow_preview_manual_scroll = false;
                 self.composer.reset_caret_blink();
             }
             KeyCode::BackTab => {
@@ -4529,7 +4473,7 @@ impl TuiApp {
                     self.composer.focus =
                         previous_composer_focus_for_mode(self.composer.focus, self.composer.mode);
                 }
-                self.reveal_composer_workflow_focus_step();
+                self.composer.workflow_preview_manual_scroll = false;
                 self.composer.reset_caret_blink();
             }
             KeyCode::Enter => {
@@ -5536,67 +5480,10 @@ impl TuiApp {
     }
 
     fn composer_focus_available(&self, focus: ComposerFocus) -> bool {
-        match focus {
-            ComposerFocus::Implement | ComposerFocus::Review => {
-                self.composer.mode == ComposerMode::Workflow
-                    && self.composer.workflow_id
-                        == crate::workflows::PLAN_IMPLEMENT_REVIEW_WORKFLOW_ID
-                    && self.focused_chat().is_none()
-            }
-            _ => true,
-        }
-    }
-
-    fn reveal_composer_workflow_focus_step(&mut self) {
-        let step_id = match self.composer.focus {
-            ComposerFocus::Implement => "implement",
-            ComposerFocus::Review => "review",
-            _ => return,
-        };
-        let Some(preview_area) = self.layout.composer_workflow_preview_area else {
-            return;
-        };
-        let workflow_id = self.composer.workflow_id.clone();
-        let Ok(graph) = self.workflow_graph_for_id(&workflow_id) else {
-            return;
-        };
-        let layout = self.composer_workflow_graph_layout_for_preview(
-            &workflow_id,
-            &graph,
-            preview_area.width,
-        );
-        let content_width = composer_workflow_preview_content_width(&graph, &layout);
-        let max_scroll = content_width.saturating_sub(usize::from(preview_area.width));
-        let Some(step_index) = graph.steps().iter().position(|step| step.id == step_id) else {
-            return;
-        };
-        let Some(node_layout) = layout
-            .layout
-            .nodes
-            .iter()
-            .find(|node| node.step_index == step_index)
-        else {
-            return;
-        };
-        let Some(node) = layout.nodes.get(step_index) else {
-            return;
-        };
-        let title_x = workflow_graph_node_label_x(node_layout, display_width(&node.title));
-        let title_width = display_width(&node.title);
-        let title_end = title_x.saturating_add(title_width);
-        let viewport_width = usize::from(preview_area.width);
-        let mut scroll_x = self.composer.workflow_preview_scroll_x.min(max_scroll);
-        if title_width <= viewport_width {
-            if title_x < scroll_x {
-                scroll_x = title_x.saturating_sub(1);
-            }
-            if title_end > scroll_x.saturating_add(viewport_width) {
-                scroll_x = title_end.saturating_sub(viewport_width);
-            }
-        } else {
-            scroll_x = title_x.saturating_sub(1);
-        }
-        self.composer.workflow_preview_scroll_x = scroll_x.min(max_scroll);
+        focus.workflow_step().is_none()
+            || (self.composer.mode == ComposerMode::Workflow
+                && self.composer.workflow_id == crate::workflows::PLAN_IMPLEMENT_REVIEW_WORKFLOW_ID
+                && self.focused_chat().is_none())
     }
 
     fn open_composer_workflow_title_menu_for_focused_step(&mut self, step_id: &str) {
@@ -5624,15 +5511,14 @@ impl TuiApp {
             }
             return;
         }
-        if let Some(step_id) = match self.composer.focus {
-            ComposerFocus::Implement => Some("implement"),
-            ComposerFocus::Review => Some("review"),
-            _ => None,
-        } {
-            if self.composer.mode == ComposerMode::Workflow
-                && self.composer.workflow_id == crate::workflows::PLAN_IMPLEMENT_REVIEW_WORKFLOW_ID
-            {
-                self.open_composer_workflow_title_menu_for_focused_step(step_id);
+        let focus = self.composer.focus;
+        if let Some(step_id) = focus.workflow_step() {
+            if self.composer_focus_available(focus) {
+                if matches!(focus, ComposerFocus::Implement | ComposerFocus::Review) {
+                    self.open_composer_workflow_title_menu_for_focused_step(step_id);
+                } else {
+                    self.open_difficulty(step_id);
+                }
             }
             return;
         }
@@ -5676,6 +5562,8 @@ impl TuiApp {
             | ComposerFocus::Model
             | ComposerFocus::Effort
             | ComposerFocus::Speed
+            | ComposerFocus::ReplanDifficulty
+            | ComposerFocus::RefactorDifficulty
             | ComposerFocus::Implement
             | ComposerFocus::Review => None,
         };
@@ -5879,12 +5767,20 @@ impl TuiApp {
         })
     }
 
+    fn can_commit_workflow_field(&mut self, step_id: &str) -> bool {
+        let workflow = &self.composer.workflow_id;
+        !self
+            .workflow_preview_profiles(workflow)
+            .disabled(workflow, step_id)
+            && self.ensure_workspace_owner("update workflow overrides")
+    }
+
     fn commit_composer_workflow_harness_selection(
         &mut self,
         step_id: &str,
         selected: usize,
     ) -> bool {
-        if !self.ensure_workspace_owner("update workflow overrides") {
+        if !self.can_commit_workflow_field(step_id) {
             return false;
         }
         let entries = settings_harness_entries();
@@ -5928,7 +5824,7 @@ impl TuiApp {
     }
 
     fn commit_composer_workflow_model_value(&mut self, step_id: &str, model: &str) -> bool {
-        if !self.ensure_workspace_owner("update workflow overrides") {
+        if !self.can_commit_workflow_field(step_id) {
             return false;
         }
         let workflow_id = self.composer.workflow_id.clone();
@@ -5970,7 +5866,7 @@ impl TuiApp {
     }
 
     fn commit_composer_workflow_effort_value(&mut self, step_id: &str, effort: &str) -> bool {
-        if !self.ensure_workspace_owner("update workflow overrides") {
+        if !self.can_commit_workflow_field(step_id) {
             return false;
         }
         let workflow_id = self.composer.workflow_id.clone();
@@ -6013,7 +5909,7 @@ impl TuiApp {
         step_id: &str,
         selected: usize,
     ) -> bool {
-        if !self.ensure_workspace_owner("update workflow overrides") {
+        if !self.can_commit_workflow_field(step_id) {
             return false;
         }
         if let Some(policy) = settings_approval_entries().get(selected).copied() {
@@ -6026,7 +5922,7 @@ impl TuiApp {
     }
 
     fn commit_composer_workflow_skill_selection(&mut self, step_id: &str, selected: usize) -> bool {
-        if !self.ensure_workspace_owner("update workflow overrides") {
+        if !self.can_commit_workflow_field(step_id) {
             return false;
         }
         let entries = self.workflow_skill_entries();
@@ -6245,11 +6141,23 @@ impl TuiApp {
         }
     }
 
+    fn restore_workflow_dialog_focus(&mut self, return_focus: ComposerFocus) {
+        if self.composer_visible() {
+            self.focus_pane = FocusPane::Composer;
+        }
+        self.composer.focus = return_focus;
+        self.composer.reset_caret_blink();
+    }
+
     pub(super) fn handle_composer_popover_key(&mut self, key: KeyEvent) {
+        if key.kind != KeyEventKind::Press {
+            return;
+        }
         let Some(popover) = self.composer.popover.take() else {
             return;
         };
         match popover {
+            ComposerPopover::Difficulty(picker) => self.difficulty_key(picker, key),
             ComposerPopover::Mode { mut selected } => match key.code {
                 KeyCode::Esc => {}
                 KeyCode::Down | KeyCode::Tab => {
@@ -6899,26 +6807,9 @@ impl TuiApp {
                             Some(ComposerPopover::WorkflowSkill { step_id, selected });
                     }
                     KeyCode::Enter => {
-                        if !self.ensure_workspace_owner("update workflow overrides") {
+                        if !self.commit_composer_workflow_skill_selection(&step_id, selected) {
                             self.composer.popover =
                                 Some(ComposerPopover::WorkflowSkill { step_id, selected });
-                            return;
-                        }
-                        if let Some(entry) = entries.get(selected).cloned() {
-                            let workflow_id = self.composer.workflow_id.clone();
-                            self.update_workflow_node_override(
-                                &workflow_id,
-                                &step_id,
-                                |override_config| {
-                                    override_config.skill = match entry.choice {
-                                        WorkflowSkillChoice::Default => None,
-                                        WorkflowSkillChoice::None => Some(StepSkillOverride::None),
-                                        WorkflowSkillChoice::Skill(skill) => {
-                                            Some(StepSkillOverride::Skill(skill))
-                                        }
-                                    };
-                                },
-                            );
                         }
                     }
                     _ => {
@@ -7176,7 +7067,9 @@ impl TuiApp {
             self.composer.slash_completion = None;
             self.composer.file_completion = None;
             self.composer.clear_selection();
-            self.composer.focus = ComposerFocus::Prompt;
+            if hit.field != ComposerWorkflowField::Difficulty {
+                self.composer.focus = ComposerFocus::Prompt;
+            }
             self.open_composer_workflow_field(hit);
         } else if let Some(hit) = self
             .layout
@@ -7386,6 +7279,9 @@ impl TuiApp {
     }
 
     fn open_composer_workflow_field(&mut self, hit: ComposerWorkflowFieldHit) {
+        if hit.workflow_id != self.composer.workflow_id {
+            return;
+        }
         let Some(step) = self
             .workflow_graph_for_id(&hit.workflow_id)
             .ok()
@@ -7393,13 +7289,15 @@ impl TuiApp {
         else {
             return;
         };
-        if self
-            .workflow_preview_profiles(&hit.workflow_id)
-            .disabled(&hit.workflow_id, &step.id)
+        if hit.field != ComposerWorkflowField::Difficulty
+            && self
+                .workflow_preview_profiles(&hit.workflow_id)
+                .disabled(&hit.workflow_id, &step.id)
         {
             return;
         }
         match hit.field {
+            ComposerWorkflowField::Difficulty => self.open_difficulty(&hit.step_id),
             ComposerWorkflowField::Automation => {
                 self.toggle_workflow_automation(&hit.workflow_id, &step);
             }
@@ -10481,6 +10379,7 @@ impl TuiApp {
             return;
         }
         const STEP: usize = 8;
+        self.composer.workflow_preview_manual_scroll = true;
         if delta > 0 {
             self.composer.workflow_preview_scroll_x = self
                 .composer
@@ -11618,22 +11517,6 @@ fn axis_distance(value: usize, min: usize, max: usize) -> usize {
 
 fn composer_workflow_preview_scroll_y(layout: &WorkflowGraphLayout) -> usize {
     layout.nodes.iter().map(|node| node.y).min().unwrap_or(0)
-}
-
-fn composer_workflow_title_text_range(title: &str) -> Option<(usize, usize)> {
-    let mut cursor = 0usize;
-    let mut start = None;
-    let mut end = 0usize;
-    for ch in title.chars() {
-        let width = ch.width().unwrap_or(0);
-        let next = cursor.saturating_add(width);
-        if !ch.is_whitespace() {
-            start.get_or_insert(cursor);
-            end = next;
-        }
-        cursor = next;
-    }
-    start.map(|start| (start, end))
 }
 
 fn composer_workflow_title_menu_lines(

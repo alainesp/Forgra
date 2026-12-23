@@ -907,10 +907,15 @@ fn load_project_refresh_snapshot(
     workflow_target_git_root: Option<&Utf8Path>,
 ) -> ProjectRefreshSnapshot {
     crate::tui::projections::record_projection_load();
-    let (config, _) = load_forgra_config(state_dir);
-    let trust = evaluate_codex_trust(state_dir, &config).ok();
-    let opencode_trust = crate::opencode_trust::evaluate_opencode_trust(state_dir, &config).ok();
-    let ask_trusted = crate::opencode_trust::ask::workflow_trusted(state_dir, &config);
+    let forgra_config = crate::harness_config::load_validated_forgra_config(state_dir)
+        .ok()
+        .map(|config| {
+            let trust = evaluate_codex_trust(state_dir, &config).ok();
+            let opencode_trust =
+                crate::opencode_trust::evaluate_opencode_trust(state_dir, &config).ok();
+            let ask_trusted = crate::opencode_trust::ask::workflow_trusted(state_dir, &config);
+            (config, trust, opencode_trust, ask_trusted)
+        });
     ProjectRefreshSnapshot {
         explorer_rows: load_explorer_rows(explorer_root, explorer_expanded)
             .map_err(|error| format!("{error:#}")),
@@ -922,7 +927,7 @@ fn load_project_refresh_snapshot(
         worktrees: crate::git::worktree_inventory(state_dir, true)
             .map(WorktreeSnapshot::from)
             .map_err(|error| format!("{error:#}")),
-        forgra_config: Some((config, trust, opencode_trust, ask_trusted)),
+        forgra_config,
         workflow_target_settings: load_workflow_target_settings(
             state_dir,
             workflow_target_git_root,

@@ -726,13 +726,15 @@ pub struct RefactorConfig {
 pub(crate) fn update_replan_minimum(base: &Utf8Path, minimum: RefactorMinimum) -> Result<()> {
     let path = config_path(base);
     let (mut root, _) = read_mutable_config_root(&path)?;
-    root["replan"]["minimum_difficulty"] = serde_json::json!(minimum);
+    required_config_object(&mut root, "replan")?
+        .insert("minimum_difficulty".into(), serde_json::json!(minimum));
     write_config_root(&path, &root)
 }
 pub(crate) fn update_refactor_minimum(base: &Utf8Path, minimum: RefactorMinimum) -> Result<()> {
     let path = config_path(base);
     let (mut root, _) = read_mutable_config_root(&path)?;
-    root["refactor"]["minimum_difficulty"] = serde_json::json!(minimum);
+    required_config_object(&mut root, "refactor")?
+        .insert("minimum_difficulty".into(), serde_json::json!(minimum));
     write_config_root(&path, &root)
 }
 pub(crate) fn update_review_minimum(

@@ -3684,6 +3684,99 @@ mod tests {
     }
 
     #[test]
+    fn opencode_kimi_k3_2_flash_saved_and_live_estimates_respect_reported_charges() {
+        use crate::acp::live_usage::{LiveSegment, LiveUsage};
+        use crate::acp::provider::Provider as AcpProvider;
+        let model = "opencode-go/kimi-k3.2-flash";
+        let mut saved = RequestUsageRecord {
+            provider: Some("opencode".into()),
+            thread_id: Some("thread".into()),
+            turn_id: Some("turn".into()),
+            model: Some("Kimi K3.2 Flash".into()),
+            model_id: Some(model.into()),
+            input_tokens: 100_000,
+            cached_input_tokens: 500_000,
+            cache_write_input_tokens: Some(50_000),
+            output_tokens: 10_000,
+            ..Default::default()
+        };
+        let price_saved = |record: &RequestUsageRecord| {
+            estimate_cost_result(
+                aggregate_request_usage(std::slice::from_ref(record)),
+                std::slice::from_ref(record),
+                Provider::OpenCode,
+                None,
+                None,
+                PricingPeriod::Verified,
+            )
+            .unwrap()
+        };
+        let estimate = price_saved(&saved);
+        assert_cost(estimate.amount(), 0.06);
+        assert_eq!(estimate.text().as_deref(), Some("~$0.06"));
+        assert!(estimate.catalog_estimated && !estimate.is_partial());
+        assert_eq!(estimate.spend_amount(), None);
+        saved.reported_turn_usd = Some(0.into());
+        let zero = price_saved(&saved);
+        assert_eq!(zero.text().as_deref(), Some("~$0.06"));
+        assert_cost(zero.amount(), 0.06);
+        assert_cost(zero.spend_amount(), 0.0);
+        assert!(zero.catalog_estimated);
+        saved.reported_turn_usd = serde_json::Number::from_f64(0.12);
+        let charged = price_saved(&saved);
+        assert_eq!(charged.text().as_deref(), Some("$0.12"));
+        assert_cost(charged.amount(), 0.12);
+        assert_cost(charged.spend_amount(), 0.12);
+        assert!(!charged.catalog_estimated && !charged.is_partial());
+
+        let mut display_label = saved.clone();
+        display_label.reported_turn_usd = None;
+        display_label.model_id = Some("Kimi K3.2 Flash".into());
+        assert_eq!(price_saved(&display_label).amount(), None);
+        let mut console_id = saved;
+        console_id.reported_turn_usd = None;
+        console_id.model_id = Some("opencode/kimi-k3.2-flash".into());
+        assert_eq!(price_saved(&console_id).amount(), None);
+
+        let segment = LiveSegment {
+            model: Some("Kimi K3.2 Flash".into()),
+            model_id: Some(model.into()),
+            input_tokens: Some(100_000),
+            cached_input_tokens: 500_000,
+            cache_write_input_tokens: Some(50_000),
+            output_tokens: Some(10_000),
+            ..Default::default()
+        };
+        let mut live = LiveUsage {
+            provider: AcpProvider::OpenCode,
+            prompts: [(1, vec![segment])].into(),
+            ..Default::default()
+        };
+        let price_live = |live: &LiveUsage| estimate_live_acp_cost(live, PricingPeriod::Verified);
+        let estimate = price_live(&live);
+        assert_cost(estimate.amount(), 0.06);
+        assert_eq!(estimate.text().as_deref(), Some("~$0.06"));
+        assert!(estimate.catalog_estimated);
+        assert_eq!(estimate.spend_amount(), None);
+        live.reported_usd = Some(0.0);
+        live.reported_usd_final = true;
+        let zero = price_live(&live);
+        assert_eq!(zero.text().as_deref(), Some("~$0.06"));
+        assert_cost(zero.amount(), 0.06);
+        assert_cost(zero.spend_amount(), 0.0);
+        live.reported_usd = Some(0.09);
+        let charged = price_live(&live);
+        assert_eq!(charged.text().as_deref(), Some("$0.09"));
+        assert_cost(charged.amount(), 0.09);
+        assert_cost(charged.spend_amount(), 0.09);
+        assert!(!charged.catalog_estimated);
+        let mut unlisted = live;
+        unlisted.reported_usd = None;
+        unlisted.prompts.get_mut(&1).unwrap()[0].model_id = Some("opencode/kimi-k3.2-flash".into());
+        assert_eq!(price_live(&unlisted).amount(), None);
+    }
+
+    #[test]
     fn opencode_confirmed_model_identity_is_required_for_aggregates_and_requests() {
         let usage = StepUsageMetrics {
             tokens_read: 1_000_000,

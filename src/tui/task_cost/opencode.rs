@@ -1,7 +1,7 @@
 //! OpenCode Go and Console text-model catalog.
 //!
 //! Prices are OpenCode's published effective USD rates per million text
-//! tokens, verified 2026-12-22 against:
+//! tokens, verified 2026-12-23 against:
 //! - Go: https://opencode.ai/inference/go/v1/models (pricing assumptions in
 //!   https://opencode.ai/docs/console/go and https://opencode.ai/console/go#pricing)
 //! - Console: https://opencode.ai/inference/v1/models (pricing assumptions in
@@ -22,7 +22,7 @@ use super::{PricingPeriod, TokenRates};
 
 const GO_SOURCE: &str = "https://opencode.ai/inference/go/v1/models";
 const CONSOLE_SOURCE: &str = "https://opencode.ai/inference/v1/models";
-const VERIFIED: &str = "2026-12-22";
+const VERIFIED: &str = "2026-12-23";
 
 #[derive(Debug, Clone, Copy)]
 pub(super) struct Entry {
@@ -94,7 +94,7 @@ const fn console_january(id: &'static str, short: TokenRates, january: TokenRate
     }
 }
 
-// 32 chat models currently advertised by OpenCode Go. Go DeepSeek rates are
+// 33 chat models currently advertised by OpenCode Go. Go DeepSeek rates are
 // fixed peak rates (2x the feed's off-peak base rates).
 #[rustfmt::skip]
 pub(super) const GO_ENTRIES: &[Entry] = &[
@@ -117,6 +117,7 @@ pub(super) const GO_ENTRIES: &[Entry] = &[
     go("opencode-go/kimi-k3", cached_write(3.0, 0.3, 3.0, 15.0)),
     go("opencode-go/kimi-k3.1-pro", cached_write(2.0, 0.2, 2.0, 10.0)),
     go("opencode-go/kimi-k3.1-pro-fast", cached_write(4.0, 0.4, 4.0, 20.0)),
+    go("opencode-go/kimi-k3.2-flash", cached_write(0.3, 0.006, 0.3, 1.2)),
     go("opencode-go/longcat-2.5", cached_write(0.3, 0.006, 0.0, 1.2)),
     go("opencode-go/mimo-v2.6-flash", cached(0.14, 0.0028, 0.28)),
     go("opencode-go/mimo-v2.6-pro", cached(0.435, 0.003625, 0.87)),
@@ -312,9 +313,9 @@ mod tests {
 
     #[test]
     fn catalog_covers_every_feed_chat_model_with_provenance() {
-        assert_eq!(GO_ENTRIES.len(), 32);
+        assert_eq!(GO_ENTRIES.len(), 33);
         assert_eq!(CONSOLE_ENTRIES.len(), 94);
-        assert_eq!(catalog().count(), 126);
+        assert_eq!(catalog().count(), 127);
         let mut ids = std::collections::HashSet::new();
         for entry in GO_ENTRIES {
             assert!(entry.id.starts_with("opencode-go/"), "{}", entry.id);
@@ -378,6 +379,7 @@ mod tests {
             "opencode-go/deepseek-v4.1-flash-1214",
             "deepseek-flash",
             "opencode-go/kimi-k3.1-pro-high",
+            "opencode/kimi-k3.2-flash",
             "kimi-k3.1-pro",
             "anthropic/claude-haiku-5-5",
             "opencode-go/gemini-4-neon",
@@ -405,6 +407,7 @@ mod tests {
             "opencode/gemini-3.8-flash",
             "opencode/deepseek-v4.1-flash-fast",
             "opencode/kimi-k3.1-pro-fast",
+            "opencode-go/kimi-k3.2-flash",
             "opencode/glm-5.3-fast",
         ] {
             assert!(
@@ -434,6 +437,61 @@ mod tests {
             .input_per_million
                 == 0.12
         );
+    }
+
+    #[test]
+    fn kimi_k3_2_flash_go_rates_are_exact_and_context_independent() {
+        let expected = rates(
+            "opencode-go/kimi-k3.2-flash",
+            "standard",
+            0,
+            PricingPeriod::Verified,
+        )
+        .unwrap();
+        assert_eq!(expected.input_per_million, 0.30);
+        assert_eq!(expected.cached_input_per_million, Some(0.006));
+        assert_eq!(expected.cache_write_input_per_million, Some(0.30));
+        assert_eq!(expected.output_per_million, 1.20);
+        assert_eq!(expected.long_write_per_million, None);
+        for input_tokens in [0, 1, 100_000, 500_000, 1_000_000, u64::MAX] {
+            assert_same_rates(
+                rates(
+                    "opencode-go/kimi-k3.2-flash",
+                    "standard",
+                    input_tokens,
+                    PricingPeriod::Verified,
+                )
+                .unwrap(),
+                expected,
+                &format!("{input_tokens} input tokens"),
+            );
+        }
+        for rejected in [
+            "kimi-k3.2-flash",
+            "Kimi K3.2 Flash",
+            "opencode/kimi-k3.2-flash",
+            "opencode-go/kimi-k3.2-flash-fast",
+            "opencode-go/Kimi-K3.2-Flash",
+            "opencode-go/kimi-k3.2",
+            "opencode-go/kimi-k3.2-flash-high",
+        ] {
+            assert!(
+                rates(rejected, "standard", 0, PricingPeriod::Verified).is_none(),
+                "{rejected}"
+            );
+        }
+        for tier in ["batch", "flex", "priority", "fast", "free"] {
+            assert!(
+                rates(
+                    "opencode-go/kimi-k3.2-flash",
+                    tier,
+                    0,
+                    PricingPeriod::Verified
+                )
+                .is_none(),
+                "{tier}"
+            );
+        }
     }
 
     #[test]

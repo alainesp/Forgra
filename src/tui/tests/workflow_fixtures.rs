@@ -68,6 +68,11 @@ pub(super) fn set_manual_workflow_step_profile(
     });
 }
 
+pub(super) fn expand_workflow_collapsible_steps(app: &mut TuiApp) {
+    app.replan_expanded = true;
+    app.refactor_expanded = true;
+}
+
 pub(super) fn click_live_icon(app: &mut TuiApp, id: &str) {
     let hit = {
         let _guard = super::super::guarded_fs::forbid_io();

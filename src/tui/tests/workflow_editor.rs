@@ -367,7 +367,8 @@ fn workflow_composer_preview_uses_minimal_labels_and_title_menu_edits_hidden_har
 #[test]
 fn workflow_composer_progressive_labels_match_every_expansion_boundary() {
     let (_temp, root) = temp_root();
-    let app = test_app(root);
+    let mut app = test_app(root);
+    expand_workflow_collapsible_steps(&mut app);
     let workflow_id = app.composer.workflow_id.clone();
     let graph = app.workflow_graph_for_id(&workflow_id).unwrap();
     let step_index = |step_id: &str| {
@@ -658,6 +659,7 @@ fn workflow_composer_progressive_labels_do_not_bypass_blocked_providers_or_space
 fn workflow_composer_disabled_replan_keeps_profile_on_cold_or_warm_render() {
     let (_temp, root) = temp_root();
     let mut app = test_app(root);
+    expand_workflow_collapsible_steps(&mut app);
     app.forgra_config.replan.minimum_difficulty = crate::harness_config::RefactorMinimum::Disabled;
     let id = app.composer.workflow_id.clone();
     let graph = app.workflow_graph_for_id(&id).unwrap();
@@ -679,6 +681,7 @@ fn workflow_composer_disabled_replan_keeps_profile_on_cold_or_warm_render() {
 fn workflow_composer_progressive_labels_skip_disabled_review() {
     let (_temp, root) = temp_root();
     let mut app = test_app(root);
+    expand_workflow_collapsible_steps(&mut app);
     app.forgra_config.review.minimum_impact = ReviewMinimum::Disabled;
     let workflow_id = app.composer.workflow_id.clone();
     let graph = app.workflow_graph_for_id(&workflow_id).unwrap();
@@ -1167,6 +1170,7 @@ fn workflow_composer_git_node_uses_antigravity_diagram_label() {
 fn workflow_composer_connector_icons_follow_automation_overrides() {
     let (_temp, root) = temp_root();
     let mut app = test_app(root);
+    expand_workflow_collapsible_steps(&mut app);
     let workflow_id = app.composer.workflow_id.clone();
     let graph = app.workflow_graph_for_id(&workflow_id).unwrap();
 
@@ -2916,6 +2920,7 @@ fn difficulty_composer_columns_disabled_and_cancel() {
     use crate::harness_config::RefactorMinimum::*;
     let (_temp, root) = temp_git_root();
     let mut app = test_app(root);
+    expand_workflow_collapsible_steps(&mut app);
     app.composer.set_prompt("draft".into());
     app.composer.cursor = 2;
     let image = ComposerImageAttachment {
@@ -3344,6 +3349,7 @@ fn difficulty_composer_disabled_profiles_restore_overrides_and_block_stale_edito
     use crate::harness_config::RefactorMinimum::*;
     let (_temp, root) = temp_git_root();
     let mut app = test_app(root);
+    expand_workflow_collapsible_steps(&mut app);
     app.palette.muted = Color::Rgb(121, 122, 123);
     let workflow = app.composer.workflow_id.clone();
     let graph = app.workflow_graph_for_id(&workflow).unwrap();
@@ -3414,4 +3420,856 @@ fn difficulty_composer_disabled_profiles_restore_overrides_and_block_stale_edito
         workflow_step_automation_override(&app, &workflow, "replan"),
         Some(StepAutomationMode::Manual)
     );
+}
+
+fn workflow_collapse_glyph(collapsed: bool, mode: IconMode) -> &'static str {
+    match (collapsed, mode) {
+        (true, IconMode::Ascii) => ">",
+        (false, IconMode::Ascii) => "v",
+        (true, IconMode::Unicode | IconMode::Nerd) => "▸",
+        (false, IconMode::Unicode | IconMode::Nerd) => "▾",
+    }
+}
+
+fn click_workflow_collapse_hit(app: &mut TuiApp, step_id: &str, cell_offset: u16) -> Rect {
+    let hit = app
+        .layout
+        .composer_workflow_collapse_hits
+        .iter()
+        .find(|hit| hit.step_id == step_id)
+        .cloned()
+        .expect("composer workflow collapse hit")
+        .area;
+    app.handle_mouse_event(mouse(
+        MouseEventKind::Down(MouseButton::Left),
+        hit.x.saturating_add(cell_offset),
+        hit.y,
+    ));
+    hit
+}
+
+#[test]
+fn workflow_composer_collapse_defaults_states_independent_toggling_and_restart_without_io() {
+    let (_temp, root) = temp_root();
+    let mut app = test_app(root.clone());
+    assert!(!app.replan_expanded);
+    assert!(!app.refactor_expanded);
+    let workflow = app.composer.workflow_id.clone();
+    let graph = app.workflow_graph_for_id(&workflow).unwrap();
+    let step_index = |step_id: &str| {
+        graph
+            .steps()
+            .iter()
+            .position(|step| step.id == step_id)
+            .unwrap()
+    };
+    let replan_index = step_index("replan");
+    let refactor_index = step_index("refactor");
+    let difficulty = format!(
+        "{} High",
+        activity_icon(ActivityRailItem::Settings, app.icon_mode).trim_end_matches('\u{fe0e}')
+    );
+    let mut collapsed_width = 0;
+    let mut expanded_width = 0;
+    {
+        let _guard = super::super::guarded_fs::forbid_io();
+        for (replan_expanded, refactor_expanded) in
+            [(false, false), (true, false), (false, true), (true, true)]
+        {
+            app.replan_expanded = replan_expanded;
+            app.refactor_expanded = refactor_expanded;
+            let resolver = app.composer_workflow_layout_resolver(&workflow, &graph);
+            let densities = vec![ComposerWorkflowLabelDensity::Minimal; graph.steps().len()];
+            let layout = resolver.layout(&graph, &densities);
+            for (index, expanded) in [
+                (replan_index, replan_expanded),
+                (refactor_index, refactor_expanded),
+            ] {
+                let node = &layout.nodes[index];
+                let step = &graph.steps()[index];
+                assert!(node.collapsible);
+                assert_eq!(node.collapsed, !expanded);
+                assert_eq!(node.difficulty_row, if expanded { 1 } else { 2 });
+                assert_eq!(node.disabled, false);
+                assert!(node.difficulty.is_some());
+                let expected_title = step.id.to_uppercase();
+                if expanded {
+                    assert_eq!(node.title, format!("{expected_title} {difficulty}"));
+                    assert_ne!(node.detail, difficulty);
+                    assert!(!node.detail_segments.is_empty());
+                } else {
+                    assert_eq!(node.title, expected_title);
+                    assert_eq!(node.detail, difficulty);
+                    assert!(node.detail_segments.is_empty());
+                }
+                assert_eq!(resolver.eligible_step_indices().contains(&index), expanded);
+            }
+            assert_eq!(layout.layout.nodes.len(), graph.steps().len());
+            assert!(layout.layout.height <= COMPOSER_WORKFLOW_PREVIEW_ROWS as usize);
+            assert!(layout.layout.nodes.iter().all(|node| node.height == 4));
+            if !replan_expanded && !refactor_expanded {
+                collapsed_width = composer_workflow_preview_content_width_for_test(&graph, &layout);
+            }
+            if replan_expanded && refactor_expanded {
+                expanded_width = composer_workflow_preview_content_width_for_test(&graph, &layout);
+            }
+            for _ in 0..2 {
+                let buffer = render_to_buffer(&mut app, 300, 30);
+                for (step_id, expanded) in
+                    [("replan", replan_expanded), ("refactor", refactor_expanded)]
+                {
+                    let hit = app
+                        .layout
+                        .composer_workflow_collapse_hits
+                        .iter()
+                        .find(|hit| hit.step_id == step_id)
+                        .cloned()
+                        .expect("collapsed step hit");
+                    assert_eq!(hit.area.width, 3);
+                    assert_eq!(
+                        buffer_area_text(&buffer, hit.area),
+                        format!(" {} ", workflow_collapse_glyph(!expanded, app.icon_mode))
+                    );
+                }
+            }
+        }
+    }
+    assert!(collapsed_width > 0);
+    assert!(expanded_width > collapsed_width);
+
+    app.replan_expanded = false;
+    app.refactor_expanded = false;
+    app.composer.workflow_preview_reveal_step = None;
+    assert!(app.set_workflow_step_expanded(&workflow, "replan", true));
+    assert!(app.replan_expanded && !app.refactor_expanded);
+    assert!(app.toggle_workflow_step_expanded(&workflow, "refactor"));
+    assert!(app.replan_expanded && app.refactor_expanded);
+    assert!(app.toggle_workflow_step_expanded(&workflow, "replan"));
+    assert!(!app.replan_expanded && app.refactor_expanded);
+    assert!(!app.set_workflow_step_expanded(&workflow, "replan", false));
+    assert!(app.set_workflow_step_expanded(&workflow, "replan", true));
+    assert!(app.replan_expanded && app.refactor_expanded);
+
+    render_to_text(&mut app, 300, 30);
+    app.composer.workflow_id = "ask".to_owned();
+    render_to_text(&mut app, 300, 30);
+    assert!(app.replan_expanded && app.refactor_expanded);
+    app.composer.workflow_id = workflow.clone();
+    app.set_shared_composer_expanded(false);
+    app.set_shared_composer_expanded(true);
+    render_to_text(&mut app, 300, 30);
+    let layout = app.composer_workflow_graph_layout(&workflow, &graph);
+    assert!(!layout.nodes[replan_index].collapsed);
+    assert!(!layout.nodes[refactor_index].collapsed);
+    drop(app);
+
+    let restarted = test_app(root);
+    assert!(!restarted.replan_expanded);
+    assert!(!restarted.refactor_expanded);
+    let restarted_layout = restarted.composer_workflow_graph_layout(&workflow, &graph);
+    assert!(restarted_layout.nodes[replan_index].collapsed);
+    assert!(restarted_layout.nodes[refactor_index].collapsed);
+}
+
+#[test]
+fn workflow_composer_collapse_mouse_padding_preserves_focus_draft_cursor_selection() {
+    let (_temp, root) = temp_root();
+    let mut app = test_app(root);
+    let workflow = app.composer.workflow_id.clone();
+    let graph = app.workflow_graph_for_id(&workflow).unwrap();
+    let selection = ComposerTextSelection {
+        anchor: 2,
+        focus: 7,
+        dragging: false,
+    };
+    app.composer.set_prompt("keep this draft".to_owned());
+    app.composer.cursor = 5;
+    app.composer.selection = Some(selection);
+    app.focus_pane = FocusPane::Composer;
+    app.composer.focus = ComposerFocus::Implement;
+    let _guard = super::super::guarded_fs::forbid_io();
+    let buffer = render_to_buffer(&mut app, 300, 30);
+    let replan_hit = app
+        .layout
+        .composer_workflow_collapse_hits
+        .iter()
+        .find(|hit| hit.step_id == "replan")
+        .cloned()
+        .unwrap();
+    assert_eq!(
+        buffer_area_text(&buffer, replan_hit.area),
+        format!(" {} ", workflow_collapse_glyph(true, app.icon_mode))
+    );
+    let replan_hit = click_workflow_collapse_hit(&mut app, "replan", 1);
+    assert!(app.replan_expanded);
+    assert!(!app.refactor_expanded);
+    assert_eq!(app.focus_pane, FocusPane::Composer);
+    assert_eq!(app.composer.focus, ComposerFocus::Implement);
+    assert_eq!(app.composer.prompt, "keep this draft");
+    assert_eq!(app.composer.cursor, 5);
+    assert_eq!(app.composer.selection, Some(selection));
+    let buffer = render_to_buffer(&mut app, 300, 30);
+    let replan_expanded_hit = app
+        .layout
+        .composer_workflow_collapse_hits
+        .iter()
+        .find(|hit| hit.step_id == "replan")
+        .cloned()
+        .unwrap();
+    assert_eq!(replan_expanded_hit.area.y, replan_hit.y);
+    assert_eq!(
+        buffer_area_text(&buffer, replan_expanded_hit.area),
+        format!(" {} ", workflow_collapse_glyph(false, app.icon_mode))
+    );
+    let layout = app.composer_workflow_graph_layout(&workflow, &graph);
+    assert!(!layout.nodes[1].collapsed);
+    assert!(layout.nodes[3].collapsed);
+
+    click_workflow_collapse_hit(&mut app, "replan", 0);
+    assert!(!app.replan_expanded);
+    assert_eq!(app.composer.focus, ComposerFocus::Implement);
+    assert_eq!(app.composer.selection, Some(selection));
+    let _ = render_to_buffer(&mut app, 300, 30);
+
+    click_workflow_collapse_hit(&mut app, "replan", 2);
+    assert!(app.replan_expanded);
+    assert_eq!(app.composer.prompt, "keep this draft");
+    assert_eq!(app.composer.cursor, 5);
+    assert_eq!(app.composer.selection, Some(selection));
+
+    app.focus_pane = FocusPane::Main;
+    app.composer.focus = ComposerFocus::Prompt;
+    let _ = render_to_buffer(&mut app, 300, 30);
+    click_workflow_collapse_hit(&mut app, "refactor", 1);
+    assert!(app.replan_expanded && app.refactor_expanded);
+    assert_eq!(app.focus_pane, FocusPane::Main);
+    assert_eq!(app.composer.focus, ComposerFocus::Prompt);
+    assert_eq!(app.composer.prompt, "keep this draft");
+    assert_eq!(app.composer.cursor, 5);
+    assert_eq!(app.composer.selection, Some(selection));
+}
+
+#[test]
+fn difficulty_composer_collapse_keyboard_left_right_enter_and_rows_without_io() {
+    let (_temp, root) = temp_root();
+    let (mut app, tx, logs) = test_app_with_channels(root);
+    let workflow = app.composer.workflow_id.clone();
+    let graph = app.workflow_graph_for_id(&workflow).unwrap();
+    let selection = ComposerTextSelection {
+        anchor: 1,
+        focus: 4,
+        dragging: false,
+    };
+    app.composer.set_prompt("keep".to_owned());
+    app.composer.cursor = 2;
+    app.composer.selection = Some(selection);
+    app.focus_pane = FocusPane::Composer;
+    app.composer.focus = ComposerFocus::ReplanDifficulty;
+    let difficulty = format!(
+        "{} High",
+        activity_icon(ActivityRailItem::Settings, app.icon_mode).trim_end_matches('\u{fe0e}')
+    );
+    let _guard = super::super::guarded_fs::forbid_io();
+    let buffer = render_to_buffer(&mut app, 300, 30);
+    let preview = app.layout.composer_workflow_preview_area.unwrap();
+    let collapsed_hit =
+        composer_workflow_field_hit(&app, "replan", ComposerWorkflowField::Difficulty).area;
+    assert_eq!(collapsed_hit.y, preview.y + 2);
+    assert_eq!(
+        usize::from(collapsed_hit.width),
+        crate::tui::display_width(&difficulty)
+    );
+    for x in collapsed_hit.x..collapsed_hit.right() {
+        assert!(
+            buffer[(x, collapsed_hit.y)]
+                .modifier
+                .contains(Modifier::UNDERLINED)
+        );
+    }
+
+    app.handle_key(
+        KeyEvent::new(KeyCode::Right, KeyModifiers::NONE),
+        &tx,
+        &logs,
+    )
+    .unwrap();
+    assert!(app.replan_expanded);
+    assert!(!app.refactor_expanded);
+    assert_eq!(app.composer.focus, ComposerFocus::ReplanDifficulty);
+    assert_eq!(app.composer.prompt, "keep");
+    assert_eq!(app.composer.cursor, 2);
+    assert_eq!(app.composer.selection, Some(selection));
+    let buffer = render_to_buffer(&mut app, 300, 30);
+    let expanded_hit =
+        composer_workflow_field_hit(&app, "replan", ComposerWorkflowField::Difficulty).area;
+    assert_eq!(expanded_hit.y + 1, collapsed_hit.y);
+    for x in expanded_hit.x..expanded_hit.right() {
+        assert!(
+            buffer[(x, expanded_hit.y)]
+                .modifier
+                .contains(Modifier::UNDERLINED)
+        );
+    }
+    let layout = app.composer_workflow_graph_layout(&workflow, &graph);
+    assert!(!layout.nodes[1].collapsed);
+    assert!(layout.nodes[1].title.ends_with(" High"));
+    assert!(layout.nodes[3].collapsed);
+
+    app.handle_key(KeyEvent::new(KeyCode::Left, KeyModifiers::NONE), &tx, &logs)
+        .unwrap();
+    assert!(!app.replan_expanded);
+    assert_eq!(app.composer.focus, ComposerFocus::ReplanDifficulty);
+    assert_eq!(app.composer.selection, Some(selection));
+    let _ = render_to_buffer(&mut app, 300, 30);
+    let collapsed_again =
+        composer_workflow_field_hit(&app, "replan", ComposerWorkflowField::Difficulty).area;
+    assert_eq!(collapsed_again.y, collapsed_hit.y);
+
+    app.handle_key(
+        KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
+        &tx,
+        &logs,
+    )
+    .unwrap();
+    assert!(matches!(
+        app.composer.popover,
+        Some(ComposerPopover::Difficulty(_))
+    ));
+    assert_eq!(app.composer.focus, ComposerFocus::ReplanDifficulty);
+    app.handle_composer_popover_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+    assert_eq!(app.composer.focus, ComposerFocus::ReplanDifficulty);
+
+    app.handle_key(
+        KeyEvent::new(KeyCode::Right, KeyModifiers::NONE),
+        &tx,
+        &logs,
+    )
+    .unwrap();
+    assert!(app.replan_expanded);
+    app.handle_key(
+        KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
+        &tx,
+        &logs,
+    )
+    .unwrap();
+    assert!(matches!(
+        app.composer.popover,
+        Some(ComposerPopover::Difficulty(_))
+    ));
+    app.handle_composer_popover_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+
+    app.composer.focus = ComposerFocus::RefactorDifficulty;
+    let _ = render_to_buffer(&mut app, 300, 30);
+    app.handle_key(
+        KeyEvent::new(KeyCode::Right, KeyModifiers::NONE),
+        &tx,
+        &logs,
+    )
+    .unwrap();
+    assert!(app.replan_expanded && app.refactor_expanded);
+    app.handle_key(KeyEvent::new(KeyCode::Left, KeyModifiers::NONE), &tx, &logs)
+        .unwrap();
+    assert!(app.replan_expanded && !app.refactor_expanded);
+    assert_eq!(app.composer.focus, ComposerFocus::RefactorDifficulty);
+}
+
+#[test]
+fn workflow_composer_collapse_disabled_steps_inspect_and_edit_difficulty() {
+    use crate::harness_config::RefactorMinimum::{Disabled, High, Low, XHigh};
+    let (_temp, root) = temp_git_root();
+    let mut app = test_app(root);
+    let workflow = app.composer.workflow_id.clone();
+    let graph = app.workflow_graph_for_id(&workflow).unwrap();
+    app.palette.muted = Color::Rgb(121, 122, 123);
+    app.forgra_config.replan.minimum_difficulty = Disabled;
+    app.forgra_config.refactor.minimum_difficulty = Disabled;
+    for step in ["replan", "refactor"] {
+        app.update_workflow_node_override(&workflow, step, |node| {
+            node.harness = Some(HarnessKind::Codex);
+            node.model = Some("saved-model".to_owned());
+            node.effort = Some("medium".to_owned());
+            node.automation = Some(StepAutomationMode::Manual);
+        });
+    }
+    let overrides = app.workflow_overrides.clone();
+    {
+        let _guard = super::super::guarded_fs::forbid_io();
+        let buffer = render_to_buffer(&mut app, 300, 30);
+        let preview = app.layout.composer_workflow_preview_area.unwrap();
+        let layout =
+            app.composer_workflow_graph_layout_for_preview(&workflow, &graph, preview.width);
+        for (step_id, index) in [("replan", 1), ("refactor", 3)] {
+            let node = &layout.nodes[index];
+            assert!(node.disabled && node.collapsed && node.collapsible);
+            assert_eq!(node.title, step_id.to_uppercase());
+            assert_eq!(
+                node.detail,
+                format!(
+                    "{} Disabled",
+                    activity_icon(ActivityRailItem::Settings, app.icon_mode)
+                        .trim_end_matches('\u{fe0e}')
+                )
+            );
+            assert!(
+                app.layout
+                    .composer_workflow_field_hits
+                    .iter()
+                    .all(|hit| hit.step_id != step_id
+                        || hit.field == ComposerWorkflowField::Difficulty)
+            );
+            assert!(
+                app.layout
+                    .composer_workflow_title_hits
+                    .iter()
+                    .all(|hit| hit.step_id != step_id)
+            );
+            let hit = app
+                .layout
+                .composer_workflow_collapse_hits
+                .iter()
+                .find(|hit| hit.step_id == step_id)
+                .cloned()
+                .unwrap();
+            assert_eq!(hit.area.width, 3);
+            assert_eq!(
+                buffer_area_text(&buffer, hit.area),
+                format!(" {} ", workflow_collapse_glyph(true, app.icon_mode))
+            );
+            let difficulty =
+                composer_workflow_field_hit(&app, step_id, ComposerWorkflowField::Difficulty).area;
+            assert_eq!(difficulty.y, preview.y + 2);
+        }
+
+        click_workflow_collapse_hit(&mut app, "replan", 1);
+        assert!(app.replan_expanded && !app.refactor_expanded);
+        let buffer = render_to_buffer(&mut app, 300, 30);
+        let preview = app.layout.composer_workflow_preview_area.unwrap();
+        let layout =
+            app.composer_workflow_graph_layout_for_preview(&workflow, &graph, preview.width);
+        let replan = &layout.nodes[1];
+        assert!(replan.disabled && !replan.collapsed);
+        assert!(!replan.detail_segments.is_empty());
+        let model_segment = replan
+            .detail_segments
+            .iter()
+            .find(|segment| segment.field == ComposerWorkflowDetailField::Model)
+            .expect("saved model segment");
+        let node_layout = layout
+            .layout
+            .nodes
+            .iter()
+            .find(|node| node.step_index == 1)
+            .unwrap();
+        let model_x = crate::tui::workflows::workflow_graph_node_label_x(
+            node_layout,
+            crate::tui::display_width(&replan.detail),
+        ) + model_segment.start;
+        let model_screen_x = usize::from(preview.x)
+            .saturating_add(model_x.saturating_sub(app.composer.workflow_preview_scroll_x));
+        assert_eq!(
+            buffer_area_text(
+                &buffer,
+                Rect::new(
+                    model_screen_x as u16,
+                    preview.y + 2,
+                    (model_segment.end - model_segment.start) as u16,
+                    1,
+                ),
+            ),
+            "saved-model"
+        );
+        assert_eq!(
+            buffer[(model_screen_x as u16, preview.y + 2)].fg,
+            app.palette.muted
+        );
+        assert!(
+            app.layout.composer_workflow_field_hits.iter().all(
+                |hit| hit.step_id != "replan" || hit.field == ComposerWorkflowField::Difficulty
+            )
+        );
+        assert!(
+            app.layout
+                .composer_workflow_title_hits
+                .iter()
+                .all(|hit| hit.step_id != "replan")
+        );
+        let expanded_difficulty =
+            composer_workflow_field_hit(&app, "replan", ComposerWorkflowField::Difficulty).area;
+        assert_eq!(expanded_difficulty.y, preview.y + 1);
+        app.handle_mouse_event(mouse(
+            MouseEventKind::Down(MouseButton::Left),
+            expanded_difficulty.x,
+            expanded_difficulty.y,
+        ));
+        assert!(matches!(
+            app.composer.popover,
+            Some(ComposerPopover::Difficulty(_))
+        ));
+        app.handle_composer_popover_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+        let refactor = &layout.nodes[3];
+        assert!(refactor.disabled && refactor.collapsed);
+    }
+    assert_eq!(app.workflow_overrides, overrides);
+
+    // Minimum difficulty remains editable in both collapsed and expanded layouts.
+    for (step, expanded, selected, expected) in [
+        ("replan", false, 0, Low),
+        ("replan", true, 3, XHigh),
+        (
+            "refactor",
+            false,
+            1,
+            crate::harness_config::RefactorMinimum::Medium,
+        ),
+        ("refactor", true, 2, High),
+    ] {
+        app.replan_expanded = false;
+        app.refactor_expanded = false;
+        app.set_workflow_step_expanded(&workflow, step, expanded);
+        app.forgra_config.replan.minimum_difficulty = High;
+        app.forgra_config.refactor.minimum_difficulty = High;
+        render_to_text(&mut app, 300, 30);
+        let hit = composer_workflow_field_hit(&app, step, ComposerWorkflowField::Difficulty).area;
+        app.handle_mouse_event(mouse(MouseEventKind::Down(MouseButton::Left), hit.x, hit.y));
+        assert!(matches!(
+            app.composer.popover,
+            Some(ComposerPopover::Difficulty(_))
+        ));
+        app.confirm_difficulty(selected);
+        assert!(app.composer.popover.is_none());
+        match step {
+            "replan" => assert_eq!(app.forgra_config.replan.minimum_difficulty, expected),
+            "refactor" => assert_eq!(app.forgra_config.refactor.minimum_difficulty, expected),
+            _ => unreachable!(),
+        }
+    }
+}
+
+#[test]
+fn workflow_composer_collapse_icons_modes_clipping_resizing_and_reveal_without_io() {
+    let (_temp, root) = temp_root();
+    let (mut app, tx, logs) = test_app_with_channels(root);
+    let workflow = app.composer.workflow_id.clone();
+    let graph = app.workflow_graph_for_id(&workflow).unwrap();
+    let _guard = super::super::guarded_fs::forbid_io();
+    for mode in [IconMode::Unicode, IconMode::Nerd, IconMode::Ascii] {
+        app.icon_mode = mode;
+        for (replan_expanded, refactor_expanded) in [(false, false), (true, true)] {
+            app.replan_expanded = replan_expanded;
+            app.refactor_expanded = refactor_expanded;
+            for _ in 0..2 {
+                let buffer = render_to_buffer(&mut app, 300, 30);
+                if mode == IconMode::Ascii {
+                    let strip = buffer_area_text(
+                        &buffer,
+                        app.layout.composer_workflow_preview_area.unwrap(),
+                    );
+                    assert!(strip.is_ascii(), "{strip}");
+                }
+                for (step_id, expanded) in
+                    [("replan", replan_expanded), ("refactor", refactor_expanded)]
+                {
+                    let hit = app
+                        .layout
+                        .composer_workflow_collapse_hits
+                        .iter()
+                        .find(|hit| hit.step_id == step_id)
+                        .cloned()
+                        .unwrap();
+                    assert_eq!(
+                        buffer_area_text(&buffer, hit.area),
+                        format!(" {} ", workflow_collapse_glyph(!expanded, mode))
+                    );
+                }
+            }
+        }
+    }
+    app.icon_mode = IconMode::Unicode;
+    app.replan_expanded = false;
+    app.refactor_expanded = false;
+    app.composer.workflow_preview_reveal_step = None;
+    let resolver = app.composer_workflow_layout_resolver(&workflow, &graph);
+    let minimal = resolver.layout(
+        &graph,
+        &vec![ComposerWorkflowLabelDensity::Minimal; graph.steps().len()],
+    );
+    let refactor_index = graph
+        .steps()
+        .iter()
+        .position(|step| step.id == "refactor")
+        .unwrap();
+    let replan_index = graph
+        .steps()
+        .iter()
+        .position(|step| step.id == "replan")
+        .unwrap();
+    let minimal_node = |index: usize| {
+        minimal
+            .layout
+            .nodes
+            .iter()
+            .find(|node| node.step_index == index)
+            .unwrap()
+            .clone()
+    };
+    let collapsed_refactor = minimal_node(refactor_index);
+    let viewport_width = collapsed_refactor.x + collapsed_refactor.width;
+    let terminal_width =
+        terminal_width_for_composer_workflow_preview_content(&mut app, viewport_width);
+    app.reconcile_side_panel(terminal_width);
+    app.set_side_panel_visible(true);
+    app.focus_pane = FocusPane::Composer;
+    app.composer.focus = ComposerFocus::RefactorDifficulty;
+    let _ = render_to_buffer(&mut app, terminal_width, 30);
+    let preview = app.layout.composer_workflow_preview_area.unwrap();
+    assert_eq!(usize::from(preview.width), viewport_width);
+    assert_eq!(app.composer.workflow_preview_scroll_x, 0);
+    let _ = render_to_buffer(&mut app, terminal_width, 30);
+    app.replan_expanded = false;
+    app.refactor_expanded = false;
+    app.handle_key(
+        KeyEvent::new(KeyCode::Right, KeyModifiers::NONE),
+        &tx,
+        &logs,
+    )
+    .unwrap();
+    assert!(app.refactor_expanded && !app.replan_expanded);
+    let buffer = render_to_buffer(&mut app, terminal_width, 30);
+    let layout = app.composer_workflow_graph_layout_for_preview(&workflow, &graph, preview.width);
+    let expanded_refactor = layout
+        .layout
+        .nodes
+        .iter()
+        .find(|node| node.step_index == refactor_index)
+        .unwrap();
+    let expected_scroll =
+        (expanded_refactor.x + expanded_refactor.width).saturating_sub(viewport_width);
+    assert!(expected_scroll > 0);
+    assert_eq!(app.composer.workflow_preview_scroll_x, expected_scroll);
+    let refactor_hit = app
+        .layout
+        .composer_workflow_collapse_hits
+        .iter()
+        .find(|hit| hit.step_id == "refactor")
+        .cloned()
+        .unwrap();
+    assert_eq!(refactor_hit.area.width, 3);
+    assert_eq!(
+        buffer_area_text(&buffer, refactor_hit.area),
+        format!(" {} ", workflow_collapse_glyph(false, IconMode::Unicode))
+    );
+    let _ = render_to_buffer(&mut app, terminal_width, 30);
+    assert_eq!(app.composer.workflow_preview_scroll_x, expected_scroll);
+
+    let _ = render_to_buffer(&mut app, 300, 30);
+    assert_eq!(app.composer.workflow_preview_scroll_x, 0);
+    let _ = render_to_buffer(&mut app, terminal_width, 30);
+    assert_eq!(app.composer.workflow_preview_scroll_x, expected_scroll);
+
+    app.handle_key(KeyEvent::new(KeyCode::Left, KeyModifiers::NONE), &tx, &logs)
+        .unwrap();
+    assert!(!app.refactor_expanded);
+    let buffer = render_to_buffer(&mut app, terminal_width, 30);
+    assert_eq!(app.composer.workflow_preview_scroll_x, expected_scroll);
+    let refactor_hit = app
+        .layout
+        .composer_workflow_collapse_hits
+        .iter()
+        .find(|hit| hit.step_id == "refactor")
+        .cloned()
+        .unwrap();
+    assert_eq!(
+        buffer_area_text(&buffer, refactor_hit.area),
+        format!(" {} ", workflow_collapse_glyph(true, IconMode::Unicode))
+    );
+
+    // Clip a collapsed icon so only its right padding cell is visible and clickable.
+    app.focus_pane = FocusPane::Main;
+    app.composer.workflow_preview_reveal_step = None;
+    let replan_node = minimal_node(replan_index);
+    app.composer.workflow_preview_scroll_x = replan_node.x + 3;
+    let _ = render_to_buffer(&mut app, terminal_width, 30);
+    let clipped = app
+        .layout
+        .composer_workflow_collapse_hits
+        .iter()
+        .find(|hit| hit.step_id == "replan")
+        .cloned()
+        .expect("clipped collapse hit");
+    assert_eq!(clipped.area.width, 1);
+    assert_eq!(clipped.area.x, preview.x);
+    app.handle_mouse_event(mouse(
+        MouseEventKind::Down(MouseButton::Left),
+        clipped.area.x,
+        clipped.area.y,
+    ));
+    assert!(app.replan_expanded);
+    let buffer = render_to_buffer(&mut app, terminal_width, 30);
+    let replan_hit = app
+        .layout
+        .composer_workflow_collapse_hits
+        .iter()
+        .find(|hit| hit.step_id == "replan")
+        .cloned()
+        .unwrap();
+    assert_eq!(replan_hit.area.width, 3);
+    assert_eq!(
+        buffer_area_text(&buffer, replan_hit.area),
+        format!(" {} ", workflow_collapse_glyph(false, IconMode::Unicode))
+    );
+}
+
+#[test]
+fn workflow_composer_collapse_keeps_profile_menus_and_connectors_aligned() {
+    let (_temp, root) = temp_root();
+    let mut app = test_app(root);
+    let workflow = app.composer.workflow_id.clone();
+    let graph = app.workflow_graph_for_id(&workflow).unwrap();
+    let _guard = super::super::guarded_fs::forbid_io();
+    for (replan_expanded, refactor_expanded) in
+        [(false, false), (true, false), (false, true), (true, true)]
+    {
+        app.replan_expanded = replan_expanded;
+        app.refactor_expanded = refactor_expanded;
+        let buffer = render_to_buffer(&mut app, 300, 30);
+        let preview = app.layout.composer_workflow_preview_area.unwrap();
+        let layout =
+            app.composer_workflow_graph_layout_for_preview(&workflow, &graph, preview.width);
+        let refactor_index = graph
+            .steps()
+            .iter()
+            .position(|step| step.id == "refactor")
+            .unwrap();
+        let tests_index = graph
+            .steps()
+            .iter()
+            .position(|step| step.id == "tests")
+            .unwrap();
+        let refactor_node = layout
+            .layout
+            .nodes
+            .iter()
+            .find(|node| node.step_index == refactor_index)
+            .unwrap();
+        let tests_node = layout
+            .layout
+            .nodes
+            .iter()
+            .find(|node| node.step_index == tests_index)
+            .unwrap();
+        let automation =
+            composer_workflow_field_hit(&app, "refactor", ComposerWorkflowField::Automation);
+        let expected_connector = match app.icon_mode {
+            IconMode::Ascii => "A",
+            IconMode::Unicode | IconMode::Nerd => "⚡",
+        };
+        assert_eq!(
+            buffer_row_text(
+                &buffer,
+                automation.area.y,
+                automation.area.x,
+                automation.area.width
+            )
+            .trim_end(),
+            expected_connector
+        );
+        let content_x =
+            usize::from(automation.area.x - preview.x) + app.composer.workflow_preview_scroll_x;
+        assert!(content_x >= refactor_node.x + refactor_node.width);
+        assert!(content_x < tests_node.x);
+
+        for step_id in ["replan", "refactor"] {
+            let expanded = if step_id == "replan" {
+                replan_expanded
+            } else {
+                refactor_expanded
+            };
+            render_to_text(&mut app, 300, 30);
+            let entries = app.composer_workflow_title_menu_entries_for_step_id(step_id);
+            let debug = format!("{entries:?}");
+            let has_harness = debug.contains("Harness: Codex");
+            let has_model = debug.contains("Model:");
+            let has_effort = debug.contains("Effort:");
+            if expanded {
+                assert!(!has_harness && !has_model && !has_effort, "{debug}");
+            } else {
+                assert!(has_harness && has_model && has_effort, "{debug}");
+                assert!(
+                    app.layout
+                        .composer_workflow_field_hits
+                        .iter()
+                        .all(|hit| hit.step_id != step_id
+                            || hit.field == ComposerWorkflowField::Difficulty
+                            || hit.field == ComposerWorkflowField::Automation)
+                );
+            }
+            let title = composer_workflow_title_hit(&app, step_id);
+            app.handle_mouse_event(mouse(
+                MouseEventKind::Down(MouseButton::Left),
+                title.area.x,
+                title.area.y,
+            ));
+            assert!(matches!(
+                app.composer.popover,
+                Some(ComposerPopover::WorkflowTitleMenu { step_id: ref opened, .. })
+                    if opened == step_id
+            ));
+            app.handle_composer_popover_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+        }
+    }
+}
+
+#[test]
+fn workflow_composer_collapse_cold_warm_typing_and_resize_are_disk_free() {
+    let (_temp, root) = temp_root();
+    let (mut app, tx, logs) = test_app_with_channels(root);
+    app.focus_pane = FocusPane::Composer;
+    app.composer.focus = ComposerFocus::Prompt;
+    let _guard = super::super::guarded_fs::forbid_io();
+    for _ in 0..2 {
+        let text = render_to_text(&mut app, 160, 30);
+        assert!(text.contains("REPLAN"));
+        assert!(text.contains("REFACTOR"));
+    }
+    app.handle_key(
+        KeyEvent::new(KeyCode::Char('a'), KeyModifiers::NONE),
+        &tx,
+        &logs,
+    )
+    .unwrap();
+    for _ in 0..2 {
+        let _ = render_to_text(&mut app, 160, 30);
+    }
+    assert_eq!(app.composer.prompt, "a");
+    let hit = app
+        .layout
+        .composer_workflow_collapse_hits
+        .iter()
+        .find(|hit| hit.step_id == "replan")
+        .cloned()
+        .unwrap();
+    app.handle_mouse_event(mouse(
+        MouseEventKind::Down(MouseButton::Left),
+        hit.area.x + 1,
+        hit.area.y,
+    ));
+    assert!(app.replan_expanded);
+    for width in [160, 70, 160] {
+        for _ in 0..2 {
+            let _ = render_to_text(&mut app, width, 30);
+        }
+        assert_eq!(app.composer.prompt, "a");
+        assert!(app.replan_expanded);
+    }
+    app.handle_key(
+        KeyEvent::new(KeyCode::Char('b'), KeyModifiers::NONE),
+        &tx,
+        &logs,
+    )
+    .unwrap();
+    for _ in 0..2 {
+        let _ = render_to_text(&mut app, 120, 30);
+    }
+    assert_eq!(app.composer.prompt, "ab");
+    assert!(app.replan_expanded);
 }

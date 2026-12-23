@@ -949,6 +949,7 @@ pub(in crate::tui) struct UiLayout {
     pub(in crate::tui) composer_dialog_notice_hit: Option<Rect>,
     pub(in crate::tui) composer_workflow_field_hits: Vec<ComposerWorkflowFieldHit>,
     pub(in crate::tui) composer_workflow_title_hits: Vec<ComposerWorkflowTitleHit>,
+    pub(in crate::tui) composer_workflow_collapse_hits: Vec<ComposerWorkflowCollapseHit>,
     pub(in crate::tui) composer_workflow_profile_hits: Vec<ComposerWorkflowProfileHit>,
     pub(in crate::tui) composer_workflow_profiles_dialog: Option<Rect>,
     pub(in crate::tui) composer_workflow_preview_area: Option<Rect>,

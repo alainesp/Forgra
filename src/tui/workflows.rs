@@ -321,6 +321,57 @@ impl TuiApp {
         resolver.layout(graph, &densities)
     }
 
+    pub(super) fn workflow_step_expanded(&self, workflow_id: &str, step_id: &str) -> bool {
+        if workflow_id != crate::workflows::PLAN_IMPLEMENT_REVIEW_WORKFLOW_ID {
+            return true;
+        }
+        match step_id {
+            "replan" => self.replan_expanded,
+            "refactor" => self.refactor_expanded,
+            _ => true,
+        }
+    }
+
+    pub(super) fn set_workflow_step_expanded(
+        &mut self,
+        workflow_id: &str,
+        step_id: &str,
+        expanded: bool,
+    ) -> bool {
+        if workflow_id != crate::workflows::PLAN_IMPLEMENT_REVIEW_WORKFLOW_ID {
+            return false;
+        }
+        let flag = match step_id {
+            "replan" => &mut self.replan_expanded,
+            "refactor" => &mut self.refactor_expanded,
+            _ => return false,
+        };
+        if *flag == expanded {
+            return false;
+        }
+        *flag = expanded;
+        self.composer.workflow_preview_reveal_step =
+            Some((workflow_id.to_owned(), step_id.to_owned()));
+        self.composer.workflow_preview_reveal_scroll = None;
+        true
+    }
+
+    pub(super) fn toggle_workflow_step_expanded(
+        &mut self,
+        workflow_id: &str,
+        step_id: &str,
+    ) -> bool {
+        if workflow_id != crate::workflows::PLAN_IMPLEMENT_REVIEW_WORKFLOW_ID {
+            return false;
+        }
+        let expanded = match step_id {
+            "replan" => self.replan_expanded,
+            "refactor" => self.refactor_expanded,
+            _ => return false,
+        };
+        self.set_workflow_step_expanded(workflow_id, step_id, !expanded)
+    }
+
     pub(super) fn composer_workflow_layout_resolver(
         &self,
         workflow_id: &str,
@@ -333,14 +384,18 @@ impl TuiApp {
             let automation = self.effective_workflow_step_automation(workflow_id, step);
             let disabled = profiles.disabled(workflow_id, &step.id);
             let minimum = profiles.minimum(workflow_id, &step.id);
+            let collapsible = minimum.is_some();
+            let collapsed = collapsible && !self.workflow_step_expanded(workflow_id, &step.id);
             // Disabled Review replaces the profile. Optional steps retain it.
-            let candidates =
-                if composer_workflow_step_has_profile(step) && (!disabled || minimum.is_some()) {
-                    eligible_steps.push(index);
-                    profiles.candidates(step)
-                } else {
-                    Vec::new()
-                };
+            let candidates = if composer_workflow_step_has_profile(step)
+                && (!disabled || minimum.is_some())
+                && !collapsed
+            {
+                eligible_steps.push(index);
+                profiles.candidates(step)
+            } else {
+                Vec::new()
+            };
             steps.push(ResolvedComposerWorkflowStep::new(
                 step,
                 automation,
@@ -348,6 +403,7 @@ impl TuiApp {
                 &candidates,
                 disabled,
                 minimum,
+                collapsed,
             ));
         }
         ComposerWorkflowLayoutResolver {
@@ -899,10 +955,13 @@ struct ComposerWorkflowDetailRow {
 struct ResolvedComposerWorkflowStep {
     name: std::ops::Range<usize>,
     difficulty: Option<std::ops::Range<usize>>,
+    difficulty_row: usize,
     step_id: String,
     title: String,
     connector_label: String,
     disabled: bool,
+    collapsible: bool,
+    collapsed: bool,
     style: WorkflowNodeStyle,
     details: [ComposerWorkflowDetailRow; 3],
 }
@@ -945,12 +1004,15 @@ impl ComposerWorkflowLayoutResolver {
 pub(super) struct ComposerWorkflowNodeVisual {
     pub(super) name: std::ops::Range<usize>,
     pub(super) difficulty: Option<std::ops::Range<usize>>,
+    pub(super) difficulty_row: usize,
     pub(super) step_id: String,
     pub(super) title: String,
     pub(super) detail: String,
     pub(super) detail_segments: Vec<ComposerWorkflowDetailSegment>,
     pub(super) connector_label: String,
     pub(super) disabled: bool,
+    pub(super) collapsible: bool,
+    pub(super) collapsed: bool,
     style: WorkflowNodeStyle,
 }
 
@@ -1187,8 +1249,20 @@ impl ResolvedComposerWorkflowStep {
         profiles: &[HarnessProfile],
         disabled: bool,
         minimum: Option<RefactorMinimum>,
+        collapsed: bool,
     ) -> Self {
-        let details = if disabled && minimum.is_none() {
+        let difficulty_text = minimum.map(|value| {
+            let icon =
+                activity_icon(ActivityRailItem::Settings, icon_mode).trim_end_matches('\u{fe0e}');
+            format!("{icon} {}", value.label())
+        });
+        let details = if collapsed {
+            let row = ComposerWorkflowDetailRow {
+                detail: difficulty_text.clone().unwrap_or_default(),
+                segments: Vec::new(),
+            };
+            [row.clone(), row.clone(), row]
+        } else if disabled && minimum.is_none() {
             let row = ComposerWorkflowDetailRow {
                 detail: "Disabled".to_owned(),
                 segments: Vec::new(),
@@ -1211,13 +1285,21 @@ impl ResolvedComposerWorkflowStep {
         };
         let mut title = composer_workflow_title_row(step_display_name(&step.id));
         let name = 0..display_width(&title);
-        let difficulty = minimum.map(|value| {
-            // Mermaid stores one glyph per cell. Omit the zero-width text selector.
-            let icon =
-                activity_icon(ActivityRailItem::Settings, icon_mode).trim_end_matches('\u{fe0e}');
-            title.push_str(&format!(" {icon} {}", value.label()));
-            name.end + 1..display_width(&title)
+        let difficulty = difficulty_text.as_ref().map(|text| {
+            if collapsed {
+                // Collapsed steps show the control centred on the second row.
+                0..display_width(text)
+            } else {
+                // Mermaid stores one glyph per cell. Omit the zero-width text selector.
+                title.push_str(&format!(" {text}"));
+                name.end + 1..display_width(&title)
+            }
         });
+        let difficulty_row = if collapsed && difficulty.is_some() {
+            2
+        } else {
+            1
+        };
         let style = if disabled {
             WorkflowNodeStyle::Disabled
         } else if step.mode == StepMode::Mutating {
@@ -1231,6 +1313,7 @@ impl ResolvedComposerWorkflowStep {
             title,
             name,
             difficulty,
+            difficulty_row,
             // Plan owns the planning checkpoint, so Replan has no separate toggle.
             connector_label: if step.automation_owner() != step.id {
                 String::new()
@@ -1238,6 +1321,8 @@ impl ResolvedComposerWorkflowStep {
                 workflow_connector_automation_icon(automation, icon_mode).to_owned()
             },
             disabled,
+            collapsible: minimum.is_some(),
+            collapsed,
             style,
             details,
         }
@@ -1250,10 +1335,13 @@ impl ResolvedComposerWorkflowStep {
             title: self.title.clone(),
             name: self.name.clone(),
             difficulty: self.difficulty.clone(),
+            difficulty_row: self.difficulty_row,
             detail: row.detail.clone(),
             detail_segments: row.segments.clone(),
             connector_label: self.connector_label.clone(),
             disabled: self.disabled,
+            collapsible: self.collapsible,
+            collapsed: self.collapsed,
             style: self.style,
         }
     }

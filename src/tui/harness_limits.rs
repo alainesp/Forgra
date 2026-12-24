@@ -1226,7 +1226,7 @@ impl MuseLimits {
         spans
     }
     pub(super) fn detail_rows_at(&self, now_ms: i64) -> Vec<HarnessLimitsDetailRow> {
-        use DetailTextStyle::{Muted, Normal, Warning};
+        use DetailTextStyle::{Heading, Muted, Normal, Warning};
         use HarnessLimitsDetailRow::Styled;
 
         let mut rows = Vec::new();
@@ -1239,9 +1239,6 @@ impl MuseLimits {
             }
             return vec![Styled(vec![(self.state_label().to_owned(), Muted)])];
         };
-        if let Some(tier) = snapshot.tier().filter(|tier| !tier.trim().is_empty()) {
-            rows.push(Styled(vec![(format!("Tier: {tier}"), Normal)]));
-        }
         let age_ms =
             u64::try_from(now_ms.saturating_sub(snapshot.as_of_ms()).max(0)).unwrap_or(u64::MAX);
         rows.push(Styled(vec![(
@@ -1255,6 +1252,9 @@ impl MuseLimits {
             rows.push(Styled(vec![("Stale limits".to_owned(), Warning)]));
         }
         rows.push(Styled(Vec::new()));
+        if let Some(tier) = snapshot.tier().filter(|tier| !tier.trim().is_empty()) {
+            rows.push(Styled(vec![(tier.to_owned(), Heading)]));
+        }
         for window in muse_usage_windows(snapshot) {
             let value = window.value(snapshot.as_of_ms(), now_ms);
             rows.push(window_detail_row(
@@ -1378,9 +1378,14 @@ mod refresh_tests {
         limits.finish(0, UsageOutcome::Reading(reading()));
         assert_eq!(muse_footer_text(&limits, sample_now), "Muse 5h 75%");
         let rows = muse_detail_lines(&limits, sample_now + 120_000);
-        assert!(rows.iter().any(|row| row == "Tier: Pro"), "{rows:?}");
-        assert!(
-            rows.iter().any(|row| row == "Refreshed: 2m ago"),
+        assert_eq!(
+            rows,
+            [
+                "Refreshed: 2m ago",
+                "",
+                "Pro",
+                "  5h      75% left  resets in 58m",
+            ],
             "{rows:?}"
         );
         assert!(
@@ -1395,9 +1400,17 @@ mod refresh_tests {
             "Muse 5h 75% (stale)"
         );
         let rows = muse_detail_lines(&limits, sample_now + 120_000);
-        assert!(rows.iter().any(|row| row == "Refreshed: 2m ago"));
-        assert!(rows.iter().any(|row| row == "Stale limits"), "{rows:?}");
-        assert!(rows.iter().any(|row| row.contains("75% left")));
+        assert_eq!(
+            rows,
+            [
+                "Refreshed: 2m ago",
+                "Stale limits",
+                "",
+                "Pro",
+                "  5h      75% left  resets in 58m",
+            ],
+            "{rows:?}"
+        );
         let deadline = limits.next.unwrap();
         limits.finish(1, UsageOutcome::Reading(reading()));
         assert_eq!(limits.next, Some(deadline));
@@ -1426,12 +1439,36 @@ mod refresh_tests {
         assert_eq!(
             rows,
             [
-                "Tier: Pro",
                 "Refreshed: 2m ago",
                 "",
+                "Pro",
                 "  5h      75% left  resets in 1h 35m",
                 "  weekly  58% left  resets in 3d 4h",
             ]
+        );
+        let palette = ThemePalette::default();
+        let detail = limits.detail_rows_at(now_ms);
+        let tier_segments = detail.iter().find_map(|row| match row {
+            HarnessLimitsDetailRow::Styled(segments)
+                if segments.iter().any(|(text, _)| text == "Pro") =>
+            {
+                Some(segments.clone())
+            }
+            _ => None,
+        });
+        assert_eq!(
+            tier_segments,
+            Some(vec![("Pro".to_owned(), DetailTextStyle::Heading)])
+        );
+        let tier_line = HarnessLimitsDetailRow::Styled(tier_segments.unwrap())
+            .into_line(palette, palette.muted_style());
+        assert_eq!(tier_line.spans[0].content, "Pro");
+        assert_eq!(tier_line.spans[0].style.fg, Some(palette.accent));
+        assert!(
+            tier_line.spans[0]
+                .style
+                .add_modifier
+                .contains(ratatui::style::Modifier::BOLD)
         );
     }
 
@@ -1447,7 +1484,15 @@ mod refresh_tests {
         ));
         assert_eq!(muse_footer_text(&five_hour, as_of_ms), "Muse 5h 75%");
         let rows = muse_detail_lines(&five_hour, as_of_ms);
-        assert!(rows.iter().any(|row| row.starts_with("  5h")));
+        assert_eq!(
+            rows,
+            [
+                "Refreshed: just now",
+                "",
+                "  5h      75% left  resets in 1h"
+            ],
+            "{rows:?}"
+        );
         assert!(
             rows.iter()
                 .all(|row| !row.contains("weekly") && !row.contains("wk"))
@@ -1461,10 +1506,35 @@ mod refresh_tests {
         ));
         assert_eq!(muse_footer_text(&weekly, as_of_ms), "Muse wk 58%");
         let rows = muse_detail_lines(&weekly, as_of_ms);
-        assert!(rows.iter().any(|row| row.starts_with("  weekly")));
+        assert_eq!(
+            rows,
+            [
+                "Refreshed: just now",
+                "",
+                "  weekly  58% left  resets in 1h"
+            ],
+            "{rows:?}"
+        );
         assert!(
             rows.iter()
                 .all(|row| !row.contains("5h") && !row.contains(" wk"))
+        );
+
+        // A single present window keeps the heading directly above it.
+        let single = muse_limits_with(Allowance::fixture(
+            Some("Pro"),
+            as_of_ms,
+            Some((25.0, reset)),
+            None,
+        ));
+        assert_eq!(
+            muse_detail_lines(&single, as_of_ms),
+            [
+                "Refreshed: just now",
+                "",
+                "Pro",
+                "  5h      75% left  resets in 1h",
+            ]
         );
     }
 
@@ -1657,7 +1727,24 @@ mod refresh_tests {
             let limits =
                 muse_limits_with(Allowance::fixture(tier, now_ms, Some((25.0, reset)), None));
             let rows = muse_detail_lines(&limits, now_ms);
-            assert!(rows.iter().all(|row| !row.starts_with("Tier:")), "{rows:?}");
+            assert_eq!(
+                rows,
+                [
+                    "Refreshed: just now",
+                    "",
+                    "  5h      75% left  resets in 1h"
+                ],
+                "{rows:?}"
+            );
+            assert!(rows.iter().all(|row| !row.contains("Tier:")), "{rows:?}");
+            assert!(
+                limits.detail_rows_at(now_ms).iter().all(|row| !matches!(
+                    row,
+                    HarnessLimitsDetailRow::Styled(segments)
+                        if segments.iter().any(|(_, style)| *style == DetailTextStyle::Heading)
+                )),
+                "{tier:?}"
+            );
         }
         let valid = muse_limits_with(Allowance::fixture(
             Some("Team"),
@@ -1665,11 +1752,36 @@ mod refresh_tests {
             Some((25.0, reset)),
             None,
         ));
-        assert!(
-            muse_detail_lines(&valid, now_ms)
-                .iter()
-                .any(|row| row == "Tier: Team")
+        assert_eq!(
+            muse_detail_lines(&valid, now_ms),
+            [
+                "Refreshed: just now",
+                "",
+                "Team",
+                "  5h      75% left  resets in 1h",
+            ]
         );
+        let long_tier = "Enterprise Team with a deliberately long tier name for wrapping";
+        let long = muse_limits_with(Allowance::fixture(
+            Some(long_tier),
+            now_ms,
+            Some((25.0, reset)),
+            None,
+        ));
+        assert_eq!(
+            muse_detail_lines(&long, now_ms),
+            [
+                "Refreshed: just now",
+                "",
+                long_tier,
+                "  5h      75% left  resets in 1h",
+            ]
+        );
+        assert!(long.detail_rows_at(now_ms).iter().any(|row| matches!(
+            row,
+            HarnessLimitsDetailRow::Styled(segments)
+                if segments == &vec![(long_tier.to_owned(), DetailTextStyle::Heading)]
+        )));
         let future = muse_limits_with(Allowance::fixture(
             Some("Team"),
             now_ms + 10_000,
@@ -1841,11 +1953,17 @@ mod refresh_tests {
         limits.finish(2, UsageOutcome::Unavailable);
         assert_eq!(muse_footer_text(&limits, now_ms), "Muse 5h 75% (stale)");
         let rows = muse_detail_lines(&limits, now_ms);
-        assert!(
-            rows.iter().any(|row| row == "Refreshed: 2m ago"),
+        assert_eq!(
+            rows,
+            [
+                "Refreshed: 2m ago",
+                "Stale limits",
+                "",
+                "Pro",
+                "  5h      75% left  resets in 1h",
+            ],
             "{rows:?}"
         );
-        assert!(rows.iter().any(|row| row == "Stale limits"), "{rows:?}");
 
         let second = Allowance::fixture(
             Some("Team"),
@@ -1858,16 +1976,17 @@ mod refresh_tests {
         limits.finish(3, UsageOutcome::Reading(second));
         assert_eq!(muse_footer_text(&limits, now_ms), "Muse 5h 50% wk 90%");
         let rows = muse_detail_lines(&limits, now_ms);
-        assert!(rows.iter().any(|row| row == "Tier: Team"), "{rows:?}");
-        assert!(
-            rows.iter().any(|row| row == "Refreshed: just now"),
+        assert_eq!(
+            rows,
+            [
+                "Refreshed: just now",
+                "",
+                "Team",
+                "  5h      50% left  resets in 1h",
+                "  weekly  90% left  resets in 7d",
+            ],
             "{rows:?}"
         );
-        assert!(
-            rows.iter().all(|row| !row.contains("Stale limits")),
-            "{rows:?}"
-        );
-        assert!(rows.iter().any(|row| row.contains("50% left")), "{rows:?}");
     }
 
     #[tokio::test]
@@ -1976,10 +2095,10 @@ mod refresh_tests {
             muse_detail_lines(&limits, now_ms),
             [
                 MUSE_NO_USAGE_EXPLANATION,
-                "Tier: Pro",
                 "Refreshed: 2m ago",
                 "Stale limits",
                 "",
+                "Pro",
                 "  5h      75% left  resets in 1h 35m",
                 "  weekly  58% left  resets in 3d 4h",
             ]
@@ -2172,13 +2291,34 @@ mod refresh_tests {
             rows.iter().all(|row| row != MUSE_NO_USAGE_EXPLANATION),
             "{rows:?}"
         );
-        assert!(rows.iter().any(|row| row == "Stale limits"), "{rows:?}");
-        assert!(rows.iter().any(|row| row == "Tier: Pro"), "{rows:?}");
+        assert_eq!(
+            rows,
+            [
+                "Refreshed: 2m ago",
+                "Stale limits",
+                "",
+                "Pro",
+                "  5h      75% left  resets in 1h 35m",
+                "  weekly  58% left  resets in 3d 4h",
+            ],
+            "{rows:?}"
+        );
 
         accept_muse_result(&mut limits, UsageOutcome::NoUsage);
         let rows = muse_detail_lines(&limits, now_ms);
-        assert_eq!(rows[0], MUSE_NO_USAGE_EXPLANATION);
-        assert!(rows.iter().any(|row| row == "Tier: Pro"), "{rows:?}");
+        assert_eq!(
+            rows,
+            [
+                MUSE_NO_USAGE_EXPLANATION,
+                "Refreshed: 2m ago",
+                "Stale limits",
+                "",
+                "Pro",
+                "  5h      75% left  resets in 1h 35m",
+                "  weekly  58% left  resets in 3d 4h",
+            ],
+            "{rows:?}"
+        );
 
         let mut missing = MuseLimits::default();
         accept_muse_result(&mut missing, UsageOutcome::Unavailable);
@@ -2201,7 +2341,8 @@ mod refresh_tests {
             rows.iter().all(|row| row != MUSE_NO_USAGE_EXPLANATION),
             "{rows:?}"
         );
-        assert!(rows.iter().any(|row| row == "Tier: Pro"), "{rows:?}");
+        assert!(rows.iter().any(|row| row == "Pro"), "{rows:?}");
+        assert!(rows.iter().all(|row| !row.contains("Tier:")), "{rows:?}");
         assert!(
             rows.iter()
                 .any(|row| row.contains("5h") && row.contains("75% left")),
@@ -2220,15 +2361,18 @@ mod refresh_tests {
             rows.iter().all(|row| row != MUSE_NO_USAGE_EXPLANATION),
             "{rows:?}"
         );
-        assert!(rows.iter().any(|row| row == "Tier: Team"), "{rows:?}");
-        assert!(
-            rows.iter()
-                .any(|row| row.contains("weekly") && row.contains("90% left")),
+        assert_eq!(
+            rows,
+            [
+                "Refreshed: 2m ago",
+                "",
+                "Team",
+                "  weekly  90% left  resets in 7d",
+            ],
             "{rows:?}"
         );
         assert!(
-            rows.iter()
-                .all(|row| !row.contains("5h") && !row.contains("Tier: Pro")),
+            rows.iter().all(|row| !row.contains("5h") && row != "Pro"),
             "{rows:?}"
         );
     }

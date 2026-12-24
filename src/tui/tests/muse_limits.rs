@@ -244,7 +244,23 @@ fn muse_dialog_renders_title_columns_tier_age_resets_and_no_other_provider() {
     assert!(text.contains("Muse Harness Limits"), "{text}");
     let (popup, rows) = limits_overlay_rows(&mut app, &buffer);
     let rows_text = rows.join("\n");
-    assert!(rows_text.contains("Tier: Pro"), "{rows:?}");
+    assert!(!rows_text.contains("Tier:"), "{rows:?}");
+    let trimmed: Vec<&str> = rows.iter().map(|row| row.trim_end()).collect();
+    let refreshed_index = trimmed
+        .iter()
+        .position(|row| row.contains("Refreshed:"))
+        .unwrap();
+    assert!(
+        trimmed[refreshed_index].contains("2m ago"),
+        "{:?}",
+        trimmed[refreshed_index]
+    );
+    assert_eq!(trimmed[refreshed_index + 1], "", "{trimmed:?}");
+    assert_eq!(trimmed[refreshed_index + 2], "Pro", "{trimmed:?}");
+    assert!(trimmed[refreshed_index + 3].contains("5h"), "{trimmed:?}");
+    let tier_cell = &buffer[(popup.x + 1, popup.y + 1 + (refreshed_index + 2) as u16)];
+    assert_eq!(tier_cell.fg, app.palette.accent, "{tier_cell:?}");
+    assert!(tier_cell.modifier.contains(Modifier::BOLD), "{tier_cell:?}");
     let refreshed = rows.iter().find(|row| row.contains("Refreshed:")).unwrap();
     assert!(refreshed.contains("2m ago"), "{refreshed:?}");
     let five_hour = rows.iter().find(|row| row.contains("5h")).unwrap();
@@ -375,18 +391,32 @@ fn muse_overview_section_is_conditional_ordered_and_matches_dedicated_rows() {
 
     app.open_limits_view(Rect::default(), LimitsView::Muse);
     let dedicated_buffer = render_to_buffer(&mut app, 170, 40);
-    let (_, dedicated_rows) = limits_overlay_rows(&mut app, &dedicated_buffer);
+    let (dedicated_popup, dedicated_rows) = limits_overlay_rows(&mut app, &dedicated_buffer);
     let dedicated: Vec<String> = dedicated_rows
         .iter()
         .map(|row| row.trim_end().to_owned())
         .collect();
-    assert!(dedicated.iter().any(|row| row == "Tier: Pro"));
+    assert!(
+        !dedicated.iter().any(|row| row.contains("Tier:")),
+        "{dedicated:?}"
+    );
+    assert!(dedicated[0].contains("Refreshed:"), "{dedicated:?}");
+    assert!(dedicated[0].contains("2m ago"), "{dedicated:?}");
+    assert_eq!(dedicated[1], "", "{dedicated:?}");
+    assert_eq!(dedicated[2], "Pro", "{dedicated:?}");
+    assert!(dedicated[3].contains("5h"), "{dedicated:?}");
     assert!(dedicated.iter().any(|row| row.contains("75% left")));
     assert!(dedicated.iter().any(|row| row.contains("58% left")));
+    let dedicated_tier = &dedicated_buffer[(dedicated_popup.x + 1, dedicated_popup.y + 1 + 2)];
+    assert_eq!(dedicated_tier.fg, app.palette.accent, "{dedicated_tier:?}");
+    assert!(
+        dedicated_tier.modifier.contains(Modifier::BOLD),
+        "{dedicated_tier:?}"
+    );
 
     open_overview_from_palette(&mut app);
     let overview_buffer = render_to_buffer(&mut app, 170, 60);
-    let (_, overview_rows) = limits_overlay_rows(&mut app, &overview_buffer);
+    let (overview_popup, overview_rows) = limits_overlay_rows(&mut app, &overview_buffer);
     let headings: Vec<_> = overview_rows
         .iter()
         .map(|row| row.trim())
@@ -423,6 +453,21 @@ fn muse_overview_section_is_conditional_ordered_and_matches_dedicated_rows() {
         .map(|row| row.trim_end().to_owned())
         .collect();
     assert_eq!(overview_muse, dedicated[..]);
+    assert!(overview_muse[0].contains("Refreshed:"), "{overview_muse:?}");
+    assert_eq!(overview_muse[1], "", "{overview_muse:?}");
+    assert_eq!(overview_muse[2], "Pro", "{overview_muse:?}");
+    assert!(overview_muse[3].contains("5h"), "{overview_muse:?}");
+    let overview_tier_index =
+        muse_index + 1 + overview_muse.iter().position(|row| row == "Pro").unwrap();
+    let overview_tier = &overview_buffer[(
+        overview_popup.x + 1,
+        overview_popup.y + 1 + overview_tier_index as u16,
+    )];
+    assert_eq!(overview_tier.fg, app.palette.accent, "{overview_tier:?}");
+    assert!(
+        overview_tier.modifier.contains(Modifier::BOLD),
+        "{overview_tier:?}"
+    );
 
     app.interactive_sessions
         .retain(|session| session.harness != InteractiveHarness::Muse);
@@ -497,6 +542,17 @@ fn muse_footer_states_stale_and_passive_owner_explanations() {
     assert!(text.contains("Stale limits"), "{text}");
     assert!(text.contains("75% left"), "{text}");
     assert!(text.contains("58% left"), "{text}");
+    assert!(!text.contains("Tier:"), "{text}");
+    let trimmed: Vec<String> = rows.iter().map(|row| row.trim_end().to_owned()).collect();
+    let refreshed = trimmed
+        .iter()
+        .position(|row| row.contains("Refreshed:"))
+        .unwrap();
+    assert!(trimmed[refreshed].contains("2m ago"), "{trimmed:?}");
+    assert_eq!(trimmed[refreshed + 1], "Stale limits", "{trimmed:?}");
+    assert_eq!(trimmed[refreshed + 2], "", "{trimmed:?}");
+    assert_eq!(trimmed[refreshed + 3], "Pro", "{trimmed:?}");
+    assert!(trimmed[refreshed + 4].contains("5h"), "{trimmed:?}");
 
     drop(app);
     let owner = test_app(root.clone());
@@ -573,7 +629,9 @@ fn muse_overlay_narrow_wrap_resize_scroll_dismiss_and_reopen() {
     let buffer = render_to_buffer(&mut app, 32, 10);
     let text = buffer_to_text(&buffer);
     assert!(text.contains("Muse Harness Limits"), "{text}");
-    assert!(text.contains("Tier:"), "{text}");
+    assert!(!text.contains("Tier:"), "{text}");
+    assert!(text.contains("Refreshed:"), "{text}");
+    assert!(text.contains("Enterprise"), "{text}");
     assert!(text.contains("75% left") || text.contains("75%"), "{text}");
     let overlay = app.harness_limits_overlay.as_ref().unwrap().clone();
     assert!(overlay.max_scroll > 0, "{overlay:?}");
@@ -967,11 +1025,22 @@ async fn muse_footer_dialog_input_publication_failure_invalidation_and_reset_wit
         LimitsView::Muse
     );
     let buffer = render_to_buffer(&mut app, 160, 36);
-    let (_, rows) = limits_overlay_rows(&mut app, &buffer);
+    let (tier_popup, rows) = limits_overlay_rows(&mut app, &buffer);
     let text = rows.join("\n");
-    assert!(text.contains("Tier: Pro"), "{text}");
+    assert!(!text.contains("Tier:"), "{text}");
     assert!(text.contains("75% left"), "{text}");
     assert!(text.contains("58% left"), "{text}");
+    let trimmed: Vec<String> = rows.iter().map(|row| row.trim_end().to_owned()).collect();
+    let refreshed = trimmed
+        .iter()
+        .position(|row| row.contains("Refreshed:"))
+        .unwrap();
+    assert_eq!(trimmed[refreshed + 1], "", "{trimmed:?}");
+    assert_eq!(trimmed[refreshed + 2], "Pro", "{trimmed:?}");
+    assert!(trimmed[refreshed + 3].contains("5h"), "{trimmed:?}");
+    let tier_cell = &buffer[(tier_popup.x + 1, tier_popup.y + 1 + (refreshed + 2) as u16)];
+    assert_eq!(tier_cell.fg, app.palette.accent, "{tier_cell:?}");
+    assert!(tier_cell.modifier.contains(Modifier::BOLD), "{tier_cell:?}");
     app.handle_key(
         KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE),
         &app_tx,
@@ -1261,6 +1330,7 @@ fn muse_missing_usage_overview_matches_dedicated_rows_for_missing_and_stale_stat
     assert_eq!(overview_muse, dedicated);
     assert!(
         overview_muse.iter().all(|row| !row.contains("Tier:")
+            && row != "Pro"
             && !row.contains("Refreshed:")
             && !row.contains("Stale limits")
             && !row.contains('%')),
@@ -1279,24 +1349,17 @@ fn muse_missing_usage_overview_matches_dedicated_rows_for_missing_and_stale_stat
     app.command_palette = None;
     app.open_limits_view(Rect::default(), LimitsView::Muse);
     let buffer = render_to_buffer(&mut app, 170, 40);
-    let (_, dedicated_rows) = limits_overlay_rows(&mut app, &buffer);
+    let (dedicated_popup, dedicated_rows) = limits_overlay_rows(&mut app, &buffer);
     let dedicated: Vec<String> = dedicated_rows
         .iter()
         .map(|row| row.trim_end().to_owned())
         .collect();
-    assert_eq!(dedicated[0], MISSING_USAGE_EXPLANATION);
-    assert!(
-        dedicated.iter().any(|row| row == "Tier: Pro"),
-        "{dedicated:?}"
-    );
-    assert!(
-        dedicated.iter().any(|row| row == "Refreshed: 2m ago"),
-        "{dedicated:?}"
-    );
-    assert!(
-        dedicated.iter().any(|row| row == "Stale limits"),
-        "{dedicated:?}"
-    );
+    assert_eq!(dedicated[0], MISSING_USAGE_EXPLANATION, "{dedicated:?}");
+    assert_eq!(dedicated[1], "Refreshed: 2m ago", "{dedicated:?}");
+    assert_eq!(dedicated[2], "Stale limits", "{dedicated:?}");
+    assert_eq!(dedicated[3], "", "{dedicated:?}");
+    assert_eq!(dedicated[4], "Pro", "{dedicated:?}");
+    assert!(dedicated[5].contains("5h"), "{dedicated:?}");
     assert!(
         dedicated.iter().any(|row| row.contains("75% left")),
         "{dedicated:?}"
@@ -1305,6 +1368,13 @@ fn muse_missing_usage_overview_matches_dedicated_rows_for_missing_and_stale_stat
         dedicated.iter().any(|row| row.contains("58% left")),
         "{dedicated:?}"
     );
+    assert!(
+        !dedicated.iter().any(|row| row.contains("Tier:")),
+        "{dedicated:?}"
+    );
+    let tier_cell = &buffer[(dedicated_popup.x + 1, dedicated_popup.y + 1 + 4)];
+    assert_eq!(tier_cell.fg, app.palette.accent, "{tier_cell:?}");
+    assert!(tier_cell.modifier.contains(Modifier::BOLD), "{tier_cell:?}");
 
     app.command_palette = None;
     open_overview_from_palette(&mut app);
@@ -1622,12 +1692,23 @@ async fn muse_missing_usage_cold_and_warm_publication_without_io() {
         assert!(!footer.contains("(stale)"), "{footer}");
         app.open_limits_view(Rect::default(), LimitsView::Muse);
         let buffer = render_to_buffer(&mut app, 160, 30);
-        let (_, rows) = limits_overlay_rows(&mut app, &buffer);
+        let (tier_popup, rows) = limits_overlay_rows(&mut app, &buffer);
         let joined = rows.join("\n");
-        assert!(joined.contains("Tier: Pro"), "{joined}");
+        assert!(!joined.contains("Tier:"), "{joined}");
         assert!(joined.contains("75% left"), "{joined}");
         assert!(joined.contains("58% left"), "{joined}");
         assert!(!joined.contains(MISSING_USAGE_EXPLANATION), "{joined}");
+        let trimmed: Vec<String> = rows.iter().map(|row| row.trim_end().to_owned()).collect();
+        let refreshed = trimmed
+            .iter()
+            .position(|row| row.contains("Refreshed:"))
+            .unwrap();
+        assert_eq!(trimmed[refreshed + 1], "", "{trimmed:?}");
+        assert_eq!(trimmed[refreshed + 2], "Pro", "{trimmed:?}");
+        assert!(trimmed[refreshed + 3].contains("5h"), "{trimmed:?}");
+        let tier_cell = &buffer[(tier_popup.x + 1, tier_popup.y + 1 + (refreshed + 2) as u16)];
+        assert_eq!(tier_cell.fg, app.palette.accent, "{tier_cell:?}");
+        assert!(tier_cell.modifier.contains(Modifier::BOLD), "{tier_cell:?}");
         app.handle_key(
             KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE),
             &app_tx,
@@ -1652,9 +1733,17 @@ async fn muse_missing_usage_cold_and_warm_publication_without_io() {
         let buffer = render_to_buffer(&mut app, 160, 30);
         let (_, rows) = limits_overlay_rows(&mut app, &buffer);
         let joined = rows.join("\n");
-        assert!(joined.contains("Tier: Pro"), "{joined}");
+        assert!(!joined.contains("Tier:"), "{joined}");
         assert!(joined.contains("75% left"), "{joined}");
         assert!(!joined.contains(MISSING_USAGE_EXPLANATION), "{joined}");
+        let trimmed: Vec<String> = rows.iter().map(|row| row.trim_end().to_owned()).collect();
+        let refreshed = trimmed
+            .iter()
+            .position(|row| row.contains("Refreshed:"))
+            .unwrap();
+        assert_eq!(trimmed[refreshed + 1], "", "{trimmed:?}");
+        assert_eq!(trimmed[refreshed + 2], "Pro", "{trimmed:?}");
+        assert!(trimmed[refreshed + 3].contains("5h"), "{trimmed:?}");
         app.handle_key(
             KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE),
             &app_tx,
@@ -1687,10 +1776,20 @@ async fn muse_missing_usage_cold_and_warm_publication_without_io() {
             Some(MISSING_USAGE_EXPLANATION)
         );
         let joined = rows.join("\n");
-        assert!(joined.contains("Tier: Pro"), "{joined}");
+        assert!(!joined.contains("Tier:"), "{joined}");
         assert!(joined.contains("Stale limits"), "{joined}");
         assert!(joined.contains("75% left"), "{joined}");
         assert!(joined.contains("58% left"), "{joined}");
+        let trimmed: Vec<String> = rows.iter().map(|row| row.trim_end().to_owned()).collect();
+        assert_eq!(trimmed[0], MISSING_USAGE_EXPLANATION, "{trimmed:?}");
+        let refreshed = trimmed
+            .iter()
+            .position(|row| row.contains("Refreshed:"))
+            .unwrap();
+        assert_eq!(trimmed[refreshed + 1], "Stale limits", "{trimmed:?}");
+        assert_eq!(trimmed[refreshed + 2], "", "{trimmed:?}");
+        assert_eq!(trimmed[refreshed + 3], "Pro", "{trimmed:?}");
+        assert!(trimmed[refreshed + 4].contains("5h"), "{trimmed:?}");
         app.handle_key(
             KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE),
             &app_tx,

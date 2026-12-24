@@ -31,7 +31,7 @@ The integration has two ownership levels.
 
 Keep a fix at the observed boundary. Protocol framing or method support belongs in `codex_app_server.rs`; worker reuse in `codex_process_pool.rs`; workflow-turn semantics in `codex_app.rs`; approval classification in `codex_approval.rs`; interactive-only behavior in `tui/codex_session.rs`; display cleanup in `stream_display.rs`.
 
-Antigravity and OpenCode use the shared ACP client in `src/acp.rs`, with provider-specific launch/read-only/trust handling in `src/acp/provider.rs` and `src/opencode_trust.rs`, and a separate [Plan interview](workflows.md#antigravity-plan-interview). OpenCode runs only through `opencode acp`; pre-removal OpenCode records without current ACP markers are left untouched and reported as unsupported.
+Antigravity and OpenCode use the shared ACP client in `src/acp.rs`, with provider-specific launch/read-only/trust handling in `src/acp/provider.rs` and `src/opencode_trust.rs`, and a separate [Plan interview](workflows.md#antigravity-plan-interview). OpenCode runs only through `opencode acp`; pre-removal OpenCode records without current ACP markers are left untouched and reported as unsupported. Muse Code uses a dedicated native MSP host instead; its maintenance contract lives in [Muse Code compatibility](muse.md), not in this Codex runbook.
 
 ### Workflow reviews
 

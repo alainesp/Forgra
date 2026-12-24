@@ -1,6 +1,6 @@
 # Forgra
 
-Forgra is a Rust CLI and terminal workspace for AI coding with **Codex**, **Antigravity**, and **OpenCode**. Ask questions about a repository, chat with an agent, or take a change from a plan to a reviewed patch.
+Forgra is a Rust CLI and terminal workspace for AI coding with **Codex**, **Antigravity**, **OpenCode**, and **Muse Code**. Ask questions about a repository, chat with an agent, or take a change from a plan to a reviewed patch.
 
 You can **[automate almost the entire development process](#integrations-and-automation)**. Forgra can pick up a labeled issue, plan and implement a change, run configured tests, review the patch, fix findings, and open a GitHub pull request. You choose which steps need your approval.
 
@@ -22,7 +22,7 @@ You can **[automate almost the entire development process](#integrations-and-aut
 ### From a question to a pull request
 
 - **[Chat and planning](#terminal-workspace)** — Ask how a module works, follow up on the answer, then use `/plan` to sketch a change. Send the approved plan to a new workflow without rewriting the request.
-- **[Resumable workflows](#built-in-workflows)** — Let Codex implement a change and Antigravity or OpenCode review it against the approved plan. Resume interrupted work with the original prompts, settings, and history.
+- **[Resumable workflows](#built-in-workflows)** — Mix providers between steps, such as Codex implementing a change and Antigravity, OpenCode, or Muse Code reviewing it against the approved plan. Resume interrupted work with the original prompts, settings, and history.
 - **[Isolated Git delivery](#delivery-and-recovery)** — Run tasks in parallel in separate [Git worktrees](docs/worktrees.md#isolation). The queue rehearses each patch against the latest target commit and runs configured checks before committing or opening a pull request.
 - **[Batch tasks and code audits](#run-a-workflow-across-many-items)** — Use `/for-each` to add email validation to several forms with one prompt. For a combined report across modules, run `/audit-codebase` and send selected findings to Backlog.
 - **[Usage and cost charts](docs/tui.md#charts-contract)** — Check provider quotas as you work. Compare token usage, estimated costs, and code changes by task, model, or workflow.
@@ -53,6 +53,7 @@ You need **Rust 1.92+** with Cargo, **Git** (2.45+ recommended for conflict reco
 | Codex | Run `codex login` or configure an OpenAI API key | `/codex` |
 | Antigravity | Use an ACP-capable `agy` and sign in with a personal Google account via `agy` or `agy acp --login` | `/agy` |
 | OpenCode 2 | Check `opencode acp --help`, then run `opencode auth login` if your provider requires it | `/opencode` |
+| Muse Code | Install the `muse` launcher and authenticate in Muse (`muse --version` to verify; Windows also checks `%LOCALAPPDATA%\Programs\muse\muse.cmd`) | `/muse` |
 
 ```sh
 git clone https://github.com/alainesp/Forgra.git
@@ -69,9 +70,9 @@ In a writable Git checkout with at least one commit, run `forgra doctor --verbos
 > [!IMPORTANT]
 > In an existing workspace, starting `forgra` can resume tasks and **commit or push queued changes** without another prompt. Inspect pending deliveries first with `forgra queue list`. A second window in the same checkout opens in inspection mode.
 
-Run `forgra` to open the terminal UI (TUI). The [setup wizard](docs/tui.md#onboarding-and-validation) has two steps. If you imported [global defaults](docs/tui.md#global-defaults), you may start at step 2.
+Run `forgra` to open the terminal UI (TUI). The [setup wizard](docs/tui.md#onboarding-and-validation) has five tabs: **Harnesses**, **Automation**, **Models**, **Tasks & Review**, and **Project Tests**. If you imported [global defaults](docs/tui.md#global-defaults), setup may open directly on **Project Tests**.
 
-1. **Setup** — Choose a primary agent, a [model preset](docs/tui.md#model-presets), and an automation level. **Semi-auto** (default) enables pushes after delivery to the current branch. **Manual** asks you to approve tool requests and turns those pushes off. Review the project's OpenCode configuration and plugins before applying setup with OpenCode enabled, since this grants repository trust.
+1. **Setup tabs** — Choose enabled harnesses and a primary agent, a [model preset](docs/tui.md#model-presets), task and review thresholds, and an automation level: **Manual**, **Semi-auto** (the initial choice), or **Full Access**. Semi-auto enables pushes after delivery to the current branch. Manual asks you to approve tool requests and turns those pushes off. Review the project's OpenCode configuration and plugins before applying setup with OpenCode enabled, since this grants repository trust. Applying setup does not grant Muse repository permission.
 2. **Project Tests** — Review the suggested formatting, lint, build, and test commands. Choose **Run tests & save** to verify them locally, with one repair attempt if needed. Forgra saves passing commands for new TUI workflows and delivery. Saving an empty list clears both sets of checks.
 
 On the Dashboard, select `ask`, type “Where does this project handle command-line arguments?” and press `Enter`.
@@ -80,16 +81,20 @@ On the Dashboard, select `ask`, type “Where does this project handle command-l
 
 **`ask`** inspects committed code in one read-only step and saves the answer to `01-ask/output.md` in the task directory. Choose **Continue** for a read-only chat in the original checkout. Use `/plan` there to draft a change, then [send the proposal](docs/tui.md#reviewing-an-interactive-plan) to a new workflow task or a separate implementation chat.
 
-**`plan_implement_review`** takes a request through five steps. By default, you approve Plan, Implement, and Review. You can automate individual checkpoints or the whole task.
+**`plan_implement_review`** stores seven steps. By default, you approve Plan, Implement, and Review. Plan automation also controls Replan. In Manual mode you approve the original Plan before an eligible Replan and then review the revision. You can automate individual checkpoints or the whole task.
 
 ```mermaid
 flowchart LR
     accTitle: From plan to delivery
-    accDescr: Tests and Review can send work back to Implement. Git sends the patch to the queue for a commit or pull request.
+    accDescr: Optional Replan and Refactor run only when eligible. Tests and Review repairs run as numbered rework rounds before retesting. Git sends the patch to the queue for a commit or pull request.
     subgraph work[Task worktree]
-        Plan --> Implement --> Tests --> Review --> Git
-        Tests -.-> Implement
-        Review -.-> Implement
+        Plan -->|if eligible| Replan --> Implement -->|if eligible| Refactor --> Tests --> Review --> Git
+        Plan -->|skip revision| Implement
+        Implement -->|skip refactoring| Tests
+        Tests -->|review disabled| Git
+        Tests -.-> Rework[rework-N]
+        Review -.-> Rework
+        Rework --> Tests
     end
     Git -->|Patch| Queue
     Queue --> Commit
@@ -98,13 +103,19 @@ flowchart LR
 
 | Step | What happens |
 | --- | --- |
-| Plan | The agent clarifies your request and writes `plan.md`. Forgra rates the [plan's difficulty](docs/workflows.md#plan-difficulty). |
+| Plan | The agent clarifies your request and writes `plan.md`. When needed, Forgra rates the [plan's difficulty](docs/workflows.md#plan-difficulty). |
+| Replan (optional) | After original Plan approval, a fresh read-only session verifies and revises the plan when eligible. |
 | Implement | The agent edits the task worktree. Forgra captures the cumulative diff. |
+| Refactor (optional) | When eligible, a writable step improves the accepted implementation; its execution patch is the delta, while the root patch stays cumulative. |
 | Tests | Forgra runs the configured commands in order under one shared deadline. |
-| Review | A fresh, read-only reviewer checks the changes against the plan. Medium and High findings block progress by default. |
+| Review | A fresh reviewer checks the changes against the plan. Muse Review permits shell commands that can change files. Medium and High findings block progress by default. Disabled Review is skipped with no reviewer invocation. |
 | Git | Forgra replays the patch against the latest target `HEAD` and prepares a commit message. |
 
-The dotted arrows show rework. Failed tests can trigger up to three automatic repairs per task. Auto Review allows one automatic rework per Review step by default. Set **Auto review reworks** in **Settings → General → Preferences → Review** or set `review.max_auto_reworks` in `.forgra/config.json` to an integer from 0 to 3. Zero opens the checkpoint on the first blocking review. At a [Review checkpoint](docs/tui.md#review-checkpoint), select specific findings and add instructions for the next attempt.
+An ordinary empty implementation finishes on acceptance without Tests, Review or delivery. Ordered Plan groups still run Tests and any enabled Review.
+
+The dotted arrows show numbered `rework-N` rounds. Failed tests can trigger up to three automatic repairs per task. Auto Review allows one automatic rework per Review step by default. Set **Auto review reworks** in **Settings → General → Preferences → Review** or set `review.max_auto_reworks` in `.forgra/config.json` to an integer from 0 to 3. Zero opens the checkpoint on the first blocking review. At a [Review checkpoint](docs/tui.md#review-checkpoint), select specific findings and add instructions for the next attempt.
+
+When Classification suggests a valid split, press **X** at Plan approval in the owning TUI to run them sequentially: each child builds on the verified predecessor in its own worktree, the parent bypasses its own Replan and integrates through its Implement step, and only the verified parent patch is delivered. Inspecting suggestions creates no tasks. See [ordered subtasks](docs/workflows.md#ordered-plan-subtasks).
 
 ### Delivery and recovery
 
@@ -118,7 +129,7 @@ The first TUI window or an enabled automation worker processes the [delivery que
 
 If the workflow's conflict resolver edits files outside the patch, [Review Extra Changes](docs/worktrees.md#reviewing-extra-conflict-changes) requires your approval even in Auto mode.
 
-Resume and retry reuse the task's saved workflow, options, and prompts while preserving [earlier attempts](docs/workflows.md#artifacts-and-persistence). For a blocked task, check `worktree_recovery.folder` in `forgra task show <task_id>` to locate [recovery files](docs/worktrees.md#retention-and-cleanup).
+Resume and retry reuse the task's saved workflow, options, and prompts while preserving [earlier attempts](docs/workflows.md#artifacts-and-persistence). For a blocked task, check `worktree_recovery.folder` in `forgra task show <task_id>` to locate [recovery files](docs/worktrees.md#retention-and-cleanup). An interrupted writable Muse step retries only from the owning TUI, in a fresh session with its edits retained; see [Muse recovery](docs/muse.md#interrupted-work).
 
 ## CLI examples
 
@@ -147,10 +158,11 @@ forgra task run plan_implement_review --user-prompt "Add a --version flag" --tar
 | Check a delivery | `forgra queue show <item_id>` |
 | List active and idle worktrees | `forgra worktree list` |
 | Preview cleanup of idle [pooled worktrees](docs/worktrees.md#pooling) | `forgra worktree prune --dry-run` |
+| Inspect Muse repository grants | `forgra trust muse inspect --json` |
 
 ## Terminal workspace
 
-Use the Dashboard to track tasks, open diffs, and inspect earlier attempts. Type `/codex`, `/agy`, or `/opencode` in the composer to open a standalone chat.
+Use the Dashboard to track tasks, open diffs, and inspect earlier attempts. Type `/codex`, `/agy`, `/opencode`, or `/muse` in the composer to open a standalone chat.
 
 | Where | What to try |
 | --- | --- |
@@ -195,11 +207,11 @@ For a broader audit, `/audit-codebase` combines findings across modules. Use `/s
 
 ## Customize a workflow
 
-- **Models** — Configure Implement and Review profiles for Low (1–3), Medium (4–6), High (7–8), and xHigh (9–10). Material changes to permissions, sensitive data, data integrity, task recovery, or Git isolation and delivery score at least 7. Press `D` in the [Plan dialog](docs/tui.md#plan-difficulty) to inspect the rating.
+- **Models** — Configure Implement and Review profiles for Low (1–3), Medium (4–6), High (7–8), and xHigh (9–10). Classification has its own read-only role. Missing mappings inherit safe Plan settings until the first role edit. Muse onboarding presets stay Automatic; selecting Muse in the composer can instead save `muse-ember-1.1` with `high` when the catalog confirms both. Material changes to permissions, sensitive data, data integrity, task recovery, or Git isolation and delivery score at least 7. Press `D` in the [Plan dialog](docs/tui.md#plan-difficulty) to inspect the rating.
 - **Review** — Set `review.minimum_impact` to `low`, `medium`, `high`, or `disabled` in `.forgra/config.json`. Disabled skips Review.
 - **Repair effort** — Set `review.rework_effort` to `adaptive` to raise effort one supported level for two or more High findings, five or more High and Medium findings combined, or a High finding that recurs after the previous repair. You can override the effort for a single repair at the [Review checkpoint](docs/tui.md#review-checkpoint).
 - **Prompts** — Open [Settings → Prompts](docs/tui.md#prompt-catalog-settings) to edit and preview templates. For example, edit `workflow.ask.ask` to request file paths and symbol names in answers. Keep `{{user_prompt}}` for the question. Edits apply to new tasks.
-- **Skills** — Invoke project and user skills with `$skill` for Codex or `/skill` for Antigravity and OpenCode.
+- **Skills** — Invoke project and user skills with `$skill` for Codex or `/skill` for Antigravity, OpenCode, and Muse Code.
 
 Forgra defines [workflows in Rust](docs/workflows.md#graph-contract). Each step must produce JSON that matches its schema or non-empty Markdown. Project settings, prompt overrides, tasks, and worktrees live under `.forgra/`, excluded locally through `.git/info/exclude`.
 
@@ -212,15 +224,15 @@ Set [tool approvals](docs/cli.md#tool-approvals) per role in `.forgra/config.jso
 | `ask_user` | You review requests interactively. |
 | `auto` | Forgra checks commands and paths locally and asks when unsure. |
 | `provider_auto` | The provider reviews eligible requests. Codex and Antigravity can authorize actions outside the workspace. OpenCode's local permissions can allow actions without a prompt. |
-| `full_access` | Forgra approves tool requests automatically. Codex and writable OpenCode require explicit profile trust. Antigravity skips permission checks without a repository trust prompt. |
+| `full_access` | Forgra approves tool requests automatically. Codex, writable OpenCode, and Muse workflow profiles require explicit trust. Antigravity skips permission checks without a repository trust prompt. |
 
-Writable OpenCode runs require trust in the project's configuration and plugins. OpenCode **Continue** needs separate consent for Full Access because shell commands can change the original checkout. [Repository trust](docs/cli.md#trust-and-connectors) stays in `.git/info/` and never transfers through global defaults.
+Writable OpenCode runs require trust in the project's configuration and plugins. OpenCode **Continue** needs separate consent for Full Access because shell commands can change the original checkout. Muse grants are separate for workspace, workflow Full Access, chat, and chat Full Access; ordinary writable workflow steps need no workspace grant, and Ask and Plan disable shell commands. The CLI-only Windows unsandboxed-workflow exception makes matching workflow shells run as your Windows account with network access. See [Muse trust](docs/muse.md#repository-grants). [Repository trust](docs/cli.md#trust-and-connectors) stays in `.git/info/` and never transfers through global defaults.
 
 ## Integrations and automation
 
 [Sync Backlog](docs/connectors.md#configuration) with GitHub Issues, Linear, or Jira. Configure GitHub in **Settings → Git & GitHub** and other trackers in `.forgra/tui.json`. You can [publish GitHub pull requests](docs/connectors.md#github-publication) for work from any tracker.
 
-Set up [automation rules](docs/automation.md#configuration) in `.forgra/config.json` to start workflows on a schedule or match issues by label. Run `forgra automation run --once` for one cycle or `forgra automation run` to keep polling. Enabled cycles recover interrupted launches and process the same delivery queue as the TUI.
+Set up [automation rules](docs/automation.md#configuration) in `.forgra/config.json` to start workflows on a schedule or match issues by label. Automation is disabled by default and polls every 900 seconds when enabled. Run `forgra automation run --once` for one cycle or `forgra automation run` to keep polling. Enabled cycles recover interrupted launches and process the same delivery queue as the TUI.
 
 For example, match issues labeled `ready` and select `plan_implement_review`. Set `automation` to `auto` in the rule's `action` to advance through checkpoints automatically. Agent questions and required approvals can still pause a task.
 
@@ -230,7 +242,7 @@ Automated launches skip the TUI composer's Tests commands. Set [`queue.tests`](d
 
 - [Feature overview](docs/features.md) · [CLI reference](docs/cli.md) · [Terminal workspace](docs/tui.md)
 - [Workflows](docs/workflows.md) · [Worktrees and delivery](docs/worktrees.md) · [Model pricing](docs/model-pricing.md)
-- [Connectors](docs/connectors.md) · [Automation](docs/automation.md) · [Codex workflow harness](docs/codex-workflow-harness.md)
+- [Connectors](docs/connectors.md) · [Automation](docs/automation.md) · [Codex workflow harness](docs/codex-workflow-harness.md) · [Muse Code](docs/muse.md)
 
 ## Development
 

@@ -4,7 +4,7 @@
 
 The [repaint and typing rule](tui.md#disk-free-repainting-and-typing) applies to every pane, dialog and view, from frame preparation and layout through animation, resize and recovery. Ordinary typing includes helpers called while editing and the frame that follows. Check for indirect reads and writes, metadata and existence probes, directory walks, canonicalization, persistence and disk-backed Git. A fast cache validation against disk still violates the rule.
 
-Require focused regression coverage whenever changing these paths. Start with the existing [Dashboard test](../src/tui/tests.rs).
+Require focused regression coverage whenever changing these paths. Start with the existing [Dashboard test](../src/tui/tests/dashboard.rs).
 
 ```sh
 cargo nextest run --features tui-harness-tests --lib ordinary_character_input_and_dashboard_redraw_do_not_cross_projection_loaders

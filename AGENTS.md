@@ -1,6 +1,6 @@
 # Forgra Maintainer Guide
 
-Forgra is a Rust CLI and terminal workspace for source-first, typed, resumable workflows across Codex, Antigravity, and OpenCode. This file is the repository entrypoint; topic guides own detailed behavior.
+Forgra is a Rust CLI and terminal workspace for source-first, typed, resumable workflows across Codex, Antigravity, OpenCode, and Muse Code. This file is the repository entrypoint; topic guides own detailed behavior.
 
 ## Architecture
 
@@ -26,6 +26,7 @@ Use the canonical guide for detail:
 | GitHub, Linear, Jira, tracker state, and GitHub publication | [Connectors](docs/connectors.md) |
 | Non-interactive triggers, state, locks, and queue draining | [Automation](docs/automation.md) |
 | Codex app-server maintenance | [Codex workflow harness](docs/codex-workflow-harness.md) |
+| Muse Code MSP, trust, and recovery | [Muse Code compatibility](docs/muse.md) |
 | Behavior-aware simplification | [Simplification](docs/simplify.md) |
 | Windows TUI performance investigation | [Profiling](docs/profiling.md) |
 
@@ -62,6 +63,8 @@ Use these entrypoints to find the owner of a change.
 | ACP (Antigravity and OpenCode) | `src/acp.rs` owns the shared connection. `src/acp/provider.rs` owns provider launch specs, OpenCode read-only config/validation, and trust gating; `src/opencode_trust.rs` owns repository and Full Access trust records. `src/acp/dialog.rs` handles provider requests, `src/harness_adapters/acp_workflow.rs` handles workflow recovery, `src/harness_adapters/acp_workflow/plan.rs` owns Plan interviews, and `src/tui/codex_session/acp_chat.rs` runs native chats. |
 | Harness routing and shared adapter helpers | `src/harness_adapters/routing.rs`, `src/harness_adapters/common.rs` |
 | Muse Code diagnostics | `src/muse.rs` owns the native MSP discovery probe. See [baseline and limitations](docs/muse.md) before changing the accepted contract. |
+| Muse trust and workflow adapter | `src/muse_trust.rs` owns independent repository grants and fingerprint matching. `src/harness_adapters/muse_workflow.rs` adapts workflow steps; `src/muse/` owns transport, dialogs, runs, recovery, and usage. |
+| Muse interactive chats | `src/tui/codex_session/muse_chat.rs` launches native chats and Ask continuations. |
 | TUI application and scheduler | `src/tui/app.rs`, `src/tui/mod.rs`, `src/tui/owner.rs`, `src/tui/scheduler.rs`, `src/tui/active_task.rs` |
 | Background reads and writes | `src/tui/projections.rs` owns generation checks and snapshots. `src/tui/runtime.rs` services refreshes and drains the `src/tui/workspace_state.rs` writer at shutdown. |
 | Repaint and input checks | `src/tui/shell/render.rs`, `src/tui/shell/input.rs`, `src/tui/guarded_fs.rs`, `src/tui/tests.rs` |
@@ -77,12 +80,17 @@ Use these entrypoints to find the owner of a change.
 
 For `plan_implement_review`, keep the stored graph frozen. Use the runtime graph for execution and the exact step ID for usage, artifacts and history. The shared rework transition inserts a numbered step and resets downstream steps in one metadata write.
 
+- Classification is an independent read-only role and an auxiliary request of the exact Plan execution. A missing mapping inherits safe Plan settings in memory; the first role edit persists it independently. Never give Classification write-related permissions, skills, images, or Plan step overrides. Manual Plan approval precedes any eligible Replan, including imported proposals.
+- Ordered Plan subtask groups run only from explicit approval in the owning TUI. Children run sequentially in separate worktrees and verify predecessors before progressing; only the verified parent result enters delivery. An ordinary accepted empty implementation skips Tests, Review, and Git, but Plan group members still require passing Tests and enabled Review.
+
 - Preserve resumability. Keep task metadata, logs, artifacts, and histories. Failed, stopped, waiting, and interrupted runs retain their worktrees. A blocked workflow saves its editable recovery files under the task directory before releasing its worktree. Preserve the original checkout if capture fails.
 - Resume and retry use the task's stored graph, frozen prompt snapshot, and saved `TaskOptions`, including Codex service-tier overrides. Ask uses the dedicated `ask` role. Require current formats recursively, including Tests identifiers, ReviewResultV3 and readable v3 transcripts. Unsupported records stay untouched. Block unsafe launches, recovery and delivery, and report skipped paths.
 - Preserve `TaskOptions` when handling checkpoints and harness questions, including dependencies, labels, tracker source, serial/subtask state, and TUI overrides.
 - Keep durable JSON, patch, and state writes atomic, flushed, and failure-reporting. Numbered histories are append-only.
 - Keep pre-removal OpenCode records (tasks or launch manifests without `acp_backed`, interactive chats without the `acp` marker) untouched and excluded as unsupported; keep rejecting retired Claude records.
 - Do not add dangerous harness permission bypasses by default. Require explicit [repository trust](docs/cli.md#trust-and-connectors) for dangerous Codex profiles and custom Jira origins. Never transfer grants through global defaults. OpenCode writable runs require repository trust; Full Access requires separate explicit profile trust; read-only OpenCode runs must validate the managed `forgra-readonly` agent and capture incomplete permission or trust failures before submission.
+- Keep Muse grants independent (`workspace`, `workflow-full-access`, `chat`, `chat-full-access`). Ordinary writable Muse workflow steps need no workspace grant. Ask and Plan disable shell and direct writes; Muse Review permits shell commands that may change files. Keep the CLI-only `windows-unsandboxed-workflow` exception explicit: Windows-only, matching Full Access fingerprints, filesystem and network exposure, and no effect on chats or read-only steps. Generic queue confirmation must never authorize a Muse permission.
+- Recover interrupted writable Muse workflow steps only through the owning TUI. Fresh-session retry needs explicit confirmation, retains edits, archives the prior record, and rechecks workspace, invocation, selection, and authorization; only the sandbox setting may differ. Never replay the old session or resend uncertain input automatically.
 - Do not require live harness or service credentials in automated tests. Use deterministic fake adapters and APIs. For a Codex-only regression, confirm real credentialed behavior first, then encode it in fakes.
 - Keep workflow execution git-targeted and isolated. Read-only steps may inspect task worktree state but must not change git-visible files unless the workflow source explicitly sets `allow_read_only_mutations = true`, which changes the violation to a delivery-visible warning.
 - Keep `worktrees.reuse` as the only worktree-pool setting. Forced cleanup of a running task or one with an active execution owner removes the task record and preserves its pooled worktree lease. Idle pooled slots are removed only by the explicit prune path.

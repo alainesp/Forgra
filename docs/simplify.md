@@ -32,6 +32,7 @@ Use the owning entrypoint and canonical guide instead of restating subsystem rul
 | Artifacts/metadata | `src/artifacts.rs`, `src/artifacts/` | Is validation at read/write boundaries? Are path construction and state updates centralized? | [Workflows](workflows.md) |
 | Git and delivery | `src/git.rs`, `src/git/`, `src/queue.rs` | Can preflight, replay, status parsing, or path-scope checks share one auditable representation? | [Worktrees](worktrees.md) |
 | Harness adapters | `src/harness_adapters.rs`, `src/harness_adapters/` | Are shared results/errors uniform while protocol-specific policy remains explicit? | [Workflows](workflows.md), [Codex harness](codex-workflow-harness.md) |
+| Muse MSP host | `src/muse.rs`, `src/muse/`, `src/muse_trust.rs`, `src/harness_adapters/muse_workflow.rs` | Can discovery, trust, recovery, and usage stay inside the MSP boundary without leaking ACP or Codex assumptions? | [Muse Code](muse.md), [Workflows](workflows.md) |
 | TUI lifecycle | `src/tui/app.rs`, `src/tui/scheduler.rs`, `src/tui/panes.rs`, `src/tui/tabs.rs` | Can tab lookup, close/detach, hit-testing, scheduling, or persisted state be derived/shared? | [TUI](tui.md) |
 | Connectors/automation | `src/connectors.rs`, `src/automation.rs` | Can provider-neutral state and launch logic converge without erasing trust, fire-key, or provider boundaries? | [Connectors](connectors.md), [Automation](automation.md) |
 

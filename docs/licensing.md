@@ -44,7 +44,7 @@ Forgra references Nerd Fonts 3.3 glyph codepoints and names for its optional `ne
 
 ## External AI harnesses
 
-Forgra launches user-installed Codex, Antigravity, and OpenCode command-line harnesses. Forgra does not bundle or redistribute those harnesses, their SDKs, or their provider services. Each external harness, service, and associated name, logo, or trademark retains its own license, terms of service, and trademark policy, and must be obtained and used separately under those terms.
+Forgra launches user-installed Codex, Antigravity, OpenCode, and Muse Code command-line harnesses. Forgra does not bundle or redistribute those harnesses, their SDKs, or their provider services. Each external harness, service, and associated name, logo, or trademark retains its own license, terms of service, and trademark policy, and must be obtained and used separately under those terms.
 
 ## Cargo dependencies
 

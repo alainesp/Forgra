@@ -3108,41 +3108,100 @@ fn click_card_step(app: &mut TuiApp, hit: &MainContentHit) {
 }
 
 #[test]
-fn disabled_review_dashboard_and_archived_click_shows_status_without_opening_output() {
+fn folded_card_hides_disabled_review_for_the_displayed_child() {
     let (_temp, root) = temp_root();
-    let mut run = plan_review_card(&root);
-    run.metadata
+    let (parent, first, second) = dashboard_subtask_group_tasks(
+        &root,
+        TaskStatus::Running,
+        TaskStatus::Completed,
+        TaskStatus::Running,
+    );
+    let mut child = plan_review_card(&root);
+    child.metadata.status = TaskStatus::Running;
+    child.metadata.id = second.metadata.id;
+    child.metadata.parent_subtask = second.metadata.parent_subtask;
+    child.task_dir = second.task_dir;
+    child
+        .metadata
         .runtime_options
         .as_mut()
         .unwrap()
         .review_minimum = ReviewMinimum::Disabled;
-    for step in &mut run.metadata.steps {
-        step.status = if step.id == "review" {
-            StepStatus::Skipped
-        } else {
-            StepStatus::Completed
-        };
-    }
-    let selection = TaskCardSelection::Recent(run.metadata.id);
     let mut app = test_app(root);
-    app.recent_tasks = vec![run];
-    app.dashboard_max_age_hours = 1;
-    app.dashboard_max_age_hours_config = Some(1);
-    for scope in [
-        TaskDetailHitScope::Dashboard,
-        TaskDetailHitScope::ArchivedTasks,
+    app.recent_tasks = vec![parent, first, child];
+    app.open_core_tab(MainView::Dashboard);
+    let _guard = crate::tui::guarded_fs::forbid_io();
+    for (mode, tail) in [
+        (IconMode::Ascii, "tests -> . git"),
+        (IconMode::Unicode, "tests → ○ git"),
     ] {
-        if scope == TaskDetailHitScope::ArchivedTasks {
-            app.recent_tasks[0].metadata.updated_at =
-                OffsetDateTime::now_utc() - time::Duration::hours(24);
+        app.icon_mode = mode;
+        for _ in 0..2 {
+            let text = render_to_text(&mut app, 160, 40);
+            assert!(text.contains(tail), "{text}");
+            assert!(!text.contains(" review"), "{text}");
         }
-        let hit = rendered_step_hit(&mut app, scope, selection, "review");
-        click_card_step(&mut app, &hit);
-        assert_eq!(
-            app.status_message.take().as_deref(),
-            Some("Review was disabled for this task")
-        );
-        assert!(app.pending_completion_result_dialog().is_none());
+    }
+}
+
+#[test]
+fn dashboard_and_archived_cards_follow_saved_review_and_open_visible_previews() {
+    let (_temp, root) = temp_root();
+    for view in [MainView::Dashboard, MainView::ArchivedTasks] {
+        for disabled in [true, false] {
+            let mut run = plan_review_card(&root);
+            if disabled {
+                run.metadata
+                    .runtime_options
+                    .as_mut()
+                    .unwrap()
+                    .review_minimum = ReviewMinimum::Disabled;
+            }
+            for step in &mut run.metadata.steps {
+                step.status = if disabled && step.id == "review" {
+                    StepStatus::Skipped
+                } else {
+                    StepStatus::Completed
+                };
+            }
+            if view == MainView::ArchivedTasks {
+                run.metadata.updated_at = OffsetDateTime::now_utc() - time::Duration::hours(24);
+            }
+            let mut app = test_app(root.clone());
+            app.recent_tasks = vec![run];
+            app.dashboard_max_age_hours = 1;
+            app.dashboard_max_age_hours_config = Some(1);
+            app.open_core_tab(view);
+            let expected = if disabled { "git" } else { "review" };
+            let mut preview = None;
+            {
+                let _guard = crate::tui::guarded_fs::forbid_io();
+                for mode in [IconMode::Unicode, IconMode::Ascii] {
+                    app.icon_mode = mode;
+                    for _ in 0..2 {
+                        let buffer = render_to_buffer(&mut app, 160, 40);
+                        let hits = app
+                            .layout
+                            .main_content_hits
+                            .iter()
+                            .filter(|hit| {
+                                matches!(hit.kind, MainContentHitKind::DashboardStepOutput { .. })
+                            })
+                            .collect::<Vec<_>>();
+                        assert_eq!(hits.len(), if disabled { 4 } else { 5 });
+                        let text = buffer_area_text(&buffer, hits[3].area);
+                        assert_eq!(text.split_whitespace().last(), Some(expected));
+                        assert_eq!(buffer_to_text(&buffer).contains(" review"), !disabled);
+                        preview = Some(hits[3].clone());
+                    }
+                }
+            }
+            click_card_step(&mut app, &preview.unwrap());
+            assert_eq!(
+                app.pending_completion_result_dialog().unwrap().step_id,
+                expected
+            );
+        }
     }
 }
 

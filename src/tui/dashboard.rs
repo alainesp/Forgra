@@ -3418,10 +3418,6 @@ impl TuiApp {
         let Some(run) = self.recent_task(task_id) else {
             return;
         };
-        if crate::task_options::disabled_builtin_review(&run.metadata, step_id) {
-            self.status_message = Some("Review was disabled for this task".to_owned());
-            return;
-        }
         if grouped {
             let range = group_range.expect("validated rework group range");
             let mut dialog = CompletionResultDialog::for_step(
@@ -5892,6 +5888,7 @@ fn dashboard_step_selection(run: &RecentTask) -> Vec<DashboardStepSelection> {
     let scoped = metadata.workflow_id == crate::workflows::PLAN_IMPLEMENT_REVIEW_WORKFLOW_ID;
     let mut steps = ids
         .into_iter()
+        .filter(|id| !crate::task_options::disabled_builtin_review(metadata, id))
         .filter(|id| {
             if !scoped || !is_optional_plan_step(id) {
                 return true;
@@ -6017,10 +6014,7 @@ fn dashboard_step_summary(
     let id = &selected.id;
     let replan = id == "replan"
         && run.metadata.workflow_id == crate::workflows::PLAN_IMPLEMENT_REVIEW_WORKFLOW_ID;
-    let step = run
-        .metadata
-        .step(id)
-        .filter(|_| !crate::task_options::disabled_builtin_review(&run.metadata, id));
+    let step = run.metadata.step(id);
     let saved = projection.and_then(|p| p.steps.get(id));
     let live = step.and_then(|_| live?.get(id));
     let timer = if replan {
@@ -8783,69 +8777,30 @@ mod tests {
     }
 
     #[test]
-    fn disabled_review_marker_matches_unrun_step_unicode_and_ascii() {
-        use crate::artifacts::{StepStatus, StepTaskMetadata};
-
+    fn disabled_review_is_absent_before_execution_and_after_numbered_rework() {
         let (_temp, root) = crate::test_support::temp_utf8_dir();
-        let mut run = dashboard_test_task(&root, "Disabled review", TaskStatus::Completed);
-        run.metadata.workflow_id = "plan_implement_review".to_owned();
+        let mut run = plan_review_test_run(&root, &["plan", "implement", "tests", "review", "git"]);
+        run.metadata.status = TaskStatus::Queued;
         let mut options = TaskOptions::default();
         options.review_minimum = ReviewMinimum::Disabled;
         run.metadata.runtime_options = Some(options);
-        let graph = crate::workflows::built_in_registry()
-            .unwrap()
-            .require("plan_implement_review")
-            .unwrap()
-            .graph(&crate::workflows::types::WorkflowInput {
-                user_prompt: "disabled".to_owned(),
-                target: root.clone(),
-                input: None,
-                image_attachments: Vec::new(),
-            })
-            .unwrap();
-        run.metadata.steps = graph
-            .steps()
-            .iter()
-            .map(|step| {
-                let mut state = StepTaskMetadata::pending(step);
-                state.status = if step.id == "review" {
-                    StepStatus::Skipped
-                } else {
-                    StepStatus::Completed
-                };
-                state
-            })
-            .collect();
-        run.metadata.set_test_graph(graph);
-        let palette = ThemePalette::default_theme();
-        for mode in [IconMode::Unicode, IconMode::Ascii] {
-            let tokens = dashboard_step_tokens(
-                &dashboard_step_summaries_for_task_with_projection(&run, None, None),
-                mode,
-                palette,
-            );
-            let review = tokens.iter().find(|token| token.label == "review").unwrap();
-            assert_eq!(
-                review.symbol,
-                dashboard_step_icon(
-                    TaskStatus::Completed,
-                    crate::artifacts::StepStatus::Pending,
-                    0,
-                    mode,
-                )
-            );
-            assert_eq!(
-                review.style,
-                dashboard_step_style(
-                    TaskStatus::Completed,
-                    crate::artifacts::StepStatus::Pending,
-                    0,
-                    palette,
-                )
-            );
-            assert_eq!(review.style.fg, Some(Color::DarkGray));
-            assert!(review.timer.is_none() && review.cost.is_none());
-        }
+        assert_eq!(
+            dashboard_step_ids(&run),
+            ["plan", "implement", "tests", "git"]
+        );
+
+        let (mut completed, _) = rework_around_refactor_test_run(
+            &root,
+            "Repairs",
+            TaskStatus::Completed,
+            OffsetDateTime::UNIX_EPOCH,
+        );
+        completed.metadata.runtime_options = run.metadata.runtime_options;
+        let ids = dashboard_step_ids(&completed);
+        assert_eq!(
+            &ids[5..],
+            ["rework-3", "rework-4", "rework-5", "tests", "git"]
+        );
     }
 
     fn dashboard_step_ids(run: &RecentTask) -> Vec<String> {

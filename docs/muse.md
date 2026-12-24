@@ -2,6 +2,8 @@
 
 Forgra uses a dedicated Muse Code MSP host for workflow and automation steps, Ask, and interactive chats. Use `muse` in harness profiles or `/muse`, `/muse-plan` and `/muse-review` in the TUI. Omitted models and efforts use Automatic for all three presets. [CLI Doctor](cli.md) probes availability separately. A successful probe does not grant trust or establish that a turn will succeed.
 
+In an existing project with a restricted provider list, open a role’s Harness picker in Settings and choose **Enable Muse**. This appends Muse to the project list and highlights **Muse Code**. Confirm again to assign that role. A new assignment starts with Automatic model and effort. Reselecting Muse keeps explicit choices. These actions grant no permissions.
+
 ## Repository grants
 
 Use `forgra trust muse inspect --json` to see saved grants. Use `forgra trust muse grant SCOPE` or `forgra trust muse revoke SCOPE` with an optional `--target PATH`. In Settings → General, press `m` to inspect saved grants. Select a scope and press `+` to grant it or `-` to revoke it. The scopes are independent.
@@ -46,9 +48,15 @@ The installed release was `1.5.4-R11531.1`. The [schema inventory](../tests/fixt
 | Usage | `session/tokenUsage` describes a model call. Use `promptTokens` for counted-once input and `usage.outputTokens` for output including reasoning. Session cumulative totals overlap these events. The cumulative cost is a provider estimate and cannot establish a billed charge. See [pricing](model-pricing.md#native-muse-code). |
 | Subscription | `muse usage --json` returned schema version 1 with `allowance.asOfMs`, `window` and `weekly`. Doctor omits expired windows and rejects readings older than five minutes. |
 
+## Subscription allowance
+
+The TUI first runs `muse usage --json`. If it yields no valid allowance, Forgra gives a new restricted ephemeral host five seconds to initialize, answer one stable `usage/read` request without parameters and shut down. This requires no session or turn. The Windows build of 1.5.5-R11585.1 reported stable fingerprint `sha256:3021e84b1e324a9e5b68e24ad3434460aaee7c2c767f0bfe8fc862901f4b54d1` at version 1, epoch 2. Forgra accepts this additional fingerprint only for restricted probes.
+
+The stable schema defines `usage.observedAtMs`, tier, a five-hour window and weekly usage with separate reset times. An [empty result](../tests/fixtures/muse_usage_read.json) means the host has no observation for the current account. A confirmed absence from either source gives `Muse · no usage reported` once any stale windows expire. Doctor uses only the CLI for allowance data.
+
 ## Model discovery
 
-The [TUI Doctor](tui.md#provider-readiness) looks for the launcher. A separate background refresh starts a restricted, ephemeral MSP host in a temporary workspace. It confirms the approval mode, requests the session’s provider catalog, closes input and drains output through shutdown. Each attempt has a five-second deadline. After a timeout, disconnect or matching empty catalog, the refresh waits 100 ms and tries one new host. A failure leaves previous choices in place. Muse has no built-in model list.
+The [TUI Doctor](tui.md#provider-readiness) looks for the launcher. A separate background refresh starts a restricted, ephemeral MSP host in a temporary workspace. It confirms the approval mode, requests the session’s provider catalog, closes input and drains output through shutdown. Each attempt has a five-second deadline. After a timeout, disconnect or matching empty catalog, the refresh waits 100 ms and tries one new host. A failure leaves previous choices in place. Muse has no built-in model list. Settings shows loading or refreshing while discovery runs. Cached choices remain available. A saved result updates open pickers immediately. Separate hints identify empty results and failures. Automatic remains available, and only confirmed variants for the selected model are offered alongside saved overrides.
 
 CLI Doctor makes one restricted attempt and separately checks the version, subscription and repository grants. Neither discovery path submits a turn or grants permissions.
 

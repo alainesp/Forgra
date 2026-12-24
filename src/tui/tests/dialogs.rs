@@ -3670,6 +3670,7 @@ fn warnings_panel_background_refreshes_changes_clears_and_fresh_sessions() {
         let catalog = app.model_catalog.clone();
         app.handle_tui_message(TuiMessage::Refresh(TuiRefreshMessage::ModelCatalog(
             CatalogRefresh {
+                muse: None,
                 fresh: Vec::new(),
                 catalog,
                 warnings,

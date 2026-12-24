@@ -469,6 +469,9 @@ impl TuiApp {
 
     fn handle_settings_popover_paste(&mut self, text: &str) {
         let text = normalize_single_line_paste(text);
+        if !text.is_empty() {
+            self.settings.selection_removed = false;
+        }
         let Some(popover) = self.settings.popover.take() else {
             return;
         };
@@ -571,9 +574,27 @@ impl TuiApp {
     }
 
     pub(in crate::tui) fn handle_settings_popover_key(&mut self, key: KeyEvent) {
+        // Only editing or navigating can resolve a vanished highlight.
+        if composer_text_char(key).is_some()
+            || matches!(
+                key.code,
+                KeyCode::Backspace | KeyCode::Down | KeyCode::Up | KeyCode::Tab | KeyCode::BackTab
+            )
+        {
+            self.settings.selection_removed = false;
+        }
         let Some(popover) = self.settings.popover.take() else {
             return;
         };
+        if let SettingsPopover::Model { selected_entry, .. }
+        | SettingsPopover::Effort { selected_entry, .. } = &popover
+            && self.settings.selection_removed
+            && selected_entry.is_none()
+            && key.code == KeyCode::Enter
+        {
+            self.settings.popover = Some(popover);
+            return;
+        }
         match popover {
             SettingsPopover::MuseTrust {
                 mut selected,
@@ -697,9 +718,8 @@ impl TuiApp {
             }
             SettingsPopover::Harness { mut selected } => {
                 let role = self.selected_settings_role();
-                let profile = self.effective_role_profile(role);
-                let entries = self.harness_picker_entries(profile.harness);
-                let count = entries.len() + usize::from(role == HarnessRole::Explain);
+                let entries = self.settings_harness_choices(role);
+                let count = entries.len();
                 match key.code {
                     KeyCode::Esc => self.settings.rendered_full_access = None,
                     KeyCode::Down | KeyCode::Tab => {
@@ -715,7 +735,11 @@ impl TuiApp {
                             self.settings.popover = Some(SettingsPopover::Harness { selected });
                             return;
                         }
-                        if role == HarnessRole::Explain && selected == entries.len() {
+                        if entries.get(selected) == Some(&HarnessChoice::EnableMuse) {
+                            self.enable_muse_in_settings(role, selected);
+                            return;
+                        }
+                        if entries.get(selected) == Some(&HarnessChoice::FollowAsk) {
                             match crate::harness_config::follow_ask(&self.state_dir) {
                                 Ok(()) => {
                                     self.invalidate_pending_project_refresh();
@@ -727,13 +751,16 @@ impl TuiApp {
                             }
                             return;
                         }
-                        if let Some(harness) = entries.get(selected).copied() {
+                        if let Some(HarnessChoice::Provider(harness)) =
+                            entries.get(selected).copied()
+                        {
                             let mut profile = self.settings_edit_profile(role);
                             if profile.approval_policy == Some(ApprovalPolicy::FullAccess)
                                 && !self.settings.rendered_full_access.take().is_some_and(
-                                    |(shown_role, shown)| {
-                                        shown_role == role
-                                            && shown.get(selected) == Some(&Some(harness))
+                                    |evidence| {
+                                        evidence.choices == entries
+                                            && evidence.role == role
+                                            && evidence.shown.get(selected) == Some(&Some(harness))
                                     },
                                 )
                             {

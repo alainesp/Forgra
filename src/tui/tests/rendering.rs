@@ -422,7 +422,7 @@ fn muse_doctor_catalog_publication_and_resize_without_io() {
         let entry = catalog.harnesses.entry(muse).or_default();
         entry.models.push(HarnessModel::plain("ember"));
         entry.generation = Some(1);
-        let partial = TuiMessage::CatalogPartial(catalog.clone(), vec![]);
+        let partial = TuiMessage::CatalogPartial(catalog.clone(), vec![], None);
         assert!(doctor.effects().redraw && partial.effects().redraw);
         let render = |app: &mut TuiApp, width| {
             let _guard = super::super::guarded_fs::forbid_io();
@@ -449,10 +449,11 @@ fn muse_doctor_catalog_publication_and_resize_without_io() {
         assert!(!app.notifications.accepted.contains(&muse));
         let mut stale = catalog.clone();
         stale.harnesses.get_mut(&muse).unwrap().generation = Some(0);
-        app.handle_tui_message(TuiMessage::CatalogPartial(stale.clone(), vec![muse]));
+        app.handle_tui_message(TuiMessage::CatalogPartial(stale.clone(), vec![muse], None));
         assert!(!app.fresh_catalogs.contains(&muse));
         app.handle_tui_message(TuiMessage::Refresh(TuiRefreshMessage::ModelCatalog(
             CatalogRefresh {
+                muse: None,
                 catalog: stale,
                 fresh: vec![muse],
                 warnings: vec!["Muse returned no models.".into()],
@@ -463,10 +464,15 @@ fn muse_doctor_catalog_publication_and_resize_without_io() {
         assert_eq!(app.model_catalog.harness(muse).generation, Some(1));
         assert!(app.model_catalog_warning.is_some());
         app.model_catalog_pending = true;
-        app.handle_tui_message(TuiMessage::CatalogPartial(catalog.clone(), vec![muse]));
+        app.handle_tui_message(TuiMessage::CatalogPartial(
+            catalog.clone(),
+            vec![muse],
+            None,
+        ));
         assert!(app.notifications.accepted.contains(&muse));
         app.handle_tui_message(TuiMessage::Refresh(TuiRefreshMessage::ModelCatalog(
             CatalogRefresh {
+                muse: None,
                 catalog,
                 fresh: vec![muse],
                 warnings: vec![],
@@ -493,6 +499,7 @@ fn muse_warning_does_not_mark_opencode_discovery_failed() {
         .opencode_agents = vec!["build".into()];
     app.handle_tui_message(TuiMessage::Refresh(TuiRefreshMessage::ModelCatalog(
         CatalogRefresh {
+            muse: None,
             catalog: app.model_catalog.clone(),
             fresh: vec![kind],
             warnings: vec!["Muse returned no models. Showing cached models.".into()],

@@ -165,6 +165,10 @@ fn parse(bytes: &[u8], now: i64) -> UsageOutcome {
             UsageOutcome::Unavailable
         };
     };
+    validate_allowance(a, now)
+}
+
+fn validate_allowance(a: Allowance, now: i64) -> UsageOutcome {
     if !(now.saturating_sub(300_000)..=now.saturating_add(30_000)).contains(&a.as_of_ms)
         || [&a.window, &a.weekly]
             .into_iter()
@@ -172,7 +176,7 @@ fn parse(bytes: &[u8], now: i64) -> UsageOutcome {
             .any(|w| !(0.0..=100.0).contains(&w.used_percent))
         || a.tier
             .as_ref()
-            .is_some_and(|s| s.len() > 80 || s.chars().any(char::is_control))
+            .is_some_and(|s| s.trim().is_empty() || s.len() > 80 || s.chars().any(char::is_control))
         || a.label(now).is_empty()
     {
         return UsageOutcome::Unavailable;
@@ -192,6 +196,54 @@ pub(super) async fn reading(exe: &Path, root: &Path) -> Option<Allowance> {
     read(exe, root).await.into_reading()
 }
 
+// Stable UsageReadResult has no CLI envelope. An empty result means the
+// host has not observed subscription data for the current account.
+fn parse_msp(result: serde_json::Value, now: i64) -> UsageOutcome {
+    if result == serde_json::json!({}) {
+        return UsageOutcome::NoUsage;
+    }
+    let usage = &result["usage"];
+    let window = &usage["window"];
+    let weekly = &usage["weekly"];
+    let parse_window = |value: &serde_json::Value| {
+        Some(Window {
+            used_percent: value["usedPercent"].as_u64()? as f64,
+            resets_at_ms: value["resetsAtMs"].as_i64()?,
+        })
+    };
+    let (Some(as_of_ms), Some(tier), Some(window), Some(weekly)) = (
+        usage["observedAtMs"].as_i64(),
+        usage["tier"].as_str(),
+        parse_window(window).filter(|_| window["windowDurationMins"] == 300),
+        parse_window(weekly),
+    ) else {
+        return UsageOutcome::Unavailable;
+    };
+    validate_allowance(
+        Allowance {
+            tier: Some(tier.into()),
+            as_of_ms,
+            window: Some(window),
+            weekly: Some(weekly),
+        },
+        now,
+    )
+}
+
+async fn resolve_usage(
+    cli: impl Future<Output = UsageOutcome>,
+    fallback: impl Future<Output = UsageOutcome>,
+) -> UsageOutcome {
+    let first = cli.await;
+    if matches!(first, UsageOutcome::Reading(_)) {
+        return first;
+    }
+    match fallback.await {
+        UsageOutcome::Unavailable => first,
+        result => result,
+    }
+}
+
 #[cfg(not(test))]
 pub(crate) async fn refresh() -> UsageOutcome {
     let Ok(dir) = tempfile::tempdir() else {
@@ -200,7 +252,14 @@ pub(crate) async fn refresh() -> UsageOutcome {
     let Ok(exe) = crate::commands::resolve_muse() else {
         return UsageOutcome::Unavailable;
     };
-    read(&exe, dir.path()).await
+    resolve_usage(read(&exe, dir.path()), async {
+        let mut stage = super::Stage::Startup;
+        match super::restricted_probe(&exe, dir.path(), &mut stage, super::usage_probe).await {
+            Ok(result) => parse_msp(result, now()),
+            Err(_) => UsageOutcome::Unavailable,
+        }
+    })
+    .await
 }
 #[cfg(test)]
 pub(crate) async fn refresh() -> UsageOutcome {
@@ -210,6 +269,63 @@ pub(crate) async fn refresh() -> UsageOutcome {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn muse_usage_sources_and_validation() {
+        use UsageOutcome::*;
+        use serde_json::json;
+        let data = json!({"usage":{"observedAtMs":1000000,"tier":"Pro",
+            "window":{"windowDurationMins":300,"usedPercent":25,"resetsAtMs":2000000},
+            "weekly":{"usedPercent":42,"resetsAtMs":3000000}}});
+        let reading = parse_msp(data.clone(), 1000000);
+        assert_eq!(
+            reading,
+            Reading(Allowance::fixture(
+                Some("Pro"),
+                1000000,
+                Some((25., 2000000)),
+                Some((42., 3000000))
+            ))
+        );
+        for first in [reading.clone(), NoUsage, Unavailable] {
+            for second in [reading.clone(), NoUsage, Unavailable] {
+                let mut calls = 0;
+                let result = resolve_usage(async { first.clone() }, async {
+                    calls += 1;
+                    second.clone()
+                })
+                .await;
+                assert_eq!(calls, usize::from(first != reading));
+                assert_eq!(
+                    result,
+                    if first == reading || second == Unavailable {
+                        first.clone()
+                    } else {
+                        second
+                    }
+                );
+            }
+        }
+        assert_eq!(parse_msp(json!({}), 0), NoUsage);
+        for invalid in [
+            json!({"usage":null}),
+            json!({"reason":"unknown"}),
+            json!([]),
+        ] {
+            assert_eq!(parse_msp(invalid, 0), Unavailable);
+        }
+        for time in [969999, 1300001] {
+            assert_eq!(parse_msp(data.clone(), time), Unavailable);
+        }
+        for time in [970000, 1300000] {
+            assert_eq!(parse_msp(data.clone(), time), reading);
+        }
+        for invalid in [json!(101), json!(-1), json!(1.5), json!("2")] {
+            let mut altered = data.clone();
+            altered["usage"]["window"]["usedPercent"] = invalid;
+            assert_eq!(parse_msp(altered, 1000000), Unavailable);
+        }
+    }
 
     fn parse_json(value: serde_json::Value, now: i64) -> UsageOutcome {
         parse(serde_json::to_vec(&value).unwrap().as_slice(), now)

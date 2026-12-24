@@ -6522,3 +6522,181 @@ fn muse_settings_grants_and_cached_render_are_independent() {
             .enabled(Scope::ChatFullAccess)
     );
 }
+
+#[test]
+fn muse_settings_every_role_uses_automatic_and_preserves_reselection() {
+    let (_temp, root) = temp_git_root();
+    let mut app = test_app(root.clone());
+    app.open_core_tab(MainView::Settings);
+    let enter = KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE);
+    assert_eq!(settings_roles().len(), 16);
+    for (index, info) in settings_roles().iter().enumerate() {
+        app.settings.selection = SettingsSelection::Role(index);
+        let role = info.role;
+        let choices = app.settings_harness_choices(role);
+        assert_eq!(
+            choices.contains(&HarnessChoice::FollowAsk),
+            role == HarnessRole::Explain
+        );
+        let selected = choices
+            .iter()
+            .position(|c| *c == HarnessChoice::Provider(HarnessKind::Muse))
+            .unwrap();
+        app.settings.popover = Some(SettingsPopover::Harness { selected });
+        app.handle_settings_popover_key(enter);
+        let profile = app.effective_role_profile(role);
+        assert_eq!(
+            profile.harness,
+            HarnessKind::Muse,
+            "{role:?} {:?}",
+            app.error_message
+        );
+        assert!(profile.model.is_none() && profile.effort.is_none());
+        assert!(
+            profile.codex_sandbox.is_none()
+                && profile.codex_service_tier.is_none()
+                && profile.opencode_agent.is_none()
+        );
+        if role.read_only_role() {
+            assert!(profile.approval_policy.is_none());
+        }
+    }
+    for popover in [
+        SettingsPopover::Model {
+            value: "ember".into(),
+            selected_entry: None,
+        },
+        SettingsPopover::Effort {
+            value: "high".into(),
+            selected_entry: None,
+        },
+        SettingsPopover::Model {
+            value: "ember".into(),
+            selected_entry: None,
+        },
+    ] {
+        app.settings.popover = Some(popover);
+        app.handle_settings_popover_key(enter);
+    }
+    let role = app.selected_settings_role();
+    assert_eq!(
+        app.effective_role_profile(role).effort.as_deref(),
+        Some("high")
+    );
+    let values = |app: &TuiApp| {
+        app.settings_effort_entries(role)
+            .into_iter()
+            .map(|entry| entry.value)
+            .collect::<Vec<_>>()
+    };
+    let muse = HarnessKind::Muse;
+    let entry = app.model_catalog.harnesses.entry(muse).or_default();
+    entry.fallback_efforts = vec!["fallback".into()];
+    let mut model = crate::harness_catalog::HarnessModel::plain("ember");
+    model.efforts = vec!["max".into(), "low".into()];
+    entry.models = vec![model];
+    assert_eq!(values(&app), ["", "high"]);
+    app.model_catalog
+        .harnesses
+        .get_mut(&muse)
+        .unwrap()
+        .discovered_effort_models
+        .insert("ember".into());
+    assert_eq!(values(&app), ["", "max", "low", "high"]);
+    app.model_catalog.harnesses.get_mut(&muse).unwrap().models[0]
+        .efforts
+        .clear();
+    assert_eq!(values(&app), ["", "high"]);
+    let path = crate::harness_config::config_path(&root);
+    let saved = fs::read(&path).unwrap();
+    for popover in [
+        SettingsPopover::Model {
+            value: " DEFAULT ".into(),
+            selected_entry: None,
+        },
+        SettingsPopover::Effort {
+            value: "default".into(),
+            selected_entry: None,
+        },
+    ] {
+        app.settings.popover = Some(popover);
+        app.handle_settings_popover_key(enter);
+        assert_eq!(fs::read(&path).unwrap(), saved);
+    }
+    app.settings.popover = Some(SettingsPopover::Effort {
+        value: String::new(),
+        selected_entry: Some(0),
+    });
+    app.handle_settings_popover_key(enter);
+    let profile = app.effective_role_profile(role);
+    assert_eq!(profile.model.as_deref(), Some("ember"));
+    assert_eq!(profile.effort, None);
+}
+
+#[test]
+fn muse_settings_catalog_reorders_and_removes_choices_without_io() {
+    use crate::harness_catalog::{HarnessModel, MuseDiscovery};
+    let (_temp, root) = temp_root();
+    write_forgra_config(
+        &root,
+        r#"{"harnesses":{"enabled":["codex"]},"roles":{"git":"git"},"harness_profiles":{"git":{"harness":"muse"}}}"#,
+    );
+    let mut app = test_app(root.clone());
+    app.open_core_tab(MainView::Settings);
+    let role = HarnessRole::Git;
+    app.settings.selection = SettingsSelection::Role(
+        settings_roles()
+            .iter()
+            .position(|r| r.role == role)
+            .unwrap(),
+    );
+    let muse = HarnessKind::Muse;
+    assert_eq!(
+        app.settings_harness_choices(role),
+        [
+            HarnessChoice::Provider(HarnessKind::Codex),
+            HarnessChoice::Provider(muse),
+            HarnessChoice::EnableMuse
+        ]
+    );
+    app.settings.selected_column = SettingsColumn::Model;
+    let publish = |app: &mut TuiApp, stamp, models: &[&str]| {
+        let mut catalog = app.model_catalog.clone();
+        let entry = catalog.harnesses.entry(muse).or_default();
+        entry.generation = Some(stamp);
+        entry.models = models.iter().map(|id| HarnessModel::plain(*id)).collect();
+        app.handle_tui_message(TuiMessage::CatalogPartial(
+            catalog,
+            vec![muse],
+            Some((stamp, MuseDiscovery::Fresh)),
+        ));
+    };
+    reset_projection_load_counts();
+    {
+        let _guard = super::super::guarded_fs::forbid_io();
+        app.open_settings_popover_for_column();
+        app.model_catalog_pending = true;
+        assert!(render_to_text(&mut app, 150, 46).contains("Loading Muse"));
+        publish(&mut app, 1, &["ember", "energy"]);
+        app.muse_discovery = None;
+        assert!(render_to_text(&mut app, 150, 46).contains("Refreshing Muse"));
+        app.handle_settings_popover_key(KeyEvent::new(KeyCode::Char('e'), KeyModifiers::NONE));
+        app.handle_settings_paste("n");
+        app.handle_settings_popover_key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE));
+        let _ = render_to_text(&mut app, 80, 28);
+        publish(&mut app, 2, &["enigma", "energy"]);
+        publish(&mut app, 1, &["old"]);
+        assert!(app.fresh_catalogs.contains(&muse));
+        assert!(
+            matches!(&app.settings.popover,Some(SettingsPopover::Model{value,selected_entry:Some(1)}) if value=="en"),
+            "{:?}",
+            app.settings.popover
+        );
+        assert!(app.layout.popover_hits.is_empty());
+        publish(&mut app, 3, &["enigma"]);
+        app.handle_settings_popover_key(KeyEvent::new(KeyCode::Char('x'), KeyModifiers::CONTROL));
+        app.handle_settings_popover_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        assert!(render_to_text(&mut app, 140, 40).contains("Choice removed"));
+    }
+    assert_eq!(projection_load_count(), 0);
+}

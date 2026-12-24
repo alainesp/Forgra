@@ -263,6 +263,7 @@ fn speed_pickers_inherit_clear_and_downgrade_only_on_model_edits() {
     ];
     app.handle_tui_message_with_sender(
         TuiMessage::Refresh(TuiRefreshMessage::ModelCatalog(CatalogRefresh {
+            muse: None,
             fresh: vec![HarnessKind::Codex],
             catalog,
             warnings: Vec::new(),
@@ -3029,4 +3030,66 @@ fn project_preset_targeting_uses_owner_for_managed_worktrees_and_isolation_elsew
             .model_preset,
         ModelPreset::Cheap
     );
+}
+
+#[tokio::test]
+async fn muse_enable_uses_latest_list_and_shares_catalog_refresh() {
+    use crate::harness_catalog::{HarnessModel, MuseDiscovery};
+    for pending in [false, true] {
+        let (_temp, root) = temp_root();
+        write_forgra_config(&root, r#"{"harnesses":{"enabled":["codex"]}}"#);
+        let mut app = test_app(root.clone());
+        let (tx, _rx) = mpsc::unbounded_channel();
+        app.runtime_tx = Some(tx);
+        app.open_core_tab(MainView::Settings);
+        app.settings.selection = SettingsSelection::Role(0);
+        app.settings.selected_column = SettingsColumn::Harness;
+        app.model_catalog
+            .harnesses
+            .entry(HarnessKind::Muse)
+            .or_default()
+            .models
+            .push(HarnessModel::plain("cached"));
+        app.model_catalog_pending = pending;
+        app.muse_discovery = Some((1, MuseDiscovery::Fresh));
+        app.open_settings_popover_for_column();
+        let choices = app.settings_harness_choices(app.selected_settings_role());
+        let index = choices
+            .iter()
+            .position(|entry| *entry == HarnessChoice::EnableMuse)
+            .unwrap();
+        app.settings.popover = Some(SettingsPopover::Harness { selected: index });
+        write_forgra_config(&root, r#"{"harnesses":{"enabled":["opencode","codex"]}}"#);
+        app.handle_settings_popover_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        assert_eq!(
+            app.forgra_config.harnesses.enabled,
+            [HarnessKind::OpenCode, HarnessKind::Codex, HarnessKind::Muse]
+        );
+        assert!(app.model_catalog_pending);
+        assert_eq!(app.muse_discovery.is_some(), pending);
+        assert!(matches!(
+            app.settings.popover,
+            Some(SettingsPopover::Harness { selected: 2 })
+        ));
+        app.handle_tui_message(TuiMessage::Refresh(TuiRefreshMessage::ModelCatalog(
+            CatalogRefresh {
+                catalog: app.model_catalog.clone(),
+                fresh: vec![],
+                muse: Some((2, MuseDiscovery::Failed)),
+                warnings: vec!["fixture".into()],
+            },
+        )));
+        assert_eq!(
+            app.model_catalog.harness(HarnessKind::Muse).models[0].value,
+            "cached"
+        );
+        assert!(
+            app.forgra_config
+                .harnesses
+                .enabled
+                .contains(&HarnessKind::Muse)
+        );
+        app.open_settings_popover_for_column();
+        assert!(!render_to_text(&mut app, 140, 44).contains("Enable Muse"));
+    }
 }

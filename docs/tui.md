@@ -535,15 +535,17 @@ Click a choice or press Enter in the workflow diagram or a new chat draft to see
 
 Configured Codex roles keep refreshing every five minutes for Charts even while hidden. When Codex becomes relevant, the workspace owner requests a read if needed and shares any pending read. Provider errors remain available in the limits dialog. The footer shows Codex errors only while Codex is relevant.
 
+To add Muse to a restricted project, choose **Enable Muse** in the Settings Harness picker. Select the highlighted **Muse Code** separately to assign the role with Automatic model and effort. Neither action grants trust. The Model and Effort pickers show loading or refreshing, keep cached choices on failure or an empty result, and update when discovery saves new choices. Only reported efforts for the selected model and saved overrides appear alongside Automatic. Enabling Muse alone does not start allowance polling.
+
 The Muse footer shows remaining allowance as `Muse 5h 75% wk 58%`, omitting an absent window (`Muse wk 58%` or `Muse 5h 75%`). Click anywhere in the entry to open **Muse Harness Limits**. The dialog and overview show the tier when reported, the age of the reading and a countdown for each reported window. At reset, muted `reset` replaces the percentage and countdown until the next successful reading. Each window resets independently, without triggering a refresh.
 
 Only the workspace owner polls Muse, every two minutes while Muse is relevant. Opening either dialog requests a read if the last attempt failed or confirmed missing usage, or if the reading is missing, stale or includes an expired window. Both dialogs share any pending read and keep the polling schedule for fresh readings. When Muse loses relevance, Forgra discards its cached reading and ignores any pending result.
 
 The footer shows `Muse loading` during the first read. If the read fails without a cached reading, the footer shows `Muse unavailable`. If a refresh fails or the reading is more than five minutes old, the footer adds `(stale)` and both dialogs mark the reading stale alongside its original age. Failed refreshes preserve reset markers even after all windows expire.
 
-A successful schema-version-1 response with `allowance: null` and reason `server_sent_no_usage` confirms missing usage. Both **Muse Harness Limits** and the **Harness Limits** overview show “Muse hasn’t reported usage. This can happen before first use in a new window.”
+Forgra checks `muse usage --json` first. Without a usable allowance it tries one [restricted MSP read](muse.md#subscription-allowance). An empty MSP result confirms missing usage. A successful CLI schema-version-1 response with `allowance: null` and reason `server_sent_no_usage` confirms missing usage. Both **Muse Harness Limits** and the **Harness Limits** overview show “Muse hasn’t reported usage. This can happen before first use in a new window.”
 
-- With no active cached windows, the footer shows a muted, clickable `Muse 5h — wk —`. The Muse section shows only the explanation.
+- With no active cached windows, the footer shows a muted, clickable `Muse · no usage reported`. The Muse section shows only the explanation.
 - While any cached window remains active, the footer keeps the reading with `(stale)`. Both dialogs show the stale reading below the explanation, including its original tier, age and countdowns. Each expired window shows `reset` until the last window expires. The footer then returns to the placeholders and only the explanation remains in the Muse section.
 
 A pending refresh keeps the placeholders or cached reading visible. A failure clears the missing-usage explanation. A valid reading replaces all windows and clears any previous failure or missing-usage state.

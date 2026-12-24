@@ -147,6 +147,13 @@ pub(in crate::tui) enum SettingsLayoutMode {
 }
 
 #[derive(Debug, Clone)]
+pub(in crate::tui::shell) struct RenderedFullAccess {
+    pub(super) role: HarnessRole,
+    pub(super) choices: Vec<HarnessChoice>,
+    pub(super) shown: Vec<Option<HarnessKind>>,
+}
+
+#[derive(Debug, Clone)]
 pub(in crate::tui) struct SettingsState {
     pub(in crate::tui) page: SettingsPage,
     pub(in crate::tui) github_index: usize,
@@ -157,7 +164,8 @@ pub(in crate::tui) struct SettingsState {
     pub(in crate::tui) selected_side: PlanDifficultySide,
     pub(in crate::tui) layout_mode: SettingsLayoutMode,
     pub(in crate::tui) popover: Option<SettingsPopover>,
-    pub(super) rendered_full_access: Option<(HarnessRole, Vec<Option<HarnessKind>>)>,
+    pub(super) selection_removed: bool,
+    pub(in crate::tui::shell) rendered_full_access: Option<RenderedFullAccess>,
     pub(in crate::tui) prompts: PromptSettingsState,
 }
 
@@ -175,6 +183,7 @@ impl Default for SettingsState {
             selected_side: PlanDifficultySide::Review,
             layout_mode: SettingsLayoutMode::Paired,
             popover: None,
+            selection_removed: false,
             rendered_full_access: None,
             prompts: PromptSettingsState::default(),
         }

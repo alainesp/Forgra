@@ -30,18 +30,26 @@ const COMPATIBLE: &[(u64, u64, &str)] = &[(
     "sha256:2d615f67fd3e1a6f809d70d6943e761a0cb8c39b54315ee7be869c13c6dc9529",
 )];
 
+// Verified for restricted probes on Windows 1.5.5-R11585.1.
+const PROBE_FINGERPRINT: &str =
+    "sha256:3021e84b1e324a9e5b68e24ad3434460aaee7c2c767f0bfe8fc862901f4b54d1";
+
 fn validate(init: &Value) -> Result<()> {
     validate_host(init, "ephemeral")
 }
 fn validate_host(init: &Value, durability: &str) -> Result<()> {
     let schema = &init["schema"];
+    let matches_schema = |version: u64, epoch: u64, hash: &str| {
+        schema["version"] == version
+            && schema["compatibilityEpoch"] == epoch
+            && schema["fingerprint"] == hash
+    };
+    let compatible = COMPATIBLE
+        .iter()
+        .any(|&(version, epoch, hash)| matches_schema(version, epoch, hash));
     ensure!(
         init["serverInfo"]["name"] == "muse"
-            && COMPATIBLE
-                .iter()
-                .any(|&(version, epoch, hash)| schema["version"] == version
-                    && schema["compatibilityEpoch"] == epoch
-                    && schema["fingerprint"] == hash),
+            && (compatible || durability == "ephemeral" && matches_schema(1, 2, PROBE_FINGERPRINT)),
         "unverified MSP schema or epoch"
     );
     ensure!(
@@ -123,11 +131,14 @@ impl Failure {
     }
 }
 
-async fn discover<R: tokio::io::AsyncBufRead + Unpin, W: tokio::io::AsyncWrite + Unpin>(
-    mut rpc: Connection<R, W>,
-    root: &Path,
+pub(crate) fn empty_catalog_error(error: &anyhow::Error) -> bool {
+    error.downcast_ref::<Failure>() == Some(&Failure::Empty)
+}
+
+async fn initialize_probe<R: tokio::io::AsyncBufRead + Unpin, W: tokio::io::AsyncWrite + Unpin>(
+    rpc: &mut Connection<R, W>,
     stage: &mut Stage,
-) -> Result<Option<HarnessCatalogEntry>> {
+) -> Result<()> {
     *stage = Stage::Initialization;
     let init = rpc
         .call(
@@ -143,6 +154,27 @@ async fn discover<R: tokio::io::AsyncBufRead + Unpin, W: tokio::io::AsyncWrite +
     rpc.initialized()
         .await
         .context("MSP initialization failed")?;
+    Ok(())
+}
+
+async fn usage_probe<R: tokio::io::AsyncBufRead + Unpin, W: tokio::io::AsyncWrite + Unpin>(
+    mut rpc: Connection<R, W>,
+    _root: &Path,
+    stage: &mut Stage,
+) -> Result<Value> {
+    initialize_probe(&mut rpc, stage).await?;
+    let result = rpc.call_without_params("usage/read").await?;
+    *stage = Stage::Shutdown;
+    rpc.finish().await?;
+    Ok(result)
+}
+
+async fn discover<R: tokio::io::AsyncBufRead + Unpin, W: tokio::io::AsyncWrite + Unpin>(
+    mut rpc: Connection<R, W>,
+    root: &Path,
+    stage: &mut Stage,
+) -> Result<Option<HarnessCatalogEntry>> {
+    initialize_probe(&mut rpc, stage).await?;
     *stage = Stage::Session;
     let start = rpc
         .call(
@@ -286,6 +318,22 @@ fn verify_approval(session: &Value, result: &Value, command: &str) -> Result<()>
 }
 
 async fn probe(exe: &Path, root: &Path, stage: &mut Stage) -> Result<HarnessCatalogEntry> {
+    let entry = restricted_probe(exe, root, stage, discover).await?;
+    if entry.is_none() {
+        *stage = Stage::Listing;
+    }
+    entry.context(Failure::Empty)
+}
+
+type ProbeConnection =
+    Connection<BufReader<tokio::process::ChildStdout>, tokio::process::ChildStdin>;
+
+async fn restricted_probe<T>(
+    exe: &Path,
+    root: &Path,
+    stage: &mut Stage,
+    operation: impl AsyncFnOnce(ProbeConnection, &Path, &mut Stage) -> Result<T>,
+) -> Result<T> {
     let mut cmd = muse_command(exe);
     cmd.current_dir(root)
         .args([
@@ -305,7 +353,7 @@ async fn probe(exe: &Path, root: &Path, stage: &mut Stage) -> Result<HarnessCata
     let reader = BufReader::new(child.stdout.take().unwrap());
     let writer = child.stdin.take().unwrap();
     let check = async {
-        let entry = discover(Connection::new(reader, writer), root, stage).await?;
+        let entry = operation(Connection::new(reader, writer), root, stage).await?;
         ensure!(
             child
                 .wait()
@@ -329,10 +377,7 @@ async fn probe(exe: &Path, root: &Path, stage: &mut Stage) -> Result<HarnessCata
     {
         Ok(Ok((entry, ()))) => {
             tree.root_exited().context(Failure::Cleanup)?;
-            if entry.is_none() {
-                *stage = Stage::Listing;
-            }
-            return entry.context(Failure::Empty);
+            return Ok(entry);
         }
         Ok(Err(error)) => error,
         Err(_) => Failure::Timeout.into(),
@@ -596,6 +641,11 @@ mod tests {
             changed["schema"][key] = Value::Null;
             assert!(validate(&changed).is_err());
         }
+        init["schema"]["fingerprint"] = json!(PROBE_FINGERPRINT);
+        validate(&init).unwrap();
+        let mut durable = init.clone();
+        durable["sessionDurability"] = json!("durable");
+        assert!(validate_host(&durable, "durable").is_err());
         init["sandboxAvailability"] = json!("unavailable");
         assert!(validate(&init).is_err());
     }
@@ -615,6 +665,53 @@ mod tests {
         assert!(verify_approval(&session, &result, &command).is_err());
         session["approvalMode"] = result["effectiveMode"].clone();
         verify_approval(&session, &result, &command).unwrap();
+    }
+
+    #[tokio::test]
+    async fn muse_usage_sessionless_exchange() {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
+        let (input, mut write) = tokio::io::duplex(8192);
+        let (read, output) = tokio::io::duplex(8192);
+        let fake = async move {
+            let mut lines = BufReader::new(read).lines();
+            let mut init = echo_reply(1);
+            init["result"]["sessionDurability"] = json!("ephemeral");
+            for method in ["initialize", "initialized", "usage/read"] {
+                let line = lines.next_line().await.unwrap().unwrap();
+                let msg: Value = serde_json::from_str(&line).unwrap();
+                assert_eq!(msg["method"], method);
+                match method {
+                    "initialize" => write
+                        .write_all(format!("{init}\n").as_bytes())
+                        .await
+                        .unwrap(),
+                    "usage/read" => {
+                        assert!(msg.get("params").is_none());
+                        assert_eq!(msg["id"], 2);
+                        write
+                            .write_all(include_bytes!("../tests/fixtures/muse_usage_read.json"))
+                            .await
+                            .unwrap();
+                    }
+                    _ => {}
+                }
+            }
+            assert!(lines.next_line().await.unwrap().is_none());
+        };
+        let mut stage = Stage::Startup;
+        timeout(Duration::from_secs(1), async {
+            let (res, ()) = tokio::join!(
+                usage_probe(
+                    Connection::new(BufReader::new(input), output),
+                    Path::new("."),
+                    &mut stage
+                ),
+                fake
+            );
+            assert_eq!(res.unwrap(), json!({}));
+        })
+        .await
+        .unwrap();
     }
 
     #[tokio::test]

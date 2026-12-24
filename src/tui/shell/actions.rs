@@ -516,6 +516,7 @@ impl TuiApp {
             return;
         }
         self.model_catalog_pending = true;
+        self.muse_discovery = None;
         self.notifications.accepted.clear();
         let unchanged = if hourly {
             self.notifications.opencode_ids()
@@ -549,6 +550,7 @@ impl TuiApp {
                     let _ = tx.send(TuiMessage::CatalogPartial(
                         partial.catalog.clone(),
                         partial.fresh.clone(),
+                        partial.muse,
                     ));
                 },
             )
@@ -844,7 +846,25 @@ impl TuiApp {
         if let Some((config, trust, opencode_trust, ask_trusted)) = snapshot.forgra_config {
             let changed =
                 self.forgra_config != config || self.opencode_trust_evaluation != opencode_trust;
+            let picker = match self.settings.popover {
+                Some(SettingsPopover::Harness { selected }) if changed => {
+                    let role = self.selected_settings_role();
+                    Some((role, selected, self.settings_harness_choices(role)))
+                }
+                _ => None,
+            };
             self.forgra_config = config;
+            if let Some((role, selected, before)) = picker {
+                let after = self.settings_harness_choices(role);
+                if before != after {
+                    self.settings.rendered_full_access = None;
+                    self.layout.popover_hits.clear();
+                    self.settings.popover = before
+                        .get(selected)
+                        .and_then(|choice| after.iter().position(|entry| entry == choice))
+                        .map(|selected| SettingsPopover::Harness { selected });
+                }
+            }
             self.codex_trust_evaluation = trust;
             self.opencode_trust_evaluation = opencode_trust;
             self.opencode_ask_trusted = ask_trusted;

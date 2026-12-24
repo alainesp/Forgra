@@ -1349,6 +1349,18 @@ fn write_project_environment_setup_to_root(
     Ok(())
 }
 
+pub(crate) fn enable_muse(base: &Utf8Path) -> Result<Vec<HarnessKind>> {
+    let path = config_path(base);
+    let (mut root, config) = read_mutable_config_root(&path)?;
+    let mut enabled = config.harnesses.enabled;
+    if !enabled.is_empty() && !enabled.contains(&HarnessKind::Muse) {
+        enabled.push(HarnessKind::Muse);
+        write_enabled_harnesses_to_root(&mut root, &enabled)?;
+        write_config_root(&path, &root)?;
+    }
+    Ok(enabled)
+}
+
 fn write_enabled_harnesses_to_root(
     root: &mut serde_json::Value,
     enabled_harnesses: &[HarnessKind],
@@ -4040,6 +4052,31 @@ mod tests {
                 .codex_sandbox,
             Some(CodexSandboxMode::WorkspaceWrite)
         );
+    }
+
+    #[test]
+    fn muse_enable_reads_current_list_and_preserves_unrestricted_configs() {
+        let (_temp, root) = temp_utf8_dir();
+        let path = config_path(&root);
+        assert!(enable_muse(&root).unwrap().is_empty());
+        assert!(!path.exists());
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        for raw in [
+            r#"{}"#,
+            r#"{"harnesses":{"enabled":[]}}"#,
+            r#"{"harnesses":{"enabled":["muse","codex"]}}"#,
+        ] {
+            fs::write(&path, raw).unwrap();
+            enable_muse(&root).unwrap();
+            assert_eq!(fs::read_to_string(&path).unwrap(), raw);
+        }
+        fs::write(&path, r#"{"harnesses":{"enabled":["opencode","codex"]}}"#).unwrap();
+        let expected = vec![HarnessKind::OpenCode, HarnessKind::Codex, HarnessKind::Muse];
+        assert_eq!(enable_muse(&root).unwrap(), expected);
+        assert_eq!(enable_muse(&root).unwrap(), expected);
+        fs::write(&path, "{").unwrap();
+        assert!(enable_muse(&root).is_err());
+        assert_eq!(fs::read_to_string(&path).unwrap(), "{");
     }
 
     #[test]

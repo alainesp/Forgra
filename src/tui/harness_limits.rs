@@ -1102,7 +1102,7 @@ fn harness_limit_label(harness: HarnessKind) -> &'static str {
 
 const MUSE_NO_USAGE_EXPLANATION: &str =
     "Muse hasn’t reported usage. This can happen before first use in a new window.";
-const MUSE_NO_USAGE_FOOTER: &str = "Muse 5h — wk —";
+const MUSE_NO_USAGE_FOOTER: &str = "Muse · no usage reported";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub(super) enum MuseLimitsOutcome {
@@ -1920,7 +1920,7 @@ mod refresh_tests {
         limits.finish(0, UsageOutcome::NoUsage);
         let spans = muse_footer_spans(&limits, now_ms);
         assert_eq!(spans.len(), 1);
-        assert_eq!(spans[0].content, "Muse 5h — wk —");
+        assert_eq!(spans[0].content, "Muse · no usage reported");
         assert_eq!(spans[0].style, palette.footer_style(FooterTone::Muted));
         assert_eq!(
             muse_detail_lines(&limits, now_ms),
@@ -1939,7 +1939,10 @@ mod refresh_tests {
         limits.pending = true;
         limits.next = None;
         limits.generation = 1;
-        assert_eq!(muse_footer_text(&limits, now_ms), "Muse 5h — wk —");
+        assert_eq!(
+            muse_footer_text(&limits, now_ms),
+            "Muse · no usage reported"
+        );
         assert_eq!(
             muse_detail_lines(&limits, now_ms),
             [MUSE_NO_USAGE_EXPLANATION]
@@ -2047,7 +2050,7 @@ mod refresh_tests {
         );
         let at_final = muse_footer_spans(&limits, weekly_reset);
         assert_eq!(at_final.len(), 1, "{at_final:?}");
-        assert_eq!(at_final[0].content, "Muse 5h — wk —");
+        assert_eq!(at_final[0].content, "Muse · no usage reported");
         assert_eq!(at_final[0].style, palette.footer_style(FooterTone::Muted));
         let rows = muse_detail_lines(&limits, weekly_reset);
         assert_eq!(rows, [MUSE_NO_USAGE_EXPLANATION]);
@@ -2096,7 +2099,7 @@ mod refresh_tests {
             }
             let at_reset = muse_footer_spans(&limits, reset_ms);
             assert_eq!(at_reset.len(), 1, "{five_hour}");
-            assert_eq!(at_reset[0].content, "Muse 5h — wk —");
+            assert_eq!(at_reset[0].content, "Muse · no usage reported");
             assert_eq!(at_reset[0].style, palette.footer_style(FooterTone::Muted));
             assert_eq!(
                 muse_detail_lines(&limits, reset_ms),
@@ -2182,7 +2185,10 @@ mod refresh_tests {
         assert_eq!(muse_footer_text(&missing, now_ms), "Muse unavailable");
         assert_eq!(muse_detail_lines(&missing, now_ms), ["Muse unavailable"]);
         accept_muse_result(&mut missing, UsageOutcome::NoUsage);
-        assert_eq!(muse_footer_text(&missing, now_ms), "Muse 5h — wk —");
+        assert_eq!(
+            muse_footer_text(&missing, now_ms),
+            "Muse · no usage reported"
+        );
         assert_eq!(
             muse_detail_lines(&missing, now_ms),
             [MUSE_NO_USAGE_EXPLANATION]
@@ -2357,13 +2363,19 @@ mod refresh_tests {
         assert!(limits.snapshot.is_none());
         assert_eq!(muse_footer_text(&limits, as_of_ms), "Muse loading");
         limits.finish(new_generation, UsageOutcome::NoUsage);
-        assert_eq!(muse_footer_text(&limits, as_of_ms), "Muse 5h — wk —");
+        assert_eq!(
+            muse_footer_text(&limits, as_of_ms),
+            "Muse · no usage reported"
+        );
         assert_eq!(
             muse_detail_lines(&limits, as_of_ms),
             [MUSE_NO_USAGE_EXPLANATION]
         );
         limits.finish(old_generation, UsageOutcome::Reading(old_reading));
-        assert_eq!(muse_footer_text(&limits, as_of_ms), "Muse 5h — wk —");
+        assert_eq!(
+            muse_footer_text(&limits, as_of_ms),
+            "Muse · no usage reported"
+        );
         assert_eq!(
             muse_detail_lines(&limits, as_of_ms),
             [MUSE_NO_USAGE_EXPLANATION]

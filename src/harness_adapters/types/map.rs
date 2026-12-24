@@ -418,8 +418,15 @@ mod tests {
         update(&root, Action::Grant, Some(Scope::WorkflowFullAccess)).unwrap();
         configure("implement_low", "muse-spark-1.1");
         assert!(resolve(&req, false).is_err());
-        configure("implement_high", "muse-ember-1.1");
+        req.options.model = Some("muse-spark-1.1".into());
         assert!(resolve(&req, false).is_err());
+        update(&root, Action::Grant, Some(Scope::WorkflowFullAccess)).unwrap();
+        assert!(resolve(&req, false).is_ok());
+        configure("implement_high", "muse-spark-1.1");
+        req.harness_role = Some(HarnessRole::ImplementHigh);
+        assert!(resolve(&req, false).is_err());
+        update(&root, Action::Grant, Some(Scope::WorkflowFullAccess)).unwrap();
+        assert!(resolve(&req, false).is_ok());
     }
 
     #[tokio::test]

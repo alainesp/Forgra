@@ -93,16 +93,22 @@ impl<R: AsyncBufRead + Unpin, W: AsyncWrite + Unpin> Connection<R, W> {
     pub(super) async fn call(&mut self, method: &str, params: Value) -> Result<Value> {
         tokio::time::timeout(
             std::time::Duration::from_secs(30),
-            self.exchange(method, params),
+            self.exchange(method, Some(params)),
         )
         .await
         .map_err(|_| anyhow::anyhow!("MSP {method} timed out"))?
     }
-    async fn exchange(&mut self, method: &str, params: Value) -> Result<Value> {
+    pub(super) async fn call_without_params(&mut self, method: &str) -> Result<Value> {
+        self.exchange(method, None).await
+    }
+    async fn exchange(&mut self, method: &str, params: Option<Value>) -> Result<Value> {
         let id = self.next_id;
         self.next_id += 1;
-        self.send(json!({"jsonrpc":"2.0","method":method,"params":params,"id":id}))
-            .await?;
+        let mut request = json!({"jsonrpc":"2.0","method":method,"id":id});
+        if let Some(params) = params {
+            request["params"] = params;
+        }
+        self.send(request).await?;
         for _ in 0..128 {
             let msg = self.read().await?;
             if msg.get("method").is_some() {
@@ -132,6 +138,35 @@ mod tests {
         Connection::new(BufReader::with_capacity(3, bytes), tokio::io::sink())
             .call("initialize", json!({}))
             .await
+    }
+
+    #[tokio::test]
+    async fn muse_usage_read_rejects_errors_and_stalls() {
+        for frame in [
+            "",
+            r#"{"jsonrpc":"2.0","id":2,"result":{}}"#,
+            r#"{"jsonrpc":"2.0","id":1,"error":{"message":"secret"}}"#,
+            r#"{"jsonrpc":"2.0","id":1,"result":null}"#,
+            r#"{"jsonrpc":"2.0","id":1,"method":"approval/request","params":{}}"#,
+        ] {
+            let input = format!("{frame}\n");
+            let mut rpc = Connection::new(
+                BufReader::with_capacity(2, input.as_bytes()),
+                tokio::io::sink(),
+            );
+            let err = rpc.call_without_params("usage/read").await.unwrap_err();
+            assert!(!err.to_string().contains("secret"));
+        }
+        let (input, _host) = tokio::io::duplex(256);
+        let mut rpc = Connection::new(BufReader::new(input), tokio::io::sink());
+        assert!(
+            tokio::time::timeout(
+                std::time::Duration::from_millis(10),
+                rpc.call_without_params("usage/read")
+            )
+            .await
+            .is_err()
+        );
     }
 
     #[tokio::test]

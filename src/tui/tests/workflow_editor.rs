@@ -7262,6 +7262,7 @@ fn workflow_composer_muse_catalog_refresh_updates_pickers_without_rewriting_over
     let refreshed = muse_test_picker_catalog();
     app.handle_tui_message(TuiMessage::Refresh(TuiRefreshMessage::ModelCatalog(
         CatalogRefresh {
+            muse: None,
             catalog: refreshed.clone(),
             fresh: vec![HarnessKind::Muse],
             warnings: vec![],
@@ -7314,6 +7315,7 @@ fn workflow_composer_muse_partial_discovery_refreshes_picker_without_rewriting_o
     app.handle_tui_message(TuiMessage::CatalogPartial(
         refreshed.clone(),
         vec![HarnessKind::Muse],
+        None,
     ));
     assert_eq!(app.model_catalog, refreshed);
     assert_eq!(app.workflow_overrides, overrides_before);

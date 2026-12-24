@@ -2255,6 +2255,13 @@ impl TuiApp {
                 }
             }
             PopoverHitKind::SettingsHarnessEntry(index) => {
+                if index
+                    >= self
+                        .settings_harness_choices(self.selected_settings_role())
+                        .len()
+                {
+                    return PopoverMouseResult::Consumed;
+                }
                 if let Some(SettingsPopover::Harness { selected }) = &mut self.settings.popover {
                     *selected = index;
                     self.handle_settings_popover_key(KeyEvent::new(

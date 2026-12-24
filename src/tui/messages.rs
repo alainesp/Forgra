@@ -10,7 +10,11 @@ pub(super) struct ChatHistoryResult {
 pub(super) enum TuiMessage {
     PlanSplit(UserQuestionKey, Result<(), String>),
     ChatTree(Box<chat_tree::Update>),
-    CatalogPartial(HarnessCatalog, Vec<HarnessKind>),
+    CatalogPartial(
+        HarnessCatalog,
+        Vec<HarnessKind>,
+        Option<(u64, crate::harness_catalog::MuseDiscovery)>,
+    ),
     CatalogError(String),
     LinkError(String),
     LinkStatus(String),
@@ -423,8 +427,8 @@ impl TuiApp {
             TuiMessage::LinkError(error) => self.error_message = Some(error),
             TuiMessage::CatalogError(error) => self.model_catalog_warning = Some(error),
             TuiMessage::ChatTree(result) => self.tree_update(*result),
-            TuiMessage::CatalogPartial(catalog, fresh) => {
-                self.publish_catalog(catalog, fresh);
+            TuiMessage::CatalogPartial(catalog, fresh, muse) => {
+                self.publish_catalog(catalog, fresh, muse);
             }
             TuiMessage::DoctorFinished(report) => {
                 self.doctor_pending = false;
@@ -1059,7 +1063,7 @@ impl TuiApp {
     fn handle_refresh_message(&mut self, message: TuiRefreshMessage) {
         match message {
             TuiRefreshMessage::ModelCatalog(refresh) => {
-                self.publish_catalog(refresh.catalog, refresh.fresh);
+                self.publish_catalog(refresh.catalog, refresh.fresh, refresh.muse);
                 self.model_catalog_pending = false;
                 self.model_catalog_warning = if refresh.warnings.is_empty() {
                     None

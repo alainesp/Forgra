@@ -6,7 +6,53 @@ pub(in crate::tui) enum TrustIntent {
     Preserve,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(in crate::tui) enum HarnessChoice {
+    Provider(HarnessKind),
+    EnableMuse,
+    FollowAsk,
+}
+
 impl TuiApp {
+    pub(in crate::tui) fn settings_harness_choices(&self, role: HarnessRole) -> Vec<HarnessChoice> {
+        let current = self.effective_role_profile(role).harness;
+        let mut choices: Vec<_> = self
+            .harness_picker_entries(current)
+            .into_iter()
+            .map(HarnessChoice::Provider)
+            .collect();
+        let enabled = &self.forgra_config.harnesses.enabled;
+        if !enabled.is_empty() && !enabled.contains(&HarnessKind::Muse) {
+            choices.push(HarnessChoice::EnableMuse);
+        }
+        if role == HarnessRole::Explain {
+            choices.push(HarnessChoice::FollowAsk);
+        }
+        choices
+    }
+
+    pub(super) fn enable_muse_in_settings(&mut self, role: HarnessRole, mut selected: usize) {
+        match crate::harness_config::enable_muse(&self.state_dir) {
+            Ok(enabled) => {
+                self.invalidate_pending_project_refresh();
+                self.forgra_config.harnesses.enabled = enabled;
+                self.settings.rendered_full_access = None;
+                self.layout.popover_hits.clear();
+                self.error_message = None;
+                selected = self
+                    .settings_harness_choices(role)
+                    .iter()
+                    .position(|choice| *choice == HarnessChoice::Provider(HarnessKind::Muse))
+                    .expect("Muse is enabled");
+                if let Some(tx) = self.runtime_tx.clone() {
+                    self.start_model_catalog_refresh(&tx);
+                }
+            }
+            Err(error) => self.error_message = Some(format!("{error:#}")),
+        }
+        self.settings.popover = Some(SettingsPopover::Harness { selected });
+    }
+
     pub(in crate::tui) fn selected_settings_role(&self) -> HarnessRole {
         let index = self
             .settings
@@ -58,6 +104,15 @@ impl TuiApp {
         intent: TrustIntent,
     ) {
         if !self.ensure_workspace_owner("update settings profile") {
+            return;
+        }
+        if profile.harness == HarnessKind::Muse
+            && [profile.model.as_deref(), profile.effort.as_deref()]
+                .into_iter()
+                .flatten()
+                .any(|v| v.trim().eq_ignore_ascii_case("default"))
+        {
+            self.error_message = Some("Use Automatic instead of the retired default value.".into());
             return;
         }
         let previous_name = profile_name_for_role_or_default(&self.forgra_config, role);
@@ -233,6 +288,15 @@ impl TuiApp {
         let profile = self
             .effective_role_profile(role)
             .for_display(&self.model_catalog);
+        // Workflow pickers retain their separate fallback effort choices.
+        if profile.harness == HarnessKind::Muse {
+            let efforts = profile
+                .model
+                .as_deref()
+                .and_then(|model| self.model_catalog.efforts_for_model(profile.harness, model))
+                .unwrap_or_default();
+            return picker_entries_for_efforts(profile.harness, efforts, profile.effort.as_deref());
+        }
         effort_picker_entries(
             &self.model_catalog,
             profile.harness,

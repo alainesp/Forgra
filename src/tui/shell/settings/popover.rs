@@ -1,6 +1,72 @@
 use super::*;
 
 impl TuiApp {
+    pub(in crate::tui) fn muse_picker_values(&self) -> Option<Vec<String>> {
+        let popover = self.settings.popover.as_ref()?;
+        let role = self.selected_settings_role();
+        if self.effective_role_profile(role).harness != HarnessKind::Muse {
+            return None;
+        }
+        let entries = match popover {
+            SettingsPopover::Model { value, .. } => {
+                self.settings_model_entries_for_query(role, value)
+            }
+            SettingsPopover::Effort { value, .. } => {
+                self.settings_effort_entries_for_query(role, value)
+            }
+            _ => return None,
+        };
+        Some(entries.into_iter().map(|entry| entry.value).collect())
+    }
+
+    pub(in crate::tui) fn reconcile_muse_picker(&mut self, before: Vec<String>) {
+        let Some(after) = self.muse_picker_values() else {
+            return;
+        };
+        if before == after {
+            return;
+        }
+        self.layout.popover_hits.clear();
+        if let Some(
+            SettingsPopover::Model { selected_entry, .. }
+            | SettingsPopover::Effort { selected_entry, .. },
+        ) = &mut self.settings.popover
+            && let Some(index) = *selected_entry
+        {
+            *selected_entry = before
+                .get(index)
+                .and_then(|value| after.iter().position(|entry| entry == value));
+            self.settings.selection_removed = selected_entry.is_none();
+        }
+    }
+
+    fn muse_picker_hint(&self) -> Option<&'static str> {
+        use crate::harness_catalog::MuseDiscovery;
+        if self
+            .effective_role_profile(self.selected_settings_role())
+            .harness
+            != HarnessKind::Muse
+        {
+            return None;
+        }
+        if self.settings.selection_removed {
+            return Some("Choice removed. Select again.");
+        }
+        let empty = self
+            .model_catalog
+            .harnesses
+            .get(&HarnessKind::Muse)
+            .is_none_or(|e| e.models.is_empty());
+        match self.muse_discovery.map(|v| v.1) {
+            Some(MuseDiscovery::Empty) => Some("Muse returned no models."),
+            Some(MuseDiscovery::Failed) => Some("Muse discovery failed."),
+            None if self.model_catalog_pending && empty => Some("Loading Muse models…"),
+            None if self.model_catalog_pending => Some("Refreshing Muse models…"),
+            _ if empty => Some("No discovered Muse models."),
+            _ => None,
+        }
+    }
+
     pub(in crate::tui) fn render_settings_popover(&mut self, frame: &mut Frame<'_>, area: Rect) {
         let Some(popover) = self.settings.popover.clone() else {
             return;
@@ -119,11 +185,16 @@ impl TuiApp {
             }
             SettingsPopover::Harness { selected } => {
                 let profile = self.effective_role_profile(self.selected_settings_role());
-                let entries = self.harness_picker_entries(profile.harness);
+                let entries = self.settings_harness_choices(self.selected_settings_role());
                 let full = profile.approval_policy == Some(ApprovalPolicy::FullAccess);
-                let mut labels = entries
+                let labels = entries
                     .iter()
-                    .map(|harness| {
+                    .map(|choice| {
+                        let harness = match choice {
+                            HarnessChoice::EnableMuse => return "Enable Muse".into(),
+                            HarnessChoice::FollowAsk => return "Follow Ask".into(),
+                            HarnessChoice::Provider(harness) => harness,
+                        };
                         let name = harness.display_name();
                         if full && matches!(harness, HarnessKind::Codex | HarnessKind::OpenCode) {
                             format!("{name} · Trust Full Access")
@@ -132,14 +203,12 @@ impl TuiApp {
                         }
                     })
                     .collect::<Vec<_>>();
-                if self.selected_settings_role() == HarnessRole::Explain {
-                    labels.push("Follow Ask".into());
-                }
-                let title = if full && entries.contains(&HarnessKind::OpenCode) {
-                    "Harness · OpenCode trusts repository config and plugins"
-                } else {
-                    "Harness"
-                };
+                let title =
+                    if full && entries.contains(&HarnessChoice::Provider(HarnessKind::OpenCode)) {
+                        "Harness · OpenCode trusts repository config and plugins"
+                    } else {
+                        "Harness"
+                    };
                 let (inner, offset) = self.render_settings_list_popover(
                     frame,
                     area,
@@ -155,9 +224,13 @@ impl TuiApp {
                     let width = usize::from(inner.width);
                     let visible = offset..offset + usize::from(inner.height);
                     let shown = entries
-                        .into_iter()
+                        .iter()
+                        .copied()
                         .enumerate()
-                        .map(|(index, harness)| {
+                        .map(|(index, choice)| {
+                            let HarnessChoice::Provider(harness) = choice else {
+                                return None;
+                            };
                             // The list reserves two cells for the selection marker.
                             (visible.contains(&index)
                                 && display_width(&labels[index]) + 2 <= width
@@ -166,7 +239,11 @@ impl TuiApp {
                                 .then_some(harness)
                         })
                         .collect();
-                    (self.selected_settings_role(), shown)
+                    RenderedFullAccess {
+                        role: self.selected_settings_role(),
+                        choices: entries,
+                        shown,
+                    }
                 });
             }
             SettingsPopover::Model {
@@ -185,7 +262,7 @@ impl TuiApp {
                         entries: &entries,
                         hit_kind: PopoverHitKind::SettingsModelEntry,
                         model_picker: Some(ModelPickerKind::SettingsModel),
-                        hint: None,
+                        hint: self.muse_picker_hint(),
                     },
                 );
             }
@@ -205,7 +282,7 @@ impl TuiApp {
                         entries: &entries,
                         hit_kind: PopoverHitKind::SettingsEffortEntry,
                         model_picker: None,
-                        hint: None,
+                        hint: self.muse_picker_hint(),
                     },
                 );
             }
@@ -416,6 +493,7 @@ impl TuiApp {
     }
 
     pub(in crate::tui) fn open_settings_popover_for_column(&mut self) {
+        self.settings.selection_removed = false;
         if !self.settings.selection.is_role() {
             return;
         }
@@ -424,16 +502,16 @@ impl TuiApp {
         self.settings.popover = match self.settings.selected_column {
             SettingsColumn::Harness => {
                 self.settings.rendered_full_access = None;
-                let entries = self.harness_picker_entries(profile.harness);
+                let entries = self.settings_harness_choices(role);
+                let target = if self.follows_ask(role) {
+                    HarnessChoice::FollowAsk
+                } else {
+                    HarnessChoice::Provider(profile.harness)
+                };
                 let selected = entries
                     .iter()
-                    .position(|harness| *harness == profile.harness)
+                    .position(|entry| *entry == target)
                     .unwrap_or(0);
-                let selected = if self.follows_ask(role) {
-                    entries.len()
-                } else {
-                    selected
-                };
                 Some(SettingsPopover::Harness { selected })
             }
             SettingsColumn::Model => {

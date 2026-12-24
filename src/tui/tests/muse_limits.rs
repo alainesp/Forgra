@@ -2,7 +2,7 @@ use super::*;
 use crate::muse::usage::{Allowance, UsageOutcome};
 use crate::tui::harness_limits::MuseLimitsOutcome;
 
-const EMPTY_MUSE_FOOTER: &str = "Muse 5h — wk —";
+const EMPTY_MUSE_FOOTER: &str = "Muse · no usage reported";
 const MISSING_USAGE_EXPLANATION: &str =
     "Muse hasn’t reported usage. This can happen before first use in a new window.";
 
@@ -1779,4 +1779,59 @@ fn muse_missing_usage_reset_deadlines_compete_and_final_expiry_launches_no_read(
     assert!(app.next_limit_reset(now).is_none());
     assert!(!app.service_muse_limits(&tx, now));
     assert!(rx.try_recv().is_err());
+}
+
+#[test]
+fn muse_limits_track_detached_mixed_run_and_last_chat() {
+    let (_temp, root) = temp_root();
+    let mut app = test_app(root.clone());
+    let id = "plan_implement_review";
+    app.composer.mode = ComposerMode::Workflow;
+    app.composer.workflow_id = id.into();
+    app.workflow_overrides.entry(id.into()).or_default().insert(
+        "implement".into(),
+        WorkflowNodeOverride {
+            harness: Some(HarnessKind::Muse),
+            ..Default::default()
+        },
+    );
+    app.sync_limit_relevance();
+    assert!(app.limit_relevance.muse && app.limit_relevance.codex);
+    let options = app.workflow_options(id);
+    let graph = app.workflow_graph_for_id(id).unwrap();
+    let (key, task_id) = seed_detached_active_task(&mut app, &root, id);
+    let path = task_metadata_path(&task_root(&root, task_id));
+    let mut metadata: TaskMetadata = read_json(&path).unwrap();
+    metadata.set_test_graph(graph);
+    metadata.runtime_options = Some(options);
+    write_json(path, &metadata).unwrap();
+    app.refresh_tasks();
+    app.composer.mode = ComposerMode::Interactive;
+    app.composer.interactive_harness = InteractiveHarness::Codex;
+    app.sync_limit_relevance();
+    assert!(app.limit_relevance.muse);
+    let mut chat = InteractiveSessionRecord::new(
+        InteractiveHarness::Muse,
+        "Chat".into(),
+        root,
+        None,
+        vec![],
+        vec![],
+        1,
+    );
+    chat.push_running_turn(None, None);
+    app.interactive_sessions.push(chat);
+    app.active_tasks.remove(&key);
+    app.recent_tasks
+        .iter_mut()
+        .find(|task| task.metadata.id == task_id)
+        .unwrap()
+        .metadata
+        .status = TaskStatus::Completed;
+    app.sync_limit_relevance();
+    assert!(app.limit_relevance.muse);
+    app.interactive_sessions[0].turns[0].status = InteractiveSessionTurnStatus::Completed;
+    app.interactive_sessions[0].status = InteractiveSessionStatus::Completed;
+    app.sync_limit_relevance();
+    assert!(!app.limit_relevance.muse);
 }

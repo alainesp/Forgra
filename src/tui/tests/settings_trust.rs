@@ -370,3 +370,88 @@ fn unrelated_edits_and_other_policies() {
         assert!(!crate::opencode_trust::repo_is_trusted(&root));
     }
 }
+
+#[test]
+fn muse_enable_is_separate_from_assignment_and_requires_owner() {
+    for click in [false, true] {
+        let (_temp, root) = temp_git_root();
+        write_forgra_config(
+            &root,
+            r#"{"harnesses":{"enabled":["codex","antigravity","opencode"]},"roles":{"plan":"shared","ask":"shared"},"harness_profiles":{"shared":{"harness":"codex","model":"old","effort":"low","approval_policy":"full_access"}}}"#,
+        );
+        let path = crate::harness_config::config_path(&root);
+        let before = fs::read(&path).unwrap();
+        let mut app = settings(&root);
+        let mut passive = settings(&root);
+        let enter = KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE);
+        let selected = 3;
+        passive.settings.popover = Some(SettingsPopover::Harness { selected });
+        passive.handle_settings_popover_key(enter);
+        assert_eq!(fs::read(&path).unwrap(), before);
+        app.settings.popover = Some(SettingsPopover::Harness { selected });
+        app.project_refresh_pending = Some(ProjectRefreshPending {
+            request_id: 42,
+            started_at: Instant::now(),
+            warned_stale: false,
+            invalidated: false,
+        });
+        assert!(render_to_text(&mut app, 150, 46).contains("Enable Muse"));
+        {
+            let fault_path = path.clone();
+            let _fault = crate::artifacts::set_before_persist_fault_hook(move |candidate| {
+                anyhow::ensure!(
+                    candidate != fault_path.as_std_path(),
+                    "injected save failure"
+                );
+                Ok(())
+            });
+            app.handle_settings_popover_key(enter);
+            assert!(app.error_message.is_some());
+            assert!(!app.model_catalog_pending);
+            assert!(!app.project_refresh_pending.as_ref().unwrap().invalidated);
+            assert_eq!(app.forgra_config.harnesses.enabled.len(), 3);
+            assert_eq!(fs::read(&path).unwrap(), before);
+        }
+        if click {
+            let hit = popover_hit(&app, |kind| {
+                matches!(kind, PopoverHitKind::SettingsHarnessEntry(3))
+            });
+            app.handle_mouse_event(mouse(
+                MouseEventKind::Down(MouseButton::Left),
+                hit.area.x,
+                hit.area.y,
+            ));
+        } else {
+            app.handle_settings_popover_key(enter);
+        }
+        assert!(app.project_refresh_pending.as_ref().unwrap().invalidated);
+        assert!(matches!(
+            app.settings.popover,
+            Some(SettingsPopover::Harness { selected: 3 })
+        ));
+        let mut expected: serde_json::Value = serde_json::from_slice(&before).unwrap();
+        expected["harnesses"]["enabled"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!("muse"));
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(&fs::read(&path).unwrap()).unwrap(),
+            expected
+        );
+        app.handle_settings_popover_key(enter);
+        assert_eq!(app.effective_role_profile(ROLE).harness, HarnessKind::Codex);
+        select(&mut app, HarnessKind::Muse, click);
+        let profile = app.effective_role_profile(ROLE);
+        assert_eq!(profile.harness, HarnessKind::Muse);
+        assert_eq!((profile.model, profile.effort), (None, None));
+        assert_eq!(
+            app.effective_role_profile(HarnessRole::WorkflowAsk).harness,
+            HarnessKind::Codex
+        );
+        assert!(
+            !crate::muse_trust::update(&root, crate::muse_trust::Action::Inspect, None)
+                .unwrap()
+                .enabled(crate::muse_trust::Scope::WorkflowFullAccess)
+        );
+    }
+}

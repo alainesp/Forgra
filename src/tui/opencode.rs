@@ -772,7 +772,28 @@ impl TuiApp {
         &mut self,
         mut catalog: HarnessCatalog,
         mut fresh: Vec<HarnessKind>,
+        outcome: Option<(u64, crate::harness_catalog::MuseDiscovery)>,
     ) {
+        let muse = HarnessKind::Muse;
+        let previous = self
+            .model_catalog
+            .harnesses
+            .get(&muse)
+            .and_then(|e| e.generation);
+        let incoming = catalog.harnesses.get(&muse).and_then(|e| e.generation);
+        let older = incoming < previous
+            || outcome.is_some_and(|(stamp, _)| {
+                Some(stamp) < previous.max(self.muse_discovery.map(|v| v.0))
+            });
+        if older {
+            fresh.retain(|kind| *kind != muse);
+            if let Some(entry) = self.model_catalog.harnesses.get(&muse) {
+                catalog.harnesses.insert(muse, entry.clone());
+            }
+        } else if outcome.is_some() {
+            self.muse_discovery = outcome;
+        }
+        let picker = self.muse_picker_values();
         fresh.retain(|kind| {
             self.model_catalog
                 .harnesses
@@ -791,8 +812,14 @@ impl TuiApp {
                 catalog.harnesses.insert(*kind, entry.clone());
             }
         }
+        if older && self.fresh_catalogs.contains(&muse) {
+            fresh.push(muse);
+        }
         self.fresh_catalogs = fresh;
         self.model_catalog = catalog;
+        if let Some(before) = picker {
+            self.reconcile_muse_picker(before);
+        }
     }
     pub(super) fn probe_opencode_model(&mut self, model: &str) {
         let catalog = self.model_catalog.harnesses.get(&HarnessKind::OpenCode);

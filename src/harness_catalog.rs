@@ -581,8 +581,16 @@ impl HarnessModel {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum MuseDiscovery {
+    Fresh,
+    Empty,
+    Failed,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CatalogRefresh {
+    pub(crate) muse: Option<(u64, MuseDiscovery)>,
     pub fresh: Vec<HarnessKind>,
     pub catalog: HarnessCatalog,
     pub warnings: Vec<String>,
@@ -761,6 +769,7 @@ async fn refresh_with_muse(
 ) -> CatalogRefresh {
     if let Err(error) = crate::runtime_config::check_launch_harness_settings(&base) {
         return CatalogRefresh {
+            muse: Some((generation(), MuseDiscovery::Failed)),
             fresh: vec![],
             catalog: cached,
             warnings: vec![error.to_string()],
@@ -768,6 +777,7 @@ async fn refresh_with_muse(
     }
     let started = generation();
     let mut report = CatalogRefresh {
+        muse: None,
         fresh: vec![],
         catalog: cached,
         warnings: vec![],
@@ -805,8 +815,14 @@ async fn refresh_with_muse(
     let collect = async {
         let mut muse_failure = None;
         while let Some((kind, result)) = rx.recv().await {
+            if kind == HarnessKind::Muse {
+                report.muse = Some((started, MuseDiscovery::Failed));
+            }
             let result = result.and_then(|(mut entry, warnings)| {
                 if kind == HarnessKind::Muse {
+                    if entry.models.is_empty() {
+                        report.muse = Some((started, MuseDiscovery::Empty));
+                    }
                     scrub_probe_catalog_entry(&mut entry);
                     anyhow::ensure!(!entry.models.is_empty(), "Muse returned no usable models.");
                 } else {
@@ -872,6 +888,9 @@ async fn refresh_with_muse(
                     return Ok(());
                 }
                 report.catalog = catalog;
+                if kind == HarnessKind::Muse {
+                    report.muse = Some((started, MuseDiscovery::Fresh));
+                }
                 if !stale && !report.fresh.contains(&kind) {
                     report.fresh.push(kind);
                 }
@@ -880,14 +899,26 @@ async fn refresh_with_muse(
             if let Err(error) = result {
                 if kind == HarnessKind::Muse {
                     // Other workers may still reconcile a newer durable Muse catalog.
+                    if crate::muse::empty_catalog_error(&error) {
+                        report.muse = Some((started, MuseDiscovery::Empty));
+                    }
                     muse_failure = Some(error);
-                    continue;
+                } else {
+                    report.warnings.push(format!(
+                        "{} model discovery failed. Retaining previous choices. {}",
+                        kind.display_name(),
+                        crate::log_redaction::redact_secrets(&format!("{error:#}"))
+                    ));
                 }
-                report.warnings.push(format!(
-                    "{} model discovery failed. Retaining previous choices. {}",
-                    kind.display_name(),
-                    crate::log_redaction::redact_secrets(&format!("{error:#}"))
-                ));
+            }
+            if let Some(stamp) = report
+                .catalog
+                .harnesses
+                .get(&HarnessKind::Muse)
+                .and_then(|entry| entry.generation)
+                && stamp > started
+            {
+                report.muse = Some((stamp, MuseDiscovery::Fresh));
             }
             publish(&report);
         }
@@ -2970,6 +3001,7 @@ gemini-pro-orchestrator-neon\tOrchestrator (Neon)",
             async { Some(Err(anyhow::anyhow!("Muse returned no models."))) },
         )
         .await;
+        assert_eq!(cold.muse.unwrap().1, MuseDiscovery::Failed);
         assert!(cold.catalog.harness(muse).models.is_empty());
         assert_eq!(cold.catalog.default_model_for_harness(muse, None), None);
         assert!(!cold.fresh.contains(&muse));
@@ -2998,6 +3030,7 @@ gemini-pro-orchestrator-neon\tOrchestrator (Neon)",
         )
         .await;
         assert!(report.warnings.is_empty(), "{:?}", report.warnings);
+        assert_eq!(report.muse.unwrap().1, MuseDiscovery::Fresh);
         assert_eq!(accepted.len(), 1);
         let saved = load_tui_model_catalog(&root).0.harness(muse);
         assert_eq!(saved.models[0].efforts, ["high", "low"]);
@@ -3005,9 +3038,13 @@ gemini-pro-orchestrator-neon\tOrchestrator (Neon)",
             saved.generation,
             saved.effort_generations.get("ember").copied()
         );
-        for result in [
-            Err(anyhow::anyhow!("Muse returned no models.")),
-            Ok(entry("gpt-probe")),
+        for (result, expected) in [
+            (
+                Err(anyhow::anyhow!("Muse returned no models.")),
+                MuseDiscovery::Failed,
+            ),
+            (Ok(entry("gpt-probe")), MuseDiscovery::Failed),
+            (Ok(HarnessCatalogEntry::default()), MuseDiscovery::Empty),
         ] {
             let failed = refresh_with_muse(
                 root.clone(),
@@ -3018,6 +3055,7 @@ gemini-pro-orchestrator-neon\tOrchestrator (Neon)",
                 async { Some(result) },
             )
             .await;
+            assert_eq!(failed.muse.unwrap().1, expected);
             assert!(!failed.fresh.contains(&muse));
             assert_eq!(failed.warnings.len(), 1);
             assert!(failed.warnings[0].contains("Showing cached models"));
@@ -3040,6 +3078,24 @@ gemini-pro-orchestrator-neon\tOrchestrator (Neon)",
         .await;
         assert!(!stale.fresh.contains(&muse));
         assert_eq!(stale.catalog.harness(muse).models, saved.models);
+        let newer = stale.catalog.harness(muse).generation.unwrap();
+        assert_eq!(stale.muse, Some((newer, MuseDiscovery::Fresh)));
+
+        // A late failure must not replace a newer durable success, even
+        // when Muse is the last worker to finish.
+        let mut reconciled = stale.catalog.clone();
+        reconciled.harnesses.get_mut(&muse).unwrap().generation = Some(u64::MAX);
+        let (_other_temp, other_root) = temp_utf8_dir();
+        let late = refresh_with_muse(
+            other_root,
+            reconciled,
+            vec![],
+            None,
+            |partial| assert_eq!(partial.muse, Some((u64::MAX, MuseDiscovery::Fresh))),
+            async { Some(Err(anyhow::anyhow!("disconnected"))) },
+        )
+        .await;
+        assert_eq!(late.muse, Some((u64::MAX, MuseDiscovery::Fresh)));
 
         let path = tui_model_catalog_path(&root);
         let durable = fs::read(&path).unwrap();
@@ -3056,6 +3112,7 @@ gemini-pro-orchestrator-neon\tOrchestrator (Neon)",
             async { Some(Ok(entry("unsaved"))) },
         )
         .await;
+        assert_eq!(failed.muse.unwrap().1, MuseDiscovery::Failed);
         assert_eq!(failed.catalog.harness(muse), stale.catalog.harness(muse));
         assert!(!failed.fresh.contains(&muse));
         assert!(

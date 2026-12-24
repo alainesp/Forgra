@@ -1244,13 +1244,15 @@ impl ArtifactStore {
             }
             let step = metadata.step_mut(step_id)?;
             step.mark_waiting_for_user();
-            if let Some(error) = error {
-                step.error = Some(error.to_owned());
-                if step.started_at.is_some() {
-                    step.completed_at = Some(OffsetDateTime::now_utc());
-                }
-            }
             step.pending_question = Some(self.append_question_locked(&dir, value)?);
+            if let Some(error) = error {
+                metadata.update_step(step_id, |step| {
+                    step.error = Some(error.to_owned());
+                    if step.started_at.is_some() {
+                        step.completed_at = Some(OffsetDateTime::now_utc());
+                    }
+                })?;
+            }
             metadata.set_status(TaskStatus::WaitingForUser);
             Ok(())
         })?;

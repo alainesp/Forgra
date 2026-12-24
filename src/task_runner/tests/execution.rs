@@ -1799,7 +1799,7 @@ async fn conflict_scope_stale_dialog_cannot_decide_a_new_proposal() {
             .unwrap(),
         verified: true,
     };
-    let source = || CheckpointSource::Dashboard(Some(displayed), None);
+    let source = || CheckpointSource::Dashboard(Some(displayed), None, None);
     accept_checkpoint(&target, id, "tests", source()).unwrap();
     advance_target(&target, "other", "moved\n", "advance HEAD").unwrap();
     let next = runner.resume(&target, id).await.unwrap();
@@ -1807,7 +1807,7 @@ async fn conflict_scope_stale_dialog_cannot_decide_a_new_proposal() {
     let path = store.question_path("tests");
     assert!(accept_checkpoint(&target, id, "tests", source()).is_err());
     assert!(reject_checkpoint(&target, id, "tests", "retry", source()).is_err());
-    assert!(dismiss_checkpoint_for_dashboard(&target, id, "tests", Some(displayed)).is_err());
+    assert!(dismiss_checkpoint_for_dashboard(&target, id, "tests", Some(displayed), None).is_err());
     assert_eq!(store.question_path("tests"), path);
     assert!(conflict_scope::pending(
         &store.read_metadata().unwrap(),

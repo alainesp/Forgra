@@ -212,7 +212,78 @@ pub(super) fn current(metadata: &TaskMetadata) -> Option<Difficulty> {
     if execution.attempt != plan.attempts || plan.status != StepStatus::Completed {
         return None;
     }
-    metadata.routing_tier(execution.difficulty.as_ref()?)
+    rating(metadata)
+}
+
+fn rating(metadata: &TaskMetadata) -> Option<Difficulty> {
+    metadata.routing_tier(
+        metadata
+            .latest_step_execution("plan")?
+            .difficulty
+            .as_ref()?,
+    )
+}
+
+pub(crate) fn replan_eligible(meta: &TaskMetadata) -> Result<bool> {
+    if !meta.has_replan() || meta.step("replan").is_some() || meta.plan_group().is_some() {
+        return Ok(false);
+    }
+    let plan = meta.latest_step_execution("plan").context("Missing Plan")?;
+    anyhow::ensure!(
+        !matches!(
+            plan.difficulty,
+            Some(Progress::Pending | Progress::Submitted)
+        ) && meta
+            .step("plan")
+            .is_some_and(|s| s.attempts == plan.attempt)
+            && meta
+                .step("implement")
+                .is_some_and(|s| s.status == StepStatus::Pending)
+            && meta.latest_step_execution("implement").is_none(),
+        "Planning execution changed"
+    );
+    let options = meta
+        .runtime_options
+        .as_ref()
+        .context("Missing task options")?;
+    if plan.difficulty.is_none() {
+        let graph = meta.runtime_graph().context("Missing graph")?;
+        anyhow::ensure!(
+            !required(meta, &graph, options),
+            "Missing required Plan classification"
+        );
+    }
+    Ok(options
+        .replan_minimum
+        .allows(rating(meta).unwrap_or(Difficulty::XHigh)))
+}
+
+pub(super) fn schedule_replan(meta: &mut TaskMetadata, approved: bool) -> Result<()> {
+    if !replan_eligible(meta)? {
+        return Ok(());
+    }
+    let step = meta
+        .graph
+        .as_ref()
+        .and_then(|g| g.step("replan"))
+        .context("Missing Replan")?;
+    let mut pending = StepTaskMetadata::pending(step);
+    pending.attempts = meta
+        .step_executions
+        .iter()
+        .filter(|e| e.step_id == "replan")
+        .map(|e| e.attempt)
+        .max()
+        .unwrap_or_default();
+    pending.retry_state.original_plan = meta.latest_step_execution("plan").map(|e| e.sequence);
+    pending.retry_state.original_plan_approved = approved;
+    let index = meta
+        .steps
+        .iter()
+        .position(|s| s.id == "implement")
+        .context("Missing Implement")?;
+    meta.steps.insert(index, pending);
+    Ok(())
 }
 
 pub(super) fn plan_step(metadata: &TaskMetadata, step: &Step) -> bool {
@@ -839,30 +910,10 @@ impl TaskRunner {
         let output = HarnessOutput::Markdown(plan);
         metadata.update_step("plan", |step| step.mark_completed(artifact))?;
         update_completed_step_task_title(metadata, step, &output);
-        if let Some(replan) = metadata.graph.as_ref().and_then(|g| g.step("replan"))
-            && options
-                .run_options
-                .replan_minimum
-                .allows(current(metadata).unwrap_or(Difficulty::XHigh))
-        {
-            let index = metadata
-                .steps
-                .iter()
-                .position(|s| s.id == "implement")
-                .context("missing Implement")?;
-            let mut pending = StepTaskMetadata::pending(replan);
-            pending.attempts = metadata
-                .latest_step_execution("replan")
-                .map_or(0, |e| e.attempt);
-            pending.retry_state.original_plan =
-                metadata.latest_step_execution("plan").map(|e| e.sequence);
-            metadata.steps.insert(index, pending);
-            store.write_runtime_metadata_preserving_user_fields(metadata)?;
-            return Ok(StepDisposition::Continue);
-        }
         // Manual completion is published together with the approval question.
         let decision = control.decision(&metadata.workflow_id, step, &options.run_options);
         if decision.automation == StepAutomationMode::Automatic {
+            schedule_replan(metadata, false)?;
             store.write_runtime_metadata_preserving_user_fields(metadata)?;
         }
         handle_completed_step(

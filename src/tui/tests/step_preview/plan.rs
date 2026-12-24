@@ -18,10 +18,20 @@ fn plan_approval_models_edit_from_rating_without_io() {
     steps[0] = plan_approval_test_graph().steps()[0].clone();
     steps[1].harness_role = Some(HarnessRole::WorkflowImplement);
     steps[2].harness_role = Some(HarnessRole::WorkflowReview);
+    let mut replan = steps[0].clone();
+    replan.id = "replan".into();
+    replan.harness_role = Some(HarnessRole::Replan);
+    replan.required_artifacts.push("plan".into());
+    steps.insert(1, replan);
+    run.metadata
+        .steps
+        .push(StepTaskMetadata::pending(&steps[2]));
     run.metadata
         .set_test_graph(WorkflowGraph::new(steps).unwrap());
     run.metadata.serial = true;
-    run.metadata.runtime_options = Some(TaskOptions::serial());
+    let mut options = TaskOptions::serial();
+    options.replan_minimum = crate::harness_config::RefactorMinimum::Low;
+    run.metadata.runtime_options = Some(options);
     let plan = &mut run.metadata.step_executions[0];
     plan.difficulty = Some(subtasks_classification());
     for step in ["implement", "review"] {
@@ -54,6 +64,7 @@ fn plan_approval_models_edit_from_rating_without_io() {
     let _guard = crate::tui::guarded_fs::forbid_io();
     for _ in 0..2 {
         let frame = render_to_text(&mut app, 130, 46);
+        assert!(frame.contains("Continue to Replan"), "{frame}");
         assert!(frame.contains("Original forecast"), "{frame}");
     }
     assert!(render_to_text(&mut app, 130, 46).contains("Subtasks (2)"));
@@ -700,7 +711,7 @@ fn replan_approval_toggles_saved_diff_without_io() {
         "centered with difficulty"
     );
     let row = buffer_row_text(&buffer, area.y, area.x + 1, area.width - 2);
-    assert!(row.contains("Plan Checkpoint"), "{row}");
+    assert!(row.contains("Replan Checkpoint"), "{row}");
     assert!(row.contains(label), "{row}");
     assert!(row.contains("Difficulty:"), "{row}");
     assert!(!state.plan_reading.show_changes);

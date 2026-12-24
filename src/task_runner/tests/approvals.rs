@@ -706,14 +706,17 @@ async fn plan_approval_models_respect_opencode_discovery_and_managed_effort() ->
     crate::harness_catalog::save_tui_model_catalog(&target, &catalog)?;
     let apply = |selection, pinned| {
         let mut meta = before.clone();
-        Submission {
-            revision: None,
-            refactor: None,
-            sequence: plan.sequence,
-            markdown: "Edit file",
-            changes: &[Change { selection, pinned }],
-        }
-        .apply(&target, &store, &mut meta, &before.runtime_graph().unwrap())?;
+        plan_models::finalize(
+            &target,
+            &mut meta,
+            Some(Submission {
+                revision: None,
+                refactor: None,
+                sequence: plan.sequence,
+                markdown: "Edit file",
+                changes: &[Change { selection, pinned }],
+            }),
+        )?;
         Ok::<_, anyhow::Error>(meta)
     };
     assert!(apply(saved.clone(), false).is_err());

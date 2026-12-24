@@ -356,6 +356,8 @@ pub struct StepRetryState {
     pub(crate) planning_revision: Option<usize>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) original_plan: Option<u32>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub(crate) original_plan_approved: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub no_change: Option<NoChange>,
     #[serde(default, skip_serializing_if = "Option::is_none")]

@@ -18,6 +18,8 @@ pub(super) struct SplitIdentity {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(in crate::tui) struct PlanDocument {
     pub(super) run_label: String,
+    pub(super) replan_eligible: bool,
+    pub(super) refactor_override: Option<bool>,
     pub(super) split: Option<std::sync::Arc<SplitIdentity>>,
     pub(super) suggestions: Option<(usize, std::sync::Arc<str>)>,
     markdown: String,
@@ -91,6 +93,14 @@ impl CheckpointBody {
                         execution
                     },
                 );
+                doc.replan_eligible = step == "plan"
+                    && execution.is_some()
+                    && crate::task_runner::replan_eligible(&run.metadata).unwrap_or(false);
+                doc.refactor_override = run
+                    .metadata
+                    .runtime_options
+                    .as_ref()
+                    .and_then(|o| o.refactor_override);
                 if step == "plan"
                     && run.metadata.workflow_id == "plan_implement_review"
                     && run.metadata.parent_subtask.is_none()
@@ -180,6 +190,8 @@ impl PlanDocument {
         }
         Self {
             run_label: String::new(),
+            replan_eligible: false,
+            refactor_override: None,
             split: None,
             suggestions,
             score: assessment.and_then(|a| a.score()),
@@ -596,6 +608,18 @@ fn append_comparison_action(
         if width == 0 || width > inner_width {
             continue;
         }
+        // Feedback has no single-key label. Keep its clickable action visible
+        // by shortening the checkpoint name when even the short verb is tight.
+        if editing_feedback
+            && tier == 1
+            && left.width() + 1 + usize::from(width) > usize::from(inner_width)
+            && left
+                .spans
+                .first()
+                .is_some_and(|s| s.content == "Replan Checkpoint")
+        {
+            left.spans[0].content = "Replan".into();
+        }
         let left_width = u16::try_from(left.width()).unwrap_or(u16::MAX);
         let left_end = inner_x.saturating_add(left_width);
         let min_x = left_end.saturating_add(1);
@@ -1000,6 +1024,8 @@ mod tests {
     fn plan_difficulty_narrow_titles_keep_a_collapse_target() {
         let plan = PlanDocument {
             run_label: String::new(),
+            replan_eligible: false,
+            refactor_override: None,
             split: None,
             suggestions: None,
             origin: None,

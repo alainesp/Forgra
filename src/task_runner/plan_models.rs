@@ -71,14 +71,18 @@ impl Choices {
         let refactor = graph.step("refactor").map(|_| {
             (
                 options.refactor_minimum,
-                options
-                    .refactor_enabled(plan.difficulty.as_ref().and_then(|d| meta.routing_tier(d))),
+                options.refactor_minimum.allows(
+                    plan.difficulty
+                        .as_ref()
+                        .and_then(|d| meta.routing_tier(d))
+                        .unwrap_or(crate::artifacts::Difficulty::XHigh),
+                ),
             )
         });
         let mut preview = options.clone();
         preview.refactor_override = Some(true);
         let expected = execution_forecast(meta, graph, &preview, config, &catalog);
-        if original.is_empty() {
+        if original.is_empty() || meta.step("replan").is_some() {
             original.clone_from(&expected);
         }
         if !original.iter().any(|s| s.step == "refactor") {
@@ -261,47 +265,24 @@ pub(crate) struct Submission<'a> {
 }
 
 impl Submission<'_> {
-    pub(super) fn apply(
-        self,
-        base: &Utf8Path,
-        store: &ArtifactStore,
-        meta: &mut TaskMetadata,
-        graph: &WorkflowGraph,
-    ) -> Result<()> {
+    fn apply(self, settings: &GraphExecutionSettings, meta: &mut TaskMetadata) -> Result<()> {
         let plan = meta.latest_step_execution("plan").context("Missing Plan")?;
-        if let Some((sequence, original)) = self.revision {
-            anyhow::ensure!(
-                meta.effective_artifact_id("plan") == "replan"
-                    && meta
-                        .latest_step_execution("replan")
-                        .is_some_and(|e| e.sequence == sequence && e.sequence > plan.sequence)
-                    && store.read_markdown_artifact("plan")? == original,
-                "Replan changed. Reopen the approval."
-            );
+        if self.changes.is_empty()
+            && self.refactor
+                == meta
+                    .runtime_options
+                    .as_ref()
+                    .and_then(|o| o.refactor_override)
+        {
+            return Ok(());
         }
-        anyhow::ensure!(
-            plan.sequence == self.sequence
-                && (plan.difficulty.is_some()
-                    || meta
-                        .graph
-                        .as_ref()
-                        .is_some_and(|g| g.step("refactor").is_some()))
-                && meta
-                    .step("plan")
-                    .is_some_and(|s| s.attempts == plan.attempt)
-                && store.read_markdown_artifact(meta.effective_artifact_id("plan"))?
-                    == self.markdown,
-            "Plan changed. Reopen the approval."
-        );
-        let root = review_effort::config_root(meta)?;
-        let settings = load_graph_execution_settings(&root, base)?;
         let mut view = meta.clone();
         view.runtime_options = Some(
             restore_task_options(meta).with_diagram(&meta.workflow_id, Some(&settings.diagram)),
         );
         let choices = Choices::new(
             &view,
-            graph,
+            &meta.runtime_graph().context("missing graph")?,
             &settings.harness_config,
             settings.model_catalog.clone(),
         );
@@ -342,20 +323,49 @@ impl Submission<'_> {
             }
             options = options.with_step_harness_override(s.step.clone(), node);
         }
-        meta.runtime_options = Some(options.clone());
-        resolve_refactor(meta)?;
-        let graph = meta.runtime_graph().context("missing graph")?;
-        let options = options.with_diagram(&meta.workflow_id, Some(&settings.diagram));
-        settings.validate_images(meta, &graph, &options)?;
-        reconcile_pinned_skill_sources(
-            Some(&meta.target.clone()),
-            &graph,
-            &options,
-            &settings.harness_config,
-            &settings.model_catalog,
-            meta,
-            None,
-        )?;
+        meta.runtime_options = Some(options);
         Ok(())
     }
+}
+
+pub(super) fn finalize(
+    base: &Utf8Path,
+    meta: &mut TaskMetadata,
+    submission: Option<Submission<'_>>,
+) -> Result<()> {
+    let settings = load_graph_execution_settings(&review_effort::config_root(meta)?, base)?;
+    if let Some(submission) = submission {
+        submission.apply(&settings, meta)?;
+    }
+    resolve_refactor(meta)?;
+    let options = restore_task_options(meta);
+    let graph = meta.runtime_graph().context("missing graph")?;
+    let options = options.with_diagram(&meta.workflow_id, Some(&settings.diagram));
+    if meta.step("refactor").is_none()
+        && options.refactor_enabled(difficulty::current(meta))
+        && let Some(step) = meta.graph.as_ref().and_then(|g| g.step("refactor"))
+        && meta
+            .step("replan")
+            .is_some_and(|s| s.status == StepStatus::Pending)
+    {
+        let mut preview = meta.clone();
+        preview.steps.push(StepTaskMetadata::pending(step));
+        settings.validate_images(
+            &preview,
+            &preview.runtime_graph().context("missing graph")?,
+            &options,
+        )?;
+    } else {
+        settings.validate_images(meta, &graph, &options)?;
+    }
+    reconcile_pinned_skill_sources(
+        Some(&meta.target.clone()),
+        &graph,
+        &options,
+        &settings.harness_config,
+        &settings.model_catalog,
+        meta,
+        None,
+    )?;
+    Ok(())
 }

@@ -2621,6 +2621,80 @@ async fn replan_revises_without_reclassifying() -> Result<()> {
         .await?;
     let id = task.task_id;
     let store = ArtifactStore::open(&target, id)?;
+    let initial = store.read_metadata()?;
+    assert_eq!(
+        initial.step("plan").unwrap().status,
+        StepStatus::WaitingForUser
+    );
+    assert!(initial.step("replan").is_none() && initial.step("refactor").is_none());
+    assert!(replan_eligible(&initial)?);
+    for (minimum, eligible) in [
+        (crate::harness_config::RefactorMinimum::Low, true),
+        (crate::harness_config::RefactorMinimum::Medium, true),
+        (crate::harness_config::RefactorMinimum::High, true),
+        (crate::harness_config::RefactorMinimum::XHigh, false),
+        (crate::harness_config::RefactorMinimum::Disabled, false),
+    ] {
+        let mut preview = initial.clone();
+        preview.runtime_options.as_mut().unwrap().replan_minimum = minimum;
+        assert_eq!(replan_eligible(&preview)?, eligible);
+    }
+    let mut stale = initial.clone();
+    stale.step_mut("plan")?.attempts += 1;
+    assert!(replan_eligible(&stale).is_err());
+    let mut missing = initial.clone();
+    missing.step_executions.last_mut().unwrap().difficulty = None;
+    assert!(replan_eligible(&missing).is_err());
+    assert!(accept_plan_approval(&target, id, "replan").is_err());
+    let approve_original = |markdown| {
+        accept_with_models(
+            &target,
+            id,
+            "plan",
+            CheckpointSource::Dashboard(
+                None,
+                None,
+                initial.step("plan").unwrap().pending_question.clone(),
+            ),
+            Some(plan_models::Submission {
+                sequence: initial.latest_step_execution("plan").unwrap().sequence,
+                revision: None,
+                markdown,
+                refactor: Some(false),
+                changes: &[],
+            }),
+        )
+    };
+    assert!(approve_original("stale").is_err());
+    {
+        let _fault = set_before_persist_fault_hook(|path| {
+            if path.ends_with("task.json") {
+                anyhow::bail!("injected approval failure");
+            }
+            Ok(())
+        });
+        assert!(approve_original(&original).is_err());
+    }
+    let unchanged = store.read_metadata()?;
+    assert_eq!(unchanged.runtime_options, initial.runtime_options);
+    assert!(unchanged.step("replan").is_none());
+    assert!(unchanged.step("plan").unwrap().pending_question.is_some());
+    approve_original(&original)?;
+    let pending = store.read_metadata()?;
+    assert_eq!(
+        pending.runtime_options.as_ref().unwrap().refactor_override,
+        Some(false)
+    );
+    let revision = pending.step("replan").unwrap();
+    assert_eq!(revision.status, StepStatus::Pending);
+    assert!(revision.retry_state.original_plan_approved);
+    assert_eq!(
+        revision.retry_state.original_plan,
+        initial.latest_step_execution("plan").map(|p| p.sequence)
+    );
+    assert!(pending.step("plan").unwrap().pending_question.is_none());
+    assert!(accept_plan_approval(&target, id, "plan").is_err());
+    runner.resume(&target, id).await?;
     let saved = store.read_metadata()?;
     assert_eq!(saved.step("plan").unwrap().status, StepStatus::Completed);
     assert_eq!(
@@ -2638,12 +2712,18 @@ async fn replan_revises_without_reclassifying() -> Result<()> {
     reject_plan_approval(&target, id, "replan", "fix details")?;
     store.append_plan_revision("replan", "replan", "uncommitted feedback")?;
     runner.resume(&target, id).await?;
+    let question = store
+        .read_metadata()?
+        .step("replan")
+        .unwrap()
+        .pending_question
+        .clone();
     let approve = |revision| {
         accept_with_models(
             &target,
             id,
             "replan",
-            CheckpointSource::Dashboard(None, None),
+            CheckpointSource::Dashboard(None, None, question.clone()),
             Some(plan_models::Submission {
                 sequence: saved.latest_step_execution("plan").unwrap().sequence,
                 revision: Some((revision, &original)),
@@ -2655,6 +2735,30 @@ async fn replan_revises_without_reclassifying() -> Result<()> {
     };
     assert!(approve(saved.latest_step_execution("replan").unwrap().sequence).is_err());
     let current = store.read_metadata()?;
+    let stale = saved.step("replan").unwrap().pending_question.clone();
+    assert!(
+        reject_checkpoint(
+            &target,
+            id,
+            "replan",
+            "stale feedback",
+            CheckpointSource::Dashboard(None, None, stale.clone()),
+        )
+        .is_err()
+    );
+    assert_eq!(
+        store
+            .read_metadata()?
+            .step("replan")
+            .unwrap()
+            .pending_question,
+        question
+    );
+    let mut mismatched = current.clone();
+    mismatched.step_mut("replan")?.pending_question = stale;
+    store.replace_metadata(&mismatched)?;
+    assert!(accept_plan_approval(&target, id, "replan").is_err());
+    store.replace_metadata(&current)?;
     assert_eq!(
         &current.latest_step_execution("plan").unwrap().difficulty,
         rating
@@ -2714,7 +2818,7 @@ async fn replan_revises_without_reclassifying() -> Result<()> {
 
 #[tokio::test]
 async fn replan_failure_requires_explicit_fallback() -> Result<()> {
-    for automatic in [true, false] {
+    for (automatic, legacy) in [(true, false), (false, false), (false, true)] {
         let (_temp, target) = temp_git_repo();
         let fake = Arc::new(FakeHarnessAdapter::with_actions([
             ("plan".into(), vec![FakeAction::text("Original".into())]),
@@ -2749,23 +2853,38 @@ async fn replan_failure_requires_explicit_fallback() -> Result<()> {
             .await?;
         let id = task.task_id;
         let store = ArtifactStore::open(&target, id)?;
+        if !automatic {
+            accept_plan_approval(&target, id, "plan")?;
+            runner.resume(&target, id).await?;
+        }
         let saved = store.read_metadata()?;
         assert_eq!(
             saved.step("replan").unwrap().status,
             StepStatus::WaitingForUser
         );
         assert!(saved.latest_step_execution("implement").is_none());
+        if legacy {
+            let mut old = saved.clone();
+            old.step_mut("replan")?.retry_state.original_plan_approved = false;
+            store.write_runtime_metadata_preserving_user_fields(&mut old)?;
+        } else if !automatic {
+            reject_plan_approval(&target, id, "replan", "")?;
+            runner.resume(&target, id).await?;
+            dismiss_plan_approval(&target, id, "replan")?;
+        }
         accept_plan_approval(&target, id, "replan")?;
+        if legacy {
+            let waiting = store.read_metadata()?;
+            assert_eq!(
+                waiting.step("plan").unwrap().status,
+                StepStatus::WaitingForUser
+            );
+            assert!(!replan_eligible(&waiting)?);
+            accept_plan_approval(&target, id, "plan")?;
+        }
         let saved = store.read_metadata()?;
         assert_eq!(saved.step("replan").unwrap().status, StepStatus::Skipped);
         assert_eq!(saved.effective_artifact_id("plan"), "plan");
-        if !automatic {
-            assert_eq!(
-                saved.step("plan").unwrap().status,
-                StepStatus::WaitingForUser
-            );
-            accept_plan_approval(&target, id, "plan")?;
-        }
         assert_eq!(
             store.read_metadata()?.step("plan").unwrap().status,
             StepStatus::Completed
@@ -2818,6 +2937,9 @@ async fn replan_import_freezes_threshold_and_locks_after_implementation() -> Res
     runner
         .start_prepared(&target, id, TaskControl::default())
         .await?;
+    assert!(fake.calls().is_empty());
+    accept_plan_approval(&target, id, "plan")?;
+    runner.resume(&target, id).await?;
     assert_eq!(fake.calls(), ["replan"]);
     let requests = fake.requests();
     assert!(!requests[0].prompt.contains("private"));
@@ -2879,9 +3001,19 @@ async fn replan_fallback_send_back_replaces_eligibility_and_recovers_saved_revis
         .await?
         .task_id;
     let store = ArtifactStore::open(&target, id)?;
+    accept_plan_approval(&target, id, "plan")?;
+    runner.resume(&target, id).await?;
+    let mut legacy = store.read_metadata()?;
+    legacy
+        .step_mut("replan")?
+        .retry_state
+        .original_plan_approved = false;
+    store.write_runtime_metadata_preserving_user_fields(&mut legacy)?;
     accept_plan_approval(&target, id, "replan")?;
     reject_plan_approval(&target, id, "plan", "change scope")?;
     assert!(store.read_metadata()?.step("replan").is_none());
+    runner.resume(&target, id).await?;
+    accept_plan_approval(&target, id, "plan")?;
     runner.resume(&target, id).await?;
     let saved = store.read_metadata()?;
     assert_eq!(saved.steps.iter().filter(|s| s.id == "replan").count(), 1);
@@ -3004,9 +3136,13 @@ async fn replan_retry_plan_detaches_revision_history() -> Result<()> {
         )
         .await?
         .task_id;
+    accept_plan_approval(&target, id, "plan")?;
+    runner.resume(&target, id).await?;
     reject_plan_approval(&target, id, "replan", "outdated feedback")?;
     runner.resume(&target, id).await?;
     runner.retry_step(&target, id, "plan").await?;
+    accept_plan_approval(&target, id, "plan")?;
+    runner.resume(&target, id).await?;
     let requests = fake.requests();
     let last = requests.last().unwrap();
     assert_eq!(last.step_id, "replan");
@@ -3060,7 +3196,7 @@ async fn run_plan_group(case: GroupRun) -> Result<()> {
     let (_temp, target) = temp_git_repo();
     crate::harness_config::update_replan_minimum(
         &target,
-        crate::harness_config::RefactorMinimum::Disabled,
+        crate::harness_config::RefactorMinimum::Low,
     )?;
     let mut score =
         difficulty_response("low", "One local edit is needed. Check the file directly.");
@@ -3160,6 +3296,12 @@ async fn run_plan_group(case: GroupRun) -> Result<()> {
             "plan_difficulty".into(),
             (0..5).map(|_| FakeAction::json(score.clone())).collect(),
         ),
+        (
+            "replan".into(),
+            (0..5)
+                .map(|_| FakeAction::text("Revised child".into()))
+                .collect(),
+        ),
         ("implement".into(), actions),
         (
             "review".into(),
@@ -3215,6 +3357,7 @@ async fn run_plan_group(case: GroupRun) -> Result<()> {
     let Some(crate::artifacts::PlanClassification::Scored(a)) = &e.difficulty else {
         panic!("missing score")
     };
+    assert!(replan_eligible(&m)?);
     let request = || plan_subtasks::Approval {
         answer_order: 7,
         restored: false,
@@ -3237,6 +3380,7 @@ async fn run_plan_group(case: GroupRun) -> Result<()> {
         current.restored = true;
     }
     plan_subtasks::approve(&target, current)?;
+    assert!(accept_plan_approval(&target, id, "plan").is_err());
     assert!(plan_subtasks::approve(&target, request()).is_err());
     if recovery {
         let m = store.read_metadata()?;
@@ -3362,7 +3506,14 @@ async fn run_plan_group(case: GroupRun) -> Result<()> {
             assert_eq!(task.status, TaskStatus::WaitingForUser);
             assert_eq!(child.read_metadata()?.step("plan").unwrap().attempts, 2);
         }
+        assert!(store.read_metadata()?.step("replan").is_none());
         accept_plan_approval(&target, c.id, "plan")?;
+        runner.resume_controlled(&target, c.id, control()).await?;
+        assert_eq!(
+            child.read_metadata()?.step("replan").unwrap().status,
+            StepStatus::WaitingForUser
+        );
+        accept_plan_approval(&target, c.id, "replan")?;
         let task = runner.resume_controlled(&target, c.id, control()).await?;
         assert_eq!(
             task.status,
@@ -3453,7 +3604,9 @@ async fn run_plan_group(case: GroupRun) -> Result<()> {
         requests.iter().filter(|r| r.step_id == "review").count(),
         4 + usize::from(retry)
     );
+    assert_eq!(requests.iter().filter(|r| r.step_id == "replan").count(), 3);
     let integration = requests.iter().rfind(|r| r.step_id == "implement").unwrap();
+    assert!(!integration.prompt.contains("Revised child"));
     for index in 1..=3 {
         assert!(integration.prompt.contains(&format!("Edit {index}")));
     }

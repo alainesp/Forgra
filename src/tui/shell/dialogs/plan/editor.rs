@@ -14,7 +14,7 @@ pub(in crate::tui) type CellHit = (usize, u16, u16, Control);
 pub(in crate::tui) struct Editor {
     pub(in crate::tui) choices: Option<Arc<Choices>>,
     pub(in crate::tui) changes: Vec<Change>,
-    pub(super) refactor: Option<bool>,
+    pub(in crate::tui) refactor: Option<bool>,
     focus: Option<Control>,
     reveal_focus: bool,
     pub(in crate::tui) hits: Vec<(Rect, Control)>,
@@ -60,7 +60,7 @@ impl PlanDocument {
         let Some(choices) = &editor.choices else {
             return (self.rating_body(width, palette, icons), vec![]);
         };
-        let mut forecast = self.forecast.clone();
+
         let mut reason = self.reason().unwrap_or_default().to_owned();
         if let Some((min, auto)) = choices.refactor {
             let mode = match editor.refactor {
@@ -83,22 +83,25 @@ impl PlanDocument {
                 min.label()
             );
         }
-        if !editor.changes.is_empty() || choices.refactor.is_some() {
-            forecast = model_execution::Forecast::from_rows(choices.original.iter().map(|s| {
-                choices
-                    .expected
-                    .iter()
-                    .find(|v| v.step == s.step)
-                    .unwrap_or(s)
-            }));
-            for (i, row) in choices.original.iter().enumerate() {
-                if row.step == "refactor" && !editor.runs() {
-                    forecast.disable(i);
-                    continue;
-                }
-                if let Some(change) = editor.change(&row.step) {
-                    forecast.mark_manual(i, &change.selection);
-                }
+        let mut forecast =
+            if editor.changes.is_empty() && choices.refactor.is_none() && self.origin.is_none() {
+                self.forecast.clone()
+            } else {
+                model_execution::Forecast::from_rows(choices.original.iter().map(|s| {
+                    choices
+                        .expected
+                        .iter()
+                        .find(|v| v.step == s.step)
+                        .unwrap_or(s)
+                }))
+            };
+        for (i, row) in choices.original.iter().enumerate() {
+            if row.step == "refactor" && !editor.runs() {
+                forecast.disable(i);
+                continue;
+            }
+            if let Some(change) = editor.change(&row.step) {
+                forecast.mark_manual(i, &change.selection);
             }
         }
         forecast_body(
@@ -118,10 +121,6 @@ impl PlanReading {
         &'a self,
         plan: &'a PlanDocument,
     ) -> Option<Submission<'a>> {
-        if plan.origin.is_none() && self.editor.changes.is_empty() && self.editor.refactor.is_none()
-        {
-            return None;
-        }
         let execution = self.execution?;
         Some(Submission {
             refactor: self.editor.refactor,
@@ -241,12 +240,15 @@ impl Editor {
         if let Some(change) = self.change(&original.step) {
             return Some(change.selection.clone());
         }
-        let mut row = if self.changes.is_empty() {
-            original
+        let mut row = if self.changes.is_empty() && choices.refactor.is_none() {
+            original.clone()
         } else {
-            choices.expected.iter().find(|s| s.step == original.step)?
-        }
-        .clone();
+            choices
+                .expected
+                .iter()
+                .find(|s| s.step == original.step)?
+                .clone()
+        };
         if row.harness == HarnessKind::Antigravity && row.model.is_none() {
             row.model = Some(ANTIGRAVITY_DEFAULT_MODEL.into());
             row.effort

@@ -98,6 +98,10 @@ pub(crate) fn approve(base: &Utf8Path, request: Approval) -> Result<()> {
         "Not a Plan approval"
     );
     ensure!(a == &request.assessment, "Assessment changed");
+    ensure!(
+        planning_markdown(&store, &m, "plan")? == request.markdown,
+        "Plan changed. Reopen the approval."
+    );
     let children = tasks
         .iter()
         .enumerate()
@@ -152,14 +156,14 @@ pub(crate) fn approve(base: &Utf8Path, request: Approval) -> Result<()> {
     }
     let step = m.step_mut("plan")?;
     step.mark_completed(step.artifact.clone().context("Missing Plan")?);
-    plan_models::Submission {
+    let submission = plan_models::Submission {
         sequence: request.sequence,
         markdown: &request.markdown,
         revision: None,
         changes: &request.changes,
         refactor: request.refactor,
-    }
-    .apply(base, &store, &mut m, &graph)?;
+    };
+    plan_models::finalize(base, &mut m, Some(submission))?;
     update_completed_step_task_title(
         &mut m,
         graph.step("plan").context("Missing Plan")?,

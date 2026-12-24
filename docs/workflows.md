@@ -153,7 +153,7 @@ Each model-backed attempt can carry a list of request snapshots. The invocation 
 
 After each Plan execution is finalized, the runner saves an immutable forecast for Implement, eligible Refactor and Review on it, including the automatic fallback after a failed classification and the existing Manual and Disabled labels when classification is omitted. Approval recomputes expectations from the target profiles and saved task overrides. Resume and retry resolve settings again. Forecasts provide context only and never determine billing or delivery.
 
-When the rating includes a forecast, Plan approval can set Manual overrides independently for Implement and enabled Review. Continue checks the Plan execution and selected values again under the execution lock. It saves only edited steps into the task options alongside the completed Plan and cleared question. These choices follow the task through resume, retry and numbered rework. The original execution forecast, workflow graph, prompts and project preferences stay unchanged.
+At either planning checkpoint, set Manual overrides independently for Implement, active Refactor and enabled Review. Continue checks the displayed execution, Markdown and selected values under the execution lock. It saves edited steps alongside the accepted artifact, scheduled steps and cleared question. These choices follow the task through resume, retry and numbered rework. The original execution forecast, workflow graph, prompts and project preferences stay unchanged.
 
 Changing providers starts with that provider's workflow settings; incompatible inherited model and effort fields are cleared before preset defaults resolve for the destination role and provider. Explicit step model or effort fields take precedence. Changing models carries a compatible explicit effort forward or uses the new model's default; a supplied model without effort prefers the preset role effort through `codex_default_effort_for_model`, then the model's advertised default, then `medium`. An effort-only selection keeps the preset model. Explicit Implement effort pins automatic review repairs. A carried preset-derived effort remains a baseline that automatic repairs can raise unless it was already pinned.
 
@@ -440,13 +440,17 @@ New readable v3 transcripts store a pending question in event metadata. A submit
 
 Opening an existing transcript leaves the file unchanged. Forgra groups older records only when structured markers identify the exchange. Ordinary prose, approvals, permissions and checkpoints keep their existing presentation.
 
-## Replan before approval
+## Plan and Replan approval
 
 New tasks and imported proposals use the target project's saved Replan threshold. The original risk-adjusted rating governs both optional steps and downstream model routing. An unavailable assessment keeps its warning and counts as xHigh. Tasks created without Replan keep their stored workflow.
 
 The editable prompt `workflow.plan_implement_review.replan` requires `{{plan}}`. A fresh read-only session receives the complete original Markdown and repository access. It checks repository references and ownership, traces correctness through callers, examines edge cases, specifies deterministic regression tests and simplifies implementation choices, in that order. It preserves scope and user decisions, asks only about blocking decisions and returns a complete plan, unchanged if warranted. It never implements changes or runs scheduled validation.
 
-Plan keeps `plan.md`. Eligible tasks write `replan.md` in a separate execution and pause only for the final planning decision in Manual mode. Feedback reruns Replan with the original, previous revision and feedback. The accepted revision supplies `{{plan}}` during implementation, rework, refactoring and review. Explicit fallback keeps the original.
+Manual planning pauses on the original `plan.md`, including imported proposals. Accepting it schedules an eligible Replan in a separate execution. Manual planning pauses again on `replan.md`. Otherwise the approved original goes to Implement. Choosing sequential subtasks instead keeps the original for parent integration. Each child evaluates its own Plan independently.
+
+Plan controls both decisions. Task-wide Manual or Automatic takes precedence over live Dashboard settings, then saved step settings and workflow defaults. Automatic planning schedules eligible revisions immediately. Changing automation leaves existing questions pending.
+
+Committed downstream models and Refactor choices carry into Replan. Retrying Plan before Implement replaces the rating and eligibility, resets the Refactor override and retains model edits and execution history. Replan feedback uses the original, previous revision and feedback without reclassification. The accepted revision supplies `{{plan}}` during implementation, rework, refactoring and review. After Replan fails, retry, stop or select the original. An explicitly approved original needs no further approval. Automatic and older runs without that recorded approval follow Plan automation on fallback. Accepting a fallback Plan skips Replan. Resuming a completed Plan alone never schedules a new revision.
 
 ## Refactor after Implement
 

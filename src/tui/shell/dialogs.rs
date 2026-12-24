@@ -5803,6 +5803,9 @@ fn blocked_checkpoint_question(
         .and_then(|step| step.error.as_deref())
         .unwrap_or("This task is blocked.");
     let mut question = match presentation {
+        UserQuestionPresentation::PlanApproval { plan_step } if plan_step == "replan" => {
+            "Replan approval was stopped. Continue to accept the revision, retry it, or keep the task blocked.".to_owned()
+        }
         UserQuestionPresentation::PlanApproval { .. } => {
             "Plan approval was stopped. Continue to accept the plan, retry it, or keep the task blocked."
                 .to_owned()
@@ -5911,6 +5914,13 @@ pub(in crate::tui) fn user_question_presentation_label(
     match presentation {
         UserQuestionPresentation::Question => "Question",
         UserQuestionPresentation::Checkpoint { .. } => "Workflow Checkpoint",
+        UserQuestionPresentation::PlanApproval { plan_step } if plan_step == "replan" => {
+            if has_active_tasks {
+                "Replan"
+            } else {
+                "Replan Checkpoint"
+            }
+        }
         UserQuestionPresentation::PlanApproval { .. } if has_active_tasks => "Plan",
         UserQuestionPresentation::PlanApproval { .. } => "Plan Checkpoint",
         UserQuestionPresentation::ReviewApproval { .. } => "Review Checkpoint",
@@ -6003,6 +6013,9 @@ fn approval_button_label(question: &UserQuestionDialog, button: ApprovalButton) 
         }
         ApprovalButton::Continue if matches!(&question.presentation, UserQuestionPresentation::Failure { step } if step == "replan") => {
             "[ Use original plan ]"
+        }
+        ApprovalButton::Continue if question.plan().is_some_and(|p| p.replan_eligible) => {
+            "[ Continue to Replan ]"
         }
         ApprovalButton::Continue if question.finish_without_patch => "[ Finish without patch ]",
         ApprovalButton::Continue => APPROVAL_CONTINUE_LABEL,
@@ -6344,7 +6357,9 @@ pub(in crate::tui) fn render_approval_dialog(
 
         let button_rows = if (checklist.is_some()
             || question.step_id == "replan"
-            || question.plan().is_some_and(|p| p.split.is_some()))
+            || question
+                .plan()
+                .is_some_and(|p| p.split.is_some() || p.replan_eligible))
             && feedback.is_none()
         {
             wrapped_approval_buttons(question, content_width)
@@ -10452,6 +10467,8 @@ impl TuiApp {
             draft.plan_reading.execution = execution;
             draft.plan_reading.focus_rating = false;
             if saved.is_none() {
+                draft.plan_reading.editor.refactor =
+                    question.plan().and_then(|p| p.refactor_override);
                 draft.plan_reading.expanded = true;
             }
             draft.acp_request = question.acp_request_token().map(str::to_owned);
@@ -11879,7 +11896,11 @@ impl TuiApp {
                         question.task_id,
                         &question.step_id,
                         &feedback_text,
-                        CheckpointSource::Dashboard(self.layout.displayed_conflict_review, None),
+                        CheckpointSource::Dashboard(
+                            self.layout.displayed_conflict_review,
+                            None,
+                            question.question_path.clone(),
+                        ),
                     )?;
                 }
                 self.plan_approval_feedback = None;
@@ -12661,6 +12682,7 @@ impl TuiApp {
                                 .get("plan_implement_review")
                                 .and_then(|m| m.get("plan"))
                                 .copied(),
+                            question.question_path.clone(),
                         ),
                         changes,
                     )
@@ -12749,6 +12771,7 @@ impl TuiApp {
                     question.task_id,
                     &question.step_id,
                     self.layout.displayed_conflict_review,
+                    question.question_path.clone(),
                 )?;
                 if let Some(key) = self.active_task_key_for_task_id(question.task_id) {
                     self.detach_scheduled_task(key, question.task_id);

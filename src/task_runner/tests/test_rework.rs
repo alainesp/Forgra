@@ -87,8 +87,8 @@ async fn plan_approval_models_survive_resume_rework_and_retry() -> Result<()> {
             .await?;
         let id = task.task_id;
         let store = ArtifactStore::open(&target, id)?;
-        let before = store.read_metadata()?;
-        let plan = before.latest_step_execution("plan").unwrap();
+        let initial = store.read_metadata()?;
+        let plan = initial.latest_step_execution("plan").unwrap();
         let mut changes: Vec<_> = plan
             .forecast
             .iter()
@@ -100,6 +100,31 @@ async fn plan_approval_models_survive_resume_rework_and_retry() -> Result<()> {
                 Change { selection, pinned }
             })
             .collect();
+        let mut retained = changes[1].selection.clone();
+        retained.model = Some("saved-manual".into());
+        plan_models::preview(&target, &initial)
+            .unwrap()
+            .validate(&retained)?;
+        if revised {
+            // Commit Review on the original Plan, then edit only Implement on Replan.
+            let review = changes.pop().unwrap();
+            assert_eq!(review.selection.step, "review");
+            accept_with_models(
+                &target,
+                id,
+                "plan",
+                CheckpointSource::Command,
+                Some(Submission {
+                    revision: None,
+                    refactor: Some(false),
+                    sequence: plan.sequence,
+                    markdown: "Edit file",
+                    changes: &[review],
+                }),
+            )?;
+            runner.resume(&target, id).await?;
+        }
+        let before = store.read_metadata()?;
         let accept = |sequence, changes: &[Change]| {
             accept_with_models(
                 &target,
@@ -118,9 +143,18 @@ async fn plan_approval_models_survive_resume_rework_and_retry() -> Result<()> {
             )
         };
         let mut choices = plan_models::preview(&target, &before).unwrap();
-        let mut retained = changes[1].selection.clone();
-        retained.model = Some("saved-manual".into());
-        choices.validate(&retained)?;
+        if revised {
+            let review = choices
+                .expected
+                .iter()
+                .find(|s| s.step == "review")
+                .unwrap();
+            assert_eq!(review.model.as_deref(), Some("gpt-6.3-astra"));
+            assert_eq!(
+                before.runtime_options.as_ref().unwrap().refactor_override,
+                Some(false)
+            );
+        }
         for row in choices
             .original
             .iter_mut()

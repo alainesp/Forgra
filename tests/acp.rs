@@ -310,6 +310,30 @@ fn assert_opencode_selection_rejected(model: &str, effort: Option<&str>, missing
 }
 
 #[test]
+fn manual_plan_waits_before_replan() {
+    let ws = Workspace::opencode();
+    let path = ws.root.join(".forgra/config.json");
+    let mut config = read_json_file(&path);
+    config["roles"]["replan"] = json!(ws.profile_name);
+    config["replan"] = json!({"minimum_difficulty":"low"});
+    fs::write(path, config.to_string()).unwrap();
+    let first = ws.run_json(&[
+        "task",
+        "run",
+        "plan_implement_review",
+        "--target",
+        ".",
+        "--user-prompt",
+        "Plan an edit",
+        "--json",
+    ]);
+    assert_eq!(first["pending_step_id"], "plan", "{first}");
+    let id = first["task_id"].as_str().unwrap();
+    let next = ws.run_json(&["task", "answer", id, "plan", "--accept", "--json"]);
+    assert_eq!(next["pending_step_id"], "replan", "{next}");
+}
+
+#[test]
 fn opencode_plan_interview_pauses_for_form_and_resumes() {
     let ws = Workspace::opencode();
     let first = ws.run_json(&[

@@ -3,10 +3,13 @@ use crate::{
         DOCTOR_PROBE_TIMEOUT, ProcessOptions, ProcessTermination, run_async_command,
     },
     commands::muse_command,
+    json_object::JsonObject,
 };
-use serde::Deserialize;
+use serde::{Deserialize, Deserializer};
 use std::path::Path;
 use tokio::time::Instant;
+
+const NO_USAGE_REASON: &str = "server_sent_no_usage";
 
 async fn output(exe: &Path, root: &Path, args: &[&str]) -> Option<Vec<u8>> {
     let mut cmd = muse_command(exe);
@@ -44,21 +47,52 @@ pub(super) async fn version(exe: &Path, root: &Path) -> Option<String> {
 #[serde(rename_all = "camelCase")]
 struct Usage {
     schema_version: u32,
-    allowance: Allowance,
+    // Without a default, deserialize_with requires the key even though null is valid.
+    #[serde(deserialize_with = "nullable_object")]
+    allowance: Option<Allowance>,
+    #[serde(default)]
+    reason: serde_json::Value,
 }
-#[derive(Deserialize, Debug, Clone)]
+
+fn nullable_object<'de, T, D>(deserializer: D) -> Result<Option<T>, D::Error>
+where
+    T: Deserialize<'de>,
+    D: Deserializer<'de>,
+{
+    Ok(Option::<JsonObject<T>>::deserialize(deserializer)?.map(|JsonObject(value)| value))
+}
+
+#[derive(Deserialize, Debug, Clone, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct Allowance {
     tier: Option<String>,
     as_of_ms: i64,
+    #[serde(default, deserialize_with = "nullable_object")]
     window: Option<Window>,
+    #[serde(default, deserialize_with = "nullable_object")]
     weekly: Option<Window>,
 }
-#[derive(Deserialize, Debug, Clone)]
+#[derive(Deserialize, Debug, Clone, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct Window {
     used_percent: f64,
     resets_at_ms: i64,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) enum UsageOutcome {
+    Reading(Allowance),
+    NoUsage,
+    Unavailable,
+}
+
+impl UsageOutcome {
+    fn into_reading(self) -> Option<Allowance> {
+        match self {
+            Self::Reading(allowance) => Some(allowance),
+            Self::NoUsage | Self::Unavailable => None,
+        }
+    }
 }
 
 impl Allowance {
@@ -117,11 +151,21 @@ impl Window {
         self.resets_at_ms
     }
 }
-fn parse(bytes: &[u8], now: i64) -> Option<Allowance> {
-    let response: Usage = serde_json::from_slice(bytes).ok()?;
-    let a = response.allowance;
-    if response.schema_version != 1
-        || !(now.saturating_sub(300_000)..=now.saturating_add(30_000)).contains(&a.as_of_ms)
+fn parse(bytes: &[u8], now: i64) -> UsageOutcome {
+    let Ok(JsonObject(response)) = serde_json::from_slice::<JsonObject<Usage>>(bytes) else {
+        return UsageOutcome::Unavailable;
+    };
+    if response.schema_version != 1 {
+        return UsageOutcome::Unavailable;
+    }
+    let Some(a) = response.allowance else {
+        return if response.reason.as_str() == Some(NO_USAGE_REASON) {
+            UsageOutcome::NoUsage
+        } else {
+            UsageOutcome::Unavailable
+        };
+    };
+    if !(now.saturating_sub(300_000)..=now.saturating_add(30_000)).contains(&a.as_of_ms)
         || [&a.window, &a.weekly]
             .into_iter()
             .flatten()
@@ -131,34 +175,55 @@ fn parse(bytes: &[u8], now: i64) -> Option<Allowance> {
             .is_some_and(|s| s.len() > 80 || s.chars().any(char::is_control))
         || a.label(now).is_empty()
     {
-        return None;
+        return UsageOutcome::Unavailable;
     }
-    Some(a)
+    UsageOutcome::Reading(a)
 }
 pub(crate) fn now() -> i64 {
     (time::OffsetDateTime::now_utc().unix_timestamp_nanos() / 1_000_000) as i64
 }
-pub(super) async fn reading(exe: &Path, root: &Path) -> Option<Allowance> {
-    let bytes = output(exe, root, &["usage", "--json"]).await?;
+async fn read(exe: &Path, root: &Path) -> UsageOutcome {
+    let Some(bytes) = output(exe, root, &["usage", "--json"]).await else {
+        return UsageOutcome::Unavailable;
+    };
     parse(&bytes, now())
+}
+pub(super) async fn reading(exe: &Path, root: &Path) -> Option<Allowance> {
+    read(exe, root).await.into_reading()
 }
 
 #[cfg(not(test))]
-pub(crate) async fn refresh() -> Option<Allowance> {
-    let dir = tempfile::tempdir().ok()?;
-    reading(&crate::commands::resolve_muse().ok()?, dir.path()).await
+pub(crate) async fn refresh() -> UsageOutcome {
+    let Ok(dir) = tempfile::tempdir() else {
+        return UsageOutcome::Unavailable;
+    };
+    let Ok(exe) = crate::commands::resolve_muse() else {
+        return UsageOutcome::Unavailable;
+    };
+    read(&exe, dir.path()).await
 }
 #[cfg(test)]
-pub(crate) async fn refresh() -> Option<Allowance> {
-    None
+pub(crate) async fn refresh() -> UsageOutcome {
+    UsageOutcome::Unavailable
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    fn parse_json(value: serde_json::Value, now: i64) -> Option<Allowance> {
+    fn parse_json(value: serde_json::Value, now: i64) -> UsageOutcome {
         parse(serde_json::to_vec(&value).unwrap().as_slice(), now)
+    }
+
+    fn parse_reading(bytes: &[u8], now: i64) -> Allowance {
+        match parse(bytes, now) {
+            UsageOutcome::Reading(allowance) => allowance,
+            other => panic!("expected a reading, got {other:?}"),
+        }
+    }
+
+    fn reading_json(value: serde_json::Value, now: i64) -> Allowance {
+        parse_reading(&serde_json::to_vec(&value).unwrap(), now)
     }
 
     fn valid_allowance() -> serde_json::Value {
@@ -173,30 +238,40 @@ mod tests {
         })
     }
 
+    fn no_usage_response() -> serde_json::Value {
+        serde_json::json!({
+            "schemaVersion": 1,
+            "allowance": null,
+            "reason": "server_sent_no_usage"
+        })
+    }
+
     #[test]
     fn muse_allowance_requires_current_valid_windows() {
         let data = br#"{"schemaVersion":1,"allowance":{"asOfMs":1000000,"window":{"usedPercent":0,"resetsAtMs":1000001},"weekly":{"usedPercent":42,"resetsAtMs":2000000}}}"#;
         assert!(
-            parse(data, 1000000)
-                .unwrap()
+            parse_reading(data, 1000000)
                 .label(1000000)
                 .contains("5h 0%")
         );
-        assert!(!parse(data, 1000001).unwrap().label(1000001).contains("5h"));
-        assert!(parse(data, 1400000).is_none());
-        assert!(parse(br#"{"schemaVersion":1,"allowance":null}"#, 1000000).is_none());
-        assert!(
+        assert!(!parse_reading(data, 1000001).label(1000001).contains("5h"));
+        assert_eq!(parse(data, 1400000), UsageOutcome::Unavailable);
+        assert_eq!(
+            parse(br#"{"schemaVersion":1,"allowance":null}"#, 1000000),
+            UsageOutcome::Unavailable
+        );
+        assert_eq!(
             parse(
                 br#"{"schemaVersion":1,"allowance":{"asOfMs":1000000,"weekly":{"usedPercent":101,"resetsAtMs":2000000}}}"#,
                 1000000
-            )
-            .is_none()
+            ),
+            UsageOutcome::Unavailable
         );
     }
 
     #[test]
     fn muse_allowance_exposes_structured_windows_and_keeps_doctor_label() {
-        let allowance = parse_json(valid_allowance(), 1_000_000).unwrap();
+        let allowance = reading_json(valid_allowance(), 1_000_000);
         assert_eq!(allowance.tier(), Some("Pro"));
         assert_eq!(allowance.as_of_ms(), 1_000_000);
         let five_hour = allowance.five_hour().unwrap();
@@ -214,7 +289,7 @@ mod tests {
 
     #[test]
     fn muse_allowance_supports_optional_tier_and_windows() {
-        let allowance = parse_json(
+        let allowance = reading_json(
             serde_json::json!({
                 "schemaVersion": 1,
                 "allowance": {
@@ -223,8 +298,7 @@ mod tests {
                 }
             }),
             1_000_000,
-        )
-        .unwrap();
+        );
         assert_eq!(allowance.tier(), None);
         assert!(allowance.five_hour().is_none());
         assert_eq!(allowance.weekly().unwrap().used_percent(), 5.0);
@@ -283,13 +357,150 @@ mod tests {
                 value
             }),
         ] {
-            assert!(parse_json(value, now).is_none(), "{label}");
+            assert_eq!(parse_json(value, now), UsageOutcome::Unavailable, "{label}");
         }
         let mut boundary = valid_allowance();
         boundary["allowance"]["asOfMs"] = serde_json::json!(now - 300_000);
-        assert!(parse_json(boundary, now).is_some());
+        assert!(matches!(
+            parse_json(boundary, now),
+            UsageOutcome::Reading(_)
+        ));
         let mut ahead = valid_allowance();
         ahead["allowance"]["asOfMs"] = serde_json::json!(now + 30_000);
-        assert!(parse_json(ahead, now).is_some());
+        assert!(matches!(parse_json(ahead, now), UsageOutcome::Reading(_)));
+    }
+
+    #[test]
+    fn muse_missing_usage_requires_exact_schema_v1_reason() {
+        let now = 1_000_000;
+        assert_eq!(parse_json(no_usage_response(), now), UsageOutcome::NoUsage);
+
+        let mut hinted = no_usage_response();
+        hinted["hints"] = serde_json::json!({
+            "reason": "api_key",
+            "message": "sensitive provider hint text",
+            "nested": {"allowance": {"tier": "secret"}}
+        });
+        hinted["provider"] = serde_json::json!("sensitive-metadata");
+        assert_eq!(parse_json(hinted, now), UsageOutcome::NoUsage);
+
+        let mut missing_allowance = no_usage_response();
+        missing_allowance
+            .as_object_mut()
+            .unwrap()
+            .remove("allowance");
+        let mut missing_reason = no_usage_response();
+        missing_reason.as_object_mut().unwrap().remove("reason");
+        for reason in [
+            serde_json::Value::Null,
+            serde_json::json!(42),
+            serde_json::json!({"value": "server_sent_no_usage"}),
+            serde_json::json!(["server_sent_no_usage"]),
+            serde_json::json!("unknown"),
+            serde_json::json!("SERVER_SENT_NO_USAGE"),
+            serde_json::json!("Server_Sent_No_Usage"),
+            serde_json::json!(" server_sent_no_usage"),
+            serde_json::json!("server_sent_no_usage "),
+            serde_json::json!("api_key"),
+            serde_json::json!("no_allowance"),
+        ] {
+            let mut value = no_usage_response();
+            value["reason"] = reason.clone();
+            assert_eq!(
+                parse_json(value, now),
+                UsageOutcome::Unavailable,
+                "{reason}"
+            );
+        }
+
+        let mut invalid_allowance = valid_allowance();
+        invalid_allowance["allowance"]["window"]["usedPercent"] = serde_json::json!(101);
+        invalid_allowance["reason"] = serde_json::json!("server_sent_no_usage");
+        let mut expired_allowance = valid_allowance();
+        expired_allowance["allowance"]["window"]["resetsAtMs"] = serde_json::json!(now);
+        expired_allowance["allowance"]["weekly"]["resetsAtMs"] = serde_json::json!(now - 1);
+        expired_allowance["reason"] = serde_json::json!("server_sent_no_usage");
+        let mut stale_sample = valid_allowance();
+        stale_sample["allowance"]["asOfMs"] = serde_json::json!(now - 300_001);
+        stale_sample["reason"] = serde_json::json!("server_sent_no_usage");
+        let mut unsupported_schema = no_usage_response();
+        unsupported_schema["schemaVersion"] = serde_json::json!(2);
+        let mut missing_schema = no_usage_response();
+        missing_schema
+            .as_object_mut()
+            .unwrap()
+            .remove("schemaVersion");
+        let mut string_schema = no_usage_response();
+        string_schema["schemaVersion"] = serde_json::json!("1");
+
+        for (label, value) in [
+            ("missing allowance", missing_allowance),
+            ("missing reason", missing_reason),
+            ("invalid allowance with reason", invalid_allowance),
+            ("expired allowance with reason", expired_allowance),
+            ("stale sample with reason", stale_sample),
+            ("unsupported schema", unsupported_schema),
+            ("missing schema", missing_schema),
+            ("string schema", string_schema),
+        ] {
+            assert_eq!(parse_json(value, now), UsageOutcome::Unavailable, "{label}");
+        }
+
+        let malformed: &[(&str, &[u8])] = &[
+            ("positional root", br#"[1,null,"server_sent_no_usage"]"#),
+            (
+                "positional allowance",
+                br#"{"schemaVersion":1,"allowance":[null,1000000,{"usedPercent":25,"resetsAtMs":2000000},null],"reason":"server_sent_no_usage"}"#,
+            ),
+            (
+                "positional window",
+                br#"{"schemaVersion":1,"allowance":{"asOfMs":1000000,"window":[25,2000000]}}"#,
+            ),
+            ("malformed JSON", br#"{"schemaVersion":1"#),
+            ("array root", b"[]"),
+            ("null root", b"null"),
+            ("string root", br#""response""#),
+            ("number root", b"1"),
+        ];
+        for (label, bytes) in malformed {
+            assert_eq!(parse(bytes, now), UsageOutcome::Unavailable, "{label}");
+        }
+    }
+
+    #[test]
+    fn muse_valid_allowance_ignores_reason_field() {
+        let now = 1_000_000;
+        for reason in [
+            serde_json::json!("server_sent_no_usage"),
+            serde_json::json!("api_key"),
+            serde_json::json!(42),
+            serde_json::Value::Null,
+        ] {
+            let mut value = valid_allowance();
+            value["reason"] = reason;
+            let allowance = reading_json(value, now);
+            assert_eq!(allowance.tier(), Some("Pro"));
+            assert_eq!(allowance.five_hour().unwrap().used_percent(), 25.0);
+            assert_eq!(allowance.weekly().unwrap().used_percent(), 42.0);
+        }
+    }
+
+    #[test]
+    fn muse_only_a_valid_reading_provides_doctor_evidence() {
+        let now = 1_000_000;
+        let reading = parse_json(valid_allowance(), now);
+        assert!(matches!(&reading, UsageOutcome::Reading(_)));
+        assert!(reading.into_reading().is_some());
+
+        let no_usage = parse_json(no_usage_response(), now);
+        assert_eq!(no_usage, UsageOutcome::NoUsage);
+        assert!(no_usage.into_reading().is_none());
+
+        let unavailable = parse_json(
+            serde_json::json!({"schemaVersion": 1, "allowance": null}),
+            now,
+        );
+        assert_eq!(unavailable, UsageOutcome::Unavailable);
+        assert!(unavailable.into_reading().is_none());
     }
 }

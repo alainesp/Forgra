@@ -4,7 +4,7 @@ mod opencode;
 mod relevance;
 use crate::codex_app_server::{CodexAppServerMethodRejected, CodexAppServerMethodTimeout};
 use crate::codex_process_pool::CodexProcessPool;
-use crate::muse::usage::{Allowance, Window};
+use crate::muse::usage::{Allowance, UsageOutcome, Window};
 use crate::rate_limits::{
     CODEX_FIVE_HOUR_WINDOW_MINS, CODEX_LIMITS_TIMEOUT, CODEX_WEEKLY_WINDOW_MINS, CodexResetCredits,
     CreditExpiry, ProviderRateLimitDetails, SelectedResetCredit, parse_codex_rate_limit_payload,
@@ -157,8 +157,12 @@ impl MuseUsageWindow<'_> {
         if ms <= 0 { 0 } else { 1 + (ms - 1) / 1000 }
     }
 
+    fn active_at(&self, sample_ms: i64, now_ms: i64) -> bool {
+        self.window.resets_at_ms() > now_ms.max(sample_ms)
+    }
+
     fn value(&self, sample_ms: i64, now_ms: i64) -> WindowValue {
-        if self.window.resets_at_ms() <= now_ms.max(sample_ms) {
+        if !self.active_at(sample_ms, now_ms) {
             return WindowValue::expired();
         }
         let used = self.window.used_percent();
@@ -1096,11 +1100,23 @@ fn harness_limit_label(harness: HarnessKind) -> &'static str {
     harness.real_kind().display_name()
 }
 
+const MUSE_NO_USAGE_EXPLANATION: &str =
+    "Muse hasn’t reported usage. This can happen before first use in a new window.";
+const MUSE_NO_USAGE_FOOTER: &str = "Muse 5h — wk —";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(super) enum MuseLimitsOutcome {
+    #[default]
+    Unavailable,
+    Reading,
+    NoUsage,
+}
+
 #[derive(Default)]
 pub(super) struct MuseLimits {
     generation: u64,
     pending: bool,
-    stale: bool,
+    outcome: MuseLimitsOutcome,
     snapshot: Option<crate::muse::usage::Allowance>,
     pub(super) next: Option<Instant>,
 }
@@ -1118,15 +1134,11 @@ impl MuseLimits {
         if self.pending {
             return;
         }
-        let needs_refresh = match &self.snapshot {
-            None => true,
-            Some(snapshot) => {
-                self.stale
-                    || snapshot.stale(now_ms)
-                    || muse_usage_windows(snapshot)
-                        .any(|window| window.seconds_left(now_ms.max(snapshot.as_of_ms())) == 0)
-            }
-        };
+        let needs_refresh = self.is_stale(now_ms)
+            || self.snapshot.as_ref().is_none_or(|snapshot| {
+                muse_usage_windows(snapshot)
+                    .any(|window| !window.active_at(snapshot.as_of_ms(), now_ms))
+            });
         if needs_refresh {
             self.next = None;
         }
@@ -1148,27 +1160,38 @@ impl MuseLimits {
         });
         true
     }
-    pub(super) fn finish(
-        &mut self,
-        generation: u64,
-        result: Option<crate::muse::usage::Allowance>,
-    ) {
+    pub(super) fn finish(&mut self, generation: u64, result: UsageOutcome) {
         if self.generation != generation || !self.pending {
             return;
         }
         self.pending = false;
         self.next = Some(Instant::now() + MUSE_LIMITS_REFRESH_INTERVAL);
-        self.stale = result.is_none();
-        if let Some(snapshot) = result {
-            self.snapshot = Some(snapshot);
-        }
+        self.outcome = match result {
+            UsageOutcome::Reading(allowance) => {
+                self.snapshot = Some(allowance);
+                MuseLimitsOutcome::Reading
+            }
+            UsageOutcome::NoUsage => MuseLimitsOutcome::NoUsage,
+            UsageOutcome::Unavailable => MuseLimitsOutcome::Unavailable,
+        };
     }
     fn is_stale(&self, now_ms: i64) -> bool {
-        self.stale
+        self.outcome != MuseLimitsOutcome::Reading
             || self
                 .snapshot
                 .as_ref()
                 .is_some_and(|snapshot| snapshot.stale(now_ms))
+    }
+    fn visible_snapshot_at(&self, now_ms: i64) -> Option<&Allowance> {
+        let snapshot = self.snapshot.as_ref()?;
+        if self.outcome == MuseLimitsOutcome::NoUsage {
+            let sample_ms = snapshot.as_of_ms();
+            muse_usage_windows(snapshot)
+                .any(|window| window.active_at(sample_ms, now_ms))
+                .then_some(snapshot)
+        } else {
+            Some(snapshot)
+        }
     }
     fn state_label(&self) -> &'static str {
         if self.pending {
@@ -1179,8 +1202,13 @@ impl MuseLimits {
     }
     pub(super) fn footer_spans_at(&self, now_ms: i64, palette: ThemePalette) -> Vec<Span<'static>> {
         let muted = palette.footer_style(FooterTone::Muted);
-        let Some(snapshot) = &self.snapshot else {
-            return vec![Span::styled(self.state_label(), muted)];
+        let Some(snapshot) = self.visible_snapshot_at(now_ms) else {
+            let label = if self.outcome == MuseLimitsOutcome::NoUsage {
+                MUSE_NO_USAGE_FOOTER
+            } else {
+                self.state_label()
+            };
+            return vec![Span::styled(label, muted)];
         };
         let mut spans = Vec::new();
         for (index, window) in muse_usage_windows(snapshot).enumerate() {
@@ -1201,10 +1229,16 @@ impl MuseLimits {
         use DetailTextStyle::{Muted, Normal, Warning};
         use HarnessLimitsDetailRow::Styled;
 
-        let Some(snapshot) = self.snapshot.as_ref() else {
+        let mut rows = Vec::new();
+        if self.outcome == MuseLimitsOutcome::NoUsage {
+            rows.push(Styled(vec![(MUSE_NO_USAGE_EXPLANATION.to_owned(), Muted)]));
+        }
+        let Some(snapshot) = self.visible_snapshot_at(now_ms) else {
+            if self.outcome == MuseLimitsOutcome::NoUsage {
+                return rows;
+            }
             return vec![Styled(vec![(self.state_label().to_owned(), Muted)])];
         };
-        let mut rows = Vec::new();
         if let Some(tier) = snapshot.tier().filter(|tier| !tier.trim().is_empty()) {
             rows.push(Styled(vec![(format!("Tier: {tier}"), Normal)]));
         }
@@ -1253,11 +1287,11 @@ impl MuseLimits {
         &mut self,
         snapshot: Option<Allowance>,
         pending: bool,
-        failed: bool,
+        outcome: MuseLimitsOutcome,
     ) {
         self.snapshot = snapshot;
         self.pending = pending;
-        self.stale = failed;
+        self.outcome = outcome;
     }
 }
 
@@ -1293,8 +1327,17 @@ mod refresh_tests {
     fn muse_limits_with(reading: Allowance) -> MuseLimits {
         MuseLimits {
             snapshot: Some(reading),
+            outcome: MuseLimitsOutcome::Reading,
             ..Default::default()
         }
+    }
+
+    fn accept_muse_result(limits: &mut MuseLimits, result: UsageOutcome) {
+        limits.pending = true;
+        limits.next = None;
+        limits.generation = limits.generation.wrapping_add(1);
+        let generation = limits.generation;
+        limits.finish(generation, result);
     }
 
     fn muse_footer_spans(limits: &MuseLimits, now_ms: i64) -> Vec<Span<'static>> {
@@ -1332,7 +1375,7 @@ mod refresh_tests {
             pending: true,
             ..Default::default()
         };
-        limits.finish(0, Some(reading()));
+        limits.finish(0, UsageOutcome::Reading(reading()));
         assert_eq!(muse_footer_text(&limits, sample_now), "Muse 5h 75%");
         let rows = muse_detail_lines(&limits, sample_now + 120_000);
         assert!(rows.iter().any(|row| row == "Tier: Pro"), "{rows:?}");
@@ -1346,7 +1389,7 @@ mod refresh_tests {
         );
         limits.pending = true;
         limits.generation = 1;
-        limits.finish(1, None);
+        limits.finish(1, UsageOutcome::Unavailable);
         assert_eq!(
             muse_footer_text(&limits, sample_now + 120_000),
             "Muse 5h 75% (stale)"
@@ -1356,12 +1399,12 @@ mod refresh_tests {
         assert!(rows.iter().any(|row| row == "Stale limits"), "{rows:?}");
         assert!(rows.iter().any(|row| row.contains("75% left")));
         let deadline = limits.next.unwrap();
-        limits.finish(1, Some(reading()));
+        limits.finish(1, UsageOutcome::Reading(reading()));
         assert_eq!(limits.next, Some(deadline));
         limits.invalidate();
         assert!(limits.next.is_none());
         limits.pending = true;
-        limits.finish(1, Some(reading()));
+        limits.finish(1, UsageOutcome::Reading(reading()));
         assert_eq!(muse_footer_text(&limits, sample_now), "Muse loading");
         assert_eq!(muse_detail_lines(&limits, sample_now), ["Muse loading"]);
     }
@@ -1657,6 +1700,7 @@ mod refresh_tests {
         let fresh = Allowance::fixture(None, now_ms, Some((25.0, reset)), None);
         let mut fresh_limits = MuseLimits {
             snapshot: Some(fresh.clone()),
+            outcome: MuseLimitsOutcome::Reading,
             next: Some(future),
             ..Default::default()
         };
@@ -1665,7 +1709,7 @@ mod refresh_tests {
 
         let mut failed = MuseLimits {
             snapshot: Some(fresh.clone()),
-            stale: true,
+            outcome: MuseLimitsOutcome::Unavailable,
             next: Some(future),
             ..Default::default()
         };
@@ -1675,6 +1719,7 @@ mod refresh_tests {
         let stale = Allowance::fixture(None, now_ms - 300_001, Some((25.0, reset)), None);
         let mut stale_limits = MuseLimits {
             snapshot: Some(stale),
+            outcome: MuseLimitsOutcome::Reading,
             next: Some(future),
             ..Default::default()
         };
@@ -1685,15 +1730,26 @@ mod refresh_tests {
             Allowance::fixture(None, now_ms, Some((25.0, now_ms)), Some((42.0, reset)));
         let mut expired_limits = MuseLimits {
             snapshot: Some(partially_expired),
+            outcome: MuseLimitsOutcome::Reading,
             next: Some(future),
             ..Default::default()
         };
         expired_limits.on_open(now_ms);
         assert!(expired_limits.next.is_none());
 
+        let mut no_usage = MuseLimits {
+            snapshot: Some(fresh.clone()),
+            outcome: MuseLimitsOutcome::NoUsage,
+            next: Some(future),
+            ..Default::default()
+        };
+        no_usage.on_open(now_ms);
+        assert!(no_usage.next.is_none());
+
         let mut pending = MuseLimits {
             pending: true,
             snapshot: Some(Allowance::fixture(None, now_ms, Some((25.0, now_ms)), None)),
+            outcome: MuseLimitsOutcome::Reading,
             next: Some(future),
             ..Default::default()
         };
@@ -1724,7 +1780,7 @@ mod refresh_tests {
         };
         limits.finish(
             generation,
-            Some(Allowance::fixture(
+            UsageOutcome::Reading(Allowance::fixture(
                 None,
                 1_700_000_000_000,
                 Some((25.0, 1_700_003_600_000)),
@@ -1738,7 +1794,7 @@ mod refresh_tests {
             remaining > Duration::from_secs(119) && remaining <= Duration::from_secs(120),
             "{remaining:?}"
         );
-        limits.finish(generation, None);
+        limits.finish(generation, UsageOutcome::Unavailable);
         assert_eq!(limits.next, Some(deadline));
         assert!(!limits.service(&tx, deadline - Duration::from_millis(1)));
         assert!(limits.service(&tx, deadline));
@@ -1748,7 +1804,7 @@ mod refresh_tests {
             panic!("expected scheduled Muse limits refresh");
         };
         assert_ne!(next_generation, generation);
-        limits.finish(next_generation, None);
+        limits.finish(next_generation, UsageOutcome::Unavailable);
         let next_deadline = limits.next.unwrap();
         let remaining = next_deadline.duration_since(Instant::now());
         assert!(
@@ -1765,7 +1821,7 @@ mod refresh_tests {
             pending: true,
             ..Default::default()
         };
-        limits.finish(0, None);
+        limits.finish(0, UsageOutcome::Unavailable);
         assert_eq!(muse_footer_text(&limits, now_ms), "Muse unavailable");
         assert_eq!(muse_detail_lines(&limits, now_ms), ["Muse unavailable"]);
 
@@ -1777,12 +1833,12 @@ mod refresh_tests {
         );
         limits.pending = true;
         limits.generation = 1;
-        limits.finish(1, Some(first));
+        limits.finish(1, UsageOutcome::Reading(first));
         assert_eq!(muse_footer_text(&limits, now_ms), "Muse 5h 75%");
 
         limits.pending = true;
         limits.generation = 2;
-        limits.finish(2, None);
+        limits.finish(2, UsageOutcome::Unavailable);
         assert_eq!(muse_footer_text(&limits, now_ms), "Muse 5h 75% (stale)");
         let rows = muse_detail_lines(&limits, now_ms);
         assert!(
@@ -1799,7 +1855,7 @@ mod refresh_tests {
         );
         limits.pending = true;
         limits.generation = 3;
-        limits.finish(3, Some(second));
+        limits.finish(3, UsageOutcome::Reading(second));
         assert_eq!(muse_footer_text(&limits, now_ms), "Muse 5h 50% wk 90%");
         let rows = muse_detail_lines(&limits, now_ms);
         assert!(rows.iter().any(|row| row == "Tier: Team"), "{rows:?}");
@@ -1840,14 +1896,478 @@ mod refresh_tests {
         };
         assert_ne!(new_generation, old_generation);
         let old = Allowance::fixture(None, as_of_ms, Some((25.0, as_of_ms + 3_600_000)), None);
-        limits.finish(old_generation, Some(old.clone()));
+        limits.finish(old_generation, UsageOutcome::Reading(old));
         assert!(limits.snapshot.is_none());
         assert!(limits.pending);
         let replacement =
             Allowance::fixture(None, as_of_ms, Some((50.0, as_of_ms + 3_600_000)), None);
-        limits.finish(new_generation, Some(replacement));
+        limits.finish(new_generation, UsageOutcome::Reading(replacement));
         assert!(!limits.pending);
         assert_eq!(muse_footer_text(&limits, as_of_ms), "Muse 5h 50%");
+    }
+
+    #[test]
+    fn muse_limits_missing_usage_shows_placeholder_explanation_and_keeps_it_pending() {
+        let now_ms = 1_700_000_000_000;
+        let palette = ThemePalette::default();
+        let mut limits = MuseLimits {
+            pending: true,
+            ..Default::default()
+        };
+        assert_eq!(muse_footer_text(&limits, now_ms), "Muse loading");
+        assert_eq!(muse_detail_lines(&limits, now_ms), ["Muse loading"]);
+
+        limits.finish(0, UsageOutcome::NoUsage);
+        let spans = muse_footer_spans(&limits, now_ms);
+        assert_eq!(spans.len(), 1);
+        assert_eq!(spans[0].content, "Muse 5h — wk —");
+        assert_eq!(spans[0].style, palette.footer_style(FooterTone::Muted));
+        assert_eq!(
+            muse_detail_lines(&limits, now_ms),
+            [MUSE_NO_USAGE_EXPLANATION]
+        );
+        let detail = limits.detail_rows_at(now_ms);
+        assert_eq!(detail.len(), 1);
+        let HarnessLimitsDetailRow::Styled(segments) = &detail[0] else {
+            panic!("expected a styled explanation row");
+        };
+        assert_eq!(
+            segments,
+            &vec![(MUSE_NO_USAGE_EXPLANATION.to_owned(), DetailTextStyle::Muted)]
+        );
+
+        limits.pending = true;
+        limits.next = None;
+        limits.generation = 1;
+        assert_eq!(muse_footer_text(&limits, now_ms), "Muse 5h — wk —");
+        assert_eq!(
+            muse_detail_lines(&limits, now_ms),
+            [MUSE_NO_USAGE_EXPLANATION]
+        );
+    }
+
+    #[test]
+    fn muse_limits_missing_usage_retains_stale_reading_with_original_age_and_tier() {
+        let as_of_ms = 1_700_000_000_000;
+        let now_ms = as_of_ms + 120_000;
+        let reading = Allowance::fixture(
+            Some("Pro"),
+            as_of_ms,
+            Some((25.0, now_ms + 5_700_000)),
+            Some((42.0, now_ms + 273_600_000)),
+        );
+        let mut limits = MuseLimits {
+            pending: true,
+            ..Default::default()
+        };
+        limits.finish(0, UsageOutcome::Reading(reading));
+        limits.pending = true;
+        limits.generation = 1;
+        limits.finish(1, UsageOutcome::NoUsage);
+
+        assert_eq!(
+            muse_footer_text(&limits, now_ms),
+            "Muse 5h 75% wk 58% (stale)"
+        );
+        assert_eq!(
+            muse_detail_lines(&limits, now_ms),
+            [
+                MUSE_NO_USAGE_EXPLANATION,
+                "Tier: Pro",
+                "Refreshed: 2m ago",
+                "Stale limits",
+                "",
+                "  5h      75% left  resets in 1h 35m",
+                "  weekly  58% left  resets in 3d 4h",
+            ]
+        );
+        let detail = limits.detail_rows_at(now_ms);
+        let HarnessLimitsDetailRow::Styled(segments) = &detail[0] else {
+            panic!("expected a styled explanation row");
+        };
+        assert_eq!(
+            segments,
+            &vec![(MUSE_NO_USAGE_EXPLANATION.to_owned(), DetailTextStyle::Muted)]
+        );
+    }
+
+    #[test]
+    fn muse_limits_missing_usage_expires_cached_windows_independently() {
+        let palette = ThemePalette::default();
+        let as_of_ms = 1_700_000_000_000;
+        let five_hour_reset = as_of_ms + 5_000;
+        let weekly_reset = as_of_ms + 600_000;
+        let mut limits = MuseLimits {
+            pending: true,
+            ..Default::default()
+        };
+        limits.finish(
+            0,
+            UsageOutcome::Reading(Allowance::fixture(
+                Some("Pro"),
+                as_of_ms,
+                Some((25.0, five_hour_reset)),
+                Some((42.0, weekly_reset)),
+            )),
+        );
+        limits.pending = true;
+        limits.generation = 1;
+        limits.finish(1, UsageOutcome::NoUsage);
+
+        assert_eq!(
+            muse_footer_text(&limits, five_hour_reset - 1),
+            "Muse 5h 75% wk 58% (stale)"
+        );
+        let at_five_hour = muse_footer_spans(&limits, five_hour_reset);
+        assert_eq!(
+            at_five_hour
+                .iter()
+                .map(|span| span.content.as_ref())
+                .collect::<String>(),
+            "Muse 5h reset wk 58% (stale)"
+        );
+        assert_eq!(at_five_hour[1].content, "reset");
+        assert_eq!(
+            at_five_hour[1].style,
+            palette.footer_style(FooterTone::Muted)
+        );
+        let rows = muse_detail_lines(&limits, five_hour_reset);
+        assert_eq!(rows[0], MUSE_NO_USAGE_EXPLANATION);
+        assert!(rows.iter().any(|row| row == "  5h     reset"), "{rows:?}");
+        assert!(
+            rows.iter().any(|row| row.starts_with("  weekly")
+                && row.contains("58% left")
+                && row.contains("resets in")),
+            "{rows:?}"
+        );
+
+        assert_eq!(
+            muse_footer_text(&limits, weekly_reset - 1),
+            "Muse 5h reset wk 58% (stale)"
+        );
+        let at_final = muse_footer_spans(&limits, weekly_reset);
+        assert_eq!(at_final.len(), 1, "{at_final:?}");
+        assert_eq!(at_final[0].content, "Muse 5h — wk —");
+        assert_eq!(at_final[0].style, palette.footer_style(FooterTone::Muted));
+        let rows = muse_detail_lines(&limits, weekly_reset);
+        assert_eq!(rows, [MUSE_NO_USAGE_EXPLANATION]);
+        assert!(limits.snapshot.is_some());
+        assert_eq!(
+            limits.resets_at_ms().collect::<Vec<_>>(),
+            [five_hour_reset, weekly_reset]
+        );
+    }
+
+    #[test]
+    fn muse_limits_missing_usage_uses_future_sample_clock_for_single_window() {
+        let palette = ThemePalette::default();
+        let now_ms = 1_700_000_000_750;
+        let sample_ms = now_ms + 10_000;
+        let reset_ms = sample_ms + 59_000;
+        for five_hour in [true, false] {
+            let reading = if five_hour {
+                Allowance::fixture(None, sample_ms, Some((25.0, reset_ms)), None)
+            } else {
+                Allowance::fixture(None, sample_ms, None, Some((42.0, reset_ms)))
+            };
+            let mut limits = MuseLimits {
+                pending: true,
+                ..Default::default()
+            };
+            limits.finish(0, UsageOutcome::Reading(reading));
+            limits.pending = true;
+            limits.generation = 1;
+            limits.finish(1, UsageOutcome::NoUsage);
+            let expected = if five_hour {
+                "Muse 5h 75% (stale)"
+            } else {
+                "Muse wk 58% (stale)"
+            };
+            assert_eq!(muse_footer_text(&limits, now_ms), expected);
+            assert_eq!(muse_footer_text(&limits, reset_ms - 1), expected);
+            for time in [now_ms, sample_ms, reset_ms - 1] {
+                let rows = muse_detail_lines(&limits, time);
+                assert_eq!(rows[0], MUSE_NO_USAGE_EXPLANATION, "{five_hour} at {time}");
+                let row = rows.iter().find(|row| row.contains("left")).unwrap();
+                assert!(
+                    row.contains("resets in <1m"),
+                    "{five_hour} at {time}: {row:?}"
+                );
+            }
+            let at_reset = muse_footer_spans(&limits, reset_ms);
+            assert_eq!(at_reset.len(), 1, "{five_hour}");
+            assert_eq!(at_reset[0].content, "Muse 5h — wk —");
+            assert_eq!(at_reset[0].style, palette.footer_style(FooterTone::Muted));
+            assert_eq!(
+                muse_detail_lines(&limits, reset_ms),
+                [MUSE_NO_USAGE_EXPLANATION]
+            );
+        }
+    }
+
+    #[test]
+    fn muse_limits_fully_expired_failed_reading_keeps_reset_markers_and_stale() {
+        let as_of_ms = 1_700_000_000_000;
+        let now_ms = as_of_ms + 2_000;
+        let mut limits = muse_limits_with(Allowance::fixture(
+            None,
+            as_of_ms,
+            Some((100.0, as_of_ms + 1_000)),
+            Some((98.0, as_of_ms + 2_000)),
+        ));
+        limits.pending = true;
+        limits.generation = 1;
+        limits.finish(1, UsageOutcome::Unavailable);
+        assert_eq!(
+            muse_footer_text(&limits, now_ms),
+            "Muse 5h reset wk reset (stale)"
+        );
+        let rows = muse_detail_lines(&limits, now_ms);
+        assert!(rows.iter().any(|row| row == "  5h     reset"), "{rows:?}");
+        assert!(rows.iter().any(|row| row == "  weekly reset"), "{rows:?}");
+        assert!(rows.iter().any(|row| row == "Stale limits"), "{rows:?}");
+        assert!(rows.iter().all(|row| !row.contains("0%")), "{rows:?}");
+    }
+
+    #[test]
+    fn muse_limits_missing_usage_failures_and_readings_replace_presentation() {
+        let as_of_ms = 1_700_000_000_000;
+        let now_ms = as_of_ms + 120_000;
+        let complete = Allowance::fixture(
+            Some("Pro"),
+            as_of_ms,
+            Some((25.0, now_ms + 5_700_000)),
+            Some((42.0, now_ms + 273_600_000)),
+        );
+        let partial = Allowance::fixture(
+            Some("Team"),
+            as_of_ms,
+            None,
+            Some((10.0, now_ms + 604_800_000)),
+        );
+
+        let mut limits = MuseLimits::default();
+        accept_muse_result(&mut limits, UsageOutcome::Reading(complete.clone()));
+        assert_eq!(muse_footer_text(&limits, now_ms), "Muse 5h 75% wk 58%");
+        accept_muse_result(&mut limits, UsageOutcome::NoUsage);
+        assert_eq!(
+            muse_footer_text(&limits, now_ms),
+            "Muse 5h 75% wk 58% (stale)"
+        );
+        assert_eq!(
+            muse_detail_lines(&limits, now_ms)[0],
+            MUSE_NO_USAGE_EXPLANATION
+        );
+
+        accept_muse_result(&mut limits, UsageOutcome::Unavailable);
+        assert_eq!(
+            muse_footer_text(&limits, now_ms),
+            "Muse 5h 75% wk 58% (stale)"
+        );
+        let rows = muse_detail_lines(&limits, now_ms);
+        assert!(
+            rows.iter().all(|row| row != MUSE_NO_USAGE_EXPLANATION),
+            "{rows:?}"
+        );
+        assert!(rows.iter().any(|row| row == "Stale limits"), "{rows:?}");
+        assert!(rows.iter().any(|row| row == "Tier: Pro"), "{rows:?}");
+
+        accept_muse_result(&mut limits, UsageOutcome::NoUsage);
+        let rows = muse_detail_lines(&limits, now_ms);
+        assert_eq!(rows[0], MUSE_NO_USAGE_EXPLANATION);
+        assert!(rows.iter().any(|row| row == "Tier: Pro"), "{rows:?}");
+
+        let mut missing = MuseLimits::default();
+        accept_muse_result(&mut missing, UsageOutcome::Unavailable);
+        assert_eq!(muse_footer_text(&missing, now_ms), "Muse unavailable");
+        assert_eq!(muse_detail_lines(&missing, now_ms), ["Muse unavailable"]);
+        accept_muse_result(&mut missing, UsageOutcome::NoUsage);
+        assert_eq!(muse_footer_text(&missing, now_ms), "Muse 5h — wk —");
+        assert_eq!(
+            muse_detail_lines(&missing, now_ms),
+            [MUSE_NO_USAGE_EXPLANATION]
+        );
+
+        accept_muse_result(&mut missing, UsageOutcome::Reading(complete));
+        assert_eq!(muse_footer_text(&missing, now_ms), "Muse 5h 75% wk 58%");
+        let rows = muse_detail_lines(&missing, now_ms);
+        assert!(
+            rows.iter().all(|row| row != MUSE_NO_USAGE_EXPLANATION),
+            "{rows:?}"
+        );
+        assert!(rows.iter().any(|row| row == "Tier: Pro"), "{rows:?}");
+        assert!(
+            rows.iter()
+                .any(|row| row.contains("5h") && row.contains("75% left")),
+            "{rows:?}"
+        );
+        assert!(
+            rows.iter()
+                .any(|row| row.contains("weekly") && row.contains("58% left")),
+            "{rows:?}"
+        );
+
+        accept_muse_result(&mut missing, UsageOutcome::Reading(partial));
+        assert_eq!(muse_footer_text(&missing, now_ms), "Muse wk 90%");
+        let rows = muse_detail_lines(&missing, now_ms);
+        assert!(
+            rows.iter().all(|row| row != MUSE_NO_USAGE_EXPLANATION),
+            "{rows:?}"
+        );
+        assert!(rows.iter().any(|row| row == "Tier: Team"), "{rows:?}");
+        assert!(
+            rows.iter()
+                .any(|row| row.contains("weekly") && row.contains("90% left")),
+            "{rows:?}"
+        );
+        assert!(
+            rows.iter()
+                .all(|row| !row.contains("5h") && !row.contains("Tier: Pro")),
+            "{rows:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn muse_limits_outcomes_share_deadlines_and_ignore_duplicates_and_stale_results() {
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let as_of_ms = 1_700_000_000_000;
+        for outcome in [
+            UsageOutcome::Reading(Allowance::fixture(
+                None,
+                as_of_ms,
+                Some((25.0, as_of_ms + 3_600_000)),
+                None,
+            )),
+            UsageOutcome::NoUsage,
+            UsageOutcome::Unavailable,
+        ] {
+            let mut limits = MuseLimits::default();
+            limits.on_open(as_of_ms);
+            let now = Instant::now();
+            assert!(limits.service(&tx, now));
+            let TuiMessage::Refresh(TuiRefreshMessage::MuseLimits(generation, _)) =
+                rx.recv().await.unwrap()
+            else {
+                panic!("expected Muse limits refresh");
+            };
+            assert!(!limits.service(&tx, now));
+            limits.on_open(as_of_ms);
+            assert!(limits.pending);
+            assert!(limits.next.is_none());
+            limits.finish(generation, outcome.clone());
+            assert!(!limits.pending);
+            let deadline = limits.next.unwrap();
+            let remaining = deadline.duration_since(Instant::now());
+            assert!(
+                remaining > Duration::from_secs(119) && remaining <= Duration::from_secs(120),
+                "{outcome:?}: {remaining:?}"
+            );
+            let footer = muse_footer_text(&limits, as_of_ms);
+            let detail = muse_detail_lines(&limits, as_of_ms);
+            let snapshot = limits.snapshot.clone();
+
+            limits.finish(generation, UsageOutcome::NoUsage);
+            assert_eq!(limits.next, Some(deadline));
+            assert_eq!(muse_footer_text(&limits, as_of_ms), footer);
+            assert_eq!(muse_detail_lines(&limits, as_of_ms), detail);
+            assert_eq!(limits.snapshot, snapshot);
+
+            assert!(limits.service(&tx, deadline));
+            let TuiMessage::Refresh(TuiRefreshMessage::MuseLimits(next_generation, result)) =
+                rx.recv().await.unwrap()
+            else {
+                panic!("expected replacement Muse limits refresh");
+            };
+            assert_ne!(next_generation, generation);
+            let pending_footer = muse_footer_text(&limits, as_of_ms);
+            let pending_detail = muse_detail_lines(&limits, as_of_ms);
+            limits.finish(generation, UsageOutcome::NoUsage);
+            assert!(limits.pending);
+            assert!(limits.next.is_none());
+            assert_eq!(muse_footer_text(&limits, as_of_ms), pending_footer);
+            assert_eq!(muse_detail_lines(&limits, as_of_ms), pending_detail);
+
+            limits.finish(next_generation, result);
+            assert!(!limits.pending);
+            assert!(limits.next.is_some());
+            let footer = muse_footer_text(&limits, as_of_ms);
+            let detail = muse_detail_lines(&limits, as_of_ms);
+            limits.finish(generation, UsageOutcome::NoUsage);
+            assert_eq!(muse_footer_text(&limits, as_of_ms), footer);
+            assert_eq!(muse_detail_lines(&limits, as_of_ms), detail);
+        }
+    }
+
+    #[tokio::test]
+    async fn muse_limits_invalidation_rejects_old_placeholders_and_readings_after_replacement() {
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let as_of_ms = 1_700_000_000_000;
+        let now = Instant::now();
+        let old_reading =
+            Allowance::fixture(None, as_of_ms, Some((25.0, as_of_ms + 3_600_000)), None);
+        let replacement =
+            Allowance::fixture(None, as_of_ms, Some((50.0, as_of_ms + 3_600_000)), None);
+
+        let mut limits = MuseLimits::default();
+        limits.on_open(as_of_ms);
+        assert!(limits.service(&tx, now));
+        let TuiMessage::Refresh(TuiRefreshMessage::MuseLimits(old_generation, _)) =
+            rx.recv().await.unwrap()
+        else {
+            panic!("expected initial Muse refresh");
+        };
+        limits.invalidate();
+        limits.on_open(as_of_ms);
+        assert!(limits.service(&tx, now));
+        let TuiMessage::Refresh(TuiRefreshMessage::MuseLimits(new_generation, _)) =
+            rx.recv().await.unwrap()
+        else {
+            panic!("expected replacement Muse refresh");
+        };
+        assert_ne!(new_generation, old_generation);
+        limits.finish(old_generation, UsageOutcome::NoUsage);
+        assert!(limits.pending);
+        assert!(limits.snapshot.is_none());
+        assert_eq!(muse_footer_text(&limits, as_of_ms), "Muse loading");
+        assert_eq!(muse_detail_lines(&limits, as_of_ms), ["Muse loading"]);
+        limits.finish(new_generation, UsageOutcome::Reading(replacement.clone()));
+        assert_eq!(muse_footer_text(&limits, as_of_ms), "Muse 5h 50%");
+        limits.finish(old_generation, UsageOutcome::NoUsage);
+        assert_eq!(muse_footer_text(&limits, as_of_ms), "Muse 5h 50%");
+
+        let mut limits = MuseLimits::default();
+        limits.on_open(as_of_ms);
+        assert!(limits.service(&tx, now));
+        let TuiMessage::Refresh(TuiRefreshMessage::MuseLimits(old_generation, _)) =
+            rx.recv().await.unwrap()
+        else {
+            panic!("expected initial Muse refresh");
+        };
+        limits.invalidate();
+        limits.on_open(as_of_ms);
+        assert!(limits.service(&tx, now));
+        let TuiMessage::Refresh(TuiRefreshMessage::MuseLimits(new_generation, _)) =
+            rx.recv().await.unwrap()
+        else {
+            panic!("expected replacement Muse refresh");
+        };
+        assert_ne!(new_generation, old_generation);
+        limits.finish(old_generation, UsageOutcome::Reading(old_reading.clone()));
+        assert!(limits.pending);
+        assert!(limits.snapshot.is_none());
+        assert_eq!(muse_footer_text(&limits, as_of_ms), "Muse loading");
+        limits.finish(new_generation, UsageOutcome::NoUsage);
+        assert_eq!(muse_footer_text(&limits, as_of_ms), "Muse 5h — wk —");
+        assert_eq!(
+            muse_detail_lines(&limits, as_of_ms),
+            [MUSE_NO_USAGE_EXPLANATION]
+        );
+        limits.finish(old_generation, UsageOutcome::Reading(old_reading));
+        assert_eq!(muse_footer_text(&limits, as_of_ms), "Muse 5h — wk —");
+        assert_eq!(
+            muse_detail_lines(&limits, as_of_ms),
+            [MUSE_NO_USAGE_EXPLANATION]
+        );
     }
 
     fn sample_limits() -> ProviderRateLimitDetails {
@@ -2032,6 +2552,7 @@ mod refresh_tests {
                     Some((used, reset.unwrap_or(at + 18_000 + 1) * 1000)),
                     None,
                 )),
+                outcome: MuseLimitsOutcome::Reading,
                 ..Default::default()
             };
             for time in [at, reset.unwrap_or(500) - 1, reset.unwrap_or(500)] {

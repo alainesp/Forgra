@@ -156,7 +156,7 @@ pub(super) enum TuiSessionOutputTarget {
 pub(super) enum TuiRefreshMessage {
     ModelCatalog(CatalogRefresh),
     HarnessLimits(u64, HarnessLimitsRefresh),
-    MuseLimits(u64, Option<crate::muse::usage::Allowance>),
+    MuseLimits(u64, crate::muse::usage::UsageOutcome),
     OpenCodeLimits(u64, Result<crate::opencode_limits::LimitsOutcome, String>),
     AntigravityLimits(Result<crate::antigravity_limits::Snapshot, String>),
     BankedResetOutcome {

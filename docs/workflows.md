@@ -37,7 +37,7 @@ Graph construction rejects empty graphs, invalid or duplicate IDs, missing artif
 | ID | Shape and result |
 | --- | --- |
 | `ask` | One read-only Markdown step using the dedicated `ask` role. By default it writes `output.md` and completes automatically. A manual step override, including the TUI Manual preset, adds a generic completion checkpoint after the answer is saved. |
-| `plan_implement_review` | The stored graph has seven steps in order: `plan` -> `replan` -> `implement` -> `refactor` -> `tests` -> `review` -> `git` (final). The runner skips ineligible Replan and Refactor and records disabled Review as `Skipped` without invoking a reviewer or writing a Review artifact. Plan writes `plan.md`. Plan, Implement, and Review have manual checkpoints by default. Implement edits the worktree, then Tests and Review inspect it. Git replays the patch onto the current target `HEAD` and produces commit-message JSON. Artifact dependencies differ from ordering edges: Implement requires `plan` and runs after `replan`; Refactor requires `plan` and `implement`; Tests requires `implement` and runs after `refactor`; Review requires `plan`, `implement`, and `tests`; Git requires `implement`, `tests`, and `review`. |
+| `plan_implement_review` | The stored graph has seven steps in order: `plan` -> `replan` -> `implement` -> `refactor` -> `tests` -> `review` -> `git` (final). The runner skips ineligible Replan and Refactor and records disabled Review as `Skipped` without invoking a reviewer or writing a Review artifact. Plan writes `plan.md`. Plan, Replan, Implement, and Review have manual checkpoints by default. Implement edits the worktree, then Tests and Review inspect it. Git replays the patch onto the current target `HEAD` and produces commit-message JSON. Artifact dependencies differ from ordering edges: Implement requires `plan` and runs after `replan`; Refactor requires `plan` and `implement`; Tests requires `implement` and runs after `refactor`; Review requires `plan`, `implement`, and `tests`; Git requires `implement`, `tests`, and `review`. |
 
 The verification step is now **Tests**. This rename breaks Rust source compatibility. Use `ToolSpec::RunTests`, `RunTestsResult`, `TestCommandResult`, `run_test_commands`, `tests_step`, `tests_artifact` and `test_summary`. Test commands include formatting, linting and builds. Implement captures edits without running a formatter.
 
@@ -447,15 +447,36 @@ Opening an existing transcript leaves the file unchanged. Forgra groups older re
 
 ## Plan and Replan approval
 
+When restoring older tasks with a Replan step but no saved Replan mode, Forgra uses the saved Plan mode for Replan, defaulting to Manual. An explicit saved Replan choice always survives restoration.
+
 New tasks and imported proposals use the target project's saved Replan threshold. The original risk-adjusted rating governs both optional steps and downstream model routing. An unavailable assessment keeps its warning and counts as xHigh. Tasks created without Replan keep their stored workflow.
 
 The editable prompt `workflow.plan_implement_review.replan` requires `{{plan}}`. A fresh read-only session receives the complete original Markdown and repository access. It checks repository references and ownership, traces correctness through callers, examines edge cases, specifies deterministic regression tests and simplifies implementation choices, in that order. It preserves scope and user decisions, asks only about blocking decisions and returns a complete plan, unchanged if warranted. It never implements changes or runs scheduled validation.
 
-Manual planning pauses on the original `plan.md`, including imported proposals. Accepting it schedules an eligible Replan in a separate execution. Manual planning pauses again on `replan.md`. Otherwise the approved original goes to Implement. Choosing sequential subtasks instead keeps the original for parent integration. Each child evaluates its own Plan independently.
+Plan controls approval of the original `plan.md`. Replan controls approval of the revision `replan.md`. Both default to Manual. For each new decision, Forgra checks the task-wide Manual or Automatic setting first, then the live Dashboard setting for that step, its saved override and its frozen workflow default. Changing automation leaves existing questions open until you answer them.
 
-Plan controls both decisions. Task-wide Manual or Automatic takes precedence over live Dashboard settings, then saved step settings and workflow defaults. Automatic planning schedules eligible revisions immediately. Changing automation leaves existing questions pending.
+Manual Plan waits for approval before scheduling an eligible Replan. Automatic Plan schedules it immediately. Imported proposals follow the same rules without a new Plan request. Choosing sequential subtasks keeps the original for parent integration. Each child evaluates its own Plan independently.
 
-Committed downstream models and Refactor choices carry into Replan. Retrying Plan before Implement replaces the rating and eligibility, resets the Refactor override and retains model edits and execution history. Replan feedback uses the original, previous revision and feedback without reclassification. The accepted revision supplies `{{plan}}` during implementation, rework, refactoring and review. After Replan fails, retry, stop or select the original. An explicitly approved original needs no further approval. Automatic and older runs without that recorded approval follow Plan automation on fallback. Accepting a fallback Plan skips Replan. Resuming a completed Plan alone never schedules a new revision.
+When an eligible Replan succeeds, Implement always receives the revision.
+
+| Plan | Replan | Planning approvals, in order | Markdown supplied to Implement |
+| --- | --- | --- | --- |
+| Manual | Manual | `plan`, `replan` | `replan.md` |
+| Manual | Auto | `plan` | `replan.md` |
+| Auto | Manual | `replan` | `replan.md` |
+| Auto | Auto | None | `replan.md` |
+
+Forgra freezes the Replan threshold when it prepares the task. If the original assessment falls below that threshold or Replan is disabled, Forgra never schedules Replan. Only Manual Plan pauses for approval, and Implement receives `plan.md`.
+
+The accepted revision supplies `{{plan}}` during implementation, rework, refactoring and review. Both planning steps lock when Implement starts. Before then, retries preserve execution history and committed downstream models.
+
+- **Retry Plan** reassesses the replacement, resets the Refactor override and detaches obsolete revision feedback. Plan automation governs the new original. If it no longer qualifies for Replan, Forgra removes the previous runtime Replan.
+- **Retry Replan** keeps the original assessment and committed choices, including Refactor. Sending the revision back includes the current original, previous revision and your feedback. Replan automation governs the new revision.
+- **Resume** uses an already saved revision without rerunning Replan or Classification. If approval publication was interrupted, the current Replan setting determines whether to ask. Resuming a completed Plan alone never schedules a revision.
+
+Automatic Replan may retry a failure before asking for a decision. If the failure persists, Implement waits until you choose **Retry**, **Use original plan** or **Stop**. Automation never selects the original for you.
+
+**Use original plan** marks the failed Replan `Skipped` and clears its question. An explicitly approved original proceeds directly. Without a recorded approval, the current Plan setting applies. Manual asks you to approve `plan.md` and Automatic proceeds directly. Accepting the original here never schedules another Replan.
 
 ## Refactor after Implement
 

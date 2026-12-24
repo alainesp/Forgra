@@ -1173,7 +1173,7 @@ fn workflow_composer_connector_icons_follow_automation_overrides() {
 
     let layout = app.composer_workflow_graph_layout(&workflow_id, &graph);
     assert!(layout.nodes[1].title.ends_with(" High"));
-    assert!(layout.nodes[1].connector_label.is_empty());
+    assert_eq!(layout.nodes[1].connector_label, "✋");
     assert_eq!(layout.nodes[0].connector_label, "✋");
     assert_eq!(layout.nodes[4].connector_label, "⚡");
 
@@ -1187,13 +1187,27 @@ fn workflow_composer_connector_icons_follow_automation_overrides() {
 
     let layout = app.composer_workflow_graph_layout(&workflow_id, &graph);
     assert!(layout.nodes[1].title.ends_with(" High"));
-    assert!(layout.nodes[1].connector_label.is_empty());
+    // Plan changing to Auto leaves the independent Replan icon Manual.
+    assert_eq!(layout.nodes[1].connector_label, "✋");
+    assert_eq!(layout.nodes[0].connector_label, "⚡");
+    assert_eq!(layout.nodes[4].connector_label, "✋");
+
+    let overrides = app
+        .workflow_overrides
+        .entry(workflow_id.clone())
+        .or_default();
+    overrides.entry("replan".to_owned()).or_default().automation =
+        Some(StepAutomationMode::Automatic);
+
+    let layout = app.composer_workflow_graph_layout(&workflow_id, &graph);
+    assert_eq!(layout.nodes[1].connector_label, "⚡");
     assert_eq!(layout.nodes[0].connector_label, "⚡");
     assert_eq!(layout.nodes[4].connector_label, "✋");
 
     app.icon_mode = IconMode::Ascii;
     let ascii = app.composer_workflow_graph_layout(&workflow_id, &graph);
     assert_eq!(ascii.nodes[0].connector_label, "A");
+    assert_eq!(ascii.nodes[1].connector_label, "A");
     assert_eq!(ascii.nodes[4].connector_label, "M");
     assert!(
         ascii
@@ -1206,19 +1220,85 @@ fn workflow_composer_connector_icons_follow_automation_overrides() {
     app.icon_mode = IconMode::Nerd;
     let nerd = app.composer_workflow_graph_layout(&workflow_id, &graph);
     assert_eq!(nerd.nodes[0].connector_label, "⚡");
+    assert_eq!(nerd.nodes[1].connector_label, "⚡");
     assert_eq!(nerd.nodes[4].connector_label, "✋");
+}
+
+#[test]
+fn workflow_composer_replan_automation_control_without_io() {
+    use crate::harness_config::RefactorMinimum::{Disabled, High};
+
+    for icon in [IconMode::Ascii, IconMode::Unicode, IconMode::Nerd] {
+        // Replan defaults to Manual in a fresh workspace.
+        let expected_icon = match icon {
+            IconMode::Ascii => "M",
+            IconMode::Unicode | IconMode::Nerd => "✋",
+        };
+        for minimum in [High, Disabled] {
+            for expanded in [false, true] {
+                let (_temp, root) = temp_root();
+                let mut app = test_app(root);
+                app.icon_mode = icon;
+                app.workflow_overrides.clear();
+                app.replan_expanded = expanded;
+                app.forgra_config.replan.minimum_difficulty = minimum;
+                app.forgra_config.refactor.minimum_difficulty = minimum;
+                let id = app.composer.workflow_id.clone();
+                let graph = app.workflow_graph_for_id(&id).unwrap();
+                let _guard = super::super::guarded_fs::forbid_io();
+                // Cold and warm renders must agree without touching disk.
+                for _ in 0..2 {
+                    let buffer = render_to_buffer(&mut app, 260, 30);
+                    let layout = app.composer_workflow_graph_layout(&id, &graph);
+                    let node = composer_workflow_node_for_step(&layout, "replan");
+                    assert_eq!(node.connector_label, expected_icon);
+                    assert_eq!(node.disabled, minimum == Disabled);
+                    let hits =
+                        composer_workflow_field_hits(&app, ComposerWorkflowField::Automation);
+                    assert!(hits.iter().any(|hit| hit.step_id == "plan"));
+                    if minimum == High {
+                        assert_eq!(hits.len(), 7);
+                        let replan = composer_workflow_field_hit(
+                            &app,
+                            "replan",
+                            ComposerWorkflowField::Automation,
+                        );
+                        assert_eq!(
+                            buffer_row_text(
+                                &buffer,
+                                replan.area.y,
+                                replan.area.x,
+                                replan.area.width
+                            )
+                            .trim_end(),
+                            expected_icon
+                        );
+                        assert_eq!(buffer[(replan.area.x, replan.area.y)].fg, app.palette.text);
+                    } else {
+                        // Disabled Replan matches Refactor: the icon stays
+                        // visible with its saved mode, but no hit is offered.
+                        assert_eq!(hits.len(), 5);
+                        assert!(hits.iter().all(|hit| hit.step_id != "replan"));
+                        assert!(hits.iter().all(|hit| hit.step_id != "refactor"));
+                    }
+                }
+            }
+        }
+    }
 }
 
 #[test]
 fn workflow_composer_automation_hits_follow_icon_modes() {
     let (_temp, root) = temp_root();
     let mut app = test_app(root);
+    app.palette.text = Color::Rgb(101, 102, 103);
+    app.palette.muted = Color::Rgb(201, 202, 203);
     let workflow_id = app.composer.workflow_id.clone();
 
-    for (icon_mode, plan_icon, tests_icon, git_icon) in [
-        (IconMode::Unicode, "✋", "⚡", "⚡"),
-        (IconMode::Nerd, "✋", "⚡", "⚡"),
-        (IconMode::Ascii, "M", "A", "A"),
+    for (icon_mode, plan_icon, replan_icon, tests_icon, git_icon) in [
+        (IconMode::Unicode, "✋", "✋", "⚡", "⚡"),
+        (IconMode::Nerd, "✋", "✋", "⚡", "⚡"),
+        (IconMode::Ascii, "M", "M", "A", "A"),
     ] {
         app.icon_mode = icon_mode;
         app.workflow_overrides.clear();
@@ -1226,18 +1306,24 @@ fn workflow_composer_automation_hits_follow_icon_modes() {
         let graph = app.workflow_graph_for_id(&workflow_id).unwrap();
         let layout = app.composer_workflow_graph_layout(&workflow_id, &graph);
         let hits = composer_workflow_field_hits(&app, ComposerWorkflowField::Automation);
-        assert_eq!(hits.len(), layout.layout.edges.len());
-        assert!(!hits.iter().any(|hit| hit.step_id == "replan"));
+        // One hit per connector edge plus the final Git icon.
+        assert_eq!(hits.len(), layout.layout.edges.len() + 1);
+        assert!(hits.iter().any(|hit| hit.step_id == "replan"));
         assert!(hits.iter().any(|hit| hit.step_id == "plan"));
         assert!(hits.iter().any(|hit| hit.step_id == "tests"));
         assert!(hits.iter().any(|hit| hit.step_id == "git"));
 
         let plan = composer_workflow_field_hit(&app, "plan", ComposerWorkflowField::Automation);
+        let replan = composer_workflow_field_hit(&app, "replan", ComposerWorkflowField::Automation);
         let tests = composer_workflow_field_hit(&app, "tests", ComposerWorkflowField::Automation);
         let git = composer_workflow_field_hit(&app, "git", ComposerWorkflowField::Automation);
         assert_eq!(
             buffer_row_text(&buffer, plan.area.y, plan.area.x, plan.area.width).trim_end(),
             plan_icon
+        );
+        assert_eq!(
+            buffer_row_text(&buffer, replan.area.y, replan.area.x, replan.area.width).trim_end(),
+            replan_icon
         );
         assert_eq!(
             buffer_row_text(&buffer, tests.area.y, tests.area.x, tests.area.width).trim_end(),
@@ -1256,7 +1342,37 @@ fn workflow_composer_automation_hits_follow_icon_modes() {
             .map(|node| node.y)
             .min()
             .unwrap_or(0);
+        // The Replan icon sits on its connector between the Replan and
+        // Implement nodes, like every other connector icon.
+        let replan_node = layout
+            .layout
+            .nodes
+            .iter()
+            .find(|node| node.step_index == 1)
+            .unwrap();
+        let implement_node = layout
+            .layout
+            .nodes
+            .iter()
+            .find(|node| node.step_index == 2)
+            .unwrap();
+        let replan_content_x = usize::from(replan.area.x.saturating_sub(preview.x))
+            .saturating_add(app.composer.workflow_preview_scroll_x);
+        assert!(
+            replan_content_x >= replan_node.x + replan_node.width
+                && replan_content_x < implement_node.x,
+            "replan automation hit at content x {replan_content_x} not between \
+             replan end {} and implement start {} in {icon_mode:?}",
+            replan_node.x + replan_node.width,
+            implement_node.x
+        );
         for hit in hits {
+            assert_eq!(
+                buffer[(hit.area.x, hit.area.y)].fg,
+                app.palette.text,
+                "automation icon for {} in {icon_mode:?}",
+                hit.step_id
+            );
             let content_x = usize::from(hit.area.x.saturating_sub(preview.x))
                 .saturating_add(app.composer.workflow_preview_scroll_x);
             let content_y =
@@ -1273,6 +1389,172 @@ fn workflow_composer_automation_hits_follow_icon_modes() {
             );
         }
     }
+}
+
+#[test]
+fn workflow_composer_replan_automation_collapsed_expanded_narrow_scrolled_without_io() {
+    let (_temp, root) = temp_root();
+    let mut app = test_app(root);
+    app.icon_mode = IconMode::Unicode;
+    let workflow_id = app.composer.workflow_id.clone();
+
+    // Rendering stays disk-free, cold and warm, in both expansion states.
+    {
+        let _guard = super::super::guarded_fs::forbid_io();
+        for expanded in [false, true] {
+            app.replan_expanded = expanded;
+            app.composer.workflow_preview_scroll_x = 0;
+            for width in [260u16, 120] {
+                for _ in 0..2 {
+                    let buffer = render_to_buffer(&mut app, width, 30);
+                    let hits =
+                        composer_workflow_field_hits(&app, ComposerWorkflowField::Automation);
+                    if width == 260 {
+                        assert_eq!(hits.len(), 7, "expanded={expanded}");
+                    } else {
+                        // Narrow previews clip off-screen hit targets.
+                        assert!(hits.len() < 7, "expanded={expanded}");
+                    }
+                    let hit = composer_workflow_field_hit(
+                        &app,
+                        "replan",
+                        ComposerWorkflowField::Automation,
+                    );
+                    assert_eq!(
+                        buffer_row_text(&buffer, hit.area.y, hit.area.x, hit.area.width).trim_end(),
+                        "✋",
+                        "expanded={expanded} width={width}"
+                    );
+                    assert_eq!(buffer[(hit.area.x, hit.area.y)].fg, app.palette.text);
+                }
+            }
+
+            // Horizontal scrolling still works: scrolling to the far end
+            // clamps the offset and clips the Replan hit away...
+            app.composer.workflow_preview_scroll_x = 10_000;
+            let _ = render_to_buffer(&mut app, 120, 30);
+            assert!(app.composer.workflow_preview_scroll_x > 0);
+            let hits = composer_workflow_field_hits(&app, ComposerWorkflowField::Automation);
+            assert!(!hits.is_empty());
+            assert!(
+                hits.iter().all(|hit| hit.step_id != "replan"),
+                "expanded={expanded}: scrolled-off replan hit must be clipped"
+            );
+
+            // ...and scrolling back restores it.
+            app.composer.workflow_preview_scroll_x = 0;
+            let _ = render_to_buffer(&mut app, 120, 30);
+            assert_eq!(app.composer.workflow_preview_scroll_x, 0);
+            assert!(
+                composer_workflow_field_hits(&app, ComposerWorkflowField::Automation)
+                    .iter()
+                    .any(|hit| hit.step_id == "replan"),
+                "expanded={expanded}: replan hit must return after scrolling back"
+            );
+        }
+    }
+
+    // Clicking the narrow-screen icon toggles and persists normally in
+    // both expansion states. Clicks write config, so they run outside
+    // the no-I/O guard above.
+    for expanded in [false, true] {
+        app.workflow_overrides.clear();
+        app.replan_expanded = expanded;
+        app.composer.workflow_preview_scroll_x = 0;
+        let _ = render_to_buffer(&mut app, 120, 30);
+        let hit = composer_workflow_field_hit(&app, "replan", ComposerWorkflowField::Automation);
+        app.handle_mouse_event(mouse(
+            MouseEventKind::Down(MouseButton::Left),
+            hit.area.x,
+            hit.area.y,
+        ));
+        assert_eq!(
+            workflow_step_automation_override(&app, &workflow_id, "replan"),
+            Some(StepAutomationMode::Automatic),
+            "expanded={expanded}"
+        );
+        assert_eq!(
+            app.status_message.as_deref(),
+            Some("Replan set to Auto for future checks across this workspace.")
+        );
+    }
+}
+
+#[test]
+fn workflow_composer_disabled_replan_automation_matches_refactor_and_recovers() {
+    use crate::harness_config::RefactorMinimum::{Disabled, High};
+
+    let (_temp, root) = temp_root();
+    let mut app = test_app(root.clone());
+    let workflow_id = app.composer.workflow_id.clone();
+    app.update_workflow_node_override(&workflow_id, "replan", |node| {
+        node.automation = Some(StepAutomationMode::Automatic);
+    });
+    app.update_workflow_node_override(&workflow_id, "refactor", |node| {
+        node.automation = Some(StepAutomationMode::Manual);
+    });
+    app.forgra_config.replan.minimum_difficulty = Disabled;
+    app.forgra_config.refactor.minimum_difficulty = Disabled;
+
+    let graph = app.workflow_graph_for_id(&workflow_id).unwrap();
+    let _ = render_to_buffer(&mut app, 260, 30);
+    let layout = app.composer_workflow_graph_layout(&workflow_id, &graph);
+    for (step_id, label) in [("replan", "⚡"), ("refactor", "✋")] {
+        let node = composer_workflow_node_for_step(&layout, step_id);
+        assert!(node.disabled, "{step_id}");
+        // The saved choice stays visible while interaction is disabled.
+        assert_eq!(node.connector_label, label, "{step_id}");
+    }
+    let hits = composer_workflow_field_hits(&app, ComposerWorkflowField::Automation);
+    assert_eq!(hits.len(), 5);
+    assert!(hits.iter().all(|hit| hit.step_id != "replan"));
+    assert!(hits.iter().all(|hit| hit.step_id != "refactor"));
+    assert_eq!(
+        workflow_step_automation_override(&app, &workflow_id, "replan"),
+        Some(StepAutomationMode::Automatic)
+    );
+    assert_eq!(
+        workflow_step_automation_override(&app, &workflow_id, "refactor"),
+        Some(StepAutomationMode::Manual)
+    );
+
+    // Re-enabling restores interaction with both saved choices intact;
+    // only an explicit click changes them.
+    app.forgra_config.replan.minimum_difficulty = High;
+    app.forgra_config.refactor.minimum_difficulty = High;
+    render_to_text(&mut app, 260, 30);
+    assert_eq!(
+        workflow_step_automation_override(&app, &workflow_id, "replan"),
+        Some(StepAutomationMode::Automatic)
+    );
+    for step_id in ["replan", "refactor"] {
+        let hit = composer_workflow_field_hit(&app, step_id, ComposerWorkflowField::Automation);
+        app.handle_mouse_event(mouse(
+            MouseEventKind::Down(MouseButton::Left),
+            hit.area.x,
+            hit.area.y,
+        ));
+    }
+    // Replan keeps an explicit Manual; Refactor returning to its Auto
+    // default clears the override.
+    assert_eq!(
+        workflow_step_automation_override(&app, &workflow_id, "replan"),
+        Some(StepAutomationMode::Manual)
+    );
+    assert_eq!(
+        workflow_step_automation_override(&app, &workflow_id, "refactor"),
+        None
+    );
+    let value: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(tui_config_path(&root)).unwrap()).unwrap();
+    assert_eq!(
+        value["workflow_overrides"][&workflow_id]["replan"]["automation"],
+        "manual"
+    );
+    assert_eq!(
+        value["workflow_overrides"][&workflow_id]["refactor"]["automation"],
+        serde_json::Value::Null
+    );
 }
 
 #[test]
@@ -1427,6 +1709,424 @@ fn workflow_composer_connector_automation_click_toggles_and_clears_overrides() {
     assert_eq!(
         workflow_step_automation_override(&app, &workflow_id, "git"),
         None
+    );
+}
+
+#[test]
+fn workflow_composer_plan_replan_automation_clicks_are_independent() {
+    let (_temp, root) = temp_root();
+    let mut app = test_app(root.clone());
+    let workflow_id = app.composer.workflow_id.clone();
+    let live = app.live_automation.subscribe();
+
+    fn click_automation(app: &mut TuiApp, step_id: &str) {
+        render_to_text(app, 260, 30);
+        let hit = composer_workflow_field_hit(app, step_id, ComposerWorkflowField::Automation);
+        app.handle_mouse_event(mouse(
+            MouseEventKind::Down(MouseButton::Left),
+            hit.area.x,
+            hit.area.y,
+        ));
+    }
+
+    click_automation(&mut app, "replan");
+    assert_eq!(
+        app.status_message.as_deref(),
+        Some("Replan set to Auto for future checks across this workspace.")
+    );
+    assert_eq!(
+        workflow_step_automation_override(&app, &workflow_id, "replan"),
+        Some(StepAutomationMode::Automatic)
+    );
+    assert_eq!(
+        workflow_step_automation_override(&app, &workflow_id, "plan"),
+        None
+    );
+    assert_eq!(
+        live.borrow()[&workflow_id]["replan"],
+        StepAutomationMode::Automatic
+    );
+    assert_eq!(
+        live.borrow()[&workflow_id]["plan"],
+        StepAutomationMode::Manual
+    );
+    let buffer = render_to_buffer(&mut app, 260, 30);
+    let replan_hit = composer_workflow_field_hit(&app, "replan", ComposerWorkflowField::Automation);
+    assert_eq!(
+        buffer_row_text(
+            &buffer,
+            replan_hit.area.y,
+            replan_hit.area.x,
+            replan_hit.area.width
+        )
+        .trim_end(),
+        "⚡"
+    );
+
+    click_automation(&mut app, "plan");
+    assert_eq!(
+        app.status_message.as_deref(),
+        Some("Plan set to Auto for future checks across this workspace.")
+    );
+    assert_eq!(
+        workflow_step_automation_override(&app, &workflow_id, "plan"),
+        Some(StepAutomationMode::Automatic)
+    );
+    assert_eq!(
+        workflow_step_automation_override(&app, &workflow_id, "replan"),
+        Some(StepAutomationMode::Automatic)
+    );
+    assert_eq!(
+        app.workflow_options(&workflow_id)
+            .step_automation_override("plan"),
+        Some(StepAutomationMode::Automatic)
+    );
+    assert_eq!(
+        app.workflow_options(&workflow_id)
+            .step_automation_override("replan"),
+        Some(StepAutomationMode::Automatic)
+    );
+
+    click_automation(&mut app, "replan");
+    assert_eq!(
+        app.status_message.as_deref(),
+        Some("Replan set to Manual for future checks across this workspace.")
+    );
+    assert_eq!(
+        workflow_step_automation_override(&app, &workflow_id, "replan"),
+        Some(StepAutomationMode::Manual)
+    );
+    assert_eq!(
+        workflow_step_automation_override(&app, &workflow_id, "plan"),
+        Some(StepAutomationMode::Automatic)
+    );
+    let value: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(tui_config_path(&root)).unwrap()).unwrap();
+    assert_eq!(
+        value["workflow_overrides"][&workflow_id]["replan"]["automation"],
+        "manual"
+    );
+    assert_eq!(
+        value["workflow_overrides"][&workflow_id]["plan"]["automation"],
+        "auto"
+    );
+
+    click_automation(&mut app, "plan");
+    assert_eq!(
+        app.status_message.as_deref(),
+        Some("Plan set to Manual for future checks across this workspace.")
+    );
+    assert_eq!(
+        workflow_step_automation_override(&app, &workflow_id, "plan"),
+        None
+    );
+    assert_eq!(
+        workflow_step_automation_override(&app, &workflow_id, "replan"),
+        Some(StepAutomationMode::Manual)
+    );
+    let value: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(tui_config_path(&root)).unwrap()).unwrap();
+    assert_eq!(
+        value["workflow_overrides"][&workflow_id]["plan"]["automation"],
+        serde_json::Value::Null
+    );
+    assert_eq!(
+        value["workflow_overrides"][&workflow_id]["replan"]["automation"],
+        "manual"
+    );
+}
+
+#[test]
+fn workflow_replan_automation_toggles_independently_through_programmatic_api() {
+    let (_temp, root) = temp_root();
+    let mut app = test_app(root.clone());
+    let workflow_id = app.composer.workflow_id.clone();
+    let live = app.live_automation.subscribe();
+    let graph = app.workflow_graph_for_id(&workflow_id).unwrap();
+    let plan = graph.step("plan").unwrap().clone();
+    let replan = graph.step("replan").unwrap().clone();
+
+    assert_eq!(
+        live.borrow()[&workflow_id]["plan"],
+        StepAutomationMode::Manual
+    );
+    assert_eq!(
+        live.borrow()[&workflow_id]["replan"],
+        StepAutomationMode::Manual
+    );
+    assert_eq!(
+        workflow_step_automation_override(&app, &workflow_id, "plan"),
+        None
+    );
+    assert_eq!(
+        workflow_step_automation_override(&app, &workflow_id, "replan"),
+        None
+    );
+    assert_eq!(
+        app.workflow_options(&workflow_id)
+            .step_automation_override("plan"),
+        None
+    );
+    assert_eq!(
+        app.workflow_options(&workflow_id)
+            .step_automation_override("replan"),
+        None
+    );
+
+    app.toggle_workflow_automation(&workflow_id, &replan);
+    assert_eq!(
+        workflow_step_automation_override(&app, &workflow_id, "replan"),
+        Some(StepAutomationMode::Automatic)
+    );
+    assert_eq!(
+        workflow_step_automation_override(&app, &workflow_id, "plan"),
+        None
+    );
+    assert_eq!(
+        live.borrow()[&workflow_id]["replan"],
+        StepAutomationMode::Automatic
+    );
+    assert_eq!(
+        live.borrow()[&workflow_id]["plan"],
+        StepAutomationMode::Manual
+    );
+    assert_eq!(
+        app.workflow_options(&workflow_id)
+            .step_automation_override("replan"),
+        Some(StepAutomationMode::Automatic)
+    );
+    assert_eq!(
+        app.workflow_options(&workflow_id)
+            .step_automation_override("plan"),
+        None
+    );
+
+    app.toggle_workflow_automation(&workflow_id, &plan);
+    assert_eq!(
+        workflow_step_automation_override(&app, &workflow_id, "plan"),
+        Some(StepAutomationMode::Automatic)
+    );
+    assert_eq!(
+        workflow_step_automation_override(&app, &workflow_id, "replan"),
+        Some(StepAutomationMode::Automatic)
+    );
+    assert_eq!(
+        live.borrow()[&workflow_id]["plan"],
+        StepAutomationMode::Automatic
+    );
+
+    app.toggle_workflow_automation(&workflow_id, &replan);
+    assert_eq!(
+        workflow_step_automation_override(&app, &workflow_id, "replan"),
+        Some(StepAutomationMode::Manual)
+    );
+    assert_eq!(
+        workflow_step_automation_override(&app, &workflow_id, "plan"),
+        Some(StepAutomationMode::Automatic)
+    );
+    assert_eq!(
+        live.borrow()[&workflow_id]["replan"],
+        StepAutomationMode::Manual
+    );
+    assert_eq!(
+        app.workflow_options(&workflow_id)
+            .step_automation_override("replan"),
+        Some(StepAutomationMode::Manual)
+    );
+
+    app.toggle_workflow_automation(&workflow_id, &plan);
+    assert_eq!(
+        workflow_step_automation_override(&app, &workflow_id, "plan"),
+        None
+    );
+    assert_eq!(
+        workflow_step_automation_override(&app, &workflow_id, "replan"),
+        Some(StepAutomationMode::Manual)
+    );
+    assert_eq!(
+        app.workflow_options(&workflow_id)
+            .step_automation_override("plan"),
+        None
+    );
+
+    let value: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(tui_config_path(&root)).unwrap()).unwrap();
+    assert_eq!(
+        value["workflow_overrides"][&workflow_id]["replan"]["automation"],
+        "manual"
+    );
+    assert_eq!(
+        value["workflow_overrides"][&workflow_id]["plan"]["automation"],
+        serde_json::Value::Null
+    );
+}
+
+#[test]
+fn replan_automation_fresh_plan_auto_first_edit_persists_manual_replan() {
+    let (_temp, root) = temp_root();
+    let mut app = test_app(root.clone());
+    let workflow_id = app.composer.workflow_id.clone();
+    let graph = app.workflow_graph_for_id(&workflow_id).unwrap();
+    let plan = graph.step("plan").unwrap().clone();
+    let replan = graph.step("replan").unwrap().clone();
+
+    // Plan to Auto is the first automation edit in a fresh workspace.
+    app.toggle_workflow_automation(&workflow_id, &plan);
+    assert_eq!(
+        workflow_step_automation_override(&app, &workflow_id, "plan"),
+        Some(StepAutomationMode::Automatic)
+    );
+    assert_eq!(
+        workflow_step_automation_override(&app, &workflow_id, "replan"),
+        Some(StepAutomationMode::Manual)
+    );
+    let value: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(tui_config_path(&root)).unwrap()).unwrap();
+    assert_eq!(
+        value["workflow_overrides"][&workflow_id]["plan"]["automation"],
+        "auto"
+    );
+    assert_eq!(
+        value["workflow_overrides"][&workflow_id]["replan"]["automation"],
+        "manual"
+    );
+    drop(app);
+
+    let mut app = test_app(root.clone());
+    assert_eq!(
+        workflow_step_automation_override(&app, &workflow_id, "plan"),
+        Some(StepAutomationMode::Automatic)
+    );
+    assert_eq!(
+        workflow_step_automation_override(&app, &workflow_id, "replan"),
+        Some(StepAutomationMode::Manual)
+    );
+    assert_eq!(
+        app.workflow_options(&workflow_id)
+            .step_automation_override("replan"),
+        Some(StepAutomationMode::Manual)
+    );
+
+    // Later Plan changes leave the saved Replan choice unchanged.
+    app.toggle_workflow_automation(&workflow_id, &plan);
+    assert_eq!(
+        workflow_step_automation_override(&app, &workflow_id, "plan"),
+        None
+    );
+    assert_eq!(
+        workflow_step_automation_override(&app, &workflow_id, "replan"),
+        Some(StepAutomationMode::Manual)
+    );
+    app.toggle_workflow_automation(&workflow_id, &replan);
+    app.toggle_workflow_automation(&workflow_id, &plan);
+    assert_eq!(
+        workflow_step_automation_override(&app, &workflow_id, "replan"),
+        Some(StepAutomationMode::Automatic)
+    );
+    assert_eq!(
+        workflow_step_automation_override(&app, &workflow_id, "plan"),
+        Some(StepAutomationMode::Automatic)
+    );
+    app.toggle_workflow_automation(&workflow_id, &replan);
+    app.toggle_workflow_automation(&workflow_id, &plan);
+    assert_eq!(
+        workflow_step_automation_override(&app, &workflow_id, "replan"),
+        Some(StepAutomationMode::Manual)
+    );
+    assert_eq!(
+        workflow_step_automation_override(&app, &workflow_id, "plan"),
+        None
+    );
+}
+
+#[test]
+fn replan_automation_deleted_choice_recopies_from_current_plan_on_restart() {
+    let (_temp, root) = temp_root();
+    let workflow_id = crate::workflows::PLAN_IMPLEMENT_REVIEW_WORKFLOW_ID;
+    write_tui_config(
+        &root,
+        &serde_json::json!({
+            "icons": "ascii",
+            "workflow_overrides": {"plan_implement_review": {
+                "plan": {"automation": "auto"},
+                "replan": {"automation": "manual"}
+            }}
+        })
+        .to_string(),
+    );
+    let app = test_app(root.clone());
+    drop(app);
+
+    // Remove only the saved Replan automation; the next owner copies the
+    // current Plan choice (Auto) instead of reviving the deleted Manual.
+    write_tui_config(
+        &root,
+        &serde_json::json!({
+            "icons": "ascii",
+            "workflow_overrides": {"plan_implement_review": {
+                "plan": {"automation": "auto"}
+            }}
+        })
+        .to_string(),
+    );
+    let app = test_app(root.clone());
+    let value: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(tui_config_path(&root)).unwrap()).unwrap();
+    assert_eq!(value["icons"], "ascii");
+    assert_eq!(
+        value["workflow_overrides"][workflow_id]["replan"]["automation"],
+        "auto"
+    );
+    assert_eq!(
+        workflow_step_automation_override(&app, workflow_id, "replan"),
+        Some(StepAutomationMode::Automatic)
+    );
+}
+
+#[test]
+fn replan_automation_survives_minimum_difficulty_disable_and_plan_edits() {
+    use crate::harness_config::RefactorMinimum;
+
+    let (_temp, root) = temp_root();
+    let workflow_id = crate::workflows::PLAN_IMPLEMENT_REVIEW_WORKFLOW_ID;
+    write_tui_config(
+        &root,
+        &serde_json::json!({
+            "workflow_overrides": {"plan_implement_review": {
+                "replan": {"automation": "auto", "model": "gpt-5.4"}
+            }}
+        })
+        .to_string(),
+    );
+    let app = test_app(root.clone());
+    crate::harness_config::update_replan_minimum(&app.state_dir, RefactorMinimum::Disabled)
+        .unwrap();
+    drop(app);
+
+    let mut app = test_app(root.clone());
+    let node = app.workflow_node_override(workflow_id, "replan").unwrap();
+    assert_eq!(node.automation, Some(StepAutomationMode::Automatic));
+    assert_eq!(node.model.as_deref(), Some("gpt-5.4"));
+    let graph = app.workflow_graph_for_id(workflow_id).unwrap();
+    let plan = graph.step("plan").unwrap().clone();
+    app.toggle_workflow_automation(workflow_id, &plan);
+    assert_eq!(
+        workflow_step_automation_override(&app, workflow_id, "replan"),
+        Some(StepAutomationMode::Automatic)
+    );
+    crate::harness_config::update_replan_minimum(&app.state_dir, RefactorMinimum::Low).unwrap();
+    drop(app);
+
+    let app = test_app(root.clone());
+    let node = app.workflow_node_override(workflow_id, "replan").unwrap();
+    assert_eq!(node.automation, Some(StepAutomationMode::Automatic));
+    assert_eq!(node.model.as_deref(), Some("gpt-5.4"));
+    assert_eq!(
+        crate::harness_config::load_validated_forgra_config(&root)
+            .unwrap()
+            .replan
+            .minimum_difficulty,
+        RefactorMinimum::Low
     );
 }
 
@@ -7746,9 +8446,45 @@ fn muse_assert_persisted_steps(
     );
     let saved = muse_config_json(root);
     let workflows = saved["workflow_overrides"].as_object().unwrap();
-    assert_eq!(workflows.len(), 1, "{context}: {workflows:?}");
+    let planning = crate::workflows::PLAN_IMPLEMENT_REVIEW_WORKFLOW_ID;
+    assert_eq!(
+        workflows.len(),
+        1 + usize::from(workflow_id != planning),
+        "{context}: {workflows:?}"
+    );
     let steps = workflows[workflow_id].as_object().unwrap();
-    assert_eq!(steps.len(), expected_steps.len(), "{context}: {steps:?}");
+    let editing_replan = workflow_id == planning
+        && expected_steps
+            .iter()
+            .any(|expected| expected.step_id == "replan");
+    assert_eq!(
+        steps.len(),
+        expected_steps.len() + usize::from(workflow_id == planning && !editing_replan),
+        "{context}: {steps:?}"
+    );
+    let planning_steps = workflows[planning].as_object().unwrap();
+    if workflow_id != planning {
+        assert_eq!(planning_steps.len(), 1, "{context}: {planning_steps:?}");
+    }
+    assert_eq!(
+        planning_steps["replan"]["automation"], "manual",
+        "{context}"
+    );
+    if !editing_replan {
+        assert_eq!(
+            planning_steps["replan"],
+            json!({"automation": "manual"}),
+            "{context}: replan marker"
+        );
+        assert_eq!(
+            app.workflow_node_override(planning, "replan"),
+            Some(&WorkflowNodeOverride {
+                automation: Some(StepAutomationMode::Manual),
+                ..Default::default()
+            }),
+            "{context}: in-memory replan marker"
+        );
+    }
     for expected in expected_steps {
         assert_eq!(expected.workflow_id, workflow_id);
         let id = expected.step_id;
@@ -7770,6 +8506,9 @@ fn muse_assert_persisted_steps(
             role_selection: expected.role_selection(),
             model: expected.stored_model.map(str::to_owned),
             effort: expected.stored_effort.map(str::to_owned),
+            automation: (workflow_id == crate::workflows::PLAN_IMPLEMENT_REVIEW_WORKFLOW_ID
+                && id == "replan")
+                .then_some(StepAutomationMode::Manual),
             ..Default::default()
         };
         assert_eq!(

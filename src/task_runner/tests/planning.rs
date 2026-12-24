@@ -1194,8 +1194,10 @@ async fn difficulty_invalid_output_continues_automatic_plan() {
     ]));
     let runner = fake_builtin_runner(fake.clone())
         .with_rate_limit_reader(Arc::new(ScriptedRateLimitReader::default()));
-    let options = TaskOptions::default()
-        .with_step_automation_overrides([("plan".into(), StepAutomationMode::Automatic)]);
+    let options = TaskOptions::default().with_step_automation_overrides([
+        ("plan".into(), StepAutomationMode::Automatic),
+        ("replan".into(), StepAutomationMode::Automatic),
+    ]);
     let task = runner
         .start_controlled_with_options(
             "plan_implement_review",
@@ -2766,6 +2768,9 @@ async fn replan_revises_without_reclassifying() -> Result<()> {
             .pending_question,
         question
     );
+    let unchanged = store.read_metadata()?;
+    assert_eq!(unchanged.runtime_options, current.runtime_options);
+    assert!(unchanged.latest_step_execution("implement").is_none());
     let mut mismatched = current.clone();
     mismatched.step_mut("replan")?.pending_question = stale;
     store.replace_metadata(&mismatched)?;
@@ -2852,8 +2857,8 @@ async fn replan_failure_requires_explicit_fallback() -> Result<()> {
         } else {
             StepAutomationMode::Manual
         };
-        let options =
-            TaskOptions::default().with_step_automation_overrides([("plan".into(), mode)]);
+        let options = TaskOptions::default()
+            .with_step_automation_overrides([("plan".into(), mode), ("replan".into(), mode)]);
         let task = runner
             .start_controlled_with_options(
                 "plan_implement_review",
@@ -2875,6 +2880,27 @@ async fn replan_failure_requires_explicit_fallback() -> Result<()> {
             StepStatus::WaitingForUser
         );
         assert!(saved.latest_step_execution("implement").is_none());
+        let failure = read_queued_user_question(&store, "replan").unwrap();
+        assert_eq!(failure.task_id, id);
+        assert_eq!(failure.step_id, "replan");
+        assert_eq!(
+            failure.presentation,
+            UserQuestionPresentation::Failure {
+                step: "replan".to_owned(),
+            }
+        );
+        for label in ["Retry", "Use original plan", "Stop"] {
+            assert!(failure.question.contains(label), "{}", failure.question);
+        }
+        // Automatic Replan spends its automatic failure retry before this
+        // mandatory recovery question; Manual Replan surfaces one failure.
+        assert_eq!(
+            fake.calls()
+                .iter()
+                .filter(|call| **call == "replan")
+                .count(),
+            if automatic { 2 } else { 1 }
+        );
         if legacy {
             let mut old = saved.clone();
             old.step_mut("replan")?.retry_state.original_plan_approved = false;
@@ -2901,6 +2927,8 @@ async fn replan_failure_requires_explicit_fallback() -> Result<()> {
             store.read_metadata()?.step("plan").unwrap().status,
             StepStatus::Completed
         );
+        assert!(saved.step("replan").unwrap().pending_question.is_none());
+        assert!(!replan_eligible(&saved)?);
     }
     Ok(())
 }
@@ -2908,76 +2936,98 @@ async fn replan_failure_requires_explicit_fallback() -> Result<()> {
 #[tokio::test]
 async fn replan_import_freezes_threshold_and_locks_after_implementation() -> Result<()> {
     use crate::harness_config::{RefactorMinimum, update_refactor_minimum, update_replan_minimum};
-    let (_temp, target) = temp_git_repo();
-    update_replan_minimum(&target, RefactorMinimum::Low)?;
-    update_refactor_minimum(&target, RefactorMinimum::Disabled)?;
-    let fake = Arc::new(FakeHarnessAdapter::with_actions([
-        (
-            "replan".into(),
-            vec![FakeAction::text("Unchanged".into()).with_usage(2, 4)],
-        ),
-        (
-            "implement".into(),
-            vec![implementation_edit("new.txt", "added")],
-        ),
-    ]));
-    let runner = fake_builtin_runner(fake.clone());
-    let options = TaskOptions::with_step_harness_overrides(["implement", "review"].map(|step| {
-        (
-            step.into(),
-            StepHarnessOverride {
-                role_selection: Some(crate::task_options::RoleSelection::Manual),
-                ..Default::default()
-            },
-        )
-    }));
-    let import = InteractivePlan {
-        plan: "Unchanged".into(),
-        transcript: crate::artifacts::encode_transcript_event(
-            &crate::artifacts::TranscriptEvent::agent("private chat"),
-        )?,
-        source: json!({"turns":[]}),
-        attachments: Vec::new(),
-    };
-    let id = runner.prepare_interactive_plan(
-        &target,
-        workflow_input(&target, "private interview"),
-        options,
-        import,
-    )?;
-    update_replan_minimum(&target, RefactorMinimum::Disabled)?;
-    runner
-        .start_prepared(&target, id, TaskControl::default())
-        .await?;
-    assert!(fake.calls().is_empty());
-    accept_plan_approval(&target, id, "plan")?;
-    runner.resume(&target, id).await?;
-    assert_eq!(fake.calls(), ["replan"]);
-    let requests = fake.requests();
-    assert!(!requests[0].prompt.contains("private"));
-    assert_eq!(requests[0].harness_role, Some(HarnessRole::Replan));
-    let store = ArtifactStore::open(&target, id)?;
-    let saved = store.read_metadata()?;
-    assert_eq!(
-        saved
-            .latest_step_execution("replan")
-            .unwrap()
-            .requests
-            .len(),
-        1
-    );
-    accept_plan_approval(&target, id, "replan")?;
-    runner.resume(&target, id).await?;
-    assert_eq!(fake.calls(), ["replan", "implement"]);
-    for step in ["plan", "replan"] {
-        assert!(
-            runner
-                .retry_step(&target, id, step)
-                .await
-                .unwrap_err()
-                .to_string()
-                .contains("after Implement")
+    use StepAutomationMode::{Automatic, Manual};
+    for mode in [Manual, Automatic] {
+        let (_temp, target) = temp_git_repo();
+        update_replan_minimum(&target, RefactorMinimum::Low)?;
+        update_refactor_minimum(&target, RefactorMinimum::Disabled)?;
+        let fake = Arc::new(FakeHarnessAdapter::with_actions([
+            (
+                "replan".into(),
+                vec![FakeAction::text("Unchanged".into()).with_usage(2, 4)],
+            ),
+            (
+                "implement".into(),
+                vec![implementation_edit("new.txt", "added")],
+            ),
+        ]));
+        let runner = fake_builtin_runner(fake.clone());
+        let options =
+            TaskOptions::with_step_harness_overrides(["implement", "review"].map(|step| {
+                (
+                    step.into(),
+                    StepHarnessOverride {
+                        role_selection: Some(crate::task_options::RoleSelection::Manual),
+                        ..Default::default()
+                    },
+                )
+            }));
+        let options = options
+            .with_step_automation_overrides([("plan".into(), Manual), ("replan".into(), mode)]);
+        let import = InteractivePlan {
+            plan: "Unchanged".into(),
+            transcript: crate::artifacts::encode_transcript_event(
+                &crate::artifacts::TranscriptEvent::agent("private chat"),
+            )?,
+            source: json!({"turns":[]}),
+            attachments: Vec::new(),
+        };
+        let id = runner.prepare_interactive_plan(
+            &target,
+            workflow_input(&target, "private interview"),
+            options,
+            import,
+        )?;
+        update_replan_minimum(&target, RefactorMinimum::Disabled)?;
+        runner
+            .start_prepared(&target, id, TaskControl::default())
+            .await?;
+        assert!(fake.calls().is_empty());
+        let store = ArtifactStore::open(&target, id)?;
+        // The imported proposal pauses at its own original-plan approval without
+        // any new Plan or classification harness request.
+        let (_, imported_sequence) =
+            assert_pending_planning_approval(&store, id, "plan", "Unchanged");
+        accept_plan_approval(&target, id, "plan")?;
+        let scheduled = store.read_metadata()?;
+        let replan = scheduled.step("replan").unwrap();
+        assert_eq!(replan.retry_state.original_plan, Some(imported_sequence));
+        assert!(replan.retry_state.original_plan_approved);
+        runner.resume(&target, id).await?;
+
+        let requests = fake.requests();
+        assert!(!requests[0].prompt.contains("private"));
+        assert_eq!(requests[0].harness_role, Some(HarnessRole::Replan));
+        let saved = store.read_metadata()?;
+        assert_eq!(
+            saved
+                .latest_step_execution("replan")
+                .unwrap()
+                .requests
+                .len(),
+            1
         );
+        if mode == Manual {
+            assert_eq!(fake.calls(), ["replan"]);
+            assert_pending_planning_approval(&store, id, "replan", "Unchanged");
+            accept_plan_approval(&target, id, "replan")?;
+            runner.resume(&target, id).await?;
+        }
+        assert_eq!(
+            store.read_metadata()?.effective_artifact_id("plan"),
+            "replan"
+        );
+        assert_eq!(fake.calls(), ["replan", "implement"]);
+        for step in ["plan", "replan"] {
+            assert!(
+                runner
+                    .retry_step(&target, id, step)
+                    .await
+                    .unwrap_err()
+                    .to_string()
+                    .contains("after Implement")
+            );
+        }
     }
     Ok(())
 }
@@ -3044,9 +3094,11 @@ async fn replan_fallback_send_back_replaces_eligibility_and_recovers_saved_revis
         m.set_status(TaskStatus::Stopped);
         Ok(true)
     })?;
-    for _ in 0..2 {
+    // Recovery uses Replan's mode. Later changes cannot approve a pending revision.
+    for mode in [StepAutomationMode::Manual, StepAutomationMode::Automatic] {
+        let control = live_control(&[("plan", StepAutomationMode::Automatic), ("replan", mode)]);
         assert_eq!(
-            runner.resume(&target, id).await?.status,
+            runner.resume_controlled(&target, id, control).await?.status,
             TaskStatus::WaitingForUser
         );
         assert_eq!(fake.calls(), calls);
@@ -3096,8 +3148,10 @@ async fn replan_auto_waits_for_blocking_question_then_uses_revision() -> Result<
             workflow_input(&target, "edit"),
             1,
             TaskControl::default(),
-            TaskOptions::default()
-                .with_step_automation_overrides([("plan".into(), StepAutomationMode::Automatic)]),
+            TaskOptions::default().with_step_automation_overrides([
+                ("plan".into(), StepAutomationMode::Automatic),
+                ("replan".into(), StepAutomationMode::Automatic),
+            ]),
         )
         .await?
         .task_id;
@@ -3740,5 +3794,2486 @@ fn diagram_attempt_cross_repository_ownership_and_inheritance() -> Result<()> {
     assert_eq!(view.effective(&workspace, workflow)?, options);
     fs::write(workspace.join(".forgra/tui.json"), "{")?;
     assert!(load_graph_execution_settings(&target, &workspace).is_err());
+    Ok(())
+}
+
+/// Assert the sole actionable question is the expected planning approval and
+/// return its pending-question path and execution sequence.
+fn assert_pending_planning_approval(
+    store: &ArtifactStore,
+    task_id: Uuid,
+    step_id: &str,
+    expected_markdown: &str,
+) -> (String, u32) {
+    let metadata = store.read_metadata().unwrap();
+    assert_eq!(metadata.id, task_id);
+    assert_eq!(metadata.status, TaskStatus::WaitingForUser);
+    let step = metadata.step(step_id).unwrap();
+    assert_eq!(step.status, StepStatus::WaitingForUser);
+    let pending_path = step.pending_question.clone().unwrap();
+    let question = read_queued_user_question(store, step_id).unwrap();
+    assert_eq!(question.task_id, task_id);
+    assert_eq!(question.step_id, step_id);
+    assert_eq!(
+        question.presentation,
+        UserQuestionPresentation::PlanApproval {
+            plan_step: step_id.to_owned(),
+        }
+    );
+    let execution = metadata.latest_step_execution(step_id).unwrap();
+    let prefix = format!("{}/", execution.execution_dir);
+    assert!(
+        pending_path.starts_with(&prefix),
+        "pending question {pending_path} is outside execution {}",
+        execution.execution_dir
+    );
+    assert!(
+        step.artifact
+            .as_deref()
+            .is_some_and(|artifact| artifact.starts_with(&prefix)),
+        "artifact {:?} is outside execution {}",
+        step.artifact,
+        execution.execution_dir
+    );
+    assert_eq!(
+        store.read_markdown_artifact(step_id).unwrap(),
+        expected_markdown
+    );
+    let actionable: Vec<&str> = metadata
+        .steps
+        .iter()
+        .filter(|step| step.pending_question.is_some())
+        .map(|step| step.id.as_str())
+        .collect();
+    assert_eq!(actionable, [step_id]);
+    assert!(metadata.latest_step_execution("implement").is_none());
+    (pending_path, execution.sequence)
+}
+
+#[tokio::test]
+async fn plan_and_replan_automation_checkpoints_are_independent() -> Result<()> {
+    use StepAutomationMode::{Automatic, Manual};
+    for (plan_mode, replan_mode) in [
+        (Manual, Manual),
+        (Manual, Automatic),
+        (Automatic, Manual),
+        (Automatic, Automatic),
+    ] {
+        let (_temp, target) = temp_git_repo();
+        let fake = planning_fake("high", vec![FakeAction::text("Revised plan".into())]);
+        let runner = fake_builtin_runner(fake.clone());
+        let options = TaskOptions::default().with_step_automation_overrides([
+            ("plan".to_owned(), plan_mode),
+            ("replan".to_owned(), replan_mode),
+        ]);
+        let outcome = runner
+            .start_controlled_with_options(
+                "plan_implement_review",
+                workflow_input(&target, "request"),
+                1,
+                TaskControl::default(),
+                options,
+            )
+            .await?;
+        let id = outcome.task_id;
+        let store = ArtifactStore::open(&target, id)?;
+        let initial = store.read_metadata()?;
+        let plan_sequence = initial.latest_step_execution("plan").unwrap().sequence;
+        let expected: &[&str] = match (plan_mode, replan_mode) {
+            (Manual, Manual) => &["plan", "replan"],
+            (Manual, Automatic) => &["plan"],
+            (Automatic, Manual) => &["replan"],
+            (Automatic, Automatic) => &[],
+        };
+        let mut history = Vec::new();
+        for &step_id in expected {
+            let (other, markdown) = if step_id == "plan" {
+                assert_eq!(fake.calls(), ["plan", "plan_difficulty"]);
+                assert!(store.read_metadata()?.step("replan").is_none());
+                ("replan", "Original plan")
+            } else {
+                assert_eq!(fake.calls(), ["plan", "plan_difficulty", "replan"]);
+                ("plan", "Revised plan")
+            };
+            let (path, sequence) = assert_pending_planning_approval(&store, id, step_id, markdown);
+            let contents = fs::read(store.root().join(&path))?;
+            assert!(accept_plan_approval(&target, id, other).is_err());
+            assert_eq!(
+                assert_pending_planning_approval(&store, id, step_id, markdown),
+                (path.clone(), sequence)
+            );
+            assert_eq!(
+                store.read_metadata()?.runtime_options,
+                initial.runtime_options
+            );
+            history.push((path, contents));
+            accept_plan_approval(&target, id, step_id)?;
+            if step_id == "plan" {
+                let scheduled = store.read_metadata()?;
+                let retry = &scheduled.step("replan").unwrap().retry_state;
+                assert_eq!(retry.original_plan, Some(plan_sequence));
+                assert!(retry.original_plan_approved);
+            }
+            runner.resume(&target, id).await?;
+        }
+        for (path, contents) in history {
+            assert_eq!(fs::read(store.root().join(path))?, contents);
+        }
+        assert_eq!(
+            fake.calls(),
+            ["plan", "plan_difficulty", "replan", "implement"],
+            "plan={plan_mode:?} replan={replan_mode:?}"
+        );
+        let requests = fake.requests();
+        assert_eq!(
+            requests
+                .iter()
+                .filter(|r| r.step_id == "plan_difficulty")
+                .count(),
+            1
+        );
+        assert_eq!(requests.iter().filter(|r| r.step_id == "replan").count(), 1);
+        let implement = requests
+            .iter()
+            .find(|r| r.step_id == "implement")
+            .expect("implement request");
+        assert!(
+            implement.prompt.contains("Revised plan"),
+            "{}",
+            implement.prompt
+        );
+        assert!(
+            !implement.prompt.contains("Original plan"),
+            "{}",
+            implement.prompt
+        );
+        let saved = store.read_metadata()?;
+        assert_eq!(
+            saved.step("implement").unwrap().status,
+            StepStatus::WaitingForUser
+        );
+        assert_eq!(saved.effective_artifact_id("plan"), "replan");
+        assert_eq!(store.read_markdown_artifact("plan")?, "Original plan");
+        assert_eq!(
+            store.read_markdown_artifact(saved.effective_artifact_id("plan"))?,
+            "Revised plan"
+        );
+        let replan = saved.step("replan").unwrap();
+        assert_eq!(replan.retry_state.original_plan, Some(plan_sequence));
+        assert_eq!(
+            replan.retry_state.original_plan_approved,
+            plan_mode == Manual
+        );
+        assert!(saved.step("plan").unwrap().pending_question.is_none());
+        assert!(replan.pending_question.is_none());
+        let actionable: Vec<&str> = saved
+            .steps
+            .iter()
+            .filter(|step| step.pending_question.is_some())
+            .map(|step| step.id.as_str())
+            .collect();
+        assert_eq!(actionable, ["implement"]);
+        let mut actual = Vec::new();
+        for execution in &saved.step_executions {
+            if matches!(execution.step_id.as_str(), "plan" | "replan") {
+                let dir = store.root().join(&execution.execution_dir);
+                if dir.join("question-0001.json").try_exists()? {
+                    actual.push(execution.step_id.as_str());
+                }
+                assert!(!dir.join("question-0002.json").try_exists()?);
+            }
+        }
+        assert_eq!(
+            actual, expected,
+            "plan={plan_mode:?} replan={replan_mode:?}"
+        );
+        assert_eq!(
+            saved
+                .step_executions
+                .iter()
+                .map(|e| e.step_id.as_str())
+                .collect::<Vec<_>>(),
+            ["plan", "replan", "implement"]
+        );
+        assert!(
+            saved
+                .step_executions
+                .windows(2)
+                .all(|pair| pair[0].sequence < pair[1].sequence)
+        );
+        let saved_options = saved.runtime_options.as_ref().unwrap();
+        assert_eq!(
+            saved_options.step_automation_override("plan"),
+            Some(plan_mode)
+        );
+        assert_eq!(
+            saved_options.step_automation_override("replan"),
+            Some(replan_mode)
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn planning_automation_decision_precedence_and_rework_mapping() {
+    use StepAutomationMode::{Automatic, Manual};
+    let graph = crate::workflows::built_in_registry()
+        .unwrap()
+        .require("plan_implement_review")
+        .unwrap()
+        .graph(&WorkflowInput {
+            user_prompt: "request".to_owned(),
+            target: camino::Utf8PathBuf::from("."),
+            input: None,
+            image_attachments: Vec::new(),
+        })
+        .unwrap();
+    let plan = graph.step("plan").unwrap();
+    let replan = graph.step("replan").unwrap();
+    let options = TaskOptions::default().with_step_automation_overrides([
+        ("plan".to_owned(), Manual),
+        ("replan".to_owned(), Manual),
+        ("implement".to_owned(), Manual),
+    ]);
+    let decisions = |control: &TaskControl, options: &TaskOptions| {
+        [plan, replan].map(|step| {
+            control
+                .decision("plan_implement_review", step, options)
+                .automation
+        })
+    };
+    let control = live_control(&[("replan", Automatic), ("implement", Automatic)]);
+    assert_eq!(decisions(&control, &options), [Manual, Automatic]);
+
+    let auto_options = TaskOptions::default().with_step_automation_overrides([
+        ("plan".to_owned(), Automatic),
+        ("replan".to_owned(), Automatic),
+    ]);
+    let live_manual = live_control(&[("replan", Manual)]);
+    assert_eq!(decisions(&live_manual, &auto_options), [Automatic, Manual]);
+    let plan_only = live_control(&[("plan", Automatic)]);
+    assert_eq!(
+        decisions(&plan_only, &TaskOptions::default()),
+        [Automatic, Manual]
+    );
+
+    for plan_mode in [Manual, Automatic] {
+        for replan_mode in [Manual, Automatic] {
+            let live = live_control(&[("plan", plan_mode), ("replan", replan_mode)]);
+            for saved in [&options, &auto_options] {
+                assert_eq!(decisions(&live, saved), [plan_mode, replan_mode]);
+                for (forced, expected) in [
+                    (TaskAutomationMode::Manual, Manual),
+                    (TaskAutomationMode::Automatic, Automatic),
+                ] {
+                    let forced_options = saved.clone().with_automation(forced);
+                    assert_eq!(decisions(&live, &forced_options), [expected; 2]);
+                    for step in ["plan", "replan"] {
+                        assert_eq!(
+                            forced_options.step_automation_override(step),
+                            saved.step_automation_override(step)
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    let rework = Step::harness::<ImplementationResult>(
+        "rework-1",
+        HarnessKind::FakeCodex,
+        "test",
+        vec!["plan".to_owned()],
+        StepMode::Mutating,
+        Duration::from_secs(1),
+        PermissionPosture::WorkspaceWrite,
+    )
+    .unwrap()
+    .with_automation(Manual);
+    assert_eq!(rework.id, "rework-1");
+    assert_eq!(
+        control
+            .decision("plan_implement_review", &rework, &options)
+            .automation,
+        Automatic
+    );
+    assert_eq!(options.resolved_step_automation(&rework), Manual);
+}
+
+#[tokio::test]
+async fn fresh_plan_auto_only_persists_and_waits_at_replan_manual() -> Result<()> {
+    let (_temp, target) = temp_git_repo();
+    let fake = Arc::new(FakeHarnessAdapter::with_actions([
+        (
+            "plan".into(),
+            vec![FakeAction::text("Original plan".into())],
+        ),
+        (
+            "plan_difficulty".into(),
+            vec![FakeAction::json(difficulty_response(
+                "high",
+                "Edit a file. Verify it.",
+            ))],
+        ),
+        (
+            "replan".into(),
+            vec![FakeAction::text("Revised plan".into())],
+        ),
+        (
+            "implement".into(),
+            vec![implementation_edit("new.txt", "added")],
+        ),
+    ]));
+    let runner = fake_builtin_runner(fake.clone());
+    let id = runner
+        .prepare_start_with_options(
+            "plan_implement_review",
+            workflow_input(&target, "request"),
+            1,
+            TaskOptions::default()
+                .with_labels(["keep".to_owned()])
+                .with_step_automation_overrides([("plan".into(), StepAutomationMode::Automatic)]),
+        )?
+        .task_id;
+    let conflicting = TaskOptions::default()
+        .with_step_automation_overrides([("replan".into(), StepAutomationMode::Automatic)]);
+    runner
+        .start_prepared_with_options(&target, id, TaskControl::default(), conflicting.clone())
+        .await?;
+    assert_eq!(fake.calls(), ["plan", "plan_difficulty", "replan"]);
+    let store = ArtifactStore::open(&target, id)?;
+    let saved = store.read_metadata()?;
+    assert_eq!(
+        saved.step("replan").unwrap().status,
+        StepStatus::WaitingForUser
+    );
+    let saved_options = saved.runtime_options.as_ref().unwrap();
+    assert_eq!(
+        saved_options.step_automation_override("plan"),
+        Some(StepAutomationMode::Automatic)
+    );
+    assert_eq!(
+        saved_options.step_automation_override("replan"),
+        Some(StepAutomationMode::Manual)
+    );
+    accept_plan_approval(&target, id, "replan")?;
+    runner
+        .resume_controlled_with_options(&target, id, TaskControl::default(), conflicting)
+        .await?;
+    let resumed = store.read_metadata()?.runtime_options.unwrap();
+    assert_eq!(resumed.labels(), ["keep"]);
+    assert_eq!(
+        resumed.step_automation_override("replan"),
+        Some(StepAutomationMode::Manual)
+    );
+    assert_eq!(
+        fake.calls(),
+        ["plan", "plan_difficulty", "replan", "implement"]
+    );
+    let implement = fake
+        .requests()
+        .into_iter()
+        .find(|r| r.step_id == "implement")
+        .unwrap();
+    assert!(
+        implement.prompt.contains("Revised plan"),
+        "{}",
+        implement.prompt
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn fresh_plan_auto_only_launch_manifest_contains_replan_manual() -> Result<()> {
+    let (_temp, target) = temp_git_repo();
+    let options = TaskOptions::default()
+        .with_labels(["keep".to_owned()])
+        .with_step_automation_overrides([
+            ("plan".to_owned(), StepAutomationMode::Automatic),
+            ("review".to_owned(), StepAutomationMode::Manual),
+        ]);
+    let original = options.clone();
+    let (outcome, manifest) = crate::launch_manifest::prepare_triggered_workflow_launch(
+        &target,
+        "plan_implement_review",
+        workflow_input(&target, "request"),
+        1,
+        options,
+    )?;
+    assert_eq!(original.step_automation_override("replan"), None);
+    let store = ArtifactStore::open(&target, outcome.task_id)?;
+    let saved = store
+        .read_metadata()?
+        .runtime_options
+        .expect("persisted options");
+    assert_eq!(
+        saved.step_automation_override("replan"),
+        Some(StepAutomationMode::Manual)
+    );
+    assert_eq!(
+        saved.step_automation_override("review"),
+        Some(StepAutomationMode::Manual)
+    );
+    assert_eq!(saved.labels(), ["keep".to_owned()]);
+    assert_eq!(
+        manifest
+            .workflow_options()
+            .unwrap()
+            .step_automation_override("replan"),
+        Some(StepAutomationMode::Manual)
+    );
+    let persisted = crate::launch_manifest::read_tui_launch_manifest(&outcome.task_dir)?;
+    assert_eq!(
+        persisted
+            .workflow_options()
+            .unwrap()
+            .step_automation_override("replan"),
+        Some(StepAutomationMode::Manual)
+    );
+    let workspace_config = target.join(".forgra/tui.json");
+    if workspace_config.exists() {
+        let value: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(&workspace_config)?)?;
+        let replan = value
+            .get("workflow_overrides")
+            .and_then(|overrides| overrides.get("plan_implement_review"))
+            .and_then(|steps| steps.get("replan"));
+        assert!(
+            replan.is_none(),
+            "workspace config gained a Replan override"
+        );
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn live_replan_manual_leaves_saved_plan_and_options_unchanged() -> Result<()> {
+    let (_temp, target) = temp_git_repo();
+    let fake = Arc::new(FakeHarnessAdapter::with_actions([
+        (
+            "plan".into(),
+            vec![FakeAction::text("Original plan".into())],
+        ),
+        (
+            "plan_difficulty".into(),
+            vec![FakeAction::json(difficulty_response(
+                "high",
+                "Edit a file. Verify it.",
+            ))],
+        ),
+        (
+            "replan".into(),
+            vec![FakeAction::text("Revised plan".into())],
+        ),
+        (
+            "implement".into(),
+            vec![implementation_edit("new.txt", "added")],
+        ),
+    ]));
+    let runner = fake_builtin_runner(fake.clone());
+    let id = runner
+        .start_controlled_with_options(
+            "plan_implement_review",
+            workflow_input(&target, "request"),
+            1,
+            live_control(&[("replan", StepAutomationMode::Manual)]),
+            TaskOptions::default().with_step_automation_overrides([
+                ("plan".into(), StepAutomationMode::Automatic),
+                ("replan".into(), StepAutomationMode::Automatic),
+            ]),
+        )
+        .await?
+        .task_id;
+    assert_eq!(fake.calls(), ["plan", "plan_difficulty", "replan"]);
+    let store = ArtifactStore::open(&target, id)?;
+    let saved = store.read_metadata()?;
+    assert_eq!(
+        saved.step("replan").unwrap().status,
+        StepStatus::WaitingForUser
+    );
+    let saved_options = saved.runtime_options.as_ref().unwrap();
+    assert_eq!(
+        saved_options.step_automation_override("plan"),
+        Some(StepAutomationMode::Automatic)
+    );
+    assert_eq!(
+        saved_options.step_automation_override("replan"),
+        Some(StepAutomationMode::Automatic)
+    );
+    accept_plan_approval(&target, id, "replan")?;
+    runner.resume(&target, id).await?;
+    assert_eq!(
+        fake.calls(),
+        ["plan", "plan_difficulty", "replan", "implement"]
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn live_replan_update_affects_next_decision_without_rewriting_saved_options() -> Result<()> {
+    use StepAutomationMode::{Automatic, Manual};
+    let (_temp, target) = temp_git_repo();
+    let fake = Arc::new(FakeHarnessAdapter::with_actions([
+        (
+            "plan".into(),
+            vec![FakeAction::text("Original plan".into())],
+        ),
+        (
+            "plan_difficulty".into(),
+            vec![FakeAction::json(difficulty_response(
+                "high",
+                "Edit a file. Verify it.",
+            ))],
+        ),
+        (
+            "replan".into(),
+            vec![FakeAction::text("Revised plan".into())],
+        ),
+        (
+            "implement".into(),
+            vec![implementation_edit("new.txt", "added")],
+        ),
+    ]));
+    let (tx, rx) = tokio::sync::watch::channel(WorkspaceAutomation::from([(
+        "plan_implement_review".to_owned(),
+        std::collections::BTreeMap::from([
+            ("plan".to_owned(), Manual),
+            ("replan".to_owned(), Manual),
+        ]),
+    )]));
+    struct UpdateDuringReplan {
+        fake: Arc<FakeHarnessAdapter>,
+        tx: tokio::sync::watch::Sender<WorkspaceAutomation>,
+    }
+    #[async_trait::async_trait]
+    impl HarnessAdapter for UpdateDuringReplan {
+        async fn execute(&self, request: HarnessRequest) -> Result<HarnessResponse> {
+            if request.step_id == "replan" {
+                self.tx.send_modify(|modes| {
+                    modes
+                        .get_mut("plan_implement_review")
+                        .unwrap()
+                        .insert("replan".to_owned(), Automatic);
+                });
+            }
+            self.fake.execute(request).await
+        }
+    }
+    let mut adapters = HarnessAdapterMap::new();
+    let adapter = UpdateDuringReplan {
+        fake: fake.clone(),
+        tx,
+    };
+    adapters.insert(HarnessKind::Codex, Arc::new(adapter));
+    let runner = TaskRunner::new(crate::workflows::built_in_registry()?, adapters);
+    let control = TaskControl {
+        live_automation: Some(rx),
+        ..Default::default()
+    };
+    let id = runner
+        .start_controlled_with_options(
+            "plan_implement_review",
+            workflow_input(&target, "request"),
+            1,
+            control.clone(),
+            TaskOptions::default().with_step_automation_overrides([
+                ("plan".into(), Manual),
+                ("replan".into(), Manual),
+            ]),
+        )
+        .await?
+        .task_id;
+    assert_eq!(fake.calls(), ["plan", "plan_difficulty"]);
+    let store = ArtifactStore::open(&target, id)?;
+    let saved_before = store.read_metadata()?.runtime_options.clone();
+    assert!(
+        store
+            .read_metadata()?
+            .step("plan")
+            .unwrap()
+            .pending_question
+            .is_some()
+    );
+    accept_plan_approval(&target, id, "plan")?;
+    runner.resume_controlled(&target, id, control).await?;
+    assert_eq!(
+        fake.calls(),
+        ["plan", "plan_difficulty", "replan", "implement"]
+    );
+    let saved_after = store.read_metadata()?.runtime_options.clone();
+    assert_eq!(saved_after, saved_before);
+    assert_eq!(
+        saved_after
+            .as_ref()
+            .unwrap()
+            .step_automation_override("replan"),
+        Some(Manual)
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn ineligible_replan_remains_unscheduled_when_both_automatic() -> Result<()> {
+    let (_temp, target) = temp_git_repo();
+    let fake = Arc::new(FakeHarnessAdapter::with_actions([
+        (
+            "plan".into(),
+            vec![FakeAction::text("Original plan".into())],
+        ),
+        (
+            "plan_difficulty".into(),
+            vec![FakeAction::json(difficulty_response(
+                "low",
+                "Local edit. Verify it.",
+            ))],
+        ),
+        (
+            "replan".into(),
+            vec![FakeAction::text("Revised plan".into())],
+        ),
+        (
+            "implement".into(),
+            vec![implementation_edit("new.txt", "added")],
+        ),
+    ]));
+    let runner = fake_builtin_runner(fake.clone());
+    let id = runner
+        .start_controlled_with_options(
+            "plan_implement_review",
+            workflow_input(&target, "request"),
+            1,
+            TaskControl::default(),
+            TaskOptions::default().with_step_automation_overrides([
+                ("plan".into(), StepAutomationMode::Automatic),
+                ("replan".into(), StepAutomationMode::Automatic),
+            ]),
+        )
+        .await?
+        .task_id;
+    assert_eq!(fake.calls(), ["plan", "plan_difficulty", "implement"]);
+    let store = ArtifactStore::open(&target, id)?;
+    assert!(store.read_metadata()?.step("replan").is_none());
+    Ok(())
+}
+
+#[tokio::test]
+async fn ineligible_replan_mixed_automation_only_manual_plan_pauses() -> Result<()> {
+    use StepAutomationMode::{Automatic, Manual};
+    for (tier, minimum) in [
+        ("low", crate::harness_config::RefactorMinimum::High),
+        ("high", crate::harness_config::RefactorMinimum::Disabled),
+    ] {
+        for (plan_mode, replan_mode) in [(Manual, Automatic), (Automatic, Manual)] {
+            let (_temp, target) = temp_git_repo();
+            crate::harness_config::update_replan_minimum(&target, minimum)?;
+            let fake = planning_fake(tier, vec![FakeAction::text("Revised plan".into())]);
+            let runner = fake_builtin_runner(fake.clone());
+            let id = runner
+                .start_controlled_with_options(
+                    "plan_implement_review",
+                    workflow_input(&target, "request"),
+                    1,
+                    TaskControl::default(),
+                    TaskOptions::default().with_step_automation_overrides([
+                        ("plan".into(), plan_mode),
+                        ("replan".into(), replan_mode),
+                    ]),
+                )
+                .await?
+                .task_id;
+            let store = ArtifactStore::open(&target, id)?;
+            if plan_mode == Manual {
+                assert_eq!(fake.calls(), ["plan", "plan_difficulty"]);
+                assert_pending_planning_approval(&store, id, "plan", "Original plan");
+                assert!(store.read_metadata()?.step("replan").is_none());
+                accept_plan_approval(&target, id, "plan")?;
+                runner.resume(&target, id).await?;
+            }
+            assert_eq!(fake.calls(), ["plan", "plan_difficulty", "implement"]);
+            let saved = store.read_metadata()?;
+            // An unscheduled Replan is absent, not a failed step marked Skipped.
+            assert!(saved.step("replan").is_none());
+            assert!(saved.latest_step_execution("replan").is_none());
+            let requests = fake.requests();
+            assert_eq!(requests.iter().filter(|r| r.step_id == "replan").count(), 0);
+            assert_eq!(
+                requests
+                    .iter()
+                    .filter(|r| r.step_id == "plan_difficulty")
+                    .count(),
+                1
+            );
+            let implement = requests.iter().find(|r| r.step_id == "implement").unwrap();
+            assert!(
+                implement.prompt.contains("Original plan"),
+                "{}",
+                implement.prompt
+            );
+            assert!(
+                !implement.prompt.contains("Revised plan"),
+                "{}",
+                implement.prompt
+            );
+            assert_eq!(saved.effective_artifact_id("plan"), "plan");
+        }
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn retry_plan_mixed_automation_replacement_uses_own_assessment() -> Result<()> {
+    use StepAutomationMode::{Automatic, Manual};
+    // Manual Plan + Auto Replan: retrying Plan at its own checkpoint sends the
+    // replacement through a fresh assessment and approval; the revision is auto.
+    {
+        let (_temp, target) = temp_git_repo();
+        let fake = Arc::new(FakeHarnessAdapter::with_actions([
+            (
+                "plan".into(),
+                vec![
+                    FakeAction::text("First original".into()),
+                    FakeAction::text("Replacement original".into()),
+                ],
+            ),
+            (
+                "plan_difficulty".into(),
+                vec![
+                    FakeAction::json(difficulty_response("high", "Edit a file. Verify it.")),
+                    FakeAction::json(difficulty_response("high", "Edit a file. Verify it.")),
+                ],
+            ),
+            (
+                "replan".into(),
+                vec![FakeAction::text("Revised replacement".into())],
+            ),
+            (
+                "implement".into(),
+                vec![implementation_edit("new.txt", "added")],
+            ),
+        ]));
+        let runner = fake_builtin_runner(fake.clone());
+        let id = runner
+            .start_controlled_with_options(
+                "plan_implement_review",
+                workflow_input(&target, "request"),
+                1,
+                TaskControl::default(),
+                TaskOptions::default().with_step_automation_overrides([
+                    ("plan".into(), Manual),
+                    ("replan".into(), Automatic),
+                ]),
+            )
+            .await?
+            .task_id;
+        let store = ArtifactStore::open(&target, id)?;
+        let (_, first_sequence) =
+            assert_pending_planning_approval(&store, id, "plan", "First original");
+        runner.retry_step(&target, id, "plan").await?;
+        assert_eq!(
+            fake.calls(),
+            ["plan", "plan_difficulty", "plan", "plan_difficulty"]
+        );
+        let (_, replacement_sequence) =
+            assert_pending_planning_approval(&store, id, "plan", "Replacement original");
+        assert!(replacement_sequence > first_sequence);
+        let saved = store.read_metadata()?;
+        assert!(
+            saved
+                .step_executions
+                .iter()
+                .any(|e| e.step_id == "plan" && e.sequence == first_sequence)
+        );
+        assert!(saved.step("replan").is_none());
+        accept_plan_approval(&target, id, "plan")?;
+        runner.resume(&target, id).await?;
+        assert_eq!(
+            fake.calls(),
+            [
+                "plan",
+                "plan_difficulty",
+                "plan",
+                "plan_difficulty",
+                "replan",
+                "implement"
+            ]
+        );
+        let implement = fake
+            .requests()
+            .into_iter()
+            .find(|r| r.step_id == "implement")
+            .unwrap();
+        assert!(
+            implement.prompt.contains("Revised replacement"),
+            "{}",
+            implement.prompt
+        );
+        assert!(
+            !implement.prompt.contains("First original"),
+            "{}",
+            implement.prompt
+        );
+        assert!(
+            !implement.prompt.contains("Replacement original"),
+            "{}",
+            implement.prompt
+        );
+    }
+    // Auto Plan + Manual Replan: retrying Plan from the Replan checkpoint runs
+    // the replacement automatically and pauses only at the new revision.
+    {
+        let (_temp, target) = temp_git_repo();
+        let fake = Arc::new(FakeHarnessAdapter::with_actions([
+            (
+                "plan".into(),
+                vec![
+                    FakeAction::text("First original".into()),
+                    FakeAction::text("Replacement original".into()),
+                ],
+            ),
+            (
+                "plan_difficulty".into(),
+                vec![
+                    FakeAction::json(difficulty_response("high", "Edit a file. Verify it.")),
+                    FakeAction::json(difficulty_response("high", "Edit a file. Verify it.")),
+                ],
+            ),
+            (
+                "replan".into(),
+                vec![
+                    FakeAction::text("Revised first".into()),
+                    FakeAction::text("Revised replacement".into()),
+                ],
+            ),
+            (
+                "implement".into(),
+                vec![implementation_edit("new.txt", "added")],
+            ),
+        ]));
+        let runner = fake_builtin_runner(fake.clone());
+        let id = runner
+            .start_controlled_with_options(
+                "plan_implement_review",
+                workflow_input(&target, "request"),
+                1,
+                TaskControl::default(),
+                TaskOptions::default().with_step_automation_overrides([
+                    ("plan".into(), Automatic),
+                    ("replan".into(), Manual),
+                ]),
+            )
+            .await?
+            .task_id;
+        let store = ArtifactStore::open(&target, id)?;
+        let (_, first_replan_sequence) =
+            assert_pending_planning_approval(&store, id, "replan", "Revised first");
+        runner.retry_step(&target, id, "plan").await?;
+        assert_eq!(
+            fake.calls(),
+            [
+                "plan",
+                "plan_difficulty",
+                "replan",
+                "plan",
+                "plan_difficulty",
+                "replan"
+            ]
+        );
+        let (_, replacement_sequence) =
+            assert_pending_planning_approval(&store, id, "replan", "Revised replacement");
+        assert!(replacement_sequence > first_replan_sequence);
+        accept_plan_approval(&target, id, "replan")?;
+        runner.resume(&target, id).await?;
+        let requests = fake.requests();
+        assert_eq!(
+            requests
+                .iter()
+                .filter(|r| r.step_id == "plan_difficulty")
+                .count(),
+            2
+        );
+        let implement = requests.iter().find(|r| r.step_id == "implement").unwrap();
+        assert!(
+            implement.prompt.contains("Revised replacement"),
+            "{}",
+            implement.prompt
+        );
+        assert!(
+            !implement.prompt.contains("Revised first"),
+            "{}",
+            implement.prompt
+        );
+        assert!(
+            !implement.prompt.contains("First original"),
+            "{}",
+            implement.prompt
+        );
+    }
+    // Auto Plan + Manual Replan: a High-to-Low reassessment on Plan retry
+    // removes the runtime Replan and sends the replacement original onward.
+    {
+        let (_temp, target) = temp_git_repo();
+        let fake = Arc::new(FakeHarnessAdapter::with_actions([
+            (
+                "plan".into(),
+                vec![
+                    FakeAction::text("First original".into()),
+                    FakeAction::text("Replacement original".into()),
+                ],
+            ),
+            (
+                "plan_difficulty".into(),
+                vec![
+                    FakeAction::json(difficulty_response("high", "Edit a file. Verify it.")),
+                    FakeAction::json(difficulty_response("low", "Local edit. Verify it.")),
+                ],
+            ),
+            (
+                "replan".into(),
+                vec![FakeAction::text("Revised first".into())],
+            ),
+            (
+                "implement".into(),
+                vec![implementation_edit("new.txt", "added")],
+            ),
+        ]));
+        let runner = fake_builtin_runner(fake.clone());
+        let id = runner
+            .start_controlled_with_options(
+                "plan_implement_review",
+                workflow_input(&target, "request"),
+                1,
+                TaskControl::default(),
+                TaskOptions::default().with_step_automation_overrides([
+                    ("plan".into(), Automatic),
+                    ("replan".into(), Manual),
+                ]),
+            )
+            .await?
+            .task_id;
+        let store = ArtifactStore::open(&target, id)?;
+        assert_pending_planning_approval(&store, id, "replan", "Revised first");
+        runner.retry_step(&target, id, "plan").await?;
+        assert_eq!(
+            fake.calls(),
+            [
+                "plan",
+                "plan_difficulty",
+                "replan",
+                "plan",
+                "plan_difficulty",
+                "implement"
+            ]
+        );
+        let saved = store.read_metadata()?;
+        assert!(saved.step("replan").is_none());
+        assert_eq!(
+            saved
+                .step_executions
+                .iter()
+                .filter(|e| e.step_id == "replan")
+                .count(),
+            1
+        );
+        assert_eq!(saved.effective_artifact_id("plan"), "plan");
+        let implement = fake
+            .requests()
+            .into_iter()
+            .find(|r| r.step_id == "implement")
+            .unwrap();
+        assert!(
+            implement.prompt.contains("Replacement original"),
+            "{}",
+            implement.prompt
+        );
+        assert!(
+            !implement.prompt.contains("Revised first"),
+            "{}",
+            implement.prompt
+        );
+        assert!(
+            !implement.prompt.contains("First original"),
+            "{}",
+            implement.prompt
+        );
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn retry_replan_mixed_automation_new_revision_keeps_original_assessment() -> Result<()> {
+    use StepAutomationMode::{Automatic, Manual};
+    // Auto Plan + Manual Replan: feedback-driven revision re-runs only Replan
+    // and pauses for its own approval, without Plan or classification.
+    {
+        let (_temp, target) = temp_git_repo();
+        let fake = planning_fake(
+            "high",
+            vec![
+                FakeAction::text("Revised first".into()),
+                FakeAction::text("Revised second".into()),
+                FakeAction::text("Explicit retry".into()),
+            ],
+        );
+        let runner = fake_builtin_runner(fake.clone());
+        let id = runner
+            .start_controlled_with_options(
+                "plan_implement_review",
+                workflow_input(&target, "request"),
+                1,
+                TaskControl::default(),
+                TaskOptions::default().with_step_automation_overrides([
+                    ("plan".into(), Automatic),
+                    ("replan".into(), Manual),
+                ]),
+            )
+            .await?
+            .task_id;
+        let store = ArtifactStore::open(&target, id)?;
+        assert_pending_planning_approval(&store, id, "replan", "Revised first");
+        reject_plan_approval(&target, id, "replan", "tighten the scope")?;
+        runner.resume(&target, id).await?;
+        assert_eq!(
+            fake.calls(),
+            ["plan", "plan_difficulty", "replan", "replan"]
+        );
+        let (previous, sequence) =
+            assert_pending_planning_approval(&store, id, "replan", "Revised second");
+        let requests = fake.requests();
+        assert_eq!(requests.iter().filter(|r| r.step_id == "plan").count(), 1);
+        assert_eq!(
+            requests
+                .iter()
+                .filter(|r| r.step_id == "plan_difficulty")
+                .count(),
+            1
+        );
+        let second = requests
+            .iter()
+            .filter(|r| r.step_id == "replan")
+            .nth(1)
+            .unwrap();
+        assert!(second.prompt.contains("Original plan"), "{}", second.prompt);
+        assert!(second.prompt.contains("Revised first"), "{}", second.prompt);
+        assert!(
+            second.prompt.contains("tighten the scope"),
+            "{}",
+            second.prompt
+        );
+        let before = store.read_metadata()?;
+        runner.retry_step(&target, id, "replan").await?;
+        let (pending, retry) =
+            assert_pending_planning_approval(&store, id, "replan", "Explicit retry");
+        assert!(retry > sequence);
+        assert_ne!(previous, pending);
+        assert!(store.root().join(previous).is_file());
+        let after = store.read_metadata()?;
+        assert_eq!(after.runtime_options, before.runtime_options);
+        assert_eq!(
+            after.latest_step_execution("plan").unwrap().difficulty,
+            before.latest_step_execution("plan").unwrap().difficulty
+        );
+        assert_eq!(
+            fake.calls(),
+            ["plan", "plan_difficulty", "replan", "replan", "replan"]
+        );
+        accept_plan_approval(&target, id, "replan")?;
+        runner.resume(&target, id).await?;
+        let implement = fake
+            .requests()
+            .into_iter()
+            .find(|r| r.step_id == "implement")
+            .unwrap();
+        assert!(
+            implement.prompt.contains("Explicit retry"),
+            "{}",
+            implement.prompt
+        );
+    }
+    // Manual Plan + Auto Replan: retrying the failed revision succeeds without
+    // another original or revised approval before Implement.
+    {
+        let (_temp, target) = temp_git_repo();
+        let fake = planning_fake(
+            "high",
+            vec![
+                FakeAction::fail("offline".into()),
+                FakeAction::fail("offline".into()),
+                FakeAction::text("Revised after retry".into()),
+            ],
+        );
+        let runner = fake_builtin_runner(fake.clone());
+        let id = runner
+            .start_controlled_with_options(
+                "plan_implement_review",
+                workflow_input(&target, "request"),
+                1,
+                TaskControl::default(),
+                TaskOptions::default().with_step_automation_overrides([
+                    ("plan".into(), Manual),
+                    ("replan".into(), Automatic),
+                ]),
+            )
+            .await?
+            .task_id;
+        let store = ArtifactStore::open(&target, id)?;
+        assert_pending_planning_approval(&store, id, "plan", "Original plan");
+        accept_plan_approval(&target, id, "plan")?;
+        runner.resume(&target, id).await?;
+        assert_eq!(
+            fake.calls(),
+            ["plan", "plan_difficulty", "replan", "replan"]
+        );
+        let failure = read_queued_user_question(&store, "replan").unwrap();
+        assert_eq!(
+            failure.presentation,
+            UserQuestionPresentation::Failure {
+                step: "replan".to_owned(),
+            }
+        );
+        assert!(
+            store
+                .read_metadata()?
+                .latest_step_execution("implement")
+                .is_none()
+        );
+        reject_plan_approval(&target, id, "replan", "retry the revision")?;
+        runner.resume(&target, id).await?;
+        assert_eq!(
+            fake.calls(),
+            [
+                "plan",
+                "plan_difficulty",
+                "replan",
+                "replan",
+                "replan",
+                "implement"
+            ]
+        );
+        let saved = store.read_metadata()?;
+        assert!(saved.step("plan").unwrap().pending_question.is_none());
+        assert!(saved.step("replan").unwrap().pending_question.is_none());
+        let actionable: Vec<&str> = saved
+            .steps
+            .iter()
+            .filter(|step| step.pending_question.is_some())
+            .map(|step| step.id.as_str())
+            .collect();
+        assert_eq!(actionable, ["implement"]);
+        let requests = fake.requests();
+        assert_eq!(requests.iter().filter(|r| r.step_id == "plan").count(), 1);
+        assert_eq!(
+            requests
+                .iter()
+                .filter(|r| r.step_id == "plan_difficulty")
+                .count(),
+            1
+        );
+        let implement = requests.iter().find(|r| r.step_id == "implement").unwrap();
+        assert!(
+            implement.prompt.contains("Revised after retry"),
+            "{}",
+            implement.prompt
+        );
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn live_changes_leave_pending_planning_approvals_actionable() -> Result<()> {
+    use StepAutomationMode::{Automatic, Manual};
+    let (_temp, target) = temp_git_repo();
+    let fake = planning_fake("high", vec![FakeAction::text("Revised plan".into())]);
+    let runner = fake_builtin_runner(fake.clone());
+    let id = runner
+        .start_controlled_with_options(
+            "plan_implement_review",
+            workflow_input(&target, "request"),
+            1,
+            live_control(&[("plan", Manual), ("replan", Manual)]),
+            TaskOptions::default().with_step_automation_overrides([
+                ("plan".into(), Manual),
+                ("replan".into(), Manual),
+            ]),
+        )
+        .await?
+        .task_id;
+    let store = ArtifactStore::open(&target, id)?;
+    let plan_pending = assert_pending_planning_approval(&store, id, "plan", "Original plan");
+    let plan_bytes = fs::read(store.question_path("plan"))?;
+    assert_eq!(fake.calls(), ["plan", "plan_difficulty"]);
+    // Conflicting live Auto settings neither answer nor replace the question.
+    runner
+        .resume_controlled(
+            &target,
+            id,
+            live_control(&[("plan", Automatic), ("replan", Automatic)]),
+        )
+        .await?;
+    assert_eq!(fake.calls(), ["plan", "plan_difficulty"]);
+    assert_eq!(
+        assert_pending_planning_approval(&store, id, "plan", "Original plan"),
+        plan_pending
+    );
+    assert_eq!(fs::read(store.question_path("plan"))?, plan_bytes);
+    accept_plan_approval(&target, id, "plan")?;
+    runner
+        .resume_controlled(
+            &target,
+            id,
+            live_control(&[("plan", Automatic), ("replan", Manual)]),
+        )
+        .await?;
+    assert_eq!(fake.calls(), ["plan", "plan_difficulty", "replan"]);
+    let replan_pending = assert_pending_planning_approval(&store, id, "replan", "Revised plan");
+    let replan_bytes = fs::read(store.question_path("replan"))?;
+    let options_before = store.read_metadata()?.runtime_options.clone();
+    runner
+        .resume_controlled(
+            &target,
+            id,
+            live_control(&[("plan", Automatic), ("replan", Automatic)]),
+        )
+        .await?;
+    assert_eq!(fake.calls(), ["plan", "plan_difficulty", "replan"]);
+    assert_eq!(
+        assert_pending_planning_approval(&store, id, "replan", "Revised plan"),
+        replan_pending
+    );
+    assert_eq!(store.read_metadata()?.runtime_options, options_before);
+    assert_eq!(fs::read(store.question_path("replan"))?, replan_bytes);
+    accept_plan_approval(&target, id, "replan")?;
+    runner
+        .resume_controlled(
+            &target,
+            id,
+            live_control(&[("plan", Automatic), ("replan", Automatic)]),
+        )
+        .await?;
+    assert_eq!(
+        fake.calls(),
+        ["plan", "plan_difficulty", "replan", "implement"]
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn interrupted_replan_recovery_uses_effective_replan_mode() -> Result<()> {
+    use StepAutomationMode::{Automatic, Manual};
+    let (_temp, target) = temp_git_repo();
+    let fake = planning_fake("high", vec![FakeAction::text("Revised plan".into())]);
+    let runner = fake_builtin_runner(fake.clone());
+    let id = runner
+        .start_controlled_with_options(
+            "plan_implement_review",
+            workflow_input(&target, "request"),
+            1,
+            TaskControl::default(),
+            TaskOptions::default().with_step_automation_overrides([
+                ("plan".into(), Automatic),
+                ("replan".into(), Manual),
+            ]),
+        )
+        .await?
+        .task_id;
+    let store = ArtifactStore::open(&target, id)?;
+    assert_pending_planning_approval(&store, id, "replan", "Revised plan");
+    let calls_before = fake.calls();
+    // Simulate a crash after durable Markdown, before publishing the question.
+    let simulate_crash = |store: &ArtifactStore| -> Result<()> {
+        store.mutate_current_metadata(|m| {
+            let step = m.step_mut("replan")?;
+            step.status = StepStatus::Running;
+            step.pending_question = None;
+            step.artifact = None;
+            step.completed_at = None;
+            m.step_executions.last_mut().unwrap().completed_at = None;
+            m.set_status(TaskStatus::Stopped);
+            Ok(true)
+        })?;
+        Ok(())
+    };
+    simulate_crash(&store)?;
+    // Effective Manual Replan publishes the revision approval once, without
+    // resubmitting Replan or classification; a conflicting live Plan is ignored.
+    let outcome = runner
+        .resume_controlled(
+            &target,
+            id,
+            live_control(&[("plan", Manual), ("replan", Manual)]),
+        )
+        .await?;
+    assert_eq!(outcome.status, TaskStatus::WaitingForUser);
+    assert_eq!(fake.calls(), calls_before);
+    assert_pending_planning_approval(&store, id, "replan", "Revised plan");
+    // The simulated crash left the first numbered record without a pointer.
+    assert_eq!(
+        store.question_path("replan"),
+        latest_step_execution_file(&store, "replan", "question-0002.json")
+    );
+    // Reset the crash and recover under effective Automatic Replan: the saved
+    // revision proceeds with no approval and no new harness requests for it.
+    simulate_crash(&store)?;
+    let outcome = runner
+        .resume_controlled(
+            &target,
+            id,
+            live_control(&[("plan", Manual), ("replan", Automatic)]),
+        )
+        .await?;
+    assert_eq!(outcome.status, TaskStatus::WaitingForUser);
+    assert_eq!(
+        fake.calls(),
+        ["plan", "plan_difficulty", "replan", "implement"]
+    );
+    assert!(!latest_step_execution_file(&store, "replan", "question-0003.json").exists());
+    let saved = store.read_metadata()?;
+    assert_eq!(saved.step("replan").unwrap().status, StepStatus::Completed);
+    assert_eq!(saved.effective_artifact_id("plan"), "replan");
+    assert_eq!(
+        saved
+            .step_executions
+            .iter()
+            .filter(|e| e.step_id == "replan")
+            .count(),
+        1
+    );
+    let implement = fake
+        .requests()
+        .into_iter()
+        .find(|r| r.step_id == "implement")
+        .unwrap();
+    assert!(
+        implement.prompt.contains("Revised plan"),
+        "{}",
+        implement.prompt
+    );
+    assert!(
+        !implement.prompt.contains("Original plan"),
+        "{}",
+        implement.prompt
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn replan_fallback_uses_effective_plan_automation() -> Result<()> {
+    use StepAutomationMode::{Automatic, Manual};
+    struct Case {
+        name: &'static str,
+        saved_plan: StepAutomationMode,
+        saved_replan: StepAutomationMode,
+        task_wide: Option<TaskAutomationMode>,
+        dashboard_live_plan: Option<StepAutomationMode>,
+        legacy_unapproved: bool,
+        expect_plan_approval: bool,
+    }
+    let cases = [
+        // Explicitly approved original: no further approval under either mode.
+        Case {
+            name: "approved-original",
+            saved_plan: Manual,
+            saved_replan: Automatic,
+            task_wide: None,
+            dashboard_live_plan: None,
+            legacy_unapproved: false,
+            expect_plan_approval: false,
+        },
+        // Unrecorded automatic original under saved Auto Plan: continue freely.
+        Case {
+            name: "auto-saved-plan",
+            saved_plan: Automatic,
+            saved_replan: Manual,
+            task_wide: None,
+            dashboard_live_plan: None,
+            legacy_unapproved: false,
+            expect_plan_approval: false,
+        },
+        // Live Dashboard Manual Plan governs the fallback decision.
+        Case {
+            name: "dashboard-live-manual-plan",
+            saved_plan: Automatic,
+            saved_replan: Manual,
+            task_wide: None,
+            dashboard_live_plan: Some(Manual),
+            legacy_unapproved: false,
+            expect_plan_approval: true,
+        },
+        // Older unrecorded record with live Dashboard Auto Plan: continue freely.
+        Case {
+            name: "legacy-live-auto-plan",
+            saved_plan: Manual,
+            saved_replan: Automatic,
+            task_wide: None,
+            dashboard_live_plan: Some(Automatic),
+            legacy_unapproved: true,
+            expect_plan_approval: false,
+        },
+        // Task-wide Manual overrides saved Auto and live Auto for the fallback.
+        Case {
+            name: "task-wide-manual",
+            saved_plan: Automatic,
+            saved_replan: Automatic,
+            task_wide: Some(TaskAutomationMode::Manual),
+            dashboard_live_plan: Some(Automatic),
+            legacy_unapproved: true,
+            expect_plan_approval: true,
+        },
+        // Task-wide Automatic overrides saved Manual and live Manual.
+        Case {
+            name: "task-wide-automatic",
+            saved_plan: Manual,
+            saved_replan: Manual,
+            task_wide: Some(TaskAutomationMode::Automatic),
+            dashboard_live_plan: Some(Manual),
+            legacy_unapproved: false,
+            expect_plan_approval: false,
+        },
+    ];
+    for case in &cases {
+        let (_temp, target) = temp_git_repo();
+        let fake = Arc::new(FakeHarnessAdapter::with_actions([
+            (
+                "plan".into(),
+                vec![FakeAction::text("Fallback original".into())],
+            ),
+            (
+                "plan_difficulty".into(),
+                vec![FakeAction::fail("offline".into())],
+            ),
+            (
+                "replan".into(),
+                vec![
+                    FakeAction::fail("offline".into()),
+                    FakeAction::fail("offline".into()),
+                ],
+            ),
+            (
+                "implement".into(),
+                vec![FakeAction::ask_user(HarnessUserQuestion {
+                    explain: None,
+                    question: "Which file?".into(),
+                    options: Vec::new(),
+                    kind: HarnessQuestionKind::Clarification,
+                    restored_indices: Vec::new(),
+                })],
+            ),
+        ]));
+        let runner = fake_builtin_runner(fake.clone());
+        let mut options = TaskOptions::default().with_step_automation_overrides([
+            ("plan".into(), case.saved_plan),
+            ("replan".into(), case.saved_replan),
+        ]);
+        if let Some(task_wide) = case.task_wide {
+            options = options.with_automation(task_wide);
+        }
+        let effective_replan = match case.task_wide {
+            Some(TaskAutomationMode::Manual) => Manual,
+            Some(TaskAutomationMode::Automatic) => Automatic,
+            _ => case.saved_replan,
+        };
+        let effective_plan = match case.task_wide {
+            Some(TaskAutomationMode::Manual) => Manual,
+            Some(TaskAutomationMode::Automatic) => Automatic,
+            _ => case.saved_plan,
+        };
+        let id = runner
+            .start_controlled_with_options(
+                "plan_implement_review",
+                workflow_input(&target, "edit"),
+                1,
+                TaskControl::default(),
+                options,
+            )
+            .await?
+            .task_id;
+        let store = ArtifactStore::open(&target, id)?;
+        if effective_plan == Manual {
+            assert_pending_planning_approval(&store, id, "plan", "Fallback original");
+            accept_plan_approval(&target, id, "plan")?;
+            runner.resume(&target, id).await?;
+        }
+        let saved = store.read_metadata()?;
+        assert_eq!(
+            saved.step("replan").unwrap().status,
+            StepStatus::WaitingForUser,
+            "{}",
+            case.name
+        );
+        assert!(
+            saved.latest_step_execution("implement").is_none(),
+            "{}",
+            case.name
+        );
+        let failure = read_queued_user_question(&store, "replan").unwrap();
+        assert_eq!(failure.task_id, id, "{}", case.name);
+        assert_eq!(failure.step_id, "replan", "{}", case.name);
+        assert_eq!(
+            failure.presentation,
+            UserQuestionPresentation::Failure {
+                step: "replan".to_owned(),
+            },
+            "{}",
+            case.name
+        );
+        for label in ["Retry", "Use original plan", "Stop"] {
+            assert!(
+                failure.question.contains(label),
+                "{}: {}",
+                case.name,
+                failure.question
+            );
+        }
+        let failure_path = saved
+            .step("replan")
+            .unwrap()
+            .pending_question
+            .clone()
+            .unwrap();
+        let replan_calls = fake.calls().iter().filter(|c| **c == "replan").count();
+        assert_eq!(
+            replan_calls,
+            if effective_replan == Automatic { 2 } else { 1 },
+            "{}",
+            case.name
+        );
+        if case.legacy_unapproved {
+            let mut old = store.read_metadata()?;
+            old.step_mut("replan")?.retry_state.original_plan_approved = false;
+            store.write_runtime_metadata_preserving_user_fields(&mut old)?;
+        }
+        if case.dashboard_live_plan.is_some() {
+            accept_checkpoint(
+                &target,
+                id,
+                "replan",
+                CheckpointSource::Dashboard(None, case.dashboard_live_plan, Some(failure_path)),
+            )?;
+        } else {
+            accept_plan_approval(&target, id, "replan")?;
+        }
+        let saved = store.read_metadata()?;
+        assert_eq!(
+            saved.step("replan").unwrap().status,
+            StepStatus::Skipped,
+            "{}",
+            case.name
+        );
+        assert!(
+            saved.step("replan").unwrap().pending_question.is_none(),
+            "{}",
+            case.name
+        );
+        assert_eq!(saved.effective_artifact_id("plan"), "plan", "{}", case.name);
+        if case.expect_plan_approval {
+            assert_pending_planning_approval(&store, id, "plan", "Fallback original");
+            assert!(!replan_eligible(&saved)?, "{}", case.name);
+            accept_plan_approval(&target, id, "plan")?;
+            let saved = store.read_metadata()?;
+            assert_eq!(
+                saved.step("replan").unwrap().status,
+                StepStatus::Skipped,
+                "{}",
+                case.name
+            );
+            assert!(!replan_eligible(&saved)?, "{}", case.name);
+        } else {
+            assert_eq!(
+                saved.step("plan").unwrap().status,
+                StepStatus::Completed,
+                "{}",
+                case.name
+            );
+            assert!(
+                saved.step("plan").unwrap().pending_question.is_none(),
+                "{}",
+                case.name
+            );
+        }
+        runner.resume(&target, id).await?;
+        let mut expected_calls = vec!["plan", "plan_difficulty"];
+        expected_calls.extend(std::iter::repeat_n("replan", replan_calls));
+        expected_calls.push("implement");
+        assert_eq!(fake.calls(), expected_calls, "{}", case.name);
+        let clarification = read_queued_user_question(&store, "implement")?;
+        assert_eq!(clarification.question, "Which file?", "{}", case.name);
+        let requests = fake.requests();
+        assert_eq!(
+            requests
+                .iter()
+                .filter(|r| r.step_id == "plan_difficulty")
+                .count(),
+            1,
+            "{}",
+            case.name
+        );
+        let implement = requests.iter().find(|r| r.step_id == "implement").unwrap();
+        assert!(
+            implement.prompt.contains("Fallback original"),
+            "{}: {}",
+            case.name,
+            implement.prompt
+        );
+    }
+    Ok(())
+}
+
+fn planning_fake(tier: &str, replan_actions: Vec<FakeAction>) -> Arc<FakeHarnessAdapter> {
+    Arc::new(FakeHarnessAdapter::with_actions([
+        (
+            "plan".into(),
+            vec![FakeAction::text("Original plan".into())],
+        ),
+        (
+            "plan_difficulty".into(),
+            vec![FakeAction::json(difficulty_response(
+                tier,
+                "Edit a file. Verify it.",
+            ))],
+        ),
+        ("replan".into(), replan_actions),
+        (
+            "implement".into(),
+            vec![implementation_edit("new.txt", "added")],
+        ),
+    ]))
+}
+
+fn remove_saved_replan_override(options: &TaskOptions) -> TaskOptions {
+    let mut value = serde_json::to_value(options).unwrap();
+    if let Some(overrides) = value
+        .get_mut("step_automation_overrides")
+        .and_then(serde_json::Value::as_object_mut)
+    {
+        overrides.remove("replan");
+    }
+    serde_json::from_value(value).unwrap()
+}
+
+fn prepare_legacy_planning_task(
+    runner: &TaskRunner,
+    target: &Utf8Path,
+    prepared_options: TaskOptions,
+    strip_replan: bool,
+) -> Result<Uuid> {
+    let id = runner
+        .prepare_start_with_options(
+            "plan_implement_review",
+            workflow_input(target, "request"),
+            1,
+            prepared_options,
+        )?
+        .task_id;
+    if strip_replan {
+        let store = ArtifactStore::open(target, id)?;
+        let mut metadata = store.read_metadata()?;
+        metadata.runtime_options = Some(remove_saved_replan_override(
+            metadata.runtime_options.as_ref().unwrap(),
+        ));
+        store.replace_metadata(&metadata)?;
+    }
+    Ok(id)
+}
+
+fn saved_planning_override(
+    target: &Utf8Path,
+    id: Uuid,
+    step: &str,
+) -> Result<Option<StepAutomationMode>> {
+    let metadata = ArtifactStore::open(target, id)?.read_metadata()?;
+    Ok(metadata
+        .runtime_options
+        .unwrap()
+        .step_automation_override(step))
+}
+
+#[tokio::test]
+async fn legacy_automatic_plan_restores_automatic_replan() -> Result<()> {
+    use StepAutomationMode::{Automatic, Manual};
+    let (_temp, target) = temp_git_repo();
+    let fake = planning_fake("high", vec![FakeAction::text("Revised plan".into())]);
+    let runner = fake_builtin_runner(fake.clone());
+    let id = prepare_legacy_planning_task(
+        &runner,
+        &target,
+        TaskOptions::default()
+            .with_labels(["keep".to_owned()])
+            .with_step_automation_overrides([("plan".to_owned(), Automatic)]),
+        true,
+    )?;
+    assert_eq!(
+        saved_planning_override(&target, id, "plan")?,
+        Some(Automatic)
+    );
+    assert_eq!(saved_planning_override(&target, id, "replan")?, None);
+    let frozen_graph =
+        serde_json::to_value(ArtifactStore::open(&target, id)?.read_metadata()?.graph)?;
+    let conflicting = TaskOptions::default().with_step_automation_overrides([
+        ("plan".to_owned(), Manual),
+        ("replan".to_owned(), Manual),
+    ]);
+    runner
+        .start_prepared_with_options(&target, id, TaskControl::default(), conflicting)
+        .await?;
+    assert_eq!(
+        fake.calls(),
+        ["plan", "plan_difficulty", "replan", "implement"]
+    );
+    let implement = fake
+        .requests()
+        .into_iter()
+        .find(|request| request.step_id == "implement")
+        .unwrap();
+    assert!(
+        implement.prompt.contains("Revised plan"),
+        "{}",
+        implement.prompt
+    );
+    let store = ArtifactStore::open(&target, id)?;
+    let saved = store.read_metadata()?;
+    let saved_options = saved.runtime_options.as_ref().unwrap();
+    assert_eq!(
+        saved_options.step_automation_override("plan"),
+        Some(Automatic)
+    );
+    assert_eq!(
+        saved_options.step_automation_override("replan"),
+        Some(Automatic)
+    );
+    assert_eq!(saved_options.labels(), ["keep".to_owned()]);
+    assert_eq!(serde_json::to_value(&saved.graph)?, frozen_graph);
+    Ok(())
+}
+
+#[tokio::test]
+async fn legacy_manual_or_missing_plan_restores_manual_replan() -> Result<()> {
+    use StepAutomationMode::{Automatic, Manual};
+    for (prepared, saved_plan, conflicting) in [
+        (
+            TaskOptions::default().with_step_automation_overrides([("plan".to_owned(), Manual)]),
+            Some(Manual),
+            TaskOptions::default().with_step_automation_overrides([
+                ("plan".to_owned(), Automatic),
+                ("replan".to_owned(), Automatic),
+            ]),
+        ),
+        (
+            TaskOptions::default(),
+            None,
+            TaskOptions::default()
+                .with_step_automation_overrides([("replan".to_owned(), Automatic)]),
+        ),
+    ] {
+        let (_temp, target) = temp_git_repo();
+        let fake = planning_fake("high", vec![FakeAction::text("Revised plan".into())]);
+        let runner = fake_builtin_runner(fake.clone());
+        let id = prepare_legacy_planning_task(&runner, &target, prepared, true)?;
+        let outcome = runner
+            .start_prepared_with_options(&target, id, TaskControl::default(), conflicting.clone())
+            .await?;
+        assert_eq!(outcome.status, TaskStatus::WaitingForUser);
+        assert_eq!(fake.calls(), ["plan", "plan_difficulty"]);
+        let store = ArtifactStore::open(&target, id)?;
+        assert_eq!(
+            store.read_metadata()?.step("plan").unwrap().status,
+            StepStatus::WaitingForUser
+        );
+        accept_plan_approval(&target, id, "plan")?;
+        runner
+            .resume_controlled_with_options(
+                &target,
+                id,
+                TaskControl::default(),
+                conflicting.clone(),
+            )
+            .await?;
+        assert_eq!(fake.calls(), ["plan", "plan_difficulty", "replan"]);
+        let saved = store.read_metadata()?;
+        assert_eq!(
+            saved.step("replan").unwrap().status,
+            StepStatus::WaitingForUser
+        );
+        assert_eq!(saved.step("implement").unwrap().attempts, 0);
+        assert_eq!(
+            saved
+                .runtime_options
+                .as_ref()
+                .unwrap()
+                .step_automation_override("plan"),
+            saved_plan
+        );
+        assert_eq!(
+            saved
+                .runtime_options
+                .as_ref()
+                .unwrap()
+                .step_automation_override("replan"),
+            Some(Manual)
+        );
+        accept_plan_approval(&target, id, "replan")?;
+        runner
+            .resume_controlled_with_options(&target, id, TaskControl::default(), conflicting)
+            .await?;
+        assert_eq!(
+            fake.calls(),
+            ["plan", "plan_difficulty", "replan", "implement"]
+        );
+        assert_eq!(saved_planning_override(&target, id, "plan")?, saved_plan);
+        assert_eq!(
+            saved_planning_override(&target, id, "replan")?,
+            Some(Manual)
+        );
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn explicit_independent_planning_settings_survive_conflicting_caller() -> Result<()> {
+    use StepAutomationMode::{Automatic, Manual};
+    for (plan_mode, replan_mode, flipped_plan, flipped_replan) in [
+        (Automatic, Manual, Manual, Automatic),
+        (Manual, Automatic, Automatic, Manual),
+    ] {
+        let (_temp, target) = temp_git_repo();
+        let fake = planning_fake("high", vec![FakeAction::text("Revised plan".into())]);
+        let runner = fake_builtin_runner(fake.clone());
+        let id = prepare_legacy_planning_task(
+            &runner,
+            &target,
+            TaskOptions::default().with_step_automation_overrides([
+                ("plan".to_owned(), plan_mode),
+                ("replan".to_owned(), replan_mode),
+            ]),
+            false,
+        )?;
+        let conflicting = TaskOptions::default().with_step_automation_overrides([
+            ("plan".to_owned(), flipped_plan),
+            ("replan".to_owned(), flipped_replan),
+        ]);
+        let outcome = runner
+            .start_prepared_with_options(&target, id, TaskControl::default(), conflicting.clone())
+            .await?;
+        let store = ArtifactStore::open(&target, id)?;
+        if plan_mode == Manual {
+            assert_eq!(outcome.status, TaskStatus::WaitingForUser);
+            assert_eq!(fake.calls(), ["plan", "plan_difficulty"]);
+            accept_plan_approval(&target, id, "plan")?;
+            runner
+                .resume_controlled_with_options(
+                    &target,
+                    id,
+                    TaskControl::default(),
+                    conflicting.clone(),
+                )
+                .await?;
+        }
+        if replan_mode == Manual {
+            assert_eq!(fake.calls(), ["plan", "plan_difficulty", "replan"]);
+            let saved = store.read_metadata()?;
+            assert_eq!(
+                saved.step("replan").unwrap().status,
+                StepStatus::WaitingForUser
+            );
+            accept_plan_approval(&target, id, "replan")?;
+            runner
+                .resume_controlled_with_options(&target, id, TaskControl::default(), conflicting)
+                .await?;
+        }
+        assert_eq!(
+            fake.calls(),
+            ["plan", "plan_difficulty", "replan", "implement"]
+        );
+        assert_eq!(
+            saved_planning_override(&target, id, "plan")?,
+            Some(plan_mode)
+        );
+        assert_eq!(
+            saved_planning_override(&target, id, "replan")?,
+            Some(replan_mode)
+        );
+    }
+    Ok(())
+}
+
+fn conflicting_launch_manifest(
+    manifest: &crate::launch_manifest::TuiLaunchManifest,
+    plan: &str,
+    replan: &str,
+) -> Result<crate::launch_manifest::TuiLaunchManifest> {
+    let mut value = serde_json::to_value(manifest)?;
+    value["options"]["step_automation_overrides"]["plan"] = json!(plan);
+    value["options"]["step_automation_overrides"]["replan"] = json!(replan);
+    Ok(serde_json::from_value(value)?)
+}
+
+fn fake_adapters(fake: &Arc<FakeHarnessAdapter>) -> HarnessAdapterMap {
+    let mut adapters = HarnessAdapterMap::new();
+    adapters.insert(HarnessKind::Codex, fake.clone());
+    adapters.insert(HarnessKind::Antigravity, fake.clone());
+    adapters
+}
+
+#[tokio::test]
+async fn legacy_saved_decisions_govern_manifest_execution_and_continuation() -> Result<()> {
+    use crate::launch_manifest::{
+        execute_tui_launch_manifest_with_lock, prepare_triggered_workflow_launch,
+        read_tui_launch_manifest, write_tui_launch_manifest,
+    };
+    use StepAutomationMode::Automatic;
+    let (_temp, target) = temp_git_repo();
+    let fake = planning_fake("high", vec![FakeAction::text("Revised plan".into())]);
+    let (pending, prepared_manifest) = prepare_triggered_workflow_launch(
+        &target,
+        "plan_implement_review",
+        workflow_input(&target, "request"),
+        1,
+        TaskOptions::default()
+            .with_labels(["keep".to_owned()])
+            .with_step_automation_overrides([("plan".to_owned(), Automatic)]),
+    )?;
+    let id = pending.task_id;
+    let store = ArtifactStore::open(&target, id)?;
+    let mut metadata = store.read_metadata()?;
+    metadata.runtime_options = Some(remove_saved_replan_override(
+        metadata.runtime_options.as_ref().unwrap(),
+    ));
+    store.replace_metadata(&metadata)?;
+    assert_eq!(saved_planning_override(&target, id, "replan")?, None);
+
+    let resume = crate::launch_manifest::TuiLaunchManifest::resume_workflow(TaskOptions::default());
+    let prepared_resume = resume.with_prepared_minimum(&target, id)?;
+    let recovered = prepared_resume.workflow_options().unwrap();
+    assert_eq!(
+        recovered.step_automation_override("replan"),
+        Some(Automatic)
+    );
+    assert_eq!(recovered.labels(), ["keep".to_owned()]);
+    assert_eq!(saved_planning_override(&target, id, "replan")?, None);
+
+    let manifest = conflicting_launch_manifest(&prepared_manifest, "manual", "manual")?;
+    write_tui_launch_manifest(&pending.task_dir, &manifest)?;
+    let outcome = execute_tui_launch_manifest_with_lock(
+        target.clone(),
+        id,
+        manifest,
+        TaskControl::default(),
+        fake_adapters(&fake),
+        None,
+    )
+    .await?;
+    assert_eq!(outcome.status, TaskStatus::WaitingForUser);
+    assert_eq!(
+        fake.calls(),
+        ["plan", "plan_difficulty", "replan", "implement"]
+    );
+    let implement = fake
+        .requests()
+        .into_iter()
+        .find(|request| request.step_id == "implement")
+        .unwrap();
+    assert!(implement.prompt.contains("Revised plan"));
+    assert_eq!(
+        saved_planning_override(&target, id, "replan")?,
+        Some(Automatic)
+    );
+    let retained = read_tui_launch_manifest(&outcome.task_dir)?;
+    let retained_options = retained.workflow_options().unwrap();
+    assert_eq!(
+        retained_options.step_automation_override("plan"),
+        Some(Automatic)
+    );
+    assert_eq!(
+        retained_options.step_automation_override("replan"),
+        Some(Automatic)
+    );
+    assert_eq!(retained_options.labels(), ["keep".to_owned()]);
+    Ok(())
+}
+
+#[tokio::test]
+async fn legacy_manifest_change_and_checkout_deferral_leave_saved_options_untouched() -> Result<()>
+{
+    use crate::launch_manifest::{
+        execute_tui_launch_manifest_with_lock, prepare_triggered_workflow_launch,
+        tui_launch_manifest_path, write_tui_launch_manifest,
+    };
+    use StepAutomationMode::Automatic;
+    let (_temp, target) = temp_git_repo();
+    let fake = planning_fake("high", vec![FakeAction::text("Revised plan".into())]);
+    let (pending, prepared_manifest) = prepare_triggered_workflow_launch(
+        &target,
+        "plan_implement_review",
+        workflow_input(&target, "request"),
+        1,
+        TaskOptions::default().with_step_automation_overrides([("plan".to_owned(), Automatic)]),
+    )?;
+    let id = pending.task_id;
+    let store = ArtifactStore::open(&target, id)?;
+    let mut metadata = store.read_metadata()?;
+    metadata.runtime_options = Some(remove_saved_replan_override(
+        metadata.runtime_options.as_ref().unwrap(),
+    ));
+    store.replace_metadata(&metadata)?;
+    let saved_before = store.read_metadata()?;
+
+    let blocker = TaskMetadata::new("workflow", target.clone(), None, TaskKind::Workflow, 1);
+    ArtifactStore::create(&target, &blocker)?;
+    crate::checkout_gate::register(&target, &blocker)?;
+    let prepared_manifest = prepared_manifest.with_serial_predecessors([blocker.id]);
+    let on_disk = conflicting_launch_manifest(&prepared_manifest, "manual", "manual")?;
+    write_tui_launch_manifest(&pending.task_dir, &on_disk)?;
+    let manifest_bytes = fs::read(tui_launch_manifest_path(&pending.task_dir))?;
+    let supplied = conflicting_launch_manifest(&prepared_manifest, "auto", "manual")?;
+    let error = execute_tui_launch_manifest_with_lock(
+        target.clone(),
+        id,
+        supplied,
+        TaskControl::default(),
+        fake_adapters(&fake),
+        None,
+    )
+    .await
+    .unwrap_err();
+    assert!(
+        format!("{error:#}").contains("launch manifest changed before execution"),
+        "{error:#}"
+    );
+    assert_eq!(
+        store.read_metadata()?.runtime_options,
+        saved_before.runtime_options
+    );
+
+    // With matching identity the checkout gate still precedes publication.
+    let error = execute_tui_launch_manifest_with_lock(
+        target.clone(),
+        id,
+        on_disk,
+        TaskControl::default(),
+        fake_adapters(&fake),
+        None,
+    )
+    .await
+    .unwrap_err();
+    assert!(error.is::<crate::checkout_gate::Deferred>(), "{error:#}");
+    assert_eq!(fake.calls(), Vec::<&str>::new());
+    assert_eq!(
+        fs::read(tui_launch_manifest_path(&pending.task_dir))?,
+        manifest_bytes
+    );
+    let saved_after = store.read_metadata()?;
+    assert_eq!(saved_after.runtime_options, saved_before.runtime_options);
+    assert_eq!(saved_after.status, saved_before.status);
+    assert!(saved_after.step_executions.is_empty());
+    Ok(())
+}
+
+#[tokio::test]
+async fn legacy_replan_question_preserves_recovered_automatic_mode() -> Result<()> {
+    use StepAutomationMode::{Automatic, Manual};
+    let (_temp, target) = temp_git_repo();
+    let fake = planning_fake(
+        "high",
+        vec![
+            FakeAction::ask_user(HarnessUserQuestion {
+                explain: None,
+                question: "Which file?".into(),
+                options: Vec::new(),
+                kind: HarnessQuestionKind::Clarification,
+                restored_indices: Vec::new(),
+            }),
+            FakeAction::text("Revised instructions".into()),
+        ],
+    );
+    let runner = fake_builtin_runner(fake.clone());
+    let id = prepare_legacy_planning_task(
+        &runner,
+        &target,
+        TaskOptions::default().with_step_automation_overrides([("plan".to_owned(), Automatic)]),
+        true,
+    )?;
+    let conflicting =
+        TaskOptions::default().with_step_automation_overrides([("replan".to_owned(), Manual)]);
+    let outcome = runner
+        .start_prepared_with_options(&target, id, TaskControl::default(), conflicting.clone())
+        .await?;
+    assert_eq!(outcome.status, TaskStatus::WaitingForUser);
+    assert_eq!(fake.calls(), ["plan", "plan_difficulty", "replan"]);
+    let store = ArtifactStore::open(&target, id)?;
+    let saved = store.read_metadata()?;
+    assert!(saved.step("replan").unwrap().pending_question.is_some());
+    assert_eq!(
+        saved
+            .runtime_options
+            .as_ref()
+            .unwrap()
+            .step_automation_override("replan"),
+        Some(Automatic)
+    );
+
+    answer_user_step(&target, id, "replan", json!("new.txt"))?;
+    runner
+        .resume_controlled_with_options(&target, id, TaskControl::default(), conflicting)
+        .await?;
+    assert_eq!(
+        fake.calls(),
+        ["plan", "plan_difficulty", "replan", "replan", "implement"]
+    );
+    let requests = fake.requests();
+    assert_eq!(
+        requests
+            .iter()
+            .filter(|request| request.step_id == "plan_difficulty")
+            .count(),
+        1
+    );
+    assert!(requests[4].prompt.contains("Revised instructions"));
+    assert_eq!(
+        saved_planning_override(&target, id, "replan")?,
+        Some(Automatic)
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn legacy_planning_settings_survive_plan_and_replan_retry() -> Result<()> {
+    use StepAutomationMode::{Automatic, Manual};
+    let (_temp, target) = temp_git_repo();
+    let fake = Arc::new(FakeHarnessAdapter::with_actions([
+        (
+            "plan".into(),
+            vec![
+                FakeAction::text("First plan".into()),
+                FakeAction::text("Replacement plan".into()),
+            ],
+        ),
+        (
+            "plan_difficulty".into(),
+            vec![
+                FakeAction::json(difficulty_response("high", "Edit a file. Verify it.")),
+                FakeAction::json(difficulty_response("high", "Edit a file. Verify it.")),
+            ],
+        ),
+        (
+            "replan".into(),
+            vec![
+                FakeAction::text("Revised first".into()),
+                FakeAction::text("Revised second".into()),
+                FakeAction::text("Revised third".into()),
+            ],
+        ),
+        (
+            "implement".into(),
+            vec![implementation_edit("new.txt", "added")],
+        ),
+    ]));
+    let runner = fake_builtin_runner(fake.clone());
+    let id = prepare_legacy_planning_task(
+        &runner,
+        &target,
+        TaskOptions::default()
+            .with_labels(["keep".to_owned()])
+            .with_step_automation_overrides([("plan".to_owned(), Manual)]),
+        true,
+    )?;
+    let conflicting = TaskOptions::default().with_step_automation_overrides([
+        ("plan".to_owned(), Automatic),
+        ("replan".to_owned(), Automatic),
+    ]);
+    runner
+        .start_prepared_with_options(&target, id, TaskControl::default(), conflicting.clone())
+        .await?;
+    assert_eq!(fake.calls(), ["plan", "plan_difficulty"]);
+    accept_plan_approval(&target, id, "plan")?;
+    runner
+        .resume_controlled_with_options(&target, id, TaskControl::default(), conflicting.clone())
+        .await?;
+    assert_eq!(fake.calls(), ["plan", "plan_difficulty", "replan"]);
+    assert_eq!(
+        saved_planning_override(&target, id, "replan")?,
+        Some(Manual)
+    );
+
+    let store = ArtifactStore::open(&target, id)?;
+    let history_before = store.read_metadata()?.step_executions.clone();
+    let first_plan_sequence = history_before
+        .iter()
+        .find(|execution| execution.step_id == "plan")
+        .unwrap()
+        .sequence;
+    let first_replan_sequence = history_before
+        .iter()
+        .find(|execution| execution.step_id == "replan")
+        .unwrap()
+        .sequence;
+
+    runner.retry_step(&target, id, "plan").await?;
+    assert_eq!(
+        fake.calls(),
+        [
+            "plan",
+            "plan_difficulty",
+            "replan",
+            "plan",
+            "plan_difficulty"
+        ]
+    );
+    accept_plan_approval(&target, id, "plan")?;
+    runner.resume(&target, id).await?;
+    assert_eq!(
+        fake.calls(),
+        [
+            "plan",
+            "plan_difficulty",
+            "replan",
+            "plan",
+            "plan_difficulty",
+            "replan"
+        ]
+    );
+    let after_plan_retry = store.read_metadata()?;
+    assert_eq!(
+        after_plan_retry.step("replan").unwrap().status,
+        StepStatus::WaitingForUser
+    );
+    assert_eq!(
+        after_plan_retry
+            .runtime_options
+            .as_ref()
+            .unwrap()
+            .step_automation_override("replan"),
+        Some(Manual)
+    );
+    let sequences: Vec<_> = after_plan_retry
+        .step_executions
+        .iter()
+        .map(|execution| execution.sequence)
+        .collect();
+    assert!(sequences.contains(&first_plan_sequence));
+    assert!(sequences.contains(&first_replan_sequence));
+    let mut sorted = sequences.clone();
+    sorted.sort_unstable();
+    sorted.dedup();
+    assert_eq!(sequences, sorted);
+
+    runner.retry_step(&target, id, "replan").await?;
+    assert_eq!(
+        fake.calls(),
+        [
+            "plan",
+            "plan_difficulty",
+            "replan",
+            "plan",
+            "plan_difficulty",
+            "replan",
+            "replan"
+        ]
+    );
+    assert_eq!(
+        fake.requests()
+            .iter()
+            .filter(|request| request.step_id == "plan_difficulty")
+            .count(),
+        2
+    );
+    assert_eq!(
+        saved_planning_override(&target, id, "replan")?,
+        Some(Manual)
+    );
+
+    accept_plan_approval(&target, id, "replan")?;
+    runner
+        .resume_controlled_with_options(&target, id, TaskControl::default(), conflicting)
+        .await?;
+    let implement = fake
+        .requests()
+        .into_iter()
+        .find(|request| request.step_id == "implement")
+        .unwrap();
+    assert!(implement.prompt.contains("Revised third"));
+    assert_eq!(saved_planning_override(&target, id, "plan")?, Some(Manual));
+    assert_eq!(
+        saved_planning_override(&target, id, "replan")?,
+        Some(Manual)
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn legacy_replan_remains_unscheduled_when_ineligible() -> Result<()> {
+    use StepAutomationMode::{Automatic, Manual};
+    for (tier, disable_threshold) in [("low", false), ("high", true)] {
+        let (_temp, target) = temp_git_repo();
+        if disable_threshold {
+            crate::harness_config::update_replan_minimum(
+                &target,
+                crate::harness_config::RefactorMinimum::Disabled,
+            )?;
+        }
+        let fake = planning_fake(tier, vec![FakeAction::text("Revised plan".into())]);
+        let runner = fake_builtin_runner(fake.clone());
+        let id = prepare_legacy_planning_task(
+            &runner,
+            &target,
+            TaskOptions::default().with_step_automation_overrides([("plan".to_owned(), Automatic)]),
+            true,
+        )?;
+        let conflicting =
+            TaskOptions::default().with_step_automation_overrides([("replan".to_owned(), Manual)]);
+        runner
+            .start_prepared_with_options(&target, id, TaskControl::default(), conflicting)
+            .await?;
+        assert_eq!(fake.calls(), ["plan", "plan_difficulty", "implement"]);
+        let store = ArtifactStore::open(&target, id)?;
+        let saved = store.read_metadata()?;
+        assert!(saved.step("replan").is_none());
+        assert_eq!(
+            saved
+                .runtime_options
+                .as_ref()
+                .unwrap()
+                .step_automation_override("replan"),
+            Some(Automatic)
+        );
+        let implement = fake
+            .requests()
+            .into_iter()
+            .find(|request| request.step_id == "implement")
+            .unwrap();
+        assert!(implement.prompt.contains("Original plan"));
+        assert!(!implement.prompt.contains("Revised plan"));
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn legacy_snapshot_persist_failure_propagates_without_running_harness() -> Result<()> {
+    use StepAutomationMode::{Automatic, Manual};
+    let (_temp, target) = temp_git_repo();
+    let fake = planning_fake("high", vec![FakeAction::text("Revised plan".into())]);
+    let runner = fake_builtin_runner(fake.clone());
+    let id = prepare_legacy_planning_task(
+        &runner,
+        &target,
+        TaskOptions::default()
+            .with_labels(["keep".to_owned()])
+            .with_step_automation_overrides([("plan".to_owned(), Automatic)]),
+        true,
+    )?;
+    let conflicting =
+        TaskOptions::default().with_step_automation_overrides([("replan".to_owned(), Manual)]);
+
+    let store = ArtifactStore::open(&target, id)?;
+    let metadata_path = store.metadata_path();
+    let error = {
+        let _fault = set_before_persist_fault_hook(move |path| {
+            if path == metadata_path.as_std_path() {
+                anyhow::bail!("injected legacy snapshot persist failure");
+            }
+            Ok(())
+        });
+        runner
+            .start_prepared_with_options(&target, id, TaskControl::default(), conflicting.clone())
+            .await
+            .unwrap_err()
+    };
+    assert!(
+        format!("{error:#}").contains("injected legacy snapshot persist failure"),
+        "{error:#}"
+    );
+    assert_eq!(fake.calls(), Vec::<&str>::new());
+    let prior = store.read_metadata()?;
+    assert_eq!(prior.status, TaskStatus::Queued);
+    assert_eq!(
+        prior
+            .runtime_options
+            .as_ref()
+            .unwrap()
+            .step_automation_override("plan"),
+        Some(Automatic)
+    );
+    assert_eq!(
+        prior
+            .runtime_options
+            .as_ref()
+            .unwrap()
+            .step_automation_override("replan"),
+        None
+    );
+    assert!(prior.step_executions.is_empty());
+
+    runner
+        .start_prepared_with_options(&target, id, TaskControl::default(), conflicting)
+        .await?;
+    assert_eq!(
+        fake.calls(),
+        ["plan", "plan_difficulty", "replan", "implement"]
+    );
+    assert_eq!(
+        saved_planning_override(&target, id, "replan")?,
+        Some(Automatic)
+    );
+    Ok(())
+}
+
+#[test]
+fn legacy_snapshot_publication_is_idempotent_and_preserves_user_fields() -> Result<()> {
+    use StepAutomationMode::Automatic;
+    let (_temp, target) = temp_git_repo();
+    let fake = planning_fake("high", vec![FakeAction::text("Revised plan".into())]);
+    let runner = fake_builtin_runner(fake);
+    let id = prepare_legacy_planning_task(
+        &runner,
+        &target,
+        TaskOptions::default().with_step_automation_overrides([("plan".to_owned(), Automatic)]),
+        true,
+    )?;
+    let store = ArtifactStore::open(&target, id)?;
+    let mut metadata = store.read_metadata()?;
+    let normalized = restore_task_options(&metadata);
+    assert_eq!(
+        normalized.step_automation_override("replan"),
+        Some(Automatic)
+    );
+    persist_runtime_options_snapshot(&store, &mut metadata, &normalized)?;
+    assert_eq!(
+        store
+            .read_metadata()?
+            .runtime_options
+            .as_ref()
+            .unwrap()
+            .step_automation_override("replan"),
+        Some(Automatic)
+    );
+
+    store.update_labels(|labels| {
+        labels.push("user-label".to_owned());
+        Ok(())
+    })?;
+    store.set_favorite(true)?;
+
+    // A stale in-memory record republishing the identical snapshot must not
+    // write at all, and a changed snapshot must keep the intervening
+    // label and favorite updates.
+    let metadata_path = store.metadata_path();
+    {
+        let _fault = set_before_persist_fault_hook(move |path| {
+            if path == metadata_path.as_std_path() {
+                anyhow::bail!("identical snapshot must not persist");
+            }
+            Ok(())
+        });
+        let mut stale = metadata.clone();
+        persist_runtime_options_snapshot(&store, &mut stale, &normalized)?;
+    }
+    let changed = normalized.clone().with_labels(["stale".to_owned()]);
+    let mut stale = metadata.clone();
+    persist_runtime_options_snapshot(&store, &mut stale, &changed)?;
+    let saved = store.read_metadata()?;
+    assert!(
+        saved.labels.contains(&"user-label".to_owned()),
+        "{:?}",
+        saved.labels
+    );
+    assert!(saved.favorite);
+    assert_eq!(saved.runtime_options, Some(changed));
     Ok(())
 }

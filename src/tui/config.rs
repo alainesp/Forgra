@@ -867,16 +867,49 @@ pub(super) enum WorkspacePaneNode {
     },
 }
 
+/// Give Replan its independent Manual default before a workflow save when it
+/// has no saved choice yet (for example a fresh workspace whose first edit
+/// sets Plan to Auto).
+pub(super) fn ensure_replan_manual_automation(overrides: &mut WorkflowOverrides) {
+    let steps = overrides
+        .entry(crate::workflows::PLAN_IMPLEMENT_REVIEW_WORKFLOW_ID.to_owned())
+        .or_default();
+    let node = steps.entry("replan".to_owned()).or_default();
+    node.automation.get_or_insert(StepAutomationMode::Manual);
+}
+
 pub(super) fn load_tui_config(base: &Utf8Path) -> (TuiConfig, Option<String>) {
+    let (config, warning, _) = load_startup_tui_config(base, false);
+    (config, warning)
+}
+
+/// Keep migration failures separate from invalid configuration so live
+/// automation can still use a valid document after a failed write.
+pub(super) fn load_startup_tui_config(
+    base: &Utf8Path,
+    migrate: bool,
+) -> (TuiConfig, Option<String>, Option<String>) {
     let path = tui_config_path(base);
-    match tui_document::read_strict(base) {
+    let mut document = tui_document::read_strict(base);
+    let mut migration_warning = None;
+    if migrate && matches!(&document, Ok(Some(doc)) if doc.replan_automation_needs_migration) {
+        if let Err(error) = tui_document::migrate_replan_automation_if_missing(base) {
+            migration_warning = Some(format!(
+                "Replan automation migration failed for {path}: {error:#}"
+            ));
+        }
+        // The migration rechecks the file and may have found an intervening edit.
+        document = tui_document::read_strict(base);
+    }
+    let (config, warning) = match document {
         Ok(Some(document)) => (tui_config_from_document(document), None),
         Ok(None) => (TuiConfig::default(), None),
         Err(error) => (
             TuiConfig::invalid_config_fallback(),
             Some(format!("TUI config ignored at {path}: {error}")),
         ),
-    }
+    };
+    (config, warning, migration_warning)
 }
 
 #[cfg(test)]

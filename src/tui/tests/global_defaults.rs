@@ -15,6 +15,7 @@ fn owner_initializes_only_git_projects_and_uses_managed_owner() {
     let (_home, home) = temp_root();
     let path = snapshot(&home);
     let (_temp, root) = temp_root();
+    let original = fs::read(&path).unwrap();
     let open = |dir| TuiApp::new_with_defaults(dir, Some(path.clone())).unwrap();
     drop(open(root.clone()));
     assert!(!tui_config_path(&root).exists());
@@ -34,6 +35,13 @@ fn owner_initializes_only_git_projects_and_uses_managed_owner() {
     assert_same_path(&app.state_dir, &root);
     assert!(tui_config_path(&root).exists());
     assert!(!tui_config_path(&worktree).exists());
+    assert_eq!(fs::read(&path).unwrap(), original);
+    let project: serde_json::Value =
+        serde_json::from_slice(&fs::read(tui_config_path(&root)).unwrap()).unwrap();
+    assert_eq!(
+        project["workflow_overrides"],
+        json!({"plan_implement_review":{"replan":{"automation":"manual"}}})
+    );
     assert_eq!(app.icon_mode, IconMode::Ascii);
     assert_eq!(
         app.forgra_config.model_preset,
@@ -50,7 +58,12 @@ fn existing_tui_retains_full_wizard_and_invalid_snapshot_warns() {
     write_tui_config(&root, "{}");
     let app = TuiApp::new_with_defaults(root.clone(), Some(path.clone())).unwrap();
     assert!(!app.onboarding.as_ref().unwrap().tests_only);
-    assert_eq!(fs::read_to_string(tui_config_path(&root)).unwrap(), "{}");
+    let migrated: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(tui_config_path(&root)).unwrap()).unwrap();
+    assert_eq!(
+        migrated,
+        json!({"workflow_overrides":{"plan_implement_review":{"replan":{"automation":"manual"}}}})
+    );
     assert!(crate::harness_config::config_path(&root).exists());
     drop(app);
     fs::write(&path, "{").unwrap();
@@ -164,6 +177,10 @@ async fn detection_fallback_interruption_and_single_repair_preserve_import() {
         Some(HarnessRole::WorkflowAsk)
     );
     drop(app);
+    let mut project: serde_json::Value =
+        serde_json::from_slice(&fs::read(tui_config_path(&root)).unwrap()).unwrap();
+    project["workflow_overrides"]["plan_implement_review"]["replan"]["automation"] = json!("auto");
+    write_tui_config(&root, &project.to_string());
     let mut app = open();
     app.start_onboarding_detection_if_needed_with_adapters(&tx, adapters.clone());
     assert!(!app.onboarding.as_ref().unwrap().detection_pending);
@@ -203,6 +220,10 @@ async fn detection_fallback_interruption_and_single_repair_preserve_import() {
     let tui = load_tui_config(&root).0;
     assert!(!tui.git.remote_push_after_task_delivery);
     for overrides in [&tui.workflow_overrides, &app.workflow_overrides] {
+        assert_eq!(
+            overrides["plan_implement_review"]["replan"].automation,
+            Some(StepAutomationMode::Automatic)
+        );
         assert_eq!(
             overrides["plan_implement_review"]["tests"]
                 .commands

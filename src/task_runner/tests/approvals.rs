@@ -440,8 +440,11 @@ async fn live_automation_no_change_recovery_and_pending_approval() -> Result<()>
     use StepAutomationMode::{Automatic, Manual};
     let (_temp, target) = temp_git_repo();
     let (runner, _) = builtin_with_edits(vec![empty_implementation()]);
-    let options = TaskOptions::default()
-        .with_step_automation_overrides([("plan".into(), Manual), ("implement".into(), Automatic)]);
+    let options = TaskOptions::default().with_step_automation_overrides([
+        ("plan".into(), Manual),
+        ("replan".into(), Manual),
+        ("implement".into(), Automatic),
+    ]);
     let task = runner
         .start_controlled_with_options(
             "plan_implement_review",

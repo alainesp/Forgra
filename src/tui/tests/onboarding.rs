@@ -305,6 +305,7 @@ async fn onboarding_rerun_resets_harness_choices_and_skip_preserves_saved_config
     .unwrap();
     let wizard = app.onboarding.as_mut().unwrap();
     assert_eq!(wizard.primary_harness, Some(HarnessKind::Antigravity));
+    wizard.automation = OnboardingAutomationChoice::Auto;
     wizard.test_commands.clear();
     app.apply_onboarding_with_adapters(&app_tx, HarnessAdapterMap::new());
     receive_and_handle_onboarding_test_run_finished(&mut app, &mut app_rx).await;
@@ -323,9 +324,21 @@ async fn onboarding_rerun_resets_harness_choices_and_skip_preserves_saved_config
                 && !choice.available)
     }));
     app.onboarding.as_mut().unwrap().primary_harness = Some(HarnessKind::Antigravity);
+    app.onboarding.as_mut().unwrap().automation = OnboardingAutomationChoice::Manual;
     app.skip_onboarding();
     assert!(app.onboarding.is_none());
     assert_eq!(fs::read(path).unwrap(), saved);
+    let config = load_tui_config(&root).0;
+    for step in ["plan", "replan"] {
+        assert_eq!(
+            config.workflow_overrides["plan_implement_review"][step].automation,
+            Some(StepAutomationMode::Automatic)
+        );
+        assert_eq!(
+            app.live_automation.borrow()["plan_implement_review"][step],
+            StepAutomationMode::Automatic
+        );
+    }
 }
 
 #[test]
@@ -2437,6 +2450,14 @@ async fn onboarding_apply_writes_roles_harnesses_tests_and_overrides_after_test_
         "manual"
     );
     assert_eq!(
+        tui_config["workflow_overrides"]["plan_implement_review"]["plan"]["automation"],
+        "manual"
+    );
+    assert_eq!(
+        tui_config["workflow_overrides"]["plan_implement_review"]["replan"]["automation"],
+        "manual"
+    );
+    assert_eq!(
         tui_config["workflow_overrides"]["plan_implement_review"]["tests"]["commands"],
         forgra_config["queue"]["tests"]
     );
@@ -2552,6 +2573,14 @@ async fn onboarding_opencode_defaults_model_efforts_and_records_trust_and_compos
     let tui: serde_json::Value =
         serde_json::from_str(&fs::read_to_string(tui_config_path(&root)).unwrap()).unwrap();
     assert!(tui.pointer("/composer/targets/opencode/model").is_none());
+    assert_eq!(
+        tui["workflow_overrides"]["plan_implement_review"]["plan"]["automation"],
+        "auto"
+    );
+    assert_eq!(
+        tui["workflow_overrides"]["plan_implement_review"]["replan"]["automation"],
+        "auto"
+    );
 
     app.open_core_tab(MainView::Settings);
     let text = render_to_text(&mut app, 120, 44);
@@ -2962,7 +2991,23 @@ async fn onboarding_derives_remote_push_without_triage_settings() {
     ] {
         let (_temp, root) = temp_root();
         init_git_repo(&root);
-        write_tui_config(&root, r#"{"tasks":{"max_active":1}}"#);
+        let workflow = crate::workflows::PLAN_IMPLEMENT_REVIEW_WORKFLOW_ID;
+        let previous = if automation == OnboardingAutomationChoice::Auto {
+            "manual"
+        } else {
+            "auto"
+        };
+        write_tui_config(
+            &root,
+            &json!({
+                "tasks": {"max_active": 1},
+                "workflow_overrides": {workflow: {
+                    "plan": {"automation": previous},
+                    "replan": {"automation": previous}
+                }}
+            })
+            .to_string(),
+        );
         let mut app = TuiApp::new(root.clone()).unwrap();
         let (app_tx, mut app_rx) = mpsc::unbounded_channel();
         let check = passing_onboarding_test_command(&root, automation.id());
@@ -2987,6 +3032,25 @@ async fn onboarding_derives_remote_push_without_triage_settings() {
             "automation mode {}",
             automation.id()
         );
+        let mode = if automation == OnboardingAutomationChoice::Auto {
+            StepAutomationMode::Automatic
+        } else {
+            StepAutomationMode::Manual
+        };
+        for step in ["plan", "replan"] {
+            let saved = (step == "replan" || automation != OnboardingAutomationChoice::SemiAuto)
+                .then_some(mode);
+            assert_eq!(
+                tui_config["workflow_overrides"][workflow][step]["automation"],
+                json!(saved)
+            );
+            assert_eq!(
+                app.workflow_node_override(workflow, step)
+                    .and_then(|node| node.automation),
+                saved
+            );
+            assert_eq!(app.live_automation.borrow()[workflow][step], mode);
+        }
         assert_eq!(tui_config["tasks"]["max_active"], 1);
         assert_eq!(app.remote_push_after_task_delivery, expected);
     }

@@ -79,7 +79,7 @@ use crate::task_dependencies::{
     DEPENDENCY_POLL_INTERVAL, EffectivePrerequisites, evaluate_task_dependencies,
     validate_task_dependencies,
 };
-use crate::task_options::{restore_task_options, review_minimum};
+use crate::task_options::{normalized_saved_options, restore_task_options, review_minimum};
 use crate::task_tests::{
     AUTOMATIC_TEST_REWORK_PAUSED_NOTICE, DEFAULT_TEST_TIMEOUT, TaskTestReworkOutcome,
     TaskTestReworkRequest, TestCommandProgress, TestRunOptions, classify_failed_test,
@@ -1340,6 +1340,7 @@ impl GraphExecutionSettings {
             graph,
             &options.with_diagram(&metadata.workflow_id, Some(&self.diagram)),
         )?;
+        options.normalize_fresh_planning_automation(&metadata.workflow_id, graph);
         options.apply_to_fresh_metadata(metadata)?;
         Ok(options)
     }
@@ -2670,7 +2671,7 @@ fn requested_approval_for_audit(request: &HarnessRequest) -> Option<String> {
 // Launch manifests can predate a checkpoint submission. Always take
 // task-scoped review settings from the locked metadata.
 fn restore_saved_run_settings(run_options: &mut TaskOptions, metadata: &TaskMetadata) {
-    if let Some(saved) = &metadata.runtime_options {
+    if let Some(saved) = normalized_saved_options(metadata) {
         run_options.restore_launch_options(saved);
     } else {
         run_options.repair_models.clear();
@@ -7671,7 +7672,7 @@ impl TaskControl {
                 .and_then(|rx| {
                     rx.borrow()
                         .get(workflow)?
-                        .get(crate::artifacts::configuration_id(step.automation_owner()))
+                        .get(crate::artifacts::configuration_id(&step.id))
                         .copied()
                 })
                 .unwrap_or_else(|| run_options.resolved_step_automation(step)),

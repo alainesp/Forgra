@@ -505,7 +505,7 @@ impl TuiApp {
                     .iter()
                     .map(|step| {
                         (
-                            step.id.clone(),
+                            crate::artifacts::configuration_id(&step.id).to_owned(),
                             self.effective_workflow_step_automation(&workflow.id, step),
                         )
                     })
@@ -521,7 +521,8 @@ impl TuiApp {
         workflow_id: &str,
         step: &Step,
     ) -> StepAutomationMode {
-        self.workflow_node_override(workflow_id, step.automation_owner())
+        let id = crate::artifacts::configuration_id(&step.id);
+        self.workflow_node_override(workflow_id, id)
             .and_then(|override_config| override_config.automation)
             .unwrap_or(step.automation)
     }
@@ -609,8 +610,8 @@ impl TuiApp {
     }
 
     pub(super) fn workflow_options_for_metadata(&self, metadata: &TaskMetadata) -> TaskOptions {
-        if let Some(options) = &metadata.runtime_options {
-            return options.clone();
+        if let Some(options) = crate::task_options::normalized_saved_options(metadata) {
+            return options;
         }
         let options = TaskOptions::default();
         if let Some(delivery) = metadata.git_delivery {
@@ -662,15 +663,14 @@ impl TuiApp {
     }
 
     pub(super) fn toggle_workflow_automation(&mut self, workflow_id: &str, step: &Step) {
-        if step.automation_owner() != step.id {
-            return;
-        }
         let next = match self.effective_workflow_step_automation(workflow_id, step) {
             StepAutomationMode::Manual => StepAutomationMode::Automatic,
             StepAutomationMode::Automatic => StepAutomationMode::Manual,
         };
-        self.update_node_and_publish(workflow_id, &step.id, Some(next), |node| {
-            node.automation = (next != step.automation).then_some(next);
+        let id = crate::artifacts::configuration_id(&step.id);
+        self.update_node_and_publish(workflow_id, id, Some(next), |node| {
+            // Keep an explicit Manual choice for Replan even when it matches the default.
+            node.automation = (id == "replan" || next != step.automation).then_some(next);
         });
     }
 
@@ -749,6 +749,7 @@ impl TuiApp {
     }
 
     fn persist_workflow_overrides(&mut self) {
+        ensure_replan_manual_automation(&mut self.workflow_overrides);
         match save_tui_workflow_overrides_config(&self.state_dir, &self.workflow_overrides) {
             Ok(()) => {
                 self.config_warning = None;
@@ -1354,12 +1355,7 @@ impl ResolvedComposerWorkflowStep {
             name,
             difficulty,
             difficulty_row,
-            // Plan owns the planning checkpoint, so Replan has no separate toggle.
-            connector_label: if step.automation_owner() != step.id {
-                String::new()
-            } else {
-                workflow_connector_automation_icon(automation, icon_mode).to_owned()
-            },
+            connector_label: workflow_connector_automation_icon(automation, icon_mode).to_owned(),
             disabled,
             collapsible: minimum.is_some(),
             collapsed,

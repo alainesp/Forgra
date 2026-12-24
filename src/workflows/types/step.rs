@@ -319,15 +319,6 @@ impl Step {
         self
     }
 
-    /// Replan has its own model selection but shares Plan's approval policy.
-    pub(crate) fn automation_owner(&self) -> &str {
-        if self.harness_role == Some(HarnessRole::Replan) {
-            "plan"
-        } else {
-            &self.id
-        }
-    }
-
     pub fn with_allow_no_changes(mut self, allow: bool) -> Self {
         self.allow_no_changes = allow;
         self

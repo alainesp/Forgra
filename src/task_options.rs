@@ -9,6 +9,7 @@ use crate::harness_config::HarnessProfile;
 use crate::labels::normalize_labels;
 use crate::workflows::types::{
     HarnessKind, HarnessRole, ReviewMinimum, Step, StepAutomationMode, TaskAutomationMode,
+    WorkflowGraph,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -274,13 +275,27 @@ impl TaskOptions {
                     .allows(tier.unwrap_or(crate::artifacts::Difficulty::XHigh))
             })
     }
-    pub(crate) fn restore_launch_options(&mut self, saved: &Self) {
+    pub(crate) fn restore_launch_options(&mut self, saved: Self) {
         // A caller may supply automation for a step with no saved decision.
         // Existing decisions and all other fields belong to the locked record.
-        let extra = std::mem::take(&mut self.step_automation_overrides);
-        self.clone_from(saved);
-        for (step, mode) in extra {
+        let caller = std::mem::replace(self, saved);
+        for (step, mode) in caller.step_automation_overrides {
             self.step_automation_overrides.entry(step).or_insert(mode);
+        }
+    }
+
+    pub(crate) fn normalize_fresh_planning_automation(
+        &mut self,
+        workflow_id: &str,
+        graph: &WorkflowGraph,
+    ) {
+        if workflow_id == crate::workflows::PLAN_IMPLEMENT_REVIEW_WORKFLOW_ID
+            && graph.step("replan").is_some()
+            && self.step_automation_override("plan") == Some(StepAutomationMode::Automatic)
+        {
+            self.step_automation_overrides
+                .entry("replan".to_owned())
+                .or_insert(StepAutomationMode::Manual);
         }
     }
 
@@ -535,7 +550,7 @@ impl TaskOptions {
 
     pub fn resolved_step_automation(&self, step: &Step) -> StepAutomationMode {
         let configured = self
-            .step_automation_override(step.automation_owner())
+            .step_automation_override(&step.id)
             .unwrap_or(step.automation);
         match self.automation {
             TaskAutomationMode::Default => configured,
@@ -557,8 +572,32 @@ impl TaskOptions {
     }
 }
 
+pub(crate) fn normalized_saved_options(metadata: &TaskMetadata) -> Option<TaskOptions> {
+    let mut options = metadata.runtime_options.clone()?;
+    if metadata.workflow_id == crate::workflows::PLAN_IMPLEMENT_REVIEW_WORKFLOW_ID
+        && metadata.has_replan()
+    {
+        // Pin the inferred independent ownership before adding the first
+        // override. An explicitly saved Manual Replan signals diagram ownership.
+        if options.launch_origin == LaunchOrigin::Legacy
+            && options.step_automation_overrides.is_empty()
+            && options.run_test_commands.is_empty()
+        {
+            options.launch_origin = LaunchOrigin::Independent;
+        }
+        let derived = options
+            .step_automation_override("plan")
+            .unwrap_or(StepAutomationMode::Manual);
+        options
+            .step_automation_overrides
+            .entry("replan".to_owned())
+            .or_insert(derived);
+    }
+    Some(options)
+}
+
 pub fn restore_task_options(metadata: &TaskMetadata) -> TaskOptions {
-    metadata.runtime_options.clone().unwrap_or_default()
+    normalized_saved_options(metadata).unwrap_or_default()
 }
 
 #[cfg(test)]
@@ -834,5 +873,549 @@ mod tests {
                 .resolved_step_automation(&step),
             StepAutomationMode::Automatic
         );
+    }
+
+    fn planning_graph() -> WorkflowGraph {
+        use crate::workflows::types::WorkflowInput;
+
+        crate::workflows::built_in_registry()
+            .unwrap()
+            .require(crate::workflows::PLAN_IMPLEMENT_REVIEW_WORKFLOW_ID)
+            .unwrap()
+            .graph(&WorkflowInput {
+                user_prompt: "plan".to_owned(),
+                target: camino::Utf8PathBuf::from("."),
+                input: None,
+                image_attachments: Vec::new(),
+            })
+            .unwrap()
+    }
+
+    #[test]
+    fn plan_and_replan_automation_resolve_independently() {
+        let graph = planning_graph();
+        let plan = graph.step("plan").unwrap();
+        let replan = graph.step("replan").unwrap();
+
+        let missing = TaskOptions::default();
+        assert_eq!(missing.step_automation_override("plan"), None);
+        assert_eq!(missing.step_automation_override("replan"), None);
+        assert_eq!(
+            missing.resolved_step_automation(plan),
+            StepAutomationMode::Manual
+        );
+        assert_eq!(
+            missing.resolved_step_automation(replan),
+            StepAutomationMode::Manual
+        );
+
+        let explicit_manual = TaskOptions::default()
+            .with_step_automation_overrides([("replan".to_owned(), StepAutomationMode::Manual)]);
+        assert_eq!(
+            explicit_manual.step_automation_override("replan"),
+            Some(StepAutomationMode::Manual)
+        );
+        assert_eq!(
+            explicit_manual.resolved_step_automation(replan),
+            StepAutomationMode::Manual
+        );
+
+        let plan_auto = TaskOptions::default()
+            .with_step_automation_overrides([("plan".to_owned(), StepAutomationMode::Automatic)]);
+        assert_eq!(
+            plan_auto.resolved_step_automation(plan),
+            StepAutomationMode::Automatic
+        );
+        assert_eq!(
+            plan_auto.resolved_step_automation(replan),
+            StepAutomationMode::Manual
+        );
+        assert_eq!(plan_auto.step_automation_override("replan"), None);
+
+        let replan_auto = TaskOptions::default()
+            .with_step_automation_overrides([("replan".to_owned(), StepAutomationMode::Automatic)]);
+        assert_eq!(
+            replan_auto.resolved_step_automation(plan),
+            StepAutomationMode::Manual
+        );
+        assert_eq!(
+            replan_auto.resolved_step_automation(replan),
+            StepAutomationMode::Automatic
+        );
+
+        let both_auto = TaskOptions::default().with_step_automation_overrides([
+            ("plan".to_owned(), StepAutomationMode::Automatic),
+            ("replan".to_owned(), StepAutomationMode::Automatic),
+        ]);
+        let forced_manual = both_auto
+            .clone()
+            .with_automation(TaskAutomationMode::Manual);
+        assert_eq!(
+            forced_manual.resolved_step_automation(plan),
+            StepAutomationMode::Manual
+        );
+        assert_eq!(
+            forced_manual.resolved_step_automation(replan),
+            StepAutomationMode::Manual
+        );
+        assert_eq!(
+            forced_manual.step_automation_override("plan"),
+            Some(StepAutomationMode::Automatic)
+        );
+        assert_eq!(
+            forced_manual.step_automation_override("replan"),
+            Some(StepAutomationMode::Automatic)
+        );
+
+        let forced_auto = TaskOptions::default().with_automation(TaskAutomationMode::Automatic);
+        assert_eq!(
+            forced_auto.resolved_step_automation(plan),
+            StepAutomationMode::Automatic
+        );
+        assert_eq!(
+            forced_auto.resolved_step_automation(replan),
+            StepAutomationMode::Automatic
+        );
+        assert_eq!(forced_auto.step_automation_override("plan"), None);
+        assert_eq!(forced_auto.step_automation_override("replan"), None);
+
+        let mut rework = graph.step("implement").unwrap().clone();
+        rework.id = "rework-1".into();
+        let implement_auto = TaskOptions::default().with_step_automation_overrides([(
+            "implement".to_owned(),
+            StepAutomationMode::Automatic,
+        )]);
+        assert_eq!(rework.id, "rework-1");
+        assert_eq!(
+            implement_auto.resolved_step_automation(&rework),
+            StepAutomationMode::Automatic
+        );
+        assert_eq!(
+            implement_auto.step_automation_override("rework-1"),
+            Some(StepAutomationMode::Automatic)
+        );
+    }
+
+    #[test]
+    fn fresh_planning_automation_normalization_is_scoped_and_idempotent() {
+        let workflow_id = crate::workflows::PLAN_IMPLEMENT_REVIEW_WORKFLOW_ID;
+        let graph = planning_graph();
+
+        let mut options = TaskOptions::default()
+            .with_labels(["keep".to_owned()])
+            .with_step_automation_overrides([
+                ("plan".to_owned(), StepAutomationMode::Automatic),
+                ("review".to_owned(), StepAutomationMode::Manual),
+            ]);
+        options.normalize_fresh_planning_automation(workflow_id, &graph);
+        assert_eq!(
+            options.step_automation_override("replan"),
+            Some(StepAutomationMode::Manual)
+        );
+        assert_eq!(
+            options.step_automation_override("review"),
+            Some(StepAutomationMode::Manual)
+        );
+        assert_eq!(options.labels(), ["keep".to_owned()]);
+        let normalized = options.clone();
+        options.normalize_fresh_planning_automation(workflow_id, &graph);
+        assert_eq!(options, normalized);
+
+        let restored: TaskOptions =
+            serde_json::from_value(serde_json::to_value(&normalized).unwrap()).unwrap();
+        assert_eq!(
+            restored.step_automation_override("replan"),
+            Some(StepAutomationMode::Manual)
+        );
+        let unnormalized = TaskOptions::default()
+            .with_step_automation_overrides([("plan".to_owned(), StepAutomationMode::Automatic)]);
+        let restored: TaskOptions =
+            serde_json::from_value(serde_json::to_value(&unnormalized).unwrap()).unwrap();
+        assert_eq!(restored.step_automation_override("replan"), None);
+
+        for overrides in [
+            vec![
+                ("plan".to_owned(), StepAutomationMode::Automatic),
+                ("replan".to_owned(), StepAutomationMode::Automatic),
+            ],
+            vec![
+                ("plan".to_owned(), StepAutomationMode::Automatic),
+                ("replan".to_owned(), StepAutomationMode::Manual),
+            ],
+            vec![("plan".to_owned(), StepAutomationMode::Manual)],
+            vec![],
+        ] {
+            let original = TaskOptions::default().with_step_automation_overrides(overrides);
+            let mut options = original.clone();
+            options.normalize_fresh_planning_automation(workflow_id, &graph);
+            assert_eq!(options, original);
+        }
+
+        let mut forced = TaskOptions::default()
+            .with_automation(TaskAutomationMode::Automatic)
+            .with_labels(["keep".to_owned()]);
+        forced.normalize_fresh_planning_automation(workflow_id, &graph);
+        assert_eq!(forced.step_automation_override("replan"), None);
+        assert_eq!(forced.labels(), ["keep".to_owned()]);
+
+        let mut other_workflow = TaskOptions::default()
+            .with_step_automation_overrides([("plan".to_owned(), StepAutomationMode::Automatic)]);
+        other_workflow.normalize_fresh_planning_automation("ask", &graph);
+        assert_eq!(other_workflow.step_automation_override("replan"), None);
+
+        let plan_only = WorkflowGraph::new(vec![graph.step("plan").unwrap().clone()]).unwrap();
+        let mut no_replan = TaskOptions::default()
+            .with_step_automation_overrides([("plan".to_owned(), StepAutomationMode::Automatic)]);
+        no_replan.normalize_fresh_planning_automation(workflow_id, &plan_only);
+        assert_eq!(no_replan.step_automation_override("replan"), None);
+    }
+
+    #[test]
+    fn restore_launch_options_keeps_saved_replan_decision() {
+        let saved = TaskOptions::default()
+            .with_labels(["saved".to_owned()])
+            .with_step_automation_overrides([
+                ("plan".to_owned(), StepAutomationMode::Automatic),
+                ("replan".to_owned(), StepAutomationMode::Manual),
+            ]);
+        let mut caller = TaskOptions::default()
+            .with_labels(["caller".to_owned()])
+            .with_step_automation_overrides([
+                ("replan".to_owned(), StepAutomationMode::Automatic),
+                ("review".to_owned(), StepAutomationMode::Automatic),
+            ]);
+        caller.restore_launch_options(saved);
+        assert_eq!(
+            caller.step_automation_override("replan"),
+            Some(StepAutomationMode::Manual)
+        );
+        assert_eq!(
+            caller.step_automation_override("review"),
+            Some(StepAutomationMode::Automatic)
+        );
+        assert_eq!(
+            caller.step_automation_override("plan"),
+            Some(StepAutomationMode::Automatic)
+        );
+        assert_eq!(caller.labels(), ["saved".to_owned()]);
+    }
+
+    fn planning_metadata(options: TaskOptions) -> TaskMetadata {
+        let mut metadata = TaskMetadata::new(
+            crate::workflows::PLAN_IMPLEMENT_REVIEW_WORKFLOW_ID,
+            camino::Utf8PathBuf::from("."),
+            None,
+            TaskKind::Workflow,
+            1,
+        );
+        metadata.graph = Some(planning_graph());
+        metadata.runtime_options = Some(options);
+        metadata
+    }
+
+    fn round_tripped(metadata: &TaskMetadata) -> TaskMetadata {
+        serde_json::from_value(serde_json::to_value(metadata).unwrap()).unwrap()
+    }
+
+    #[test]
+    fn saved_planning_automation_restoration_matches_compatibility_table() {
+        use StepAutomationMode::{Automatic, Manual};
+        assert_eq!(StepAutomationMode::default(), Automatic);
+        let graph = planning_graph();
+        let plan_step = graph.step("plan").unwrap();
+        let replan_step = graph.step("replan").unwrap();
+        let rows = [
+            (None, None, Manual),
+            (Some(Manual), None, Manual),
+            (Some(Automatic), None, Automatic),
+            (Some(Manual), Some(Automatic), Automatic),
+            (Some(Automatic), Some(Manual), Manual),
+            (Some(Manual), Some(Manual), Manual),
+            (Some(Automatic), Some(Automatic), Automatic),
+            (None, Some(Manual), Manual),
+            (None, Some(Automatic), Automatic),
+        ];
+        for task_automation in [
+            TaskAutomationMode::Default,
+            TaskAutomationMode::Manual,
+            TaskAutomationMode::Automatic,
+        ] {
+            for (saved_plan, saved_replan, restored_replan) in rows {
+                let mut overrides = vec![("review".to_owned(), Manual)];
+                if let Some(mode) = saved_plan {
+                    overrides.push(("plan".to_owned(), mode));
+                }
+                if let Some(mode) = saved_replan {
+                    overrides.push(("replan".to_owned(), mode));
+                }
+                let saved = TaskOptions::default()
+                    .with_automation(task_automation)
+                    .with_step_automation_overrides(overrides);
+                let metadata = round_tripped(&planning_metadata(saved));
+                // Generic deserialization leaves the saved record untouched.
+                let raw = metadata.runtime_options.as_ref().unwrap();
+                assert_eq!(raw.step_automation_override("plan"), saved_plan);
+                assert_eq!(raw.step_automation_override("replan"), saved_replan);
+                let source = serde_json::to_value(&metadata).unwrap();
+
+                let restored = restore_task_options(&metadata);
+                assert_eq!(restored.step_automation_override("plan"), saved_plan);
+                assert_eq!(
+                    restored.step_automation_override("replan"),
+                    Some(restored_replan)
+                );
+                assert_eq!(restored.step_automation_override("review"), Some(Manual));
+                let effective =
+                    |configured: Option<StepAutomationMode>, fallback| match task_automation {
+                        TaskAutomationMode::Default => configured.unwrap_or(fallback),
+                        TaskAutomationMode::Manual => Manual,
+                        TaskAutomationMode::Automatic => Automatic,
+                    };
+                assert_eq!(
+                    restored.resolved_step_automation(plan_step),
+                    effective(saved_plan, plan_step.automation)
+                );
+                assert_eq!(
+                    restored.resolved_step_automation(replan_step),
+                    effective(Some(restored_replan), replan_step.automation)
+                );
+
+                // Restoration is deterministic, idempotent and read-only.
+                assert_eq!(restore_task_options(&metadata), restored);
+                let mut renormalized = metadata.clone();
+                renormalized.runtime_options = Some(restored.clone());
+                assert_eq!(restore_task_options(&renormalized), restored);
+                assert_eq!(serde_json::to_value(&metadata).unwrap(), source);
+            }
+        }
+    }
+
+    #[test]
+    fn saved_planning_automation_round_trips_explicit_combinations() {
+        use StepAutomationMode::{Automatic, Manual};
+        for (plan, replan) in [
+            (Manual, Manual),
+            (Manual, Automatic),
+            (Automatic, Manual),
+            (Automatic, Automatic),
+        ] {
+            let saved = TaskOptions::default()
+                .with_labels(["keep".to_owned()])
+                .with_step_automation_overrides([
+                    ("plan".to_owned(), plan),
+                    ("replan".to_owned(), replan),
+                ]);
+            let metadata = round_tripped(&planning_metadata(saved.clone()));
+            let source = serde_json::to_value(&metadata).unwrap();
+            let restored = restore_task_options(&metadata);
+            assert_eq!(restored, saved);
+            assert_eq!(restore_task_options(&metadata), restored);
+            assert_eq!(serde_json::to_value(&metadata).unwrap(), source);
+        }
+    }
+
+    #[test]
+    fn saved_planning_automation_preserves_unrelated_settings() {
+        use crate::harness_config::RefactorMinimum;
+        let dependency = Uuid::new_v4();
+        let mut options = TaskOptions::default()
+            .with_labels(["keep".to_owned(), "release".to_owned()])
+            .with_serial(true)
+            .with_depends_on([dependency])
+            .with_step_automation_overrides([
+                ("plan".to_owned(), StepAutomationMode::Automatic),
+                ("review".to_owned(), StepAutomationMode::Manual),
+            ])
+            .with_git_delivery(TaskDeliveryOptions::current_branch(true))
+            .with_step_harness_override(
+                "plan".into(),
+                StepHarnessOverride {
+                    model: Some("gpt-test".to_owned()),
+                    codex_service_tier: Some(CodexServiceTierOverride::Fast),
+                    ..StepHarnessOverride::default()
+                },
+            );
+        options.run_test_commands = BTreeMap::from([(
+            "implement".to_owned(),
+            vec![vec!["cargo".to_owned(), "test".to_owned()]],
+        )]);
+        options.review_minimum = ReviewMinimum::High;
+        options.replan_minimum = RefactorMinimum::Disabled;
+        options.refactor_minimum = RefactorMinimum::Low;
+        let metadata = round_tripped(&planning_metadata(options));
+        let restored = restore_task_options(&metadata);
+        assert_eq!(restored.labels(), ["keep".to_owned(), "release".to_owned()]);
+        assert_eq!(restored.depends_on(), [dependency]);
+        assert!(restored.is_serial());
+        assert_eq!(
+            restored.step_automation_override("plan"),
+            Some(StepAutomationMode::Automatic)
+        );
+        assert_eq!(
+            restored.step_automation_override("review"),
+            Some(StepAutomationMode::Manual)
+        );
+        assert_eq!(
+            restored.step_automation_override("replan"),
+            Some(StepAutomationMode::Automatic)
+        );
+        assert_eq!(
+            restored.run_test_commands_for_step("implement"),
+            Some([vec!["cargo".to_owned(), "test".to_owned()]].as_slice())
+        );
+        assert_eq!(
+            restored.harness_override_for_step("plan").unwrap().model,
+            Some("gpt-test".to_owned())
+        );
+        assert_eq!(
+            restored
+                .harness_override_for_step("plan")
+                .unwrap()
+                .codex_service_tier,
+            Some(CodexServiceTierOverride::Fast)
+        );
+        assert_eq!(restored.review_minimum, ReviewMinimum::High);
+        assert_eq!(restored.replan_minimum, RefactorMinimum::Disabled);
+        assert_eq!(restored.refactor_minimum, RefactorMinimum::Low);
+        assert_eq!(
+            restored.git_delivery(),
+            Some(&TaskDeliveryOptions::current_branch(true))
+        );
+    }
+
+    #[test]
+    fn saved_planning_automation_requires_matching_workflow_graph_and_options() {
+        let automatic_plan = TaskOptions::default()
+            .with_step_automation_overrides([("plan".to_owned(), StepAutomationMode::Automatic)]);
+
+        // Replan is in the frozen graph but has not been scheduled yet.
+        let mut unscheduled = planning_metadata(automatic_plan.clone());
+        let graph = unscheduled.graph.clone().unwrap();
+        unscheduled.steps = vec![crate::artifacts::StepTaskMetadata::pending(
+            graph.step("plan").unwrap(),
+        )];
+        assert!(unscheduled.step("replan").is_none());
+        let restored = restore_task_options(&round_tripped(&unscheduled));
+        assert_eq!(
+            restored.step_automation_override("replan"),
+            Some(StepAutomationMode::Automatic)
+        );
+
+        let mut absent_graph = planning_metadata(automatic_plan.clone());
+        absent_graph.graph = None;
+        let restored = restore_task_options(&round_tripped(&absent_graph));
+        assert_eq!(restored.step_automation_override("replan"), None);
+        assert_eq!(restored, automatic_plan);
+
+        let plan_only = WorkflowGraph::new(vec![graph.step("plan").unwrap().clone()]).unwrap();
+        let mut without_replan = planning_metadata(automatic_plan.clone());
+        without_replan.graph = Some(plan_only);
+        let restored = restore_task_options(&round_tripped(&without_replan));
+        assert_eq!(restored.step_automation_override("replan"), None);
+        assert_eq!(restored, automatic_plan);
+
+        let mut other_workflow = planning_metadata(automatic_plan.clone());
+        other_workflow.workflow_id = "ask".to_owned();
+        let restored = restore_task_options(&round_tripped(&other_workflow));
+        assert_eq!(restored.step_automation_override("replan"), None);
+        assert_eq!(restored, automatic_plan);
+
+        let mut absent_options = planning_metadata(automatic_plan);
+        absent_options.runtime_options = None;
+        let restored = restore_task_options(&round_tripped(&absent_options));
+        assert_eq!(restored, TaskOptions::default());
+        assert_eq!(restored.step_automation_override("replan"), None);
+    }
+
+    #[test]
+    fn legacy_saved_planning_automation_preserves_diagram_ownership() {
+        use StepAutomationMode::{Automatic, Manual};
+        let workflow = crate::workflows::PLAN_IMPLEMENT_REVIEW_WORKFLOW_ID;
+        let cases = [
+            (TaskOptions::default(), false),
+            (
+                TaskOptions::default()
+                    .with_step_automation_overrides([("replan".to_owned(), Manual)]),
+                true,
+            ),
+            (
+                TaskOptions::default()
+                    .with_step_automation_overrides([("plan".to_owned(), Automatic)]),
+                true,
+            ),
+            (
+                TaskOptions::default()
+                    .with_step_automation_overrides([("plan".to_owned(), Manual)]),
+                true,
+            ),
+            (
+                TaskOptions::default()
+                    .with_step_automation_overrides([("replan".to_owned(), Automatic)]),
+                true,
+            ),
+            (
+                TaskOptions {
+                    run_test_commands: BTreeMap::from([(
+                        "implement".to_owned(),
+                        vec![vec!["cargo".to_owned(), "test".to_owned()]],
+                    )]),
+                    ..Default::default()
+                },
+                true,
+            ),
+        ];
+        for (saved, expected_owned) in cases {
+            let mut value = serde_json::to_value(planning_metadata(saved)).unwrap();
+            value["runtime_options"]
+                .as_object_mut()
+                .unwrap()
+                .remove("launch_origin");
+            let metadata: TaskMetadata = serde_json::from_value(value).unwrap();
+            let before = metadata.runtime_options.clone().unwrap();
+            assert_eq!(before.launch_origin, LaunchOrigin::Legacy);
+            assert_eq!(before.diagram_owned(workflow, "plan"), expected_owned);
+            assert_eq!(before.diagram_owned(workflow, "replan"), expected_owned);
+
+            let restored = restore_task_options(&metadata);
+            assert_eq!(restored.diagram_owned(workflow, "plan"), expected_owned);
+            let round_tripped: TaskOptions =
+                serde_json::from_value(serde_json::to_value(&restored).unwrap()).unwrap();
+            assert_eq!(round_tripped, restored);
+            assert_eq!(
+                round_tripped.diagram_owned(workflow, "plan"),
+                expected_owned
+            );
+            assert_eq!(
+                round_tripped.diagram_owned(workflow, "replan"),
+                expected_owned
+            );
+        }
+    }
+
+    #[test]
+    fn saved_planning_automation_rejects_invalid_values() {
+        let saved = TaskOptions::default()
+            .with_step_automation_overrides([("plan".to_owned(), StepAutomationMode::Automatic)]);
+        let mut bogus_mode = serde_json::to_value(&saved).unwrap();
+        bogus_mode["step_automation_overrides"]["plan"] = serde_json::json!("bogus");
+        assert!(serde_json::from_value::<TaskOptions>(bogus_mode.clone()).is_err());
+        let mut metadata_value = serde_json::to_value(planning_metadata(saved.clone())).unwrap();
+        metadata_value["runtime_options"] = bogus_mode;
+        assert!(serde_json::from_value::<TaskMetadata>(metadata_value).is_err());
+
+        let mut missing_serial = serde_json::to_value(&saved).unwrap();
+        missing_serial.as_object_mut().unwrap().remove("serial");
+        assert!(serde_json::from_value::<TaskOptions>(missing_serial).is_err());
+
+        let mut bogus_review = serde_json::to_value(&saved).unwrap();
+        bogus_review["review_minimum"] = serde_json::json!("bogus");
+        assert!(serde_json::from_value::<TaskOptions>(bogus_review).is_err());
+
+        let mut missing_automation = serde_json::to_value(&saved).unwrap();
+        missing_automation
+            .as_object_mut()
+            .unwrap()
+            .remove("automation");
+        assert!(serde_json::from_value::<TaskOptions>(missing_automation).is_err());
     }
 }

@@ -154,6 +154,8 @@ pub struct TuiApp {
     pub(super) last_answer_order: u64,
     pub(super) writer: Option<WorkspaceWriter>,
     pub(super) live_automation: tokio::sync::watch::Sender<crate::task_runner::WorkspaceAutomation>,
+    #[cfg(all(test, feature = "tui-harness-tests"))]
+    pub(super) scheduler_adapters: Option<crate::harness_adapters::HarnessAdapterMap>,
     pub(super) workflow_overrides: WorkflowOverrides,
     pub(super) workflow_git_delivery: WorkflowGitDelivery,
     pub(super) model_catalog: HarnessCatalog,
@@ -418,11 +420,19 @@ impl TuiApp {
         let interactive_sessions = Vec::new();
         let (usage_limit_estimate_snapshot, usage_limit_estimate_warning) =
             load_usage_limit_estimate_snapshot(&state_dir);
-        let (config, config_warning) = load_tui_config(&state_dir);
+        let (config, config_warning, migration_warning) =
+            load_startup_tui_config(&state_dir, owns_workspace);
         let config_valid = config_warning.is_none();
         let (model_catalog, model_catalog_warning) = load_tui_model_catalog(&state_dir);
         let (forgra_config, forgra_warning) = load_forgra_config(&state_dir);
-        let config_warning = config_warning.or(forgra_warning).or(defaults_warning);
+        let mut config_warning = config_warning.or(forgra_warning).or(defaults_warning);
+        if let Some(migration_warning) = migration_warning {
+            if let Some(existing) = &mut config_warning {
+                existing.push_str(&format!("; {migration_warning}"));
+            } else {
+                config_warning = Some(migration_warning);
+            }
+        }
         let codex_trust_evaluation = evaluate_codex_trust(&state_dir, &forgra_config).ok();
         let opencode_trust_evaluation =
             crate::opencode_trust::evaluate_opencode_trust(&state_dir, &forgra_config).ok();
@@ -663,6 +673,8 @@ impl TuiApp {
             writer: None,
             charts: ChartsState::from_filters(ui_state.charts.clone()),
             live_automation: tokio::sync::watch::channel(Default::default()).0,
+            #[cfg(all(test, feature = "tui-harness-tests"))]
+            scheduler_adapters: None,
             workflow_overrides: config.workflow_overrides,
             workflow_git_delivery: config.workflow_git_delivery,
             notifications,

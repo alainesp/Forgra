@@ -167,20 +167,21 @@ impl TuiLaunchManifest {
         // saved manifest. Hydration and Git deferrals keep the existing ID.
         self.launch_id = Some(Uuid::new_v4());
         let metadata = ArtifactStore::find_from(base, task_id)?.read_metadata()?;
-        self.restore_saved_options(&metadata);
+        let saved = crate::task_options::normalized_saved_options(&metadata);
+        self.restore_saved_options(saved.as_ref());
         if let TuiLaunchOperation::Start { options, .. } = &mut self.operation {
             options.restore_review_settings(&metadata);
         }
         Ok(self)
     }
 
-    fn restore_saved_options(&mut self, metadata: &crate::artifacts::TaskMetadata) {
+    fn restore_saved_options(&mut self, saved: Option<&TaskOptions>) {
         let options = match &mut self.operation {
             TuiLaunchOperation::Start { options, .. } | TuiLaunchOperation::Resume { options } => {
                 options
             }
         };
-        if let Some(saved) = &metadata.runtime_options {
+        if let Some(saved) = saved {
             options.clone_from(saved);
         }
         self.refresh_acp_backed();
@@ -267,13 +268,18 @@ pub(crate) async fn execute_tui_launch_manifest_with_predecessors(
     manifest: TuiLaunchManifest,
     control: TaskControl,
     serial_predecessors: &[Uuid],
+    #[cfg(all(test, feature = "tui-harness-tests"))] adapters: Option<HarnessAdapterMap>,
 ) -> Result<TaskOutcome> {
+    #[cfg(all(test, feature = "tui-harness-tests"))]
+    let adapters = adapters.unwrap_or_else(HarnessAdapterMap::real);
+    #[cfg(not(all(test, feature = "tui-harness-tests")))]
+    let adapters = HarnessAdapterMap::real();
     execute_tui_launch_manifest_with_lock_and_predecessors(
         base,
         task_id,
         manifest,
         control,
-        HarnessAdapterMap::real(),
+        adapters,
         None,
         Some(serial_predecessors.to_vec()),
     )
@@ -360,8 +366,9 @@ pub(crate) async fn execute_tui_launch_manifest_with_lock_and_predecessors(
             .as_deref()
             .unwrap_or_else(|| manifest.serial_predecessors()),
     );
-    manifest.restore_saved_options(&metadata);
-    let options = crate::task_options::restore_task_options(&metadata);
+    let saved_options = crate::task_options::normalized_saved_options(&metadata);
+    manifest.restore_saved_options(saved_options.as_ref());
+    let options = saved_options.unwrap_or_default();
     let runner = TaskRunner::new(built_in_registry()?, adapters);
     let result = match &manifest.operation {
         TuiLaunchOperation::Start { .. } => {

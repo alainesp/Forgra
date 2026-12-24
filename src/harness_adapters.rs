@@ -2047,7 +2047,11 @@ mod tests {
                     .all(Option::is_none)
             );
             saved_options.profile_approvals.clear();
-            assert_eq!(&saved_options, &options);
+            let expected_options = options.clone().with_step_automation_overrides([
+                ("plan".into(), StepAutomationMode::Automatic),
+                ("replan".into(), StepAutomationMode::Manual),
+            ]);
+            assert_eq!(&saved_options, &expected_options);
         }
         Ok(())
     }
@@ -2091,8 +2095,10 @@ mod tests {
                 live_answer_receiver: Some(Arc::new(tokio::sync::Mutex::new(receiver))),
                 ..Default::default()
             },
-            TaskOptions::default()
-                .with_step_automation_overrides([("plan".into(), StepAutomationMode::Automatic)]),
+            TaskOptions::default().with_step_automation_overrides([
+                ("plan".into(), StepAutomationMode::Automatic),
+                ("replan".into(), StepAutomationMode::Automatic),
+            ]),
         );
         let respond = async {
             let mut store = None;

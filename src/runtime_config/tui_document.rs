@@ -42,6 +42,10 @@ pub(crate) struct ValidatedTuiDocument {
     pub(crate) workflow_overrides: ValidatedWorkflowOverrides,
     pub(crate) workflow_git_delivery: BTreeMap<String, TaskDeliveryOptions>,
     pub(crate) onboarding: ValidatedOnboardingConfig,
+    // True when the source document had no saved Replan automation choice.
+    // The validated overrides already carry the resolved choice; this
+    // nonserialized flag distinguishes an inherited value from an explicit one.
+    pub(crate) replan_automation_needs_migration: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -673,8 +677,9 @@ fn validate_raw_document(raw: RawTuiConfig) -> Result<ValidatedTuiDocument> {
     let labels = raw.labels.map(validate_labels).transpose()?;
     let connectors = raw.connectors.unwrap_or_default();
     validate_connectors(&connectors)?;
-    let workflow_overrides =
+    let mut workflow_overrides =
         validate_workflow_overrides(raw.workflow_overrides.unwrap_or_default())?;
+    let replan_automation_needs_migration = resolve_replan_automation(&mut workflow_overrides);
     let workflow_git_delivery =
         validate_workflow_git_delivery(raw.workflow_git_delivery.unwrap_or_default())?;
     let onboarding = raw
@@ -703,6 +708,7 @@ fn validate_raw_document(raw: RawTuiConfig) -> Result<ValidatedTuiDocument> {
         workflow_overrides,
         workflow_git_delivery,
         onboarding,
+        replan_automation_needs_migration,
     })
 }
 
@@ -891,6 +897,25 @@ fn validate_workflow_overrides(
     Ok(workflows)
 }
 
+/// Fill a missing Replan automation choice from Plan's validated override,
+/// falling back explicitly to Manual (the enum default is Automatic).
+/// Returns whether the source document lacked a saved Replan choice, so a
+/// resolved value stays distinguishable from an explicit one. Empty Replan
+/// nodes were pruned during validation, so an absent node also counts as
+/// unset; other settings on the node are preserved.
+fn resolve_replan_automation(workflow_overrides: &mut ValidatedWorkflowOverrides) -> bool {
+    let steps = workflow_overrides
+        .entry(crate::workflows::PLAN_IMPLEMENT_REVIEW_WORKFLOW_ID.to_owned())
+        .or_default();
+    let plan = steps.get("plan").and_then(|node| node.automation);
+    let replan = steps.entry("replan".to_owned()).or_default();
+    let missing = replan.automation.is_none();
+    replan
+        .automation
+        .get_or_insert(plan.unwrap_or(StepAutomationMode::Manual));
+    missing
+}
+
 fn validate_commands(commands: Vec<Vec<String>>) -> Result<Vec<Vec<String>>> {
     for command in &commands {
         if !command.is_empty() && command.iter().any(|part| part.trim().is_empty()) {
@@ -1059,34 +1084,63 @@ fn update_document(
     context: UpdateContext,
     update: impl FnOnce(&mut Map<String, Value>),
 ) -> Result<()> {
+    update_document_if(base, context, |root, _| {
+        update(root);
+        true
+    })?;
+    Ok(())
+}
+
+fn update_document_if(
+    base: &Utf8Path,
+    context: UpdateContext,
+    update: impl FnOnce(&mut Map<String, Value>, Option<ValidatedTuiDocument>) -> bool,
+) -> Result<bool> {
     let path = tui_config_path(base);
-    let mut root = match fs::read_to_string(&path) {
+    let (mut root, existing) = match fs::read_to_string(&path) {
         Ok(text) => {
-            parse_and_validate_strict(&text).map_err(|error| match context {
-                UpdateContext::Tui => anyhow!("parsing existing TUI config at {path}: {error:#}"),
-                UpdateContext::Connectors => {
-                    anyhow!("parsing existing TUI config at {path}: {error:#}")
-                }
-            })?;
-            serde_json::from_str::<Value>(&text).with_context(|| match context {
-                UpdateContext::Tui => format!("reading existing TUI config at {path}"),
-                UpdateContext::Connectors => format!("parsing existing TUI config at {path}"),
-            })?
+            let validated = parse_and_validate_strict(&text)
+                .map_err(|error| anyhow!("parsing existing TUI config at {path}: {error:#}"))?;
+            let root =
+                serde_json::from_str::<Map<String, Value>>(&text).with_context(
+                    || match context {
+                        UpdateContext::Tui => format!("reading existing TUI config at {path}"),
+                        UpdateContext::Connectors => {
+                            format!("parsing existing TUI config at {path}")
+                        }
+                    },
+                )?;
+            (root, Some(validated))
         }
-        Err(error) if error.kind() == io::ErrorKind::NotFound => json!({}),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => (Map::new(), None),
         Err(error) => return Err(error).with_context(|| format!("reading {path}")),
     };
-    update(
-        root.as_object_mut()
-            .expect("strictly validated TUI document root is an object"),
-    );
+    if !update(&mut root, existing) {
+        return Ok(false);
+    }
     parse_and_validate_strict(&serde_json::to_string(&root)?)
         .map_err(|error| anyhow!("invalid settings for {path}: {error:#}"))?;
     let parent = path
         .parent()
         .ok_or_else(|| anyhow!("TUI file path has no parent: {path}"))?;
     fs::create_dir_all(parent)?;
-    write_json(path, &root)
+    write_json(path, &root)?;
+    Ok(true)
+}
+
+/// Recheck the current document so intervening edits and deletions win.
+pub(crate) fn migrate_replan_automation_if_missing(base: &Utf8Path) -> Result<bool> {
+    update_document_if(base, UpdateContext::Tui, |root, existing| {
+        let Some(document) = existing.filter(|doc| doc.replan_automation_needs_migration) else {
+            return false;
+        };
+        let workflow = crate::workflows::PLAN_IMPLEMENT_REVIEW_WORKFLOW_ID;
+        let mode = document.workflow_overrides[workflow]["replan"].automation;
+        // Mutable JSON indexing creates missing or null object sections.
+        root.entry("workflow_overrides").or_insert(Value::Null)[workflow]["replan"]["automation"] =
+            json!(mode);
+        true
+    })
 }
 
 pub(crate) fn update_connectors(base: &Utf8Path, connectors: &ConnectorConfigWire) -> Result<()> {
@@ -1420,5 +1474,302 @@ mod tests {
         fs::write(&path, [0xff]).unwrap();
         assert!(read_remote_push_after_task_delivery(&root).is_err());
         assert!(read_strict(&root).is_err());
+    }
+
+    fn automation_spelling(mode: StepAutomationMode) -> &'static str {
+        match mode {
+            StepAutomationMode::Manual => "manual",
+            StepAutomationMode::Automatic => "auto",
+        }
+    }
+
+    fn automation_document(plan: Option<&str>, replan: Option<&str>) -> String {
+        let mut steps = serde_json::Map::new();
+        if let Some(plan) = plan {
+            steps.insert("plan".to_owned(), json!({"automation": plan}));
+        }
+        if let Some(replan) = replan {
+            steps.insert("replan".to_owned(), json!({"automation": replan}));
+        }
+        json!({
+            "workflow_overrides": {
+                crate::workflows::PLAN_IMPLEMENT_REVIEW_WORKFLOW_ID: steps
+            }
+        })
+        .to_string()
+    }
+
+    fn validated_automation(
+        document: &ValidatedTuiDocument,
+        step_id: &str,
+    ) -> Option<StepAutomationMode> {
+        document
+            .workflow_overrides
+            .get(crate::workflows::PLAN_IMPLEMENT_REVIEW_WORKFLOW_ID)
+            .and_then(|steps| steps.get(step_id))
+            .and_then(|node| node.automation)
+    }
+
+    #[test]
+    fn replan_automation_migration_table() {
+        use StepAutomationMode::{Automatic, Manual};
+        let cases = [
+            (None, None, Manual, true),
+            (Some("manual"), None, Manual, true),
+            (Some("auto"), None, Automatic, true),
+            (None, Some("manual"), Manual, false),
+            (None, Some("auto"), Automatic, false),
+            (Some("manual"), Some("manual"), Manual, false),
+            (Some("manual"), Some("auto"), Automatic, false),
+            (Some("auto"), Some("manual"), Manual, false),
+            (Some("auto"), Some("auto"), Automatic, false),
+        ];
+        for (plan, replan, resolved, migrating) in cases {
+            let (_temp, root) = crate::test_support::temp_utf8_dir();
+            let path = tui_config_path(&root);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            let original = automation_document(plan, replan);
+            fs::write(&path, &original).unwrap();
+
+            let document = read_strict(&root).unwrap().unwrap();
+            assert_eq!(
+                document.replan_automation_needs_migration, migrating,
+                "plan={plan:?} replan={replan:?}"
+            );
+            assert_eq!(validated_automation(&document, "replan"), Some(resolved));
+            assert_eq!(
+                validated_automation(&document, "plan"),
+                plan.map(|value| match value {
+                    "manual" => Manual,
+                    _ => Automatic,
+                })
+            );
+            assert_eq!(
+                serde_json::to_value(resolved).unwrap(),
+                json!(automation_spelling(resolved))
+            );
+            let workflow = crate::workflows::PLAN_IMPLEMENT_REVIEW_WORKFLOW_ID;
+            let (_, launch) = crate::runtime_config::read_launch_config(&root).unwrap();
+            assert_eq!(launch[workflow]["replan"].automation, Some(resolved));
+            assert_eq!(fs::read_to_string(&path).unwrap(), original);
+
+            assert_eq!(
+                migrate_replan_automation_if_missing(&root).unwrap(),
+                migrating
+            );
+            let after_text = fs::read_to_string(&path).unwrap();
+            if migrating {
+                let mut expected: Value = serde_json::from_str(&original).unwrap();
+                expected["workflow_overrides"][workflow]["replan"]["automation"] =
+                    json!(automation_spelling(resolved));
+                assert_eq!(
+                    serde_json::from_str::<Value>(&after_text).unwrap(),
+                    expected
+                );
+            } else {
+                assert_eq!(after_text, original);
+            }
+            // A second attempt is a no-op.
+            assert!(!migrate_replan_automation_if_missing(&root).unwrap());
+            assert_eq!(fs::read_to_string(&path).unwrap(), after_text);
+        }
+    }
+
+    #[test]
+    fn replan_migration_section_shapes_and_unrelated_preservation() {
+        use StepAutomationMode::{Automatic, Manual};
+        let workflow = crate::workflows::PLAN_IMPLEMENT_REVIEW_WORKFLOW_ID;
+        let document_with_steps = |steps: Value| {
+            let mut inner = serde_json::Map::new();
+            inner.insert(workflow.to_owned(), steps);
+            json!({"workflow_overrides": inner}).to_string()
+        };
+        let cases: Vec<(String, StepAutomationMode)> = vec![
+            ("{}".to_owned(), Manual),
+            (r#"{"workflow_overrides":null}"#.to_owned(), Manual),
+            (
+                r#"{"tasks":null,"onboarding":null,"workflow_overrides":null}"#.to_owned(),
+                Manual,
+            ),
+            (r#"{"workflow_overrides":{}}"#.to_owned(), Manual),
+            (document_with_steps(json!({})), Manual),
+            (
+                document_with_steps(json!({"plan": {"automation": "auto"}})),
+                Automatic,
+            ),
+            (
+                document_with_steps(json!({"replan": {"automation": null}})),
+                Manual,
+            ),
+        ];
+        for (text, resolved) in cases {
+            let (_temp, root) = crate::test_support::temp_utf8_dir();
+            let path = tui_config_path(&root);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(&path, &text).unwrap();
+            let document = read_strict(&root).unwrap().unwrap();
+            assert!(document.replan_automation_needs_migration, "{text}");
+            assert_eq!(validated_automation(&document, "replan"), Some(resolved));
+            assert!(migrate_replan_automation_if_missing(&root).unwrap());
+            let migrated = read_strict(&root).unwrap().unwrap();
+            assert!(!migrated.replan_automation_needs_migration, "{text}");
+            let value: Value = serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
+            assert_eq!(
+                value["workflow_overrides"][workflow]["replan"]["automation"],
+                automation_spelling(resolved),
+                "{text}"
+            );
+        }
+
+        // A Replan node carrying other settings keeps them; apart from the
+        // inserted automation field the parsed document is unchanged.
+        let (_temp, root) = crate::test_support::temp_utf8_dir();
+        let path = tui_config_path(&root);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let before = json!({
+            "icons": "ascii",
+            "git": {"remote_push_after_task_delivery": false},
+            "onboarding": {"completed_version": 1},
+            "labels": [{"name": "bug", "color": "red"}],
+            "connectors": {"code_hosts": {"github": {
+                "enabled": true, "provider": "github", "pr_mode": "pull_request"
+            }}},
+            "workflow_overrides": {
+                "ask": {"ask": {"automation": "auto"}},
+                workflow: {
+                    "plan": {"automation": "auto"},
+                    "tests": {"commands": [["cargo", "test"]]},
+                    "replan": {
+                        "model": "gpt-5.4",
+                        "effort": "high",
+                        "skill": "grill-me",
+                        "approval_policy": "auto",
+                        "automation": null
+                    }
+                }
+            }
+        });
+        fs::write(&path, before.to_string()).unwrap();
+        assert!(migrate_replan_automation_if_missing(&root).unwrap());
+        let after: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        let mut expected = before;
+        expected["workflow_overrides"][workflow]["replan"]["automation"] = json!("auto");
+        assert_eq!(after, expected);
+    }
+
+    #[test]
+    fn replan_migration_invalid_documents_are_preserved() {
+        let workflow = crate::workflows::PLAN_IMPLEMENT_REVIEW_WORKFLOW_ID;
+        for text in [
+            "{".to_owned(),
+            r#"{"unknown":true}"#.to_owned(),
+            format!(
+                r#"{{"workflow_overrides":{{"{workflow}":{{"replan":{{"automation":"fast"}}}}}}}}"#
+            ),
+            format!(
+                r#"{{"workflow_overrides":{{"{workflow}":{{"replan":{{"automation":1}}}}}}}}}}"#
+            ),
+            format!(r#"{{"workflow_overrides":{{"{workflow}":{{"checks":{{}}}}}}}}}}"#),
+            format!(
+                r#"{{"workflow_overrides":{{"{workflow}":{{"replan":{{"automation":"auto","unknown":true}}}}}}}}}}"#
+            ),
+        ] {
+            let (_temp, root) = crate::test_support::temp_utf8_dir();
+            let path = tui_config_path(&root);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(&path, &text).unwrap();
+            assert!(read_strict(&root).is_err(), "{text}");
+            assert!(
+                migrate_replan_automation_if_missing(&root).is_err(),
+                "{text}"
+            );
+            assert_eq!(fs::read(&path).unwrap(), text.as_bytes(), "{text}");
+        }
+    }
+
+    #[test]
+    fn replan_migration_intervening_edits_and_removal() {
+        let workflow = crate::workflows::PLAN_IMPLEMENT_REVIEW_WORKFLOW_ID;
+        // An explicit choice written after inspection wins and is untouched.
+        let (_temp, root) = crate::test_support::temp_utf8_dir();
+        let path = tui_config_path(&root);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(&path, automation_document(Some("auto"), None)).unwrap();
+        assert!(
+            read_strict(&root)
+                .unwrap()
+                .unwrap()
+                .replan_automation_needs_migration
+        );
+        let intervening = {
+            let mut value: Value =
+                serde_json::from_str(&automation_document(Some("auto"), Some("manual"))).unwrap();
+            value["icons"] = json!("ascii");
+            value.to_string()
+        };
+        fs::write(&path, &intervening).unwrap();
+        assert!(!migrate_replan_automation_if_missing(&root).unwrap());
+        assert_eq!(fs::read_to_string(&path).unwrap(), intervening);
+
+        // Unrelated edits made after inspection are preserved.
+        fs::write(&path, r#"{"icons":"ascii"}"#).unwrap();
+        assert!(
+            read_strict(&root)
+                .unwrap()
+                .unwrap()
+                .replan_automation_needs_migration
+        );
+        fs::write(
+            &path,
+            format!(r#"{{"icons":"ascii","workflow_overrides":{{"{workflow}":{{"plan":{{"automation":"auto"}}}}}}}}"#),
+        )
+        .unwrap();
+        assert!(migrate_replan_automation_if_missing(&root).unwrap());
+        let value: Value = serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(value["icons"], "ascii");
+        assert_eq!(
+            value["workflow_overrides"][workflow]["replan"]["automation"],
+            "auto"
+        );
+
+        // A file removed after inspection is not recreated.
+        fs::write(&path, "{}").unwrap();
+        assert!(
+            read_strict(&root)
+                .unwrap()
+                .unwrap()
+                .replan_automation_needs_migration
+        );
+        fs::remove_file(&path).unwrap();
+        assert!(!migrate_replan_automation_if_missing(&root).unwrap());
+        assert!(!path.exists());
+    }
+
+    #[test]
+    fn replan_migration_noop_and_fault_paths() {
+        let (_temp, root) = crate::test_support::temp_utf8_dir();
+        let path = tui_config_path(&root);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(&path, automation_document(Some("auto"), Some("manual"))).unwrap();
+        let fault_path = path.clone();
+        let _fault = set_before_persist_fault_hook(move |persist_path| {
+            if persist_path == fault_path.as_std_path() {
+                bail!("injected TUI document persist failure");
+            }
+            Ok(())
+        });
+        // Explicit choices perform no write, so the fault never fires.
+        assert!(!migrate_replan_automation_if_missing(&root).unwrap());
+
+        fs::write(&path, "{}").unwrap();
+        let error = format!(
+            "{:#}",
+            migrate_replan_automation_if_missing(&root).unwrap_err()
+        );
+        assert!(
+            error.contains("injected TUI document persist failure"),
+            "{error}"
+        );
+        assert_eq!(fs::read_to_string(&path).unwrap(), "{}");
     }
 }

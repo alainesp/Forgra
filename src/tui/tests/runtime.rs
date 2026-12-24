@@ -2068,16 +2068,194 @@ fn live_automation_invalid_start_save_failure_and_reload() {
             .contains("lost on reload")
     );
     assert!(app.status_message.is_none());
+    let graph = app.workflow_graph_for_id(&id).unwrap();
+    let replan = graph.step("replan").unwrap().clone();
+    app.toggle_workflow_automation(&id, &replan);
+    assert_eq!(live.borrow()[&id].len(), 2);
+    assert_eq!(live.borrow()[&id]["replan"], StepAutomationMode::Automatic);
+    assert!(
+        app.error_message
+            .as_deref()
+            .unwrap()
+            .contains("lost on reload")
+    );
+    assert!(app.status_message.is_none());
     app.reload_tui_config();
     assert_eq!(live.borrow()[&id]["plan"], StepAutomationMode::Automatic);
+    assert_eq!(live.borrow()[&id]["replan"], StepAutomationMode::Automatic);
     assert_eq!(
         workflow_step_automation_override(&app, &id, "plan"),
         Some(StepAutomationMode::Automatic)
     );
-    fs::write(path, "{}").unwrap();
+    assert_eq!(
+        workflow_step_automation_override(&app, &id, "replan"),
+        Some(StepAutomationMode::Automatic)
+    );
+    fs::write(&path, "{}").unwrap();
     app.reload_tui_config();
     assert_eq!(live.borrow()[&id]["plan"], StepAutomationMode::Manual);
+    assert_eq!(live.borrow()[&id]["replan"], StepAutomationMode::Manual);
+    assert_eq!(
+        workflow_step_automation_override(&app, &id, "replan"),
+        Some(StepAutomationMode::Manual)
+    );
+    // Reload resolves the missing Replan choice without persisting it.
+    assert_eq!(fs::read_to_string(&path).unwrap(), "{}");
     assert_eq!(live.borrow()["ask"]["ask"], StepAutomationMode::Automatic);
+}
+
+#[test]
+fn replan_resume_recovers_saved_plan_independently_of_live_settings() {
+    use StepAutomationMode::{Automatic, Manual};
+
+    let (_temp, root) = temp_root();
+    let app = test_app(root.clone());
+    let workflow = crate::workflows::PLAN_IMPLEMENT_REVIEW_WORKFLOW_ID;
+    let mut metadata = TaskMetadata::new(workflow, root, None, TaskKind::Workflow, 1);
+    metadata.graph = Some(app.workflow_graph_for_id(workflow).unwrap());
+    let saved = TaskOptions::default().with_step_automation_overrides([("plan".into(), Automatic)]);
+    metadata.runtime_options = Some(saved.clone());
+
+    let restored = app.workflow_options_for_metadata(&metadata);
+    assert_eq!(restored.step_automation_override("replan"), Some(Automatic));
+    assert_eq!(metadata.runtime_options, Some(saved));
+    assert_eq!(app.live_automation.borrow()[workflow]["replan"], Manual);
+}
+
+#[test]
+fn replan_migration_passive_startup_leaves_bytes_and_owner_persists_once() {
+    let (_temp, root) = temp_root();
+    let workflow_id = crate::workflows::PLAN_IMPLEMENT_REVIEW_WORKFLOW_ID;
+    let owner = test_app(root.clone());
+    assert!(owner.owns_workspace());
+    let legacy = json!({
+        "workflow_overrides": {
+            "plan_implement_review": {"plan": {"automation": "auto"}}
+        }
+    })
+    .to_string();
+    write_tui_config(&root, &legacy);
+
+    let passive = test_app(root.clone());
+    assert!(!passive.owns_workspace());
+    assert_eq!(
+        passive.live_automation.borrow()[workflow_id]["replan"],
+        StepAutomationMode::Automatic
+    );
+    assert_eq!(
+        passive
+            .workflow_options(workflow_id)
+            .step_automation_override("replan"),
+        Some(StepAutomationMode::Automatic)
+    );
+    assert_eq!(fs::read_to_string(tui_config_path(&root)).unwrap(), legacy);
+    drop(passive);
+    drop(owner);
+
+    let owner = test_app(root.clone());
+    assert!(owner.owns_workspace());
+    let migrated = fs::read_to_string(tui_config_path(&root)).unwrap();
+    let value: serde_json::Value = serde_json::from_str(&migrated).unwrap();
+    assert_eq!(
+        value["workflow_overrides"][workflow_id]["plan"]["automation"],
+        "auto"
+    );
+    assert_eq!(
+        value["workflow_overrides"][workflow_id]["replan"]["automation"],
+        "auto"
+    );
+    assert_eq!(
+        owner.live_automation.borrow()[workflow_id]["replan"],
+        StepAutomationMode::Automatic
+    );
+    assert_eq!(
+        owner
+            .workflow_options(workflow_id)
+            .step_automation_override("replan"),
+        Some(StepAutomationMode::Automatic)
+    );
+    drop(owner);
+
+    let owner = test_app(root.clone());
+    assert_eq!(
+        fs::read_to_string(tui_config_path(&root)).unwrap(),
+        migrated
+    );
+    drop(owner);
+}
+
+#[test]
+fn replan_migration_failure_warns_retains_snapshot_and_retries_on_restart() {
+    check_replan_migration_retry("{}", StepAutomationMode::Manual);
+    check_replan_migration_retry(
+        r#"{"workflow_overrides":{"plan_implement_review":{"plan":{"automation":"auto"}}}}"#,
+        StepAutomationMode::Automatic,
+    );
+}
+
+fn check_replan_migration_retry(legacy: &str, expected: StepAutomationMode) {
+    let (_temp, root) = temp_root();
+    let workflow_id = crate::workflows::PLAN_IMPLEMENT_REVIEW_WORKFLOW_ID;
+    write_tui_config(&root, legacy);
+    let original = fs::read(tui_config_path(&root)).unwrap();
+    {
+        let path = tui_config_path(&root);
+        let _fault = crate::artifacts::set_before_persist_fault_hook({
+            let path = path.clone();
+            move |persist_path| {
+                if persist_path == path.as_std_path() {
+                    anyhow::bail!("injected TUI document persist failure");
+                }
+                Ok(())
+            }
+        });
+        let app = test_app(root.clone());
+        assert!(
+            app.config_warning
+                .as_deref()
+                .unwrap_or_default()
+                .contains("injected TUI document persist failure"),
+            "{:?}",
+            app.config_warning
+        );
+        let live = app.live_automation.borrow();
+        assert_eq!(live[workflow_id]["plan"], expected);
+        assert_eq!(live[workflow_id]["replan"], expected);
+        assert_eq!(live["ask"]["ask"], StepAutomationMode::Automatic);
+        assert_eq!(
+            app.workflow_options(workflow_id)
+                .step_automation_override("replan"),
+            Some(expected)
+        );
+        assert_eq!(fs::read(tui_config_path(&root)).unwrap(), original);
+    }
+
+    let app = test_app(root.clone());
+    assert!(app.config_warning.is_none(), "{:?}", app.config_warning);
+    let value: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(tui_config_path(&root)).unwrap()).unwrap();
+    assert_eq!(
+        value["workflow_overrides"][workflow_id]["replan"]["automation"],
+        json!(expected)
+    );
+}
+
+#[test]
+fn replan_migration_absent_file_stays_absent_on_owner_startup() {
+    let (_temp, root) = temp_root();
+    let workflow_id = crate::workflows::PLAN_IMPLEMENT_REVIEW_WORKFLOW_ID;
+    let app = test_app(root.clone());
+    assert!(app.owns_workspace());
+    assert!(!tui_config_path(&root).exists());
+    assert_eq!(
+        app.live_automation.borrow()[workflow_id]["replan"],
+        StepAutomationMode::Manual
+    );
+    assert_eq!(
+        app.workflow_options(workflow_id)
+            .step_automation_override("replan"),
+        None
+    );
 }
 
 #[test]

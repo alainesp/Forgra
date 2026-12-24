@@ -225,9 +225,14 @@ Set the threshold in `.forgra/config.json` before preparing a task.
 
 Choose `low` for every plan, `medium` for scores 4–10, `high` for 7–10 (default), `xhigh` for 9–10 or `disabled` to skip Replan.
 
-Manual planning first returns `pending_step_id` of `plan` in JSON for the original Plan approval. Run `forgra task answer <task_id> plan --accept`. Eligible runs then return `replan` for approval of the revision. Run `forgra task answer <task_id> replan --accept` to proceed to Implement. At a Replan failure the same command chooses the original. A previously approved original needs no further approval. Older or automatic runs may pause at `plan` on fallback.
+Plan and Replan default to Manual. Each Automatic setting skips only its own approval. For a planning approval, check JSON `pending_step_id` to choose the command.
 
-Plan automation governs both steps. Task-wide overrides take precedence over live and saved step settings. Automatic planning skips ordinary approvals. Dashboard model and Refactor selections persist through Replan. Use the owning TUI to run sequential subtasks instead of parent Replan. Retrying Plan reassesses eligibility and resets the Refactor override. Retrying Replan preserves the original rating. Both planning steps lock when Implement starts.
+- `plan` means the original is waiting. Run `forgra task answer <task_id> plan --accept` to schedule an eligible Replan or proceed with the original.
+- `replan` means the revision is waiting. Run `forgra task answer <task_id> replan --accept` to proceed with `replan.md`.
+
+At a **Replan failure**, the same `replan --accept` command chooses the original. Automatic Replan may retry before asking for recovery. If the original has no recorded approval, Manual Plan asks for one at `plan`. See [Plan and Replan approval](workflows.md#plan-and-replan-approval).
+
+Task-wide overrides take precedence over live Dashboard settings, then saved step settings and frozen workflow defaults. Changing automation leaves pending questions open. Dashboard model and Refactor selections persist through Replan. Use the owning TUI to run sequential subtasks instead of parent Replan. Retrying Plan reassesses eligibility and resets the Refactor override. Retrying Replan preserves the original rating. Both planning steps lock when Implement starts.
 
 ## Refactor eligibility
 

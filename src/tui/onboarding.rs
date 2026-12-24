@@ -1647,6 +1647,7 @@ impl TuiApp {
                 return Err(format!("TUI config save failed: {error}"));
             }
             let mut overrides = current.workflow_overrides;
+            ensure_replan_manual_automation(&mut overrides);
             set_onboarding_test_commands(&mut overrides, commands);
             self.forgra_config = crate::harness_config::save_project_tests(
                 &self.state_dir,
@@ -3140,7 +3141,16 @@ fn apply_onboarding_workflow_overrides(
         let graph = registry.require(workflow_id)?.graph(&input)?;
         for step in graph.steps() {
             update_workflow_override_node(overrides, workflow_id, &step.id, |node| {
-                node.automation = automation.step_automation();
+                node.automation = if workflow_id == PLAN_IMPLEMENT_REVIEW_WORKFLOW_ID
+                    && step.id == "replan"
+                    && automation == OnboardingAutomationChoice::SemiAuto
+                {
+                    // Semi-auto inherits the graph default for every step
+                    // except Replan, which keeps an explicit Manual choice.
+                    Some(step.automation)
+                } else {
+                    automation.step_automation()
+                };
             });
         }
     }
@@ -3820,6 +3830,62 @@ mod tests {
                 overrides[PLAN_IMPLEMENT_REVIEW_WORKFLOW_ID]["plan"].skill,
                 Some(selection)
             );
+        }
+    }
+
+    #[test]
+    fn onboarding_workflow_overrides_set_replan_automation_per_preset() {
+        let (_temp, root) = temp_utf8_dir();
+        for (choice, plan, replan) in [
+            (
+                OnboardingAutomationChoice::Manual,
+                Some(StepAutomationMode::Manual),
+                Some(StepAutomationMode::Manual),
+            ),
+            (
+                OnboardingAutomationChoice::SemiAuto,
+                None,
+                Some(StepAutomationMode::Manual),
+            ),
+            (
+                OnboardingAutomationChoice::Auto,
+                Some(StepAutomationMode::Automatic),
+                Some(StepAutomationMode::Automatic),
+            ),
+        ] {
+            let mut overrides = WorkflowOverrides::default();
+            // Opposing previous choices with surviving non-automation fields.
+            update_workflow_override_node(
+                &mut overrides,
+                PLAN_IMPLEMENT_REVIEW_WORKFLOW_ID,
+                "plan",
+                |node| {
+                    node.automation = Some(StepAutomationMode::Automatic);
+                    node.skill = Some(StepSkillOverride::Skill("grill-me".to_owned()));
+                },
+            );
+            update_workflow_override_node(
+                &mut overrides,
+                PLAN_IMPLEMENT_REVIEW_WORKFLOW_ID,
+                "replan",
+                |node| {
+                    node.automation = Some(StepAutomationMode::Automatic);
+                    node.model = Some("gpt-5.4".to_owned());
+                },
+            );
+
+            apply_onboarding_workflow_overrides(&mut overrides, &root, choice, None).unwrap();
+
+            let plan_node = &overrides[PLAN_IMPLEMENT_REVIEW_WORKFLOW_ID]["plan"];
+            assert_eq!(plan_node.automation, plan, "{choice:?}");
+            assert_eq!(
+                plan_node.skill,
+                Some(StepSkillOverride::Skill("grill-me".to_owned())),
+                "{choice:?}"
+            );
+            let replan_node = &overrides[PLAN_IMPLEMENT_REVIEW_WORKFLOW_ID]["replan"];
+            assert_eq!(replan_node.automation, replan, "{choice:?}");
+            assert_eq!(replan_node.model.as_deref(), Some("gpt-5.4"), "{choice:?}");
         }
     }
 }

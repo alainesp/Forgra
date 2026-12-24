@@ -678,6 +678,60 @@ fn workflow_overrides_config_rejects_invalid_approval_policy() {
 }
 
 #[test]
+fn workflow_overrides_config_replan_automation_round_trips_independently() {
+    let config = parse_tui_config(
+        r#"{
+            "workflow_overrides": {
+                "plan_implement_review": {
+                    "plan": { "automation": "auto" },
+                    "replan": { "automation": "manual" }
+                }
+            }
+        }"#,
+    )
+    .unwrap();
+    let steps = config
+        .workflow_overrides
+        .get("plan_implement_review")
+        .unwrap();
+    assert_eq!(
+        steps.get("plan").unwrap().automation,
+        Some(StepAutomationMode::Automatic)
+    );
+    assert_eq!(
+        steps.get("replan").unwrap().automation,
+        Some(StepAutomationMode::Manual)
+    );
+
+    let (_temp, root) = temp_root();
+    write_tui_config(&root, "{}");
+    save_tui_workflow_overrides_config(&root, &config.workflow_overrides).unwrap();
+    let value: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(tui_config_path(&root)).unwrap()).unwrap();
+    assert_eq!(
+        value["workflow_overrides"]["plan_implement_review"]["plan"]["automation"],
+        "auto"
+    );
+    assert_eq!(
+        value["workflow_overrides"]["plan_implement_review"]["replan"]["automation"],
+        "manual"
+    );
+
+    assert!(
+        parse_tui_config(
+            r#"{"workflow_overrides":{"plan_implement_review":{"replan":{"automation":"sometimes"}}}}"#,
+        )
+        .is_err()
+    );
+    assert!(
+        parse_tui_config(
+            r#"{"workflow_overrides":{"plan_implement_review":{"replan":{"automation":"automatic"}}}}"#,
+        )
+        .is_err()
+    );
+}
+
+#[test]
 fn workflow_git_delivery_config_parses_normalizes_and_saves() {
     let config = parse_tui_config(
         r#"{

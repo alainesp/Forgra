@@ -1229,6 +1229,8 @@ impl TuiApp {
             repair.event_sender = Some(sender);
             (origin, run.metadata.target.clone(), repair)
         });
+        #[cfg(all(test, feature = "tui-harness-tests"))]
+        let adapters = self.scheduler_adapters.clone();
         tokio::spawn(async move {
             let result = execute_tui_launch_manifest_with_predecessors(
                 base.clone(),
@@ -1236,6 +1238,8 @@ impl TuiApp {
                 manifest,
                 control,
                 &serial_predecessors,
+                #[cfg(all(test, feature = "tui-harness-tests"))]
+                adapters,
             )
             .await;
             let _ = event_forwarder.await;

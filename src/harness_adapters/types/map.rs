@@ -412,16 +412,45 @@ mod tests {
         let policy = resolve(&req, false).unwrap();
         assert_eq!(policy.mode, "allowAll");
         assert!(!policy.trusted);
+        assert!(!policy.unsandboxed);
         assert!(resolve(&req, true).is_err());
+        let scope = Some(Scope::WindowsUnsandboxedWorkflow);
+        if cfg!(windows) {
+            update(&root, Action::Grant, scope).unwrap();
+            let enabled = resolve(&req, false).unwrap();
+            assert!(enabled.unsandboxed && !enabled.trusted);
+            assert_eq!(
+                enabled.audit().sandbox,
+                crate::harness_adapters::CodexSandboxMode::DangerFullAccess
+            );
+            update(&root, Action::Grant, Some(Scope::ChatFullAccess)).unwrap();
+            assert!(!resolve(&req, true).unwrap().unsandboxed);
+            let mut restricted = req.clone();
+            restricted.mode = StepMode::ReadOnly;
+            assert!(!resolve(&restricted, false).unwrap().unsandboxed);
+            restricted = req.clone();
+            restricted.options.approval_policy = None;
+            assert!(!resolve(&restricted, false).unwrap().unsandboxed);
+            update(&root, Action::Revoke, scope).unwrap();
+            assert_eq!(resolve(&req, false).unwrap(), policy);
+            update(&root, Action::Grant, scope).unwrap();
+        } else {
+            assert!(update(&root, Action::Grant, scope).is_err());
+        }
         update(&root, Action::Revoke, Some(Scope::WorkflowFullAccess)).unwrap();
         assert!(resolve(&req, false).is_err());
         update(&root, Action::Grant, Some(Scope::WorkflowFullAccess)).unwrap();
+        assert!(!resolve(&req, false).unwrap().unsandboxed);
+        if cfg!(windows) {
+            update(&root, Action::Grant, scope).unwrap();
+        }
         configure("implement_low", "muse-spark-1.1");
+        assert!(update(&root, Action::Grant, scope).is_err());
         assert!(resolve(&req, false).is_err());
         req.options.model = Some("muse-spark-1.1".into());
         assert!(resolve(&req, false).is_err());
         update(&root, Action::Grant, Some(Scope::WorkflowFullAccess)).unwrap();
-        assert!(resolve(&req, false).is_ok());
+        assert!(!resolve(&req, false).unwrap().unsandboxed);
         configure("implement_high", "muse-spark-1.1");
         req.harness_role = Some(HarnessRole::ImplementHigh);
         assert!(resolve(&req, false).is_err());

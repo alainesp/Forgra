@@ -6,13 +6,13 @@ In an existing project with a restricted provider list, open a role’s Harness 
 
 ## Repository grants
 
-Use `forgra trust muse inspect --json` to see saved grants. Use `forgra trust muse grant SCOPE` or `forgra trust muse revoke SCOPE` with an optional `--target PATH`. In Settings → General, press `m` to inspect saved grants. Select a scope and press `+` to grant it or `-` to revoke it. The scopes are independent.
+Use `forgra trust muse inspect --json` to see saved grants. Use `forgra trust muse grant SCOPE` or `forgra trust muse revoke SCOPE` with an optional `--target PATH`. In Settings → General, press `m` to inspect saved grants. Select a scope and press `+` to grant it or `-` to revoke it. The four scopes in Settings are independent.
 
 - `workspace` enables project instructions, skills and integrations on writable runs.
 - `workflow-full-access` authorizes current Full Access Muse profiles and their role mappings. Repeat the grant after changing them.
 - `chat` allows ordinary writable chats. `chat-full-access` authorizes writable chats with Full Access selected.
 
-Before starting Muse, the owning TUI asks for a missing writable chat grant or a missing or stale workflow Full Access grant. **Grant permission** saves only the displayed scope in the configuration repository and continues the waiting launch once. Workflow writes stay in the isolated task worktree. Ordinary writable workflow steps need no grant. Workspace trust stays independent.
+Before starting Muse, the owning TUI asks for a missing writable chat grant or a missing or stale workflow Full Access grant. **Grant permission** saves only the displayed scope in the configuration repository and continues the waiting launch once. Workflow hosts start in the isolated task worktree. Ordinary writable workflow steps need no grant. Workspace trust stays independent.
 
 A workflow grant covers all listed Full Access profiles and role mappings. Changing a covered profile or mapping while the dialog is open invalidates the decision. Launch again to review the new settings. An override must match the configured profile. Invalid configuration and unreadable trust records block the launch.
 
@@ -21,6 +21,14 @@ A workflow grant covers all listed Full Access profiles and role mappings. Chang
 Native Muse tool requests during a turn offer one-time choices. They cannot change repository grants. A saved repository grant survives later launch failures.
 
 Ask and Plan disable direct writes and shell commands. Review disables direct writes but permits shell commands that can change files without a dialog. Review in a standalone chat operates in the checkout. Accepting a Muse plan for implementation opens a new writable session with its own trust check.
+
+### Windows workflow shells
+
+Muse’s Windows sandbox may spend several minutes refreshing file permissions. Its separate Windows account can also cause Git to reject a worktree with a dubious ownership error. Full Access normally leaves this sandbox enabled.
+
+For a repository where you trust every mapped Full Access workflow profile, run `forgra trust muse grant windows-unsandboxed-workflow` after granting `workflow-full-access`. This CLI-only exception starts matching writable workflow hosts with `--disable-sandbox`. **Shell commands run as your Windows account and can access files outside the worktree and use the network.** The working directory stays in the task worktree. Chats, read-only steps, other profiles and workspace trust are unchanged.
+
+Check the saved profile fingerprints with `forgra trust muse inspect --json`. Use `forgra trust muse revoke windows-unsandboxed-workflow` to restore sandboxing for future launches. Revoking workflow Full Access also clears the exception. Changed profiles or role mappings require fresh grants. A saved Muse turn cannot resume under a different sandbox policy.
 
 ## Interrupted work
 

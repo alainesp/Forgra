@@ -19,6 +19,8 @@ pub(crate) enum Action {
 pub(crate) enum Scope {
     Workspace,
     WorkflowFullAccess,
+    /// Run approved Full Access workflow shells as the Windows user without filesystem or network isolation.
+    WindowsUnsandboxedWorkflow,
     Chat,
     ChatFullAccess,
 }
@@ -32,6 +34,8 @@ pub(crate) struct Grants {
     chat: bool,
     chat_full_access: bool,
     workflow_full_access: BTreeMap<String, String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    windows_unsandboxed_workflow: BTreeMap<String, String>,
 }
 
 fn read(root: &Utf8Path, path: &Utf8Path) -> Result<Grants> {
@@ -78,6 +82,7 @@ fn profiles(root: &Utf8Path, cfg: &crate::harness_config::ForgraConfig) -> Resul
 }
 
 impl Scope {
+    // Keep disabling the Windows sandbox an explicit CLI-only action.
     pub(crate) const ALL: [Self; 4] = [
         Self::Workspace,
         Self::WorkflowFullAccess,
@@ -88,6 +93,7 @@ impl Scope {
         match self {
             Self::Workspace => "Trusted workspace (instructions, skills, integrations)",
             Self::WorkflowFullAccess => "Full Access for mapped workflow profiles",
+            Self::WindowsUnsandboxedWorkflow => "Windows workflow shells without sandbox",
             Self::Chat => "Writable chat",
             Self::ChatFullAccess => "Full Access chat",
         }
@@ -98,6 +104,7 @@ impl Grants {
         match scope {
             Scope::Workspace => self.workspace,
             Scope::WorkflowFullAccess => !self.workflow_full_access.is_empty(),
+            Scope::WindowsUnsandboxedWorkflow => !self.windows_unsandboxed_workflow.is_empty(),
             Scope::Chat => self.chat,
             Scope::ChatFullAccess => self.chat_full_access,
         }
@@ -113,7 +120,7 @@ pub(crate) fn status(root: &Utf8Path) -> Result<(String, bool)> {
         .all(|(k, v)| grants.workflow_full_access.get(k) == Some(v));
     Ok((
         format!(
-            "workspace trust {}, writable chat {}, Full Access chat {}, workflow Full Access {}",
+            "workspace trust {}, writable chat {}, Full Access chat {}, workflow Full Access {}, Windows unsandboxed workflow profiles {:?}",
             grants.workspace,
             grants.chat,
             grants.chat_full_access,
@@ -123,7 +130,11 @@ pub(crate) fn status(root: &Utf8Path) -> Result<(String, bool)> {
                 "granted"
             } else {
                 "missing or stale"
-            }
+            },
+            grants
+                .windows_unsandboxed_workflow
+                .keys()
+                .collect::<Vec<_>>()
         ),
         ready && grants.chat,
     ))
@@ -175,6 +186,20 @@ fn apply(
         Scope::Workspace => record.workspace = grant,
         Scope::Chat => record.chat = grant,
         Scope::ChatFullAccess => record.chat_full_access = grant,
+        Scope::WindowsUnsandboxedWorkflow => {
+            record.windows_unsandboxed_workflow = if grant {
+                ensure!(cfg!(windows), "This grant requires Windows");
+                let cfg = crate::runtime_config::load_validated_forgra_config(root)?;
+                let active = profiles(root, &cfg)?.fingerprints;
+                ensure!(
+                    !active.is_empty() && active == record.workflow_full_access,
+                    "Grant workflow-full-access for the current Muse profiles first"
+                );
+                active
+            } else {
+                BTreeMap::new()
+            };
+        }
         Scope::WorkflowFullAccess => {
             record.workflow_full_access = if let Some((_, expected)) = checked {
                 expected.profiles.fingerprints.clone()
@@ -188,6 +213,10 @@ fn apply(
             };
         }
     }
+    // Revoking or replacing Full Access must not revive an older sandbox exception.
+    record
+        .windows_unsandboxed_workflow
+        .retain(|name, hash| record.workflow_full_access.get(name) == Some(hash));
     write_json(path, &record)?;
     Ok(record)
 }
@@ -198,6 +227,8 @@ pub(crate) struct Policy {
     pub write: bool,
     pub shell: bool,
     pub trusted: bool,
+    #[serde(default)]
+    pub unsandboxed: bool,
     pub mode: String,
     pub requested: Option<ApprovalPolicy>,
 }
@@ -219,14 +250,19 @@ impl Policy {
             requested,
             effective,
             provider_setting: self.mode.clone(),
-            sandbox: if self.write {
+            sandbox: if self.unsandboxed {
+                CodexSandboxMode::DangerFullAccess
+            } else if self.write {
                 CodexSandboxMode::WorkspaceWrite
             } else {
                 CodexSandboxMode::ReadOnly
             },
             provider_sandbox: Some(format!(
-                "Muse OS sandbox, writes {}, shell {}, workspace trust {}",
-                self.write, self.shell, self.trusted
+                "Muse OS sandbox{}, writes {}, shell {}, workspace trust {}",
+                if self.unsandboxed { " disabled" } else { "" },
+                self.write,
+                self.shell,
+                self.trusted
             )),
             review_blocked: false,
             reason: self.shell.then(|| {
@@ -256,7 +292,7 @@ impl Consent {
             Scope::Chat => "chat",
             Scope::ChatFullAccess => "chat-full-access",
             Scope::WorkflowFullAccess => "workflow-full-access",
-            Scope::Workspace => unreachable!(),
+            Scope::Workspace | Scope::WindowsUnsandboxedWorkflow => unreachable!(),
         }
     }
 
@@ -388,6 +424,7 @@ fn inspect(req: &HarnessRequest, chat: bool) -> Result<(Policy, Option<(Consent,
         write,
         shell: write || review,
         trusted: false,
+        unsandboxed: false,
         mode: "promptUnmatched".into(),
         requested,
     };
@@ -444,7 +481,11 @@ fn inspect(req: &HarnessRequest, chat: bool) -> Result<(Policy, Option<(Consent,
             ) && current.fingerprints.contains_key(name),
             "Muse Full Access options differ from the configured profile. Remove overrides or update the mapped Muse profile."
         );
-        let granted = grants.workflow_full_access.get(name) == current.fingerprints.get(name);
+        let fingerprint = &current.fingerprints[name];
+        let granted = grants.workflow_full_access.get(name) == Some(fingerprint);
+        policy.unsandboxed = cfg!(windows)
+            && granted
+            && grants.windows_unsandboxed_workflow.get(name) == Some(fingerprint);
         (
             Scope::WorkflowFullAccess,
             Some(name.clone()),

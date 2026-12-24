@@ -150,6 +150,9 @@ pub(crate) async fn execute(
         .env("MUSE_LOGIN", "0")
         .current_dir(&req.cwd)
         .arg("serve");
+    if policy.unsandboxed {
+        cmd.arg("--disable-sandbox");
+    }
     if !policy.write {
         cmd.arg("--disable-write");
     }

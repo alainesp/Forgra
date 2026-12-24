@@ -729,6 +729,7 @@ mod tests {
                 write: true,
                 shell: true,
                 trusted: false,
+                unsandboxed: false,
                 mode: "onRequest".into(),
                 requested: None,
             },

@@ -7,7 +7,7 @@ use crate::harness_adapters::HarnessStreamEvent;
 use crate::log_redaction::redact_secrets;
 use crate::{
     artifacts::{HarnessInvocationActual, StepUsageMetrics},
-    harness_adapters::{HarnessRequest, HarnessUserQuestion},
+    harness_adapters::{HarnessLiveAnswer, HarnessRequest, HarnessUserQuestion},
     muse_trust::{Policy, resolve},
 };
 use anyhow::bail;
@@ -22,7 +22,7 @@ pub(crate) trait Chat: Send {
     fn approval(&self, audit: crate::harness_adapters::approval::Resolution) -> Result<()>;
     async fn opened(&mut self, id: &str) -> Result<()>;
     async fn sent(&mut self) -> Result<()>;
-    async fn question(&mut self, question: HarnessUserQuestion) -> Result<Value>;
+    async fn question(&mut self, question: HarnessUserQuestion) -> Result<HarnessLiveAnswer>;
     async fn delivery(&mut self, id: Uuid, status: crate::acp::Delivery) -> Result<()>;
     fn steer(&mut self) -> Option<&mut mpsc::UnboundedReceiver<crate::acp::Steer>>;
 }
@@ -46,12 +46,7 @@ pub(super) fn string<'a>(v: &'a Value, key: &str) -> Result<&'a str> {
         .with_context(|| format!("Missing MSP {key}"))
 }
 
-pub(crate) async fn execute(
-    req: &HarnessRequest,
-    prompt: &str,
-    plan: bool,
-    mut chat: Option<&mut dyn Chat>,
-) -> Result<Outcome> {
+fn validate_workspace(req: &HarnessRequest) -> Result<()> {
     ensure!(
         req.image_attachments.is_empty(),
         "Muse image support is unverified. Remove images before submission."
@@ -66,6 +61,83 @@ pub(crate) async fn execute(
         "Invalid Muse workspace"
     );
     crate::harness_adapters::approval::verify_workspace(root, &req.cwd)?;
+    Ok(())
+}
+
+fn consent_approved(response: HarnessLiveAnswer, token: &str) -> Result<bool> {
+    let index = response.selected_index;
+    let label = crate::muse_trust::Consent::ACTIONS
+        .get(index)
+        .context("Invalid Muse permission choice")?;
+    let answer = response.answer;
+    ensure!(
+        response.selected_indices.is_empty()
+            && response.notes.is_none()
+            && answer["index"] == index + 1
+            && answer["acpRequest"] == token
+            && answer.get("answer").is_none_or(|a| a == *label)
+            && answer.get("description").is_none_or(|d| d == "")
+            && answer
+                .as_object()
+                .is_some_and(|obj| obj.keys().all(|key| matches!(
+                    key.as_str(),
+                    "index" | "answer" | "description" | "acpRequest"
+                ))),
+        "Invalid Muse permission response"
+    );
+    Ok(index == 0)
+}
+
+pub(crate) async fn consent(req: &HarnessRequest, host: Option<&mut dyn Chat>) -> Result<bool> {
+    validate_workspace(req)?;
+    let chat = host.is_some();
+    let Some(request) = crate::muse_trust::missing(req, chat)? else {
+        return Ok(true);
+    };
+    let question = request.question();
+    let token = crate::acp::question_request_token(&question.question)
+        .context("Missing Muse token")?
+        .to_owned();
+    let cancel = &req.execution.control.cancellation_token;
+    let ask = async {
+        if let Some(host) = host {
+            return host.question(question).await;
+        }
+        super::dialog::workflow_question(req, question, &token).await
+    };
+    let answer = tokio::select! {
+        biased;
+        _ = cancel.cancelled() => return Ok(false),
+        answer = ask => answer?,
+    };
+    if !consent_approved(answer, &token)? || cancel.is_cancelled() {
+        return Ok(false);
+    }
+    validate_workspace(req)?;
+    request.grant(req)?;
+    Ok(true)
+}
+
+pub(crate) async fn execute(
+    req: &HarnessRequest,
+    prompt: &str,
+    plan: bool,
+    mut chat: Option<&mut dyn Chat>,
+) -> Result<Outcome> {
+    let ws = &req.execution.workspace;
+    let root = ws.workspace_writable_root.as_deref().unwrap_or(&req.cwd);
+    if chat.is_none()
+        && req.execution.control.muse_consent
+        && req.execution.live_question_channels().is_some()
+    {
+        ensure!(consent(req, None).await?, "Muse permission cancelled");
+    } else {
+        validate_workspace(req)?;
+    }
+    ensure!(
+        !req.execution.control.cancellation_token.is_cancelled(),
+        "Muse launch cancelled"
+    );
     let policy = resolve(req, chat.is_some())?;
     #[cfg(not(test))]
     let mut cmd = muse_command(&resolve_muse()?);
@@ -983,4 +1055,37 @@ pub(crate) async fn fork(
         let _ = timeout(Duration::from_secs(1), child.wait()).await;
     }
     result
+}
+
+#[test]
+fn muse_consent_requires_one_matching_live_choice() {
+    let grant = || HarnessLiveAnswer {
+        selected_index: 0,
+        selected_indices: vec![],
+        notes: None,
+        answer: json!({"index":1, "acpRequest":"current", "answer":"Grant permission"}),
+    };
+    assert!(consent_approved(grant(), "current").unwrap());
+    assert!(consent_approved(grant(), "stale").is_err());
+    let mut multi = grant();
+    multi.selected_indices = vec![0, 1];
+    let mut text = grant();
+    text.notes = Some("approve".into());
+    let mut mismatch = grant();
+    mismatch.selected_index = 1;
+    let mut unsupported = grant();
+    unsupported.selected_index = usize::MAX;
+    for invalid in [multi, text, mismatch, unsupported] {
+        assert!(consent_approved(invalid, "current").is_err());
+    }
+    for (key, value) in [
+        ("answer", json!("Cancel")),
+        ("notes", json!("approve")),
+        ("indices", json!([1, 2])),
+        ("index", json!(3)),
+    ] {
+        let mut invalid = grant();
+        invalid.answer[key] = value;
+        assert!(consent_approved(invalid, "current").is_err());
+    }
 }

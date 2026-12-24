@@ -4297,3 +4297,207 @@ async fn trusted_ask_full_access_still_surfaces_genuine_model_questions() {
     let store = ArtifactStore::open(&target, outcome.task_id).unwrap();
     assert!(store.question_path("ask").exists());
 }
+
+#[tokio::test]
+async fn muse_consent_workflow_cancel_and_disconnect_keep_resumable_step() {
+    struct Launch;
+    #[async_trait::async_trait]
+    impl HarnessAdapter for Launch {
+        async fn execute(&self, mut req: HarnessRequest) -> Result<HarnessResponse> {
+            assert!(req.execution.control.muse_consent);
+            assert_ne!(
+                Some(&req.cwd),
+                req.execution.workspace.catalog_root.as_ref()
+            );
+            req.harness = HarnessKind::Muse;
+            if req.step_id == "implement" {
+                req.harness_role = Some(HarnessRole::WorkflowImplement);
+            }
+            req.options = HarnessOptions {
+                approval_policy: Some(ApprovalPolicy::FullAccess),
+                ..Default::default()
+            };
+            crate::muse::execute(&req, "test", false, None)
+                .await
+                .context(crate::harness_adapters::approval::ApprovalStop)?;
+            panic!("unexpected provider submission")
+        }
+    }
+    let (_temp, target) = temp_git_repo();
+    crate::artifacts::write_json(
+        config_path(&target),
+        &json!({
+            "roles":{"implement_medium":"main","git_conflict_resolution":"main"},
+            "harness_profiles":{"main":{"harness":"muse","approval_policy":"full_access"}}
+        }),
+    )
+    .unwrap();
+    let mut adapters = HarnessAdapterMap::new();
+    adapters.insert(HarnessKind::Muse, Arc::new(Launch));
+    adapters.insert(HarnessKind::FakeCodex, Arc::new(Launch));
+    let step =
+        mutating_step::<ImplementationResult>("implement", HarnessKind::FakeCodex, vec![]).unwrap();
+    let runner = TaskRunner::new(
+        WorkflowRegistry::new(vec![
+            Box::new(SingleStepWorkflow { step }) as Box<dyn Workflow>
+        ])
+        .unwrap(),
+        adapters,
+    )
+    .with_rate_limit_reader(Arc::new(ScriptedRateLimitReader::default()));
+    let mut previous = None;
+    let mut token = String::new();
+    for action in ["cancel", "close answers", "close events"] {
+        let (events, mut rx) = mpsc::unbounded_channel();
+        let (answers, incoming) = mpsc::unbounded_channel();
+        let control = TaskControl {
+            tui_owned: true,
+            event_sender: Some(events),
+            live_answer_receiver: Some(Arc::new(TokioMutex::new(incoming))),
+            ..Default::default()
+        };
+        let run = async {
+            if let Some(id) = previous {
+                runner.resume_controlled(&target, id, control).await
+            } else {
+                runner
+                    .start_controlled("single", workflow_input(&target, "test"), 1, control)
+                    .await
+            }
+        };
+        let respond = async {
+            while let Some(event) = rx.recv().await {
+                if let TaskEvent::Harness(HarnessStreamEvent::UserQuestion { batch, .. }) = event {
+                    assert_eq!(batch.first.kind, HarnessQuestionKind::MuseConsent);
+                    let current =
+                        crate::acp::question_request_token(&batch.first.question).unwrap();
+                    assert_ne!(current, token);
+                    token = current.to_owned();
+                    if action == "close events" {
+                        rx.close();
+                        answers.closed().await;
+                    } else if action == "cancel" {
+                        answers
+                            .send(HarnessLiveAnswer {
+                                selected_index: 1,
+                                selected_indices: vec![],
+                                notes: None,
+                                answer: json!({"index":2,"acpRequest":current}),
+                            })
+                            .unwrap();
+                    }
+                    break;
+                }
+            }
+            drop(answers);
+        };
+        let (outcome, ()) = tokio::time::timeout(Duration::from_secs(15), async {
+            tokio::join!(run, respond)
+        })
+        .await
+        .unwrap();
+        let outcome = outcome.unwrap();
+        assert_eq!(outcome.status, TaskStatus::Stopped, "{outcome:?}");
+        assert!(!token.is_empty());
+        previous = Some(outcome.task_id);
+        let store = ArtifactStore::open(&target, outcome.task_id).unwrap();
+        let metadata = store.read_metadata().unwrap();
+        let step = metadata.step("implement").unwrap();
+        assert!(step.pending_question.is_none());
+        assert!(step.retry_state.next_retry.is_none());
+        let audits = store.read_harness_invocations("implement").unwrap();
+        assert_eq!(
+            audits.last().unwrap().status,
+            HarnessInvocationStatus::Failed
+        );
+        assert!(step.worktree.as_ref().unwrap().is_dir());
+        assert!(store.step_user_answers("implement").unwrap().is_empty());
+    }
+
+    let store = ArtifactStore::open(&target, previous.unwrap()).unwrap();
+    let mut metadata = store.read_metadata().unwrap();
+    let step = metadata.step("implement").unwrap();
+    let attempt = step.attempts;
+    let cwd = step.worktree.clone().unwrap();
+    let mut execution = HarnessExecution::default();
+    execution.workspace.catalog_root = Some(target.clone());
+    execution.workspace.workspace_writable_root = Some(cwd.clone());
+    let request = HarnessRequest {
+        harness: HarnessKind::Muse,
+        harness_role: Some(HarnessRole::ConflictResolution),
+        step_id: "implement_conflict_resolution".into(),
+        skill: None,
+        skill_source: None,
+        prompt: "resolve".into(),
+        image_attachments: vec![],
+        cwd,
+        output_schema: json!({}),
+        output_format: StepArtifactFormat::Json,
+        timeout: Duration::ZERO,
+        mode: StepMode::Mutating,
+        permission: PermissionPosture::WorkspaceWrite,
+        options: HarnessOptions {
+            approval_policy: Some(ApprovalPolicy::FullAccess),
+            ..Default::default()
+        },
+        execution,
+    };
+    let (events, mut rx) = mpsc::unbounded_channel();
+    let (answers, incoming) = mpsc::unbounded_channel();
+    let control = TaskControl {
+        tui_owned: true,
+        event_sender: Some(events),
+        live_answer_receiver: Some(Arc::new(TokioMutex::new(incoming))),
+        ..Default::default()
+    };
+    let mut capture = TranscriptStreamCapture::default();
+    let run = runner.execute_audited_harness_request(
+        request,
+        &store,
+        &mut metadata,
+        "implement",
+        "implement",
+        attempt,
+        &control,
+        &mut capture,
+    );
+    let respond = async {
+        while let Some(event) = rx.recv().await {
+            if let TaskEvent::Harness(HarnessStreamEvent::UserQuestion { step_id, batch }) = event {
+                assert_eq!(step_id, "implement");
+                assert!(
+                    batch
+                        .first
+                        .question
+                        .contains("Requested by git_conflict_resolution")
+                );
+                let token = crate::acp::question_request_token(&batch.first.question).unwrap();
+                answers
+                    .send(HarnessLiveAnswer {
+                        selected_index: 1,
+                        selected_indices: vec![],
+                        notes: None,
+                        answer: json!({"index":2,"acpRequest":token}),
+                    })
+                    .unwrap();
+                return;
+            }
+        }
+    };
+    let (result, ()) = tokio::time::timeout(Duration::from_secs(10), async {
+        tokio::join!(run, respond)
+    })
+    .await
+    .unwrap();
+    assert!(
+        result
+            .unwrap_err()
+            .is::<crate::harness_adapters::approval::ApprovalStop>()
+    );
+    let audits = store.read_harness_invocations("implement").unwrap();
+    assert_eq!(
+        audits.last().unwrap().step_id,
+        "implement_conflict_resolution"
+    );
+    assert!(store.step_user_answers("implement").unwrap().is_empty());
+}

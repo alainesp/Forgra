@@ -4760,7 +4760,11 @@ pub(in crate::tui) fn render_user_question_dialog(
 
     let mut inner = inset_rect(
         inner_panel_rect(popup),
-        2,
+        if muse_permission_dialog(question) {
+            permission_padding(popup.width)
+        } else {
+            2
+        },
         if compact { 0 } else { layout.padding },
     );
     if inner.width == 0 || inner.height == 0 {
@@ -5178,6 +5182,17 @@ struct OrdinaryQuestionLayout<'a> {
     hint_height: u16,
 }
 
+fn muse_permission_dialog(question: &UserQuestionDialog) -> bool {
+    matches!(
+        question.question_kind,
+        Some(HarnessQuestionKind::MuseConsent | HarnessQuestionKind::MusePermission)
+    )
+}
+
+fn permission_padding(width: u16) -> u16 {
+    if width < 40 { 0 } else { 2 }
+}
+
 fn ordinary_question_layout<'a>(
     area: Rect,
     question: &'a UserQuestionDialog,
@@ -5199,6 +5214,12 @@ fn ordinary_question_layout<'a>(
     } = controls;
     let text_only = is_text_only_question(question);
     let (title, body) = ordinary_question_title_and_body(question);
+    let body = if question.question_kind == Some(HarnessQuestionKind::MusePermission) {
+        body.strip_suffix("\nAnswer with museRequest and a one-based index.")
+            .unwrap_or(body)
+    } else {
+        body
+    };
     let body_sources = ordinary_question_body_sources(details, body);
     let available_width = area
         .width
@@ -5206,11 +5227,14 @@ fn ordinary_question_layout<'a>(
         .max(USER_QUESTION_DIALOG_MIN_WIDTH)
         .min(area.width);
     let width = available_width.min(USER_QUESTION_DIALOG_MAX_WIDTH);
-    let (
-        popup,
-        (title_overflows, lines, row_starts, options, option_rows, editor_rows, content_rows),
-    ) = fit_reading(area, width, USER_QUESTION_DIALOG_MIN_WIDTH, card, |width| {
-        let content_width = width.saturating_sub(6);
+    let permission = muse_permission_dialog(question);
+    let measure = |width: u16| {
+        let pad = if permission {
+            permission_padding(width)
+        } else {
+            2
+        };
+        let content_width = width.saturating_sub(2 + 2 * pad);
         let title_overflows =
             UnicodeWidthStr::width(title) > usize::from(width.saturating_sub(2 + header_action));
         let mut lines = Vec::new();
@@ -5253,6 +5277,24 @@ fn ordinary_question_layout<'a>(
                 .map(|(i, option)| {
                     let checkbox =
                         (multi && other_index != Some(i)).then_some(checked_options.contains(&i));
+                    // Keep native decision labels intact even when the description column would clip them.
+                    if permission && !option.description.is_empty() {
+                        let mut combined = option.clone();
+                        combined.label = format!(
+                            "{}: {}",
+                            sanitized_user_question_label(&option.label),
+                            sanitized_user_question_description(&option.description)
+                        );
+                        combined.description.clear();
+                        return question_option_lines(
+                            i,
+                            &combined,
+                            i == selected,
+                            checkbox,
+                            palette,
+                            option_layout,
+                        );
+                    }
                     question_option_lines(
                         i,
                         option,
@@ -5306,7 +5348,42 @@ fn ordinary_question_layout<'a>(
             ),
             progress: |(_, _, starts, ..), n| starts[n],
         }
-    });
+    };
+    let (
+        popup,
+        (title_overflows, lines, row_starts, options, option_rows, editor_rows, content_rows),
+    ) = if permission {
+        let body_width = body_sources
+            .iter()
+            .map(|line| UnicodeWidthStr::width(line.text))
+            .max()
+            .unwrap_or(0);
+        let markers =
+            question_option_layout(&question.options, u16::MAX, icon_mode, multi, other_index)
+                .recommended_marker_prefix_width;
+        let mut action_width = 0;
+        for (index, option) in question.options.iter().enumerate() {
+            let label = sanitized_user_question_label(&option.label);
+            let description = sanitized_user_question_description(&option.description);
+            let prefix = question_option_marker_prefix_width(index, markers, false);
+            let suffix = if description.is_empty() {
+                0
+            } else {
+                2 + UnicodeWidthStr::width(description.as_str())
+            };
+            action_width =
+                action_width.max(prefix + UnicodeWidthStr::width(label.as_str()) + suffix);
+        }
+        let natural = (body_width.max(action_width) + 6)
+            .max(UnicodeWidthStr::width(title) + 2 + usize::from(header_action));
+        let width = natural.min(area.width as usize) as u16;
+        let model = measure(width).model;
+        let height = (model.6 + 5).min(area.height as usize) as u16;
+        (centered_rect(width, height, area), model)
+    } else {
+        fit_reading(area, width, USER_QUESTION_DIALOG_MIN_WIDTH, card, measure)
+    };
+
     let rows = popup.height.saturating_sub(2 + panel_rows);
     let spare = usize::from(rows).saturating_sub(content_rows);
     let question_gap = u16::from(spare > 0);
@@ -5323,7 +5400,7 @@ fn ordinary_question_layout<'a>(
     let question_height = rows
         .saturating_sub(option_rows)
         .saturating_sub(editor_height)
-        .max(1)
+        .max(if permission { u16::from(rows > 1) } else { 1 })
         .min(u16::try_from(lines.len()).unwrap_or(u16::MAX));
     OrdinaryQuestionLayout {
         popup,
@@ -6110,6 +6187,7 @@ fn holds_user_question_option_for_feedback(kind: Option<HarnessQuestionKind>) ->
         kind,
         Some(
             HarnessQuestionKind::CodexAppServerApproval
+                | HarnessQuestionKind::MuseConsent
                 | HarnessQuestionKind::AcpPermission
                 | HarnessQuestionKind::AcpForm
                 | HarnessQuestionKind::AcpFormQuestion { .. }
@@ -6208,7 +6286,8 @@ fn option_opens_notes(
 
 fn ordinary_question_title_and_body(question: &UserQuestionDialog) -> (&str, &str) {
     let kind = question.question_kind;
-    let text = if kind.is_some_and(HarnessQuestionKind::is_acp) {
+    let text = if kind.is_some_and(HarnessQuestionKind::is_acp) || muse_permission_dialog(question)
+    {
         crate::acp::strip_question_request_token(&question.question)
     } else {
         question.question.as_str()
@@ -10518,6 +10597,9 @@ impl TuiApp {
                     draft.selected_option = index;
                 }
             }
+            if saved.is_none() && question.question_kind == Some(HarnessQuestionKind::MuseConsent) {
+                draft.selected_option = 1;
+            }
             if text_only {
                 draft.editing_notes = true;
             }
@@ -11740,6 +11822,9 @@ impl TuiApp {
         app_tx: &mpsc::UnboundedSender<TuiMessage>,
         log_tx: &mpsc::UnboundedSender<TaskEvent>,
     ) -> Result<()> {
+        if key.kind != KeyEventKind::Press {
+            return Ok(());
+        }
         let Some(question) = self.pending_user_question_dialog() else {
             return Ok(());
         };
@@ -11844,6 +11929,11 @@ impl TuiApp {
                     return Ok(());
                 }
             }
+        }
+        if key.code == KeyCode::Esc
+            && question.question_kind == Some(HarnessQuestionKind::MuseConsent)
+        {
+            return self.answer_user_question_option(&question, 1, None, app_tx, log_tx);
         }
         // Releasing the protected prompt also cancels its unsent delayed answer.
         if key.code == KeyCode::Esc && question.key.workflow_task_id().is_some() {
@@ -12912,6 +13002,15 @@ impl TuiApp {
         app_tx: &mpsc::UnboundedSender<TuiMessage>,
         _log_tx: &mpsc::UnboundedSender<TaskEvent>,
     ) -> Result<()> {
+        if question.question_kind == Some(HarnessQuestionKind::MuseConsent)
+            && (notes.is_some()
+                || !selected_indices.is_empty()
+                || question.acp_request_token().is_none()
+                || (question.live_task_key.is_none()
+                    && question.key.codex_session_identity().is_none()))
+        {
+            return Ok(());
+        }
         if !self.ensure_workspace_owner("answer task questions") {
             return Ok(());
         }
@@ -12994,7 +13093,20 @@ impl TuiApp {
             return Ok(());
         }
         if let Some(task_key) = question.live_task_key {
-            let submitted_path = if task_root(&self.state_dir, question.task_id).try_exists()? {
+            let submitted_path = if question.question_kind == Some(HarnessQuestionKind::MuseConsent)
+            {
+                if !self.active_tasks.get(&task_key).is_some_and(|task| {
+                    task.task_id == Some(question.task_id)
+                        && task.pending_live_question.as_ref().is_some_and(|q| {
+                            q.kind == HarnessQuestionKind::MuseConsent
+                                && q.question == question.question
+                                && q.step_id == question.step_id
+                        })
+                }) {
+                    return Ok(());
+                }
+                None
+            } else if task_root(&self.state_dir, question.task_id).try_exists()? {
                 ArtifactStore::find_from(&self.state_dir, question.task_id)?
                     .read_metadata()?
                     .step(&question.step_id)

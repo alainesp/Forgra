@@ -15,7 +15,7 @@ pub(crate) enum Action {
     Grant,
     Revoke,
 }
-#[derive(Debug, Clone, Copy, clap::ValueEnum)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
 pub(crate) enum Scope {
     Workspace,
     WorkflowFullAccess,
@@ -47,11 +47,14 @@ fn read(root: &Utf8Path, path: &Utf8Path) -> Result<Grants> {
     Ok(record)
 }
 
-fn profiles(
-    root: &Utf8Path,
-    cfg: &crate::harness_config::ForgraConfig,
-) -> Result<BTreeMap<String, String>> {
-    let mut profiles = BTreeMap::new();
+#[derive(Default, PartialEq, Eq)]
+struct Profiles {
+    fingerprints: BTreeMap<String, String>,
+    roles: BTreeMap<String, Vec<HarnessRole>>,
+}
+
+fn profiles(root: &Utf8Path, cfg: &crate::harness_config::ForgraConfig) -> Result<Profiles> {
+    let mut profiles = Profiles::default();
     for (name, profile) in &cfg.harness_profiles {
         if profile.harness == HarnessKind::Muse
             && profile.approval_policy == Some(ApprovalPolicy::FullAccess)
@@ -60,13 +63,14 @@ fn profiles(
                 .roles
                 .iter()
                 .filter(|(role, p)| **role != HarnessRole::Classification && *p == name)
-                .map(|(role, _)| role)
+                .map(|(role, _)| *role)
                 .collect();
             if !roles.is_empty() {
-                profiles.insert(
+                profiles.fingerprints.insert(
                     name.clone(),
-                    sha256_hex(&serde_json::to_vec(&(root, name, profile, roles))?),
+                    sha256_hex(&serde_json::to_vec(&(root, name, profile, &roles))?),
                 );
+                profiles.roles.insert(name.clone(), roles);
             }
         }
     }
@@ -103,7 +107,7 @@ impl Grants {
 pub(crate) fn status(root: &Utf8Path) -> Result<(String, bool)> {
     let grants = update(root, Action::Inspect, None)?;
     let cfg = crate::runtime_config::load_validated_forgra_config(&grants.root)?;
-    let current = profiles(&grants.root, &cfg)?;
+    let current = profiles(&grants.root, &cfg)?.fingerprints;
     let ready = current
         .iter()
         .all(|(k, v)| grants.workflow_full_access.get(k) == Some(v));
@@ -134,16 +138,49 @@ pub(crate) fn update(root: &Utf8Path, action: Action, scope: Option<Scope>) -> R
         return read(root, &path);
     }
     let _guard = lock_trust(&path, "Muse")?;
-    let mut record = read(root, &path)?;
+    apply(root, &path, action, scope, None)
+}
+
+fn apply(
+    root: &Utf8Path,
+    path: &Utf8Path,
+    action: Action,
+    scope: Option<Scope>,
+    checked: Option<(&HarnessRequest, &Consent)>,
+) -> Result<Grants> {
+    let mut record = read(root, path)?;
+    if let Some((req, expected)) = checked {
+        let (_, current) = inspect(req, expected.scope != Scope::WorkflowFullAccess)?;
+        let (current, granted) = current.context("Muse permission no longer applicable")?;
+        ensure!(
+            &current == expected,
+            "Muse permission changed. Launch again to review it."
+        );
+        if expected.scope != Scope::WorkflowFullAccess {
+            crate::runtime_config::load_validated_forgra_config(root)?;
+        }
+        if granted
+            && (expected.scope != Scope::WorkflowFullAccess
+                || record.workflow_full_access == expected.profiles.fingerprints)
+        {
+            return Ok(record);
+        }
+        ensure!(
+            !req.execution.control.cancellation_token.is_cancelled(),
+            "Muse launch cancelled"
+        );
+    }
     let grant = matches!(action, Action::Grant);
     match scope.context("Specify a Muse trust scope")? {
         Scope::Workspace => record.workspace = grant,
         Scope::Chat => record.chat = grant,
         Scope::ChatFullAccess => record.chat_full_access = grant,
         Scope::WorkflowFullAccess => {
-            record.workflow_full_access = if grant {
+            record.workflow_full_access = if let Some((_, expected)) = checked {
+                expected.profiles.fingerprints.clone()
+            } else if grant {
                 let cfg = crate::runtime_config::load_validated_forgra_config(root)?;
-                let active = profiles(root, &cfg)?;
+                let active = profiles(root, &cfg)?.fingerprints;
                 ensure!(!active.is_empty(), "No mapped Muse Full Access profiles");
                 active
             } else {
@@ -199,7 +236,129 @@ impl Policy {
     }
 }
 
+#[derive(PartialEq, Eq)]
+pub(crate) struct Consent {
+    root: Utf8PathBuf,
+    path: Utf8PathBuf,
+    scope: Scope,
+    policy: Policy,
+    role: HarnessRole,
+    options: crate::harness_adapters::HarnessOptions,
+    profile: Option<String>,
+    profiles: Profiles,
+}
+
+impl Consent {
+    pub(crate) const ACTIONS: [&'static str; 2] = ["Grant permission", "Cancel"];
+
+    fn command(&self) -> &'static str {
+        match self.scope {
+            Scope::Chat => "chat",
+            Scope::ChatFullAccess => "chat-full-access",
+            Scope::WorkflowFullAccess => "workflow-full-access",
+            Scope::Workspace => unreachable!(),
+        }
+    }
+
+    pub(crate) fn question(&self) -> crate::harness_adapters::HarnessUserQuestion {
+        use crate::harness_adapters::{HarnessQuestionKind, HarnessUserQuestion};
+        use crate::workflows::types::UserQuestionOption;
+        let safe = |s: &str| crate::log_redaction::redact_secrets(s).replace(char::is_control, " ");
+        let mut question = format!(
+            "Muse repository permission\n{}\n{} ({})\nMuse can write files and run shell commands.",
+            safe(self.root.as_str()),
+            self.scope.label(),
+            self.command()
+        );
+        if self.scope != Scope::Chat {
+            question.push_str("\nFull Access allows tools without further approval.");
+        }
+        if let Some(name) = &self.profile {
+            question.push_str(&format!(
+                "\nRequested by {} using {}. Covered profiles:",
+                crate::harness_config::role_id(self.role),
+                safe(name)
+            ));
+            for (name, roles) in &self.profiles.roles {
+                let roles = roles
+                    .iter()
+                    .copied()
+                    .map(crate::harness_config::role_id)
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                question.push_str(&format!("\n{} — {roles}", safe(name)));
+            }
+        }
+        let workspace = if self.policy.trusted {
+            "enabled"
+        } else {
+            "disabled"
+        };
+        question.push_str(&format!(
+            "\nWorkspace trust stays {workspace} and is independent.\nSaved for this repository. Revoke in Settings or run\nforgra trust muse revoke {}",
+            self.command()
+        ));
+        crate::acp::tag_question_request(&mut question);
+        HarnessUserQuestion {
+            question,
+            kind: HarnessQuestionKind::MuseConsent,
+            explain: None,
+            restored_indices: vec![1],
+            options: Self::ACTIONS
+                .into_iter()
+                .map(|label| UserQuestionOption {
+                    label: label.into(),
+                    description: String::new(),
+                    recommended: false,
+                })
+                .collect(),
+        }
+    }
+
+    pub(crate) fn grant(self, req: &HarnessRequest) -> Result<()> {
+        let _guard = lock_trust(&self.path, "Muse")?;
+        apply(
+            &self.root,
+            &self.path,
+            Action::Grant,
+            Some(self.scope),
+            Some((req, &self)),
+        )?;
+        ensure!(
+            resolve(req, self.scope != Scope::WorkflowFullAccess)? == self.policy,
+            "Muse authorization changed"
+        );
+        Ok(())
+    }
+}
+
+pub(crate) fn missing(req: &HarnessRequest, chat: bool) -> Result<Option<Consent>> {
+    let Some((request, false)) = inspect(req, chat)?.1 else {
+        return Ok(None);
+    };
+    if chat {
+        crate::runtime_config::load_validated_forgra_config(&request.root)?;
+    }
+    Ok(Some(request))
+}
+
 pub(crate) fn resolve(req: &HarnessRequest, chat: bool) -> Result<Policy> {
+    let (policy, decision) = inspect(req, chat)?;
+    if let Some((request, false)) = decision {
+        anyhow::bail!(
+            "{}. Run forgra trust muse grant {} in the target repository",
+            if chat {
+                "Muse chat requires explicit consent"
+            } else {
+                "Muse Full Access profile is untrusted or stale"
+            },
+            request.command()
+        );
+    }
+    Ok(policy)
+}
+
+fn inspect(req: &HarnessRequest, chat: bool) -> Result<(Policy, Option<(Consent, bool)>)> {
     use HarnessRole::*;
     let ws = &req.execution.workspace;
     let review = matches!(
@@ -233,7 +392,7 @@ pub(crate) fn resolve(req: &HarnessRequest, chat: bool) -> Result<Policy> {
         requested,
     };
     if !write {
-        return Ok(policy);
+        return Ok((policy, None));
     }
     let root = ws
         .catalog_root
@@ -241,42 +400,72 @@ pub(crate) fn resolve(req: &HarnessRequest, chat: bool) -> Result<Policy> {
         .context("Muse write requires a configuration repository")?;
     let repo = crate::git::GitRepo::require(root)?;
     let root = &repo.root;
-    let grants = read(root, &trust_path(root, HarnessKind::Muse)?)?;
+    let path = trust_path(root, HarnessKind::Muse)?;
+    let grants = read(root, &path)?;
     policy.trusted = grants.workspace;
     let full = requested == Some(ApprovalPolicy::FullAccess);
-    if chat {
-        ensure!(
-            if full {
-                grants.chat_full_access
-            } else {
-                grants.chat
-            },
-            "Muse chat requires explicit consent. Run forgra trust muse grant {} in the target repository",
-            if full { "chat-full-access" } else { "chat" }
-        );
-    } else if full {
-        let cfg = crate::runtime_config::load_validated_forgra_config(root)?;
-        let role = req
-            .harness_role
-            .context("Missing Muse role")?
-            .manual_profile();
-        let name = cfg.roles.get(&role).context("Missing Muse role mapping")?;
-        let current = profiles(root, &cfg)?;
-        ensure!(
-            req.harness.real_kind() == HarnessKind::Muse
-                && cfg.harness_profiles.get(name).is_some_and(
-                    |p| p.harness == HarnessKind::Muse && p.harness_options() == req.options
-                )
-                && current.contains_key(name)
-                && grants.workflow_full_access.get(name) == current.get(name),
-            "Muse Full Access profile is untrusted or stale. Run forgra trust muse grant workflow-full-access"
-        );
-    }
     policy.mode = match requested {
         Some(ApprovalPolicy::FullAccess) => "allowAll",
         Some(ApprovalPolicy::Auto | ApprovalPolicy::AskUser) => "promptUnmatched",
         _ => "onRequest",
     }
     .into();
-    Ok(policy)
+    if !chat && !full {
+        return Ok((policy, None));
+    }
+    ensure!(
+        req.harness.real_kind() == HarnessKind::Muse,
+        "Expected Muse harness"
+    );
+    ensure!(
+        req.options.opencode_agent.is_none()
+            && req.options.codex_service_tier.is_none()
+            && req.options.codex_sandbox.is_none(),
+        "Remove incompatible provider options from the Muse request"
+    );
+    let role = req.harness_role.context("Missing Muse role")?;
+    let (scope, profile, profiles, granted) = if chat {
+        let scope = if full {
+            Scope::ChatFullAccess
+        } else {
+            Scope::Chat
+        };
+        (scope, None, Profiles::default(), grants.enabled(scope))
+    } else {
+        let cfg = crate::runtime_config::load_validated_forgra_config(root)?;
+        let name = cfg
+            .roles
+            .get(&role.manual_profile())
+            .context("Missing Muse role mapping")?;
+        let current = profiles(root, &cfg)?;
+        ensure!(
+            cfg.harness_profiles.get(name).is_some_and(
+                |p| p.harness == HarnessKind::Muse && p.harness_options() == req.options
+            ) && current.fingerprints.contains_key(name),
+            "Muse Full Access options differ from the configured profile. Remove overrides or update the mapped Muse profile."
+        );
+        let granted = grants.workflow_full_access.get(name) == current.fingerprints.get(name);
+        (
+            Scope::WorkflowFullAccess,
+            Some(name.clone()),
+            current,
+            granted,
+        )
+    };
+    Ok((
+        policy.clone(),
+        Some((
+            Consent {
+                root: root.clone(),
+                path,
+                scope,
+                policy,
+                role,
+                options: req.options.clone(),
+                profile,
+                profiles,
+            },
+            granted,
+        )),
+    ))
 }

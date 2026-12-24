@@ -3269,3 +3269,66 @@ fn text_only_wraps_description_grows_and_fits_compact_layouts_without_io() {
     assert!(app.user_question_state.as_ref().unwrap().editing_notes);
     assert!(answers.try_recv().is_err());
 }
+
+#[test]
+fn muse_consent_immediate_correlated_actions_without_io() {
+    for (key, index) in [
+        (KeyCode::Enter, 1),
+        (KeyCode::Esc, 1),
+        (KeyCode::Char('1'), 0),
+    ] {
+        let (_temp, root) = temp_root();
+        let (mut app, app_tx, log_tx) = test_app_with_channels(root);
+        let (_, token, mut answers) = show_live_acp_question(
+            &mut app,
+            HarnessQuestionKind::MuseConsent,
+            "Muse repository permission\nRepository 東京\nWritable chat",
+            &["Grant permission", "Cancel"],
+        );
+        let _guard = super::super::guarded_fs::forbid_io();
+        let text = render_to_text(&mut app, 180, 50);
+        assert!(
+            text.contains("> 2. Cancel") && !text.contains(&token),
+            "{text}"
+        );
+        let _ = render_to_text(&mut app, 25, 7);
+        let _ = render_to_text(&mut app, 100, 30);
+        app.handle_key(KeyEvent::new(key, KeyModifiers::NONE), &app_tx, &log_tx)
+            .unwrap();
+        let answer = answers.try_recv().unwrap();
+        assert_eq!(answer.answer["acpRequest"], token);
+        assert_eq!(answer.selected_index, index);
+        assert!(app.pending_user_question_dialog().is_none());
+    }
+}
+
+#[test]
+fn muse_permission_scrolls_and_keeps_actions_visible() {
+    let (_temp, root) = temp_root();
+    let (mut app, app_tx, log_tx) = test_app_with_channels(root);
+    let (_, token, _) = show_live_acp_question(
+        &mut app,
+        HarnessQuestionKind::MusePermission,
+        &format!("Muse permission\n{}", "東京 path\n".repeat(50)),
+        &["Allow", "Deny"],
+    );
+    let _guard = super::super::guarded_fs::forbid_io();
+    let text = render_to_text(&mut app, 180, 20);
+    let hit = app.layout.approval_body_hit.as_ref().unwrap();
+    assert!(hit.dialog_area.width < 50);
+    assert!(
+        hit.dialog_area
+            .x
+            .abs_diff((180 - hit.dialog_area.width) / 2)
+            <= 1
+    );
+    assert!(!text.contains(&token) && text.contains("Deny"), "{text}");
+    app.handle_key(
+        KeyEvent::new(KeyCode::PageDown, KeyModifiers::NONE),
+        &app_tx,
+        &log_tx,
+    )
+    .unwrap();
+    let _ = render_to_text(&mut app, 24, 8);
+    assert!(app.layout.approval_body_hit.as_ref().unwrap().scroll > 0);
+}

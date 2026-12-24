@@ -298,6 +298,88 @@ mod tests {
     }
 
     #[test]
+    fn muse_consent_workflow_rechecks_every_mapping_and_merges_chat_grants() {
+        use crate::muse_trust::{Action, Scope, missing, update};
+        let (_dir, root) = crate::test_support::temp_git_repo();
+        let mut req = request(HarnessKind::Muse);
+        req.execution.workspace.catalog_root = Some(root.clone());
+        req.harness_role = Some(HarnessRole::WorkflowImplement);
+        req.mode = StepMode::Mutating;
+        req.permission = PermissionPosture::WorkspaceWrite;
+        req.options.approval_policy = Some(crate::harness_adapters::ApprovalPolicy::FullAccess);
+        let configure = |role: &str| {
+            crate::artifacts::write_json(
+                crate::harness_config::config_path(&root),
+                &json!({"roles":{"implement_medium":"main",(role):"secondary"},
+                "harness_profiles":{
+                    "main":{"harness":"muse","approval_policy":"full_access"},
+                    "secondary":{"harness":"muse","approval_policy":"full_access"}
+                }}),
+            )
+            .unwrap()
+        };
+        configure("implement_low");
+        let workflow = || missing(&req, false).unwrap().unwrap();
+        let stale = workflow();
+        let q = stale.question();
+        assert!(q.question.contains("secondary") && q.question.contains("implement_low"));
+        assert!(serde_json::to_string(&q).is_err());
+        configure("implement_high");
+        assert!(stale.grant(&req).is_err());
+        let first = workflow();
+        let second = workflow();
+        let chat = missing(&req, true).unwrap().unwrap();
+        first.grant(&req).unwrap();
+        assert!(missing(&req, true).unwrap().is_some());
+        chat.grant(&req).unwrap();
+        second.grant(&req).unwrap();
+        assert!(missing(&req, false).unwrap().is_none());
+        let record = update(&root, Action::Inspect, None).unwrap();
+        assert!(record.enabled(Scope::ChatFullAccess));
+        assert!(!record.enabled(Scope::Chat) && !record.enabled(Scope::Workspace));
+        req.options.effort = Some("high".into());
+        assert!(missing(&req, false).is_err());
+    }
+
+    #[test]
+    fn muse_consent_failed_writes_and_invalid_records_fail_closed() {
+        use crate::muse_trust::{Action, Scope, missing, update};
+        let (_dir, root) = crate::test_support::temp_git_repo();
+        let mut req = request(HarnessKind::Muse);
+        req.execution.workspace.catalog_root = Some(root.clone());
+        req.harness_role = Some(HarnessRole::WorkflowImplement);
+        req.mode = StepMode::Mutating;
+        req.permission = PermissionPosture::WorkspaceWrite;
+        let path = crate::trust_store::trust_path(&root, HarnessKind::Muse).unwrap();
+        update(&root, Action::Grant, Some(Scope::ChatFullAccess)).unwrap();
+        let previous = std::fs::read(&path).unwrap();
+        let prepare = || missing(&req, true).unwrap().unwrap();
+        {
+            let _guard = crate::trust_store::lock_trust(&path, "Muse").unwrap();
+            assert!(prepare().grant(&req).is_err());
+        }
+        {
+            let _guard =
+                crate::artifacts::set_before_persist_fault_hook(|_| anyhow::bail!("injected"));
+            assert!(prepare().grant(&req).is_err());
+        }
+        assert_eq!(std::fs::read(&path).unwrap(), previous);
+        prepare().grant(&req).unwrap();
+        assert!(missing(&req, true).unwrap().is_none());
+        update(&root, Action::Revoke, Some(Scope::Chat)).unwrap();
+        let pending = prepare();
+        for (field, value) in [("version", json!(2)), ("root", json!("foreign"))] {
+            let mut data: serde_json::Value = serde_json::from_slice(&previous).unwrap();
+            data[field] = value;
+            crate::artifacts::write_json(&path, &data).unwrap();
+            assert!(missing(&req, true).is_err());
+        }
+        std::fs::write(&path, "invalid").unwrap();
+        assert!(pending.grant(&req).is_err());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "invalid");
+    }
+
+    #[test]
     fn muse_full_access_is_bound_to_the_selected_workflow_profile() {
         use crate::harness_adapters::ApprovalPolicy;
         use crate::muse_trust::{Action, Scope, resolve, update};

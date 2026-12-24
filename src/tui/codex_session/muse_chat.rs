@@ -81,7 +81,7 @@ impl crate::muse::Chat for Host<'_> {
         }
         Ok(())
     }
-    async fn question(&mut self, q: HarnessUserQuestion) -> Result<Value> {
+    async fn question(&mut self, q: HarnessUserQuestion) -> Result<HarnessLiveAnswer> {
         let (tx, mut rx) = mpsc::unbounded_channel();
         self.send(CodexSessionEvent::UserQuestion {
             restored_indices: q.restored_indices,
@@ -91,7 +91,7 @@ impl crate::muse::Chat for Host<'_> {
             kind: q.kind,
             answer_sender: tx,
         })?;
-        Ok(rx.recv().await.context("Muse question closed")?.answer)
+        rx.recv().await.context("Muse question closed")
     }
     async fn delivery(&mut self, id: Uuid, status: Delivery) -> Result<()> {
         self.context.delivery(id, status).await
@@ -194,25 +194,6 @@ pub(super) async fn run(
             })),
         ),
     };
-    if !handoff
-        && launch.ask.is_none()
-        && path.try_exists()?
-        && crate::muse::Recovery::needs_handoff(&path, &request)?
-    {
-        let record = read_interactive_session(&interactive_session_metadata_path(
-            &launch.state_dir,
-            launch.identity.session_id,
-        ))?;
-        let events = TuiApp::read_chat_events(&record, &launch.log_paths.markdown)?;
-        let history = chat_tree::handoff(&record, &events);
-        anyhow::ensure!(
-            !history.is_empty(),
-            "Previous Muse context unavailable. Use /fresh."
-        );
-        prompt = format!("Previous conversation:{history}\n\nCurrent question:\n{prompt}");
-        request.execution.workspace.muse_recovery =
-            Some(crate::muse::Recovery { path, fresh: true });
-    }
     let context = CodexSessionTurnContext {
         evidence: None,
         harness: launch.harness,
@@ -233,6 +214,28 @@ pub(super) async fn run(
         id: String::new(),
         claimed: launch.dispatch_claimed,
     };
+    if !crate::muse::consent(&request, Some(&mut host)).await? {
+        return Ok(CodexSessionEvent::Stopped);
+    }
+    if !handoff
+        && launch.ask.is_none()
+        && path.try_exists()?
+        && crate::muse::Recovery::needs_handoff(&path, &request)?
+    {
+        let record = read_interactive_session(&interactive_session_metadata_path(
+            &launch.state_dir,
+            launch.identity.session_id,
+        ))?;
+        let events = TuiApp::read_chat_events(&record, &launch.log_paths.markdown)?;
+        let history = chat_tree::handoff(&record, &events);
+        anyhow::ensure!(
+            !history.is_empty(),
+            "Previous Muse context unavailable. Use /fresh."
+        );
+        prompt = format!("Previous conversation:{history}\n\nCurrent question:\n{prompt}");
+        request.execution.workspace.muse_recovery =
+            Some(crate::muse::Recovery { path, fresh: true });
+    }
     let outcome = crate::muse::execute(&request, &prompt, false, Some(&mut host)).await;
     if launch.cancellation_token.is_cancelled() {
         return Ok(CodexSessionEvent::Stopped);

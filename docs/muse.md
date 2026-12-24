@@ -10,6 +10,14 @@ Use `forgra trust muse inspect --json` to see saved grants. Use `forgra trust mu
 - `workflow-full-access` authorizes current Full Access Muse profiles and their role mappings. Repeat the grant after changing them.
 - `chat` allows ordinary writable chats. `chat-full-access` authorizes writable chats with Full Access selected.
 
+Before starting Muse, the owning TUI asks for a missing writable chat grant or a missing or stale workflow Full Access grant. **Grant permission** saves only the displayed scope in the configuration repository and continues the waiting launch once. Workflow writes stay in the isolated task worktree. Ordinary writable workflow steps need no grant. Workspace trust stays independent.
+
+A workflow grant covers all listed Full Access profiles and role mappings. Changing a covered profile or mapping while the dialog is open invalidates the decision. Launch again to review the new settings. An override must match the configured profile. Invalid configuration and unreadable trust records block the launch.
+
+**Cancel** is selected initially. Enter on Cancel or Esc leaves the message unsent or the workflow stopped with its worktree retained. Resume checks current trust again. CLI, automation, queue delivery and passive windows cannot approve a launch interactively. Automatic step settings never grant permission.
+
+Native Muse tool requests during a turn offer one-time choices. They cannot change repository grants. A saved repository grant survives later launch failures.
+
 Ask and Plan disable direct writes and shell commands. Review disables direct writes but permits shell commands that can change files without a dialog. Review in a standalone chat operates in the checkout. Accepting a Muse plan for implementation opens a new writable session with its own trust check.
 
 ## Interrupted work

@@ -6509,10 +6509,16 @@ fn muse_settings_grants_and_cached_render_are_independent() {
     assert!(grants.enabled(Scope::Chat));
     assert!(!grants.enabled(Scope::Workspace));
     assert!(!grants.enabled(Scope::ChatFullAccess));
+    update(&root, Action::Grant, Some(Scope::ChatFullAccess)).unwrap();
     app.handle_settings_key(KeyEvent::new(KeyCode::Char('-'), KeyModifiers::NONE));
     assert!(
         !update(&root, Action::Inspect, None)
             .unwrap()
             .enabled(Scope::Chat)
+    );
+    assert!(
+        update(&root, Action::Inspect, None)
+            .unwrap()
+            .enabled(Scope::ChatFullAccess)
     );
 }

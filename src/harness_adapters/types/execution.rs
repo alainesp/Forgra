@@ -78,6 +78,8 @@ pub enum HarnessQuestionKind {
     CodexUpdate,
     CodexAppServerUserInput,
     CodexAppServerApproval,
+    #[serde(skip)]
+    MuseConsent,
     MusePermission,
     MuseInput {
         other_index: Option<usize>,
@@ -110,7 +112,7 @@ impl HarnessQuestionKind {
         matches!(self, Self::MuseInput { .. } | Self::MusePermission)
     }
     pub fn correlated(self) -> bool {
-        self.is_acp() || self.is_muse()
+        self.is_acp() || self.is_muse() || self == Self::MuseConsent
     }
     pub fn is_acp(self) -> bool {
         matches!(self, Self::AcpPermission | Self::AcpForm) || self.is_acp_question()
@@ -150,6 +152,7 @@ impl HarnessQuestionKind {
             self,
             Self::CodexAppServerUserInput
                 | Self::CodexAppServerApproval
+                | Self::MuseConsent
                 | Self::MusePermission
                 | Self::AcpPermission
                 | Self::AcpForm
@@ -208,6 +211,7 @@ impl Default for HarnessIdleRecoveryPolicy {
 pub struct HarnessExecutionControl {
     pub cancellation_token: CancellationToken,
     pub attempt: u32,
+    pub muse_consent: bool,
     pub live_answer_receiver: Option<HarnessLiveAnswerReceiver>,
 }
 
@@ -216,6 +220,7 @@ impl HarnessExecutionControl {
         Self {
             cancellation_token,
             attempt,
+            muse_consent: false,
             live_answer_receiver: None,
         }
     }
@@ -228,6 +233,7 @@ impl HarnessExecutionControl {
         Self {
             cancellation_token,
             attempt,
+            muse_consent: false,
             live_answer_receiver: Some(live_answer_receiver),
         }
     }
@@ -244,6 +250,7 @@ impl Default for HarnessExecutionControl {
         Self {
             cancellation_token: CancellationToken::new(),
             attempt: 0,
+            muse_consent: false,
             live_answer_receiver: None,
         }
     }

@@ -3968,3 +3968,219 @@ async fn codex_async_plan_chat_uses_dialogs_and_continues_the_same_turn() {
         }
     }
 }
+
+#[tokio::test]
+async fn muse_consent_full_access_hello_waits_and_submits_once() {
+    use crate::muse_trust::{Action, Scope, update};
+    let (_temp, root) = temp_git_root();
+    update(&root, Action::Grant, Some(Scope::Chat)).unwrap();
+    let script = muse_consent_fixture(&root);
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    let (logs, _) = mpsc::unbounded_channel();
+    let mut app = test_app(root.clone());
+    app.open_chat_draft(InteractiveHarness::Muse, InteractivePreset::Default, 0);
+    app.composer.set_prompt("hello".into());
+    for action in [KeyCode::Enter, KeyCode::Esc, KeyCode::Char('1')] {
+        app.composer.chat_approval = Some(crate::harness_adapters::ApprovalPolicy::FullAccess);
+        app.handle_key(
+            KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
+            &tx,
+            &logs,
+        )
+        .unwrap();
+        let mut asked = false;
+        while app.focused_chat().unwrap().status.is_running() {
+            app.handle_tui_message_with_sender(receive_tui_message(&mut rx).await, &tx);
+            if app.pending_user_question_dialog().is_some() {
+                assert!(!asked);
+                asked = true;
+                let text = render_to_text(&mut app, 130, 36);
+                assert!(
+                    text.contains("chat-full-access") && text.contains("> 2. Cancel"),
+                    "{text}"
+                );
+                assert!(!script.join("requests").exists());
+                app.handle_key(KeyEvent::new(action, KeyModifiers::NONE), &tx, &logs)
+                    .unwrap();
+            }
+        }
+        assert!(asked, "{:?}", app.error_message);
+        let grants = update(&root, Action::Inspect, None).unwrap();
+        assert!(
+            grants.enabled(Scope::Chat)
+                && !grants.enabled(Scope::Workspace)
+                && !grants.enabled(Scope::WorkflowFullAccess)
+        );
+        assert_eq!(
+            grants.enabled(Scope::ChatFullAccess),
+            action == KeyCode::Char('1')
+        );
+        if action != KeyCode::Char('1') {
+            assert_eq!(app.composer.prompt, "hello");
+            assert!(!script.join("requests").exists());
+        }
+    }
+    let requests = fs::read_to_string(script.join("requests")).unwrap();
+    assert!(requests.contains("allowAll"));
+    let calls: Vec<_> = requests
+        .lines()
+        .filter(|l| l.contains("turn/start"))
+        .collect();
+    assert_eq!(calls.len(), 1, "{requests}");
+    assert!(calls[0].contains("hello"));
+    let log = fs::read_to_string(&app.focused_chat().unwrap().markdown_log_path).unwrap();
+    assert!(!log.contains("Grant permission"));
+
+    // A completed Full Access session must obtain ordinary chat consent before handoff.
+    update(&root, Action::Revoke, Some(Scope::Chat)).unwrap();
+    app.composer.chat_approval = Some(crate::harness_adapters::ApprovalPolicy::ProviderAuto);
+    app.composer.set_prompt("continue here".into());
+    app.handle_key(
+        KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
+        &tx,
+        &logs,
+    )
+    .unwrap();
+    let mut prompted = false;
+    while app.focused_chat().unwrap().status.is_running() {
+        app.handle_tui_message_with_sender(receive_tui_message(&mut rx).await, &tx);
+        if app.pending_user_question_dialog().is_some() {
+            assert!(!prompted);
+            prompted = true;
+            assert!(render_to_text(&mut app, 130, 36).contains("Writable chat"));
+            assert_eq!(
+                fs::read_to_string(script.join("requests")).unwrap(),
+                requests
+            );
+            app.handle_key(
+                KeyEvent::new(KeyCode::Char('1'), KeyModifiers::NONE),
+                &tx,
+                &logs,
+            )
+            .unwrap();
+        }
+    }
+    assert!(prompted, "{:?}", app.error_message);
+    let requests = fs::read_to_string(script.join("requests")).unwrap();
+    let calls: Vec<_> = requests
+        .lines()
+        .filter(|l| l.contains("turn/start"))
+        .collect();
+    assert_eq!(calls.len(), 2, "{requests}");
+    assert!(
+        calls[1].contains("hello") && calls[1].contains("continue here"),
+        "{}",
+        calls[1]
+    );
+}
+
+#[tokio::test]
+async fn muse_consent_worker_cancellation_preserves_newer_draft() {
+    let (_temp, root) = temp_git_root();
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    let (logs, _) = mpsc::unbounded_channel();
+    let mut app = test_app(root.clone());
+    app.open_chat_draft(InteractiveHarness::Muse, InteractivePreset::Default, 0);
+    app.composer.set_prompt("unsent".into());
+    app.handle_key(
+        KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
+        &tx,
+        &logs,
+    )
+    .unwrap();
+    app.composer.set_prompt("new draft".into());
+    while app.pending_user_question_dialog().is_none() {
+        assert!(app.focused_chat().unwrap().status.is_running());
+        app.handle_tui_message_with_sender(receive_tui_message(&mut rx).await, &tx);
+    }
+    app.stop_codex_session_turn(app.active_pane_tab_id().unwrap());
+    while app.focused_chat().unwrap().status.is_running() {
+        app.handle_tui_message_with_sender(receive_tui_message(&mut rx).await, &tx);
+    }
+    assert_eq!(app.composer.prompt, "new draft");
+    assert!(
+        app.composer
+            .failed_inputs
+            .iter()
+            .any(|input| input.prompt == "unsent")
+    );
+    assert!(app.composer.prompt_history.is_empty());
+    assert!(
+        !crate::trust_store::trust_path(&root, HarnessKind::Muse)
+            .unwrap()
+            .exists()
+    );
+}
+
+fn muse_consent_fixture(root: &camino::Utf8Path) -> camino::Utf8PathBuf {
+    let script = root.join(".git/muse-fixture");
+    fs::create_dir_all(&script).unwrap();
+    fs::write(script.join("turn-start"),r#"{"jsonrpc":"2.0","id":"$id","result":{"commandId":"$command","turnId":"t","status":"accepted","startedNewTurn":true,"disposition":"started"}}
+{"jsonrpc":"2.0","method":"item/completed","params":{"sessionId":"chat","item":{"turnId":"t","kind":"agentMessage","messagePhase":"finalAnswer","itemId":"agent","revision":2,"text":"reply","status":"completed"}}}
+{"jsonrpc":"2.0","method":"turn/completed","params":{"sessionId":"chat","turnId":"t","terminal":"completed","viewCursor":"done"}}"#).unwrap();
+    script
+}
+
+#[tokio::test]
+async fn muse_consent_queued_follow_up_cancellation_recovers_remaining_inputs() {
+    use crate::muse_trust::{Action, Scope, update};
+    let (_temp, root) = temp_git_root();
+    let script = muse_consent_fixture(&root);
+    update(&root, Action::Grant, Some(Scope::Chat)).unwrap();
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    let (logs, _) = mpsc::unbounded_channel();
+    let mut app = test_app(root.clone());
+    app.open_chat_draft(InteractiveHarness::Muse, InteractivePreset::Default, 0);
+    app.composer.set_prompt("first".into());
+    app.handle_key(
+        KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
+        &tx,
+        &logs,
+    )
+    .unwrap();
+    while app.focused_chat().unwrap().pending_first_send.is_some() {
+        app.handle_tui_message_with_sender(receive_tui_message(&mut rx).await, &tx);
+        assert!(app.pending_user_question_dialog().is_none());
+    }
+    for prompt in ["second", "third"] {
+        app.composer.chat_approval = Some(crate::harness_adapters::ApprovalPolicy::FullAccess);
+        app.composer.set_prompt(prompt.into());
+        app.handle_key(
+            KeyEvent::new(KeyCode::Enter, KeyModifiers::CONTROL),
+            &tx,
+            &logs,
+        )
+        .unwrap();
+    }
+    assert_eq!(app.focused_chat().unwrap().queued_turns.len(), 2);
+    while app.pending_user_question_dialog().is_none() {
+        assert!(app.focused_chat().unwrap().status.is_running());
+        app.handle_tui_message_with_sender(receive_tui_message(&mut rx).await, &tx);
+    }
+    assert!(render_to_text(&mut app, 120, 32).contains("chat-full-access"));
+    app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE), &tx, &logs)
+        .unwrap();
+    while app.focused_chat().unwrap().status.is_running() {
+        app.handle_tui_message_with_sender(receive_tui_message(&mut rx).await, &tx);
+    }
+    assert_eq!(app.composer.prompt, "second");
+    assert!(
+        app.composer
+            .failed_inputs
+            .iter()
+            .any(|i| i.prompt == "third")
+    );
+    assert!(
+        !update(&root, Action::Inspect, None)
+            .unwrap()
+            .enabled(Scope::ChatFullAccess)
+    );
+    let requests = fs::read_to_string(script.join("requests")).unwrap();
+    assert_eq!(
+        requests
+            .lines()
+            .filter(|l| l.contains("turn/start"))
+            .count(),
+        1
+    );
+}

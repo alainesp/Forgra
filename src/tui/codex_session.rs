@@ -3317,9 +3317,10 @@ impl TuiApp {
         {
             bail!("ACP question has changed");
         }
-        // The Codex reader owns both sides of an input exchange, including Ask.
-        let recorded_by_reader = tab.harness == InteractiveHarness::Codex
-            && request.kind == HarnessQuestionKind::CodexAppServerUserInput;
+        // Codex records its own exchanges. Repository consent is never conversation input.
+        let skip_answer_marker = request.kind == HarnessQuestionKind::MuseConsent
+            || (tab.harness == InteractiveHarness::Codex
+                && request.kind == HarnessQuestionKind::CodexAppServerUserInput);
         let exchange = request
             .explain
             .as_ref()
@@ -3349,7 +3350,7 @@ impl TuiApp {
                     answer.notes.as_deref(),
                 )
             });
-        if !recorded_by_reader
+        if !skip_answer_marker
             && (tab.ask.is_some() || tab.harness.is_acp() || exchange.is_some())
             && let Some(marker) = exchange
                 .clone()
@@ -3381,7 +3382,7 @@ impl TuiApp {
             .send(answer)
             .map_err(|_| anyhow!("Codex session answer channel closed"))?;
         tab.pending_question = None;
-        if recorded_by_reader {
+        if skip_answer_marker {
             return Ok(());
         }
         if let Some(event) = exchange {
@@ -3516,6 +3517,28 @@ fn begin_codex_session_turn(
     live_usage_store: Option<crate::acp::live_usage::LiveUsageStore>,
     opencode_warning_emitted: bool,
 ) -> CodexSessionTurnLaunch {
+    if tab.harness == InteractiveHarness::Muse
+        && tab.pending_first_send.is_none()
+        && tab.ask.is_none()
+        && options.preset == InteractivePreset::Default
+        && !options.restricted_read_only()
+    {
+        let input = FailedChatInput {
+            prompt: options
+                .display_prompt
+                .clone()
+                .unwrap_or_else(|| options.prompt.clone()),
+            text_files: vec![],
+            review: None,
+            corrections_before: 0,
+            submitted_at: Instant::now(),
+            pastes: vec![],
+            images: vec![],
+        };
+        let mut draft = tab.clone();
+        draft.queued_turns.clear();
+        tab.pending_first_send = Some(PendingFirstSend::capture(draft, input));
+    }
     tab.progress = Default::default();
     tab.proposal = None;
     tab.reply = None;

@@ -380,6 +380,10 @@ Choose **Refresh providers** in the owning window's command palette to refresh D
 
 Discovery runs independently for each provider. Chat, workflow and role model pickers show the provider status and catalog source. A custom preset absent from the provider's list is marked **saved**. When discovery fails, the picker retains cached choices or uses built-in models when there is no cache. For sign-in and workspace trust failures, review Doctor and follow the CLI instructions in the launch directory.
 
+When a writable Muse launch needs [repository permission](muse.md#repository-grants), the workspace owner can choose **Grant permission** or **Cancel**. Use the arrow keys and Enter or click a choice. Page Up, Page Down and the wheel scroll the details. Esc cancels. Recover an unsent message in the composer or with Ctrl+R if a newer draft is present. Resume a stopped workflow explicitly.
+
+Ordinary chat, Full Access chat, workflow Full Access and workspace trust are independent. Revoke a scope in Settings → General with `m` then `-`, or run `forgra trust muse revoke SCOPE`. Changed workflow profiles or mappings may require fresh approval. Unattended runs require existing grants. Native Muse permissions apply once to the displayed tool request.
+
 For [Muse Code](muse.md#model-discovery), Doctor checks PATH and the Windows launcher fallback. An installed launcher counts toward availability and can be selected during onboarding. Its readiness stays **Unknown**. The independent MSP refresh shows fresh models after a successful cache save, cached models after a failed refresh with previous choices, or no discovered models. Authentication and repository trust remain unconfirmed in all three cases.
 
 If Forgra finds `agy` but cannot verify its version or ACP support, Doctor shows **ACP unverified** alongside the independent account check. A successful account check alone leaves readiness unknown. In a reopened Antigravity chat, saved ACP model choices stay labeled **cached** until the session supplies live choices. Refreshing the global catalog does not refresh the session.

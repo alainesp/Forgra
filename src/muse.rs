@@ -4,7 +4,7 @@ mod events;
 mod recovery;
 mod run;
 pub(crate) use recovery::Recovery;
-pub(crate) use run::{Chat, execute, fork};
+pub(crate) use run::{Chat, consent, execute, fork};
 mod transport;
 pub(crate) mod usage;
 

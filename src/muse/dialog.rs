@@ -5,7 +5,8 @@ use super::{
 };
 use crate::{
     harness_adapters::{
-        HarnessQuestionKind, HarnessRequest, HarnessStreamEvent, HarnessUserQuestion,
+        HarnessLiveAnswer, HarnessQuestionKind, HarnessRequest, HarnessStreamEvent,
+        HarnessUserQuestion,
     },
     log_redaction::redact_secrets,
     trust_store::sha256_hex,
@@ -48,26 +49,9 @@ pub(super) async fn ask(
     }
     state.save()?;
     let answer = if let Some(host) = chat.as_mut() {
-        host.question(question).await?
-    } else if let Some((sender, receiver)) = req.execution.live_question_channels() {
-        sender
-            .send(HarnessStreamEvent::UserQuestion {
-                step_id: req.step_id.clone(),
-                batch: question.into(),
-            })
-            .context("Muse question owner closed")?;
-        loop {
-            match receiver
-                .lock()
-                .map_err(|_| anyhow::anyhow!("Muse answer channel poisoned"))?
-                .try_recv()
-            {
-                Ok(a) if a.answer["acpRequest"] == token => break a.answer,
-                Ok(_) | Err(std::sync::mpsc::TryRecvError::Empty) => {}
-                Err(_) => bail!("Muse question closed"),
-            }
-            tokio::time::sleep(Duration::from_millis(40)).await;
-        }
+        host.question(question).await?.answer
+    } else if req.execution.live_question_channels().is_some() {
+        workflow_question(req, question, &token).await?.answer
     } else {
         ensure!(
             !state.owner.as_str().is_empty(),
@@ -77,6 +61,35 @@ pub(super) async fn ask(
     };
     state.pending.as_ref().unwrap().validate(&answer)?;
     Ok(Some(answer))
+}
+
+pub(super) async fn workflow_question(
+    req: &HarnessRequest,
+    question: HarnessUserQuestion,
+    token: &str,
+) -> Result<HarnessLiveAnswer> {
+    let (sender, receiver) = req
+        .execution
+        .live_question_channels()
+        .context("Missing Muse question owner")?;
+    sender
+        .send(HarnessStreamEvent::UserQuestion {
+            step_id: req.step_id.clone(),
+            batch: question.into(),
+        })
+        .context("Muse question owner closed")?;
+    loop {
+        match receiver
+            .lock()
+            .map_err(|_| anyhow::anyhow!("Muse answer channel poisoned"))?
+            .try_recv()
+        {
+            Ok(answer) if answer.answer["acpRequest"] == token => return Ok(answer),
+            Ok(_) | Err(std::sync::mpsc::TryRecvError::Empty) => {}
+            Err(_) => bail!("Muse question closed"),
+        }
+        tokio::time::sleep(Duration::from_millis(40)).await;
+    }
 }
 
 fn question(p: &Value, approval: bool) -> Result<Pending> {

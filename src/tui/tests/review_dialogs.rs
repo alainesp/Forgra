@@ -3732,14 +3732,6 @@ async fn review_provider_replay_and_default_permissions() {
         let (_tmp, root) = temp_git_root();
         fs::write(root.join("tracked.txt"), "changed").unwrap();
         fs::write(root.join("review-test"), "").unwrap();
-        if harness == InteractiveHarness::Muse {
-            crate::muse_trust::update(
-                &root,
-                crate::muse_trust::Action::Grant,
-                Some(crate::muse_trust::Scope::Chat),
-            )
-            .unwrap();
-        }
         let mut app = test_app(root.clone());
         let (tx, mut rx) = mpsc::unbounded_channel();
         let (logs, _) = mpsc::unbounded_channel();
@@ -3772,6 +3764,18 @@ async fn review_provider_replay_and_default_permissions() {
             }
             while app.focused_chat().unwrap().status.is_running() {
                 app.handle_tui_message_with_sender(receive_tui_message(&mut rx).await, &tx);
+                if harness == InteractiveHarness::Muse
+                    && app.pending_user_question_dialog().is_some()
+                {
+                    assert!(input.starts_with("Fix"));
+                    assert!(render_to_text(&mut app, 120, 35).contains("Grant permission"));
+                    app.handle_key(
+                        KeyEvent::new(KeyCode::Char('1'), KeyModifiers::NONE),
+                        &tx,
+                        &logs,
+                    )
+                    .unwrap();
+                }
             }
             assert!(app.error_message.is_none(), "{:?}", app.error_message);
             assert_eq!(app.composer.interactive_preset, InteractivePreset::Default);

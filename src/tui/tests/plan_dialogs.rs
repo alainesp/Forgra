@@ -1612,10 +1612,6 @@ async fn interactive_proposal_provider_round_trip() {
         for clear in [false, true] {
             let (_tmp, root) = temp_git_root();
             fs::write(root.join("proposal-test"), "").unwrap();
-            if harness == InteractiveHarness::Muse {
-                use crate::muse_trust::{Action, Scope, update};
-                update(&root, Action::Grant, Some(Scope::Chat)).unwrap();
-            }
             let mut app = test_app(root.clone());
             let (tx, mut rx) = mpsc::unbounded_channel();
             let (logs, _) = mpsc::unbounded_channel();
@@ -1649,6 +1645,18 @@ async fn interactive_proposal_provider_round_trip() {
                 key(&mut app, KeyCode::Enter);
                 while app.focused_chat().unwrap().status.is_running() {
                     app.handle_tui_message_with_sender(receive_tui_message(&mut rx).await, &tx);
+                    if harness == InteractiveHarness::Muse
+                        && app.pending_user_question_dialog().is_some()
+                    {
+                        assert!(input.is_empty());
+                        assert!(render_to_text(&mut app, 120, 35).contains("Grant permission"));
+                        app.handle_key(
+                            KeyEvent::new(KeyCode::Char('1'), KeyModifiers::NONE),
+                            &tx,
+                            &logs,
+                        )
+                        .unwrap();
+                    }
                 }
                 assert!(
                     app.error_message.is_none(),

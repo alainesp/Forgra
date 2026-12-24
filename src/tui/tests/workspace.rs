@@ -4264,3 +4264,60 @@ fn opencode_chat_failed_redraw_disables_consent() -> anyhow::Result<()> {
     assert_eq!(app.composer.prompt, "keep");
     Ok(())
 }
+
+#[test]
+fn muse_consent_workspace_chat_mouse_cancel_and_stale_replacement() {
+    let (_temp, root) = temp_root();
+    let (mut app, app_tx, log_tx) = test_app_with_channels(root);
+    clear_startup_tab(&mut app);
+    let mut tab = codex_session_stub("Muse");
+    tab.harness = InteractiveHarness::Muse;
+    let tab_id = app.push_tab(MainTabKind::CodexSession(Box::new(tab)));
+    let ask = |app: &mut TuiApp| {
+        let (answer_sender, rx) = mpsc::unbounded_channel();
+        let mut question = "Muse repository permission\nWritable chat".to_string();
+        let token = crate::acp::tag_question_request(&mut question);
+        app.handle_codex_session_event(
+            tab_id,
+            CodexSessionEvent::UserQuestion {
+                question,
+                answer_sender,
+                explain: None,
+                kind: HarnessQuestionKind::MuseConsent,
+                restored_indices: vec![1],
+                options: ["Grant permission", "Cancel"]
+                    .map(|label| UserQuestionOption {
+                        label: label.into(),
+                        ..Default::default()
+                    })
+                    .to_vec(),
+            },
+        );
+        (token, rx)
+    };
+    let (_, mut first) = ask(&mut app);
+    render_to_text(&mut app, 100, 24);
+    let cancel = app.layout.user_question_option_hits[1].area;
+    let (token, mut current) = ask(&mut app);
+    let click = |app: &mut TuiApp| {
+        app.handle_mouse_event_with_channels(
+            mouse(MouseEventKind::Down(MouseButton::Left), cancel.x, cancel.y),
+            &app_tx,
+            &log_tx,
+        )
+        .unwrap()
+    };
+    click(&mut app);
+    assert!(first.try_recv().is_err() && current.try_recv().is_err());
+    let _guard = super::super::guarded_fs::forbid_io();
+    render_to_text(&mut app, 100, 24);
+    let mut release = KeyEvent::new(KeyCode::Char('1'), KeyModifiers::NONE);
+    release.kind = crossterm::event::KeyEventKind::Release;
+    app.handle_key(release, &app_tx, &log_tx).unwrap();
+    assert!(current.try_recv().is_err());
+    click(&mut app);
+    let answer = current.try_recv().unwrap();
+    assert_eq!(answer.selected_index, 1);
+    assert_eq!(answer.answer["acpRequest"], token);
+    assert!(app.pending_user_question_dialog().is_none());
+}

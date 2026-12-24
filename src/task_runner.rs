@@ -4736,6 +4736,9 @@ impl TaskRunner {
                     HarnessExecutionControl {
                         cancellation_token: control.cancellation_token.clone(),
                         attempt,
+                        muse_consent: control.tui_owned
+                            && control.event_sender.is_some()
+                            && live_answer_receiver.is_some(),
                         live_answer_receiver,
                     },
                     HarnessExecutionOutput::new(
@@ -5851,8 +5854,13 @@ impl TaskRunner {
                     }
                     cancelled_during_live_question = true;
                 }
-                live_answer = receive_live_harness_answer(control), if pending_live_question.is_some() => {
-                    let answer = live_answer?;
+                live_answer = receive_live_harness_answer(control, pending_live_question.as_ref()), if pending_live_question.is_some() => {
+                    let Some(answer) = live_answer? else {
+                        // Close the adapter channel so the invocation audit finishes normally.
+                        pending_live_question.take();
+                        live_answer_sender.take();
+                        continue;
+                    };
                     let matches = pending_live_question.as_ref().is_some_and(|pending| pending.matches_answer(&answer));
                     if !matches {
                         continue;
@@ -6853,6 +6861,8 @@ impl TaskRunner {
             && request.harness.uses_provider_defaults()
             && control.live_answer_receiver.is_some()
         {
+            request.execution.control.muse_consent =
+                control.tui_owned && control.event_sender.is_some();
             request.execution.control.live_answer_receiver =
                 Some(Arc::new(std::sync::Mutex::new(live_receiver)));
         }
@@ -7018,8 +7028,13 @@ impl TaskRunner {
                     }
                     cancelled_during_live_question = true;
                 }
-                live_answer = receive_live_harness_answer(control), if pending_live_question.is_some() => {
-                    let answer = live_answer?;
+                live_answer = receive_live_harness_answer(control, pending_live_question.as_ref()), if pending_live_question.is_some() => {
+                    let Some(answer) = live_answer? else {
+                        // Close the adapter channel so the invocation audit finishes normally.
+                        pending_live_question.take();
+                        live_sender.take();
+                        continue;
+                    };
                     let matches = pending_live_question.as_ref().is_some_and(|pending| pending.matches_answer(&answer));
                     if !matches {
                         continue;
@@ -8311,6 +8326,23 @@ fn start_live_harness_question(
     if control.live_answer_receiver.is_none() {
         bail!("harness requested live user input, but this task has no live answer channel");
     }
+    if batch.first.kind == HarnessQuestionKind::MuseConsent {
+        let sender = control
+            .event_sender
+            .as_ref()
+            .filter(|_| control.tui_owned && batch.remaining.is_empty())
+            .context(crate::harness_adapters::approval::ApprovalStop)?;
+        // receive_live_harness_answer observes closure even if the send itself fails.
+        let _ = sender.send(TaskEvent::Harness(HarnessStreamEvent::UserQuestion {
+            step_id: step.id.clone(),
+            batch: batch.clone(),
+        }));
+        return Ok(PendingLiveHarnessQuestion {
+            step: step.clone(),
+            resolver_invocation: resolver_invocation.map(str::to_owned),
+            batch,
+        });
+    }
     let mut batch = batch;
     for q in std::iter::once(&mut batch.first).chain(&mut batch.remaining) {
         ensure_question_identity(q);
@@ -8358,6 +8390,15 @@ fn complete_live_harness_question(
 ) -> Result<Option<PendingLiveHarnessQuestion>> {
     let step = &pending.step;
     let question = &pending.batch.first;
+    if question.kind == HarnessQuestionKind::MuseConsent {
+        if !pending.matches_answer(&answer) {
+            return Ok(Some(pending));
+        }
+        sender
+            .send(answer)
+            .context(crate::harness_adapters::approval::ApprovalStop)?;
+        return Ok(None);
+    }
     if let Some(id) = question.explain.as_deref() {
         let indices = if answer.selected_indices.is_empty() {
             std::slice::from_ref(&answer.selected_index)
@@ -8727,14 +8768,29 @@ fn harness_answer_transcript_event(quote: String) -> TranscriptEvent {
     )
 }
 
-async fn receive_live_harness_answer(control: &TaskControl) -> Result<HarnessLiveAnswer> {
+async fn receive_live_harness_answer(
+    control: &TaskControl,
+    pending: Option<&PendingLiveHarnessQuestion>,
+) -> Result<Option<HarnessLiveAnswer>> {
     let Some(receiver) = &control.live_answer_receiver else {
         bail!("harness requested live user input, but this task has no live answer channel");
     };
     let mut receiver = receiver.lock().await;
+    if pending.is_some_and(|p| p.batch.first.kind == HarnessQuestionKind::MuseConsent) {
+        let events = control
+            .event_sender
+            .as_ref()
+            .context("Missing Muse question owner")?;
+        return Ok(tokio::select! {
+            biased;
+            answer = receiver.recv() => answer,
+            _ = events.closed() => None,
+        });
+    }
     receiver
         .recv()
         .await
+        .map(Some)
         .ok_or_else(|| anyhow!("live harness answer channel closed"))
 }
 
@@ -8748,6 +8804,7 @@ fn answer_kind_for_harness_question(kind: HarnessQuestionKind) -> StepUserAnswer
         | HarnessQuestionKind::CodexAppServerUserInput => StepUserAnswerKind::Clarification,
         HarnessQuestionKind::CodexUpdate
         | HarnessQuestionKind::CodexAppServerApproval
+        | HarnessQuestionKind::MuseConsent
         | HarnessQuestionKind::MusePermission
         | HarnessQuestionKind::MuseInput { .. }
         | HarnessQuestionKind::AcpPermission => StepUserAnswerKind::TerminalControl,

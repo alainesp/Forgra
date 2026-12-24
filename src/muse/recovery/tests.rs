@@ -2,7 +2,8 @@ use super::*;
 use crate::artifacts::{TaskKind, TaskMetadata};
 use crate::git::run_git_status_at;
 use crate::harness_adapters::{
-    HarnessAdapterMap, HarnessExecution, HarnessRequest, HarnessStreamEvent, approval,
+    HarnessAdapterMap, HarnessExecution, HarnessLiveAnswer, HarnessRequest, HarnessStreamEvent,
+    approval,
 };
 use crate::workflows::types::{
     HarnessKind, HarnessRole, PermissionPosture, StepArtifactFormat, StepMode,
@@ -268,10 +269,15 @@ impl Chat for TestChat<'_> {
     async fn sent(&mut self) -> Result<()> {
         Ok(())
     }
-    async fn question(&mut self, q: HarnessUserQuestion) -> Result<Value> {
+    async fn question(&mut self, q: HarnessUserQuestion) -> Result<HarnessLiveAnswer> {
         let token = crate::acp::question_request_token(&q.question).unwrap();
         run_git_status_at(self.0, ["add", "README.md"])?;
-        Ok(json!({"acpRequest":token,"index":1}))
+        Ok(HarnessLiveAnswer {
+            selected_index: 0,
+            selected_indices: vec![],
+            notes: None,
+            answer: json!({"acpRequest":token,"index":1}),
+        })
     }
     async fn delivery(&mut self, _: Uuid, _: crate::acp::Delivery) -> Result<()> {
         unreachable!()
@@ -474,5 +480,72 @@ async fn muse_approval_rechecks_index_after_live_decision() -> Result<()> {
     state.verify_snapshot()?;
     fs::write(root.join("README.md"), "different unstaged content")?;
     assert!(state.verify_snapshot().is_err());
+    Ok(())
+}
+
+#[tokio::test]
+async fn muse_consent_workflow_waits_before_msp_and_rejects_stale_answers() -> Result<()> {
+    use crate::harness_adapters::{ApprovalPolicy, HarnessExecutionControl};
+    let (_dir, root) = crate::test_support::temp_git_repo();
+    let (_config_dir, config) = crate::test_support::temp_git_repo();
+    crate::artifacts::write_json(
+        crate::harness_config::config_path(&config),
+        &json!({
+            "roles":{"implement_medium":"main","git_conflict_resolution":"main"},
+            "harness_profiles":{"main":{"harness":"muse","approval_policy":"full_access"}}
+        }),
+    )?;
+    let mut req = request(&root, "implement_2");
+    req.execution.workspace.catalog_root = Some(config.clone());
+    writable(&mut req, HarnessRole::WorkflowImplement);
+    req.options.approval_policy = Some(ApprovalPolicy::FullAccess);
+    turn(&root, "done");
+    let (events, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    let (answers, incoming) = std::sync::mpsc::channel();
+    req.execution.output.event_sender = Some(events);
+    req.execution.control.live_answer_receiver =
+        Some(HarnessExecutionControl::live_answer_receiver(incoming));
+    assert!(execute(&req, "hello", false, None).await.is_err());
+    assert!(rx.try_recv().is_err());
+    req.execution.control.muse_consent = true;
+    for index in [2, 1] {
+        let respond = async {
+            let Some(HarnessStreamEvent::UserQuestion { step_id, batch }) =
+                tokio::time::timeout(Duration::from_secs(5), rx.recv())
+                    .await
+                    .unwrap()
+            else {
+                panic!()
+            };
+            assert_eq!(step_id, "implement_2");
+            assert!(!root.join(".git/muse-fixture/requests").exists());
+            assert!(!root.join(".git/muse-fixture/state.json").exists());
+            let token = crate::acp::question_request_token(&batch.first.question).unwrap();
+            for id in ["stale", token, token] {
+                answers
+                    .send(HarnessLiveAnswer {
+                        selected_index: index - 1,
+                        selected_indices: vec![],
+                        notes: None,
+                        answer: json!({"acpRequest":id,"index":index}),
+                    })
+                    .unwrap();
+            }
+        };
+        let (result, ()) = tokio::join!(execute(&req, "hello", false, None), respond);
+        if index == 2 {
+            assert!(result.is_err());
+            assert!(crate::muse_trust::missing(&req, false)?.is_some());
+        } else {
+            result?;
+        }
+    }
+    assert_eq!(requests(&root, "turn/start").len(), 1);
+    assert_eq!(
+        requests(&root, "session/setApprovalMode")[0]["params"]["mode"],
+        "allowAll"
+    );
+    assert!(!crate::trust_store::trust_path(&root, HarnessKind::Muse)?.exists());
+    assert!(crate::muse_trust::missing(&req, false)?.is_none());
     Ok(())
 }

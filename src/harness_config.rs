@@ -758,24 +758,25 @@ pub struct RefactorConfig {
 }
 
 pub(crate) fn update_replan_minimum(base: &Utf8Path, minimum: RefactorMinimum) -> Result<()> {
-    let path = config_path(base);
-    let (mut root, _) = read_mutable_config_root(&path)?;
-    required_config_object(&mut root, "replan")?
-        .insert("minimum_difficulty".into(), serde_json::json!(minimum));
-    write_config_root(&path, &root)
+    update_minimum_difficulty(base, "replan", minimum)
 }
+
 pub(crate) fn update_refactor_minimum(base: &Utf8Path, minimum: RefactorMinimum) -> Result<()> {
-    let path = config_path(base);
-    let (mut root, _) = read_mutable_config_root(&path)?;
-    required_config_object(&mut root, "refactor")?
-        .insert("minimum_difficulty".into(), serde_json::json!(minimum));
-    write_config_root(&path, &root)
+    update_minimum_difficulty(base, "refactor", minimum)
 }
-#[allow(dead_code)]
+
 pub(crate) fn update_subtasks_minimum(base: &Utf8Path, minimum: RefactorMinimum) -> Result<()> {
+    update_minimum_difficulty(base, "subtasks", minimum)
+}
+
+fn update_minimum_difficulty(
+    base: &Utf8Path,
+    section: &str,
+    minimum: RefactorMinimum,
+) -> Result<()> {
     let path = config_path(base);
     let (mut root, _) = read_mutable_config_root(&path)?;
-    required_config_object(&mut root, "subtasks")?
+    required_config_object(&mut root, section)?
         .insert("minimum_difficulty".into(), serde_json::json!(minimum));
     write_config_root(&path, &root)
 }
@@ -1209,6 +1210,7 @@ pub(crate) struct OnboardingThresholds {
     pub review: crate::workflows::types::ReviewMinimum,
     pub effort: ReviewReworkEffort,
     pub replan: RefactorMinimum,
+    pub subtasks: RefactorMinimum,
     pub refactor: RefactorMinimum,
 }
 
@@ -1253,7 +1255,11 @@ pub(crate) fn apply_onboarding_config(
     if let Some(settings) = thresholds {
         root["review"]["minimum_impact"] = serde_json::json!(settings.review);
         root["review"]["rework_effort"] = serde_json::json!(settings.effort);
-        for (step, minimum) in [("replan", settings.replan), ("refactor", settings.refactor)] {
+        for (step, minimum) in [
+            ("replan", settings.replan),
+            ("subtasks", settings.subtasks),
+            ("refactor", settings.refactor),
+        ] {
             required_config_object(&mut root, step)?
                 .insert("minimum_difficulty".into(), serde_json::json!(minimum));
         }

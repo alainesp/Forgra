@@ -155,6 +155,10 @@ pub(super) async fn recover(
 ) -> Result<String> {
     use ActionableBlockedTaskRecovery::*;
     ensure!(
+        original.automatic_split_recovery().is_none(),
+        "Use Resume in the owning TUI to recover the automatic Plan split"
+    );
+    ensure!(
         !original.in_plan_group(),
         "Use the Plan group recovery actions"
     );
@@ -420,6 +424,10 @@ pub(super) fn restore_manifest(
     m: &TaskMetadata,
     token: &CancellationToken,
 ) -> Result<()> {
+    ensure!(
+        m.automatic_split_recovery().is_none(),
+        "Use Resume in the owning TUI to recover the automatic Plan split"
+    );
     ensure!(
         m.status == TaskStatus::Blocked && m.kind == TaskKind::Workflow,
         "No supported blocked continuation."

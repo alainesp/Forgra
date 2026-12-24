@@ -51,6 +51,10 @@ pub(super) const PREFERENCES: &[PreferenceRow] = &[
         SettingsAction::MinimumReplanDifficulty,
     ),
     PreferenceRow::Control(
+        "Minimum auto-subtask difficulty",
+        SettingsAction::MinimumAutoSubtaskDifficulty,
+    ),
+    PreferenceRow::Control(
         "Minimum refactor difficulty",
         SettingsAction::MinimumRefactorDifficulty,
     ),

@@ -144,6 +144,7 @@ fn workflow_tests_step(graph: &WorkflowGraph) -> Option<&Step> {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum ActionableBlockedTaskRecovery {
+    AutomaticPlanSplit,
     Dependency,
     PreExecution,
     Checkpoint {
@@ -1584,6 +1585,7 @@ fn workflow_image_attachment_task_path(
 
 #[derive(Debug)]
 enum StepDisposition {
+    PlanGroupPublished,
     Continue,
     WaitingForUser,
     ReworkFrom(String),
@@ -3309,6 +3311,18 @@ impl TaskRunner {
                 metadata.status
             );
         }
+        if metadata.automatic_split_recovery().is_some() {
+            return self
+                .resume_controlled_with_options_locked_inner(
+                    base,
+                    task_id,
+                    control,
+                    run_options,
+                    _execution_lock,
+                    prerequisites,
+                )
+                .await;
+        }
         if metadata.status == TaskStatus::Backlog {
             store.set_task_status(&mut metadata, TaskStatus::Queued)?;
         }
@@ -3591,6 +3605,11 @@ impl TaskRunner {
         let _execution_lock = execution_store.acquire_execution_lock()?;
         let saved = execution_store.read_metadata()?;
         let saved_action = saved.action_id(step_id)?;
+        let replacing_split = saved.automatic_split_recovery().is_some();
+        anyhow::ensure!(
+            !replacing_split || saved_action == "plan",
+            "Resume automatic splitting in the owning TUI or explicitly retry Plan first"
+        );
         if saved.in_plan_group() {
             anyhow::ensure!(
                 control.tui_owned
@@ -3620,8 +3639,13 @@ impl TaskRunner {
         if crate::task_options::disabled_builtin_review(&saved, &saved_action) {
             bail!("Cannot retry Review because it was disabled for this task.");
         }
-        let (store, mut metadata, graph, repo) =
-            self.load_existing_workflow(base, task_id, &control)?;
+        let (store, mut metadata, graph, repo) = if replacing_split {
+            let graph = Self::validated_resume_graph(&execution_store, &saved)?;
+            let repo = prepare_target(&saved.target)?;
+            (execution_store, saved, graph, repo)
+        } else {
+            self.load_existing_workflow(base, task_id, &control)?
+        };
         // Recovering an interrupted send-back can advance the active round.
         let action = metadata.action_id(step_id)?;
         let step_id = action.as_str();
@@ -3680,6 +3704,7 @@ impl TaskRunner {
                     metadata.step_mut(step_id)?.reset_for_retry();
                     if metadata.workflow_id == "plan_implement_review" {
                         if step_id == "plan" {
+                            metadata.step_mut("plan")?.retry_state.automatic_split = None;
                             invalidate_plan_decisions(&mut metadata);
                             run_options = restore_task_options(&metadata);
                         }
@@ -3759,6 +3784,13 @@ impl TaskRunner {
     ) -> Result<(ArtifactStore, TaskMetadata, WorkflowGraph, GitRepo)> {
         let store = ArtifactStore::find_from(base, task_id)?;
         let mut metadata = store.read_metadata()?;
+        if metadata.automatic_split_recovery().is_some() {
+            anyhow::ensure!(
+                control.tui_owned,
+                "Resume automatic splitting in the owning TUI"
+            );
+            plan_subtasks::validate_recovery(&store, &metadata)?;
+        }
         if metadata.in_plan_group() {
             anyhow::ensure!(
                 control.tui_owned,
@@ -4055,6 +4087,9 @@ impl TaskRunner {
                             false,
                         )?
                     }
+                    Err(error) if metadata.automatic_split_recovery().is_some() => {
+                        difficulty::split_block(error)
+                    }
                     Err(error) => {
                         if is_patch_capture_budget_error(&error) {
                             StepDisposition::BlockedImmediate(format!("{error:#}"))
@@ -4089,6 +4124,7 @@ impl TaskRunner {
                 send_step_finished(&control, &metadata, step);
                 let restore_after_this_step = strict_read_only_step(step);
                 match disposition {
+                    StepDisposition::PlanGroupPublished => return Ok(metadata),
                     StepDisposition::Continue => {
                         restore_after_strict_read_only = restore_after_this_step;
                         if matches!(step.id.as_str(), "plan" | "replan")
@@ -4343,28 +4379,21 @@ impl TaskRunner {
             let harness = metadata.step("plan").and_then(|plan| plan.harness);
             // Exclude time spent stopped and reopen the same execution for classification.
             let plan = metadata.step_mut("plan")?;
-            if plan.started_at.is_none() {
-                let now = OffsetDateTime::now_utc();
-                plan.started_at = Some(now);
-                metadata
-                    .step_executions
-                    .iter_mut()
-                    .rev()
-                    .find(|e| e.step_id == "plan")
-                    .context("missing imported Plan")?
-                    .started_at = now;
-            } else if let (Some(start), Some(end)) = (plan.started_at, plan.completed_at) {
-                let resumed_start = OffsetDateTime::now_utc() - (end - start);
-                plan.started_at = Some(resumed_start);
-                let execution = metadata
-                    .step_executions
-                    .iter_mut()
-                    .rev()
-                    .find(|e| e.step_id == "plan")
-                    .context("missing Plan execution")?;
-                execution.started_at = resumed_start;
-                execution.completed_at = None;
-            }
+            let start = match (plan.started_at, plan.completed_at) {
+                (Some(start), Some(end)) => OffsetDateTime::now_utc() - (end - start),
+                (Some(start), None) => start,
+                (None, _) => OffsetDateTime::now_utc(),
+            };
+            plan.started_at = Some(start);
+            let execution = metadata
+                .step_executions
+                .iter_mut()
+                .rev()
+                .find(|e| e.step_id == "plan")
+                .context("missing Plan execution")?;
+            execution.started_at = start;
+            execution.completed_at = None;
+            execution.outcome = None;
             mark_step_resumed_running(store, metadata, step, run_worktree, harness)?;
             send_step_started(control, store, metadata, step, run_worktree);
             return self
@@ -9080,7 +9109,8 @@ pub(crate) fn prepare_blocked_resume_rework(
         && metadata
             .step("plan")
             .is_some_and(|s| s.status == StepStatus::Blocked)
-        && matches!(metadata.status, TaskStatus::Stopped | TaskStatus::Queued)
+        && (matches!(metadata.status, TaskStatus::Stopped | TaskStatus::Queued)
+            || metadata.automatic_split_recovery().is_some())
     {
         metadata.step_mut("plan")?.status = StepStatus::Running;
         return store.write_runtime_metadata_preserving_user_fields(metadata);
@@ -9864,6 +9894,9 @@ pub(crate) fn actionable_blocked_task_recovery(
 ) -> Option<ActionableBlockedTaskRecovery> {
     if metadata.status != TaskStatus::Blocked {
         return None;
+    }
+    if metadata.automatic_split_recovery().is_some() {
+        return Some(ActionableBlockedTaskRecovery::AutomaticPlanSplit);
     }
     if metadata
         .plan_group()
@@ -13013,6 +13046,9 @@ fn blocked_checkpoint_step(
     graph: &WorkflowGraph,
     step: &Step,
 ) -> Result<Option<WaitingCheckpointStep>> {
+    if metadata.automatic_split_recovery().is_some() {
+        return Ok(None);
+    }
     let Some(step_meta) = metadata.step(&step.id) else {
         return Ok(None);
     };

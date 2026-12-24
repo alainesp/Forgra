@@ -220,7 +220,11 @@ Each Plan execution stores classification progress and, on success, the assessme
 
 ### Ordered Plan subtasks
 
-Inspecting suggestions creates no tasks. Only the owning TUI can execute a validated split at an actionable original Plan approval. Approval freezes the assignment order and reserves child IDs on the original workflow, and the parent bypasses its own Replan while it waits for children to run sequentially in separate worktrees. Each child inherits the saved workflow inputs, graph, prompt snapshot and dependencies, and runs its own planning and verification. The parent retains tracker, automation, and delivery ownership.
+Inspecting suggestions creates no tasks. Only the owning TUI can execute a validated split. At a Manual original Plan approval, **Run N subtasks** remains available even when automatic splitting is disabled. For Auto Plan, Forgra uses the minimum auto-subtask difficulty frozen at preparation (High by default). The original Plan must already have a valid numeric assessment at or above that threshold and a complete ordered split of at least two outcomes. The setting never triggers Classification. CLI and unattended execution follow ordinary routing. An automation-origin task can split when the owning TUI executes it. Child Plans and Replan revisions cannot automatically split.
+
+Automatic splitting precedes every eligible parent Replan, including Manual Replan. If creation fails before publication, correct the reported problem and choose **Resume** in the owning TUI. Forgra checks the saved Markdown and assessment and retries the same attempt without another interview or Classification. Switch Plan to Manual before Resume to open the original approval instead. Explicitly retry Plan to replace the attempt, including when the saved evidence cannot be restored. After publication, the owning TUI resumes preparation of the existing group with its reserved IDs.
+
+Group creation freezes the assignment order and reserves child IDs on the original workflow, and the parent bypasses its own Replan while it waits for children to run sequentially in separate worktrees. Each child inherits the saved workflow inputs, graph, prompt snapshot and dependencies, and runs its own planning and verification. The parent retains tracker, automation, and delivery ownership.
 
 Only a completed child with a verified cumulative result unlocks its successor; each successor replays a generation-specific cumulative patch from its verified predecessor. Preparation can resume after interruption from the owning TUI. Before integration, use the owning TUI to confirm a retry of a published child. Direct retries are blocked. A confirmed retry preserves earlier verified results, reopens the selected child from its verified result, and restarts later children from Plan under a new generation. The integration handoff closes child execution and resumes the original Implement step with the assignments and cumulative edits, followed by the original Tests, enabled Review, and Git preparation for combined verification. Only the verified parent result can enter delivery; a verified empty group produces no Git request or delivery.
 
@@ -272,7 +276,7 @@ A dependency is satisfied when:
 
 Failed, stopped, blocked, target-mismatched, or missing dependencies block the dependent task. Failed, blocked, conflicted, or cancelled required delivery also blocks it. Dependency checks and outcomes are written to an append-only audit history.
 
-Generic subtask groups use a `__subtask_group` parent plus normal child tasks. Ordered groups add previous-sibling dependencies; parallel groups do not. The parent aggregates the final patch and delivery state, so direct delivery of an individual child is rejected. Executable Plan suggestions become ordered groups only through explicit approval in the owning TUI; merely inspecting suggestions creates no parent, children, or dependencies. Independent `/for-each` tasks are separate top-level tasks with their own worktrees and delivery, not group children. TUI audit fanout is deliberately not a subtask group: its visible audit tasks are independent and its structured summary depends on them directly.
+Generic subtask groups use a `__subtask_group` parent plus normal child tasks. Ordered groups add previous-sibling dependencies; parallel groups do not. The parent aggregates the final patch and delivery state, so direct delivery of an individual child is rejected. The owning TUI creates [ordered Plan subtasks](#ordered-plan-subtasks) through explicit Manual approval or qualifying Auto Plan completion. Merely inspecting suggestions creates no parent, children, or dependencies. Independent `/for-each` tasks are separate top-level tasks with their own worktrees and delivery, not group children. TUI audit fanout is deliberately not a subtask group: its visible audit tasks are independent and its structured summary depends on them directly.
 
 ## Artifacts and persistence
 
@@ -455,9 +459,9 @@ The editable prompt `workflow.plan_implement_review.replan` requires `{{plan}}`.
 
 Plan controls approval of the original `plan.md`. Replan controls approval of the revision `replan.md`. Both default to Manual. For each new decision, Forgra checks the task-wide Manual or Automatic setting first, then the live Dashboard setting for that step, its saved override and its frozen workflow default. Changing automation leaves existing questions open until you answer them.
 
-Manual Plan waits for approval before scheduling an eligible Replan. Automatic Plan schedules it immediately. Imported proposals follow the same rules without a new Plan request. Choosing sequential subtasks keeps the original for parent integration. Each child evaluates its own Plan independently.
+Manual Plan waits for approval before scheduling an eligible Replan. Automatic Plan schedules it immediately unless it publishes a group or blocks on group creation. Imported proposals follow the same rules without a new Plan request. Choosing sequential subtasks keeps the original for parent integration. Each child evaluates its own Plan independently.
 
-When an eligible Replan succeeds, Implement always receives the revision.
+The table applies when planning proceeds without a split. When an eligible Replan succeeds, Implement receives the revision.
 
 | Plan | Replan | Planning approvals, in order | Markdown supplied to Implement |
 | --- | --- | --- | --- |

@@ -329,6 +329,10 @@ pub(crate) async fn execute_tui_launch_manifest_with_lock_and_predecessors(
         "launch manifest changed before execution for {task_id}"
     );
     let metadata = store.read_metadata().context(LaunchStorageError)?;
+    anyhow::ensure!(
+        control.tui_owned || metadata.automatic_split_recovery().is_none(),
+        "Resume automatic splitting in the owning TUI"
+    );
     if metadata.status == TaskStatus::Blocked {
         return Ok(TaskOutcome::from_store(&store, &metadata));
     }
@@ -436,29 +440,33 @@ fn tui_launch_manifest_after_run(
     Ok(match outcome.status {
         TaskStatus::WaitingForDependencies => Some(manifest),
         TaskStatus::WaitingForUser => Some(manifest.recovered_running_manifest()),
-        TaskStatus::Blocked | TaskStatus::Stopped
-            if launch_was_dependency_blocked_before_execution(outcome)? =>
-        {
-            manifest.answer_order = None;
-            Some(manifest)
+        TaskStatus::Blocked | TaskStatus::Stopped => {
+            let base = task_base_from_task_dir(&outcome.task_dir, outcome.task_id)?;
+            let metadata = ArtifactStore::open(&base, outcome.task_id)?.read_metadata()?;
+            if metadata.automatic_split_recovery().is_some() {
+                Some(manifest.recovered_running_manifest())
+            } else if !metadata.depends_on.is_empty()
+                && metadata
+                    .steps
+                    .iter()
+                    .all(|step| matches!(step.status, StepStatus::Pending | StepStatus::Skipped))
+            {
+                manifest.answer_order = None;
+                Some(manifest)
+            } else {
+                None
+            }
         }
         _ => None,
     })
 }
 
-fn launch_was_dependency_blocked_before_execution(outcome: &TaskOutcome) -> Result<bool> {
-    let base = task_base_from_task_dir(&outcome.task_dir, outcome.task_id)?;
-    let metadata = ArtifactStore::open(&base, outcome.task_id)?.read_metadata()?;
-    Ok(!metadata.depends_on.is_empty()
-        && metadata
-            .steps
-            .iter()
-            .all(|step| matches!(step.status, StepStatus::Pending | StepStatus::Skipped)))
-}
-
 pub fn cleanup_failed_tui_launch(base: &Utf8Path, task_id: Uuid) -> Result<()> {
     let store = ArtifactStore::find_from(base, task_id)?;
     let mut metadata = store.read_metadata()?;
+    if metadata.automatic_split_recovery().is_some() {
+        return Ok(());
+    }
     if matches!(
         metadata.status,
         TaskStatus::Queued | TaskStatus::WaitingForDependencies
@@ -618,6 +626,57 @@ mod tests {
         });
 
         assert!(serde_json::from_value::<TuiLaunchManifest>(value).is_err());
+    }
+
+    #[tokio::test]
+    async fn automatic_split_retains_resume_and_rejects_unattended_launch() -> Result<()> {
+        let (_temp, root) = crate::test_support::temp_git_repo();
+        let mut metadata = crate::artifacts::TaskMetadata::new(
+            "plan_implement_review",
+            root.clone(),
+            None,
+            crate::artifacts::TaskKind::Workflow,
+            1,
+        );
+        metadata.status = TaskStatus::Blocked;
+        metadata.mark_test_split_failure();
+        let store = ArtifactStore::create(&root, &metadata)?;
+        let predecessor = Uuid::new_v4();
+        let mut manifest = TuiLaunchManifest::start_workflow(
+            metadata.workflow_id.clone(),
+            sample_workflow_input("Plan"),
+            1,
+            TaskOptions::default(),
+        )
+        .with_serial_predecessors([predecessor]);
+        manifest.answer_order = Some(9);
+        let outcome = TaskOutcome::from_store(&store, &metadata);
+        let retained = tui_launch_manifest_after_run(&outcome, manifest)?.unwrap();
+        assert!(matches!(
+            retained.operation,
+            TuiLaunchOperation::Resume { .. }
+        ));
+        assert_eq!(retained.serial_predecessors(), [predecessor]);
+        assert!(retained.answer_order.is_none());
+        write_tui_launch_manifest(store.root(), &retained)?;
+        let expected = serde_json::to_value(&retained)?;
+        let error = execute_tui_launch_manifest_with_lock(
+            root.clone(),
+            metadata.id,
+            retained,
+            TaskControl::default(),
+            HarnessAdapterMap::new(),
+            None,
+        )
+        .await
+        .unwrap_err();
+        assert!(error.to_string().contains("owning TUI"));
+        cleanup_failed_tui_launch(&root, metadata.id)?;
+        assert_eq!(
+            serde_json::to_value(read_tui_launch_manifest(store.root())?)?,
+            expected
+        );
+        Ok(())
     }
 
     #[test]

@@ -1662,6 +1662,46 @@ async fn dashboard_resume_stale_head_blocked_run_resets_step_after_admission() {
 }
 
 #[tokio::test]
+async fn automatic_split_dashboard_resume_queues_without_approval() {
+    let (_temp, root) = temp_git_root();
+    let mut run = waiting_question_task_with_id(
+        &root,
+        None,
+        "plan_implement_review",
+        "plan",
+        "Approve?",
+        UserQuestionPresentation::PlanApproval {
+            plan_step: "plan".into(),
+        },
+        OffsetDateTime::now_utc(),
+    );
+    run.metadata.mark_test_split_failure();
+    run.metadata.status = TaskStatus::Blocked;
+    let id = run.metadata.id;
+    write_json(task_metadata_path(&run.task_dir), &run.metadata).unwrap();
+    let (mut app, tx, _) = test_app_with_channels(root);
+    app.max_active_tasks = 0;
+    app.recent_tasks = vec![run];
+    app.selected_task_card = Some(TaskCardSelection::Recent(id));
+    project_fixture_tasks(&mut app);
+    {
+        let _guard = crate::tui::guarded_fs::forbid_io();
+        for _ in 0..2 {
+            render_to_text(&mut app, 140, 46);
+        }
+    }
+    app.resume_selected_dashboard_task(&tx);
+    assert!(app.pending_user_question_dialog().is_none());
+    assert!(
+        app.active_tasks
+            .values()
+            .any(|active| active.task_id == Some(id)),
+        "{:?}",
+        app.error_message
+    );
+}
+
+#[tokio::test]
 async fn dashboard_resume_lifecycle_refresh_scope_blocked_run_resets_step_after_admission() {
     let (_temp, root) = temp_root();
     let run = lifecycle_refresh_scope_blocked_task(&root);

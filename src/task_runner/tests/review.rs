@@ -1809,20 +1809,13 @@ async fn blocking_review_saves_and_releases_implementation_worktree() {
 
 #[test]
 fn review_minimum_queued_launch_uses_target_repository() {
+    use crate::harness_config::{RefactorMinimum, update_subtasks_minimum};
     let (_workspace, base) = temp_git_repo();
     let (_repo, target) = temp_git_repo();
     crate::harness_config::update_review_minimum(&base, ReviewMinimum::Low).unwrap();
     crate::harness_config::update_review_minimum(&target, ReviewMinimum::High).unwrap();
-    crate::harness_config::update_subtasks_minimum(
-        &base,
-        crate::harness_config::RefactorMinimum::Low,
-    )
-    .unwrap();
-    crate::harness_config::update_subtasks_minimum(
-        &target,
-        crate::harness_config::RefactorMinimum::Medium,
-    )
-    .unwrap();
+    update_subtasks_minimum(&base, RefactorMinimum::Low).unwrap();
+    update_subtasks_minimum(&target, RefactorMinimum::Medium).unwrap();
     let mode = crate::harness_config::ReviewReworkEffort::AlwaysHigher;
     crate::harness_config::update_review_effort(&target, mode).unwrap();
     use crate::harness_config::{AutoReviewReworks, update_auto_review_reworks};
@@ -1836,11 +1829,7 @@ fn review_minimum_queued_launch_uses_target_repository() {
     )
     .unwrap();
     update_auto_review_reworks(&target, AutoReviewReworks::ALL[0]).unwrap();
-    crate::harness_config::update_subtasks_minimum(
-        &target,
-        crate::harness_config::RefactorMinimum::Disabled,
-    )
-    .unwrap();
+    update_subtasks_minimum(&target, RefactorMinimum::Disabled).unwrap();
     assert_eq!(
         manifest
             .workflow_options()
@@ -1851,17 +1840,17 @@ fn review_minimum_queued_launch_uses_target_repository() {
     );
     assert_eq!(
         manifest.workflow_options().unwrap().subtasks_minimum,
-        crate::harness_config::RefactorMinimum::Medium
+        RefactorMinimum::Medium
     );
     let persisted = crate::launch_manifest::read_tui_launch_manifest(&task.task_dir).unwrap();
     assert_eq!(
         persisted.workflow_options().unwrap().subtasks_minimum,
-        crate::harness_config::RefactorMinimum::Medium
+        RefactorMinimum::Medium
     );
     let manifest = manifest.with_prepared_minimum(&base, task.task_id).unwrap();
     assert_eq!(
         manifest.workflow_options().unwrap().subtasks_minimum,
-        crate::harness_config::RefactorMinimum::Medium
+        RefactorMinimum::Medium
     );
     assert_eq!(
         manifest
@@ -1884,22 +1873,19 @@ fn review_minimum_queued_launch_uses_target_repository() {
     assert_eq!(review_minimum(&metadata), ReviewMinimum::High);
     assert_eq!(
         metadata.runtime_options.unwrap().subtasks_minimum,
-        crate::harness_config::RefactorMinimum::Medium
+        RefactorMinimum::Medium
     );
 }
 
 #[test]
 fn subtasks_minimum_prepared_value_freezes_against_preference_changes() {
+    use crate::harness_config::{RefactorMinimum, update_subtasks_minimum};
     let (_temp, target) = temp_git_repo();
-    crate::harness_config::update_subtasks_minimum(
-        &target,
-        crate::harness_config::RefactorMinimum::Medium,
-    )
-    .unwrap();
+    update_subtasks_minimum(&target, RefactorMinimum::Medium).unwrap();
     let fake = Arc::new(FakeHarnessAdapter::with_actions([]));
     let runner = fake_builtin_runner(fake);
     let mut conflicting = TaskOptions::default();
-    conflicting.subtasks_minimum = crate::harness_config::RefactorMinimum::Low;
+    conflicting.subtasks_minimum = RefactorMinimum::Low;
     let first = runner
         .prepare_start_with_options(
             "plan_implement_review",
@@ -1917,15 +1903,8 @@ fn subtasks_minimum_prepared_value_freezes_against_preference_changes() {
             .unwrap()
             .subtasks_minimum
     };
-    assert_eq!(
-        saved(first.task_id),
-        crate::harness_config::RefactorMinimum::Medium
-    );
-    crate::harness_config::update_subtasks_minimum(
-        &target,
-        crate::harness_config::RefactorMinimum::Disabled,
-    )
-    .unwrap();
+    assert_eq!(saved(first.task_id), RefactorMinimum::Medium);
+    update_subtasks_minimum(&target, RefactorMinimum::Disabled).unwrap();
     let second = runner
         .prepare_start_with_options(
             "plan_implement_review",
@@ -1934,14 +1913,8 @@ fn subtasks_minimum_prepared_value_freezes_against_preference_changes() {
             TaskOptions::default(),
         )
         .unwrap();
-    assert_eq!(
-        saved(second.task_id),
-        crate::harness_config::RefactorMinimum::Disabled
-    );
-    assert_eq!(
-        saved(first.task_id),
-        crate::harness_config::RefactorMinimum::Medium
-    );
+    assert_eq!(saved(second.task_id), RefactorMinimum::Disabled);
+    assert_eq!(saved(first.task_id), RefactorMinimum::Medium);
 }
 
 #[tokio::test]

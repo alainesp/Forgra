@@ -490,6 +490,9 @@ fn synchronous_project_refresh_invalidates_pending_async_snapshot() {
 
 #[test]
 fn startup_recovery_converts_start_manifest_to_resume_and_preserves_run_options() {
+    use crate::harness_config::{
+        RefactorMinimum, load_validated_forgra_config, update_subtasks_minimum,
+    };
     let (_temp, root) = temp_root();
     let task_id = uuid::Uuid::new_v4();
     write_running_step_task(&root, task_id, "orphan");
@@ -499,11 +502,7 @@ fn startup_recovery_converts_start_manifest_to_resume_and_preserves_run_options(
         input: None,
         image_attachments: Vec::new(),
     };
-    crate::harness_config::update_subtasks_minimum(
-        &root,
-        crate::harness_config::RefactorMinimum::Disabled,
-    )
-    .unwrap();
+    update_subtasks_minimum(&root, RefactorMinimum::Disabled).unwrap();
     let mut options = TaskOptions::with_runtime_overrides(
         [(
             "step".to_owned(),
@@ -528,7 +527,14 @@ fn startup_recovery_converts_start_manifest_to_resume_and_preserves_run_options(
     .with_step_automation_overrides([("step".to_owned(), StepAutomationMode::Manual)])
     .with_automation(TaskAutomationMode::Automatic)
     .with_serial(true);
-    options.subtasks_minimum = crate::harness_config::RefactorMinimum::Disabled;
+    options.subtasks_minimum = load_validated_forgra_config(&root)
+        .unwrap()
+        .subtasks
+        .minimum_difficulty;
+    let metadata_path = task_metadata_path(&task_root(&root, task_id));
+    let mut metadata: TaskMetadata = read_json(&metadata_path).unwrap();
+    options.apply_to_fresh_metadata(&mut metadata).unwrap();
+    write_json(&metadata_path, &metadata).unwrap();
     let manifest = super::super::scheduler::TuiLaunchManifest::start_workflow(
         "orphan".to_owned(),
         input,
@@ -539,11 +545,7 @@ fn startup_recovery_converts_start_manifest_to_resume_and_preserves_run_options(
     let task_dir = task_root(&root, task_id);
     super::super::scheduler::write_tui_launch_manifest(&task_dir, &manifest).unwrap();
     // A later preference change must not rewrite the prepared launch.
-    crate::harness_config::update_subtasks_minimum(
-        &root,
-        crate::harness_config::RefactorMinimum::Medium,
-    )
-    .unwrap();
+    update_subtasks_minimum(&root, RefactorMinimum::Medium).unwrap();
 
     let _app = test_app(root.clone());
 
@@ -554,6 +556,11 @@ fn startup_recovery_converts_start_manifest_to_resume_and_preserves_run_options(
     assert_eq!(
         recovered_manifest["options"]["subtasks_minimum"],
         "disabled"
+    );
+    let recovered: TaskMetadata = read_json(&metadata_path).unwrap();
+    assert_eq!(
+        recovered.runtime_options.unwrap().subtasks_minimum,
+        RefactorMinimum::Disabled
     );
     assert!(recovered_manifest.get("workflow_id").is_none());
     assert!(recovered_manifest.get("input").is_none());

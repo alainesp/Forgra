@@ -377,6 +377,13 @@ pub(crate) fn expected_plan_work(
     }
 }
 
+pub(super) fn has_read_only_violation(plan: &StepTaskMetadata) -> bool {
+    let violation = read_only_worktree_violation_file_name(plan.attempts);
+    plan.auxiliary_artifacts
+        .iter()
+        .any(|a| a.label == violation)
+}
+
 pub(super) fn recoverable(
     store: &ArtifactStore,
     metadata: &TaskMetadata,
@@ -386,6 +393,10 @@ pub(super) fn recoverable(
         return Ok(false);
     };
     let execution = metadata.latest_step_execution("plan");
+    if metadata.automatic_split_recovery().is_some() {
+        plan_subtasks::validate_recovery(store, metadata)?;
+        return Ok(true);
+    }
     let pending_import = plan.status == StepStatus::Pending
         && execution.is_some_and(|e| {
             e.interactive_import
@@ -401,12 +412,7 @@ pub(super) fn recoverable(
     {
         return Ok(false);
     }
-    let violation = read_only_worktree_violation_file_name(plan.attempts);
-    if plan
-        .auxiliary_artifacts
-        .iter()
-        .any(|a| a.label == violation)
-    {
+    if has_read_only_violation(plan) {
         return Ok(false);
     }
     if plan.status == StepStatus::Blocked
@@ -716,10 +722,17 @@ impl TaskRunner {
         automatic_review_reworks: &mut u32,
     ) -> Result<StepDisposition> {
         let plan = store.read_markdown_artifact("plan")?;
+        if let Some(saved) = metadata.automatic_split_recovery() {
+            anyhow::ensure!(
+                &plan_subtasks::evidence(metadata, &plan)? == saved,
+                "Saved Plan evidence changed during recovery"
+            );
+        }
         let execution = metadata
             .latest_step_execution("plan")
             .context("missing Plan execution")?;
         let attempt = execution.attempt;
+        let sequence = execution.sequence;
         let artifact = store
             .latest_execution("plan")?
             .output_path(StepArtifactFormat::Markdown)
@@ -969,26 +982,65 @@ impl TaskRunner {
                 .context("missing Plan execution")?
                 .forecast = forecast;
         }
-        store.write_runtime_metadata_preserving_user_fields(metadata)?;
-        let output = HarnessOutput::Markdown(plan);
-        metadata.update_step("plan", |step| step.mark_completed(artifact))?;
-        update_completed_step_task_title(metadata, step, &output);
-        // Manual completion is published together with the approval question.
         let decision = control.decision(&metadata.workflow_id, step, &options.run_options);
-        if decision.automation == StepAutomationMode::Automatic {
-            schedule_replan(metadata, false)?;
-            store.write_runtime_metadata_preserving_user_fields(metadata)?;
+        let split = plan_subtasks::automatic_eligible(control, metadata, step, decision.automation);
+        if split {
+            // Persist intent with the forecast so even a failed block write cannot
+            // let unattended recovery advance past this split.
+            let saved = plan_subtasks::evidence(metadata, &plan)?;
+            metadata.step_mut("plan")?.retry_state.automatic_split = Some(saved);
         }
-        handle_completed_step(
+        store.write_runtime_metadata_preserving_user_fields(metadata)?;
+        if split {
+            let creation = plan_subtasks::Creation::Automatic {
+                sequence,
+                attempt,
+                artifact,
+                markdown: plan,
+            };
+            return match plan_subtasks::create_group(store, metadata, creation) {
+                Ok(()) => Ok(StepDisposition::PlanGroupPublished),
+                Err(error) => Ok(split_block(error)),
+            };
+        }
+        let recovering = metadata.automatic_split_recovery().is_some();
+        if recovering && decision.automation == StepAutomationMode::Automatic {
+            return Ok(split_block(anyhow!("Saved Plan is no longer eligible")));
+        }
+        let output = HarnessOutput::Markdown(plan);
+        // Keep the marker in the caller until the approval is durable.
+        let mut staged = recovering.then(|| metadata.clone());
+        let target = staged.as_mut().unwrap_or(metadata);
+        target.update_step("plan", |step| {
+            step.retry_state.automatic_split = None;
+            step.mark_completed(artifact);
+        })?;
+        update_completed_step_task_title(target, step, &output);
+        if decision.automation == StepAutomationMode::Automatic {
+            schedule_replan(target, false)?;
+            store.write_runtime_metadata_preserving_user_fields(target)?;
+        }
+        let result = handle_completed_step(
             step,
             graph,
             store,
-            metadata,
+            target,
             &output,
             decision,
             automatic_review_reworks,
-        )
+        );
+        let disposition = result?;
+        if let Some(staged) = staged {
+            *metadata = staged;
+        }
+        Ok(disposition)
     }
+}
+
+pub(super) fn split_block(error: anyhow::Error) -> StepDisposition {
+    StepDisposition::BlockedImmediate(redact_secrets(&format!(
+        "Automatic Plan split failed: {error:#}. Correct the problem and Resume in the owning TUI, switch Plan to Manual before Resume, or explicitly retry Plan."
+    )))
 }
 
 #[cfg(test)]

@@ -251,10 +251,16 @@ fn step_display_name(id: &str) -> &str {
 }
 
 #[cfg(all(test, feature = "tui-harness-tests"))]
-pub(crate) use scheduler::assert_plan_subtask_launch;
+pub(crate) use scheduler::{
+    assert_plan_subtask_launch, assert_plan_subtask_launch_choice, prepare_tui_launch,
+    reopen_owning_tui, resume_task_with_owning_tui,
+};
 
 #[cfg(all(test, feature = "tui-harness-tests"))]
 mod tests;
+
+#[cfg(all(test, feature = "tui-harness-tests"))]
+pub(crate) use tests::save_low_automatic_split_thresholds;
 
 #[cfg(all(test, feature = "tui-harness-tests"))]
 pub(crate) mod guarded_fs;

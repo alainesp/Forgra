@@ -5935,7 +5935,8 @@ fn actionable_blocked_checkpoint_presentation(
             step_id,
             presentation,
         } => Some((step_id, presentation)),
-        ActionableBlockedTaskRecovery::Dependency
+        ActionableBlockedTaskRecovery::AutomaticPlanSplit
+        | ActionableBlockedTaskRecovery::Dependency
         | ActionableBlockedTaskRecovery::PreExecution
         | ActionableBlockedTaskRecovery::GitConflictRecovery { .. }
         | ActionableBlockedTaskRecovery::StaleHeadReplay { .. }

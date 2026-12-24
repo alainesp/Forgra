@@ -3938,6 +3938,8 @@ async fn difficulty_composer_refresh_and_task_snapshots() {
     crate::harness_config::update_subtasks_minimum(&root, XHigh).unwrap();
     launch(&mut app);
     assert_eq!(app.active_tasks.len(), 2);
+    // Later preference changes never rewrite already-prepared launches.
+    crate::harness_config::update_subtasks_minimum(&root, Disabled).unwrap();
     for (id, task) in &app.active_tasks {
         let options = read_active_task_metadata(task).runtime_options.unwrap();
         let expected = if *id == first {
@@ -3959,20 +3961,6 @@ async fn difficulty_composer_refresh_and_task_snapshots() {
         assert_eq!(
             manifest.workflow_options().unwrap().subtasks_minimum,
             expected.2
-        );
-    }
-    // Later preference changes never rewrite already-prepared launches.
-    crate::harness_config::update_subtasks_minimum(&root, Disabled).unwrap();
-    for (id, task) in &app.active_tasks {
-        let expected = if *id == first { Low } else { XHigh };
-        let options = read_active_task_metadata(task).runtime_options.unwrap();
-        assert_eq!(options.subtasks_minimum, expected);
-        let manifest =
-            super::super::scheduler::read_tui_launch_manifest(task.task_dir.as_ref().unwrap())
-                .unwrap();
-        assert_eq!(
-            manifest.workflow_options().unwrap().subtasks_minimum,
-            expected
         );
     }
     write_forgra_config(&root, "{");

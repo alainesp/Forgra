@@ -1,4 +1,4 @@
-//! Durable transitions for an approved sequential Plan split.
+//! Durable transitions for manual and automatic sequential Plan splits.
 //! The parent execution lock serializes group writes. Child workers publish
 //! completion evidence locally, so advancement never waits for a worker while
 //! holding either the parent metadata lock or the queue lock.
@@ -26,6 +26,78 @@ pub(crate) struct Approval {
     pub refactor: Option<bool>,
 }
 
+pub(super) fn evidence(
+    m: &TaskMetadata,
+    markdown: &str,
+) -> Result<crate::artifacts::AutomaticSplitRecovery> {
+    let execution = m
+        .latest_step_execution("plan")
+        .context("Missing Plan execution")?;
+    let Some(PlanClassification::Scored(score)) = &execution.difficulty else {
+        bail!("Missing saved Plan score")
+    };
+    Ok(crate::artifacts::AutomaticSplitRecovery {
+        sequence: execution.sequence,
+        attempt: execution.attempt,
+        markdown_digest: sha256_hex(markdown.as_bytes()),
+        assessment_digest: sha256_hex(&serde_json::to_vec(score)?),
+    })
+}
+
+fn ensure_safe_plan(plan: &StepTaskMetadata) -> Result<()> {
+    ensure!(
+        !difficulty::has_read_only_violation(plan),
+        "Cannot reuse a Plan with a read-only worktree violation. Explicitly retry Plan."
+    );
+    Ok(())
+}
+
+pub(super) fn validate_recovery(store: &ArtifactStore, m: &TaskMetadata) -> Result<()> {
+    let Some(saved) = m.automatic_split_recovery() else {
+        return Ok(());
+    };
+    let plan = m.step("plan").context("Missing Plan")?;
+    ensure_safe_plan(plan)?;
+    let execution = m
+        .latest_step_execution("plan")
+        .context("Missing Plan execution")?;
+    let canonical = format!("{}/plan.md", execution.execution_dir);
+    ensure!(
+        m.workflow_id == "plan_implement_review"
+            && m.kind == TaskKind::Workflow
+            && m.parent_subtask.is_none()
+            && m.subtasks.is_none()
+            && m.effective_artifact_id("plan") == "plan"
+            && m.graph
+                .as_ref()
+                .and_then(|g| g.step("plan"))
+                .is_some_and(|step| difficulty::plan_step(m, step))
+            && plan.attempts == saved.attempt
+            && plan.pending_question.is_none()
+            && matches!(
+                plan.status,
+                StepStatus::Running | StepStatus::Blocked | StepStatus::Failed
+            )
+            && plan.artifact.as_ref().is_none_or(|path| path == &canonical)
+            && store
+                .latest_execution("plan")?
+                .output_path(StepArtifactFormat::Markdown)
+                == store.root().join(&canonical)
+            && &evidence(m, &store.read_markdown_artifact("plan")?)? == saved,
+        "Automatic split evidence changed. Restore the saved Plan or explicitly retry Plan."
+    );
+    Ok(())
+}
+
+fn ordered_outcomes(assessment: &Assessment) -> Option<&[Outcome]> {
+    let breakdown = assessment.breakdown.as_ref()?;
+    let Breakdown::Split { subtasks } = breakdown else {
+        return None;
+    };
+    // Breakdown validation requires at least two outcomes in prerequisite order.
+    breakdown.valid().then_some(subtasks)
+}
+
 fn source(m: &TaskMetadata, sequence: u32, attempt: u32) -> Result<(&Assessment, &[Outcome])> {
     ensure!(
         m.workflow_id == "plan_implement_review"
@@ -39,6 +111,7 @@ fn source(m: &TaskMetadata, sequence: u32, attempt: u32) -> Result<(&Assessment,
     );
     let e = m.latest_step_execution("plan").context("Missing Plan")?;
     let step = m.step("plan").context("Missing Plan step")?;
+    ensure_safe_plan(step)?;
     ensure!(
         e.sequence == sequence
             && e.attempt == attempt
@@ -51,57 +124,208 @@ fn source(m: &TaskMetadata, sequence: u32, attempt: u32) -> Result<(&Assessment,
     let PlanClassification::Scored(a) = c else {
         bail!("Unscored Plan")
     };
-    let Some(Breakdown::Split { subtasks }) = a.breakdown.as_ref().filter(|b| b.valid()) else {
-        bail!("Invalid breakdown")
-    };
-    ensure!(subtasks.len() >= 2, "Need two outcomes");
-    Ok((a, subtasks))
+    Ok((a, ordered_outcomes(a).context("Invalid breakdown")?))
 }
 
-pub(crate) fn approve(base: &Utf8Path, request: Approval) -> Result<()> {
-    let id = request.id;
-    let _lock = ArtifactStore::find_from(base, id)?.acquire_execution_lock()?;
-    let (store, mut m, graph, approval, status) = load_waiting_approval_step(base, id, "plan")?;
-    store.ensure_not_borrowed()?;
-    ensure!(
-        matches!(approval, WaitingCheckpointStep::Plan { .. })
-            && m.subtasks.is_none()
-            && m.worktree_recovery_error.is_none()
-            && m.step("plan").is_some_and(|s| if request.restored {
-                status == ApprovalStepState::Blocked
-                    && s.pending_question.is_none()
-                    && s.error.as_deref() == Some("plan approval dismissed")
-            } else {
-                status == ApprovalStepState::WaitingForUser
-                    && s.pending_question.as_ref() == Some(&request.question)
-            })
-            && m.git_commit.is_none()
-            && !store.final_patch_path().exists()
-            && !m.step_executions.iter().any(|e| matches!(
-                e.step_id.as_str(),
+/// In-memory evidence that implementation or delivery already began.
+/// Filesystem-backed pieces (final patch, delivery queue) stay in
+/// `create_group`, whose caller propagates failures for recovery.
+fn has_prior_progress(m: &TaskMetadata) -> bool {
+    m.worktree_recovery_error.is_some()
+        || m.git_commit.is_some()
+        || m.pull_request.is_some()
+        || !m.previous_deliveries.is_empty()
+        || m.step_executions.iter().any(|e| {
+            matches!(
+                crate::artifacts::configuration_id(&e.step_id),
                 "implement" | "tests" | "git" | "review" | "refactor"
-            ))
-            && !crate::queue::task_has_any_prior_delivery_item(base, id)?,
-        "Plan approval changed"
-    );
-    TaskRunner::validated_resume_graph(&store, &m)?;
-    let (a, tasks) = source(&m, request.sequence, request.attempt)?;
-    let execution = m.latest_step_execution("plan").context("Missing Plan")?;
+            )
+        })
+}
+
+/// Decide whether the current original Plan may split automatically.
+///
+/// The decision uses only the current execution context and frozen task
+/// metadata: the owning TUI must be running the task with Plan resolved to
+/// Automatic, regardless of launch origin, so automation-origin tasks
+/// resumed by the owning TUI qualify while CLI and unattended automation do
+/// not. The latest Plan execution must be the current running attempt (a
+/// pending interactive import awaiting resume also qualifies), its Scored
+/// assessment must pass `routing_tier` validation, be allowed by the frozen
+/// subtask threshold, and carry a complete valid ordered split of at least
+/// two outcomes. Malformed suggestions are rejected as a whole. Existing
+/// groups, child tasks, Replan revisions and prior implementation progress
+/// preserve normal routing. No model requests, disk operations, metadata
+/// writes or child allocation happen here.
+pub(super) fn automatic_eligible(
+    control: &TaskControl,
+    metadata: &TaskMetadata,
+    step: &Step,
+    mode: StepAutomationMode,
+) -> bool {
+    if !control.tui_owned || mode != StepAutomationMode::Automatic {
+        return false;
+    }
+    let Some(frozen) = metadata.runtime_options.as_ref() else {
+        return false;
+    };
+    if metadata.workflow_id != "plan_implement_review"
+        || metadata.kind != TaskKind::Workflow
+        || metadata.parent_subtask.is_some()
+        || metadata.graph.is_none()
+        || metadata.prompt_snapshot.is_none()
+        || metadata.effective_artifact_id("plan") != "plan"
+        || !super::difficulty::plan_step(metadata, step)
+    {
+        return false;
+    }
+    let Some(step_meta) = metadata.step("plan") else {
+        return false;
+    };
+    let Some(execution) = metadata.latest_step_execution("plan") else {
+        return false;
+    };
+    if execution.attempt != step_meta.attempts
+        || execution.completed_at.is_some()
+        || step_meta.pending_question.is_some()
+        || step_meta.error.as_deref() == Some("plan approval dismissed")
+    {
+        return false;
+    }
+    let running = step_meta.status == StepStatus::Running;
+    let pending_import = step_meta.status == StepStatus::Pending && execution.interactive_import;
+    if !running && !pending_import {
+        return false;
+    }
+    match step_meta.artifact.as_deref() {
+        Some(existing) if existing != format!("{}/plan.md", execution.execution_dir) => {
+            return false;
+        }
+        _ => {}
+    }
+    if metadata.subtasks.is_some() || has_prior_progress(metadata) {
+        return false;
+    }
+    let Some(classification) = execution.difficulty.as_ref() else {
+        return false;
+    };
+    let Some(tier) = metadata.routing_tier(classification) else {
+        return false;
+    };
+    let PlanClassification::Scored(assessment) = classification else {
+        return false;
+    };
+    frozen.subtasks_minimum.allows(tier) && ordered_outcomes(assessment).is_some()
+}
+
+/// Manual approval comes from the owning TUI. Automatic creation is valid
+/// in `finish_plan` after saving the assessment and before completing Plan,
+/// publishing a checkpoint or scheduling Replan.
+pub(super) enum Creation<'a> {
+    Manual(&'a Approval),
+    Automatic {
+        sequence: u32,
+        attempt: u32,
+        artifact: String,
+        markdown: String,
+    },
+}
+
+/// Publish the parent transition that turns an eligible original Plan into a
+/// durable sequential subtask group.
+///
+/// The caller holds the parent execution lock throughout validation and
+/// publication; this operation never reacquires it. All mutations are staged
+/// on a copy of the caller's metadata and published once, so failures leave
+/// both the persisted metadata and the caller's copy unchanged. On success
+/// the caller's metadata is replaced with the published, merged copy.
+pub(super) fn create_group(
+    store: &ArtifactStore,
+    m: &mut TaskMetadata,
+    creation: Creation<'_>,
+) -> Result<()> {
+    let base = store.storage_base()?;
+    let id = m.id;
+    ensure!(store.task_id() == id, "Metadata does not belong to store");
+    store.ensure_not_borrowed()?;
+    let mut staged = m.clone();
+    let step = m.step("plan").context("Missing Plan")?;
+    let execution = m
+        .latest_step_execution("plan")
+        .context("Missing Plan execution")?;
+    let canonical = format!("{}/plan.md", execution.execution_dir);
+    let (sequence, attempt, question, answer_order) = match &creation {
+        Creation::Manual(request) => {
+            let actionable = if request.restored {
+                m.status == TaskStatus::Blocked
+                    && step.status == StepStatus::Blocked
+                    && step.pending_question.is_none()
+                    && step.error.as_deref() == Some("plan approval dismissed")
+            } else {
+                m.status == TaskStatus::WaitingForUser
+                    && step.status == StepStatus::WaitingForUser
+                    && step.pending_question.as_ref() == Some(&request.question)
+            };
+            ensure!(request.id == id && actionable, "Plan approval changed");
+            (
+                request.sequence,
+                request.attempt,
+                Some(request.question.clone()),
+                Some(request.answer_order),
+            )
+        }
+        Creation::Automatic {
+            sequence,
+            attempt,
+            artifact,
+            ..
+        } => {
+            ensure!(
+                m.status == TaskStatus::Running
+                    && step.status == StepStatus::Running
+                    && execution.completed_at.is_none()
+                    && step.pending_question.is_none()
+                    && step.error.as_deref() != Some("plan approval dismissed"),
+                "Plan is not running without an approval checkpoint"
+            );
+            ensure!(*artifact == canonical, "Plan artifact changed");
+            match step.artifact.as_deref() {
+                Some(existing) => ensure!(existing == canonical, "Plan artifact changed"),
+                None => staged.step_mut("plan")?.artifact = Some(canonical.clone()),
+            }
+            (*sequence, *attempt, None, None)
+        }
+    };
     ensure!(
-        ArtifactStore::latest_plan_question(store.root(), &execution.execution_dir).as_ref()
-            == Some(&request.question),
-        "Approval history changed"
+        staged.subtasks.is_none()
+            && !has_prior_progress(&staged)
+            && !store.final_patch_path().try_exists()?
+            && !crate::queue::task_has_any_prior_delivery_item(&base, id)?,
+        "Plan split is no longer eligible"
     );
-    let q: QueuedUserQuestion = read_json(store.root().join(&request.question))?;
-    ensure!(
-        matches!(q.presentation,UserQuestionPresentation::PlanApproval{plan_step} if plan_step=="plan"),
-        "Not a Plan approval"
-    );
-    ensure!(a == &request.assessment, "Assessment changed");
-    ensure!(
-        planning_markdown(&store, &m, "plan")? == request.markdown,
-        "Plan changed. Reopen the approval."
-    );
+    let graph = TaskRunner::validated_resume_graph(store, &staged)?;
+    let (assessment, tasks) = source(&staged, sequence, attempt)?;
+    if let Creation::Manual(request) = &creation {
+        ensure!(
+            ArtifactStore::latest_plan_question(store.root(), &execution.execution_dir).as_ref()
+                == Some(&request.question),
+            "Approval history changed"
+        );
+        let q: QueuedUserQuestion = read_json(store.root().join(&request.question))?;
+        ensure!(
+            q.task_id == id
+                && q.step_id == "plan"
+                && matches!(q.presentation,UserQuestionPresentation::PlanApproval{plan_step} if plan_step=="plan"),
+            "Not a Plan approval"
+        );
+        ensure!(assessment == &request.assessment, "Assessment changed");
+    }
+    let markdown = planning_markdown(store, &staged, "plan")?;
+    let supplied = match &creation {
+        Creation::Manual(request) => request.markdown.as_str(),
+        Creation::Automatic { markdown, .. } => markdown.as_str(),
+    };
+    ensure!(markdown == supplied, "Plan changed before group creation");
     let children = tasks
         .iter()
         .enumerate()
@@ -118,17 +342,17 @@ pub(crate) fn approve(base: &Utf8Path, request: Approval) -> Result<()> {
     };
     let group = PlanGroup {
         review_override: None,
-        sequence: request.sequence,
-        attempt: request.attempt,
-        question: request.question,
-        markdown_digest: sha256_hex(request.markdown.as_bytes()),
-        assessment_digest: sha256_hex(&serde_json::to_vec(a)?),
+        sequence,
+        attempt,
+        question,
+        markdown_digest: sha256_hex(markdown.as_bytes()),
+        assessment_digest: sha256_hex(&serde_json::to_vec(assessment)?),
         outcomes: tasks.iter().map(|t| t.id.clone()).collect(),
         generation: 1,
         prepared: 0,
         phase: GroupPhase::Preparing,
         pause: None,
-        answer_order: Some(request.answer_order),
+        answer_order,
         serial_predecessors: launch
             .map(|l| l.serial_predecessors().to_vec())
             .unwrap_or_default(),
@@ -136,7 +360,7 @@ pub(crate) fn approve(base: &Utf8Path, request: Approval) -> Result<()> {
         superseded: vec![],
         retry_input: None,
         integration: None,
-        instructions: m
+        instructions: staged
             .prompt_snapshot
             .as_ref()
             .and_then(|s| {
@@ -146,42 +370,62 @@ pub(crate) fn approve(base: &Utf8Path, request: Approval) -> Result<()> {
             .map(|t| t.template.clone())
             .unwrap_or_else(|| crate::prompt_catalog::PLAN_INTEGRATION.into()),
     };
-    for attachment in &m
+    for attachment in &staged
         .input
         .as_ref()
         .context("Missing requirements")?
         .image_attachments
     {
-        workflow_image_attachment_task_path(&store, &attachment.path)?;
+        workflow_image_attachment_task_path(store, &attachment.path)?;
     }
-    let step = m.step_mut("plan")?;
-    step.mark_completed(step.artifact.clone().context("Missing Plan")?);
-    let submission = plan_models::Submission {
-        sequence: request.sequence,
-        markdown: &request.markdown,
-        revision: None,
-        changes: &request.changes,
-        refactor: request.refactor,
+    staged.step_mut("plan")?.retry_state.automatic_split = None;
+    staged.update_step("plan", |step| step.mark_completed(canonical))?;
+    let submission = match &creation {
+        Creation::Manual(request) => Some(plan_models::Submission {
+            sequence: request.sequence,
+            markdown: &request.markdown,
+            revision: None,
+            changes: &request.changes,
+            refactor: request.refactor,
+        }),
+        Creation::Automatic { .. } => None,
     };
-    plan_models::finalize(base, &mut m, Some(submission))?;
+    plan_models::finalize(&base, &mut staged, submission)?;
     update_completed_step_task_title(
-        &mut m,
+        &mut staged,
         graph.step("plan").context("Missing Plan")?,
-        &HarnessOutput::Markdown(request.markdown),
+        &HarnessOutput::Markdown(markdown),
     );
-    validate_task_dependencies(base, &m.target, id, &m.depends_on)?;
-    m.subtasks = Some(TaskSubtasks {
+    validate_task_dependencies(&base, &staged.target, id, &staged.depends_on)?;
+    staged.subtasks = Some(TaskSubtasks {
         parallel: false,
         children,
         workflow: Some(group),
     });
-    m.set_status(TaskStatus::WaitingForDependencies);
-    m.step_mut("plan")?.pending_question = None;
-    validate(&store, &m)?;
-    store.publish_runtime_metadata(&mut m, |m| {
-        m.step_mut("plan")?.pending_question = None;
+    staged.set_status(TaskStatus::WaitingForDependencies);
+    validate(store, &staged)?;
+    store.publish_runtime_metadata(&mut staged, |m| {
+        let merged = m.step_mut("plan")?;
+        ensure!(
+            merged.pending_question == step.pending_question,
+            "Plan question changed"
+        );
+        merged.pending_question = None;
         Ok(())
-    })
+    })?;
+    *m = staged;
+    Ok(())
+}
+
+pub(crate) fn approve(base: &Utf8Path, request: Approval) -> Result<()> {
+    let id = request.id;
+    let _lock = ArtifactStore::find_from(base, id)?.acquire_execution_lock()?;
+    let (store, mut m, _, approval, _) = load_waiting_approval_step(base, id, "plan")?;
+    ensure!(
+        matches!(approval, WaitingCheckpointStep::Plan { .. }),
+        "Not a Plan approval"
+    );
+    create_group(&store, &mut m, Creation::Manual(&request))
 }
 
 fn state(m: &mut TaskMetadata) -> Result<&mut PlanGroup> {
@@ -990,8 +1234,21 @@ pub(crate) fn recover_completion(store: &ArtifactStore, m: &mut TaskMetadata) ->
     let graph = m.runtime_graph().context("Missing workflow")?;
     if let Some(path) = single_retained_worktree(m) {
         let repo = prepare_target(&m.target)?;
-        retained_worktree_owner(m, &repo, &path)?;
-        release_completed_run_worktree(store, m, &repo, &path)?;
+        match retained_worktree_owner(m, &repo, &path) {
+            Ok(_) => release_completed_run_worktree(store, m, &repo, &path)?,
+            Err(_) if repo.released_or_reassigned(&path, m.id)? => {
+                // The interrupted finish already released the pooled slot
+                // before its metadata write landed. The durable completion
+                // evidence stands on its own; drop the stale retained
+                // pointer instead of stranding the task in Running.
+                for step in &mut m.steps {
+                    if step.worktree.as_deref() == Some(path.as_path()) {
+                        step.worktree = None;
+                    }
+                }
+            }
+            Err(error) => return Err(error),
+        }
     }
     publish_completion(&graph, store, m)?;
     Ok(true)

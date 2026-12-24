@@ -146,6 +146,9 @@ impl TuiApp {
             SettingsPopover::MinimumDifficulty { action, selected } => {
                 let title = match *action {
                     SettingsAction::MinimumReplanDifficulty => "Minimum replan difficulty",
+                    SettingsAction::MinimumAutoSubtaskDifficulty => {
+                        "Minimum auto-subtask difficulty"
+                    }
                     SettingsAction::MinimumRefactorDifficulty => "Minimum refactor difficulty",
                     _ => "Minimum difficulty",
                 };

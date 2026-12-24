@@ -1431,25 +1431,13 @@ mod tests {
             subtasks_minimum: RefactorMinimum::XHigh,
             ..Default::default()
         };
-        let value = serde_json::to_value(&options).unwrap();
+        let mut value = serde_json::to_value(&options).unwrap();
         assert_eq!(value["subtasks_minimum"], "xhigh");
         assert_eq!(
             serde_json::from_value::<TaskOptions>(value.clone()).unwrap(),
             options
         );
-        // Older records without the field deserialize to High and survive
-        // metadata round-trips and saved-option restoration.
-        let mut legacy = serde_json::to_value(planning_metadata(options.clone())).unwrap();
-        legacy["runtime_options"]
-            .as_object_mut()
-            .unwrap()
-            .remove("subtasks_minimum");
-        let legacy_metadata: TaskMetadata = serde_json::from_value(legacy).unwrap();
-        assert_eq!(
-            legacy_metadata.runtime_options.unwrap().subtasks_minimum,
-            RefactorMinimum::High
-        );
-        let mut legacy_options = serde_json::to_value(&options).unwrap();
+        let mut legacy_options = value.clone();
         legacy_options
             .as_object_mut()
             .unwrap()
@@ -1466,28 +1454,36 @@ mod tests {
             serde_json::json!(3),
             serde_json::Value::Null,
         ] {
-            let mut bogus = serde_json::to_value(&options).unwrap();
-            bogus["subtasks_minimum"] = invalid;
-            assert!(serde_json::from_value::<TaskOptions>(bogus).is_err());
+            value["subtasks_minimum"] = invalid;
+            assert!(serde_json::from_value::<TaskOptions>(value.clone()).is_err());
         }
-        // Frozen metadata is authoritative for review-settings restoration.
-        let saved = planning_metadata(TaskOptions {
-            subtasks_minimum: RefactorMinimum::Medium,
-            ..Default::default()
-        });
+
+        let saved = round_tripped(&planning_metadata(options.clone()));
         let mut caller = TaskOptions::default();
-        caller.restore_review_settings(&round_tripped(&saved));
-        assert_eq!(caller.subtasks_minimum, RefactorMinimum::Medium);
+        caller.restore_review_settings(&saved);
+        assert_eq!(caller.subtasks_minimum, RefactorMinimum::XHigh);
         assert_eq!(
-            restore_task_options(&round_tripped(&saved)).subtasks_minimum,
-            RefactorMinimum::Medium
+            restore_task_options(&saved).subtasks_minimum,
+            RefactorMinimum::XHigh
         );
         assert_eq!(
-            normalized_saved_options(&round_tripped(&saved))
-                .unwrap()
-                .subtasks_minimum,
-            RefactorMinimum::Medium
+            normalized_saved_options(&saved).unwrap().subtasks_minimum,
+            RefactorMinimum::XHigh
         );
+
+        let mut legacy = serde_json::to_value(saved).unwrap();
+        legacy["runtime_options"]
+            .as_object_mut()
+            .unwrap()
+            .remove("subtasks_minimum");
+        let legacy: TaskMetadata = serde_json::from_value(legacy).unwrap();
+        assert_eq!(
+            legacy.runtime_options.as_ref().unwrap().subtasks_minimum,
+            RefactorMinimum::High
+        );
+        caller.restore_review_settings(&legacy);
+        assert_eq!(caller.subtasks_minimum, RefactorMinimum::High);
+
         // Fresh-metadata projection persists the prepared value.
         let mut metadata = TaskMetadata::new(
             "workflow",

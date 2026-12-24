@@ -346,9 +346,20 @@ pub(crate) struct ConflictReview {
     pub repair_execution: Option<u32>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AutomaticSplitRecovery {
+    pub sequence: u32,
+    pub attempt: u32,
+    pub markdown_digest: String,
+    pub assessment_digest: String,
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct StepRetryState {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub automatic_split: Option<AutomaticSplitRecovery>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub group_baseline: Option<GroupBaseline>,
     /// Only a committed send-back can select a numbered planning revision.
@@ -878,7 +889,8 @@ pub struct GroupResult {
 pub struct PlanGroup {
     pub sequence: u32,
     pub attempt: u32,
-    pub question: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub question: Option<String>,
     pub markdown_digest: String,
     pub review_override: Option<(u32, crate::workflows::types::ReviewMinimum)>,
     pub assessment_digest: String,
@@ -916,6 +928,10 @@ impl TaskMetadata {
 
     pub fn plan_member(&self) -> Option<&PlanMember> {
         self.parent_subtask.as_ref()?.workflow.as_ref()
+    }
+
+    pub fn automatic_split_recovery(&self) -> Option<&AutomaticSplitRecovery> {
+        self.step("plan")?.retry_state.automatic_split.as_ref()
     }
 
     pub fn in_plan_group(&self) -> bool {

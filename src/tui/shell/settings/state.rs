@@ -17,6 +17,7 @@ pub(in crate::tui) enum SettingsAction {
     MaxActiveTasks,
     DashboardTaskAge,
     MinimumReplanDifficulty,
+    MinimumAutoSubtaskDifficulty,
     MinimumRefactorDifficulty,
     MinimumReviewImpact,
     ReviewEffort,

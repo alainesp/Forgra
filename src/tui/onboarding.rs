@@ -59,6 +59,7 @@ pub(super) enum OnboardingSetupFocus {
     Preset,
     MaxActive,
     Replan,
+    Subtasks,
     Refactor,
     Review,
     Effort,
@@ -263,6 +264,7 @@ pub(super) struct OnboardingWizard {
     pub(super) max_active: Option<usize>,
     pub(super) effort: ReviewReworkEffort,
     pub(super) replan: crate::harness_config::RefactorMinimum,
+    pub(super) subtasks: crate::harness_config::RefactorMinimum,
     pub(super) refactor: crate::harness_config::RefactorMinimum,
     pub(super) minimum: ReviewMinimum,
     cpu_limit: usize,
@@ -316,6 +318,7 @@ impl OnboardingWizard {
             tests_only: false,
             max_active: None,
             replan: Default::default(),
+            subtasks: Default::default(),
             refactor: Default::default(),
             minimum: ReviewMinimum::default(),
             effort: ReviewReworkEffort::Adaptive,
@@ -470,9 +473,9 @@ impl OnboardingWizard {
             OnboardingStep::Automation => &[Automation],
             OnboardingStep::Models => &[Preset],
             OnboardingStep::Tasks if self.review_effort_controls_enabled() => {
-                &[MaxActive, Review, Effort, Replan, Refactor]
+                &[MaxActive, Review, Effort, Replan, Subtasks, Refactor]
             }
-            OnboardingStep::Tasks => &[MaxActive, Review, Replan, Refactor],
+            OnboardingStep::Tasks => &[MaxActive, Review, Replan, Subtasks, Refactor],
             OnboardingStep::Tests => &[],
         }
     }
@@ -560,6 +563,7 @@ impl OnboardingWizard {
                 }
             }
             OnboardingSetupFocus::Replan => self.replan = self.replan.cycle(delta),
+            OnboardingSetupFocus::Subtasks => self.subtasks = self.subtasks.cycle(delta),
             OnboardingSetupFocus::Refactor => self.refactor = self.refactor.cycle(delta),
             OnboardingSetupFocus::Review => {
                 let values = ReviewMinimum::ALL;
@@ -1085,6 +1089,7 @@ impl TuiApp {
                 self.forgra_config.review.minimum_impact,
             );
         wizard.replan = self.forgra_config.replan.minimum_difficulty;
+        wizard.subtasks = self.forgra_config.subtasks.minimum_difficulty;
         wizard.refactor = self.forgra_config.refactor.minimum_difficulty;
         wizard.model_preset = self.onboarding_preset;
         self.onboarding = Some(wizard);
@@ -1217,6 +1222,7 @@ impl TuiApp {
                         }
                         OnboardingSetupFocus::MaxActive => onboarding.max_active = None,
                         OnboardingSetupFocus::Replan => onboarding.replan = Default::default(),
+                        OnboardingSetupFocus::Subtasks => onboarding.subtasks = Default::default(),
                         OnboardingSetupFocus::Refactor => onboarding.refactor = Default::default(),
                         OnboardingSetupFocus::Review => {
                             onboarding.minimum = ReviewMinimum::default()
@@ -1682,6 +1688,7 @@ impl TuiApp {
         .then_some(commands);
         let minimum = onboarding.minimum;
         let replan = onboarding.replan;
+        let subtasks = onboarding.subtasks;
         let refactor = onboarding.refactor;
         let effort = onboarding.effort;
         let model_preset = onboarding.model_preset;
@@ -1717,6 +1724,7 @@ impl TuiApp {
                         review: minimum,
                         effort,
                         replan,
+                        subtasks,
                         refactor,
                     }),
                 )

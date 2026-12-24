@@ -160,6 +160,7 @@ fn settings_action_order_matches_keyboard_navigation_contract() {
         SettingsAction::MaxActiveTasks,
         SettingsAction::DashboardTaskAge,
         SettingsAction::MinimumReplanDifficulty,
+        SettingsAction::MinimumAutoSubtaskDifficulty,
         SettingsAction::MinimumRefactorDifficulty,
         SettingsAction::MinimumReviewImpact,
         SettingsAction::ReviewEffort,
@@ -356,7 +357,12 @@ fn settings_review_impact_tracks_split_pane_and_resize() {
             let low = popover_hit(&app, |kind| {
                 matches!(kind, PopoverHitKind::ReviewImpactOption(0))
             });
-            assert_eq!(low.area.x, column + 1);
+            // The popup anchors at the bracket but clamps to the terminal
+            // edge when the wider preference column would overflow it.
+            assert_eq!(
+                low.area.x,
+                (column + 1).min(width.saturating_sub(low.area.width + 1))
+            );
             assert_eq!(
                 low.area.y,
                 if below {
@@ -551,6 +557,33 @@ fn workflow_difficulty_settings_hints_values_widths_and_review_independence() {
         ),
         (RefactorMinimum::Disabled, "Disabled", "Skips {step}."),
     ];
+    let subtask_cases = [
+        (
+            RefactorMinimum::Low,
+            "Low",
+            "Automatically runs subtasks on all scored Auto Plans.",
+        ),
+        (
+            RefactorMinimum::Medium,
+            "Medium",
+            "Automatically runs subtasks on Medium, High and xHigh Auto Plans.",
+        ),
+        (
+            RefactorMinimum::High,
+            "High",
+            "Automatically runs subtasks on High and xHigh Auto Plans.",
+        ),
+        (
+            RefactorMinimum::XHigh,
+            "xHigh",
+            "Automatically runs subtasks only on xHigh Auto Plans.",
+        ),
+        (
+            RefactorMinimum::Disabled,
+            "Disabled",
+            "Disables automatic subtask execution.",
+        ),
+    ];
     let _guard = super::super::guarded_fs::forbid_io();
     let mut bracket_column = None;
     for (action, step) in [
@@ -589,7 +622,36 @@ fn workflow_difficulty_settings_hints_values_widths_and_review_independence() {
         }
     }
 
+    let subtask_action = SettingsAction::MinimumAutoSubtaskDifficulty;
+    assert_eq!(difficulty_minimum_step(subtask_action), Some("Subtasks"));
+    for (minimum, label, hint) in subtask_cases {
+        app.forgra_config.subtasks.minimum_difficulty = minimum;
+        assert_eq!(subtasks_minimum_hint(minimum), hint);
+        assert_eq!(difficulty_minimum_hint("Subtasks", minimum), hint);
+        let expected = format!("[{label} ▾]  {hint}");
+        for _ in 0..2 {
+            let buffer = render_to_buffer(&mut app, 180, 52);
+            let row = main_hit(&app, |kind| {
+                matches!(
+                    kind,
+                    MainContentHitKind::SettingsAction(a) if *a == subtask_action
+                )
+            });
+            let line = buffer_row_text(&buffer, row.area.y, row.area.x, row.area.width);
+            assert!(
+                line.contains(&expected),
+                "{subtask_action:?} {minimum:?}: {line}"
+            );
+            assert!(line.contains("Minimum auto-subtask difficulty"), "{line}");
+            let (hint_x, hint_y) = text_position_in_row(&buffer, hint, row.area.y).unwrap();
+            assert_eq!(buffer[(hint_x, hint_y)].fg, app.palette.muted);
+            let bracket = line.find('[').unwrap();
+            assert_eq!(*bracket_column.get_or_insert(bracket), bracket);
+        }
+    }
+
     app.forgra_config.replan.minimum_difficulty = RefactorMinimum::High;
+    app.forgra_config.subtasks.minimum_difficulty = RefactorMinimum::High;
     app.forgra_config.refactor.minimum_difficulty = RefactorMinimum::High;
     app.forgra_config.review.minimum_impact = crate::workflows::types::ReviewMinimum::Disabled;
     let mut narrow_hidden = false;
@@ -599,6 +661,7 @@ fn workflow_difficulty_settings_hints_values_widths_and_review_independence() {
         let mut all_values_visible = true;
         for action in [
             SettingsAction::MinimumReplanDifficulty,
+            SettingsAction::MinimumAutoSubtaskDifficulty,
             SettingsAction::MinimumRefactorDifficulty,
         ] {
             let Some(row) = app.layout.main_content_hits.iter().find(|hit| {
@@ -612,7 +675,11 @@ fn workflow_difficulty_settings_hints_values_widths_and_review_independence() {
                 continue;
             };
             let line = buffer_row_text(&buffer, row.area.y, row.area.x, row.area.width);
-            if line.contains("Runs") || line.contains("plans.") {
+            if line.contains("Runs")
+                || line.contains("plans.")
+                || line.contains("Automatically runs subtasks")
+                || line.contains("Auto Plans")
+            {
                 all_hidden = false;
             }
             if !line.contains("[High ▾]") {
@@ -820,6 +887,268 @@ fn workflow_difficulty_settings_picker_keyboard_mouse_cancel_and_persistence() {
         app.forgra_config.replan.minimum_difficulty,
         RefactorMinimum::Low
     );
+
+    // Auto-subtask picker: mouse open, browsing keeps the saved value, Esc
+    // and an outside click cancel without writing, keyboard wraps, mouse
+    // selection persists only the subtasks threshold.
+    let before_subtasks = fs::read_to_string(&path).unwrap();
+    render_to_text(&mut app, 140, 46);
+    let subtasks = main_hit(&app, |kind| {
+        matches!(
+            kind,
+            MainContentHitKind::SettingsAction(SettingsAction::MinimumAutoSubtaskDifficulty)
+        )
+    });
+    app.handle_mouse_event(mouse(
+        MouseEventKind::Down(MouseButton::Left),
+        subtasks.area.x,
+        subtasks.area.y,
+    ));
+    assert!(matches!(
+        app.settings.popover,
+        Some(SettingsPopover::MinimumDifficulty {
+            action: SettingsAction::MinimumAutoSubtaskDifficulty,
+            selected: 2
+        })
+    ));
+    app.handle_settings_key(key(KeyCode::Down));
+    assert!(matches!(
+        app.settings.popover,
+        Some(SettingsPopover::MinimumDifficulty {
+            action: SettingsAction::MinimumAutoSubtaskDifficulty,
+            selected: 3
+        })
+    ));
+    {
+        let _guard = super::super::guarded_fs::forbid_io();
+        for _ in 0..2 {
+            let buffer = render_to_buffer(&mut app, 200, 46);
+            let row = main_hit(&app, |kind| {
+                matches!(
+                    kind,
+                    MainContentHitKind::SettingsAction(
+                        SettingsAction::MinimumAutoSubtaskDifficulty
+                    )
+                )
+            });
+            let line = buffer_row_text(&buffer, row.area.y, row.area.x, row.area.width);
+            assert!(
+                line.contains(
+                    "[High ▾]  Automatically runs subtasks on High and xHigh Auto Plans."
+                ),
+                "{line}"
+            );
+            assert!(buffer_to_text(&buffer).contains("Minimum auto-subtask difficulty"));
+        }
+    }
+    assert_eq!(
+        app.forgra_config.subtasks.minimum_difficulty,
+        RefactorMinimum::High
+    );
+    app.handle_settings_key(key(KeyCode::Esc));
+    assert!(app.settings.popover.is_none());
+    assert_eq!(fs::read_to_string(&path).unwrap(), before_subtasks);
+    assert_eq!(
+        app.forgra_config.subtasks.minimum_difficulty,
+        RefactorMinimum::High
+    );
+
+    app.handle_settings_key(key(KeyCode::Char(' ')));
+    render_to_text(&mut app, 140, 46);
+    assert!(app.settings.popover.is_some());
+    let panel = app.layout.preference_panels[0];
+    app.handle_mouse_event(mouse(
+        MouseEventKind::Down(MouseButton::Left),
+        panel.x + 1,
+        panel.y + panel.height + 1,
+    ));
+    assert!(app.settings.popover.is_none());
+    assert_eq!(fs::read_to_string(&path).unwrap(), before_subtasks);
+
+    app.handle_settings_key(key(KeyCode::Enter));
+    for _ in 0..3 {
+        app.handle_settings_key(key(KeyCode::Up));
+    }
+    assert!(matches!(
+        app.settings.popover,
+        Some(SettingsPopover::MinimumDifficulty { selected: 4, .. })
+    ));
+    app.handle_settings_key(key(KeyCode::Down));
+    assert!(matches!(
+        app.settings.popover,
+        Some(SettingsPopover::MinimumDifficulty { selected: 0, .. })
+    ));
+    app.handle_settings_key(key(KeyCode::Tab));
+    assert!(matches!(
+        app.settings.popover,
+        Some(SettingsPopover::MinimumDifficulty { selected: 1, .. })
+    ));
+    app.handle_settings_key(key(KeyCode::BackTab));
+    assert!(matches!(
+        app.settings.popover,
+        Some(SettingsPopover::MinimumDifficulty { selected: 0, .. })
+    ));
+    app.project_refresh_pending.as_mut().unwrap().invalidated = false;
+    app.handle_settings_key(key(KeyCode::Enter));
+    assert!(app.settings.popover.is_none());
+    assert_eq!(
+        app.forgra_config.subtasks.minimum_difficulty,
+        RefactorMinimum::Low
+    );
+    assert_eq!(
+        load_validated_forgra_config(&root)
+            .unwrap()
+            .subtasks
+            .minimum_difficulty,
+        RefactorMinimum::Low
+    );
+    assert_eq!(
+        load_validated_forgra_config(&root)
+            .unwrap()
+            .replan
+            .minimum_difficulty,
+        RefactorMinimum::Low
+    );
+    assert_eq!(
+        load_validated_forgra_config(&root)
+            .unwrap()
+            .refactor
+            .minimum_difficulty,
+        RefactorMinimum::Medium
+    );
+    assert!(app.project_refresh_pending.as_ref().unwrap().invalidated);
+
+    render_to_text(&mut app, 140, 46);
+    let subtasks = main_hit(&app, |kind| {
+        matches!(
+            kind,
+            MainContentHitKind::SettingsAction(SettingsAction::MinimumAutoSubtaskDifficulty)
+        )
+    });
+    app.handle_mouse_event(mouse(
+        MouseEventKind::Down(MouseButton::Left),
+        subtasks.area.x,
+        subtasks.area.y,
+    ));
+    assert!(matches!(
+        app.settings.popover,
+        Some(SettingsPopover::MinimumDifficulty {
+            action: SettingsAction::MinimumAutoSubtaskDifficulty,
+            selected: 0
+        })
+    ));
+    render_to_text(&mut app, 140, 46);
+    let xhigh = popover_hit(&app, |kind| {
+        matches!(kind, PopoverHitKind::MinimumDifficultyOption(3))
+    });
+    app.handle_mouse_event(mouse(
+        MouseEventKind::Down(MouseButton::Left),
+        xhigh.area.x,
+        xhigh.area.y,
+    ));
+    assert!(app.settings.popover.is_none());
+    assert_eq!(
+        load_validated_forgra_config(&root)
+            .unwrap()
+            .subtasks
+            .minimum_difficulty,
+        RefactorMinimum::XHigh
+    );
+    assert_eq!(
+        app.forgra_config.subtasks.minimum_difficulty,
+        RefactorMinimum::XHigh
+    );
+    assert_eq!(
+        test_app(root).forgra_config.subtasks.minimum_difficulty,
+        RefactorMinimum::XHigh
+    );
+}
+
+/// Drive the workflow-difficulty pickers the way
+/// `workflow_difficulty_settings_picker_keyboard_mouse_cancel_and_persistence`
+/// does, as a reusable fixture for end-to-end scenarios: start from the
+/// default High minimums, confirm Low for Replan and for automatic subtasks,
+/// and prove the saved `.forgra/config.json` plus a freshly opened owning
+/// TUI both carry Low while the Refactor minimum stays High and Review
+/// stays enabled.
+pub(crate) fn save_low_automatic_split_thresholds(root: &Utf8Path) {
+    use crate::harness_config::{RefactorMinimum, load_validated_forgra_config};
+
+    let mut app = test_app(root.to_owned());
+    assert!(app.owns_workspace());
+    assert_eq!(
+        app.forgra_config.subtasks.minimum_difficulty,
+        RefactorMinimum::High
+    );
+    assert_eq!(
+        app.forgra_config.replan.minimum_difficulty,
+        RefactorMinimum::High
+    );
+    assert_eq!(
+        app.forgra_config.refactor.minimum_difficulty,
+        RefactorMinimum::High
+    );
+    app.open_core_tab(MainView::Settings);
+    let key = |code| KeyEvent::new(code, KeyModifiers::NONE);
+    let confirm_low = |app: &mut TuiApp, action: SettingsAction| {
+        render_to_text(app, 140, 46);
+        let row = main_hit(
+            app,
+            |kind| matches!(kind, MainContentHitKind::SettingsAction(a) if *a == action),
+        );
+        app.handle_mouse_event(mouse(
+            MouseEventKind::Down(MouseButton::Left),
+            row.area.x,
+            row.area.y,
+        ));
+        assert!(
+            matches!(
+                app.settings.popover,
+                Some(SettingsPopover::MinimumDifficulty { action: a, selected: 2 }) if a == action
+            ),
+            "expected the {action:?} picker at its High default"
+        );
+        for _ in 0..3 {
+            app.handle_settings_key(key(KeyCode::Up));
+        }
+        app.handle_settings_key(key(KeyCode::Down));
+        app.handle_settings_key(key(KeyCode::Tab));
+        app.handle_settings_key(key(KeyCode::BackTab));
+        app.handle_settings_key(key(KeyCode::Enter));
+        assert!(app.settings.popover.is_none());
+    };
+    confirm_low(&mut app, SettingsAction::MinimumReplanDifficulty);
+    confirm_low(&mut app, SettingsAction::MinimumAutoSubtaskDifficulty);
+    drop(app);
+
+    let saved = load_validated_forgra_config(root).unwrap();
+    assert_eq!(saved.replan.minimum_difficulty, RefactorMinimum::Low);
+    assert_eq!(saved.subtasks.minimum_difficulty, RefactorMinimum::Low);
+    assert_eq!(saved.refactor.minimum_difficulty, RefactorMinimum::High);
+    assert_ne!(
+        saved.review.minimum_impact,
+        crate::workflows::types::ReviewMinimum::Disabled
+    );
+    let fresh = test_app(root.to_owned());
+    assert!(fresh.owns_workspace());
+    assert_eq!(
+        fresh.forgra_config.replan.minimum_difficulty,
+        RefactorMinimum::Low
+    );
+    assert_eq!(
+        fresh.forgra_config.subtasks.minimum_difficulty,
+        RefactorMinimum::Low
+    );
+    assert_eq!(
+        fresh.forgra_config.refactor.minimum_difficulty,
+        RefactorMinimum::High
+    );
+}
+
+#[test]
+fn difficulty_settings_low_automatic_split_thresholds_persist_for_fresh_tui() {
+    let (_temp, root) = temp_root();
+    save_low_automatic_split_thresholds(&root);
 }
 
 #[test]
@@ -829,7 +1158,7 @@ fn workflow_difficulty_settings_save_failure_and_passive_writes_preserve_values(
     let (_temp, root) = temp_root();
     write_forgra_config(
         &root,
-        r#"{"replan":{"minimum_difficulty":"low"},"refactor":{"minimum_difficulty":"xhigh"}}"#,
+        r#"{"replan":{"minimum_difficulty":"low"},"subtasks":{"minimum_difficulty":"medium"},"refactor":{"minimum_difficulty":"xhigh"}}"#,
     );
     let owner = test_app(root.clone());
     assert!(owner.owns_workspace());
@@ -850,6 +1179,18 @@ fn workflow_difficulty_settings_save_failure_and_passive_writes_preserve_values(
         RefactorMinimum::Low
     );
     assert_eq!(fs::read_to_string(&path).unwrap(), before);
+    passive.error_message = None;
+    passive.settings.popover = Some(SettingsPopover::MinimumDifficulty {
+        action: SettingsAction::MinimumAutoSubtaskDifficulty,
+        selected: 4,
+    });
+    passive.handle_settings_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+    assert_passive_error(&passive);
+    assert_eq!(
+        passive.forgra_config.subtasks.minimum_difficulty,
+        RefactorMinimum::Medium
+    );
+    assert_eq!(fs::read_to_string(&path).unwrap(), before);
     drop(passive);
     drop(owner);
 
@@ -862,6 +1203,11 @@ fn workflow_difficulty_settings_save_failure_and_passive_writes_preserve_values(
             SettingsAction::MinimumReplanDifficulty,
             RefactorMinimum::Low,
             "Saving replan difficulty failed",
+        ),
+        (
+            SettingsAction::MinimumAutoSubtaskDifficulty,
+            RefactorMinimum::Medium,
+            "Saving subtasks difficulty failed",
         ),
         (
             SettingsAction::MinimumRefactorDifficulty,
@@ -885,6 +1231,9 @@ fn workflow_difficulty_settings_save_failure_and_passive_writes_preserve_values(
             SettingsAction::MinimumReplanDifficulty => {
                 assert_eq!(app.forgra_config.replan.minimum_difficulty, expected)
             }
+            SettingsAction::MinimumAutoSubtaskDifficulty => {
+                assert_eq!(app.forgra_config.subtasks.minimum_difficulty, expected)
+            }
             SettingsAction::MinimumRefactorDifficulty => {
                 assert_eq!(app.forgra_config.refactor.minimum_difficulty, expected)
             }
@@ -903,6 +1252,7 @@ fn workflow_difficulty_picker_anchor_tracks_scrolling_resize_and_split_panes() {
     app.open_core_tab(MainView::Settings);
     for action in [
         SettingsAction::MinimumReplanDifficulty,
+        SettingsAction::MinimumAutoSubtaskDifficulty,
         SettingsAction::MinimumRefactorDifficulty,
     ] {
         app.settings.selection = SettingsSelection::Action(action);
@@ -2041,13 +2391,13 @@ fn settings_preferences_layout_and_scroll_without_io() {
     for _ in 0..2 {
         let buffer = render_to_buffer(&mut app, 180, 52);
         let panel = app.layout.preference_panels[0];
-        assert_eq!(panel.height, 16);
+        assert_eq!(panel.height, 17);
         let x = panel.x + 1;
         for (offset, title) in [
             (1, "Tasks"),
             (4, "Workflow"),
-            (7, "Review"),
-            (11, "Workspace"),
+            (8, "Review"),
+            (12, "Workspace"),
         ] {
             let y = panel.y + offset;
             assert!(buffer_row_text(&buffer, y, x, 20).starts_with(title));
@@ -2061,7 +2411,7 @@ fn settings_preferences_layout_and_scroll_without_io() {
                         && matches!(hit.kind, MainContentHitKind::SettingsAction(_)))
             );
         }
-        for (offset, action) in [2, 3, 5, 6, 8, 9, 10, 12, 13, 14]
+        for (offset, action) in [2, 3, 5, 6, 7, 9, 10, 11, 13, 14, 15]
             .into_iter()
             .zip(preference_actions())
         {
@@ -2079,8 +2429,8 @@ fn settings_preferences_layout_and_scroll_without_io() {
                 continue;
             }
             assert_eq!(hit.area, row);
-            assert_eq!(line.chars().nth(30), Some('['));
-            assert_eq!(line.contains(" ▾]"), matches!(offset, 5 | 6 | 8..=10));
+            assert_eq!(line.chars().nth(34), Some('['));
+            assert_eq!(line.contains(" ▾]"), matches!(offset, 5..=7 | 9..=11));
             if offset == 5 {
                 assert!(
                     line.contains("[High ▾]  Runs Replan on High and xHigh plans."),
@@ -2089,11 +2439,19 @@ fn settings_preferences_layout_and_scroll_without_io() {
             }
             if offset == 6 {
                 assert!(
+                    line.contains(
+                        "[High ▾]  Automatically runs subtasks on High and xHigh Auto Plans."
+                    ),
+                    "{line}"
+                );
+            }
+            if offset == 7 {
+                assert!(
                     line.contains("[High ▾]  Runs Refactor on High and xHigh plans."),
                     "{line}"
                 );
             }
-            if offset == 8 {
+            if offset == 9 {
                 assert!(line.contains("[Medium ▾]  Findings below the minimum are optional."));
             }
         }
@@ -2171,7 +2529,7 @@ fn settings_preferences_wheel_and_row_clicks() {
     );
     app.handle_mouse_event(mouse(click, x, y + 1));
     assert_eq!(app.max_active_tasks_config, Some(7));
-    app.handle_mouse_event(mouse(click, x, y + 8));
+    app.handle_mouse_event(mouse(click, x, y + 9));
     assert!(matches!(
         app.settings.popover,
         Some(SettingsPopover::ReviewEffort { .. })
@@ -4325,7 +4683,7 @@ fn settings_general_omits_files_status_and_renders_without_io() {
         assert_eq!(app.layout.role_panels[0].height, 11, "{width}x{height}");
         assert_eq!(app.layout.role_panels[1].height, 8, "{width}x{height}");
         let preferences = app.layout.preference_panels[0];
-        assert_eq!(preferences.height, 16, "{width}x{height}");
+        assert_eq!(preferences.height, 17, "{width}x{height}");
         // Surplus height stays blank below Preferences.
         assert!(
             preferences.y + preferences.height < height,
@@ -4361,13 +4719,13 @@ fn difficulty_settings_short_terminal_redistributes_height_and_caps_panels() {
 
     render_to_buffer(&mut app, 120, 47);
     assert_eq!(app.layout.role_panels[1].height, 8);
-    assert_eq!(app.layout.preference_panels[0].height, 16);
+    assert_eq!(app.layout.preference_panels[0].height, 17);
     let preferences = app.layout.preference_panels[0];
     assert!(preferences.y + preferences.height < 47);
 
     render_to_buffer(&mut app, 120, 60);
     assert_eq!(app.layout.role_panels[1].height, 8);
-    assert_eq!(app.layout.preference_panels[0].height, 16);
+    assert_eq!(app.layout.preference_panels[0].height, 17);
     let preferences = app.layout.preference_panels[0];
     assert!(preferences.y + preferences.height < 60);
 }

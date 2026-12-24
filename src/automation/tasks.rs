@@ -260,6 +260,11 @@ pub(super) fn assess_automation_tasks(
             summary.live_owners.push((metadata.id, source.clone()));
             continue;
         };
+        if metadata.automatic_split_recovery().is_some() {
+            summary.unfinished_rule_ids.insert(source.rule_id.clone());
+            summary.live_owners.push((metadata.id, source.clone()));
+            continue;
+        }
         let disposition = AutomationTaskDisposition::classify(
             metadata.status,
             tui_launch_manifest_path(store.root()).try_exists()?,
@@ -417,6 +422,28 @@ mod tests {
         TaskMetadataEntry {
             metadata,
             task_dir: store.root().to_path_buf(),
+        }
+    }
+
+    #[test]
+    fn automatic_split_keeps_unfinished_fire_key_without_unattended_recovery() {
+        let (_temp, root) = crate::test_support::temp_git_repo();
+        for status in [
+            TaskStatus::Blocked,
+            TaskStatus::Queued,
+            TaskStatus::Running,
+            TaskStatus::Stopped,
+        ] {
+            let mut entry =
+                task_without_manifest(&root, Some("rule"), status, OffsetDateTime::now_utc());
+            entry.metadata.mark_test_split_failure();
+            let store = ArtifactStore::open(&root, entry.metadata.id).unwrap();
+            store.replace_metadata(&entry.metadata).unwrap();
+            let summary = assess_automation_tasks(&[entry]).unwrap();
+            assert!(summary.unfinished_rule_ids.contains("rule"));
+            assert_eq!(summary.live_owners.len(), 1);
+            assert!(summary.pending.is_empty());
+            assert_eq!(store.read_metadata().unwrap().status, status);
         }
     }
 

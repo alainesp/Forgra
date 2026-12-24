@@ -672,6 +672,10 @@ impl Body {
         } else {
             format!("Up to {count} {noun} at once. This limit stays fixed.")
         };
+        let subtask_description = format!(
+            "{} Requires an existing Classification score and at least two usable suggestions. This setting never triggers Classification itself.",
+            subtasks_minimum_hint(w.subtasks)
+        );
         for (focus, label, short, value, description) in [
             (
                 Focus::MaxActive,
@@ -719,6 +723,13 @@ impl Body {
                 "Replan",
                 w.replan.label().to_owned(),
                 "Low runs for all plans. Medium starts at 4, High at 7 and xHigh at 9.",
+            ),
+            (
+                Focus::Subtasks,
+                "Minimum auto-subtask difficulty",
+                "Subtasks",
+                w.subtasks.label().to_owned(),
+                subtask_description.as_str(),
             ),
             (
                 Focus::Refactor,

@@ -12,6 +12,36 @@ use crate::git::run_git_status_at;
 pub(crate) static ENV_LOCK: StdMutex<()> = StdMutex::new(());
 
 impl crate::artifacts::TaskMetadata {
+    pub(crate) fn mark_test_split_failure(&mut self) {
+        self.workflow_id = "plan_implement_review".into();
+        if self.step("plan").is_none() {
+            let graph = crate::workflows::built_in_registry()
+                .unwrap()
+                .require(&self.workflow_id)
+                .unwrap()
+                .graph(&crate::workflows::types::WorkflowInput {
+                    user_prompt: "Test".into(),
+                    target: self.target.clone(),
+                    input: None,
+                    image_attachments: vec![],
+                })
+                .unwrap();
+            self.steps.push(crate::artifacts::StepTaskMetadata::pending(
+                graph.step("plan").unwrap(),
+            ));
+            self.set_test_graph(graph);
+        }
+        let plan = self.step_mut("plan").unwrap();
+        plan.pending_question = None;
+        plan.mark_blocked("Automatic split failed".into());
+        plan.retry_state.automatic_split = Some(crate::artifacts::AutomaticSplitRecovery {
+            sequence: 1,
+            attempt: plan.attempts,
+            markdown_digest: "markdown".into(),
+            assessment_digest: "assessment".into(),
+        });
+    }
+
     pub(crate) fn set_test_graph(&mut self, graph: crate::workflows::types::WorkflowGraph) {
         self.runtime_options.get_or_insert_default();
         self.prompt_snapshot.get_or_insert_with(|| {

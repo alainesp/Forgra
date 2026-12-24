@@ -196,7 +196,7 @@ fn subtask_details_plan_group_retry_respects_prefix_and_generation() {
     subtasks.workflow = Some(PlanGroup {
         sequence: 1,
         attempt: 1,
-        question: "q".into(),
+        question: Some("q".into()),
         markdown_digest: "m".into(),
         review_override: None,
         assessment_digest: "a".into(),
@@ -994,7 +994,7 @@ fn subtask_details_plan_badge_tracks_preparation_integration_and_verified() {
     parent.metadata.subtasks.as_mut().unwrap().workflow = Some(PlanGroup {
         sequence: 1,
         attempt: 1,
-        question: "q".into(),
+        question: Some("q".into()),
         markdown_digest: "m".into(),
         review_override: None,
         assessment_digest: "a".into(),

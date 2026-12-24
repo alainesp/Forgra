@@ -1265,6 +1265,15 @@ fn difficulty_subtasks_preview_copies_source_without_io() {
 
 #[tokio::test]
 async fn plan_subtasks_controls_render_without_io() {
+    check_split_controls(false).await;
+}
+
+#[tokio::test]
+async fn automatic_split_manual_controls_render_without_io() {
+    check_split_controls(true).await;
+}
+
+async fn check_split_controls(disabled: bool) {
     let (_temp, root) = temp_git_root();
     let mut run = waiting_question_task_with_id(
         &root,
@@ -1278,6 +1287,12 @@ async fn plan_subtasks_controls_render_without_io() {
         OffsetDateTime::now_utc(),
     );
     run.metadata.step_executions[0].difficulty = Some(subtasks_classification());
+    if disabled {
+        run.metadata
+            .runtime_options
+            .get_or_insert_default()
+            .subtasks_minimum = crate::harness_config::RefactorMinimum::Disabled;
+    }
     fs::write(step_artifact_path(&run, "plan"), numbered_plan_lines(60)).unwrap();
     write_json(task_metadata_path(&run.task_dir), &run.metadata).unwrap();
     let (mut app, tx, logs) = test_app_with_channels(root);

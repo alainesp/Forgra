@@ -47,6 +47,7 @@ mod scheduler;
 mod scheduler_slots;
 mod sessions;
 mod settings;
+pub(crate) use settings::save_low_automatic_split_thresholds;
 mod settings_trust;
 mod startup;
 mod step_preview;

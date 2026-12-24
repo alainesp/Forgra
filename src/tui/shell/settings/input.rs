@@ -401,10 +401,15 @@ impl TuiApp {
                     .unwrap_or(1);
                 self.settings.popover = Some(SettingsPopover::ReviewEffort { selected });
             }
-            SettingsAction::MinimumReplanDifficulty | SettingsAction::MinimumRefactorDifficulty => {
+            SettingsAction::MinimumReplanDifficulty
+            | SettingsAction::MinimumAutoSubtaskDifficulty
+            | SettingsAction::MinimumRefactorDifficulty => {
                 let minimum = match action {
                     SettingsAction::MinimumReplanDifficulty => {
                         self.forgra_config.replan.minimum_difficulty
+                    }
+                    SettingsAction::MinimumAutoSubtaskDifficulty => {
+                        self.forgra_config.subtasks.minimum_difficulty
                     }
                     SettingsAction::MinimumRefactorDifficulty => {
                         self.forgra_config.refactor.minimum_difficulty
@@ -530,6 +535,9 @@ impl TuiApp {
             SettingsAction::MinimumReplanDifficulty => {
                 crate::harness_config::update_replan_minimum(&self.state_dir, minimum)
             }
+            SettingsAction::MinimumAutoSubtaskDifficulty => {
+                crate::harness_config::update_subtasks_minimum(&self.state_dir, minimum)
+            }
             SettingsAction::MinimumRefactorDifficulty => {
                 crate::harness_config::update_refactor_minimum(&self.state_dir, minimum)
             }
@@ -541,6 +549,9 @@ impl TuiApp {
                 match action {
                     SettingsAction::MinimumReplanDifficulty => {
                         self.forgra_config.replan.minimum_difficulty = minimum;
+                    }
+                    SettingsAction::MinimumAutoSubtaskDifficulty => {
+                        self.forgra_config.subtasks.minimum_difficulty = minimum;
                     }
                     SettingsAction::MinimumRefactorDifficulty => {
                         self.forgra_config.refactor.minimum_difficulty = minimum;
@@ -1089,6 +1100,7 @@ fn settings_owner_action(
         SettingsAction::AutoReviewReworks
         | SettingsAction::ReviewEffort
         | SettingsAction::MinimumReplanDifficulty
+        | SettingsAction::MinimumAutoSubtaskDifficulty
         | SettingsAction::MinimumRefactorDifficulty
         | SettingsAction::MinimumReviewImpact
         | SettingsAction::GitRemotePushAfterTaskDelivery => Some("update TUI settings"),

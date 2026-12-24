@@ -17,7 +17,7 @@ pub(super) fn preference_column(width: u16) -> u16 {
         .max(display_width(AUTO_REWORK_LABELS[0]) as u16 + 4);
     width
         .saturating_sub(reserved)
-        .clamp(6, 30)
+        .clamp(6, 34)
         .min(width.saturating_sub(5))
 }
 
@@ -857,10 +857,15 @@ impl TuiApp {
                 !review_disabled,
                 None,
             ),
-            SettingsAction::MinimumReplanDifficulty | SettingsAction::MinimumRefactorDifficulty => {
+            SettingsAction::MinimumReplanDifficulty
+            | SettingsAction::MinimumAutoSubtaskDifficulty
+            | SettingsAction::MinimumRefactorDifficulty => {
                 let minimum = match action {
                     SettingsAction::MinimumReplanDifficulty => {
                         self.forgra_config.replan.minimum_difficulty
+                    }
+                    SettingsAction::MinimumAutoSubtaskDifficulty => {
+                        self.forgra_config.subtasks.minimum_difficulty
                     }
                     SettingsAction::MinimumRefactorDifficulty => {
                         self.forgra_config.refactor.minimum_difficulty

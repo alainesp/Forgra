@@ -3062,60 +3062,68 @@ async fn subtasks_minimum_does_not_change_classification_requirement() -> Result
         (RefactorMinimum::Disabled, false),
         (RefactorMinimum::High, true),
     ] {
-        let (_temp, target) = temp_git_repo();
-        update_replan_minimum(&target, RefactorMinimum::Disabled)?;
-        update_refactor_minimum(&target, refactor)?;
-        update_subtasks_minimum(&target, RefactorMinimum::High)?;
-        let fake = Arc::new(FakeHarnessAdapter::with_actions([
-            ("plan".into(), vec![FakeAction::text("Plan".into())]),
-            (
-                "plan_difficulty".into(),
-                vec![FakeAction::json(difficulty_response(
-                    "high",
-                    "Edit a file. Verify it.",
-                ))],
-            ),
-        ]));
-        let runner = fake_builtin_runner(fake.clone())
-            .with_rate_limit_reader(Arc::new(ScriptedRateLimitReader::default()));
-        // Manual Implement/Review selections remove automatic routing, so
-        // the frozen High subtask threshold alone must not add classification.
-        let options =
-            TaskOptions::with_step_harness_overrides(["implement", "review"].map(|step| {
+        for subtasks_minimum in [
+            RefactorMinimum::Low,
+            RefactorMinimum::Medium,
+            RefactorMinimum::High,
+            RefactorMinimum::XHigh,
+            RefactorMinimum::Disabled,
+        ] {
+            let (_temp, target) = temp_git_repo();
+            update_replan_minimum(&target, RefactorMinimum::Disabled)?;
+            update_refactor_minimum(&target, refactor)?;
+            update_subtasks_minimum(&target, subtasks_minimum)?;
+            let fake = Arc::new(FakeHarnessAdapter::with_actions([
+                ("plan".into(), vec![FakeAction::text("Plan".into())]),
                 (
-                    step.into(),
-                    StepHarnessOverride {
-                        role_selection: Some(crate::task_options::RoleSelection::Manual),
-                        ..Default::default()
-                    },
+                    "plan_difficulty".into(),
+                    vec![FakeAction::json(difficulty_response(
+                        "high",
+                        "Edit a file. Verify it.",
+                    ))],
+                ),
+            ]));
+            let runner = fake_builtin_runner(fake.clone())
+                .with_rate_limit_reader(Arc::new(ScriptedRateLimitReader::default()));
+            // Manual Implement/Review selections remove automatic routing, so
+            // the frozen High subtask threshold alone must not add classification.
+            let options =
+                TaskOptions::with_step_harness_overrides(["implement", "review"].map(|step| {
+                    (
+                        step.into(),
+                        StepHarnessOverride {
+                            role_selection: Some(crate::task_options::RoleSelection::Manual),
+                            ..Default::default()
+                        },
+                    )
+                }));
+            let outcome = runner
+                .start_controlled_with_options(
+                    "plan_implement_review",
+                    workflow_input(&target, "request"),
+                    1,
+                    TaskControl::default(),
+                    options,
                 )
-            }));
-        let outcome = runner
-            .start_controlled_with_options(
-                "plan_implement_review",
-                workflow_input(&target, "request"),
-                1,
-                TaskControl::default(),
-                options,
-            )
-            .await?;
-        assert_eq!(outcome.status, TaskStatus::WaitingForUser);
-        if expect_classification {
-            assert_eq!(fake.calls(), ["plan", "plan_difficulty"]);
-        } else {
-            assert_eq!(fake.calls(), ["plan"]);
+                .await?;
+            assert_eq!(outcome.status, TaskStatus::WaitingForUser);
+            if expect_classification {
+                assert_eq!(fake.calls(), ["plan", "plan_difficulty"]);
+            } else {
+                assert_eq!(fake.calls(), ["plan"]);
+            }
+            assert_eq!(
+                fake.requests()
+                    .iter()
+                    .filter(|request| request.step_id == "plan_difficulty")
+                    .count(),
+                usize::from(expect_classification)
+            );
+            assert_eq!(
+                saved_subtasks_minimum(&target, outcome.task_id)?,
+                subtasks_minimum
+            );
         }
-        assert_eq!(
-            fake.requests()
-                .iter()
-                .filter(|request| request.step_id == "plan_difficulty")
-                .count(),
-            usize::from(expect_classification)
-        );
-        assert_eq!(
-            saved_subtasks_minimum(&target, outcome.task_id)?,
-            RefactorMinimum::High
-        );
     }
     Ok(())
 }
@@ -3336,6 +3344,2047 @@ async fn plan_subtasks_refresh_removal_and_checkpoint_recovery() -> Result<()> {
     run_plan_group(GroupRun::Recovery).await
 }
 
+fn plan_split_score(outcomes: &[(&str, &str, &[&str])]) -> serde_json::Value {
+    let mut score = difficulty_response("low", "Local edits are needed. Check each file directly.");
+    score["subtasks"] = json!(
+        outcomes
+            .iter()
+            .map(|(id, title, deps)| json!({
+                "id": id, "title": title, "scope": "Implement", "verification": "Check",
+                "complexity": "low",
+                "depends_on": deps
+                    .iter()
+                    .map(|d| json!({"id": d, "reason": "needed first"}))
+                    .collect::<Vec<_>>()
+            }))
+            .collect::<Vec<_>>()
+    );
+    score["no_split_reason"] = json!(null);
+    score
+}
+
+fn three_outcome_score() -> serde_json::Value {
+    plan_split_score(&[
+        ("one", "Edit one", &[]),
+        ("two", "Edit two", &["one"]),
+        ("three", "Edit three", &[]),
+    ])
+}
+
+async fn start_plan_split_task_in(
+    target: &Utf8Path,
+    score: serde_json::Value,
+    options: TaskOptions,
+) -> Result<(Uuid, Arc<FakeHarnessAdapter>)> {
+    let fake = Arc::new(FakeHarnessAdapter::with_actions([
+        (
+            "plan".into(),
+            vec![FakeAction::text("# Ship the feature\n\nEdit files.".into())],
+        ),
+        ("plan_difficulty".into(), vec![FakeAction::json(score)]),
+    ]));
+    let runner = fake_builtin_runner(fake.clone());
+    let id = runner
+        .start_controlled_with_options(
+            "plan_implement_review",
+            workflow_input(target, "Make changes"),
+            1,
+            TaskControl::default(),
+            options,
+        )
+        .await?
+        .task_id;
+    Ok((id, fake))
+}
+
+async fn start_plan_split_task(
+    score: serde_json::Value,
+    options: TaskOptions,
+) -> Result<(
+    tempfile::TempDir,
+    Utf8PathBuf,
+    Uuid,
+    Arc<FakeHarnessAdapter>,
+)> {
+    let (temp, target) = temp_git_repo();
+    let (id, fake) = start_plan_split_task_in(&target, score, options).await?;
+    Ok((temp, target, id, fake))
+}
+
+fn make_plan_approval(
+    store: &ArtifactStore,
+    m: &TaskMetadata,
+    restored: bool,
+) -> plan_subtasks::Approval {
+    let e = m.latest_step_execution("plan").unwrap();
+    let Some(crate::artifacts::PlanClassification::Scored(a)) = &e.difficulty else {
+        panic!("missing score");
+    };
+    plan_subtasks::Approval {
+        answer_order: 7,
+        restored,
+        id: m.id,
+        sequence: e.sequence,
+        attempt: e.attempt,
+        question: m
+            .step("plan")
+            .unwrap()
+            .pending_question
+            .clone()
+            .unwrap_or_else(|| {
+                ArtifactStore::latest_plan_question(store.root(), &e.execution_dir).unwrap()
+            }),
+        markdown: store.read_markdown_artifact("plan").unwrap(),
+        assessment: a.clone(),
+        changes: vec![],
+        refactor: None,
+    }
+}
+
+fn mark_plan_running(store: &ArtifactStore, m: &mut TaskMetadata) -> Result<()> {
+    let step = m.step_mut("plan")?;
+    step.pending_question = None;
+    step.error = None;
+    step.status = StepStatus::Running;
+    step.completed_at = None;
+    let execution = m
+        .step_executions
+        .iter_mut()
+        .rev()
+        .find(|e| e.step_id == "plan")
+        .unwrap();
+    execution.completed_at = None;
+    execution.outcome = None;
+    m.status = TaskStatus::Running;
+    store.persist_metadata(m)
+}
+
+fn assert_metadata_json_eq(before: &TaskMetadata, after: &TaskMetadata) {
+    assert_eq!(
+        serde_json::to_value(before).unwrap(),
+        serde_json::to_value(after).unwrap()
+    );
+}
+
+#[tokio::test]
+async fn plan_subtasks_manual_approval_publishes_durable_group() -> Result<()> {
+    let (_temp, target, id, _fake) =
+        start_plan_split_task(three_outcome_score(), TaskOptions::default()).await?;
+    let store = ArtifactStore::open(&target, id)?;
+    let m = store.read_metadata()?;
+    let execution = m.latest_step_execution("plan").unwrap().clone();
+    let expected_question = m.step("plan").unwrap().pending_question.clone().unwrap();
+    let markdown = store.read_markdown_artifact("plan")?;
+    let executions_before = m.step_executions.len();
+
+    let mut stale = make_plan_approval(&store, &m, false);
+    stale.markdown.push('!');
+    assert!(plan_subtasks::approve(&target, stale).is_err());
+    let mut changed = make_plan_approval(&store, &m, false);
+    changed.assessment.reason.push('!');
+    assert!(plan_subtasks::approve(&target, changed).is_err());
+    let mut wrong_sequence = make_plan_approval(&store, &m, false);
+    wrong_sequence.sequence += 1;
+    assert!(plan_subtasks::approve(&target, wrong_sequence).is_err());
+    let unchanged = store.read_metadata()?;
+    assert!(unchanged.subtasks.is_none());
+    assert_eq!(
+        unchanged.step("plan").unwrap().pending_question.as_deref(),
+        Some(expected_question.as_str())
+    );
+
+    let mut approval = make_plan_approval(&store, &m, false);
+    let selection = execution
+        .forecast
+        .iter()
+        .find(|s| s.step == "implement")
+        .unwrap()
+        .clone();
+    approval.changes.push(plan_models::Change {
+        selection,
+        pinned: true,
+    });
+    approval.refactor = Some(true);
+    plan_subtasks::approve(&target, approval)?;
+    let options = store.read_metadata()?.runtime_options.unwrap();
+    assert_eq!(options.refactor_override, Some(true));
+    assert!(options.approved_models.contains_key("implement"));
+    assert!(plan_subtasks::approve(&target, make_plan_approval(&store, &m, false)).is_err());
+    assert!(accept_plan_approval(&target, id, "plan").is_err());
+
+    let published = store.read_metadata()?;
+    let group = published.plan_group().unwrap();
+    assert_eq!(group.question.as_deref(), Some(expected_question.as_str()));
+    assert_eq!(group.answer_order, Some(7));
+    assert_eq!(group.outcomes, ["one", "two", "three"]);
+    assert_eq!(group.generation, 1);
+    assert_eq!(group.phase, crate::artifacts::GroupPhase::Preparing);
+    assert_eq!(group.prepared, 0);
+    assert!(group.results.is_empty() && group.superseded.is_empty());
+    assert!(
+        group.pause.is_none()
+            && group.retry_input.is_none()
+            && group.integration.is_none()
+            && group.review_override.is_none()
+    );
+    assert_eq!(
+        group.markdown_digest,
+        crate::trust_store::sha256_hex(markdown.as_bytes())
+    );
+    let scored = match &published.latest_step_execution("plan").unwrap().difficulty {
+        Some(crate::artifacts::PlanClassification::Scored(a)) => a,
+        _ => panic!("missing score"),
+    };
+    assert_eq!(
+        group.assessment_digest,
+        crate::trust_store::sha256_hex(&serde_json::to_vec(scored)?)
+    );
+    let plan_step = published.step("plan").unwrap();
+    assert_eq!(plan_step.status, StepStatus::Completed);
+    assert!(plan_step.pending_question.is_none());
+    assert_eq!(published.status, TaskStatus::WaitingForDependencies);
+    assert!(published.step("replan").is_none());
+    assert_eq!(
+        published.title,
+        crate::task_titles::plan_title_from_markdown(&markdown).unwrap()
+    );
+    assert_eq!(published.step_executions.len(), executions_before);
+    assert_eq!(
+        ArtifactStore::latest_plan_question(store.root(), &execution.execution_dir).as_deref(),
+        Some(expected_question.as_str())
+    );
+    for child in &published.subtasks.as_ref().unwrap().children {
+        assert!(!crate::artifacts::task_root(&target, child.task_id).exists());
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn plan_subtasks_restored_approval_publishes_group() -> Result<()> {
+    let (_temp, target, id, _fake) =
+        start_plan_split_task(three_outcome_score(), TaskOptions::default()).await?;
+    let store = ArtifactStore::open(&target, id)?;
+    let m = store.read_metadata()?;
+    let question = make_plan_approval(&store, &m, false).question;
+    dismiss_plan_approval(&target, id, "plan")?;
+    assert!(plan_subtasks::approve(&target, make_plan_approval(&store, &m, false)).is_err());
+    let path = store.root().join(&question);
+    let original = fs::read(&path)?;
+    let mut wrong: QueuedUserQuestion = read_json(&path)?;
+    wrong.task_id = Uuid::new_v4();
+    fs::write(&path, serde_json::to_vec(&wrong)?)?;
+    let dismissed = store.read_metadata()?;
+    assert!(plan_subtasks::approve(&target, make_plan_approval(&store, &m, true)).is_err());
+    assert_metadata_json_eq(&dismissed, &store.read_metadata()?);
+    fs::write(path, original)?;
+    plan_subtasks::approve(&target, make_plan_approval(&store, &m, true))?;
+    let published = store.read_metadata()?;
+    let group = published.plan_group().unwrap();
+    assert_eq!(group.question.as_deref(), Some(question.as_str()));
+    assert_eq!(group.answer_order, Some(7));
+    assert_eq!(
+        published.step("plan").unwrap().status,
+        StepStatus::Completed
+    );
+    assert_eq!(published.status, TaskStatus::WaitingForDependencies);
+    Ok(())
+}
+
+fn automatic_plan_creation(m: &TaskMetadata, markdown: String) -> plan_subtasks::Creation<'static> {
+    let e = m.latest_step_execution("plan").unwrap();
+    plan_subtasks::Creation::Automatic {
+        sequence: e.sequence,
+        attempt: e.attempt,
+        artifact: format!("{}/plan.md", e.execution_dir),
+        markdown,
+    }
+}
+
+fn create_automatic_group(
+    store: &ArtifactStore,
+    m: &mut TaskMetadata,
+    markdown: String,
+) -> Result<()> {
+    let creation = automatic_plan_creation(m, markdown);
+    plan_subtasks::create_group(store, m, creation)
+}
+
+fn question_file_count(store: &ArtifactStore, execution_dir: &str) -> usize {
+    fs::read_dir(store.root().join(execution_dir))
+        .unwrap()
+        .filter_map(Result::ok)
+        .filter(|entry| entry.file_name().to_string_lossy().contains("question"))
+        .count()
+}
+
+#[tokio::test]
+async fn plan_subtasks_automatic_creation_publishes_without_approval() -> Result<()> {
+    let (_temp, target, id, fake) =
+        start_plan_split_task(three_outcome_score(), TaskOptions::default()).await?;
+    let store = ArtifactStore::open(&target, id)?;
+    let mut m = store.read_metadata()?;
+    mark_plan_running(&store, &mut m)?;
+    let execution = m.latest_step_execution("plan").unwrap().clone();
+    let markdown = store.read_markdown_artifact("plan")?;
+    let executions_before = m.step_executions.len();
+    let questions_before = question_file_count(&store, &execution.execution_dir);
+    let calls_before = fake.calls().len();
+    {
+        let _lock = store.acquire_execution_lock()?;
+        create_automatic_group(&store, &mut m, markdown)?;
+    }
+    assert!(m.plan_group().is_some());
+    assert_eq!(m.plan_group().unwrap().outcomes, ["one", "two", "three"]);
+    let published = store.read_metadata()?;
+    let group = published.plan_group().unwrap();
+    assert!(group.question.is_none());
+    assert!(group.answer_order.is_none());
+    let group_json = serde_json::to_value(group).unwrap();
+    assert!(group_json.get("question").is_none());
+    assert!(group_json.get("answer_order").is_none());
+    assert_eq!(group.outcomes, ["one", "two", "three"]);
+    assert_eq!(group.phase, crate::artifacts::GroupPhase::Preparing);
+    assert_eq!(
+        published.step("plan").unwrap().status,
+        StepStatus::Completed
+    );
+    assert_eq!(published.status, TaskStatus::WaitingForDependencies);
+    assert_eq!(published.step_executions.len(), executions_before);
+    assert_eq!(
+        question_file_count(&store, &execution.execution_dir),
+        questions_before
+    );
+    assert_eq!(fake.calls().len(), calls_before);
+    for child in &published.subtasks.as_ref().unwrap().children {
+        assert!(!crate::artifacts::task_root(&target, child.task_id).exists());
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn plan_subtasks_automatic_creation_stages_missing_artifact_pointer() -> Result<()> {
+    let (_temp, target, id, _fake) =
+        start_plan_split_task(three_outcome_score(), TaskOptions::default()).await?;
+    let store = ArtifactStore::open(&target, id)?;
+    let mut m = store.read_metadata()?;
+    mark_plan_running(&store, &mut m)?;
+    let canonical = {
+        let e = m.latest_step_execution("plan").unwrap();
+        format!("{}/plan.md", e.execution_dir)
+    };
+    let markdown = store.read_markdown_artifact("plan")?;
+    m.step_mut("plan")?.artifact = None;
+    store.persist_metadata(&m)?;
+    {
+        let _lock = store.acquire_execution_lock()?;
+        create_automatic_group(&store, &mut m, markdown)?;
+    }
+    let published = store.read_metadata()?;
+    assert_eq!(
+        published.step("plan").unwrap().artifact.as_deref(),
+        Some(canonical.as_str())
+    );
+    assert!(published.plan_group().is_some());
+
+    // A conflicting persisted pointer is rejected without touching the caller.
+    let (_temp2, target2, id2, _fake2) =
+        start_plan_split_task(three_outcome_score(), TaskOptions::default()).await?;
+    let store2 = ArtifactStore::open(&target2, id2)?;
+    let mut m2 = store2.read_metadata()?;
+    mark_plan_running(&store2, &mut m2)?;
+    let markdown2 = store2.read_markdown_artifact("plan")?;
+    m2.step_mut("plan")?.artifact = Some("executions/999/plan.md".to_owned());
+    let before = m2.clone();
+    {
+        let _lock = store2.acquire_execution_lock()?;
+        assert!(create_automatic_group(&store2, &mut m2, markdown2).is_err());
+    }
+    assert_metadata_json_eq(&before, &m2);
+    assert!(store2.read_metadata()?.subtasks.is_none());
+
+    // Manual approval keeps the stricter persisted-pointer requirement.
+    let (_temp3, target3, id3, _fake3) =
+        start_plan_split_task(three_outcome_score(), TaskOptions::default()).await?;
+    let store3 = ArtifactStore::open(&target3, id3)?;
+    let mut m3 = store3.read_metadata()?;
+    m3.step_mut("plan")?.artifact = None;
+    store3.persist_metadata(&m3)?;
+    let reloaded = store3.read_metadata()?;
+    assert!(
+        plan_subtasks::approve(&target3, make_plan_approval(&store3, &reloaded, false)).is_err()
+    );
+    assert!(store3.read_metadata()?.subtasks.is_none());
+    Ok(())
+}
+
+#[tokio::test]
+async fn plan_subtasks_modes_publish_equivalent_state() -> Result<()> {
+    async fn side(manual: bool) -> Result<(tempfile::TempDir, TaskMetadata, Uuid)> {
+        let (temp, target) = temp_git_repo();
+        let external =
+            create_run_with_status(&target, "plan_implement_review", TaskStatus::Completed);
+        let predecessor =
+            create_run_with_status(&target, "plan_implement_review", TaskStatus::Completed);
+        let (id, _fake) = start_plan_split_task_in(
+            &target,
+            three_outcome_score(),
+            TaskOptions::default().with_depends_on([external.id]),
+        )
+        .await?;
+        let store = ArtifactStore::open(&target, id)?;
+        let mut m = store.read_metadata()?;
+        let mut launch = crate::launch_manifest::TuiLaunchManifest::start_workflow(
+            m.workflow_id.clone(),
+            m.input.clone().unwrap(),
+            m.jobs,
+            restore_task_options(&m),
+        )
+        .with_serial_predecessors(vec![predecessor.id]);
+        launch.launch_id = Some(id);
+        crate::launch_manifest::write_tui_launch_manifest(store.root(), &launch)?;
+        if manual {
+            plan_subtasks::approve(&target, make_plan_approval(&store, &m, false))?;
+        } else {
+            mark_plan_running(&store, &mut m)?;
+            let markdown = store.read_markdown_artifact("plan")?;
+            let _lock = store.acquire_execution_lock()?;
+            create_automatic_group(&store, &mut m, markdown)?;
+        }
+        let published = store.read_metadata()?;
+        plan_subtasks::reconcile(&target, id)?;
+        for (index, child) in published
+            .subtasks
+            .as_ref()
+            .unwrap()
+            .children
+            .iter()
+            .enumerate()
+        {
+            let child_store = ArtifactStore::open(&target, child.task_id)?;
+            let manifest = crate::launch_manifest::read_tui_launch_manifest(child_store.root())?;
+            assert_eq!(manifest.serial_predecessors(), &[predecessor.id]);
+            assert_eq!(manifest.answer_order, (manual && index == 0).then_some(7));
+            let child = child_store.read_metadata()?;
+            assert!(child.depends_on.contains(&external.id));
+            assert_eq!(
+                evaluate_task_dependencies(&target, &child).is_satisfied(),
+                index == 0
+            );
+        }
+        Ok((temp, published, predecessor.id))
+    }
+    let (_ta, manual_side, manual_predecessor) = side(true).await?;
+    let (_tb, automatic_side, automatic_predecessor) = side(false).await?;
+    let manual_group = manual_side.plan_group().unwrap();
+    let automatic_group = automatic_side.plan_group().unwrap();
+    assert_eq!(manual_group.outcomes, automatic_group.outcomes);
+    assert_eq!(
+        manual_group.markdown_digest,
+        automatic_group.markdown_digest
+    );
+    assert_eq!(
+        manual_group.assessment_digest,
+        automatic_group.assessment_digest
+    );
+    assert_eq!(manual_group.instructions, automatic_group.instructions);
+    assert_eq!(manual_group.generation, automatic_group.generation);
+    assert_eq!(manual_group.phase, automatic_group.phase);
+    assert_eq!(manual_group.prepared, automatic_group.prepared);
+    assert_eq!(manual_group.serial_predecessors, [manual_predecessor]);
+    assert_eq!(automatic_group.serial_predecessors, [automatic_predecessor]);
+    assert!(manual_group.question.is_some() && manual_group.answer_order.is_some());
+    assert!(automatic_group.question.is_none() && automatic_group.answer_order.is_none());
+    let manual_children = &manual_side.subtasks.as_ref().unwrap().children;
+    let automatic_children = &automatic_side.subtasks.as_ref().unwrap().children;
+    assert_eq!(
+        manual_children
+            .iter()
+            .map(|c| (c.index, c.title.as_str()))
+            .collect::<Vec<_>>(),
+        automatic_children
+            .iter()
+            .map(|c| (c.index, c.title.as_str()))
+            .collect::<Vec<_>>()
+    );
+    let mut ids: Vec<Uuid> = manual_children
+        .iter()
+        .chain(automatic_children)
+        .map(|c| c.task_id)
+        .collect();
+    ids.sort();
+    ids.dedup();
+    assert_eq!(ids.len(), manual_children.len() + automatic_children.len());
+    assert_eq!(manual_side.depends_on.len(), 1);
+    assert_eq!(automatic_side.depends_on.len(), 1);
+    Ok(())
+}
+
+async fn running_split_fixture()
+-> Result<(tempfile::TempDir, Utf8PathBuf, ArtifactStore, TaskMetadata)> {
+    let (temp, target, id, _fake) =
+        start_plan_split_task(three_outcome_score(), TaskOptions::default()).await?;
+    let store = ArtifactStore::open(&target, id)?;
+    let mut m = store.read_metadata()?;
+    mark_plan_running(&store, &mut m)?;
+    Ok((temp, target, store, m))
+}
+
+fn assert_split_rejected(
+    store: &ArtifactStore,
+    m: &mut TaskMetadata,
+    creation: plan_subtasks::Creation<'_>,
+) -> Result<()> {
+    let persisted_before = store.read_metadata()?;
+    let caller_before = m.clone();
+    {
+        let _lock = store.acquire_execution_lock()?;
+        assert!(plan_subtasks::create_group(store, m, creation).is_err());
+    }
+    assert_metadata_json_eq(&caller_before, m);
+    assert_metadata_json_eq(&persisted_before, &store.read_metadata()?);
+    Ok(())
+}
+
+fn split_runner(target: &Utf8Path) -> Result<(TaskRunner, Arc<FakeHarnessAdapter>)> {
+    use crate::harness_config::{RefactorMinimum, update_replan_minimum, update_subtasks_minimum};
+    update_subtasks_minimum(target, RefactorMinimum::High)?;
+    update_replan_minimum(target, RefactorMinimum::High)?;
+    let fake = Arc::new(FakeHarnessAdapter::with_actions([
+        (
+            "plan".into(),
+            vec![
+                FakeAction::text("Original plan".into()).with_usage(2, 4),
+                FakeAction::text("New plan".into()),
+            ],
+        ),
+        (
+            "plan_difficulty".into(),
+            vec![
+                FakeAction::json(eligible_split_score("high")),
+                FakeAction::json(eligible_split_score("high")),
+            ],
+        ),
+    ]));
+    Ok((fake_builtin_runner(fake.clone()), fake))
+}
+
+async fn run_split(runner: &TaskRunner, target: &Utf8Path) -> Result<TaskOutcome> {
+    runner
+        .start_controlled_with_options(
+            "plan_implement_review",
+            workflow_input(target, "Make changes"),
+            1,
+            tui_control(StepAutomationMode::Automatic),
+            TaskOptions::default()
+                .with_step_automation_overrides([("replan".into(), StepAutomationMode::Manual)]),
+        )
+        .await
+}
+
+#[tokio::test]
+async fn automatic_split_precedes_manual_replan_and_hands_off_to_scheduler() -> Result<()> {
+    for imported in [false, true] {
+        let (_temp, target) = temp_git_repo();
+        let (runner, fake) = split_runner(&target)?;
+        let outcome = if imported {
+            let id = runner.prepare_interactive_plan(
+                &target,
+                workflow_input(&target, "Make changes"),
+                TaskOptions::default(),
+                InteractivePlan {
+                    plan: "Original plan".into(),
+                    transcript: crate::artifacts::encode_transcript_event(
+                        &crate::artifacts::TranscriptEvent::agent("private chat"),
+                    )?,
+                    source: json!({"turns":[]}),
+                    attachments: Vec::new(),
+                },
+            )?;
+            runner
+                .start_prepared(&target, id, tui_control(StepAutomationMode::Automatic))
+                .await?
+        } else {
+            run_split(&runner, &target).await?
+        };
+        assert_eq!(outcome.status, TaskStatus::WaitingForDependencies);
+        let id = outcome.task_id;
+        let store = ArtifactStore::open(&target, id)?;
+        let m = store.read_metadata()?;
+        let group = m.plan_group().unwrap();
+        let e = m.latest_step_execution("plan").unwrap();
+        assert_eq!(e.interactive_import, imported);
+        assert_eq!((e.sequence, e.attempt), (group.sequence, group.attempt));
+        assert_eq!(group.phase, crate::artifacts::GroupPhase::Preparing);
+        assert_eq!(group.prepared, 0);
+        assert!(group.question.is_none() && group.answer_order.is_none());
+        assert!(ArtifactStore::latest_plan_question(store.root(), &e.execution_dir).is_none());
+        let plan = m.step("plan").unwrap();
+        assert_eq!(plan.status, StepStatus::Completed);
+        assert_eq!(plan.artifact, Some(format!("{}/plan.md", e.execution_dir)));
+        assert_eq!(
+            store.read_markdown_artifact("plan")?.trim(),
+            "Original plan"
+        );
+        assert!(m.step("replan").is_none() && m.latest_step_execution("implement").is_none());
+        assert!(!store.final_patch_path().exists());
+        if imported {
+            assert_eq!(fake.calls(), ["plan_difficulty"]);
+        } else {
+            assert_eq!(fake.calls(), ["plan", "plan_difficulty"]);
+        }
+        let children = &m.subtasks.as_ref().unwrap().children;
+        assert_eq!(children.len(), 2);
+        for child in children {
+            assert!(!crate::artifacts::task_root(&target, child.task_id).exists());
+        }
+        for _ in 0..2 {
+            plan_subtasks::reconcile(&target, id)?;
+            let saved = store.read_metadata()?;
+            assert_eq!(saved.plan_group().unwrap().prepared, 2);
+            assert!(
+                saved
+                    .subtasks
+                    .unwrap()
+                    .children
+                    .iter()
+                    .map(|c| c.task_id)
+                    .eq(children.iter().map(|c| c.task_id))
+            );
+        }
+        for (index, child) in children.iter().enumerate() {
+            let child_store = ArtifactStore::open(&target, child.task_id)?;
+            let launch = crate::launch_manifest::read_tui_launch_manifest(child_store.root())?;
+            assert!(launch.answer_order.is_none());
+            let child = child_store.read_metadata()?;
+            assert_eq!(
+                evaluate_task_dependencies(&target, &child).is_satisfied(),
+                index == 0
+            );
+            if index == 1 {
+                assert!(child.depends_on.contains(&children[0].task_id));
+            }
+        }
+        #[cfg(feature = "tui-harness-tests")]
+        crate::tui::assert_plan_subtask_launch(&target, children[0].task_id)?;
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn automatic_split_uses_live_mode_and_task_override_for_automation_source() -> Result<()> {
+    use crate::workflows::types::TaskAutomationMode;
+    use StepAutomationMode::{Automatic, Manual};
+    struct Switch {
+        fake: Arc<FakeHarnessAdapter>,
+        tx: tokio::sync::watch::Sender<WorkspaceAutomation>,
+    }
+    #[async_trait::async_trait]
+    impl HarnessAdapter for Switch {
+        async fn execute(&self, request: HarnessRequest) -> Result<HarnessResponse> {
+            if request.step_id == "plan_difficulty" {
+                self.tx.send_modify(|modes| {
+                    modes
+                        .get_mut("plan_implement_review")
+                        .unwrap()
+                        .insert("plan".into(), Automatic);
+                });
+            }
+            self.fake.execute(request).await
+        }
+    }
+    for manual in [true, false] {
+        let (_temp, target) = temp_git_repo();
+        let (_, fake) = split_runner(&target)?;
+        let (tx, rx) = tokio::sync::watch::channel(WorkspaceAutomation::from([(
+            "plan_implement_review".into(),
+            std::collections::BTreeMap::from([("plan".into(), Manual)]),
+        )]));
+        let mut adapters = HarnessAdapterMap::new();
+        adapters.insert(
+            HarnessKind::Codex,
+            Arc::new(Switch {
+                fake: fake.clone(),
+                tx,
+            }),
+        );
+        let runner = TaskRunner::new(crate::workflows::built_in_registry()?, adapters);
+        let mut options =
+            TaskOptions::default().with_automation_source(crate::artifacts::AutomationTaskSource {
+                rule_id: "rule".into(),
+                trigger_kind: crate::artifacts::AutomationTriggerKind::Schedule,
+                fire_key: "fire".into(),
+                fired_at: OffsetDateTime::UNIX_EPOCH,
+                tracker_issue: None,
+            });
+        if manual {
+            options = options.with_automation(TaskAutomationMode::Manual);
+        }
+        let control = TaskControl {
+            tui_owned: true,
+            live_automation: Some(rx),
+            ..Default::default()
+        };
+        let outcome = runner
+            .start_controlled_with_options(
+                "plan_implement_review",
+                workflow_input(&target, "Make changes"),
+                1,
+                control,
+                options.clone(),
+            )
+            .await?;
+        let store = ArtifactStore::open(&target, outcome.task_id)?;
+        let saved = store.read_metadata()?;
+        assert_eq!(saved.plan_group().is_some(), !manual);
+        assert_eq!(
+            saved.runtime_options.unwrap().automation(),
+            options.automation()
+        );
+        if manual {
+            assert_pending_planning_approval(&store, outcome.task_id, "plan", "Original plan");
+        }
+        assert_eq!(fake.calls(), ["plan", "plan_difficulty"]);
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn automatic_split_ineligible_routes_to_manual_replan() -> Result<()> {
+    use crate::harness_config::{RefactorMinimum, update_replan_minimum, update_subtasks_minimum};
+    for case in [
+        "cli",
+        "unattended",
+        "disabled",
+        "below",
+        "missing",
+        "indivisible",
+        "small",
+        "invalid",
+        "offline",
+    ] {
+        let (_temp, target) = temp_git_repo();
+        update_replan_minimum(&target, RefactorMinimum::Low)?;
+        update_subtasks_minimum(
+            &target,
+            if case == "disabled" {
+                RefactorMinimum::Disabled
+            } else {
+                RefactorMinimum::High
+            },
+        )?;
+        let mut score = eligible_split_score(if case == "below" { "medium" } else { "high" });
+        match case {
+            "missing" => {
+                score.as_object_mut().unwrap().remove("subtasks");
+            }
+            "indivisible" => {
+                score["subtasks"] = json!([]);
+                score["no_split_reason"] = json!("Single edit");
+            }
+            "small" => {
+                score["subtasks"].as_array_mut().unwrap().pop();
+            }
+            "invalid" => score["subtasks"][0]["title"] = json!(""),
+            _ => {}
+        }
+        let classify = if case == "offline" {
+            FakeAction::fail("offline".into())
+        } else {
+            FakeAction::json(score)
+        };
+        let fake = Arc::new(FakeHarnessAdapter::with_actions([
+            (
+                "plan".into(),
+                vec![
+                    FakeAction::text("Plan".into()),
+                    FakeAction::text("Replacement".into()),
+                ],
+            ),
+            (
+                "plan_difficulty".into(),
+                vec![classify, FakeAction::json(eligible_split_score("high"))],
+            ),
+            ("replan".into(), vec![FakeAction::text("Revision".into())]),
+        ]));
+        let control = if case == "cli" {
+            TaskControl::default()
+        } else {
+            let mut control = tui_control(StepAutomationMode::Automatic);
+            control.tui_owned = case != "unattended";
+            control
+        };
+        let options = TaskOptions::default().with_step_automation_overrides([
+            ("plan".into(), StepAutomationMode::Automatic),
+            ("replan".into(), StepAutomationMode::Manual),
+        ]);
+        let runner = fake_builtin_runner(fake.clone())
+            .with_rate_limit_reader(Arc::new(ScriptedRateLimitReader::default()));
+        let outcome = runner
+            .start_controlled_with_options(
+                "plan_implement_review",
+                workflow_input(&target, "Make changes"),
+                1,
+                control,
+                options,
+            )
+            .await?;
+        let store = ArtifactStore::open(&target, outcome.task_id)?;
+        assert_eq!(
+            fake.calls(),
+            ["plan", "plan_difficulty", "replan"],
+            "{case}"
+        );
+        assert_pending_planning_approval(&store, outcome.task_id, "replan", "Revision");
+        let m = store.read_metadata()?;
+        assert!(m.subtasks.is_none());
+        assert_eq!(
+            m.step("plan").unwrap().warnings.is_empty(),
+            case != "offline"
+        );
+        if case == "below" {
+            runner
+                .retry_step_controlled(
+                    &target,
+                    outcome.task_id,
+                    "plan",
+                    tui_control(StepAutomationMode::Automatic),
+                )
+                .await?;
+            let replacement = store.read_metadata()?;
+            let group = replacement.plan_group().unwrap();
+            assert_eq!(group.attempt, 2);
+            assert_eq!(
+                group.sequence,
+                replacement.latest_step_execution("plan").unwrap().sequence
+            );
+            assert!(replacement.step("replan").is_none());
+            assert_eq!(
+                replacement.latest_step_execution("replan"),
+                m.latest_step_execution("replan")
+            );
+        }
+    }
+    Ok(())
+}
+
+fn fail_split_publication(persistent: bool) -> impl Drop {
+    let fired = std::cell::Cell::new(false);
+    set_before_persist_fault_hook(move |path| {
+        if path.ends_with("task.json") && path.exists() {
+            let saved: TaskMetadata = serde_json::from_slice(&fs::read(path)?)?;
+            if saved.latest_step_execution("plan").is_some_and(|e| {
+                !e.forecast.is_empty() && e.difficulty.is_some() && e.completed_at.is_none()
+            }) && (persistent || !fired.replace(true))
+            {
+                bail!("injected split publication error");
+            }
+        }
+        Ok(())
+    })
+}
+
+#[tokio::test]
+async fn automatic_split_publication_and_block_storage_failure_escapes() -> Result<()> {
+    let (_temp, target) = temp_git_repo();
+    let (runner, fake) = split_runner(&target)?;
+    let error = {
+        let _fault = fail_split_publication(true);
+        run_split(&runner, &target).await.unwrap_err()
+    };
+    assert!(format!("{error:#}").contains("injected split publication error"));
+    let mut tasks = fs::read_dir(tasks_root(&target))?;
+    let id = Uuid::parse_str(&tasks.next().unwrap()?.file_name().to_string_lossy())?;
+    assert!(tasks.next().is_none());
+    let store = ArtifactStore::open(&target, id)?;
+    let durable = store.read_metadata()?;
+    assert_eq!(durable.status, TaskStatus::Running);
+    assert!(durable.subtasks.is_none() && durable.worktree_recovery.is_none());
+    let plan = durable.step("plan").unwrap();
+    assert!(plan.worktree.as_ref().unwrap().is_dir());
+    let execution = durable.latest_step_execution("plan").unwrap();
+    assert!(execution.difficulty.is_some() && !execution.forecast.is_empty());
+    let recovery = durable.automatic_split_recovery().unwrap();
+    assert_eq!(recovery.sequence, execution.sequence);
+    let error = runner.resume(&target, id).await.unwrap_err();
+    assert!(error.to_string().contains("owning TUI"));
+    assert_metadata_json_eq(&durable, &store.read_metadata()?);
+    runner
+        .resume_controlled(&target, id, tui_control(StepAutomationMode::Automatic))
+        .await?;
+    let resumed = store.read_metadata()?;
+    assert!(resumed.automatic_split_recovery().is_none());
+    assert_eq!(resumed.plan_group().unwrap().sequence, execution.sequence);
+    assert_eq!(fake.calls(), ["plan", "plan_difficulty"]);
+    Ok(())
+}
+
+#[tokio::test]
+async fn automatic_split_recovers_saved_evidence_or_replaces_attempt() -> Result<()> {
+    use StepAutomationMode::{Automatic, Manual};
+    for action in ["auto", "approve", "split", "retry"] {
+        let (_temp, target) = temp_git_repo();
+        let (runner, fake) = split_runner(&target)?;
+        let outcome = {
+            let _fault = fail_split_publication(false);
+            run_split(&runner, &target).await?
+        };
+        let id = outcome.task_id;
+        let store = ArtifactStore::open(&target, id)?;
+        let blocked = store.read_metadata()?;
+        assert_eq!(blocked.status, TaskStatus::Blocked);
+        let plan = blocked.step("plan").unwrap();
+        assert_eq!(plan.status, StepStatus::Blocked);
+        assert!(
+            plan.error
+                .as_ref()
+                .unwrap()
+                .contains("injected split publication error")
+        );
+        assert!(blocked.worktree_recovery.is_some());
+        assert!(plan.pending_question.is_none() && blocked.subtasks.is_none());
+        let marker = blocked.automatic_split_recovery().unwrap();
+        assert!(runner.resume(&target, id).await.is_err());
+        assert!(runner.retry_step(&target, id, "implement").await.is_err());
+        assert!(accept_plan_approval(&target, id, "plan").is_err());
+        assert_metadata_json_eq(&blocked, &store.read_metadata()?);
+        if action == "auto" {
+            let mut unsafe_plan = blocked.clone();
+            let label = read_only_worktree_violation_file_name(marker.attempt);
+            unsafe_plan.ensure_step_auxiliary_artifact(
+                "plan",
+                label.clone(),
+                label,
+                StepAuxiliaryArtifactKind::Log,
+            )?;
+            store.replace_metadata(&unsafe_plan)?;
+            let error = runner
+                .resume_controlled(&target, id, tui_control(Automatic))
+                .await
+                .unwrap_err();
+            assert!(error.to_string().contains("read-only worktree violation"));
+            assert_metadata_json_eq(&unsafe_plan, &store.read_metadata()?);
+            store.replace_metadata(&blocked)?;
+        }
+        let path = store
+            .latest_execution("plan")?
+            .output_path(StepArtifactFormat::Markdown);
+        let markdown = fs::read(&path)?;
+        fs::write(&path, "Changed")?;
+        assert!(
+            runner
+                .resume_controlled(&target, id, tui_control(Automatic))
+                .await
+                .is_err()
+        );
+        fs::remove_file(&path)?;
+        assert!(
+            runner
+                .resume_controlled(&target, id, tui_control(Automatic))
+                .await
+                .is_err()
+        );
+        fs::write(&path, markdown)?;
+        if action == "retry" {
+            runner
+                .retry_step_controlled(&target, id, "plan", tui_control(Automatic))
+                .await?;
+            let saved = store.read_metadata()?;
+            let group = saved.plan_group().unwrap();
+            assert!(group.sequence > marker.sequence && group.attempt > marker.attempt);
+            assert!(saved.execution(marker.sequence).is_some());
+            assert!(saved.automatic_split_recovery().is_none());
+            continue;
+        }
+        let mode = if action == "auto" { Automatic } else { Manual };
+        if action == "approve" {
+            let root = store.root().to_owned();
+            let execution = blocked
+                .latest_step_execution("plan")
+                .unwrap()
+                .execution_dir
+                .clone();
+            let fired = std::cell::Cell::new(false);
+            let _fault = set_before_persist_fault_hook(move |path| {
+                if path.ends_with("task.json")
+                    && ArtifactStore::latest_plan_question(&root, &execution).is_some()
+                    && !fired.replace(true)
+                {
+                    bail!("approval publication failed");
+                }
+                Ok(())
+            });
+            runner
+                .resume_controlled(&target, id, tui_control(mode))
+                .await?;
+            let failed = store.read_metadata()?;
+            assert_eq!(failed.status, TaskStatus::Blocked);
+            assert_eq!(failed.automatic_split_recovery(), Some(marker));
+            assert!(failed.step("plan").unwrap().pending_question.is_none());
+            assert!(accept_plan_approval(&target, id, "plan").is_err());
+        }
+        if action == "auto" {
+            let mut interrupted = store.read_metadata()?;
+            store.set_task_status(&mut interrupted, TaskStatus::Queued)?;
+            let root = store.root().to_owned();
+            let patch = store.final_patch_path();
+            {
+                let _fault = set_before_persist_fault_hook(move |path| {
+                    if path.ends_with("task.json") {
+                        let m: TaskMetadata = serde_json::from_slice(&fs::read(path)?)?;
+                        if m.status == TaskStatus::Running && m.automatic_split_recovery().is_some()
+                        {
+                            fs::write(crate::artifacts::task_final_patch_path(&root), "obstacle")?;
+                        }
+                    }
+                    Ok(())
+                });
+                runner
+                    .start_prepared(&target, id, tui_control(mode))
+                    .await?;
+            }
+            let failed = store.read_metadata()?;
+            assert_eq!(failed.status, TaskStatus::Blocked);
+            assert_eq!(failed.automatic_split_recovery(), Some(marker));
+            assert!(
+                failed
+                    .step("plan")
+                    .unwrap()
+                    .error
+                    .as_ref()
+                    .unwrap()
+                    .contains("no longer eligible")
+            );
+            fs::remove_file(patch)?;
+        }
+        match action {
+            #[cfg(feature = "tui-harness-tests")]
+            "auto" => {
+                for _ in 0..2 {
+                    crate::tui::assert_plan_subtask_launch_choice(&target, None, 3)?;
+                    let paused = store.read_metadata()?;
+                    assert_eq!(paused.status, TaskStatus::Blocked);
+                    assert_eq!(paused.automatic_split_recovery(), Some(marker));
+                }
+                crate::tui::resume_task_with_owning_tui(&target, id, 0)?;
+                execute_durable_manifest(&target, id, &fake).await?;
+            }
+            _ => {
+                runner
+                    .resume_controlled(&target, id, tui_control(mode))
+                    .await?;
+            }
+        }
+        let saved = store.read_metadata()?;
+        assert!(saved.automatic_split_recovery().is_none());
+        assert_eq!(fake.calls(), ["plan", "plan_difficulty"]);
+        let e = saved.latest_step_execution("plan").unwrap();
+        assert_eq!((e.sequence, e.attempt), (marker.sequence, marker.attempt));
+        let original = blocked.latest_step_execution("plan").unwrap();
+        assert_eq!(e.forecast, original.forecast);
+        assert_eq!(e.requests, original.requests);
+        assert_eq!(e.transcripts, original.transcripts);
+        assert_eq!(e.difficulty, original.difficulty);
+        if mode == Manual {
+            assert_pending_planning_approval(&store, id, "plan", "Original plan");
+            if action == "approve" {
+                accept_plan_approval(&target, id, "plan")?;
+                continue;
+            }
+            plan_subtasks::approve(&target, make_plan_approval(&store, &saved, false))?;
+        }
+        let published = store.read_metadata()?;
+        let group = published.plan_group().unwrap();
+        assert_eq!(group.markdown_digest, marker.markdown_digest);
+        assert_eq!(group.assessment_digest, marker.assessment_digest);
+    }
+    Ok(())
+}
+
+fn eligible_split_score(tier: &str) -> serde_json::Value {
+    let mut score = difficulty_response(
+        tier,
+        "Split the work into ordered parts. Verify each part directly.",
+    );
+    score["subtasks"] = json!([
+        {
+            "id": "one", "title": "Edit one", "scope": "Implement one",
+            "verification": "Check one", "complexity": "low", "depends_on": []
+        },
+        {
+            "id": "two", "title": "Edit two", "scope": "Implement two",
+            "verification": "Check two", "complexity": "medium",
+            "depends_on": [{"id": "one", "reason": "needed first"}]
+        },
+    ]);
+    score["no_split_reason"] = json!(null);
+    score
+}
+
+async fn running_eligible_fixture()
+-> Result<(tempfile::TempDir, Utf8PathBuf, ArtifactStore, TaskMetadata)> {
+    let (temp, target, id, _fake) =
+        start_plan_split_task(eligible_split_score("high"), TaskOptions::default()).await?;
+    let store = ArtifactStore::open(&target, id)?;
+    let mut m = store.read_metadata()?;
+    mark_plan_running(&store, &mut m)?;
+    Ok((temp, target, store, m))
+}
+
+fn graph_step(m: &TaskMetadata, id: &str) -> Step {
+    m.graph.as_ref().unwrap().step(id).unwrap().clone()
+}
+
+fn tui_control(mode: StepAutomationMode) -> TaskControl {
+    let mut control = live_control(&[("plan", mode)]);
+    control.tui_owned = true;
+    control
+}
+
+fn set_frozen_minimum(m: &mut TaskMetadata, minimum: crate::harness_config::RefactorMinimum) {
+    m.runtime_options.as_mut().unwrap().subtasks_minimum = minimum;
+}
+
+fn eligibility_execution_mut(m: &mut TaskMetadata) -> &mut crate::artifacts::StepExecutionRecord {
+    m.step_executions
+        .iter_mut()
+        .rev()
+        .find(|e| e.step_id == "plan")
+        .unwrap()
+}
+
+fn eligibility_scored_mut(m: &mut TaskMetadata) -> &mut crate::artifacts::Assessment {
+    match &mut eligibility_execution_mut(m).difficulty {
+        Some(crate::artifacts::PlanClassification::Scored(a)) => a,
+        _ => panic!("missing score"),
+    }
+}
+
+fn eligible(m: &TaskMetadata, control: &TaskControl) -> bool {
+    let step = graph_step(m, "plan");
+    let mode = control
+        .decision(&m.workflow_id, &step, &TaskOptions::default())
+        .automation;
+    plan_subtasks::automatic_eligible(control, m, &step, mode)
+}
+
+#[tokio::test]
+async fn automatic_split_eligibility_accepts_qualifying_current_plan() -> Result<()> {
+    use crate::harness_config::RefactorMinimum;
+    let (_temp, _target, _store, baseline) = running_eligible_fixture().await?;
+    let auto = || tui_control(StepAutomationMode::Automatic);
+
+    // High tier meets the frozen High threshold exactly; the decision is
+    // side-effect free.
+    let before = baseline.clone();
+    assert!(eligible(&baseline, &auto()));
+    assert_metadata_json_eq(&before, &baseline);
+
+    // Higher difficulty than the threshold also qualifies.
+    let mut higher = baseline.clone();
+    set_frozen_minimum(&mut higher, RefactorMinimum::Medium);
+    assert!(eligible(&higher, &auto()));
+    let mut xhigh = baseline.clone();
+    {
+        let a = eligibility_scored_mut(&mut xhigh);
+        a.difficulty = 9;
+        a.raw_difficulty = 9;
+        a.tier = crate::artifacts::Difficulty::XHigh;
+        a.architectural_interactions = 3;
+        a.implementation_complexity = 2;
+        a.defect_risk = 2;
+        a.verification_difficulty = 1;
+    }
+    assert!(eligible(&xhigh, &auto()));
+
+    // Automation-origin tasks resumed by the owning TUI qualify on the
+    // current execution context alone.
+    let mut resumed = baseline.clone();
+    resumed.automation_source = Some(crate::artifacts::AutomationTaskSource {
+        rule_id: "rule-1".to_owned(),
+        trigger_kind: crate::artifacts::AutomationTriggerKind::Schedule,
+        fire_key: "fire-1".to_owned(),
+        fired_at: time::OffsetDateTime::UNIX_EPOCH,
+        tracker_issue: None,
+    });
+    assert!(eligible(&resumed, &auto()));
+
+    // Imported Plans qualify both once resumed running and while the
+    // import still waits pending.
+    let mut imported = baseline.clone();
+    eligibility_execution_mut(&mut imported).interactive_import = true;
+    assert!(eligible(&imported, &auto()));
+    let mut pending_import = imported.clone();
+    pending_import.step_mut("plan")?.status = StepStatus::Pending;
+    assert!(eligible(&pending_import, &auto()));
+
+    // A fresh retry qualifies on its own current assessment.
+    let mut retry = baseline.clone();
+    let attempt = retry.step("plan").unwrap().attempts + 1;
+    let mut execution = retry.latest_step_execution("plan").unwrap().clone();
+    execution.attempt = attempt;
+    execution.sequence = retry
+        .step_executions
+        .iter()
+        .map(|e| e.sequence)
+        .max()
+        .unwrap()
+        + 1;
+    execution.completed_at = None;
+    execution.outcome = None;
+    retry.step_mut("plan")?.attempts = attempt;
+    retry.step_executions.push(execution);
+    assert!(eligible(&retry, &auto()));
+    Ok(())
+}
+
+#[tokio::test]
+async fn automatic_split_eligibility_rejects_threshold_and_context_mismatches() -> Result<()> {
+    use crate::harness_config::RefactorMinimum;
+    let (_temp, _target, _store, baseline) = running_eligible_fixture().await?;
+
+    // Below the frozen threshold, and Disabled at any difficulty.
+    let mut below = baseline.clone();
+    set_frozen_minimum(&mut below, RefactorMinimum::XHigh);
+    assert!(!eligible(
+        &below,
+        &tui_control(StepAutomationMode::Automatic)
+    ));
+    let mut disabled = baseline.clone();
+    set_frozen_minimum(&mut disabled, RefactorMinimum::Disabled);
+    assert!(!eligible(
+        &disabled,
+        &tui_control(StepAutomationMode::Automatic)
+    ));
+
+    // Manual Plan resolution, whether from live control or the run mode.
+    assert!(!eligible(
+        &baseline,
+        &tui_control(StepAutomationMode::Manual)
+    ));
+    {
+        let step = graph_step(&baseline, "plan");
+        let manual = TaskOptions::default()
+            .with_automation(crate::workflows::types::TaskAutomationMode::Manual);
+        assert!(!plan_subtasks::automatic_eligible(
+            &tui_control(StepAutomationMode::Automatic),
+            &baseline,
+            &step,
+            tui_control(StepAutomationMode::Automatic)
+                .decision(&baseline.workflow_id, &step, &manual)
+                .automation
+        ));
+    }
+
+    // CLI and unattended automation have no owning TUI.
+    let mut cli = live_control(&[("plan", StepAutomationMode::Automatic)]);
+    cli.tui_owned = false;
+    assert!(!eligible(&baseline, &cli));
+    assert!(!eligible(&baseline, &TaskControl::default()));
+
+    // Other workflows are not the original Plan.
+    let mut other = baseline.clone();
+    other.workflow_id = "single".to_owned();
+    assert!(!eligible(
+        &other,
+        &tui_control(StepAutomationMode::Automatic)
+    ));
+    Ok(())
+}
+
+#[tokio::test]
+async fn automatic_split_eligibility_rejects_replan_child_group_and_prior_progress() -> Result<()> {
+    let (_temp, _target, _store, baseline) = running_eligible_fixture().await?;
+    let auto = || tui_control(StepAutomationMode::Automatic);
+
+    // The Replan step itself and a completed Replan revision.
+    assert!(!plan_subtasks::automatic_eligible(
+        &auto(),
+        &baseline,
+        &graph_step(&baseline, "replan"),
+        StepAutomationMode::Automatic
+    ));
+    let mut revised = baseline.clone();
+    let mut replan_meta = StepTaskMetadata::pending(&graph_step(&baseline, "replan"));
+    replan_meta.status = StepStatus::Completed;
+    revised.steps.push(replan_meta);
+    assert!(!eligible(&revised, &auto()));
+
+    // Child tasks cannot split again.
+    let mut child = baseline.clone();
+    child.parent_subtask = Some(crate::artifacts::TaskParentSubtask {
+        parent_task_id: Uuid::new_v4(),
+        index: 1,
+        total: 2,
+        title: "outer".to_owned(),
+        previous_sibling_id: None,
+        workflow: None,
+    });
+    assert!(!eligible(&child, &auto()));
+
+    // Existing groups are preserved.
+    let mut grouped = baseline.clone();
+    grouped.subtasks = Some(crate::artifacts::TaskSubtasks {
+        parallel: false,
+        children: vec![],
+        workflow: None,
+    });
+    assert!(!eligible(&grouped, &auto()));
+
+    // Known prior implementation or delivery keeps normal routing.
+    for downstream in ["implement", "rework-1"] {
+        let mut prior = baseline.clone();
+        let mut execution = prior.latest_step_execution("plan").unwrap().clone();
+        execution.step_id = downstream.to_owned();
+        execution.sequence = prior
+            .step_executions
+            .iter()
+            .map(|e| e.sequence)
+            .max()
+            .unwrap()
+            + 1;
+        prior.step_executions.push(execution);
+        assert!(!eligible(&prior, &auto()), "{downstream}");
+    }
+    let mut committed = baseline.clone();
+    committed.git_commit = Some(crate::artifacts::TaskGitCommit {
+        sha: "abc".to_owned(),
+        subject: None,
+        branch: None,
+        committed_at: time::OffsetDateTime::UNIX_EPOCH,
+    });
+    assert!(!eligible(&committed, &auto()));
+    let mut delivered = baseline.clone();
+    delivered
+        .previous_deliveries
+        .push(crate::artifacts::PreviousDelivery {
+            commit: crate::artifacts::TaskGitCommit {
+                sha: "abc".to_owned(),
+                subject: None,
+                branch: None,
+                committed_at: time::OffsetDateTime::UNIX_EPOCH,
+            },
+            pull_request: None,
+            succeeded_items: vec![],
+        });
+    assert!(!eligible(&delivered, &auto()));
+    let mut recovering = baseline.clone();
+    recovering.worktree_recovery_error = Some("boom".to_owned());
+    assert!(!eligible(&recovering, &auto()));
+    Ok(())
+}
+
+#[tokio::test]
+async fn automatic_split_eligibility_rejects_missing_stale_and_malformed_assessments() -> Result<()>
+{
+    let (_temp, _target, _store, baseline) = running_eligible_fixture().await?;
+    let auto = || tui_control(StepAutomationMode::Automatic);
+
+    // Missing, pending, submitted, skipped and legacy classifications.
+    for difficulty in [
+        None,
+        Some(crate::artifacts::PlanClassification::Pending),
+        Some(crate::artifacts::PlanClassification::Submitted),
+        Some(crate::artifacts::PlanClassification::Skipped {
+            warning: "unavailable".to_owned(),
+        }),
+        Some(crate::artifacts::PlanClassification::Classified {
+            difficulty: crate::artifacts::Difficulty::High,
+            reason: "Legacy assessment. It carries no split.".to_owned(),
+        }),
+    ] {
+        let mut m = baseline.clone();
+        eligibility_execution_mut(&mut m).difficulty = difficulty;
+        assert!(!eligible(&m, &auto()));
+    }
+
+    // Inconsistent score and malformed breakdowns fail as a whole.
+    let mut inconsistent = baseline.clone();
+    eligibility_scored_mut(&mut inconsistent).difficulty = 255;
+    assert!(!eligible(&inconsistent, &auto()));
+    for breakdown in [
+        None,
+        Some(crate::artifacts::Breakdown::Unavailable {}),
+        Some(crate::artifacts::Breakdown::Indivisible {
+            reason: "one small edit".to_owned(),
+        }),
+    ] {
+        let mut m = baseline.clone();
+        eligibility_scored_mut(&mut m).breakdown = breakdown;
+        assert!(!eligible(&m, &auto()));
+    }
+
+    // Fewer than two outcomes, non-topological order, unknown and
+    // self dependencies.
+    let mut undersized = baseline.clone();
+    if let Some(crate::artifacts::Breakdown::Split { subtasks }) =
+        &mut eligibility_scored_mut(&mut undersized).breakdown
+    {
+        subtasks.truncate(1);
+    }
+    assert!(!eligible(&undersized, &auto()));
+    let mut empty = baseline.clone();
+    if let Some(crate::artifacts::Breakdown::Split { subtasks }) =
+        &mut eligibility_scored_mut(&mut empty).breakdown
+    {
+        subtasks.clear();
+    }
+    assert!(!eligible(&empty, &auto()));
+    let mut unordered = baseline.clone();
+    if let Some(crate::artifacts::Breakdown::Split { subtasks }) =
+        &mut eligibility_scored_mut(&mut unordered).breakdown
+    {
+        subtasks.swap(0, 1);
+    }
+    assert!(!eligible(&unordered, &auto()));
+    let mut unknown = baseline.clone();
+    if let Some(crate::artifacts::Breakdown::Split { subtasks }) =
+        &mut eligibility_scored_mut(&mut unknown).breakdown
+    {
+        subtasks[1].depends_on[0].id = "missing".to_owned();
+    }
+    assert!(!eligible(&unknown, &auto()));
+    let mut self_dep = baseline.clone();
+    if let Some(crate::artifacts::Breakdown::Split { subtasks }) =
+        &mut eligibility_scored_mut(&mut self_dep).breakdown
+    {
+        subtasks[0].depends_on.push(crate::artifacts::Prerequisite {
+            id: "one".to_owned(),
+            reason: "self".to_owned(),
+        });
+    }
+    assert!(!eligible(&self_dep, &auto()));
+
+    // Stale attempts: the step moved on, or the current execution carries
+    // no assessment of its own.
+    let mut stale = baseline.clone();
+    stale.step_mut("plan")?.attempts += 1;
+    assert!(!eligible(&stale, &auto()));
+    let mut current_missing = baseline.clone();
+    let attempt = current_missing.step("plan").unwrap().attempts + 1;
+    let mut execution = current_missing
+        .latest_step_execution("plan")
+        .unwrap()
+        .clone();
+    execution.attempt = attempt;
+    execution.sequence = current_missing
+        .step_executions
+        .iter()
+        .map(|e| e.sequence)
+        .max()
+        .unwrap()
+        + 1;
+    execution.difficulty = None;
+    current_missing.step_mut("plan")?.attempts = attempt;
+    current_missing.step_executions.push(execution);
+    assert!(!eligible(&current_missing, &auto()));
+
+    // Completed executions, checkpoints and conflicting artifact pointers.
+    let mut completed = baseline.clone();
+    eligibility_execution_mut(&mut completed).completed_at = Some(time::OffsetDateTime::UNIX_EPOCH);
+    assert!(!eligible(&completed, &auto()));
+    let mut done = baseline.clone();
+    done.step_mut("plan")?.status = StepStatus::Completed;
+    assert!(!eligible(&done, &auto()));
+    let mut checkpointed = baseline.clone();
+    checkpointed.step_mut("plan")?.pending_question =
+        Some("executions/1/question-01.json".to_owned());
+    assert!(!eligible(&checkpointed, &auto()));
+    let mut wrong_artifact = baseline.clone();
+    wrong_artifact.step_mut("plan")?.artifact = Some("executions/999/plan.md".to_owned());
+    assert!(!eligible(&wrong_artifact, &auto()));
+    Ok(())
+}
+
+#[tokio::test]
+async fn plan_subtasks_creation_rejects_invalid_inputs() -> Result<()> {
+    fn plan_execution_mut(m: &mut TaskMetadata) -> &mut crate::artifacts::StepExecutionRecord {
+        m.step_executions
+            .iter_mut()
+            .rev()
+            .find(|e| e.step_id == "plan")
+            .unwrap()
+    }
+    fn scored_mut(m: &mut TaskMetadata) -> &mut crate::artifacts::Assessment {
+        match &mut plan_execution_mut(m).difficulty {
+            Some(crate::artifacts::PlanClassification::Scored(a)) => a,
+            _ => panic!("missing score"),
+        }
+    }
+
+    let (_temp, _target, store, running) = running_split_fixture().await?;
+    let markdown = store.read_markdown_artifact("plan")?;
+    let creation = || automatic_plan_creation(&running, markdown.clone());
+    for status in [
+        StepStatus::WaitingForUser,
+        StepStatus::Blocked,
+        StepStatus::Completed,
+    ] {
+        let mut m = running.clone();
+        m.step_mut("plan")?.status = status;
+        assert_split_rejected(&store, &mut m, creation())?;
+    }
+    let mut invalid = running.clone();
+    scored_mut(&mut invalid).difficulty = 255;
+    assert_split_rejected(&store, &mut invalid, creation())?;
+    let mut unavailable = running.clone();
+    scored_mut(&mut unavailable).breakdown = None;
+    assert_split_rejected(&store, &mut unavailable, creation())?;
+
+    // Stale sequence and attempt.
+    {
+        let mut m = running.clone();
+        let mut creation = creation();
+        if let plan_subtasks::Creation::Automatic { sequence, .. } = &mut creation {
+            *sequence += 1;
+        }
+        assert_split_rejected(&store, &mut m, creation)?;
+    }
+    {
+        let mut m = running.clone();
+        let mut creation = creation();
+        if let plan_subtasks::Creation::Automatic { attempt, .. } = &mut creation {
+            *attempt += 1;
+        }
+        assert_split_rejected(&store, &mut m, creation)?;
+    }
+    // A scored attempt with a recorded read-only violation cannot publish a group.
+    {
+        let mut m = running.clone();
+        let label = read_only_worktree_violation_file_name(m.step("plan").unwrap().attempts);
+        m.ensure_step_auxiliary_artifact(
+            "plan",
+            label.clone(),
+            label,
+            StepAuxiliaryArtifactKind::Log,
+        )?;
+        assert_split_rejected(&store, &mut m, creation())?;
+    }
+    // Altered Markdown.
+    {
+        let mut m = running.clone();
+        let altered = automatic_plan_creation(&m, format!("{markdown}!"));
+        assert_split_rejected(&store, &mut m, altered)?;
+    }
+    // Missing Markdown file.
+    {
+        let (_t, _target, store, mut m) = running_split_fixture().await?;
+        let creation = automatic_plan_creation(&m, store.read_markdown_artifact("plan")?);
+        let artifact = store
+            .root()
+            .join(m.step("plan").unwrap().artifact.clone().unwrap());
+        fs::remove_file(&artifact)?;
+        assert_split_rejected(&store, &mut m, creation)?;
+    }
+    // Unscored assessment.
+    {
+        let mut m = running.clone();
+        plan_execution_mut(&mut m).difficulty = Some(crate::artifacts::PlanClassification::Pending);
+        assert_split_rejected(&store, &mut m, creation())?;
+    }
+    // Indivisible breakdown.
+    {
+        let mut m = running.clone();
+        scored_mut(&mut m).breakdown = Some(crate::artifacts::Breakdown::Indivisible {
+            reason: "one small edit".to_owned(),
+        });
+        assert_split_rejected(&store, &mut m, creation())?;
+    }
+    // Undersized split.
+    {
+        let mut m = running.clone();
+        let a = scored_mut(&mut m);
+        if let Some(crate::artifacts::Breakdown::Split { subtasks }) = &mut a.breakdown {
+            subtasks.truncate(1);
+        }
+        assert_split_rejected(&store, &mut m, creation())?;
+    }
+    // Non-topological stored order.
+    {
+        let mut m = running.clone();
+        let a = scored_mut(&mut m);
+        if let Some(crate::artifacts::Breakdown::Split { subtasks }) = &mut a.breakdown {
+            subtasks.swap(0, 1);
+        }
+        assert_split_rejected(&store, &mut m, creation())?;
+    }
+    // Unsafe self-dependency.
+    {
+        let mut m = running.clone();
+        m.depends_on = vec![m.id];
+        assert_split_rejected(&store, &mut m, creation())?;
+    }
+    // Invalid retained image attachment.
+    {
+        let mut m = running.clone();
+        m.input.as_mut().unwrap().image_attachments.push(
+            crate::workflows::types::HarnessImageAttachment {
+                name: "missing.png".to_owned(),
+                path: "attachments/missing.png".into(),
+                mime_type: "image/png".to_owned(),
+                width: 1,
+                height: 1,
+                size_bytes: 1,
+            },
+        );
+        assert_split_rejected(&store, &mut m, creation())?;
+    }
+    // Malformed launch manifest.
+    {
+        let mut m = running.clone();
+        let markdown = markdown.clone();
+        let persisted_before = store.read_metadata()?;
+        let caller_before = m.clone();
+        let manifest_path = crate::launch_manifest::tui_launch_manifest_path(store.root());
+        fs::write(&manifest_path, "not json")?;
+        let creation = automatic_plan_creation(&m, markdown);
+        {
+            let _lock = store.acquire_execution_lock()?;
+            assert!(plan_subtasks::create_group(&store, &mut m, creation).is_err());
+        }
+        assert_metadata_json_eq(&caller_before, &m);
+        fs::remove_file(&manifest_path)?;
+        assert_metadata_json_eq(&persisted_before, &store.read_metadata()?);
+        assert!(store.read_metadata()?.subtasks.is_none());
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn plan_subtasks_creation_rejects_ownership_conflicts() -> Result<()> {
+    // Existing group.
+    {
+        let (_t, _target, store, mut m) = running_split_fixture().await?;
+        let markdown = store.read_markdown_artifact("plan")?;
+        {
+            let _lock = store.acquire_execution_lock()?;
+            create_automatic_group(&store, &mut m, markdown.clone())?;
+        }
+        let children_before = m.subtasks.as_ref().unwrap().children.clone();
+        m.status = TaskStatus::Running;
+        let creation = automatic_plan_creation(&m, markdown);
+        assert_split_rejected(&store, &mut m, creation)?;
+        assert_eq!(
+            store
+                .read_metadata()?
+                .subtasks
+                .unwrap()
+                .children
+                .iter()
+                .map(|c| c.task_id)
+                .collect::<Vec<_>>(),
+            children_before
+                .iter()
+                .map(|c| c.task_id)
+                .collect::<Vec<_>>()
+        );
+    }
+    // Nested member.
+    {
+        let (_t, _target, store, mut m) = running_split_fixture().await?;
+        let markdown = store.read_markdown_artifact("plan")?;
+        m.parent_subtask = Some(crate::artifacts::TaskParentSubtask {
+            parent_task_id: Uuid::new_v4(),
+            index: 1,
+            total: 1,
+            title: "outer".to_owned(),
+            previous_sibling_id: None,
+            workflow: None,
+        });
+        let creation = automatic_plan_creation(&m, markdown);
+        assert_split_rejected(&store, &mut m, creation)?;
+    }
+    // Worktree recovery error.
+    {
+        let (_t, _target, store, mut m) = running_split_fixture().await?;
+        let markdown = store.read_markdown_artifact("plan")?;
+        m.worktree_recovery_error = Some("boom".to_owned());
+        let creation = automatic_plan_creation(&m, markdown);
+        assert_split_rejected(&store, &mut m, creation)?;
+    }
+    // Downstream numbered rework execution.
+    {
+        let (_t, _target, store, mut m) = running_split_fixture().await?;
+        let markdown = store.read_markdown_artifact("plan")?;
+        let mut rework = m.latest_step_execution("plan").unwrap().clone();
+        rework.step_id = "rework-1".to_owned();
+        rework.sequence = m.step_executions.iter().map(|e| e.sequence).max().unwrap() + 1;
+        m.step_executions.push(rework);
+        let creation = automatic_plan_creation(&m, markdown);
+        assert_split_rejected(&store, &mut m, creation)?;
+    }
+    // Existing final patch.
+    {
+        let (_t, _target, store, mut m) = running_split_fixture().await?;
+        let markdown = store.read_markdown_artifact("plan")?;
+        fs::write(store.final_patch_path(), "patch")?;
+        let creation = automatic_plan_creation(&m, markdown);
+        assert_split_rejected(&store, &mut m, creation)?;
+    }
+    // Prior delivery evidence.
+    {
+        let (_t, _target, store, mut m) = running_split_fixture().await?;
+        let markdown = store.read_markdown_artifact("plan")?;
+        m.previous_deliveries
+            .push(crate::artifacts::PreviousDelivery {
+                commit: crate::artifacts::TaskGitCommit {
+                    sha: "abc".to_owned(),
+                    subject: None,
+                    branch: None,
+                    committed_at: time::OffsetDateTime::UNIX_EPOCH,
+                },
+                pull_request: None,
+                succeeded_items: vec![],
+            });
+        let creation = automatic_plan_creation(&m, markdown);
+        assert_split_rejected(&store, &mut m, creation)?;
+    }
+    // Borrowed worktree: rejected before any lock-based publication attempt.
+    {
+        let (_t, _target, store, mut m) = running_split_fixture().await?;
+        let markdown = store.read_markdown_artifact("plan")?;
+        fs::write(
+            store.root().join("interactive-owner.json"),
+            serde_json::to_string(&Uuid::new_v4())?,
+        )?;
+        let caller_before = m.clone();
+        assert!(create_automatic_group(&store, &mut m, markdown).is_err());
+        assert_metadata_json_eq(&caller_before, &m);
+        fs::remove_file(store.root().join("interactive-owner.json"))?;
+    }
+    // Competing manual approval cannot acquire the held execution lock, and
+    // reconciliation makes no progress while the lock is held.
+    {
+        let (_t, target, id, _fake) =
+            start_plan_split_task(three_outcome_score(), TaskOptions::default()).await?;
+        let store = ArtifactStore::open(&target, id)?;
+        let m = store.read_metadata()?;
+        let approval = make_plan_approval(&store, &m, false);
+        {
+            let _lock = store.acquire_execution_lock()?;
+            assert!(
+                plan_subtasks::approve(&target, make_plan_approval(&store, &m, false)).is_err()
+            );
+        }
+        plan_subtasks::approve(&target, approval)?;
+        let created = store.read_metadata()?;
+        let children = created.subtasks.as_ref().unwrap().children.clone();
+        {
+            let _lock = store.acquire_execution_lock()?;
+            plan_subtasks::reconcile(&target, id)?;
+            let held = store.read_metadata()?;
+            assert_eq!(held.plan_group().unwrap().prepared, 0);
+            for child in &children {
+                assert!(!crate::artifacts::task_root(&target, child.task_id).exists());
+            }
+        }
+        plan_subtasks::reconcile(&target, id)?;
+        assert_eq!(store.read_metadata()?.plan_group().unwrap().prepared, 3);
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn plan_subtasks_atomic_publication_fault_leaves_state_unchanged() -> Result<()> {
+    let (_temp, target, id, _fake) =
+        start_plan_split_task(three_outcome_score(), TaskOptions::default()).await?;
+    let store = ArtifactStore::open(&target, id)?;
+    let mut m = store.read_metadata()?;
+    mark_plan_running(&store, &mut m)?;
+    let markdown = store.read_markdown_artifact("plan")?;
+    let persisted_before = store.read_metadata()?;
+    let caller_before = m.clone();
+    {
+        let _lock = store.acquire_execution_lock()?;
+        let task_json = format!("{id}/task.json");
+        let _fault = set_before_persist_fault_hook(move |path| {
+            if path.ends_with(&task_json) {
+                anyhow::bail!("injected group publication failure");
+            }
+            Ok(())
+        });
+        let error = create_automatic_group(&store, &mut m, markdown.clone()).unwrap_err();
+        assert!(format!("{error:#}").contains("injected group publication failure"));
+    }
+    assert_metadata_json_eq(&caller_before, &m);
+    assert_metadata_json_eq(&persisted_before, &store.read_metadata()?);
+    assert!(store.read_metadata()?.subtasks.is_none());
+    let execution = m.latest_step_execution("plan").unwrap().clone();
+    assert!(ArtifactStore::latest_plan_question(store.root(), &execution.execution_dir).is_some());
+    {
+        let _lock = store.acquire_execution_lock()?;
+        create_automatic_group(&store, &mut m, markdown)?;
+    }
+    let published = store.read_metadata()?;
+    let children = &published.subtasks.as_ref().unwrap().children;
+    assert_eq!(children.len(), 3);
+    assert_eq!(published.plan_group().unwrap().outcomes.len(), 3);
+    for child in children.iter() {
+        assert!(!crate::artifacts::task_root(&target, child.task_id).exists());
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn plan_subtasks_publication_preserves_user_owned_metadata() -> Result<()> {
+    let (_temp, target, id, _fake) =
+        start_plan_split_task(three_outcome_score(), TaskOptions::default()).await?;
+    let store = ArtifactStore::open(&target, id)?;
+    let mut m = store.read_metadata()?;
+    let approval = make_plan_approval(&store, &m, false);
+    store.update_labels(|labels| {
+        labels.push("keep".to_owned());
+        Ok(())
+    })?;
+    store.set_favorite(true)?;
+    {
+        let _lock = store.acquire_execution_lock()?;
+        plan_subtasks::create_group(&store, &mut m, plan_subtasks::Creation::Manual(&approval))?;
+    }
+    assert!(m.favorite);
+    assert!(m.labels.contains(&"keep".to_owned()));
+    let published = store.read_metadata()?;
+    assert!(published.favorite);
+    assert!(published.labels.contains(&"keep".to_owned()));
+    assert!(published.step("plan").unwrap().pending_question.is_none());
+    assert!(published.plan_group().unwrap().question.is_some());
+    Ok(())
+}
+
+#[test]
+fn plan_subtasks_approval_provenance_json_compatibility() -> Result<()> {
+    let manual = crate::artifacts::PlanGroup {
+        sequence: 1,
+        attempt: 1,
+        question: Some("executions/1/question-01.json".to_owned()),
+        markdown_digest: "m".to_owned(),
+        review_override: None,
+        assessment_digest: "a".to_owned(),
+        outcomes: vec!["one".to_owned(), "two".to_owned()],
+        generation: 1,
+        prepared: 0,
+        phase: crate::artifacts::GroupPhase::Preparing,
+        pause: None,
+        answer_order: Some(7),
+        serial_predecessors: vec![],
+        results: vec![],
+        superseded: vec![],
+        retry_input: None,
+        integration: None,
+        instructions: "i".to_owned(),
+    };
+    let mut value = serde_json::to_value(&manual)?;
+    assert_eq!(value["question"], "executions/1/question-01.json");
+    assert_eq!(value["answer_order"], 7);
+    // Historical manual JSON may omit the optional answer ordering.
+    value.as_object_mut().unwrap().remove("answer_order");
+    let restored: crate::artifacts::PlanGroup = serde_json::from_value(value.clone())?;
+    assert_eq!(
+        restored.question.as_deref(),
+        Some("executions/1/question-01.json")
+    );
+    assert!(restored.answer_order.is_none());
+    // Strict deserialization is preserved.
+    let mut strict = value;
+    strict["bogus"] = json!(true);
+    assert!(serde_json::from_value::<crate::artifacts::PlanGroup>(strict).is_err());
+    // Automatic JSON omits both approval-provenance fields.
+    let automatic = crate::artifacts::PlanGroup {
+        question: None,
+        answer_order: None,
+        ..manual.clone()
+    };
+    let value = serde_json::to_value(&automatic)?;
+    assert!(value.get("question").is_none());
+    assert!(value.get("answer_order").is_none());
+    let reloaded: crate::artifacts::PlanGroup = serde_json::from_value(value)?;
+    assert!(reloaded.question.is_none() && reloaded.answer_order.is_none());
+    Ok(())
+}
+
+#[cfg(feature = "tui-harness-tests")]
+fn resume_blocked_split(store: &ArtifactStore) -> Result<()> {
+    let blocked = store.read_metadata()?;
+    assert_eq!(blocked.status, TaskStatus::Blocked);
+    assert!(blocked.dependency_blocker.is_some());
+    assert_eq!(
+        blocked.plan_group().unwrap().pause,
+        blocked.dependency_blocker
+    );
+    crate::tui::resume_task_with_owning_tui(&store.storage_base()?, blocked.id, 0)
+}
+
+#[cfg(not(feature = "tui-harness-tests"))]
+fn resume_blocked_split(store: &ArtifactStore) -> Result<()> {
+    let _lock = store.acquire_execution_lock()?;
+    let mut blocked = store.read_metadata()?;
+    assert_eq!(blocked.status, TaskStatus::Blocked);
+    assert!(blocked.dependency_blocker.is_some());
+    let group = blocked
+        .subtasks
+        .as_mut()
+        .unwrap()
+        .workflow
+        .as_mut()
+        .unwrap();
+    assert!(group.awaiting_integration());
+    assert_eq!(group.pause, blocked.dependency_blocker);
+    group.pause = None;
+    blocked.dependency_blocker = None;
+    store.set_task_status(&mut blocked, TaskStatus::WaitingForDependencies)
+}
+
+#[tokio::test]
+async fn plan_subtasks_reconciliation_recovers_after_automatic_creation() -> Result<()> {
+    let (_temp, target, id, _fake) =
+        start_plan_split_task(three_outcome_score(), TaskOptions::default()).await?;
+    let store = ArtifactStore::open(&target, id)?;
+    let mut m = store.read_metadata()?;
+    mark_plan_running(&store, &mut m)?;
+    let markdown = store.read_markdown_artifact("plan")?;
+    {
+        let _lock = store.acquire_execution_lock()?;
+        create_automatic_group(&store, &mut m, markdown)?;
+    }
+    let children = m.subtasks.as_ref().unwrap().children.clone();
+    let reopened = ArtifactStore::open(&target, id)?;
+    // Child preparation failure persists a blocked, non-runnable group.
+    let obstacle = crate::artifacts::task_root(&target, children[0].task_id);
+    fs::write(&obstacle, "prevent publication")?;
+    plan_subtasks::reconcile(&target, id)?;
+    let blocked = reopened.read_metadata()?;
+    assert_eq!(blocked.status, TaskStatus::Blocked);
+    assert!(blocked.dependency_blocker.is_some());
+    assert_eq!(blocked.plan_group().unwrap().prepared, 0);
+    assert_eq!(
+        blocked.plan_group().unwrap().phase,
+        crate::artifacts::GroupPhase::Preparing
+    );
+    assert!(!crate::artifacts::task_root(&target, children[1].task_id).exists());
+    // Resume through the existing recovery transition.
+    fs::remove_file(&obstacle)?;
+    resume_blocked_split(&reopened)?;
+    plan_subtasks::reconcile(&target, id)?;
+    plan_subtasks::reconcile(&target, id)?;
+    let prepared = reopened.read_metadata()?;
+    assert_eq!(prepared.plan_group().unwrap().prepared, 3);
+    assert_eq!(
+        prepared.plan_group().unwrap().phase,
+        crate::artifacts::GroupPhase::Executing
+    );
+    assert_eq!(
+        prepared
+            .subtasks
+            .as_ref()
+            .unwrap()
+            .children
+            .iter()
+            .map(|c| c.task_id)
+            .collect::<Vec<_>>(),
+        children.iter().map(|c| c.task_id).collect::<Vec<_>>()
+    );
+    for (i, child_ref) in children.iter().enumerate() {
+        let child_store = ArtifactStore::open(&target, child_ref.task_id)?;
+        let child = child_store.read_metadata()?;
+        let manifest = crate::launch_manifest::read_tui_launch_manifest(child_store.root())?;
+        // Automatic groups omit answer ordering on every child manifest.
+        assert!(manifest.answer_order.is_none());
+        let link = child.parent_subtask.as_ref().unwrap();
+        assert_eq!(link.index, i + 1);
+        assert_eq!(
+            link.previous_sibling_id,
+            i.checked_sub(1).map(|j| children[j].task_id)
+        );
+        let mut expected = prepared.depends_on.clone();
+        expected.extend(link.previous_sibling_id);
+        assert_eq!(child.depends_on, expected);
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn plan_subtasks_reconciliation_reuses_child_after_progress_failure() -> Result<()> {
+    let (_temp, target, id, _fake) =
+        start_plan_split_task(three_outcome_score(), TaskOptions::default()).await?;
+    let store = ArtifactStore::open(&target, id)?;
+    let mut m = store.read_metadata()?;
+    mark_plan_running(&store, &mut m)?;
+    let markdown = store.read_markdown_artifact("plan")?;
+    {
+        let _lock = store.acquire_execution_lock()?;
+        create_automatic_group(&store, &mut m, markdown)?;
+    }
+    let children = m.subtasks.as_ref().unwrap().children.clone();
+    let first_root = crate::artifacts::task_root(&target, children[0].task_id);
+    {
+        let task_json = format!("{id}/task.json");
+        let _fault = set_before_persist_fault_hook(move |path| {
+            if path.ends_with(&task_json) {
+                anyhow::bail!("injected progress failure");
+            }
+            Ok(())
+        });
+        assert!(plan_subtasks::reconcile(&target, id).is_err());
+    }
+    let reopened = ArtifactStore::open(&target, id)?;
+    let persisted = reopened.read_metadata()?;
+    assert_eq!(persisted.plan_group().unwrap().prepared, 0);
+    assert!(first_root.exists());
+    let child_before = ArtifactStore::open(&target, children[0].task_id)?.read_metadata()?;
+    let manifest_path = crate::launch_manifest::tui_launch_manifest_path(&first_root);
+    let manifest_before = fs::read(&manifest_path)?;
+    // Fail only the progress write so reconciliation can persist its pause.
+    {
+        let parent_json = store.root().join("task.json");
+        let failed = std::cell::Cell::new(false);
+        let _fault = set_before_persist_fault_hook(move |path| {
+            if path == parent_json.as_std_path() && !failed.replace(true) {
+                anyhow::bail!("one-shot progress failure");
+            }
+            Ok(())
+        });
+        plan_subtasks::reconcile(&target, id)?;
+    }
+    let blocked = reopened.read_metadata()?;
+    assert_eq!(blocked.plan_group().unwrap().prepared, 0);
+    assert!(
+        blocked
+            .dependency_blocker
+            .as_deref()
+            .unwrap()
+            .contains("one-shot progress failure")
+    );
+    assert!(plan_subtasks::baseline(&target, &child_before).is_err());
+    #[cfg(feature = "tui-harness-tests")]
+    for _ in 0..2 {
+        crate::tui::assert_plan_subtask_launch_choice(&target, None, 3)?;
+        assert_eq!(reopened.read_metadata()?.status, TaskStatus::Blocked);
+    }
+    resume_blocked_split(&reopened)?;
+    plan_subtasks::reconcile(&target, id)?;
+    let recovered = reopened.read_metadata()?;
+    assert_eq!(recovered.plan_group().unwrap().prepared, 3);
+    assert_eq!(
+        recovered
+            .subtasks
+            .as_ref()
+            .unwrap()
+            .children
+            .iter()
+            .map(|c| c.task_id)
+            .collect::<Vec<_>>(),
+        children.iter().map(|c| c.task_id).collect::<Vec<_>>()
+    );
+    let child_after = ArtifactStore::open(&target, children[0].task_id)?.read_metadata()?;
+    assert_eq!(child_after.id, child_before.id);
+    assert_eq!(child_after.created_at, child_before.created_at);
+    assert_eq!(
+        serde_json::to_value(child_after.input)?,
+        serde_json::to_value(child_before.input)?
+    );
+    assert_eq!(fs::read(manifest_path)?, manifest_before);
+    Ok(())
+}
+
 enum GroupRun {
     Normal,
     Retry,
@@ -3343,26 +5392,10 @@ enum GroupRun {
     Recovery,
 }
 
-async fn run_plan_group(case: GroupRun) -> Result<()> {
+const GROUP_INTEGRATION_SCRIPT: &str = "git diff --no-index --quiet model.txt consumer.txt\n";
+
+fn group_implementation_actions(case: &GroupRun) -> Vec<FakeAction> {
     let retry = matches!(case, GroupRun::Retry);
-    let empty = matches!(case, GroupRun::Empty);
-    let recovery = matches!(case, GroupRun::Recovery);
-    let (_temp, target) = temp_git_repo();
-    crate::harness_config::update_replan_minimum(
-        &target,
-        crate::harness_config::RefactorMinimum::Low,
-    )?;
-    let mut score =
-        difficulty_response("low", "One local edit is needed. Check the file directly.");
-    score["subtasks"] = json!(
-        (1..=3)
-            .map(|id| json!({
-                "id": id.to_string(), "title": format!("Edit {id}"), "scope": "Implement",
-                "verification": "Check", "complexity": "low", "depends_on": []
-            }))
-            .collect::<Vec<_>>()
-    );
-    score["no_split_reason"] = json!(null);
     let check =
         |file, pattern| FakeEffect::run_git(["grep", "--no-index", "-q", pattern, "--", file]);
     let edit = |effects: Vec<FakeEffect>| {
@@ -3396,19 +5429,18 @@ async fn run_plan_group(case: GroupRun) -> Result<()> {
         "changed\n".into(),
     ));
     actions.push(edit(third));
-    const REGRESSION: &str = "git diff --no-index --quiet model.txt consumer.txt\n";
     actions.push(edit(vec![
         check("model.txt", "changed"),
         check("consumer.txt", "wrong interface"),
         check("third.txt", "changed"),
         FakeEffect::write_file("consumer.txt".into(), "changed\n".into()),
-        FakeEffect::write_file("integration.sh".into(), REGRESSION.into()),
+        FakeEffect::write_file("integration.sh".into(), GROUP_INTEGRATION_SCRIPT.into()),
         FakeEffect::run_git(["diff", "--no-index", "--quiet", "model.txt", "consumer.txt"]),
     ]));
-    if empty {
+    if matches!(case, GroupRun::Empty) {
         actions = (0..4).map(|_| empty_implementation()).collect();
     }
-    if recovery {
+    if matches!(case, GroupRun::Recovery) {
         actions[1] = edit(vec![
             check("model.txt", "upstream"),
             FakeEffect::write_file("model.txt".into(), "changed\n".into()),
@@ -3429,6 +5461,30 @@ async fn run_plan_group(case: GroupRun) -> Result<()> {
             FakeEffect::write_file("model.txt".into(), "changed\n".into()),
         ]));
     }
+    actions
+}
+
+async fn run_plan_group(case: GroupRun) -> Result<()> {
+    let retry = matches!(case, GroupRun::Retry);
+    let empty = matches!(case, GroupRun::Empty);
+    let recovery = matches!(case, GroupRun::Recovery);
+    let (_temp, target) = temp_git_repo();
+    crate::harness_config::update_replan_minimum(
+        &target,
+        crate::harness_config::RefactorMinimum::Low,
+    )?;
+    let mut score =
+        difficulty_response("low", "One local edit is needed. Check the file directly.");
+    score["subtasks"] = json!(
+        (1..=3)
+            .map(|id| json!({
+                "id": id.to_string(), "title": format!("Edit {id}"), "scope": "Implement",
+                "verification": "Check", "complexity": "low", "depends_on": []
+            }))
+            .collect::<Vec<_>>()
+    );
+    score["no_split_reason"] = json!(null);
+    let actions = group_implementation_actions(&case);
     let fake = Arc::new(FakeHarnessAdapter::with_actions([
         (
             "plan_worktree_refresh_conflict_resolution".into(),
@@ -3826,12 +5882,1380 @@ async fn run_plan_group(case: GroupRun) -> Result<()> {
         assert_eq!(
             fs::read_to_string(target.join(name))?,
             if name == "integration.sh" {
-                REGRESSION
+                GROUP_INTEGRATION_SCRIPT
             } else {
                 "changed\n"
             }
         );
     }
+    Ok(())
+}
+
+/// Scripted fake for the three-outcome automatic group: the parent scores
+/// Low with `three_outcome_score`, each child scores plain Low, and the
+/// implementation effects mirror `run_plan_group` so predecessor edits are
+/// observable by successors and by the parent integration.
+fn automatic_group_fake() -> Arc<FakeHarnessAdapter> {
+    let child_score = || {
+        FakeAction::json(difficulty_response(
+            "low",
+            "One local edit is needed. Check the file directly.",
+        ))
+    };
+    Arc::new(FakeHarnessAdapter::with_actions([
+        (
+            "plan".into(),
+            (0..5)
+                .map(|_| FakeAction::text("Edit file".into()))
+                .collect(),
+        ),
+        (
+            "plan_difficulty".into(),
+            vec![
+                FakeAction::json(three_outcome_score()),
+                child_score(),
+                child_score(),
+                child_score(),
+            ],
+        ),
+        (
+            "replan".into(),
+            (0..5)
+                .map(|_| FakeAction::text("Revised child".into()))
+                .collect(),
+        ),
+        (
+            "implement".into(),
+            group_implementation_actions(&GroupRun::Normal),
+        ),
+        (
+            "review".into(),
+            (0..5)
+                .map(|_| FakeAction::json(json!({"blockers":[]})))
+                .collect(),
+        ),
+        (
+            "git".into(),
+            (0..5)
+                .map(|_| FakeAction::json(commit_message_value("Apply edits")))
+                .collect(),
+        ),
+    ]))
+}
+
+#[cfg(feature = "tui-harness-tests")]
+fn automatic_group_control() -> TaskControl {
+    let mut control = live_control(&[
+        ("plan", StepAutomationMode::Automatic),
+        ("replan", StepAutomationMode::Manual),
+        ("implement", StepAutomationMode::Automatic),
+        ("review", StepAutomationMode::Automatic),
+        ("git", StepAutomationMode::Automatic),
+        ("tests", StepAutomationMode::Automatic),
+    ]);
+    control.tui_owned = true;
+    control
+}
+
+#[cfg(feature = "tui-harness-tests")]
+fn target_head(target: &Utf8Path) -> String {
+    GitRepo::head_sha_at(target).unwrap()
+}
+
+#[cfg(feature = "tui-harness-tests")]
+fn assert_target_unchanged(target: &Utf8Path, head: &str) {
+    assert_eq!(target_head(target), head, "target HEAD moved early");
+    for name in ["model.txt", "consumer.txt", "third.txt", "integration.sh"] {
+        assert!(!target.join(name).exists(), "{name} appeared early");
+    }
+    GitRepo::require(target).unwrap().ensure_clean().unwrap();
+}
+
+fn task_delivery_items(target: &Utf8Path) -> Vec<(Uuid, Uuid)> {
+    QueueStore::new(target.to_owned())
+        .list_items()
+        .unwrap()
+        .iter()
+        .filter_map(|item| match &item.kind {
+            QueueItemKind::TaskDelivery { task_id, .. } => Some((item.id, *task_id)),
+            _ => None,
+        })
+        .collect()
+}
+
+#[cfg(feature = "tui-harness-tests")]
+async fn execute_durable_manifest(
+    target: &Utf8Path,
+    task_id: Uuid,
+    fake: &Arc<FakeHarnessAdapter>,
+) -> Result<TaskOutcome> {
+    let store = ArtifactStore::open(target, task_id)?;
+    let manifest = crate::launch_manifest::read_tui_launch_manifest(store.root())?;
+    crate::launch_manifest::execute_tui_launch_manifest_with_lock(
+        target.to_owned(),
+        task_id,
+        manifest,
+        automatic_group_control(),
+        fake_adapters(fake),
+        None,
+    )
+    .await
+}
+
+#[cfg(feature = "tui-harness-tests")]
+#[tokio::test]
+async fn automatic_split_settings_threshold_drives_restart_safe_parent_delivery() -> Result<()> {
+    use crate::artifacts::Difficulty;
+    use crate::harness_config::{
+        RefactorMinimum, load_validated_forgra_config, update_subtasks_minimum,
+    };
+    use StepAutomationMode::{Automatic, Manual};
+
+    let (_temp, target) = temp_git_repo();
+    let initial_head = target_head(&target);
+    assert_target_unchanged(&target, &initial_head);
+
+    // The Low thresholds come from the real Settings picker: Replan Low
+    // makes the Low assessment eligible for a rating (the existing
+    // `needs_rating` path), subtasks Low makes it eligible for automatic
+    // splitting, Refactor independently stays High, and Review stays on.
+    crate::tui::save_low_automatic_split_thresholds(&target);
+    let saved_config = load_validated_forgra_config(&target)?;
+    assert_eq!(
+        saved_config.subtasks.minimum_difficulty,
+        RefactorMinimum::Low
+    );
+    assert_eq!(saved_config.replan.minimum_difficulty, RefactorMinimum::Low);
+    assert_eq!(
+        saved_config.refactor.minimum_difficulty,
+        RefactorMinimum::High
+    );
+
+    // Prepare through the normal TUI launch path with dispatch held. Both
+    // the saved runtime options and the durable Start manifest freeze the
+    // Low subtask threshold at preparation time.
+    let fake = automatic_group_fake();
+    let options = TaskOptions::default().with_step_automation_overrides([
+        ("plan".into(), Automatic),
+        ("replan".into(), Manual),
+        ("implement".into(), Automatic),
+        ("review".into(), Automatic),
+        ("git".into(), Automatic),
+        ("tests".into(), Automatic),
+    ]);
+    let id =
+        crate::tui::prepare_tui_launch(&target, workflow_input(&target, "Make changes"), options)?;
+    let store = ArtifactStore::open(&target, id)?;
+    let runtime = store
+        .read_metadata()?
+        .runtime_options
+        .expect("prepared runtime options")
+        .clone();
+    assert_eq!(runtime.subtasks_minimum, RefactorMinimum::Low);
+    assert_eq!(runtime.replan_minimum, RefactorMinimum::Low);
+    let start_manifest = crate::launch_manifest::read_tui_launch_manifest(store.root())?;
+    assert_eq!(
+        start_manifest.workflow_options().unwrap().subtasks_minimum,
+        RefactorMinimum::Low
+    );
+    assert!(task_delivery_items(&target).is_empty());
+    assert_target_unchanged(&target, &initial_head);
+
+    // A later project preference change must not govern the prepared task.
+    update_subtasks_minimum(&target, RefactorMinimum::Disabled)?;
+    assert_eq!(
+        load_validated_forgra_config(&target)?
+            .subtasks
+            .minimum_difficulty,
+        RefactorMinimum::Disabled
+    );
+    assert_eq!(
+        store
+            .read_metadata()?
+            .runtime_options
+            .unwrap()
+            .subtasks_minimum,
+        RefactorMinimum::Low
+    );
+
+    // Execute the durable Start manifest under owning-TUI control with the
+    // fake adapter map. Automatic publication must preserve the original
+    // Plan and hand off to the scheduler without any approval record.
+    let outcome = execute_durable_manifest(&target, id, &fake).await?;
+    assert_eq!(
+        outcome.status,
+        TaskStatus::WaitingForDependencies,
+        "{outcome:?}"
+    );
+    assert_eq!(fake.calls(), ["plan", "plan_difficulty"]);
+    let m = store.read_metadata()?;
+    let group = m.plan_group().unwrap();
+    let e = m.latest_step_execution("plan").unwrap();
+    let Some(crate::artifacts::PlanClassification::Scored(assessment)) = &e.difficulty else {
+        panic!("missing classification score")
+    };
+    assert_eq!(assessment.tier, Difficulty::Low);
+    assert!((1..=3).contains(&assessment.difficulty));
+    assert_eq!((group.sequence, group.attempt), (e.sequence, e.attempt));
+    assert_eq!(group.generation, 1);
+    assert_eq!(group.phase, crate::artifacts::GroupPhase::Preparing);
+    assert_eq!(group.prepared, 0);
+    assert!(group.results.is_empty() && group.pause.is_none());
+    assert!(group.question.is_none() && group.answer_order.is_none());
+    assert_eq!(group.outcomes, ["one", "two", "three"]);
+    assert_eq!(
+        group.markdown_digest,
+        crate::trust_store::sha256_hex(store.read_markdown_artifact("plan")?.as_bytes())
+    );
+    assert_eq!(
+        group.assessment_digest,
+        crate::trust_store::sha256_hex(&serde_json::to_vec(assessment)?)
+    );
+    let plan_step = m.step("plan").unwrap();
+    assert_eq!(plan_step.status, StepStatus::Completed);
+    assert_eq!(
+        plan_step.artifact.as_deref(),
+        Some(format!("{}/plan.md", e.execution_dir).as_str())
+    );
+    assert!(plan_step.pending_question.is_none());
+    assert!(ArtifactStore::latest_plan_question(store.root(), &e.execution_dir).is_none());
+    assert_eq!(question_file_count(&store, &e.execution_dir), 0);
+    assert!(e.transcripts.iter().any(|t| matches!(
+        t.request,
+        crate::artifacts::TranscriptRequest::Classification { .. }
+    )));
+    assert!(m.step("replan").is_none());
+    assert!(m.latest_step_execution("implement").is_none());
+    assert!(!store.final_patch_path().exists());
+    assert!(task_delivery_items(&target).is_empty());
+    let children: Vec<Uuid> = m
+        .subtasks
+        .as_ref()
+        .unwrap()
+        .children
+        .iter()
+        .map(|c| c.task_id)
+        .collect();
+    assert_eq!(children.len(), 3);
+    assert_eq!(
+        children
+            .iter()
+            .collect::<std::collections::HashSet<_>>()
+            .len(),
+        3
+    );
+    for child in &children {
+        assert!(!crate::artifacts::task_root(&target, *child).exists());
+    }
+    assert_target_unchanged(&target, &initial_head);
+
+    // Restart twice: startup reconciliation prepares the reserved children
+    // exactly once, with capacity above one so only the first child can be
+    // dependency-ready.
+    for _ in 0..2 {
+        crate::tui::assert_plan_subtask_launch_choice(&target, Some(children[0]), 3)?;
+        let restarted = store.read_metadata()?;
+        assert_eq!(
+            restarted.plan_group().unwrap().phase,
+            crate::artifacts::GroupPhase::Executing
+        );
+        assert_eq!(restarted.plan_group().unwrap().prepared, 3);
+        assert_eq!(
+            restarted
+                .subtasks
+                .as_ref()
+                .unwrap()
+                .children
+                .iter()
+                .map(|c| c.task_id)
+                .collect::<Vec<_>>(),
+            children
+        );
+        assert_eq!(fake.calls(), ["plan", "plan_difficulty"]);
+    }
+
+    for (i, child_id) in children.iter().enumerate() {
+        let child_id = *child_id;
+        crate::tui::assert_plan_subtask_launch_choice(&target, Some(child_id), 3)?;
+        let parent_now = store.read_metadata()?;
+        let child_store = ArtifactStore::open(&target, child_id)?;
+        let c = child_store.read_metadata()?;
+        let link = c.parent_subtask.as_ref().unwrap();
+        assert_eq!(link.parent_task_id, id);
+        assert_eq!(link.index, i + 1);
+        assert_eq!(link.total, 3);
+        assert_eq!(
+            link.previous_sibling_id,
+            i.checked_sub(1).map(|j| children[j])
+        );
+        let member = c.plan_member().unwrap();
+        assert_eq!(member.generation, 1);
+        assert_eq!(member.outcome, parent_now.plan_group().unwrap().outcomes[i]);
+        assert_eq!(
+            serde_json::to_value(&c.graph)?,
+            serde_json::to_value(&parent_now.graph)?
+        );
+        assert_eq!(
+            serde_json::to_value(&c.prompt_snapshot)?,
+            serde_json::to_value(&parent_now.prompt_snapshot)?
+        );
+        let mut expected_deps = parent_now.depends_on.clone();
+        expected_deps.extend(link.previous_sibling_id);
+        assert_eq!(c.depends_on, expected_deps);
+        let inherited = c.runtime_options.as_ref().unwrap();
+        assert_eq!(inherited.depends_on(), expected_deps);
+        assert_eq!(inherited.subtasks_minimum, RefactorMinimum::Low);
+        assert!(c.git_delivery.is_none());
+        assert!(c.tracker_source.is_none());
+        assert!(c.github_source.is_none());
+        assert!(c.automation_source.is_none());
+        assert!(evaluate_task_dependencies(&target, &c).is_satisfied());
+        let launch = crate::launch_manifest::read_tui_launch_manifest(child_store.root())?;
+        assert!(launch.answer_order.is_none());
+        assert!(matches!(
+            launch.operation,
+            crate::launch_manifest::TuiLaunchOperation::Start { .. }
+        ));
+
+        if i == 1 {
+            // Corrupt the recorded predecessor patch: baseline and launch
+            // validation must stop the successor with no harness request,
+            // and reconciliation must persist a blocked pause that survives
+            // repeated restarts until evidence is restored and the owning
+            // TUI explicitly resumes.
+            let result = parent_now.plan_group().unwrap().results[0].clone();
+            let prev_store = ArtifactStore::open(&target, result.id)?;
+            let patch_path = prev_store.root().join(format!(
+                "cumulative-{}-{}.patch",
+                result.generation, result.implementation
+            ));
+            let original = fs::read(&patch_path)?;
+            fs::write(&patch_path, "damaged predecessor patch")?;
+            assert!(plan_subtasks::baseline(&target, &c).is_err());
+            assert!(!evaluate_task_dependencies(&target, &c).is_satisfied());
+            let calls_before = fake.calls();
+            assert!(
+                execute_durable_manifest(&target, child_id, &fake)
+                    .await
+                    .is_err()
+            );
+            assert_eq!(fake.calls(), calls_before);
+            let child_after = ArtifactStore::open(&target, child_id)?.read_metadata()?;
+            assert_eq!(child_after.plan_member().unwrap().completion, None);
+            plan_subtasks::reconcile(&target, id)?;
+            let blocked = store.read_metadata()?;
+            assert_eq!(blocked.status, TaskStatus::Blocked);
+            assert!(blocked.plan_group().unwrap().pause.is_some());
+            assert!(blocked.dependency_blocker.is_some());
+            assert_eq!(blocked.plan_group().unwrap().results.len(), 1);
+            for _ in 0..2 {
+                crate::tui::assert_plan_subtask_launch_choice(&target, None, 3)?;
+                let again = store.read_metadata()?;
+                assert_eq!(again.status, TaskStatus::Blocked);
+                assert_eq!(again.plan_group().unwrap().results.len(), 1);
+                assert_eq!(fake.calls(), calls_before);
+            }
+            fs::write(&patch_path, original)?;
+            crate::tui::resume_task_with_owning_tui(&target, id, 0)?;
+            let resumed = store.read_metadata()?;
+            assert!(resumed.plan_group().unwrap().pause.is_none());
+            assert_eq!(resumed.status, TaskStatus::WaitingForDependencies);
+            plan_subtasks::reconcile(&target, id)?;
+            assert_eq!(
+                store.read_metadata()?.status,
+                TaskStatus::WaitingForDependencies
+            );
+            // Launch validation stopped before the runner, so the child's
+            // durable Start manifest survives and can execute unchanged.
+            let relaunched = crate::launch_manifest::read_tui_launch_manifest(child_store.root())?;
+            assert!(matches!(
+                relaunched.operation,
+                crate::launch_manifest::TuiLaunchOperation::Start { .. }
+            ));
+            crate::tui::assert_plan_subtask_launch_choice(&target, Some(child_id), 3)?;
+        }
+
+        // Each child runs its own Automatic Plan + Classification, cannot
+        // recursively split, and waits at its Manual Replan checkpoint.
+        let outcome = execute_durable_manifest(&target, child_id, &fake).await?;
+        assert_eq!(outcome.status, TaskStatus::WaitingForUser, "{outcome:?}");
+        let c = child_store.read_metadata()?;
+        assert!(c.subtasks.is_none(), "child must not recursively split");
+        let ce = c.latest_step_execution("plan").unwrap();
+        assert_eq!(
+            ce.difficulty.as_ref().unwrap().tier(),
+            Some(Difficulty::Low)
+        );
+        assert_eq!(c.step("plan").unwrap().status, StepStatus::Completed);
+        assert_eq!(c.step("replan").unwrap().status, StepStatus::WaitingForUser);
+        assert!(c.step("replan").unwrap().pending_question.is_some());
+        assert!(c.latest_step_execution("implement").is_none());
+
+        accept_plan_approval(&target, child_id, "replan")?;
+        let outcome = execute_durable_manifest(&target, child_id, &fake).await?;
+        assert_eq!(outcome.status, TaskStatus::Completed, "{outcome:?}");
+        assert_target_unchanged(&target, &initial_head);
+        assert!(task_delivery_items(&target).is_empty());
+
+        // Completed children keep cumulative evidence only: a direct
+        // delivery enqueue must fail and create no item.
+        let done = child_store.read_metadata()?;
+        assert!(
+            crate::queue::enqueue_task_delivery_from_metadata(
+                &target,
+                &done,
+                crate::artifacts::FINAL_PATCH_SELECTOR,
+            )
+            .is_err()
+        );
+        assert!(task_delivery_items(&target).is_empty());
+
+        if i == 0 {
+            // Lose both the result write and its fallback pause. Startup
+            // must consume the completed child's evidence exactly once.
+            let parent_json = store.root().join("task.json");
+            let fault = set_before_persist_fault_hook(move |path| {
+                if path == parent_json.as_std_path() {
+                    let saved: TaskMetadata = serde_json::from_slice(&fs::read(path)?)?;
+                    if saved.plan_group().unwrap().results.is_empty() {
+                        bail!("interrupted result publication");
+                    }
+                }
+                Ok(())
+            });
+            let error = plan_subtasks::reconcile(&target, id).unwrap_err();
+            assert!(format!("{error:#}").contains("interrupted result publication"));
+            let interrupted = store.read_metadata()?;
+            assert_eq!(interrupted.status, TaskStatus::WaitingForDependencies);
+            assert!(interrupted.plan_group().unwrap().results.is_empty());
+            drop(fault);
+            crate::tui::assert_plan_subtask_launch_choice(&target, Some(children[1]), 3)?;
+        } else {
+            plan_subtasks::reconcile(&target, id)?;
+        }
+        let parent_now = store.read_metadata()?;
+        let results = &parent_now.plan_group().unwrap().results;
+        assert_eq!(results.len(), i + 1);
+        let r = &results[i];
+        assert_eq!(r.id, child_id);
+        assert_eq!(r.generation, 1);
+        assert_eq!(r.predecessor, i.checked_sub(1).map(|j| children[j]));
+        assert_eq!(done.plan_member().unwrap().completion.as_ref(), Some(r));
+        assert_eq!(
+            r.digest,
+            crate::trust_store::sha256_hex(&fs::read(child_store.root().join(format!(
+                "cumulative-{}-{}.patch",
+                r.generation, r.implementation
+            )))?)
+        );
+        assert_eq!(
+            done.latest_step_execution(done.active_implementation())
+                .unwrap()
+                .sequence,
+            r.implementation
+        );
+        assert_eq!(
+            r.tests,
+            done.latest_step_execution("tests").unwrap().sequence
+        );
+        assert_eq!(
+            r.review,
+            done.latest_step_execution("review").map(|e| e.sequence)
+        );
+        assert_eq!(r.git, done.latest_step_execution("git").map(|e| e.sequence));
+        assert!(r.tests > r.implementation);
+        assert!(r.review.is_some_and(|seq| seq > r.tests));
+        assert!(r.git.is_some_and(|seq| seq > r.review.unwrap()));
+        assert_target_unchanged(&target, &initial_head);
+
+        if i + 1 < children.len() {
+            for _ in 0..2 {
+                let calls = fake.calls();
+                crate::tui::assert_plan_subtask_launch_choice(&target, Some(children[i + 1]), 3)?;
+                assert_eq!(fake.calls(), calls);
+                let again = store.read_metadata()?;
+                assert_eq!(again.plan_group().unwrap().results.len(), i + 1);
+            }
+        }
+    }
+
+    // Three verified results advance the parent to Integrating with its
+    // reserved launch ID; restarts must not duplicate the manifest or any
+    // execution before integration runs.
+    let parent_now = store.read_metadata()?;
+    assert_eq!(
+        parent_now.plan_group().unwrap().phase,
+        crate::artifacts::GroupPhase::Integrating
+    );
+    assert_eq!(parent_now.plan_group().unwrap().results.len(), 3);
+    let reserved_launch = crate::launch_manifest::read_tui_launch_manifest(store.root())?;
+    assert_eq!(reserved_launch.launch_id, Some(id));
+    for _ in 0..2 {
+        crate::tui::assert_plan_subtask_launch_choice(&target, Some(id), 3)?;
+        let again = crate::launch_manifest::read_tui_launch_manifest(store.root())?;
+        assert_eq!(again.launch_id, Some(id));
+        assert_eq!(
+            store.read_metadata()?.plan_group().unwrap().results.len(),
+            3
+        );
+    }
+    assert_target_unchanged(&target, &initial_head);
+
+    let outcome = execute_durable_manifest(&target, id, &fake).await?;
+    assert!(
+        matches!(
+            outcome.status,
+            TaskStatus::Completed | TaskStatus::CompletedPendingDelivery
+        ),
+        "{outcome:?}"
+    );
+    let requests = fake.requests();
+    let count = |step: &str| requests.iter().filter(|r| r.step_id == step).count();
+    for request in &requests {
+        assert_ne!(request.cwd, target);
+        if request.step_id == "plan_difficulty" {
+            assert_eq!(request.harness_role, Some(HarnessRole::Classification));
+            assert_eq!(request.permission, PermissionPosture::ReadOnly);
+            assert!(request.workspace_writable_root.is_none());
+        } else {
+            assert!(
+                request.cwd.starts_with(target.join(".forgra/worktrees")),
+                "{}",
+                request.cwd
+            );
+        }
+    }
+    assert_eq!(count("plan"), 4);
+    assert_eq!(count("plan_difficulty"), 4);
+    assert_eq!(count("replan"), 3);
+    assert_eq!(count("implement"), 4);
+    assert_eq!(count("review"), 4);
+    assert_eq!(count("git"), 4);
+    let integration = requests.iter().rfind(|r| r.step_id == "implement").unwrap();
+    for title in ["Edit one", "Edit two", "Edit three"] {
+        assert!(integration.prompt.contains(title), "{title}");
+    }
+    assert!(
+        integration
+            .prompt
+            .contains(&store.read_markdown_artifact("plan")?)
+    );
+    assert!(!integration.prompt.contains("Revised child"));
+
+    // Passing Tests executions are counted from durable artifacts, not
+    // harness requests: exactly one per child plus the integrated parent.
+    let mut tests_executions = 0;
+    for task_id in std::iter::once(id).chain(children.iter().copied()) {
+        let task_store = ArtifactStore::open(&target, task_id)?;
+        let metadata = task_store.read_metadata()?;
+        for execution in &metadata.step_executions {
+            if execution.step_id == "tests" {
+                tests_executions += 1;
+                assert!(execution.completed_at.is_some());
+                let result: RunTestsResult =
+                    serde_json::from_value(task_store.read_artifact("tests")?)?;
+                assert!(result.passed);
+            }
+        }
+    }
+    assert_eq!(tests_executions, 4);
+
+    let parent_done = store.read_metadata()?;
+    let group = parent_done.plan_group().unwrap();
+    assert_eq!(group.phase, crate::artifacts::GroupPhase::Verified);
+    let integration_result = group.integration.as_ref().unwrap();
+    assert!(!integration_result.empty);
+    assert_eq!(integration_result.id, id);
+    plan_subtasks::check_delivery(&store, &parent_done)?;
+    assert_target_unchanged(&target, &initial_head);
+
+    // Delivery verification rejects stale Tests evidence, corrupted child
+    // evidence and an altered parent patch.
+    let mut stale = parent_done.clone();
+    stale.step_mut("tests")?.artifact = stale.step("plan").unwrap().artifact.clone();
+    assert!(plan_subtasks::check_delivery(&store, &stale).is_err());
+    let first = group.results[0].id;
+    let first_store = ArtifactStore::open(&target, first)?;
+    let first_result = &group.results[0];
+    let first_patch = first_store.root().join(format!(
+        "cumulative-{}-{}.patch",
+        first_result.generation, first_result.implementation
+    ));
+    let saved_patch = fs::read(&first_patch)?;
+    fs::write(&first_patch, "different cumulative patch")?;
+    assert!(plan_subtasks::check_delivery(&store, &parent_done).is_err());
+    fs::write(&first_patch, saved_patch)?;
+    let final_patch = fs::read_to_string(store.final_patch_path())?;
+    fs::write(store.final_patch_path(), "wrong patch")?;
+    assert!(plan_subtasks::check_delivery(&store, &parent_done).is_err());
+    fs::write(store.final_patch_path(), &final_patch)?;
+    plan_subtasks::check_delivery(&store, &parent_done)?;
+
+    // Exactly one TaskDelivery, for the original parent, across restarts.
+    let deliveries = task_delivery_items(&target);
+    assert_eq!(deliveries.len(), 1, "{deliveries:?}");
+    let (item_id, delivered_id) = deliveries[0];
+    assert_eq!(delivered_id, id);
+    for _ in 0..2 {
+        crate::tui::assert_plan_subtask_launch_choice(&target, None, 3)?;
+        assert_eq!(task_delivery_items(&target), vec![(item_id, id)]);
+        assert_target_unchanged(&target, &initial_head);
+    }
+
+    let report = QueueExecutor::new(target.clone(), HarnessAdapterMap::new())
+        .drain()
+        .await?;
+    assert!(report.blocked.is_none(), "{report:?}");
+    assert_ne!(target_head(&target), initial_head);
+    let commits = std::process::Command::new("git")
+        .arg("-C")
+        .arg(target.as_str())
+        .args(["rev-list", "--count", &format!("{initial_head}..HEAD")])
+        .output()
+        .unwrap();
+    assert_eq!(String::from_utf8_lossy(&commits.stdout).trim(), "1");
+    for (name, expected) in [
+        ("model.txt", "changed\n"),
+        ("consumer.txt", "changed\n"),
+        ("third.txt", "changed\n"),
+        ("integration.sh", GROUP_INTEGRATION_SCRIPT),
+    ] {
+        assert_eq!(fs::read_to_string(target.join(name))?, expected, "{name}");
+    }
+    assert_eq!(task_delivery_items(&target), vec![(item_id, id)]);
+    let delivered_head = target_head(&target);
+    assert_eq!(
+        store.read_metadata()?.git_commit.unwrap().sha,
+        delivered_head
+    );
+    GitRepo::require(&target)?.ensure_clean()?;
+
+    // Reopen the owner and drain again: same HEAD, same delivery item, and
+    // no additional workflow execution.
+    crate::tui::assert_plan_subtask_launch_choice(&target, None, 3)?;
+    let calls = fake.calls();
+    let report = QueueExecutor::new(target.clone(), HarnessAdapterMap::new())
+        .drain()
+        .await?;
+    assert!(report.blocked.is_none(), "{report:?}");
+    assert_eq!(target_head(&target), delivered_head);
+    GitRepo::require(&target)?.ensure_clean()?;
+    assert_eq!(
+        QueueStore::new(target.clone()).read_item(item_id)?.status,
+        crate::queue::QueueItemStatus::Succeeded
+    );
+    assert_eq!(task_delivery_items(&target), vec![(item_id, id)]);
+    assert_eq!(fake.calls(), calls);
+    Ok(())
+}
+
+/// Direct-runner automatic group fixture: Low thresholds, parent Plan +
+/// Classification published automatically, children prepared and Executing.
+async fn automatic_group_fixture() -> Result<(
+    TempDir,
+    Utf8PathBuf,
+    TaskRunner,
+    Arc<FakeHarnessAdapter>,
+    Uuid,
+    Vec<Uuid>,
+)> {
+    use crate::harness_config::{RefactorMinimum, update_replan_minimum, update_subtasks_minimum};
+    let (temp, target) = temp_git_repo();
+    update_subtasks_minimum(&target, RefactorMinimum::Low)?;
+    update_replan_minimum(&target, RefactorMinimum::Low)?;
+    let fake = automatic_group_fake();
+    let runner = fake_builtin_runner(fake.clone())
+        .with_rate_limit_reader(Arc::new(ScriptedRateLimitReader::default()));
+    let outcome = runner
+        .start_controlled_with_options(
+            "plan_implement_review",
+            workflow_input(&target, "Make changes"),
+            1,
+            tui_control(StepAutomationMode::Automatic),
+            TaskOptions::default().with_step_automation_overrides([
+                ("replan".into(), StepAutomationMode::Manual),
+                ("implement".into(), StepAutomationMode::Automatic),
+                ("review".into(), StepAutomationMode::Automatic),
+                ("git".into(), StepAutomationMode::Automatic),
+                ("tests".into(), StepAutomationMode::Automatic),
+            ]),
+        )
+        .await?;
+    assert_eq!(outcome.status, TaskStatus::WaitingForDependencies);
+    let id = outcome.task_id;
+    plan_subtasks::reconcile(&target, id)?;
+    plan_subtasks::reconcile(&target, id)?;
+    let store = ArtifactStore::open(&target, id)?;
+    let m = store.read_metadata()?;
+    assert_eq!(
+        m.plan_group().unwrap().phase,
+        crate::artifacts::GroupPhase::Executing
+    );
+    let children = m
+        .subtasks
+        .as_ref()
+        .unwrap()
+        .children
+        .iter()
+        .map(|c| c.task_id)
+        .collect();
+    Ok((temp, target, runner, fake, id, children))
+}
+
+async fn run_child_direct(
+    runner: &TaskRunner,
+    target: &Utf8Path,
+    child_id: Uuid,
+) -> Result<TaskOutcome> {
+    let store = ArtifactStore::open(target, child_id)?;
+    let mut c = store.read_metadata()?;
+    store.set_task_status(&mut c, TaskStatus::Queued)?;
+    let control = TaskControl {
+        tui_owned: true,
+        ..Default::default()
+    };
+    let task = runner
+        .start_prepared_with_options(target, child_id, control.clone(), restore_task_options(&c))
+        .await?;
+    assert_eq!(task.status, TaskStatus::WaitingForUser);
+    accept_plan_approval(target, child_id, "plan")?;
+    runner
+        .resume_controlled(target, child_id, control.clone())
+        .await?;
+    assert_eq!(
+        store.read_metadata()?.step("replan").unwrap().status,
+        StepStatus::WaitingForUser
+    );
+    accept_plan_approval(target, child_id, "replan")?;
+    runner.resume_controlled(target, child_id, control).await
+}
+
+#[tokio::test]
+async fn plan_subtasks_reconciliation_holds_while_parent_locked() -> Result<()> {
+    let (_temp, target, id, _fake) =
+        start_plan_split_task(three_outcome_score(), TaskOptions::default()).await?;
+    let store = ArtifactStore::open(&target, id)?;
+    let mut m = store.read_metadata()?;
+    mark_plan_running(&store, &mut m)?;
+    let markdown = store.read_markdown_artifact("plan")?;
+    {
+        let _lock = store.acquire_execution_lock()?;
+        create_automatic_group(&store, &mut m, markdown)?;
+    }
+    let children: Vec<Uuid> = m
+        .subtasks
+        .as_ref()
+        .unwrap()
+        .children
+        .iter()
+        .map(|c| c.task_id)
+        .collect();
+    // A held parent execution lock defers reconciliation entirely, even
+    // across a full owning-TUI restart.
+    let lock = store.acquire_execution_lock()?;
+    plan_subtasks::reconcile(&target, id)?;
+    #[cfg(feature = "tui-harness-tests")]
+    crate::tui::reopen_owning_tui(&target)?;
+    let held = store.read_metadata()?;
+    assert_eq!(held.status, TaskStatus::WaitingForDependencies);
+    assert_eq!(held.plan_group().unwrap().prepared, 0);
+    assert_eq!(held.plan_group().unwrap().results.len(), 0);
+    for child in &children {
+        assert!(!crate::artifacts::task_root(&target, *child).exists());
+    }
+    drop(lock);
+
+    plan_subtasks::reconcile(&target, id)?;
+    plan_subtasks::reconcile(&target, id)?;
+    let recovered = store.read_metadata()?;
+    assert_eq!(recovered.plan_group().unwrap().prepared, 3);
+    assert_eq!(
+        recovered
+            .subtasks
+            .as_ref()
+            .unwrap()
+            .children
+            .iter()
+            .map(|c| c.task_id)
+            .collect::<Vec<_>>(),
+        children
+    );
+    #[cfg(feature = "tui-harness-tests")]
+    for _ in 0..2 {
+        crate::tui::reopen_owning_tui(&target)?;
+        let again = store.read_metadata()?;
+        assert_eq!(again.plan_group().unwrap().prepared, 3);
+        assert_eq!(
+            again
+                .subtasks
+                .as_ref()
+                .unwrap()
+                .children
+                .iter()
+                .map(|c| c.task_id)
+                .collect::<Vec<_>>(),
+            children
+        );
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn plan_subtasks_staging_failure_preserves_prepared_sibling() -> Result<()> {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let (_temp, target, id, _fake) =
+        start_plan_split_task(three_outcome_score(), TaskOptions::default()).await?;
+    let store = ArtifactStore::open(&target, id)?;
+    let mut m = store.read_metadata()?;
+    mark_plan_running(&store, &mut m)?;
+    let markdown = store.read_markdown_artifact("plan")?;
+    {
+        let _lock = store.acquire_execution_lock()?;
+        create_automatic_group(&store, &mut m, markdown)?;
+    }
+    let children: Vec<Uuid> = m
+        .subtasks
+        .as_ref()
+        .unwrap()
+        .children
+        .iter()
+        .map(|c| c.task_id)
+        .collect();
+    // Fail the second child's staged metadata write, before directory
+    // rename. Staged task.json destinations do not exist yet at hook time,
+    // so match the staging directory plus the child's id segment under the
+    // tasks root. The first child stages successfully and must survive.
+    let fired = Arc::new(AtomicBool::new(false));
+    let fired_hook = fired.clone();
+    let tasks = tasks_root(&target);
+    let second = children[1].to_string();
+    let guard = set_before_persist_fault_hook(move |path| {
+        // Staged writes land under a `.tmp*` directory inside the tasks
+        // root (the staged store nests its own task layout beneath it);
+        // match the second child's staged segment specifically.
+        let staged = path.starts_with(tasks.as_std_path())
+            && path
+                .components()
+                .any(|c| c.as_os_str().to_string_lossy().starts_with(".tmp"))
+            && path.components().any(|c| c.as_os_str() == second.as_str());
+        if path.ends_with("task.json") && staged && !fired_hook.swap(true, Ordering::SeqCst) {
+            fired_hook.store(true, Ordering::SeqCst);
+            bail!("injected staging failure");
+        }
+        Ok(())
+    });
+    plan_subtasks::reconcile(&target, id)?;
+    drop(guard);
+    assert!(fired.load(Ordering::SeqCst), "staging fault never fired");
+    let blocked = store.read_metadata()?;
+    assert_eq!(blocked.status, TaskStatus::Blocked);
+    assert_eq!(blocked.plan_group().unwrap().prepared, 1);
+    assert!(
+        blocked
+            .dependency_blocker
+            .as_deref()
+            .unwrap()
+            .contains("injected staging failure")
+    );
+    assert!(crate::artifacts::task_root(&target, children[0]).exists());
+    assert!(!crate::artifacts::task_root(&target, children[1]).exists());
+    assert!(!crate::artifacts::task_root(&target, children[2]).exists());
+    let first_store = ArtifactStore::open(&target, children[0])?;
+    let first_before = first_store.read_metadata()?;
+    let manifest_path = crate::launch_manifest::tui_launch_manifest_path(first_store.root());
+    let first_manifest = fs::read(&manifest_path)?;
+
+    // Repeated startup leaves the persisted pause blocked with only the
+    // first child prepared; no partially published child becomes runnable.
+    #[cfg(feature = "tui-harness-tests")]
+    for _ in 0..2 {
+        crate::tui::reopen_owning_tui(&target)?;
+        let again = store.read_metadata()?;
+        assert_eq!(again.status, TaskStatus::Blocked);
+        assert_eq!(again.plan_group().unwrap().prepared, 1);
+        assert!(!crate::artifacts::task_root(&target, children[1]).exists());
+    }
+
+    resume_blocked_split(&store)?;
+    plan_subtasks::reconcile(&target, id)?;
+    plan_subtasks::reconcile(&target, id)?;
+    let recovered = store.read_metadata()?;
+    assert_eq!(recovered.plan_group().unwrap().prepared, 3);
+    assert_eq!(
+        recovered
+            .subtasks
+            .as_ref()
+            .unwrap()
+            .children
+            .iter()
+            .map(|c| c.task_id)
+            .collect::<Vec<_>>(),
+        children
+    );
+    let first_after = first_store.read_metadata()?;
+    assert_eq!(first_after.created_at, first_before.created_at);
+    assert_eq!(
+        serde_json::to_value(&first_after.input)?,
+        serde_json::to_value(&first_before.input)?
+    );
+    assert_eq!(fs::read(&manifest_path)?, first_manifest);
+    Ok(())
+}
+
+#[tokio::test]
+async fn plan_subtasks_reconciliation_rejects_mismatched_published_child() -> Result<()> {
+    let (_temp, target, id, _fake) =
+        start_plan_split_task(three_outcome_score(), TaskOptions::default()).await?;
+    let store = ArtifactStore::open(&target, id)?;
+    let mut m = store.read_metadata()?;
+    mark_plan_running(&store, &mut m)?;
+    let markdown = store.read_markdown_artifact("plan")?;
+    {
+        let _lock = store.acquire_execution_lock()?;
+        create_automatic_group(&store, &mut m, markdown)?;
+    }
+    let children: Vec<Uuid> = m
+        .subtasks
+        .as_ref()
+        .unwrap()
+        .children
+        .iter()
+        .map(|c| c.task_id)
+        .collect();
+    // Publish the first child but fail its progress write persistently.
+    let task_json = format!("{id}/task.json");
+    {
+        let _fault = set_before_persist_fault_hook(move |path| {
+            if path.ends_with(&task_json) {
+                bail!("injected progress failure");
+            }
+            Ok(())
+        });
+        assert!(plan_subtasks::reconcile(&target, id).is_err());
+    }
+    let child_store = ArtifactStore::open(&target, children[0])?;
+    let child_json = child_store.root().join("task.json");
+    let original_bytes = fs::read(&child_json)?;
+    let original = child_store.read_metadata()?;
+    // Tamper the published child's input: recovery must block without
+    // overwriting the mismatched child.
+    let mut tampered = original.clone();
+    tampered.input.as_mut().unwrap().user_prompt.push('!');
+    child_store.replace_metadata(&tampered)?;
+    let tampered_bytes = fs::read(&child_json)?;
+    plan_subtasks::reconcile(&target, id)?;
+    let blocked = store.read_metadata()?;
+    assert_eq!(blocked.status, TaskStatus::Blocked);
+    assert_eq!(blocked.plan_group().unwrap().prepared, 0);
+    assert!(blocked.dependency_blocker.is_some());
+    assert_eq!(fs::read(&child_json)?, tampered_bytes);
+    assert!(!crate::artifacts::task_root(&target, children[1]).exists());
+
+    #[cfg(feature = "tui-harness-tests")]
+    for _ in 0..2 {
+        crate::tui::reopen_owning_tui(&target)?;
+        let again = store.read_metadata()?;
+        assert_eq!(again.status, TaskStatus::Blocked);
+        assert_eq!(fs::read(&child_json)?, tampered_bytes);
+    }
+
+    fs::write(&child_json, original_bytes)?;
+    resume_blocked_split(&store)?;
+    plan_subtasks::reconcile(&target, id)?;
+    plan_subtasks::reconcile(&target, id)?;
+    let recovered = store.read_metadata()?;
+    assert_eq!(recovered.plan_group().unwrap().prepared, 3);
+    assert_eq!(child_store.read_metadata()?.created_at, original.created_at);
+    Ok(())
+}
+
+#[tokio::test]
+async fn automatic_split_child_completion_recovers_without_reexecution() -> Result<()> {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let (_temp, target, runner, fake, id, children) = automatic_group_fixture().await?;
+    let store = ArtifactStore::open(&target, id)?;
+    let child_id = children[0];
+    let child_store = ArtifactStore::open(&target, child_id)?;
+    let mut c = child_store.read_metadata()?;
+    child_store.set_task_status(&mut c, TaskStatus::Queued)?;
+    let control = TaskControl {
+        tui_owned: true,
+        ..Default::default()
+    };
+    let task = runner
+        .start_prepared_with_options(&target, child_id, control.clone(), restore_task_options(&c))
+        .await?;
+    assert_eq!(task.status, TaskStatus::WaitingForUser);
+    accept_plan_approval(&target, child_id, "plan")?;
+    runner
+        .resume_controlled(&target, child_id, control.clone())
+        .await?;
+    accept_plan_approval(&target, child_id, "replan")?;
+
+    // Interrupt the completion-status write after the durable completion
+    // evidence (cumulative result + final patch) is already published.
+    let child_json = child_store.root().join("task.json");
+    let fired = Arc::new(AtomicBool::new(false));
+    let fired_hook = fired.clone();
+    let outcome = {
+        let _fault = set_before_persist_fault_hook(move |path| {
+            if path == child_json.as_std_path() && path.exists() {
+                let saved: TaskMetadata = serde_json::from_slice(&fs::read(path)?)?;
+                if saved.plan_member().is_some_and(|p| p.completion.is_some())
+                    && saved.status == TaskStatus::Running
+                    && !fired_hook.swap(true, Ordering::SeqCst)
+                {
+                    bail!("injected completion publication failure");
+                }
+            }
+            Ok(())
+        });
+        runner.resume_controlled(&target, child_id, control).await
+    };
+    assert!(fired.load(Ordering::SeqCst), "completion fault never fired");
+    assert!(outcome.is_err(), "{outcome:?}");
+    let interrupted = child_store.read_metadata()?;
+    assert_eq!(interrupted.status, TaskStatus::Running);
+    let completion = interrupted
+        .plan_member()
+        .unwrap()
+        .completion
+        .clone()
+        .expect("durable completion evidence");
+    assert_eq!(
+        store.read_metadata()?.plan_group().unwrap().results.len(),
+        0
+    );
+    let calls_before = fake.calls();
+
+    // Startup recovery publishes the completion without re-executing any
+    // harness step; reconciliation then records exactly one result and no
+    // successor is launched before that verification.
+    #[cfg(feature = "tui-harness-tests")]
+    for _ in 0..2 {
+        crate::tui::reopen_owning_tui(&target)?;
+    }
+    #[cfg(not(feature = "tui-harness-tests"))]
+    {
+        let mut m = interrupted.clone();
+        assert!(plan_subtasks::recover_completion(&child_store, &mut m)?);
+        plan_subtasks::reconcile(&target, id)?;
+    }
+    let recovered_child = child_store.read_metadata()?;
+    assert_eq!(recovered_child.status, TaskStatus::Completed);
+    let parent = store.read_metadata()?;
+    assert_eq!(
+        parent.plan_group().unwrap().results,
+        vec![completion],
+        "exactly one recorded result"
+    );
+    assert_eq!(fake.calls(), calls_before);
+    let successor = ArtifactStore::open(&target, children[1])?.read_metadata()?;
+    assert!(successor.latest_step_execution("implement").is_none());
+    assert_eq!(successor.status, TaskStatus::WaitingForDependencies);
+    Ok(())
+}
+
+#[tokio::test]
+async fn plan_subtasks_final_result_recovers_integration_ready() -> Result<()> {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let (_temp, target, runner, fake, id, children) = automatic_group_fixture().await?;
+    let store = ArtifactStore::open(&target, id)?;
+    for &child_id in &children[..2] {
+        run_child_direct(&runner, &target, child_id).await?;
+        plan_subtasks::reconcile(&target, id)?;
+    }
+    run_child_direct(&runner, &target, children[2]).await?;
+
+    // Interrupt the inherited-patch write after the final result has been
+    // recorded but before IntegrationReady is published.
+    let inherited = store.inherited_patch_path();
+    let fired = Arc::new(AtomicBool::new(false));
+    let fired_hook = fired.clone();
+    let guard = set_before_persist_fault_hook(move |path| {
+        if path == inherited.as_std_path() && !fired_hook.swap(true, Ordering::SeqCst) {
+            bail!("injected inherited patch failure");
+        }
+        Ok(())
+    });
+    plan_subtasks::reconcile(&target, id)?;
+    drop(guard);
+    assert!(fired.load(Ordering::SeqCst), "inherited fault never fired");
+    let blocked = store.read_metadata()?;
+    assert_eq!(blocked.status, TaskStatus::Blocked);
+    assert_eq!(
+        blocked.plan_group().unwrap().phase,
+        crate::artifacts::GroupPhase::Executing
+    );
+    let results_before = blocked.plan_group().unwrap().results.clone();
+    assert_eq!(results_before.len(), 3);
+
+    #[cfg(feature = "tui-harness-tests")]
+    for _ in 0..2 {
+        crate::tui::reopen_owning_tui(&target)?;
+        let again = store.read_metadata()?;
+        assert_eq!(again.status, TaskStatus::Blocked);
+        assert_eq!(again.plan_group().unwrap().results, results_before);
+    }
+
+    resume_blocked_split(&store)?;
+    plan_subtasks::reconcile(&target, id)?;
+    let recovered = store.read_metadata()?;
+    assert_eq!(recovered.plan_group().unwrap().results, results_before);
+    assert_eq!(
+        recovered.plan_group().unwrap().phase,
+        crate::artifacts::GroupPhase::Integrating
+    );
+    assert_eq!(recovered.status, TaskStatus::Queued);
+    let manifest = crate::launch_manifest::read_tui_launch_manifest(store.root())?;
+    assert_eq!(manifest.launch_id, Some(id));
+    assert_eq!(
+        fs::read_to_string(store.inherited_patch_path())?,
+        plan_subtasks::baseline(&target, &recovered)?
+    );
+
+    let control = TaskControl {
+        tui_owned: true,
+        ..Default::default()
+    };
+    let outcome = runner.resume_controlled(&target, id, control).await?;
+    assert!(matches!(
+        outcome.status,
+        TaskStatus::Completed | TaskStatus::CompletedPendingDelivery
+    ));
+    assert_eq!(
+        fake.requests()
+            .iter()
+            .filter(|r| r.step_id == "implement")
+            .count(),
+        4,
+        "integration must run exactly once"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn plan_subtasks_parent_launch_publication_recovers_once() -> Result<()> {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    for fault_point in ["manifest", "queued"] {
+        let (_temp, target, runner, fake, id, children) = automatic_group_fixture().await?;
+        let store = ArtifactStore::open(&target, id)?;
+        for &child_id in &children[..2] {
+            run_child_direct(&runner, &target, child_id).await?;
+            plan_subtasks::reconcile(&target, id)?;
+        }
+        run_child_direct(&runner, &target, children[2]).await?;
+
+        // Interrupt parent launch publication: either the Resume-manifest
+        // write or the subsequent Queued status write. IntegrationReady
+        // must never dispatch prematurely in either case.
+        let fired = Arc::new(AtomicBool::new(false));
+        let fired_hook = fired.clone();
+        let guard = if fault_point == "manifest" {
+            let manifest_path = crate::launch_manifest::tui_launch_manifest_path(store.root());
+            set_before_persist_fault_hook(move |path| {
+                if path == manifest_path.as_std_path() && !fired_hook.swap(true, Ordering::SeqCst) {
+                    bail!("injected parent launch manifest failure");
+                }
+                Ok(())
+            })
+        } else {
+            let parent_json = store.root().join("task.json");
+            let manifest_path = crate::launch_manifest::tui_launch_manifest_path(store.root());
+            set_before_persist_fault_hook(move |path| {
+                if path == parent_json.as_std_path() && path.exists() && manifest_path.exists() {
+                    let saved: TaskMetadata = serde_json::from_slice(&fs::read(path)?)?;
+                    if saved
+                        .plan_group()
+                        .is_some_and(|g| g.phase == crate::artifacts::GroupPhase::IntegrationReady)
+                        && !fired_hook.swap(true, Ordering::SeqCst)
+                    {
+                        bail!("injected parent queued publication failure");
+                    }
+                }
+                Ok(())
+            })
+        };
+        plan_subtasks::reconcile(&target, id)?;
+        drop(guard);
+        assert!(
+            fired.load(Ordering::SeqCst),
+            "{fault_point} fault never fired"
+        );
+        let blocked = store.read_metadata()?;
+        assert_eq!(blocked.status, TaskStatus::Blocked, "{fault_point}");
+        assert_eq!(
+            blocked.plan_group().unwrap().phase,
+            crate::artifacts::GroupPhase::IntegrationReady,
+            "{fault_point}"
+        );
+        assert_eq!(blocked.plan_group().unwrap().results.len(), 3);
+        let manifest_path = crate::launch_manifest::tui_launch_manifest_path(store.root());
+        if fault_point == "manifest" {
+            assert!(!manifest_path.exists(), "{fault_point}");
+        } else {
+            let manifest = crate::launch_manifest::read_tui_launch_manifest(store.root())?;
+            assert_eq!(manifest.launch_id, Some(id), "{fault_point}");
+        }
+
+        #[cfg(feature = "tui-harness-tests")]
+        for _ in 0..2 {
+            crate::tui::reopen_owning_tui(&target)?;
+            let again = store.read_metadata()?;
+            assert_eq!(again.status, TaskStatus::Blocked, "{fault_point}");
+        }
+
+        let inherited = store.inherited_patch_path();
+        let original = fs::read(&inherited)?;
+        fs::write(&inherited, "damaged integration input")?;
+        resume_blocked_split(&store)?;
+        plan_subtasks::reconcile(&target, id)?;
+        let rejected = store.read_metadata()?;
+        assert_eq!(rejected.status, TaskStatus::Blocked);
+        assert!(
+            rejected
+                .dependency_blocker
+                .unwrap()
+                .contains("Integration input changed")
+        );
+        #[cfg(feature = "tui-harness-tests")]
+        for _ in 0..2 {
+            crate::tui::assert_plan_subtask_launch_choice(&target, None, 3)?;
+            assert_eq!(store.read_metadata()?.status, TaskStatus::Blocked);
+        }
+        fs::write(&inherited, original)?;
+        resume_blocked_split(&store)?;
+        plan_subtasks::reconcile(&target, id)?;
+        let recovered = store.read_metadata()?;
+        assert_eq!(
+            recovered.plan_group().unwrap().phase,
+            crate::artifacts::GroupPhase::Integrating,
+            "{fault_point}"
+        );
+        assert_eq!(recovered.status, TaskStatus::Queued, "{fault_point}");
+        let manifest = crate::launch_manifest::read_tui_launch_manifest(store.root())?;
+        assert_eq!(manifest.launch_id, Some(id), "{fault_point}");
+        assert_eq!(
+            fs::read_to_string(store.inherited_patch_path())?,
+            plan_subtasks::baseline(&target, &recovered)?,
+            "{fault_point}: inherited patch must be revalidated"
+        );
+
+        let control = TaskControl {
+            tui_owned: true,
+            ..Default::default()
+        };
+        let outcome = runner.resume_controlled(&target, id, control).await?;
+        assert!(
+            matches!(
+                outcome.status,
+                TaskStatus::Completed | TaskStatus::CompletedPendingDelivery
+            ),
+            "{fault_point}: {outcome:?}"
+        );
+        assert_eq!(
+            fake.requests()
+                .iter()
+                .filter(|r| r.step_id == "implement")
+                .count(),
+            4,
+            "{fault_point}: integration must run exactly once"
+        );
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn automatic_split_parent_delivery_publication_recovers_once() -> Result<()> {
+    interrupt_parent_delivery(false).await
+}
+
+#[tokio::test]
+async fn automatic_split_pending_parent_recovers_before_enqueue() -> Result<()> {
+    interrupt_parent_delivery(true).await
+}
+
+async fn interrupt_parent_delivery(before_enqueue: bool) -> Result<()> {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let (_temp, target, runner, fake, id, children) = automatic_group_fixture().await?;
+    let store = ArtifactStore::open(&target, id)?;
+    for &child_id in &children {
+        run_child_direct(&runner, &target, child_id).await?;
+        plan_subtasks::reconcile(&target, id)?;
+    }
+
+    let parent_json = store.root().join("task.json");
+    let fired = Arc::new(AtomicBool::new(false));
+    let fired_hook = fired.clone();
+    let queue = QueueStore::new(target.clone());
+    let guard = set_before_persist_fault_hook(move |path| {
+        let at_boundary = if before_enqueue {
+            path.parent() == Some(queue.items_dir().as_std_path())
+        } else {
+            path == parent_json.as_std_path()
+                && queue.list_items()?.iter().any(|item| {
+                    matches!(item.kind, QueueItemKind::TaskDelivery { task_id, .. } if task_id == id)
+                })
+        };
+        if at_boundary {
+            let saved: TaskMetadata = serde_json::from_slice(&fs::read(&parent_json)?)?;
+            if saved.status == TaskStatus::CompletedPendingDelivery
+                && !fired_hook.swap(true, Ordering::SeqCst)
+            {
+                bail!("injected delivery publication failure");
+            }
+        }
+        Ok(())
+    });
+    let control = TaskControl {
+        tui_owned: true,
+        ..Default::default()
+    };
+    let outcome = runner.resume_controlled(&target, id, control).await;
+    drop(guard);
+    assert!(fired.load(Ordering::SeqCst), "delivery fault never fired");
+    assert!(
+        outcome.is_err()
+            || matches!(
+                outcome.as_ref().map(|o| o.status),
+                Ok(TaskStatus::CompletedPendingDelivery)
+            ),
+        "{outcome:?}"
+    );
+    let pending = store.read_metadata()?;
+    assert_eq!(pending.status, TaskStatus::CompletedPendingDelivery);
+    assert_eq!(
+        pending.plan_group().unwrap().phase,
+        crate::artifacts::GroupPhase::Verified
+    );
+    let deliveries = task_delivery_items(&target);
+    assert_eq!(deliveries.len(), usize::from(!before_enqueue));
+    let mut item_id = deliveries.first().map(|item| item.0);
+    let calls_before = fake.calls();
+
+    for _ in 0..2 {
+        #[cfg(feature = "tui-harness-tests")]
+        crate::tui::reopen_owning_tui(&target)?;
+        #[cfg(not(feature = "tui-harness-tests"))]
+        crate::queue::reconcile_pending_task_deliveries(&target)?;
+        let recovered = store.read_metadata()?;
+        assert_eq!(recovered.status, TaskStatus::Completed);
+        assert_eq!(
+            serde_json::to_value(&recovered.step_executions)?,
+            serde_json::to_value(&pending.step_executions)?
+        );
+        let items = task_delivery_items(&target);
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0], (*item_id.get_or_insert(items[0].0), id));
+        assert_eq!(fake.calls(), calls_before);
+    }
+
+    let report = QueueExecutor::new(target.clone(), HarnessAdapterMap::new())
+        .drain()
+        .await?;
+    assert!(report.blocked.is_none(), "{report:?}");
+    assert_eq!(fs::read_to_string(target.join("model.txt"))?, "changed\n");
+    assert_eq!(fake.calls(), calls_before);
     Ok(())
 }
 
@@ -5796,6 +9220,7 @@ fn conflicting_launch_manifest(
     replan: &str,
 ) -> Result<crate::launch_manifest::TuiLaunchManifest> {
     let mut value = serde_json::to_value(manifest)?;
+    value["options"]["subtasks_minimum"] = json!("low");
     value["options"]["step_automation_overrides"]["plan"] = json!(plan);
     value["options"]["step_automation_overrides"]["replan"] = json!(replan);
     Ok(serde_json::from_value(value)?)
@@ -5810,12 +9235,14 @@ fn fake_adapters(fake: &Arc<FakeHarnessAdapter>) -> HarnessAdapterMap {
 
 #[tokio::test]
 async fn legacy_saved_decisions_govern_manifest_execution_and_continuation() -> Result<()> {
+    use crate::harness_config::{RefactorMinimum, update_subtasks_minimum};
     use crate::launch_manifest::{
         execute_tui_launch_manifest_with_lock, prepare_triggered_workflow_launch,
         read_tui_launch_manifest, write_tui_launch_manifest,
     };
     use StepAutomationMode::Automatic;
     let (_temp, target) = temp_git_repo();
+    update_subtasks_minimum(&target, RefactorMinimum::Medium)?;
     let fake = planning_fake("high", vec![FakeAction::text("Revised plan".into())]);
     let (pending, prepared_manifest) = prepare_triggered_workflow_launch(
         &target,
@@ -5826,6 +9253,7 @@ async fn legacy_saved_decisions_govern_manifest_execution_and_continuation() -> 
             .with_labels(["keep".to_owned()])
             .with_step_automation_overrides([("plan".to_owned(), Automatic)]),
     )?;
+    update_subtasks_minimum(&target, RefactorMinimum::Disabled)?;
     let id = pending.task_id;
     let store = ArtifactStore::open(&target, id)?;
     let mut metadata = store.read_metadata()?;
@@ -5842,6 +9270,7 @@ async fn legacy_saved_decisions_govern_manifest_execution_and_continuation() -> 
         recovered.step_automation_override("replan"),
         Some(Automatic)
     );
+    assert_eq!(recovered.subtasks_minimum, RefactorMinimum::Medium);
     assert_eq!(recovered.labels(), ["keep".to_owned()]);
     assert_eq!(saved_planning_override(&target, id, "replan")?, None);
 
@@ -5882,6 +9311,11 @@ async fn legacy_saved_decisions_govern_manifest_execution_and_continuation() -> 
         Some(Automatic)
     );
     assert_eq!(retained_options.labels(), ["keep".to_owned()]);
+    assert_eq!(retained_options.subtasks_minimum, RefactorMinimum::Medium);
+    assert_eq!(
+        saved_subtasks_minimum(&target, id)?,
+        RefactorMinimum::Medium
+    );
     Ok(())
 }
 
@@ -6120,6 +9554,10 @@ async fn legacy_planning_settings_survive_plan_and_replan_retry() -> Result<()> 
 
     runner.retry_step(&target, id, "plan").await?;
     assert_eq!(
+        saved_subtasks_minimum(&target, id)?,
+        RefactorMinimum::Medium
+    );
+    assert_eq!(
         fake.calls(),
         [
             "plan",
@@ -6161,10 +9599,6 @@ async fn legacy_planning_settings_survive_plan_and_replan_retry() -> Result<()> 
             .as_ref()
             .unwrap()
             .subtasks_minimum,
-        RefactorMinimum::Medium
-    );
-    assert_eq!(
-        saved_subtasks_minimum(&target, id)?,
         RefactorMinimum::Medium
     );
     let sequences: Vec<_> = after_plan_retry

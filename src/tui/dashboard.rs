@@ -9973,7 +9973,7 @@ mod tests {
         parent.metadata.subtasks.as_mut().unwrap().workflow = Some(PlanGroup {
             sequence: 1,
             attempt: 1,
-            question: "q".to_owned(),
+            question: Some("q".to_owned()),
             markdown_digest: "m".to_owned(),
             review_override: None,
             assessment_digest: "a".to_owned(),

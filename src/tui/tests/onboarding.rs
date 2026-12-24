@@ -128,6 +128,249 @@ fn disabled_review_onboarding_gray_effort_and_help_without_io() {
 }
 
 #[test]
+fn onboarding_subtasks_threshold_inherits_cycles_resets_and_focuses() {
+    use crate::harness_config::RefactorMinimum;
+
+    // Inherited project value (as seeded from global defaults) initializes
+    // the wizard on first launch, with Review disabled.
+    let (_temp, root) = temp_root();
+    write_forgra_config(
+        &root,
+        r#"{"subtasks":{"minimum_difficulty":"xhigh"},"replan":{"minimum_difficulty":"low"},"review":{"minimum_impact":"disabled"}}"#,
+    );
+    let mut app = TuiApp::new(root.clone()).unwrap();
+    let (tx, _rx) = mpsc::unbounded_channel();
+    {
+        let wizard = app.onboarding.as_mut().unwrap();
+        assert_eq!(wizard.subtasks, RefactorMinimum::XHigh);
+        assert_eq!(wizard.replan, RefactorMinimum::Low);
+        wizard.set_step(OnboardingStep::Tasks);
+    }
+    {
+        let _guard = super::super::guarded_fs::forbid_io();
+        for _ in 0..2 {
+            let text = render_to_text(&mut app, 120, 40);
+            assert!(text.contains("Minimum auto-subtask difficulty"), "{text}");
+            assert!(text.contains("xHigh"), "{text}");
+            assert!(
+                text.contains("Automatically runs subtasks only on xHigh Auto Plans."),
+                "{text}"
+            );
+            assert!(
+                text.contains("Requires an existing Classification"),
+                "{text}"
+            );
+            assert!(
+                text.contains("score and at least two usable suggestions."),
+                "{text}"
+            );
+            assert!(text.contains("never triggers Classification"), "{text}");
+            assert!(
+                app.layout
+                    .onboarding_actions
+                    .iter()
+                    .any(|(_, action)| matches!(
+                        action,
+                        OnboardingAction::Setting(OnboardingSetupFocus::Subtasks, _)
+                    )),
+                "subtasks mouse controls must stay available with Review disabled"
+            );
+        }
+    }
+    // Review-disabled focus sequence: Review -> Replan -> Subtasks -> Refactor.
+    app.onboarding.as_mut().unwrap().setup_focus = OnboardingSetupFocus::Review;
+    for expected in [
+        OnboardingSetupFocus::Replan,
+        OnboardingSetupFocus::Subtasks,
+        OnboardingSetupFocus::Refactor,
+        OnboardingSetupFocus::MaxActive,
+    ] {
+        app.handle_onboarding_key(KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE), &tx)
+            .unwrap();
+        assert_eq!(app.onboarding.as_ref().unwrap().setup_focus, expected);
+    }
+    app.handle_onboarding_key(KeyEvent::new(KeyCode::BackTab, KeyModifiers::NONE), &tx)
+        .unwrap();
+    assert_eq!(
+        app.onboarding.as_ref().unwrap().setup_focus,
+        OnboardingSetupFocus::Refactor
+    );
+    app.handle_onboarding_key(KeyEvent::new(KeyCode::BackTab, KeyModifiers::NONE), &tx)
+        .unwrap();
+    assert_eq!(
+        app.onboarding.as_ref().unwrap().setup_focus,
+        OnboardingSetupFocus::Subtasks
+    );
+
+    // Cycling wraps through all five thresholds; Up/Down mirror Left/Right.
+    let key = |code| KeyEvent::new(code, KeyModifiers::NONE);
+    for (press, expected) in [
+        (KeyCode::Right, RefactorMinimum::Disabled),
+        (KeyCode::Down, RefactorMinimum::Low),
+        (KeyCode::Left, RefactorMinimum::Disabled),
+        (KeyCode::Up, RefactorMinimum::XHigh),
+    ] {
+        app.handle_onboarding_key(key(press), &tx).unwrap();
+        assert_eq!(app.onboarding.as_ref().unwrap().subtasks, expected);
+    }
+    // Mouse cycling selects the Subtasks focus and advances it.
+    onboarding_click(
+        &mut app,
+        OnboardingAction::Setting(OnboardingSetupFocus::Subtasks, KeyCode::Right),
+    );
+    assert_eq!(
+        app.onboarding.as_ref().unwrap().setup_focus,
+        OnboardingSetupFocus::Subtasks
+    );
+    assert_eq!(
+        app.onboarding.as_ref().unwrap().subtasks,
+        RefactorMinimum::Disabled
+    );
+    // Reset restores the High default in the wizard only.
+    app.handle_onboarding_key(key(KeyCode::Char(' ')), &tx)
+        .unwrap();
+    assert_eq!(
+        app.onboarding.as_ref().unwrap().subtasks,
+        RefactorMinimum::High
+    );
+
+    // With Review enabled, Subtasks also sits between Replan and Refactor,
+    // after Effort in the full sequence.
+    {
+        let wizard = app.onboarding.as_mut().unwrap();
+        wizard.minimum = ReviewMinimum::Medium;
+        wizard.setup_focus = OnboardingSetupFocus::Review;
+    }
+    for expected in [
+        OnboardingSetupFocus::Effort,
+        OnboardingSetupFocus::Replan,
+        OnboardingSetupFocus::Subtasks,
+        OnboardingSetupFocus::Refactor,
+    ] {
+        app.handle_onboarding_key(KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE), &tx)
+            .unwrap();
+        assert_eq!(app.onboarding.as_ref().unwrap().setup_focus, expected);
+    }
+
+    // Narrow layout uses the compact Subtasks label and keeps the value.
+    app.onboarding.as_mut().unwrap().subtasks = RefactorMinimum::Medium;
+    {
+        let _guard = super::super::guarded_fs::forbid_io();
+        for _ in 0..2 {
+            let text = render_to_text(&mut app, 52, 40);
+            assert!(text.contains("Subtasks"), "{text}");
+            assert!(text.contains("Medium"), "{text}");
+            assert!(text.contains("Classification"), "{text}");
+        }
+    }
+}
+
+#[test]
+fn onboarding_subtasks_threshold_defaults_rerun_and_cancellation() {
+    use crate::harness_config::RefactorMinimum;
+
+    // No saved configuration: the wizard draft starts at the High default.
+    let (_temp, root) = temp_root();
+    let app = TuiApp::new(root.clone()).unwrap();
+    assert_eq!(
+        app.onboarding.as_ref().unwrap().subtasks,
+        RefactorMinimum::High
+    );
+
+    // Rerunning from Settings initializes from the loaded configuration.
+    let (_temp2, root2) = temp_root();
+    write_forgra_config(&root2, r#"{"subtasks":{"minimum_difficulty":"disabled"}}"#);
+    let mut settings_app = test_app(root2.clone());
+    settings_app.start_onboarding_from_settings();
+    assert_eq!(
+        settings_app.onboarding.as_ref().unwrap().subtasks,
+        RefactorMinimum::Disabled
+    );
+
+    // Cancelling (Esc skip) discards wizard edits and leaves the saved
+    // subtasks threshold untouched.
+    let config_path = crate::harness_config::config_path(&root2);
+    let before = fs::read(&config_path).unwrap();
+    let (tx, _rx) = mpsc::unbounded_channel();
+    settings_app.onboarding.as_mut().unwrap().subtasks = RefactorMinimum::Low;
+    settings_app
+        .handle_onboarding_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE), &tx)
+        .unwrap();
+    assert!(settings_app.onboarding.is_none());
+    assert_eq!(fs::read(&config_path).unwrap(), before);
+    assert_eq!(
+        crate::harness_config::load_validated_forgra_config(&root2)
+            .unwrap()
+            .subtasks
+            .minimum_difficulty,
+        RefactorMinimum::Disabled
+    );
+}
+
+#[tokio::test]
+async fn onboarding_subtasks_threshold_persistence_rolls_back_and_retries() {
+    use crate::harness_config::RefactorMinimum;
+
+    let (_temp, root) = temp_root();
+    write_forgra_config(
+        &root,
+        r#"{"subtasks":{"minimum_difficulty":"medium"},"replan":{"minimum_difficulty":"low"}}"#,
+    );
+    let mut app = TuiApp::new(root.clone()).unwrap();
+    let (app_tx, mut app_rx) = mpsc::unbounded_channel();
+    app.handle_tui_message(TuiMessage::DoctorFinished(onboarding_doctor_report(
+        HarnessKind::Antigravity,
+        true,
+    )));
+    app.model_catalog = onboarding_setup_test_catalog(HarnessKind::Antigravity);
+    {
+        let wizard = app.onboarding.as_mut().unwrap();
+        assert_eq!(wizard.subtasks, RefactorMinimum::Medium);
+        wizard.subtasks = RefactorMinimum::Disabled;
+        // The test script passes, but on its first run it corrupts the TUI
+        // config. That deterministically fails persistence after the Forgra
+        // config write, exercising transaction rollback; the marker file
+        // leaves the retry's run untouched.
+        wizard.test_commands = vec![write_onboarding_test_script(
+            &root,
+            "onboarding-subtasks-rollback",
+            "@echo off\nif exist \".forgra\\subtasks-corrupt-done\" exit /b 0\necho done > \".forgra\\subtasks-corrupt-done\"\necho { > \".forgra\\tui.json\"\nexit /b 0\n",
+            "if [ -f .forgra/subtasks-corrupt-done ]; then exit 0; fi\necho done > .forgra/subtasks-corrupt-done\nprintf '{' > .forgra/tui.json\nexit 0\n",
+        )];
+    }
+    let config_path = crate::harness_config::config_path(&root);
+    let before = fs::read(&config_path).unwrap();
+
+    // The corrupted TUI config fails the transaction after the Forgra config
+    // write; rollback restores the previous subtasks value and keeps the
+    // wizard open without publishing the new cached value.
+    app.apply_onboarding_with_adapters(&app_tx, HarnessAdapterMap::new());
+    receive_and_handle_onboarding_test_run_finished(&mut app, &mut app_rx).await;
+    assert!(app.onboarding.is_some(), "{:?}", app.error_message);
+    assert!(app.error_message.is_some());
+    assert_eq!(fs::read(&config_path).unwrap(), before);
+    assert_eq!(
+        app.forgra_config.subtasks.minimum_difficulty,
+        RefactorMinimum::Medium
+    );
+
+    // Fixing the TUI config and retrying persists only the new threshold.
+    write_tui_config(&root, "{}");
+    app.error_message = None;
+    app.apply_onboarding_with_adapters(&app_tx, HarnessAdapterMap::new());
+    receive_and_handle_onboarding_test_run_finished(&mut app, &mut app_rx).await;
+    assert!(app.onboarding.is_none(), "{:?}", app.error_message);
+    let saved = crate::harness_config::load_validated_forgra_config(&root).unwrap();
+    assert_eq!(saved.subtasks.minimum_difficulty, RefactorMinimum::Disabled);
+    assert_eq!(saved.replan.minimum_difficulty, RefactorMinimum::Low);
+    assert_eq!(saved.refactor.minimum_difficulty, RefactorMinimum::High);
+    assert_eq!(
+        app.forgra_config.subtasks.minimum_difficulty,
+        RefactorMinimum::Disabled
+    );
+}
+
+#[test]
 fn onboarding_marker_config_parses_and_saves_current_keys() {
     let config = parse_tui_config(
         r#"{
@@ -474,6 +717,7 @@ fn onboarding_controls_scroll_reset_and_navigate_without_io() {
         for key in [
             KeyCode::Char(' '),
             KeyCode::BackTab,
+            KeyCode::Tab,
             KeyCode::Tab,
             KeyCode::Tab,
             KeyCode::Tab,
@@ -3945,7 +4189,7 @@ fn onboarding_tabs_revalidate_primary_and_keep_layout_without_io() {
                 ('1', Harnesses, 4),
                 ('2', Automation, 3),
                 ('3', Models, 3),
-                ('4', Tasks, 15),
+                ('4', Tasks, 18),
             ] {
                 key(&mut app, KeyCode::Char(digit));
                 assert_eq!(app.onboarding.as_ref().unwrap().step, step);

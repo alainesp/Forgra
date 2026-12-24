@@ -76,7 +76,7 @@ fn plan_group_fixture(
         workflow: Some(crate::artifacts::PlanGroup {
             sequence: 1,
             attempt: 1,
-            question: "Split the plan".to_owned(),
+            question: Some("Split the plan".to_owned()),
             markdown_digest: "digest".to_owned(),
             review_override: None,
             assessment_digest: "assessment".to_owned(),

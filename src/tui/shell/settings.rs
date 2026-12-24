@@ -16,12 +16,28 @@ pub(in crate::tui) const MINIMUM_DIFFICULTIES: [RefactorMinimum; 5] = [
 pub(in crate::tui) fn difficulty_minimum_step(action: SettingsAction) -> Option<&'static str> {
     match action {
         SettingsAction::MinimumReplanDifficulty => Some("Replan"),
+        SettingsAction::MinimumAutoSubtaskDifficulty => Some("Subtasks"),
         SettingsAction::MinimumRefactorDifficulty => Some("Refactor"),
         _ => None,
     }
 }
 
+pub(in crate::tui) fn subtasks_minimum_hint(minimum: RefactorMinimum) -> &'static str {
+    match minimum {
+        RefactorMinimum::Low => "Automatically runs subtasks on all scored Auto Plans.",
+        RefactorMinimum::Medium => {
+            "Automatically runs subtasks on Medium, High and xHigh Auto Plans."
+        }
+        RefactorMinimum::High => "Automatically runs subtasks on High and xHigh Auto Plans.",
+        RefactorMinimum::XHigh => "Automatically runs subtasks only on xHigh Auto Plans.",
+        RefactorMinimum::Disabled => "Disables automatic subtask execution.",
+    }
+}
+
 pub(in crate::tui) fn difficulty_minimum_hint(step: &str, minimum: RefactorMinimum) -> String {
+    if step == "Subtasks" {
+        return subtasks_minimum_hint(minimum).to_owned();
+    }
     match minimum {
         RefactorMinimum::Low => format!("Runs {step} on all plans."),
         RefactorMinimum::Medium => format!("Runs {step} on Medium, High and xHigh plans."),

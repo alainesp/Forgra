@@ -123,6 +123,7 @@ pub struct ForgraConfig {
     pub worktrees: WorktreeConfig,
     pub replan: RefactorConfig,
     pub refactor: RefactorConfig,
+    pub subtasks: RefactorConfig,
     pub review: ReviewConfig,
     // Runtime-only: populated from the project's validated TUI preference.
     pub(crate) model_preset: ModelPreset,
@@ -357,6 +358,8 @@ struct RawForgraConfig {
     replan: RefactorConfig,
     #[serde(default)]
     refactor: RefactorConfig,
+    #[serde(default, deserialize_with = "crate::json_object::deserialize_object")]
+    subtasks: RefactorConfig,
     #[serde(default)]
     review: ReviewConfig,
 }
@@ -498,6 +501,7 @@ pub fn parse_forgra_config(text: &str) -> Result<ForgraConfig> {
         review: raw.review,
         replan: raw.replan,
         refactor: raw.refactor,
+        subtasks: raw.subtasks,
         model_preset: ModelPreset::default(),
     })
 }
@@ -764,6 +768,14 @@ pub(crate) fn update_refactor_minimum(base: &Utf8Path, minimum: RefactorMinimum)
     let path = config_path(base);
     let (mut root, _) = read_mutable_config_root(&path)?;
     required_config_object(&mut root, "refactor")?
+        .insert("minimum_difficulty".into(), serde_json::json!(minimum));
+    write_config_root(&path, &root)
+}
+#[allow(dead_code)]
+pub(crate) fn update_subtasks_minimum(base: &Utf8Path, minimum: RefactorMinimum) -> Result<()> {
+    let path = config_path(base);
+    let (mut root, _) = read_mutable_config_root(&path)?;
+    required_config_object(&mut root, "subtasks")?
         .insert("minimum_difficulty".into(), serde_json::json!(minimum));
     write_config_root(&path, &root)
 }
@@ -2302,7 +2314,142 @@ mod tests {
                 .minimum_difficulty,
             XHigh
         );
+        assert_eq!(
+            load_validated_forgra_config(&root)
+                .unwrap()
+                .subtasks
+                .minimum_difficulty,
+            High
+        );
     }
+
+    #[test]
+    fn subtasks_minimum_defaults_without_writing_and_round_trips_all_thresholds() {
+        let (_temp, root) = temp_utf8_dir();
+        let path = config_path(&root);
+        assert!(!path.exists());
+        assert_eq!(
+            load_validated_forgra_config(&root)
+                .unwrap()
+                .subtasks
+                .minimum_difficulty,
+            RefactorMinimum::High
+        );
+        assert!(!path.exists(), "reads must not create configuration");
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        for raw in ["{}", r#"{"subtasks":{}}"#] {
+            fs::write(&path, raw).unwrap();
+            assert_eq!(
+                load_validated_forgra_config(&root)
+                    .unwrap()
+                    .subtasks
+                    .minimum_difficulty,
+                RefactorMinimum::High
+            );
+            assert_eq!(fs::read_to_string(&path).unwrap(), raw);
+        }
+        for (minimum, serialized) in [
+            (RefactorMinimum::Low, "low"),
+            (RefactorMinimum::Medium, "medium"),
+            (RefactorMinimum::High, "high"),
+            (RefactorMinimum::XHigh, "xhigh"),
+            (RefactorMinimum::Disabled, "disabled"),
+        ] {
+            update_subtasks_minimum(&root, minimum).unwrap();
+            let saved: serde_json::Value =
+                serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
+            assert_eq!(saved["subtasks"]["minimum_difficulty"], serialized);
+            assert_eq!(
+                load_validated_forgra_config(&root)
+                    .unwrap()
+                    .subtasks
+                    .minimum_difficulty,
+                minimum
+            );
+        }
+    }
+
+    #[test]
+    fn subtasks_minimum_is_independent_and_rejects_invalid_without_rewriting() {
+        let (_temp, root) = temp_utf8_dir();
+        let path = config_path(&root);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(
+            &path,
+            r#"{"replan":{"minimum_difficulty":"low"},"refactor":{"minimum_difficulty":"xhigh"},"subtasks":{"minimum_difficulty":"medium"},"queue":{"tests":[["cargo","test"]]}}"#,
+        )
+        .unwrap();
+        update_subtasks_minimum(&root, RefactorMinimum::Disabled).unwrap();
+        let mut config = load_validated_forgra_config(&root).unwrap();
+        assert_eq!(config.replan.minimum_difficulty, RefactorMinimum::Low);
+        assert_eq!(config.refactor.minimum_difficulty, RefactorMinimum::XHigh);
+        assert_eq!(
+            config.subtasks.minimum_difficulty,
+            RefactorMinimum::Disabled
+        );
+        assert_eq!(config.queue.tests, vec![vec!["cargo", "test"]]);
+        update_replan_minimum(&root, RefactorMinimum::Medium).unwrap();
+        config = load_validated_forgra_config(&root).unwrap();
+        assert_eq!(config.replan.minimum_difficulty, RefactorMinimum::Medium);
+        assert_eq!(
+            config.subtasks.minimum_difficulty,
+            RefactorMinimum::Disabled
+        );
+        update_refactor_minimum(&root, RefactorMinimum::Low).unwrap();
+        config = load_validated_forgra_config(&root).unwrap();
+        assert_eq!(config.refactor.minimum_difficulty, RefactorMinimum::Low);
+        assert_eq!(config.replan.minimum_difficulty, RefactorMinimum::Medium);
+        assert_eq!(
+            config.subtasks.minimum_difficulty,
+            RefactorMinimum::Disabled
+        );
+        assert_eq!(config.queue.tests, vec![vec!["cargo", "test"]]);
+        for invalid in [
+            "{",
+            r#"{"subtasks":null}"#,
+            r#"{"subtasks":[]}"#,
+            r#"{"subtasks":["low"]}"#,
+            r#"{"subtasks":"low"}"#,
+            r#"{"subtasks":{"minimum_difficulty":"bogus"}}"#,
+            r#"{"subtasks":{"minimum_difficulty":3}}"#,
+            r#"{"subtasks":{"minimum_difficulty":null}}"#,
+            r#"{"subtasks":{"unknown":1}}"#,
+            r#"{"subtasks":{"minimum_difficulty":"low","extra":true}}"#,
+        ] {
+            fs::write(&path, invalid).unwrap();
+            assert!(load_validated_forgra_config(&root).is_err(), "{invalid}");
+            assert!(
+                update_subtasks_minimum(&root, RefactorMinimum::Low).is_err(),
+                "{invalid}"
+            );
+            assert_eq!(fs::read_to_string(&path).unwrap(), invalid);
+        }
+    }
+
+    #[test]
+    fn subtasks_minimum_update_is_atomic_under_fault_hook() {
+        let (_temp, root) = temp_utf8_dir();
+        let path = config_path(&root);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let raw = r#"{"replan":{"minimum_difficulty":"low"},"subtasks":{"minimum_difficulty":"medium"},"queue":{"tests":[["cargo","test"]]}}"#;
+        fs::write(&path, raw).unwrap();
+        {
+            let _fault = crate::artifacts::set_before_persist_fault_hook(|_| {
+                bail!("injected write failure")
+            });
+            assert!(update_subtasks_minimum(&root, RefactorMinimum::Disabled).is_err());
+        }
+        assert_eq!(fs::read_to_string(&path).unwrap(), raw);
+        update_subtasks_minimum(&root, RefactorMinimum::Disabled).unwrap();
+        let config = load_validated_forgra_config(&root).unwrap();
+        assert_eq!(
+            config.subtasks.minimum_difficulty,
+            RefactorMinimum::Disabled
+        );
+        assert_eq!(config.replan.minimum_difficulty, RefactorMinimum::Low);
+        assert_eq!(config.queue.tests, vec![vec!["cargo", "test"]]);
+    }
+
     #[test]
     fn onboarding_presets_save_every_managed_role_for_each_harness_and_preset() {
         use HarnessRole::*;

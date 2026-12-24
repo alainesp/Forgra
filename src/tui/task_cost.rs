@@ -910,6 +910,42 @@ pub(in crate::tui) fn estimate_harness_invocations_cost_result(
     has_token_usage.then_some(total)
 }
 
+/// Price a retained invocation summary when its execution audit is
+/// missing. Returns `None` when the summary carries no usage, mirroring
+/// the per-invocation audit estimate.
+pub(in crate::tui) fn estimate_invocation_summary_cost_result(
+    summary: &crate::artifacts::StepHarnessInvocationSummary,
+    period: PricingPeriod,
+) -> Option<UsageCostResult> {
+    if !token_usage_present(summary.usage) && summary.request_usage.is_empty() {
+        return None;
+    }
+    CostLookup {
+        usage: if token_usage_present(summary.usage) {
+            summary.usage
+        } else {
+            aggregate_request_usage(&summary.request_usage)
+        },
+        provider: lookup_provider(
+            summary.actual_provider.as_deref(),
+            Some(summary.harness),
+            None,
+        )
+        .unwrap_or(Provider::Unknown),
+        model: summary
+            .actual_model
+            .as_deref()
+            .or(summary.requested_model.as_deref()),
+        model_requested: summary.actual_model.is_none(),
+        service_tier: summary
+            .actual_service_tier
+            .as_deref()
+            .or(summary.requested_service_tier.as_deref()),
+        request_usage: &summary.request_usage,
+    }
+    .estimate(period)
+}
+
 pub(in crate::tui) fn format_usd_estimate(usd: f64) -> String {
     if !usd.is_finite() || usd <= 0.0 {
         return "$0.00".to_owned();

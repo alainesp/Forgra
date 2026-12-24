@@ -2935,12 +2935,15 @@ async fn replan_failure_requires_explicit_fallback() -> Result<()> {
 
 #[tokio::test]
 async fn replan_import_freezes_threshold_and_locks_after_implementation() -> Result<()> {
-    use crate::harness_config::{RefactorMinimum, update_refactor_minimum, update_replan_minimum};
+    use crate::harness_config::{
+        RefactorMinimum, update_refactor_minimum, update_replan_minimum, update_subtasks_minimum,
+    };
     use StepAutomationMode::{Automatic, Manual};
     for mode in [Manual, Automatic] {
         let (_temp, target) = temp_git_repo();
         update_replan_minimum(&target, RefactorMinimum::Low)?;
         update_refactor_minimum(&target, RefactorMinimum::Disabled)?;
+        update_subtasks_minimum(&target, RefactorMinimum::Medium)?;
         let fake = Arc::new(FakeHarnessAdapter::with_actions([
             (
                 "replan".into(),
@@ -2978,10 +2981,19 @@ async fn replan_import_freezes_threshold_and_locks_after_implementation() -> Res
             options,
             import,
         )?;
+        assert_eq!(
+            saved_subtasks_minimum(&target, id)?,
+            RefactorMinimum::Medium
+        );
         update_replan_minimum(&target, RefactorMinimum::Disabled)?;
+        update_subtasks_minimum(&target, RefactorMinimum::Disabled)?;
         runner
             .start_prepared(&target, id, TaskControl::default())
             .await?;
+        assert_eq!(
+            saved_subtasks_minimum(&target, id)?,
+            RefactorMinimum::Medium
+        );
         assert!(fake.calls().is_empty());
         let store = ArtifactStore::open(&target, id)?;
         // The imported proposal pauses at its own original-plan approval without
@@ -3018,6 +3030,10 @@ async fn replan_import_freezes_threshold_and_locks_after_implementation() -> Res
             "replan"
         );
         assert_eq!(fake.calls(), ["replan", "implement"]);
+        assert_eq!(
+            saved_subtasks_minimum(&target, id)?,
+            RefactorMinimum::Medium
+        );
         for step in ["plan", "replan"] {
             assert!(
                 runner
@@ -3028,6 +3044,73 @@ async fn replan_import_freezes_threshold_and_locks_after_implementation() -> Res
                     .contains("after Implement")
             );
         }
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn subtasks_minimum_does_not_change_classification_requirement() -> Result<()> {
+    use crate::harness_config::{
+        RefactorMinimum, update_refactor_minimum, update_replan_minimum, update_subtasks_minimum,
+    };
+    for (refactor, expect_classification) in [
+        (RefactorMinimum::Disabled, false),
+        (RefactorMinimum::High, true),
+    ] {
+        let (_temp, target) = temp_git_repo();
+        update_replan_minimum(&target, RefactorMinimum::Disabled)?;
+        update_refactor_minimum(&target, refactor)?;
+        update_subtasks_minimum(&target, RefactorMinimum::High)?;
+        let fake = Arc::new(FakeHarnessAdapter::with_actions([
+            ("plan".into(), vec![FakeAction::text("Plan".into())]),
+            (
+                "plan_difficulty".into(),
+                vec![FakeAction::json(difficulty_response(
+                    "high",
+                    "Edit a file. Verify it.",
+                ))],
+            ),
+        ]));
+        let runner = fake_builtin_runner(fake.clone())
+            .with_rate_limit_reader(Arc::new(ScriptedRateLimitReader::default()));
+        // Manual Implement/Review selections remove automatic routing, so
+        // the frozen High subtask threshold alone must not add classification.
+        let options =
+            TaskOptions::with_step_harness_overrides(["implement", "review"].map(|step| {
+                (
+                    step.into(),
+                    StepHarnessOverride {
+                        role_selection: Some(crate::task_options::RoleSelection::Manual),
+                        ..Default::default()
+                    },
+                )
+            }));
+        let outcome = runner
+            .start_controlled_with_options(
+                "plan_implement_review",
+                workflow_input(&target, "request"),
+                1,
+                TaskControl::default(),
+                options,
+            )
+            .await?;
+        assert_eq!(outcome.status, TaskStatus::WaitingForUser);
+        if expect_classification {
+            assert_eq!(fake.calls(), ["plan", "plan_difficulty"]);
+        } else {
+            assert_eq!(fake.calls(), ["plan"]);
+        }
+        assert_eq!(
+            fake.requests()
+                .iter()
+                .filter(|request| request.step_id == "plan_difficulty")
+                .count(),
+            usize::from(expect_classification)
+        );
+        assert_eq!(
+            saved_subtasks_minimum(&target, outcome.task_id)?,
+            RefactorMinimum::High
+        );
     }
     Ok(())
 }
@@ -5486,6 +5569,14 @@ fn saved_planning_override(
         .step_automation_override(step))
 }
 
+fn saved_subtasks_minimum(
+    target: &Utf8Path,
+    id: Uuid,
+) -> Result<crate::harness_config::RefactorMinimum> {
+    let metadata = ArtifactStore::open(target, id)?.read_metadata()?;
+    Ok(metadata.runtime_options.unwrap().subtasks_minimum)
+}
+
 #[tokio::test]
 async fn legacy_automatic_plan_restores_automatic_replan() -> Result<()> {
     use StepAutomationMode::{Automatic, Manual};
@@ -5935,8 +6026,10 @@ async fn legacy_replan_question_preserves_recovered_automatic_mode() -> Result<(
 
 #[tokio::test]
 async fn legacy_planning_settings_survive_plan_and_replan_retry() -> Result<()> {
+    use crate::harness_config::RefactorMinimum;
     use StepAutomationMode::{Automatic, Manual};
     let (_temp, target) = temp_git_repo();
+    crate::harness_config::update_subtasks_minimum(&target, RefactorMinimum::Medium)?;
     let fake = Arc::new(FakeHarnessAdapter::with_actions([
         (
             "plan".into(),
@@ -5974,19 +6067,34 @@ async fn legacy_planning_settings_survive_plan_and_replan_retry() -> Result<()> 
             .with_step_automation_overrides([("plan".to_owned(), Manual)]),
         true,
     )?;
-    let conflicting = TaskOptions::default().with_step_automation_overrides([
+    // The prepared Medium threshold is frozen before the preference changes.
+    crate::harness_config::update_subtasks_minimum(&target, RefactorMinimum::Disabled)?;
+    assert_eq!(
+        saved_subtasks_minimum(&target, id)?,
+        RefactorMinimum::Medium
+    );
+    let mut conflicting = TaskOptions::default().with_step_automation_overrides([
         ("plan".to_owned(), Automatic),
         ("replan".to_owned(), Automatic),
     ]);
+    conflicting.subtasks_minimum = RefactorMinimum::Disabled;
     runner
         .start_prepared_with_options(&target, id, TaskControl::default(), conflicting.clone())
         .await?;
     assert_eq!(fake.calls(), ["plan", "plan_difficulty"]);
+    assert_eq!(
+        saved_subtasks_minimum(&target, id)?,
+        RefactorMinimum::Medium
+    );
     accept_plan_approval(&target, id, "plan")?;
     runner
         .resume_controlled_with_options(&target, id, TaskControl::default(), conflicting.clone())
         .await?;
     assert_eq!(fake.calls(), ["plan", "plan_difficulty", "replan"]);
+    assert_eq!(
+        saved_subtasks_minimum(&target, id)?,
+        RefactorMinimum::Medium
+    );
     assert_eq!(
         saved_planning_override(&target, id, "replan")?,
         Some(Manual)
@@ -6042,6 +6150,18 @@ async fn legacy_planning_settings_survive_plan_and_replan_retry() -> Result<()> 
             .step_automation_override("replan"),
         Some(Manual)
     );
+    assert_eq!(
+        after_plan_retry
+            .runtime_options
+            .as_ref()
+            .unwrap()
+            .subtasks_minimum,
+        RefactorMinimum::Medium
+    );
+    assert_eq!(
+        saved_subtasks_minimum(&target, id)?,
+        RefactorMinimum::Medium
+    );
     let sequences: Vec<_> = after_plan_retry
         .step_executions
         .iter()
@@ -6093,6 +6213,10 @@ async fn legacy_planning_settings_survive_plan_and_replan_retry() -> Result<()> 
     assert_eq!(
         saved_planning_override(&target, id, "replan")?,
         Some(Manual)
+    );
+    assert_eq!(
+        saved_subtasks_minimum(&target, id)?,
+        RefactorMinimum::Medium
     );
     Ok(())
 }

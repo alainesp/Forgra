@@ -499,7 +499,12 @@ fn startup_recovery_converts_start_manifest_to_resume_and_preserves_run_options(
         input: None,
         image_attachments: Vec::new(),
     };
-    let options = TaskOptions::with_runtime_overrides(
+    crate::harness_config::update_subtasks_minimum(
+        &root,
+        crate::harness_config::RefactorMinimum::Disabled,
+    )
+    .unwrap();
+    let mut options = TaskOptions::with_runtime_overrides(
         [(
             "step".to_owned(),
             StepHarnessOverride {
@@ -523,6 +528,7 @@ fn startup_recovery_converts_start_manifest_to_resume_and_preserves_run_options(
     .with_step_automation_overrides([("step".to_owned(), StepAutomationMode::Manual)])
     .with_automation(TaskAutomationMode::Automatic)
     .with_serial(true);
+    options.subtasks_minimum = crate::harness_config::RefactorMinimum::Disabled;
     let manifest = super::super::scheduler::TuiLaunchManifest::start_workflow(
         "orphan".to_owned(),
         input,
@@ -532,6 +538,12 @@ fn startup_recovery_converts_start_manifest_to_resume_and_preserves_run_options(
     let original_manifest = serde_json::to_value(&manifest).unwrap();
     let task_dir = task_root(&root, task_id);
     super::super::scheduler::write_tui_launch_manifest(&task_dir, &manifest).unwrap();
+    // A later preference change must not rewrite the prepared launch.
+    crate::harness_config::update_subtasks_minimum(
+        &root,
+        crate::harness_config::RefactorMinimum::Medium,
+    )
+    .unwrap();
 
     let _app = test_app(root.clone());
 
@@ -539,6 +551,10 @@ fn startup_recovery_converts_start_manifest_to_resume_and_preserves_run_options(
         read_json(super::super::scheduler::tui_launch_manifest_path(&task_dir)).unwrap();
     assert_eq!(recovered_manifest["operation"], "resume");
     assert_eq!(recovered_manifest["options"], original_manifest["options"]);
+    assert_eq!(
+        recovered_manifest["options"]["subtasks_minimum"],
+        "disabled"
+    );
     assert!(recovered_manifest.get("workflow_id").is_none());
     assert!(recovered_manifest.get("input").is_none());
     assert!(recovered_manifest.get("jobs").is_none());

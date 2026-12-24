@@ -112,6 +112,8 @@ pub struct TaskOptions {
     #[serde(default)]
     pub(crate) refactor_minimum: crate::harness_config::RefactorMinimum,
     #[serde(default)]
+    pub(crate) subtasks_minimum: crate::harness_config::RefactorMinimum,
+    #[serde(default)]
     pub(crate) refactor_override: Option<bool>,
     #[serde(deserialize_with = "step_map")]
     step_harness_overrides: BTreeMap<String, StepHarnessOverride>,
@@ -305,6 +307,7 @@ impl TaskOptions {
         if let Some(saved) = saved {
             self.replan_minimum = saved.replan_minimum;
             self.refactor_minimum = saved.refactor_minimum;
+            self.subtasks_minimum = saved.subtasks_minimum;
             self.refactor_override = saved.refactor_override;
         }
         self.review_rework_effort = saved.map(|o| o.review_rework_effort).unwrap_or_default();
@@ -1242,6 +1245,7 @@ mod tests {
         options.review_minimum = ReviewMinimum::High;
         options.replan_minimum = RefactorMinimum::Disabled;
         options.refactor_minimum = RefactorMinimum::Low;
+        options.subtasks_minimum = RefactorMinimum::Medium;
         let metadata = round_tripped(&planning_metadata(options));
         let restored = restore_task_options(&metadata);
         assert_eq!(restored.labels(), ["keep".to_owned(), "release".to_owned()]);
@@ -1277,6 +1281,7 @@ mod tests {
         assert_eq!(restored.review_minimum, ReviewMinimum::High);
         assert_eq!(restored.replan_minimum, RefactorMinimum::Disabled);
         assert_eq!(restored.refactor_minimum, RefactorMinimum::Low);
+        assert_eq!(restored.subtasks_minimum, RefactorMinimum::Medium);
         assert_eq!(
             restored.git_delivery(),
             Some(&TaskDeliveryOptions::current_branch(true))
@@ -1417,5 +1422,84 @@ mod tests {
             .unwrap()
             .remove("automation");
         assert!(serde_json::from_value::<TaskOptions>(missing_automation).is_err());
+    }
+
+    #[test]
+    fn subtasks_minimum_round_trips_defaults_when_missing_and_rejects_invalid() {
+        use crate::harness_config::RefactorMinimum;
+        let options = TaskOptions {
+            subtasks_minimum: RefactorMinimum::XHigh,
+            ..Default::default()
+        };
+        let value = serde_json::to_value(&options).unwrap();
+        assert_eq!(value["subtasks_minimum"], "xhigh");
+        assert_eq!(
+            serde_json::from_value::<TaskOptions>(value.clone()).unwrap(),
+            options
+        );
+        // Older records without the field deserialize to High and survive
+        // metadata round-trips and saved-option restoration.
+        let mut legacy = serde_json::to_value(planning_metadata(options.clone())).unwrap();
+        legacy["runtime_options"]
+            .as_object_mut()
+            .unwrap()
+            .remove("subtasks_minimum");
+        let legacy_metadata: TaskMetadata = serde_json::from_value(legacy).unwrap();
+        assert_eq!(
+            legacy_metadata.runtime_options.unwrap().subtasks_minimum,
+            RefactorMinimum::High
+        );
+        let mut legacy_options = serde_json::to_value(&options).unwrap();
+        legacy_options
+            .as_object_mut()
+            .unwrap()
+            .remove("subtasks_minimum");
+        assert_eq!(
+            serde_json::from_value::<TaskOptions>(legacy_options)
+                .unwrap()
+                .subtasks_minimum,
+            RefactorMinimum::High
+        );
+        // Explicit invalid values remain errors.
+        for invalid in [
+            serde_json::json!("bogus"),
+            serde_json::json!(3),
+            serde_json::Value::Null,
+        ] {
+            let mut bogus = serde_json::to_value(&options).unwrap();
+            bogus["subtasks_minimum"] = invalid;
+            assert!(serde_json::from_value::<TaskOptions>(bogus).is_err());
+        }
+        // Frozen metadata is authoritative for review-settings restoration.
+        let saved = planning_metadata(TaskOptions {
+            subtasks_minimum: RefactorMinimum::Medium,
+            ..Default::default()
+        });
+        let mut caller = TaskOptions::default();
+        caller.restore_review_settings(&round_tripped(&saved));
+        assert_eq!(caller.subtasks_minimum, RefactorMinimum::Medium);
+        assert_eq!(
+            restore_task_options(&round_tripped(&saved)).subtasks_minimum,
+            RefactorMinimum::Medium
+        );
+        assert_eq!(
+            normalized_saved_options(&round_tripped(&saved))
+                .unwrap()
+                .subtasks_minimum,
+            RefactorMinimum::Medium
+        );
+        // Fresh-metadata projection persists the prepared value.
+        let mut metadata = TaskMetadata::new(
+            "workflow",
+            camino::Utf8PathBuf::from("."),
+            None,
+            TaskKind::Workflow,
+            1,
+        );
+        options.apply_to_fresh_metadata(&mut metadata).unwrap();
+        assert_eq!(
+            metadata.runtime_options.unwrap().subtasks_minimum,
+            RefactorMinimum::XHigh
+        );
     }
 }

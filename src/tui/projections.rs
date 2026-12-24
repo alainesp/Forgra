@@ -823,6 +823,7 @@ fn load_dashboard_task_projection(
         TaskStatus::Running | TaskStatus::WaitingForUser
     );
     let mut loaded_steps = BTreeSet::new();
+    let mut missing_audit_steps: Vec<String> = Vec::new();
     let plan_review =
         task.metadata.workflow_id == crate::workflows::PLAN_IMPLEMENT_REVIEW_WORKFLOW_ID;
     let mut missing_replan_audits = 0_usize;
@@ -891,6 +892,66 @@ fn load_dashboard_task_projection(
             read_json::<Vec<crate::artifacts::HarnessInvocationAudit>>(&signature.path)
                 .unwrap_or_default();
         let execution_projection = projection.executions.entry(execution.sequence).or_default();
+        // A missing or corrupt audit must not erase a retained attempt.
+        // Price the execution's invocation summary once here; marking the
+        // step loaded keeps the step aggregate below from counting the
+        // same attempt again.
+        let mut summary_priced = false;
+        if invocations.is_empty() && execution.invocation.is_some() {
+            summary_priced = true;
+            let summary = execution.invocation.as_deref().unwrap();
+            let cost = task_cost::estimate_invocation_summary_cost_result(summary, period);
+            let owner = if crate::diagnostic::origin(&task.metadata).is_some() {
+                "ask"
+            } else {
+                &execution.step_id
+            };
+            loaded_steps.insert(owner.to_owned());
+            let step = projection.steps.entry(owner.to_owned()).or_default();
+            step.cost.add_invocation(cost.as_ref());
+            step.context_window_compactions = step
+                .context_window_compactions
+                .saturating_add(summary.usage.context_window_compactions);
+            let running_acp = summary.harness.is_acp()
+                && summary.status == crate::artifacts::HarnessInvocationStatus::Running;
+            let key = InvocationKey {
+                task: task.metadata.id,
+                step: execution.step_id.clone(),
+                execution: execution.sequence,
+                invocation: summary.invocation_index,
+            };
+            execution_projection.parts.invocations.insert(
+                key.clone(),
+                DashboardInvocationUsage {
+                    running_acp,
+                    usage: task_cost::AttemptUsage::from_cost(
+                        cost.clone(),
+                        task_cost::usage_tokens(summary.usage, &summary.request_usage),
+                    ),
+                },
+            );
+            if active {
+                let finalized = summary
+                    .request_usage
+                    .iter()
+                    .any(|record| record.reported_turn_usd.is_some());
+                step.invocations.insert(
+                    key,
+                    DashboardInvocationCost {
+                        running_acp,
+                        finalized,
+                        cost,
+                    },
+                );
+            }
+        } else if invocations.is_empty() {
+            let owner = if crate::diagnostic::origin(&task.metadata).is_some() {
+                "ask"
+            } else {
+                &execution.step_id
+            };
+            missing_audit_steps.push(owner.to_owned());
+        }
         if plan_review && execution.step_id == "replan" {
             if DashboardExecutionTiming::from_timestamps(execution).is_none() {
                 execution_projection.replan_audit_timing =
@@ -899,6 +960,7 @@ fn load_dashboard_task_projection(
             // A new Plan resets the step aggregate. It cannot stand in for a
             // missing audit from a previous planning cycle.
             if invocations.is_empty()
+                && !summary_priced
                 && task.metadata.step("replan").is_none_or(|step| {
                     step.retry_state
                         .original_plan
@@ -1071,6 +1133,20 @@ fn load_dashboard_task_projection(
         }
         if let Some(metadata) = task.metadata.step(&execution.step_id) {
             Arc::make_mut(&mut projection.forecast_calls).record(metadata, invocations);
+        }
+    }
+    // Attempts whose audit and summary are both unavailable still count
+    // as unpriced work when a sibling attempt of the same step was
+    // recorded, so the step total keeps its partial marker instead of
+    // silently dropping the attempt. Steps with no recorded attempt at
+    // all fall through to their aggregate estimate below. Replan keeps
+    // its dedicated missing-audit accounting above.
+    for owner in &missing_audit_steps {
+        if owner != "replan"
+            && loaded_steps.contains(owner)
+            && let Some(step) = projection.steps.get_mut(owner)
+        {
+            step.cost.unpriceable_attempts = step.cost.unpriceable_attempts.saturating_add(1);
         }
     }
     for execution in &task.metadata.step_executions {

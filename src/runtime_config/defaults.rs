@@ -123,6 +123,7 @@ fn portable(config: &Value, tui: &Value) -> Result<Snapshot> {
             "review",
             "replan",
             "refactor",
+            "subtasks",
         ],
     );
     if let Some(roles) = config.get_mut("roles").and_then(Value::as_object_mut) {
@@ -341,7 +342,7 @@ mod tests {
         let (_project, base) = temp_utf8_dir();
         write_atomic_text(
             harness::config_path(&base),
-            r#"{"replan":{"minimum_difficulty":"xhigh"},"refactor":{"minimum_difficulty":"medium"},"review":{"minimum_impact":"disabled","rework_effort":"adaptive","max_auto_reworks":3}}"#,
+            r#"{"replan":{"minimum_difficulty":"xhigh"},"refactor":{"minimum_difficulty":"medium"},"subtasks":{"minimum_difficulty":"low"},"review":{"minimum_impact":"disabled","rework_effort":"adaptive","max_auto_reworks":3}}"#,
         )
         .unwrap();
         write_atomic_text(tui_document::tui_config_path(&base), "{}").unwrap();
@@ -349,6 +350,7 @@ mod tests {
         let saved: Value = serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
         assert_eq!(saved["config"]["replan"]["minimum_difficulty"], "xhigh");
         assert_eq!(saved["config"]["refactor"]["minimum_difficulty"], "medium");
+        assert_eq!(saved["config"]["subtasks"]["minimum_difficulty"], "low");
         assert_eq!(
             saved["config"]["review"],
             json!({"minimum_impact":"disabled","rework_effort":"adaptive","max_auto_reworks":3})
@@ -382,5 +384,101 @@ mod tests {
         assert!(tui.onboarding.project_tests_pending);
         assert!(tui.max_active_tasks.is_none());
         assert!(tui.icons.is_some());
+    }
+
+    #[test]
+    fn global_defaults_subtasks_minimum_export_initialize_and_precedence() {
+        use crate::harness_config::RefactorMinimum;
+        let (_home, home) = temp_utf8_dir();
+        let path = home.join("defaults.json").into_std_path_buf();
+        let (_project, base) = temp_utf8_dir();
+        write_atomic_text(
+            harness::config_path(&base),
+            r#"{"subtasks":{"minimum_difficulty":"xhigh"}}"#,
+        )
+        .unwrap();
+        write_atomic_text(tui_document::tui_config_path(&base), "{}").unwrap();
+        assert!(save(&base, &path, false).unwrap());
+        let saved: Value = serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(saved["config"]["subtasks"]["minimum_difficulty"], "xhigh");
+        // A fresh project seeded from the defaults resolves to the same value.
+        let (_fresh, fresh) = temp_utf8_dir();
+        assert!(initialize(&fresh, &path).unwrap());
+        assert_eq!(
+            harness::load_validated_forgra_config(&fresh)
+                .unwrap()
+                .subtasks
+                .minimum_difficulty,
+            RefactorMinimum::XHigh
+        );
+        // An existing project configuration takes precedence over the defaults.
+        let (_existing, existing) = temp_utf8_dir();
+        let existing_config = harness::config_path(&existing);
+        let existing_raw = r#"{"subtasks":{"minimum_difficulty":"medium"}}"#;
+        write_atomic_text(&existing_config, existing_raw).unwrap();
+        initialize(&existing, &path).unwrap();
+        assert_eq!(fs::read_to_string(&existing_config).unwrap(), existing_raw);
+        assert_eq!(
+            harness::load_validated_forgra_config(&existing)
+                .unwrap()
+                .subtasks
+                .minimum_difficulty,
+            RefactorMinimum::Medium
+        );
+        // An older version 1 snapshot without `subtasks` seeds the High default.
+        let (_legacy, legacy) = temp_utf8_dir();
+        fs::write(
+            &path,
+            json!({"version": 1, "config": {}, "tui": {}}).to_string(),
+        )
+        .unwrap();
+        assert!(initialize(&legacy, &path).unwrap());
+        assert_eq!(
+            harness::load_validated_forgra_config(&legacy)
+                .unwrap()
+                .subtasks
+                .minimum_difficulty,
+            RefactorMinimum::High
+        );
+    }
+
+    #[test]
+    fn global_defaults_subtasks_minimum_rejects_invalid_before_writing() {
+        let (_home, home) = temp_utf8_dir();
+        let path = home.join("defaults.json").into_std_path_buf();
+        let (_project, base) = temp_utf8_dir();
+        write_atomic_text(
+            harness::config_path(&base),
+            r#"{"subtasks":{"minimum_difficulty":"low"}}"#,
+        )
+        .unwrap();
+        write_atomic_text(tui_document::tui_config_path(&base), "{}").unwrap();
+        assert!(save(&base, &path, false).unwrap());
+        let original = fs::read_to_string(&path).unwrap();
+        // Invalid project thresholds must not replace previously valid defaults.
+        for invalid in [
+            r#"{"subtasks":{"minimum_difficulty":"bogus"}}"#,
+            r#"{"subtasks":{"minimum_difficulty":3}}"#,
+            r#"{"subtasks":null}"#,
+            r#"{"subtasks":{"minimum_difficulty":"low","extra":true}}"#,
+        ] {
+            fs::write(harness::config_path(&base), invalid).unwrap();
+            assert!(save(&base, &path, true).is_err(), "{invalid}");
+            assert_eq!(fs::read_to_string(&path).unwrap(), original);
+        }
+        // Invalid snapshot thresholds must not create project files.
+        let (_fresh, fresh) = temp_utf8_dir();
+        for invalid in [
+            json!({"version": 1, "config": {"subtasks": {"minimum_difficulty": "bogus"}}, "tui": {}})
+                .to_string(),
+            json!({"version": 1, "config": {"subtasks": {"minimum_difficulty": 3}}, "tui": {}})
+                .to_string(),
+            json!({"version": 1, "config": {"subtasks": {"unknown": 1}}, "tui": {}}).to_string(),
+        ] {
+            fs::write(&path, &invalid).unwrap();
+            assert!(initialize(&fresh, &path).is_err(), "{invalid}");
+            assert!(!harness::config_path(&fresh).exists());
+            assert!(!tui_document::tui_config_path(&fresh).exists());
+        }
     }
 }

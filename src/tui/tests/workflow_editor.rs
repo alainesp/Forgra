@@ -3920,6 +3920,9 @@ async fn difficulty_composer_refresh_and_task_snapshots() {
         )
         .unwrap();
     };
+    // The subtask threshold is configured through the project writer; the
+    // queued launch preparation resolves it from the target repository.
+    crate::harness_config::update_subtasks_minimum(&root, Low).unwrap();
     launch(&mut app);
     let first = *app.active_tasks.keys().next().unwrap();
     let (refresh, mut rx) = mpsc::unbounded_channel();
@@ -3932,17 +3935,44 @@ async fn difficulty_composer_refresh_and_task_snapshots() {
     app.handle_tui_message(stale);
     assert_eq!(app.forgra_config.replan.minimum_difficulty, Medium);
     assert_eq!(app.forgra_config.refactor.minimum_difficulty, Disabled);
+    crate::harness_config::update_subtasks_minimum(&root, XHigh).unwrap();
     launch(&mut app);
     assert_eq!(app.active_tasks.len(), 2);
     for (id, task) in &app.active_tasks {
         let options = read_active_task_metadata(task).runtime_options.unwrap();
+        let expected = if *id == first {
+            (High, High, Low)
+        } else {
+            (Medium, Disabled, XHigh)
+        };
         assert_eq!(
-            (options.replan_minimum, options.refactor_minimum),
-            if *id == first {
-                (High, High)
-            } else {
-                (Medium, Disabled)
-            }
+            (
+                options.replan_minimum,
+                options.refactor_minimum,
+                options.subtasks_minimum
+            ),
+            expected
+        );
+        let manifest =
+            super::super::scheduler::read_tui_launch_manifest(task.task_dir.as_ref().unwrap())
+                .unwrap();
+        assert_eq!(
+            manifest.workflow_options().unwrap().subtasks_minimum,
+            expected.2
+        );
+    }
+    // Later preference changes never rewrite already-prepared launches.
+    crate::harness_config::update_subtasks_minimum(&root, Disabled).unwrap();
+    for (id, task) in &app.active_tasks {
+        let expected = if *id == first { Low } else { XHigh };
+        let options = read_active_task_metadata(task).runtime_options.unwrap();
+        assert_eq!(options.subtasks_minimum, expected);
+        let manifest =
+            super::super::scheduler::read_tui_launch_manifest(task.task_dir.as_ref().unwrap())
+                .unwrap();
+        assert_eq!(
+            manifest.workflow_options().unwrap().subtasks_minimum,
+            expected
         );
     }
     write_forgra_config(&root, "{");

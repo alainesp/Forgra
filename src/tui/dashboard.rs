@@ -2227,6 +2227,7 @@ impl TuiApp {
                                 retry.or_else(|| {
                                     dashboard_active_task_idle_metadata(active, run, now)
                                 }),
+                                indexes,
                             ),
                             None => {
                                 dashboard_aggregate_metadata("0s".into(), "$--".into(), retry, 0)
@@ -2716,10 +2717,15 @@ impl TuiApp {
         idle: Option<DashboardAggregateMetadataPart>,
         indexes: &DashboardTaskIndexes<'_>,
     ) -> DashboardAggregateMetadata {
-        let cost = self
-            .dashboard_subtask_group_cost_summary(run, indexes)
-            .unwrap_or_else(|| self.dashboard_task_cost_summary(display_run))
-            .text();
+        if let Some(totals) = self.dashboard_group_totals(run, indexes, now) {
+            return dashboard_aggregate_metadata(
+                totals.elapsed,
+                totals.cost.text(),
+                idle,
+                self.dashboard_task_context_window_compactions(display_run),
+            );
+        }
+        let cost = self.dashboard_task_cost_summary(display_run).text();
         self.dashboard_task_aggregate_metadata_with_cost(display_run, now, idle, cost)
     }
 
@@ -2775,7 +2781,16 @@ impl TuiApp {
         run: &RecentTask,
         now: OffsetDateTime,
         idle: Option<DashboardAggregateMetadataPart>,
+        indexes: &DashboardTaskIndexes<'_>,
     ) -> DashboardAggregateMetadata {
+        if let Some(totals) = self.dashboard_group_totals(run, indexes, now) {
+            return dashboard_aggregate_metadata(
+                totals.elapsed,
+                totals.cost.text(),
+                idle,
+                self.dashboard_task_context_window_compactions(run),
+            );
+        }
         self.dashboard_task_aggregate_metadata_with_cost(
             run,
             now,
@@ -2835,30 +2850,39 @@ impl TuiApp {
         )
     }
 
-    fn dashboard_subtask_group_cost_summary(
+    /// Cumulative elapsed time and cost for a whole subtask group: the
+    /// parent's initial planning, every child (including retries and
+    /// superseded attempts), and the parent's final integration. The
+    /// totals do not depend on which member task the card displays.
+    fn dashboard_group_totals(
         &self,
         parent: &RecentTask,
         indexes: &DashboardTaskIndexes<'_>,
-    ) -> Option<DashboardCostSummary> {
+        now: OffsetDateTime,
+    ) -> Option<DashboardGroupTotals> {
         if parent.metadata.plan_group().is_none()
             && !matches!(parent.metadata.kind, TaskKind::SubtaskGroup { .. })
         {
             return None;
         }
         let subtasks = parent.metadata.subtasks.as_ref()?;
-        let mut summary = DashboardCostSummary::default();
-        let mut found_child = parent.metadata.plan_group().is_some();
-        if found_child {
-            summary.merge(self.dashboard_task_cost_summary(parent));
-        }
+        let mut members: Vec<&RecentTask> = Vec::with_capacity(subtasks.children.len() + 1);
+        members.push(parent);
         for child in &subtasks.children {
-            let Some(child_run) = indexes.recent(child.task_id) else {
-                continue;
-            };
-            summary.merge(self.dashboard_task_cost_summary(child_run));
-            found_child = true;
+            if let Some(child_run) = indexes.recent(child.task_id)
+                && child_run.metadata.id != parent.metadata.id
+            {
+                members.push(child_run);
+            }
         }
-        found_child.then_some(summary)
+        let mut cost = DashboardCostSummary::default();
+        for member in &members {
+            cost.merge(self.dashboard_task_cost_summary(member));
+        }
+        Some(DashboardGroupTotals {
+            elapsed: dashboard_group_elapsed_text(&members, indexes, now),
+            cost,
+        })
     }
 
     fn dashboard_subtask_detail_parent(&self, selection: TaskCardSelection) -> Option<&RecentTask> {
@@ -5610,6 +5634,12 @@ fn dashboard_section_headings_before_cards(
     headings
 }
 
+#[derive(Debug, Clone)]
+struct DashboardGroupTotals {
+    elapsed: String,
+    cost: DashboardCostSummary,
+}
+
 #[derive(Debug, Clone, Copy, Default)]
 struct DashboardCostSummary {
     total_usd: f64,
@@ -5754,6 +5784,70 @@ pub(super) fn ask_elapsed_text(app: &TuiApp, run: &RecentTask, now: OffsetDateTi
         .flat_map(|chat| &chat.turns)
         .fold(initial, |sum, t| sum.saturating_add(t.elapsed_ms(now)));
     compact_duration(elapsed / 1000)
+}
+
+/// Wall-clock span from the earliest recorded execution start across the
+/// group until now (live groups) or the final recorded execution end
+/// (finished groups). Approval waits, dependency waits, and handoffs fall
+/// inside the span, and overlapping parallel execution counts once.
+fn dashboard_group_elapsed_text(
+    members: &[&RecentTask],
+    indexes: &DashboardTaskIndexes<'_>,
+    now: OffsetDateTime,
+) -> String {
+    let mut earliest: Option<OffsetDateTime> = None;
+    let mut latest_end: Option<OffsetDateTime> = None;
+    for member in members {
+        for step in &member.metadata.steps {
+            if let Some(started_at) = step.started_at {
+                earliest = Some(earliest.map_or(started_at, |current| current.min(started_at)));
+            }
+            if let Some(completed_at) = step.completed_at {
+                latest_end =
+                    Some(latest_end.map_or(completed_at, |current| current.max(completed_at)));
+            }
+        }
+        for execution in &member.metadata.step_executions {
+            earliest = Some(earliest.map_or(execution.started_at, |current| {
+                current.min(execution.started_at)
+            }));
+            if let Some(completed_at) = execution.completed_at {
+                latest_end =
+                    Some(latest_end.map_or(completed_at, |current| current.max(completed_at)));
+            }
+        }
+    }
+    let Some(started_at) = earliest else {
+        return compact_duration(0);
+    };
+    let live = members.iter().any(|member| {
+        dashboard_task_uses_live_elapsed(member.metadata.status)
+            || indexes.active_for_run(member.metadata.id).is_some()
+            || member.metadata.steps.iter().any(|step| {
+                step.started_at.is_some()
+                    && step.completed_at.is_none()
+                    && matches!(
+                        step.status,
+                        crate::artifacts::StepStatus::Running
+                            | crate::artifacts::StepStatus::WaitingForUser
+                    )
+            })
+    });
+    let end = if live {
+        now
+    } else {
+        latest_end.unwrap_or_else(|| {
+            members
+                .iter()
+                .map(|member| member.metadata.updated_at)
+                .max()
+                .unwrap_or(started_at)
+        })
+    };
+    if end <= started_at {
+        return compact_duration(0);
+    }
+    compact_duration(u64::try_from((end - started_at).whole_seconds()).unwrap_or(u64::MAX))
 }
 
 fn dashboard_task_elapsed_text(run: &RecentTask, now: OffsetDateTime) -> String {
@@ -9328,6 +9422,865 @@ mod tests {
             dashboard_task_elapsed_text(&run_with_status(TaskStatus::Completed), now),
             "1s"
         );
+    }
+
+    fn group_totals_at(seconds: i64) -> OffsetDateTime {
+        OffsetDateTime::UNIX_EPOCH + time::Duration::seconds(seconds)
+    }
+
+    fn group_totals_test_step(
+        id: &str,
+        started_at: Option<OffsetDateTime>,
+        completed_at: Option<OffsetDateTime>,
+        status: crate::artifacts::StepStatus,
+    ) -> crate::artifacts::StepTaskMetadata {
+        let mut step = dashboard_idle_test_step(status);
+        step.id = id.to_owned();
+        step.started_at = started_at;
+        step.completed_at = completed_at;
+        step.attempts = u32::from(started_at.is_some());
+        step
+    }
+
+    fn group_totals_test_group(
+        root: &Utf8Path,
+        parent_status: TaskStatus,
+        parallel: bool,
+    ) -> (RecentTask, RecentTask, RecentTask) {
+        use crate::artifacts::{TaskParentSubtask, TaskSubtaskRef, TaskSubtasks};
+        let mut parent = dashboard_test_task(root, "parent", parent_status);
+        parent.metadata.kind = TaskKind::SubtaskGroup {
+            title: "Parent task".to_owned(),
+        };
+        let mut first = dashboard_test_task(root, "first child", TaskStatus::Queued);
+        first.metadata.parent_subtask = Some(TaskParentSubtask {
+            workflow: None,
+            parent_task_id: parent.metadata.id,
+            index: 1,
+            total: 2,
+            title: "first child".to_owned(),
+            previous_sibling_id: None,
+        });
+        let mut second = dashboard_test_task(root, "second child", TaskStatus::Queued);
+        second.metadata.parent_subtask = Some(TaskParentSubtask {
+            workflow: None,
+            parent_task_id: parent.metadata.id,
+            index: 2,
+            total: 2,
+            title: "second child".to_owned(),
+            previous_sibling_id: Some(first.metadata.id),
+        });
+        parent.metadata.subtasks = Some(TaskSubtasks {
+            workflow: None,
+            parallel,
+            children: vec![
+                TaskSubtaskRef {
+                    task_id: first.metadata.id,
+                    index: 1,
+                    title: "first child".to_owned(),
+                },
+                TaskSubtaskRef {
+                    task_id: second.metadata.id,
+                    index: 2,
+                    title: "second child".to_owned(),
+                },
+            ],
+        });
+        (parent, first, second)
+    }
+
+    fn group_totals_set_projection(app: &mut TuiApp, task_id: Uuid, usd: f64) {
+        let mut projection = DashboardTaskProjection::default();
+        projection.cost.known_usd = usd;
+        projection.cost.priceable_attempts = 1;
+        let step = projection.steps.entry("implement".to_owned()).or_default();
+        step.cost.known_usd = usd;
+        step.cost.priceable_attempts = 1;
+        app.dashboard_task_projections.insert(task_id, projection);
+    }
+
+    fn group_totals_for(
+        app: &TuiApp,
+        parent_id: Uuid,
+        now: OffsetDateTime,
+    ) -> DashboardGroupTotals {
+        let indexes = DashboardTaskIndexes::new(app);
+        let parent = app
+            .recent_tasks
+            .iter()
+            .find(|run| run.metadata.id == parent_id)
+            .expect("group parent");
+        app.dashboard_group_totals(parent, &indexes, now)
+            .expect("group totals")
+    }
+
+    fn group_totals_recent_task_mut(app: &mut TuiApp, task_id: Uuid) -> &mut RecentTask {
+        app.recent_tasks
+            .iter_mut()
+            .find(|run| run.metadata.id == task_id)
+            .expect("recent task")
+    }
+
+    #[test]
+    fn group_totals_stay_cumulative_across_every_phase_transition() {
+        use crate::artifacts::StepStatus;
+        let (_temp, root) = crate::test_support::temp_utf8_dir();
+        let mut app = TuiApp::new(root.clone()).unwrap();
+        app.onboarding = None;
+        let (mut parent, mut first, mut second) =
+            group_totals_test_group(&root, TaskStatus::Running, false);
+        let (parent_id, first_id, second_id) =
+            (parent.metadata.id, first.metadata.id, second.metadata.id);
+        parent.metadata.steps = vec![group_totals_test_step(
+            "plan",
+            Some(group_totals_at(0)),
+            Some(group_totals_at(120)),
+            StepStatus::Completed,
+        )];
+        first.metadata.steps = vec![group_totals_test_step(
+            "implement",
+            None,
+            None,
+            StepStatus::Pending,
+        )];
+        second.metadata.steps = vec![group_totals_test_step(
+            "implement",
+            None,
+            None,
+            StepStatus::Pending,
+        )];
+        app.recent_tasks = vec![parent, first, second];
+        group_totals_set_projection(&mut app, parent_id, 0.20);
+
+        // Parent planning: 2m / $0.20.
+        let totals = group_totals_for(&app, parent_id, group_totals_at(120));
+        assert_eq!(totals.elapsed, "2m00s");
+        assert_eq!(totals.cost.text(), "$0.20");
+
+        // First child completed: 7m / $0.70, whichever task the card shows.
+        group_totals_set_projection(&mut app, first_id, 0.50);
+        let first = group_totals_recent_task_mut(&mut app, first_id);
+        first.metadata.status = TaskStatus::Completed;
+        first.metadata.steps = vec![group_totals_test_step(
+            "implement",
+            Some(group_totals_at(120)),
+            Some(group_totals_at(420)),
+            StepStatus::Completed,
+        )];
+        let totals = group_totals_for(&app, parent_id, group_totals_at(420));
+        assert_eq!(totals.elapsed, "7m00s");
+        assert_eq!(totals.cost.text(), "$0.70");
+        let indexes = DashboardTaskIndexes::new(&app);
+        let parent = app
+            .recent_tasks
+            .iter()
+            .find(|run| run.metadata.id == parent_id)
+            .unwrap();
+        let display = app
+            .recent_tasks
+            .iter()
+            .find(|run| run.metadata.id == first_id)
+            .unwrap();
+        let metadata = app.dashboard_card_aggregate_metadata(
+            parent,
+            display,
+            group_totals_at(420),
+            None,
+            &indexes,
+        );
+        assert_eq!(metadata.parts[0].text, "7m00s");
+        assert_eq!(metadata.parts[1].text, "$0.70");
+
+        // Second child starts: totals hold at 7m / $0.70.
+        let second = group_totals_recent_task_mut(&mut app, second_id);
+        second.metadata.status = TaskStatus::Running;
+        second.metadata.steps = vec![group_totals_test_step(
+            "implement",
+            Some(group_totals_at(420)),
+            None,
+            StepStatus::Running,
+        )];
+        let totals = group_totals_for(&app, parent_id, group_totals_at(420));
+        assert_eq!(totals.elapsed, "7m00s");
+        assert_eq!(totals.cost.text(), "$0.70");
+
+        // Second child completed and parent integration starts: 12m / $1.30,
+        // through both the recent-card and active-card metadata paths.
+        group_totals_set_projection(&mut app, second_id, 0.60);
+        let second = group_totals_recent_task_mut(&mut app, second_id);
+        second.metadata.status = TaskStatus::Completed;
+        second.metadata.steps = vec![group_totals_test_step(
+            "implement",
+            Some(group_totals_at(420)),
+            Some(group_totals_at(720)),
+            StepStatus::Completed,
+        )];
+        let parent = group_totals_recent_task_mut(&mut app, parent_id);
+        parent.metadata.steps.push(group_totals_test_step(
+            "integrate",
+            Some(group_totals_at(720)),
+            None,
+            StepStatus::Running,
+        ));
+        let totals = group_totals_for(&app, parent_id, group_totals_at(720));
+        assert_eq!(totals.elapsed, "12m00s");
+        assert_eq!(totals.cost.text(), "$1.30");
+        let indexes = DashboardTaskIndexes::new(&app);
+        let parent = app
+            .recent_tasks
+            .iter()
+            .find(|run| run.metadata.id == parent_id)
+            .unwrap();
+        let metadata =
+            app.dashboard_task_aggregate_metadata(parent, group_totals_at(720), None, &indexes);
+        assert_eq!(metadata.parts[0].text, "12m00s");
+        assert_eq!(metadata.parts[1].text, "$1.30");
+        let parent_run = group_totals_recent_task_mut(&mut app, parent_id).clone();
+        let key = insert_dashboard_test_active(
+            &mut app,
+            &parent_run,
+            super::super::scheduler::ActiveTaskPhase::Running,
+        );
+        let card = app
+            .dashboard_cards()
+            .into_iter()
+            .find(|card| card.selection == TaskCardSelection::Active(key))
+            .expect("active parent card");
+        assert!(
+            card.aggregate_metadata.text().contains("$1.30"),
+            "{}",
+            card.aggregate_metadata.text()
+        );
+        app.active_tasks.remove(&key);
+
+        // Parent completed: 15m / $1.60 anchored at the final execution
+        // end, not at the observation time.
+        group_totals_set_projection(&mut app, parent_id, 0.50);
+        let parent = group_totals_recent_task_mut(&mut app, parent_id);
+        parent.metadata.status = TaskStatus::Completed;
+        parent.metadata.steps[1].status = StepStatus::Completed;
+        parent.metadata.steps[1].completed_at = Some(group_totals_at(900));
+        let totals = group_totals_for(&app, parent_id, group_totals_at(3600));
+        assert_eq!(totals.elapsed, "15m00s");
+        assert_eq!(totals.cost.text(), "$1.60");
+    }
+
+    #[test]
+    fn group_totals_parallel_children_count_overlap_once() {
+        use crate::artifacts::StepStatus;
+        let (_temp, root) = crate::test_support::temp_utf8_dir();
+        let mut app = TuiApp::new(root.clone()).unwrap();
+        app.onboarding = None;
+        let (mut parent, mut first, mut second) =
+            group_totals_test_group(&root, TaskStatus::WaitingForDependencies, true);
+        let (parent_id, first_id, second_id) =
+            (parent.metadata.id, first.metadata.id, second.metadata.id);
+        parent.metadata.steps = vec![group_totals_test_step(
+            "plan",
+            Some(group_totals_at(0)),
+            Some(group_totals_at(120)),
+            StepStatus::Completed,
+        )];
+        for child in [&mut first, &mut second] {
+            child.metadata.status = TaskStatus::Running;
+            child.metadata.steps = vec![group_totals_test_step(
+                "implement",
+                Some(group_totals_at(120)),
+                None,
+                StepStatus::Running,
+            )];
+        }
+        app.recent_tasks = vec![parent, first, second];
+        group_totals_set_projection(&mut app, parent_id, 0.20);
+        group_totals_set_projection(&mut app, first_id, 0.50);
+        group_totals_set_projection(&mut app, second_id, 0.60);
+
+        // Two simultaneous five-minute children: five minutes elapsed
+        // beyond the parent's two minutes, and both children's costs.
+        let totals = group_totals_for(&app, parent_id, group_totals_at(420));
+        assert_eq!(totals.elapsed, "7m00s");
+        assert_eq!(totals.cost.text(), "$1.30");
+
+        for child_id in [first_id, second_id] {
+            let child = group_totals_recent_task_mut(&mut app, child_id);
+            child.metadata.status = TaskStatus::Completed;
+            child.metadata.steps = vec![group_totals_test_step(
+                "implement",
+                Some(group_totals_at(120)),
+                Some(group_totals_at(420)),
+                StepStatus::Completed,
+            )];
+        }
+        group_totals_set_projection(&mut app, parent_id, 0.50);
+        let parent = group_totals_recent_task_mut(&mut app, parent_id);
+        parent.metadata.status = TaskStatus::Completed;
+        parent.metadata.steps = vec![
+            group_totals_test_step(
+                "plan",
+                Some(group_totals_at(0)),
+                Some(group_totals_at(120)),
+                StepStatus::Completed,
+            ),
+            group_totals_test_step(
+                "integrate",
+                Some(group_totals_at(420)),
+                Some(group_totals_at(540)),
+                StepStatus::Completed,
+            ),
+        ];
+        let totals = group_totals_for(&app, parent_id, group_totals_at(9999));
+        assert_eq!(totals.elapsed, "9m00s");
+        assert_eq!(totals.cost.text(), "$1.60");
+    }
+
+    #[test]
+    fn group_totals_include_approval_dependency_waits_and_handoffs() {
+        use crate::artifacts::StepStatus;
+        let (_temp, root) = crate::test_support::temp_utf8_dir();
+        let mut app = TuiApp::new(root.clone()).unwrap();
+        app.onboarding = None;
+        let (mut parent, mut first, mut second) =
+            group_totals_test_group(&root, TaskStatus::WaitingForUser, false);
+        let (parent_id, first_id, second_id) =
+            (parent.metadata.id, first.metadata.id, second.metadata.id);
+        parent.metadata.steps = vec![group_totals_test_step(
+            "plan",
+            Some(group_totals_at(0)),
+            Some(group_totals_at(60)),
+            StepStatus::Completed,
+        )];
+        first.metadata.steps = vec![group_totals_test_step(
+            "implement",
+            None,
+            None,
+            StepStatus::Pending,
+        )];
+        second.metadata.steps = vec![group_totals_test_step(
+            "implement",
+            None,
+            None,
+            StepStatus::Pending,
+        )];
+        app.recent_tasks = vec![parent, first, second];
+        group_totals_set_projection(&mut app, parent_id, 0.20);
+
+        // Approval wait from 60s to 180s: no step is running, but the
+        // live group span keeps counting.
+        let totals = group_totals_for(&app, parent_id, group_totals_at(180));
+        assert_eq!(totals.elapsed, "3m00s");
+        assert_eq!(totals.cost.text(), "$0.20");
+
+        // Handoff into the first child, which runs 180s..240s.
+        group_totals_set_projection(&mut app, first_id, 0.50);
+        let parent = group_totals_recent_task_mut(&mut app, parent_id);
+        parent.metadata.status = TaskStatus::Running;
+        let first = group_totals_recent_task_mut(&mut app, first_id);
+        first.metadata.status = TaskStatus::Completed;
+        first.metadata.steps = vec![group_totals_test_step(
+            "implement",
+            Some(group_totals_at(180)),
+            Some(group_totals_at(240)),
+            StepStatus::Completed,
+        )];
+        let second = group_totals_recent_task_mut(&mut app, second_id);
+        second.metadata.status = TaskStatus::WaitingForDependencies;
+
+        // Dependency wait until 300s, then the second child runs to 360s.
+        let totals = group_totals_for(&app, parent_id, group_totals_at(300));
+        assert_eq!(totals.elapsed, "5m00s");
+        assert_eq!(totals.cost.text(), "$0.70");
+
+        group_totals_set_projection(&mut app, parent_id, 0.40);
+        group_totals_set_projection(&mut app, second_id, 0.30);
+        let second = group_totals_recent_task_mut(&mut app, second_id);
+        second.metadata.status = TaskStatus::Completed;
+        second.metadata.steps = vec![group_totals_test_step(
+            "implement",
+            Some(group_totals_at(300)),
+            Some(group_totals_at(360)),
+            StepStatus::Completed,
+        )];
+        let parent = group_totals_recent_task_mut(&mut app, parent_id);
+        parent.metadata.status = TaskStatus::Completed;
+        parent.metadata.steps.push(group_totals_test_step(
+            "integrate",
+            Some(group_totals_at(360)),
+            Some(group_totals_at(420)),
+            StepStatus::Completed,
+        ));
+        let totals = group_totals_for(&app, parent_id, group_totals_at(9999));
+        assert_eq!(totals.elapsed, "7m00s");
+        assert_eq!(totals.cost.text(), "$1.20");
+    }
+
+    #[test]
+    fn group_totals_retries_keep_earlier_attempts_and_restart_downstream() {
+        use crate::artifacts::StepStatus;
+        let (_temp, root) = crate::test_support::temp_utf8_dir();
+        let mut app = TuiApp::new(root.clone()).unwrap();
+        app.onboarding = None;
+        let (mut parent, mut first, mut second) =
+            group_totals_test_group(&root, TaskStatus::Completed, false);
+        let (parent_id, first_id, second_id) =
+            (parent.metadata.id, first.metadata.id, second.metadata.id);
+        // The parent's earliest start survives only as an execution
+        // record; its step fields were reset by the retry cycle.
+        let plan_execution =
+            parent
+                .metadata
+                .record_step_execution_start("plan", 1, group_totals_at(0));
+        parent
+            .metadata
+            .complete_step_execution(plan_execution, group_totals_at(120));
+        parent.metadata.steps = vec![
+            group_totals_test_step("plan", None, None, StepStatus::Completed),
+            group_totals_test_step(
+                "integrate",
+                Some(group_totals_at(720)),
+                Some(group_totals_at(840)),
+                StepStatus::Completed,
+            ),
+        ];
+        // First child: failed attempt 120s..300s, retry 300s..480s.
+        let attempt =
+            first
+                .metadata
+                .record_step_execution_start("implement", 1, group_totals_at(120));
+        first
+            .metadata
+            .complete_step_execution(attempt, group_totals_at(300));
+        let attempt =
+            first
+                .metadata
+                .record_step_execution_start("implement", 2, group_totals_at(300));
+        first
+            .metadata
+            .complete_step_execution(attempt, group_totals_at(480));
+        let mut first_step = group_totals_test_step(
+            "implement",
+            Some(group_totals_at(300)),
+            Some(group_totals_at(480)),
+            StepStatus::Completed,
+        );
+        first_step.attempts = 2;
+        first_step.accumulated_elapsed_ms = 180_000;
+        first.metadata.steps = vec![first_step];
+        first.metadata.status = TaskStatus::Completed;
+        // Second child restarted downstream: superseded 480s..600s work
+        // followed by the accepted 600s..720s attempt.
+        let attempt =
+            second
+                .metadata
+                .record_step_execution_start("implement", 1, group_totals_at(480));
+        second
+            .metadata
+            .complete_step_execution(attempt, group_totals_at(600));
+        let attempt =
+            second
+                .metadata
+                .record_step_execution_start("implement", 2, group_totals_at(600));
+        second
+            .metadata
+            .complete_step_execution(attempt, group_totals_at(720));
+        second.metadata.steps = vec![group_totals_test_step(
+            "implement",
+            Some(group_totals_at(600)),
+            Some(group_totals_at(720)),
+            StepStatus::Completed,
+        )];
+        second.metadata.status = TaskStatus::Completed;
+        app.recent_tasks = vec![parent, first, second];
+        // Projections carry every attempt: parent planning+integration,
+        // both first-child attempts, and superseded plus accepted work.
+        group_totals_set_projection(&mut app, parent_id, 0.20);
+        group_totals_set_projection(&mut app, first_id, 0.90);
+        group_totals_set_projection(&mut app, second_id, 0.80);
+
+        let totals = group_totals_for(&app, parent_id, group_totals_at(9999));
+        assert_eq!(totals.elapsed, "14m00s");
+        assert_eq!(totals.cost.text(), "$1.90");
+    }
+
+    #[test]
+    fn group_totals_live_estimate_replaces_recorded_without_double_counting() {
+        use crate::artifacts::StepStatus;
+        let (_temp, root) = crate::test_support::temp_utf8_dir();
+        let mut app = TuiApp::new(root.clone()).unwrap();
+        app.onboarding = None;
+        let (mut parent, mut first, mut second) =
+            group_totals_test_group(&root, TaskStatus::Running, false);
+        let (parent_id, first_id) = (parent.metadata.id, first.metadata.id);
+        parent.metadata.steps = vec![group_totals_test_step(
+            "plan",
+            Some(group_totals_at(0)),
+            Some(group_totals_at(120)),
+            StepStatus::Completed,
+        )];
+        first.metadata.status = TaskStatus::Running;
+        first.metadata.steps = vec![group_totals_test_step(
+            "implement",
+            Some(group_totals_at(120)),
+            None,
+            StepStatus::Running,
+        )];
+        second.metadata.steps = vec![group_totals_test_step(
+            "implement",
+            None,
+            None,
+            StepStatus::Pending,
+        )];
+        app.recent_tasks = vec![parent, first, second];
+        group_totals_set_projection(&mut app, parent_id, 0.20);
+        // Recorded completed invocations for the running child.
+        group_totals_set_projection(&mut app, first_id, 0.50);
+
+        // The live overlay carries recorded plus estimated usage for the
+        // step as one total; the group must use it once, not add both.
+        let snapshot = LiveUsage {
+            reported_usd: Some(0.70),
+            reported_usd_final: true,
+            ..Default::default()
+        };
+        let live = crate::tui::task_cost::estimate_live_acp_cost(
+            &snapshot,
+            crate::tui::task_cost::PricingPeriod::current(),
+        );
+        app.live_step_costs
+            .insert(first_id, BTreeMap::from([("implement".to_owned(), live)]));
+        let totals = group_totals_for(&app, parent_id, group_totals_at(300));
+        assert_eq!(totals.elapsed, "5m00s");
+        assert_eq!(totals.cost.text(), "$0.90");
+
+        // Recorded terminal usage replaces the estimate exactly once.
+        app.live_step_costs.remove(&first_id);
+        group_totals_set_projection(&mut app, first_id, 0.55);
+        let totals = group_totals_for(&app, parent_id, group_totals_at(300));
+        assert_eq!(totals.cost.text(), "$0.75");
+    }
+
+    #[test]
+    fn group_totals_cover_ordered_plan_groups() {
+        use crate::artifacts::{GroupPhase, GroupResult, PlanGroup, PlanMember, StepStatus};
+        let (_temp, root) = crate::test_support::temp_utf8_dir();
+        let mut app = TuiApp::new(root.clone()).unwrap();
+        app.onboarding = None;
+        let (mut parent, mut first, mut second) =
+            group_totals_test_group(&root, TaskStatus::WaitingForDependencies, false);
+        let (parent_id, first_id, second_id) =
+            (parent.metadata.id, first.metadata.id, second.metadata.id);
+        parent.metadata.kind = TaskKind::Workflow;
+        parent.metadata.workflow_id = "plan_implement_review".to_owned();
+        parent.metadata.subtasks.as_mut().unwrap().workflow = Some(PlanGroup {
+            sequence: 1,
+            attempt: 1,
+            question: "q".to_owned(),
+            markdown_digest: "m".to_owned(),
+            review_override: None,
+            assessment_digest: "a".to_owned(),
+            outcomes: vec!["one".to_owned(), "two".to_owned()],
+            generation: 1,
+            prepared: 2,
+            phase: GroupPhase::Executing,
+            pause: None,
+            answer_order: None,
+            serial_predecessors: Vec::new(),
+            results: vec![GroupResult {
+                base_head: "base".to_owned(),
+                id: first_id,
+                generation: 1,
+                predecessor: None,
+                implementation: 1,
+                tests: 2,
+                review: None,
+                git: None,
+                digest: "digest".to_owned(),
+                empty: false,
+            }],
+            superseded: Vec::new(),
+            retry_input: None,
+            integration: None,
+            instructions: String::new(),
+        });
+        for (child, outcome) in [(&mut first, "one"), (&mut second, "two")] {
+            child.metadata.parent_subtask.as_mut().unwrap().workflow = Some(PlanMember {
+                completion: None,
+                retry_input: None,
+                superseded_through: 0,
+                inherited_digest: None,
+                refreshed_digest: None,
+                review_override: None,
+                outcome: outcome.to_owned(),
+                generation: 1,
+            });
+        }
+        parent.metadata.steps = vec![group_totals_test_step(
+            "plan",
+            Some(group_totals_at(0)),
+            Some(group_totals_at(120)),
+            StepStatus::Completed,
+        )];
+        first.metadata.status = TaskStatus::Completed;
+        first.metadata.steps = vec![group_totals_test_step(
+            "implement",
+            Some(group_totals_at(120)),
+            Some(group_totals_at(420)),
+            StepStatus::Completed,
+        )];
+        second.metadata.status = TaskStatus::Running;
+        second.metadata.steps = vec![group_totals_test_step(
+            "implement",
+            Some(group_totals_at(420)),
+            None,
+            StepStatus::Running,
+        )];
+        app.recent_tasks = vec![parent, first, second];
+        group_totals_set_projection(&mut app, parent_id, 0.20);
+        group_totals_set_projection(&mut app, first_id, 0.50);
+
+        let totals = group_totals_for(&app, parent_id, group_totals_at(600));
+        assert_eq!(totals.elapsed, "10m00s");
+        assert_eq!(totals.cost.text(), "$0.70");
+
+        group_totals_set_projection(&mut app, parent_id, 0.50);
+        group_totals_set_projection(&mut app, second_id, 0.60);
+        let second = group_totals_recent_task_mut(&mut app, second_id);
+        second.metadata.status = TaskStatus::Completed;
+        second.metadata.steps = vec![group_totals_test_step(
+            "implement",
+            Some(group_totals_at(420)),
+            Some(group_totals_at(720)),
+            StepStatus::Completed,
+        )];
+        let parent = group_totals_recent_task_mut(&mut app, parent_id);
+        parent.metadata.status = TaskStatus::Completed;
+        parent
+            .metadata
+            .subtasks
+            .as_mut()
+            .unwrap()
+            .workflow
+            .as_mut()
+            .unwrap()
+            .phase = GroupPhase::Verified;
+        parent.metadata.steps.push(group_totals_test_step(
+            "integrate",
+            Some(group_totals_at(720)),
+            Some(group_totals_at(900)),
+            StepStatus::Completed,
+        ));
+        let totals = group_totals_for(&app, parent_id, group_totals_at(9999));
+        assert_eq!(totals.elapsed, "15m00s");
+        assert_eq!(totals.cost.text(), "$1.60");
+    }
+
+    #[test]
+    fn group_totals_missing_usage_and_records_keep_partial_indicator() {
+        use crate::artifacts::StepStatus;
+        let (_temp, root) = crate::test_support::temp_utf8_dir();
+        let mut app = TuiApp::new(root.clone()).unwrap();
+        app.onboarding = None;
+        let (mut parent, mut first, second) =
+            group_totals_test_group(&root, TaskStatus::Running, false);
+        let parent_id = parent.metadata.id;
+        parent.metadata.steps = vec![group_totals_test_step(
+            "plan",
+            Some(group_totals_at(0)),
+            Some(group_totals_at(120)),
+            StepStatus::Completed,
+        )];
+        let mut attempted = group_totals_test_step(
+            "implement",
+            Some(group_totals_at(120)),
+            Some(group_totals_at(240)),
+            StepStatus::Completed,
+        );
+        attempted.harness = Some(HarnessKind::FakeCodex);
+        first.metadata.status = TaskStatus::Completed;
+        first.metadata.steps = vec![attempted];
+        // The second child's record is unavailable: it contributes
+        // nothing, and the first child's unpriced attempt keeps the
+        // partial marker on the priced parent subtotal.
+        app.recent_tasks = vec![parent, first];
+        let _ = second;
+        group_totals_set_projection(&mut app, parent_id, 0.20);
+
+        let totals = group_totals_for(&app, parent_id, group_totals_at(240));
+        assert_eq!(totals.elapsed, "4m00s");
+        assert!(totals.cost.has_unpriceable_attempt);
+        assert_eq!(totals.cost.text(), "$0.20+");
+    }
+
+    #[test]
+    fn group_totals_leave_subtask_details_and_standalone_cards_unchanged() {
+        use crate::artifacts::StepStatus;
+        let (_temp, root) = crate::test_support::temp_utf8_dir();
+        let mut app = TuiApp::new(root.clone()).unwrap();
+        app.onboarding = None;
+        let (mut parent, mut first, mut second) =
+            group_totals_test_group(&root, TaskStatus::Completed, false);
+        let (parent_id, first_id, second_id) =
+            (parent.metadata.id, first.metadata.id, second.metadata.id);
+        parent.metadata.steps = vec![
+            group_totals_test_step(
+                "plan",
+                Some(group_totals_at(0)),
+                Some(group_totals_at(120)),
+                StepStatus::Completed,
+            ),
+            group_totals_test_step(
+                "integrate",
+                Some(group_totals_at(720)),
+                Some(group_totals_at(900)),
+                StepStatus::Completed,
+            ),
+        ];
+        first.metadata.status = TaskStatus::Completed;
+        first.metadata.steps = vec![group_totals_test_step(
+            "implement",
+            Some(group_totals_at(120)),
+            Some(group_totals_at(420)),
+            StepStatus::Completed,
+        )];
+        second.metadata.status = TaskStatus::Completed;
+        second.metadata.steps = vec![group_totals_test_step(
+            "implement",
+            Some(group_totals_at(420)),
+            Some(group_totals_at(720)),
+            StepStatus::Completed,
+        )];
+        app.recent_tasks = vec![parent, first, second];
+        group_totals_set_projection(&mut app, parent_id, 0.50);
+        group_totals_set_projection(&mut app, first_id, 0.50);
+        group_totals_set_projection(&mut app, second_id, 0.60);
+
+        // Per-task rows keep individual timers and costs, even though
+        // the card totals above them are cumulative.
+        let details = app
+            .dashboard_subtask_details(TaskCardSelection::Recent(parent_id), group_totals_at(9999))
+            .expect("subtask details");
+        assert_eq!(details.rows[0].cost, "$0.50");
+        assert_eq!(details.rows[0].elapsed, "5m00s");
+        assert_eq!(details.rows[1].cost, "$0.60");
+        assert_eq!(details.rows[1].elapsed, "5m00s");
+        assert!(details.rows[2].title.starts_with("Parent · "));
+        assert_eq!(details.rows[2].cost, "$0.50");
+
+        // A standalone card keeps its own elapsed time and cost.
+        let mut solo = dashboard_test_task(&root, "solo", TaskStatus::Running);
+        let solo_id = solo.metadata.id;
+        solo.metadata.steps = vec![group_totals_test_step(
+            "implement",
+            Some(group_totals_at(0)),
+            None,
+            StepStatus::Running,
+        )];
+        app.recent_tasks.push(solo);
+        group_totals_set_projection(&mut app, solo_id, 0.30);
+        let indexes = DashboardTaskIndexes::new(&app);
+        let solo = app
+            .recent_tasks
+            .iter()
+            .find(|run| run.metadata.id == solo_id)
+            .unwrap();
+        let metadata =
+            app.dashboard_task_aggregate_metadata(solo, group_totals_at(60), None, &indexes);
+        assert_eq!(metadata.parts[0].text, "1m00s");
+        assert_eq!(metadata.parts[1].text, "$0.30");
+    }
+
+    fn group_totals_completed_app(root: &Utf8Path) -> (TuiApp, Uuid) {
+        use crate::artifacts::StepStatus;
+        let mut app = TuiApp::new(root.to_path_buf()).unwrap();
+        app.onboarding = None;
+        let (mut parent, mut first, mut second) =
+            group_totals_test_group(root, TaskStatus::Completed, false);
+        let (parent_id, first_id, second_id) =
+            (parent.metadata.id, first.metadata.id, second.metadata.id);
+        parent.metadata.steps = vec![
+            group_totals_test_step(
+                "plan",
+                Some(group_totals_at(0)),
+                Some(group_totals_at(120)),
+                StepStatus::Completed,
+            ),
+            group_totals_test_step(
+                "integrate",
+                Some(group_totals_at(720)),
+                Some(group_totals_at(900)),
+                StepStatus::Completed,
+            ),
+        ];
+        first.metadata.status = TaskStatus::Completed;
+        first.metadata.steps = vec![group_totals_test_step(
+            "implement",
+            Some(group_totals_at(120)),
+            Some(group_totals_at(420)),
+            StepStatus::Completed,
+        )];
+        second.metadata.status = TaskStatus::Completed;
+        second.metadata.steps = vec![group_totals_test_step(
+            "implement",
+            Some(group_totals_at(420)),
+            Some(group_totals_at(720)),
+            StepStatus::Completed,
+        )];
+        app.recent_tasks = vec![parent, first, second];
+        group_totals_set_projection(&mut app, parent_id, 0.50);
+        group_totals_set_projection(&mut app, first_id, 0.50);
+        group_totals_set_projection(&mut app, second_id, 0.60);
+        (app, parent_id)
+    }
+
+    #[test]
+    fn group_totals_completed_archived_and_reconstructed_cards_match() {
+        let (_temp, root) = crate::test_support::temp_utf8_dir();
+        let (mut app, parent_id) = group_totals_completed_app(&root);
+        app.dashboard_max_age_hours = 1;
+        let old = OffsetDateTime::now_utc() - time::Duration::hours(2);
+        for run in &mut app.recent_tasks {
+            run.metadata.updated_at = old;
+        }
+        let archived_text = |app: &TuiApp| {
+            app.archived_task_cards()
+                .iter()
+                .find(|card| card.selection == TaskCardSelection::Recent(parent_id))
+                .map(|card| card.aggregate_metadata.text())
+                .expect("archived group card")
+        };
+        let text = archived_text(&app);
+        assert!(text.contains("15m00s"), "{text}");
+        assert!(text.contains("$1.60"), "{text}");
+        assert!(
+            !app.dashboard_cards()
+                .iter()
+                .any(|card| card.selection == TaskCardSelection::Recent(parent_id)),
+            "aged group stays out of the Dashboard feed"
+        );
+
+        // A fresh app reconstructed from the same in-memory records and
+        // projections shows identical totals.
+        let mut restarted = TuiApp::new(root.clone()).unwrap();
+        restarted.onboarding = None;
+        restarted.dashboard_max_age_hours = 1;
+        restarted.recent_tasks = app.recent_tasks.clone();
+        restarted.dashboard_task_projections = app.dashboard_task_projections.clone();
+        assert_eq!(archived_text(&restarted), text);
+    }
+
+    #[test]
+    #[cfg(feature = "tui-harness-tests")]
+    fn group_totals_render_cold_and_warm_without_filesystem_access() {
+        let (_temp, root) = crate::test_support::temp_utf8_dir();
+        let (mut app, _parent_id) = group_totals_completed_app(&root);
+        app.open_core_tab(MainView::Dashboard);
+        let guard = crate::tui::guarded_fs::forbid_io();
+        let cold = render_dashboard_test_buffer(&mut app, 140, 40);
+        let warm = render_dashboard_test_buffer(&mut app, 140, 40);
+        drop(guard);
+        assert_eq!(cold, warm);
+        let text = dashboard_buffer_text(&cold);
+        assert!(text.contains("15m00s"), "{text}");
+        assert!(text.contains("$1.60"), "{text}");
     }
 
     fn run_tests_step(id: &str) -> Step {

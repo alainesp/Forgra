@@ -690,4 +690,58 @@ mod tests {
         assert!(serde_json::from_value::<TuiLaunchManifest>(value).is_err());
         assert!(read_tui_launch_manifest(&task_dir).is_err());
     }
+
+    #[test]
+    fn subtasks_minimum_round_trips_through_start_and_resume_manifests() {
+        use crate::harness_config::RefactorMinimum;
+        use crate::workflows::types::TaskAutomationMode;
+        let mut options = TaskOptions::default().with_automation(TaskAutomationMode::Automatic);
+        options.subtasks_minimum = RefactorMinimum::Medium;
+        for manifest in [
+            TuiLaunchManifest::start_workflow(
+                "ask".to_owned(),
+                sample_workflow_input("Question"),
+                1,
+                options.clone(),
+            ),
+            TuiLaunchManifest::resume_workflow(options.clone()),
+        ] {
+            let value = serde_json::to_value(&manifest).unwrap();
+            assert_eq!(value["options"]["subtasks_minimum"], "medium");
+            let restored: TuiLaunchManifest = serde_json::from_value(value.clone()).unwrap();
+            assert_eq!(
+                restored.workflow_options().unwrap().subtasks_minimum,
+                RefactorMinimum::Medium
+            );
+            // Older manifests without the field deserialize to High.
+            let mut legacy = value.clone();
+            legacy["options"]
+                .as_object_mut()
+                .unwrap()
+                .remove("subtasks_minimum");
+            let restored: TuiLaunchManifest = serde_json::from_value(legacy).unwrap();
+            assert_eq!(
+                restored.workflow_options().unwrap().subtasks_minimum,
+                RefactorMinimum::High
+            );
+            // Explicit invalid values remain errors.
+            let mut bogus = value;
+            bogus["options"]["subtasks_minimum"] = serde_json::json!("bogus");
+            assert!(serde_json::from_value::<TuiLaunchManifest>(bogus).is_err());
+        }
+        // Recovered Start manifests become Resume manifests with the
+        // original threshold and preserved launch settings.
+        let recovered = TuiLaunchManifest::start_workflow(
+            "ask".to_owned(),
+            sample_workflow_input("Question"),
+            1,
+            options,
+        )
+        .recovered_running_manifest();
+        let TuiLaunchOperation::Resume { options } = recovered.operation else {
+            panic!("expected resume manifest");
+        };
+        assert_eq!(options.subtasks_minimum, RefactorMinimum::Medium);
+        assert_eq!(options.automation(), TaskAutomationMode::Automatic);
+    }
 }

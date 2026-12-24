@@ -1301,6 +1301,7 @@ impl GraphExecutionSettings {
         options.review_minimum = self.harness_config.review.minimum_impact;
         options.replan_minimum = self.harness_config.replan.minimum_difficulty;
         options.refactor_minimum = self.harness_config.refactor.minimum_difficulty;
+        options.subtasks_minimum = self.harness_config.subtasks.minimum_difficulty;
         options.review_rework_effort = self.harness_config.review.rework_effort.unwrap_or_default();
         // Preserve the request before provider-specific gates downgrade the default profile.
         let opencode_ask = metadata.workflow_id == crate::workflows::ASK_WORKFLOW_ID

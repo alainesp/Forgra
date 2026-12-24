@@ -1813,6 +1813,16 @@ fn review_minimum_queued_launch_uses_target_repository() {
     let (_repo, target) = temp_git_repo();
     crate::harness_config::update_review_minimum(&base, ReviewMinimum::Low).unwrap();
     crate::harness_config::update_review_minimum(&target, ReviewMinimum::High).unwrap();
+    crate::harness_config::update_subtasks_minimum(
+        &base,
+        crate::harness_config::RefactorMinimum::Low,
+    )
+    .unwrap();
+    crate::harness_config::update_subtasks_minimum(
+        &target,
+        crate::harness_config::RefactorMinimum::Medium,
+    )
+    .unwrap();
     let mode = crate::harness_config::ReviewReworkEffort::AlwaysHigher;
     crate::harness_config::update_review_effort(&target, mode).unwrap();
     use crate::harness_config::{AutoReviewReworks, update_auto_review_reworks};
@@ -1826,6 +1836,11 @@ fn review_minimum_queued_launch_uses_target_repository() {
     )
     .unwrap();
     update_auto_review_reworks(&target, AutoReviewReworks::ALL[0]).unwrap();
+    crate::harness_config::update_subtasks_minimum(
+        &target,
+        crate::harness_config::RefactorMinimum::Disabled,
+    )
+    .unwrap();
     assert_eq!(
         manifest
             .workflow_options()
@@ -1834,7 +1849,20 @@ fn review_minimum_queued_launch_uses_target_repository() {
             .count(),
         3
     );
+    assert_eq!(
+        manifest.workflow_options().unwrap().subtasks_minimum,
+        crate::harness_config::RefactorMinimum::Medium
+    );
+    let persisted = crate::launch_manifest::read_tui_launch_manifest(&task.task_dir).unwrap();
+    assert_eq!(
+        persisted.workflow_options().unwrap().subtasks_minimum,
+        crate::harness_config::RefactorMinimum::Medium
+    );
     let manifest = manifest.with_prepared_minimum(&base, task.task_id).unwrap();
+    assert_eq!(
+        manifest.workflow_options().unwrap().subtasks_minimum,
+        crate::harness_config::RefactorMinimum::Medium
+    );
     assert_eq!(
         manifest
             .workflow_options()
@@ -1852,9 +1880,67 @@ fn review_minimum_queued_launch_uses_target_repository() {
         ReviewMinimum::High
     );
     let store = ArtifactStore::open(&base, task.task_id).unwrap();
+    let metadata = store.read_metadata().unwrap();
+    assert_eq!(review_minimum(&metadata), ReviewMinimum::High);
     assert_eq!(
-        review_minimum(&store.read_metadata().unwrap()),
-        ReviewMinimum::High
+        metadata.runtime_options.unwrap().subtasks_minimum,
+        crate::harness_config::RefactorMinimum::Medium
+    );
+}
+
+#[test]
+fn subtasks_minimum_prepared_value_freezes_against_preference_changes() {
+    let (_temp, target) = temp_git_repo();
+    crate::harness_config::update_subtasks_minimum(
+        &target,
+        crate::harness_config::RefactorMinimum::Medium,
+    )
+    .unwrap();
+    let fake = Arc::new(FakeHarnessAdapter::with_actions([]));
+    let runner = fake_builtin_runner(fake);
+    let mut conflicting = TaskOptions::default();
+    conflicting.subtasks_minimum = crate::harness_config::RefactorMinimum::Low;
+    let first = runner
+        .prepare_start_with_options(
+            "plan_implement_review",
+            workflow_input(&target, "first"),
+            1,
+            conflicting,
+        )
+        .unwrap();
+    let saved = |id| {
+        ArtifactStore::open(&target, id)
+            .unwrap()
+            .read_metadata()
+            .unwrap()
+            .runtime_options
+            .unwrap()
+            .subtasks_minimum
+    };
+    assert_eq!(
+        saved(first.task_id),
+        crate::harness_config::RefactorMinimum::Medium
+    );
+    crate::harness_config::update_subtasks_minimum(
+        &target,
+        crate::harness_config::RefactorMinimum::Disabled,
+    )
+    .unwrap();
+    let second = runner
+        .prepare_start_with_options(
+            "plan_implement_review",
+            workflow_input(&target, "second"),
+            1,
+            TaskOptions::default(),
+        )
+        .unwrap();
+    assert_eq!(
+        saved(second.task_id),
+        crate::harness_config::RefactorMinimum::Disabled
+    );
+    assert_eq!(
+        saved(first.task_id),
+        crate::harness_config::RefactorMinimum::Medium
     );
 }
 

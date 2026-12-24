@@ -1357,6 +1357,98 @@ fn missing_or_corrupt_attempt_audits_and_single_attempt_fallback() {
 }
 
 #[test]
+fn projection_retains_retry_attempts_and_missing_audit_contributions() {
+    let (_temp, root) = temp_root();
+    let (mut run, _) = single_artifact_recent_task(&root, "plan", "plan.md", "Original");
+    let now = OffsetDateTime::now_utc();
+    let second = run.metadata.record_step_execution_start("plan", 2, now);
+    run.metadata.steps[0].attempts = 2;
+    let usage = StepUsageMetrics {
+        tokens_read: 1_000_000,
+        ..Default::default()
+    };
+    let first_audit = dashboard_harness_invocation_audit(
+        "plan",
+        1,
+        HarnessInvocationStatus::Completed,
+        "gpt-5.3-codex",
+        usage,
+    );
+    let second_audit = dashboard_harness_invocation_audit(
+        "plan",
+        1,
+        HarnessInvocationStatus::Completed,
+        "gpt-5.3-codex",
+        usage,
+    );
+    let first_path = crate::artifacts::task_execution_file_path(
+        &run.task_dir,
+        &run.metadata.step_executions[0].execution_dir,
+        "harness-invocations.json",
+    );
+    let second_path = crate::artifacts::task_execution_file_path(
+        &run.task_dir,
+        &run.metadata.step_executions[1].execution_dir,
+        "harness-invocations.json",
+    );
+    write_json(&first_path, &[first_audit.clone()]).unwrap();
+    fs::create_dir_all(second_path.parent().unwrap()).unwrap();
+    let single = crate::tui::task_cost::estimate_harness_invocations_cost_result(
+        &[first_audit],
+        crate::tui::task_cost::PricingPeriod::current(),
+    )
+    .and_then(|result| result.amount())
+    .unwrap();
+    let id = run.metadata.id;
+    let project = |run: &RecentTask| {
+        let mut app = test_app(root.clone());
+        app.recent_tasks = vec![run.clone()];
+        project_fixture_tasks(&mut app);
+        app.dashboard_task_projections[&id].clone()
+    };
+
+    // Both attempts recorded: the step total prices each attempt once.
+    write_json(&second_path, &[second_audit.clone()]).unwrap();
+    let projection = project(&run);
+    assert!(
+        (projection.cost.known_usd - 2.0 * single).abs() < 1e-9,
+        "{:?}",
+        projection.cost
+    );
+    assert_eq!(projection.cost.priceable_attempts, 2);
+    assert_eq!(projection.cost.unpriceable_attempts, 0);
+
+    // The second audit is corrupt but its invocation summary survives:
+    // the attempt is still priced once and stays available in details.
+    fs::write(&second_path, "{").unwrap();
+    run.metadata.step_executions[1].invocation = Some(Box::new((&second_audit).into()));
+    let projection = project(&run);
+    assert!(
+        (projection.cost.known_usd - 2.0 * single).abs() < 1e-9,
+        "{:?}",
+        projection.cost
+    );
+    assert_eq!(projection.cost.priceable_attempts, 2);
+    let usage = &projection.executions[&second].usage;
+    assert!(!usage.unavailable);
+    assert_eq!(usage.cost.amount(), Some(single));
+
+    // Neither audit nor summary: only the recorded attempt is priced,
+    // and the missing attempt keeps the total's partial marker. Its
+    // per-execution detail stays unavailable, as before.
+    run.metadata.step_executions[1].invocation = None;
+    let projection = project(&run);
+    assert!(
+        (projection.cost.known_usd - single).abs() < 1e-9,
+        "{:?}",
+        projection.cost
+    );
+    assert_eq!(projection.cost.priceable_attempts, 1);
+    assert!(projection.cost.unpriceable_attempts >= 1);
+    assert!(projection.executions[&second].usage.unavailable);
+}
+
+#[test]
 fn opencode_go_label_collisions_keep_requested_confirmed_history_accurate() {
     let (_temp, root) = temp_root();
     let (mut run, _) = single_artifact_recent_task(&root, "plan", "plan.md", "Original");

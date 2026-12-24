@@ -203,10 +203,10 @@ fn detail_natural_content_width(details: &DashboardSubtaskDetails) -> usize {
 fn subtask_details_heading(completed: usize, total: usize, width: u16) -> Option<String> {
     let width = usize::from(width);
     [
-        format!(" Subtasks · {completed} of {total} complete "),
-        format!(" Subtasks · {completed}/{total} complete "),
-        format!(" Subtasks {completed}/{total} "),
-        " Subtasks ".to_owned(),
+        format!(" Tasks · {completed} of {total} complete "),
+        format!(" Tasks · {completed}/{total} complete "),
+        format!(" Tasks {completed}/{total} "),
+        " Tasks ".to_owned(),
     ]
     .into_iter()
     .find(|candidate| display_width(candidate) <= width)

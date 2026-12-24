@@ -1506,9 +1506,9 @@ fn folded_subtask_group_favorite_action_toggles_parent_task() {
             .saturating_sub(favorite.area.width)
     );
     assert_eq!(buffer[(favorite.area.x, favorite.area.y)].symbol(), "☆");
-    let badge = text_position_in_row(&buffer, "2/2", favorite.area.y).expect("subtask badge");
+    let badge = text_position_in_row(&buffer, "2/3", favorite.area.y).expect("subtask badge");
     assert_eq!(
-        badge.0.saturating_add("2/2".len() as u16),
+        badge.0.saturating_add("2/3".len() as u16),
         favorite.area.x.saturating_sub(1)
     );
     assert_eq!(

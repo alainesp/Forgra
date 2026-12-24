@@ -19,7 +19,7 @@ fn dashboard_and_archived_tasks_fold_subtask_children_into_parent_card() {
     assert_eq!(cards[0].selection, TaskCardSelection::Recent(parent_id));
     let text = render_to_text(&mut app, 140, 32);
     assert!(text.contains("Parent task"), "{text}");
-    assert!(text.contains("2/2"), "{text}");
+    assert!(text.contains("2/3"), "{text}");
     assert!(text.contains("RUNNING"), "{text}");
     assert!(text.contains("current"), "{text}");
     assert!(!text.contains("done"), "{text}");
@@ -61,7 +61,7 @@ fn dashboard_and_archived_tasks_fold_subtask_children_into_parent_card() {
     app.open_core_tab(MainView::ArchivedTasks);
     let archived_text = render_to_text(&mut app, 140, 32);
     assert!(archived_text.contains("Parent task"), "{archived_text}");
-    assert!(archived_text.contains("2/2"), "{archived_text}");
+    assert!(archived_text.contains("3/3"), "{archived_text}");
 }
 
 #[test]

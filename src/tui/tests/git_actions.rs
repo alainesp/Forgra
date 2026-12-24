@@ -469,7 +469,7 @@ fn dashboard_git_section_folds_groups_and_keeps_delivery_actions() {
         let text = render_to_text(&mut app, 180, 32);
         assert!(text.contains(label), "{status:?}: {text}");
         assert!(text.contains("Parent task"), "{status:?}: {text}");
-        assert!(text.contains("2/2"), "{status:?}: {text}");
+        assert!(text.contains("3/3"), "{status:?}: {text}");
         assert!(text.contains("current"), "{status:?}: {text}");
         assert!(!text.contains("COMMITTED"), "{status:?}: {text}");
         assert_eq!(

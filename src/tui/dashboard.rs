@@ -29,6 +29,7 @@ pub(in crate::tui) struct DashboardCard {
     section: DashboardCardSection,
     name: String,
     subtask_badge: Option<String>,
+    subtask_badge_task_id: Option<Uuid>,
     pub(in crate::tui) status: String,
     status_color: Option<Color>,
     labels: Vec<String>,
@@ -2062,6 +2063,7 @@ impl TuiApp {
             section,
             name: record.title.clone(),
             subtask_badge: None,
+            subtask_badge_task_id: None,
             status: record.status.label().to_owned(),
             status_color: Some(interactive_session_status_color(
                 record.status,
@@ -2122,6 +2124,7 @@ impl TuiApp {
                             |run| self.projected_task_display_name(run),
                         ),
                         subtask_badge: None,
+                        subtask_badge_task_id: None,
                         status: self.dashboard_active_status_text(active, recent, starting),
                         status_color: if starting {
                             Some(self.palette.accent)
@@ -2331,11 +2334,19 @@ impl TuiApp {
             aggregate_metadata.context = None;
         }
         let finish_time = self.recent_card_finish_time(snapshot, indexes);
+        let (subtask_badge, subtask_badge_task_id) = dashboard_subtask_badge_and_target(
+            snapshot.parent,
+            snapshot.display,
+            snapshot.basis.metadata.id == snapshot.parent.metadata.id,
+        )
+        .map(|(badge, task_id)| (Some(badge), Some(task_id)))
+        .unwrap_or((None, None));
         let card = DashboardCard {
             selection: TaskCardSelection::Recent(snapshot.parent.metadata.id),
             section,
             name: self.projected_task_display_name(snapshot.parent),
-            subtask_badge: dashboard_subtask_badge(snapshot.parent, snapshot.display),
+            subtask_badge,
+            subtask_badge_task_id,
             status: if replying {
                 "RUNNING".into()
             } else if git_queue_index.is_some() {
@@ -2810,7 +2821,7 @@ impl TuiApp {
                 *active_id_counts.entry(task_id).or_default() += 1;
             }
         }
-        let mut rows = Vec::with_capacity(subtasks.children.len());
+        let mut rows = Vec::with_capacity(subtask_group_total(subtasks.children.len()));
         for (position, child) in subtasks.children.iter().enumerate() {
             let title = subtask_detail_title(&child.title);
             let ambiguous = task_id_counts.get(&child.task_id).copied().unwrap_or(0) > 1
@@ -2870,13 +2881,49 @@ impl TuiApp {
                 available: true,
             });
         }
+        // The parent is the final task, after every child. It counts as
+        // complete only when its own status is Completed, and it stays
+        // visible (with `—` metrics) even without execution output.
+        let parent_status = parent.metadata.status;
+        let parent_base = dashboard_subtask_status_label(parent_status);
+        let parent_text = match dashboard_subtask_relevant_step(parent) {
+            Some(step) => format!("{parent_base} · {step}"),
+            None => parent_base.to_owned(),
+        };
+        let parent_started = dashboard_subtask_execution_started(parent);
+        let (parent_cost, parent_elapsed) = if parent_started {
+            let cost = self.dashboard_task_cost_summary(parent).text();
+            let elapsed = self.dashboard_elapsed_text(parent, now);
+            (cost, elapsed)
+        } else {
+            ("—".to_owned(), "—".to_owned())
+        };
+        rows.push(DashboardSubtaskDetailRow {
+            task_id: parent.metadata.id,
+            index: subtask_group_total(subtasks.children.len()),
+            title: subtask_detail_title(&format!(
+                "Parent · {}",
+                self.projected_task_display_name(parent)
+            )),
+            status: parent_text,
+            status_color: Some(
+                self.palette
+                    .tone_color(self.task_status_tone_for_task(parent)),
+            ),
+            cost: parent_cost,
+            elapsed: parent_elapsed,
+            completed: parent_status == TaskStatus::Completed,
+            started: parent_started,
+            available: true,
+        });
         let completed = rows
             .iter()
             .filter(|row| row.available && row.completed)
             .count();
+        let total = rows.len();
         Some(DashboardSubtaskDetails {
             completed,
-            total: subtasks.children.len(),
+            total,
             rows,
         })
     }
@@ -4394,18 +4441,9 @@ impl TuiApp {
         if hit_width == 0 {
             return;
         }
-        let parent_id = match card.selection {
-            TaskCardSelection::Recent(id) => Some(id),
-            TaskCardSelection::Active(task_key) => self
-                .active_tasks
-                .get(&task_key)
-                .and_then(|active| active.task_id),
-            TaskCardSelection::Session(_) => None,
-        };
-        let child_id = parent_id
-            .zip(card.task_id)
-            .filter(|(parent, displayed)| parent != displayed)
-            .map(|(_, displayed)| displayed);
+        // The badge's represented task: a child while it is displayed, or
+        // the parent once every child has finished (position final).
+        let child_id = card.subtask_badge_task_id;
         self.layout.main_content_hits.push(MainContentHit {
             pane_id: hit.pane_id,
             tab_id: hit.tab_id,
@@ -6060,25 +6098,71 @@ fn dashboard_step_summary(
     }
 }
 
-fn dashboard_subtask_badge(parent: &RecentTask, display_run: &RecentTask) -> Option<String> {
+fn subtask_group_total(child_count: usize) -> usize {
+    child_count.saturating_add(1)
+}
+
+fn plan_group_label(group: &crate::artifacts::PlanGroup) -> String {
+    if group.pause.is_some() {
+        "Paused".to_owned()
+    } else {
+        format!("{:?}", group.phase)
+    }
+}
+
+fn plan_group_position(group: &crate::artifacts::PlanGroup, child_count: usize) -> usize {
+    let total = subtask_group_total(child_count);
+    if matches!(
+        group.phase,
+        crate::artifacts::GroupPhase::IntegrationReady
+            | crate::artifacts::GroupPhase::Integrating
+            | crate::artifacts::GroupPhase::Verified
+    ) {
+        total
+    } else {
+        (group.results.len().saturating_add(1)).min(total)
+    }
+}
+
+/// Badge text and the task it represents. The parent counts as the final
+/// task, so a group with `n` children progresses `1/(n+1)` … `(n+1)/(n+1)`.
+/// `parent_is_basis` is true when the card represents the parent itself
+/// (all children have finished) rather than a displayed child.
+fn dashboard_subtask_badge_and_target(
+    parent: &RecentTask,
+    display_run: &RecentTask,
+    parent_is_basis: bool,
+) -> Option<(String, Uuid)> {
     if parent.metadata.plan_group().is_none()
         && !matches!(parent.metadata.kind, TaskKind::SubtaskGroup { .. })
     {
         return None;
     }
     let subtasks = parent.metadata.subtasks.as_ref()?;
-    if let Some(g) = parent.metadata.plan_group()
-        && parent.metadata.id == display_run.metadata.id
-    {
-        return Some(if g.pause.is_some() {
-            "Paused".into()
-        } else {
-            format!("{:?}", g.phase)
-        });
-    }
-    let total = subtasks.children.len();
-    if total == 0 {
+    let child_count = subtasks.children.len();
+    let total = subtask_group_total(child_count);
+    let display_is_parent = parent.metadata.id == display_run.metadata.id;
+    if let Some(g) = parent.metadata.plan_group() {
+        if child_count == 0 {
+            return display_is_parent.then(|| (plan_group_label(g), parent.metadata.id));
+        }
+        if display_is_parent || parent_is_basis {
+            let position = plan_group_position(g, child_count);
+            let target = if (1..=child_count).contains(&position) {
+                subtasks.children[position - 1].task_id
+            } else {
+                parent.metadata.id
+            };
+            return Some((
+                format!("{position}/{total} · {}", plan_group_label(g)),
+                target,
+            ));
+        }
+    } else if child_count == 0 {
         return None;
+    }
+    if display_is_parent || parent_is_basis {
+        return Some((format!("{total}/{total}"), parent.metadata.id));
     }
     let index = subtasks
         .children
@@ -6086,8 +6170,8 @@ fn dashboard_subtask_badge(parent: &RecentTask, display_run: &RecentTask) -> Opt
         .find(|child| child.task_id == display_run.metadata.id)
         .map(|child| child.index)
         .unwrap_or(1)
-        .clamp(1, total);
-    Some(format!("{index}/{total}"))
+        .clamp(1, child_count.max(1));
+    Some((format!("{index}/{total}"), display_run.metadata.id))
 }
 
 fn subtask_detail_title(title: &str) -> String {

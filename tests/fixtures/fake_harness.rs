@@ -1642,6 +1642,9 @@ fn muse_chat() {
         };
         println!(r#"{{"jsonrpc":"2.0","id":{id},"result":{result}}}"#);
     }
+    if let Ok(stderr) = std::fs::read_to_string(script.join("shutdown-stderr")) {
+        eprintln!("{stderr}");
+    }
 }
 
 fn main() {

@@ -1,3 +1,5 @@
+#[path = "support/muse.rs"]
+mod muse;
 mod support;
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
@@ -59,6 +61,10 @@ fn muse_ask_requires_terminal_event_and_reconstructs_final_message() {
             .env("LOCALAPPDATA", shims.path())
             .env("FORGRA_FAKE_AGENT_MODE", "integration")
             .env("FORGRA_FAKE_AGENT_RECORD", shims.path().join("calls.jsonl"))
+            .env(
+                "FORGRA_FIXTURE_MUSE_INIT",
+                muse::initialize(muse::RELEASE_155, "durable").to_string(),
+            )
             .args(["ask", "MSP test"]);
         if disconnect {
             cmd.env("FORGRA_FIXTURE_DROP_MUSE", "1")
@@ -278,6 +284,71 @@ fn workflow_list_text_output_still_works() {
 }
 
 #[test]
+fn muse_doctor_reports_only_unseen_compatible_fingerprints() {
+    let baseline = "sha256:2d615f67fd3e1a6f809d70d6943e761a0cb8c39b54315ee7be869c13c6dc9529";
+    for fingerprint in [
+        baseline,
+        muse::RELEASE_155,
+        muse::FUTURE,
+        "sensitive-fixture",
+    ] {
+        for json in [false, true] {
+            let fake = FakeCodex::new();
+            let count = fake.workdir.join("count");
+            let mut cmd = fake.forgra();
+            cmd.env("FORGRA_FIXTURE_MUSE_COUNT", &count)
+                .env(
+                    "FORGRA_FIXTURE_MUSE_INIT",
+                    muse::initialize(fingerprint, "ephemeral").to_string(),
+                )
+                .arg("doctor");
+            if json {
+                cmd.arg("--json");
+            }
+            let result = cmd
+                .assert()
+                .success()
+                .stderr(predicate::str::contains("sensitive-fixture").not())
+                .stdout(predicate::str::contains("sensitive-fixture").not());
+            let output = std::str::from_utf8(&result.get_output().stdout).unwrap();
+            let adapter = if json {
+                let report: serde_json::Value = serde_json::from_str(output).unwrap();
+                let row = report["harnesses"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .find(|r| r["name"] == "muse")
+                    .unwrap();
+                assert_eq!(row["available"], false);
+                row["adapter"].as_str().unwrap().to_owned()
+            } else {
+                output.to_owned()
+            };
+            assert_eq!(
+                adapter.contains("Previously unseen MSP fingerprint"),
+                fingerprint == muse::FUTURE,
+                "{adapter}"
+            );
+            if fingerprint == "sensitive-fixture" {
+                assert!(
+                    adapter.contains("Malformed stable MSP fingerprint"),
+                    "{adapter}"
+                );
+            } else {
+                for detail in [
+                    "conservative mode verified",
+                    "provider models",
+                    "No current allowance",
+                ] {
+                    assert!(adapter.contains(detail), "{adapter}");
+                }
+            }
+            assert_eq!(std::fs::read_to_string(count).unwrap(), "probe\n");
+        }
+    }
+}
+
+#[test]
 fn muse_doctor_rejects_failed_or_stalled_shutdown_without_retry() {
     for (mode, reason) in [("fail", "shutdown failed"), ("stall", "timed out")] {
         let fake = FakeCodex::new();
@@ -286,6 +357,10 @@ fn muse_doctor_rejects_failed_or_stalled_shutdown_without_retry() {
             .forgra()
             .env("FORGRA_FIXTURE_MUSE_COUNT", &count)
             .env("FORGRA_FIXTURE_MUSE_SHUTDOWN", mode)
+            .env(
+                "FORGRA_FIXTURE_MUSE_INIT",
+                muse::initialize(muse::FUTURE, "ephemeral").to_string(),
+            )
             .args(["doctor", "--json"])
             .timeout(std::time::Duration::from_secs(15))
             .assert()
@@ -302,6 +377,12 @@ fn muse_doctor_rejects_failed_or_stalled_shutdown_without_retry() {
             .iter()
             .find(|row| row["name"] == "muse")
             .unwrap();
+        assert!(
+            !muse["adapter"]
+                .as_str()
+                .unwrap()
+                .contains("Previously unseen")
+        );
         assert!(muse["adapter"].as_str().unwrap().contains(reason), "{muse}");
         assert_eq!(std::fs::read_to_string(count).unwrap(), "probe\n");
     }

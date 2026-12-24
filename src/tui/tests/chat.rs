@@ -3971,10 +3971,23 @@ async fn codex_async_plan_chat_uses_dialogs_and_continues_the_same_turn() {
 
 #[tokio::test]
 async fn muse_consent_full_access_hello_waits_and_submits_once() {
+    use crate::muse::fixture;
+    for fingerprint in [fixture::RELEASE_155, fixture::FUTURE] {
+        check_muse_chat(fingerprint).await;
+    }
+}
+
+async fn check_muse_chat(fingerprint: &str) {
     use crate::muse_trust::{Action, Scope, update};
     let (_temp, root) = temp_git_root();
     update(&root, Action::Grant, Some(Scope::Chat)).unwrap();
     let script = muse_consent_fixture(&root);
+    let init = crate::muse::fixture::initialize(fingerprint, "durable");
+    fs::write(
+        script.join("initialize"),
+        serde_json::json!({"jsonrpc":"2.0","id":"$id","result":init}).to_string(),
+    )
+    .unwrap();
     let (tx, mut rx) = mpsc::unbounded_channel();
     let (logs, _) = mpsc::unbounded_channel();
     let mut app = test_app(root.clone());
@@ -4021,7 +4034,7 @@ async fn muse_consent_full_access_hello_waits_and_submits_once() {
         }
     }
     let requests = fs::read_to_string(script.join("requests")).unwrap();
-    assert!(requests.contains("allowAll"));
+    assert!(requests.contains("session/setApprovalMode") && requests.contains("allowAll"));
     let calls: Vec<_> = requests
         .lines()
         .filter(|l| l.contains("turn/start"))
@@ -4030,6 +4043,10 @@ async fn muse_consent_full_access_hello_waits_and_submits_once() {
     assert!(calls[0].contains("hello"));
     let log = fs::read_to_string(&app.focused_chat().unwrap().markdown_log_path).unwrap();
     assert!(!log.contains("Grant permission"));
+    assert!(
+        log.contains("reply") && !log.contains("fingerprint"),
+        "{log}"
+    );
 
     // A completed Full Access session must obtain ordinary chat consent before handoff.
     update(&root, Action::Revoke, Some(Scope::Chat)).unwrap();

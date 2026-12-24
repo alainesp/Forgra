@@ -91,9 +91,12 @@ fn muse_probe(args: &[String]) -> Result<()> {
             assert!(ids.insert(command));
         }
         let result = match method {
-            "initialize" => json!({"serverInfo":{"name":"muse","version":"1.5.4"},
+            "initialize" => match env::var("FORGRA_FIXTURE_MUSE_INIT") {
+                Ok(result) => serde_json::from_str(&result)?,
+                Err(_) => json!({"serverInfo":{"name":"muse","version":"1.5.4"},
                 "schema":{"version":1,"compatibilityEpoch":2,"fingerprint":"sha256:2d615f67fd3e1a6f809d70d6943e761a0cb8c39b54315ee7be869c13c6dc9529"},
                 "sandboxAvailability":"available","experimentalApi":false,"grantedCapabilities":[],"sessionDurability":if execution{"durable"}else{"ephemeral"}}),
+            },
             "initialized" => continue,
             "session/start" => {
                 assert_eq!(Path::new(params["workspaceRoot"].as_str().unwrap()), root);

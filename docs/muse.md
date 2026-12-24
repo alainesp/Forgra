@@ -34,9 +34,22 @@ Install Muse Code separately and authenticate in Muse. Run `muse --version` and 
 
 Doctor starts `muse serve --no-session-log --disable-write --disable-shell` in a temporary directory with an explicit workspace root. It never requests workspace trust, enables experimental methods, attaches to a daemon or disables the OS sandbox. Workspace trust can activate repository rules, skills and integrations. Even with direct writes disabled, a shell-enabled session can run locally permitted commands and change files without a Forgra dialog.
 
+## MSP compatibility
+
+Durable execution and restricted probes validate each connection before sending `initialized`. The server must identify itself as `muse` and report integer schema version 1 and compatibility epoch 2. The stable `schema.fingerprint` must start with exactly `sha256:` followed by 64 ASCII hexadecimal digits. Forgra compares the digits case-insensitively. Neither the launcher version nor the experimental fingerprint can substitute for this field.
+
+The host must report an available sandbox, `experimentalApi: false`, an empty `grantedCapabilities` array and the requested session durability. Execution requires `durable` and enables user-input dialogs. Discovery and sessionless usage require `ephemeral` and disable those dialogs. Missing, mistyped or invalid fields stop initialization even for a known fingerprint.
+
+| Recorded Windows release | Stable fingerprint |
+| --- | --- |
+| `1.5.4-R11531.1` | `sha256:2d615f67fd3e1a6f809d70d6943e761a0cb8c39b54315ee7be869c13c6dc9529` |
+| `1.5.5-R11585.1` | `sha256:3021e84b1e324a9e5b68e24ad3434460aaee7c2c767f0bfe8fc862901f4b54d1` |
+
+Other stable fingerprints pass automatically under the same checks. Only CLI Doctor adds “Previously unseen MSP fingerprint accepted under schema v1, epoch 2.” to the adapter details after successful discovery and shutdown. This notice leaves readiness, repository grants and subscription checks unchanged. Forgra does not register new fingerprints.
+
 ## Windows baseline
 
-The installed release was `1.5.4-R11531.1`. The [schema inventory](../tests/fixtures/muse_schema.json) records the two fingerprints, capabilities and exported method names. Reproduce it by running `muse schema generate-json-schema --out DIR` and repeating with a separate directory and `--experimental`. Compare both exports with the live initialize response. The [MSP wire guide](https://meta-models.github.io/muse-code-sdk/next/guides/msp-wire/) describes the protocol. Method availability also depends on host configuration.
+The original inventory used `1.5.4-R11531.1`. The [schema inventory](../tests/fixtures/muse_schema.json) records the two fingerprints, capabilities and exported method names. Reproduce it by running `muse schema generate-json-schema --out DIR` and repeating with a separate directory and `--experimental`. Compare both exports with the live initialize response. The [MSP wire guide](https://meta-models.github.io/muse-code-sdk/next/guides/msp-wire/) describes the protocol. Method availability also depends on host configuration.
 
 | Check | Observation |
 | --- | --- |
@@ -48,9 +61,11 @@ The installed release was `1.5.4-R11531.1`. The [schema inventory](../tests/fixt
 | Usage | `session/tokenUsage` describes a model call. Use `promptTokens` for counted-once input and `usage.outputTokens` for output including reasoning. Session cumulative totals overlap these events. The cumulative cost is a provider estimate and cannot establish a billed charge. See [pricing](model-pricing.md#native-muse-code). |
 | Subscription | `muse usage --json` returned schema version 1 with `allowance.asOfMs`, `window` and `weekly`. Doctor omits expired windows and rejects readings older than five minutes. |
 
+Windows `1.5.5-R11585.1` originally reported the second stable fingerprint during restricted probing. A separate live check confirmed the same fingerprint and all initialization fields on a durable host with writes and shell disabled. The host exited successfully after `initialized` and input closure, logging `stdin_closed`. CLI Doctor also verified conservative approval mode and listed five provider models without a compatibility notice. Neither check submitted a turn.
+
 ## Subscription allowance
 
-The TUI first runs `muse usage --json`. If it yields no valid allowance, Forgra gives a new restricted ephemeral host five seconds to initialize, answer one stable `usage/read` request without parameters and shut down. This requires no session or turn. The Windows build of 1.5.5-R11585.1 reported stable fingerprint `sha256:3021e84b1e324a9e5b68e24ad3434460aaee7c2c767f0bfe8fc862901f4b54d1` at version 1, epoch 2. Forgra accepts this additional fingerprint only for restricted probes.
+The TUI first runs `muse usage --json`. If it yields no valid allowance, Forgra gives a new restricted ephemeral host five seconds to initialize, answer one stable `usage/read` request without parameters and shut down. This requires no session or turn.
 
 The stable schema defines `usage.observedAtMs`, tier, a five-hour window and weekly usage with separate reset times. An [empty result](../tests/fixtures/muse_usage_read.json) means the host has no observation for the current account. A confirmed absence from either source gives `Muse · no usage reported` once any stale windows expire. Doctor uses only the CLI for allowance data.
 

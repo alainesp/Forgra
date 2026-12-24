@@ -5,6 +5,7 @@ use crate::harness_adapters::{
     HarnessAdapterMap, HarnessExecution, HarnessLiveAnswer, HarnessRequest, HarnessStreamEvent,
     approval,
 };
+use crate::muse::fixture;
 use crate::workflows::types::{
     HarnessKind, HarnessRole, PermissionPosture, StepArtifactFormat, StepMode,
 };
@@ -288,12 +289,81 @@ impl Chat for TestChat<'_> {
 }
 
 #[tokio::test]
+async fn muse_recovery_and_fork_validate_before_accessing_parent() -> Result<()> {
+    let (_dir, root) = crate::test_support::temp_git_repo();
+    let req = request(&root, "chat");
+    let mut chat = TestChat(&root);
+    turn(&root, "reply");
+    execute(&req, "First", false, Some(&mut chat)).await?;
+    let parent = root.join(".git/muse-fixture/state.json");
+    let child = root.join(".git/muse-fixture/child.json");
+    let original = fs::read(&parent)?;
+    let mut init = fixture::initialize(fixture::FUTURE, "durable");
+    init["schema"]["compatibilityEpoch"] = json!(3);
+    reply(&root, "initialize", init, &[]);
+    fs::write(
+        root.join(".git/muse-fixture/shutdown-stderr"),
+        "stdin_closed",
+    )?;
+    let before = fs::read_to_string(root.join(".git/muse-fixture/requests"))?;
+    let error = execute(&req, "Next", false, Some(&mut chat))
+        .await
+        .err()
+        .unwrap();
+    let message = format!("{error:#}");
+    assert!(message.contains("stdin_closed"), "{message}");
+    assert!(
+        message.contains("Unsupported MSP compatibility epoch"),
+        "{message}"
+    );
+    let error = crate::muse::fork(&parent, &child, &root, "chat")
+        .await
+        .unwrap_err();
+    assert!(format!("{error:#}").contains("Unsupported MSP compatibility epoch"));
+    let after = fs::read_to_string(root.join(".git/muse-fixture/requests"))?;
+    let added = after.strip_prefix(&before).unwrap();
+    assert_eq!(added.lines().count(), 2);
+    for line in added.lines() {
+        let request = serde_json::from_str::<Value>(line)?;
+        assert_eq!(request["method"], "initialize");
+        assert_eq!(request["params"]["capabilities"]["userInputDialogs"], true);
+    }
+    assert_eq!(fs::read(&parent)?, original);
+    assert!(!child.exists());
+
+    reply(
+        &root,
+        "initialize",
+        fixture::initialize(fixture::RELEASE_155, "durable"),
+        &[],
+    );
+    crate::muse::fork(&parent, &child, &root, "chat").await?;
+    assert_eq!(fs::read(&parent)?, original);
+    let fork = Recovery::load(&child)?;
+    assert_eq!(fork.session, "child");
+    assert_eq!(fork.owner, child);
+    assert_eq!(requests(&root, "turn/start").len(), 1);
+
+    Ok(())
+}
+
+#[tokio::test]
 async fn muse_chat_checks_the_recorded_turn_and_cursor_before_continuing() -> Result<()> {
     let (_dir, root) = crate::test_support::temp_git_repo();
     let req = request(&root, "chat");
     let mut chat = TestChat(&root);
     turn(&root, "reply");
     execute(&req, "First", false, Some(&mut chat)).await?;
+    reply(
+        &root,
+        "initialize",
+        fixture::initialize(fixture::FUTURE, "durable"),
+        &[],
+    );
+    let mut foreign = completed(&root, "done", "t");
+    foreign["session"]["createdByClient"]["name"] = json!("other");
+    reply(&root, "session/read", foreign, &[]);
+    assert!(execute(&req, "Next", false, Some(&mut chat)).await.is_err());
     for (cursor, turn) in [("advanced", "t"), ("done", "external")] {
         reply(&root, "session/read", completed(&root, cursor, turn), &[]);
         assert!(execute(&req, "Next", false, Some(&mut chat)).await.is_err());

@@ -1,6 +1,9 @@
 //! Native MSP discovery and dedicated execution hosts.
 mod dialog;
 mod events;
+#[cfg(test)]
+#[path = "../tests/support/muse.rs"]
+pub(crate) mod fixture;
 mod recovery;
 mod run;
 pub(crate) use recovery::Recovery;
@@ -23,46 +26,51 @@ use tokio::{io::BufReader, time::timeout};
 use transport::Connection;
 use uuid::Uuid;
 
-// Only stable fingerprints observed with this discovery contract.
-const COMPATIBLE: &[(u64, u64, &str)] = &[(
-    1,
-    2,
+const KNOWN_FINGERPRINTS: [&str; 2] = [
     "sha256:2d615f67fd3e1a6f809d70d6943e761a0cb8c39b54315ee7be869c13c6dc9529",
-)];
+    "sha256:3021e84b1e324a9e5b68e24ad3434460aaee7c2c767f0bfe8fc862901f4b54d1",
+];
 
-// Verified for restricted probes on Windows 1.5.5-R11585.1.
-const PROBE_FINGERPRINT: &str =
-    "sha256:3021e84b1e324a9e5b68e24ad3434460aaee7c2c767f0bfe8fc862901f4b54d1";
-
-fn validate(init: &Value) -> Result<()> {
-    validate_host(init, "ephemeral")
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Compatibility {
+    Known,
+    Unseen,
 }
-fn validate_host(init: &Value, durability: &str) -> Result<()> {
+
+fn validate_host(init: &Value, durability: &str) -> Result<Compatibility> {
     let schema = &init["schema"];
-    let matches_schema = |version: u64, epoch: u64, hash: &str| {
-        schema["version"] == version
-            && schema["compatibilityEpoch"] == epoch
-            && schema["fingerprint"] == hash
-    };
-    let compatible = COMPATIBLE
+    ensure!(init["serverInfo"]["name"] == "muse", Failure::Identity);
+    ensure!(schema["version"].as_u64() == Some(1), Failure::Version);
+    ensure!(
+        schema["compatibilityEpoch"].as_u64() == Some(2),
+        Failure::Epoch
+    );
+    let fingerprint = schema["fingerprint"]
+        .as_str()
+        .context(Failure::Fingerprint)?;
+    ensure!(
+        fingerprint.strip_prefix("sha256:").is_some_and(
+            |digest| digest.len() == 64 && digest.bytes().all(|b| b.is_ascii_hexdigit())
+        ),
+        Failure::Fingerprint
+    );
+    ensure!(init["sandboxAvailability"] == "available", Failure::Sandbox);
+    ensure!(init["experimentalApi"] == false, Failure::Experimental);
+    ensure!(
+        init["grantedCapabilities"]
+            .as_array()
+            .is_some_and(Vec::is_empty),
+        Failure::Capabilities
+    );
+    ensure!(init["sessionDurability"] == durability, Failure::Durability);
+    if KNOWN_FINGERPRINTS
         .iter()
-        .any(|&(version, epoch, hash)| matches_schema(version, epoch, hash));
-    ensure!(
-        init["serverInfo"]["name"] == "muse"
-            && (compatible || durability == "ephemeral" && matches_schema(1, 2, PROBE_FINGERPRINT)),
-        "unverified MSP schema or epoch"
-    );
-    ensure!(
-        init["sandboxAvailability"] == "available",
-        "Muse sandbox unavailable"
-    );
-    ensure!(
-        init["experimentalApi"] == false
-            && init["grantedCapabilities"] == json!([])
-            && init["sessionDurability"] == durability,
-        "unexpected MSP capabilities or durability"
-    );
-    Ok(())
+        .any(|known| known.eq_ignore_ascii_case(fingerprint))
+    {
+        Ok(Compatibility::Known)
+    } else {
+        Ok(Compatibility::Unseen)
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -78,6 +86,22 @@ enum Stage {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
 enum Failure {
+    #[error("Unexpected MSP server identity.")]
+    Identity,
+    #[error("Unsupported MSP schema version.")]
+    Version,
+    #[error("Unsupported MSP compatibility epoch.")]
+    Epoch,
+    #[error("Malformed stable MSP fingerprint.")]
+    Fingerprint,
+    #[error("Muse sandbox unavailable.")]
+    Sandbox,
+    #[error("MSP experimental API must be disabled.")]
+    Experimental,
+    #[error("Unexpected MSP granted capabilities.")]
+    Capabilities,
+    #[error("Incorrect MSP session durability.")]
+    Durability,
     #[error("Muse timed out during model discovery.")]
     Timeout,
     #[error("Muse disconnected during model discovery.")]
@@ -138,7 +162,7 @@ pub(crate) fn empty_catalog_error(error: &anyhow::Error) -> bool {
 async fn initialize_probe<R: tokio::io::AsyncBufRead + Unpin, W: tokio::io::AsyncWrite + Unpin>(
     rpc: &mut Connection<R, W>,
     stage: &mut Stage,
-) -> Result<()> {
+) -> Result<Compatibility> {
     *stage = Stage::Initialization;
     let init = rpc
         .call(
@@ -150,11 +174,11 @@ async fn initialize_probe<R: tokio::io::AsyncBufRead + Unpin, W: tokio::io::Asyn
         )
         .await
         .context("MSP initialization failed")?;
-    validate(&init)?;
+    let compatibility = validate_host(&init, "ephemeral")?;
     rpc.initialized()
         .await
         .context("MSP initialization failed")?;
-    Ok(())
+    Ok(compatibility)
 }
 
 async fn usage_probe<R: tokio::io::AsyncBufRead + Unpin, W: tokio::io::AsyncWrite + Unpin>(
@@ -173,8 +197,8 @@ async fn discover<R: tokio::io::AsyncBufRead + Unpin, W: tokio::io::AsyncWrite +
     mut rpc: Connection<R, W>,
     root: &Path,
     stage: &mut Stage,
-) -> Result<Option<HarnessCatalogEntry>> {
-    initialize_probe(&mut rpc, stage).await?;
+) -> Result<(Option<HarnessCatalogEntry>, Compatibility)> {
+    let compatibility = initialize_probe(&mut rpc, stage).await?;
     *stage = Stage::Session;
     let start = rpc
         .call(
@@ -226,7 +250,7 @@ async fn discover<R: tokio::io::AsyncBufRead + Unpin, W: tokio::io::AsyncWrite +
     };
     *stage = Stage::Shutdown;
     rpc.finish().await?;
-    Ok(entry)
+    Ok((entry, compatibility))
 }
 
 fn parse_catalog(catalog: &Value, session: &Value) -> Result<HarnessCatalogEntry> {
@@ -317,12 +341,16 @@ fn verify_approval(session: &Value, result: &Value, command: &str) -> Result<()>
     Ok(())
 }
 
-async fn probe(exe: &Path, root: &Path, stage: &mut Stage) -> Result<HarnessCatalogEntry> {
-    let entry = restricted_probe(exe, root, stage, discover).await?;
+async fn probe(
+    exe: &Path,
+    root: &Path,
+    stage: &mut Stage,
+) -> Result<(HarnessCatalogEntry, Compatibility)> {
+    let (entry, compatibility) = restricted_probe(exe, root, stage, discover).await?;
     if entry.is_none() {
         *stage = Stage::Listing;
     }
-    entry.context(Failure::Empty)
+    Ok((entry.context(Failure::Empty)?, compatibility))
 }
 
 type ProbeConnection =
@@ -443,7 +471,7 @@ pub(crate) async fn catalog() -> Result<HarnessCatalogEntry> {
         *stage = Stage::Launcher;
         let exe = resolve_muse()?;
         *stage = Stage::Startup;
-        probe(&exe, root, stage).await
+        probe(&exe, root, stage).await.map(|(entry, _)| entry)
     })
     .await
 }
@@ -473,7 +501,7 @@ pub(crate) async fn diagnose() -> HarnessCapability {
     let mut stage = Stage::Startup;
     let started = tokio::time::Instant::now();
     match probe(&exe, root, &mut stage).await {
-        Ok(entry) => {
+        Ok((entry, compatibility)) => {
             let n = entry.models.len();
             let trust = std::env::current_dir()
                 .ok()
@@ -497,6 +525,11 @@ pub(crate) async fn diagnose() -> HarnessCapability {
                     .map(|a| a.label(usage::now()))
                     .unwrap_or_else(|| "No current allowance".into())
             );
+            if compatibility == Compatibility::Unseen {
+                report.adapter.push_str(
+                    ". Previously unseen MSP fingerprint accepted under schema v1, epoch 2.",
+                );
+            }
         }
         Err(e) => {
             let reason = Failure::classify(stage, &e);
@@ -511,13 +544,7 @@ pub(crate) async fn diagnose() -> HarnessCapability {
 mod tests {
     use super::*;
 
-    fn echo_reply(id: u64) -> Value {
-        include_str!("../tests/fixtures/muse_echo.jsonl")
-            .lines()
-            .map(|s| serde_json::from_str::<Value>(s).unwrap())
-            .find(|msg| msg["id"] == id && msg.get("result").is_some())
-            .unwrap()
-    }
+    use fixture::echo_reply;
 
     #[tokio::test(start_paused = true)]
     async fn muse_retry_is_bounded_and_uses_new_workspaces() {
@@ -588,7 +615,7 @@ mod tests {
         let error = retry_catalog(async |stage, root| {
             let frame = b"{\"jsonrpc\":\"2.0\",\"id\":1,\"error\":{\"message\":\"secret\"}}\n";
             let rpc = Connection::new(BufReader::new(&frame[..]), tokio::io::sink());
-            discover(rpc, root, stage).await?.context(Failure::Empty)
+            discover(rpc, root, stage).await?.0.context(Failure::Empty)
         })
         .await
         .unwrap_err();
@@ -632,22 +659,106 @@ mod tests {
             serde_json::from_str(include_str!("../tests/fixtures/muse_schema.json")).unwrap();
         let mut init = echo_reply(1)["result"].clone();
         assert_eq!(init["schema"], snapshot["schema"]);
-        // The echo capture uses a durable host. Doctor requires an ephemeral one.
-        assert!(validate(&init).is_err());
-        init["sessionDurability"] = json!("ephemeral");
-        validate(&init).unwrap();
-        for key in ["fingerprint", "compatibilityEpoch", "version"] {
-            let mut changed = init.clone();
-            changed["schema"][key] = Value::Null;
-            assert!(validate(&changed).is_err());
+        for durability in ["ephemeral", "durable"] {
+            init["sessionDurability"] = json!(durability);
+            for known in KNOWN_FINGERPRINTS {
+                for digest in [known[7..].to_owned(), known[7..].to_uppercase()] {
+                    init["schema"]["fingerprint"] = json!(format!("sha256:{digest}"));
+                    assert_eq!(
+                        validate_host(&init, durability).unwrap(),
+                        Compatibility::Known
+                    );
+                }
+            }
+            init["schema"]["fingerprint"] = json!(fixture::FUTURE);
+            assert_eq!(
+                validate_host(&init, durability).unwrap(),
+                Compatibility::Unseen
+            );
         }
-        init["schema"]["fingerprint"] = json!(PROBE_FINGERPRINT);
-        validate(&init).unwrap();
-        let mut durable = init.clone();
-        durable["sessionDurability"] = json!("durable");
-        assert!(validate_host(&durable, "durable").is_err());
-        init["sandboxAvailability"] = json!("unavailable");
-        assert!(validate(&init).is_err());
+    }
+
+    #[test]
+    fn muse_rejects_invalid_host_fields() {
+        let mut init = echo_reply(1)["result"].clone();
+        init["schema"]["experimentalFingerprint"] = json!(KNOWN_FINGERPRINTS[0]);
+        for (parent, key, invalid, reason) in [
+            ("/serverInfo", "name", json!("secret"), Failure::Identity),
+            ("/schema", "version", json!(2), Failure::Version),
+            ("/schema", "compatibilityEpoch", json!(3), Failure::Epoch),
+            (
+                "/schema",
+                "fingerprint",
+                json!("secret"),
+                Failure::Fingerprint,
+            ),
+            (
+                "",
+                "sandboxAvailability",
+                json!("unavailable"),
+                Failure::Sandbox,
+            ),
+            ("", "experimentalApi", json!(true), Failure::Experimental),
+            (
+                "",
+                "grantedCapabilities",
+                json!(["secret"]),
+                Failure::Capabilities,
+            ),
+            (
+                "",
+                "sessionDurability",
+                json!("ephemeral"),
+                Failure::Durability,
+            ),
+        ] {
+            for value in [None, Some(Value::Null), Some(json!({})), Some(invalid)] {
+                let mut changed = init.clone();
+                let fields = changed
+                    .pointer_mut(parent)
+                    .unwrap()
+                    .as_object_mut()
+                    .unwrap();
+                fields.remove(key);
+                if let Some(v) = value {
+                    fields.insert(key.into(), v);
+                }
+                let error = validate_host(&changed, "durable").unwrap_err();
+                assert_eq!(Failure::classify(Stage::Initialization, &error), reason);
+                assert!(!error.to_string().contains("secret"));
+            }
+        }
+        let hex = "a".repeat(64);
+        for bad in [
+            hex.clone(),
+            format!("SHA256:{hex}"),
+            format!("sha512:{hex}"),
+            format!("sha256:{}", &hex[1..]),
+            format!("sha256:{hex}0"),
+            format!("sha256: {}", &hex[1..]),
+            format!("sha256:g{}", &hex[1..]),
+        ] {
+            init["schema"]["fingerprint"] = json!(bad);
+            let err = validate_host(&init, "durable").unwrap_err();
+            assert_eq!(err.downcast_ref::<Failure>(), Some(&Failure::Fingerprint));
+        }
+    }
+
+    #[tokio::test]
+    async fn muse_invalid_host_stops_discovery_without_retry() {
+        let mut sent = Vec::new();
+        let mut init = echo_reply(1);
+        init["result"]["schema"]["fingerprint"] = json!("secret");
+        let frame = format!("{init}\n");
+        let error = retry_catalog(async |stage, root| {
+            let rpc = Connection::new(BufReader::new(frame.as_bytes()), &mut sent);
+            discover(rpc, root, stage).await?.0.context(Failure::Empty)
+        })
+        .await
+        .unwrap_err();
+        assert_eq!(error.to_string(), Failure::Fingerprint.to_string());
+        let only: Value = serde_json::from_slice(&sent).unwrap();
+        assert_eq!(only["method"], "initialize");
     }
 
     #[test]
@@ -675,16 +786,20 @@ mod tests {
         let fake = async move {
             let mut lines = BufReader::new(read).lines();
             let mut init = echo_reply(1);
+            init["result"]["schema"]["fingerprint"] = json!(fixture::FUTURE);
             init["result"]["sessionDurability"] = json!("ephemeral");
             for method in ["initialize", "initialized", "usage/read"] {
                 let line = lines.next_line().await.unwrap().unwrap();
                 let msg: Value = serde_json::from_str(&line).unwrap();
                 assert_eq!(msg["method"], method);
                 match method {
-                    "initialize" => write
-                        .write_all(format!("{init}\n").as_bytes())
-                        .await
-                        .unwrap(),
+                    "initialize" => {
+                        assert_eq!(msg["params"]["capabilities"]["userInputDialogs"], false);
+                        write
+                            .write_all(format!("{init}\n").as_bytes())
+                            .await
+                            .unwrap();
+                    }
                     "usage/read" => {
                         assert!(msg.get("params").is_none());
                         assert_eq!(msg["id"], 2);
@@ -716,56 +831,81 @@ mod tests {
 
     #[tokio::test]
     async fn muse_rejects_mismatched_approval_before_discovery() {
-        let mut init = echo_reply(1);
-        init["result"]["sessionDurability"] = json!("ephemeral");
-        let session = echo_reply(2);
-        assert_eq!(
-            session["result"]["session"]["approvalMode"]["mode"],
-            "onRequest"
-        );
-        let (client, host) = tokio::io::duplex(8192);
-        let (input, output) = tokio::io::split(client);
-        let (read, mut write) = tokio::io::split(host);
-        let fake = async {
-            use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
-            let mut lines = BufReader::new(read).lines();
-            for mut reply in [init, session, echo_reply(3)] {
-                let mut line = lines.next_line().await.unwrap().unwrap();
-                if reply["id"] == 2 {
-                    assert_eq!(
-                        serde_json::from_str::<Value>(&line).unwrap()["method"],
-                        "initialized"
-                    );
-                    line = lines.next_line().await.unwrap().unwrap();
+        for mismatch in [true, false] {
+            let mut init = echo_reply(1);
+            init["result"]["schema"]["fingerprint"] = json!(fixture::FUTURE);
+            init["result"]["sessionDurability"] = json!("ephemeral");
+            let mut session = echo_reply(2);
+            // The recorded echo session advertised a Meta catalog.
+            session["result"]["session"]["providerId"] = json!("meta");
+            assert_eq!(
+                session["result"]["session"]["approvalMode"]["mode"],
+                "onRequest"
+            );
+            let (input, mut write) = tokio::io::duplex(8192);
+            let (read, output) = tokio::io::duplex(8192);
+            let fake = async move {
+                use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
+                let mut lines = BufReader::new(read).lines();
+                let mut catalog = echo_reply(5);
+                catalog["id"] = json!(4);
+                for (method, mut reply) in [
+                    ("initialize", init),
+                    ("session/start", session),
+                    ("session/setApprovalMode", echo_reply(3)),
+                    ("model/list", catalog),
+                ] {
+                    if mismatch && method == "model/list" {
+                        break;
+                    }
+                    let mut line = lines.next_line().await.unwrap().unwrap();
+                    if method == "session/start" {
+                        assert_eq!(
+                            serde_json::from_str::<Value>(&line).unwrap()["method"],
+                            "initialized"
+                        );
+                        line = lines.next_line().await.unwrap().unwrap();
+                    }
+                    let msg: Value = serde_json::from_str(&line).unwrap();
+                    assert_eq!(msg["id"], reply["id"]);
+                    assert_eq!(msg["method"], method);
+                    if method == "initialize" {
+                        assert_eq!(msg["params"]["capabilities"]["userInputDialogs"], false);
+                    }
+                    if method == "session/setApprovalMode" {
+                        reply["result"]["commandId"] = msg["params"]["commandId"].clone();
+                        reply["result"]["effectiveMode"]["lastCommandId"] =
+                            msg["params"]["commandId"].clone();
+                        if mismatch {
+                            reply["result"]["effectiveMode"]["mode"] = json!("onRequest");
+                        }
+                    }
+                    write
+                        .write_all(format!("{reply}\n").as_bytes())
+                        .await
+                        .unwrap();
                 }
-                let msg: Value = serde_json::from_str(&line).unwrap();
-                assert_eq!(msg["id"], reply["id"]);
-                if reply["id"] == 3 {
-                    assert_eq!(msg["method"], "session/setApprovalMode");
-                    reply["result"]["commandId"] = msg["params"]["commandId"].clone();
-                    reply["result"]["effectiveMode"]["lastCommandId"] =
-                        msg["params"]["commandId"].clone();
-                    reply["result"]["effectiveMode"]["mode"] = json!("onRequest");
-                }
-                write
-                    .write_all(format!("{reply}\n").as_bytes())
-                    .await
-                    .unwrap();
+                assert!(lines.next_line().await.unwrap().is_none());
+            };
+            let mut stage = Stage::Startup;
+            let (res, ()) = tokio::join!(
+                discover(
+                    Connection::new(BufReader::new(input), output),
+                    Path::new(r"C:\workspace"),
+                    &mut stage
+                ),
+                fake
+            );
+            if !mismatch {
+                let (catalog, compatibility) = res.unwrap();
+                assert!(catalog.is_some());
+                assert_eq!(compatibility, Compatibility::Unseen);
+                continue;
             }
-            assert!(lines.next_line().await.unwrap().is_none());
-        };
-        let mut stage = Stage::Startup;
-        let (res, ()) = tokio::join!(
-            discover(
-                Connection::new(BufReader::new(input), output),
-                Path::new(r"C:\workspace"),
-                &mut stage
-            ),
-            fake
-        );
-        assert_eq!(
-            res.unwrap_err().to_string(),
-            "Muse conservative approval mode unconfirmed"
-        );
+            assert_eq!(
+                res.unwrap_err().to_string(),
+                "Muse conservative approval mode unconfirmed"
+            );
+        }
     }
 }

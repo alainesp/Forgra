@@ -1,3 +1,5 @@
+#[path = "support/muse.rs"]
+mod muse;
 mod support;
 use serde_json::{Value, json};
 use std::ffi::OsString;
@@ -1085,9 +1087,11 @@ fn acp_implementation_releases_the_runner_and_preserves_partial_edits_across_res
 #[test]
 fn muse_reconstructs_gap_and_replays_only_the_pending_permission() {
     let ws = Workspace::with_profile("muse", "native", json!({"harness":"muse"}));
-    let gap = ws.run_json(&["ask", "MSP gap", "--json"]);
+    let init = muse::initialize(muse::FUTURE, "durable").to_string();
+    let run = |args: &[&str]| ws.run_with_env(args, &[("FORGRA_FIXTURE_MUSE_INIT", &init)]);
+    let gap = run(&["ask", "MSP gap", "--json"]);
     assert_eq!(gap["status"], "completed", "{gap}");
-    let paused = ws.run_json(&["ask", "MSP permission", "--json"]);
+    let paused = run(&["ask", "MSP permission", "--json"]);
     assert_eq!(paused["status"], "waiting_for_user", "{paused}");
     let dir = Path::new(paused["task_dir"].as_str().unwrap());
     let step = &task_metadata(dir)["steps"][0];
@@ -1101,7 +1105,7 @@ fn muse_reconstructs_gap_and_replays_only_the_pending_permission() {
         .strip_prefix("Request ")
         .unwrap();
     let id = paused["task_id"].as_str().unwrap();
-    ws.run_json(&[
+    run(&[
         "task",
         "answer",
         id,
@@ -1110,7 +1114,7 @@ fn muse_reconstructs_gap_and_replays_only_the_pending_permission() {
         &json!({"museRequest":token,"index":1}).to_string(),
         "--json",
     ]);
-    let resumed = ws.run_json(&["task", "resume", id, "--json"]);
+    let resumed = run(&["task", "resume", id, "--json"]);
     assert_eq!(resumed["status"], "completed", "{resumed}");
     let step = &task_metadata(dir)["steps"][0];
     assert_eq!(step["usage"]["tool_calls"], 1);
@@ -1123,6 +1127,8 @@ fn muse_reconstructs_gap_and_replays_only_the_pending_permission() {
 #[test]
 fn muse_workflow_delivers_only_through_the_local_queue() {
     let ws = Workspace::with_profile("muse", "native", json!({"harness":"muse"}));
+    let init = muse::initialize(muse::RELEASE_155, "durable").to_string();
+    let run = |args: &[&str]| ws.run_with_env(args, &[("FORGRA_FIXTURE_MUSE_INIT", &init)]);
     let path = ws.root.join(".forgra/config.json");
     let mut config = read_json_file(&path);
     config["automation"] = json!({"enabled":true,"rules":[]});
@@ -1146,7 +1152,7 @@ fn muse_workflow_delivers_only_through_the_local_queue() {
     );
     config["queue"] = json!({"tests":[["git","diff","--cached","--check"]]});
     fs::write(path, config.to_string()).unwrap();
-    let mut result = ws.run_json(&[
+    let mut result = run(&[
         "task",
         "run",
         "plan_implement_review",
@@ -1169,7 +1175,7 @@ fn muse_workflow_delivers_only_through_the_local_queue() {
             .iter()
             .find(|s| s["status"] == "waiting_for_user")
             .unwrap();
-        result = ws.run_json(&[
+        result = run(&[
             "task",
             "answer",
             &id,
@@ -1186,9 +1192,9 @@ fn muse_workflow_delivers_only_through_the_local_queue() {
     );
     let file = ws.root.join("fixture-implementation.txt");
     assert!(!file.exists());
-    let report = ws.run_json(&["automation", "run", "--once", "--json"]);
+    let report = run(&["automation", "run", "--once", "--json"]);
     assert!(file.exists(), "{report}");
-    let items = ws.run_json(&["queue", "list", "--json"]);
+    let items = run(&["queue", "list", "--json"]);
     assert!(
         items
             .as_array()

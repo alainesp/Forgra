@@ -428,7 +428,7 @@ pub(in crate::tui) enum ImplementationPresentation {
     Refactor(ImplementationBaseline),
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(in crate::tui) struct TaskCardDialogOwner {
     pub(in crate::tui) scope: TaskDetailHitScope,
     pub(in crate::tui) selection: TaskCardSelection,
@@ -589,12 +589,19 @@ pub(in crate::tui) struct AuditFindingsDialogHits {
     pub(in crate::tui) body: Option<DialogBodyHit>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(in crate::tui) struct DialogSubtaskIndicator {
+    pub(in crate::tui) index: usize,
+    pub(in crate::tui) total: usize,
+}
+
 #[derive(Debug, Clone, Copy)]
 pub(in crate::tui) struct DialogAnchor {
     pub(in crate::tui) task_card: bool,
     pub(in crate::tui) card_area: Rect,
     pub(in crate::tui) connector_style: Style,
     pub(in crate::tui) ownership_arrow: bool,
+    pub(in crate::tui) subtask_indicator: Option<DialogSubtaskIndicator>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

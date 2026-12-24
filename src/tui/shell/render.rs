@@ -19,6 +19,22 @@ struct PanelWarning<'a> {
     kind: PanelWarningKind,
 }
 
+#[derive(Debug, Clone, Copy)]
+struct VisibleTaskCardDialogResolution {
+    owner: TaskCardDialogOwner,
+    indicator_task_id: Option<Uuid>,
+}
+
+#[derive(Debug, Clone, Copy)]
+enum TaskCardDialogResolveTarget {
+    Task {
+        task_id: Uuid,
+        indicator_task_id: Option<Uuid>,
+        grouped_only: bool,
+    },
+    Selection(TaskCardSelection),
+}
+
 impl PanelWarning<'_> {
     fn identity(&self) -> WarningIdentity {
         WarningIdentity {
@@ -199,9 +215,9 @@ impl TuiApp {
         self.reset_cursor_target();
         let root = frame.area();
         self.sync_modal_dialog_reveal_override();
-        let run_dialog_owner = self.visible_task_card_dialog_owner();
-        if let Some(owner) = run_dialog_owner {
-            self.select_task_card_in_scope(owner.scope, owner.selection);
+        let run_dialog = self.resolve_visible_task_card_dialog();
+        if let Some(resolution) = run_dialog {
+            self.select_task_card_in_scope(resolution.owner.scope, resolution.owner.selection);
         }
         let chunks = Layout::default()
             .direction(Direction::Vertical)
@@ -227,8 +243,19 @@ impl TuiApp {
             view.render(frame);
             return;
         }
-        let run_dialog_anchor = run_dialog_owner.and_then(|owner| {
-            self.dialog_anchor_for_task_card(owner.scope, owner.selection, frame)
+        let run_dialog_anchor = run_dialog.and_then(|resolution| {
+            let mut anchor = self.dialog_anchor_for_task_card(
+                resolution.owner.scope,
+                resolution.owner.selection,
+                frame,
+            )?;
+            anchor.subtask_indicator = resolution.indicator_task_id.and_then(|task_id| {
+                if resolution.owner.scope != TaskDetailHitScope::Dashboard {
+                    return None;
+                }
+                self.dialog_subtask_indicator_for_selection(resolution.owner.selection, task_id)
+            });
+            Some(anchor)
         });
         let modal_dialogs_visible = self.modal_dialogs_visible();
         if self.pending_modal_dialog_count() > 0 && !modal_dialogs_visible {
@@ -771,56 +798,194 @@ impl TuiApp {
     }
 
     pub(in crate::tui) fn visible_task_card_dialog_owner(&mut self) -> Option<TaskCardDialogOwner> {
+        self.resolve_visible_task_card_dialog()
+            .map(|resolution| resolution.owner)
+    }
+
+    fn resolve_visible_task_card_dialog(&mut self) -> Option<VisibleTaskCardDialogResolution> {
         if !self.modal_dialogs_visible() {
             return None;
         }
         if self.current_visible_modal_dialog() == Some(VisibleModalDialog::CompletionResult)
-            && let Some(origin) = self.pending_completion_result_dialog()?.origin
+            && let Some(dialog) = self.pending_completion_result_dialog()
+            && let Some(origin) = dialog.origin
         {
-            return self
-                .task_card_selection_present_in_frame_scope(origin.scope, origin.selection)
-                .then_some(origin);
-        }
-        if let Some(selection) = self.visible_dashboard_task_dialog_owner() {
-            return Some(TaskCardDialogOwner {
-                scope: TaskDetailHitScope::Dashboard,
-                selection,
+            if !self.task_card_selection_present_in_snapshot(origin.scope, origin.selection) {
+                return None;
+            }
+            return Some(VisibleTaskCardDialogResolution {
+                owner: origin,
+                indicator_task_id: (origin.scope == TaskDetailHitScope::Dashboard)
+                    .then_some(dialog.task_id),
             });
         }
-        self.visible_archived_tasks_dialog_owner()
-            .map(|selection| TaskCardDialogOwner {
-                scope: TaskDetailHitScope::ArchivedTasks,
-                selection,
-            })
+        if let Some(resolution) = self.resolve_visible_dashboard_task_dialog() {
+            return Some(resolution);
+        }
+        self.visible_archived_tasks_dialog_owner().map(|selection| {
+            VisibleTaskCardDialogResolution {
+                owner: TaskCardDialogOwner {
+                    scope: TaskDetailHitScope::ArchivedTasks,
+                    selection,
+                },
+                indicator_task_id: None,
+            }
+        })
     }
 
-    fn visible_dashboard_task_dialog_owner(&mut self) -> Option<TaskCardSelection> {
+    fn resolve_visible_dashboard_task_dialog(&mut self) -> Option<VisibleTaskCardDialogResolution> {
         if !self.dashboard_visible_in_any_pane() {
             return None;
         }
-        let selection = match self.current_visible_modal_dialog()? {
-            VisibleModalDialog::ProtectedUserQuestion | VisibleModalDialog::UserQuestion => {
-                self.visible_dashboard_user_question_dialog_owner()
+        let target = self.visible_dashboard_task_dialog_target()?;
+        match target {
+            TaskCardDialogResolveTarget::Task {
+                task_id,
+                indicator_task_id,
+                grouped_only,
+            } => {
+                let selection =
+                    self.dashboard_task_card_dialog_resolution(task_id, grouped_only)?;
+                Some(VisibleTaskCardDialogResolution {
+                    owner: TaskCardDialogOwner {
+                        scope: TaskDetailHitScope::Dashboard,
+                        selection,
+                    },
+                    indicator_task_id,
+                })
             }
-            VisibleModalDialog::Confirmation => self
-                .confirmation
-                .as_ref()
-                .and_then(|(_, action)| self.task_card_selection_for_confirmation(action)),
-            VisibleModalDialog::StepFailure => self
-                .pending_step_failure_dialog()
-                .and_then(|dialog| self.task_card_selection_for_task_id(dialog.task_id)),
-            VisibleModalDialog::CompletionResult => self
-                .pending_completion_result_dialog()
-                .and_then(|dialog| self.task_card_selection_for_task_id(dialog.task_id)),
-            VisibleModalDialog::FeatureSuggestions => self
-                .pending_feature_suggestions_dialog()
-                .and_then(|dialog| self.task_card_selection_for_task_id(dialog.task_id)),
-            VisibleModalDialog::AuditFindings => self
-                .pending_audit_findings_dialog()
-                .and_then(|dialog| self.task_card_selection_for_task_id(dialog.summary_task_id)),
-        }?;
-        self.task_card_selection_present_in_frame_scope(TaskDetailHitScope::Dashboard, selection)
-            .then_some(selection)
+            TaskCardDialogResolveTarget::Selection(selection) => {
+                if !self.task_card_selection_present_in_snapshot(
+                    TaskDetailHitScope::Dashboard,
+                    selection,
+                ) {
+                    return None;
+                }
+                Some(VisibleTaskCardDialogResolution {
+                    owner: TaskCardDialogOwner {
+                        scope: TaskDetailHitScope::Dashboard,
+                        selection,
+                    },
+                    indicator_task_id: None,
+                })
+            }
+        }
+    }
+
+    fn visible_dashboard_task_dialog_target(&self) -> Option<TaskCardDialogResolveTarget> {
+        match self.current_visible_modal_dialog()? {
+            VisibleModalDialog::ProtectedUserQuestion => {
+                let question = self.protected_user_question_dialog()?;
+                if question.key.codex_session_identity().is_some() {
+                    return None;
+                }
+                let task_id = question.task_id;
+                Some(TaskCardDialogResolveTarget::Task {
+                    task_id,
+                    indicator_task_id: Some(task_id),
+                    grouped_only: false,
+                })
+            }
+            VisibleModalDialog::UserQuestion => {
+                let question = self.pending_unprotected_user_question_dialog()?;
+                if question.key.codex_session_identity().is_some() {
+                    return None;
+                }
+                let task_id = question.task_id;
+                Some(TaskCardDialogResolveTarget::Task {
+                    task_id,
+                    indicator_task_id: Some(task_id),
+                    grouped_only: false,
+                })
+            }
+            VisibleModalDialog::Confirmation => {
+                let (_, action) = self.confirmation.as_ref()?;
+                self.confirmation_dialog_target(action)
+            }
+            VisibleModalDialog::StepFailure => {
+                let task_id = self.pending_step_failure_dialog()?.task_id;
+                Some(TaskCardDialogResolveTarget::Task {
+                    task_id,
+                    indicator_task_id: Some(task_id),
+                    grouped_only: false,
+                })
+            }
+            VisibleModalDialog::CompletionResult => {
+                let task_id = self.pending_completion_result_dialog()?.task_id;
+                Some(TaskCardDialogResolveTarget::Task {
+                    task_id,
+                    indicator_task_id: Some(task_id),
+                    grouped_only: false,
+                })
+            }
+            VisibleModalDialog::FeatureSuggestions => {
+                let task_id = self.pending_feature_suggestions_dialog()?.task_id;
+                Some(TaskCardDialogResolveTarget::Task {
+                    task_id,
+                    indicator_task_id: Some(task_id),
+                    grouped_only: false,
+                })
+            }
+            VisibleModalDialog::AuditFindings => {
+                let task_id = self.pending_audit_findings_dialog()?.summary_task_id;
+                Some(TaskCardDialogResolveTarget::Task {
+                    task_id,
+                    indicator_task_id: Some(task_id),
+                    grouped_only: false,
+                })
+            }
+        }
+    }
+
+    fn confirmation_dialog_target(
+        &self,
+        action: &ConfirmAction,
+    ) -> Option<TaskCardDialogResolveTarget> {
+        let task_target = |task_id: Uuid, indicator_task_id: Option<Uuid>, grouped_only: bool| {
+            TaskCardDialogResolveTarget::Task {
+                task_id,
+                indicator_task_id,
+                grouped_only,
+            }
+        };
+        match action {
+            ConfirmAction::ViewImplementationDiffs { task_id, .. } => {
+                Some(task_target(*task_id, Some(*task_id), true))
+            }
+            ConfirmAction::AddVisibleFeatureSuggestions { task_id } => {
+                Some(task_target(*task_id, Some(*task_id), true))
+            }
+            ConfirmAction::BatchAuditFindings {
+                summary_task_id, ..
+            } => Some(task_target(*summary_task_id, Some(*summary_task_id), true)),
+            ConfirmAction::RetryPlanChild { parent, result } => {
+                Some(task_target(*parent, Some(result.id), false))
+            }
+            ConfirmAction::StopPlanChild { child, .. } => {
+                Some(task_target(*child, Some(*child), false))
+            }
+            _ => {
+                if let Some(session_id) = action.session_id_target() {
+                    return Some(TaskCardDialogResolveTarget::Selection(
+                        TaskCardSelection::Session(session_id),
+                    ));
+                }
+                if let Some(task_id) = action.task_id_target() {
+                    return Some(task_target(task_id, Some(task_id), false));
+                }
+                let task_key = action.task_key_target()?;
+                if let Some(task_id) = self
+                    .active_tasks
+                    .get(&task_key)
+                    .and_then(|active| active.task_id)
+                {
+                    return Some(task_target(task_id, Some(task_id), false));
+                }
+                self.active_tasks.contains_key(&task_key).then_some(
+                    TaskCardDialogResolveTarget::Selection(TaskCardSelection::Active(task_key)),
+                )
+            }
+        }
     }
 
     fn visible_archived_tasks_dialog_owner(&mut self) -> Option<TaskCardSelection> {
@@ -929,6 +1094,7 @@ impl TuiApp {
             connector_style: Style::default()
                 .fg(card_cell.fg)
                 .add_modifier(Modifier::BOLD),
+            subtask_indicator: None,
         })
     }
 
@@ -958,6 +1124,7 @@ impl TuiApp {
             connector_style: Style::default()
                 .fg(card_cell.fg)
                 .add_modifier(Modifier::BOLD),
+            subtask_indicator: None,
         })
     }
 
@@ -982,6 +1149,7 @@ impl TuiApp {
             connector_style: Style::default()
                 .fg(card_cell.fg)
                 .add_modifier(Modifier::BOLD),
+            subtask_indicator: None,
         })
     }
 

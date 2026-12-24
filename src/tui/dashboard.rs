@@ -1738,6 +1738,148 @@ impl TuiApp {
             .is_some_and(|cards| cards.iter().any(|card| card.selection == selection))
     }
 
+    fn task_belongs_to_subtask_group(&self, task_id: Uuid) -> bool {
+        let Some(run) = self.recent_task(task_id) else {
+            return false;
+        };
+        run.metadata.parent_subtask.is_some()
+            || run.metadata.plan_group().is_some()
+            || matches!(run.metadata.kind, TaskKind::SubtaskGroup { .. })
+            || run
+                .metadata
+                .subtasks
+                .as_ref()
+                .is_some_and(|subtasks| subtasks.workflow.is_some())
+    }
+
+    fn card_group_parent_task_id(&self, card: &DashboardCard) -> Option<Uuid> {
+        let owner_task_id = match card.selection {
+            TaskCardSelection::Recent(task_id) => task_id,
+            TaskCardSelection::Active(key) => self.active_tasks.get(&key)?.task_id?,
+            TaskCardSelection::Session(_) => return None,
+        };
+        let run = self.recent_task(owner_task_id)?;
+        let is_group = run.metadata.plan_group().is_some()
+            || matches!(run.metadata.kind, TaskKind::SubtaskGroup { .. })
+            || run
+                .metadata
+                .subtasks
+                .as_ref()
+                .is_some_and(|subtasks| subtasks.workflow.is_some());
+        let has_children = run
+            .metadata
+            .subtasks
+            .as_ref()
+            .is_some_and(|subtasks| !subtasks.children.is_empty());
+        (is_group && has_children).then_some(owner_task_id)
+    }
+
+    fn dashboard_subtask_indicator(
+        &self,
+        parent_task_id: Uuid,
+        displayed_task_id: Option<Uuid>,
+        target_task_id: Option<Uuid>,
+    ) -> Option<DialogSubtaskIndicator> {
+        let target_task_id = target_task_id?;
+        if displayed_task_id == Some(target_task_id) {
+            return None;
+        }
+        let parent = self.recent_task(parent_task_id)?;
+        let subtasks = parent.metadata.subtasks.as_ref()?;
+        let (index, total) = if let Some(child) = subtasks
+            .children
+            .iter()
+            .find(|child| child.task_id == target_task_id)
+        {
+            (child.index, subtasks.children.len())
+        } else {
+            let target = self.recent_task(target_task_id)?;
+            let parent_subtask = target.metadata.parent_subtask.as_ref()?;
+            if parent_subtask.parent_task_id != parent_task_id {
+                return None;
+            }
+            (parent_subtask.index, parent_subtask.total)
+        };
+        if total == 0 {
+            return None;
+        }
+        Some(DialogSubtaskIndicator {
+            index: index.clamp(1, total),
+            total,
+        })
+    }
+
+    pub(super) fn dashboard_task_card_dialog_resolution(
+        &self,
+        task_id: Uuid,
+        grouped_only: bool,
+    ) -> Option<TaskCardSelection> {
+        if grouped_only && !self.task_belongs_to_subtask_group(task_id) {
+            return None;
+        }
+        let cards = self.task_cards_for_feed(DashboardTaskFeed::Dashboard);
+        let active_selection = self
+            .active_tasks
+            .iter()
+            .find(|(_, active)| active.task_id == Some(task_id))
+            .map(|(key, _)| TaskCardSelection::Active(*key));
+        for selection in active_selection
+            .into_iter()
+            .chain(std::iter::once(TaskCardSelection::Recent(task_id)))
+        {
+            if let Some(card) = cards.iter().find(|card| card.selection == selection) {
+                return Some(card.selection);
+            }
+        }
+        let run = self.recent_task(task_id)?;
+        let parent_id = run.metadata.parent_subtask.as_ref()?.parent_task_id;
+        let parent = self.recent_task(parent_id)?;
+        let subtasks = parent.metadata.subtasks.as_ref()?;
+        if subtasks.children.is_empty() {
+            return None;
+        }
+        let parent_active = self
+            .active_tasks
+            .iter()
+            .find(|(_, active)| active.task_id == Some(parent_id))
+            .map(|(key, _)| TaskCardSelection::Active(*key));
+        let group_card = cards.iter().find(|card| {
+            card.selection == TaskCardSelection::Recent(parent_id)
+                || parent_active == Some(card.selection)
+        })?;
+        Some(group_card.selection)
+    }
+
+    pub(super) fn dialog_subtask_indicator_for_selection(
+        &self,
+        selection: TaskCardSelection,
+        target_task_id: Uuid,
+    ) -> Option<DialogSubtaskIndicator> {
+        let fresh;
+        let cards = match DashboardTaskFeed::Dashboard.cache(&self.dashboard_frame_cache) {
+            Some(cards) => cards,
+            None => {
+                fresh = self.task_cards_for_feed(DashboardTaskFeed::Dashboard);
+                &fresh
+            }
+        };
+        let card = cards.iter().find(|card| card.selection == selection)?;
+        let parent_id = self.card_group_parent_task_id(card)?;
+        self.dashboard_subtask_indicator(parent_id, card.task_id, Some(target_task_id))
+    }
+
+    pub(super) fn task_card_selection_present_in_snapshot(
+        &self,
+        scope: TaskDetailHitScope,
+        selection: TaskCardSelection,
+    ) -> bool {
+        let Some(feed) = DashboardTaskFeed::from_scope(scope) else {
+            return false;
+        };
+        let cards = self.task_cards_for_feed(feed);
+        cards.iter().any(|card| card.selection == selection)
+    }
+
     pub(in crate::tui) fn dashboard_cards(&self) -> Vec<DashboardCard> {
         self.task_cards_for_feed(DashboardTaskFeed::Dashboard)
     }

@@ -600,6 +600,7 @@ fn tests_preview_prefers_visible_content_then_fewer_wraps_and_requires_five_rows
                             task_card: true,
                             connector_style: Default::default(),
                             ownership_arrow: false,
+                            subtask_indicator: None,
                         }),
                     },
                 );

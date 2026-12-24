@@ -707,6 +707,49 @@ fn dialog_button_style(focused: bool, semantic_style: Style, palette: ThemePalet
     }
 }
 
+fn render_dialog_subtask_indicator(
+    frame: &mut Frame<'_>,
+    popup: Rect,
+    anchor: Option<&DialogAnchor>,
+    palette: ThemePalette,
+) {
+    let Some(indicator) = anchor.and_then(|anchor| anchor.subtask_indicator) else {
+        return;
+    };
+    if popup.width < 4 || popup.height < 2 {
+        return;
+    }
+    let inner_x = popup.x.saturating_add(1);
+    let inner_right = popup.x.saturating_add(popup.width).saturating_sub(1);
+    let y = popup.y.saturating_add(popup.height).saturating_sub(1);
+    if inner_right <= inner_x {
+        return;
+    }
+    let labels = [
+        format!(" Subtask {}/{} ", indicator.index, indicator.total),
+        format!(" {}/{} ", indicator.index, indicator.total),
+    ];
+    for label in labels {
+        let Ok(width) = u16::try_from(UnicodeWidthStr::width(label.as_str())) else {
+            continue;
+        };
+        if width == 0 || width > inner_right.saturating_sub(inner_x) {
+            continue;
+        }
+        let x = inner_right.saturating_sub(width);
+        let free = (x..inner_right).all(|column| {
+            let symbol = frame.buffer_mut()[(column, y)].symbol().to_owned();
+            symbol == "─" || symbol == "-"
+        });
+        if free {
+            frame
+                .buffer_mut()
+                .set_string(x, y, &label, palette.muted_style());
+            return;
+        }
+    }
+}
+
 pub(in crate::tui) fn render_confirmation(
     frame: &mut Frame<'_>,
     area: Rect,
@@ -761,6 +804,7 @@ pub(in crate::tui) fn render_confirmation(
         0
     };
     frame.render_widget(block, popup);
+    render_dialog_subtask_indicator(frame, popup, anchor.as_ref(), palette);
     frame.render_widget(
         Paragraph::new(
             lines
@@ -902,6 +946,7 @@ pub(in crate::tui) fn render_step_failure_dialog(
     render_dialog_backdrop(frame, area, popup, palette, icon_mode, anchor.as_ref());
     frame.render_widget(Clear, popup);
     frame.render_widget(panel_block("Step failed", palette), popup);
+    render_dialog_subtask_indicator(frame, popup, anchor.as_ref(), palette);
 
     let inner = inset_rect(inner_panel_rect(popup), 2, 1);
     if inner.width == 0 || inner.height < 3 {
@@ -1207,6 +1252,7 @@ pub(in crate::tui) fn render_completion_result_dialog(
         border.title(title)
     };
     frame.render_widget(border, popup);
+    render_dialog_subtask_indicator(frame, popup, anchor.as_ref(), palette);
     render_selectable_body(
         frame,
         content_area,
@@ -1405,6 +1451,7 @@ pub(in crate::tui) fn render_feature_suggestions_dialog(
             .border_style(palette.border_style()),
         centered_popup,
     );
+    render_dialog_subtask_indicator(frame, centered_popup, anchor, palette);
 
     let mut row_hits = Vec::new();
     let mut add_hits = Vec::new();
@@ -1576,6 +1623,7 @@ pub(in crate::tui) fn render_audit_findings_dialog(
                 .border_style(palette.border_style()),
             popup,
         );
+        render_dialog_subtask_indicator(frame, popup, anchor, palette);
         frame.render_widget(
             Paragraph::new(
                 lines
@@ -1634,6 +1682,7 @@ pub(in crate::tui) fn render_audit_findings_dialog(
             .border_style(palette.border_style()),
         popup,
     );
+    render_dialog_subtask_indicator(frame, popup, anchor, palette);
 
     let mut row_hits = Vec::new();
     let mut action_hits = Vec::new();
@@ -3359,6 +3408,7 @@ mod tests {
             card_area: Rect::new(5, 5, 3, 3),
             connector_style: Style::default(),
             ownership_arrow: true,
+            subtask_indicator: None,
         };
         let rects = dialog_connector_rects(anchor.card_area, popup);
         let mut buffer = Buffer::empty(Rect::new(0, 0, 13, 13));
@@ -3545,6 +3595,7 @@ mod tests {
                     card_area: card,
                     ownership_arrow: true,
                     connector_style: Style::default(),
+                    subtask_indicator: None,
                 }),
                 |width| Reading {
                     // Only the paragraph below the short lines rewraps.
@@ -4711,6 +4762,7 @@ pub(in crate::tui) fn render_user_question_dialog(
         if compact { 0 } else { layout.padding },
     );
     if inner.width == 0 || inner.height == 0 {
+        render_dialog_subtask_indicator(frame, popup, anchor.as_ref(), palette);
         return UserQuestionDialogHits::default();
     }
 
@@ -4830,6 +4882,7 @@ pub(in crate::tui) fn render_user_question_dialog(
         }
         inner.height = inner.height.saturating_sub(height);
         if compact {
+            render_dialog_subtask_indicator(frame, popup, anchor.as_ref(), palette);
             return UserQuestionDialogHits {
                 details_toggle,
                 ..Default::default()
@@ -5068,6 +5121,7 @@ pub(in crate::tui) fn render_user_question_dialog(
             },
         );
     }
+    render_dialog_subtask_indicator(frame, popup, anchor.as_ref(), palette);
     UserQuestionDialogHits {
         approval_buttons: Vec::new(),
         approval_body,
@@ -6656,6 +6710,7 @@ pub(in crate::tui) fn render_approval_dialog(
         border.title(title)
     };
     frame.render_widget(border, popup);
+    render_dialog_subtask_indicator(frame, popup, anchor.as_ref(), palette);
     render_selectable_body(
         frame,
         chunks[0],

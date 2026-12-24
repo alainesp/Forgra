@@ -554,6 +554,125 @@ async fn muse_approval_rechecks_index_after_live_decision() -> Result<()> {
 }
 
 #[tokio::test]
+async fn muse_interrupted_workflow_requires_live_confirmation_for_a_fresh_session() -> Result<()> {
+    use crate::harness_adapters::{ApprovalPolicy, HarnessExecutionControl, HarnessQuestionKind};
+    use crate::muse_trust::{Action, Scope, update};
+    let (_dir, root) = crate::test_support::temp_git_repo();
+    let (_config_dir, config) = crate::test_support::temp_git_repo();
+    crate::artifacts::write_json(
+        crate::harness_config::config_path(&config),
+        &json!({
+            "roles":{"implement_high":"main"},
+            "harness_profiles":{"main":{"harness":"muse","approval_policy":"full_access"}}
+        }),
+    )?;
+    update(&config, Action::Grant, Some(Scope::WorkflowFullAccess))?;
+    let mut req = request(&root, "implement");
+    writable(&mut req, HarnessRole::ImplementHigh);
+    req.execution.workspace.catalog_root = Some(config.clone());
+    req.options.approval_policy = Some(ApprovalPolicy::FullAccess);
+    let path = req
+        .execution
+        .workspace
+        .muse_recovery
+        .as_ref()
+        .unwrap()
+        .path
+        .clone();
+    // A cancelled turn was acknowledged but has no durable result.
+    reply(
+        &root,
+        "turn/start",
+        json!({"commandId":"$command","turnId":"t",
+        "status":"accepted","startedNewTurn":true,"disposition":"started"}),
+        &[
+            json!({"jsonrpc":"2.0","method":"turn/completed","params":{"sessionId":"chat",
+                "turnId":"t","terminal":"cancelled","viewCursor":"stopped"}}),
+        ],
+    );
+    assert!(execute(&req, "original", false, None).await.is_err());
+    let mut legacy: Value = read_json(&path)?;
+    legacy["policy"]
+        .as_object_mut()
+        .unwrap()
+        .remove("unsandboxed");
+    legacy["session"] = json!("interrupted");
+    write_json(&path, &legacy)?;
+    let original = fs::read(&path)?;
+    if cfg!(windows) {
+        update(
+            &config,
+            Action::Grant,
+            Some(Scope::WindowsUnsandboxedWorkflow),
+        )?;
+    }
+    fs::write(root.join("README.md"), "kept")?;
+    turn(&root, "implemented");
+    req.execution.control.attempt += 1;
+    assert!(execute(&req, "retry", false, None).await.is_err());
+    assert_eq!(fs::read(&path)?, original);
+
+    let (events, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    let (answers, incoming) = std::sync::mpsc::channel();
+    req.execution.output.event_sender = Some(events);
+    req.execution.control.live_answer_receiver =
+        Some(HarnessExecutionControl::live_answer_receiver(incoming));
+    req.execution.control.muse_consent = true;
+    for index in [1, 0] {
+        let respond = async {
+            let Some(HarnessStreamEvent::UserQuestion { batch, .. }) =
+                tokio::time::timeout(Duration::from_secs(5), rx.recv())
+                    .await
+                    .unwrap()
+            else {
+                panic!()
+            };
+            let q = batch.first;
+            assert_eq!(q.kind, HarnessQuestionKind::MuseConsent);
+            assert_eq!(q.restored_indices, [1]);
+            assert_eq!(q.options[0].label, "Retry in fresh session");
+            assert_eq!(q.options[1].label, "Cancel");
+            assert_eq!(
+                q.question.contains("without Muse filesystem"),
+                cfg!(windows)
+            );
+            assert_eq!(requests(&root, "session/start").len(), 1);
+            let token = crate::acp::question_request_token(&q.question).unwrap();
+            for id in ["stale", token] {
+                answers.send(HarnessLiveAnswer {
+                    selected_index: index,
+                    selected_indices: vec![],
+                    notes: None,
+                    answer: json!({"acpRequest":id,"index":index+1,"answer":q.options[index].label}),
+                }).unwrap();
+            }
+        };
+        let (result, ()) = tokio::join!(execute(&req, "retry", false, None), respond);
+        if index == 1 {
+            assert!(result.is_err());
+            assert_eq!(fs::read(&path)?, original);
+            assert_eq!(requests(&root, "turn/start").len(), 1);
+        } else {
+            assert_eq!(result?.text, "implemented");
+        }
+    }
+    assert!(requests(&root, "session/read").is_empty());
+    assert!(requests(&root, "session/resume").is_empty());
+    assert_eq!(requests(&root, "session/start").len(), 2);
+    assert_eq!(requests(&root, "turn/start").len(), 2);
+    let state = Recovery::load(&path)?;
+    assert!(state.complete && state.session == "chat");
+    assert_eq!(state.policy.unsandboxed, cfg!(windows));
+    assert_eq!(fs::read_to_string(root.join("README.md"))?, "kept");
+    let history = fs::read_dir(path.parent().unwrap())?
+        .map(|entry| entry.unwrap().path())
+        .find(|p| p.extension().is_some_and(|e| e == "history"))
+        .unwrap();
+    assert_eq!(fs::read(history)?, original);
+    Ok(())
+}
+
+#[tokio::test]
 async fn muse_consent_workflow_waits_before_msp_and_rejects_stale_answers() -> Result<()> {
     use crate::harness_adapters::{ApprovalPolicy, HarnessExecutionControl};
     let (_dir, root) = crate::test_support::temp_git_repo();

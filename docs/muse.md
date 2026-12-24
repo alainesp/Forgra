@@ -32,6 +32,10 @@ Check the saved profile fingerprints with `forgra trust muse inspect --json`. Us
 
 ## Interrupted work
 
+If Muse stops during a writable workflow step without a pending question, inspect the retained worktree before choosing **Resume** in the owning TUI. **Retry in fresh session** sends the step prompt again with the retained edits in place. The previous turn may already have run commands. **Cancel** is selected by default and keeps the interrupted record. This also works for a Plan subtask after enabling or revoking the [Windows sandbox exception](#windows-workflow-shells).
+
+Forgra verifies the workspace, step, model, effort and permissions before retrying. Only the sandbox setting may differ. It archives the interrupted record under the task directory before saving the fresh turn. Unattended runs cannot confirm this retry.
+
 Forgra saves the session, turn and pending request before presenting a workflow or queue wait. For a saved permission, submit JSON such as `{"museRequest":"REQUEST_TOKEN","index":1}` with the displayed request token and the one-based number of the desired choice. Generic queue confirmation cannot grant permission. Saved answers to native Muse requests contain choice positions only. Use a live TUI session for native free-text answers, notes and multi-question interviews.
 
 For a Markdown Plan question, select **Enter answer** or **Other** and put your answer in the notes. For example, submit `{"museRequest":"REQUEST_TOKEN","index":1,"notes":"Use the existing database"}` when **Enter answer** is the first choice. Forgra stores the text in the task recovery file until it starts the next turn. Keep sensitive information out of saved answers.

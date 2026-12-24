@@ -285,8 +285,6 @@ pub(crate) struct Consent {
 }
 
 impl Consent {
-    pub(crate) const ACTIONS: [&'static str; 2] = ["Grant permission", "Cancel"];
-
     fn command(&self) -> &'static str {
         match self.scope {
             Scope::Chat => "chat",
@@ -297,8 +295,6 @@ impl Consent {
     }
 
     pub(crate) fn question(&self) -> crate::harness_adapters::HarnessUserQuestion {
-        use crate::harness_adapters::{HarnessQuestionKind, HarnessUserQuestion};
-        use crate::workflows::types::UserQuestionOption;
         let safe = |s: &str| crate::log_redaction::redact_secrets(s).replace(char::is_control, " ");
         let mut question = format!(
             "Muse repository permission\n{}\n{} ({})\nMuse can write files and run shell commands.",
@@ -334,13 +330,22 @@ impl Consent {
             "\nWorkspace trust stays {workspace} and is independent.\nSaved for this repository. Revoke in Settings or run\nforgra trust muse revoke {}",
             self.command()
         ));
+        Self::confirmation(question, "Grant permission")
+    }
+
+    pub(crate) fn confirmation(
+        mut question: String,
+        action: &str,
+    ) -> crate::harness_adapters::HarnessUserQuestion {
+        use crate::harness_adapters::{HarnessQuestionKind, HarnessUserQuestion};
+        use crate::workflows::types::UserQuestionOption;
         crate::acp::tag_question_request(&mut question);
         HarnessUserQuestion {
             question,
             kind: HarnessQuestionKind::MuseConsent,
             explain: None,
             restored_indices: vec![1],
-            options: Self::ACTIONS
+            options: [action, "Cancel"]
                 .into_iter()
                 .map(|label| UserQuestionOption {
                     label: label.into(),

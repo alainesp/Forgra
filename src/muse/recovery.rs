@@ -87,6 +87,25 @@ impl State {
         }
         Ok(())
     }
+
+    // Keep the original in place until the fresh turn's atomic save succeeds.
+    pub fn archive_for_retry(self) -> Result<()> {
+        let history = self
+            .owner
+            .with_extension(format!("{}.history", Uuid::now_v7()));
+        let original = std::fs::read_to_string(&self.owner)?;
+        let current: Self = serde_json::from_str(&original)?;
+        ensure!(
+            serde_json::to_value(current)? == serde_json::to_value(self)?,
+            "Muse recovery record changed. Review the current turn before retrying."
+        );
+        ensure!(
+            crate::artifacts::write_atomic_text_noclobber(&history, &original)?,
+            "Muse retry history already exists at {history}"
+        );
+        Ok(())
+    }
+
     fn git_state(&self) -> Result<(String, String, Option<String>)> {
         use crate::git::{GitRepo, run_git_bytes_at};
         let head = GitRepo::head_sha_at(&self.workspace)?;

@@ -8,7 +8,7 @@ use crate::log_redaction::redact_secrets;
 use crate::{
     artifacts::{HarnessInvocationActual, StepUsageMetrics},
     harness_adapters::{HarnessLiveAnswer, HarnessRequest, HarnessUserQuestion},
-    muse_trust::{Policy, resolve},
+    muse_trust::{Consent, Policy, resolve},
 };
 use anyhow::bail;
 use camino::Utf8Path;
@@ -64,10 +64,11 @@ fn validate_workspace(req: &HarnessRequest) -> Result<()> {
     Ok(())
 }
 
-fn consent_approved(response: HarnessLiveAnswer, token: &str) -> Result<bool> {
+fn consent_approved(response: HarnessLiveAnswer, token: &str, action: &str) -> Result<bool> {
     let index = response.selected_index;
-    let label = crate::muse_trust::Consent::ACTIONS
+    let label = [action, "Cancel"]
         .get(index)
+        .copied()
         .context("Invalid Muse permission choice")?;
     let answer = response.answer;
     ensure!(
@@ -75,7 +76,7 @@ fn consent_approved(response: HarnessLiveAnswer, token: &str) -> Result<bool> {
             && response.notes.is_none()
             && answer["index"] == index + 1
             && answer["acpRequest"] == token
-            && answer.get("answer").is_none_or(|a| a == *label)
+            && answer.get("answer").is_none_or(|a| a == label)
             && answer.get("description").is_none_or(|d| d == "")
             && answer
                 .as_object()
@@ -94,7 +95,24 @@ pub(crate) async fn consent(req: &HarnessRequest, host: Option<&mut dyn Chat>) -
     let Some(request) = crate::muse_trust::missing(req, chat)? else {
         return Ok(true);
     };
-    let question = request.question();
+    if !confirm(req, host, request.question()).await? {
+        return Ok(false);
+    }
+    request.grant(req)?;
+    Ok(true)
+}
+
+async fn confirm(
+    req: &HarnessRequest,
+    host: Option<&mut dyn Chat>,
+    question: HarnessUserQuestion,
+) -> Result<bool> {
+    let action = question
+        .options
+        .first()
+        .context("Missing Muse action")?
+        .label
+        .clone();
     let token = crate::acp::question_request_token(&question.question)
         .context("Missing Muse token")?
         .to_owned();
@@ -110,12 +128,43 @@ pub(crate) async fn consent(req: &HarnessRequest, host: Option<&mut dyn Chat>) -
         _ = cancel.cancelled() => return Ok(false),
         answer = ask => answer?,
     };
-    if !consent_approved(answer, &token)? || cancel.is_cancelled() {
+    if !consent_approved(answer, &token, &action)? || cancel.is_cancelled() {
         return Ok(false);
     }
     validate_workspace(req)?;
-    request.grant(req)?;
     Ok(true)
+}
+
+async fn confirm_retry(req: &HarnessRequest, saved: &State, policy: &Policy) -> Result<()> {
+    // A new sandbox grant can only apply to a fresh session with the same profile.
+    let previous = Policy {
+        unsandboxed: policy.unsandboxed,
+        ..saved.policy.clone()
+    };
+    ensure!(
+        previous == *policy
+            && saved.model == req.options.model
+            && saved.effort == req.options.effort,
+        "Muse permissions or selection changed. Restore the original settings or retry the step explicitly."
+    );
+    let sandbox = if policy.unsandboxed {
+        "Shell commands will run as your Windows account without Muse filesystem or network isolation."
+    } else {
+        "The Muse shell sandbox will be enabled."
+    };
+    let question = Consent::confirmation(
+        format!(
+            "Retry interrupted Muse step {}?\nThe previous turn may have made changes. Inspect the retained worktree before retrying.\nA fresh session will receive the step prompt again and keep existing edits. {sandbox}",
+            redact_secrets(&req.step_id)
+        ),
+        "Retry in fresh session",
+    );
+    ensure!(confirm(req, None, question).await?, "Muse retry cancelled");
+    ensure!(
+        resolve(req, false)? == *policy,
+        "Muse authorization changed"
+    );
+    Ok(())
 }
 
 pub(crate) async fn execute(
@@ -366,6 +415,7 @@ async fn run(
     let recovery = ws.muse_recovery.as_ref();
     let prompt_sha256 = crate::trust_store::sha256_hex(prompt.as_bytes());
     let mut old = None;
+    let mut retry = None;
     if let Some(r) = recovery
         && r.path.try_exists()?
     {
@@ -380,11 +430,23 @@ async fn run(
                 saved.workspace == root
                     && saved.cwd == req.cwd
                     && saved.target == ws.catalog_root
-                    && saved.invocation == req.step_id
-                    && saved.policy == policy,
-                "Muse workspace, invocation or restrictions changed. Retry explicitly or use /fresh."
+                    && saved.invocation == req.step_id,
+                "Muse workspace or invocation changed. Retry explicitly or use /fresh."
             );
-            if saved.complete && chat.is_none() {
+            // An interrupted turn without a pending question cannot be resumed safely.
+            // Only the owning TUI can authorize a new submission here.
+            if !saved.complete
+                && saved.pending.is_none()
+                && chat.is_none()
+                && policy.write
+                && req.execution.control.muse_consent
+                && req.execution.live_question_channels().is_some()
+            {
+                confirm_retry(req, &saved, &policy).await?;
+                retry = Some(saved);
+            } else if saved.policy != policy {
+                bail!("Muse restrictions changed. Retry explicitly or use /fresh.");
+            } else if saved.complete && chat.is_none() {
                 ensure!(
                     saved.model == req.options.model && saved.effort == req.options.effort,
                     "Muse selection changed. Retry explicitly."
@@ -470,6 +532,7 @@ async fn run(
     let id = string(session, "sessionId")?;
     ensure!(
         session["workspaceRoot"].as_str().map(Utf8Path::new) == Some(root)
+            && retry.as_ref().is_none_or(|s| id != s.session)
             && old.as_ref().map_or_else(
                 || session["forkedFrom"].is_null(),
                 |s| s.owns_session(session)
@@ -594,6 +657,9 @@ async fn run(
             state.attempt = req.execution.control.attempt;
             state.turn_cursor = Some(state.cursor.clone());
             state.turn = None;
+            if let Some(previous) = retry.take() {
+                previous.archive_for_retry()?;
+            }
             state.save()?;
             let params = json!({
             "sessionId":id,"commandId":command,
@@ -1062,6 +1128,8 @@ pub(crate) async fn fork(
 
 #[test]
 fn muse_consent_requires_one_matching_live_choice() {
+    let consent_approved =
+        |answer, token: &str| consent_approved(answer, token, "Grant permission");
     let grant = || HarnessLiveAnswer {
         selected_index: 0,
         selected_indices: vec![],

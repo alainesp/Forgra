@@ -4265,6 +4265,121 @@ fn workflow_agent_progress_dialog_opens_from_mouse_and_palette_and_scrolls() {
 }
 
 #[test]
+fn workflow_agent_progress_dialog_sizes_to_longest_line() {
+    use crate::agent_progress::{Context, Entry, Status, Update};
+    use crate::harness_adapters::HarnessStreamEvent;
+    use crate::tui::shared::{override_tui_running_status_frame, tui_running_status_icon};
+
+    let (_temp, root) = temp_root();
+    let (mut app, tx, _log) = test_app_with_channels(root.clone());
+    let (key, id) = seed_detached_active_task(&mut app, &root, "implement");
+    send_step_started(&mut app, key, id);
+    let report = |app: &mut TuiApp, update| {
+        app.handle_task_event(
+            key,
+            TaskEvent::Harness(HarnessStreamEvent::Progress {
+                step_id: "step".into(),
+                update,
+            }),
+        );
+    };
+    report(
+        &mut app,
+        Update::Context(Some(Context {
+            used: 42000,
+            capacity: Some(200000),
+        })),
+    );
+    report(
+        &mut app,
+        Update::Checklist(vec![
+            Entry {
+                text: "done item".into(),
+                status: Status::Completed,
+            },
+            Entry {
+                text: "active item".into(),
+                status: Status::Active,
+            },
+        ]),
+    );
+    let tab_id = app.push_tab(MainTabKind::ActiveTask(
+        super::super::tasks::active_task_tab(Some(key), "implement".into(), Some(id)),
+    ));
+    app.active_tasks.get_mut(&key).unwrap().tab_id = Some(tab_id);
+    let entry = app
+        .palette_entries("progress")
+        .into_iter()
+        .find(|entry| entry.label == "Agent Progress")
+        .expect("workflow Agent Progress palette entry");
+    app.execute_palette_entry(entry, &tx);
+    assert!(app.progress_dialog.is_some());
+
+    let popup_width = |buffer: &Buffer| {
+        let (title_x, y) = text_position(buffer, "Agent Progress").unwrap();
+        let left = (0..title_x)
+            .rev()
+            .find(|x| buffer[(*x, y)].symbol() == "┌")
+            .expect("popup left border");
+        let right = (title_x..buffer.area.width)
+            .find(|x| buffer[(*x, y)].symbol() == "┐")
+            .expect("popup right border");
+        right - left + 1
+    };
+
+    // Short content keeps the baseline width.
+    let frame_guard = override_tui_running_status_frame(2);
+    let buffer = render_to_buffer(&mut app, 200, 40);
+    assert_eq!(popup_width(&buffer), 76);
+    // The active marker is the shared animated running icon for this frame.
+    let icon = tui_running_status_icon(app.icon_mode, 2);
+    let text = buffer_to_text(&buffer);
+    assert!(text.contains(&format!("{icon} active item")), "{text}");
+    assert!(text.contains("✓ done item"), "{text}");
+
+    // A 104-cell line grows the dialog to fit it exactly (plus borders).
+    report(
+        &mut app,
+        Update::Checklist(vec![Entry {
+            text: "x".repeat(100),
+            status: Status::Pending,
+        }]),
+    );
+    let buffer = render_to_buffer(&mut app, 200, 40);
+    assert_eq!(popup_width(&buffer), 106);
+    assert!(buffer_to_text(&buffer).contains(&"x".repeat(100)));
+
+    // Unicode display widths count by cells, not characters.
+    report(
+        &mut app,
+        Update::Checklist(vec![Entry {
+            text: "界".repeat(40),
+            status: Status::Completed,
+        }]),
+    );
+    let buffer = render_to_buffer(&mut app, 200, 40);
+    assert_eq!(popup_width(&buffer), 86);
+    assert!(buffer_to_text(&buffer).contains("界"));
+
+    // Growth stops at 90% of the terminal width; longer lines wrap.
+    report(
+        &mut app,
+        Update::Checklist(vec![Entry {
+            text: "y".repeat(300),
+            status: Status::Pending,
+        }]),
+    );
+    let buffer = render_to_buffer(&mut app, 200, 40);
+    assert_eq!(popup_width(&buffer), 180);
+    assert!(buffer_to_text(&buffer).contains(&"y".repeat(100)));
+    drop(frame_guard);
+
+    // On a small terminal the baseline width is preserved (full width).
+    let buffer = render_to_buffer(&mut app, 60, 30);
+    assert_eq!(popup_width(&buffer), 60);
+}
+
+#[test]
 fn markdown_result_fragment_scrolls_inside_dialog() {
     let (_temp, root) = temp_root();
     let answer = format!(

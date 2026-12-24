@@ -287,7 +287,7 @@ fn dashboard_progress_follows_displayed_child_without_countdown() {
         text: "Checking".into(),
         status: crate::agent_progress::Status::Active,
     });
-    assert!(render_to_text(&mut app, 180, 40).contains("List 0/1"));
+    assert!(render_to_text(&mut app, 180, 40).contains("└ 0/1"));
     app.active_tasks
         .get_mut(&second_key)
         .unwrap()
@@ -304,7 +304,7 @@ fn dashboard_progress_follows_displayed_child_without_countdown() {
         let _guard = super::super::guarded_fs::forbid_io();
         let text = render_to_text(&mut app, 180, 40);
         assert!(text.contains(" ctx 63% ┘"), "{text}");
-        assert!(!text.contains("List 0/1"), "{text}");
+        assert!(!text.contains("└ 0/1"), "{text}");
     }
     app.active_tasks
         .get_mut(&second_key)
@@ -316,7 +316,7 @@ fn dashboard_progress_follows_displayed_child_without_countdown() {
         let _guard = super::super::guarded_fs::forbid_io();
         let text = render_to_text(&mut app, 180, 40);
         assert!(text.contains(" ctx 63% ┘"), "{text}");
-        assert!(!text.contains("List 0/1"), "{text}");
+        assert!(!text.contains("└ 0/1"), "{text}");
         assert_eq!(text.matches("ctx ").count(), 1, "{text}");
     }
     app.abort_all_active_tasks();
@@ -406,10 +406,11 @@ fn dashboard_running_chat_progress_stays_on_border_and_out_of_copied_text() {
     assert_eq!(card, before);
     let border = buffer_row_text(&buffer, card.bottom() - 1, card.x, card.width);
     assert!(border.starts_with('└'), "{border}");
-    assert!(border.ends_with(" List 1/1 · ctx 42k ┘"), "{border}");
+    assert!(border.starts_with("└ 1/1"), "{border}");
+    assert!(border.ends_with(" ctx 42k ┘"), "{border}");
     let text = buffer_to_text(&buffer);
     assert_eq!(text.matches("ctx ").count(), 1);
-    assert_eq!(text.matches("List ").count(), 1);
+    assert_eq!(text.matches("└ 1/1").count(), 1);
 
     take_test_clipboard_text();
     app.select_all_dashboard_card_text_for_scope(scope);
@@ -540,7 +541,8 @@ fn dashboard_checklist_hit_tracks_active_workflow_progress() {
     // on its bottom border row.
     assert!(card_hit.area.x < hit.area.x && hit.area.right() < card_hit.area.right());
     assert_eq!(hit.area.y, card_hit.area.bottom() - 1);
-    assert_checklist_hit_cells(&app, &buffer, &hit, "List 2/4");
+    assert_eq!(hit.card_area, card_hit.area);
+    assert_checklist_hit_cells(&app, &buffer, &hit, "2/4");
     let progress = app
         .dashboard_checklist_progress_for_hit(&hit)
         .expect("active checklist resolves");
@@ -548,7 +550,9 @@ fn dashboard_checklist_hit_tracks_active_workflow_progress() {
     assert_eq!(progress.entries.len(), 4);
     assert_eq!(progress.agents.len(), 1);
     let text = buffer_to_text(&buffer);
-    assert!(text.contains("Agents 1 · List 2/4 · ctx 42%"), "{text}");
+    assert!(text.contains("└ 2/4"), "{text}");
+    assert!(text.contains("Agents 1 · ctx 42%"), "{text}");
+    assert!(!text.contains("List "), "{text}");
     // Warm rendering under the no-I/O guard rebuilds the identical target.
     let warm = render_to_buffer(&mut app, 168, 40);
     assert_eq!(warm, buffer);
@@ -570,7 +574,7 @@ fn dashboard_checklist_hit_tracks_active_workflow_progress() {
         });
     let buffer = render_to_buffer(&mut app, 168, 40);
     assert!(app.layout.dashboard_checklist_hits.is_empty());
-    assert!(!buffer_to_text(&buffer).contains("List 2/4"));
+    assert!(!buffer_to_text(&buffer).contains("└ 2/4"));
     app.active_tasks
         .get_mut(&key)
         .unwrap()
@@ -663,12 +667,12 @@ fn dashboard_checklist_hit_follows_displayed_grouped_child() {
     assert_eq!(hit.selection, TaskCardSelection::Recent(parent_id));
     assert_eq!(hit.task_id, Some(second_id));
     assert_eq!(hit.source, DashboardProgressSource::ActiveTask(key));
-    assert_checklist_hit_cells(&app, &buffer, &hit, "List 1/2");
+    assert_checklist_hit_cells(&app, &buffer, &hit, "1/2");
     let progress = app
         .dashboard_checklist_progress_for_hit(&hit)
         .expect("displayed child resolves");
     assert_eq!(progress.entries[0].text, "second-child-done");
-    assert_eq!(buffer_to_text(&buffer).matches("List ").count(), 1);
+    assert_eq!(buffer_to_text(&buffer).matches("└ 1/2").count(), 1);
 }
 
 #[test]
@@ -715,9 +719,10 @@ fn dashboard_checklist_hit_tracks_standalone_chat() {
     assert_eq!(hit.selection, TaskCardSelection::Session(record_id));
     assert_eq!(hit.task_id, Some(record_id));
     assert_eq!(hit.source, DashboardProgressSource::ChatSession(record_id));
-    assert_checklist_hit_cells(&app, &buffer, &hit, "List 1/2");
-    let border = buffer_row_text(&buffer, hit.area.y, hit.area.x - 9, 18);
-    assert!(border.contains("List 1/2"), "{border}");
+    assert_checklist_hit_cells(&app, &buffer, &hit, "1/2");
+    assert_eq!(hit.area.x, hit.card_area.x + 2);
+    let border = buffer_row_text(&buffer, hit.area.y, hit.card_area.x, hit.card_area.width);
+    assert!(border.starts_with("└ 1/2"), "{border}");
     let progress = app
         .dashboard_checklist_progress_for_hit(&hit)
         .expect("chat checklist resolves");
@@ -839,7 +844,7 @@ fn dashboard_checklist_hit_tracks_ask_continuation() {
     assert_eq!(hit.selection, TaskCardSelection::Recent(run_id));
     assert_eq!(hit.task_id, Some(run_id));
     assert_eq!(hit.source, DashboardProgressSource::ChatSession(chat_id));
-    assert_checklist_hit_cells(&app, &buffer, &hit, "List 1/2");
+    assert_checklist_hit_cells(&app, &buffer, &hit, "1/2");
     let progress = app
         .dashboard_checklist_progress_for_hit(&hit)
         .expect("ask checklist resolves");
@@ -915,7 +920,7 @@ fn dashboard_checklist_hit_rebuilds_at_every_width() {
         hit_cells.sort_unstable();
         assert_eq!(underlined, hit_cells, "width {width}");
         if let Some(hit) = hits.first() {
-            assert_checklist_hit_cells(&app, &buffer, hit, "List 5/12");
+            assert_checklist_hit_cells(&app, &buffer, hit, "5/12");
             if width == 200 {
                 widest_area = Some(hit.area);
             }
@@ -1218,6 +1223,98 @@ fn dashboard_checklist_dialog_opens_for_workflow_card_and_scrolls() {
     assert!(app.confirmation.is_none());
     assert!(app.dashboard_checklist_dialog.is_none());
     drop(guard);
+}
+
+#[test]
+fn dashboard_checklist_dialog_anchors_to_card_with_connector_and_fallback() {
+    use crate::agent_progress::{Context, Entry, Status};
+
+    let (_temp, root) = temp_root();
+    let entries = vec![
+        Entry {
+            text: "first done".into(),
+            status: Status::Completed,
+        },
+        Entry {
+            text: "second active".into(),
+            status: Status::Active,
+        },
+        Entry {
+            text: "third pending".into(),
+            status: Status::Pending,
+        },
+    ];
+    let (mut app, _key, _run_id) = dashboard_checklist_workflow_app(
+        &root,
+        entries,
+        Some(Context {
+            used: 42,
+            capacity: Some(100),
+        }),
+    );
+    let _guard = super::super::guarded_fs::forbid_io();
+    let _ = render_to_buffer(&mut app, 168, 40);
+    let hit = app.layout.dashboard_checklist_hits[0].clone();
+    click_dashboard_checklist(&mut app, hit);
+    let buffer = render_to_buffer(&mut app, 168, 40);
+    let dialog = app.dashboard_checklist_dialog.as_ref().unwrap();
+    let rendered = dialog.rendered.expect("anchored popup");
+    let card = dialog.target.card_area;
+    assert_eq!(card, hit.card_area);
+    assert!(!buffer_to_text(&buffer).contains("List "), "no List prefix");
+
+    // Stacked placement wins: exactly a two-cell gap above or below.
+    let below = rendered.y == card.bottom() + 2;
+    let above = card.y == rendered.bottom() + 2;
+    assert!(below ^ above, "rendered {rendered:?} card {card:?}");
+    let (arrow_y, line_y, arrow, line) = if below {
+        (card.bottom(), card.bottom() + 1, "↑", "│")
+    } else {
+        (rendered.bottom() + 1, rendered.bottom(), "↓", "│")
+    };
+    let arrow_x = (rendered.x..rendered.right())
+        .find(|x| buffer[(*x, arrow_y)].symbol() == arrow)
+        .expect("ownership arrow in the gap");
+    assert_eq!(buffer[(arrow_x, line_y)].symbol(), line);
+    assert_eq!(buffer[(arrow_x, arrow_y)].fg, buffer[(card.x, card.y)].fg);
+    assert!(buffer[(arrow_x, arrow_y)].modifier.contains(Modifier::BOLD));
+
+    // ASCII mode uses the same connector with ASCII glyphs.
+    app.icon_mode = IconMode::Ascii;
+    let buffer = render_to_buffer(&mut app, 168, 40);
+    let dialog = app.dashboard_checklist_dialog.as_ref().unwrap();
+    let rendered = dialog.rendered.unwrap();
+    let card = dialog.target.card_area;
+    let below = rendered.y == card.bottom() + 2;
+    let (arrow_y, line_y, arrow) = if below {
+        (card.bottom(), card.bottom() + 1, "^")
+    } else {
+        (rendered.bottom() + 1, rendered.bottom(), "v")
+    };
+    let arrow_x = (rendered.x..rendered.right())
+        .find(|x| buffer[(*x, arrow_y)].symbol() == arrow)
+        .expect("ascii ownership arrow in the gap");
+    assert_eq!(buffer[(arrow_x, line_y)].symbol(), "|");
+    app.icon_mode = IconMode::Unicode;
+
+    // Shrinking the terminal keeps the dialog inside it, either still
+    // adjacent to the card or centered without an arrow.
+    let buffer = render_to_buffer(&mut app, 60, 20);
+    let text = buffer_to_text(&buffer);
+    assert!(text.contains("Agent Progress"), "{text}");
+    let dialog = app.dashboard_checklist_dialog.as_ref().unwrap();
+    let rendered = dialog.rendered.unwrap();
+    let card = dialog.target.card_area;
+    assert!(rendered.right() <= 60 && rendered.bottom() <= 20);
+    let adjacent = rendered.y == card.bottom() + 2
+        || card.y == rendered.bottom() + 2
+        || rendered.x == card.right() + 2
+        || card.x == rendered.right() + 2;
+    if !adjacent {
+        for glyph in ["↑", "↓", "←", "→"] {
+            assert!(!text.contains(glyph), "fallback arrow {glyph} in {text}");
+        }
+    }
 }
 
 #[test]
@@ -2242,7 +2339,8 @@ fn dashboard_checklist_adjacent_readings_keep_card_click_behavior() {
     let _guard = super::super::guarded_fs::forbid_io();
     let buffer = render_to_buffer(&mut app, 168, 40);
     let hit = app.layout.dashboard_checklist_hits[0];
-    assert!(buffer_to_text(&buffer).contains("Agents 1 · List 1/2 · ctx 42%"));
+    assert!(buffer_to_text(&buffer).contains("Agents 1 · ctx 42%"));
+    assert!(buffer_to_text(&buffer).contains("└ 1/2"));
     let cell_starting = |text: &str| {
         let width = usize::from(buffer.area.width);
         let y = hit.area.y;
@@ -4758,7 +4856,7 @@ fn dashboard_context_survives_live_questions() {
             let text = render_to_text(app, 160, 40);
             assert!(text.contains(reading), "{text}");
             if app.active_tasks[&key].pending_live_question.is_some() {
-                assert!(!text.contains("List 0/1"), "{text}");
+                assert!(!text.contains("└ 0/1"), "{text}");
             }
         }
     };
@@ -4791,7 +4889,7 @@ fn dashboard_context_survives_live_questions() {
                 status: Status::Active,
             }]),
         );
-        check(&mut app, "List 0/1");
+        check(&mut app, "└ 0/1");
         app.handle_task_event(
             key,
             TaskEvent::Harness(HarnessStreamEvent::UserQuestion {

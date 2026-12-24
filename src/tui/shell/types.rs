@@ -305,6 +305,7 @@ pub(in crate::tui) struct DashboardChecklistHit {
     pub(in crate::tui) task_id: Option<Uuid>,
     pub(in crate::tui) source: crate::tui::dashboard::DashboardProgressSource,
     pub(in crate::tui) area: Rect,
+    pub(in crate::tui) card_area: Rect,
 }
 
 // Caller-owned scroll state for an anchored Agent Progress dialog.

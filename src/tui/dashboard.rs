@@ -1092,23 +1092,18 @@ impl TuiApp {
                 };
                 Some((area, label, run.metadata.id))
             });
-            // The progress helper reserves six cells for corners, gaps and padding.
-            let progress_width = badge.as_ref().map_or(card_area.width, |(area, _, _)| {
-                card_area
-                    .right()
-                    .saturating_sub(area.right())
-                    .saturating_add(2)
-            });
-            if let Some((label, checklist_span)) = dashboard_progress_label(
+            let progress = dashboard_progress_label(
                 card,
-                progress_width,
+                card_area,
+                badge.as_ref().map(|(area, _, _)| *area),
                 self.palette,
                 scope == TaskDetailHitScope::Dashboard,
-            ) {
+            );
+            if let Some(left) = &progress.left {
                 if scope == TaskDetailHitScope::Dashboard
-                    && let Some(span) = checklist_span
+                    && let Some(span) = progress.checklist_span
                     && let Some(source) = card.aggregate_metadata.progress_source
-                    && let Some(area) = dashboard_checklist_rect(card_area, label.width(), span)
+                    && let Some(area) = dashboard_checklist_rect(card_area, left.width(), span)
                 {
                     self.layout
                         .dashboard_checklist_hits
@@ -1119,9 +1114,13 @@ impl TuiApp {
                             task_id: card.task_id,
                             source,
                             area,
+                            card_area,
                         });
                 }
-                border = border.title_bottom(label);
+                border = border.title_bottom(left.clone());
+            }
+            if let Some(right) = progress.right {
+                border = border.title_bottom(right);
             }
             frame.render_widget(border, card_area);
             if let Some((area, label, id)) = badge {
@@ -5127,90 +5126,169 @@ fn difficulty_badge(
     Some((area, label))
 }
 
-/// Returns the right-aligned bottom-border line plus, when the checklist
-/// reading survived fitting, its `(offset, width)` in display cells from the
-/// start of the line (leading padding included). The checklist reading is
-/// underlined only when `underline_checklist` is set (Dashboard cards, whose
-/// labels are clickable); other scopes keep the plain muted reading.
-fn dashboard_progress_label(
-    card: &DashboardCard,
-    width: u16,
-    palette: ThemePalette,
-    underline_checklist: bool,
-) -> Option<(Line<'static>, Option<(usize, usize)>)> {
-    if !card.running && !card.waiting_for_user {
+/// Bottom-border progress readings split around the centered difficulty
+/// badge: the checklist count alone sits at the bottom-left, while the
+/// agent count and context reading stay right-aligned. `checklist_span` is
+/// the count's `(offset, width)` in display cells from the start of the
+/// left line (leading padding included). The count is underlined only when
+/// `underline_checklist` is set (Dashboard cards, whose labels are
+/// clickable); other scopes keep the plain muted reading.
+#[derive(Debug, Clone, Default)]
+struct DashboardProgressLines {
+    left: Option<Line<'static>>,
+    right: Option<Line<'static>>,
+    checklist_span: Option<(usize, usize)>,
+}
+
+fn dashboard_progress_right_line(
+    agents: Option<Span<'static>>,
+    context: Option<Span<'static>>,
+    muted: Style,
+) -> Option<Line<'static>> {
+    if agents.is_none() && context.is_none() {
         return None;
     }
+    let mut spans = vec![Span::styled(" ", muted)];
+    if let Some(agents) = agents {
+        spans.push(agents);
+        if context.is_some() {
+            spans.push(Span::styled(" · ", muted));
+        }
+    }
+    if let Some(context) = context {
+        spans.push(context);
+    }
+    spans.push(Span::styled(" ", muted));
+    Some(Line::from(spans).right_aligned())
+}
+
+fn dashboard_progress_label(
+    card: &DashboardCard,
+    card_area: Rect,
+    badge_area: Option<Rect>,
+    palette: ThemePalette,
+    underline_checklist: bool,
+) -> DashboardProgressLines {
+    let mut lines = DashboardProgressLines::default();
+    if !card.running && !card.waiting_for_user {
+        return lines;
+    }
+    let titles_width = usize::from(card_area.width.saturating_sub(2));
+    if titles_width == 0 {
+        return lines;
+    }
+    // Each side of the badge gets its own budget, keeping one blank cell
+    // between a reading and the badge. Without a badge both sides share
+    // the titles area and are trimmed below so they cannot overlap.
+    let (left_avail, right_avail, shared) = match badge_area {
+        Some(badge) => {
+            let left = usize::from(badge.x.saturating_sub(card_area.x.saturating_add(1)))
+                .saturating_sub(1);
+            let right = usize::from(
+                card_area
+                    .right()
+                    .saturating_sub(1)
+                    .saturating_sub(badge.right()),
+            )
+            .saturating_sub(1);
+            (left, right, false)
+        }
+        None => (titles_width, titles_width, true),
+    };
 
     let muted = palette.muted_style();
     let metadata = &card.aggregate_metadata;
-    // Reserve the corners, two border cells and the spaces around the label.
-    let mut remaining = usize::from(width).checked_sub(6)?;
-    let separator = " · ";
-    let mut gap = 0;
-    let mut fit = |span: Span<'static>| {
-        remaining = remaining.checked_sub(gap + span.width())?;
-        gap = display_width(separator);
-        Some(span)
-    };
-
-    // Allocate space in priority order, then render in reading order.
-    let context = metadata.context.and_then(|ctx| {
-        let mut label = ctx.label();
-        label.make_ascii_lowercase();
-        fit(Span::styled(label, ctx.style(muted, palette)))
-    });
     let show_counts = card.running && !card.waiting_for_user;
-    let list = metadata
-        .checklist
-        .as_ref()
-        .filter(|_| show_counts)
-        .and_then(|count| {
+    let separator_width = display_width(" · ");
+
+    // Left: the checklist count on its own.
+    if show_counts
+        && let Some(count) = metadata
+            .checklist
+            .as_ref()
+            .filter(|count| !count.is_empty())
+    {
+        let count_width = display_width(count);
+        if count_width < left_avail {
             let style = if underline_checklist {
                 muted.add_modifier(Modifier::UNDERLINED)
             } else {
                 muted
             };
-            fit(Span::styled(format!("List {count}"), style))
-        });
-    let agents = if show_counts && metadata.agents > 0 {
-        fit(Span::styled(format!("Agents {}", metadata.agents), muted))
-    } else {
-        None
-    };
+            lines.left = Some(
+                Line::from(vec![
+                    Span::styled(" ", muted),
+                    Span::styled(count.clone(), style),
+                ])
+                .alignment(Alignment::Left),
+            );
+            lines.checklist_span = Some((1, count_width));
+        }
+    }
 
-    let readings: Vec<(bool, Span<'static>)> = [(false, agents), (true, list), (false, context)]
-        .into_iter()
-        .filter_map(|(is_checklist, span)| span.map(|span| (is_checklist, span)))
-        .collect();
-    if readings.is_empty() {
-        return None;
-    }
-    let mut spans = vec![Span::styled(" ", muted)];
-    let mut offset = spans[0].width();
-    let mut checklist_span = None;
-    for (index, (is_checklist, reading)) in readings.into_iter().enumerate() {
-        if index > 0 {
-            let separator_span = Span::styled(separator, muted);
-            offset += separator_span.width();
-            spans.push(separator_span);
+    // Right: context has priority, then the agent count.
+    let context_span = metadata.context.map(|ctx| {
+        let mut label = ctx.label();
+        label.make_ascii_lowercase();
+        Span::styled(label, ctx.style(muted, palette))
+    });
+    let include_context = context_span
+        .as_ref()
+        .is_some_and(|span| span.width() + 2 <= right_avail);
+    let agents_span = (show_counts && metadata.agents > 0)
+        .then(|| Span::styled(format!("Agents {}", metadata.agents), muted));
+    let include_agents = agents_span.as_ref().is_some_and(|span| {
+        let width = span.width()
+            + 2
+            + if include_context {
+                separator_width + context_span.as_ref().map_or(0, Span::width)
+            } else {
+                0
+            };
+        width <= right_avail
+    });
+    lines.right = dashboard_progress_right_line(
+        if include_agents {
+            agents_span.clone()
+        } else {
+            None
+        },
+        if include_context {
+            context_span.clone()
+        } else {
+            None
+        },
+        muted,
+    );
+
+    if shared {
+        let total = lines.left.as_ref().map_or(0, Line::width)
+            + lines.right.as_ref().map_or(0, Line::width);
+        if total > titles_width {
+            // Drop the agent count first, then the checklist count; the
+            // context reading keeps its priority throughout.
+            lines.right = dashboard_progress_right_line(
+                None,
+                if include_context { context_span } else { None },
+                muted,
+            );
+            let total = lines.left.as_ref().map_or(0, Line::width)
+                + lines.right.as_ref().map_or(0, Line::width);
+            if total > titles_width {
+                lines.left = None;
+                lines.checklist_span = None;
+            }
         }
-        let reading_width = reading.width();
-        if is_checklist {
-            checklist_span = Some((offset, reading_width));
-        }
-        offset += reading_width;
-        spans.push(reading);
     }
-    spans.push(Span::styled(" ", muted));
-    Some((Line::from(spans).right_aligned(), checklist_span))
+    lines
 }
 
-/// Maps a checklist span inside the right-aligned bottom-border line to screen
-/// cells. The line is rendered by `Block` into the titles area between the
-/// border cells on the card's bottom row, right-aligned; the caller has
-/// already limited fitting to the space beside any difficulty badge, so a
-/// line wider than the titles area cannot be placed exactly and is omitted.
+/// Maps a checklist span inside the left-aligned bottom-border line to
+/// screen cells. The line is rendered by `Block` into the titles area
+/// between the border cells on the card's bottom row, left-aligned; the
+/// caller has already limited fitting to the space beside any difficulty
+/// badge, so a line wider than the titles area cannot be placed exactly
+/// and is omitted.
 fn dashboard_checklist_rect(
     card_area: Rect,
     line_width: usize,
@@ -5233,7 +5311,6 @@ fn dashboard_checklist_rect(
     let x = card_area
         .x
         .checked_add(1)?
-        .checked_add(u16::try_from(titles_width - line_width).ok()?)?
         .checked_add(u16::try_from(offset).ok()?)?;
     let width = width as u16;
     if x.checked_add(width)? > card_area.right().saturating_sub(1) {
@@ -7525,10 +7602,13 @@ mod tests {
                     let w = expected.width() as u16;
                     assert_eq!(badge, Rect::new(area.x + (width - w) / 2, 9, w, 1));
                     let space = area.right() - badge.right();
-                    if let Some((progress, _)) =
-                        dashboard_progress_label(&card, space + 2, palette, true)
-                    {
-                        assert!(progress.width() < usize::from(space));
+                    let lines = dashboard_progress_label(&card, area, Some(badge), palette, true);
+                    if let Some(right) = &lines.right {
+                        assert!(right.width() < usize::from(space));
+                        saw_progress = true;
+                    }
+                    if let Some(left) = &lines.left {
+                        assert!(left.width() < usize::from(badge.x - area.x));
                         saw_progress = true;
                     }
                 }
@@ -7616,27 +7696,41 @@ mod tests {
         app.recent_tasks = vec![dashboard_test_task(&root, "plan", TaskStatus::Running)];
         let mut card = app.dashboard_cards().remove(0);
         let palette = app.palette;
-        let label = |card: &DashboardCard, w| {
-            dashboard_progress_label(card, w, palette, true).map(|(line, _)| line)
+        let label = |card: &DashboardCard, w: u16| {
+            dashboard_progress_label(card, Rect::new(0, 0, w, 8), None, palette, true)
         };
-        assert!(label(&card, 80).is_none());
+        let both_empty = |lines: &DashboardProgressLines| {
+            assert!(
+                lines.left.is_none() && lines.right.is_none() && lines.checklist_span.is_none()
+            );
+        };
+        both_empty(&label(&card, 80));
         card.aggregate_metadata.checklist = Some("2/5".into());
-        assert!(label(&card, 13).is_none());
-        assert_eq!(label(&card, 14).unwrap().to_string(), " List 2/5 ");
+        both_empty(&label(&card, 5));
+        let lines = label(&card, 14);
+        assert_eq!(lines.left.unwrap().to_string(), " 2/5");
+        assert!(lines.right.is_none());
+        assert_eq!(lines.checklist_span, Some((1, 3)));
         card.aggregate_metadata.context = Some(Context {
             used: 16,
             capacity: Some(100),
         });
-        for (width, expected) in [
-            (24, " List 2/5 · ctx 16% "),
-            (23, " ctx 16% "),
-            (13, " ctx 16% "),
-        ] {
-            let line = label(&card, width).unwrap();
-            assert_eq!(line.to_string(), expected);
-            assert_eq!(line.alignment, Some(ratatui::layout::Alignment::Right));
-        }
-        assert!(label(&card, 12).is_none());
+        // Both sides fit together at width 15 (titles 13 = 4 + 9).
+        let lines = label(&card, 15);
+        assert_eq!(lines.left.unwrap().to_string(), " 2/5");
+        let right = lines.right.unwrap();
+        assert_eq!(right.to_string(), " ctx 16% ");
+        assert_eq!(right.alignment, Some(ratatui::layout::Alignment::Right));
+        // One cell narrower drops the count, never the context reading.
+        let lines = label(&card, 14);
+        assert!(lines.left.is_none() && lines.checklist_span.is_none());
+        assert_eq!(lines.right.unwrap().to_string(), " ctx 16% ");
+        assert_eq!(label(&card, 11).right.unwrap().to_string(), " ctx 16% ");
+        // Too narrow for context: the count alone still fits on the left.
+        let lines = label(&card, 10);
+        assert_eq!(lines.left.unwrap().to_string(), " 2/5");
+        assert!(lines.right.is_none());
+        both_empty(&label(&card, 4));
 
         for (used, color) in [
             (79, palette.muted),
@@ -7647,9 +7741,11 @@ mod tests {
                 used,
                 capacity: Some(100),
             });
-            let line = label(&card, 24).unwrap();
-            assert_eq!(line.to_string(), format!(" List 2/5 · ctx {used}% "));
-            for span in line.spans {
+            let lines = label(&card, 24);
+            assert_eq!(lines.left.unwrap().to_string(), " 2/5");
+            let right = lines.right.unwrap();
+            assert_eq!(right.to_string(), format!(" ctx {used}% "));
+            for span in right.spans {
                 let expected = if span.content.starts_with("ctx") {
                     color
                 } else {
@@ -7662,28 +7758,37 @@ mod tests {
             used: 500,
             capacity: None,
         });
-        assert_eq!(label(&card, 13).unwrap().to_string(), " ctx 500 ");
+        let lines = label(&card, 13);
+        assert!(lines.left.is_none());
+        assert_eq!(lines.right.unwrap().to_string(), " ctx 500 ");
         card.aggregate_metadata.context = Some(Context {
             used: 123_456_000,
             capacity: None,
         });
-        assert_eq!(label(&card, 14).unwrap().to_string(), " List 2/5 ");
+        let lines = label(&card, 14);
+        assert_eq!(lines.left.unwrap().to_string(), " 2/5");
+        assert!(lines.right.is_none());
         card.running = false;
-        assert!(label(&card, 80).is_none());
+        both_empty(&label(&card, 80));
         card.waiting_for_user = true;
-        assert!(label(&card, 14).is_none());
+        both_empty(&label(&card, 14));
         card.aggregate_metadata.context = None;
-        assert!(label(&card, 80).is_none());
+        both_empty(&label(&card, 80));
         card.aggregate_metadata.context = Some(Context {
             used: 80,
             capacity: Some(100),
         });
-        let line = label(&card, 80).unwrap();
-        assert_eq!(line.to_string(), " ctx 80% ");
-        assert_eq!(line.spans[1].style.fg, Some(palette.warning));
+        let lines = label(&card, 80);
+        assert!(lines.left.is_none());
+        let right = lines.right.unwrap();
+        assert_eq!(right.to_string(), " ctx 80% ");
+        assert_eq!(right.spans[1].style.fg, Some(palette.warning));
         card.running = true;
+        card.waiting_for_user = false;
         card.aggregate_metadata.agents = 2;
-        assert_eq!(label(&card, 80).unwrap().to_string(), " ctx 80% ");
+        let lines = label(&card, 80);
+        assert_eq!(lines.left.unwrap().to_string(), " 2/5");
+        assert_eq!(lines.right.unwrap().to_string(), " Agents 2 · ctx 80% ");
     }
 
     #[test]
@@ -7696,53 +7801,87 @@ mod tests {
         app.recent_tasks = vec![dashboard_test_task(&root, "plan", TaskStatus::Running)];
         let mut card = app.dashboard_cards().remove(0);
         let palette = app.palette;
-        assert!(dashboard_progress_label(&card, 80, palette, true).is_none());
+        let area80 = Rect::new(10, 0, 80, 8);
+        let empty = |lines: &DashboardProgressLines| {
+            lines.left.is_none() && lines.right.is_none() && lines.checklist_span.is_none()
+        };
+        assert!(empty(&dashboard_progress_label(
+            &card, area80, None, palette, true
+        )));
 
-        // The returned span must name exactly the underlined checklist cells:
+        // The returned span must name exactly the underlined count cells:
         // underline appears on that span alone, in the muted color, while
         // padding, separators and adjacent readings stay plain.
         let check = |card: &DashboardCard,
-                     width: u16,
-                     expected: &str,
-                     span: Option<(usize, usize)>,
-                     list_text: Option<&str>| {
-            let (line, checklist_span) = dashboard_progress_label(card, width, palette, true)
-                .unwrap_or_else(|| panic!("expected progress label: {expected:?}"));
-            assert_eq!(line.to_string(), expected);
-            assert_eq!(line.alignment, Some(ratatui::layout::Alignment::Right));
-            assert_eq!(checklist_span, span, "line {expected:?}");
-            let mut x = 0usize;
-            for text_span in &line.spans {
-                let text: &str = &text_span.content;
-                if text.starts_with("List ") {
-                    assert!(text_span.style.add_modifier.contains(Modifier::UNDERLINED));
-                    assert_eq!(text_span.style.fg, Some(palette.muted));
-                    assert_eq!(Some((x, text_span.width())), span);
-                    assert_eq!(Some(text), list_text);
-                } else {
+                     card_area: Rect,
+                     badge_area: Option<Rect>,
+                     expected_left: Option<&str>,
+                     expected_right: Option<&str>,
+                     span: Option<(usize, usize)>| {
+            let lines = dashboard_progress_label(card, card_area, badge_area, palette, true);
+            assert_eq!(
+                lines.left.as_ref().map(Line::to_string).as_deref(),
+                expected_left,
+                "left line"
+            );
+            assert_eq!(
+                lines.right.as_ref().map(Line::to_string).as_deref(),
+                expected_right,
+                "right line"
+            );
+            assert_eq!(lines.checklist_span, span, "checklist span");
+            if let Some(left) = &lines.left {
+                assert_eq!(left.alignment, Some(ratatui::layout::Alignment::Left));
+                let mut x = 0usize;
+                for text_span in &left.spans {
+                    let is_count = text_span.content.contains('/');
+                    if is_count {
+                        assert!(text_span.style.add_modifier.contains(Modifier::UNDERLINED));
+                        assert_eq!(text_span.style.fg, Some(palette.muted));
+                        assert_eq!(Some((x, text_span.width())), span);
+                    } else {
+                        assert!(
+                            !text_span.style.add_modifier.contains(Modifier::UNDERLINED),
+                            "unexpected underline on {:?}",
+                            text_span.content
+                        );
+                    }
+                    x += text_span.width();
+                }
+                assert_eq!(x, left.width());
+            }
+            if let Some(right) = &lines.right {
+                assert_eq!(right.alignment, Some(ratatui::layout::Alignment::Right));
+                for text_span in &right.spans {
                     assert!(
                         !text_span.style.add_modifier.contains(Modifier::UNDERLINED),
-                        "unexpected underline on {text:?}"
+                        "unexpected underline on {:?}",
+                        text_span.content
                     );
                 }
-                x += text_span.width();
             }
-            assert_eq!(x, line.width());
-            if let (Some((offset, width)), Some(text)) = (span, list_text) {
-                let cells: String = expected.chars().skip(offset).take(width).collect();
-                assert_eq!(cells, text);
+            if let (Some((offset, width)), Some(left)) = (span, &lines.left) {
+                let cells: String = left.to_string().chars().skip(offset).take(width).collect();
+                let expected_cells: String = expected_left
+                    .unwrap()
+                    .chars()
+                    .skip(offset)
+                    .take(width)
+                    .collect();
+                assert_eq!(cells, expected_cells);
             }
         };
 
         card.aggregate_metadata.checklist = Some("2/5".into());
-        check(&card, 80, " List 2/5 ", Some((1, 8)), Some("List 2/5"));
+        check(&card, area80, None, Some(" 2/5"), None, Some((1, 3)));
         card.aggregate_metadata.agents = 2;
         check(
             &card,
-            80,
-            " Agents 2 · List 2/5 ",
-            Some((12, 8)),
-            Some("List 2/5"),
+            area80,
+            None,
+            Some(" 2/5"),
+            Some(" Agents 2 "),
+            Some((1, 3)),
         );
         card.aggregate_metadata.context = Some(Context {
             used: 16,
@@ -7750,25 +7889,36 @@ mod tests {
         });
         check(
             &card,
-            80,
-            " Agents 2 · List 2/5 · ctx 16% ",
-            Some((12, 8)),
-            Some("List 2/5"),
+            area80,
+            None,
+            Some(" 2/5"),
+            Some(" Agents 2 · ctx 16% "),
+            Some((1, 3)),
         );
         card.aggregate_metadata.agents = 0;
         check(
             &card,
-            80,
-            " List 2/5 · ctx 16% ",
-            Some((1, 8)),
-            Some("List 2/5"),
+            area80,
+            None,
+            Some(" 2/5"),
+            Some(" ctx 16% "),
+            Some((1, 3)),
         );
         card.aggregate_metadata.checklist = None;
         card.aggregate_metadata.agents = 2;
-        check(&card, 80, " Agents 2 · ctx 16% ", None, None);
+        check(
+            &card,
+            area80,
+            None,
+            None,
+            Some(" Agents 2 · ctx 16% "),
+            None,
+        );
         card.aggregate_metadata.context = None;
         card.aggregate_metadata.agents = 0;
-        assert!(dashboard_progress_label(&card, 80, palette, true).is_none());
+        assert!(empty(&dashboard_progress_label(
+            &card, area80, None, palette, true
+        )));
 
         card.aggregate_metadata.checklist = Some("12/34".into());
         card.aggregate_metadata.agents = 12;
@@ -7778,37 +7928,43 @@ mod tests {
         });
         check(
             &card,
-            80,
-            " Agents 12 · List 12/34 · ctx 9% ",
-            Some((13, 10)),
-            Some("List 12/34"),
+            area80,
+            None,
+            Some(" 12/34"),
+            Some(" Agents 12 · ctx 9% "),
+            Some((1, 5)),
         );
 
-        // Without the Dashboard scope the same line and span stay plain:
-        // the checklist reading is not underlined, so nothing looks clickable.
-        let (plain_line, plain_span) = dashboard_progress_label(&card, 80, palette, false).unwrap();
-        assert_eq!(plain_line.to_string(), " Agents 12 · List 12/34 · ctx 9% ");
-        assert_eq!(plain_span, Some((13, 10)));
-        for text_span in &plain_line.spans {
-            assert!(
-                !text_span.style.add_modifier.contains(Modifier::UNDERLINED),
-                "unexpected underline on {:?}",
-                text_span.content
-            );
-            if text_span.content.starts_with("List ") {
-                assert_eq!(text_span.style.fg, Some(palette.muted));
+        // Without the Dashboard scope the same lines stay plain: the count
+        // is not underlined, so nothing looks clickable.
+        let plain = dashboard_progress_label(&card, area80, None, palette, false);
+        assert_eq!(plain.left.unwrap().to_string(), " 12/34");
+        assert_eq!(plain.checklist_span, Some((1, 5)));
+        let plain_lines = dashboard_progress_label(&card, area80, None, palette, false);
+        for line in plain_lines.left.iter().chain(plain_lines.right.iter()) {
+            for text_span in &line.spans {
+                assert!(
+                    !text_span.style.add_modifier.contains(Modifier::UNDERLINED),
+                    "unexpected underline on {:?}",
+                    text_span.content
+                );
+                if text_span.content.contains('/') {
+                    assert_eq!(text_span.style.fg, Some(palette.muted));
+                }
             }
         }
 
         // Waiting suppresses both counts; only the context reading remains.
         card.running = false;
         card.waiting_for_user = true;
-        check(&card, 80, " ctx 9% ", None, None);
+        check(&card, area80, None, None, Some(" ctx 9% "), None);
         card.waiting_for_user = false;
-        assert!(dashboard_progress_label(&card, 80, palette, true).is_none());
+        assert!(empty(&dashboard_progress_label(
+            &card, area80, None, palette, true
+        )));
 
-        // Fitting keeps the context priority: narrowing drops the checklist
-        // span together with its text instead of truncating it.
+        // Fitting keeps the context priority: narrowing drops the count
+        // together with its span instead of truncating it.
         card.running = true;
         card.aggregate_metadata.checklist = Some("2/5".into());
         card.aggregate_metadata.agents = 0;
@@ -7816,59 +7972,114 @@ mod tests {
             used: 16,
             capacity: Some(100),
         });
-        check(&card, 23, " ctx 16% ", None, None);
         check(
             &card,
-            24,
-            " List 2/5 · ctx 16% ",
-            Some((1, 8)),
-            Some("List 2/5"),
+            Rect::new(0, 0, 14, 8),
+            None,
+            None,
+            Some(" ctx 16% "),
+            None,
+        );
+        check(
+            &card,
+            Rect::new(0, 0, 15, 8),
+            None,
+            Some(" 2/5"),
+            Some(" ctx 16% "),
+            Some((1, 3)),
+        );
+
+        // Each side of a centered badge is budgeted independently.
+        check(
+            &card,
+            area80,
+            Some(Rect::new(40, 7, 20, 1)),
+            Some(" 2/5"),
+            Some(" ctx 16% "),
+            Some((1, 3)),
+        );
+        // A badge crowding the left edge drops only the count.
+        check(
+            &card,
+            area80,
+            Some(Rect::new(14, 7, 20, 1)),
+            None,
+            Some(" ctx 16% "),
+            None,
+        );
+        // A badge crowding the right edge drops only the right readings.
+        check(
+            &card,
+            area80,
+            Some(Rect::new(72, 7, 10, 1)),
+            Some(" 2/5"),
+            None,
+            Some((1, 3)),
         );
 
         card.aggregate_metadata.agents = 2;
         for width in 0..=48u16 {
-            let Some((line, span)) = dashboard_progress_label(&card, width, palette, true) else {
-                continue;
-            };
-            let text = line.to_string();
-            let mut x = 0usize;
-            let mut underlined = None;
-            for span_text in &line.spans {
-                if span_text.style.add_modifier.contains(Modifier::UNDERLINED) {
-                    assert!(underlined.is_none(), "width {width}: {text:?}");
-                    assert_eq!(span_text.style.fg, Some(palette.muted));
-                    underlined = Some((x, span_text.width(), span_text.content.to_string()));
+            let lines =
+                dashboard_progress_label(&card, Rect::new(0, 0, width, 8), None, palette, true);
+            let titles = usize::from(width.saturating_sub(2));
+            let total = lines.left.as_ref().map_or(0, Line::width)
+                + lines.right.as_ref().map_or(0, Line::width);
+            assert!(total <= titles, "width {width}: sides overlap");
+            for (line, is_left) in [(lines.left.as_ref(), true), (lines.right.as_ref(), false)] {
+                let Some(line) = line else { continue };
+                let text = line.to_string();
+                assert!(!text.contains("List "), "width {width}: {text:?}");
+                assert!(text.len() <= titles.max(text.len()), "width {width}");
+                let mut x = 0usize;
+                let mut underlined = None;
+                for span_text in &line.spans {
+                    if span_text.style.add_modifier.contains(Modifier::UNDERLINED) {
+                        assert!(is_left, "width {width}: underline on right");
+                        assert!(underlined.is_none(), "width {width}: {text:?}");
+                        assert_eq!(span_text.style.fg, Some(palette.muted));
+                        underlined = Some((x, span_text.width(), span_text.content.to_string()));
+                    }
+                    x += span_text.width();
                 }
-                x += span_text.width();
+                if is_left {
+                    match (lines.checklist_span, underlined) {
+                        (Some((offset, span_width)), Some((x, underlined_width, text))) => {
+                            assert_eq!((offset, span_width), (x, underlined_width));
+                            assert_eq!(text, "2/5");
+                        }
+                        (None, None) => {}
+                        pair => panic!("width {width}: mismatched span {pair:?}"),
+                    }
+                } else {
+                    assert!(underlined.is_none(), "width {width}");
+                }
             }
-            match (span, underlined) {
-                (Some((offset, width)), Some((x, underlined_width, underlined_text))) => {
-                    assert_eq!((offset, width), (x, underlined_width), "width {width}");
-                    assert_eq!(underlined_text, "List 2/5");
-                    assert!(text.contains("List 2/5"), "width {width}: {text:?}");
-                }
-                (None, None) => assert!(!text.contains("List "), "width {width}: {text:?}"),
-                pair => panic!("width {width}: mismatched span {pair:?} in {text:?}"),
+            if lines.left.is_some() {
+                assert_eq!(lines.checklist_span, Some((1, 3)), "width {width}");
             }
         }
     }
 
     #[test]
-    fn dashboard_checklist_rect_maps_right_aligned_line() {
+    fn dashboard_checklist_rect_maps_left_aligned_line() {
         let card = Rect::new(10, 5, 40, 8);
-        // Titles area spans x 11..49 on the bottom row (y 12); a 10-cell
-        // right-aligned line ends at x 49.
+        // Titles area spans x 11..49 on the bottom row (y 12); the
+        // left-aligned line starts at x 11 regardless of its width.
+        assert_eq!(
+            dashboard_checklist_rect(card, 4, (1, 3)),
+            Some(Rect::new(12, 12, 3, 1))
+        );
         assert_eq!(
             dashboard_checklist_rect(card, 10, (1, 8)),
-            Some(Rect::new(40, 12, 8, 1))
+            Some(Rect::new(12, 12, 8, 1))
         );
         assert_eq!(
             dashboard_checklist_rect(card, 10, (2, 8)),
-            Some(Rect::new(41, 12, 8, 1))
+            Some(Rect::new(13, 12, 8, 1))
         );
         assert_eq!(
-            dashboard_checklist_rect(card, 21, (12, 8)),
-            Some(Rect::new(40, 12, 8, 1))
+            dashboard_checklist_rect(card, 38, (30, 8)),
+            Some(Rect::new(41, 12, 8, 1))
         );
         // Impossible placements omit the target instead of guessing.
         assert_eq!(dashboard_checklist_rect(card, 39, (1, 8)), None);
@@ -7969,7 +8180,7 @@ mod tests {
                 let text: String = (0..hit.area.width)
                     .map(|dx| buffer[(hit.area.x + dx, hit.area.y)].symbol().to_string())
                     .collect();
-                assert_eq!(text, "List 2/4", "width {width}");
+                assert_eq!(text, "2/4", "width {width}");
                 for dx in 0..hit.area.width {
                     let cell = &buffer[(hit.area.x + dx, hit.area.y)];
                     assert!(

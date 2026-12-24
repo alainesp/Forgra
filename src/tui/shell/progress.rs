@@ -92,15 +92,27 @@ impl Progress {
                 Style::default().fg(palette.accent),
             ));
             for entry in &self.entries {
-                let (symbol, ascii, color) = match entry.status {
-                    Status::Completed => ("✓", "[x]", palette.muted),
-                    Status::Active => ("›", ">", palette.accent),
-                    Status::Pending => ("○", "[ ]", palette.text),
-                };
-                let icon = if icons == IconMode::Ascii {
-                    ascii
-                } else {
-                    symbol
+                let (icon, color) = match entry.status {
+                    Status::Completed => (
+                        if icons == IconMode::Ascii {
+                            "[x]"
+                        } else {
+                            "✓"
+                        },
+                        palette.muted,
+                    ),
+                    Status::Active => (
+                        tui_running_status_icon(icons, tui_running_status_frame()),
+                        palette.accent,
+                    ),
+                    Status::Pending => (
+                        if icons == IconMode::Ascii {
+                            "[ ]"
+                        } else {
+                            "○"
+                        },
+                        palette.text,
+                    ),
                 };
                 lines.push(Line::styled(
                     format!("  {icon} {}", entry.text),
@@ -152,10 +164,15 @@ impl Progress {
             .max()
             .unwrap_or(0)
             .max(display_width(AGENT_PROGRESS_TITLE));
+        // Grow to the longest rendered line (plus padding and borders),
+        // up to 90% of the terminal width; the previous 76-column cap is
+        // preserved on terminals too small for 90% to exceed it.
+        let terminal_width = usize::from(terminal.width);
+        let width_cap = 76.max(terminal_width * 9 / 10).min(terminal_width);
         let natural_width = (content_width
             .saturating_add(4)
-            .min(76)
-            .min(usize::from(terminal.width))) as u16;
+            .min(width_cap)
+            .min(terminal_width)) as u16;
 
         let above = anchor
             .y
@@ -189,7 +206,23 @@ impl Progress {
             .saturating_add(2)
             .min(usize::from(height_limit)) as u16;
 
-        let area = anchored_progress_rect(terminal, anchor, centered_rect(width, height, terminal));
+        let centered = centered_rect(width, height, terminal);
+        let placement = anchored_progress_placement(terminal, anchor, centered);
+        let area = placement.unwrap_or(centered);
+        if placement.is_some() {
+            let connector_style = Style::default()
+                .fg(frame.buffer_mut()[(anchor.x, anchor.y)].fg)
+                .add_modifier(Modifier::BOLD);
+            let dialog_anchor = DialogAnchor {
+                task_card: true,
+                card_area: anchor,
+                connector_style,
+                ownership_arrow: true,
+                subtask_indicator: None,
+            };
+            let rects = dialog_connector_rects(anchor, area);
+            render_dialog_connector(frame.buffer_mut(), &rects, &dialog_anchor, icons);
+        }
         render_progress_popup(
             frame,
             area,
@@ -372,17 +405,27 @@ impl TuiApp {
             return;
         };
         let details = progress.details(self.icon_mode, self.palette);
-        let (area, model) = fit_reading(root, 76, 0, None, |w| {
-            let model = wrap_progress_details(&details, w.saturating_sub(2));
-            Reading {
-                rows: model.lines.len(),
-                chrome: 2,
-                baseline: 22,
-                title: display_width(AGENT_PROGRESS_TITLE),
-                model,
-                progress: |model, n| model.starts[n],
-            }
-        });
+        // Content-aware width: fit the longest rendered line (plus
+        // borders) up to 90% of the terminal width, keeping the previous
+        // 76-column baseline for short content and on small terminals.
+        let content_width = details
+            .iter()
+            .map(|line| line.width())
+            .max()
+            .unwrap_or(0)
+            .max(display_width(AGENT_PROGRESS_TITLE));
+        let terminal_width = usize::from(root.width);
+        let width_cap = 76.max(terminal_width * 9 / 10).min(terminal_width);
+        let baseline_width = 76.min(terminal_width);
+        let width = (content_width.saturating_add(2))
+            .clamp(baseline_width, width_cap.max(baseline_width)) as u16;
+        let model = wrap_progress_details(&details, width.saturating_sub(2));
+        let terminal_height = usize::from(root.height);
+        let height_cap = 22.max(terminal_height * 9 / 10).min(terminal_height);
+        let height = (model.lines.len().saturating_add(2))
+            .max(22)
+            .min(height_cap) as u16;
+        let area = centered_rect(width, height, root);
         let mut offset = offset;
         self.set_cursor_target(None);
         render_progress_popup(
@@ -558,7 +601,7 @@ impl TuiApp {
         dialog.rendered = progress.render_anchored_progress_dialog(
             frame,
             root,
-            fresh.area,
+            fresh.card_area,
             self.icon_mode,
             self.palette,
             &mut dialog.scroll,
@@ -727,22 +770,30 @@ mod tests {
             .iter()
             .map(|line| line.to_string())
             .collect();
-        assert_eq!(
-            lines,
-            vec![
-                "Provider notice here",
-                "Context window   42,000 / 200,000 tokens (21%)",
-                "",
-                "Checklist   1/4",
-                "  ✓ First done",
-                "  › Second active",
-                "  ○ Third pending",
-                "  ○ Fourth pending",
-                "Subagents",
-                "  #1 Alpha researcher  launching",
-                "  #2 Beta reviewer  launching",
-            ]
+        assert_eq!(lines[0], "Provider notice here");
+        assert_eq!(lines[1], "Context window   42,000 / 200,000 tokens (21%)");
+        assert_eq!(lines[2], "");
+        assert_eq!(lines[3], "Checklist   1/4");
+        assert_eq!(lines[4], "  ✓ First done");
+        // The active marker is the shared animated running icon.
+        let active_icon = tui_running_status_icon(IconMode::Unicode, tui_running_status_frame());
+        assert!(
+            (0..4).any(|frame| lines[5]
+                == format!(
+                    "  {} Second active",
+                    tui_running_status_icon(IconMode::Unicode, frame)
+                )),
+            "active line {:?} should use a running icon (frame icon {active_icon:?})",
+            lines[5]
         );
+        assert!(
+            active_icon == "◐" || active_icon == "◓" || active_icon == "◑" || active_icon == "◒"
+        );
+        assert_eq!(lines[6], "  ○ Third pending");
+        assert_eq!(lines[7], "  ○ Fourth pending");
+        assert_eq!(lines[8], "Subagents");
+        assert_eq!(lines[9], "  #1 Alpha researcher  launching");
+        assert_eq!(lines[10], "  #2 Beta reviewer  launching");
         let unicode = progress.details(IconMode::Unicode, palette);
         assert_eq!(unicode[1].style.fg, Some(palette.text));
         assert_eq!(unicode[3].style.fg, Some(palette.accent));
@@ -757,8 +808,34 @@ mod tests {
             .map(|line| line.to_string())
             .collect();
         assert_eq!(ascii[4], "  [x] First done");
-        assert_eq!(ascii[5], "  > Second active");
+        assert!(
+            (0..4).any(|frame| {
+                ascii[5]
+                    == format!(
+                        "  {} Second active",
+                        tui_running_status_icon(IconMode::Ascii, frame)
+                    )
+            }),
+            "ascii active line {:?}",
+            ascii[5]
+        );
         assert_eq!(ascii[6], "  [ ] Third pending");
+        let nerd: Vec<String> = progress
+            .details(IconMode::Nerd, palette)
+            .iter()
+            .map(|line| line.to_string())
+            .collect();
+        assert!(
+            (0..4).any(|frame| {
+                nerd[5]
+                    == format!(
+                        "  {} Second active",
+                        tui_running_status_icon(IconMode::Nerd, frame)
+                    )
+            }),
+            "nerd active line {:?}",
+            nerd[5]
+        );
 
         for (used, capacity, expected, color) in [
             (158_000, Some(200_000), "(79%)", palette.text),
@@ -883,8 +960,25 @@ mod tests {
             IconMode::Unicode,
             &mut scroll,
         );
-        assert_eq!(rect.map(|r| (r.width, r.height)), Some((76, 6)));
-        assert!(buffer_text(&buffer).contains(&"x".repeat(40)));
+        // The longest line (104 cells) plus padding grows past the old
+        // 76-column cap to fit exactly: 108 = 90% of the 120-wide terminal.
+        assert_eq!(rect.map(|r| (r.width, r.height)), Some((108, 4)));
+        assert!(buffer_text(&buffer).contains(&"x".repeat(100)));
+
+        // Growth stops at 90% of the terminal width.
+        let huge = Progress {
+            entries: vec![entry(&"x".repeat(300), Status::Pending)],
+            ..Default::default()
+        };
+        let mut scroll = ProgressScroll::default();
+        let (rect, _) = anchored_render(
+            &huge,
+            Rect::new(0, 0, 200, 24),
+            Rect::new(90, 2, 10, 1),
+            IconMode::Unicode,
+            &mut scroll,
+        );
+        assert_eq!(rect.map(|r| r.width), Some(180));
 
         let mut scroll = ProgressScroll::default();
         let (rect, _) = anchored_render(
@@ -986,10 +1080,11 @@ mod tests {
             assert_eq!(rect, Some(expected), "anchor {anchor:?}");
         }
 
-        // With no usable side, placement falls back to centered; enlarging the
-        // terminal returns to anchored placement on the next frame.
+        // With no usable side, placement falls back to centered without a
+        // connector arrow; enlarging the terminal returns to anchored
+        // placement on the next frame.
         let mut scroll = ProgressScroll::default();
-        let (rect, _) = anchored_render(
+        let (rect, buffer) = anchored_render(
             &progress,
             Rect::new(0, 0, 20, 8),
             Rect::new(6, 3, 8, 2),
@@ -997,6 +1092,10 @@ mod tests {
             &mut scroll,
         );
         assert_eq!(rect, Some(Rect::new(0, 0, 20, 8)));
+        let fallback_text = buffer_text(&buffer);
+        for glyph in ["↑", "↓", "←", "→"] {
+            assert!(!fallback_text.contains(glyph), "{fallback_text}");
+        }
         assert_eq!(rect, Some(centered_rect(20, 8, Rect::new(0, 0, 20, 8))));
         let (rect, _) = anchored_render(
             &progress,
@@ -1097,17 +1196,28 @@ mod tests {
         assert!(rect.x >= 5 && rect.y >= 5);
         assert!(rect.x.saturating_add(rect.width) <= 85);
         assert!(rect.y.saturating_add(rect.height) <= 29);
+        // Outside the popup only the connector to the clipped anchor may
+        // draw: an ownership arrow next to the anchor, then a line cell.
+        let visible_anchor = Rect::new(5, 7, 5, 1);
+        let connector = dialog_connector_rects(visible_anchor, rect);
+        assert!(!connector.is_empty(), "connector for {rect:?}");
+        let mut saw_arrow = false;
         for y in 0..buffer.area.height {
             for x in 0..buffer.area.width {
                 let inside = x >= rect.x
                     && x < rect.x.saturating_add(rect.width)
                     && y >= rect.y
                     && y < rect.y.saturating_add(rect.height);
-                if !inside {
+                let on_connector = connector.iter().any(|area| point_in_rect(x, y, *area));
+                if !inside && !on_connector {
                     assert_eq!(buffer[(x, y)].symbol(), " ", "cell ({x}, {y})");
+                }
+                if on_connector && buffer[(x, y)].symbol() == "↑" {
+                    saw_arrow = true;
                 }
             }
         }
+        assert!(saw_arrow, "{}", buffer_text(&buffer));
     }
 
     #[test]

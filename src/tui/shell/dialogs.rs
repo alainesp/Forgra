@@ -3167,9 +3167,10 @@ fn anchored_popup_rect(area: Rect, anchor: Rect, popup: Rect) -> Option<Rect> {
         .map(|candidate| candidate.rect)
 }
 
-// Prefer a stacked popup on the roomier side of the label. For a fixed
-// popup size, that placement is closest to the terminal's vertical center.
-pub(super) fn anchored_progress_rect(area: Rect, anchor: Rect, popup: Rect) -> Rect {
+/// The adjacent placement for a fixed popup size, preferring above or
+/// below the anchor over beside it. `None` means no adjacent placement
+/// fits, so callers fall back to the centered popup without a connector.
+pub(super) fn anchored_progress_placement(area: Rect, anchor: Rect, popup: Rect) -> Option<Rect> {
     anchored_popup_candidates(area, anchor, popup)
         .into_iter()
         .min_by_key(|candidate| {
@@ -3180,7 +3181,7 @@ pub(super) fn anchored_progress_rect(area: Rect, anchor: Rect, popup: Rect) -> R
                 candidate.order,
             )
         })
-        .map_or(popup, |candidate| candidate.rect)
+        .map(|candidate| candidate.rect)
 }
 
 fn anchored_popup_candidates(area: Rect, anchor: Rect, popup: Rect) -> Vec<AnchoredPopupCandidate> {
@@ -3278,7 +3279,7 @@ fn anchored_popup_candidates(area: Rect, anchor: Rect, popup: Rect) -> Vec<Ancho
     candidates
 }
 
-fn dialog_connector_rects(anchor: Rect, popup: Rect) -> Vec<Rect> {
+pub(super) fn dialog_connector_rects(anchor: Rect, popup: Rect) -> Vec<Rect> {
     let anchor_right = rect_right(anchor);
     let anchor_bottom = rect_bottom(anchor);
     let popup_right = rect_right(popup);
@@ -3350,7 +3351,7 @@ fn dialog_connector_rects(anchor: Rect, popup: Rect) -> Vec<Rect> {
     Vec::new()
 }
 
-fn render_dialog_connector(
+pub(super) fn render_dialog_connector(
     buffer: &mut Buffer,
     rects: &[Rect],
     anchor: &DialogAnchor,

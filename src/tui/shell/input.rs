@@ -31,6 +31,7 @@ impl TuiApp {
             return Ok(false);
         }
         self.dismiss_superseded_subtask_details();
+        self.dismiss_superseded_dashboard_checklist_dialog();
         if key.kind == KeyEventKind::Press
             && self.notifications.details_open()
             && !self.notice_obstructed()
@@ -46,6 +47,9 @@ impl TuiApp {
             return Ok(false);
         }
         if self.route_subtask_details_input(|app| app.subtask_details_key(key)) {
+            return Ok(false);
+        }
+        if self.route_dashboard_checklist_input(|app| app.dashboard_checklist_key(key)) {
             return Ok(false);
         }
         self.clear_error_message();
@@ -137,7 +141,9 @@ impl TuiApp {
             return Ok(false);
         }
         if self.progress_dialog.is_some() {
-            self.progress_key(key.code);
+            if key.kind == KeyEventKind::Press {
+                self.progress_key(key.code);
+            }
             return Ok(false);
         }
         let shortcut_context = if self.active_terminal_tab_is_running() {
@@ -265,10 +271,14 @@ impl TuiApp {
 
     pub(in crate::tui) fn handle_paste(&mut self, text: &str) -> Result<()> {
         self.dismiss_superseded_subtask_details();
+        self.dismiss_superseded_dashboard_checklist_dialog();
         if self.route_subtasks_input(|_| {}) {
             return Ok(());
         }
         if self.route_subtask_details_input(|_| {}) {
+            return Ok(());
+        }
+        if self.route_dashboard_checklist_input(|_| {}) {
             return Ok(());
         }
         if self.tree.open {
@@ -809,6 +819,7 @@ impl TuiApp {
             return Ok(false);
         }
         self.dismiss_superseded_subtask_details();
+        self.dismiss_superseded_dashboard_checklist_dialog();
         if self.tree.open {
             return Ok(false);
         }
@@ -816,6 +827,9 @@ impl TuiApp {
             return Ok(false);
         }
         if self.route_subtask_details_input(|app| app.subtask_details_mouse(mouse)) {
+            return Ok(false);
+        }
+        if self.route_dashboard_checklist_input(|app| app.dashboard_checklist_mouse(mouse)) {
             return Ok(false);
         }
         // Dismiss before testing any underlying controls, including the tree
@@ -945,6 +959,13 @@ impl TuiApp {
                             }
                         }
                     }
+                    return Ok(false);
+                }
+                if let Some(checklist_hit) =
+                    self.dashboard_checklist_hit_at(mouse.column, mouse.row)
+                {
+                    // A stale label still owns the click until the next frame.
+                    self.open_dashboard_checklist_dialog(checklist_hit);
                     return Ok(false);
                 }
                 let hit = self

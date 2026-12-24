@@ -412,6 +412,10 @@ In chats, the top progress line appears for a checklist, tracked subagents or ac
 
 Workflow task tabs retain the clickable progress summary and **Agent Progress** command palette entry. Clicking a workflow task's progress line or context reading, or choosing **Agent Progress**, opens the read-only dialog with exact token counts, the ordered checklist and subagent details. Use the arrow keys, Page Up, Page Down, Home, End or the mouse wheel to scroll. Escape closes it.
 
+On Dashboard cards, click the underlined `List 2/5` reading to open **Agent Progress** for the displayed task, grouped child or chat. The dialog follows the label as the layout changes and updates live. Opening it keeps your selection and keyboard focus. Adjacent context and agent counts keep their usual click behavior.
+
+Use the same scrolling controls as in workflow tabs. Press Escape, click the label again or click outside to close the dialog. The closing click does not activate the control underneath. The dialog also closes when the label disappears or the card switches to another task.
+
 When a provider reports child agents, **Subagents** lists their names, roles and latest status. Codex entries follow child threads. Antigravity can report a whole batch under one tool call. The count shows tracked entries, including batches. A successful launch alone does not confirm completion. The count disappears first on narrow lines. Forgra saves no separate agent history.
 
 Context uses the provider’s last reported window usage. The warning color starts at 80% and the critical color at 95%. Neither threshold triggers an action. Without a positive capacity, the line shows a token count such as `Ctx 42k`. Missing readings stay hidden. Some versions of Antigravity may never send a structured checklist.

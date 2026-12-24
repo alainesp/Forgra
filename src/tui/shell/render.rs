@@ -215,6 +215,7 @@ impl TuiApp {
         self.reset_cursor_target();
         let root = frame.area();
         self.dismiss_superseded_subtask_details();
+        self.dismiss_superseded_dashboard_checklist_dialog();
         self.sync_modal_dialog_reveal_override();
         let run_dialog = self.resolve_visible_task_card_dialog();
         if let Some(resolution) = run_dialog {
@@ -684,6 +685,11 @@ impl TuiApp {
                 return;
             }
         }
+        if self.dashboard_checklist_dialog.is_some()
+            && self.render_dashboard_checklist_dialog(frame, root)
+        {
+            return;
+        }
         if self.active_codex_session_has_pending_request()
             || self.non_footer_transient_overlay_open()
         {
@@ -759,7 +765,9 @@ impl TuiApp {
             || self.pending_quit.is_some()
     }
     pub(super) fn non_footer_transient_overlay_open(&self) -> bool {
-        self.subtask_details.is_some() || self.other_non_footer_overlay_open()
+        self.subtask_details.is_some()
+            || self.dashboard_checklist_dialog.is_some()
+            || self.other_non_footer_overlay_open()
     }
 
     pub(super) fn other_non_footer_overlay_open(&self) -> bool {
@@ -781,6 +789,7 @@ impl TuiApp {
         self.modal_dialogs_visible()
             || self.onboarding.is_some()
             || self.subtask_details.is_some()
+            || self.dashboard_checklist_dialog.is_some()
             || self.opencode_view.is_some()
             || self.progress_dialog.is_some()
             || self.command_palette.is_some()

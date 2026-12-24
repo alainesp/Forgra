@@ -136,11 +136,19 @@ impl DashboardTaskFeed {
     }
 }
 
+/// Identifies the in-memory progress behind a card's checklist label.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(in crate::tui) enum DashboardProgressSource {
+    ActiveTask(TaskKey),
+    ChatSession(Uuid),
+}
+
 #[derive(Debug, Clone)]
 struct DashboardAggregateMetadata {
     context: Option<crate::agent_progress::Context>,
     agents: usize,
     checklist: Option<String>,
+    progress_source: Option<DashboardProgressSource>,
     compactions: u64,
     parts: Vec<DashboardAggregateMetadataPart>,
 }
@@ -362,15 +370,20 @@ impl DashboardAggregateMetadata {
             context: None,
             agents: 0,
             checklist: None,
+            progress_source: None,
             compactions: 0,
         }
     }
 
-    fn with_progress(mut self, progress: Option<&crate::agent_progress::Progress>) -> Self {
-        if let Some(progress) = progress {
+    fn with_progress(
+        mut self,
+        progress: Option<(DashboardProgressSource, &crate::agent_progress::Progress)>,
+    ) -> Self {
+        if let Some((source, progress)) = progress {
             self.context = progress.context;
             self.checklist = progress.count_label();
             self.agents = progress.agents.len();
+            self.progress_source = Some(source);
         }
         self
     }
@@ -1086,7 +1099,28 @@ impl TuiApp {
                     .saturating_sub(area.right())
                     .saturating_add(2)
             });
-            if let Some(label) = dashboard_progress_label(card, progress_width, self.palette) {
+            if let Some((label, checklist_span)) = dashboard_progress_label(
+                card,
+                progress_width,
+                self.palette,
+                scope == TaskDetailHitScope::Dashboard,
+            ) {
+                if scope == TaskDetailHitScope::Dashboard
+                    && let Some(span) = checklist_span
+                    && let Some(source) = card.aggregate_metadata.progress_source
+                    && let Some(area) = dashboard_checklist_rect(card_area, label.width(), span)
+                {
+                    self.layout
+                        .dashboard_checklist_hits
+                        .push(DashboardChecklistHit {
+                            pane_id: hit.pane_id,
+                            tab_id: hit.tab_id,
+                            selection: card.selection,
+                            task_id: card.task_id,
+                            source,
+                            area,
+                        });
+                }
                 border = border.title_bottom(label);
             }
             frame.render_widget(border, card_area);
@@ -1446,6 +1480,53 @@ impl TuiApp {
             .rev()
             .find(|hit| point_in_rect(column, row, hit.area))
             .copied()
+    }
+
+    pub(in crate::tui) fn dashboard_checklist_hit_at(
+        &self,
+        column: u16,
+        row: u16,
+    ) -> Option<DashboardChecklistHit> {
+        self.layout
+            .dashboard_checklist_hits
+            .iter()
+            .rev()
+            .find(|hit| point_in_rect(column, row, hit.area))
+            .copied()
+    }
+
+    /// Resolves a checklist hit rebuilt on the latest frame back to the
+    /// in-memory progress it was captured from. Missing sources, sources whose
+    /// displayed task no longer matches, and progress without a checklist are
+    /// rejected.
+    pub(in crate::tui) fn dashboard_checklist_progress_for_hit(
+        &self,
+        hit: &DashboardChecklistHit,
+    ) -> Option<&crate::agent_progress::Progress> {
+        let progress = match hit.source {
+            DashboardProgressSource::ActiveTask(task_key) => {
+                let active = self.active_tasks.get(&task_key)?;
+                if hit
+                    .task_id
+                    .is_some_and(|task_id| active.task_id != Some(task_id))
+                {
+                    return None;
+                }
+                &active.progress
+            }
+            DashboardProgressSource::ChatSession(session_id) => {
+                let record = self
+                    .interactive_sessions
+                    .iter()
+                    .find(|record| record.id == session_id)?;
+                let task_id = record.ask.as_ref().map_or(session_id, |ask| ask.key.task);
+                if hit.task_id != Some(task_id) {
+                    return None;
+                }
+                self.session_progress(session_id)?
+            }
+        };
+        (!progress.entries.is_empty()).then_some(progress)
     }
 
     pub(in crate::tui) fn handle_dashboard_card_text_mouse_down(
@@ -2039,7 +2120,7 @@ impl TuiApp {
                 interactive_session_cost_summary_with_live(record, &live_snapshots).text(),
             ),
         ])
-        .with_progress(progress);
+        .with_progress(progress.map(|p| (DashboardProgressSource::ChatSession(record.id), p)));
         if !running {
             aggregate_metadata.context = None;
         }
@@ -2152,7 +2233,10 @@ impl TuiApp {
                                 dashboard_aggregate_metadata("0s".into(), "$--".into(), retry, 0)
                             }
                         }
-                        .with_progress(Some(&active.progress)),
+                        .with_progress(Some((
+                            DashboardProgressSource::ActiveTask(*task_key),
+                            &active.progress,
+                        ))),
                         running: dashboard_active_card_running(recent),
                         waiting_for_user: dashboard_waiting_for_user(active, recent),
                         done: false,
@@ -2250,9 +2334,8 @@ impl TuiApp {
         let replying = self
             .ask_for_task(snapshot.display.metadata.id)
             .is_some_and(|r| r.status.is_running());
-        let active = indexes
-            .active_for_run(snapshot.display.metadata.id)
-            .map(|(_, active)| active);
+        let active_entry = indexes.active_for_run(snapshot.display.metadata.id);
+        let active = active_entry.map(|(_, active)| active);
         let starting = active.is_some_and(|a| self.task_is_starting(a, Some(snapshot.display)));
         let base_section = if replying {
             DashboardCardSection::Active
@@ -2314,6 +2397,18 @@ impl TuiApp {
                 snapshot.display.metadata.status,
                 TaskStatus::Running | TaskStatus::WaitingForUser
             );
+        let progress = match active_entry {
+            Some((task_key, active)) => Some((
+                DashboardProgressSource::ActiveTask(task_key),
+                &active.progress,
+            )),
+            None => self
+                .ask_for_task(snapshot.display.metadata.id)
+                .and_then(|chat| {
+                    self.session_progress(chat.id)
+                        .map(|p| (DashboardProgressSource::ChatSession(chat.id), p))
+                }),
+        };
         let mut aggregate_metadata = self
             .dashboard_card_aggregate_metadata(
                 snapshot.parent,
@@ -2326,10 +2421,7 @@ impl TuiApp {
                     }),
                 indexes,
             )
-            .with_progress(active.map(|active| &active.progress).or_else(|| {
-                self.ask_for_task(snapshot.display.metadata.id)
-                    .and_then(|chat| self.session_progress(chat.id))
-            }));
+            .with_progress(progress);
         if !show_progress {
             aggregate_metadata.context = None;
         }
@@ -5035,11 +5127,17 @@ fn difficulty_badge(
     Some((area, label))
 }
 
+/// Returns the right-aligned bottom-border line plus, when the checklist
+/// reading survived fitting, its `(offset, width)` in display cells from the
+/// start of the line (leading padding included). The checklist reading is
+/// underlined only when `underline_checklist` is set (Dashboard cards, whose
+/// labels are clickable); other scopes keep the plain muted reading.
 fn dashboard_progress_label(
     card: &DashboardCard,
     width: u16,
     palette: ThemePalette,
-) -> Option<Line<'static>> {
+    underline_checklist: bool,
+) -> Option<(Line<'static>, Option<(usize, usize)>)> {
     if !card.running && !card.waiting_for_user {
         return None;
     }
@@ -5067,21 +5165,81 @@ fn dashboard_progress_label(
         .checklist
         .as_ref()
         .filter(|_| show_counts)
-        .and_then(|count| fit(Span::styled(format!("List {count}"), muted)));
+        .and_then(|count| {
+            let style = if underline_checklist {
+                muted.add_modifier(Modifier::UNDERLINED)
+            } else {
+                muted
+            };
+            fit(Span::styled(format!("List {count}"), style))
+        });
     let agents = if show_counts && metadata.agents > 0 {
         fit(Span::styled(format!("Agents {}", metadata.agents), muted))
     } else {
         None
     };
 
-    let mut readings = [agents, list, context].into_iter().flatten();
-    let mut spans = vec![Span::styled(" ", muted), readings.next()?];
-    for reading in readings {
-        spans.push(Span::styled(separator, muted));
+    let readings: Vec<(bool, Span<'static>)> = [(false, agents), (true, list), (false, context)]
+        .into_iter()
+        .filter_map(|(is_checklist, span)| span.map(|span| (is_checklist, span)))
+        .collect();
+    if readings.is_empty() {
+        return None;
+    }
+    let mut spans = vec![Span::styled(" ", muted)];
+    let mut offset = spans[0].width();
+    let mut checklist_span = None;
+    for (index, (is_checklist, reading)) in readings.into_iter().enumerate() {
+        if index > 0 {
+            let separator_span = Span::styled(separator, muted);
+            offset += separator_span.width();
+            spans.push(separator_span);
+        }
+        let reading_width = reading.width();
+        if is_checklist {
+            checklist_span = Some((offset, reading_width));
+        }
+        offset += reading_width;
         spans.push(reading);
     }
     spans.push(Span::styled(" ", muted));
-    Some(Line::from(spans).right_aligned())
+    Some((Line::from(spans).right_aligned(), checklist_span))
+}
+
+/// Maps a checklist span inside the right-aligned bottom-border line to screen
+/// cells. The line is rendered by `Block` into the titles area between the
+/// border cells on the card's bottom row, right-aligned; the caller has
+/// already limited fitting to the space beside any difficulty badge, so a
+/// line wider than the titles area cannot be placed exactly and is omitted.
+fn dashboard_checklist_rect(
+    card_area: Rect,
+    line_width: usize,
+    checklist_span: (usize, usize),
+) -> Option<Rect> {
+    if card_area.width < 3 || card_area.height == 0 {
+        return None;
+    }
+    let titles_width = usize::from(card_area.width - 2);
+    if line_width == 0 || line_width > titles_width {
+        return None;
+    }
+    let (offset, width) = checklist_span;
+    if width == 0 || offset.checked_add(width)? > line_width {
+        return None;
+    }
+    if width > usize::from(u16::MAX) {
+        return None;
+    }
+    let x = card_area
+        .x
+        .checked_add(1)?
+        .checked_add(u16::try_from(titles_width - line_width).ok()?)?
+        .checked_add(u16::try_from(offset).ok()?)?;
+    let width = width as u16;
+    if x.checked_add(width)? > card_area.right().saturating_sub(1) {
+        return None;
+    }
+    Some(Rect::new(x, card_area.bottom() - 1, width, 1))
 }
 
 fn dashboard_session_card_border_style(
@@ -7362,7 +7520,9 @@ mod tests {
                     let w = expected.width() as u16;
                     assert_eq!(badge, Rect::new(area.x + (width - w) / 2, 9, w, 1));
                     let space = area.right() - badge.right();
-                    if let Some(progress) = dashboard_progress_label(&card, space + 2, palette) {
+                    if let Some((progress, _)) =
+                        dashboard_progress_label(&card, space + 2, palette, true)
+                    {
                         assert!(progress.width() < usize::from(space));
                         saw_progress = true;
                     }
@@ -7451,7 +7611,9 @@ mod tests {
         app.recent_tasks = vec![dashboard_test_task(&root, "plan", TaskStatus::Running)];
         let mut card = app.dashboard_cards().remove(0);
         let palette = app.palette;
-        let label = |card: &DashboardCard, w| dashboard_progress_label(card, w, palette);
+        let label = |card: &DashboardCard, w| {
+            dashboard_progress_label(card, w, palette, true).map(|(line, _)| line)
+        };
         assert!(label(&card, 80).is_none());
         card.aggregate_metadata.checklist = Some("2/5".into());
         assert!(label(&card, 13).is_none());
@@ -7517,6 +7679,337 @@ mod tests {
         card.running = true;
         card.aggregate_metadata.agents = 2;
         assert_eq!(label(&card, 80).unwrap().to_string(), " ctx 80% ");
+    }
+
+    #[test]
+    fn dashboard_progress_label_checklist_span_offsets_and_underline() {
+        use crate::agent_progress::Context;
+
+        let temp = tempfile::tempdir().unwrap();
+        let root = Utf8PathBuf::from_path_buf(temp.path().to_path_buf()).unwrap();
+        let mut app = TuiApp::new(root.clone()).unwrap();
+        app.recent_tasks = vec![dashboard_test_task(&root, "plan", TaskStatus::Running)];
+        let mut card = app.dashboard_cards().remove(0);
+        let palette = app.palette;
+        assert!(dashboard_progress_label(&card, 80, palette, true).is_none());
+
+        // The returned span must name exactly the underlined checklist cells:
+        // underline appears on that span alone, in the muted color, while
+        // padding, separators and adjacent readings stay plain.
+        let check = |card: &DashboardCard,
+                     width: u16,
+                     expected: &str,
+                     span: Option<(usize, usize)>,
+                     list_text: Option<&str>| {
+            let (line, checklist_span) = dashboard_progress_label(card, width, palette, true)
+                .unwrap_or_else(|| panic!("expected progress label: {expected:?}"));
+            assert_eq!(line.to_string(), expected);
+            assert_eq!(line.alignment, Some(ratatui::layout::Alignment::Right));
+            assert_eq!(checklist_span, span, "line {expected:?}");
+            let mut x = 0usize;
+            for text_span in &line.spans {
+                let text: &str = &text_span.content;
+                if text.starts_with("List ") {
+                    assert!(text_span.style.add_modifier.contains(Modifier::UNDERLINED));
+                    assert_eq!(text_span.style.fg, Some(palette.muted));
+                    assert_eq!(Some((x, text_span.width())), span);
+                    assert_eq!(Some(text), list_text);
+                } else {
+                    assert!(
+                        !text_span.style.add_modifier.contains(Modifier::UNDERLINED),
+                        "unexpected underline on {text:?}"
+                    );
+                }
+                x += text_span.width();
+            }
+            assert_eq!(x, line.width());
+            if let (Some((offset, width)), Some(text)) = (span, list_text) {
+                let cells: String = expected.chars().skip(offset).take(width).collect();
+                assert_eq!(cells, text);
+            }
+        };
+
+        card.aggregate_metadata.checklist = Some("2/5".into());
+        check(&card, 80, " List 2/5 ", Some((1, 8)), Some("List 2/5"));
+        card.aggregate_metadata.agents = 2;
+        check(
+            &card,
+            80,
+            " Agents 2 · List 2/5 ",
+            Some((12, 8)),
+            Some("List 2/5"),
+        );
+        card.aggregate_metadata.context = Some(Context {
+            used: 16,
+            capacity: Some(100),
+        });
+        check(
+            &card,
+            80,
+            " Agents 2 · List 2/5 · ctx 16% ",
+            Some((12, 8)),
+            Some("List 2/5"),
+        );
+        card.aggregate_metadata.agents = 0;
+        check(
+            &card,
+            80,
+            " List 2/5 · ctx 16% ",
+            Some((1, 8)),
+            Some("List 2/5"),
+        );
+        card.aggregate_metadata.checklist = None;
+        card.aggregate_metadata.agents = 2;
+        check(&card, 80, " Agents 2 · ctx 16% ", None, None);
+        card.aggregate_metadata.context = None;
+        card.aggregate_metadata.agents = 0;
+        assert!(dashboard_progress_label(&card, 80, palette, true).is_none());
+
+        card.aggregate_metadata.checklist = Some("12/34".into());
+        card.aggregate_metadata.agents = 12;
+        card.aggregate_metadata.context = Some(Context {
+            used: 9,
+            capacity: Some(100),
+        });
+        check(
+            &card,
+            80,
+            " Agents 12 · List 12/34 · ctx 9% ",
+            Some((13, 10)),
+            Some("List 12/34"),
+        );
+
+        // Without the Dashboard scope the same line and span stay plain:
+        // the checklist reading is not underlined, so nothing looks clickable.
+        let (plain_line, plain_span) = dashboard_progress_label(&card, 80, palette, false).unwrap();
+        assert_eq!(plain_line.to_string(), " Agents 12 · List 12/34 · ctx 9% ");
+        assert_eq!(plain_span, Some((13, 10)));
+        for text_span in &plain_line.spans {
+            assert!(
+                !text_span.style.add_modifier.contains(Modifier::UNDERLINED),
+                "unexpected underline on {:?}",
+                text_span.content
+            );
+            if text_span.content.starts_with("List ") {
+                assert_eq!(text_span.style.fg, Some(palette.muted));
+            }
+        }
+
+        // Waiting suppresses both counts; only the context reading remains.
+        card.running = false;
+        card.waiting_for_user = true;
+        check(&card, 80, " ctx 9% ", None, None);
+        card.waiting_for_user = false;
+        assert!(dashboard_progress_label(&card, 80, palette, true).is_none());
+
+        // Fitting keeps the context priority: narrowing drops the checklist
+        // span together with its text instead of truncating it.
+        card.running = true;
+        card.aggregate_metadata.checklist = Some("2/5".into());
+        card.aggregate_metadata.agents = 0;
+        card.aggregate_metadata.context = Some(Context {
+            used: 16,
+            capacity: Some(100),
+        });
+        check(&card, 23, " ctx 16% ", None, None);
+        check(
+            &card,
+            24,
+            " List 2/5 · ctx 16% ",
+            Some((1, 8)),
+            Some("List 2/5"),
+        );
+
+        card.aggregate_metadata.agents = 2;
+        for width in 0..=48u16 {
+            let Some((line, span)) = dashboard_progress_label(&card, width, palette, true) else {
+                continue;
+            };
+            let text = line.to_string();
+            let mut x = 0usize;
+            let mut underlined = None;
+            for span_text in &line.spans {
+                if span_text.style.add_modifier.contains(Modifier::UNDERLINED) {
+                    assert!(underlined.is_none(), "width {width}: {text:?}");
+                    assert_eq!(span_text.style.fg, Some(palette.muted));
+                    underlined = Some((x, span_text.width(), span_text.content.to_string()));
+                }
+                x += span_text.width();
+            }
+            match (span, underlined) {
+                (Some((offset, width)), Some((x, underlined_width, underlined_text))) => {
+                    assert_eq!((offset, width), (x, underlined_width), "width {width}");
+                    assert_eq!(underlined_text, "List 2/5");
+                    assert!(text.contains("List 2/5"), "width {width}: {text:?}");
+                }
+                (None, None) => assert!(!text.contains("List "), "width {width}: {text:?}"),
+                pair => panic!("width {width}: mismatched span {pair:?} in {text:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn dashboard_checklist_rect_maps_right_aligned_line() {
+        let card = Rect::new(10, 5, 40, 8);
+        // Titles area spans x 11..49 on the bottom row (y 12); a 10-cell
+        // right-aligned line ends at x 49.
+        assert_eq!(
+            dashboard_checklist_rect(card, 10, (1, 8)),
+            Some(Rect::new(40, 12, 8, 1))
+        );
+        assert_eq!(
+            dashboard_checklist_rect(card, 10, (2, 8)),
+            Some(Rect::new(41, 12, 8, 1))
+        );
+        assert_eq!(
+            dashboard_checklist_rect(card, 21, (12, 8)),
+            Some(Rect::new(40, 12, 8, 1))
+        );
+        // Impossible placements omit the target instead of guessing.
+        assert_eq!(dashboard_checklist_rect(card, 39, (1, 8)), None);
+        assert_eq!(dashboard_checklist_rect(card, 10, (3, 8)), None);
+        assert_eq!(dashboard_checklist_rect(card, 10, (1, 0)), None);
+        assert_eq!(dashboard_checklist_rect(card, 0, (0, 1)), None);
+        assert_eq!(
+            dashboard_checklist_rect(Rect::new(0, 0, 2, 4), 1, (0, 1)),
+            None
+        );
+        assert_eq!(
+            dashboard_checklist_rect(Rect::new(0, 0, 10, 0), 4, (1, 2)),
+            None
+        );
+        for (line_width, span) in [(8, (1, 6)), (38, (30, 8)), (4, (1, 2))] {
+            let rect = dashboard_checklist_rect(card, line_width, span).unwrap();
+            assert!(rect.x > card.x && rect.right() < card.right(), "{rect:?}");
+            assert_eq!(rect.y, card.bottom() - 1);
+        }
+    }
+
+    #[test]
+    fn dashboard_checklist_hit_avoids_difficulty_badge() {
+        use crate::agent_progress::{Context, Entry, Status};
+        use crate::artifacts::{Difficulty, PlanClassification, StepStatus};
+
+        let (_temp, root) = crate::test_support::temp_utf8_dir();
+        let mut app = TuiApp::new(root.clone()).unwrap();
+        app.onboarding = None;
+        let mut run = plan_review_test_run(&root, &["plan", "implement"]);
+        run.metadata.status = TaskStatus::Running;
+        // Leave enough spare width beside the centered badge for the label.
+        run.metadata.labels = vec![
+            "implementation-work".into(),
+            "verification-suite".into(),
+            "review-and-delivery".into(),
+            "documentation".into(),
+        ];
+        run.metadata
+            .record_step_execution_start("plan", 1, OffsetDateTime::UNIX_EPOCH);
+        run.metadata.step_executions[0].difficulty = Some(PlanClassification::Classified {
+            difficulty: Difficulty::High,
+            reason: "Large change".into(),
+        });
+        let plan = run
+            .metadata
+            .steps
+            .iter_mut()
+            .find(|step| step.id == "plan")
+            .unwrap();
+        plan.status = StepStatus::Completed;
+        plan.attempts = 1;
+        let run_id = run.metadata.id;
+        let task_key = insert_dashboard_test_active(&mut app, &run, ActiveTaskPhase::Running);
+        app.recent_tasks = vec![run];
+        let active = app.active_tasks.get_mut(&task_key).unwrap();
+        active.progress.context = Some(Context {
+            used: 16,
+            capacity: Some(100),
+        });
+        active.progress.entries = vec![
+            Entry {
+                text: "first".into(),
+                status: Status::Completed,
+            },
+            Entry {
+                text: "second".into(),
+                status: Status::Completed,
+            },
+            Entry {
+                text: "third".into(),
+                status: Status::Active,
+            },
+            Entry {
+                text: "fourth".into(),
+                status: Status::Pending,
+            },
+        ];
+        app.open_core_tab(MainView::Dashboard);
+        let muted_fg = app.palette.muted_style().fg;
+        let mut widest_hits = Vec::new();
+        for width in [44u16, 56, 72, 96, 128] {
+            let buffer = render_dashboard_test_buffer(&mut app, width, 40);
+            let hits = app.layout.dashboard_checklist_hits.clone();
+            if width == 128 {
+                widest_hits.clone_from(&hits);
+            }
+            let badge = app
+                .layout
+                .main_content_hits
+                .iter()
+                .find(|hit| matches!(hit.kind, MainContentHitKind::Difficulty(_, _)))
+                .map(|hit| hit.area);
+            for hit in &hits {
+                assert_eq!(hit.selection, TaskCardSelection::Active(task_key));
+                assert_eq!(hit.source, DashboardProgressSource::ActiveTask(task_key));
+                assert_eq!(hit.task_id, Some(run_id));
+                let text: String = (0..hit.area.width)
+                    .map(|dx| buffer[(hit.area.x + dx, hit.area.y)].symbol().to_string())
+                    .collect();
+                assert_eq!(text, "List 2/4", "width {width}");
+                for dx in 0..hit.area.width {
+                    let cell = &buffer[(hit.area.x + dx, hit.area.y)];
+                    assert!(
+                        cell.modifier.contains(Modifier::UNDERLINED),
+                        "width {width}"
+                    );
+                    assert_eq!(Some(cell.fg), muted_fg, "width {width}");
+                }
+                assert!(
+                    !buffer[(hit.area.x - 1, hit.area.y)]
+                        .modifier
+                        .contains(Modifier::UNDERLINED),
+                    "width {width}"
+                );
+                assert!(
+                    !buffer[(hit.area.right(), hit.area.y)]
+                        .modifier
+                        .contains(Modifier::UNDERLINED),
+                    "width {width}"
+                );
+                if let Some(badge) = badge {
+                    let overlaps = hit.area.x < badge.right()
+                        && badge.x < hit.area.right()
+                        && hit.area.y == badge.y;
+                    assert!(!overlaps, "width {width}: hit {hit:?} over badge {badge:?}");
+                }
+                let progress = app
+                    .dashboard_checklist_progress_for_hit(hit)
+                    .expect("checklist hit resolves");
+                assert_eq!(progress.count_label(), Some("2/4".to_owned()));
+                assert_eq!(
+                    app.dashboard_checklist_hit_at(hit.area.x, hit.area.y),
+                    Some(*hit)
+                );
+            }
+            if width == 128 {
+                assert!(badge.is_some(), "expected a difficulty badge at width 128");
+                assert_eq!(hits.len(), 1);
+                // Warm rendering rebuilds the identical target.
+                let warm = render_dashboard_test_buffer(&mut app, width, 40);
+                assert_eq!(warm, buffer);
+                assert_eq!(app.layout.dashboard_checklist_hits, hits);
+            }
+        }
+        assert_eq!(widest_hits.len(), 1);
     }
 
     fn dashboard_test_task(root: &Utf8Path, title: &str, status: TaskStatus) -> RecentTask {

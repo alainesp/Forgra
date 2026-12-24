@@ -1,6 +1,8 @@
 use super::*;
 use crate::agent_progress::{Context, Progress, Status};
 
+const AGENT_PROGRESS_TITLE: &str = "Agent Progress";
+
 impl Context {
     pub(in crate::tui) fn label(self) -> String {
         match self.percent() {
@@ -121,7 +123,83 @@ impl Progress {
                 )));
             }
         }
+        if lines.is_empty() {
+            lines.push(Line::from("No progress reported"));
+        }
         lines
+    }
+
+    pub(in crate::tui) fn render_anchored_progress_dialog(
+        &self,
+        frame: &mut Frame<'_>,
+        terminal: Rect,
+        anchor: Rect,
+        icons: IconMode,
+        palette: ThemePalette,
+        scroll: &mut ProgressScroll,
+    ) -> Option<Rect> {
+        let terminal = terminal.intersection(frame.area());
+        if terminal.width < 5 || terminal.height < 3 {
+            return None;
+        }
+        let anchor = anchor.intersection(terminal);
+        let anchor_visible = !anchor.is_empty();
+
+        let details = self.details(icons, palette);
+        let content_width = details
+            .iter()
+            .map(|line| line.width())
+            .max()
+            .unwrap_or(0)
+            .max(display_width(AGENT_PROGRESS_TITLE));
+        let natural_width = (content_width
+            .saturating_add(4)
+            .min(76)
+            .min(usize::from(terminal.width))) as u16;
+
+        let above = anchor
+            .y
+            .saturating_sub(terminal.y)
+            .saturating_sub(ANCHORED_DIALOG_GAP);
+        let below = terminal
+            .bottom()
+            .saturating_sub(anchor.bottom())
+            .saturating_sub(ANCHORED_DIALOG_GAP);
+        let left = anchor
+            .x
+            .saturating_sub(terminal.x)
+            .saturating_sub(ANCHORED_DIALOG_GAP);
+        let right = terminal
+            .right()
+            .saturating_sub(anchor.right())
+            .saturating_sub(ANCHORED_DIALOG_GAP);
+
+        let (width, height_limit) = if anchor_visible && above.max(below) >= 3 {
+            (natural_width, above.max(below))
+        } else if anchor_visible && left.max(right) >= 5 {
+            (natural_width.min(left.max(right)), terminal.height)
+        } else {
+            (natural_width, terminal.height)
+        };
+
+        let model = wrap_progress_details(&details, width - 4);
+        let height = model
+            .lines
+            .len()
+            .saturating_add(2)
+            .min(usize::from(height_limit)) as u16;
+
+        let area = anchored_progress_rect(terminal, anchor, centered_rect(width, height, terminal));
+        render_progress_popup(
+            frame,
+            area,
+            palette,
+            model,
+            &mut scroll.rows,
+            &mut scroll.offset,
+            1,
+        );
+        Some(area)
     }
 }
 
@@ -135,6 +213,66 @@ fn grouped(n: u64) -> String {
         result.push(c);
     }
     result
+}
+
+struct ProgressRows {
+    lines: Vec<Line<'static>>,
+    starts: Vec<(usize, usize)>,
+}
+
+fn wrap_progress_details(details: &[Line<'static>], text_width: u16) -> ProgressRows {
+    let mut starts = Vec::new();
+    let mut lines = Vec::new();
+    for (index, line) in details.iter().enumerate() {
+        lines.extend(ReadingRows::wrap(
+            line,
+            text_width.max(1),
+            index,
+            &mut starts,
+        ));
+    }
+    ProgressRows { lines, starts }
+}
+
+fn render_progress_popup(
+    frame: &mut Frame<'_>,
+    area: Rect,
+    palette: ThemePalette,
+    ProgressRows { lines, starts }: ProgressRows,
+    rows: &mut ReadingRows,
+    offset: &mut usize,
+    horizontal_padding: u16,
+) {
+    let block = panel_block(AGENT_PROGRESS_TITLE, palette);
+    let content_area = inset_rect(block.inner(area), horizontal_padding, 0);
+    rows.refit(starts, offset);
+    let visible = usize::from(content_area.height);
+    *offset = (*offset).min(lines.len().saturating_sub(visible));
+    frame.render_widget(Clear, area);
+    frame.render_widget(block, area);
+    if content_area.width == 0 || content_area.height == 0 {
+        return;
+    }
+    let lines: Vec<_> = lines.into_iter().skip(*offset).take(visible).collect();
+    frame.render_widget(Paragraph::new(lines), content_area);
+}
+
+fn progress_scroll_key(offset: &mut usize, key: KeyCode) {
+    match key {
+        KeyCode::Up => *offset = offset.saturating_sub(1),
+        KeyCode::Down => *offset = offset.saturating_add(1),
+        KeyCode::PageUp => *offset = offset.saturating_sub(10),
+        KeyCode::PageDown => *offset = offset.saturating_add(10),
+        KeyCode::Home => *offset = 0,
+        KeyCode::End => *offset = usize::MAX,
+        _ => {}
+    }
+}
+
+impl ProgressScroll {
+    pub(in crate::tui) fn scroll_key(&mut self, key: KeyCode) {
+        progress_scroll_key(&mut self.offset, key);
+    }
 }
 
 impl TuiApp {
@@ -215,19 +353,14 @@ impl TuiApp {
     }
 
     pub(super) fn progress_key(&mut self, key: KeyCode) {
+        if key == KeyCode::Esc {
+            self.progress_dialog = None;
+            return;
+        }
         let Some((_, scroll)) = &mut self.progress_dialog else {
             return;
         };
-        match key {
-            KeyCode::Esc => self.progress_dialog = None,
-            KeyCode::Up => *scroll = scroll.saturating_sub(1),
-            KeyCode::Down => *scroll = scroll.saturating_add(1),
-            KeyCode::PageUp => *scroll = scroll.saturating_sub(10),
-            KeyCode::PageDown => *scroll = scroll.saturating_add(10),
-            KeyCode::Home => *scroll = 0,
-            KeyCode::End => *scroll = usize::MAX,
-            _ => {}
-        }
+        progress_scroll_key(scroll, key);
     }
 
     pub(super) fn render_progress_dialog(&mut self, frame: &mut Frame<'_>, root: Rect) {
@@ -238,44 +371,213 @@ impl TuiApp {
             self.progress_dialog = None;
             return;
         };
-        let mut details = progress.details(self.icon_mode, self.palette);
-        if details.is_empty() {
-            details.push(Line::from("No progress reported"));
-        }
-        let (area, (lines, starts)) = fit_reading(root, 76, 0, None, |w| {
-            let mut starts = Vec::new();
-            let model = details
-                .iter()
-                .enumerate()
-                .flat_map(|(i, line)| {
-                    ReadingRows::wrap(line, w.saturating_sub(2).max(1), i, &mut starts)
-                })
-                .collect::<Vec<_>>();
+        let details = progress.details(self.icon_mode, self.palette);
+        let (area, model) = fit_reading(root, 76, 0, None, |w| {
+            let model = wrap_progress_details(&details, w.saturating_sub(2));
             Reading {
-                rows: model.len(),
+                rows: model.lines.len(),
                 chrome: 2,
                 baseline: 22,
-                title: 14,
-                model: (model, starts),
-                progress: |(_, starts), n| starts[n],
+                title: display_width(AGENT_PROGRESS_TITLE),
+                model,
+                progress: |model, n| model.starts[n],
             }
         });
-        let block = panel_block("Agent Progress", self.palette);
-        let inner = block.inner(area);
         let mut offset = offset;
-        self.progress_rows.refit(starts, &mut offset);
-        let offset = offset.min(lines.len().saturating_sub(inner.height as usize));
-        self.progress_dialog = Some((id, offset));
         self.set_cursor_target(None);
-        frame.render_widget(Clear, area);
-        frame.render_widget(block, area);
-        frame.render_widget(Paragraph::new(lines[offset..].to_vec()), inner);
+        render_progress_popup(
+            frame,
+            area,
+            self.palette,
+            model,
+            &mut self.progress_rows,
+            &mut offset,
+            0,
+        );
+        self.progress_dialog = Some((id, offset));
+    }
+
+    fn fresh_dashboard_checklist_hit(
+        &self,
+        target: DashboardChecklistHit,
+    ) -> Option<DashboardChecklistHit> {
+        self.layout
+            .dashboard_checklist_hits
+            .iter()
+            .find(|hit| {
+                hit.pane_id == target.pane_id
+                    && hit.tab_id == target.tab_id
+                    && hit.selection == target.selection
+                    && hit.task_id == target.task_id
+                    && hit.source == target.source
+            })
+            .copied()
+    }
+
+    fn check_dashboard_checklist_dialog(&mut self) -> bool {
+        let Some(target) = self
+            .dashboard_checklist_dialog
+            .as_ref()
+            .map(|dialog| dialog.target)
+        else {
+            return false;
+        };
+        let valid = self
+            .fresh_dashboard_checklist_hit(target)
+            .is_some_and(|fresh| self.dashboard_checklist_progress_for_hit(&fresh).is_some());
+        if !valid {
+            self.dashboard_checklist_dialog = None;
+        }
+        valid
+    }
+
+    fn dashboard_checklist_dialog_superseded_by_other_overlay(&self) -> bool {
+        self.pending_quit.is_some()
+            || self.tree.open
+            || self.notifications.details_open()
+            || self.opencode_view.is_some()
+            || self.current_visible_modal_dialog().is_some()
+            || self.subtasks.is_some()
+            || self.subtask_details.is_some()
+            || self.plan_visible()
+            || self.onboarding.is_some()
+            || self.other_non_footer_overlay_open()
+            || self.harness_limits_overlay.is_some()
+            || self.recovery_picker.is_some()
+    }
+
+    pub(in crate::tui) fn dismiss_superseded_dashboard_checklist_dialog(&mut self) {
+        if self.dashboard_checklist_dialog.is_some()
+            && self.dashboard_checklist_dialog_superseded_by_other_overlay()
+        {
+            self.dashboard_checklist_dialog = None;
+        }
+    }
+
+    pub(in crate::tui) fn invalidate_dashboard_checklist_geometry(&mut self) {
+        if let Some(dialog) = self.dashboard_checklist_dialog.as_mut() {
+            dialog.rendered = None;
+        }
+    }
+
+    pub(in crate::tui) fn route_dashboard_checklist_input(
+        &mut self,
+        handle: impl FnOnce(&mut Self),
+    ) -> bool {
+        if self.dashboard_checklist_dialog.is_none() {
+            return false;
+        }
+        if self.check_dashboard_checklist_dialog() {
+            handle(self);
+        }
+        true
+    }
+
+    pub(in crate::tui) fn open_dashboard_checklist_dialog(&mut self, hit: DashboardChecklistHit) {
+        if self.dashboard_checklist_progress_for_hit(&hit).is_none() {
+            return;
+        }
+        self.clear_transient_overlays();
+        self.dashboard_checklist_dialog = Some(DashboardChecklistDialog {
+            target: hit,
+            scroll: ProgressScroll::default(),
+            rendered: None,
+        });
+    }
+
+    pub(in crate::tui) fn dashboard_checklist_key(&mut self, key: KeyEvent) {
+        if key.kind != KeyEventKind::Press {
+            return;
+        }
+        match key.code {
+            KeyCode::Esc => self.dashboard_checklist_dialog = None,
+            KeyCode::Up
+            | KeyCode::Down
+            | KeyCode::PageUp
+            | KeyCode::PageDown
+            | KeyCode::Home
+            | KeyCode::End => {
+                if let Some(dialog) = self.dashboard_checklist_dialog.as_mut() {
+                    dialog.scroll.scroll_key(key.code);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    pub(in crate::tui) fn dashboard_checklist_mouse(&mut self, mouse: MouseEvent) {
+        match mouse.kind {
+            MouseEventKind::ScrollDown | MouseEventKind::ScrollUp => {
+                let code = if mouse.kind == MouseEventKind::ScrollDown {
+                    KeyCode::Down
+                } else {
+                    KeyCode::Up
+                };
+                if let Some(dialog) = self.dashboard_checklist_dialog.as_mut() {
+                    dialog.scroll.scroll_key(code);
+                }
+            }
+            MouseEventKind::Down(MouseButton::Left) => {
+                let Some((target, rendered)) = self
+                    .dashboard_checklist_dialog
+                    .as_ref()
+                    .map(|dialog| (dialog.target, dialog.rendered))
+                else {
+                    return;
+                };
+                if let Some(fresh) = self.fresh_dashboard_checklist_hit(target)
+                    && point_in_rect(mouse.column, mouse.row, fresh.area)
+                {
+                    self.dashboard_checklist_dialog = None;
+                    return;
+                }
+                if rendered.is_some_and(|area| point_in_rect(mouse.column, mouse.row, area)) {
+                    return;
+                }
+                self.dashboard_checklist_dialog = None;
+            }
+            _ => {}
+        }
+    }
+
+    pub(in crate::tui) fn render_dashboard_checklist_dialog(
+        &mut self,
+        frame: &mut Frame<'_>,
+        root: Rect,
+    ) -> bool {
+        // Keep the scroll state local while borrowing live progress from the app.
+        let Some(mut dialog) = self.dashboard_checklist_dialog.take() else {
+            return false;
+        };
+        let Some(fresh) = self.fresh_dashboard_checklist_hit(dialog.target) else {
+            return false;
+        };
+        let Some(progress) = self.dashboard_checklist_progress_for_hit(&fresh) else {
+            return false;
+        };
+        dialog.rendered = progress.render_anchored_progress_dialog(
+            frame,
+            root,
+            fresh.area,
+            self.icon_mode,
+            self.palette,
+            &mut dialog.scroll,
+        );
+        if dialog.rendered.is_none() {
+            return false;
+        }
+        self.set_cursor_target(None);
+        dialog.target = fresh;
+        self.dashboard_checklist_dialog = Some(dialog);
+        true
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::agent_progress::{Entry, Update};
+    use ratatui::{Terminal, backend::TestBackend, buffer::Buffer};
 
     #[test]
     fn agent_progress_drops_agent_count_before_context() {
@@ -321,5 +623,747 @@ mod tests {
             };
             assert_eq!(ctx.style(base, palette).fg, Some(color));
         }
+    }
+
+    fn entry(text: &str, status: Status) -> Entry {
+        Entry {
+            text: text.to_owned(),
+            status,
+        }
+    }
+
+    fn sample_progress() -> Progress {
+        let mut progress = Progress {
+            notice: Some("Provider notice here".to_owned()),
+            context: Some(Context {
+                used: 42000,
+                capacity: Some(200000),
+            }),
+            entries: vec![
+                entry("First done", Status::Completed),
+                entry("Second active", Status::Active),
+                entry("Third pending", Status::Pending),
+                entry("Fourth pending", Status::Pending),
+            ],
+            ..Default::default()
+        };
+        for (id, name, role) in [("a1", "Alpha", "researcher"), ("a2", "Beta", "reviewer")] {
+            let tool = serde_json::json!({
+                "title": "launch_subagent",
+                "rawInput": {"name": name, "role": role},
+            });
+            progress.apply(crate::agent_progress::acp_tool(id, &tool, false).unwrap());
+        }
+        progress
+    }
+
+    fn simple_progress() -> Progress {
+        Progress {
+            context: Some(Context {
+                used: 1,
+                capacity: None,
+            }),
+            ..Default::default()
+        }
+    }
+
+    fn numbered_progress(count: usize) -> Progress {
+        Progress {
+            entries: (0..count)
+                .map(|i| entry(&format!("Item {i:02}"), Status::Pending))
+                .collect(),
+            ..Default::default()
+        }
+    }
+
+    fn anchored_render(
+        progress: &Progress,
+        terminal: Rect,
+        anchor: Rect,
+        icons: IconMode,
+        scroll: &mut ProgressScroll,
+    ) -> (Option<Rect>, Buffer) {
+        let width = terminal.x.saturating_add(terminal.width);
+        let height = terminal.y.saturating_add(terminal.height);
+        let mut term = Terminal::new(TestBackend::new(width, height)).unwrap();
+        let mut rendered = None;
+        term.draw(|frame| {
+            rendered = progress.render_anchored_progress_dialog(
+                frame,
+                terminal,
+                anchor,
+                icons,
+                ThemePalette::default(),
+                scroll,
+            );
+        })
+        .unwrap();
+        (rendered, term.backend().buffer().clone())
+    }
+
+    fn buffer_text(buffer: &Buffer) -> String {
+        (0..buffer.area.height)
+            .map(|y| {
+                (0..buffer.area.width)
+                    .map(|x| buffer[(x, y)].symbol())
+                    .collect::<String>()
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    fn buffer_row_text(buffer: &Buffer, area: Rect, y: u16) -> String {
+        (area.x..area.x.saturating_add(area.width))
+            .map(|x| buffer[(x, y)].symbol())
+            .collect()
+    }
+
+    #[test]
+    fn agent_progress_anchored_details_fidelity_and_styles() {
+        let palette = ThemePalette::default();
+        let progress = sample_progress();
+        let lines: Vec<String> = progress
+            .details(IconMode::Unicode, palette)
+            .iter()
+            .map(|line| line.to_string())
+            .collect();
+        assert_eq!(
+            lines,
+            vec![
+                "Provider notice here",
+                "Context window   42,000 / 200,000 tokens (21%)",
+                "",
+                "Checklist   1/4",
+                "  ✓ First done",
+                "  › Second active",
+                "  ○ Third pending",
+                "  ○ Fourth pending",
+                "Subagents",
+                "  #1 Alpha researcher  launching",
+                "  #2 Beta reviewer  launching",
+            ]
+        );
+        let unicode = progress.details(IconMode::Unicode, palette);
+        assert_eq!(unicode[1].style.fg, Some(palette.text));
+        assert_eq!(unicode[3].style.fg, Some(palette.accent));
+        assert_eq!(unicode[4].style.fg, Some(palette.muted));
+        assert_eq!(unicode[5].style.fg, Some(palette.accent));
+        assert_eq!(unicode[6].style.fg, Some(palette.text));
+        assert_eq!(unicode[8].style.fg, Some(palette.accent));
+
+        let ascii: Vec<String> = progress
+            .details(IconMode::Ascii, palette)
+            .iter()
+            .map(|line| line.to_string())
+            .collect();
+        assert_eq!(ascii[4], "  [x] First done");
+        assert_eq!(ascii[5], "  > Second active");
+        assert_eq!(ascii[6], "  [ ] Third pending");
+
+        for (used, capacity, expected, color) in [
+            (158_000, Some(200_000), "(79%)", palette.text),
+            (160_000, Some(200_000), "(80%)", palette.warning),
+            (188_000, Some(200_000), "(94%)", palette.warning),
+            (190_000, Some(200_000), "(95%)", palette.error),
+            (42_000, None, "tokens", palette.text),
+            (42_000, Some(0), "tokens", palette.text),
+        ] {
+            let progress = Progress {
+                context: Some(Context { used, capacity }),
+                ..Default::default()
+            };
+            let line = &progress.details(IconMode::Unicode, palette)[0];
+            assert!(line.to_string().contains(expected), "{line}");
+            assert_eq!(line.style.fg, Some(color), "{line}");
+            assert!(!line.to_string().contains('%') || capacity.is_some_and(|c| c > 0));
+        }
+        let no_capacity = Progress {
+            context: Some(Context {
+                used: 42000,
+                capacity: None,
+            }),
+            ..Default::default()
+        }
+        .details(IconMode::Unicode, palette)[0]
+            .to_string();
+        assert_eq!(no_capacity, "Context window   42,000 tokens");
+
+        for (status, color) in [
+            (Status::Completed, palette.muted),
+            (Status::Active, palette.accent),
+            (Status::Pending, palette.text),
+        ] {
+            let wrapped = Progress {
+                entries: vec![entry(&"x".repeat(40), status)],
+                ..Default::default()
+            };
+            let (rect, buffer) = anchored_render(
+                &wrapped,
+                Rect::new(0, 0, 24, 20),
+                Rect::new(8, 1, 8, 1),
+                IconMode::Unicode,
+                &mut ProgressScroll::default(),
+            );
+            let rect = rect.expect("wrapped popup");
+            let mut cells = 0;
+            for y in rect.y + 2..rect.bottom() - 1 {
+                for x in rect.x + 2..rect.right() - 2 {
+                    let cell = &buffer[(x, y)];
+                    if cell.symbol() == "x" {
+                        assert_eq!(cell.fg, color);
+                        cells += 1;
+                    }
+                }
+            }
+            assert_eq!(cells, 40, "{}", buffer_text(&buffer));
+        }
+    }
+
+    #[test]
+    fn agent_progress_anchored_natural_sizing() {
+        let mut scroll = ProgressScroll::default();
+        let (rect, buffer) = anchored_render(
+            &simple_progress(),
+            Rect::new(0, 0, 80, 24),
+            Rect::new(10, 2, 8, 1),
+            IconMode::Unicode,
+            &mut scroll,
+        );
+        assert_eq!(rect, Some(Rect::new(0, 5, 29, 3)));
+        let rect = rect.unwrap();
+        let title_row = buffer_row_text(&buffer, rect, rect.y);
+        assert!(title_row.contains("Agent Progress"), "{title_row}");
+        assert_eq!(buffer[(rect.x + 1, rect.y + 1)].symbol(), " ");
+        assert_eq!(buffer[(rect.x + 2, rect.y + 1)].symbol(), "C");
+        assert_eq!(
+            buffer[(rect.x.saturating_add(rect.width - 2), rect.y + 1)].symbol(),
+            " "
+        );
+        assert!(buffer_text(&buffer).contains("Context window   1 tokens"));
+
+        let mut scroll = ProgressScroll::default();
+        let (rect, buffer) = anchored_render(
+            &Progress::default(),
+            Rect::new(0, 0, 80, 24),
+            Rect::new(10, 2, 8, 1),
+            IconMode::Unicode,
+            &mut scroll,
+        );
+        assert_eq!(rect, Some(Rect::new(2, 5, 24, 3)));
+        assert!(buffer_text(&buffer).contains("No progress reported"));
+
+        let wide = Progress {
+            entries: vec![entry(&"界".repeat(10), Status::Completed)],
+            ..Default::default()
+        };
+        let mut scroll = ProgressScroll::default();
+        let (rect, buffer) = anchored_render(
+            &wide,
+            Rect::new(0, 0, 80, 24),
+            Rect::new(30, 2, 10, 1),
+            IconMode::Unicode,
+            &mut scroll,
+        );
+        assert_eq!(rect, Some(Rect::new(21, 5, 28, 4)));
+        assert!(
+            buffer_text(&buffer).contains("界"),
+            "{}",
+            buffer_text(&buffer)
+        );
+
+        let long = Progress {
+            entries: vec![entry(&"x".repeat(100), Status::Pending)],
+            ..Default::default()
+        };
+        let mut scroll = ProgressScroll::default();
+        let (rect, buffer) = anchored_render(
+            &long,
+            Rect::new(0, 0, 120, 24),
+            Rect::new(50, 2, 10, 1),
+            IconMode::Unicode,
+            &mut scroll,
+        );
+        assert_eq!(rect.map(|r| (r.width, r.height)), Some((76, 6)));
+        assert!(buffer_text(&buffer).contains(&"x".repeat(40)));
+
+        let mut scroll = ProgressScroll::default();
+        let (rect, _) = anchored_render(
+            &long,
+            Rect::new(0, 0, 60, 24),
+            Rect::new(20, 2, 10, 1),
+            IconMode::Unicode,
+            &mut scroll,
+        );
+        assert_eq!(rect.map(|r| r.width), Some(60));
+    }
+
+    #[test]
+    fn agent_progress_anchored_vertical_placement() {
+        let cases = [
+            // Near the top: below, exactly two cells under the anchor.
+            (
+                Rect::new(0, 0, 80, 24),
+                Rect::new(30, 0, 10, 1),
+                Rect::new(21, 3, 29, 3),
+            ),
+            // Near the bottom: above, exactly two cells over the anchor.
+            (
+                Rect::new(0, 0, 80, 24),
+                Rect::new(30, 22, 10, 1),
+                Rect::new(21, 17, 29, 3),
+            ),
+            // Equal vertical space: below wins the tie.
+            (
+                Rect::new(0, 0, 80, 24),
+                Rect::new(30, 11, 10, 2),
+                Rect::new(21, 15, 29, 3),
+            ),
+            // Horizontal clamping at both edges.
+            (
+                Rect::new(0, 0, 80, 24),
+                Rect::new(0, 2, 4, 1),
+                Rect::new(0, 5, 29, 3),
+            ),
+            (
+                Rect::new(0, 0, 80, 24),
+                Rect::new(76, 2, 4, 1),
+                Rect::new(51, 5, 29, 3),
+            ),
+            // Exactly three usable rows below still selects vertical placement.
+            (
+                Rect::new(0, 0, 80, 10),
+                Rect::new(30, 3, 10, 2),
+                Rect::new(21, 7, 29, 3),
+            ),
+            // Nonzero terminal origin.
+            (
+                Rect::new(5, 5, 80, 24),
+                Rect::new(35, 7, 10, 1),
+                Rect::new(26, 10, 29, 3),
+            ),
+        ];
+        for (terminal, anchor, expected) in cases {
+            let mut scroll = ProgressScroll::default();
+            let (rect, _) = anchored_render(
+                &simple_progress(),
+                terminal,
+                anchor,
+                IconMode::Unicode,
+                &mut scroll,
+            );
+            assert_eq!(rect, Some(expected), "anchor {anchor:?}");
+        }
+    }
+
+    #[test]
+    fn agent_progress_anchored_side_placement_and_recovery() {
+        let progress = sample_progress();
+        let cases = [
+            // Both vertical spaces are below three rows; the wider right side wins
+            // and the popup width shrinks to the usable side space.
+            (
+                Rect::new(0, 0, 80, 8),
+                Rect::new(30, 3, 10, 2),
+                Rect::new(42, 0, 38, 8),
+            ),
+            // The wider left side wins.
+            (
+                Rect::new(0, 0, 80, 8),
+                Rect::new(55, 3, 10, 2),
+                Rect::new(3, 0, 50, 8),
+            ),
+            // Tied horizontal space prefers the right side.
+            (
+                Rect::new(0, 0, 80, 8),
+                Rect::new(35, 3, 10, 2),
+                Rect::new(47, 0, 33, 8),
+            ),
+        ];
+        for (terminal, anchor, expected) in cases {
+            let mut scroll = ProgressScroll::default();
+            let (rect, _) =
+                anchored_render(&progress, terminal, anchor, IconMode::Unicode, &mut scroll);
+            assert_eq!(rect, Some(expected), "anchor {anchor:?}");
+        }
+
+        // With no usable side, placement falls back to centered; enlarging the
+        // terminal returns to anchored placement on the next frame.
+        let mut scroll = ProgressScroll::default();
+        let (rect, _) = anchored_render(
+            &progress,
+            Rect::new(0, 0, 20, 8),
+            Rect::new(6, 3, 8, 2),
+            IconMode::Unicode,
+            &mut scroll,
+        );
+        assert_eq!(rect, Some(Rect::new(0, 0, 20, 8)));
+        assert_eq!(rect, Some(centered_rect(20, 8, Rect::new(0, 0, 20, 8))));
+        let (rect, _) = anchored_render(
+            &progress,
+            Rect::new(0, 0, 80, 24),
+            Rect::new(30, 2, 10, 1),
+            IconMode::Unicode,
+            &mut scroll,
+        );
+        assert_eq!(rect, Some(Rect::new(10, 5, 50, 13)));
+    }
+
+    #[test]
+    fn agent_progress_anchored_invalid_and_tiny_geometry() {
+        for terminal in [
+            Rect::new(0, 0, 4, 24),
+            Rect::new(0, 0, 80, 2),
+            Rect::new(0, 0, 0, 0),
+            Rect::new(3, 3, 4, 3),
+        ] {
+            let mut scroll = ProgressScroll {
+                offset: 7,
+                ..Default::default()
+            };
+            let (rect, buffer) = anchored_render(
+                &sample_progress(),
+                terminal,
+                Rect::new(1, 1, 2, 1),
+                IconMode::Unicode,
+                &mut scroll,
+            );
+            assert_eq!(rect, None, "terminal {terminal:?}");
+            assert_eq!(scroll.offset, 7, "reading position is preserved");
+            assert!(buffer_text(&buffer).trim().is_empty());
+        }
+
+        let mut scroll = ProgressScroll {
+            offset: 3,
+            ..Default::default()
+        };
+        let (rect, _) = anchored_render(
+            &Progress::default(),
+            Rect::new(0, 0, 5, 3),
+            Rect::new(0, 0, 0, 0),
+            IconMode::Unicode,
+            &mut scroll,
+        );
+        assert_eq!(rect, Some(Rect::new(0, 0, 5, 3)));
+        assert_eq!(scroll.offset, 3, "offset clamps to the rendered extent");
+
+        // Empty and entirely off-screen anchors use the centered fallback.
+        for anchor in [Rect::new(10, 10, 0, 1), Rect::new(200, 200, 10, 2)] {
+            let mut scroll = ProgressScroll::default();
+            let (rect, _) = anchored_render(
+                &simple_progress(),
+                Rect::new(0, 0, 80, 24),
+                anchor,
+                IconMode::Unicode,
+                &mut scroll,
+            );
+            assert_eq!(rect, Some(Rect::new(25, 10, 29, 3)), "anchor {anchor:?}");
+        }
+
+        // Only the visible portion of an oversized label determines its center.
+        let mut term = Terminal::new(TestBackend::new(90, 30)).unwrap();
+        term.draw(|frame| {
+            let rect = simple_progress().render_anchored_progress_dialog(
+                frame,
+                Rect::new(10, 5, 120, 50),
+                Rect::new(30, 7, 100, 1),
+                IconMode::Unicode,
+                ThemePalette::default(),
+                &mut scroll,
+            );
+            assert_eq!(rect, Some(Rect::new(46, 10, 29, 3)));
+        })
+        .unwrap();
+
+        // A clipped anchor stays contained and keeps its two-cell separation.
+        let mut scroll = ProgressScroll::default();
+        let (rect, _) = anchored_render(
+            &simple_progress(),
+            Rect::new(0, 0, 80, 24),
+            Rect::new(76, 2, 10, 1),
+            IconMode::Unicode,
+            &mut scroll,
+        );
+        assert_eq!(rect, Some(Rect::new(51, 5, 29, 3)));
+
+        let mut scroll = ProgressScroll::default();
+        let (rect, buffer) = anchored_render(
+            &sample_progress(),
+            Rect::new(5, 5, 80, 24),
+            Rect::new(0, 7, 10, 1),
+            IconMode::Unicode,
+            &mut scroll,
+        );
+        let rect = rect.expect("clipped anchor popup");
+        assert!(rect.x >= 5 && rect.y >= 5);
+        assert!(rect.x.saturating_add(rect.width) <= 85);
+        assert!(rect.y.saturating_add(rect.height) <= 29);
+        for y in 0..buffer.area.height {
+            for x in 0..buffer.area.width {
+                let inside = x >= rect.x
+                    && x < rect.x.saturating_add(rect.width)
+                    && y >= rect.y
+                    && y < rect.y.saturating_add(rect.height);
+                if !inside {
+                    assert_eq!(buffer[(x, y)].symbol(), " ", "cell ({x}, {y})");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn agent_progress_anchored_scroll_and_reflow() {
+        let progress = numbered_progress(30);
+        let terminal = Rect::new(0, 0, 40, 12);
+        let anchor = Rect::new(15, 1, 10, 1);
+        let mut scroll = ProgressScroll::default();
+        let render = |scroll: &mut ProgressScroll| {
+            anchored_render(&progress, terminal, anchor, IconMode::Unicode, scroll)
+        };
+
+        let (rect, buffer) = render(&mut scroll);
+        let rect = rect.expect("popup");
+        assert!(
+            buffer_row_text(&buffer, rect, rect.y + 1).contains("Checklist   0/30"),
+            "{}",
+            buffer_text(&buffer)
+        );
+        assert_eq!(scroll.offset, 0);
+
+        scroll.scroll_key(KeyCode::Down);
+        let (rect, buffer) = render(&mut scroll);
+        let rect = rect.unwrap();
+        assert_eq!(scroll.offset, 1);
+        assert!(buffer_row_text(&buffer, rect, rect.y + 1).contains("Item 00"));
+
+        scroll.scroll_key(KeyCode::PageDown);
+        let (rect, buffer) = render(&mut scroll);
+        let rect = rect.unwrap();
+        assert_eq!(scroll.offset, 11);
+        assert!(buffer_row_text(&buffer, rect, rect.y + 1).contains("Item 10"));
+
+        scroll.scroll_key(KeyCode::PageUp);
+        let (_, _) = render(&mut scroll);
+        assert_eq!(scroll.offset, 1);
+
+        scroll.scroll_key(KeyCode::Up);
+        let (_, _) = render(&mut scroll);
+        assert_eq!(scroll.offset, 0);
+        scroll.scroll_key(KeyCode::Up);
+        let (_, _) = render(&mut scroll);
+        assert_eq!(scroll.offset, 0, "scrolling past the top stays safe");
+
+        scroll.scroll_key(KeyCode::End);
+        let (_, buffer) = render(&mut scroll);
+        assert_eq!(scroll.offset, 25);
+        let text = buffer_text(&buffer);
+        assert!(text.contains("Item 29"), "{text}");
+        assert!(!text.contains("Item 00"), "{text}");
+
+        scroll.scroll_key(KeyCode::Down);
+        let (_, _) = render(&mut scroll);
+        assert_eq!(scroll.offset, 25, "scrolling past the end stays safe");
+
+        scroll.scroll_key(KeyCode::Home);
+        let (_, _) = render(&mut scroll);
+        assert_eq!(scroll.offset, 0);
+
+        // Escape and unrelated keys belong to the owning handler, not the
+        // shared scroll helper.
+        scroll.offset = 5;
+        for key in [KeyCode::Esc, KeyCode::Char('x'), KeyCode::Enter] {
+            progress_scroll_key(&mut scroll.offset, key);
+            assert_eq!(scroll.offset, 5, "{key:?}");
+        }
+
+        // Resizing preserves the logical passage through wrapping changes.
+        let long = Progress {
+            entries: (0..20)
+                .map(|i| {
+                    entry(
+                        &format!("Item {i:02} alpha beta gamma delta epsilon zeta"),
+                        Status::Pending,
+                    )
+                })
+                .collect(),
+            ..Default::default()
+        };
+        let mut scroll = ProgressScroll {
+            offset: 11,
+            ..Default::default()
+        };
+        let (rect, buffer) = anchored_render(
+            &long,
+            Rect::new(0, 0, 80, 14),
+            Rect::new(30, 1, 10, 1),
+            IconMode::Unicode,
+            &mut scroll,
+        );
+        let rect = rect.expect("wide popup");
+        assert!(buffer_row_text(&buffer, rect, rect.y + 1).contains("Item 10"));
+        let (rect, buffer) = anchored_render(
+            &long,
+            Rect::new(0, 0, 40, 14),
+            Rect::new(15, 1, 10, 1),
+            IconMode::Unicode,
+            &mut scroll,
+        );
+        let rect = rect.expect("narrow popup");
+        assert!(
+            buffer_row_text(&buffer, rect, rect.y + 1).contains("Item 10"),
+            "{}",
+            buffer_text(&buffer)
+        );
+    }
+
+    #[test]
+    fn agent_progress_anchored_live_updates_and_isolation() {
+        let mut progress = sample_progress();
+        let terminal = Rect::new(0, 0, 80, 24);
+        let anchor = Rect::new(30, 2, 10, 1);
+        let mut scroll = ProgressScroll::default();
+        let (_, buffer) =
+            anchored_render(&progress, terminal, anchor, IconMode::Unicode, &mut scroll);
+        assert!(buffer_text(&buffer).contains("42,000"));
+
+        progress.context = Some(Context {
+            used: 100000,
+            capacity: Some(200000),
+        });
+        progress.entries[0].text = "Renamed done".to_owned();
+        progress.entries[1].status = Status::Completed;
+        progress.entries.truncate(2);
+        progress.agents[1].status = "finished".into();
+        scroll.offset = 8;
+        let (_, buffer) =
+            anchored_render(&progress, terminal, anchor, IconMode::Unicode, &mut scroll);
+        let text = buffer_text(&buffer);
+        assert!(text.contains("100,000"), "{text}");
+        assert!(text.contains("Checklist   2/2"), "{text}");
+        assert!(text.contains("Renamed done"), "{text}");
+        assert!(text.contains("#2 Beta reviewer  finished"), "{text}");
+        assert_eq!(scroll.offset, 0, "shrinking content clamps the offset");
+
+        scroll.scroll_key(KeyCode::End);
+        progress.entries.extend(numbered_progress(50).entries);
+        let (grown, buffer) =
+            anchored_render(&progress, terminal, anchor, IconMode::Unicode, &mut scroll);
+        assert_eq!(grown.unwrap().height, 19);
+        assert!(buffer_text(&buffer).contains("Item 49"));
+        assert!(scroll.offset > 0);
+
+        progress.apply(Update::Reset);
+        let (_, buffer) =
+            anchored_render(&progress, terminal, anchor, IconMode::Unicode, &mut scroll);
+        assert!(buffer_text(&buffer).contains("No progress reported"));
+        assert_eq!(scroll.offset, 0);
+
+        // Independent scroll states keep separate offsets and row histories
+        // when their renders interleave.
+        let numbered = numbered_progress(30);
+        let small = Rect::new(0, 0, 40, 12);
+        let small_anchor = Rect::new(15, 1, 10, 1);
+        let mut first = ProgressScroll::default();
+        let mut second = ProgressScroll::default();
+        let _ = anchored_render(
+            &numbered,
+            small,
+            small_anchor,
+            IconMode::Unicode,
+            &mut first,
+        );
+        first.scroll_key(KeyCode::PageDown);
+        let _ = anchored_render(
+            &numbered,
+            small,
+            small_anchor,
+            IconMode::Unicode,
+            &mut first,
+        );
+        assert_eq!(first.offset, 10);
+        let _ = anchored_render(
+            &simple_progress(),
+            small,
+            small_anchor,
+            IconMode::Unicode,
+            &mut second,
+        );
+        assert_eq!(second.offset, 0);
+        assert_eq!(first.offset, 10);
+        let (rect, buffer) = anchored_render(
+            &numbered,
+            small,
+            small_anchor,
+            IconMode::Unicode,
+            &mut first,
+        );
+        let rect = rect.expect("popup");
+        assert!(buffer_row_text(&buffer, rect, rect.y + 1).contains("Item 09"));
+        assert_eq!(second.offset, 0);
+    }
+
+    #[cfg(feature = "tui-harness-tests")]
+    #[test]
+    fn agent_progress_anchored_disk_free_repaint() {
+        let mut progress = numbered_progress(30);
+        let mut scroll = ProgressScroll::default();
+        crate::tui::projections::reset_projection_load_counts();
+        let texts = {
+            let _guard = crate::tui::guarded_fs::forbid_io();
+            let (_, cold) = anchored_render(
+                &progress,
+                Rect::new(0, 0, 40, 12),
+                Rect::new(15, 1, 10, 1),
+                IconMode::Unicode,
+                &mut scroll,
+            );
+            scroll.scroll_key(KeyCode::PageDown);
+            let (_, warm) = anchored_render(
+                &progress,
+                Rect::new(0, 0, 40, 12),
+                Rect::new(15, 1, 10, 1),
+                IconMode::Unicode,
+                &mut scroll,
+            );
+            let (_, resized) = anchored_render(
+                &progress,
+                Rect::new(0, 0, 80, 24),
+                Rect::new(30, 2, 10, 1),
+                IconMode::Unicode,
+                &mut scroll,
+            );
+            scroll.scroll_key(KeyCode::Home);
+            progress.context = Some(Context {
+                used: 42000,
+                capacity: Some(200000),
+            });
+            let (_, live) = anchored_render(
+                &progress,
+                Rect::new(0, 0, 40, 12),
+                Rect::new(15, 1, 10, 1),
+                IconMode::Unicode,
+                &mut scroll,
+            );
+            let (_, fallback) = anchored_render(
+                &progress,
+                Rect::new(0, 0, 20, 8),
+                Rect::new(6, 3, 8, 2),
+                IconMode::Unicode,
+                &mut scroll,
+            );
+            [
+                buffer_text(&cold),
+                buffer_text(&warm),
+                buffer_text(&resized),
+                buffer_text(&live),
+                buffer_text(&fallback),
+            ]
+        };
+        assert_eq!(crate::tui::projections::projection_load_count(), 0);
+        assert_eq!(crate::tui::projections::dashboard_audit_load_count(), 0);
+        assert!(texts[0].contains("Item 00"), "{}", texts[0]);
+        assert!(texts[1].contains("Item 10"), "{}", texts[1]);
+        assert!(texts[2].contains("Item 10"), "{}", texts[2]);
+        assert!(texts[3].contains("42,000"), "{}", texts[3]);
+        assert!(texts[4].contains("Agent Progress"), "{}", texts[4]);
     }
 }

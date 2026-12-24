@@ -419,6 +419,1949 @@ fn dashboard_running_chat_progress_stays_on_border_and_out_of_copied_text() {
     assert!(!copied.contains("ctx") && !copied.contains("List"));
 }
 
+fn checklist_hit_text(buffer: &Buffer, hit: &DashboardChecklistHit) -> String {
+    (0..hit.area.width)
+        .map(|dx| buffer[(hit.area.x + dx, hit.area.y)].symbol().to_string())
+        .collect()
+}
+
+fn assert_checklist_hit_cells(
+    app: &TuiApp,
+    buffer: &Buffer,
+    hit: &DashboardChecklistHit,
+    expected: &str,
+) {
+    assert_eq!(checklist_hit_text(buffer, hit), expected);
+    let fg = app.palette.muted_style().fg;
+    for dx in 0..hit.area.width {
+        let cell = &buffer[(hit.area.x + dx, hit.area.y)];
+        assert!(cell.modifier.contains(Modifier::UNDERLINED), "cell {dx}");
+        assert_eq!(Some(cell.fg), fg, "cell {dx}");
+    }
+    // First and last clickable cells resolve; padding, separators, adjacent
+    // readings and border neighbours do not.
+    assert_eq!(
+        app.dashboard_checklist_hit_at(hit.area.x, hit.area.y),
+        Some(*hit)
+    );
+    assert_eq!(
+        app.dashboard_checklist_hit_at(hit.area.right() - 1, hit.area.y),
+        Some(*hit)
+    );
+    assert_eq!(
+        app.dashboard_checklist_hit_at(hit.area.x - 1, hit.area.y),
+        None
+    );
+    assert_eq!(
+        app.dashboard_checklist_hit_at(hit.area.right(), hit.area.y),
+        None
+    );
+    assert_eq!(
+        app.dashboard_checklist_hit_at(hit.area.x, hit.area.y - 1),
+        None
+    );
+    assert_eq!(
+        app.dashboard_checklist_hit_at(hit.area.x, hit.area.y + 1),
+        None
+    );
+}
+
+#[test]
+fn dashboard_checklist_hit_tracks_active_workflow_progress() {
+    use crate::agent_progress::{Context, Entry, Status};
+
+    let (_temp, root) = temp_root();
+    let mut app = test_app(root.clone());
+    app.set_side_panel_visible(false);
+    let mut run = dashboard_recent_task(&root, "checklist-target", TaskStatus::Running);
+    // Leave enough spare width on the card for every optional reading.
+    run.metadata.labels = vec![
+        "implementation".into(),
+        "verification".into(),
+        "review".into(),
+    ];
+    let run_id = run.metadata.id;
+    let key = insert_scheduler_task(
+        &mut app,
+        &run,
+        super::super::scheduler::ActiveTaskPhase::Running,
+    );
+    app.recent_tasks = vec![run];
+    {
+        let active = app.active_tasks.get_mut(&key).unwrap();
+        active.progress.context = Some(Context {
+            used: 42,
+            capacity: Some(100),
+        });
+        active.progress.entries = vec![
+            Entry {
+                text: "first".into(),
+                status: Status::Completed,
+            },
+            Entry {
+                text: "second".into(),
+                status: Status::Completed,
+            },
+            Entry {
+                text: "third".into(),
+                status: Status::Active,
+            },
+            Entry {
+                text: "fourth".into(),
+                status: Status::Pending,
+            },
+        ];
+        active.progress.apply(
+            crate::agent_progress::acp_tool(
+                "call",
+                &serde_json::json!({"title": "launch_subagent"}),
+                false,
+            )
+            .unwrap(),
+        );
+    }
+    app.open_core_tab(MainView::Dashboard);
+    let guard = super::super::guarded_fs::forbid_io();
+    let buffer = render_to_buffer(&mut app, 168, 40);
+    let hits = app.layout.dashboard_checklist_hits.clone();
+    assert_eq!(hits.len(), 1, "{}", buffer_to_text(&buffer));
+    let hit = hits[0];
+    assert_eq!(hit.selection, TaskCardSelection::Active(key));
+    assert_eq!(hit.task_id, Some(run_id));
+    assert_eq!(hit.source, DashboardProgressSource::ActiveTask(key));
+    let card_hit = main_hit_with_scope(
+        &app,
+        TaskDetailHitScope::Dashboard,
+        |kind| matches!(kind, MainContentHitKind::DashboardCard(TaskCardSelection::Active(k)) if *k == key),
+    );
+    assert_eq!(hit.pane_id, card_hit.pane_id);
+    assert_eq!(hit.tab_id, card_hit.tab_id);
+    // The checklist rectangle sits strictly inside the unchanged card hit,
+    // on its bottom border row.
+    assert!(card_hit.area.x < hit.area.x && hit.area.right() < card_hit.area.right());
+    assert_eq!(hit.area.y, card_hit.area.bottom() - 1);
+    assert_checklist_hit_cells(&app, &buffer, &hit, "List 2/4");
+    let progress = app
+        .dashboard_checklist_progress_for_hit(&hit)
+        .expect("active checklist resolves");
+    assert_eq!(progress.count_label(), Some("2/4".to_owned()));
+    assert_eq!(progress.entries.len(), 4);
+    assert_eq!(progress.agents.len(), 1);
+    let text = buffer_to_text(&buffer);
+    assert!(text.contains("Agents 1 · List 2/4 · ctx 42%"), "{text}");
+    // Warm rendering under the no-I/O guard rebuilds the identical target.
+    let warm = render_to_buffer(&mut app, 168, 40);
+    assert_eq!(warm, buffer);
+    assert_eq!(app.layout.dashboard_checklist_hits, hits);
+    drop(guard);
+
+    // A waiting task suppresses the label and its target together.
+    app.active_tasks
+        .get_mut(&key)
+        .unwrap()
+        .queued_live_questions
+        .push_back(super::super::active_task::LiveUserQuestion {
+            explain: None,
+            step_id: "step".into(),
+            question: "Continue?".into(),
+            options: Vec::new(),
+            kind: HarnessQuestionKind::Clarification,
+            restored_indices: Vec::new(),
+        });
+    let buffer = render_to_buffer(&mut app, 168, 40);
+    assert!(app.layout.dashboard_checklist_hits.is_empty());
+    assert!(!buffer_to_text(&buffer).contains("List 2/4"));
+    app.active_tasks
+        .get_mut(&key)
+        .unwrap()
+        .queued_live_questions
+        .clear();
+
+    // Clearing the checklist removes the target on the next frame.
+    app.active_tasks
+        .get_mut(&key)
+        .unwrap()
+        .progress
+        .entries
+        .clear();
+    let _ = render_to_buffer(&mut app, 168, 40);
+    assert!(app.layout.dashboard_checklist_hits.is_empty());
+
+    // Resolution always reads current in-memory progress and rejects
+    // mismatched or disappeared sources instead of the captured frame.
+    app.active_tasks.get_mut(&key).unwrap().progress.entries = vec![Entry {
+        text: "only".into(),
+        status: Status::Completed,
+    }];
+    let resolved = app
+        .dashboard_checklist_progress_for_hit(&hit)
+        .expect("same source still resolves");
+    assert_eq!(resolved.count_label(), Some("1/1".to_owned()));
+    let mut mismatched_task = hit;
+    mismatched_task.task_id = Some(uuid::Uuid::new_v4());
+    assert!(
+        app.dashboard_checklist_progress_for_hit(&mismatched_task)
+            .is_none()
+    );
+    let mut mismatched_source = hit;
+    mismatched_source.source = DashboardProgressSource::ActiveTask(key + 999);
+    assert!(
+        app.dashboard_checklist_progress_for_hit(&mismatched_source)
+            .is_none()
+    );
+    app.active_tasks.remove(&key);
+    assert!(app.dashboard_checklist_progress_for_hit(&hit).is_none());
+}
+
+#[test]
+fn dashboard_checklist_hit_follows_displayed_grouped_child() {
+    use crate::agent_progress::{Context, Entry, Status};
+
+    let (_temp, root) = temp_root();
+    let mut app = test_app(root.clone());
+    app.set_side_panel_visible(false);
+    let (parent, first, mut second) = dashboard_subtask_group_tasks(
+        &root,
+        TaskStatus::Running,
+        TaskStatus::Completed,
+        TaskStatus::Running,
+    );
+    second.metadata.labels = vec![
+        "implementation".into(),
+        "verification".into(),
+        "review".into(),
+    ];
+    let parent_id = parent.metadata.id;
+    let second_id = second.metadata.id;
+    let key = insert_scheduler_task(
+        &mut app,
+        &second,
+        super::super::scheduler::ActiveTaskPhase::Running,
+    );
+    app.recent_tasks = vec![parent, first, second];
+    let active = app.active_tasks.get_mut(&key).unwrap();
+    active.progress.context = Some(Context {
+        used: 63,
+        capacity: Some(100),
+    });
+    active.progress.entries = vec![
+        Entry {
+            text: "second-child-done".into(),
+            status: Status::Completed,
+        },
+        Entry {
+            text: "second-child-current".into(),
+            status: Status::Active,
+        },
+    ];
+    app.open_core_tab(MainView::Dashboard);
+    let _guard = super::super::guarded_fs::forbid_io();
+    let buffer = render_to_buffer(&mut app, 180, 40);
+    let hits = &app.layout.dashboard_checklist_hits;
+    assert_eq!(hits.len(), 1, "{}", buffer_to_text(&buffer));
+    let hit = hits[0];
+    assert_eq!(hit.selection, TaskCardSelection::Recent(parent_id));
+    assert_eq!(hit.task_id, Some(second_id));
+    assert_eq!(hit.source, DashboardProgressSource::ActiveTask(key));
+    assert_checklist_hit_cells(&app, &buffer, &hit, "List 1/2");
+    let progress = app
+        .dashboard_checklist_progress_for_hit(&hit)
+        .expect("displayed child resolves");
+    assert_eq!(progress.entries[0].text, "second-child-done");
+    assert_eq!(buffer_to_text(&buffer).matches("List ").count(), 1);
+}
+
+#[test]
+fn dashboard_checklist_hit_tracks_standalone_chat() {
+    use crate::agent_progress::{Context, Entry, Status};
+
+    let (_temp, root) = temp_root();
+    let mut app = test_app(root.clone());
+    let title = "Review changes";
+    let record = InteractiveSessionRecord::new(
+        InteractiveHarness::Codex,
+        title.into(),
+        root,
+        None,
+        Vec::new(),
+        Vec::new(),
+        7,
+    );
+    let record_id = record.id;
+    let mut chat = codex_session_stub(title);
+    chat.session_id = record_id;
+    chat.progress.context = Some(Context {
+        used: 42_000,
+        capacity: None,
+    });
+    chat.progress.entries = vec![
+        Entry {
+            text: "Read changes".into(),
+            status: Status::Completed,
+        },
+        Entry {
+            text: "Review changes".into(),
+            status: Status::Active,
+        },
+    ];
+    app.interactive_sessions = vec![record];
+    app.push_tab(MainTabKind::CodexSession(Box::new(chat)));
+    app.open_core_tab(MainView::Dashboard);
+    let _guard = super::super::guarded_fs::forbid_io();
+    let buffer = render_to_buffer(&mut app, 140, 30);
+    let hits = &app.layout.dashboard_checklist_hits;
+    assert_eq!(hits.len(), 1, "{}", buffer_to_text(&buffer));
+    let hit = hits[0];
+    assert_eq!(hit.selection, TaskCardSelection::Session(record_id));
+    assert_eq!(hit.task_id, Some(record_id));
+    assert_eq!(hit.source, DashboardProgressSource::ChatSession(record_id));
+    assert_checklist_hit_cells(&app, &buffer, &hit, "List 1/2");
+    let border = buffer_row_text(&buffer, hit.area.y, hit.area.x - 9, 18);
+    assert!(border.contains("List 1/2"), "{border}");
+    let progress = app
+        .dashboard_checklist_progress_for_hit(&hit)
+        .expect("chat checklist resolves");
+    assert_eq!(progress.entries.len(), 2);
+    assert_eq!(progress.entries[1].text, "Review changes");
+    let mut mismatched_source = hit;
+    mismatched_source.source = DashboardProgressSource::ChatSession(uuid::Uuid::new_v4());
+    assert!(
+        app.dashboard_checklist_progress_for_hit(&mismatched_source)
+            .is_none()
+    );
+    let mut mismatched_task = hit;
+    mismatched_task.task_id = Some(uuid::Uuid::new_v4());
+    assert!(
+        app.dashboard_checklist_progress_for_hit(&mismatched_task)
+            .is_none()
+    );
+
+    // The tab may still have progress after its Dashboard record disappears.
+    app.interactive_sessions.clear();
+    assert!(app.dashboard_checklist_progress_for_hit(&hit).is_none());
+    app.selected_task_card = None;
+    click_dashboard_checklist(&mut app, hit);
+    assert!(app.dashboard_checklist_dialog.is_none());
+    assert!(app.mouse.pending_dashboard_card_click.is_none());
+    assert!(app.selected_task_card.is_none());
+    app.handle_mouse_event(mouse(
+        MouseEventKind::Up(MouseButton::Left),
+        hit.area.x,
+        hit.area.y,
+    ));
+    assert!(app.selected_task_card.is_none());
+}
+
+#[test]
+fn dashboard_checklist_hit_tracks_ask_continuation() {
+    use crate::agent_progress::{Context, Entry, Status};
+
+    let (_temp, root) = temp_root();
+    let mut app = test_app(root.clone());
+    app.set_side_panel_visible(false);
+    let mut metadata = TaskMetadata::new(
+        "ask",
+        root.clone(),
+        Some(WorkflowInput {
+            user_prompt: "Original".to_owned(),
+            target: root.clone(),
+            input: None,
+            image_attachments: Vec::new(),
+        }),
+        TaskKind::Workflow,
+        1,
+    );
+    metadata.status = TaskStatus::Completed;
+    metadata.steps = vec![StepTaskMetadata {
+        id: "ask".into(),
+        harness: Some(HarnessKind::FakeCodex),
+        mode: StepMode::ReadOnly,
+        status: StepStatus::Completed,
+        pending_question: None,
+        attempts: 1,
+        worktree: None,
+        artifact: Some("artifacts/01-ask.md".into()),
+        patch: None,
+        auxiliary_artifacts: Vec::new(),
+        warnings: Vec::new(),
+        latest_harness_invocation: None,
+        usage: StepUsageMetrics::default(),
+        request_usage: Vec::new(),
+        eta_threshold_reached: false,
+        explanation_usage: Vec::new(),
+        retry_state: Default::default(),
+        error: None,
+        accumulated_elapsed_ms: 0,
+        started_at: None,
+        completed_at: None,
+    }];
+    record_test_step_executions(&mut metadata);
+    let run_id = metadata.id;
+    app.recent_tasks = vec![RecentTask {
+        metadata,
+        task_dir: task_root(&root, run_id),
+    }];
+    let record = dashboard_ask_conversation(
+        &root,
+        run_id,
+        InteractiveSessionStatus::Running,
+        OffsetDateTime::now_utc(),
+    );
+    let chat_id = record.id;
+    let mut chat = codex_session_stub("Follow-up");
+    chat.session_id = chat_id;
+    chat.ask = Some(super::super::ask_chat::AskKey {
+        task: run_id,
+        sequence: 1,
+    });
+    chat.progress.context = Some(Context {
+        used: 10,
+        capacity: Some(100),
+    });
+    chat.progress.entries = vec![
+        Entry {
+            text: "ask-done".into(),
+            status: Status::Completed,
+        },
+        Entry {
+            text: "ask-current".into(),
+            status: Status::Active,
+        },
+    ];
+    app.interactive_sessions = vec![record];
+    app.push_tab(MainTabKind::CodexSession(Box::new(chat)));
+    app.open_core_tab(MainView::Dashboard);
+    let _guard = super::super::guarded_fs::forbid_io();
+    let buffer = render_to_buffer(&mut app, 160, 40);
+    let hits = &app.layout.dashboard_checklist_hits;
+    assert_eq!(hits.len(), 1, "{}", buffer_to_text(&buffer));
+    let hit = hits[0];
+    assert_eq!(hit.selection, TaskCardSelection::Recent(run_id));
+    assert_eq!(hit.task_id, Some(run_id));
+    assert_eq!(hit.source, DashboardProgressSource::ChatSession(chat_id));
+    assert_checklist_hit_cells(&app, &buffer, &hit, "List 1/2");
+    let progress = app
+        .dashboard_checklist_progress_for_hit(&hit)
+        .expect("ask checklist resolves");
+    assert_eq!(progress.entries[0].text, "ask-done");
+    let mut mismatched_task = hit;
+    mismatched_task.task_id = Some(uuid::Uuid::new_v4());
+    assert!(
+        app.dashboard_checklist_progress_for_hit(&mismatched_task)
+            .is_none()
+    );
+    let mut mismatched_source = hit;
+    mismatched_source.source = DashboardProgressSource::ChatSession(uuid::Uuid::new_v4());
+    assert!(
+        app.dashboard_checklist_progress_for_hit(&mismatched_source)
+            .is_none()
+    );
+}
+
+#[test]
+fn dashboard_checklist_hit_rebuilds_at_every_width() {
+    use crate::agent_progress::{Context, Entry, Status};
+
+    let (_temp, root) = temp_root();
+    let mut app = test_app(root.clone());
+    app.set_side_panel_visible(false);
+    let run = dashboard_recent_task(&root, "checklist-resize", TaskStatus::Running);
+    let key = insert_scheduler_task(
+        &mut app,
+        &run,
+        super::super::scheduler::ActiveTaskPhase::Running,
+    );
+    app.recent_tasks = vec![run];
+    let active = app.active_tasks.get_mut(&key).unwrap();
+    active.progress.context = Some(Context {
+        used: 42,
+        capacity: Some(100),
+    });
+    active.progress.entries = (0..12)
+        .map(|index| Entry {
+            text: format!("step {index}"),
+            status: if index < 5 {
+                Status::Completed
+            } else if index == 5 {
+                Status::Active
+            } else {
+                Status::Pending
+            },
+        })
+        .collect();
+    app.open_core_tab(MainView::Dashboard);
+    let mut widest_area = None;
+    for width in [36u16, 44, 52, 64, 80, 96, 120, 160, 200] {
+        let _guard = super::super::guarded_fs::forbid_io();
+        let buffer = render_to_buffer(&mut app, width, 40);
+        drop(_guard);
+        let hits = &app.layout.dashboard_checklist_hits;
+        assert!(hits.len() <= 1, "width {width}");
+        // No difficulty badge is present, so every underlined breakdown cell
+        // in the frame must be covered by the checklist hit.
+        let mut underlined = Vec::new();
+        for y in 0..40 {
+            for x in 0..width {
+                if buffer[(x, y)].modifier.contains(Modifier::UNDERLINED) {
+                    underlined.push((x, y));
+                }
+            }
+        }
+        let mut hit_cells: Vec<(u16, u16)> = hits
+            .iter()
+            .flat_map(|hit| (0..hit.area.width).map(move |dx| (hit.area.x + dx, hit.area.y)))
+            .collect();
+        underlined.sort_unstable();
+        hit_cells.sort_unstable();
+        assert_eq!(underlined, hit_cells, "width {width}");
+        if let Some(hit) = hits.first() {
+            assert_checklist_hit_cells(&app, &buffer, hit, "List 5/12");
+            if width == 200 {
+                widest_area = Some(hit.area);
+            }
+        }
+    }
+    let widest_area = widest_area.expect("checklist visible at widest width");
+    let _ = render_to_buffer(&mut app, 200, 40);
+    assert_eq!(app.layout.dashboard_checklist_hits[0].area, widest_area);
+}
+
+#[test]
+fn dashboard_checklist_hits_stay_out_of_archived_tasks() {
+    use crate::agent_progress::{Entry, Status};
+
+    let (_temp, root) = temp_root();
+    let mut app = test_app(root.clone());
+    app.dashboard_max_age_hours = 1;
+    app.dashboard_max_age_hours_config = Some(1);
+    let mut record = InteractiveSessionRecord::new(
+        InteractiveHarness::Codex,
+        "Old chat".into(),
+        root,
+        None,
+        Vec::new(),
+        Vec::new(),
+        7,
+    );
+    record.mark_terminal(InteractiveSessionStatus::Completed);
+    let old = OffsetDateTime::now_utc() - time::Duration::hours(2);
+    record.updated_at = old;
+    record.completed_at = Some(old);
+    let mut chat = codex_session_stub("Old chat");
+    chat.session_id = record.id;
+    chat.progress.entries = vec![Entry {
+        text: "done".into(),
+        status: Status::Completed,
+    }];
+    app.interactive_sessions = vec![record];
+    app.push_tab(MainTabKind::CodexSession(Box::new(chat)));
+    app.open_core_tab(MainView::ArchivedTasks);
+    let _guard = super::super::guarded_fs::forbid_io();
+    let buffer = render_to_buffer(&mut app, 140, 30);
+    let text = buffer_to_text(&buffer);
+    assert!(text.contains("Old chat"), "{text}");
+    assert!(!text.contains("List "), "{text}");
+    assert!(app.layout.dashboard_checklist_hits.is_empty());
+}
+
+fn dashboard_checklist_workflow_app(
+    root: &Utf8Path,
+    entries: Vec<crate::agent_progress::Entry>,
+    context: Option<crate::agent_progress::Context>,
+) -> (TuiApp, TaskKey, uuid::Uuid) {
+    let mut app = test_app(root.to_path_buf());
+    app.set_side_panel_visible(false);
+    let mut run = dashboard_recent_task(root, "checklist-dialog", TaskStatus::Running);
+    run.metadata.labels = vec![
+        "implementation".into(),
+        "verification".into(),
+        "review".into(),
+    ];
+    let run_id = run.metadata.id;
+    let key = insert_scheduler_task(
+        &mut app,
+        &run,
+        super::super::scheduler::ActiveTaskPhase::Running,
+    );
+    app.recent_tasks = vec![run];
+    let active = app.active_tasks.get_mut(&key).unwrap();
+    active.progress.context = context;
+    active.progress.entries = entries;
+    app.open_core_tab(MainView::Dashboard);
+    (app, key, run_id)
+}
+
+fn click_dashboard_checklist(app: &mut TuiApp, hit: DashboardChecklistHit) {
+    app.handle_mouse_event(mouse(
+        MouseEventKind::Down(MouseButton::Left),
+        hit.area.x,
+        hit.area.y,
+    ));
+}
+
+#[test]
+fn dashboard_checklist_dialog_opens_for_workflow_card_and_scrolls() {
+    use crate::agent_progress::{Context, Entry, Status};
+
+    let (_temp, root) = temp_root();
+    let entries = (0..12)
+        .map(|i| Entry {
+            text: format!("step {i}"),
+            status: if i < 5 {
+                Status::Completed
+            } else if i == 5 {
+                Status::Active
+            } else {
+                Status::Pending
+            },
+        })
+        .collect();
+    let (mut app, key, _run_id) = dashboard_checklist_workflow_app(
+        &root,
+        entries,
+        Some(Context {
+            used: 42,
+            capacity: Some(100),
+        }),
+    );
+    app.active_tasks.get_mut(&key).unwrap().progress.apply(
+        crate::agent_progress::acp_tool(
+            "call",
+            &serde_json::json!({"title": "launch_subagent"}),
+            false,
+        )
+        .unwrap(),
+    );
+    let (app_tx, log_tx) = test_channels();
+    let guard = super::super::guarded_fs::forbid_io();
+    let _ = render_to_buffer(&mut app, 168, 40);
+    let hits = app.layout.dashboard_checklist_hits.clone();
+    assert_eq!(hits.len(), 1);
+    let hit = hits[0];
+
+    // The cell beside the checklist reading keeps its ordinary card click.
+    app.handle_mouse_event(mouse(
+        MouseEventKind::Down(MouseButton::Left),
+        hit.area.x - 1,
+        hit.area.y,
+    ));
+    app.handle_mouse_event(mouse(
+        MouseEventKind::Up(MouseButton::Left),
+        hit.area.x - 1,
+        hit.area.y,
+    ));
+    assert_eq!(app.selected_task_card, Some(TaskCardSelection::Active(key)));
+    app.selected_task_card = None;
+
+    let pane_before = app.active_pane_id;
+    let tab_before = app.active_pane_tab_id();
+    let focus_before = app.focus_pane;
+    click_dashboard_checklist(&mut app, hit);
+    let dialog = app
+        .dashboard_checklist_dialog
+        .as_ref()
+        .expect("checklist dialog opens");
+    assert_eq!(dialog.target, hit);
+    assert_eq!(dialog.scroll.offset, 0);
+    assert!(dialog.rendered.is_none());
+    assert_eq!(app.selected_task_card, None);
+    assert_eq!(app.active_pane_id, pane_before);
+    assert_eq!(app.active_pane_tab_id(), tab_before);
+    assert_eq!(app.focus_pane, focus_before);
+    assert!(app.progress_dialog.is_none());
+
+    let text = render_to_text(&mut app, 168, 40);
+    assert!(text.contains("Agent Progress"), "{text}");
+    assert!(
+        text.contains("Context window   42 / 100 tokens (42%)"),
+        "{text}"
+    );
+    assert!(text.contains("Checklist   5/12"), "{text}");
+    assert!(text.contains("step 5"), "{text}");
+    assert!(text.contains("Subagents"), "{text}");
+    assert!(
+        app.dashboard_checklist_dialog
+            .as_ref()
+            .unwrap()
+            .rendered
+            .is_some()
+    );
+
+    for (code, expected) in [
+        (KeyCode::Down, 1),
+        (KeyCode::PageDown, 11),
+        (KeyCode::Up, 10),
+        (KeyCode::PageUp, 0),
+    ] {
+        app.handle_key(KeyEvent::new(code, KeyModifiers::NONE), &app_tx, &log_tx)
+            .unwrap();
+        assert_eq!(
+            app.dashboard_checklist_dialog
+                .as_ref()
+                .unwrap()
+                .scroll
+                .offset,
+            expected,
+            "{code:?}"
+        );
+    }
+    app.handle_mouse_event(mouse(MouseEventKind::ScrollDown, 5, 5));
+    assert_eq!(
+        app.dashboard_checklist_dialog
+            .as_ref()
+            .unwrap()
+            .scroll
+            .offset,
+        1
+    );
+    app.handle_mouse_event(mouse(MouseEventKind::ScrollUp, 5, 5));
+    assert_eq!(
+        app.dashboard_checklist_dialog
+            .as_ref()
+            .unwrap()
+            .scroll
+            .offset,
+        0
+    );
+    for kind in [KeyEventKind::Release, KeyEventKind::Repeat] {
+        let mut event = KeyEvent::new(KeyCode::Down, KeyModifiers::NONE);
+        event.kind = kind;
+        handle_terminal_event(&mut app, &app_tx, &log_tx, Event::Key(event)).unwrap();
+        assert_eq!(
+            app.dashboard_checklist_dialog
+                .as_ref()
+                .unwrap()
+                .scroll
+                .offset,
+            0,
+            "{kind:?}"
+        );
+    }
+    app.handle_key(
+        KeyEvent::new(KeyCode::End, KeyModifiers::NONE),
+        &app_tx,
+        &log_tx,
+    )
+    .unwrap();
+    let text = render_to_text(&mut app, 168, 40);
+    assert!(text.contains("step 11"), "{text}");
+    let offset = app
+        .dashboard_checklist_dialog
+        .as_ref()
+        .unwrap()
+        .scroll
+        .offset;
+    assert!(offset < usize::MAX && offset <= 12, "offset {offset}");
+    app.handle_key(
+        KeyEvent::new(KeyCode::Home, KeyModifiers::NONE),
+        &app_tx,
+        &log_tx,
+    )
+    .unwrap();
+    assert_eq!(
+        app.dashboard_checklist_dialog
+            .as_ref()
+            .unwrap()
+            .scroll
+            .offset,
+        0
+    );
+
+    // Ordinary typing, quit and paste never reach the surface beneath.
+    app.handle_key(
+        KeyEvent::new(KeyCode::Char('q'), KeyModifiers::NONE),
+        &app_tx,
+        &log_tx,
+    )
+    .unwrap();
+    assert!(app.confirmation.is_none());
+    assert!(app.dashboard_checklist_dialog.is_some());
+    app.handle_key(
+        KeyEvent::new(KeyCode::Char('x'), KeyModifiers::NONE),
+        &app_tx,
+        &log_tx,
+    )
+    .unwrap();
+    app.handle_paste("hello").unwrap();
+    assert!(app.composer.prompt.is_empty());
+    assert!(app.dashboard_checklist_dialog.is_some());
+
+    app.handle_key(
+        KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE),
+        &app_tx,
+        &log_tx,
+    )
+    .unwrap();
+    assert!(app.dashboard_checklist_dialog.is_none());
+    let text = render_to_text(&mut app, 168, 40);
+    assert!(!text.contains("Agent Progress"), "{text}");
+
+    // A higher-priority confirmation preempts the dialog and its keys.
+    click_dashboard_checklist(&mut app, hit);
+    assert!(app.dashboard_checklist_dialog.is_some());
+    let _ = render_to_buffer(&mut app, 168, 40);
+    app.confirmation = Some(("Quit?".into(), ConfirmAction::QuitAfterAbortAllTasks));
+    app.handle_key(
+        KeyEvent::new(KeyCode::Down, KeyModifiers::NONE),
+        &app_tx,
+        &log_tx,
+    )
+    .unwrap();
+    assert!(app.dashboard_checklist_dialog.is_none());
+    assert!(app.confirmation.is_some());
+    app.handle_key(
+        KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE),
+        &app_tx,
+        &log_tx,
+    )
+    .unwrap();
+    assert!(app.confirmation.is_none());
+    assert!(app.dashboard_checklist_dialog.is_none());
+    drop(guard);
+}
+
+#[test]
+fn dashboard_checklist_dialog_tracks_live_progress_resize_and_clamps_scroll() {
+    use crate::agent_progress::{Context, Entry, Status};
+
+    let (_temp, root) = temp_root();
+    let entries = (0..40)
+        .map(|i| Entry {
+            text: format!("Item {i}"),
+            status: if i == 0 {
+                Status::Completed
+            } else if i == 1 {
+                Status::Active
+            } else {
+                Status::Pending
+            },
+        })
+        .collect();
+    let (mut app, key, _run_id) = dashboard_checklist_workflow_app(
+        &root,
+        entries,
+        Some(Context {
+            used: 42,
+            capacity: Some(100),
+        }),
+    );
+    let (app_tx, log_tx) = test_channels();
+    let _guard = super::super::guarded_fs::forbid_io();
+    let _ = render_to_buffer(&mut app, 168, 40);
+    let hit = app.layout.dashboard_checklist_hits[0];
+    click_dashboard_checklist(&mut app, hit);
+    let _ = render_to_buffer(&mut app, 168, 40);
+    let rendered_before = app
+        .dashboard_checklist_dialog
+        .as_ref()
+        .unwrap()
+        .rendered
+        .unwrap();
+    app.handle_key(
+        KeyEvent::new(KeyCode::PageDown, KeyModifiers::NONE),
+        &app_tx,
+        &log_tx,
+    )
+    .unwrap();
+    assert_eq!(
+        app.dashboard_checklist_dialog
+            .as_ref()
+            .unwrap()
+            .scroll
+            .offset,
+        10
+    );
+
+    // Live in-memory progress updates render in place and keep the scroll.
+    {
+        let active = app.active_tasks.get_mut(&key).unwrap();
+        active.progress.context = Some(Context {
+            used: 84,
+            capacity: Some(100),
+        });
+        active.progress.entries[1].status = Status::Completed;
+        active.progress.entries[12].text = "renamed-live-item".into();
+    }
+    let text = render_to_text(&mut app, 168, 40);
+    assert!(text.contains("ctx 84%"), "{text}");
+    assert!(text.contains("renamed-live-item"), "{text}");
+    assert_eq!(
+        app.dashboard_checklist_dialog
+            .as_ref()
+            .unwrap()
+            .scroll
+            .offset,
+        10
+    );
+    app.handle_key(
+        KeyEvent::new(KeyCode::Home, KeyModifiers::NONE),
+        &app_tx,
+        &log_tx,
+    )
+    .unwrap();
+    let text = render_to_text(&mut app, 168, 40);
+    assert!(text.contains("84 / 100 tokens (84%)"), "{text}");
+    app.handle_key(
+        KeyEvent::new(KeyCode::PageDown, KeyModifiers::NONE),
+        &app_tx,
+        &log_tx,
+    )
+    .unwrap();
+    let _ = render_to_buffer(&mut app, 168, 40);
+    assert_eq!(
+        app.dashboard_checklist_dialog
+            .as_ref()
+            .unwrap()
+            .scroll
+            .offset,
+        10
+    );
+
+    // Resizing moves the anchor and popup while preserving the scroll.
+    let text = render_to_text(&mut app, 168, 24);
+    let dialog = app.dashboard_checklist_dialog.as_ref().unwrap();
+    assert!(dialog.rendered.is_some_and(|area| area != rendered_before));
+    assert_eq!(dialog.scroll.offset, 10, "{text}");
+
+    // End clamps through the renderer on the next frame.
+    app.handle_key(
+        KeyEvent::new(KeyCode::End, KeyModifiers::NONE),
+        &app_tx,
+        &log_tx,
+    )
+    .unwrap();
+    assert_eq!(
+        app.dashboard_checklist_dialog
+            .as_ref()
+            .unwrap()
+            .scroll
+            .offset,
+        usize::MAX
+    );
+    let text = render_to_text(&mut app, 168, 36);
+    assert!(text.contains("Item 39"), "{text}");
+    let offset = app
+        .dashboard_checklist_dialog
+        .as_ref()
+        .unwrap()
+        .scroll
+        .offset;
+    assert!(offset < usize::MAX && offset <= 40, "offset {offset}");
+    assert!(offset > 10, "offset {offset}");
+
+    // Shrinking the checklist clamps the retained scroll back into range.
+    app.active_tasks
+        .get_mut(&key)
+        .unwrap()
+        .progress
+        .entries
+        .truncate(3);
+    let text = render_to_text(&mut app, 168, 36);
+    assert!(text.contains("Item 2"), "{text}");
+    let dialog = app
+        .dashboard_checklist_dialog
+        .as_ref()
+        .expect("dialog stays");
+    assert_eq!(dialog.scroll.offset, 0);
+}
+
+#[test]
+fn dashboard_checklist_dialog_opens_for_grouped_child() {
+    use crate::agent_progress::{Context, Entry, Status};
+
+    let (_temp, root) = temp_root();
+    let mut app = test_app(root.clone());
+    app.set_side_panel_visible(false);
+    let (parent, first, mut second) = dashboard_subtask_group_tasks(
+        &root,
+        TaskStatus::Running,
+        TaskStatus::Completed,
+        TaskStatus::Running,
+    );
+    second.metadata.labels = vec![
+        "implementation".into(),
+        "verification".into(),
+        "review".into(),
+    ];
+    let parent_id = parent.metadata.id;
+    let second_id = second.metadata.id;
+    let key = insert_scheduler_task(
+        &mut app,
+        &second,
+        super::super::scheduler::ActiveTaskPhase::Running,
+    );
+    app.recent_tasks = vec![parent, first, second];
+    let active = app.active_tasks.get_mut(&key).unwrap();
+    active.progress.context = Some(Context {
+        used: 63,
+        capacity: Some(100),
+    });
+    active.progress.entries = vec![
+        Entry {
+            text: "second-child-done".into(),
+            status: Status::Completed,
+        },
+        Entry {
+            text: "second-child-current".into(),
+            status: Status::Active,
+        },
+    ];
+    app.open_core_tab(MainView::Dashboard);
+    let (app_tx, log_tx) = test_channels();
+    let _guard = super::super::guarded_fs::forbid_io();
+    let _ = render_to_buffer(&mut app, 180, 40);
+    let hit = app.layout.dashboard_checklist_hits[0];
+    assert_eq!(hit.task_id, Some(second_id));
+    click_dashboard_checklist(&mut app, hit);
+    let dialog = app
+        .dashboard_checklist_dialog
+        .as_ref()
+        .expect("dialog opens");
+    assert_eq!(
+        dialog.target.selection,
+        TaskCardSelection::Recent(parent_id)
+    );
+    assert_eq!(dialog.target.task_id, Some(second_id));
+    assert_eq!(
+        dialog.target.source,
+        DashboardProgressSource::ActiveTask(key)
+    );
+    let text = render_to_text(&mut app, 180, 40);
+    assert!(text.contains("second-child-done"), "{text}");
+    assert!(text.contains("second-child-current"), "{text}");
+    assert!(text.contains("63 / 100 tokens (63%)"), "{text}");
+    assert!(!text.contains("first-child-done"), "{text}");
+    app.handle_key(
+        KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE),
+        &app_tx,
+        &log_tx,
+    )
+    .unwrap();
+    assert!(app.dashboard_checklist_dialog.is_none());
+}
+
+#[test]
+fn dashboard_checklist_dialog_opens_for_chat_without_context() {
+    use crate::agent_progress::{Entry, Status};
+
+    let (_temp, root) = temp_root();
+    let mut app = test_app(root.clone());
+    let title = "Review changes";
+    let record = InteractiveSessionRecord::new(
+        InteractiveHarness::Codex,
+        title.into(),
+        root,
+        None,
+        Vec::new(),
+        Vec::new(),
+        7,
+    );
+    let record_id = record.id;
+    let mut chat = codex_session_stub(title);
+    chat.session_id = record_id;
+    chat.progress.entries = vec![
+        Entry {
+            text: "Read changes".into(),
+            status: Status::Completed,
+        },
+        Entry {
+            text: "Review changes".into(),
+            status: Status::Active,
+        },
+    ];
+    app.interactive_sessions = vec![record];
+    app.push_tab(MainTabKind::CodexSession(Box::new(chat)));
+    app.open_core_tab(MainView::Dashboard);
+    let (app_tx, log_tx) = test_channels();
+    let _guard = super::super::guarded_fs::forbid_io();
+    let _ = render_to_buffer(&mut app, 140, 30);
+    let hit = app.layout.dashboard_checklist_hits[0];
+    assert_eq!(hit.source, DashboardProgressSource::ChatSession(record_id));
+    click_dashboard_checklist(&mut app, hit);
+    let dialog = app
+        .dashboard_checklist_dialog
+        .as_ref()
+        .expect("dialog opens");
+    assert_eq!(
+        dialog.target.source,
+        DashboardProgressSource::ChatSession(record_id)
+    );
+    assert_eq!(dialog.target.task_id, Some(record_id));
+    let text = render_to_text(&mut app, 140, 30);
+    assert!(text.contains("Agent Progress"), "{text}");
+    assert!(text.contains("Checklist   1/2"), "{text}");
+    assert!(text.contains("Read changes"), "{text}");
+    assert!(text.contains("Review changes"), "{text}");
+    assert!(!text.contains("Context window"), "{text}");
+    app.handle_key(
+        KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE),
+        &app_tx,
+        &log_tx,
+    )
+    .unwrap();
+    assert!(app.dashboard_checklist_dialog.is_none());
+}
+
+#[test]
+fn dashboard_checklist_dialog_opens_for_ask_continuation() {
+    use crate::agent_progress::{Entry, Status};
+
+    let (_temp, root) = temp_root();
+    let mut app = test_app(root.clone());
+    app.set_side_panel_visible(false);
+    let mut metadata = TaskMetadata::new(
+        "ask",
+        root.clone(),
+        Some(WorkflowInput {
+            user_prompt: "Original".to_owned(),
+            target: root.clone(),
+            input: None,
+            image_attachments: Vec::new(),
+        }),
+        TaskKind::Workflow,
+        1,
+    );
+    metadata.status = TaskStatus::Completed;
+    metadata.steps = vec![StepTaskMetadata {
+        id: "ask".into(),
+        harness: Some(HarnessKind::FakeCodex),
+        mode: StepMode::ReadOnly,
+        status: StepStatus::Completed,
+        pending_question: None,
+        attempts: 1,
+        worktree: None,
+        artifact: Some("artifacts/01-ask.md".into()),
+        patch: None,
+        auxiliary_artifacts: Vec::new(),
+        warnings: Vec::new(),
+        latest_harness_invocation: None,
+        usage: StepUsageMetrics::default(),
+        request_usage: Vec::new(),
+        eta_threshold_reached: false,
+        explanation_usage: Vec::new(),
+        retry_state: Default::default(),
+        error: None,
+        accumulated_elapsed_ms: 0,
+        started_at: None,
+        completed_at: None,
+    }];
+    record_test_step_executions(&mut metadata);
+    let run_id = metadata.id;
+    app.recent_tasks = vec![RecentTask {
+        metadata,
+        task_dir: task_root(&root, run_id),
+    }];
+    let record = dashboard_ask_conversation(
+        &root,
+        run_id,
+        InteractiveSessionStatus::Running,
+        OffsetDateTime::now_utc(),
+    );
+    let chat_id = record.id;
+    let mut chat = codex_session_stub("Follow-up");
+    chat.session_id = chat_id;
+    chat.ask = Some(super::super::ask_chat::AskKey {
+        task: run_id,
+        sequence: 1,
+    });
+    chat.progress.entries = vec![
+        Entry {
+            text: "ask-done".into(),
+            status: Status::Completed,
+        },
+        Entry {
+            text: "ask-current".into(),
+            status: Status::Active,
+        },
+    ];
+    app.interactive_sessions = vec![record];
+    app.push_tab(MainTabKind::CodexSession(Box::new(chat)));
+    app.open_core_tab(MainView::Dashboard);
+    let (app_tx, log_tx) = test_channels();
+    let _guard = super::super::guarded_fs::forbid_io();
+    let _ = render_to_buffer(&mut app, 160, 40);
+    let hit = app.layout.dashboard_checklist_hits[0];
+    assert_eq!(hit.task_id, Some(run_id));
+    assert_eq!(hit.source, DashboardProgressSource::ChatSession(chat_id));
+    click_dashboard_checklist(&mut app, hit);
+    let dialog = app
+        .dashboard_checklist_dialog
+        .as_ref()
+        .expect("dialog opens");
+    assert_eq!(dialog.target.task_id, Some(run_id));
+    let text = render_to_text(&mut app, 160, 40);
+    assert!(text.contains("ask-done"), "{text}");
+    assert!(text.contains("ask-current"), "{text}");
+    app.handle_key(
+        KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE),
+        &app_tx,
+        &log_tx,
+    )
+    .unwrap();
+    assert!(app.dashboard_checklist_dialog.is_none());
+}
+
+#[test]
+fn dashboard_checklist_dialog_preserves_unfocused_split_pane() {
+    use crate::agent_progress::{Context, Entry, Status};
+
+    let (_temp, root) = temp_root();
+    let entries = vec![
+        Entry {
+            text: "split-done".into(),
+            status: Status::Completed,
+        },
+        Entry {
+            text: "split-current".into(),
+            status: Status::Active,
+        },
+    ];
+    let (mut app, _key, _run_id) = dashboard_checklist_workflow_app(
+        &root,
+        entries,
+        Some(Context {
+            used: 10,
+            capacity: Some(100),
+        }),
+    );
+    let _guard = super::super::guarded_fs::forbid_io();
+    app.open_core_tab(MainView::Settings);
+    let _ = render_to_buffer(&mut app, 360, 40);
+    app.split_active_pane_right();
+    app.open_core_tab(MainView::Dashboard);
+    let _ = render_to_buffer(&mut app, 360, 40);
+    assert_eq!(app.layout.dashboard_checklist_hits.len(), 2);
+    let left_pane_id = app
+        .layout
+        .dashboard_checklist_hits
+        .iter()
+        .min_by_key(|hit| hit.area.x)
+        .unwrap()
+        .pane_id;
+    app.focus_pane(left_pane_id);
+    let focused_pane = app.active_pane_id;
+    app.focus_pane = FocusPane::Composer;
+    let tab_before = app.active_pane_tab_id();
+    let selection_before = app.selected_task_card;
+    let unfocused_hit = app
+        .layout
+        .dashboard_checklist_hits
+        .iter()
+        .find(|hit| hit.pane_id != focused_pane)
+        .copied()
+        .expect("checklist hit in the unfocused pane");
+    click_dashboard_checklist(&mut app, unfocused_hit);
+    let dialog = app
+        .dashboard_checklist_dialog
+        .as_ref()
+        .expect("dialog opens");
+    assert_eq!(dialog.target.pane_id, unfocused_hit.pane_id);
+    assert_eq!(dialog.target.tab_id, unfocused_hit.tab_id);
+    assert_eq!(app.active_pane_id, focused_pane);
+    assert_eq!(app.active_pane_tab_id(), tab_before);
+    assert_eq!(app.selected_task_card, selection_before);
+    assert_eq!(app.focus_pane, FocusPane::Composer);
+    let text = render_to_text(&mut app, 360, 40);
+    assert!(text.contains("Agent Progress"), "{text}");
+    assert!(text.contains("split-current"), "{text}");
+}
+
+#[test]
+fn dashboard_checklist_dialog_dismissal_paths_consume_clicks() {
+    use crate::agent_progress::{Context, Entry, Status};
+
+    let (_temp, root) = temp_root();
+    let entries = (0..12)
+        .map(|i| Entry {
+            text: format!("step {i}"),
+            status: if i == 11 {
+                Status::Active
+            } else {
+                Status::Pending
+            },
+        })
+        .collect();
+    let (mut app, key, _run_id) = dashboard_checklist_workflow_app(
+        &root,
+        entries,
+        Some(Context {
+            used: 42,
+            capacity: Some(100),
+        }),
+    );
+    let record = InteractiveSessionRecord::new(
+        InteractiveHarness::Codex,
+        "Chat card".into(),
+        root.clone(),
+        None,
+        Vec::new(),
+        Vec::new(),
+        7,
+    );
+    let record_id = record.id;
+    let mut chat = codex_session_stub("Chat card");
+    chat.session_id = record_id;
+    chat.progress.entries = (0..3)
+        .map(|i| Entry {
+            text: format!("chat step {i}"),
+            status: Status::Pending,
+        })
+        .collect();
+    app.interactive_sessions = vec![record];
+    app.push_tab(MainTabKind::CodexSession(Box::new(chat)));
+    app.open_core_tab(MainView::Dashboard);
+    let (app_tx, log_tx) = test_channels();
+    let _guard = super::super::guarded_fs::forbid_io();
+    let _ = render_to_buffer(&mut app, 180, 40);
+    let workflow_hit = app
+        .layout
+        .dashboard_checklist_hits
+        .iter()
+        .find(|hit| hit.source == DashboardProgressSource::ActiveTask(key))
+        .copied()
+        .expect("workflow checklist hit");
+    let chat_hit = app
+        .layout
+        .dashboard_checklist_hits
+        .iter()
+        .find(|hit| hit.source == DashboardProgressSource::ChatSession(record_id))
+        .copied()
+        .expect("chat checklist hit");
+    let workflow_card = main_hit_with_scope(
+        &app,
+        TaskDetailHitScope::Dashboard,
+        |kind| matches!(kind, MainContentHitKind::DashboardCard(TaskCardSelection::Active(k)) if *k == key),
+    );
+
+    let reopen = |app: &mut TuiApp| {
+        click_dashboard_checklist(app, workflow_hit);
+        assert!(app.dashboard_checklist_dialog.is_some());
+        let _ = render_to_buffer(app, 180, 40);
+        app.dashboard_checklist_dialog
+            .as_ref()
+            .unwrap()
+            .rendered
+            .unwrap()
+    };
+    let click = |app: &mut TuiApp, x: u16, y: u16| {
+        app.handle_mouse_event(mouse(MouseEventKind::Down(MouseButton::Left), x, y));
+    };
+
+    // Clicks inside the dialog are inert.
+    app.selected_task_card = Some(TaskCardSelection::Session(record_id));
+    let rendered = reopen(&mut app);
+    app.handle_key(
+        KeyEvent::new(KeyCode::Down, KeyModifiers::NONE),
+        &app_tx,
+        &log_tx,
+    )
+    .unwrap();
+    click(
+        &mut app,
+        rendered.x + rendered.width / 2,
+        rendered.y + rendered.height / 2,
+    );
+    assert!(app.dashboard_checklist_dialog.is_some());
+    assert_eq!(
+        app.dashboard_checklist_dialog
+            .as_ref()
+            .unwrap()
+            .scroll
+            .offset,
+        1
+    );
+    assert_eq!(
+        app.selected_task_card,
+        Some(TaskCardSelection::Session(record_id))
+    );
+
+    // Clicking the original label again dismisses and consumes the click.
+    click(&mut app, workflow_hit.area.x, workflow_hit.area.y);
+    assert!(app.dashboard_checklist_dialog.is_none());
+    app.handle_mouse_event(mouse(
+        MouseEventKind::Up(MouseButton::Left),
+        workflow_hit.area.x,
+        workflow_hit.area.y,
+    ));
+    assert!(app.dashboard_checklist_dialog.is_none());
+    assert_eq!(
+        app.selected_task_card,
+        Some(TaskCardSelection::Session(record_id))
+    );
+
+    // Clicking another card dismisses without selecting it.
+    let _ = reopen(&mut app);
+    app.selected_task_card = Some(TaskCardSelection::Active(key));
+    let chat_card = main_hit_with_scope(
+        &app,
+        TaskDetailHitScope::Dashboard,
+        |kind| matches!(kind, MainContentHitKind::DashboardCard(TaskCardSelection::Session(id)) if *id == record_id),
+    );
+    click(&mut app, chat_card.area.x + 2, chat_card.area.y + 1);
+    assert!(app.dashboard_checklist_dialog.is_none());
+    app.handle_mouse_event(mouse(
+        MouseEventKind::Up(MouseButton::Left),
+        chat_card.area.x + 2,
+        chat_card.area.y + 1,
+    ));
+    assert_eq!(app.selected_task_card, Some(TaskCardSelection::Active(key)));
+
+    // Clicking outside on the same card dismisses without selecting it.
+    let _ = reopen(&mut app);
+    app.selected_task_card = Some(TaskCardSelection::Session(record_id));
+    click(&mut app, workflow_card.area.x, workflow_card.area.y);
+    assert!(app.dashboard_checklist_dialog.is_none());
+    assert_eq!(
+        app.selected_task_card,
+        Some(TaskCardSelection::Session(record_id))
+    );
+
+    // Clicking another checklist label dismisses instead of switching.
+    let _ = reopen(&mut app);
+    click(&mut app, chat_hit.area.x, chat_hit.area.y);
+    assert!(app.dashboard_checklist_dialog.is_none());
+    assert_eq!(
+        app.selected_task_card,
+        Some(TaskCardSelection::Session(record_id))
+    );
+
+    // Escape dismisses.
+    let _ = reopen(&mut app);
+    app.handle_key(
+        KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE),
+        &app_tx,
+        &log_tx,
+    )
+    .unwrap();
+    assert!(app.dashboard_checklist_dialog.is_none());
+}
+
+#[test]
+fn dashboard_checklist_dialog_closes_when_label_hidden_or_source_removed() {
+    use crate::agent_progress::{Context, Entry, Status};
+
+    let (_temp, root) = temp_root();
+    let entries = vec![
+        Entry {
+            text: "only".into(),
+            status: Status::Completed,
+        },
+        Entry {
+            text: "next".into(),
+            status: Status::Active,
+        },
+    ];
+    let (mut app, key, _run_id) = dashboard_checklist_workflow_app(
+        &root,
+        entries,
+        Some(Context {
+            used: 42,
+            capacity: Some(100),
+        }),
+    );
+    let _guard = super::super::guarded_fs::forbid_io();
+    let _ = render_to_buffer(&mut app, 168, 40);
+    let hit = app.layout.dashboard_checklist_hits[0];
+    click_dashboard_checklist(&mut app, hit);
+    let _ = render_to_buffer(&mut app, 168, 40);
+    assert!(app.dashboard_checklist_dialog.is_some());
+
+    // A waiting task hides the label, so the dialog closes on the next frame.
+    app.active_tasks
+        .get_mut(&key)
+        .unwrap()
+        .queued_live_questions
+        .push_back(super::super::active_task::LiveUserQuestion {
+            explain: None,
+            step_id: "step".into(),
+            question: "Continue?".into(),
+            options: Vec::new(),
+            kind: HarnessQuestionKind::Clarification,
+            restored_indices: Vec::new(),
+        });
+    let _ = render_to_buffer(&mut app, 168, 40);
+    assert!(app.layout.dashboard_checklist_hits.is_empty());
+    assert!(app.dashboard_checklist_dialog.is_none());
+
+    app.active_tasks
+        .get_mut(&key)
+        .unwrap()
+        .queued_live_questions
+        .clear();
+    let _ = render_to_buffer(&mut app, 168, 40);
+    let hit = app.layout.dashboard_checklist_hits[0];
+    click_dashboard_checklist(&mut app, hit);
+    let _ = render_to_buffer(&mut app, 168, 40);
+    assert!(app.dashboard_checklist_dialog.is_some());
+
+    // Removing the source closes the dialog on the next frame.
+    app.active_tasks.remove(&key);
+    let _ = render_to_buffer(&mut app, 168, 40);
+    assert!(app.dashboard_checklist_dialog.is_none());
+}
+
+#[test]
+fn dashboard_checklist_dialog_closes_when_grouped_child_changes() {
+    use crate::agent_progress::{Entry, Status};
+
+    let (_temp, root) = temp_root();
+    let mut app = test_app(root.clone());
+    app.set_side_panel_visible(false);
+    let (parent, first, second) = dashboard_subtask_group_tasks(
+        &root,
+        TaskStatus::Running,
+        TaskStatus::Completed,
+        TaskStatus::Running,
+    );
+    let first_id = first.metadata.id;
+    let second_id = second.metadata.id;
+    let second_key = insert_scheduler_task(
+        &mut app,
+        &second,
+        super::super::scheduler::ActiveTaskPhase::Running,
+    );
+    app.recent_tasks = vec![parent, first, second];
+    app.active_tasks
+        .get_mut(&second_key)
+        .unwrap()
+        .progress
+        .entries = vec![Entry {
+        text: "second-live".into(),
+        status: Status::Active,
+    }];
+    app.open_core_tab(MainView::Dashboard);
+    let _guard = super::super::guarded_fs::forbid_io();
+    let _ = render_to_buffer(&mut app, 180, 40);
+    let hit = app.layout.dashboard_checklist_hits[0];
+    assert_eq!(hit.task_id, Some(second_id));
+    click_dashboard_checklist(&mut app, hit);
+    let _ = render_to_buffer(&mut app, 180, 40);
+    assert!(app.dashboard_checklist_dialog.is_some());
+    drop(_guard);
+
+    // Activating the first child makes it the displayed child, so the
+    // original target no longer matches and the dialog closes.
+    app.recent_tasks
+        .iter_mut()
+        .find(|run| run.metadata.id == first_id)
+        .unwrap()
+        .metadata
+        .status = TaskStatus::Running;
+    let first_run = app
+        .recent_tasks
+        .iter()
+        .find(|run| run.metadata.id == first_id)
+        .unwrap()
+        .clone();
+    let first_key = insert_scheduler_task(
+        &mut app,
+        &first_run,
+        super::super::scheduler::ActiveTaskPhase::Running,
+    );
+    app.active_tasks
+        .get_mut(&first_key)
+        .unwrap()
+        .progress
+        .entries = vec![Entry {
+        text: "first-live".into(),
+        status: Status::Active,
+    }];
+    let _guard = super::super::guarded_fs::forbid_io();
+    let text = render_to_text(&mut app, 180, 40);
+    assert_eq!(app.layout.dashboard_checklist_hits.len(), 1, "{text}");
+    assert_eq!(
+        app.layout.dashboard_checklist_hits[0].task_id,
+        Some(first_id),
+        "{text}"
+    );
+    assert!(app.dashboard_checklist_dialog.is_none());
+}
+
+#[test]
+fn dashboard_checklist_dialog_guarded_cold_and_warm_input() {
+    use crate::agent_progress::{Context, Entry, Status};
+
+    let (_temp, root) = temp_root();
+    let entries = (0..40)
+        .map(|i| Entry {
+            text: format!("step {i}"),
+            status: Status::Pending,
+        })
+        .collect();
+    let (mut app, _key, _run_id) = dashboard_checklist_workflow_app(
+        &root,
+        entries,
+        Some(Context {
+            used: 42,
+            capacity: Some(100),
+        }),
+    );
+    let (app_tx, log_tx) = test_channels();
+    reset_projection_load_counts();
+    let guard = super::super::guarded_fs::forbid_io();
+    // Cold path: first render, opening click and keys stay in memory.
+    let _ = render_to_buffer(&mut app, 168, 40);
+    let hit = app.layout.dashboard_checklist_hits[0];
+    app.handle_mouse_event_with_channels(
+        mouse(
+            MouseEventKind::Down(MouseButton::Left),
+            hit.area.x,
+            hit.area.y,
+        ),
+        &app_tx,
+        &log_tx,
+    )
+    .unwrap();
+    assert!(app.dashboard_checklist_dialog.is_some());
+    let _ = render_to_buffer(&mut app, 168, 40);
+    app.handle_key(
+        KeyEvent::new(KeyCode::Down, KeyModifiers::NONE),
+        &app_tx,
+        &log_tx,
+    )
+    .unwrap();
+    let text = render_to_text(&mut app, 168, 40);
+    assert!(text.contains("Agent Progress"), "{text}");
+    assert_eq!(
+        app.dashboard_checklist_dialog
+            .as_ref()
+            .unwrap()
+            .scroll
+            .offset,
+        1
+    );
+    app.handle_paste("ignored").unwrap();
+    assert!(app.composer.prompt.is_empty());
+
+    // Resize invalidates the cached rectangle; the next frame re-anchors
+    // and keeps the scroll, and warm frames rebuild the identical hit.
+    handle_terminal_event(&mut app, &app_tx, &log_tx, Event::Resize(120, 36)).unwrap();
+    assert!(
+        app.dashboard_checklist_dialog
+            .as_ref()
+            .unwrap()
+            .rendered
+            .is_none()
+    );
+    let _ = render_to_buffer(&mut app, 120, 36);
+    let dialog = app.dashboard_checklist_dialog.as_ref().unwrap();
+    assert!(dialog.rendered.is_some());
+    assert_eq!(dialog.scroll.offset, 1);
+    let hits = app.layout.dashboard_checklist_hits.clone();
+    let _ = render_to_buffer(&mut app, 120, 36);
+    assert_eq!(app.layout.dashboard_checklist_hits, hits);
+    assert_eq!(
+        app.dashboard_checklist_dialog
+            .as_ref()
+            .unwrap()
+            .scroll
+            .offset,
+        1
+    );
+    assert_eq!(projection_load_count(), 0);
+    drop(guard);
+}
+
+#[test]
+fn dashboard_checklist_dialog_dismisses_before_workflow_progress_line() {
+    use crate::agent_progress::{Context, Entry, Status};
+
+    let (_temp, root) = temp_root();
+    let entries = vec![
+        Entry {
+            text: "workflow-step".into(),
+            status: Status::Active,
+        },
+        Entry {
+            text: "workflow-next".into(),
+            status: Status::Pending,
+        },
+    ];
+    let (mut app, key, run_id) = dashboard_checklist_workflow_app(
+        &root,
+        entries,
+        Some(Context {
+            used: 42,
+            capacity: Some(100),
+        }),
+    );
+    let (app_tx, log_tx) = test_channels();
+    app.open_core_tab(MainView::Settings);
+    let _ = render_to_buffer(&mut app, 340, 45);
+    app.split_active_pane_right();
+    app.open_core_tab(MainView::Dashboard);
+    let tab_id = app.push_tab(MainTabKind::ActiveTask(
+        super::super::tasks::active_task_tab(Some(key), "implement".into(), Some(run_id)),
+    ));
+    app.active_tasks.get_mut(&key).unwrap().tab_id = Some(tab_id);
+    app.activate_tab_by_id(tab_id);
+    let _ = render_to_buffer(&mut app, 340, 45);
+    let dashboard_pane_id = app
+        .layout
+        .pane_hits
+        .iter()
+        .find(|pane| pane.tab_id != Some(tab_id))
+        .unwrap()
+        .id;
+    app.focus_pane(dashboard_pane_id);
+    let _ = render_to_buffer(&mut app, 340, 45);
+    let checklist_hit = app
+        .layout
+        .dashboard_checklist_hits
+        .iter()
+        .find(|hit| hit.pane_id == dashboard_pane_id)
+        .copied()
+        .expect("dashboard checklist hit");
+    let workflow_hit = app
+        .layout
+        .progress_hits
+        .iter()
+        .find_map(|(hit, owner)| (*owner == tab_id).then_some(*hit))
+        .expect("workflow progress hit");
+
+    click_dashboard_checklist(&mut app, checklist_hit);
+    assert!(app.dashboard_checklist_dialog.is_some());
+    assert!(app.progress_dialog.is_none());
+    let _ = render_to_buffer(&mut app, 340, 45);
+
+    // The dismissal click is consumed instead of opening Agent Progress.
+    app.handle_mouse_event(mouse(
+        MouseEventKind::Down(MouseButton::Left),
+        workflow_hit.x,
+        workflow_hit.y,
+    ));
+    assert!(app.dashboard_checklist_dialog.is_none());
+    assert!(app.progress_dialog.is_none());
+
+    // The next click reaches the workflow progress line as before.
+    app.handle_mouse_event(mouse(
+        MouseEventKind::Down(MouseButton::Left),
+        workflow_hit.x,
+        workflow_hit.y,
+    ));
+    assert_eq!(app.progress_dialog, Some((tab_id, 0)));
+    let text = render_to_text(&mut app, 340, 45);
+    assert!(text.contains("Agent Progress"), "{text}");
+    assert!(text.contains("workflow-step"), "{text}");
+    app.handle_key(
+        KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE),
+        &app_tx,
+        &log_tx,
+    )
+    .unwrap();
+    assert!(app.progress_dialog.is_none());
+}
+
+#[test]
+fn chat_progress_line_stays_informational_beside_dashboard_checklist() {
+    use crate::agent_progress::{Context, Entry, Status};
+
+    let (_temp, root) = temp_root();
+    let mut app = test_app(root.clone());
+    let record = InteractiveSessionRecord::new(
+        InteractiveHarness::Codex,
+        "Informational".into(),
+        root,
+        None,
+        Vec::new(),
+        Vec::new(),
+        7,
+    );
+    let mut chat = codex_session_stub("Informational");
+    chat.session_id = record.id;
+    chat.progress.context = Some(Context {
+        used: 42,
+        capacity: Some(100),
+    });
+    chat.progress.entries = vec![
+        Entry {
+            text: "chat-done".into(),
+            status: Status::Completed,
+        },
+        Entry {
+            text: "chat-current".into(),
+            status: Status::Active,
+        },
+    ];
+    app.interactive_sessions = vec![record];
+    let chat_tab_id = app.push_tab(MainTabKind::CodexSession(Box::new(chat)));
+    let _guard = super::super::guarded_fs::forbid_io();
+    let text = render_to_text(&mut app, 140, 30);
+    assert!(text.contains("Checklist 1/2"), "{text}");
+    assert!(app.layout.progress_hits.is_empty());
+    assert!(app.layout.dashboard_checklist_hits.is_empty());
+    let content = app
+        .layout
+        .pane_hits
+        .iter()
+        .find(|pane| pane.tab_id == Some(chat_tab_id))
+        .unwrap()
+        .content;
+    app.focus_pane = FocusPane::Composer;
+    app.handle_mouse_event(mouse(
+        MouseEventKind::Down(MouseButton::Left),
+        content.x + 1,
+        content.y,
+    ));
+    assert_eq!(app.focus_pane, FocusPane::Main);
+    assert!(app.dashboard_checklist_dialog.is_none());
+    assert!(app.progress_dialog.is_none());
+}
+
+#[test]
+fn dashboard_checklist_adjacent_readings_keep_card_click_behavior() {
+    use crate::agent_progress::{Context, Entry, Status};
+
+    let (_temp, root) = temp_root();
+    let entries = vec![
+        Entry {
+            text: "done".into(),
+            status: Status::Completed,
+        },
+        Entry {
+            text: "next".into(),
+            status: Status::Active,
+        },
+    ];
+    let (mut app, key, _run_id) = dashboard_checklist_workflow_app(
+        &root,
+        entries,
+        Some(Context {
+            used: 42,
+            capacity: Some(100),
+        }),
+    );
+    app.active_tasks.get_mut(&key).unwrap().progress.apply(
+        crate::agent_progress::acp_tool(
+            "call",
+            &serde_json::json!({"title": "launch_subagent"}),
+            false,
+        )
+        .unwrap(),
+    );
+    let _guard = super::super::guarded_fs::forbid_io();
+    let buffer = render_to_buffer(&mut app, 168, 40);
+    let hit = app.layout.dashboard_checklist_hits[0];
+    assert!(buffer_to_text(&buffer).contains("Agents 1 · List 1/2 · ctx 42%"));
+    let cell_starting = |text: &str| {
+        let width = usize::from(buffer.area.width);
+        let y = hit.area.y;
+        (0..width.saturating_sub(text.len()))
+            .find(|x| {
+                *x as u16 >= hit.area.x.saturating_sub(24)
+                    && text
+                        .chars()
+                        .enumerate()
+                        .all(|(i, ch)| buffer[(*x as u16 + i as u16, y)].symbol() == ch.to_string())
+            })
+            .expect("reading cell") as u16
+    };
+    let agents_x = cell_starting("Agents");
+    let ctx_x = cell_starting("ctx");
+    let tab_before = app.active_pane_tab_id();
+
+    // Clicking the context reading itself behaves like an ordinary card
+    // click: it selects the card on release and never opens the dialog.
+    app.selected_task_card = None;
+    app.mouse.last_click = None;
+    app.handle_mouse_event(mouse(
+        MouseEventKind::Down(MouseButton::Left),
+        ctx_x + 1,
+        hit.area.y,
+    ));
+    assert!(app.dashboard_checklist_dialog.is_none());
+    app.handle_mouse_event(mouse(
+        MouseEventKind::Up(MouseButton::Left),
+        ctx_x + 1,
+        hit.area.y,
+    ));
+    assert!(app.dashboard_checklist_dialog.is_none());
+    assert_eq!(app.selected_task_card, Some(TaskCardSelection::Active(key)));
+    assert_eq!(app.active_pane_tab_id(), tab_before);
+
+    // The Agents reading and the separator beside the checklist do the same.
+    for x in [agents_x + 1, hit.area.right()] {
+        app.selected_task_card = None;
+        app.mouse.last_click = None;
+        app.handle_mouse_event(mouse(
+            MouseEventKind::Down(MouseButton::Left),
+            x,
+            hit.area.y,
+        ));
+        assert!(app.dashboard_checklist_dialog.is_none());
+        app.handle_mouse_event(mouse(MouseEventKind::Up(MouseButton::Left), x, hit.area.y));
+        assert!(app.dashboard_checklist_dialog.is_none());
+        assert_eq!(
+            app.selected_task_card,
+            Some(TaskCardSelection::Active(key)),
+            "x={x}"
+        );
+        assert_eq!(app.active_pane_tab_id(), tab_before);
+    }
+}
+
+#[test]
+fn dashboard_checklist_dialog_stale_target_consumes_click_and_release() {
+    use crate::agent_progress::{Context, Entry, Status};
+
+    let (_temp, root) = temp_root();
+    let entries = vec![
+        Entry {
+            text: "done".into(),
+            status: Status::Completed,
+        },
+        Entry {
+            text: "next".into(),
+            status: Status::Active,
+        },
+    ];
+    let (mut app, key, _run_id) = dashboard_checklist_workflow_app(
+        &root,
+        entries,
+        Some(Context {
+            used: 42,
+            capacity: Some(100),
+        }),
+    );
+    let (app_tx, log_tx) = test_channels();
+    let _guard = super::super::guarded_fs::forbid_io();
+    let _ = render_to_buffer(&mut app, 168, 40);
+    let hit = app.layout.dashboard_checklist_hits[0];
+    let card_hit = main_hit_with_scope(
+        &app,
+        TaskDetailHitScope::Dashboard,
+        |kind| matches!(kind, MainContentHitKind::DashboardCard(TaskCardSelection::Active(k)) if *k == key),
+    );
+    click_dashboard_checklist(&mut app, hit);
+    let _ = render_to_buffer(&mut app, 168, 40);
+    assert!(app.dashboard_checklist_dialog.is_some());
+
+    // Release and repeat key events never reach the dialog body: a repeated
+    // Escape does not close it and a released Down does not scroll it.
+    let mut release = KeyEvent::new(KeyCode::Down, KeyModifiers::NONE);
+    release.kind = KeyEventKind::Release;
+    app.handle_key(release, &app_tx, &log_tx).unwrap();
+    let mut repeat = KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE);
+    repeat.kind = KeyEventKind::Repeat;
+    app.handle_key(repeat, &app_tx, &log_tx).unwrap();
+    let dialog = app.dashboard_checklist_dialog.as_ref().unwrap();
+    assert_eq!(dialog.scroll.offset, 0);
+
+    // Removing the source without an intervening frame makes the target
+    // stale. The next click is consumed as a dismissal: it neither selects
+    // the underlying card nor arms its release activation.
+    app.active_tasks.remove(&key);
+    app.selected_task_card = Some(TaskCardSelection::Active(key));
+    let (x, y) = (card_hit.area.x + 2, card_hit.area.y + 1);
+    app.handle_mouse_event(mouse(MouseEventKind::Down(MouseButton::Left), x, y));
+    assert!(app.dashboard_checklist_dialog.is_none());
+    assert!(app.mouse.pending_dashboard_card_click.is_none());
+    assert_eq!(app.selected_task_card, Some(TaskCardSelection::Active(key)));
+    app.handle_mouse_event(mouse(MouseEventKind::Up(MouseButton::Left), x, y));
+    assert!(app.dashboard_checklist_dialog.is_none());
+    assert_eq!(app.selected_task_card, Some(TaskCardSelection::Active(key)));
+}
+
 #[test]
 fn dashboard_interactive_codex_session_turns_show_totals_details_and_pending() {
     let (_temp, root) = temp_root();

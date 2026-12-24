@@ -60,7 +60,7 @@ const DETAILS_TOGGLE_RESERVED_WIDTH: u16 = 13;
 const RUN_LABEL_EDITOR_MIN_WIDTH: u16 = 36;
 const RUN_LABEL_EDITOR_MAX_WIDTH: u16 = 76;
 const RUN_LABEL_EDITOR_HEIGHT: u16 = 8;
-const ANCHORED_DIALOG_GAP: u16 = 2;
+pub(super) const ANCHORED_DIALOG_GAP: u16 = 2;
 const APPROVAL_DIALOG_MIN_WIDTH: u16 = 44;
 const APPROVAL_DIALOG_MAX_WIDTH: u16 = 102;
 const APPROVAL_DIALOG_MAX_HEIGHT: u16 = 34;
@@ -3154,6 +3154,36 @@ pub(super) struct Reading<T> {
 }
 
 fn anchored_popup_rect(area: Rect, anchor: Rect, popup: Rect) -> Option<Rect> {
+    anchored_popup_candidates(area, anchor, popup)
+        .into_iter()
+        .min_by_key(|candidate| {
+            (
+                popup_vertical_center_distance(candidate.rect, area),
+                u8::from(!candidate.stacked),
+                popup_horizontal_center_distance(candidate.rect, area),
+                candidate.order,
+            )
+        })
+        .map(|candidate| candidate.rect)
+}
+
+// Prefer a stacked popup on the roomier side of the label. For a fixed
+// popup size, that placement is closest to the terminal's vertical center.
+pub(super) fn anchored_progress_rect(area: Rect, anchor: Rect, popup: Rect) -> Rect {
+    anchored_popup_candidates(area, anchor, popup)
+        .into_iter()
+        .min_by_key(|candidate| {
+            (
+                !candidate.stacked,
+                popup_vertical_center_distance(candidate.rect, area),
+                popup_horizontal_center_distance(candidate.rect, area),
+                candidate.order,
+            )
+        })
+        .map_or(popup, |candidate| candidate.rect)
+}
+
+fn anchored_popup_candidates(area: Rect, anchor: Rect, popup: Rect) -> Vec<AnchoredPopupCandidate> {
     if area.width == 0
         || area.height == 0
         || popup.width == 0
@@ -3163,7 +3193,7 @@ fn anchored_popup_rect(area: Rect, anchor: Rect, popup: Rect) -> Option<Rect> {
         || anchor.width == 0
         || anchor.height == 0
     {
-        return None;
+        return Vec::new();
     }
 
     let area_right = rect_right(area);
@@ -3246,16 +3276,6 @@ fn anchored_popup_rect(area: Rect, anchor: Rect, popup: Rect) -> Option<Rect> {
         });
     }
     candidates
-        .into_iter()
-        .min_by_key(|candidate| {
-            (
-                popup_vertical_center_distance(candidate.rect, area),
-                u8::from(!candidate.stacked),
-                popup_horizontal_center_distance(candidate.rect, area),
-                candidate.order,
-            )
-        })
-        .map(|candidate| candidate.rect)
 }
 
 fn dialog_connector_rects(anchor: Rect, popup: Rect) -> Vec<Rect> {
@@ -11388,6 +11408,7 @@ impl TuiApp {
     }
 
     pub(in crate::tui) fn clear_transient_overlays(&mut self) {
+        self.dashboard_checklist_dialog = None;
         self.subtask_details = None;
         self.git_view.menu = None;
         self.progress_dialog = None;

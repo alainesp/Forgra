@@ -4170,6 +4170,43 @@ fn workflow_agent_progress_dialog_opens_from_mouse_and_palette_and_scrolls() {
         text.contains("Context window   100,000 / 200,000 tokens (50%)"),
         "{text}"
     );
+    // Arrow keys move one visual row and paging moves ten.
+    for (code, expected) in [
+        (KeyCode::Down, 1),
+        (KeyCode::Down, 2),
+        (KeyCode::Up, 1),
+        (KeyCode::PageDown, 11),
+        (KeyCode::PageUp, 1),
+    ] {
+        app.handle_key(KeyEvent::new(code, KeyModifiers::NONE), &tx, &log)
+            .unwrap();
+        assert_eq!(app.progress_dialog, Some((tab_id, expected)), "{code:?}");
+    }
+    // Wheel events map onto the same one-row movement.
+    app.handle_mouse_event(mouse(MouseEventKind::ScrollDown, 5, 5));
+    assert_eq!(app.progress_dialog, Some((tab_id, 2)));
+    app.handle_mouse_event(mouse(MouseEventKind::ScrollUp, 5, 5));
+    assert_eq!(app.progress_dialog, Some((tab_id, 1)));
+    // Releases and repeats never reach the dialog.
+    for kind in [KeyEventKind::Release, KeyEventKind::Repeat] {
+        let mut event = KeyEvent::new(KeyCode::Down, KeyModifiers::NONE);
+        event.kind = kind;
+        handle_terminal_event(&mut app, &tx, &log, Event::Key(event)).unwrap();
+        assert_eq!(app.progress_dialog, Some((tab_id, 1)), "{kind:?}");
+    }
+    app.handle_key(KeyEvent::new(KeyCode::Home, KeyModifiers::NONE), &tx, &log)
+        .unwrap();
+    assert_eq!(app.progress_dialog, Some((tab_id, 0)));
+    app.handle_key(
+        KeyEvent::new(KeyCode::PageDown, KeyModifiers::NONE),
+        &tx,
+        &log,
+    )
+    .unwrap();
+    assert_eq!(app.progress_dialog, Some((tab_id, 10)));
+    app.handle_key(KeyEvent::new(KeyCode::End, KeyModifiers::NONE), &tx, &log)
+        .unwrap();
+    assert!(render_to_text(&mut app, 130, 36).contains("Item 39"));
     app.handle_key(KeyEvent::new(KeyCode::End, KeyModifiers::NONE), &tx, &log)
         .unwrap();
     assert!(render_to_text(&mut app, 66, 20).contains("Item 39"));
@@ -4191,6 +4228,37 @@ fn workflow_agent_progress_dialog_opens_from_mouse_and_palette_and_scrolls() {
         text.contains("Context window   100,000 / 200,000 tokens (50%)"),
         "{text}"
     );
+    // Anchored rendering keeps separate scroll state beside the workflow dialog.
+    let progress = app.active_tasks.get(&key).unwrap().progress.clone();
+    let workflow_rows = app.progress_rows.clone();
+    let (icons, palette) = (app.icon_mode, app.palette);
+    let mut anchored_scroll = ProgressScroll::default();
+    anchored_scroll.scroll_key(KeyCode::PageDown);
+    let mut terminal = Terminal::new(TestBackend::new(80, 24)).unwrap();
+    let mut anchored_rect = None;
+    terminal
+        .draw(|frame| {
+            let area = frame.area();
+            anchored_rect = progress.render_anchored_progress_dialog(
+                frame,
+                area,
+                Rect::new(20, 2, 10, 1),
+                icons,
+                palette,
+                &mut anchored_scroll,
+            );
+        })
+        .unwrap();
+    assert_eq!(anchored_rect, Some(Rect::new(0, 5, 51, 19)));
+    assert_eq!(anchored_scroll.offset, 10);
+    assert_eq!(app.progress_dialog, Some((tab_id, 0)));
+    assert_eq!(app.progress_rows, workflow_rows);
+    app.handle_key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE), &tx, &log)
+        .unwrap();
+    assert_eq!(app.progress_dialog, Some((tab_id, 1)));
+    assert_eq!(anchored_scroll.offset, 10);
+    assert!(render_to_text(&mut app, 130, 36).contains("Agent Progress"));
+    assert_eq!(anchored_scroll.offset, 10);
     app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE), &tx, &log)
         .unwrap();
     assert!(app.progress_dialog.is_none());

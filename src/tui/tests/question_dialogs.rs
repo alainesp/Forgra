@@ -2611,6 +2611,7 @@ fn text_only_dialog(
     options: Vec<UserQuestionOption>,
 ) -> UserQuestionDialog {
     UserQuestionDialog {
+        failed_git: false,
         finish_without_patch: false,
         explain: None,
         key: UserQuestionKey::question(uuid::Uuid::nil(), "ask"),

@@ -259,6 +259,11 @@ fn opencode_model_and_effort_selection_uses_acp_config_options() {
 
 #[test]
 fn opencode_unavailable_model_stops_before_submission() {
+    assert_opencode_selection_rejected(
+        "opencode-go/subq-savant-1.4-free",
+        None,
+        "subq-savant-1.4-free",
+    );
     assert_opencode_selection_rejected("opencode/missing-model", None, "opencode/missing-model");
 }
 
@@ -338,6 +343,12 @@ fn opencode_plan_interview_pauses_for_form_and_resumes() {
             .unwrap()
             .contains("Which file should the plan cover?")
     );
+    // A fresh request would be rejected. The form belongs to the original interview.
+    ws.rewrite_profile(json!({
+        "harness": "opencode",
+        "model": "opencode/missing-model",
+        "approval_policy": "ask_user"
+    }));
     ws.run_json(&[
         "task",
         "answer",

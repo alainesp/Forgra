@@ -122,6 +122,104 @@ async fn step_execution_records_append_for_process_retry() {
 }
 
 #[tokio::test]
+async fn process_retry_stops_on_lost_interview_and_explicit_retry_retires_pause() -> Result<()> {
+    use crate::harness_adapters::AcpRecovery;
+
+    for missing in [false, true] {
+        let (_temp, target) = temp_git_repo();
+        let configure = |harness| {
+            crate::harness_config::update_role_profile(&target, HarnessRole::WorkflowPlan, |p| {
+                p.harness = harness;
+            })
+        };
+        configure(HarnessKind::Antigravity)?;
+        let mut step = markdown_plan_step("plan", HarnessKind::Antigravity, vec![])?;
+        step.retries.process_retries = 3;
+        let adapter = Arc::new(ScriptedHarnessAdapter::with_actions([(
+            "plan".into(),
+            vec![
+                scripted_action(|req| {
+                    let recovery = req.execution.workspace.acp_recovery.unwrap();
+                    crate::artifacts::write_json(
+                        recovery.path,
+                        &json!({"step":"plan","session":"interview","workspace":req.cwd,
+                            "question":"Which file?", "consumed":false}),
+                    )?;
+                    Ok(scripted_user_question_response("Which file?"))
+                }),
+                scripted_action(|req| {
+                    assert_eq!(req.harness, HarnessKind::Antigravity);
+                    let recovery = req.execution.workspace.acp_recovery.unwrap();
+                    assert_eq!(recovery.answer.unwrap().1, "preview.toml");
+                    let mut pause: Value = read_json(&recovery.path)?;
+                    pause["consumed"] = json!(true);
+                    crate::artifacts::write_json(recovery.path, &pause)?;
+                    bail!("interrupted after answer")
+                }),
+                scripted_action(move |req| {
+                    assert_eq!(req.harness, HarnessKind::Antigravity);
+                    let recovery = req.execution.workspace.acp_recovery.unwrap();
+                    assert!(!recovery.fresh);
+                    if missing {
+                        fs::remove_file(recovery.path)?;
+                    } else {
+                        let mut pause: Value = read_json(&recovery.path)?;
+                        pause["workspace"] = json!(req.cwd.join("other"));
+                        crate::artifacts::write_json(recovery.path, &pause)?;
+                    }
+                    bail!("interrupted interview")
+                }),
+                scripted_action(|req| {
+                    assert_eq!(req.harness, HarnessKind::Codex);
+                    bail!("temporary failure")
+                }),
+                scripted_action(|req| {
+                    assert_eq!(req.harness, HarnessKind::Codex);
+                    Ok(scripted_markdown_response("# Replacement"))
+                }),
+            ],
+        )]));
+        let runner = scripted_runner(Box::new(SingleStepWorkflow { step }), adapter.clone())
+            .with_rate_limit_reader(Arc::new(ScriptedRateLimitReader::default()));
+        let id = runner
+            .start("single", workflow_input(&target, "plan"), 1)
+            .await?
+            .task_id;
+        let store = ArtifactStore::open(&target, id)?;
+        configure(HarnessKind::Codex)?;
+        answer_user_step(&target, id, "plan", json!("preview.toml"))?;
+        assert_eq!(
+            runner.resume(&target, id).await?.status,
+            TaskStatus::Stopped
+        );
+        assert_eq!(adapter.calls().len(), 3);
+        let meta = store.read_metadata()?;
+        assert!(
+            meta.latest_step_execution("plan")
+                .unwrap()
+                .requests
+                .is_empty()
+        );
+        assert!(
+            meta.step("plan")
+                .unwrap()
+                .error
+                .as_ref()
+                .unwrap()
+                .contains("Retry")
+        );
+        runner.retry_step(&target, id, "plan").await?;
+        assert_eq!(adapter.calls().len(), 5);
+        assert_eq!(store.read_markdown_artifact("plan")?, "# Replacement");
+        if !missing {
+            let pause: Value = read_json(AcpRecovery::path(&store, "plan"))?;
+            assert_eq!(pause["completed"], true);
+        }
+    }
+    Ok(())
+}
+
+#[tokio::test]
 async fn why_explain_resolves_current_profile_on_resume_and_retry() {
     let (_temp, root) = temp_git_repo();
     let mut source = TaskMetadata::new("failed", root.clone(), None, TaskKind::Workflow, 1);
@@ -3105,4 +3203,60 @@ async fn failed_mutating_run_retries_automatically_and_retains_dirty_worktree() 
             .step("implement")
             .is_some_and(|step| step.worktree.is_none())
     );
+}
+
+#[tokio::test]
+async fn diagram_attempt_refreshes_inside_process_and_structured_retries() -> Result<()> {
+    let (_temp, target) = temp_git_repo();
+    let mut step = read_only_step::<GateResult>("plan", HarnessKind::FakeCodex, Vec::new())?;
+    step.retries.process_retries = 1;
+    let config = target.join(".forgra/tui.json");
+    fs::create_dir_all(config.parent().unwrap())?;
+    let select = |file: &Utf8Path, model: &str| {
+        fs::write(
+            file,
+            json!({"workflow_overrides":{"single":{"plan":{"harness":"opencode","model":model}}}})
+                .to_string(),
+        )
+    };
+    select(&config, "provider/first")?;
+    let first = config.clone();
+    let adapter = Arc::new(ScriptedHarnessAdapter::with_actions([(
+        "plan".into(),
+        vec![
+            scripted_action(move |request| {
+                assert_eq!(request.options.model.as_deref(), Some("provider/first"));
+                select(&first, "provider/second")?;
+                anyhow::bail!("temporary failure")
+            }),
+            scripted_action(move |request| {
+                assert_eq!(request.options.model.as_deref(), Some("provider/second"));
+                select(&config, "provider/third")?;
+                scripted_json_response(json!({"invalid":true}))
+            }),
+            scripted_action(|request| {
+                assert_eq!(request.options.model.as_deref(), Some("provider/third"));
+                scripted_json_response(plan_value("done"))
+            }),
+        ],
+    )]));
+    let runner = scripted_runner(Box::new(SingleStepWorkflow { step }), adapter.clone());
+    let done = runner
+        .start_controlled_with_options(
+            "single",
+            workflow_input(&target, "test"),
+            1,
+            TaskControl::default(),
+            TaskOptions::default().diagram(),
+        )
+        .await?;
+    assert_eq!(adapter.calls(), ["plan", "plan", "plan"]);
+    assert_eq!(done.status, TaskStatus::Completed);
+    let meta = ArtifactStore::open(&target, done.task_id)?.read_metadata()?;
+    assert!(
+        restore_task_options(&meta)
+            .harness_override_for_step("plan")
+            .is_none()
+    );
+    Ok(())
 }

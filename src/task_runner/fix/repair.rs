@@ -461,6 +461,7 @@ fn execution_options(
     let owner = CodexProcessPool::global()
         .acquire_owner_with_environment(cwd, environment.environment.clone())?;
     Ok(GraphExecutionOptions {
+        storage_base: settings.storage_base,
         fix_only: true,
         retry_step: None,
         recover_original_patch_step: None,

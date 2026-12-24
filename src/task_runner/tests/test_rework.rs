@@ -117,7 +117,7 @@ async fn plan_approval_models_survive_resume_rework_and_retry() -> Result<()> {
                 }),
             )
         };
-        let mut choices = plan_models::preview(&before).unwrap();
+        let mut choices = plan_models::preview(&target, &before).unwrap();
         let mut retained = changes[1].selection.clone();
         retained.model = Some("saved-manual".into());
         choices.validate(&retained)?;

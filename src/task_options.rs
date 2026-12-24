@@ -77,6 +77,17 @@ fn step_map<'de, D: serde::Deserializer<'de>, T: Deserialize<'de>>(
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct TaskOptions {
+    #[serde(
+        default = "LaunchOrigin::legacy",
+        skip_serializing_if = "LaunchOrigin::is_legacy"
+    )]
+    pub(crate) launch_origin: LaunchOrigin,
+    #[serde(
+        default,
+        deserialize_with = "step_map",
+        skip_serializing_if = "BTreeMap::is_empty"
+    )]
+    pub(crate) approved_models: BTreeMap<String, ()>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub(crate) unpinned_implement_effort: bool,
     #[serde(
@@ -133,6 +144,26 @@ pub(crate) struct RepairModel {
     pub model: String,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum LaunchOrigin {
+    Diagram,
+    Backlog,
+    #[default]
+    Independent,
+    #[serde(skip)]
+    Legacy,
+}
+
+impl LaunchOrigin {
+    fn legacy() -> Self {
+        Self::Legacy
+    }
+    fn is_legacy(&self) -> bool {
+        *self == Self::Legacy
+    }
+}
+
 fn legacy_review_minimum() -> ReviewMinimum {
     ReviewMinimum::Low
 }
@@ -161,6 +192,81 @@ pub(crate) fn disabled_builtin_review(metadata: &TaskMetadata, step_id: &str) ->
 }
 
 impl TaskOptions {
+    pub(crate) fn diagram(mut self) -> Self {
+        self.launch_origin = LaunchOrigin::Diagram;
+        self
+    }
+
+    fn diagram_owned(&self, workflow: &str, id: &str) -> bool {
+        if self.diagnostic.is_some() || self.automation_source.is_some() {
+            return false;
+        }
+        let composer = workflow == crate::workflows::PLAN_IMPLEMENT_REVIEW_WORKFLOW_ID
+            && matches!(id, "implement" | "review");
+        match self.launch_origin {
+            LaunchOrigin::Diagram => true,
+            LaunchOrigin::Backlog => !composer,
+            LaunchOrigin::Independent => false,
+            LaunchOrigin::Legacy => {
+                !composer
+                    && self.github_source.is_none()
+                    && self.tracker_source.is_none()
+                    && self.role_overrides.is_empty()
+                    && (!self.step_automation_overrides.is_empty()
+                        || !self.run_test_commands.is_empty())
+                    && !self
+                        .harness_override_for_step(id)
+                        .is_some_and(|o| o.role_selection == Some(RoleSelection::Manual))
+            }
+        }
+    }
+
+    pub(crate) fn effective(
+        &self,
+        base: &camino::Utf8Path,
+        workflow: &str,
+    ) -> anyhow::Result<Self> {
+        use anyhow::Context;
+        if !self.diagram_owned(workflow, "") {
+            return Ok(self.clone());
+        }
+        let doc = crate::runtime_config::tui_document::read_strict(base)
+            .with_context(|| format!("Check workflow_overrides in {base}/.forgra/tui.json"))?;
+        Ok(self.with_diagram(workflow, doc.as_ref().map(|d| &d.workflow_overrides)))
+    }
+
+    pub(crate) fn with_diagram(
+        &self,
+        workflow: &str,
+        diagram: Option<&crate::runtime_config::tui_document::ValidatedWorkflowOverrides>,
+    ) -> Self {
+        let mut result = self.clone();
+        let nodes = diagram.and_then(|d| d.get(workflow));
+        for id in self
+            .step_harness_overrides
+            .keys()
+            .chain(nodes.into_iter().flat_map(|n| n.keys()))
+        {
+            if !self.diagram_owned(workflow, id) {
+                continue;
+            }
+            let current = nodes.and_then(|n| n.get(id));
+            let node = result.step_harness_overrides.entry(id.clone()).or_default();
+            if !self.approved_models.contains_key(id) {
+                node.role_selection = current.and_then(|n| n.role_selection);
+                node.follow_opencode_role = current.is_some_and(|n| n.follow_opencode_role);
+                node.harness = current.and_then(|n| n.harness);
+                node.model = current.and_then(|n| n.model.clone());
+                node.effort = current.and_then(|n| n.effort.clone());
+            }
+            node.codex_service_tier = current.and_then(|n| n.codex_service_tier);
+        }
+        result
+            .step_harness_overrides
+            .retain(|_, n| !n.is_empty() || n.follow_opencode_role);
+        result
+    }
+
     pub(crate) fn refactor_enabled(&self, tier: Option<crate::artifacts::Difficulty>) -> bool {
         self.refactor_minimum != crate::harness_config::RefactorMinimum::Disabled
             && self.refactor_override.unwrap_or_else(|| {
@@ -168,6 +274,16 @@ impl TaskOptions {
                     .allows(tier.unwrap_or(crate::artifacts::Difficulty::XHigh))
             })
     }
+    pub(crate) fn restore_launch_options(&mut self, saved: &Self) {
+        // A caller may supply automation for a step with no saved decision.
+        // Existing decisions and all other fields belong to the locked record.
+        let extra = std::mem::take(&mut self.step_automation_overrides);
+        self.clone_from(saved);
+        for (step, mode) in extra {
+            self.step_automation_overrides.entry(step).or_insert(mode);
+        }
+    }
+
     pub(crate) fn restore_review_settings(&mut self, metadata: &TaskMetadata) {
         let saved = metadata.runtime_options.as_ref();
         self.review_minimum = review_minimum(metadata);
@@ -330,6 +446,7 @@ impl TaskOptions {
     }
 
     pub(crate) fn without_composer_role_selections(mut self, workflow: &str) -> Self {
+        self.launch_origin = LaunchOrigin::Backlog;
         if workflow == crate::workflows::PLAN_IMPLEMENT_REVIEW_WORKFLOW_ID {
             self.step_harness_overrides.retain(|id, node| {
                 if matches!(id.as_str(), "implement" | "review") {
@@ -451,6 +568,48 @@ mod tests {
     use crate::connectors::{TrackerItemSource, TrackerProvider};
     use crate::github::{GitHubRepo, GitHubTaskSource};
     use crate::workflows::types::{GateResult, PermissionPosture, StepMode};
+
+    #[test]
+    fn diagram_attempt_origin_and_approval_are_sparse_and_validated() {
+        let mut options = TaskOptions::default().diagram().with_step_harness_override(
+            "implement".into(),
+            StepHarnessOverride {
+                model: Some("approved".into()),
+                ..Default::default()
+            },
+        );
+        options.approved_models.insert("implement".into(), ());
+        let mut json = serde_json::to_value(&options).unwrap();
+        assert_eq!(
+            serde_json::from_value::<TaskOptions>(json.clone()).unwrap(),
+            options
+        );
+        let mut legacy = json.clone();
+        legacy.as_object_mut().unwrap().remove("launch_origin");
+        let legacy: TaskOptions = serde_json::from_value(legacy).unwrap();
+        assert_eq!(legacy.launch_origin, LaunchOrigin::Legacy);
+        assert!(
+            serde_json::to_value(legacy)
+                .unwrap()
+                .get("launch_origin")
+                .is_none()
+        );
+        json["approved_models"]["checks"] = serde_json::Value::Null;
+        assert!(serde_json::from_value::<TaskOptions>(json).is_err());
+        let workflow = crate::workflows::PLAN_IMPLEMENT_REVIEW_WORKFLOW_ID;
+        assert_eq!(options.with_diagram(workflow, None), options);
+        options.approved_models.clear();
+        assert!(
+            options
+                .with_diagram(workflow, None)
+                .harness_override_for_step("implement")
+                .is_none()
+        );
+        let backlog = options.without_composer_role_selections(workflow);
+        assert!(!backlog.diagram_owned(workflow, "implement"));
+        assert!(!backlog.diagram_owned(workflow, "review"));
+        assert!(backlog.diagram_owned(workflow, "git"));
+    }
 
     #[test]
     fn repair_models_reject_retired_step_ids() {

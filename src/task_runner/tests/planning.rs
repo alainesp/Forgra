@@ -3527,3 +3527,53 @@ async fn run_plan_group(case: GroupRun) -> Result<()> {
     }
     Ok(())
 }
+
+#[test]
+fn diagram_attempt_cross_repository_ownership_and_inheritance() -> Result<()> {
+    let (_workspace, workspace) = temp_git_repo();
+    let (_target, target) = temp_git_repo();
+    let workflow = crate::workflows::PLAN_IMPLEMENT_REVIEW_WORKFLOW_ID;
+    for (base, model) in [(&workspace, "workspace/model"), (&target, "target/model")] {
+        fs::create_dir_all(base.join(".forgra"))?;
+        fs::write(
+            base.join(".forgra/tui.json"),
+            json!({"workflow_overrides":{
+                "plan_implement_review":{
+                    "git":{"harness":"opencode","model":model},
+                    "implement":{"harness":"opencode","model":model,"role_selection":"manual"}
+                }
+            }})
+            .to_string(),
+        )?;
+    }
+    let settings = load_graph_execution_settings(&target, &workspace)?;
+    let options = TaskOptions::default()
+        .diagram()
+        .with_step_automation_overrides([("git".into(), StepAutomationMode::Manual)]);
+    let view = options.with_diagram(workflow, Some(&settings.diagram));
+    assert_eq!(
+        view.harness_override_for_step("git")
+            .unwrap()
+            .model
+            .as_deref(),
+        Some("workspace/model")
+    );
+    let backlog = options
+        .clone()
+        .without_composer_role_selections(workflow)
+        .with_diagram(workflow, Some(&settings.diagram));
+    assert!(backlog.harness_override_for_step("implement").is_none());
+    assert_eq!(
+        backlog.harness_override_for_step("git"),
+        view.harness_override_for_step("git")
+    );
+    assert_eq!(
+        TaskOptions::default().with_diagram(workflow, Some(&settings.diagram)),
+        TaskOptions::default()
+    );
+    fs::write(workspace.join(".forgra/tui.json"), "{}")?;
+    assert_eq!(view.effective(&workspace, workflow)?, options);
+    fs::write(workspace.join(".forgra/tui.json"), "{")?;
+    assert!(load_graph_execution_settings(&target, &workspace).is_err());
+    Ok(())
+}

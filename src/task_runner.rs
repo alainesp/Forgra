@@ -585,6 +585,17 @@ fn explained_profile(
             codex_sandbox: None,
             approval_policy: None,
         });
+    let id = crate::artifacts::configuration_id(&step.id);
+    let origin = if run_options.approved_models.contains_key(id) {
+        TaskApproval
+    } else if matches!(
+        run_options.launch_origin,
+        crate::task_options::LaunchOrigin::Diagram | crate::task_options::LaunchOrigin::Backlog
+    ) {
+        Diagram
+    } else {
+        StepOverride
+    };
     if let Some(explicit) = run_options.harness_override_for_step(&step.id) {
         if explicit.manual() {
             let previous = profile.harness.real_kind();
@@ -728,18 +739,18 @@ fn explained_profile(
     {
         selection.manual = true;
         if explicit.harness.is_some() {
-            selection.provider_origin = StepOverride;
+            selection.provider_origin = origin;
         }
         if explicit.model.is_some() {
-            selection.model_origin = StepOverride;
+            selection.model_origin = origin;
         }
         if explicit.effort.is_some() {
-            selection.effort_origin = StepOverride;
+            selection.effort_origin = origin;
         }
     }
     if repair.is_some() {
-        selection.provider_origin = StepOverride;
-        selection.model_origin = StepOverride;
+        selection.provider_origin = Rework;
+        selection.model_origin = Rework;
     }
     (profile, selection)
 }
@@ -880,6 +891,12 @@ fn configured_role_profile(
         } else {
             saved
         };
+    } else if !run_options.profile_approvals.is_empty()
+        && crate::harness_config::DIFFICULTY_ROLES
+            .iter()
+            .any(|(_, family)| family.contains(&role))
+    {
+        profile.approval_policy = Some(crate::harness_adapters::ApprovalPolicy::AskUser);
     }
     profile
 }
@@ -1064,7 +1081,9 @@ pub struct TaskRunner {
     rate_limit_reader: Arc<dyn ProviderRateLimitReader>,
 }
 
+#[derive(Clone)]
 struct GraphExecutionOptions {
+    storage_base: Utf8PathBuf,
     fix_only: bool,
     catalog_root: Utf8PathBuf,
     retry_step: Option<String>,
@@ -1080,6 +1099,8 @@ struct GraphExecutionOptions {
 }
 
 struct GraphExecutionSettings {
+    diagram: crate::runtime_config::tui_document::ValidatedWorkflowOverrides,
+    storage_base: Utf8PathBuf,
     ask_profile: HarnessProfile,
     catalog_root: Utf8PathBuf,
     harness_config: ForgraConfig,
@@ -1087,6 +1108,185 @@ struct GraphExecutionSettings {
     opencode_trust: Option<OpenCodeTrustEvaluation>,
     model_catalog: HarnessCatalog,
     worktrees: WorktreeConfig,
+}
+
+fn restore_invocation_profile(
+    audit: &HarnessInvocationAudit,
+    profile: &mut HarnessProfile,
+    selection: &mut crate::artifacts::ModelSelection,
+) {
+    if profile.harness.real_kind() != audit.harness.real_kind() {
+        profile.opencode_agent = None;
+    }
+    profile.harness = audit.harness;
+    profile.model.clone_from(&audit.requested_model);
+    profile.effort.clone_from(&audit.requested_effort);
+    profile.codex_service_tier = crate::harness_adapters::CodexServiceTierOverride::ALL
+        .into_iter()
+        .find(|s| Some(s.requested_label()) == audit.requested_service_tier.as_deref());
+    if let Some(saved) = &audit.selection {
+        selection.clone_from(&saved.selection);
+    } else {
+        selection.harness = audit.harness.real_kind();
+        selection.role = audit.role;
+    }
+}
+
+/// Background previews must use the same diagram and project preset snapshot.
+pub(crate) fn prospective_models(
+    base: &Utf8Path,
+    meta: &TaskMetadata,
+) -> Result<(TaskOptions, ForgraConfig, HarnessCatalog)> {
+    let root = review_effort::config_root(meta)?;
+    let (config, diagram) = crate::runtime_config::load_workflow_launch_config(&root, base)?;
+    let options = restore_task_options(meta).with_diagram(&meta.workflow_id, Some(&diagram));
+    let (catalog, _) = load_tui_model_catalog(&root);
+    Ok((options, config, catalog))
+}
+
+fn prospective_metadata(base: &Utf8Path, meta: &TaskMetadata) -> Result<TaskMetadata> {
+    let mut view = meta.clone();
+    view.runtime_options = Some(restore_task_options(meta).effective(base, &meta.workflow_id)?);
+    Ok(view)
+}
+
+impl GraphExecutionOptions {
+    // Look up the invocation by its parent execution AND logical request. A Git
+    // execution can contain requests for both the resolver and commit message.
+    fn continuation(
+        &self,
+        store: &ArtifactStore,
+        meta: &TaskMetadata,
+        parent: &str,
+        invocation: &str,
+        cwd: &Utf8Path,
+    ) -> Result<Option<HarnessInvocationAudit>> {
+        if self.retry_step.as_deref() == Some(parent) {
+            return Ok(None);
+        }
+        let acp = crate::harness_adapters::AcpRecovery::continues_invocation(
+            store, parent, invocation, cwd,
+        )?;
+        let muse = crate::muse::Recovery::continuing(store, invocation, cwd)?;
+        // Process retries append an empty execution. The preceding request can
+        // itself be a failed continuation of an answered provider question.
+        let mut requests = meta
+            .step_executions
+            .iter()
+            .rev()
+            .filter(|e| e.step_id == parent)
+            .filter_map(|e| {
+                e.requests
+                    .iter()
+                    .rev()
+                    .find(|r| r.owner == e.sequence && r.selection.step == invocation)
+                    .map(|r| (e, r))
+            });
+        let previous = requests.next();
+        let waiting =
+            previous.is_some_and(|(_, r)| r.status == HarnessInvocationStatus::WaitingForUser);
+        if !acp && !muse && !waiting {
+            // record_retry_attempt marks a superseded attempt failed without
+            // completing the step. Do not look past a finished attempt.
+            let retries = requests.take_while(|(e, _)| {
+                e.outcome == Some(StepStatus::Failed) && e.completed_at.is_none()
+            });
+            for (exec, request) in previous.into_iter().chain(retries) {
+                if request.status == HarnessInvocationStatus::Completed
+                    || !request.selection.harness.uses_provider_defaults()
+                {
+                    break;
+                }
+                if exec.requests.iter().any(|r| {
+                    r.selection.step == invocation
+                        && r.status == HarnessInvocationStatus::WaitingForUser
+                }) || store.has_provider_answer(exec.sequence, parent, invocation)?
+                {
+                    bail!("Missing provider recovery record. Use Retry to start a fresh request.");
+                }
+            }
+            return Ok(None);
+        }
+        let audit = store
+            .read_harness_invocations(parent)?
+            .into_iter()
+            .rev()
+            .find(|a| {
+                a.step_id == invocation
+                    && previous.is_none_or(|(exec, request)| {
+                        a.attempt == exec.attempt && a.invocation_index == request.index
+                    })
+            })
+            .context("Missing original provider request. Use Retry to start a fresh request.")?;
+        anyhow::ensure!(
+            audit.cwd == cwd
+                && acp == audit.harness.is_acp()
+                && muse == (audit.harness.real_kind() == HarnessKind::Muse),
+            "Cannot safely resume this provider request. Use Retry to start a fresh request."
+        );
+        Ok(Some(audit))
+    }
+
+    fn attempt_profile(
+        &self,
+        step: &Step,
+        store: &ArtifactStore,
+        meta: &TaskMetadata,
+        cwd: &Utf8Path,
+    ) -> Result<(HarnessProfile, crate::artifacts::ModelSelection, bool)> {
+        let saved = self
+            .continuation(store, meta, &step.id, &step.id, cwd)
+            .context(crate::harness_adapters::approval::ApprovalStop)?;
+        let role = saved
+            .as_ref()
+            .map_or_else(|| selected_role(step, &self.run_options, meta), |a| a.role);
+        let (mut profile, mut selection) = explained_profile(
+            step,
+            role,
+            &self.run_options,
+            &self.harness_config,
+            &self.model_catalog,
+        );
+        if let Some(audit) = &saved {
+            restore_invocation_profile(audit, &mut profile, &mut selection);
+            if matches!(
+                profile.harness.real_kind(),
+                HarnessKind::Codex | HarnessKind::Muse
+            ) && let Some(skill) = resolved_step_skill(step, &self.run_options)
+                && !verified_skill_pin(meta, step, &skill)
+                    .context(crate::harness_adapters::approval::ApprovalStop)?
+            {
+                return Err(anyhow!("Missing pinned skill '{skill}' for the original request. Restore it before retrying."))
+                    .context(crate::harness_adapters::approval::ApprovalStop);
+            }
+        }
+        Ok((profile, selection, saved.is_some()))
+    }
+
+    // This view is private to execution. Only the locked launch snapshot is durable.
+    fn refresh(&mut self, store: &ArtifactStore, meta: &mut TaskMetadata) -> Result<()> {
+        let settings = load_graph_execution_settings(&self.catalog_root, &self.storage_base)?;
+        let saved = meta.runtime_options.as_ref().unwrap_or(&self.run_options);
+        let options = saved.with_diagram(&meta.workflow_id, Some(&settings.diagram));
+        let graph = meta.runtime_graph().context("missing runtime graph")?;
+        if reconcile_pinned_skill_sources(
+            None,
+            &graph,
+            &options,
+            &settings.harness_config,
+            &settings.model_catalog,
+            meta,
+            self.retry_step.as_deref(),
+        )? {
+            store.write_runtime_metadata_preserving_user_fields(meta)?;
+        }
+        self.run_options = options;
+        self.harness_config = settings.harness_config;
+        self.model_catalog = settings.model_catalog;
+        self.codex_trust = settings.codex_trust;
+        self.opencode_trust = settings.opencode_trust;
+        Ok(())
+    }
 }
 
 impl GraphExecutionSettings {
@@ -1118,7 +1318,7 @@ impl GraphExecutionSettings {
                 .harness_override_for_step(&step.id)
                 .is_none_or(|o| o.approval_policy.is_none())
                 && options.role_override(role).is_none();
-            let roles = automatic_roles(step, &options)
+            let roles = automatic_roles(step, &TaskOptions::default())
                 .into_iter()
                 .flat_map(|family| candidate_roles(family, Some(metadata)))
                 .chain([role.manual_profile()])
@@ -1134,7 +1334,11 @@ impl GraphExecutionSettings {
                 });
             }
         }
-        self.validate_images(metadata, graph, &options)?;
+        self.validate_images(
+            metadata,
+            graph,
+            &options.with_diagram(&metadata.workflow_id, Some(&self.diagram)),
+        )?;
         options.apply_to_fresh_metadata(metadata)?;
         Ok(options)
     }
@@ -1166,7 +1370,8 @@ fn load_graph_execution_settings(
     config_base: &Utf8Path,
     storage_base: &Utf8Path,
 ) -> Result<GraphExecutionSettings> {
-    let harness_config = crate::runtime_config::load_repo_launch_config(config_base, storage_base)?;
+    let (harness_config, diagram) =
+        crate::runtime_config::load_workflow_launch_config(config_base, storage_base)?;
     let ask_profile = crate::harness_config::profile_for_role_or_default(
         &harness_config,
         HarnessRole::WorkflowAsk,
@@ -1176,6 +1381,8 @@ fn load_graph_execution_settings(
     let (model_catalog, _model_catalog_warning) = load_tui_model_catalog(config_base);
     let worktrees = harness_config.worktrees.clone();
     Ok(GraphExecutionSettings {
+        diagram,
+        storage_base: storage_base.to_owned(),
         ask_profile,
         catalog_root: config_base.to_owned(),
         harness_config,
@@ -1969,6 +2176,10 @@ fn begin_harness_invocation_audit(
     parent_step_id: &str,
     request: &HarnessRequest,
 ) -> Result<u32> {
+    if request.step_id == parent_step_id {
+        metadata.step_mut(parent_step_id)?.harness = Some(request.harness);
+    }
+    metadata.acp_backed |= request.harness.real_kind() == HarnessKind::OpenCode;
     let mut invocations = store.read_harness_invocations(parent_step_id)?;
     let invocation_index = invocations
         .last()
@@ -2458,12 +2669,12 @@ fn requested_approval_for_audit(request: &HarnessRequest) -> Option<String> {
 // Launch manifests can predate a checkpoint submission. Always take
 // task-scoped review settings from the locked metadata.
 fn restore_saved_run_settings(run_options: &mut TaskOptions, metadata: &TaskMetadata) {
+    if let Some(saved) = &metadata.runtime_options {
+        run_options.restore_launch_options(saved);
+    } else {
+        run_options.repair_models.clear();
+    }
     run_options.restore_review_settings(metadata);
-    run_options.repair_models = metadata
-        .runtime_options
-        .as_ref()
-        .map(|o| o.repair_models.clone())
-        .unwrap_or_default();
     run_options.diagnostic = crate::diagnostic::origin(metadata);
     run_options.explain_diagnostic = metadata
         .runtime_options
@@ -2561,7 +2772,7 @@ impl TaskRunner {
         reconcile_pinned_skill_sources(
             Some(&target),
             &graph,
-            &options,
+            &options.with_diagram(&metadata.workflow_id, Some(&settings.diagram)),
             &settings.harness_config,
             &settings.model_catalog,
             &mut metadata,
@@ -2587,6 +2798,7 @@ impl TaskRunner {
                 repo,
                 control,
                 GraphExecutionOptions {
+                    storage_base: settings.storage_base,
                     fix_only: false,
                     retry_step: None,
                     recover_original_patch_step: None,
@@ -2645,7 +2857,7 @@ impl TaskRunner {
         reconcile_pinned_skill_sources(
             Some(&target),
             &graph,
-            &options,
+            &options.with_diagram(&metadata.workflow_id, Some(&settings.diagram)),
             &settings.harness_config,
             &settings.model_catalog,
             &mut metadata,
@@ -2849,7 +3061,7 @@ impl TaskRunner {
         reconcile_pinned_skill_sources(
             Some(&target),
             &graph,
-            &options,
+            &options.with_diagram(&metadata.workflow_id, Some(&settings.diagram)),
             &settings.harness_config,
             &settings.model_catalog,
             &mut metadata,
@@ -2902,7 +3114,8 @@ impl TaskRunner {
         let requirement_options = metadata
             .runtime_options
             .clone()
-            .unwrap_or_else(|| options.clone());
+            .unwrap_or_else(|| options.clone())
+            .effective(&base, &metadata.workflow_id)?;
         let classify = metadata
             .graph
             .as_ref()
@@ -2994,7 +3207,7 @@ impl TaskRunner {
         reconcile_pinned_skill_sources(
             Some(&metadata_target),
             &graph,
-            &options,
+            &options.with_diagram(&metadata.workflow_id, Some(&settings.diagram)),
             &settings.harness_config,
             &settings.model_catalog,
             &mut metadata,
@@ -3093,8 +3306,6 @@ impl TaskRunner {
                 metadata.status
             );
         }
-        let settings = load_graph_execution_settings(&repo.root, base)?;
-        settings.validate_images(&metadata, &graph, &run_options)?;
         if metadata.status == TaskStatus::Backlog {
             store.set_task_status(&mut metadata, TaskStatus::Queued)?;
         }
@@ -3106,6 +3317,12 @@ impl TaskRunner {
         ) {
             return run_outcome_from_base(base, &metadata);
         }
+        let settings = load_graph_execution_settings(&repo.root, &store.storage_base()?)?;
+        settings.validate_images(
+            &metadata,
+            &graph,
+            &run_options.with_diagram(&metadata.workflow_id, Some(&settings.diagram)),
+        )?;
         let durable_prerequisites;
         let prerequisites = match prerequisites {
             Some(prerequisites) => prerequisites,
@@ -3119,7 +3336,7 @@ impl TaskRunner {
         if reconcile_pinned_skill_sources(
             None,
             &graph,
-            &run_options,
+            &run_options.with_diagram(&metadata.workflow_id, Some(&settings.diagram)),
             &settings.harness_config,
             &settings.model_catalog,
             &mut metadata,
@@ -3135,6 +3352,7 @@ impl TaskRunner {
                 repo,
                 control,
                 GraphExecutionOptions {
+                    storage_base: settings.storage_base,
                     fix_only: false,
                     retry_step: None,
                     recover_original_patch_step: None,
@@ -3282,7 +3500,6 @@ impl TaskRunner {
             self.load_existing_workflow(base, task_id, &control)?;
         let mut run_options = run_options;
         restore_saved_run_settings(&mut run_options, &metadata);
-        let settings = load_graph_execution_settings(&repo.root, base)?;
         metadata =
             wait_for_run_dependencies(base, &store, metadata, TaskStatus::Queued, &control).await?;
         if metadata.status == TaskStatus::WaitingForDependencies
@@ -3292,6 +3509,7 @@ impl TaskRunner {
         {
             return run_outcome_from_base(base, &metadata);
         }
+        let settings = load_graph_execution_settings(&repo.root, &store.storage_base()?)?;
         let durable_prerequisites;
         let prerequisites = match prerequisites {
             Some(prerequisites) => prerequisites,
@@ -3313,7 +3531,7 @@ impl TaskRunner {
         if reconcile_pinned_skill_sources(
             None,
             &graph,
-            &run_options,
+            &run_options.with_diagram(&metadata.workflow_id, Some(&settings.diagram)),
             &settings.harness_config,
             &settings.model_catalog,
             &mut metadata,
@@ -3329,6 +3547,7 @@ impl TaskRunner {
                 repo,
                 control,
                 GraphExecutionOptions {
+                    storage_base: settings.storage_base,
                     fix_only: false,
                     retry_step: None,
                     recover_original_patch_step,
@@ -3403,7 +3622,6 @@ impl TaskRunner {
         // Recovering an interrupted send-back can advance the active round.
         let action = metadata.action_id(step_id)?;
         let step_id = action.as_str();
-        let settings = load_graph_execution_settings(&repo.root, base)?;
         let mut run_options = restore_task_options(&metadata);
         if !metadata.depends_on.is_empty() {
             metadata =
@@ -3415,6 +3633,7 @@ impl TaskRunner {
                 return run_outcome_from_base(base, &metadata);
             }
         }
+        let settings = load_graph_execution_settings(&repo.root, &store.storage_base()?)?;
         anyhow::ensure!(
             !metadata
                 .steps
@@ -3425,8 +3644,9 @@ impl TaskRunner {
         );
         crate::checkout_gate::admit(&store, &metadata, &control)?;
         persist_runtime_options_snapshot(&store, &mut metadata, &run_options)?;
-        let recover_original_patch_step =
-            explicit_git_retry_original_patch_step(&store, &metadata, &graph, step_id);
+        if is_git_tool_step(&graph, step_id) {
+            remember_git_retry_patch(&store, &mut metadata, step_id)?;
+        }
         let effective_retry_step = if conflict_scope::active(&metadata, step_id) {
             let step = graph
                 .step(step_id)
@@ -3482,7 +3702,7 @@ impl TaskRunner {
         let pins_changed = reconcile_pinned_skill_sources(
             None,
             &graph,
-            &run_options,
+            &run_options.with_diagram(&metadata.workflow_id, Some(&settings.diagram)),
             &settings.harness_config,
             &settings.model_catalog,
             &mut metadata,
@@ -3502,9 +3722,10 @@ impl TaskRunner {
                 repo,
                 control,
                 GraphExecutionOptions {
+                    storage_base: settings.storage_base,
                     fix_only: false,
                     retry_step: Some(effective_retry_step),
-                    recover_original_patch_step,
+                    recover_original_patch_step: None,
                     run_options,
                     harness_config: settings.harness_config,
                     codex_trust: settings.codex_trust,
@@ -3876,17 +4097,6 @@ impl TaskRunner {
                     }
                     StepDisposition::ReworkFrom(restart_step) => {
                         restore_after_strict_read_only = restore_after_this_step;
-                        if restart_step == step.id
-                            && matches!(
-                                step.kind,
-                                StepKind::Tool {
-                                    tool: ToolSpec::Git { .. }
-                                }
-                            )
-                            && git_step_original_patch_path(&store, step).exists()
-                        {
-                            options.recover_original_patch_step = Some(step.id.clone());
-                        }
                         step_index = order
                             .iter()
                             .position(|step_id| step_id == &restart_step)
@@ -4089,26 +4299,6 @@ impl TaskRunner {
         options: &mut GraphExecutionOptions,
         automatic_review_reworks: &mut u32,
     ) -> Result<StepDisposition> {
-        let role = selected_role(step, &options.run_options, metadata);
-        let (profile, selection) = explained_profile(
-            step,
-            role,
-            &options.run_options,
-            &options.harness_config,
-            &options.model_catalog,
-        );
-        let (harness, mut harness_options) = (profile.harness, profile.harness_options());
-        if step.harness_role == Some(HarnessRole::Replan) {
-            harness_options.force_codex_read_only_without_full_access();
-        }
-        if harness.real_kind() == HarnessKind::OpenCode
-            && role == Some(HarnessRole::WorkflowAsk)
-            && harness_options.full_access_requested()
-            && step.permission == PermissionPosture::ReadOnly
-        {
-            crate::opencode_trust::ask::require(&repo.root, false)
-                .context(crate::harness_adapters::approval::ApprovalStop)?;
-        }
         // A crash can leave the validated Markdown on disk before the checkpoint
         // transaction. Resume the decision without submitting another request.
         if step.harness_role == Some(HarnessRole::Replan)
@@ -4138,6 +4328,12 @@ impl TaskRunner {
             && options.retry_step.as_deref() != Some("plan")
             && difficulty::recoverable(store, metadata, step)?
         {
+            options
+                .refresh(store, metadata)
+                .context(crate::harness_adapters::approval::ApprovalStop)?;
+            let (profile, selection, _) =
+                options.attempt_profile(step, store, metadata, process_cwd)?;
+            let (harness, harness_options) = (profile.harness, profile.harness_options());
             // Exclude time spent stopped and reopen the same execution for classification.
             let plan = metadata.step_mut("plan")?;
             if plan.started_at.is_none() {
@@ -4224,22 +4420,12 @@ impl TaskRunner {
         } else {
             workflow_image_attachments_for_request(store, metadata)?
         };
-        if !image_attachments.is_empty() {
-            options
-                .model_catalog
-                .validate_image_input(harness, harness_options.model.as_deref())?;
-        }
-
         // Replaying an up-to-date retained worktree through git apply changes its index.
         // Preserve the exact state against which a paused provider action was reviewed.
         let continuing_provider = resume_running_step
             && delivery_rework.is_none()
-            && (if harness.real_kind() == HarnessKind::Muse {
-                crate::muse::Recovery::continuing(store, &step.id, &cwd)?
-            } else {
-                harness.is_acp()
-                    && crate::harness_adapters::AcpRecovery::continues_in_workspace(store, &step.id, &cwd)?
-            })
+            && (crate::muse::Recovery::continuing(store, &step.id, &cwd)?
+                || crate::harness_adapters::AcpRecovery::continues_in_workspace(store, &step.id, &cwd)?)
             // An interrupted reset can already be at target HEAD while apply is still pending.
             && !store.latest_execution(&step.id)?.root().join(RETRY_PREFLIGHT_PATCH).try_exists()?
             && GitRepo::head_sha_at(run_worktree)? == repo.head_sha()?;
@@ -4252,15 +4438,7 @@ impl TaskRunner {
         let mut lifecycle_refresh_before_step = workflow_lifecycle_refresh_applies(step)
             && delivery_rework.is_none()
             && !continuing_provider;
-        let mut effort_recovery = None;
         let mut step_started = false;
-        let acp_plan = harness.uses_provider_defaults()
-            && matches!(
-                step.harness_role,
-                Some(HarnessRole::WorkflowPlan | HarnessRole::Replan)
-            )
-            && step.artifact_format == StepArtifactFormat::Markdown;
-
         loop {
             if step_started {
                 // A retry can fail before preflight reaches the provider.
@@ -4272,6 +4450,38 @@ impl TaskRunner {
                     },
                 );
             }
+            options
+                .refresh(store, metadata)
+                .context(crate::harness_adapters::approval::ApprovalStop)?;
+            let (profile, selection, continuing) =
+                options.attempt_profile(step, store, metadata, process_cwd)?;
+            let role = selection.role;
+            let (harness, mut harness_options) = (profile.harness, profile.harness_options());
+            if step.harness_role == Some(HarnessRole::Replan) {
+                harness_options.force_codex_read_only_without_full_access();
+            }
+            if harness.real_kind() == HarnessKind::OpenCode
+                && role == Some(HarnessRole::WorkflowAsk)
+                && harness_options.full_access_requested()
+                && step.permission == PermissionPosture::ReadOnly
+            {
+                crate::opencode_trust::ask::require(&repo.root, false)
+                    .context(crate::harness_adapters::approval::ApprovalStop)?;
+            }
+            if !image_attachments.is_empty() {
+                options
+                    .model_catalog
+                    .validate_image_input(harness, harness_options.model.as_deref())
+                    .context(crate::harness_adapters::approval::ApprovalStop)?;
+            }
+
+            let acp_plan = harness.uses_provider_defaults()
+                && matches!(
+                    step.harness_role,
+                    Some(HarnessRole::WorkflowPlan | HarnessRole::Replan)
+                )
+                && step.artifact_format == StepArtifactFormat::Markdown;
+
             self.stop_if_provider_rate_limited(
                 ProviderRateLimitRequest {
                     harness,
@@ -4293,45 +4503,49 @@ impl TaskRunner {
                 } else {
                     mark_step_running(store, metadata, step, run_worktree, Some(harness))?;
                 }
-                if step.mode == StepMode::Mutating
-                    && let Some(at) = rework_at
-                    && let Some(record) = store
-                        .latest_review_rework(&step.id)?
-                        .filter(|r| r.requested_at == at && r.effort.is_some())
-                {
-                    let ctx = review_effort::ReviewEffortContext::new(
-                        metadata,
-                        &record.review_step,
-                        step,
-                        &options.harness_config,
-                        &options.model_catalog,
-                    );
-                    let mut record = record;
-                    record.implement_step.clone_from(&step.id);
-                    let decision = match ctx.validate(store, metadata, &record)? {
-                        review_effort::Resolution::Ready(d) => d,
-                        review_effort::Resolution::Ask(q) => {
-                            return persist_user_question(store, metadata, step, *q);
-                        }
-                    };
-                    if decision.manual
-                        && let Some(value) = &decision.requested
-                    {
-                        effort_recovery = Some(ctx.question(metadata, &record, value));
-                    }
-                    harness_options.effort.clone_from(&decision.requested);
-                    let exec = metadata
-                        .step_executions
-                        .iter_mut()
-                        .rev()
-                        .find(|e| e.step_id == step.id)
-                        .context("missing repair execution")?;
-                    exec.review_effort = Some(Box::new(decision));
-                    store.write_runtime_metadata_preserving_user_fields(metadata)?;
-                }
-                record_codex_trust_warning_for_role(store, metadata, &step.id, role, options)?;
                 send_step_started(control, store, metadata, step, run_worktree);
                 step_started = true;
+            }
+            record_codex_trust_warning_for_role(store, metadata, &step.id, role, options)?;
+            // A pending answer belongs to the effort recorded on its invocation.
+            let mut effort_recovery = None;
+            if !continuing
+                && step.mode == StepMode::Mutating
+                && let Some(at) = rework_at
+                && let Some(record) = store
+                    .latest_review_rework(&step.id)?
+                    .filter(|r| r.requested_at == at && r.effort.is_some())
+            {
+                let ctx = review_effort::ReviewEffortContext::with_options(
+                    metadata,
+                    &record.review_step,
+                    step,
+                    &options.harness_config,
+                    &options.model_catalog,
+                    &options.run_options,
+                );
+                let mut record = record;
+                record.implement_step.clone_from(&step.id);
+                let decision = match ctx.validate(store, metadata, &record)? {
+                    review_effort::Resolution::Ready(d) => d,
+                    review_effort::Resolution::Ask(q) => {
+                        return persist_user_question(store, metadata, step, *q);
+                    }
+                };
+                if decision.manual
+                    && let Some(value) = &decision.requested
+                {
+                    effort_recovery = Some(ctx.question(metadata, &record, value));
+                }
+                harness_options.effort.clone_from(&decision.requested);
+                let exec = metadata
+                    .step_executions
+                    .iter_mut()
+                    .rev()
+                    .find(|e| e.step_id == step.id)
+                    .context("missing repair execution")?;
+                exec.review_effort = Some(Box::new(decision));
+                store.write_runtime_metadata_preserving_user_fields(metadata)?;
             }
             store.write_logs(&step.id, "", "")?;
             let mut logs = StepLogBuffer::default();
@@ -4465,8 +4679,8 @@ impl TaskRunner {
                 .map(|_| Arc::new(std::sync::Mutex::new(live_answer_receiver)));
             let mut stream_capture =
                 transcript_stream_capture_for_attempt(store, &step.id, attempt)?;
-            // Only an explicit Plan retry opens a fresh interview. Process and
-            // workflow retries must keep the saved session and clarification state.
+            // Only the first request of an explicit retry replaces the interview,
+            // even when that request uses a different provider.
             let acp_recovery = crate::harness_adapters::AcpRecovery::for_harness(
                 harness,
                 store,
@@ -4479,7 +4693,7 @@ impl TaskRunner {
                 &step.id,
                 options.retry_step.as_deref() == Some(&step.id),
             );
-            if acp_plan && options.retry_step.as_deref() == Some(&step.id) {
+            if options.retry_step.as_deref() == Some(&step.id) {
                 options.retry_step = None;
             }
             let mut request = HarnessRequest {
@@ -4805,6 +5019,9 @@ impl TaskRunner {
                 Ok((HarnessOutput::Markdown(plan), _)) if plan_step => {
                     let artifact = store.write_markdown_artifact(&step.id, &plan)?;
                     metadata.step_mut(&step.id)?.artifact = Some(artifact);
+                    options
+                        .refresh(store, metadata)
+                        .context(crate::harness_adapters::approval::ApprovalStop)?;
                     if difficulty::required(metadata, graph, &options.run_options) {
                         difficulty::save(
                             store,
@@ -6013,7 +6230,28 @@ impl TaskRunner {
                 && GitRepo::head_sha_at(cwd)? == repo.head_sha()?;
             if !resume_conflict_continuation && !continuing_git_acp {
                 let mut replay = PatchReplay::load(store, metadata, step, cwd)?;
-                let original_patch_path = git_step_original_patch_path(store, step);
+                let saved_patch = metadata
+                    .step(&step.id)
+                    .and_then(|s| s.retry_state.git_retry_patch);
+                let original_patch_path = if let Some(sequence) = saved_patch {
+                    let execution = metadata
+                        .execution(sequence)
+                        .filter(|e| e.step_id == step.id)
+                        .context(
+                            "Git retry patch execution changed. Restore the original execution.",
+                        )?;
+                    let path = store
+                        .root()
+                        .join(&execution.execution_dir)
+                        .join("original.patch");
+                    anyhow::ensure!(
+                        path.is_file(),
+                        "Git retry needs the saved patch at {path}. Restore it before retrying."
+                    );
+                    path
+                } else {
+                    git_step_original_patch_path(store, step)
+                };
                 let resume_resolver = replay.pending.is_some()
                     || (resume_running_step
                         && (crate::muse::Recovery::continuing(
@@ -6037,7 +6275,8 @@ impl TaskRunner {
                     );
                     Some(original_patch_path)
                 } else if original_patch_path.is_file()
-                    && (interrupted_replay
+                    && (saved_patch.is_some()
+                        || interrupted_replay
                         || options.recover_original_patch_step.as_deref() == Some(step.id.as_str()))
                 {
                     logs.push_stdout(&format!(
@@ -6355,6 +6594,7 @@ impl TaskRunner {
             let patch = GitRepo::diff_binary(cwd)?;
             let patch_rel = store.write_patch_artifacts(&step.id, &patch)?;
             metadata.step_mut(&step.id)?.patch = patch_rel;
+            metadata.step_mut(&step.id)?.retry_state.git_retry_patch = None;
             conflict_scope::finish(store, metadata, step)?;
             logs.flush_logs(store, &step.id)?;
 
@@ -6917,80 +7157,94 @@ impl TaskRunner {
             execution_sequence,
             &prompt,
         )?;
-        let profile = resolved_role_profile(
-            HarnessRole::ConflictResolution,
-            &options.run_options,
-            &options.harness_config,
-            &options.model_catalog,
-        );
-        record_codex_trust_warning_for_role(
-            store,
-            metadata,
-            parent_step_id,
-            Some(HarnessRole::ConflictResolution),
-            options,
-        )?;
-        let schema = crate::structured_output::normalize_schema(serde_json::to_value(
-            schema_for!(ConflictResolutionResult),
-        )?)?;
-        let attempt = metadata
-            .step(parent_step_id)
-            .map(|step| step.attempts)
-            .unwrap_or_default();
-        let muse = crate::muse::Recovery::task(
-            profile.harness,
-            store,
-            &step_id,
-            options.retry_step.as_deref() == Some(parent_step_id),
-        );
-        let mut request = HarnessRequest {
-            harness: profile.harness,
-            harness_role: Some(HarnessRole::ConflictResolution),
-            step_id,
-            skill: None,
-            skill_source: None,
-            prompt,
-            image_attachments: Vec::new(),
-            cwd: process_cwd.to_path_buf(),
-            output_schema: schema.clone(),
-            output_format: StepArtifactFormat::Json,
-            timeout: Duration::ZERO,
-            mode: StepMode::Mutating,
-            permission: PermissionPosture::WorkspaceWrite,
-            options: profile.harness_options(),
-            execution: HarnessExecution::new(
-                HarnessExecutionControl::new(control.cancellation_token.clone(), attempt),
-                HarnessExecutionOutput::default(),
-                HarnessExecutionWorkspace::new(
-                    options.codex_process_owner.clone(),
-                    Some(cwd.to_path_buf()),
-                    options.project_environment.clone(),
-                )
-                .with_muse(muse)
-                .with_acp_recovery(crate::harness_adapters::AcpRecovery::for_harness(
-                    profile.harness,
-                    store,
-                    parent_step_id,
-                    options.retry_step.as_deref(),
-                )?)
-                .with_catalog_root(&options.catalog_root)
-                .with_prompt_snapshot(metadata.prompt_snapshot.clone()),
-            ),
-        };
-        request.execution.output.selection = Some(Box::new(explain_base(
-            &request.step_id,
-            request.harness_role,
-            &options.run_options,
-            &configured_role_profile(
+        let mut repaired = false;
+        let mut prompt = prompt;
+        loop {
+            let mut fresh = options.clone();
+            fresh
+                .refresh(store, metadata)
+                .context(crate::harness_adapters::approval::ApprovalStop)?;
+            let options = &fresh;
+            let mut profile = resolved_role_profile(
                 HarnessRole::ConflictResolution,
                 &options.run_options,
                 &options.harness_config,
-            ),
-            &profile,
-            options.harness_config.model_preset,
-        )));
-        let mut repaired = false;
-        loop {
+                &options.model_catalog,
+            );
+            let mut selection = explain_base(
+                &step_id,
+                Some(HarnessRole::ConflictResolution),
+                &options.run_options,
+                &configured_role_profile(
+                    HarnessRole::ConflictResolution,
+                    &options.run_options,
+                    &options.harness_config,
+                ),
+                &profile,
+                options.harness_config.model_preset,
+            );
+
+            if let Some(audit) = options
+                .continuation(store, metadata, parent_step_id, &step_id, process_cwd)
+                .context(crate::harness_adapters::approval::ApprovalStop)?
+            {
+                restore_invocation_profile(&audit, &mut profile, &mut selection);
+            }
+            record_codex_trust_warning_for_role(
+                store,
+                metadata,
+                parent_step_id,
+                Some(HarnessRole::ConflictResolution),
+                options,
+            )?;
+            let schema = crate::structured_output::normalize_schema(serde_json::to_value(
+                schema_for!(ConflictResolutionResult),
+            )?)?;
+            let attempt = metadata
+                .step(parent_step_id)
+                .map(|step| step.attempts)
+                .unwrap_or_default();
+            let muse = crate::muse::Recovery::task(
+                profile.harness,
+                store,
+                &step_id,
+                options.retry_step.as_deref() == Some(parent_step_id),
+            );
+            let mut request = HarnessRequest {
+                harness: profile.harness,
+                harness_role: Some(HarnessRole::ConflictResolution),
+                step_id: step_id.clone(),
+                skill: None,
+                skill_source: None,
+                prompt: prompt.clone(),
+                image_attachments: Vec::new(),
+                cwd: process_cwd.to_path_buf(),
+                output_schema: schema.clone(),
+                output_format: StepArtifactFormat::Json,
+                timeout: Duration::ZERO,
+                mode: StepMode::Mutating,
+                permission: PermissionPosture::WorkspaceWrite,
+                options: profile.harness_options(),
+                execution: HarnessExecution::new(
+                    HarnessExecutionControl::new(control.cancellation_token.clone(), attempt),
+                    HarnessExecutionOutput::default(),
+                    HarnessExecutionWorkspace::new(
+                        options.codex_process_owner.clone(),
+                        Some(cwd.to_path_buf()),
+                        options.project_environment.clone(),
+                    )
+                    .with_muse(muse)
+                    .with_acp_recovery(crate::harness_adapters::AcpRecovery::for_harness(
+                        profile.harness,
+                        store,
+                        parent_step_id,
+                        options.retry_step.as_deref(),
+                    )?)
+                    .with_catalog_root(&options.catalog_root)
+                    .with_prompt_snapshot(metadata.prompt_snapshot.clone()),
+                ),
+            };
+            request.execution.output.selection = Some(Box::new(selection));
             let mut stream_capture = transcript_stream_capture_for_attempt(
                 store,
                 &transcript_step_id,
@@ -7063,7 +7317,7 @@ impl TaskRunner {
                 }
                 Err(error) if !repaired && !options.fix_only => {
                     repaired = true;
-                    request.prompt = retry_prompt_for_invalid_output(
+                    prompt = retry_prompt_for_invalid_output(
                         store,
                         &authoritative_prompt,
                         StepArtifactFormat::Json,
@@ -7075,7 +7329,7 @@ impl TaskRunner {
                         metadata,
                         parent_step_id,
                         execution_sequence,
-                        &request.prompt,
+                        &prompt,
                     )?;
                 }
                 Err(error) => {
@@ -7100,18 +7354,24 @@ impl TaskRunner {
         options: &GraphExecutionOptions,
         logs: &mut StepLogBuffer,
     ) -> Result<Option<CommitMessage>> {
-        let (profile, selection) = explained_profile(
-            step,
-            step.harness_role,
-            &options.run_options,
-            &options.harness_config,
-            &options.model_catalog,
-        );
-        let (harness, harness_options) = (profile.harness, profile.harness_options());
-        record_codex_trust_warning_for_role(store, metadata, &step.id, step.harness_role, options)?;
-        let skill = resolved_step_skill(step, &options.run_options);
-
         loop {
+            let mut fresh = options.clone();
+            fresh
+                .refresh(store, metadata)
+                .context(crate::harness_adapters::approval::ApprovalStop)?;
+            let options = &fresh;
+            let (profile, selection, _) =
+                options.attempt_profile(step, store, metadata, process_cwd)?;
+            let (harness, harness_options) = (profile.harness, profile.harness_options());
+            record_codex_trust_warning_for_role(
+                store,
+                metadata,
+                &step.id,
+                step.harness_role,
+                options,
+            )?;
+            let skill = resolved_step_skill(step, &options.run_options);
+
             let attempt = metadata
                 .step(&step.id)
                 .map(|step| step.attempts)
@@ -7448,7 +7708,7 @@ fn handle_completed_step(
                         output.as_json()?.clone(),
                         Some(indices.clone()),
                         Some(review_effort::snapshot(
-                            metadata,
+                            &prospective_metadata(&store.storage_base()?, metadata)?,
                             graph,
                             &step.id,
                             &implement_step,
@@ -7671,6 +7931,20 @@ fn handle_failed_executable_step(
                 .filter(|retry| retry.automatic)
                 .count();
             if prior_automatic_retries == 0 {
+                if matches!(
+                    step.kind,
+                    StepKind::Tool {
+                        tool: ToolSpec::Git { .. }
+                    }
+                ) && let Err(error) = remember_git_retry_patch(store, metadata, &step.id)
+                {
+                    return queue_failure_checkpoint(
+                        store,
+                        metadata,
+                        step,
+                        &format!("{message}\n{error:#}"),
+                    );
+                }
                 store.append_failure_retry(&step.id, "", &message, true)?;
                 if metadata.workflow_id == "plan_implement_review"
                     && step.id == metadata.active_implementation()
@@ -7731,13 +8005,77 @@ fn queue_checkpoint(
     queue_user_question(store, metadata, step, question.to_owned(), presentation)
 }
 
+pub(crate) const GIT_FAILURE_ACTION: &str = "Git failed. Retry reloads model settings, or choose Stop. For an unavailable model, edit the originating workflow diagram or the target role settings. Clear the diagram override to inherit the target role.";
+
+pub(crate) fn git_failure_question(root: &Utf8Path, meta: &TaskMetadata, id: &str) -> String {
+    use crate::artifacts::SelectionOrigin;
+    let Some(exec) = meta.latest_step_execution(id) else {
+        return GIT_FAILURE_ACTION.into();
+    };
+    let last = exec.requests.last();
+    let audits = read_json::<Vec<HarnessInvocationAudit>>(
+        root.join(&exec.execution_dir)
+            .join("harness-invocations.json"),
+    )
+    .unwrap_or_default();
+    let audit = audits.last().filter(|a| {
+        a.attempt == exec.attempt
+            && last.is_none_or(|r| r.index == a.invocation_index && r.owner == exec.sequence)
+    });
+    let request = audit.and_then(|a| a.selection.as_deref()).or(last);
+    if audit
+        .map(|a| a.status)
+        .or_else(|| request.map(|r| r.status))
+        != Some(HarnessInvocationStatus::Failed)
+    {
+        return GIT_FAILURE_ACTION.into();
+    }
+    let selection = request.map(|r| &r.selection);
+    let (name, harness, model, effort) = if let Some(a) = audit {
+        (
+            &a.step_id,
+            a.harness,
+            a.requested_model.as_deref(),
+            a.requested_effort.as_deref(),
+        )
+    } else if let Some(s) = selection {
+        (&s.step, s.harness, s.model.as_deref(), s.effort.as_deref())
+    } else {
+        return GIT_FAILURE_ACTION.into();
+    };
+    let source = match selection.map(|s| s.model_origin) {
+        Some(SelectionOrigin::Diagram) => "workflow diagram",
+        Some(SelectionOrigin::TaskApproval) => "task approval",
+        Some(SelectionOrigin::Rework) => "Review repair",
+        Some(SelectionOrigin::RoleOverride) => "role override",
+        Some(SelectionOrigin::Profile) => "target role or preset",
+        Some(SelectionOrigin::Catalog) => "catalog default",
+        Some(SelectionOrigin::Provider) => "provider default",
+        Some(SelectionOrigin::StepOverride) => "saved step override",
+        None => "unknown",
+    };
+    format!(
+        "{GIT_FAILURE_ACTION}\nFailed request {name} ({}) / {} / {}. Model source {source}.",
+        harness.real_kind().display_name(),
+        model.unwrap_or("Default"),
+        effort.unwrap_or("Default")
+    )
+}
+
 fn queue_failure_checkpoint(
     store: &ArtifactStore,
     metadata: &mut TaskMetadata,
     step: &Step,
     error: &str,
 ) -> Result<StepDisposition> {
-    let question = if step.id == "replan" {
+    let question = if matches!(
+        step.kind,
+        StepKind::Tool {
+            tool: ToolSpec::Git { .. }
+        }
+    ) {
+        git_failure_question(store.root(), metadata, &step.id)
+    } else if step.id == "replan" {
         "Replan failed. Retry, Use original plan, or Stop.".to_owned()
     } else if step.harness_role == Some(HarnessRole::Refactor) {
         "Refactor failed. Continue restores the accepted implementation. Retry or Stop to keep the current edits.".to_owned()
@@ -8805,16 +9143,64 @@ fn git_conflict_recovery_step(
         .map(|step| step.id.clone())
 }
 
-fn explicit_git_retry_original_patch_step(
+// A retry can have its own execution and question but reuse an older patch.
+// Do not cross a successful Git capture or a newer implementation round.
+fn remember_git_retry_patch(
     store: &ArtifactStore,
-    metadata: &TaskMetadata,
-    graph: &WorkflowGraph,
-    step_id: &str,
-) -> Option<String> {
-    let step = metadata.step(step_id)?;
-    (is_git_tool_step(graph, step_id)
-        && git_step_original_patch_path_for_metadata(store, step).exists())
-    .then(|| step_id.to_owned())
+    metadata: &mut TaskMetadata,
+    id: &str,
+) -> Result<()> {
+    let step = metadata.step(id).context("missing Git step")?;
+    if metadata.worktree_recovery.is_some()
+        && step.retry_state.conflict_review.is_none()
+        && !git_step_has_conflict_recovery_evidence(metadata, step)
+    {
+        metadata.step_mut(id)?.retry_state.git_retry_patch = None;
+        return Ok(());
+    }
+    let lower_bound = metadata
+        .latest_step_execution(metadata.active_implementation())
+        .filter(|e| e.step_id != id)
+        .map_or(0, |e| e.sequence);
+    let previous = step.retry_state.git_retry_patch;
+    // A completed Git execution can itself have replayed an earlier patch.
+    let retry_completed = step.status == StepStatus::Completed || previous.is_some();
+    let mut patch = None;
+    for execution in metadata.step_executions.iter().rev() {
+        if execution.sequence <= lower_bound {
+            break;
+        }
+        if execution.step_id != id {
+            continue;
+        }
+        if !retry_completed && execution.outcome == Some(StepStatus::Completed) {
+            break;
+        }
+        let path = store
+            .root()
+            .join(&execution.execution_dir)
+            .join("original.patch");
+        if path.try_exists()? {
+            anyhow::ensure!(
+                path.is_file() && previous.is_none_or(|seq| seq == execution.sequence),
+                "Git retry patch changed. Check the saved original.patch before retrying."
+            );
+            patch = Some(execution.sequence);
+            break;
+        }
+    }
+    if previous.is_some()
+        || metadata
+            .latest_step_execution(id)
+            .is_some_and(|e| !e.requests.is_empty())
+    {
+        anyhow::ensure!(
+            patch.is_some(),
+            "Git retry needs original.patch. Restore the saved patch or retry the implementation."
+        );
+    }
+    metadata.step_mut(id)?.retry_state.git_retry_patch = patch;
+    Ok(())
 }
 
 pub(crate) fn is_git_tool_step(graph: &WorkflowGraph, step_id: &str) -> bool {
@@ -11706,6 +12092,12 @@ pub(crate) fn accept_with_models(
     let action = metadata.action_id(step_id)?;
     let step_id = action.as_str();
     source.validate(&metadata, step_id, true)?;
+    if matches!(&approval, WaitingCheckpointStep::Failure { step } if is_git_tool_step(&graph, &step.id))
+    {
+        bail!(
+            "Git failed. Retry the step with --reject or stop with --dismiss. Git cannot be skipped."
+        );
+    }
     if step_id == "replan" && matches!(approval, WaitingCheckpointStep::Plan { .. }) {
         validate_replan_execution(&metadata)?;
         anyhow::ensure!(
@@ -11727,7 +12119,7 @@ pub(crate) fn accept_with_models(
             .and_then(|s| s.artifact.clone())
             .context("Missing Plan artifact")?;
         metadata.step_mut(step_id)?.mark_completed(artifact);
-        changes.apply(base, &store, &mut metadata, &graph)?;
+        changes.apply(&store.storage_base()?, &store, &mut metadata, &graph)?;
         update_completed_step_task_title(
             &mut metadata,
             graph.step(step_id).context("Missing Plan step")?,
@@ -11828,12 +12220,15 @@ pub(crate) fn accept_with_models(
     }
     // A no-change approval clears the question and skips descendants in one durable write.
     if matches!(step_id, "plan" | "replan") && resolve_refactor(&mut metadata)? {
-        let settings =
-            load_graph_execution_settings(&review_effort::config_root(&metadata)?, base)?;
+        let settings = load_graph_execution_settings(
+            &review_effort::config_root(&metadata)?,
+            &store.storage_base()?,
+        )?;
         reconcile_pinned_skill_sources(
             Some(&metadata.target.clone()),
             &metadata.runtime_graph().context("missing graph")?,
-            &restore_task_options(&metadata),
+            &restore_task_options(&metadata)
+                .with_diagram(&metadata.workflow_id, Some(&settings.diagram)),
             &settings.harness_config,
             &settings.model_catalog,
             &mut metadata,
@@ -12017,8 +12412,18 @@ pub(crate) fn submit_review_rework(
     let step = graph
         .step(&implement_step)
         .context("missing Implement step")?;
-    let context =
-        review_effort::submission_context(&mut metadata, step_id, step, submission.model)?;
+    let mut view = prospective_metadata(&store.storage_base()?, &metadata)?;
+    let context = review_effort::submission_context(&mut view, step_id, step, submission.model)?;
+    if let Some(model) = submission.model {
+        metadata
+            .runtime_options
+            .get_or_insert_default()
+            .repair_models
+            .insert(
+                crate::artifacts::configuration_id(&step.id).into(),
+                model.clone(),
+            );
+    }
     let decision = context.resolve(&current.artifact, &indices, submission.effort);
     context.validate_decision(&decision)?;
     store.record_review_rework(
@@ -12130,7 +12535,7 @@ pub(crate) fn reject_checkpoint(
                 original,
                 Some(indices.clone()),
                 Some(review_effort::snapshot(
-                    &metadata,
+                    &prospective_metadata(&store.storage_base()?, &metadata)?,
                     &graph,
                     &step.id,
                     &implement_step,
@@ -12167,6 +12572,9 @@ pub(crate) fn reject_checkpoint(
                 .and_then(|step_meta| step_meta.error.as_deref())
                 .unwrap_or_default()
                 .to_owned();
+            if is_git_tool_step(&graph, &step.id) {
+                remember_git_retry_patch(&store, &mut metadata, &step.id)?;
+            }
             store.append_failure_retry(&step.id, feedback, &error, false)?;
             if metadata.workflow_id == "plan_implement_review"
                 && step.id == metadata.active_implementation()

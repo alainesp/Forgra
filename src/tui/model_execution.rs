@@ -420,6 +420,8 @@ fn origin(o: SelectionOrigin) -> &'static str {
     match o {
         SelectionOrigin::Profile => "Inherited from profile",
         SelectionOrigin::RoleOverride => "Role override",
+        SelectionOrigin::Diagram => "Workflow diagram",
+        SelectionOrigin::TaskApproval => "Task approval",
         SelectionOrigin::StepOverride => "Step override",
         SelectionOrigin::Catalog => "Catalog default",
         SelectionOrigin::Provider => "Provider selection",

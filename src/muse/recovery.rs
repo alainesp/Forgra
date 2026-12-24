@@ -245,7 +245,14 @@ impl Recovery {
             return Ok(false);
         }
         let s = Self::load(&path)?;
-        Ok(s.cwd == cwd && s.invocation == invocation)
+        let matches = s.cwd == cwd && s.invocation == invocation;
+        if !matches && !s.complete {
+            return Err(anyhow::anyhow!(
+                "Muse workspace or invocation changed. Use Retry to start a fresh request."
+            ))
+            .context(crate::harness_adapters::approval::ApprovalStop);
+        }
+        Ok(matches)
     }
     pub fn answer(path: &Utf8Path, question: &str, value: &Value) -> Result<()> {
         let mut state = Self::load(path)?;

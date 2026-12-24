@@ -1508,31 +1508,11 @@ fn load_task_cost_forecast_input(
     if !matches!(metadata.kind, TaskKind::Workflow) {
         return Ok(None);
     }
-    let options = metadata.runtime_options.clone().unwrap_or_default();
-    let (harness_config, model_catalog) = load_limit_forecast_harness_settings(&base, &metadata)?;
+    let (options, harness_config, model_catalog) =
+        crate::task_runner::prospective_models(&base, &metadata)?;
     let mut input = TaskCostForecastInput::new(metadata, options, harness_config, model_catalog);
     input.load_prior_calls(&store);
     Ok(Some(input))
-}
-
-pub(super) fn load_limit_forecast_harness_settings(
-    base: &Utf8Path,
-    metadata: &TaskMetadata,
-) -> Result<(crate::harness_config::ForgraConfig, HarnessCatalog)> {
-    let config_base = GitRepo::discover(&metadata.target)
-        .ok()
-        .flatten()
-        .map(|repo| repo.root)
-        .unwrap_or_else(|| base.to_path_buf());
-    load_harness_settings(&config_base)
-}
-
-pub(super) fn load_harness_settings(
-    config_base: &Utf8Path,
-) -> Result<(crate::harness_config::ForgraConfig, HarnessCatalog)> {
-    let harness_config = load_validated_forgra_config(config_base)?;
-    let (model_catalog, _warning) = load_tui_model_catalog(config_base);
-    Ok((harness_config, model_catalog))
 }
 
 /// Recreate the owner between handoffs, without dispatching a real provider.

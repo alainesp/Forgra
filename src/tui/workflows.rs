@@ -18,7 +18,7 @@ pub(super) fn load_workflow_target_settings(
     let root = target_git_root.filter(|root| *root != state_dir)?;
     Some(CachedWorkflowTargetSettings {
         root: root.to_owned(),
-        config: crate::runtime_config::load_validated_forgra_config(root).ok()?,
+        config: crate::runtime_config::load_repo_launch_config(root, state_dir).ok()?,
         catalog: load_tui_model_catalog(root).0,
     })
 }
@@ -567,6 +567,7 @@ impl TuiApp {
             }
         }
         TaskOptions::with_runtime_overrides(harness_overrides, command_overrides, BTreeMap::new())
+            .diagram()
             .with_step_automation_overrides(automation_overrides)
             .with_git_delivery(self.effective_workflow_git_delivery(workflow_id))
     }
@@ -713,7 +714,10 @@ impl TuiApp {
 
     fn persist_workflow_overrides(&mut self) {
         match save_tui_workflow_overrides_config(&self.state_dir, &self.workflow_overrides) {
-            Ok(()) => self.config_warning = None,
+            Ok(()) => {
+                self.config_warning = None;
+                self.invalidate_task_dashboard_projection(self.runtime_tx.clone().as_ref());
+            }
             Err(error) => self.config_warning = Some(format!("TUI config save failed: {error:#}")),
         }
     }

@@ -1569,6 +1569,27 @@ impl ArtifactStore {
         self.matching_numbered_entries(|entry: &StepUserAnswer| entry.step == step)
     }
 
+    /// Live answers can be recorded without a WaitingForUser invocation.
+    pub(crate) fn has_provider_answer(
+        &self,
+        sequence: u32,
+        parent: &str,
+        invocation: &str,
+    ) -> Result<bool> {
+        Ok(self
+            .matching_numbered_entries_with_sequence(|a: &StepUserAnswer| {
+                a.step == parent
+                    && match a.kind {
+                        StepUserAnswerKind::ReviewEffort => false,
+                        StepUserAnswerKind::Clarification => parent == invocation,
+                        StepUserAnswerKind::ResolverClarification => parent != invocation,
+                        StepUserAnswerKind::TerminalControl => true,
+                    }
+            })?
+            .iter()
+            .any(|(owner, _)| *owner == Some(sequence)))
+    }
+
     /// Scope replay by execution sequence. A resumed Plan can have its start time
     /// adjusted, and an earlier Replan's answers must stay in history only.
     pub(crate) fn replayable_step_answers(&self, step: &str) -> Result<Vec<StepUserAnswer>> {

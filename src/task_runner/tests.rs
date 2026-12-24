@@ -1879,6 +1879,7 @@ fn scripted_usage_failure(usage: StepUsageMetrics, message: &'static str) -> Scr
 fn scripted_runner(workflow: Box<dyn Workflow>, adapter: Arc<dyn HarnessAdapter>) -> TaskRunner {
     let mut adapters = HarnessAdapterMap::new();
     adapters.insert(HarnessKind::Codex, adapter.clone());
+    adapters.insert(HarnessKind::OpenCode, adapter.clone());
     adapters.insert(HarnessKind::Antigravity, adapter);
     TaskRunner::new(WorkflowRegistry::new(vec![workflow]).unwrap(), adapters)
 }

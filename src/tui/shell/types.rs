@@ -769,6 +769,7 @@ pub(in crate::tui) enum VisibleModalDialog {
 
 #[derive(Debug, Clone)]
 pub(in crate::tui) struct UserQuestionDialog {
+    pub(in crate::tui) failed_git: bool,
     pub(in crate::tui) finish_without_patch: bool,
     pub(crate) explain: Option<Box<crate::user_questions::ExplainIdentity>>,
     pub(in crate::tui) key: UserQuestionKey,

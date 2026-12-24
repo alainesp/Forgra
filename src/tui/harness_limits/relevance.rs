@@ -88,6 +88,7 @@ pub(in crate::tui) struct StepQuota {
     step: String,
     role: Option<HarnessRole>,
     model: QuotaModel,
+    automatic: bool,
 }
 
 impl StepQuota {
@@ -107,9 +108,7 @@ impl StepQuota {
         else {
             return true;
         };
-        let defaults = TaskOptions::default();
-        let options = metadata.runtime_options.as_ref().unwrap_or(&defaults);
-        self.role == selected_role(step, options, metadata)
+        !self.automatic || self.role == selected_role(step, &TaskOptions::default(), metadata)
     }
 }
 
@@ -162,26 +161,46 @@ fn workflow_models(
                         step: step.id.clone(),
                         role,
                         model,
+                        automatic: crate::task_runner::automatic_roles(step, options).is_some(),
                     })
                 })
         })
         .collect()
 }
 
-fn target_run_models(base: &Utf8Path, metadata: &TaskMetadata) -> Option<Vec<StepQuota>> {
+fn target_run_models(
+    base: &Utf8Path,
+    metadata: &TaskMetadata,
+    previous: Option<&[StepQuota]>,
+) -> Option<Vec<StepQuota>> {
     let graph = metadata.graph.as_ref()?;
-    let (config, catalog) =
-        super::super::scheduler::load_limit_forecast_harness_settings(base, metadata).ok()?;
-    Some(workflow_models(
-        metadata,
-        graph,
+    let pending = |id: &str| {
         metadata
-            .runtime_options
-            .as_ref()
-            .unwrap_or(&TaskOptions::default()),
-        &config,
-        &catalog,
-    ))
+            .step(id)
+            .is_some_and(|step| step.status == crate::artifacts::StepStatus::Pending)
+    };
+    // A live invocation keeps its launch preview until an audit replaces it.
+    // Only forthcoming steps should follow changes to the diagram or target.
+    let (options, config, catalog) = crate::task_runner::prospective_models(base, metadata).ok()?;
+    let mut models = previous.map_or_else(
+        || {
+            workflow_models(
+                metadata,
+                graph,
+                &crate::task_options::restore_task_options(metadata),
+                &config,
+                &catalog,
+            )
+        },
+        <[StepQuota]>::to_vec,
+    );
+    models.retain(|candidate| !pending(&candidate.step));
+    models.extend(
+        workflow_models(metadata, graph, &options, &config, &catalog)
+            .into_iter()
+            .filter(|candidate| pending(&candidate.step)),
+    );
+    Some(models)
 }
 
 impl RecentTaskCache {
@@ -194,10 +213,12 @@ impl RecentTaskCache {
         for task in tasks {
             let metadata = &task.metadata;
             if metadata.status == TaskStatus::Running
-                && metadata.target != base
-                && let Some(models) = previous
-                    .remove(&metadata.id)
-                    .or_else(|| target_run_models(base, metadata))
+                && let Some(models) = target_run_models(
+                    base,
+                    metadata,
+                    previous.get(&metadata.id).map(Vec::as_slice),
+                )
+                .or_else(|| previous.remove(&metadata.id))
             {
                 self.target_quota_models.insert(metadata.id, models);
             }
@@ -292,7 +313,7 @@ impl TuiApp {
     pub(in crate::tui) fn capture_run_quota_models(&mut self, metadata: &TaskMetadata) {
         if let Some(graph) = &metadata.graph {
             let models = (metadata.target != self.state_dir)
-                .then(|| target_run_models(&self.state_dir, metadata))
+                .then(|| target_run_models(&self.state_dir, metadata, None))
                 .flatten()
                 .unwrap_or_else(|| self.workspace_run_quota_models(metadata, graph));
             self.limit_relevance.running.insert(metadata.id, models);
@@ -339,7 +360,11 @@ impl TuiApp {
                 continue;
             }
             if running.contains(&metadata.id)
-                && !self.limit_relevance.running.contains_key(&metadata.id)
+                && (self
+                    .recent_task_cache
+                    .target_quota_models
+                    .contains_key(&metadata.id)
+                    || !self.limit_relevance.running.contains_key(&metadata.id))
                 && let Some(graph) = &metadata.graph
             {
                 let groups = self

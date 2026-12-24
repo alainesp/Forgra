@@ -64,7 +64,7 @@ impl ReviewEffortContext {
         Self::with_options(meta, review, step, config, catalog, opts)
     }
 
-    fn with_options(
+    pub(super) fn with_options(
         meta: &TaskMetadata,
         review: &str,
         step: &Step,
@@ -465,6 +465,7 @@ pub(crate) struct ReviewPreview {
     implement: String,
     config: ForgraConfig,
     catalog: HarnessCatalog,
+    options: TaskOptions,
 }
 
 impl ReviewPreview {
@@ -476,7 +477,7 @@ impl ReviewPreview {
         selection: &RepairModel,
     ) -> Option<ReviewEffortContext> {
         let step = meta.graph.as_ref()?.step(&self.implement)?;
-        let mut opts = restore_task_options(meta);
+        let mut opts = self.options.clone();
         opts.repair_models
             .insert(self.implement.clone(), selection.clone());
         Some(ReviewEffortContext::with_options(
@@ -519,6 +520,7 @@ pub(crate) fn preview(
         }
     }
     Some(ReviewPreview {
+        options: opts,
         current,
         implement,
         config,

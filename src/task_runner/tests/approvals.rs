@@ -683,7 +683,7 @@ async fn plan_approval_models_respect_opencode_discovery_and_managed_effort() ->
     let store = ArtifactStore::open(&target, task.task_id)?;
     let before = store.read_metadata()?;
     let plan = before.latest_step_execution("plan").unwrap();
-    let mut choices = plan_models::preview(&before).unwrap();
+    let mut choices = plan_models::preview(&target, &before).unwrap();
     let default = |harness| {
         choices
             .defaults
@@ -717,7 +717,7 @@ async fn plan_approval_models_respect_opencode_discovery_and_managed_effort() ->
         Ok::<_, anyhow::Error>(meta)
     };
     assert!(apply(saved.clone(), false).is_err());
-    let refreshed = plan_models::preview(&before).unwrap();
+    let refreshed = plan_models::preview(&target, &before).unwrap();
     let managed = refreshed
         .defaults
         .iter()
@@ -1784,7 +1784,7 @@ async fn harness_user_question_waits_and_resume_replays_answer() {
     .with_rate_limit_reader(Arc::new(ScriptedRateLimitReader::default()));
 
     let waiting = runner
-        .start(
+        .start_controlled_with_options(
             "single",
             WorkflowInput {
                 user_prompt: "test".into(),
@@ -1793,6 +1793,8 @@ async fn harness_user_question_waits_and_resume_replays_answer() {
                 image_attachments: Vec::new(),
             },
             1,
+            TaskControl::default(),
+            TaskOptions::default().diagram(),
         )
         .await
         .unwrap();
@@ -1801,6 +1803,14 @@ async fn harness_user_question_waits_and_resume_replays_answer() {
     let queued_question: Value = read_json(store.question_path("plan")).unwrap();
     assert_eq!(queued_question["question_kind"], "clarification");
 
+    fs::write(
+        target.join(".forgra/tui.json"),
+        json!({"workflow_overrides":{"single":{"plan":{
+            "harness":"opencode","model":"provider/new-model"
+        }}}})
+        .to_string(),
+    )
+    .unwrap();
     answer_user_step(
         &target,
         waiting.task_id,
@@ -1834,6 +1844,8 @@ async fn harness_user_question_waits_and_resume_replays_answer() {
 
     let requests = fake.requests();
     assert_eq!(requests.len(), 2);
+    assert_eq!(requests[0].harness, requests[1].harness);
+    assert_eq!(requests[0].options.model, requests[1].options.model);
     assert!(
         requests[1]
             .prompt

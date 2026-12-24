@@ -64,22 +64,48 @@ impl AcpRecovery {
         cwd: &camino::Utf8Path,
     ) -> Result<bool> {
         let path = Self::path(store, step);
-        if !path.try_exists()? {
+        let Some(pause) = Self::active_pause(&path, false)? else {
+            return Ok(false);
+        };
+        if pause.step != invocation {
             return Ok(false);
         }
-        let pause: Pause = read_json(path)?;
-        Ok(!pause.completed && pause.workspace == cwd && pause.step == invocation)
+        if pause.workspace != cwd {
+            return Err(anyhow::anyhow!(
+                "ACP workspace changed. Use Retry to start a fresh request."
+            ))
+            .context(approval::ApprovalStop);
+        }
+        Ok(true)
     }
+
+    fn active_pause(path: &camino::Utf8Path, fresh: bool) -> Result<Option<Pause>> {
+        if !path.try_exists()? {
+            return Ok(None);
+        }
+        let mut pause: Pause = read_json(path)?;
+        if fresh && !pause.completed {
+            pause.completed = true;
+            write_json(path, &pause)?;
+        }
+        Ok((!pause.completed).then_some(pause))
+    }
+
     pub(crate) fn for_harness(
         harness: HarnessKind,
         store: &ArtifactStore,
         step: &str,
         retry: Option<&str>,
     ) -> Result<Option<Self>> {
-        harness
-            .is_acp()
-            .then(|| Self::for_step(store, step, retry == Some(step)))
-            .transpose()
+        let fresh = retry == Some(step);
+        if harness.is_acp() {
+            return Self::for_step(store, step, fresh).map(Some);
+        }
+        if fresh {
+            // A replacement provider will never enter the ACP adapter.
+            Self::active_pause(&Self::path(store, step), true)?;
+        }
+        Ok(None)
     }
 
     pub(crate) fn path(store: &ArtifactStore, step: &str) -> Utf8PathBuf {
@@ -1068,20 +1094,12 @@ fn workflow_approval(
 
 pub(super) async fn execute(request: HarnessRequest) -> Result<HarnessResponse> {
     let recovery = request.execution.workspace.acp_recovery.as_ref();
-    let mut prior: Option<Pause> = match recovery {
-        Some(r) if r.path.try_exists()? => Some(read_json(&r.path)?),
-        _ => None,
+    let prior = match recovery {
+        Some(r) => AcpRecovery::active_pause(&r.path, r.fresh)?,
+        None => None,
     };
-    if let Some(r) = recovery
-        && r.fresh
-        && let Some(old) = prior.as_mut()
-        && !old.completed
-    {
-        old.completed = true;
-        write_json(&r.path, old)?;
-    }
     let session_file = recovery.map(|r| r.path.with_extension("session.json"));
-    let prior = prior.filter(|p| !p.completed && p.step == request.step_id);
+    let prior = prior.filter(|p| p.step == request.step_id);
     if let Some(prior) = &prior
         && !prior.belongs_to_provider(request.harness)
     {

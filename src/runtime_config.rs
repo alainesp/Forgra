@@ -60,34 +60,50 @@ pub(crate) fn load_repo_launch_config(
     repo_root: &Utf8Path,
     storage_base: &Utf8Path,
 ) -> anyhow::Result<ForgraConfig> {
+    load_workflow_launch_config(repo_root, storage_base).map(|(config, _)| config)
+}
+
+/// Read each owner once so preset and diagram are from the same document.
+pub(crate) fn load_workflow_launch_config(
+    repo_root: &Utf8Path,
+    storage_base: &Utf8Path,
+) -> anyhow::Result<(ForgraConfig, tui_document::ValidatedWorkflowOverrides)> {
     let owner = crate::git::managed_owner_for_git_root(repo_root)?;
-    let owner_preset = owner
-        .as_deref()
-        .map(read_launch_config)
-        .transpose()?
-        .map(|config| config.model_preset);
-    if storage_base != repo_root && owner.as_deref() != Some(storage_base) {
-        check_launch_harness_settings(storage_base)?;
+    let managed = owner.as_deref().map(read_launch_config).transpose()?;
+    let (mut config, local) = read_launch_config(repo_root)?;
+    if let Some((owner_config, _)) = &managed {
+        config.model_preset = owner_config.model_preset;
     }
-    let mut config = read_launch_config(repo_root)?;
-    if let Some(preset) = owner_preset {
-        config.model_preset = preset;
-    }
-    Ok(config)
+    let diagram = if storage_base == repo_root {
+        local
+    } else if owner.as_deref() == Some(storage_base) {
+        managed.unwrap().1
+    } else {
+        read_launch_config(storage_base)?.1
+    };
+    Ok((config, diagram))
 }
 
 pub(crate) fn check_launch_harness_settings(base: &Utf8Path) -> anyhow::Result<()> {
     read_launch_config(base).map(drop)
 }
 
-fn read_launch_config(base: &Utf8Path) -> anyhow::Result<ForgraConfig> {
+fn read_launch_config(
+    base: &Utf8Path,
+) -> anyhow::Result<(ForgraConfig, tui_document::ValidatedWorkflowOverrides)> {
     let mut config = crate::harness_config::load_validated_forgra_config(base)
         .map_err(|e| anyhow::anyhow!("correct config.json manually before launch: {e:#}"))?;
-    config.model_preset = tui_document::read_strict(base)
-        .map_err(|e| anyhow::anyhow!("correct tui.json manually before launch: {e:#}"))?
-        .map(|doc| doc.onboarding.model_preset)
+    let doc = tui_document::read_strict(base).map_err(|e| {
+        anyhow::anyhow!("correct tui.json manually before launch at {base}/.forgra/tui.json: {e:#}")
+    })?;
+    config.model_preset = doc
+        .as_ref()
+        .map(|d| d.onboarding.model_preset)
         .unwrap_or_default();
-    Ok(config)
+    Ok((
+        config,
+        doc.map(|d| d.workflow_overrides).unwrap_or_default(),
+    ))
 }
 
 pub fn default_max_active_tasks() -> usize {

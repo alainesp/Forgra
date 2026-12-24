@@ -1646,7 +1646,35 @@ fn blocked_step_metadata(step: &Step, artifact: &str, error: &str) -> StepTaskMe
     metadata
 }
 
+#[test]
+fn failed_git_checkpoint_refuses_cli_accept_without_mutation() {
+    let workspace = CliWorkspace::with_git();
+    let root = workspace.root();
+    let id = seed_git_question(
+        root,
+        UserQuestionPresentation::Failure { step: "git".into() },
+    );
+    let store = ArtifactStore::open(root, id).unwrap();
+    let before = std::fs::read(store.metadata_path()).unwrap();
+    let bytes = std::fs::read(store.question_path("git")).unwrap();
+    workspace
+        .command()
+        .args(["task", "answer", &id.to_string(), "git", "--accept"])
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("Git failed"));
+    assert_eq!(std::fs::read(store.metadata_path()).unwrap(), before);
+    assert_eq!(std::fs::read(store.question_path("git")).unwrap(), bytes);
+}
+
 fn seed_conflict_resolution_question(root: &camino::Utf8Path) -> Uuid {
+    seed_git_question(
+        root,
+        UserQuestionPresentation::GitConflictResolution { step: "git".into() },
+    )
+}
+
+fn seed_git_question(root: &camino::Utf8Path, presentation: UserQuestionPresentation) -> Uuid {
     let tests_step = Step::tool::<RunTestsResult>(
         "tests",
         ToolSpec::RunTests {
@@ -1710,9 +1738,7 @@ fn seed_conflict_resolution_question(root: &camino::Utf8Path) -> Uuid {
                 "task_id": task_id,
                 "step_id": "git",
                 "question": "Conflict resolution completed. Continue or stop the workflow.",
-                "presentation": UserQuestionPresentation::GitConflictResolution {
-                    step: "git".to_owned()
-                },
+                "presentation": presentation,
                 "output_schema": {"type": "object"}
             }),
         )

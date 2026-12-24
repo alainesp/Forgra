@@ -3205,6 +3205,7 @@ impl TuiApp {
             return None;
         }
         Some(UserQuestionDialog {
+            failed_git: false,
             finish_without_patch: false,
             explain: pending.explain.clone(),
             key,

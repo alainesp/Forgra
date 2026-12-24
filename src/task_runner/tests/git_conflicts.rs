@@ -863,6 +863,18 @@ async fn git_step_conflict_resolution_failure_retries_once_then_waits_and_persis
     assert_eq!(invocations[0].status, HarnessInvocationStatus::Failed);
     assert_eq!(invocations[0].usage, usage);
     let metadata = store.read_metadata().unwrap();
+    let question_bytes = fs::read(store.question_path("git")).unwrap();
+    let err = accept_plan_approval(&target, waiting.task_id, "git").unwrap_err();
+    assert!(err.to_string().contains("Git failed"));
+    assert_eq!(
+        serde_json::to_value(store.read_metadata().unwrap()).unwrap(),
+        serde_json::to_value(&metadata).unwrap()
+    );
+    assert_eq!(
+        fs::read(store.question_path("git")).unwrap(),
+        question_bytes
+    );
+    assert_eq!(store.failure_retries_for_step("git").unwrap().len(), 1);
     let git = metadata.step("git").unwrap();
     assert_eq!(git.status, StepStatus::WaitingForUser);
     assert_eq!(git.usage, usage);
@@ -875,6 +887,22 @@ async fn git_step_conflict_resolution_failure_retries_once_then_waits_and_persis
                 .as_deref()
                 .is_some_and(|error| error.contains("git_conflict_resolution"))
     );
+    reject_plan_approval(&target, waiting.task_id, "git", "try again").unwrap();
+    let saved = store.read_metadata().unwrap();
+    let patch = saved
+        .step("git")
+        .unwrap()
+        .retry_state
+        .git_retry_patch
+        .unwrap();
+    assert!(
+        store
+            .root()
+            .join(&saved.execution(patch).unwrap().execution_dir)
+            .join("original.patch")
+            .is_file()
+    );
+    assert_eq!(store.failure_retries_for_step("git").unwrap().len(), 2);
 }
 
 #[cfg_attr(not(feature = "full-test-suite"), ignore = "run with cargo test-all")]
@@ -1238,4 +1266,124 @@ async fn git_conflict_automatic_retry_reuses_original_patch_after_unresolved_res
     let final_patch = fs::read_to_string(store.final_patch_path()).unwrap();
     assert!(final_patch.contains("legacy resolved"));
     assert!(!final_patch.contains("<<<<<<<"));
+}
+
+#[tokio::test]
+async fn diagram_attempt_git_failure_reloads_model_after_checkpoint() -> Result<()> {
+    let (_temp, target) = temp_git_repo();
+    let config = target.join(".forgra/tui.json");
+    fs::create_dir_all(config.parent().unwrap())?;
+    let select = |model: &str| {
+        fs::write(
+            &config,
+            json!({"workflow_overrides":{"review_approval":{
+                "git":{"harness":"opencode","model":model,"effort":"high"}
+            }}})
+            .to_string(),
+        )
+    };
+    let unavailable = "opencode-go/subq-savant-1.4-free";
+    let available = "opencode-go/deepseek-v4.1-flash";
+    select(unavailable)?;
+    let adapter = Arc::new(ScriptedHarnessAdapter::with_actions([
+        (
+            "plan".into(),
+            vec![scripted_action(|_| {
+                scripted_json_response(plan_value("## Plan\n- one"))
+            })],
+        ),
+        (
+            "implement".into(),
+            vec![scripted_action(|request| {
+                fs::write(request.cwd.join("README.md"), "implementation\n")?;
+                scripted_json_response(json!({
+                    "changed_files": [],
+                    "summary": "implementation complete",
+                    "validation_summary": "not run"
+                }))
+            })],
+        ),
+        (
+            "review".into(),
+            vec![scripted_action(|_| {
+                scripted_json_response(json!({"blockers": []}))
+            })],
+        ),
+        (
+            "git".into(),
+            vec![
+                scripted_action(move |request| {
+                    assert_eq!(request.options.model.as_deref(), Some(unavailable));
+                    anyhow::bail!("model unavailable")
+                }),
+                scripted_action(move |request| {
+                    assert_eq!(request.options.model.as_deref(), Some(unavailable));
+                    anyhow::bail!("model unavailable")
+                }),
+                scripted_action(move |request| {
+                    assert_eq!(request.options.model.as_deref(), Some(available));
+                    scripted_json_response(commit_message_value("Update README"))
+                }),
+            ],
+        ),
+    ]));
+    let runner = scripted_runner(
+        Box::new(ReviewApprovalWorkflow {
+            review_automation: StepAutomationMode::Automatic,
+        }),
+        adapter,
+    );
+    let waiting = runner
+        .start_controlled_with_options(
+            "review_approval",
+            workflow_input(&target, "test"),
+            1,
+            TaskControl::default(),
+            TaskOptions::default().diagram(),
+        )
+        .await?;
+    let store = ArtifactStore::open(&target, waiting.task_id)?;
+    let meta = store.read_metadata()?;
+    assert_eq!(
+        waiting.status,
+        TaskStatus::WaitingForUser,
+        "{:?}",
+        meta.step("git")
+    );
+    let audits = store.read_harness_invocations("git")?;
+    assert_eq!(audits.len(), 2);
+    assert!(
+        audits
+            .iter()
+            .all(|a| a.status == HarnessInvocationStatus::Failed
+                && a.selection.as_ref().unwrap().selection.model_origin
+                    == crate::artifacts::SelectionOrigin::Diagram)
+    );
+    assert_eq!(store.failure_retries_for_step("git")?.len(), 1);
+    assert!(!store.final_patch_path().exists());
+    assert!(accept_plan_approval(&target, waiting.task_id, "git").is_err());
+    assert_eq!(
+        serde_json::to_value(store.read_metadata()?)?,
+        serde_json::to_value(&meta)?
+    );
+    let original = latest_step_execution_file(&store, "git", "original.patch");
+    let backup = original.with_extension("backup");
+    fs::rename(&original, &backup)?;
+    let error = reject_plan_approval(&target, waiting.task_id, "git", "").unwrap_err();
+    assert!(error.to_string().contains("original.patch"));
+    let error = runner
+        .retry_step(&target, waiting.task_id, "git")
+        .await
+        .unwrap_err();
+    assert!(error.to_string().contains("original.patch"));
+    assert_eq!(store.failure_retries_for_step("git")?.len(), 1);
+    assert!(store.question_path("git").is_file());
+    fs::rename(backup, original)?;
+    select(available)?;
+    reject_plan_approval(&target, waiting.task_id, "git", "")?;
+    let done = runner.resume(&target, waiting.task_id).await?;
+    assert_eq!(done.status, TaskStatus::Completed);
+    assert!(fs::read_to_string(store.final_patch_path())?.contains("implementation"));
+    assert_eq!(store.read_harness_invocations("git")?[..2], audits);
+    Ok(())
 }

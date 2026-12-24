@@ -361,6 +361,8 @@ pub struct StepRetryState {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub next_retry: Option<RetryCause>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) git_retry_patch: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rework: Option<ReworkOrigin>,
     /// The failed Tests or blocking Review result still needs a send-back or checkpoint.
     #[serde(default, skip_serializing_if = "is_default")]
@@ -2226,6 +2228,8 @@ pub enum SelectionOrigin {
     Profile,
     RoleOverride,
     StepOverride,
+    Diagram,
+    TaskApproval,
     Catalog,
     Provider,
     Rework,

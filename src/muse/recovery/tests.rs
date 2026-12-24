@@ -185,6 +185,29 @@ fn completed(root: &Utf8Path, cursor: &str, turn: &str) -> Value {
 }
 
 #[tokio::test]
+async fn muse_pending_plan_requires_retry_in_another_workspace() -> Result<()> {
+    let (_dir, root) = crate::test_support::temp_git_repo();
+    let (_owner, target) = crate::test_support::temp_utf8_dir();
+    let task = TaskMetadata::new("test", target.clone(), None, TaskKind::Workflow, 1);
+    let store = ArtifactStore::create(&target, &task)?;
+    let mut req = request(&root, "plan");
+    req.execution.workspace.muse_recovery = Recovery::task(req.harness, &store, "plan", false);
+    turn(&root, "What name should we use?");
+    let q = execute(&req, "Plan", true, None).await?.question.unwrap();
+    Recovery::answer(
+        &Recovery::path(&store, "plan"),
+        &q.question,
+        &json!({"acpRequest":crate::acp::question_request_token(&q.question),
+            "index":1,"notes":"Harbor"}),
+    )?;
+    let error = Recovery::continuing(&store, "plan", &target).unwrap_err();
+    assert!(error.is::<approval::ApprovalStop>());
+    assert!(format!("{error:#}").contains("Retry"));
+    assert!(Recovery::continuing(&store, "plan", &root)?);
+    Ok(())
+}
+
+#[tokio::test]
 async fn muse_saved_markdown_plan_accepts_free_text_and_choices() -> Result<()> {
     for (question, notes, expected) in [
         ("What name should we use?", Some("Harbor"), "Harbor"),

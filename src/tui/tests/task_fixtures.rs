@@ -969,15 +969,30 @@ pub(in crate::tui) fn waiting_question_task_with_id(
             PermissionPosture::ReadOnly,
         )
         .unwrap();
-        let gate_step = Step::tool::<GateResult>(
-            step.clone(),
-            ToolSpec::Gate {
-                artifact: source_step_id.clone(),
-            },
-            vec![source_step_id],
-            StepMode::ReadOnly,
-        )
-        .unwrap();
+        let gate_step = if workflow_id == "git_failure" {
+            let mut git = Step::tool::<CommitMessage>(
+                step.clone(),
+                ToolSpec::Git {
+                    tests_step: source_step_id.clone(),
+                    commands: Vec::new(),
+                },
+                vec![source_step_id],
+                StepMode::Mutating,
+            )
+            .unwrap();
+            git.prompt_catalog_id = "workflow.plan_implement_review.git".into();
+            git
+        } else {
+            Step::tool::<GateResult>(
+                step.clone(),
+                ToolSpec::Gate {
+                    artifact: source_step_id.clone(),
+                },
+                vec![source_step_id],
+                StepMode::ReadOnly,
+            )
+            .unwrap()
+        };
         metadata.set_test_graph(
             WorkflowGraph::builder()
                 .steps([source_step.clone(), gate_step.clone()])

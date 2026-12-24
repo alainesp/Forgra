@@ -3407,6 +3407,7 @@ mod tests {
     #[test]
     fn adaptive_question_recalculates_height_and_accounts_for_label_clipping() {
         let mut question = UserQuestionDialog {
+            failed_git: false,
             finish_without_patch: false,
             explain: None,
             key: UserQuestionKey::Workflow {
@@ -5714,6 +5715,7 @@ fn live_user_question_dialog_for(app: &TuiApp, task_key: TaskKey) -> Option<User
         return None;
     }
     Some(UserQuestionDialog {
+        failed_git: false,
         finish_without_patch: false,
         explain: question.explain.clone(),
         key: UserQuestionKey::question(task_id, question.step_id.clone()),
@@ -5816,6 +5818,7 @@ fn blocked_checkpoint_question(
             "Checkpoint was stopped. Continue to accept the artifact, retry it, or keep the task blocked."
                 .to_owned()
         }
+        UserQuestionPresentation::Failure { .. } if run.metadata.runtime_graph().is_some_and(|g| crate::task_runner::is_git_tool_step(&g, step_id)) => crate::task_runner::GIT_FAILURE_ACTION.into(),
         UserQuestionPresentation::Failure { .. } => format!(
             "Step failed: {block_reason}\nContinue to skip it, retry it, or keep the task blocked."
         ),
@@ -6738,7 +6741,7 @@ pub(in crate::tui) fn render_approval_dialog(
     }
 
     let buttons = approval_dialog_buttons_for_question(question).unwrap_or(&[]);
-    let focused_button = focused_button.unwrap_or(ApprovalButton::Continue);
+    let focused_button = focused_button.unwrap_or_else(|| approval_dialog_default_button(question));
     let footer = chunks[1];
     let mut labels: Vec<_> = buttons
         .iter()
@@ -8017,7 +8020,7 @@ fn approval_dialog_buttons_for_question(
             ApprovalButton::Block,
         ]);
     }
-    if unreadable_review || tests_retry_required(question) {
+    if question.failed_git || unreadable_review || tests_retry_required(question) {
         return Some(&[ApprovalButton::Retry, ApprovalButton::Block]);
     }
     match (
@@ -8032,6 +8035,9 @@ fn approval_dialog_buttons_for_question(
 }
 
 fn approval_dialog_default_button(question: &UserQuestionDialog) -> ApprovalButton {
+    if question.failed_git {
+        return ApprovalButton::Retry;
+    }
     if matches!(
         question.presentation,
         UserQuestionPresentation::ReviewApproval { .. }
@@ -8792,7 +8798,7 @@ impl TuiApp {
 
     fn focused_approval_action_button(&mut self, question: &UserQuestionDialog) -> ApprovalButton {
         self.focused_approval_button_for_question(question, true)
-            .unwrap_or(ApprovalButton::Continue)
+            .unwrap_or_else(|| approval_dialog_default_button(question))
     }
 
     pub(in crate::tui) fn enqueue_step_failure_dialog_for_task(&mut self, task_id: Uuid) {
@@ -11030,6 +11036,7 @@ impl TuiApp {
             let turn_generation = session.active_turn_generation?;
             let pending = session.pending_question.as_ref()?;
             Some(UserQuestionDialog {
+                failed_git: false,
                 finish_without_patch: false,
                 explain: pending.explain.clone(),
                 key: UserQuestionKey::codex_session(tab.id, turn_generation),
@@ -11306,6 +11313,15 @@ impl TuiApp {
             _ => None,
         }?;
         let (mut question, presentation, question_kind, options, value) = persisted;
+        let failed_git = matches!(presentation, UserQuestionPresentation::Failure { .. })
+            && run
+                .metadata
+                .runtime_graph()
+                .is_some_and(|g| crate::task_runner::is_git_tool_step(&g, step_id));
+        if failed_git {
+            question =
+                crate::task_runner::git_failure_question(&run.task_dir, &run.metadata, step_id);
+        }
         let restored_indices = value
             .as_ref()
             .and_then(|value| value.get("restored_indices"))
@@ -11440,6 +11456,7 @@ impl TuiApp {
             UserQuestionPresentation::Question => None,
         };
         Some(UserQuestionDialog {
+            failed_git,
             finish_without_patch,
             explain: value
                 .as_ref()
@@ -12595,7 +12612,9 @@ impl TuiApp {
         if self.splitting.is_some() {
             return Ok(());
         }
-        if button == ApprovalButton::Continue && tests_retry_required(question) {
+        if !approval_dialog_buttons_for_question(question)
+            .is_some_and(|buttons| buttons.contains(&button))
+        {
             return Ok(());
         }
         if button == ApprovalButton::RunSubtasks {
@@ -12763,6 +12782,7 @@ impl TuiApp {
         if current.is_some_and(|current| {
             current.key == displayed.key
                 && current.question_path == displayed.question_path
+                && current.failed_git == displayed.failed_git
                 && current.question == displayed.question
                 && current.explain == displayed.explain
                 && current.question_kind == displayed.question_kind

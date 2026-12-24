@@ -1265,3 +1265,71 @@ fn doctor_crash_delete_click_removes_file_row_and_warning_without_confirmation()
     assert!(text.contains("none"), "{text}");
     assert!(!text.contains("boom"), "{text}");
 }
+
+#[test]
+fn failed_git_dialog_never_offers_continue() {
+    let (_temp, root) = temp_root();
+    let run = waiting_question_task_with_id(
+        &root,
+        None,
+        "git_failure",
+        "publish",
+        "Continue to skip this step",
+        UserQuestionPresentation::Failure {
+            step: "publish".into(),
+        },
+        OffsetDateTime::UNIX_EPOCH + time::Duration::days(1),
+    );
+    let store = ArtifactStore::find_from(&root, run.metadata.id).unwrap();
+    let (mut app, tx, logs) = test_app_with_channels(root);
+    app.max_active_tasks = 0;
+    app.selected_task_card = Some(TaskCardSelection::Recent(run.metadata.id));
+    {
+        let _guard = super::super::guarded_fs::forbid_io();
+        for width in [100, 62, 100] {
+            let text = render_to_text(&mut app, width, 30);
+            assert!(!text.contains("Continue to skip"));
+            assert_eq!(
+                app.layout
+                    .approval_button_hits
+                    .iter()
+                    .map(|h| h.button)
+                    .collect::<Vec<_>>(),
+                [ApprovalButton::Retry, ApprovalButton::Block]
+            );
+        }
+        for key in [
+            KeyCode::Char('c'),
+            KeyCode::Char('C'),
+            KeyCode::Char('a'),
+            KeyCode::Char('A'),
+            KeyCode::Right,
+            KeyCode::Left,
+        ] {
+            app.handle_key(KeyEvent::new(key, KeyModifiers::NONE), &tx, &logs)
+                .unwrap();
+        }
+    }
+    app.handle_key(
+        KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
+        &tx,
+        &logs,
+    )
+    .unwrap();
+    {
+        let _guard = super::super::guarded_fs::forbid_io();
+        for ch in "retry feedback".chars() {
+            app.handle_key(
+                KeyEvent::new(KeyCode::Char(ch), KeyModifiers::NONE),
+                &tx,
+                &logs,
+            )
+            .unwrap();
+        }
+        assert!(render_to_text(&mut app, 100, 30).contains("retry feedback"));
+    }
+    assert_eq!(
+        store.read_metadata().unwrap().status,
+        TaskStatus::WaitingForUser
+    );
+}

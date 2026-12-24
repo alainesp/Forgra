@@ -728,20 +728,19 @@ fn project_task_actions(
                     })
                 ) {
                     projection.plan_models =
-                        crate::task_runner::plan_models::preview(&task.metadata).map(Arc::new);
+                        crate::task_runner::plan_models::preview(base, &task.metadata)
+                            .map(Arc::new);
                 }
                 if let Some(CheckpointBody::Review(review)) = &dialog.checkpoint_body
                     && !review.artifact.blockers.is_empty()
-                    && let Ok(root) = crate::task_runner::review_effort::config_root(&task.metadata)
+                    && let Ok((options, config, catalog)) =
+                        crate::task_runner::prospective_models(base, &task.metadata)
                 {
-                    let (config, _) = crate::runtime_config::load_forgra_config(&root);
-                    let (catalog, _) = crate::harness_catalog::load_tui_model_catalog(&root);
-                    if let Some(context) = crate::task_runner::review_effort::preview(
-                        &task.metadata,
-                        &step.id,
-                        config,
-                        catalog,
-                    ) {
+                    let mut view = task.metadata.clone();
+                    view.runtime_options = Some(options);
+                    if let Some(context) =
+                        crate::task_runner::review_effort::preview(&view, &step.id, config, catalog)
+                    {
                         projection.review_efforts.insert(step.id.clone(), context);
                     }
                 }

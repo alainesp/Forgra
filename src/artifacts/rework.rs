@@ -151,6 +151,7 @@ pub(crate) fn reset_rework_descendants(
                 "pending question changed for step '{step_id}' during rework"
             );
             saved.reset_for_retry();
+            saved.retry_state.git_retry_patch = None;
         }
         current.touch();
         Ok(true)

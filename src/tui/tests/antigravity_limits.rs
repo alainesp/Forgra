@@ -383,6 +383,35 @@ async fn workflow_targets_keep_the_probe_launch_directory() {
 }
 
 #[test]
+fn pending_quota_follows_diagram_and_keeps_last_good_projection() {
+    let (_temp, root) = crate::test_support::temp_git_repo();
+    let mut app = test_app(root.clone());
+    select_chat(&mut app, Some("unknown"));
+    let (_, id) = seed_detached_active_task(&mut app, &root, "ask");
+    let path = task_metadata_path(&task_root(&root, id));
+    let mut metadata: TaskMetadata = read_json(&path).unwrap();
+    metadata.set_test_graph(app.workflow_graph_for_id("ask").unwrap());
+    metadata.runtime_options = Some(app.workflow_options("ask"));
+    metadata.steps[0].id = "ask".into();
+    metadata.steps[0].status = StepStatus::Pending;
+    write_json(path, &metadata).unwrap();
+    for (document, expected) in [
+        ("{}", vec![]),
+        (
+            r#"{"workflow_overrides":{"ask":{"ask":{"harness":"agy","model":"Gemini"}}}}"#,
+            vec!["Agy loading"],
+        ),
+        ("{", vec!["Agy loading"]),
+        ("{}", vec![]),
+    ] {
+        write_tui_config(&root, document);
+        app.refresh_tasks();
+        let _guard = crate::tui::guarded_fs::forbid_io();
+        assert_eq!(models_footer(&mut app, 100), expected);
+    }
+}
+
+#[test]
 fn harness_limits_workflow_actual_replaces_only_its_preview() {
     let (_temp, root) = temp_root();
     let mut app = test_app(root.clone());

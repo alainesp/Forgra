@@ -35,17 +35,22 @@ fn opencode_default_only(catalog: &HarnessCatalog, selection: &ModelSelection) -
             .is_none_or(|m| m.efforts.is_empty())
 }
 
-pub(crate) fn preview(meta: &TaskMetadata) -> Option<Choices> {
+pub(crate) fn preview(base: &Utf8Path, meta: &TaskMetadata) -> Option<Choices> {
     let plan = meta.latest_step_execution("plan")?;
     if (plan.forecast.is_empty() || plan.difficulty.is_none())
         && meta.graph.as_ref()?.step("refactor").is_none()
     {
         return None;
     }
-    let root = review_effort::config_root(meta).ok()?;
-    let config = crate::runtime_config::load_validated_forgra_config(&root).ok()?;
-    let (catalog, _) = load_tui_model_catalog(&root);
-    Some(Choices::new(meta, &meta.runtime_graph()?, &config, catalog))
+    let (options, config, catalog) = prospective_models(base, meta).ok()?;
+    let mut view = meta.clone();
+    view.runtime_options = Some(options);
+    Some(Choices::new(
+        &view,
+        &meta.runtime_graph()?,
+        &config,
+        catalog,
+    ))
 }
 
 impl Choices {
@@ -290,8 +295,12 @@ impl Submission<'_> {
         );
         let root = review_effort::config_root(meta)?;
         let settings = load_graph_execution_settings(&root, base)?;
+        let mut view = meta.clone();
+        view.runtime_options = Some(
+            restore_task_options(meta).with_diagram(&meta.workflow_id, Some(&settings.diagram)),
+        );
         let choices = Choices::new(
-            meta,
+            &view,
             graph,
             &settings.harness_config,
             settings.model_catalog.clone(),
@@ -311,6 +320,7 @@ impl Submission<'_> {
             );
             let s = &change.selection;
             choices.validate(s)?;
+            options.approved_models.insert(s.step.clone(), ());
             let mut node = options
                 .harness_override_for_step(&s.step)
                 .cloned()
@@ -323,12 +333,11 @@ impl Submission<'_> {
             if s.harness != HarnessKind::Codex {
                 node.codex_service_tier = None;
             }
+            // An empty effort explicitly selects the provider default.
+            if change.pinned && s.harness.uses_provider_defaults() && s.effort.is_none() {
+                node.effort = Some(String::new());
+            }
             if s.step == "implement" {
-                // An explicit ACP Automatic/Default is pinned. Both ACP profiles
-                // normalize an empty override to no effort in the request.
-                if change.pinned && s.harness.uses_provider_defaults() && s.effort.is_none() {
-                    node.effort = Some(String::new());
-                }
                 options.unpinned_implement_effort = !change.pinned && s.effort.is_some();
             }
             options = options.with_step_harness_override(s.step.clone(), node);
@@ -336,6 +345,7 @@ impl Submission<'_> {
         meta.runtime_options = Some(options.clone());
         resolve_refactor(meta)?;
         let graph = meta.runtime_graph().context("missing graph")?;
+        let options = options.with_diagram(&meta.workflow_id, Some(&settings.diagram));
         settings.validate_images(meta, &graph, &options)?;
         reconcile_pinned_skill_sources(
             Some(&meta.target.clone()),

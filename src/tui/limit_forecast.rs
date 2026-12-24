@@ -64,7 +64,15 @@ impl TaskCostForecastInput {
             .graph
             .as_ref()
             .and_then(|graph| graph.step(crate::artifacts::configuration_id(&step.id)))
-            .filter(|step| matches!(step.kind, StepKind::Harness))
+            .filter(|step| {
+                matches!(
+                    step.kind,
+                    StepKind::Harness
+                        | StepKind::Tool {
+                            tool: crate::workflows::types::ToolSpec::Git { .. }
+                        }
+                )
+            })
         else {
             return step_harness_kind(step).into_iter().collect();
         };

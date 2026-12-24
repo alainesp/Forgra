@@ -1773,7 +1773,16 @@ Flag only material changes to enforcement or behavior where a mistake could caus
 - git_isolation_delivery: worktree separation, patch application, merging or publication safety.
 Exclude incidental mentions, documentation, display-only formatting, ordinary reads and tests that do not change these guarantees. Using Git or a file alone does not qualify.
 
-Cover the entire saved plan with the smallest meaningful outcomes that can be implemented and verified independently once prerequisites exist. Set no target count. Extract shared foundations to unlock independent work. For example, implement and test a shared parser first, then let CLI and TUI integration each depend only on the parser. Keep focused tests with implementation. Separate integration work only for a distinct verifiable outcome. Keep tightly coupled changes together. Never split by file, function or phase alone.
+Prefer completing cohesive plans in a single execution cycle. Single execution takes precedence: treat a plan as indivisible whenever implementation and verification are reasonably manageable in one cycle, even when splitting offers some benefit. Each additional subtask adds execution and integration cost, so decomposition must justify those additional execution and integration costs. Split only when separate outcomes materially improve implementation or verification, for example by isolating large independent deliverables, reducing excessive context requirements, or avoiding coordination difficulty across unrelated areas. Merge before returning suggestions: retain a subtask boundary only when merging would materially increase implementation difficulty or risk, explicitly including excessive context requirements and coordination difficulty. When splitting is justified, prefer 2–3 substantial outcomes; reserve four for particularly large changes and allow larger decompositions exceptionally. Treat these counts as guidance without quotas or enforced limits, and prefer fewer outcomes when uncertain. Keep related architectural layers, supporting work, straightforward shared foundations and focused tests with their implementation together. Never split by file, function or phase alone. Evaluate decomposition independently of difficulty: a difficult cohesive plan may remain one outcome, and difficulty alone does not justify a split.
+
+Decomposition calibration examples:
+1. (no split) Redesign a difficult local algorithm and its tests as one cohesive outcome. Difficulty alone does not justify splitting work that one cycle can implement and verify.
+2. (no split) Add CLI and TUI options backed by a straightforward shared configuration value. Keep the shared foundation, related layers and tests together in a single outcome.
+3. (2 outcomes) Build a shared parser with nested syntax, then integrate its CLI and TUI consumers. Merging the substantial parser with both consumers would materially increase implementation difficulty, context requirements and coordination difficulty.
+4. (3 outcomes) Introduce a new storage format, migrate existing records, and update the readers, as three substantial outcomes that can each be implemented and verified once prerequisites exist.
+5. (4 outcomes) Coordinate durable recovery across providers and platforms in a particularly large change, split into four substantial outcomes with separate implementation and verification.
+6. (more than 4 outcomes, exceptionally) Roll out independent changes across many subsystems with no shared foundation, where each deliverable can be implemented and verified on its own.
+
 Explain each required direct prerequisite and omit redundant transitive edges. Estimate complexity independently of the whole-plan score assuming prerequisites are complete: low for straightforward local changes, medium for bounded logic or adaptation, high for coordination across components, xhigh for intrinsically difficult algorithms, concurrency or lifecycle work.
 
 ## Output Contract
@@ -4491,6 +4500,51 @@ Return exactly one JSON object with no Markdown fences or surrounding prose: {"s
                 .templates
                 .contains_key(id)
         );
+    }
+
+    #[test]
+    fn difficulty_default_prompt_prefers_single_execution_decomposition() {
+        let temp = tempdir().unwrap();
+        let root = Utf8PathBuf::from_path_buf(temp.path().to_path_buf()).unwrap();
+        let catalog = PromptCatalog::load_from_owner(&root).unwrap();
+        let id = "workflow.plan_implement_review.difficulty_numeric";
+        let definition = catalog.definition(id).unwrap();
+        let snapshot = catalog.snapshot_for_workflow("plan_implement_review");
+        let rendered = catalog
+            .render(id, Some(&snapshot), &definition.sample_values())
+            .unwrap();
+
+        for fragment in [
+            "Prefer completing cohesive plans in a single execution cycle.",
+            "Single execution takes precedence",
+            "reasonably manageable in one cycle, even when splitting offers some benefit",
+            "decomposition must justify those additional execution and integration costs",
+            "Merge before returning suggestions",
+            "only when merging would materially increase implementation difficulty or risk",
+            "excessive context requirements and coordination difficulty",
+            "prefer 2–3 substantial outcomes",
+            "reserve four for particularly large changes",
+            "allow larger decompositions exceptionally",
+            "without quotas or enforced limits",
+            "prefer fewer outcomes when uncertain",
+            "Keep related architectural layers, supporting work, straightforward shared foundations",
+            "Evaluate decomposition independently of difficulty",
+            "Decomposition calibration examples:",
+            "(no split) Redesign a difficult local algorithm",
+            "(no split) Add CLI and TUI options backed by a straightforward shared configuration value.",
+            "(2 outcomes) Build a shared parser with nested syntax",
+            "(3 outcomes) Introduce a new storage format, migrate existing records",
+            "(4 outcomes) Coordinate durable recovery across providers and platforms",
+            "(more than 4 outcomes, exceptionally)",
+            "Explain each required direct prerequisite and omit redundant transitive edges.",
+            "Estimate complexity independently of the whole-plan score assuming prerequisites are complete",
+        ] {
+            assert!(rendered.contains(fragment), "missing fragment: {fragment}");
+        }
+        assert!(rendered.contains(crate::artifacts::SUBTASKS_CONTRACT));
+        assert!(!rendered.contains("smallest meaningful outcomes"));
+        assert!(!rendered.contains("Extract shared foundations to unlock independent work"));
+        assert!(!rendered.contains("Cover the entire saved plan with the smallest"));
     }
 
     #[test]

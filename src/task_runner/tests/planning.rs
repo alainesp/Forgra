@@ -1384,7 +1384,12 @@ async fn difficulty_repair_succeeds_with_same_profile_and_audits_both_requests()
     assert_eq!(initial.step_id, "plan_difficulty");
     assert_eq!(repair.step_id, "plan_difficulty");
     assert_eq!(initial.output_schema, repair.output_schema);
-    assert!(initial.prompt.contains("smallest meaningful outcomes"));
+    assert!(
+        initial
+            .prompt
+            .contains("Prefer completing cohesive plans in a single execution cycle.")
+    );
+    assert!(!initial.prompt.contains("smallest meaningful outcomes"));
     assert!(repair.prompt.contains(crate::artifacts::SUBTASKS_CONTRACT));
     assert_eq!(initial.cwd, repair.cwd);
     assert_eq!(initial.harness, repair.harness);

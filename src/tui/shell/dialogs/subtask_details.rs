@@ -135,16 +135,15 @@ fn detail_padding_style(selected: bool, palette: ThemePalette) -> Style {
 }
 
 fn detail_status_style(selected: bool, color: Option<Color>, palette: ThemePalette) -> Style {
-    match color {
-        Some(color) if selected => Style::default()
-            .fg(color)
-            .bg(palette.selection_bg)
-            .add_modifier(Modifier::BOLD),
-        Some(color) => Style::default().fg(color),
-        None if selected => Style::default()
-            .fg(palette.selection_fg)
-            .bg(palette.selection_bg),
-        None => palette.muted_style(),
+    if selected {
+        // Match the selected title exactly so status-specific colors cannot
+        // lose contrast against the selection background.
+        detail_text_style(true, palette)
+    } else {
+        match color {
+            Some(color) => Style::default().fg(color),
+            None => palette.muted_style(),
+        }
     }
 }
 

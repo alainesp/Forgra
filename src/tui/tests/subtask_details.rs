@@ -17,6 +17,32 @@ fn subtask_details_open_from_badge(app: &mut TuiApp, width: u16, height: u16) {
     assert!(app.subtask_details.is_some());
 }
 
+fn subtask_details_row_cell(
+    buffer: &Buffer,
+    body_area: Rect,
+    scroll: usize,
+    viewport_height: usize,
+    row_ranges: &[(usize, usize)],
+    row: usize,
+    needle: &str,
+) -> (Color, Color, Modifier) {
+    let (start, end) = row_ranges[row];
+    for line in start..end {
+        if line < scroll || line >= scroll.saturating_add(viewport_height) {
+            continue;
+        }
+        let y = body_area.y + (line - scroll) as u16;
+        let text = buffer_row_text(buffer, y, body_area.x, body_area.width);
+        if let Some(offset) = text.find(needle) {
+            let column = UnicodeWidthStr::width(&text[..offset]);
+            let x = body_area.x + u16::try_from(column).expect("column fits in u16");
+            let cell = &buffer[(x, y)];
+            return (cell.fg, cell.bg, cell.modifier);
+        }
+    }
+    panic!("{needle:?} not found in subtask row {row}");
+}
+
 #[test]
 fn subtask_details_badge_opens_dialog_and_enter_opens_output() {
     let (_temp, root) = temp_root();
@@ -1086,11 +1112,17 @@ fn subtask_details_plan_badge_tracks_preparation_integration_and_verified() {
         .unwrap()
         .phase = GroupPhase::Verified;
     let (text, badge) = badge_text(&mut app);
-    assert_eq!(text, "3/3 · Verified");
+    assert_eq!(text, "3/3");
     assert!(matches!(
         badge.kind,
         MainContentHitKind::DashboardSubtaskBadge { child_id: Some(id), .. } if id == parent_id
     ));
+    subtask_details_open_from_badge(&mut app, 140, 32);
+    assert_eq!(
+        app.subtask_details.as_ref().unwrap().highlighted_child(),
+        Some(parent_id)
+    );
+    app.subtask_details_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
     let details = app
         .dashboard_subtask_details(
             TaskCardSelection::Recent(parent_id),
@@ -1176,4 +1208,132 @@ fn subtask_details_single_child_group_counts_parent_last() {
     );
     let text = render_to_text(&mut app, 140, 32);
     assert!(text.contains("Tasks · 2 of 2 complete"), "{text}");
+}
+
+#[test]
+fn subtask_details_selected_status_matches_title_across_layouts_and_themes() {
+    let (_temp, root) = temp_root();
+    let mut app = test_app(root.clone());
+    let (parent, first, second) = dashboard_subtask_group_tasks(
+        &root,
+        TaskStatus::Running,
+        TaskStatus::Completed,
+        TaskStatus::Running,
+    );
+    let parent_id = parent.metadata.id;
+    let first_id = first.metadata.id;
+    let second_id = second.metadata.id;
+    app.recent_tasks = vec![first, parent, second];
+    super::super::projections::project_fixture_tasks(&mut app);
+
+    let titles = ["first child", "second child", "Parent task"];
+    let row_ids = [first_id, second_id, parent_id];
+
+    for palette in [
+        ThemePalette::default_theme(),
+        ThemePalette::dark(),
+        ThemePalette::light(),
+        ThemePalette::high_contrast(),
+    ] {
+        app.palette = palette;
+        let details = app
+            .dashboard_subtask_details(
+                TaskCardSelection::Recent(parent_id),
+                OffsetDateTime::now_utc(),
+            )
+            .expect("details");
+        let status_colors: Vec<Color> = details
+            .rows
+            .iter()
+            .map(|row| row.status_color.expect("status color"))
+            .collect();
+        let status_words: Vec<String> = details
+            .rows
+            .iter()
+            .map(|row| {
+                row.status
+                    .split('·')
+                    .next()
+                    .expect("status word")
+                    .trim()
+                    .to_owned()
+            })
+            .collect();
+
+        {
+            let _guard = super::super::guarded_fs::forbid_io();
+            reset_projection_load_counts();
+            subtask_details_open_from_badge(&mut app, 160, 34);
+
+            // Wide (160) and compact (44) layouts. Each state is rendered
+            // twice so both the cold (first) and warm (cached) paints are
+            // checked without any projection/disk loads on the UI thread.
+            for (width, height) in [(160, 34), (44, 24)] {
+                for (key, selected, restored) in [
+                    (KeyCode::Home, 0usize, Some(1usize)),
+                    (KeyCode::Down, 1usize, Some(0usize)),
+                    (KeyCode::Down, 2usize, Some(1usize)),
+                ] {
+                    app.subtask_details_key(KeyEvent::new(key, KeyModifiers::NONE));
+                    assert_eq!(
+                        app.subtask_details.as_ref().unwrap().highlighted_child(),
+                        Some(row_ids[selected]),
+                        "selection at {width}x{height} row {selected}"
+                    );
+                    for _ in 0..2 {
+                        let buffer = render_to_buffer(&mut app, width, height);
+                        let rendered = app
+                            .subtask_details
+                            .as_ref()
+                            .unwrap()
+                            .rendered
+                            .clone()
+                            .expect("rendered layout");
+                        let cell = |row: usize, needle: &str| {
+                            subtask_details_row_cell(
+                                &buffer,
+                                rendered.body_area,
+                                rendered.scroll,
+                                rendered.viewport_height,
+                                &rendered.row_ranges,
+                                row,
+                                needle,
+                            )
+                        };
+
+                        let title_cell = cell(selected, titles[selected]);
+                        let status_cell = cell(selected, &status_words[selected]);
+                        assert_eq!(
+                            status_cell.0, title_cell.0,
+                            "selected status fg must match title fg at {width}x{height}"
+                        );
+                        assert_eq!(
+                            status_cell.1, title_cell.1,
+                            "selected status bg must match title bg at {width}x{height}"
+                        );
+                        assert_eq!(status_cell.0, palette.selection_fg);
+                        assert_eq!(status_cell.1, palette.selection_bg);
+                        assert!(title_cell.2.contains(Modifier::BOLD));
+                        assert!(status_cell.2.contains(Modifier::BOLD));
+                        assert_eq!(status_cell.2, title_cell.2);
+
+                        if let Some(restored_row) = restored {
+                            let restored_cell = cell(restored_row, &status_words[restored_row]);
+                            assert_eq!(
+                                restored_cell.0, status_colors[restored_row],
+                                "deselected status color must be restored at {width}x{height}"
+                            );
+                            assert_eq!(restored_cell.1, Color::Reset);
+                            assert!(!restored_cell.2.contains(Modifier::BOLD));
+                        }
+                    }
+                }
+            }
+
+            app.subtask_details_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+            assert!(app.subtask_details.is_none());
+            assert_eq!(projection_load_count(), 0);
+            assert_eq!(dashboard_audit_load_count(), 0);
+        }
+    }
 }

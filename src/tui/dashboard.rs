@@ -6311,10 +6311,15 @@ fn dashboard_subtask_badge_and_target(
             } else {
                 parent.metadata.id
             };
-            return Some((
-                format!("{position}/{total} · {}", plan_group_label(g)),
-                target,
-            ));
+            // A verified group is complete even while delivery is still
+            // pending, so its badge is just the final count. A pause still
+            // takes precedence and keeps its label.
+            let text = if g.pause.is_none() && g.phase == crate::artifacts::GroupPhase::Verified {
+                format!("{position}/{total}")
+            } else {
+                format!("{position}/{total} · {}", plan_group_label(g))
+            };
+            return Some((text, target));
         }
     } else if child_count == 0 {
         return None;

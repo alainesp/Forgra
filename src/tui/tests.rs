@@ -50,6 +50,7 @@ mod settings;
 mod settings_trust;
 mod startup;
 mod step_preview;
+mod subtask_details;
 mod subtask_dialogs;
 mod task_activity;
 mod task_fixtures;

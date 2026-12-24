@@ -521,6 +521,7 @@ impl DashboardStepToken {
 struct DashboardVisibleCardRenderParts {
     lines: Vec<Line<'static>>,
     title_favorite: Option<DashboardTitleFavoriteRenderPart>,
+    subtask_badge: Option<DashboardSubtaskBadgeRenderPart>,
     action_segments: Vec<DashboardActionSegment>,
     step_rows: Option<Vec<Vec<DashboardStepToken>>>,
 }
@@ -532,6 +533,47 @@ struct DashboardTitleFavoriteRenderPart {
     x_offset: usize,
     width: usize,
     action: DashboardCardAction,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct DashboardSubtaskBadgeRenderPart {
+    x_offset: usize,
+    width: usize,
+}
+
+#[derive(Debug, Clone)]
+pub(in crate::tui) struct DashboardSubtaskDetails {
+    pub(in crate::tui) completed: usize,
+    pub(in crate::tui) total: usize,
+    pub(in crate::tui) rows: Vec<DashboardSubtaskDetailRow>,
+}
+
+#[derive(Debug, Clone)]
+pub(in crate::tui) struct DashboardSubtaskDetailRow {
+    pub(in crate::tui) task_id: Uuid,
+    pub(in crate::tui) index: usize,
+    pub(in crate::tui) title: String,
+    pub(in crate::tui) status: String,
+    pub(in crate::tui) status_color: Option<Color>,
+    pub(in crate::tui) cost: String,
+    pub(in crate::tui) elapsed: String,
+    pub(in crate::tui) completed: bool,
+    pub(in crate::tui) started: bool,
+    pub(in crate::tui) available: bool,
+}
+
+impl DashboardSubtaskDetails {
+    pub(in crate::tui) fn row(&self, task_id: Uuid) -> Option<&DashboardSubtaskDetailRow> {
+        self.rows.iter().find(|row| row.task_id == task_id)
+    }
+
+    pub(in crate::tui) fn fallback_highlight(&self) -> Option<Uuid> {
+        self.rows
+            .iter()
+            .find(|row| !row.completed)
+            .or_else(|| self.rows.last())
+            .map(|row| row.task_id)
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -985,6 +1027,13 @@ impl TuiApp {
             let render_parts =
                 self.dashboard_card_render_parts(card, run_ref, card_inner.width, border_style);
             self.push_dashboard_card_hit(card_area, hit, card);
+            self.push_dashboard_subtask_badge_hit(
+                card_area,
+                hit,
+                card,
+                render_parts.subtask_badge.as_ref(),
+                render_parts.title_favorite.as_ref(),
+            );
             self.push_dashboard_title_favorite_hit(
                 card_area,
                 hit,
@@ -1251,15 +1300,16 @@ impl TuiApp {
             .or_else(|| run.map(|run| self.dashboard_status_color_for_task(run)))
             .map(|color| Style::default().fg(color))
             .unwrap_or_else(|| self.palette.footer_style(FooterTone::Warning));
+        let (title_line, subtask_badge) = dashboard_title_line(
+            &card.name,
+            card.subtask_badge.as_deref(),
+            content_width,
+            title_style,
+            self.palette.muted_style().add_modifier(Modifier::BOLD),
+            title_favorite.as_ref(),
+        );
         let mut lines = vec![
-            dashboard_title_line(
-                &card.name,
-                card.subtask_badge.as_deref(),
-                content_width,
-                title_style,
-                self.palette.muted_style().add_modifier(Modifier::BOLD),
-                title_favorite.as_ref(),
-            ),
+            title_line,
             dashboard_title_separator_line(width, border_style),
             dashboard_status_line(
                 card,
@@ -1305,6 +1355,7 @@ impl TuiApp {
         DashboardVisibleCardRenderParts {
             lines,
             title_favorite,
+            subtask_badge,
             action_segments,
             step_rows,
         }
@@ -2631,6 +2682,14 @@ impl TuiApp {
         )
     }
 
+    fn dashboard_elapsed_text(&self, run: &RecentTask, now: OffsetDateTime) -> String {
+        if self.ask_for_task(run.metadata.id).is_some() {
+            ask_elapsed_text(self, run, now)
+        } else {
+            dashboard_task_elapsed_text(run, now)
+        }
+    }
+
     fn dashboard_task_aggregate_metadata_with_cost(
         &self,
         run: &RecentTask,
@@ -2639,10 +2698,7 @@ impl TuiApp {
         cost: String,
     ) -> DashboardAggregateMetadata {
         dashboard_aggregate_metadata(
-            self.ask_for_task(run.metadata.id).map_or_else(
-                || dashboard_task_elapsed_text(run, now),
-                |_| ask_elapsed_text(self, run, now),
-            ),
+            self.dashboard_elapsed_text(run, now),
             cost,
             idle,
             self.dashboard_task_context_window_compactions(run),
@@ -2701,6 +2757,138 @@ impl TuiApp {
             found_child = true;
         }
         found_child.then_some(summary)
+    }
+
+    fn dashboard_subtask_detail_parent(&self, selection: TaskCardSelection) -> Option<&RecentTask> {
+        let parent = match selection {
+            TaskCardSelection::Recent(id) => self.recent_task(id),
+            TaskCardSelection::Active(task_key) => self
+                .active_tasks
+                .get(&task_key)
+                .and_then(|active| active.task_id)
+                .and_then(|id| self.recent_task(id)),
+            TaskCardSelection::Session(_) => None,
+        }?;
+        if parent.metadata.plan_group().is_none()
+            && !matches!(parent.metadata.kind, TaskKind::SubtaskGroup { .. })
+        {
+            return None;
+        }
+        let subtasks = parent.metadata.subtasks.as_ref()?;
+        (!subtasks.children.is_empty()).then_some(parent)
+    }
+
+    pub(in crate::tui) fn dashboard_subtask_parent_task_id(
+        &self,
+        selection: TaskCardSelection,
+    ) -> Option<Uuid> {
+        self.dashboard_subtask_detail_parent(selection)
+            .map(|parent| parent.metadata.id)
+    }
+
+    pub(in crate::tui) fn dashboard_subtask_details(
+        &self,
+        parent_selection: TaskCardSelection,
+        now: OffsetDateTime,
+    ) -> Option<DashboardSubtaskDetails> {
+        let parent = self.dashboard_subtask_detail_parent(parent_selection)?;
+        let subtasks = parent.metadata.subtasks.as_ref()?;
+        let indexes = DashboardTaskIndexes::new(self);
+        let mut task_id_counts = BTreeMap::<Uuid, usize>::new();
+        let mut index_counts = BTreeMap::<usize, usize>::new();
+        for child in &subtasks.children {
+            *task_id_counts.entry(child.task_id).or_default() += 1;
+            *index_counts.entry(child.index).or_default() += 1;
+        }
+        let mut recent_id_counts = BTreeMap::<Uuid, usize>::new();
+        for run in &self.recent_tasks {
+            *recent_id_counts.entry(run.metadata.id).or_default() += 1;
+        }
+        let mut active_id_counts = BTreeMap::<Uuid, usize>::new();
+        for active in self.active_tasks.values() {
+            if let Some(task_id) = active.task_id {
+                *active_id_counts.entry(task_id).or_default() += 1;
+            }
+        }
+        let mut rows = Vec::with_capacity(subtasks.children.len());
+        for (position, child) in subtasks.children.iter().enumerate() {
+            let title = subtask_detail_title(&child.title);
+            let ambiguous = task_id_counts.get(&child.task_id).copied().unwrap_or(0) > 1
+                || index_counts.get(&child.index).copied().unwrap_or(0) > 1
+                || recent_id_counts.get(&child.task_id).copied().unwrap_or(0) > 1
+                || active_id_counts.get(&child.task_id).copied().unwrap_or(0) > 1
+                || child.task_id == parent.metadata.id;
+            let run = indexes.recent(child.task_id);
+            let valid = !ambiguous
+                && run.is_some_and(|run| {
+                    subtask_detail_parent_link_matches(parent, subtasks, position, child, run)
+                        && subtask_detail_plan_member_current(
+                            parent, subtasks, position, child, run,
+                        )
+                });
+            let Some(run) = run.filter(|_| valid) else {
+                rows.push(DashboardSubtaskDetailRow {
+                    task_id: child.task_id,
+                    index: child.index,
+                    title,
+                    status: "Unavailable".to_owned(),
+                    status_color: None,
+                    cost: "—".to_owned(),
+                    elapsed: "—".to_owned(),
+                    completed: false,
+                    started: false,
+                    available: false,
+                });
+                continue;
+            };
+            let status = run.metadata.status;
+            let base = dashboard_subtask_status_label(status);
+            let step = dashboard_subtask_relevant_step(run);
+            let text = match step {
+                Some(step) => format!("{base} · {step}"),
+                None => base.to_owned(),
+            };
+            let status_color = Some(self.palette.tone_color(self.task_status_tone_for_task(run)));
+            let started = dashboard_subtask_execution_started(run);
+            let (cost, elapsed) = if started {
+                let cost = self.dashboard_task_cost_summary(run).text();
+                let elapsed = self.dashboard_elapsed_text(run, now);
+                (cost, elapsed)
+            } else {
+                ("—".to_owned(), "—".to_owned())
+            };
+            rows.push(DashboardSubtaskDetailRow {
+                task_id: child.task_id,
+                index: child.index,
+                title,
+                status: text,
+                status_color,
+                cost,
+                elapsed,
+                completed: status == TaskStatus::Completed,
+                started,
+                available: true,
+            });
+        }
+        let completed = rows
+            .iter()
+            .filter(|row| row.available && row.completed)
+            .count();
+        Some(DashboardSubtaskDetails {
+            completed,
+            total: subtasks.children.len(),
+            rows,
+        })
+    }
+
+    pub(in crate::tui) fn dashboard_subtask_activation_allowed(
+        &self,
+        parent_selection: TaskCardSelection,
+        child_id: Uuid,
+        now: OffsetDateTime,
+    ) -> bool {
+        self.dashboard_subtask_details(parent_selection, now)
+            .is_some_and(|details| details.row(child_id).is_some_and(|row| row.started))
     }
 
     pub(super) fn resolved_task_card_selection(&self) -> Option<TaskCardSelection> {
@@ -4167,6 +4355,75 @@ impl TuiApp {
             scope: hit.scope,
             area,
             kind: MainContentHitKind::DashboardCard(card.selection),
+        });
+    }
+
+    fn push_dashboard_subtask_badge_hit(
+        &mut self,
+        area: Rect,
+        hit: ContentHitContext,
+        card: &DashboardCard,
+        badge: Option<&DashboardSubtaskBadgeRenderPart>,
+        favorite: Option<&DashboardTitleFavoriteRenderPart>,
+    ) {
+        let Some(badge) = badge else {
+            return;
+        };
+        let inner = inner_panel_rect(area);
+        if inner.width == 0 || inner.height == 0 || badge.width == 0 {
+            return;
+        }
+        let padding = DASHBOARD_CARD_HORIZONTAL_PADDING;
+        let line_width = dashboard_card_content_line_width(inner.width);
+        let title_right = inner
+            .x
+            .saturating_add(line_width)
+            .min(inner.x.saturating_add(inner.width));
+        let title_left = inner.x.saturating_add(padding);
+        let x_offset = badge.x_offset.min(usize::from(u16::MAX)) as u16;
+        let width = badge.width.min(usize::from(u16::MAX)) as u16;
+        let x_start = inner
+            .x
+            .saturating_add(x_offset)
+            .max(title_left)
+            .min(inner.x.saturating_add(inner.width));
+        let mut x_end = x_start.saturating_add(width).min(title_right);
+        if let Some(favorite) = favorite {
+            let favorite_start = inner
+                .x
+                .saturating_add(favorite.x_offset.min(usize::from(u16::MAX)) as u16);
+            x_end = x_end.min(favorite_start);
+        }
+        let hit_width = x_end.saturating_sub(x_start);
+        if hit_width == 0 {
+            return;
+        }
+        let parent_id = match card.selection {
+            TaskCardSelection::Recent(id) => Some(id),
+            TaskCardSelection::Active(task_key) => self
+                .active_tasks
+                .get(&task_key)
+                .and_then(|active| active.task_id),
+            TaskCardSelection::Session(_) => None,
+        };
+        let child_id = parent_id
+            .zip(card.task_id)
+            .filter(|(parent, displayed)| parent != displayed)
+            .map(|(_, displayed)| displayed);
+        self.layout.main_content_hits.push(MainContentHit {
+            pane_id: hit.pane_id,
+            tab_id: hit.tab_id,
+            scope: hit.scope,
+            area: Rect {
+                x: x_start,
+                y: inner.y,
+                width: hit_width,
+                height: 1,
+            },
+            kind: MainContentHitKind::DashboardSubtaskBadge {
+                selection: card.selection,
+                child_id,
+            },
         });
     }
 
@@ -5839,6 +6096,143 @@ fn dashboard_subtask_badge(parent: &RecentTask, display_run: &RecentTask) -> Opt
     Some(format!("{index}/{total}"))
 }
 
+fn subtask_detail_title(title: &str) -> String {
+    sanitize_plain_text(title)
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+fn subtask_detail_parent_link_matches(
+    parent: &RecentTask,
+    subtasks: &crate::artifacts::TaskSubtasks,
+    position: usize,
+    child: &crate::artifacts::TaskSubtaskRef,
+    run: &RecentTask,
+) -> bool {
+    let Some(link) = run.metadata.parent_subtask.as_ref() else {
+        return false;
+    };
+    let previous = if subtasks.parallel || position == 0 {
+        None
+    } else {
+        Some(subtasks.children[position - 1].task_id)
+    };
+    link.parent_task_id == parent.metadata.id
+        && child.index == position + 1
+        && link.index == child.index
+        && link.total == subtasks.children.len()
+        && link.title == child.title
+        && link.previous_sibling_id == previous
+        && link.workflow.is_some() == subtasks.workflow.is_some()
+}
+
+fn subtask_detail_plan_member_current(
+    parent: &RecentTask,
+    subtasks: &crate::artifacts::TaskSubtasks,
+    position: usize,
+    child: &crate::artifacts::TaskSubtaskRef,
+    run: &RecentTask,
+) -> bool {
+    let Some(group) = parent.metadata.plan_group() else {
+        return true;
+    };
+    if group.results.len() > subtasks.children.len() {
+        return false;
+    }
+    let expected_generation = match group.results.get(position) {
+        Some(result) => {
+            if result.id != child.task_id || result.generation == 0 {
+                return false;
+            }
+            result.generation
+        }
+        None => group.generation,
+    };
+    run.metadata.plan_member().is_some_and(|member| {
+        member.generation == expected_generation
+            && group.outcomes.get(position) == Some(&member.outcome)
+    })
+}
+
+fn dashboard_subtask_execution_started(run: &RecentTask) -> bool {
+    if run
+        .metadata
+        .steps
+        .iter()
+        .any(|step| step.started_at.is_some())
+    {
+        return true;
+    }
+    let cutoff = run
+        .metadata
+        .plan_member()
+        .map_or(0, |member| member.superseded_through);
+    run.metadata
+        .step_executions
+        .iter()
+        .any(|execution| execution.sequence > cutoff)
+}
+
+fn dashboard_subtask_status_label(status: TaskStatus) -> &'static str {
+    match status {
+        TaskStatus::Backlog => "Backlog",
+        TaskStatus::Queued => "Queued",
+        TaskStatus::Running => "Running",
+        TaskStatus::WaitingForDependencies => "Waiting for dependencies",
+        TaskStatus::WaitingForUser => "Waiting for user",
+        TaskStatus::Blocked => "Blocked",
+        TaskStatus::Stopped => "Stopped",
+        TaskStatus::Failed => "Failed",
+        TaskStatus::CompletedPendingDelivery => "Pending delivery",
+        TaskStatus::Completed => "Completed",
+    }
+}
+
+fn dashboard_subtask_relevant_step(run: &RecentTask) -> Option<String> {
+    use crate::artifacts::StepStatus;
+    let pick = |statuses: &[StepStatus]| {
+        run.metadata
+            .steps
+            .iter()
+            .filter(|step| statuses.contains(&step.status))
+            .max_by_key(|step| {
+                run.metadata
+                    .latest_step_execution(&step.id)
+                    .map_or(0, |execution| execution.sequence)
+            })
+    };
+    let step = match run.metadata.status {
+        TaskStatus::Running => {
+            pick(&[StepStatus::Running]).or_else(|| pick(&[StepStatus::WaitingForUser]))
+        }
+        TaskStatus::WaitingForUser => {
+            pick(&[StepStatus::WaitingForUser]).or_else(|| pick(&[StepStatus::Running]))
+        }
+        TaskStatus::WaitingForDependencies => pick(&[StepStatus::WaitingForUser])
+            .or_else(|| pick(&[StepStatus::Running]))
+            .or_else(|| pick(&[StepStatus::Blocked])),
+        TaskStatus::Blocked => pick(&[StepStatus::Blocked]).or_else(|| pick(&[StepStatus::Failed])),
+        TaskStatus::Stopped => pick(&[StepStatus::Failed, StepStatus::Blocked])
+            .or_else(|| pick(&[StepStatus::Running])),
+        TaskStatus::Failed => pick(&[StepStatus::Failed]).or_else(|| pick(&[StepStatus::Blocked])),
+        _ => None,
+    }?;
+    Some(dashboard_subtask_step_label(&step.id))
+}
+
+fn dashboard_subtask_step_label(id: &str) -> String {
+    if let Some(number) = crate::artifacts::rework_number(id) {
+        return format!("Rework #{number}");
+    }
+    let label = step_display_name(id);
+    let mut chars = label.chars();
+    match chars.next() {
+        Some(first) => format!("{}{}", first.to_ascii_uppercase(), chars.as_str()),
+        None => String::new(),
+    }
+}
+
 fn dashboard_step_elapsed_ms(
     step: &crate::artifacts::StepTaskMetadata,
     now: OffsetDateTime,
@@ -6510,7 +6904,7 @@ fn dashboard_title_line(
     title_style: Style,
     badge_style: Style,
     favorite: Option<&DashboardTitleFavoriteRenderPart>,
-) -> Line<'static> {
+) -> (Line<'static>, Option<DashboardSubtaskBadgeRenderPart>) {
     let title = sanitize_plain_text(title);
     let badge = badge.map(sanitize_plain_text);
     let Some(badge) = badge else {
@@ -6524,13 +6918,14 @@ fn dashboard_title_line(
             .unwrap_or_else(|| {
                 usize::from(line_width.saturating_sub(DASHBOARD_CARD_HORIZONTAL_PADDING))
             });
-        return Line::from(vec![
+        let line = Line::from(vec![
             Span::raw(dashboard_card_padding()),
             Span::styled(
                 truncate_display_width(&dashboard_card_title_display(&title), title_width),
                 title_style,
             ),
         ]);
+        return (line, None);
     };
     let line_width = usize::from(line_width);
     let padding = usize::from(DASHBOARD_CARD_HORIZONTAL_PADDING);
@@ -6550,12 +6945,22 @@ fn dashboard_title_line(
                 .saturating_sub(padding)
                 .saturating_sub(title_display_width),
         );
-    Line::from(vec![
+    let badge_offset = padding
+        .saturating_add(title_display_width)
+        .saturating_add(spacer_width);
+    let line = Line::from(vec![
         Span::raw(dashboard_card_padding()),
         Span::styled(title, title_style),
         Span::raw(" ".repeat(spacer_width)),
-        Span::styled(badge, badge_style),
-    ])
+        Span::styled(badge, badge_style.add_modifier(Modifier::UNDERLINED)),
+    ]);
+    (
+        line,
+        Some(DashboardSubtaskBadgeRenderPart {
+            x_offset: badge_offset,
+            width: badge_width,
+        }),
+    )
 }
 
 fn dashboard_title_favorite_render_part(

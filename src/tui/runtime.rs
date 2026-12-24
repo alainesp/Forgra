@@ -361,6 +361,7 @@ fn composer_prompt_has_input(app: &TuiApp) -> bool {
         && !app.modal_dialogs_visible()
         && app.onboarding.is_none()
         && app.command_palette.is_none()
+        && app.subtask_details.is_none()
 }
 
 fn composer_guard_text_key(event: &Event) -> bool {
@@ -406,6 +407,7 @@ pub(super) fn handle_terminal_event(
         Event::Resize(width, _) => {
             app.layout.reply_hit = None;
             app.layout.banked_reset_hits.clear();
+            app.invalidate_subtask_details_geometry();
             app.invalidate_chat_dialog(true);
             if let Some(opencode::View::AskTrust(dialog)) = &mut app.opencode_view {
                 dialog.visible = false;
@@ -765,6 +767,7 @@ fn transient_composer_prompt_scope(app: &TuiApp) -> bool {
         && !app.modal_dialogs_visible()
         && app.onboarding.is_none()
         && app.command_palette.is_none()
+        && app.subtask_details.is_none()
 }
 
 fn transient_composer_prompt_key(app: &TuiApp, key: KeyEvent) -> bool {

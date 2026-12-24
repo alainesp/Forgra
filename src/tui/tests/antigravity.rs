@@ -161,7 +161,7 @@ fn dashboard_live_acp_replaces_only_matching_git_invocations_and_sums_children()
     use crate::acp::live_usage::{InvocationKey, LiveSegment};
     let (_temp, root) = temp_root();
     let mut app = test_app(root.clone());
-    let (_, mut first, mut second) = dashboard_subtask_group_tasks(
+    let (parent, mut first, mut second) = dashboard_subtask_group_tasks(
         &root,
         TaskStatus::Running,
         TaskStatus::Running,
@@ -244,6 +244,13 @@ fn dashboard_live_acp_replaces_only_matching_git_invocations_and_sums_children()
         app.live_step_costs[&key.task]["current"].text().unwrap(),
         "≈$0.39"
     );
+    let selection = TaskCardSelection::Recent(parent.metadata.id);
+    let rows = app
+        .dashboard_subtask_details(selection, OffsetDateTime::now_utc())
+        .unwrap()
+        .rows;
+    assert_eq!(rows[0].cost, "≈$0.12");
+    assert_eq!(rows[1].cost, "≈$0.39");
     let stale = app.live_acp_usage.register(
         InvocationKey {
             execution: key.execution + 1,
@@ -260,6 +267,11 @@ fn dashboard_live_acp_replaces_only_matching_git_invocations_and_sums_children()
     app.refresh_live_costs();
     let frame = render_to_text(&mut app, 160, 32);
     assert!(frame.contains("≈$0.39"), "{frame}");
+    let rows = app
+        .dashboard_subtask_details(selection, OffsetDateTime::now_utc())
+        .unwrap()
+        .rows;
+    assert_eq!(rows[1].cost, "≈$0.27");
     let details = render_first_step_folder(&mut app, key.task);
     assert!(details.contains("Attempt cost: ≈$0.27"), "{details}");
     assert!(!details.contains("one token per four"), "{details}");

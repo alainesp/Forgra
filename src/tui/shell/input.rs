@@ -30,6 +30,7 @@ impl TuiApp {
         if self.pending_quit.is_some() {
             return Ok(false);
         }
+        self.dismiss_superseded_subtask_details();
         if key.kind == KeyEventKind::Press
             && self.notifications.details_open()
             && !self.notice_obstructed()
@@ -42,6 +43,9 @@ impl TuiApp {
                 app.subtasks_key(key);
             }
         }) {
+            return Ok(false);
+        }
+        if self.route_subtask_details_input(|app| app.subtask_details_key(key)) {
             return Ok(false);
         }
         self.clear_error_message();
@@ -260,7 +264,11 @@ impl TuiApp {
     }
 
     pub(in crate::tui) fn handle_paste(&mut self, text: &str) -> Result<()> {
+        self.dismiss_superseded_subtask_details();
         if self.route_subtasks_input(|_| {}) {
+            return Ok(());
+        }
+        if self.route_subtask_details_input(|_| {}) {
             return Ok(());
         }
         if self.tree.open {
@@ -800,10 +808,14 @@ impl TuiApp {
         if self.pending_quit.is_some() {
             return Ok(false);
         }
+        self.dismiss_superseded_subtask_details();
         if self.tree.open {
             return Ok(false);
         }
         if self.route_subtasks_input(|app| app.subtasks_mouse(mouse)) {
+            return Ok(false);
+        }
+        if self.route_subtask_details_input(|app| app.subtask_details_mouse(mouse)) {
             return Ok(false);
         }
         // Dismiss before testing any underlying controls, including the tree
@@ -1060,6 +1072,7 @@ impl TuiApp {
                     hit.kind,
                     MainContentHitKind::DashboardAction { .. }
                         | MainContentHitKind::DashboardStepOutput { .. }
+                        | MainContentHitKind::DashboardSubtaskBadge { .. }
                         | MainContentHitKind::Difficulty(..)
                 )
             });
@@ -1710,6 +1723,12 @@ impl TuiApp {
                 return Ok(false);
             }
             if let Some(hit) = self.main_content_hit_at(column, row) {
+                if matches!(hit.kind, MainContentHitKind::DashboardSubtaskBadge { .. }) {
+                    self.mouse.pending_dashboard_card_click = None;
+                    self.mouse.last_click = None;
+                    self.open_subtask_details_from_badge(&hit);
+                    return Ok(false);
+                }
                 if matches!(hit.kind, MainContentHitKind::DashboardCard(_)) {
                     self.activate_tab_by_id(hit.tab_id);
                     self.handle_dashboard_card_text_mouse_down(&hit, column, row);
@@ -2400,6 +2419,7 @@ impl TuiApp {
                     self.status_message = Some("queue refreshed".to_owned());
                 }
             },
+            MainContentHitKind::DashboardSubtaskBadge { .. } => {}
             MainContentHitKind::Difficulty(selection, id) => {
                 if let Some(run) = self.recent_task(id)
                     && let Some(assessment) = crate::tui::dashboard::current_difficulty(run)

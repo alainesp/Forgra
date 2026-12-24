@@ -17,8 +17,10 @@ use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 mod completion;
 mod plan;
+mod subtask_details;
 mod subtasks;
 pub(in crate::tui) use plan::{PlanDocument, PlanReading};
+pub(in crate::tui) use subtask_details::SubtaskDetailsDialog;
 pub(in crate::tui) use subtasks::SubtasksDialog;
 
 const GIT_COMMIT_MESSAGE_TITLE: &str = "Git Commit Message";
@@ -11304,6 +11306,7 @@ impl TuiApp {
     }
 
     pub(in crate::tui) fn clear_transient_overlays(&mut self) {
+        self.subtask_details = None;
         self.git_view.menu = None;
         self.progress_dialog = None;
         self.command_palette = None;

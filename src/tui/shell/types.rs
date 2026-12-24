@@ -197,6 +197,10 @@ pub(in crate::tui) enum MainContentHitKind {
     QueueItem(usize),
     QueueAction(QueueAction),
     DashboardCard(TaskCardSelection),
+    DashboardSubtaskBadge {
+        selection: TaskCardSelection,
+        child_id: Option<Uuid>,
+    },
     Difficulty(TaskCardSelection, Uuid),
     DashboardAction {
         selection: TaskCardSelection,

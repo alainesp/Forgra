@@ -214,6 +214,7 @@ impl TuiApp {
         self.finish_commit_generation_for_frame();
         self.reset_cursor_target();
         let root = frame.area();
+        self.dismiss_superseded_subtask_details();
         self.sync_modal_dialog_reveal_override();
         let run_dialog = self.resolve_visible_task_card_dialog();
         if let Some(resolution) = run_dialog {
@@ -673,6 +674,16 @@ impl TuiApp {
             );
             return;
         }
+        self.dismiss_superseded_subtask_details();
+        if self.subtask_details.is_some() {
+            let anchor = self
+                .subtask_details
+                .as_ref()
+                .and_then(|dialog| self.dialog_anchor_for_subtask_details(dialog, frame));
+            if self.render_subtask_details(frame, root, anchor) {
+                return;
+            }
+        }
         if self.active_codex_session_has_pending_request()
             || self.non_footer_transient_overlay_open()
         {
@@ -748,6 +759,10 @@ impl TuiApp {
             || self.pending_quit.is_some()
     }
     pub(super) fn non_footer_transient_overlay_open(&self) -> bool {
+        self.subtask_details.is_some() || self.other_non_footer_overlay_open()
+    }
+
+    pub(super) fn other_non_footer_overlay_open(&self) -> bool {
         self.progress_dialog.is_some()
             || self.git_view.menu.is_some()
             || self.command_palette.is_some()
@@ -765,6 +780,7 @@ impl TuiApp {
     fn project_picker_suppressed(&self) -> bool {
         self.modal_dialogs_visible()
             || self.onboarding.is_some()
+            || self.subtask_details.is_some()
             || self.opencode_view.is_some()
             || self.progress_dialog.is_some()
             || self.command_palette.is_some()
@@ -1082,6 +1098,15 @@ impl TuiApp {
             .clone()
             .find(|hit| hit.pane_id == self.active_pane_id && self.focus_pane == FocusPane::Main);
         let hit = focused.or_else(|| owner_hits.next())?;
+        self.dialog_anchor_for_card_hit(hit, scope == TaskDetailHitScope::Dashboard, frame)
+    }
+
+    fn dialog_anchor_for_card_hit(
+        &self,
+        hit: &MainContentHit,
+        ownership_arrow: bool,
+        frame: &mut Frame<'_>,
+    ) -> Option<DialogAnchor> {
         let card_area = hit.area;
         if card_area.width == 0 || card_area.height == 0 {
             return None;
@@ -1090,12 +1115,30 @@ impl TuiApp {
         Some(DialogAnchor {
             task_card: true,
             card_area,
-            ownership_arrow: scope == TaskDetailHitScope::Dashboard,
+            ownership_arrow,
             connector_style: Style::default()
                 .fg(card_cell.fg)
                 .add_modifier(Modifier::BOLD),
             subtask_indicator: None,
         })
+    }
+
+    fn dialog_anchor_for_subtask_details(
+        &self,
+        dialog: &SubtaskDetailsDialog,
+        frame: &mut Frame<'_>,
+    ) -> Option<DialogAnchor> {
+        let hit = self.layout.main_content_hits.iter().find(|hit| {
+            hit.pane_id == dialog.pane_id
+                && hit.tab_id == dialog.tab_id
+                && hit.scope == dialog.scope
+                && matches!(
+                    hit.kind,
+                    MainContentHitKind::DashboardCard(selection)
+                        if selection == dialog.parent_selection
+                )
+        })?;
+        self.dialog_anchor_for_card_hit(hit, dialog.scope == TaskDetailHitScope::Dashboard, frame)
     }
 
     fn dialog_anchor_for_user_question(

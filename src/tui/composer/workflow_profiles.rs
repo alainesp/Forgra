@@ -622,13 +622,23 @@ impl TuiApp {
             };
         }
         let centered = centered_rect(width, height, area);
-        let Some(anchor) = self
+        let anchor = self
             .layout
             .composer_workflow_title_hits
             .iter()
             .find(|hit| hit.step_id == step_id)
             .map(|hit| hit.area)
-        else {
+            .or_else(|| {
+                self.layout
+                    .composer_workflow_profile_hits
+                    .iter()
+                    .find(|hit| {
+                        hit.step_id == step_id
+                            && hit.action == ComposerWorkflowProfileAction::OpenProfiles
+                    })
+                    .map(|hit| hit.area)
+            });
+        let Some(anchor) = anchor else {
             return centered;
         };
         if area.width < preferred_width.saturating_add(4)

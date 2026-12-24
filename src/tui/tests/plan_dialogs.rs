@@ -2749,6 +2749,93 @@ fn difficulty_profile_dialog_auto_and_manual_states_close_without_changes() {
 }
 
 #[test]
+fn difficulty_profile_dialog_anchors_above_button_when_review_disabled() {
+    let (_temp, root) = temp_root();
+    let mut app = test_app(root);
+    app.forgra_config.review.minimum_impact = ReviewMinimum::Disabled;
+
+    render_to_text(&mut app, 260, 32);
+    assert!(
+        app.layout
+            .composer_workflow_title_hits
+            .iter()
+            .all(|hit| hit.step_id != "review"),
+        "disabled Review title must stay non-interactive"
+    );
+    let button = profile_header_hit(&app, "review", ComposerWorkflowProfileAction::OpenProfiles);
+    app.handle_mouse_event(mouse(
+        MouseEventKind::Down(MouseButton::Left),
+        button.area.x,
+        button.area.y,
+    ));
+    assert!(matches!(
+        app.composer.popover,
+        Some(ComposerPopover::WorkflowProfiles { ref step_id, .. }) if step_id == "review"
+    ));
+
+    {
+        let _guard = super::super::guarded_fs::forbid_io();
+        let mut previous_dialog = None;
+        for _ in 0..2 {
+            let text = render_to_text(&mut app, 260, 32);
+            assert!(text.contains("Review profiles"), "{text}");
+            let button =
+                profile_header_hit(&app, "review", ComposerWorkflowProfileAction::OpenProfiles);
+            let dialog = app.layout.composer_workflow_profiles_dialog.unwrap();
+            assert_eq!(
+                dialog.y.saturating_add(dialog.height),
+                button.area.y,
+                "dialog must sit immediately above its button: {dialog:?} vs {button:?}"
+            );
+            let button_center = button.area.x.saturating_add(button.area.width / 2);
+            let expected_x = button_center
+                .saturating_sub(dialog.width / 2)
+                .clamp(0, 260u16.saturating_sub(dialog.width));
+            assert_eq!(
+                dialog.x, expected_x,
+                "dialog must align horizontally with its button: {dialog:?} vs {button:?}"
+            );
+            assert!(dialog.x.saturating_add(dialog.width) <= 260);
+            assert!(dialog.y.saturating_add(dialog.height) <= 32);
+            if let Some(previous) = previous_dialog {
+                assert_eq!(dialog, previous, "warm repaint must keep the dialog rect");
+            }
+            previous_dialog = Some(dialog);
+        }
+        let _ = render_to_text(&mut app, 50, 12);
+        let dialog = app.layout.composer_workflow_profiles_dialog.unwrap();
+        assert_eq!(
+            dialog,
+            centered_rect(dialog.width, dialog.height, Rect::new(0, 0, 50, 12)),
+            "small terminal must retain the centered fallback"
+        );
+    }
+    app.handle_composer_popover_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+    assert!(app.composer.popover.is_none());
+
+    app.forgra_config.review.minimum_impact = ReviewMinimum::Medium;
+    open_dialog_from_header(&mut app, "review");
+    {
+        let _guard = super::super::guarded_fs::forbid_io();
+        for _ in 0..2 {
+            let text = render_to_text(&mut app, 260, 32);
+            assert!(text.contains("Review profiles"), "{text}");
+            let dialog = app.layout.composer_workflow_profiles_dialog.unwrap();
+            let title = composer_workflow_title_hit(&app, "review");
+            assert!(
+                dialog.y.saturating_add(dialog.height) <= title.area.y,
+                "enabled dialog must stay above its title: {dialog:?} vs {title:?}"
+            );
+            let dialog_center = dialog.x.saturating_add(dialog.width / 2);
+            let title_center = title.area.x.saturating_add(title.area.width / 2);
+            assert!(dialog_center.abs_diff(title_center) <= 1);
+        }
+    }
+    app.handle_composer_popover_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+    assert!(app.composer.popover.is_none());
+}
+
+#[test]
 fn difficulty_profile_picker_hints_follow_automatic_mode_and_cancel_cleanly() {
     use crate::task_options::RoleSelection;
 

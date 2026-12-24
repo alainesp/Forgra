@@ -1634,7 +1634,9 @@ fn difficulty_settings_wide_restores_labels_ranges_and_expands_models() {
     };
     let mut previous = compact_model_width;
     let mut saw_intermediate = false;
-    let mut stable_layouts = None;
+    let mut saw_full_model = false;
+    let mut previous_implement_gaps = [1, 1, 1, 1];
+    let mut previous_review_gaps = [1, 1, 1, 1];
     for terminal_width in (122..=240).step_by(2) {
         render_to_buffer(&mut app, terminal_width, 50);
         let implement = group_layout(&app, implement_high);
@@ -1644,18 +1646,53 @@ fn difficulty_settings_wide_restores_labels_ranges_and_expands_models() {
             "model width changed from {previous} to {model_width} at {terminal_width}"
         );
         previous = model_width;
+        let gaps_of = |layout: [(u16, u16); 5]| {
+            [
+                layout[1].0 - (layout[0].0 + layout[0].1),
+                layout[2].0 - (layout[1].0 + layout[1].1),
+                layout[3].0 - (layout[2].0 + layout[2].1),
+                layout[4].0 - (layout[3].0 + layout[3].1),
+            ]
+        };
+        let implement_gaps = gaps_of(implement);
+        let review_gaps = gaps_of(group_layout(&app, review_high));
+        for (gap, previous_gap) in implement_gaps.iter().zip(previous_implement_gaps) {
+            assert!(
+                matches!(gap, 1 | 2) && *gap >= previous_gap,
+                "implement gap changed from {previous_gap} to {gap} at {terminal_width}"
+            );
+        }
+        for (gap, previous_gap) in review_gaps.iter().zip(previous_review_gaps) {
+            assert!(
+                matches!(gap, 1 | 2) && *gap >= previous_gap,
+                "review gap changed from {previous_gap} to {gap} at {terminal_width}"
+            );
+        }
+        previous_implement_gaps = implement_gaps;
+        previous_review_gaps = review_gaps;
         if model_width < measured_model_width {
             saw_intermediate |= model_width > compact_model_width;
             continue;
         }
-        let layouts = (implement, group_layout(&app, review_high));
-        if let Some(expected) = stable_layouts {
-            assert_eq!(layouts, expected, "terminal width {terminal_width}");
-        } else {
+        if !saw_full_model {
             assert!(terminal_width < 240, "must exercise further widening");
-            stable_layouts = Some(layouts);
         }
+        saw_full_model = true;
     }
+    assert!(
+        saw_full_model,
+        "model should eventually reach its measured width"
+    );
+    assert_eq!(
+        previous_implement_gaps,
+        [2, 2, 2, 2],
+        "implement gaps should all widen at the widest terminal"
+    );
+    assert_eq!(
+        previous_review_gaps,
+        [2, 2, 2, 2],
+        "review gaps should all widen at the widest terminal"
+    );
     assert!(
         saw_intermediate,
         "model should grow through intermediate widths"

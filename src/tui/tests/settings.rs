@@ -5238,10 +5238,10 @@ fn settings_wide_layout_sizes_groups_from_displayed_content() {
             "wide general Harness stays fixed at usable {target}"
         );
         for (column, expected) in [
-            (SettingsColumn::Model, (38, 18)),
-            (SettingsColumn::Effort, (57, 6)),
-            (SettingsColumn::Speed, (64, 9)),
-            (SettingsColumn::Approval, (74, 12)),
+            (SettingsColumn::Model, (39, 18)),
+            (SettingsColumn::Effort, (59, 6)),
+            (SettingsColumn::Speed, (67, 9)),
+            (SettingsColumn::Approval, (78, 12)),
         ] {
             assert_eq!(
                 settings_relative_cell(&app, general_panel, general_role, column),
@@ -5258,12 +5258,22 @@ fn settings_wide_layout_sizes_groups_from_displayed_content() {
             ),
             (13, 11)
         );
-        for (column, expected) in [
-            (SettingsColumn::Model, (25, 9)),
-            (SettingsColumn::Effort, (35, 6)),
-            (SettingsColumn::Speed, (42, 5)),
-            (SettingsColumn::Approval, (48, 12)),
-        ] {
+        let implement_expected = if target <= 111 {
+            [
+                (SettingsColumn::Model, (25, 9)),
+                (SettingsColumn::Effort, (35, 6)),
+                (SettingsColumn::Speed, (42, 5)),
+                (SettingsColumn::Approval, (48, 12)),
+            ]
+        } else {
+            [
+                (SettingsColumn::Model, (26, 9)),
+                (SettingsColumn::Effort, (37, 6)),
+                (SettingsColumn::Speed, (45, 5)),
+                (SettingsColumn::Approval, (52, 12)),
+            ]
+        };
+        for (column, expected) in implement_expected {
             assert_eq!(
                 settings_relative_cell(&app, difficulty_panel, implement_high, column),
                 expected,
@@ -5291,12 +5301,26 @@ fn settings_wide_layout_sizes_groups_from_displayed_content() {
             settings_relative_cell(&app, difficulty_panel, review_high, SettingsColumn::Harness),
             (review_start, 11)
         );
-        let review_model_x = review_start + 12;
+        let review_model_x = review_start + 13;
+        let (review_effort_offset, review_speed_offset, review_approval_offset) = if target <= 111 {
+            (6, 13, 22)
+        } else {
+            (7, 15, 25)
+        };
         for (column, expected) in [
             (SettingsColumn::Model, (review_model_x, 5)),
-            (SettingsColumn::Effort, (review_model_x + 6, 6)),
-            (SettingsColumn::Speed, (review_model_x + 13, 8)),
-            (SettingsColumn::Approval, (review_model_x + 22, 12)),
+            (
+                SettingsColumn::Effort,
+                (review_model_x + review_effort_offset, 6),
+            ),
+            (
+                SettingsColumn::Speed,
+                (review_model_x + review_speed_offset, 8),
+            ),
+            (
+                SettingsColumn::Approval,
+                (review_model_x + review_approval_offset, 12),
+            ),
         ] {
             assert_eq!(
                 settings_relative_cell(&app, difficulty_panel, review_high, column),
@@ -5304,9 +5328,9 @@ fn settings_wide_layout_sizes_groups_from_displayed_content() {
                 "review {column:?} at usable {target}"
             );
         }
-        let general_approval_end = 74 + 12;
-        let implement_approval_end = 48 + 12;
-        let review_approval_end = review_model_x + 22 + 12;
+        let general_approval_end = 78 + 12;
+        let implement_approval_end = if target <= 111 { 48 + 12 } else { 52 + 12 };
+        let review_approval_end = review_model_x + review_approval_offset + 12;
         assert!(
             general_approval_end < target,
             "general trailing surplus at usable {target}"
@@ -5316,8 +5340,8 @@ fn settings_wide_layout_sizes_groups_from_displayed_content() {
             "implement trailing surplus at usable {target}"
         );
         assert!(
-            review_approval_end < target,
-            "review trailing surplus at usable {target}"
+            review_approval_end <= target,
+            "review Approval stays within usable width {target}"
         );
         for label in ["Harness", "Model", "Effort", "Speed", "Approval"] {
             assert_eq!(
@@ -5326,6 +5350,38 @@ fn settings_wide_layout_sizes_groups_from_displayed_content() {
                 "{label} at usable {target}: {header_fields}"
             );
         }
+        let gaps = |role_index: usize| {
+            let areas = settings_role_cell_areas(&app, role_index);
+            [
+                areas[1].x - (areas[0].x + areas[0].width),
+                areas[2].x - (areas[1].x + areas[1].width),
+                areas[3].x - (areas[2].x + areas[2].width),
+                areas[4].x - (areas[3].x + areas[3].width),
+            ]
+        };
+        assert_eq!(
+            gaps(general_role),
+            [2, 2, 2, 2],
+            "general gaps at usable {target}"
+        );
+        assert_eq!(
+            gaps(implement_high),
+            if target <= 111 {
+                [1, 1, 1, 1]
+            } else {
+                [2, 2, 2, 2]
+            },
+            "implement gaps at usable {target}"
+        );
+        assert_eq!(
+            gaps(review_high),
+            if target <= 111 {
+                [2, 1, 1, 1]
+            } else {
+                [2, 2, 2, 2]
+            },
+            "review gaps at usable {target}"
+        );
         let header_top = buffer_row_text(
             &buffer,
             inner_y,
@@ -5337,7 +5393,7 @@ fn settings_wide_layout_sizes_groups_from_displayed_content() {
                 .find(text)
                 .map(|index| header_top[..index].chars().count() as u16)
         };
-        let implement_width = 60u16 - 13;
+        let implement_width = implement_approval_end - 13;
         let implement_text = crate::tui::display_width("Implement") as u16;
         assert_eq!(
             column_of("Implement"),
@@ -5444,10 +5500,10 @@ fn settings_wide_layout_measures_short_and_empty_values() {
     let difficulty_panel = app.layout.role_panels[1];
     for (column, expected) in [
         (SettingsColumn::Harness, (25, 12)),
-        (SettingsColumn::Model, (38, 5)),
-        (SettingsColumn::Effort, (44, 6)),
-        (SettingsColumn::Speed, (51, 5)),
-        (SettingsColumn::Approval, (57, 11)),
+        (SettingsColumn::Model, (39, 5)),
+        (SettingsColumn::Effort, (46, 6)),
+        (SettingsColumn::Speed, (54, 5)),
+        (SettingsColumn::Approval, (61, 11)),
     ] {
         assert_eq!(
             settings_relative_cell(&app, general_panel, 0, column),
@@ -5457,10 +5513,10 @@ fn settings_wide_layout_measures_short_and_empty_values() {
     }
     for (column, expected) in [
         (SettingsColumn::Harness, (13, 11)),
-        (SettingsColumn::Model, (25, 5)),
-        (SettingsColumn::Effort, (31, 6)),
-        (SettingsColumn::Speed, (38, 5)),
-        (SettingsColumn::Approval, (44, 11)),
+        (SettingsColumn::Model, (26, 5)),
+        (SettingsColumn::Effort, (33, 6)),
+        (SettingsColumn::Speed, (41, 5)),
+        (SettingsColumn::Approval, (48, 11)),
     ] {
         assert_eq!(
             settings_relative_cell(&app, difficulty_panel, implement_high, column),
@@ -5505,11 +5561,11 @@ fn settings_wide_layout_measures_double_width_values() {
     assert_eq!(crate::tui::display_width("界面模型"), 8);
     assert_eq!(
         settings_relative_cell(&unicode_app, unicode_general, 0, SettingsColumn::Model),
-        (38, 8)
+        (39, 8)
     );
     assert_eq!(
         settings_relative_cell(&unicode_app, unicode_general, 0, SettingsColumn::Effort),
-        (47, 6)
+        (49, 6)
     );
     assert_eq!(
         settings_relative_cell(
@@ -5518,7 +5574,7 @@ fn settings_wide_layout_measures_double_width_values() {
             implement_high,
             SettingsColumn::Model
         ),
-        (25, 8)
+        (26, 8)
     );
     assert_eq!(
         settings_relative_cell(
@@ -5527,7 +5583,7 @@ fn settings_wide_layout_measures_double_width_values() {
             implement_high,
             SettingsColumn::Approval
         ),
-        (47, 11)
+        (49, 11)
     );
     assert_eq!(
         settings_relative_cell(
@@ -5633,15 +5689,15 @@ fn settings_wide_layout_measures_shortened_and_opencode_values() {
     let difficulty_panel = app.layout.role_panels[1];
     assert_eq!(
         settings_relative_cell(&app, general_panel, 0, SettingsColumn::Model),
-        (38, 10)
+        (39, 10)
     );
     assert_eq!(
         settings_relative_cell(&app, general_panel, 0, SettingsColumn::Speed),
-        (56, 18)
+        (59, 18)
     );
     assert_eq!(
         settings_relative_cell(&app, general_panel, 0, SettingsColumn::Approval),
-        (75, 12)
+        (79, 12)
     );
     assert_eq!(
         settings_relative_cell(
@@ -5650,7 +5706,7 @@ fn settings_wide_layout_measures_shortened_and_opencode_values() {
             implement_high,
             SettingsColumn::Model
         ),
-        (25, 10)
+        (26, 10)
     );
     assert_eq!(
         settings_relative_cell(
@@ -5659,7 +5715,7 @@ fn settings_wide_layout_measures_shortened_and_opencode_values() {
             implement_high,
             SettingsColumn::Speed
         ),
-        (43, 18)
+        (46, 18)
     );
     assert_eq!(
         settings_relative_cell(&app, difficulty_panel, review_high, SettingsColumn::Model).1,
@@ -5710,7 +5766,7 @@ fn settings_wide_layout_disambiguates_colliding_model_ids() {
             git,
             SettingsColumn::Model
         ),
-        (38, 19)
+        (39, 19)
     );
     assert_eq!(
         settings_relative_cell(
@@ -6004,7 +6060,7 @@ fn settings_wide_layout_scrolls_and_resizes_with_stable_alignment() {
     }
     assert_eq!(
         settings_relative_cell(&app, general_panel, 0, SettingsColumn::Model),
-        (38, 20)
+        (39, 20)
     );
     assert_eq!(
         settings_relative_cell(
@@ -6013,7 +6069,7 @@ fn settings_wide_layout_scrolls_and_resizes_with_stable_alignment() {
             implement_xhigh,
             SettingsColumn::Model
         ),
-        (25, 17)
+        (26, 17)
     );
     assert_eq!(
         settings_relative_cell(&app, difficulty_panel, review_xhigh, SettingsColumn::Model).1,
@@ -6030,7 +6086,7 @@ fn settings_wide_layout_scrolls_and_resizes_with_stable_alignment() {
     let general_panel = app.layout.role_panels[0];
     assert_eq!(
         settings_relative_cell(&app, general_panel, refactor, SettingsColumn::Model),
-        (38, 20)
+        (39, 20)
     );
     assert!(
         buffer_to_text(&scrolled).contains("general-scroll-model"),
@@ -6213,11 +6269,11 @@ fn settings_wide_layout_clicks_gaps_and_navigation_keep_pickers_aligned() {
     app.settings.selected_column = SettingsColumn::Harness;
     let effort_hit = settings_cell_hit(&app, general_role, SettingsColumn::Effort);
     let gap_x = model_hit.area.x + model_hit.area.width;
-    assert_eq!(effort_hit.area.x, gap_x + 1);
+    assert_eq!(effort_hit.area.x, gap_x + 2);
     let approval_hit = settings_cell_hit(&app, general_role, SettingsColumn::Approval);
     let trailing_x = approval_hit.area.x + approval_hit.area.width + 2;
     assert!(trailing_x < general_panel.x + general_panel.width - 1);
-    for click_x in [gap_x, trailing_x] {
+    for click_x in [gap_x, gap_x + 1, trailing_x] {
         app.handle_mouse_event(mouse(
             MouseEventKind::Down(MouseButton::Left),
             click_x,

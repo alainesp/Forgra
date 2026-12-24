@@ -298,11 +298,22 @@ fn compact_settings_columns(columns: &mut [SettingsColumnRect], requirements: [u
         column.width = column.width.min(required);
     }
 
-    let mut x = columns[0].x;
     for (column, required) in columns.iter_mut().zip(requirements) {
         let extra = (required - column.width).min(reclaimed);
         reclaimed -= extra;
         column.width += extra;
+    }
+
+    // At wide widths, spend any remaining reclaimed space widening gaps to
+    // two columns, left to right starting with the gap after Harness. The
+    // pool is bounded by the original group span, so any surplus beyond the
+    // four gaps stays blank after Approval and divider padding is preserved.
+    let mut x = columns[0].x;
+    for column in columns.iter_mut() {
+        if reclaimed > 0 {
+            x = x.saturating_add(1);
+            reclaimed -= 1;
+        }
         column.x = x;
         x = x.saturating_add(column.width).saturating_add(1);
     }
@@ -875,7 +886,7 @@ mod tests {
         assert_eq!(
             columns.map(|column| column.x),
             [25, 36, 45, 51],
-            "origin stays fixed and gaps remain one column"
+            "origin stays fixed and gaps remain one column because Approval is still short"
         );
     }
 
@@ -892,7 +903,51 @@ mod tests {
         let mut columns = rects(25, [8, 6, 9, 9]);
         compact_settings_columns(&mut columns, [5, 6, 5, 8]);
         assert_eq!(columns.map(|column| column.width), [5, 6, 5, 8]);
-        assert_eq!(columns.map(|column| column.x), [25, 31, 38, 44]);
+        assert_eq!(
+            columns.map(|column| column.x),
+            [26, 33, 41, 48],
+            "surplus reclaimed space widens every gap to two columns"
+        );
+    }
+
+    #[test]
+    fn compact_settings_columns_widens_gaps_left_to_right_from_spare_spaces() {
+        // Gaps are Harness-Model, Model-Effort, Effort-Speed and
+        // Speed-Approval. The first column starts at the original Model
+        // position, so its offset is the widened Harness-Model gap.
+        let cases: [([usize; 4], [u16; 4], [u16; 4]); 6] = [
+            ([10, 10, 10, 10], [25, 36, 47, 58], [1, 1, 1, 1]),
+            ([9, 10, 10, 10], [26, 36, 47, 58], [2, 1, 1, 1]),
+            ([9, 9, 10, 10], [26, 37, 47, 58], [2, 2, 1, 1]),
+            ([9, 9, 9, 10], [26, 37, 48, 58], [2, 2, 2, 1]),
+            ([9, 9, 9, 9], [26, 37, 48, 59], [2, 2, 2, 2]),
+            ([8, 9, 9, 9], [26, 36, 47, 58], [2, 2, 2, 2]),
+        ];
+        for (requirements, expected_x, expected_gaps) in cases {
+            let mut columns = rects(25, [10, 10, 10, 10]);
+            compact_settings_columns(&mut columns, requirements);
+            assert_eq!(
+                columns.map(|column| column.width),
+                requirements.map(|width| width as u16),
+                "widths fit their requirements before gaps widen: {requirements:?}"
+            );
+            assert_eq!(
+                columns.map(|column| column.x),
+                expected_x,
+                "{requirements:?}"
+            );
+            let gaps = [
+                columns[0].x - 24,
+                columns[1].x - (columns[0].x + columns[0].width),
+                columns[2].x - (columns[1].x + columns[1].width),
+                columns[3].x - (columns[2].x + columns[2].width),
+            ];
+            assert_eq!(gaps, expected_gaps, "{requirements:?}");
+            assert!(
+                columns[3].x + columns[3].width <= 68,
+                "Approval stays within the original group span: {requirements:?}"
+            );
+        }
     }
 
     #[test]
@@ -921,16 +976,23 @@ mod tests {
             let mut general = baseline_general;
             compact_settings_columns(&mut general.cells[2..], [18, 6, 9, 12]);
             assert_eq!(general.cells[..2], baseline_general.cells[..2]);
-            assert_eq!(general.cells[2].x, baseline_general.cells[2].x);
-            for index in 3..6 {
-                assert_eq!(
-                    general.cells[index].x,
-                    general.cells[index - 1]
-                        .x
-                        .saturating_add(general.cells[index - 1].width)
-                        .saturating_add(1)
+            for index in 2..6 {
+                let previous = general.cells[index - 1];
+                let gap = general.cells[index]
+                    .x
+                    .saturating_sub(previous.x.saturating_add(previous.width));
+                assert!(
+                    matches!(gap, 1 | 2),
+                    "general gap before column {index} at usable {width}: {gap}"
                 );
             }
+            assert!(
+                general.cells[5].x.saturating_add(general.cells[5].width)
+                    <= baseline_general.cells[5]
+                        .x
+                        .saturating_add(baseline_general.cells[5].width),
+                "general Approval stays within its original span at usable {width}"
+            );
 
             let baseline_paired = paired_columns(width);
             let mut paired = baseline_paired;
@@ -941,19 +1003,32 @@ mod tests {
             assert_eq!(paired.divider_x, baseline_paired.divider_x);
             assert_eq!(paired.implement[0], baseline_paired.implement[0]);
             assert_eq!(paired.review[0], baseline_paired.review[0]);
-            assert_eq!(paired.implement[1].x, baseline_paired.implement[1].x);
-            assert_eq!(paired.review[1].x, baseline_paired.review[1].x);
             for side in [&paired.implement, &paired.review] {
-                for index in 2..5 {
-                    assert_eq!(
-                        side[index].x,
-                        side[index - 1]
-                            .x
-                            .saturating_add(side[index - 1].width)
-                            .saturating_add(1)
+                for index in 1..5 {
+                    let previous = side[index - 1];
+                    let gap = side[index]
+                        .x
+                        .saturating_sub(previous.x.saturating_add(previous.width));
+                    assert!(
+                        matches!(gap, 1 | 2),
+                        "paired gap before column {index} at usable {width}: {gap}"
                     );
                 }
             }
+            assert!(
+                paired.implement[4]
+                    .x
+                    .saturating_add(paired.implement[4].width)
+                    < paired.divider_x,
+                "implement Approval keeps its divider padding at usable {width}"
+            );
+            assert!(
+                paired.review[4].x.saturating_add(paired.review[4].width)
+                    <= baseline_paired.review[4]
+                        .x
+                        .saturating_add(baseline_paired.review[4].width),
+                "review Approval stays within its original span at usable {width}"
+            );
         }
     }
 }

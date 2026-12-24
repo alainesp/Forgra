@@ -20,6 +20,9 @@ fn prepare(
     replies: &[&str],
     automatic: bool,
 ) -> Result<(HarnessCliShim, TaskRunner, ArtifactStore)> {
+    crate::harness_config::update_role_profile(target, HarnessRole::Classification, |profile| {
+        profile.harness = HarnessKind::Antigravity;
+    })?;
     let shim = HarnessCliShim::new(ShimMode::AcpQuestions);
     fs::write(
         shim.record_path.with_extension("script"),
@@ -251,6 +254,10 @@ async fn acp_live_plan_interview_keeps_one_worker_and_resets_clarification_after
     let plan = meta.latest_step_execution("plan").unwrap();
     assert_eq!(plan.requests.len(), 2);
     assert_eq!(plan.requests[1].selection.step, PLAN_DIFFICULTY_INVOCATION);
+    assert_eq!(
+        plan.requests[1].selection.role,
+        Some(HarnessRole::Classification)
+    );
     assert_eq!(plan.forecast[0].role, Some(HarnessRole::ImplementLow));
     let evidence = plan.requests[0].evidence.as_ref().unwrap();
     assert_eq!(evidence.provider, Some(HarnessKind::Antigravity));

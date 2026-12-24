@@ -103,6 +103,7 @@ pub enum HarnessRole {
     Explain,
     #[serde(rename = "plan")]
     WorkflowPlan,
+    Classification,
     #[serde(rename = "implement")]
     WorkflowImplement,
     #[serde(rename = "review")]
@@ -124,6 +125,10 @@ pub enum HarnessRole {
 }
 
 impl HarnessRole {
+    pub(crate) fn read_only_role(self) -> bool {
+        matches!(self, Self::Explain | Self::Classification)
+    }
+
     pub(crate) fn manual_profile(self) -> Self {
         match self {
             Self::WorkflowImplement => Self::ImplementMedium,

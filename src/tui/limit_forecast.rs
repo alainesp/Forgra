@@ -2,6 +2,7 @@ use super::*;
 use crate::artifacts::{
     HarnessInvocationAudit, HarnessInvocationStatus, StepStatus, StepTaskMetadata,
 };
+use crate::harness_adapters::PLAN_DIFFICULTY_INVOCATION as CLASSIFIER;
 
 const LIMIT_HISTORY_SAMPLE_THRESHOLD: usize = 5;
 const LIMIT_HISTORY_RECENT_DAYS: i64 = 90;
@@ -247,11 +248,13 @@ impl ForecastCalls {
             let Some(step) = metadata.step(&execution.step_id) else {
                 continue;
             };
-            if step.latest_harness_invocation.as_ref().is_none_or(|call| {
-                call.invocation_index <= 1
-                    && step.usage == call.usage
-                    && step.request_usage == call.request_usage
-            }) {
+            if step.id != "plan"
+                && step.latest_harness_invocation.as_ref().is_none_or(|call| {
+                    call.invocation_index <= 1
+                        && step.usage == call.usage
+                        && step.request_usage == call.request_usage
+                })
+            {
                 continue;
             }
             let path = crate::artifacts::task_execution_file_path(
@@ -271,14 +274,12 @@ impl ForecastCalls {
         step: &StepTaskMetadata,
         mut audits: Vec<HarnessInvocationAudit>,
     ) {
-        let Some(latest) = &step.latest_harness_invocation else {
-            return;
-        };
+        let latest = step.latest_harness_invocation.as_ref();
         // Auxiliary calls can finish after the main invocation without replacing its summary.
         audits.retain(|call| {
-            call.invocation_index < latest.invocation_index
+            latest.is_some_and(|last| call.invocation_index < last.invocation_index)
                 || call.role == Some(HarnessRole::Fast)
-                || call.step_id == crate::harness_adapters::PLAN_DIFFICULTY_INVOCATION
+                || call.step_id == CLASSIFIER
         });
         if !audits.is_empty() {
             self.0.entry(step.id.clone()).or_default().extend(audits);
@@ -344,10 +345,22 @@ impl<'a> LimitTask<'a> {
         period: PricingPeriod,
         scope: CostScope,
     ) -> Option<f64> {
+        self.request_cost(step, harness, period, scope, None)
+    }
+
+    fn request_cost(
+        self,
+        step: &StepTaskMetadata,
+        harness: HarnessKind,
+        period: PricingPeriod,
+        scope: CostScope,
+        purpose: Option<&str>,
+    ) -> Option<f64> {
         let prior = self.prior_calls.and_then(|calls| calls.0.get(&step.id));
         let mut total = None;
         for record in &step.explanation_usage {
-            if record.harness.real_kind() == harness
+            if purpose.is_none()
+                && record.harness.real_kind() == harness
                 && scope.includes(
                     record.updated_at,
                     record.origin_index,
@@ -361,7 +374,8 @@ impl<'a> LimitTask<'a> {
         }
         if let Some(calls) = prior {
             for call in calls {
-                if call.harness.real_kind() == harness
+                if purpose.is_none_or(|id| id == call.step_id)
+                    && call.harness.real_kind() == harness
                     && scope.includes(
                         call.completed_at.unwrap_or(call.started_at),
                         call.attempt,
@@ -376,6 +390,17 @@ impl<'a> LimitTask<'a> {
             }
         }
         let latest = step.latest_harness_invocation.as_ref();
+        if purpose == Some(CLASSIFIER)
+            || (step.id == "plan"
+                && latest.is_none()
+                && (prior.is_some()
+                    || self
+                        .metadata
+                        .latest_step_execution("plan")
+                        .is_some_and(|e| e.interactive_import || e.difficulty.is_some())))
+        {
+            return total;
+        }
         let completed = latest
             .and_then(|call| call.completed_at)
             .or(step.completed_at);
@@ -413,7 +438,15 @@ impl<'a> LimitTask<'a> {
             None => scope.includes(timestamp, 1, HarnessInvocationStatus::Completed),
         };
         if included {
-            let cost = if prior.is_some() || matches!(scope, CostScope::Continuing(_)) {
+            let cost = if prior.is_some()
+                || (step.id == "plan"
+                    && latest.is_some()
+                    && self
+                        .metadata
+                        .latest_step_execution("plan")
+                        .is_some_and(|e| e.difficulty.is_some()))
+                || matches!(scope, CostScope::Continuing(_))
+            {
                 estimate_latest_invocation_cost_usd(step, period)
             } else {
                 main_step_cost(step, period).and_then(|cost| cost.spend_amount())
@@ -686,6 +719,26 @@ fn estimate_remaining_task_cost_bands(
         {
             continue;
         }
+        if step.id == "plan"
+            && let Some(graph) = input.metadata.graph.as_ref()
+        {
+            let work =
+                crate::task_runner::expected_plan_work(&input.metadata, graph, &input.run_options);
+            if work.classification {
+                let profile = crate::harness_config::effective_profile_for_role(
+                    &input.harness_config,
+                    &input.model_catalog,
+                    HarnessRole::Classification,
+                );
+                unfinished
+                    .entry(profile.harness.real_kind())
+                    .or_default()
+                    .push((CLASSIFIER, 0.0));
+            }
+            if !work.planning {
+                continue;
+            }
+        }
         for harness in input.step_harness_kinds(step) {
             let progress = if matches!(
                 step.status,
@@ -693,7 +746,13 @@ fn estimate_remaining_task_cost_bands(
             ) {
                 input
                     .limit_task()
-                    .step_cost(step, harness, period, CostScope::Continuing(step.attempts))
+                    .request_cost(
+                        step,
+                        harness,
+                        period,
+                        CostScope::Continuing(step.attempts),
+                        (step.id == "plan").then_some("plan"),
+                    )
                     .unwrap_or_default()
             } else {
                 0.0
@@ -732,8 +791,16 @@ fn remaining_harness_cost_band(
             return None;
         }
         unfinished.iter().try_fold(0.0, |total, &(id, progress)| {
-            let step = run.metadata.step(id)?;
-            let cost = run.step_cost(step, harness, period, CostScope::All)?;
+            let step = run
+                .metadata
+                .step(if id == CLASSIFIER { "plan" } else { id })?;
+            let cost = run.request_cost(
+                step,
+                harness,
+                period,
+                CostScope::All,
+                (step.id == "plan").then_some(id),
+            )?;
             (step.status == StepStatus::Completed && cost > 0.0)
                 .then_some(total + (cost - progress).max(0.0))
         })
@@ -742,6 +809,10 @@ fn remaining_harness_cost_band(
         return Some(band);
     }
 
+    // Whole-run samples must not substitute planning spend for missing classifier evidence.
+    if unfinished.iter().all(|(id, _)| *id == CLASSIFIER) {
+        return None;
+    }
     let completed = candidate
         .metadata
         .steps
@@ -750,12 +821,25 @@ fn remaining_harness_cost_band(
         .filter_map(|step| candidate.step_cost(step, harness, period, CostScope::All))
         .sum::<f64>();
     let spent = completed + unfinished.iter().map(|(_, progress)| progress).sum::<f64>();
+    let planning = unfinished.iter().any(|(id, _)| *id == "plan");
+    let classification = unfinished.iter().any(|(id, _)| *id == CLASSIFIER);
+    let saved_plan = crate::task_runner::saved_plan(candidate.metadata).is_some();
     let whole_run = |run: LimitTask<'_>| {
         let total = run
             .metadata
             .steps
             .iter()
-            .filter_map(|step| run.step_cost(step, harness, period, CostScope::All))
+            .filter_map(|step| {
+                let purpose = match (step.id.as_str(), planning, classification) {
+                    ("plan", true, false) => Some("plan"),
+                    ("plan", false, true) => Some(CLASSIFIER),
+                    // A saved Plan needs no planning reservation, even when
+                    // its assessment belongs to another provider.
+                    ("plan", false, false) if saved_plan => return None,
+                    _ => None,
+                };
+                run.request_cost(step, harness, period, CostScope::All, purpose)
+            })
             .sum::<f64>();
         (total > 0.0).then_some((total - spent).max(0.0))
     };
@@ -1374,6 +1458,89 @@ mod tests {
             .unwrap(),
             8.0,
         );
+
+        let history = vec![run; 5];
+        for (work, expected) in [
+            (vec![("plan", 0.0)], 4.0),
+            (vec![(CLASSIFIER, 0.0)], 4.0),
+            (vec![("plan", 1.0), (CLASSIFIER, 0.0)], 7.0),
+        ] {
+            let band =
+                remaining_harness_cost_band(&history, run, HarnessKind::Codex, &work, now).unwrap();
+            assert_close(band.mean_usd, expected);
+        }
+        let mut imported = task.steps[0].clone();
+        imported.latest_harness_invocation = None;
+        let mut only = ForecastCalls::default();
+        only.record(&imported, calls.0["plan"].clone());
+        let imported_task = metadata("wf", TaskStatus::Completed, now, vec![imported]);
+        let run = LimitTask::new(&imported_task, Some(&only));
+        assert_close(
+            run.step_cost(
+                &imported_task.steps[0],
+                HarnessKind::Codex,
+                PricingPeriod::Verified,
+                CostScope::All,
+            )
+            .unwrap(),
+            4.0,
+        );
+        assert_close(
+            remaining_harness_cost_band(
+                &[run; 5],
+                run,
+                HarnessKind::Codex,
+                &[(CLASSIFIER, 0.0)],
+                now,
+            )
+            .unwrap()
+            .mean_usd,
+            4.0,
+        );
+        assert!(
+            remaining_harness_cost_band(
+                &history[..4],
+                run,
+                HarnessKind::Codex,
+                &[(CLASSIFIER, 0.0)],
+                now
+            )
+            .is_none()
+        );
+    }
+
+    #[test]
+    fn sparse_forecast_excludes_imported_planning_cost() {
+        let now = OffsetDateTime::UNIX_EPOCH;
+        let past = metadata(
+            "wf",
+            TaskStatus::Completed,
+            now,
+            vec![
+                dollar_step("plan", 10, StepStatus::Completed),
+                dollar_step("implement", 3, StepStatus::Completed),
+            ],
+        );
+        let mut pending = metadata(
+            "wf",
+            TaskStatus::Queued,
+            now,
+            vec![dollar_step("plan", 0, StepStatus::Pending)],
+        );
+        pending.record_step_execution_start("plan", pending.steps[0].attempts, now);
+        pending.step_executions[0].interactive_import = true;
+        let history = [LimitTask::new(&past, None); 5];
+        let forecast = |work: &[(&str, f64)]| {
+            remaining_harness_cost_band(
+                &history,
+                LimitTask::new(&pending, None),
+                HarnessKind::Codex,
+                work,
+                now,
+            )
+        };
+        assert_close(forecast(&[("review", 0.0)]).unwrap().mean_usd, 3.0);
+        assert!(forecast(&[(CLASSIFIER, 0.0)]).is_none());
     }
 
     #[test]
@@ -2022,8 +2189,11 @@ mod tests {
 
         assert_eq!(risk.harness, HarnessKind::Codex);
 
-        // Before Plan completes, only Low can spend Codex quota.
+        // Keep classification off Codex to isolate automatic Implement routing.
         let mut candidate = away_input;
+        candidate.harness_config = crate::harness_config::parse_forgra_config(
+            r#"{"roles":{"classification":"rating"},"harness_profiles":{"rating":{"harness":"agy"}}}"#,
+        ).unwrap();
         candidate.metadata.workflow_id = crate::workflows::PLAN_IMPLEMENT_REVIEW_WORKFLOW_ID.into();
         let plan = candidate.metadata.graph.as_ref().unwrap().steps()[0]
             .clone()

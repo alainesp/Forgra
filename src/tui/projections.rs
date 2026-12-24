@@ -431,6 +431,7 @@ pub(in crate::tui) struct DashboardTaskProjection {
     pub(in crate::tui) forecast_calls: Arc<ForecastCalls>,
     pub(in crate::tui) step_quota_models: BTreeMap<String, QuotaModel>,
     pub(in crate::tui) live_quota_keys: BTreeMap<String, InvocationKey>,
+    pub(in crate::tui) classification_key: Option<InvocationKey>,
     pub(in crate::tui) auxiliary_quotas: BTreeMap<InvocationKey, QuotaModel>,
     pub(in crate::tui) cost: DashboardCostProjection,
     pub(in crate::tui) context_window_compactions: u64,
@@ -964,8 +965,24 @@ fn load_dashboard_task_projection(
                 invocation.harness,
                 actual.or_else(|| invocation.requested_model.clone()),
             ) {
-                // Resolver and estimate invocations have their own quota sources.
-                projection.auxiliary_quotas.insert(key.clone(), quota);
+                // Keep the current classifier (including repair) separate from Plan.
+                if invocation.step_id == crate::harness_adapters::PLAN_DIFFICULTY_INVOCATION {
+                    if task
+                        .metadata
+                        .latest_step_execution("plan")
+                        .is_some_and(|latest| latest.sequence == execution.sequence)
+                        && task.metadata.step("plan").is_some_and(|step| {
+                            step.status != crate::artifacts::StepStatus::Pending
+                        })
+                    {
+                        if let Some(previous) = projection.classification_key.replace(key.clone()) {
+                            projection.auxiliary_quotas.remove(&previous);
+                        }
+                        projection.auxiliary_quotas.insert(key.clone(), quota);
+                    }
+                } else {
+                    projection.auxiliary_quotas.insert(key.clone(), quota);
+                }
             }
             let cost =
                 estimate_harness_invocations_cost_result(std::slice::from_ref(invocation), period);

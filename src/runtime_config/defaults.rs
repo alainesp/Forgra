@@ -193,8 +193,11 @@ pub(crate) fn save(base: &Utf8Path, path: &Path, replace: bool) -> Result<bool> 
     let tui =
         read(tui_document::tui_config_path(base).as_std_path())?.unwrap_or_else(|| "{}".into());
     validate(&config, &tui)?;
+    let parsed = harness::parse_forgra_config(&config)?;
+    let mut root = unique_value(&mut serde_json::Deserializer::from_str(&config))?;
+    harness::persist_classification(&mut root, &parsed)?;
     let snapshot = portable(
-        &unique_value(&mut serde_json::Deserializer::from_str(&config))?,
+        &root,
         &unique_value(&mut serde_json::Deserializer::from_str(&tui))?,
     )?;
     validate(&snapshot.config.to_string(), &snapshot.tui.to_string())?;
@@ -292,7 +295,7 @@ mod tests {
         let saved: Value = serde_json::from_str(&original).unwrap();
         assert_eq!(
             saved["config"],
-            json!({"harnesses":{"enabled":[]},"roles":{"ask":"a","explain":"b","implement_xhigh":"a","review_xhigh":"b"},"harness_profiles":{
+            json!({"harnesses":{"enabled":[]},"roles":{"ask":"a","explain":"b","implement_xhigh":"a","review_xhigh":"b","classification":"classification"},"harness_profiles":{"classification":{"harness":"codex"},
                 "a":{"harness":"codex","approval_policy":"ask_user"},
                 "b":{"harness":"opencode","approval_policy":"auto"},
                 "c":{"harness":"codex","codex_sandbox":"workspace_write"}
@@ -327,7 +330,7 @@ mod tests {
         assert!(save(&base, &path, true).unwrap());
         assert_eq!(
             serde_json::from_str::<Value>(&fs::read_to_string(path).unwrap()).unwrap(),
-            json!({"version":1,"config":{},"tui":{}})
+            json!({"version":1,"config":{"roles":{"classification":"classification"},"harness_profiles":{"classification":{"harness":"codex"}}},"tui":{}})
         );
     }
 

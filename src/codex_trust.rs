@@ -369,7 +369,7 @@ fn dangerous_codex_config(config: &ForgraConfig) -> Result<Option<DangerousCodex
     }
 
     for (role, profile_name) in &config.roles {
-        if *role != HarnessRole::Explain
+        if !role.read_only_role()
             && let Some(profile) = profiles.get_mut(profile_name)
         {
             profile.roles.push(*role);
@@ -971,6 +971,21 @@ mod tests {
             gated.harness_profiles["danger"].approval_policy,
             Some(ApprovalPolicy::FullAccess)
         );
+    }
+
+    #[test]
+    fn classification_does_not_change_privileged_profile_fingerprint() {
+        let (_temp, root) = temp_git_repo();
+        let mut config = dangerous_config();
+        trust_codex_profile(&root, &config, "danger").unwrap();
+        let path = trust_path_for_repo(&root).unwrap();
+        let before = std::fs::read(&path).unwrap();
+        config
+            .roles
+            .insert(HarnessRole::Classification, "danger".into());
+        let evaluation = evaluate_codex_trust(&root, &config).unwrap();
+        assert!(!evaluation.has_untrusted_dangerous_config());
+        assert_eq!(std::fs::read(path).unwrap(), before);
     }
 
     #[test]

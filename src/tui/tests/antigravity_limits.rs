@@ -633,7 +633,7 @@ fn antigravity_limits_track_composer_detached_mixed_run_and_active_chat() {
         models_footer(&mut app, 100),
         ["Agy 5h 82% wk 64%", "Agy 3P 5h 15% wk 39%"]
     );
-    // Git is the only step still using Codex.
+    // Git and the independent Classification request still use Codex.
     assert!(app.limit_relevance.codex);
     app.workflow_overrides.get_mut(&id).unwrap().insert(
         "git".into(),
@@ -641,6 +641,16 @@ fn antigravity_limits_track_composer_detached_mixed_run_and_active_chat() {
             harness: Some(HarnessKind::Antigravity),
             model: Some("Claude".into()),
             ..Default::default()
+        },
+    );
+    assert_eq!(models_footer(&mut app, 100).len(), 2);
+    assert!(app.limit_relevance.codex);
+    app.set_role_profile(
+        HarnessRole::Classification,
+        HarnessProfile {
+            harness: HarnessKind::Antigravity,
+            model: Some("Gemini 4 Neon".into()),
+            ..crate::harness_config::default_profile_for_role(HarnessRole::Classification)
         },
     );
     assert_eq!(models_footer(&mut app, 100).len(), 2);

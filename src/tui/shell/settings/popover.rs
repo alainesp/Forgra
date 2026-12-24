@@ -466,7 +466,7 @@ impl TuiApp {
                     Some(SettingsPopover::Speed { selected })
                 }
             }
-            SettingsColumn::Approval if role == HarnessRole::Explain => None,
+            SettingsColumn::Approval if role.read_only_role() => None,
             SettingsColumn::Approval => {
                 let selected = settings_approval_entries()
                     .iter()

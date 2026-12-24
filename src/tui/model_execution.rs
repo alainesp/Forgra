@@ -18,6 +18,7 @@ fn provider(kind: HarnessKind) -> &'static str {
     match kind.real_kind() {
         HarnessKind::Antigravity => "AGY",
         HarnessKind::OpenCode => "OpenCode",
+        HarnessKind::Muse => "Muse",
         _ => "Codex",
     }
 }
@@ -685,12 +686,8 @@ fn repair_note(reason: &str) -> String {
 
 pub(super) fn selection_details(meta: &TaskMetadata, e: &Execution) -> String {
     let mut selections = Vec::new();
-    let mut classification = false;
+    let mut classification = Vec::new();
     for r in requests(meta, e) {
-        if auxiliary(e, r) {
-            classification = true;
-            continue;
-        }
         let s = &r.selection;
         let [provider, _, effort] = requested(s);
         let mut lines = vec![
@@ -732,6 +729,12 @@ pub(super) fn selection_details(meta: &TaskMetadata, e: &Execution) -> String {
             lines.push(adjustment(d));
         }
         let detail = lines.join("\n");
+        let selections = if r.selection.step == crate::harness_adapters::PLAN_DIFFICULTY_INVOCATION
+        {
+            &mut classification
+        } else {
+            &mut selections
+        };
         if !selections.contains(&detail) {
             selections.push(detail);
         }
@@ -741,6 +744,11 @@ pub(super) fn selection_details(meta: &TaskMetadata, e: &Execution) -> String {
         .enumerate()
         .map(|(i, selection)| format!("Selection {}\n{selection}", i + 1))
         .collect();
+    blocks.extend(
+        classification
+            .iter()
+            .map(|s| format!("Classification\n{s}")),
+    );
     let mut seen_plans = std::collections::BTreeSet::new();
     for seq in (e.step_id == "plan")
         .then_some(e.sequence)
@@ -776,7 +784,7 @@ pub(super) fn selection_details(meta: &TaskMetadata, e: &Execution) -> String {
         })
         .collect::<std::collections::BTreeSet<_>>()
         .len()
-        .max(usize::from(classification));
+        .max(usize::from(!classification.is_empty()));
     let explains = e
         .transcripts
         .iter()

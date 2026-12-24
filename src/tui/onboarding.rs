@@ -3167,6 +3167,7 @@ fn trust_onboarding_profiles(
     mut sync: impl FnMut(&str) -> Result<bool>,
 ) -> Result<()> {
     let profile_names = crate::harness_config::onboarding_roles()
+        .filter(|info| !info.role.read_only_role())
         .map(|info| profile_name_for_role_or_default(config, info.role))
         .collect::<BTreeSet<_>>();
     for profile_name in profile_names {

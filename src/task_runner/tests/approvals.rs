@@ -1004,6 +1004,12 @@ async fn interactive_import_manual_profiles_reuse_plan_without_classification() 
                 .unwrap();
             let store = ArtifactStore::open(&target, id).unwrap();
             let mut prepared = store.read_metadata().unwrap();
+            let work = expected_plan_work(
+                &prepared,
+                prepared.graph.as_ref().unwrap(),
+                &crate::task_options::restore_task_options(&prepared),
+            );
+            assert!(!work.planning && !work.classification);
             if legacy_pending {
                 prepared.step_executions[0].difficulty = Some(PlanClassification::Pending);
                 store.replace_metadata(&prepared).unwrap();

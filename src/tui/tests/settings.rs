@@ -2210,6 +2210,46 @@ fn settings_mouse_selects_dashboard_task_age_preference() {
 }
 
 #[test]
+fn classification_is_read_only_between_plan_and_replan() {
+    let (_temp, root) = temp_git_root();
+    let (mut app, tx, logs) = test_app_with_channels(root);
+    app.open_core_tab(MainView::Settings);
+    let index = settings_role_index_for(HarnessRole::Classification);
+    assert_eq!(
+        index,
+        settings_role_index_for(HarnessRole::WorkflowPlan) + 1
+    );
+    assert_eq!(index + 1, settings_role_index_for(HarnessRole::Replan));
+    app.settings.selection = SettingsSelection::Role(index);
+    app.settings.selected_column = SettingsColumn::Approval;
+    let _guard = super::super::guarded_fs::forbid_io();
+    for _ in 0..2 {
+        let text = render_to_text(&mut app, 180, 50);
+        let row = text
+            .lines()
+            .find(|line| line.contains("classification"))
+            .unwrap();
+        assert!(
+            row.contains("Read-only") && !row.contains("Follow"),
+            "{row}"
+        );
+        app.open_settings_popover_for_column();
+        assert!(app.settings.popover.is_none());
+        app.handle_key(
+            KeyEvent::new(KeyCode::Char('a'), KeyModifiers::NONE),
+            &tx,
+            &logs,
+        )
+        .unwrap();
+        assert!(app.opencode_view.is_none());
+    }
+    app.settings.selected_column = SettingsColumn::Harness;
+    app.open_settings_popover_for_column();
+    let text = render_to_text(&mut app, 180, 50);
+    assert_eq!(text.matches("Follow Ask").count(), 1, "{text}");
+}
+
+#[test]
 fn explain_settings_edit_reset_and_repaint_without_io() {
     let (_temp, root) = temp_git_root();
     write_forgra_config(
@@ -2278,7 +2318,7 @@ fn settings_table_renders_roles_and_edits_durable_role_profile() {
     app.open_core_tab(MainView::Settings);
 
     let text = render_to_text(&mut app, 120, 24);
-    assert_eq!(settings_roles().len(), 15);
+    assert_eq!(settings_roles().len(), 16);
     assert_eq!(settings_roles()[0].role, HarnessRole::Git);
     assert_eq!(settings_roles()[0].id, "git");
     let rendered_role_rows = text
@@ -2291,7 +2331,7 @@ fn settings_table_renders_roles_and_edits_durable_role_profile() {
     assert!(text.contains("git_conflict_resolution"), "{text}");
     assert!(text.contains("ask"), "{text}");
     assert!(!text.contains("implement_high"), "{text}");
-    app.settings.selection = SettingsSelection::Role(7);
+    app.settings.selection = SettingsSelection::Role(8);
     let scrolled = render_to_text(&mut app, 120, 24);
     assert!(scrolled.contains("xHigh"), "{scrolled}");
     app.settings.selection = SettingsSelection::Role(0);
@@ -3269,7 +3309,7 @@ fn difficulty_settings_groups_and_navigation_without_io() {
     assert_eq!(app.layout.role_panels.len(), 2);
     let general_panel = app.layout.role_panels[0];
     let difficulty_panel = app.layout.role_panels[1];
-    assert_eq!(general_panel.height, 10);
+    assert_eq!(general_panel.height, 11);
     assert_eq!(difficulty_panel.height, 8);
     assert_eq!(difficulty_panel.y, general_panel.y + general_panel.height);
     let general_text =
@@ -3287,8 +3327,9 @@ fn difficulty_settings_groups_and_navigation_without_io() {
         (3, "ask"),
         (4, "explain"),
         (5, "plan"),
-        (6, "replan"),
-        (7, "refactor"),
+        (6, "classification"),
+        (7, "replan"),
+        (8, "refactor"),
     ] {
         assert_eq!(
             general_text(inner_y + offset).split_whitespace().next(),
@@ -3359,44 +3400,44 @@ fn difficulty_settings_groups_and_navigation_without_io() {
     }
     assert!(render_to_text(&mut app, 120, 50).contains("Plan Difficulty"));
 
-    app.settings.selection = SettingsSelection::Role(6);
+    app.settings.selection = SettingsSelection::Role(7);
     app.handle_key(
         KeyEvent::new(KeyCode::Down, KeyModifiers::NONE),
-        &app_tx,
-        &log_tx,
-    )
-    .unwrap();
-    assert_eq!(app.settings.selection, SettingsSelection::Role(7));
-    app.handle_key(
-        KeyEvent::new(KeyCode::Right, KeyModifiers::NONE),
-        &app_tx,
-        &log_tx,
-    )
-    .unwrap();
-    assert_eq!(app.settings.selection, SettingsSelection::Role(11));
-    app.handle_key(
-        KeyEvent::new(KeyCode::Down, KeyModifiers::NONE),
-        &app_tx,
-        &log_tx,
-    )
-    .unwrap();
-    assert_eq!(app.settings.selection, SettingsSelection::Role(12));
-    app.handle_key(
-        KeyEvent::new(KeyCode::Left, KeyModifiers::NONE),
         &app_tx,
         &log_tx,
     )
     .unwrap();
     assert_eq!(app.settings.selection, SettingsSelection::Role(8));
     app.handle_key(
+        KeyEvent::new(KeyCode::Right, KeyModifiers::NONE),
+        &app_tx,
+        &log_tx,
+    )
+    .unwrap();
+    assert_eq!(app.settings.selection, SettingsSelection::Role(12));
+    app.handle_key(
+        KeyEvent::new(KeyCode::Down, KeyModifiers::NONE),
+        &app_tx,
+        &log_tx,
+    )
+    .unwrap();
+    assert_eq!(app.settings.selection, SettingsSelection::Role(13));
+    app.handle_key(
+        KeyEvent::new(KeyCode::Left, KeyModifiers::NONE),
+        &app_tx,
+        &log_tx,
+    )
+    .unwrap();
+    assert_eq!(app.settings.selection, SettingsSelection::Role(9));
+    app.handle_key(
         KeyEvent::new(KeyCode::Up, KeyModifiers::NONE),
         &app_tx,
         &log_tx,
     )
     .unwrap();
-    assert_eq!(app.settings.selection, SettingsSelection::Role(7));
+    assert_eq!(app.settings.selection, SettingsSelection::Role(8));
     render_to_text(&mut app, 180, 50);
-    let cell = settings_cell_hit(&app, 7, SettingsColumn::Harness);
+    let cell = settings_cell_hit(&app, 8, SettingsColumn::Harness);
     let click = mouse(
         MouseEventKind::Down(MouseButton::Left),
         cell.area.x,
@@ -3404,7 +3445,7 @@ fn difficulty_settings_groups_and_navigation_without_io() {
     );
     app.handle_mouse_event_with_channels(click, &app_tx, &log_tx)
         .unwrap();
-    assert_eq!(app.settings.selection, SettingsSelection::Role(7));
+    assert_eq!(app.settings.selection, SettingsSelection::Role(8));
     assert!(matches!(
         app.settings.popover,
         Some(SettingsPopover::Harness { .. })
@@ -3416,7 +3457,7 @@ fn difficulty_settings_scroll_keeps_hits_aligned_without_io() {
     let (_temp, root) = temp_root();
     let mut app = test_app(root);
     app.open_core_tab(MainView::Settings);
-    app.settings.selection = SettingsSelection::Role(14);
+    app.settings.selection = SettingsSelection::Role(15);
     let _guard = super::super::guarded_fs::forbid_io();
     for _ in 0..2 {
         let text = render_to_text(&mut app, 120, 24);
@@ -3424,7 +3465,7 @@ fn difficulty_settings_scroll_keeps_hits_aligned_without_io() {
             matches!(
                 kind,
                 MainContentHitKind::SettingsCell {
-                    role_index: 14,
+                    role_index: 15,
                     column: SettingsColumn::Harness
                 }
             )
@@ -3459,7 +3500,7 @@ fn difficulty_settings_compact_paired_layout_at_default_terminal_width() {
     let panel = app.layout.role_panels[1];
     assert_eq!(general_panel.width - 2, 80);
     assert_eq!(panel.width - 2, 80);
-    assert_eq!(general_panel.height, 10);
+    assert_eq!(general_panel.height, 11);
     assert_eq!(panel.height, 8);
     let general_row = |offset: usize| {
         buffer_row_text(
@@ -3596,7 +3637,7 @@ fn difficulty_settings_short_pane_keeps_headers_and_selected_row_visible() {
     let (_temp, root) = temp_git_root();
     let mut app = test_app(root);
     app.open_core_tab(MainView::Settings);
-    app.settings.selection = SettingsSelection::Role(14);
+    app.settings.selection = SettingsSelection::Role(15);
     let _guard = super::super::guarded_fs::forbid_io();
     let mut chosen = None;
     for height in 14..=32 {
@@ -3606,7 +3647,7 @@ fn difficulty_settings_short_pane_keeps_headers_and_selected_row_visible() {
             matches!(
                 hit.kind,
                 MainContentHitKind::SettingsCell {
-                    role_index: 14,
+                    role_index: 15,
                     column: SettingsColumn::Harness
                 }
             )
@@ -3633,7 +3674,7 @@ fn difficulty_settings_short_pane_keeps_headers_and_selected_row_visible() {
         matches!(
             kind,
             MainContentHitKind::SettingsCell {
-                role_index: 14,
+                role_index: 15,
                 column: SettingsColumn::Harness
             }
         )
@@ -3653,34 +3694,34 @@ fn difficulty_settings_keyboard_wheel_and_tab_navigation_without_io() {
             .unwrap();
     };
     render_to_text(&mut app, 120, 44);
-    app.settings.selection = SettingsSelection::Role(6);
+    app.settings.selection = SettingsSelection::Role(7);
     app.settings.selected_column = SettingsColumn::Model;
     press(&mut app, KeyCode::Down);
-    assert_eq!(app.settings.selection, SettingsSelection::Role(7));
+    assert_eq!(app.settings.selection, SettingsSelection::Role(8));
     assert_eq!(app.settings.selected_side, PlanDifficultySide::Implement);
     assert_eq!(app.settings.selected_column, SettingsColumn::Model);
     press(&mut app, KeyCode::Down);
-    assert_eq!(app.settings.selection, SettingsSelection::Role(8));
+    assert_eq!(app.settings.selection, SettingsSelection::Role(9));
     press(&mut app, KeyCode::Right);
-    assert_eq!(app.settings.selection, SettingsSelection::Role(12));
+    assert_eq!(app.settings.selection, SettingsSelection::Role(13));
     assert_eq!(app.settings.selected_side, PlanDifficultySide::Review);
     assert_eq!(app.settings.selected_column, SettingsColumn::Model);
     press(&mut app, KeyCode::Down);
-    assert_eq!(app.settings.selection, SettingsSelection::Role(13));
+    assert_eq!(app.settings.selection, SettingsSelection::Role(14));
     press(&mut app, KeyCode::Left);
+    assert_eq!(app.settings.selection, SettingsSelection::Role(10));
+    press(&mut app, KeyCode::Up);
     assert_eq!(app.settings.selection, SettingsSelection::Role(9));
     press(&mut app, KeyCode::Up);
     assert_eq!(app.settings.selection, SettingsSelection::Role(8));
     press(&mut app, KeyCode::Up);
     assert_eq!(app.settings.selection, SettingsSelection::Role(7));
-    press(&mut app, KeyCode::Up);
-    assert_eq!(app.settings.selection, SettingsSelection::Role(6));
     press(&mut app, KeyCode::Down);
-    assert_eq!(app.settings.selection, SettingsSelection::Role(7));
+    assert_eq!(app.settings.selection, SettingsSelection::Role(8));
     assert_eq!(app.settings.selected_side, PlanDifficultySide::Implement);
 
     render_to_text(&mut app, 120, 44);
-    app.settings.selection = SettingsSelection::Role(14);
+    app.settings.selection = SettingsSelection::Role(15);
     app.settings.selected_column = SettingsColumn::Speed;
     press(&mut app, KeyCode::Down);
     assert_eq!(
@@ -3688,10 +3729,10 @@ fn difficulty_settings_keyboard_wheel_and_tab_navigation_without_io() {
         SettingsSelection::Action(SettingsAction::MaxActiveTasks)
     );
     press(&mut app, KeyCode::Up);
-    assert_eq!(app.settings.selection, SettingsSelection::Role(14));
+    assert_eq!(app.settings.selection, SettingsSelection::Role(15));
     assert_eq!(app.settings.selected_side, PlanDifficultySide::Review);
     assert_eq!(app.settings.selected_column, SettingsColumn::Speed);
-    app.settings.selection = SettingsSelection::Role(10);
+    app.settings.selection = SettingsSelection::Role(11);
     render_to_text(&mut app, 120, 44);
     press(&mut app, KeyCode::Down);
     assert_eq!(
@@ -3699,23 +3740,23 @@ fn difficulty_settings_keyboard_wheel_and_tab_navigation_without_io() {
         SettingsSelection::Action(SettingsAction::MaxActiveTasks)
     );
     press(&mut app, KeyCode::Up);
-    assert_eq!(app.settings.selection, SettingsSelection::Role(10));
+    assert_eq!(app.settings.selection, SettingsSelection::Role(11));
     assert_eq!(app.settings.selected_side, PlanDifficultySide::Implement);
 
-    app.settings.selection = SettingsSelection::Role(7);
+    app.settings.selection = SettingsSelection::Role(8);
     app.settings.selected_column = SettingsColumn::Harness;
     let expected = [
-        (7, SettingsColumn::Harness),
-        (7, SettingsColumn::Model),
-        (7, SettingsColumn::Effort),
-        (7, SettingsColumn::Speed),
-        (7, SettingsColumn::Approval),
-        (11, SettingsColumn::Harness),
-        (11, SettingsColumn::Model),
-        (11, SettingsColumn::Effort),
-        (11, SettingsColumn::Speed),
-        (11, SettingsColumn::Approval),
-        (7, SettingsColumn::Harness),
+        (8, SettingsColumn::Harness),
+        (8, SettingsColumn::Model),
+        (8, SettingsColumn::Effort),
+        (8, SettingsColumn::Speed),
+        (8, SettingsColumn::Approval),
+        (12, SettingsColumn::Harness),
+        (12, SettingsColumn::Model),
+        (12, SettingsColumn::Effort),
+        (12, SettingsColumn::Speed),
+        (12, SettingsColumn::Approval),
+        (8, SettingsColumn::Harness),
     ];
     for (index, (role, column)) in expected.iter().copied().enumerate() {
         if index > 0 {
@@ -3725,15 +3766,15 @@ fn difficulty_settings_keyboard_wheel_and_tab_navigation_without_io() {
         assert_eq!(app.settings.selected_column, column);
     }
     press(&mut app, KeyCode::BackTab);
-    assert_eq!(app.settings.selection, SettingsSelection::Role(11));
+    assert_eq!(app.settings.selection, SettingsSelection::Role(12));
     assert_eq!(app.settings.selected_column, SettingsColumn::Approval);
     press(&mut app, KeyCode::BackTab);
-    assert_eq!(app.settings.selection, SettingsSelection::Role(11));
+    assert_eq!(app.settings.selection, SettingsSelection::Role(12));
     assert_eq!(app.settings.selected_column, SettingsColumn::Speed);
-    app.settings.selection = SettingsSelection::Role(6);
+    app.settings.selection = SettingsSelection::Role(7);
     app.settings.selected_column = SettingsColumn::Effort;
     press(&mut app, KeyCode::Tab);
-    assert_eq!(app.settings.selection, SettingsSelection::Role(6));
+    assert_eq!(app.settings.selection, SettingsSelection::Role(7));
     assert_eq!(app.settings.selected_column, SettingsColumn::Speed);
 
     render_to_text(&mut app, 120, 44);
@@ -3746,26 +3787,26 @@ fn difficulty_settings_keyboard_wheel_and_tab_navigation_without_io() {
         )
         .unwrap();
     };
-    app.settings.selection = SettingsSelection::Role(8);
+    app.settings.selection = SettingsSelection::Role(9);
     app.settings.selected_column = SettingsColumn::Effort;
     wheel(&mut app, MouseEventKind::ScrollDown);
-    assert_eq!(app.settings.selection, SettingsSelection::Role(9));
+    assert_eq!(app.settings.selection, SettingsSelection::Role(10));
     assert_eq!(app.settings.selected_column, SettingsColumn::Effort);
     wheel(&mut app, MouseEventKind::ScrollDown);
-    assert_eq!(app.settings.selection, SettingsSelection::Role(10));
+    assert_eq!(app.settings.selection, SettingsSelection::Role(11));
     wheel(&mut app, MouseEventKind::ScrollDown);
-    assert_eq!(app.settings.selection, SettingsSelection::Role(10));
+    assert_eq!(app.settings.selection, SettingsSelection::Role(11));
     wheel(&mut app, MouseEventKind::ScrollUp);
-    assert_eq!(app.settings.selection, SettingsSelection::Role(9));
-    app.settings.selection = SettingsSelection::Role(12);
+    assert_eq!(app.settings.selection, SettingsSelection::Role(10));
+    app.settings.selection = SettingsSelection::Role(13);
     wheel(&mut app, MouseEventKind::ScrollDown);
+    assert_eq!(app.settings.selection, SettingsSelection::Role(14));
+    wheel(&mut app, MouseEventKind::ScrollUp);
     assert_eq!(app.settings.selection, SettingsSelection::Role(13));
-    wheel(&mut app, MouseEventKind::ScrollUp);
-    assert_eq!(app.settings.selection, SettingsSelection::Role(12));
 
     render_to_text(&mut app, 119, 44);
     assert_eq!(app.settings.layout_mode, SettingsLayoutMode::Stacked);
-    app.settings.selection = SettingsSelection::Role(7);
+    app.settings.selection = SettingsSelection::Role(8);
     app.settings.selected_column = SettingsColumn::Speed;
     render_to_text(&mut app, 119, 44);
     let stacked_panel = app.layout.role_panels[0];
@@ -3779,7 +3820,7 @@ fn difficulty_settings_keyboard_wheel_and_tab_navigation_without_io() {
         &log_tx,
     )
     .unwrap();
-    assert_eq!(app.settings.selection, SettingsSelection::Role(11));
+    assert_eq!(app.settings.selection, SettingsSelection::Role(12));
     assert_eq!(app.settings.selected_column, SettingsColumn::Speed);
     app.handle_mouse_event_with_channels(
         mouse(
@@ -3791,11 +3832,11 @@ fn difficulty_settings_keyboard_wheel_and_tab_navigation_without_io() {
         &log_tx,
     )
     .unwrap();
-    assert_eq!(app.settings.selection, SettingsSelection::Role(8));
+    assert_eq!(app.settings.selection, SettingsSelection::Role(9));
     press(&mut app, KeyCode::Right);
-    assert_eq!(app.settings.selection, SettingsSelection::Role(8));
+    assert_eq!(app.settings.selection, SettingsSelection::Role(9));
     press(&mut app, KeyCode::Left);
-    assert_eq!(app.settings.selection, SettingsSelection::Role(8));
+    assert_eq!(app.settings.selection, SettingsSelection::Role(9));
     for column in [
         SettingsColumn::Approval,
         SettingsColumn::Harness,
@@ -3805,7 +3846,7 @@ fn difficulty_settings_keyboard_wheel_and_tab_navigation_without_io() {
         SettingsColumn::Approval,
     ] {
         press(&mut app, KeyCode::Tab);
-        assert_eq!(app.settings.selection, SettingsSelection::Role(8));
+        assert_eq!(app.settings.selection, SettingsSelection::Role(9));
         assert_eq!(app.settings.selected_column, column);
     }
 }
@@ -4143,7 +4184,7 @@ fn difficulty_settings_short_terminal_prioritizes_selected_and_keeps_neighbors()
     let _guard = super::super::guarded_fs::forbid_io();
     for (selection, selected_role) in [
         (SettingsSelection::Role(0), Some(0usize)),
-        (SettingsSelection::Role(14), Some(14usize)),
+        (SettingsSelection::Role(15), Some(15usize)),
         (
             SettingsSelection::Action(SettingsAction::ReviewEffort),
             None,
@@ -4174,13 +4215,13 @@ fn difficulty_settings_short_terminal_prioritizes_selected_and_keeps_neighbors()
             // The selected panel grows toward its natural content height
             // first. At this width the minimum heights are 4, 5 and 4 for
             // General, Difficulty and Preferences, their natural heights
-            // are 10, 8 and 16, and the settings content area is six rows
+            // are 11, 8 and 16, and the settings content area is six rows
             // shorter than the terminal.
             let content_height = terminal_height - 6;
             let remaining_after_mins = content_height.saturating_sub(13);
             let (min_height, max_growth) =
                 if selected_role.is_some_and(|role| settings_general_role_index(role).is_some()) {
-                    (4, 6)
+                    (4, 7)
                 } else if selected_role.is_some() {
                     (5, 3)
                 } else {
@@ -4281,7 +4322,7 @@ fn settings_general_omits_files_status_and_renders_without_io() {
         let buffer = render_to_buffer(&mut app, width, height);
         let text = buffer_to_text(&buffer);
         assert!(!text.contains("Files & Status"), "{width}x{height}: {text}");
-        assert_eq!(app.layout.role_panels[0].height, 10, "{width}x{height}");
+        assert_eq!(app.layout.role_panels[0].height, 11, "{width}x{height}");
         assert_eq!(app.layout.role_panels[1].height, 8, "{width}x{height}");
         let preferences = app.layout.preference_panels[0];
         assert_eq!(preferences.height, 16, "{width}x{height}");
@@ -4311,8 +4352,8 @@ fn difficulty_settings_short_terminal_redistributes_height_and_caps_panels() {
     let general = app.layout.role_panels[0];
     let difficulty = app.layout.role_panels[1];
     let preferences = app.layout.preference_panels[0];
-    assert_eq!(general.height, 10);
-    assert_eq!(difficulty.height, 8);
+    assert_eq!(general.height, 11);
+    assert_eq!(difficulty.height, 7);
     assert_eq!(preferences.height, 4);
     let text = buffer_to_text(&buffer);
     assert!(!text.contains("Files & Status"), "{text}");
@@ -4336,7 +4377,7 @@ fn difficulty_settings_isolated_stacked_review_row_repeats_tier_and_score() {
     let (_temp, root) = temp_git_root();
     let mut app = test_app(root);
     app.open_core_tab(MainView::Settings);
-    app.settings.selection = SettingsSelection::Role(14);
+    app.settings.selection = SettingsSelection::Role(15);
     app.settings.selected_column = SettingsColumn::Harness;
     let _guard = super::super::guarded_fs::forbid_io();
     let mut found = false;
@@ -4350,7 +4391,7 @@ fn difficulty_settings_isolated_stacked_review_row_repeats_tier_and_score() {
             matches!(
                 hit.kind,
                 MainContentHitKind::SettingsCell {
-                    role_index: 14,
+                    role_index: 15,
                     column: SettingsColumn::Harness
                 }
             ) && rows.contains(&hit.area.y)
@@ -5358,6 +5399,12 @@ fn settings_wide_layout_sizes_groups_independently() {
     assert_ne!(implement_after, implement_before);
     assert_eq!(implement_after.map(|area| area.width), [11, 5, 6, 5, 12]);
 
+    let copy = app.forgra_config.roles[&HarnessRole::Classification].clone();
+    app.forgra_config
+        .harness_profiles
+        .get_mut(&copy)
+        .unwrap()
+        .model = Some("g".into());
     app.forgra_config
         .harness_profiles
         .get_mut("general_wide")
@@ -5974,7 +6021,7 @@ fn settings_wide_layout_scrolls_and_resizes_with_stable_alignment() {
     );
     assert!(!buffer_to_text(&buffer).contains("general-scroll-model"));
 
-    for _ in 0..6 {
+    for _ in 1..settings_general_role_indices().len() {
         app.handle_settings_key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE));
     }
     let scrolled = render_settings_at_usable_width(&mut app, 150, 20);
@@ -5989,7 +6036,7 @@ fn settings_wide_layout_scrolls_and_resizes_with_stable_alignment() {
         buffer_to_text(&scrolled).contains("general-scroll-model"),
         "offscreen widest general row should render once scrolled into view"
     );
-    for _ in 0..6 {
+    for _ in 1..settings_general_role_indices().len() {
         app.handle_settings_key(KeyEvent::new(KeyCode::Up, KeyModifiers::NONE));
     }
     render_settings_at_usable_width(&mut app, 150, 20);
@@ -6339,7 +6386,7 @@ fn settings_wide_layout_repaints_without_io_after_in_memory_changes() {
 
     app.settings.selection = SettingsSelection::Role(git);
     app.settings.selected_column = SettingsColumn::Model;
-    for _ in 0..6 {
+    for _ in 1..settings_general_role_indices().len() {
         app.handle_settings_key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE));
     }
     assert_eq!(
@@ -6347,7 +6394,7 @@ fn settings_wide_layout_repaints_without_io_after_in_memory_changes() {
         SettingsSelection::Role(settings_role_index_for(HarnessRole::Refactor))
     );
     render_to_buffer(&mut app, 150, 20);
-    for _ in 0..6 {
+    for _ in 1..settings_general_role_indices().len() {
         app.handle_settings_key(KeyEvent::new(KeyCode::Up, KeyModifiers::NONE));
     }
     assert_eq!(app.settings.selection, SettingsSelection::Role(git));
@@ -6404,6 +6451,19 @@ fn settings_wide_layout_repaints_without_io_after_in_memory_changes() {
         .get_mut("danger")
         .unwrap()
         .model = Some("d".to_owned());
+    // Classification retains the copied model until it too is edited.
+    let independent = render_to_text(&mut app, 150, 44);
+    assert!(
+        independent
+            .lines()
+            .any(|row| row.contains("classification") && row.contains("danger-model-longer"))
+    );
+    let name = app.forgra_config.roles[&HarnessRole::Classification].clone();
+    app.forgra_config
+        .harness_profiles
+        .get_mut(&name)
+        .unwrap()
+        .model = Some("c".into());
     let edited = render_to_buffer(&mut app, 150, 44);
     assert_eq!(
         settings_cell_hit(&app, plan, SettingsColumn::Model)

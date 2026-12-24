@@ -465,6 +465,7 @@ async fn verified_no_change_retires_parent_delivery_after_last_contributor_retri
 #[tokio::test]
 async fn difficulty_safeguard_violation_during_repair_stops_without_another_retry() {
     let (_temp, target) = temp_git_repo();
+    let edit_target = target.clone();
     let shared = Arc::new(Mutex::new(None::<(Utf8PathBuf, uuid::Uuid)>));
     let driver = shared.clone();
     let adapter = Arc::new(ScriptedHarnessAdapter::with_actions([
@@ -477,10 +478,19 @@ async fn difficulty_safeguard_violation_during_repair_stops_without_another_retr
         (
             "plan_difficulty".into(),
             vec![
-                scripted_action(|_| {
+                scripted_action(move |request| {
+                    assert_eq!(request.harness_role, Some(HarnessRole::Classification));
+                    crate::harness_config::update_role_profile(
+                        &edit_target,
+                        HarnessRole::Classification,
+                        |profile| {
+                            profile.harness = HarnessKind::Muse;
+                        },
+                    )?;
                     scripted_json_response(difficulty_response("low", "Incomplete."))
                 }),
                 scripted_action(move |request| {
+                    assert_eq!(request.harness, HarnessKind::Codex);
                     assert!(request.prompt.contains(crate::artifacts::SUBTASKS_CONTRACT));
                     let (target, task_id) = driver
                         .lock()

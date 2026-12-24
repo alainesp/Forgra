@@ -221,11 +221,11 @@ fn onboarding_warning_tracks_primary_without_io() {
         for _ in 0..2 {
             let text = render_to_text(&mut app, 52, 48);
             assert!(text.contains("Applying onboarding"), "{text}");
-            assert!(text.contains("14 roles."), "{text}");
+            assert!(text.contains("15 roles."), "{text}");
             assert!(
                 !text
                     .lines()
-                    .any(|line| line.contains("Applying onboarding") && line.contains("14 roles."))
+                    .any(|line| line.contains("Applying onboarding") && line.contains("15 roles."))
             );
         }
     }
@@ -254,6 +254,7 @@ async fn onboarding_antigravity_apply_saves_exact_roles_with_incomplete_catalog(
         (HarnessRole::ConflictResolution, "Gemini Neon", "XHigh"),
         (HarnessRole::WorkflowAsk, "Gemini Helium", "High"),
         (HarnessRole::WorkflowPlan, "Gemini Neon", "XHigh"),
+        (HarnessRole::Classification, "Gemini Neon", "XHigh"),
         (HarnessRole::Replan, "Gemini Neon", "XHigh"),
         (HarnessRole::Refactor, "Gemini Neon", "XHigh"),
         (HarnessRole::ImplementXHigh, "Gemini Neon", "XHigh"),
@@ -317,7 +318,9 @@ async fn onboarding_rerun_resets_harness_choices_and_skip_preserves_saved_config
     let wizard = app.onboarding.as_ref().unwrap();
     assert_eq!(wizard.primary_harness, Some(HarnessKind::Codex));
     assert!(wizard.harnesses.iter().all(|choice| {
-        choice.enabled || (choice.harness == HarnessKind::OpenCode && !choice.available)
+        choice.enabled
+            || (matches!(choice.harness, HarnessKind::OpenCode | HarnessKind::Muse)
+                && !choice.available)
     }));
     app.onboarding.as_mut().unwrap().primary_harness = Some(HarnessKind::Antigravity);
     app.skip_onboarding();
@@ -598,7 +601,7 @@ fn onboarding_setup_page_renders_versions_and_states() {
     assert!(opencode_row.contains("OpenCode"), "{opencode_row}");
     assert!(opencode_row.contains("Missing"), "{opencode_row}");
     assert!(
-        buffer_row_text(&buffer, last + 2, body.x, body.width)
+        buffer_row_text(&buffer, last + 3, body.x, body.width)
             .trim()
             .is_empty()
     );
@@ -1170,6 +1173,7 @@ fn onboarding_role_profiles_adapt_responsive_layouts_in_order_without_io() {
             "  Conflict resolution  deepseek-v4.1-flash / max",
             "  Ask                  deepseek-v4.1-flash / high",
             "  Plan                 deepseek-v4.1-flash / max",
+            "  Classification       deepseek-v4.1-flash / max",
             "  Replan               deepseek-v4.1-flash / max",
             "  Refactor             deepseek-v4.1-flash / max",
         ]
@@ -1191,6 +1195,8 @@ fn onboarding_role_profiles_adapt_responsive_layouts_in_order_without_io() {
             "                       high",
             "  Plan                 deepseek-v4.1-flash",
             "                       max",
+            "  Classification       deepseek-v4.1-flash",
+            "                       max",
             "  Replan               deepseek-v4.1-flash",
             "                       max",
             "  Refactor             deepseek-v4.1-flash",
@@ -1210,6 +1216,7 @@ fn onboarding_role_profiles_adapt_responsive_layouts_in_order_without_io() {
             "  Conflict resolution  deepseek-v4.1-flash / max",
             "  Ask                  deepseek-v4.1-flash / high",
             "  Plan                 deepseek-v4.1-flash / max",
+            "  Classification       deepseek-v4.1-flash / max",
             "  Replan               deepseek-v4.1-flash / max",
             "  Refactor             deepseek-v4.1-flash / max",
         ]
@@ -1223,19 +1230,21 @@ fn onboarding_role_profiles_adapt_responsive_layouts_in_order_without_io() {
     assert_eq!(
         table,
         [
-            "  Role        Model / Effort",
-            "  Git         deepseek-v4.1-flash",
-            "              high",
-            "  Conflict    deepseek-v4.1-flash",
-            "  resolution  max",
-            "  Ask         deepseek-v4.1-flash",
-            "              high",
-            "  Plan        deepseek-v4.1-flash",
-            "              max",
-            "  Replan      deepseek-v4.1-flash",
-            "              max",
-            "  Refactor    deepseek-v4.1-flash",
-            "              max",
+            "  Role            Model / Effort",
+            "  Git             deepseek-v4.1-flash",
+            "                  high",
+            "  Conflict        deepseek-v4.1-flash",
+            "  resolution      max",
+            "  Ask             deepseek-v4.1-flash",
+            "                  high",
+            "  Plan            deepseek-v4.1-flash",
+            "                  max",
+            "  Classification  deepseek-v4.1-flash",
+            "                  max",
+            "  Replan          deepseek-v4.1-flash",
+            "                  max",
+            "  Refactor        deepseek-v4.1-flash",
+            "                  max",
         ]
     );
     assert!(table.iter().any(|line| line.starts_with("  Conflict    ")));
@@ -1248,31 +1257,34 @@ fn onboarding_role_profiles_adapt_responsive_layouts_in_order_without_io() {
     assert!(!table[1..].iter().any(|line| line.contains(" / ")));
 
     // Rule 4: narrower two-column space wraps model names inside their column.
-    let wrapped = onboarding_setup_body_lines(&mut app, 30, 160);
-    assert_eq!(onboarding_body_hit(&app).body_area.width, 28);
+    let wrapped = onboarding_setup_body_lines(&mut app, 34, 160);
+    assert_eq!(onboarding_body_hit(&app).body_area.width, 32);
     let table = onboarding_role_profiles_lines(&wrapped);
     assert_eq!(
         table,
         [
-            "  Role        Model / Effort",
-            "  Git         deepseek-v4.1-",
-            "              flash",
-            "              high",
-            "  Conflict    deepseek-v4.1-",
-            "  resolution  flash",
-            "              max",
-            "  Ask         deepseek-v4.1-",
-            "              flash",
-            "              high",
-            "  Plan        deepseek-v4.1-",
-            "              flash",
-            "              max",
-            "  Replan      deepseek-v4.1-",
-            "              flash",
-            "              max",
-            "  Refactor    deepseek-v4.1-",
-            "              flash",
-            "              max",
+            "  Role            Model / Effort",
+            "  Git             deepseek-v4.1-",
+            "                  flash",
+            "                  high",
+            "  Conflict        deepseek-v4.1-",
+            "  resolution      flash",
+            "                  max",
+            "  Ask             deepseek-v4.1-",
+            "                  flash",
+            "                  high",
+            "  Plan            deepseek-v4.1-",
+            "                  flash",
+            "                  max",
+            "  Classification  deepseek-v4.1-",
+            "                  flash",
+            "                  max",
+            "  Replan          deepseek-v4.1-",
+            "                  flash",
+            "                  max",
+            "  Refactor        deepseek-v4.1-",
+            "                  flash",
+            "                  max",
         ]
     );
     assert!(table.iter().any(|line| line.contains("deepseek-v4.1-")));
@@ -1301,6 +1313,9 @@ fn onboarding_role_profiles_adapt_responsive_layouts_in_order_without_io() {
             "    deepseek-v4.1-flash",
             "    high",
             "  Plan",
+            "    deepseek-v4.1-flash",
+            "    max",
+            "  Classification",
             "    deepseek-v4.1-flash",
             "    max",
             "  Replan",
@@ -1363,9 +1378,12 @@ fn onboarding_role_profiles_resize_scroll_follow_and_hide_without_io() {
     );
 
     let narrow = onboarding_setup_body_lines(&mut app, 34, 160).join("\n");
-    assert!(narrow.contains("  Role        Model / Effort"), "{narrow}");
-    assert!(narrow.contains("  Conflict    Neon"), "{narrow}");
-    assert!(narrow.contains("  resolution  XHigh"), "{narrow}");
+    assert!(
+        narrow.contains("  Role            Model / Effort"),
+        "{narrow}"
+    );
+    assert!(narrow.contains("  Conflict        Neon"), "{narrow}");
+    assert!(narrow.contains("  resolution      XHigh"), "{narrow}");
 
     let small = onboarding_setup_body_lines(&mut app, 24, 32);
     let hit = onboarding_body_hit(&app);
@@ -1427,16 +1445,19 @@ fn onboarding_role_profiles_cold_and_warm_render_without_io() {
                 "{wide}"
             );
             let forty = onboarding_setup_body_lines(&mut app, 40, 160).join("\n");
-            assert!(forty.contains("  Role        Model / Effort"), "{forty}");
             assert!(
-                forty.contains("  Git         deepseek-v4.1-flash"),
+                forty.contains("  Role            Model / Effort"),
                 "{forty}"
             );
             assert!(
-                forty.contains("  Conflict    deepseek-v4.1-flash"),
+                forty.contains("  Git             deepseek-v4.1-flash"),
                 "{forty}"
             );
-            assert!(forty.contains("  resolution  max"), "{forty}");
+            assert!(
+                forty.contains("  Conflict        deepseek-v4.1-flash"),
+                "{forty}"
+            );
+            assert!(forty.contains("  resolution      max"), "{forty}");
             let small = onboarding_setup_body_lines(&mut app, 24, 32).join("\n");
             assert!(!small.trim().is_empty(), "{small}");
         }
@@ -2398,7 +2419,11 @@ async fn onboarding_apply_writes_roles_harnesses_tests_and_overrides_after_test_
         );
         assert_eq!(
             forgra_config["harness_profiles"][profile_name]["approval_policy"],
-            "ask_user"
+            if info.role.read_only_role() {
+                json!(null)
+            } else {
+                json!("ask_user")
+            }
         );
     }
     assert_eq!(forgra_config["queue"]["tests"], json!([check]));
@@ -2502,7 +2527,10 @@ async fn onboarding_opencode_defaults_model_efforts_and_records_trust_and_compos
         .unwrap();
         assert_eq!(profile.model.as_deref(), Some(model));
         assert_eq!(profile.effort.as_deref(), Some(effort));
-        assert_eq!(profile.approval_policy, Some(ApprovalPolicy::FullAccess));
+        assert_eq!(
+            profile.approval_policy,
+            (!info.role.read_only_role()).then_some(ApprovalPolicy::FullAccess)
+        );
     }
     let trust_path = crate::opencode_trust::trust_path_for_repo(&root).unwrap();
     let trust: serde_json::Value = serde_json::from_slice(&fs::read(&trust_path).unwrap()).unwrap();
@@ -2660,12 +2688,12 @@ async fn onboarding_auto_codex_apply_trusts_profiles_and_refreshes_settings_appr
     app.open_core_tab(MainView::Settings);
     let text = render_to_text(&mut app, 220, 44);
     let full_access_count = text.matches("Full Access").count();
-    assert_eq!(full_access_count, settings_roles().len() - 1, "{text}");
+    assert_eq!(full_access_count, settings_roles().len() - 2, "{text}");
     assert!(!text.contains("(ignored)"), "{text}");
 
     app.settings.selected_column = SettingsColumn::Approval;
     for (row, info) in settings_roles().iter().enumerate() {
-        if info.role == HarnessRole::Explain {
+        if info.role.read_only_role() {
             assert!(trust["profiles"][info.id].is_null());
             continue;
         }
@@ -3409,7 +3437,7 @@ async fn onboarding_tests_only_shows_enter_footer_and_applies() {
     assert!(text.contains("Project Tests"), "{text}");
     assert!(!text.contains("1 Harnesses"), "{text}");
     assert!(
-        !text.contains("Primary Codex") && !text.contains("14 roles"),
+        !text.contains("Primary Codex") && !text.contains("15 roles"),
         "{text}"
     );
     assert!(text.contains("[Enter Run tests & save]"), "{text}");
@@ -3982,7 +4010,7 @@ fn onboarding_summary_and_tab_locks_without_io() {
         "Primary Codex",
         "Full Access",
         "Balance",
-        "14 roles",
+        "15 roles",
         "OpenCode repository trust",
         "without approval",
     ] {

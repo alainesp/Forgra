@@ -742,7 +742,9 @@ fn execution_selection_normalizes_automatic_and_separates_auxiliary_requests() {
     );
     let rows = model_execution::history(&run.metadata, false);
     assert_eq!(rows[0].settings.len(), 1);
-    assert!(model_execution::selection_details(&run.metadata, plan).contains("Classification: 1"));
+    let details = model_execution::selection_details(&run.metadata, plan);
+    assert!(details.contains("Classification: 1"));
+    assert!(details.contains("Classification\nProvider:"), "{details}");
     assert_eq!(rows[1].settings[0].confirmed, "No");
     assert_eq!(
         model_execution::main(&run.metadata, &run.metadata.step_executions[1])
@@ -762,6 +764,23 @@ fn execution_selection_normalizes_automatic_and_separates_auxiliary_requests() {
     assert!(copied.contains("Conflict resolution"));
     assert!(!copied.contains("Conflict resolution #1"));
     assert!(!copied.contains("Model details"));
+    let mut mixed = app.recent_tasks[0].metadata.clone();
+    let plan = &mut mixed.step_executions[0];
+    let mut repair = plan.requests[1].clone();
+    repair.index = 4;
+    repair.selection.role = Some(HarnessRole::WorkflowPlan);
+    plan.requests.push(repair);
+    let details = model_execution::selection_details(&mixed, &mixed.step_executions[0]);
+    assert_eq!(details.matches("Classification\nProvider:").count(), 1);
+    mixed.step_executions[0]
+        .requests
+        .last_mut()
+        .unwrap()
+        .selection
+        .harness = HarnessKind::Muse;
+    let details = model_execution::selection_details(&mixed, &mixed.step_executions[0]);
+    assert_eq!(details.matches("Classification\nProvider:").count(), 2);
+    assert!(details.contains("Classification\nProvider: Muse"));
 }
 
 #[test]

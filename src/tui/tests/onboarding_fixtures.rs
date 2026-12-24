@@ -225,6 +225,7 @@ pub(super) async fn assert_onboarding_ai_requests(
         ("Conflict resolution", ConflictResolution),
         ("Ask", WorkflowAsk),
         ("Plan", WorkflowPlan),
+        ("Classification", Classification),
         ("Replan", Replan),
         ("Refactor", Refactor),
     ] {

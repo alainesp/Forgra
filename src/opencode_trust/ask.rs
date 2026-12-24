@@ -95,7 +95,7 @@ impl Scope {
         let roles: Vec<_> = config
             .roles
             .iter()
-            .filter(|(role, name)| **role != HarnessRole::Explain && **name == profile)
+            .filter(|(role, name)| !role.read_only_role() && **name == profile)
             .collect();
         let path = trust_path(&repo.root, HarnessKind::OpenCode)?;
         let legacy = full_access_profiles(config)

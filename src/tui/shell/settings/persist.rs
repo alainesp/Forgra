@@ -116,7 +116,7 @@ impl TuiApp {
                             "Saved profile changed or is still shared. Reselect the provider."
                         );
                     }
-                    if role == HarnessRole::Explain {
+                    if role.read_only_role() {
                         return Ok(());
                     }
                     let full = saved.approval_policy == Some(ApprovalPolicy::FullAccess);

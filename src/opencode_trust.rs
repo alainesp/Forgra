@@ -130,7 +130,7 @@ fn full_access_profiles(config: &ForgraConfig) -> BTreeMap<String, (String, Vec<
             .roles
             .iter()
             .filter_map(|(role, profile_name)| {
-                (*role != HarnessRole::Explain && profile_name == name).then_some(*role)
+                (!role.read_only_role() && profile_name == name).then_some(*role)
             })
             .collect::<Vec<_>>();
         if roles.is_empty() {

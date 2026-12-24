@@ -436,10 +436,16 @@ async fn difficulty_recovery_keeps_saved_plan_and_never_replays_uncertain_reques
     execution.started_at -= gap;
     execution.completed_at = execution.completed_at.map(|t| t - gap);
     store.replace_metadata(&stopped).unwrap();
+    crate::harness_config::update_role_profile(&target, HarnessRole::Classification, |p| {
+        p.harness = HarnessKind::Antigravity;
+    })
+    .unwrap();
     let resumed = runner.resume(&target, task.task_id).await.unwrap();
     assert_eq!(resumed.status, TaskStatus::WaitingForUser);
     let after = store.read_metadata().unwrap();
     let plan = after.step("plan").unwrap();
+    assert_eq!(fake.requests()[1].harness, HarnessKind::Antigravity);
+    assert_eq!(plan.harness, Some(HarnessKind::Codex));
     let execution = &after.step_executions[0];
     assert!(plan.total_elapsed_ms(OffsetDateTime::now_utc()) < 3_600_000);
     assert_eq!(plan.started_at, Some(execution.started_at));

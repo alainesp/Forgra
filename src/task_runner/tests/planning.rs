@@ -313,8 +313,14 @@ async fn plan_difficulty_follows_provider_and_revision() {
                 ],
             ),
         ]));
-        let runner = fake_builtin_runner(fake.clone())
+        let mut runner = fake_builtin_runner(fake.clone())
             .with_rate_limit_reader(Arc::new(ScriptedRateLimitReader::default()));
+        let revised_provider = if harness == HarnessKind::Codex {
+            HarnessKind::OpenCode
+        } else {
+            HarnessKind::Muse
+        };
+        runner.adapters.insert(revised_provider, fake.clone());
         let options = TaskOptions::with_step_harness_overrides([(
             "plan".into(),
             StepHarnessOverride {
@@ -349,10 +355,10 @@ async fn plan_difficulty_follows_provider_and_revision() {
             ))
         ));
         let calls = fake.requests();
-        assert_eq!(calls[1].harness, harness);
-        assert_eq!(calls[1].options.effort, calls[0].options.effort);
+        assert_eq!(calls[0].harness, harness);
+        assert_eq!(calls[1].harness, HarnessKind::Codex);
         assert_eq!(calls[1].permission, PermissionPosture::ReadOnly);
-        assert_eq!(calls[1].harness_role, None);
+        assert_eq!(calls[1].harness_role, Some(HarnessRole::Classification));
         assert_eq!(
             metadata
                 .step("plan")
@@ -366,14 +372,14 @@ async fn plan_difficulty_follows_provider_and_revision() {
         assert_ne!(calls[1].cwd, calls[0].cwd);
         assert!(calls[1].workspace_writable_root.is_none());
         assert_eq!(calls[1].timeout, calls[0].timeout);
-        assert_eq!(calls[1].options.model, calls[0].options.model);
-        assert_eq!(
-            calls[1].options.codex_service_tier,
-            calls[0].options.codex_service_tier
-        );
+        assert_eq!(calls[1].options.codex_service_tier, None);
         assert!(calls[1].skill.is_none() && calls[1].image_attachments.is_empty());
         assert!(!calls[1].prompt.contains("private interview"));
         assert!(calls[1].prompt.contains("Edit file"));
+        crate::harness_config::update_role_profile(&target, HarnessRole::Classification, |p| {
+            p.harness = revised_provider;
+        })
+        .unwrap();
         reject_plan_approval(&target, outcome.task_id, "plan", "change it").unwrap();
         let revised = runner.resume(&target, outcome.task_id).await.unwrap();
         assert_eq!(revised.status, TaskStatus::WaitingForUser);
@@ -383,6 +389,10 @@ async fn plan_difficulty_follows_provider_and_revision() {
         assert_eq!(original.forecast.len(), 2);
         assert_eq!(original.forecast[0].role, Some(HarnessRole::ImplementLow));
         assert_eq!(original.requests.len(), 2);
+        assert_eq!(fake.requests()[3].harness, revised_provider);
+        let audit = store.read_harness_invocations("plan").unwrap();
+        assert_eq!(audit[3].role, Some(HarnessRole::Classification));
+        assert_eq!(audit[3].harness, revised_provider);
         let revision = &metadata.step_executions[1];
         assert_eq!(revision.forecast[0].role, Some(HarnessRole::ImplementXHigh));
         assert_eq!(revision.forecast[1].difficulty, None);
@@ -462,6 +472,8 @@ async fn interactive_proposal_classifies_first_and_revises() {
         let before = store.read_metadata().unwrap();
         assert!(before.step("plan").unwrap().started_at.is_none());
         assert!(before.step_executions[0].requests.is_empty());
+        let work = expected_plan_work(&before, before.graph.as_ref().unwrap(), &options);
+        assert!(!work.planning && work.classification);
         assert_eq!(
             before.step_executions[0].difficulty,
             Some(crate::artifacts::PlanClassification::Pending)
@@ -495,7 +507,7 @@ async fn interactive_proposal_classifies_first_and_revises() {
         for (i, request) in plan.requests.iter().enumerate() {
             assert_eq!(request.owner, plan.sequence);
             assert_eq!(request.selection.step, "plan_difficulty");
-            assert_eq!(request.selection.role, Some(HarnessRole::WorkflowPlan));
+            assert_eq!(request.selection.role, Some(HarnessRole::Classification));
             assert_eq!(request.selection.model, requests[i].options.model);
             assert_eq!(request.status, HarnessInvocationStatus::Completed);
             assert_eq!(audits[i].selection.as_deref(), Some(request));

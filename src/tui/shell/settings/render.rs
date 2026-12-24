@@ -264,7 +264,7 @@ impl TuiApp {
         role: HarnessRole,
         profile: &HarnessProfile,
     ) -> String {
-        if role == HarnessRole::Explain {
+        if role.read_only_role() {
             return "Read-only".into();
         }
         let label = settings_approval_label(profile);
@@ -322,7 +322,7 @@ impl TuiApp {
                         .unwrap_or("Standard")
                         .to_owned()
                 } else if profile.harness.real_kind() == HarnessKind::OpenCode
-                    && info.role != HarnessRole::Explain
+                    && !info.role.read_only_role()
                 {
                     profile
                         .opencode_agent

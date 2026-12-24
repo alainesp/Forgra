@@ -40,7 +40,9 @@ impl HarnessAdapterMap {
 
     pub async fn execute(&self, request: HarnessRequest) -> Result<HarnessResponse> {
         let workspace = &request.execution.workspace;
-        if request.harness_role == Some(HarnessRole::Explain)
+        if request
+            .harness_role
+            .is_some_and(HarnessRole::read_only_role)
             || workspace.diagnostic
             || workspace.explanation
         {
@@ -48,8 +50,10 @@ impl HarnessAdapterMap {
                 request.mode == StepMode::ReadOnly
                     && request.permission == PermissionPosture::ReadOnly
                     && request.codex_sandbox_mode() == super::CodexSandboxMode::ReadOnly
+                    && request.options.approval_policy
+                        != Some(crate::harness_adapters::ApprovalPolicy::FullAccess)
                     && request.options.opencode_agent.is_none(),
-                "Explain requires read-only execution without Full Access or a custom agent"
+                "This request requires read-only execution without Full Access or a custom agent"
             );
         }
         let kind = request.harness;
@@ -342,16 +346,20 @@ mod tests {
             let mut map = HarnessAdapterMap::new();
             let (calls, adapter) = recording_adapter("explain");
             map.insert(kind, adapter);
-            let mut req = request(kind);
-            req.harness_role = Some(HarnessRole::Explain);
-            req.options.approval_policy = Some(crate::harness_adapters::ApprovalPolicy::FullAccess);
-            assert!(map.execute(req.clone()).await.is_err());
-            req.options.approval_policy = None;
-            req.options.opencode_agent = Some("custom".into());
-            assert!(map.execute(req.clone()).await.is_err());
-            req.options.opencode_agent = None;
-            req.permission = PermissionPosture::WorkspaceWrite;
-            assert!(map.execute(req).await.is_err());
+            let req = request(kind);
+            for role in [HarnessRole::Explain, HarnessRole::Classification] {
+                let mut req = req.clone();
+                req.harness_role = Some(role);
+                req.options.approval_policy =
+                    Some(crate::harness_adapters::ApprovalPolicy::FullAccess);
+                assert!(map.execute(req.clone()).await.is_err());
+                req.options.approval_policy = None;
+                req.options.opencode_agent = Some("custom".into());
+                assert!(map.execute(req.clone()).await.is_err());
+                req.options.opencode_agent = None;
+                req.permission = PermissionPosture::WorkspaceWrite;
+                assert!(map.execute(req).await.is_err());
+            }
             assert!(calls.lock().unwrap().is_empty());
         }
     }

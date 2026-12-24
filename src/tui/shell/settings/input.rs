@@ -754,7 +754,7 @@ impl TuiApp {
                                 profile.codex_service_tier = None;
                             }
                             if harness == HarnessKind::OpenCode
-                                && (harness_changed || role != HarnessRole::Explain)
+                                && (harness_changed || !role.read_only_role())
                             {
                                 self.forgra_config
                                     .opencode_selection(role, &profile)
@@ -911,7 +911,7 @@ impl TuiApp {
                         let harness = profile.harness;
                         if harness == HarnessKind::OpenCode
                             && profile.model.is_none()
-                            && role != HarnessRole::Explain
+                            && !role.read_only_role()
                         {
                             crate::harness_config::OpenCodeSelection::defaults(
                                 role,
@@ -963,7 +963,7 @@ impl TuiApp {
                 }
             }
             SettingsPopover::Approval { mut selected } => {
-                if self.selected_settings_role() == HarnessRole::Explain {
+                if self.selected_settings_role().read_only_role() {
                     return;
                 }
                 let entries = settings_approval_entries();

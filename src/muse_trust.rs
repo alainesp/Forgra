@@ -59,7 +59,7 @@ fn profiles(
             let roles: Vec<_> = cfg
                 .roles
                 .iter()
-                .filter(|(_, p)| *p == name)
+                .filter(|(role, p)| **role != HarnessRole::Classification && *p == name)
                 .map(|(role, _)| role)
                 .collect();
             if !roles.is_empty() {

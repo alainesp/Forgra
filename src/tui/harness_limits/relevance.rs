@@ -1,4 +1,5 @@
 use super::*;
+use crate::harness_adapters::PLAN_DIFFICULTY_INVOCATION as CLASSIFIER;
 use crate::task_runner::{possible_step_profiles, selected_role};
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
@@ -95,6 +96,22 @@ impl StepQuota {
     // Cache every candidate at launch. A new Plan rating can narrow the list
     // without reading target settings again on the UI thread.
     fn relevant(&self, metadata: &TaskMetadata) -> bool {
+        if self.step == CLASSIFIER {
+            return metadata.step("plan").is_some_and(|p| {
+                !matches!(
+                    p.status,
+                    crate::artifacts::StepStatus::Completed | crate::artifacts::StepStatus::Skipped
+                )
+            }) && crate::task_runner::saved_plan(metadata).is_none_or(|e| {
+                matches!(
+                    e.difficulty,
+                    None | Some(crate::artifacts::PlanClassification::Pending)
+                )
+            });
+        }
+        if self.step == "plan" && crate::task_runner::saved_plan(metadata).is_some() {
+            return false;
+        }
         if metadata
             .step("plan")
             .is_none_or(|plan| plan.status != crate::artifacts::StepStatus::Completed)
@@ -137,9 +154,11 @@ fn workflow_models(
     config: &crate::harness_config::ForgraConfig,
     catalog: &HarnessCatalog,
 ) -> Vec<StepQuota> {
+    let work = crate::task_runner::expected_plan_work(metadata, graph, options);
     graph
         .steps()
         .iter()
+        .filter(|step| step.id != "plan" || work.planning)
         .filter(|step| composer_workflow_step_has_profile(step))
         .filter(|step| {
             (!matches!(step.id.as_str(), "refactor" | "replan")
@@ -165,6 +184,17 @@ fn workflow_models(
                     })
                 })
         })
+        .chain(work.classification.then(|| {
+            let role = HarnessRole::Classification;
+            let profile = crate::harness_config::effective_profile_for_role(config, catalog, role)
+                .for_display(catalog);
+            StepQuota {
+                step: CLASSIFIER.into(),
+                role: Some(role),
+                model: QuotaModel::new(profile.harness, profile.model).unwrap(),
+                automatic: false,
+            }
+        }))
         .collect()
 }
 
@@ -175,9 +205,10 @@ fn target_run_models(
 ) -> Option<Vec<StepQuota>> {
     let graph = metadata.graph.as_ref()?;
     let pending = |id: &str| {
-        metadata
-            .step(id)
-            .is_some_and(|step| step.status == crate::artifacts::StepStatus::Pending)
+        id == CLASSIFIER
+            || metadata
+                .step(id)
+                .is_some_and(|step| step.status == crate::artifacts::StepStatus::Pending)
     };
     // A live invocation keeps its launch preview until an audit replaces it.
     // Only forthcoming steps should follow changes to the diagram or target.
@@ -194,7 +225,10 @@ fn target_run_models(
         },
         <[StepQuota]>::to_vec,
     );
-    models.retain(|candidate| !pending(&candidate.step));
+    let work = crate::task_runner::expected_plan_work(metadata, graph, &options);
+    models.retain(|candidate| {
+        !pending(&candidate.step) && (candidate.step != "plan" || work.planning)
+    });
     models.extend(
         workflow_models(metadata, graph, &options, &config, &catalog)
             .into_iter()
@@ -304,6 +338,7 @@ impl TuiApp {
                             )
                     })
                     .flat_map(|step| profiles.candidates(step))
+                    .chain(profiles.classification(id, graph))
                     .filter_map(|profile| QuotaModel::new(profile.harness, profile.model))
                     .collect()
             })
@@ -393,6 +428,11 @@ impl TuiApp {
                     let step = &candidate.step;
                     let preview = &candidate.model;
                     let projection = self.dashboard_task_projections.get(&id);
+                    if step == CLASSIFIER
+                        && projection.is_some_and(|p| p.classification_key.is_some())
+                    {
+                        continue;
+                    }
                     let live = projection
                         .and_then(|p| p.live_quota_keys.get(step))
                         .and_then(|key| self.live_acp_usage.confirmed_model(key))

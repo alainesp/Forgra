@@ -307,29 +307,74 @@ pub(super) fn required(
     if !enabled(metadata, plan) {
         return false;
     }
+    needs_rating(Some(metadata), graph, options)
+}
+
+pub(crate) fn needs_rating(
+    meta: Option<&TaskMetadata>,
+    graph: &WorkflowGraph,
+    options: &TaskOptions,
+) -> bool {
     use crate::harness_config::RefactorMinimum::*;
-    if metadata.has_replan() && !matches!(options.replan_minimum, Low | Disabled) {
-        return true;
-    }
-    if metadata
-        .graph
-        .as_ref()
-        .is_some_and(|g| g.step("refactor").is_some())
-        && !matches!(options.refactor_minimum, Low | Disabled)
+    let stored = meta.and_then(|m| m.graph.as_ref()).unwrap_or(graph);
+    if stored.step("replan").is_some() && !matches!(options.replan_minimum, Low | Disabled)
+        || stored.step("refactor").is_some() && !matches!(options.refactor_minimum, Low | Disabled)
     {
         return true;
     }
     graph.steps().iter().any(|step| {
         if crate::task_options::builtin_review_step_disabled(
-            &metadata.workflow_id,
+            crate::workflows::PLAN_IMPLEMENT_REVIEW_WORKFLOW_ID,
             &step.id,
             options.review_minimum,
-        ) || crate::task_options::disabled_builtin_review(metadata, &step.id)
+        ) || meta.is_some_and(|m| crate::task_options::disabled_builtin_review(m, &step.id))
         {
             return false;
         }
         super::automatic_roles(step, options).is_some()
     })
+}
+
+#[derive(Default)]
+pub(crate) struct PlanWork {
+    pub planning: bool,
+    pub classification: bool,
+}
+
+// Use only metadata here. Recovery additionally verifies the artifact on disk.
+pub(crate) fn saved_plan(meta: &TaskMetadata) -> Option<&crate::artifacts::StepExecutionRecord> {
+    let plan = meta.step("plan")?;
+    meta.latest_step_execution("plan").filter(|e| {
+        e.attempt == plan.attempts
+            && match plan.status {
+                StepStatus::Completed | StepStatus::Skipped => false,
+                StepStatus::Pending => e.interactive_import && e.completed_at.is_none(),
+                StepStatus::Blocked => e.difficulty.is_some(),
+                _ => e.interactive_import || e.difficulty.is_some() || plan.artifact.is_some(),
+            }
+    })
+}
+
+pub(crate) fn expected_plan_work(
+    meta: &TaskMetadata,
+    graph: &WorkflowGraph,
+    options: &TaskOptions,
+) -> PlanWork {
+    let Some(plan) = meta.step("plan") else {
+        return PlanWork::default();
+    };
+    if matches!(plan.status, StepStatus::Completed | StepStatus::Skipped) {
+        return PlanWork::default();
+    }
+    let saved = saved_plan(meta);
+    PlanWork {
+        planning: saved.is_none(),
+        classification: required(meta, graph, options)
+            && matches!(
+                saved.and_then(|e| e.difficulty.as_ref()),
+                None | Some(Progress::Pending)
+            ),
+    }
 }
 
 pub(super) fn recoverable(
@@ -669,9 +714,6 @@ impl TaskRunner {
         control: &TaskControl,
         options: &GraphExecutionOptions,
         automatic_review_reworks: &mut u32,
-        harness: HarnessKind,
-        mut profile: HarnessOptions,
-        selection: crate::artifacts::ModelSelection,
     ) -> Result<StepDisposition> {
         let plan = store.read_markdown_artifact("plan")?;
         let execution = metadata
@@ -705,6 +747,9 @@ impl TaskRunner {
             }
             Some(Progress::Pending) | None if !classify => None,
             Some(Progress::Pending) | None => {
+                if execution.difficulty.is_none() {
+                    save(store, metadata, Progress::Pending)?;
+                }
                 if control.cancellation_token.is_cancelled() {
                     bail!("cancelled before difficulty classification");
                 }
@@ -733,9 +778,27 @@ impl TaskRunner {
                     Some(snapshot),
                     &values,
                 )?;
+                let role = HarnessRole::Classification;
+                let config = &options.harness_config;
+                let base = crate::harness_config::profile_for_role_or_default(config, role);
+                let resolved = effective_profile_from_base_with_preset(
+                    &options.model_catalog,
+                    Some(role),
+                    base.clone(),
+                    config.model_preset,
+                );
+                let selection = explain_base(
+                    INVOCATION,
+                    Some(role),
+                    &TaskOptions::default(),
+                    &base,
+                    &resolved,
+                    config.model_preset,
+                );
+                let harness = resolved.harness;
+                let mut profile = resolved.harness_options();
                 if harness.real_kind() == HarnessKind::Codex {
-                    profile.effort =
-                        Some(profile.codex_effort_for_role(step.harness_role).to_owned());
+                    profile.effort = Some(profile.codex_effort_for_role(Some(role)).to_owned());
                 }
                 profile.force_codex_read_only_without_full_access();
                 profile.approval_policy = Some(crate::harness_adapters::ApprovalPolicy::Auto);
@@ -758,7 +821,7 @@ impl TaskRunner {
                 execution.idle_recovery.policy.max_recoveries = 0;
                 let request = HarnessRequest {
                     harness,
-                    harness_role: None,
+                    harness_role: Some(role),
                     step_id: INVOCATION.into(),
                     skill: None,
                     skill_source: None,

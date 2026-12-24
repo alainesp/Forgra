@@ -24,6 +24,28 @@ pub(super) fn load_workflow_target_settings(
 }
 
 impl WorkflowPreviewProfiles<'_> {
+    pub(super) fn classification(
+        &self,
+        workflow: &str,
+        graph: &WorkflowGraph,
+    ) -> Option<HarnessProfile> {
+        if workflow != crate::workflows::PLAN_IMPLEMENT_REVIEW_WORKFLOW_ID {
+            return None;
+        }
+        let mut options = self.options.clone();
+        options.replan_minimum = self.config.replan.minimum_difficulty;
+        options.refactor_minimum = self.config.refactor.minimum_difficulty;
+        options.review_minimum = self.review_minimum();
+        crate::task_runner::needs_rating(None, graph, &options).then(|| {
+            crate::harness_config::effective_profile_for_role(
+                &self.config,
+                &self.catalog,
+                HarnessRole::Classification,
+            )
+            .for_display(&self.catalog)
+        })
+    }
+
     pub(super) fn launch_profile(&self, step: &Step) -> HarnessProfile {
         self.manual_profile(step, false)
     }

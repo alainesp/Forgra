@@ -146,11 +146,12 @@ impl Row {
 const PROFILE_INDENT: usize = 2;
 const PROFILE_GAP: usize = 2;
 const ROLE_PROFILE_HEADERS: [&str; 2] = ["Role", "Model / Effort"];
-const ROLE_PROFILE_ROLES: [(HarnessRole, &str); 6] = [
+const ROLE_PROFILE_ROLES: [(HarnessRole, &str); 7] = [
     (HarnessRole::Git, "Git"),
     (HarnessRole::ConflictResolution, "Conflict resolution"),
     (HarnessRole::WorkflowAsk, "Ask"),
     (HarnessRole::WorkflowPlan, "Plan"),
+    (HarnessRole::Classification, "Classification"),
     (HarnessRole::Replan, "Replan"),
     (HarnessRole::Refactor, "Refactor"),
 ];
@@ -652,7 +653,7 @@ impl Body {
     }
 
     fn model_warning(&mut self) {
-        self.warning("Applying onboarding resets model and effort for 14 roles. Customized Explain settings stay unchanged.");
+        self.warning("Applying onboarding resets model and effort for 15 roles. Customized Explain settings stay unchanged.");
     }
 
     fn tasks(&mut self, w: &OnboardingWizard) {

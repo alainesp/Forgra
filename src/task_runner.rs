@@ -117,7 +117,7 @@ pub(crate) fn is_user_abort_error(error: &str) -> bool {
 
 pub(crate) mod blocked_worktree;
 mod difficulty;
-pub(crate) use difficulty::replan_eligible;
+pub(crate) use difficulty::{expected_plan_work, needs_rating, replan_eligible, saved_plan};
 pub(crate) mod fix;
 mod refactor;
 
@@ -4338,9 +4338,7 @@ impl TaskRunner {
             options
                 .refresh(store, metadata)
                 .context(crate::harness_adapters::approval::ApprovalStop)?;
-            let (profile, selection, _) =
-                options.attempt_profile(step, store, metadata, process_cwd)?;
-            let (harness, harness_options) = (profile.harness, profile.harness_options());
+            let harness = metadata.step("plan").and_then(|plan| plan.harness);
             // Exclude time spent stopped and reopen the same execution for classification.
             let plan = metadata.step_mut("plan")?;
             if plan.started_at.is_none() {
@@ -4365,7 +4363,7 @@ impl TaskRunner {
                 execution.started_at = resumed_start;
                 execution.completed_at = None;
             }
-            mark_step_resumed_running(store, metadata, step, run_worktree, Some(harness))?;
+            mark_step_resumed_running(store, metadata, step, run_worktree, harness)?;
             send_step_started(control, store, metadata, step, run_worktree);
             return self
                 .finish_plan(
@@ -4377,9 +4375,6 @@ impl TaskRunner {
                     control,
                     options,
                     automatic_review_reworks,
-                    harness,
-                    harness_options,
-                    selection,
                 )
                 .await;
         }
@@ -5052,9 +5047,6 @@ impl TaskRunner {
                             control,
                             options,
                             automatic_review_reworks,
-                            harness,
-                            harness_options,
-                            selection,
                         )
                         .await;
                 }
@@ -10107,8 +10099,14 @@ fn stop_step_for_provider_rate_limit(
     details: &ProviderRateLimitDetails,
 ) -> Result<ProviderRateLimitStop> {
     let message = details.stop_message();
+    let classifying = step_id == "plan"
+        && metadata
+            .latest_step_execution(step_id)
+            .is_some_and(|e| e.difficulty.is_some());
     metadata.update_step(step_id, |step_meta| {
-        step_meta.harness = Some(harness);
+        if !classifying {
+            step_meta.harness = Some(harness);
+        }
         if step_meta.worktree.is_none()
             && let Some(worktree) = worktree
         {

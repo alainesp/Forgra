@@ -123,7 +123,7 @@ pub struct ForgraConfig {
     pub worktrees: WorktreeConfig,
     pub replan: RefactorConfig,
     pub refactor: RefactorConfig,
-    pub subtasks: RefactorConfig,
+    pub subtasks: SubtasksConfig,
     pub review: ReviewConfig,
     // Runtime-only: populated from the project's validated TUI preference.
     pub(crate) model_preset: ModelPreset,
@@ -359,7 +359,7 @@ struct RawForgraConfig {
     #[serde(default)]
     refactor: RefactorConfig,
     #[serde(default, deserialize_with = "crate::json_object::deserialize_object")]
-    subtasks: RefactorConfig,
+    subtasks: SubtasksConfig,
     #[serde(default)]
     review: ReviewConfig,
 }
@@ -755,6 +755,25 @@ impl RefactorMinimum {
 #[serde(default, deny_unknown_fields)]
 pub struct RefactorConfig {
     pub minimum_difficulty: RefactorMinimum,
+}
+
+pub(crate) fn default_subtasks_minimum() -> RefactorMinimum {
+    RefactorMinimum::XHigh
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SubtasksConfig {
+    #[serde(default = "default_subtasks_minimum")]
+    pub minimum_difficulty: RefactorMinimum,
+}
+
+impl Default for SubtasksConfig {
+    fn default() -> Self {
+        Self {
+            minimum_difficulty: default_subtasks_minimum(),
+        }
+    }
 }
 
 pub(crate) fn update_replan_minimum(base: &Utf8Path, minimum: RefactorMinimum) -> Result<()> {
@@ -2325,7 +2344,7 @@ mod tests {
                 .unwrap()
                 .subtasks
                 .minimum_difficulty,
-            High
+            XHigh
         );
     }
 
@@ -2339,7 +2358,7 @@ mod tests {
                 .unwrap()
                 .subtasks
                 .minimum_difficulty,
-            RefactorMinimum::High
+            RefactorMinimum::XHigh
         );
         assert!(!path.exists(), "reads must not create configuration");
         fs::create_dir_all(path.parent().unwrap()).unwrap();
@@ -2350,7 +2369,7 @@ mod tests {
                     .unwrap()
                     .subtasks
                     .minimum_difficulty,
-                RefactorMinimum::High
+                RefactorMinimum::XHigh
             );
             assert_eq!(fs::read_to_string(&path).unwrap(), raw);
         }

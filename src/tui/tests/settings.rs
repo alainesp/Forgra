@@ -908,7 +908,7 @@ fn workflow_difficulty_settings_picker_keyboard_mouse_cancel_and_persistence() {
         app.settings.popover,
         Some(SettingsPopover::MinimumDifficulty {
             action: SettingsAction::MinimumAutoSubtaskDifficulty,
-            selected: 2
+            selected: 3
         })
     ));
     app.handle_settings_key(key(KeyCode::Down));
@@ -916,7 +916,7 @@ fn workflow_difficulty_settings_picker_keyboard_mouse_cancel_and_persistence() {
         app.settings.popover,
         Some(SettingsPopover::MinimumDifficulty {
             action: SettingsAction::MinimumAutoSubtaskDifficulty,
-            selected: 3
+            selected: 4
         })
     ));
     {
@@ -933,9 +933,7 @@ fn workflow_difficulty_settings_picker_keyboard_mouse_cancel_and_persistence() {
             });
             let line = buffer_row_text(&buffer, row.area.y, row.area.x, row.area.width);
             assert!(
-                line.contains(
-                    "[High ▾]  Automatically runs subtasks on High and xHigh Auto Plans."
-                ),
+                line.contains("[xHigh ▾]  Automatically runs subtasks only on xHigh Auto Plans."),
                 "{line}"
             );
             assert!(buffer_to_text(&buffer).contains("Minimum auto-subtask difficulty"));
@@ -943,14 +941,14 @@ fn workflow_difficulty_settings_picker_keyboard_mouse_cancel_and_persistence() {
     }
     assert_eq!(
         app.forgra_config.subtasks.minimum_difficulty,
-        RefactorMinimum::High
+        RefactorMinimum::XHigh
     );
     app.handle_settings_key(key(KeyCode::Esc));
     assert!(app.settings.popover.is_none());
     assert_eq!(fs::read_to_string(&path).unwrap(), before_subtasks);
     assert_eq!(
         app.forgra_config.subtasks.minimum_difficulty,
-        RefactorMinimum::High
+        RefactorMinimum::XHigh
     );
 
     app.handle_settings_key(key(KeyCode::Char(' ')));
@@ -966,7 +964,7 @@ fn workflow_difficulty_settings_picker_keyboard_mouse_cancel_and_persistence() {
     assert_eq!(fs::read_to_string(&path).unwrap(), before_subtasks);
 
     app.handle_settings_key(key(KeyCode::Enter));
-    for _ in 0..3 {
+    for _ in 0..4 {
         app.handle_settings_key(key(KeyCode::Up));
     }
     assert!(matches!(
@@ -1067,10 +1065,10 @@ fn workflow_difficulty_settings_picker_keyboard_mouse_cancel_and_persistence() {
 /// Drive the workflow-difficulty pickers the way
 /// `workflow_difficulty_settings_picker_keyboard_mouse_cancel_and_persistence`
 /// does, as a reusable fixture for end-to-end scenarios: start from the
-/// default High minimums, confirm Low for Replan and for automatic subtasks,
-/// and prove the saved `.forgra/config.json` plus a freshly opened owning
-/// TUI both carry Low while the Refactor minimum stays High and Review
-/// stays enabled.
+/// default minimums (High for Replan, xHigh for automatic subtasks),
+/// confirm Low for Replan and for automatic subtasks, and prove the saved
+/// `.forgra/config.json` plus a freshly opened owning TUI both carry Low
+/// while the Refactor minimum stays High and Review stays enabled.
 pub(crate) fn save_low_automatic_split_thresholds(root: &Utf8Path) {
     use crate::harness_config::{RefactorMinimum, load_validated_forgra_config};
 
@@ -1078,7 +1076,7 @@ pub(crate) fn save_low_automatic_split_thresholds(root: &Utf8Path) {
     assert!(app.owns_workspace());
     assert_eq!(
         app.forgra_config.subtasks.minimum_difficulty,
-        RefactorMinimum::High
+        RefactorMinimum::XHigh
     );
     assert_eq!(
         app.forgra_config.replan.minimum_difficulty,
@@ -1090,7 +1088,7 @@ pub(crate) fn save_low_automatic_split_thresholds(root: &Utf8Path) {
     );
     app.open_core_tab(MainView::Settings);
     let key = |code| KeyEvent::new(code, KeyModifiers::NONE);
-    let confirm_low = |app: &mut TuiApp, action: SettingsAction| {
+    let confirm_low = |app: &mut TuiApp, action: SettingsAction, expected_selected: usize| {
         render_to_text(app, 140, 46);
         let row = main_hit(
             app,
@@ -1104,11 +1102,12 @@ pub(crate) fn save_low_automatic_split_thresholds(root: &Utf8Path) {
         assert!(
             matches!(
                 app.settings.popover,
-                Some(SettingsPopover::MinimumDifficulty { action: a, selected: 2 }) if a == action
+                Some(SettingsPopover::MinimumDifficulty { action: a, selected }) if a == action && selected == expected_selected
             ),
-            "expected the {action:?} picker at its High default"
+            "expected the {action:?} picker at its default"
         );
-        for _ in 0..3 {
+        // Up wraps to Disabled (index 4), then Down reaches Low (index 0).
+        for _ in 0..expected_selected + 1 {
             app.handle_settings_key(key(KeyCode::Up));
         }
         app.handle_settings_key(key(KeyCode::Down));
@@ -1117,8 +1116,8 @@ pub(crate) fn save_low_automatic_split_thresholds(root: &Utf8Path) {
         app.handle_settings_key(key(KeyCode::Enter));
         assert!(app.settings.popover.is_none());
     };
-    confirm_low(&mut app, SettingsAction::MinimumReplanDifficulty);
-    confirm_low(&mut app, SettingsAction::MinimumAutoSubtaskDifficulty);
+    confirm_low(&mut app, SettingsAction::MinimumReplanDifficulty, 2);
+    confirm_low(&mut app, SettingsAction::MinimumAutoSubtaskDifficulty, 3);
     drop(app);
 
     let saved = load_validated_forgra_config(root).unwrap();
@@ -2440,7 +2439,7 @@ fn settings_preferences_layout_and_scroll_without_io() {
             if offset == 6 {
                 assert!(
                     line.contains(
-                        "[High ▾]  Automatically runs subtasks on High and xHigh Auto Plans."
+                        "[xHigh ▾]  Automatically runs subtasks only on xHigh Auto Plans."
                     ),
                     "{line}"
                 );

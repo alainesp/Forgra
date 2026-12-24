@@ -1055,7 +1055,11 @@ async fn resume_restores_persisted_runtime_options() {
         .unwrap()
         .read_metadata()
         .unwrap();
-    assert_eq!(metadata.runtime_options, Some(options));
+    // Fresh preparation froze the subtask threshold from project
+    // configuration (xHigh when absent); resume preserved that frozen value.
+    let mut expected = options;
+    expected.subtasks_minimum = crate::harness_config::RefactorMinimum::XHigh;
+    assert_eq!(metadata.runtime_options, Some(expected));
 }
 
 #[tokio::test]

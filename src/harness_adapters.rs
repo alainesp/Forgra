@@ -2047,10 +2047,13 @@ mod tests {
                     .all(Option::is_none)
             );
             saved_options.profile_approvals.clear();
-            let expected_options = options.clone().with_step_automation_overrides([
+            let mut expected_options = options.clone().with_step_automation_overrides([
                 ("plan".into(), StepAutomationMode::Automatic),
                 ("replan".into(), StepAutomationMode::Manual),
             ]);
+            // Preparation froze the subtask threshold from project
+            // configuration, whose absent-setting default is now xHigh.
+            expected_options.subtasks_minimum = crate::harness_config::RefactorMinimum::XHigh;
             assert_eq!(&saved_options, &expected_options);
         }
         Ok(())

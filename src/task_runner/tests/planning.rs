@@ -243,6 +243,9 @@ async fn pending_task_start_restores_persisted_runtime_options() {
     crate::harness_config::update_review_minimum(&target, ReviewMinimum::Low).unwrap();
     let mut options = options;
     options.review_minimum = ReviewMinimum::High;
+    // Preparation froze the subtask threshold from project configuration,
+    // whose absent-setting default is now xHigh.
+    options.subtasks_minimum = crate::harness_config::RefactorMinimum::XHigh;
     let started = runner
         .start_prepared(&target, pending.task_id, TaskControl::default())
         .await
@@ -4426,6 +4429,9 @@ async fn running_eligible_fixture()
         start_plan_split_task(eligible_split_score("high"), TaskOptions::default()).await?;
     let store = ArtifactStore::open(&target, id)?;
     let mut m = store.read_metadata()?;
+    // The fixture exercises a frozen High threshold against a High score;
+    // freeze it explicitly instead of relying on the xHigh config default.
+    set_frozen_minimum(&mut m, crate::harness_config::RefactorMinimum::High);
     mark_plan_running(&store, &mut m)?;
     Ok((temp, target, store, m))
 }

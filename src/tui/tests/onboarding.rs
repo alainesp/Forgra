@@ -226,12 +226,12 @@ fn onboarding_subtasks_threshold_inherits_cycles_resets_and_focuses() {
         app.onboarding.as_ref().unwrap().subtasks,
         RefactorMinimum::Disabled
     );
-    // Reset restores the High default in the wizard only.
+    // Reset restores the xHigh default in the wizard only.
     app.handle_onboarding_key(key(KeyCode::Char(' ')), &tx)
         .unwrap();
     assert_eq!(
         app.onboarding.as_ref().unwrap().subtasks,
-        RefactorMinimum::High
+        RefactorMinimum::XHigh
     );
 
     // With Review enabled, Subtasks also sits between Replan and Refactor,
@@ -269,12 +269,12 @@ fn onboarding_subtasks_threshold_inherits_cycles_resets_and_focuses() {
 fn onboarding_subtasks_threshold_defaults_rerun_and_cancellation() {
     use crate::harness_config::RefactorMinimum;
 
-    // No saved configuration: the wizard draft starts at the High default.
+    // No saved configuration: the wizard draft starts at the xHigh default.
     let (_temp, root) = temp_root();
     let app = TuiApp::new(root.clone()).unwrap();
     assert_eq!(
         app.onboarding.as_ref().unwrap().subtasks,
-        RefactorMinimum::High
+        RefactorMinimum::XHigh
     );
 
     // Rerunning from Settings initializes from the loaded configuration.

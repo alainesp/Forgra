@@ -425,7 +425,7 @@ mod tests {
                 .minimum_difficulty,
             RefactorMinimum::Medium
         );
-        // An older version 1 snapshot without `subtasks` seeds the High default.
+        // An older version 1 snapshot without `subtasks` seeds the xHigh default.
         let (_legacy, legacy) = temp_utf8_dir();
         fs::write(
             &path,
@@ -438,7 +438,7 @@ mod tests {
                 .unwrap()
                 .subtasks
                 .minimum_difficulty,
-            RefactorMinimum::High
+            RefactorMinimum::XHigh
         );
     }
 

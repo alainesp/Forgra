@@ -1,5 +1,5 @@
 use super::*;
-use crate::harness_config::{ModelPreset, onboarding_selection};
+use crate::harness_config::{ModelPreset, default_subtasks_minimum, onboarding_selection};
 
 use crate::harness_config::ForgraConfig;
 use crate::harness_config::ReviewReworkEffort;
@@ -318,7 +318,7 @@ impl OnboardingWizard {
             tests_only: false,
             max_active: None,
             replan: Default::default(),
-            subtasks: Default::default(),
+            subtasks: default_subtasks_minimum(),
             refactor: Default::default(),
             minimum: ReviewMinimum::default(),
             effort: ReviewReworkEffort::Adaptive,
@@ -1222,7 +1222,9 @@ impl TuiApp {
                         }
                         OnboardingSetupFocus::MaxActive => onboarding.max_active = None,
                         OnboardingSetupFocus::Replan => onboarding.replan = Default::default(),
-                        OnboardingSetupFocus::Subtasks => onboarding.subtasks = Default::default(),
+                        OnboardingSetupFocus::Subtasks => {
+                            onboarding.subtasks = default_subtasks_minimum()
+                        }
                         OnboardingSetupFocus::Refactor => onboarding.refactor = Default::default(),
                         OnboardingSetupFocus::Review => {
                             onboarding.minimum = ReviewMinimum::default()

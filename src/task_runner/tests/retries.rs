@@ -681,7 +681,11 @@ async fn retry_step_restores_persisted_run_test_override() {
         .unwrap()
         .read_metadata()
         .unwrap();
-    assert_eq!(metadata.runtime_options, Some(options));
+    // Fresh preparation froze the subtask threshold from project
+    // configuration (xHigh when absent); retry preserved that frozen value.
+    let mut expected = options;
+    expected.subtasks_minimum = crate::harness_config::RefactorMinimum::XHigh;
+    assert_eq!(metadata.runtime_options, Some(expected));
 }
 
 #[tokio::test]

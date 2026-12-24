@@ -167,16 +167,8 @@ struct RoleProfileRow {
 }
 
 struct DifficultyProfileRow {
-    name: String,
     range: String,
     cells: [ProfileCell; 2],
-}
-
-fn difficulty_name_width(rows: &[DifficultyProfileRow]) -> usize {
-    rows.iter()
-        .map(|row| display_width(&row.name))
-        .max()
-        .unwrap_or_default()
 }
 
 fn difficulty_range_width(rows: &[DifficultyProfileRow]) -> usize {
@@ -186,25 +178,18 @@ fn difficulty_range_width(rows: &[DifficultyProfileRow]) -> usize {
         .unwrap_or_default()
 }
 
-fn difficulty_label(row: &DifficultyProfileRow, name_width: usize) -> String {
-    format!("{} {}", pad_display_width(&row.name, name_width), row.range)
+fn difficulty_label(row: &DifficultyProfileRow) -> String {
+    row.range.clone()
 }
 
-fn difficulty_lines(
-    row: &DifficultyProfileRow,
-    name_width: usize,
-    aligned_width: usize,
-    width: usize,
-) -> Vec<String> {
+fn difficulty_lines(row: &DifficultyProfileRow, aligned_width: usize, width: usize) -> Vec<String> {
     if width == 0 {
         return Vec::new();
     }
     if width >= aligned_width {
-        return vec![difficulty_label(row, name_width)];
+        return vec![difficulty_label(row)];
     }
-    let mut lines = wrapped_profile_cell_lines(&row.name, width);
-    lines.extend(wrapped_profile_cell_lines(&row.range, width));
-    lines
+    wrapped_profile_cell_lines(&row.range, width)
 }
 
 fn difficulty_role_headers() -> [String; 2] {
@@ -227,7 +212,11 @@ fn preview_cell(primary: HarnessKind, preset: ModelPreset, role: HarnessRole) ->
     }
 }
 
-fn difficulty_profile_rows(preset: ModelPreset, primary: HarnessKind) -> Vec<DifficultyProfileRow> {
+fn difficulty_profile_rows(
+    preset: ModelPreset,
+    primary: HarnessKind,
+    ascii: bool,
+) -> Vec<DifficultyProfileRow> {
     use crate::artifacts::Difficulty;
     use crate::harness_config::DIFFICULTY_ROLES;
     Difficulty::DESCENDING
@@ -242,8 +231,7 @@ fn difficulty_profile_rows(preset: ModelPreset, primary: HarnessKind) -> Vec<Dif
             });
             let cells = roles.map(|role| preview_cell(primary, preset, role));
             DifficultyProfileRow {
-                name: difficulty.name().to_owned(),
-                range: format!("({})", difficulty.range()),
+                range: difficulty.range_label(ascii),
                 cells,
             }
         })
@@ -721,22 +709,22 @@ impl Body {
                 Focus::Replan,
                 "Minimum replan difficulty",
                 "Replan",
-                w.replan.label().to_owned(),
-                "Low runs for all plans. Medium starts at 4, High at 7 and xHigh at 9.",
+                w.replan.threshold().to_owned(),
+                "1+ runs for all plans. 4+ starts at 4, 7+ at 7 and 9+ at 9.",
             ),
             (
                 Focus::Subtasks,
                 "Minimum auto-subtask difficulty",
                 "Subtasks",
-                w.subtasks.label().to_owned(),
+                w.subtasks.threshold().to_owned(),
                 subtask_description.as_str(),
             ),
             (
                 Focus::Refactor,
                 "Minimum refactor difficulty",
                 "Refactor",
-                w.refactor.label().to_owned(),
-                "Low runs for all plans. Medium starts at 4, High at 7 and xHigh at 9.",
+                w.refactor.threshold().to_owned(),
+                "1+ runs for all plans. 4+ starts at 4, 7+ at 7 and 9+ at 9.",
             ),
         ] {
             let disabled = focus == Focus::Effort && !w.review_effort_controls_enabled();
@@ -932,7 +920,7 @@ impl Body {
     fn difficulty_profiles(&mut self, preset: ModelPreset, primary: HarnessKind) {
         let p = self.p;
         self.heading("Plan difficulty profiles");
-        let rows = difficulty_profile_rows(preset, primary);
+        let rows = difficulty_profile_rows(preset, primary, self.ascii);
         let headers = difficulty_role_headers();
         let indent = if self.width > 2 { PROFILE_INDENT } else { 0 };
         let available = self.width.saturating_sub(indent);
@@ -948,8 +936,7 @@ impl Body {
             return;
         }
 
-        let name_width = difficulty_name_width(&rows);
-        let aligned_width = name_width + 1 + difficulty_range_width(&rows);
+        let aligned_width = difficulty_range_width(&rows);
         let difficulty_desired = minimums[0].max(aligned_width);
         let difficulty_width = difficulty_desired.min(available - minimum_total + minimums[0]);
         let max_model: [usize; 2] = std::array::from_fn(|column| {
@@ -984,7 +971,7 @@ impl Body {
             for row in &rows {
                 let mut line = Row::default();
                 line.pad(indent);
-                line.push(difficulty_label(row, name_width), p.text_style());
+                line.push(difficulty_label(row), p.text_style());
                 line.pad(impl_x);
                 line.push(
                     format!(
@@ -1026,8 +1013,7 @@ impl Body {
         header.push(headers[1].clone(), p.muted_style());
         self.rows.push(header);
         for row in &rows {
-            let row_difficulty_lines =
-                difficulty_lines(row, name_width, aligned_width, difficulty_width);
+            let row_difficulty_lines = difficulty_lines(row, aligned_width, difficulty_width);
             let role_lines = [
                 profile_cell_lines(&row.cells[0], role_widths[0], false),
                 profile_cell_lines(&row.cells[1], role_widths[1], false),
@@ -1069,11 +1055,10 @@ impl Body {
             .map(|header| display_width(header))
             .max()
             .unwrap_or_default();
-        let name_width = difficulty_name_width(rows);
-        let aligned_width = name_width + 1 + difficulty_range_width(rows);
+        let aligned_width = difficulty_range_width(rows);
         for row in rows {
             let difficulty_width = width.saturating_sub(indent).max(1);
-            for part in difficulty_lines(row, name_width, aligned_width, difficulty_width) {
+            for part in difficulty_lines(row, aligned_width, difficulty_width) {
                 let mut line = Row::default();
                 line.pad(indent);
                 line.push(part, p.text_style());

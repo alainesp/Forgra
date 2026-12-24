@@ -539,44 +539,36 @@ fn workflow_difficulty_settings_hints_values_widths_and_review_independence() {
     let mut app = test_app(root);
     app.open_core_tab(MainView::Settings);
     let cases = [
-        (RefactorMinimum::Low, "Low", "Runs {step} on all plans."),
-        (
-            RefactorMinimum::Medium,
-            "Medium",
-            "Runs {step} on Medium, High and xHigh plans.",
-        ),
-        (
-            RefactorMinimum::High,
-            "High",
-            "Runs {step} on High and xHigh plans.",
-        ),
+        (RefactorMinimum::Low, "1+", "Runs {step} on all plans."),
+        (RefactorMinimum::Medium, "4+", "Runs {step} on 4+ plans."),
+        (RefactorMinimum::High, "7+", "Runs {step} on 7+ plans."),
         (
             RefactorMinimum::XHigh,
-            "xHigh",
-            "Runs {step} only on xHigh plans.",
+            "9+",
+            "Runs {step} only on 9+ plans.",
         ),
         (RefactorMinimum::Disabled, "Disabled", "Skips {step}."),
     ];
     let subtask_cases = [
         (
             RefactorMinimum::Low,
-            "Low",
+            "1+",
             "Automatically runs subtasks on all scored Auto Plans.",
         ),
         (
             RefactorMinimum::Medium,
-            "Medium",
-            "Automatically runs subtasks on Medium, High and xHigh Auto Plans.",
+            "4+",
+            "Automatically runs subtasks on 4+ Auto Plans.",
         ),
         (
             RefactorMinimum::High,
-            "High",
-            "Automatically runs subtasks on High and xHigh Auto Plans.",
+            "7+",
+            "Automatically runs subtasks on 7+ Auto Plans.",
         ),
         (
             RefactorMinimum::XHigh,
-            "xHigh",
-            "Automatically runs subtasks only on xHigh Auto Plans.",
+            "9+",
+            "Automatically runs subtasks only on 9+ Auto Plans.",
         ),
         (
             RefactorMinimum::Disabled,
@@ -682,7 +674,7 @@ fn workflow_difficulty_settings_hints_values_widths_and_review_independence() {
             {
                 all_hidden = false;
             }
-            if !line.contains("[High ▾]") {
+            if !line.contains("[7+ ▾]") {
                 all_values_visible = false;
             }
             assert!(
@@ -760,10 +752,7 @@ fn workflow_difficulty_settings_picker_keyboard_mouse_cancel_and_persistence() {
                 )
             });
             let line = buffer_row_text(&buffer, row.area.y, row.area.x, row.area.width);
-            assert!(
-                line.contains("[High ▾]  Runs Replan on High and xHigh plans."),
-                "{line}"
-            );
+            assert!(line.contains("[7+ ▾]  Runs Replan on 7+ plans."), "{line}");
             assert!(buffer_to_text(&buffer).contains("Minimum replan difficulty"));
         }
     }
@@ -933,7 +922,7 @@ fn workflow_difficulty_settings_picker_keyboard_mouse_cancel_and_persistence() {
             });
             let line = buffer_row_text(&buffer, row.area.y, row.area.x, row.area.width);
             assert!(
-                line.contains("[xHigh ▾]  Automatically runs subtasks only on xHigh Auto Plans."),
+                line.contains("[9+ ▾]  Automatically runs subtasks only on 9+ Auto Plans."),
                 "{line}"
             );
             assert!(buffer_to_text(&buffer).contains("Minimum auto-subtask difficulty"));
@@ -2431,22 +2420,17 @@ fn settings_preferences_layout_and_scroll_without_io() {
             assert_eq!(line.chars().nth(34), Some('['));
             assert_eq!(line.contains(" ▾]"), matches!(offset, 5..=7 | 9..=11));
             if offset == 5 {
-                assert!(
-                    line.contains("[High ▾]  Runs Replan on High and xHigh plans."),
-                    "{line}"
-                );
+                assert!(line.contains("[7+ ▾]  Runs Replan on 7+ plans."), "{line}");
             }
             if offset == 6 {
                 assert!(
-                    line.contains(
-                        "[xHigh ▾]  Automatically runs subtasks only on xHigh Auto Plans."
-                    ),
+                    line.contains("[9+ ▾]  Automatically runs subtasks only on 9+ Auto Plans."),
                     "{line}"
                 );
             }
             if offset == 7 {
                 assert!(
-                    line.contains("[High ▾]  Runs Refactor on High and xHigh plans."),
+                    line.contains("[7+ ▾]  Runs Refactor on 7+ plans."),
                     "{line}"
                 );
             }
@@ -2690,7 +2674,7 @@ fn settings_table_renders_roles_and_edits_durable_role_profile() {
     assert!(!text.contains("implement_high"), "{text}");
     app.settings.selection = SettingsSelection::Role(8);
     let scrolled = render_to_text(&mut app, 120, 24);
-    assert!(scrolled.contains("xHigh"), "{scrolled}");
+    assert!(scrolled.contains("9–10"), "{scrolled}");
     app.settings.selection = SettingsSelection::Role(0);
     assert!(text.contains("Harness"));
     assert!(text.contains("Model"));
@@ -3725,7 +3709,7 @@ fn difficulty_settings_groups_and_navigation_without_io() {
             && header_top.find('\u{2502}').unwrap() < header_top.find("Review").unwrap()
     );
     let header_fields = difficulty_text(1);
-    assert_eq!(header_fields.matches("Tier").count(), 1, "{header_fields}");
+    assert_eq!(header_fields.matches("Tier").count(), 0, "{header_fields}");
     assert_eq!(header_fields.matches("Score").count(), 1, "{header_fields}");
     for label in ["Harness", "Model", "Effort", "Speed", "Approval"] {
         assert_eq!(
@@ -3736,20 +3720,15 @@ fn difficulty_settings_groups_and_navigation_without_io() {
     }
     assert!(header_fields.contains('\u{2502}'), "{header_fields}");
     let score_x = header_fields.find("Score").unwrap();
-    for (offset, difficulty, range) in [
-        (2, "xHigh", "9-10"),
-        (3, "High", "7-8"),
-        (4, "Medium", "4-6"),
-        (5, "Low", "1-3"),
-    ] {
+    for (offset, range) in [(2, "9–10"), (3, "7–8"), (4, "4–6"), (5, "1–3")] {
         let row = difficulty_text(offset);
-        assert!(row.starts_with(difficulty), "{row}");
+        assert!(row.starts_with(range), "{row}");
         assert_eq!(
             row.get(score_x..score_x + range.len()),
             Some(range),
             "{row}"
         );
-        assert_eq!(row.matches(difficulty).count(), 1, "{row}");
+        assert_eq!(row.matches(range).count(), 1, "{row}");
         assert!(app.layout.main_content_hits.iter().any(|hit| {
             hit.area.y == difficulty_inner_y + offset as u16
                 && matches!(hit.kind, MainContentHitKind::SettingsCell { .. })
@@ -3831,7 +3810,7 @@ fn difficulty_settings_scroll_keeps_hits_aligned_without_io() {
             text.lines()
                 .nth(hit.area.y as usize)
                 .unwrap()
-                .contains("Low"),
+                .contains("1–3"),
             "{text}"
         );
         assert!(text.contains("Plan Difficulty"), "{text}");
@@ -3881,33 +3860,32 @@ fn difficulty_settings_compact_paired_layout_at_default_terminal_width() {
             && header_top.find('\u{2502}').unwrap() < header_top.find("Review").unwrap()
     );
     let header_fields = row(1);
-    assert_eq!(header_fields.matches("Tier").count(), 1, "{header_fields}");
+    assert_eq!(header_fields.matches("Tier").count(), 0, "{header_fields}");
     assert_eq!(header_fields.matches("Score").count(), 1, "{header_fields}");
-    assert_eq!(header_fields.matches("Harn.").count(), 2, "{header_fields}");
+    assert_eq!(
+        header_fields.matches("Harness").count(),
+        2,
+        "{header_fields}"
+    );
     assert_eq!(header_fields.matches("Model").count(), 2, "{header_fields}");
     assert_eq!(
         header_fields.matches("Effort").count(),
         2,
         "{header_fields}"
     );
-    assert_eq!(header_fields.matches("Spd").count(), 2, "{header_fields}");
+    assert_eq!(header_fields.matches("Speed").count(), 2, "{header_fields}");
     assert_eq!(header_fields.matches("Appr.").count(), 2, "{header_fields}");
     assert!(header_fields.contains('\u{2502}'), "{header_fields}");
     let score_x = header_fields.find("Score").unwrap();
-    for (offset, difficulty, range) in [
-        (2, "xHigh", "9-10"),
-        (3, "High", "7-8"),
-        (4, "Medium", "4-6"),
-        (5, "Low", "1-3"),
-    ] {
+    for (offset, range) in [(2, "9–10"), (3, "7–8"), (4, "4–6"), (5, "1–3")] {
         let line = row(offset);
-        assert!(line.starts_with(difficulty), "{line}");
+        assert!(line.starts_with(range), "{line}");
         assert_eq!(
             line.get(score_x..score_x + range.len()),
             Some(range),
             "{line}"
         );
-        assert_eq!(line.matches(difficulty).count(), 1, "{line}");
+        assert_eq!(line.matches(range).count(), 1, "{line}");
         assert_eq!(line.matches("Codex").count(), 2, "{line}");
         assert_eq!(line.matches("Ask").count(), 2, "{line}");
         assert!(line.contains('\u{2502}'), "{line}");
@@ -3944,28 +3922,19 @@ fn difficulty_settings_stacks_below_eighty_usable_columns() {
                 panel.width - 2,
             )
         };
-        assert_eq!(
-            row(0).trim(),
-            "Tier   Score Role      Harness     Model         Effort Speed     Approval",
-            "{}",
-            row(0)
-        );
         let fields = row(0);
+        assert!(!fields.contains("Tier"), "{fields}");
+        assert!(fields.trim_start().starts_with("Score"), "{fields}");
         for label in [
-            "Tier", "Score", "Role", "Harness", "Model", "Effort", "Speed", "Approval",
+            "Score", "Role", "Harness", "Model", "Effort", "Speed", "Approval",
         ] {
             assert!(fields.contains(label), "{label}: {fields}");
         }
         let score_x = fields.find("Score").unwrap();
-        for (offset, difficulty, range) in [
-            (1, "xHigh", "9-10"),
-            (3, "High", "7-8"),
-            (5, "Medium", "4-6"),
-            (7, "Low", "1-3"),
-        ] {
+        for (offset, range) in [(1, "9–10"), (3, "7–8"), (5, "4–6"), (7, "1–3")] {
             let implement = row(offset);
             let review = row(offset + 1);
-            assert!(implement.starts_with(difficulty), "{implement}");
+            assert!(implement.starts_with(range), "{implement}");
             assert_eq!(
                 implement.get(score_x..score_x + range.len()),
                 Some(range),
@@ -3975,7 +3944,7 @@ fn difficulty_settings_stacks_below_eighty_usable_columns() {
             assert!(implement.contains("Codex"), "{implement}");
             assert!(implement.contains("Ask the User"), "{implement}");
             assert!(implement.contains("Standard"), "{implement}");
-            assert!(!review.trim_start().starts_with(difficulty), "{review}");
+            assert!(!review.trim_start().starts_with(range), "{review}");
             assert!(!review.contains(range), "{review}");
             assert!(review.contains("Review"), "{review}");
             assert!(review.contains("Codex"), "{review}");
@@ -4024,7 +3993,7 @@ fn difficulty_settings_short_pane_keeps_headers_and_selected_row_visible() {
         .join("\n");
     assert!(panel_text.contains("Implement"), "{panel_text}");
     assert!(panel_text.contains("Review"), "{panel_text}");
-    assert!(panel_text.contains("Tier"), "{panel_text}");
+    assert!(!panel_text.contains("Tier"), "{panel_text}");
     assert!(panel_text.contains("Score"), "{panel_text}");
     assert!(!panel_text.contains("Plan difficulty"), "{panel_text}");
     let hit = main_hit(&app, |kind| {
@@ -4037,7 +4006,7 @@ fn difficulty_settings_short_pane_keeps_headers_and_selected_row_visible() {
         )
     });
     let line = buffer_row_text(&buffer, hit.area.y, panel.x + 1, panel.width - 2);
-    assert!(line.contains("Low"), "{line}");
+    assert!(line.contains("1–3"), "{line}");
     assert!(line.contains("Codex"), "{line}");
 }
 
@@ -4287,7 +4256,7 @@ fn difficulty_settings_mouse_targets_picker_anchor_and_title_expansion() {
     let title_line = text.lines().nth(panel.y as usize).unwrap();
     assert!(title_line.contains("Plan Difficulty"), "{title_line}");
     assert!(title_line.contains("Implement"), "{title_line}");
-    assert!(title_line.contains("High"), "{title_line}");
+    assert!(title_line.contains("7–8"), "{title_line}");
     assert!(title_line.contains("Model"), "{title_line}");
     assert!(
         title_line.contains("implement-long-model-value"),
@@ -4370,7 +4339,7 @@ fn difficulty_settings_resize_preserves_selection_and_profiles_stay_independent(
 }
 
 #[test]
-fn difficulty_settings_width_boundaries_align_tiers_and_scores() {
+fn difficulty_settings_width_boundaries_align_scores() {
     let (_temp, root) = temp_git_root();
     let mut app = test_app(root);
     app.open_core_tab(MainView::Settings);
@@ -4424,18 +4393,15 @@ fn difficulty_settings_width_boundaries_align_tiers_and_scores() {
             assert!(header_top.contains('\u{2502}'), "{header_top}");
             assert!(header_top.contains("Review"), "{header_top}");
             let header_fields = row(1);
-            assert_eq!(header_fields.matches("Tier").count(), 1, "{header_fields}");
+            assert_eq!(header_fields.matches("Tier").count(), 0, "{header_fields}");
             assert_eq!(header_fields.matches("Score").count(), 1, "{header_fields}");
             let score_x = header_fields.find("Score").unwrap();
             if target == 80 {
-                assert_eq!(score_x, 7, "{header_fields}");
-                assert!(
-                    header_fields.starts_with("Tier   Score "),
-                    "{header_fields}"
-                );
+                assert_eq!(score_x, 0, "{header_fields}");
+                assert!(header_fields.starts_with("Score "), "{header_fields}");
                 for (role_index, expected_widths) in [
-                    (implement_high, [5u16, 8, 6, 4, 5]),
-                    (review_high, [5u16, 8, 6, 4, 5]),
+                    (implement_high, [7u16, 8, 6, 5, 5]),
+                    (review_high, [7u16, 8, 6, 5, 5]),
                 ] {
                     for (column, expected_width) in [
                         SettingsColumn::Harness,
@@ -4452,17 +4418,9 @@ fn difficulty_settings_width_boundaries_align_tiers_and_scores() {
                     }
                 }
             }
-            for (rank, (difficulty, range)) in [
-                ("xHigh", "9-10"),
-                ("High", "7-8"),
-                ("Medium", "4-6"),
-                ("Low", "1-3"),
-            ]
-            .into_iter()
-            .enumerate()
-            {
+            for (rank, range) in ["9–10", "7–8", "4–6", "1–3"].into_iter().enumerate() {
                 let line = row(2 + rank);
-                assert!(line.starts_with(difficulty), "{line}");
+                assert!(line.starts_with(range), "{line}");
                 assert_eq!(
                     line.get(score_x..score_x + range.len()),
                     Some(range),
@@ -4474,49 +4432,22 @@ fn difficulty_settings_width_boundaries_align_tiers_and_scores() {
             assert_eq!(app.settings.layout_mode, SettingsLayoutMode::Stacked);
             assert_eq!(panel.height, 11);
             let header_fields = row(0);
-            assert!(header_fields.contains("Tier"), "{header_fields}");
+            assert!(!header_fields.contains("Tier"), "{header_fields}");
             assert!(header_fields.contains("Role"), "{header_fields}");
-            let score_x = header_fields.find("Score");
-            if target >= 55 {
-                let score_x = score_x.expect("Score header");
-                assert_eq!(header_fields.matches("Score").count(), 1, "{header_fields}");
-                for (rank, (difficulty, range)) in [
-                    ("xHigh", "9-10"),
-                    ("High", "7-8"),
-                    ("Medium", "4-6"),
-                    ("Low", "1-3"),
-                ]
-                .into_iter()
-                .enumerate()
-                {
-                    let implement = row(1 + rank * 2);
-                    let review = row(2 + rank * 2);
-                    assert!(implement.starts_with(difficulty), "{implement}");
-                    assert_eq!(
-                        implement.get(score_x..score_x + range.len()),
-                        Some(range),
-                        "width {target}: {implement}"
-                    );
-                    assert!(implement.contains("Implement"), "{implement}");
-                    assert!(!review.contains(difficulty), "{review}");
-                    assert!(!review.contains(range), "{review}");
-                    assert!(review.contains("Review"), "{review}");
-                }
-            } else {
-                assert_eq!(score_x, None, "{header_fields}");
-                for (rank, difficulty) in ["xHigh", "High", "Medium", "Low"].into_iter().enumerate()
-                {
-                    let implement = row(1 + rank * 2);
-                    let review = row(2 + rank * 2);
-                    assert!(implement.starts_with(difficulty), "{implement}");
-                    assert!(implement.contains("Implement"), "{implement}");
-                    for range in ["9-10", "7-8", "4-6", "1-3"] {
-                        assert!(!implement.contains(range), "{implement}");
-                        assert!(!review.contains(range), "{review}");
-                    }
-                    assert!(!review.contains(difficulty), "{review}");
-                    assert!(review.contains("Review"), "{review}");
-                }
+            let score_x = header_fields.find("Score").expect("Score header");
+            assert_eq!(header_fields.matches("Score").count(), 1, "{header_fields}");
+            for (rank, range) in ["9–10", "7–8", "4–6", "1–3"].into_iter().enumerate() {
+                let implement = row(1 + rank * 2);
+                let review = row(2 + rank * 2);
+                assert!(implement.starts_with(range), "{implement}");
+                assert_eq!(
+                    implement.get(score_x..score_x + range.len()),
+                    Some(range),
+                    "width {target}: {implement}"
+                );
+                assert!(implement.contains("Implement"), "{implement}");
+                assert!(!review.contains(range), "{review}");
+                assert!(review.contains("Review"), "{review}");
             }
         }
     }
@@ -4730,7 +4661,7 @@ fn difficulty_settings_short_terminal_redistributes_height_and_caps_panels() {
 }
 
 #[test]
-fn difficulty_settings_isolated_stacked_review_row_repeats_tier_and_score() {
+fn difficulty_settings_isolated_stacked_review_row_repeats_score() {
     let (_temp, root) = temp_git_root();
     let mut app = test_app(root);
     app.open_core_tab(MainView::Settings);
@@ -4761,17 +4692,17 @@ fn difficulty_settings_isolated_stacked_review_row_repeats_tier_and_score() {
         };
         let implement_low_visible = (inner_y + 1..review_hit.area.y).any(|y| {
             let line = buffer_row_text(&buffer, y, panel.x + 1, panel.width - 2);
-            line.starts_with("Low") && line.contains("Implement")
+            line.starts_with("1–3") && line.contains("Implement")
         });
         if implement_low_visible {
             continue;
         }
         found = true;
         let review_line = buffer_row_text(&buffer, review_hit.area.y, panel.x + 1, panel.width - 2);
-        assert!(review_line.starts_with("Low"), "{review_line}");
+        assert!(review_line.starts_with("1–3"), "{review_line}");
         assert_eq!(
-            review_line.get(score_x..score_x + 3),
-            Some("1-3"),
+            review_line.get(score_x..score_x + "1–3".len()),
+            Some("1–3"),
             "{review_line}"
         );
         assert!(review_line.contains("Review"), "{review_line}");
@@ -5397,50 +5328,50 @@ fn settings_layouts_preserve_baseline_below_wide_breakpoint() {
         LayoutCase {
             target: 54,
             mode: SettingsLayoutMode::Stacked,
-            score_visible: false,
+            score_visible: true,
             general: [(1, 8), (10, 5), (16, 6), (23, 9), (33, 21)],
-            implement: [(17, 7), (25, 8), (34, 6), (41, 5), (47, 7)],
-            review: [(17, 7), (25, 8), (34, 6), (41, 5), (47, 7)],
+            implement: [(16, 7), (24, 8), (33, 6), (40, 5), (46, 8)],
+            review: [(16, 7), (24, 8), (33, 6), (40, 5), (46, 8)],
         },
         LayoutCase {
             target: 55,
             mode: SettingsLayoutMode::Stacked,
             score_visible: true,
             general: [(1, 9), (11, 5), (17, 6), (24, 9), (34, 21)],
-            implement: [(23, 5), (29, 8), (38, 6), (45, 4), (50, 5)],
-            review: [(23, 5), (29, 8), (38, 6), (45, 4), (50, 5)],
+            implement: [(16, 8), (25, 8), (34, 6), (41, 5), (47, 8)],
+            review: [(16, 8), (25, 8), (34, 6), (41, 5), (47, 8)],
         },
         LayoutCase {
             target: 79,
             mode: SettingsLayoutMode::Stacked,
             score_visible: true,
             general: [(23, 11), (35, 5), (41, 6), (48, 9), (58, 21)],
-            implement: [(23, 11), (35, 13), (49, 6), (56, 9), (66, 13)],
-            review: [(23, 11), (35, 13), (49, 6), (56, 9), (66, 13)],
+            implement: [(16, 11), (28, 17), (46, 6), (53, 9), (63, 16)],
+            review: [(16, 11), (28, 17), (46, 6), (53, 9), (63, 16)],
         },
         LayoutCase {
             target: 80,
             mode: SettingsLayoutMode::Paired,
             score_visible: true,
             general: [(24, 11), (36, 5), (42, 6), (49, 9), (59, 21)],
-            implement: [(13, 5), (19, 8), (28, 6), (35, 4), (40, 5)],
-            review: [(48, 5), (54, 8), (63, 6), (70, 4), (75, 5)],
+            implement: [(6, 7), (14, 8), (23, 6), (30, 5), (36, 5)],
+            review: [(44, 7), (52, 8), (61, 6), (68, 5), (74, 5)],
         },
         LayoutCase {
             target: 81,
             mode: SettingsLayoutMode::Paired,
             score_visible: true,
             general: [(25, 11), (37, 5), (43, 6), (50, 9), (60, 21)],
-            implement: [(13, 5), (19, 8), (28, 6), (35, 4), (40, 5)],
-            review: [(48, 5), (54, 8), (63, 6), (70, 4), (75, 5)],
+            implement: [(6, 7), (14, 8), (23, 6), (30, 5), (36, 6)],
+            review: [(45, 7), (53, 8), (62, 6), (69, 5), (75, 6)],
         },
         LayoutCase {
             target: 109,
             mode: SettingsLayoutMode::Paired,
             score_visible: true,
             general: [(25, 11), (37, 5), (43, 6), (50, 9), (60, 21)],
-            implement: [(13, 11), (25, 8), (34, 6), (41, 9), (51, 8)],
-            review: [(62, 11), (74, 8), (83, 6), (90, 9), (100, 8)],
+            implement: [(6, 11), (18, 8), (27, 6), (34, 9), (44, 12)],
+            review: [(59, 11), (71, 8), (80, 6), (87, 9), (97, 12)],
         },
     ];
     let columns = [
@@ -5504,12 +5435,12 @@ fn settings_layouts_preserve_baseline_below_wide_breakpoint() {
         );
         match expected_mode {
             SettingsLayoutMode::Paired => {
-                assert_eq!(header_fields.find("Score"), Some(7), "{header_fields}");
+                assert_eq!(header_fields.find("Score"), Some(0), "{header_fields}");
                 let divider_x = header_fields
                     .chars()
                     .position(|ch| ch == '│')
                     .expect("paired divider") as u16;
-                let expected_divider = 13
+                let expected_divider = 6
                     + expected_implement
                         .iter()
                         .map(|(_, width)| *width)
@@ -5535,12 +5466,12 @@ fn settings_layouts_preserve_baseline_below_wide_breakpoint() {
             54 if expected_mode == SettingsLayoutMode::Stacked => {
                 assert_eq!(header_fields.matches("Harness").count(), 1);
                 assert_eq!(header_fields.matches("Speed").count(), 1);
-                assert_eq!(header_fields.matches("Appr.").count(), 1);
+                assert_eq!(header_fields.matches("Approval").count(), 1);
             }
             55 if expected_mode == SettingsLayoutMode::Stacked => {
-                assert_eq!(header_fields.matches("Harn.").count(), 1);
-                assert_eq!(header_fields.matches("Spd").count(), 1);
-                assert_eq!(header_fields.matches("Appr.").count(), 1);
+                assert_eq!(header_fields.matches("Harness").count(), 1);
+                assert_eq!(header_fields.matches("Speed").count(), 1);
+                assert_eq!(header_fields.matches("Approval").count(), 1);
             }
             79 | 109 if expected_mode == SettingsLayoutMode::Paired => {
                 for label in ["Harness", "Model", "Effort", "Speed", "Approval"] {
@@ -5561,7 +5492,7 @@ fn settings_layouts_preserve_baseline_below_wide_breakpoint() {
                 }
             }
             80 | 81 => {
-                for label in ["Harn.", "Spd", "Appr."] {
+                for label in ["Harness", "Speed", "Appr."] {
                     assert_eq!(
                         header_fields.matches(label).count(),
                         2,
@@ -5613,21 +5544,24 @@ fn settings_wide_layout_sizes_groups_from_displayed_content() {
                 implement_high,
                 SettingsColumn::Harness
             ),
-            (13, 11)
+            (6, 11)
         );
         let implement_expected = if target <= 111 {
             [
-                (SettingsColumn::Model, (25, 9)),
-                (SettingsColumn::Effort, (35, 6)),
-                (SettingsColumn::Speed, (42, 5)),
-                (SettingsColumn::Approval, (48, 12)),
+                (SettingsColumn::Model, (19, 9)),
+                (SettingsColumn::Effort, (30, 6)),
+                (SettingsColumn::Speed, (38, 5)),
+                (
+                    SettingsColumn::Approval,
+                    (if target == 111 { 45 } else { 44 }, 12),
+                ),
             ]
         } else {
             [
-                (SettingsColumn::Model, (26, 9)),
-                (SettingsColumn::Effort, (37, 6)),
-                (SettingsColumn::Speed, (45, 5)),
-                (SettingsColumn::Approval, (52, 12)),
+                (SettingsColumn::Model, (19, 9)),
+                (SettingsColumn::Effort, (30, 6)),
+                (SettingsColumn::Speed, (38, 5)),
+                (SettingsColumn::Approval, (45, 12)),
             ]
         };
         for (column, expected) in implement_expected {
@@ -5648,7 +5582,11 @@ fn settings_wide_layout_sizes_groups_from_displayed_content() {
             .chars()
             .position(|ch| ch == '│')
             .expect("paired divider") as u16;
-        let expected_divider = if target <= 111 { 61 } else { 81 };
+        let expected_divider = match target {
+            111 => 58,
+            _ if target <= 111 => 57,
+            _ => 77,
+        };
         assert_eq!(
             divider_x, expected_divider,
             "paired divider at usable {target}"
@@ -5659,11 +5597,7 @@ fn settings_wide_layout_sizes_groups_from_displayed_content() {
             (review_start, 11)
         );
         let review_model_x = review_start + 13;
-        let (review_effort_offset, review_speed_offset, review_approval_offset) = if target <= 111 {
-            (6, 13, 22)
-        } else {
-            (7, 15, 25)
-        };
+        let (review_effort_offset, review_speed_offset, review_approval_offset) = (7, 15, 25);
         for (column, expected) in [
             (SettingsColumn::Model, (review_model_x, 5)),
             (
@@ -5686,7 +5620,13 @@ fn settings_wide_layout_sizes_groups_from_displayed_content() {
             );
         }
         let general_approval_end = 78 + 12;
-        let implement_approval_end = if target <= 111 { 48 + 12 } else { 52 + 12 };
+        let implement_approval_end = if target == 111 {
+            45 + 12
+        } else if target <= 111 {
+            44 + 12
+        } else {
+            45 + 12
+        };
         let review_approval_end = review_model_x + review_approval_offset + 12;
         assert!(
             general_approval_end < target,
@@ -5723,8 +5663,8 @@ fn settings_wide_layout_sizes_groups_from_displayed_content() {
         );
         assert_eq!(
             gaps(implement_high),
-            if target <= 111 {
-                [1, 1, 1, 1]
+            if target == 110 {
+                [2, 2, 2, 1]
             } else {
                 [2, 2, 2, 2]
             },
@@ -5732,11 +5672,7 @@ fn settings_wide_layout_sizes_groups_from_displayed_content() {
         );
         assert_eq!(
             gaps(review_high),
-            if target <= 111 {
-                [2, 1, 1, 1]
-            } else {
-                [2, 2, 2, 2]
-            },
+            [2, 2, 2, 2],
             "review gaps at usable {target}"
         );
         let header_top = buffer_row_text(
@@ -5750,11 +5686,11 @@ fn settings_wide_layout_sizes_groups_from_displayed_content() {
                 .find(text)
                 .map(|index| header_top[..index].chars().count() as u16)
         };
-        let implement_width = implement_approval_end - 13;
+        let implement_width = implement_approval_end - 6;
         let implement_text = crate::tui::display_width("Implement") as u16;
         assert_eq!(
             column_of("Implement"),
-            Some(13 + implement_width.saturating_sub(implement_text) / 2),
+            Some(6 + implement_width.saturating_sub(implement_text) / 2),
             "implement heading center at usable {target}: {header_top}"
         );
         let review_width = review_approval_end - review_start;
@@ -5869,11 +5805,11 @@ fn settings_wide_layout_measures_short_and_empty_values() {
         );
     }
     for (column, expected) in [
-        (SettingsColumn::Harness, (13, 11)),
-        (SettingsColumn::Model, (26, 5)),
-        (SettingsColumn::Effort, (33, 6)),
-        (SettingsColumn::Speed, (41, 5)),
-        (SettingsColumn::Approval, (48, 11)),
+        (SettingsColumn::Harness, (6, 11)),
+        (SettingsColumn::Model, (19, 5)),
+        (SettingsColumn::Effort, (26, 6)),
+        (SettingsColumn::Speed, (34, 5)),
+        (SettingsColumn::Approval, (41, 11)),
     ] {
         assert_eq!(
             settings_relative_cell(&app, difficulty_panel, implement_high, column),
@@ -5931,7 +5867,7 @@ fn settings_wide_layout_measures_double_width_values() {
             implement_high,
             SettingsColumn::Model
         ),
-        (26, 8)
+        (19, 8)
     );
     assert_eq!(
         settings_relative_cell(
@@ -5940,7 +5876,7 @@ fn settings_wide_layout_measures_double_width_values() {
             implement_high,
             SettingsColumn::Approval
         ),
-        (49, 11)
+        (44, 11)
     );
     assert_eq!(
         settings_relative_cell(
@@ -6063,7 +5999,7 @@ fn settings_wide_layout_measures_shortened_and_opencode_values() {
             implement_high,
             SettingsColumn::Model
         ),
-        (26, 10)
+        (19, 10)
     );
     assert_eq!(
         settings_relative_cell(
@@ -6072,7 +6008,7 @@ fn settings_wide_layout_measures_shortened_and_opencode_values() {
             implement_high,
             SettingsColumn::Speed
         ),
-        (46, 18)
+        (39, 18)
     );
     assert_eq!(
         settings_relative_cell(&app, difficulty_panel, review_high, SettingsColumn::Model).1,
@@ -6263,7 +6199,7 @@ fn settings_wide_layout_expands_truncated_titles_recovers_and_updates_after_edit
             SettingsColumn::Model
         )
         .1,
-        12
+        13
     );
     assert_eq!(
         settings_relative_cell(
@@ -6273,7 +6209,7 @@ fn settings_wide_layout_expands_truncated_titles_recovers_and_updates_after_edit
             SettingsColumn::Approval
         )
         .1,
-        9
+        11
     );
     let title = buffer_row_text(
         &buffer,
@@ -6283,7 +6219,7 @@ fn settings_wide_layout_expands_truncated_titles_recovers_and_updates_after_edit
     );
     assert!(title.contains("Plan Difficulty"), "{title}");
     assert!(
-        title.contains(&format!("Implement · High · Model: {model}")),
+        title.contains(&format!("Implement · 7–8 · Model: {model}")),
         "{title}"
     );
 
@@ -6426,7 +6362,7 @@ fn settings_wide_layout_scrolls_and_resizes_with_stable_alignment() {
             implement_xhigh,
             SettingsColumn::Model
         ),
-        (26, 17)
+        (19, 17)
     );
     assert_eq!(
         settings_relative_cell(&app, difficulty_panel, review_xhigh, SettingsColumn::Model).1,
@@ -6544,7 +6480,7 @@ fn settings_wide_layout_scrolls_and_resizes_with_stable_alignment() {
     let difficulty_panel = app.layout.role_panels[1];
     assert_eq!(
         settings_relative_cell(&app, difficulty_panel, review_high, SettingsColumn::Model).1,
-        12
+        13
     );
     render_settings_at_usable_width(&mut app, 109, 44);
     assert_eq!(app.settings.layout_mode, SettingsLayoutMode::Paired);
@@ -6563,7 +6499,7 @@ fn settings_wide_layout_scrolls_and_resizes_with_stable_alignment() {
     let wide_panel = app.layout.role_panels[1];
     assert_eq!(
         settings_relative_cell(&app, wide_panel, review_high, SettingsColumn::Model).1,
-        12
+        13
     );
 }
 

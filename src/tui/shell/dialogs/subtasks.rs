@@ -38,7 +38,12 @@ pub(super) fn document(tasks: &[crate::artifacts::Outcome]) -> String {
             .collect();
         writeln!(graph, "  N{n}[\"{n}. {label}\"]").unwrap();
         writeln!(details, "\n## {n}. {}\n", escape(&t.title)).unwrap();
-        writeln!(details, "**Complexity** {}\n", t.complexity.name()).unwrap();
+        writeln!(
+            details,
+            "**Complexity** {}\n",
+            t.complexity.range_label(false)
+        )
+        .unwrap();
         writeln!(details, "**Scope** {}\n", escape(&t.scope)).unwrap();
         writeln!(details, "**Verification** {}\n", escape(&t.verification)).unwrap();
         details.push_str("**Prerequisites**\n\n");

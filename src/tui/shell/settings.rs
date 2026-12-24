@@ -25,11 +25,9 @@ pub(in crate::tui) fn difficulty_minimum_step(action: SettingsAction) -> Option<
 pub(in crate::tui) fn subtasks_minimum_hint(minimum: RefactorMinimum) -> &'static str {
     match minimum {
         RefactorMinimum::Low => "Automatically runs subtasks on all scored Auto Plans.",
-        RefactorMinimum::Medium => {
-            "Automatically runs subtasks on Medium, High and xHigh Auto Plans."
-        }
-        RefactorMinimum::High => "Automatically runs subtasks on High and xHigh Auto Plans.",
-        RefactorMinimum::XHigh => "Automatically runs subtasks only on xHigh Auto Plans.",
+        RefactorMinimum::Medium => "Automatically runs subtasks on 4+ Auto Plans.",
+        RefactorMinimum::High => "Automatically runs subtasks on 7+ Auto Plans.",
+        RefactorMinimum::XHigh => "Automatically runs subtasks only on 9+ Auto Plans.",
         RefactorMinimum::Disabled => "Disables automatic subtask execution.",
     }
 }
@@ -40,9 +38,9 @@ pub(in crate::tui) fn difficulty_minimum_hint(step: &str, minimum: RefactorMinim
     }
     match minimum {
         RefactorMinimum::Low => format!("Runs {step} on all plans."),
-        RefactorMinimum::Medium => format!("Runs {step} on Medium, High and xHigh plans."),
-        RefactorMinimum::High => format!("Runs {step} on High and xHigh plans."),
-        RefactorMinimum::XHigh => format!("Runs {step} only on xHigh plans."),
+        RefactorMinimum::Medium => format!("Runs {step} on 4+ plans."),
+        RefactorMinimum::High => format!("Runs {step} on 7+ plans."),
+        RefactorMinimum::XHigh => format!("Runs {step} only on 9+ plans."),
         RefactorMinimum::Disabled => format!("Skips {step}."),
     }
 }

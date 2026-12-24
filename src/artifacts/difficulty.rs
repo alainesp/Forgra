@@ -361,29 +361,37 @@ impl Difficulty {
         }
     }
 
-    pub fn compact(self, score: Option<u8>, width: usize, ascii: bool) -> String {
-        let name = self.name();
-        let Some(score) = score else {
-            return name.into();
+    pub fn range_label(self, ascii: bool) -> String {
+        let (low, high) = match self {
+            Self::XHigh => (9, 10),
+            Self::High => (7, 8),
+            Self::Medium => (4, 6),
+            Self::Low => (1, 3),
         };
-        let full = format!("{score}/10 {} {name}", if ascii { "-" } else { "·" });
-        if full.chars().count() + "Difficulty: ".len() <= width {
-            return full;
-        }
-        let short = format!("{score}/10 {name}");
-        if short.len() <= width {
-            short
+        if ascii {
+            format!("{low}-{high}")
         } else {
-            format!("{score}/10")
+            format!("{low}–{high}")
         }
     }
 
-    pub fn name(self) -> &'static str {
+    pub fn threshold_label(self) -> &'static str {
         match self {
-            Self::XHigh => "xHigh",
-            Self::High => "High",
-            Self::Medium => "Medium",
-            Self::Low => "Low",
+            Self::XHigh => "9+",
+            Self::High => "7+",
+            Self::Medium => "4+",
+            Self::Low => "1+",
+        }
+    }
+
+    pub fn score_label(score: u8) -> String {
+        format!("{score}/10")
+    }
+
+    pub fn compact(self, score: Option<u8>, _width: usize, ascii: bool) -> String {
+        match score {
+            Some(score) => Self::score_label(score),
+            None => format!("{}/10", self.range_label(ascii)),
         }
     }
 }
@@ -434,8 +442,7 @@ impl PlanClassification {
                     String::new()
                 };
                 Some(format!(
-                    "{} difficulty: {}/10\n\n{adjustment}Architectural interactions {}/3, implementation complexity {}/2, defect risk {}/2, verification difficulty {}/2\n\nMaterial risks: {risks}\n\n{}",
-                    a.tier.name(),
+                    "Difficulty: {}/10\n\n{adjustment}Architectural interactions {}/3, implementation complexity {}/2, defect risk {}/2, verification difficulty {}/2\n\nMaterial risks: {risks}\n\n{}",
                     a.difficulty,
                     a.architectural_interactions,
                     a.implementation_complexity,
@@ -478,11 +485,30 @@ mod tests {
     #[test]
     fn difficulty_compact_labels_preserve_score_at_narrow_widths() {
         let tier = Difficulty::High;
-        assert_eq!(tier.compact(Some(8), 40, false), "8/10 · High");
-        assert_eq!(tier.compact(Some(8), 40, true), "8/10 - High");
-        assert_eq!(tier.compact(Some(8), 9, true), "8/10 High");
+        assert_eq!(tier.compact(Some(8), 40, false), "8/10");
+        assert_eq!(tier.compact(Some(8), 40, true), "8/10");
+        assert_eq!(tier.compact(Some(8), 9, true), "8/10");
         assert_eq!(tier.compact(Some(8), 4, false), "8/10");
-        assert_eq!(tier.compact(None, 40, false), "High");
+        assert_eq!(tier.compact(None, 40, false), "7–8/10");
+        assert_eq!(tier.compact(None, 40, true), "7-8/10");
+    }
+
+    #[test]
+    fn difficulty_numeric_labels_cover_every_boundary() {
+        for (tier, unicode_range, threshold) in [
+            (Difficulty::Low, "1–3", "1+"),
+            (Difficulty::Medium, "4–6", "4+"),
+            (Difficulty::High, "7–8", "7+"),
+            (Difficulty::XHigh, "9–10", "9+"),
+        ] {
+            assert_eq!(tier.range_label(false), unicode_range);
+            assert_eq!(tier.range_label(true), unicode_range.replace('–', "-"));
+            assert_eq!(tier.threshold_label(), threshold);
+            assert_eq!(tier.compact(None, 40, false), format!("{unicode_range}/10"));
+        }
+        for score in [1u8, 3, 4, 6, 7, 8, 9, 10] {
+            assert_eq!(Difficulty::score_label(score), format!("{score}/10"));
+        }
     }
 
     #[test]

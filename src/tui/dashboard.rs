@@ -5098,23 +5098,10 @@ pub(super) fn difficulty_label_spans(
     label: &str,
     palette: ThemePalette,
 ) -> Vec<Span<'static>> {
-    use crate::artifacts::Difficulty;
-    let style = difficulty_style(rating, palette);
-    let prefix = if rating == Difficulty::XHigh {
-        label.strip_suffix("xHigh")
-    } else {
-        None
-    };
-    let Some(prefix) = prefix else {
-        return vec![Span::styled(label.to_owned(), style)];
-    };
-    let mut spans = Vec::with_capacity(3);
-    if !prefix.is_empty() {
-        spans.push(Span::styled(prefix.to_owned(), style));
-    }
-    spans.push(Span::styled("x".to_owned(), style.fg(palette.accent)));
-    spans.push(Span::styled("High".to_owned(), style));
-    spans
+    vec![Span::styled(
+        label.to_owned(),
+        difficulty_style(rating, palette),
+    )]
 }
 
 fn difficulty_badge(
@@ -7669,9 +7656,9 @@ mod tests {
         for theme in crate::tui::config::THEME_INFOS {
             let palette = (theme.palette)();
             for (rating, name, color) in [
-                (Difficulty::High, "High", palette.error),
-                (Difficulty::Medium, "Medium", palette.warning),
-                (Difficulty::Low, "Low", palette.success),
+                (Difficulty::High, "7–8/10", palette.error),
+                (Difficulty::Medium, "4–6/10", palette.warning),
+                (Difficulty::Low, "1–3/10", palette.success),
             ] {
                 let prefix = Span::styled("Difficulty: ", palette.text_style());
                 let style = Style::default().fg(color).add_modifier(Modifier::BOLD);
@@ -7723,7 +7710,6 @@ mod tests {
             let base = Style::default()
                 .fg(palette.error)
                 .add_modifier(Modifier::BOLD | Modifier::UNDERLINED);
-            let x_style = base.fg(palette.accent);
             for (score, ascii) in [(None, false), (Some(9), false), (Some(10), true)] {
                 for width in 0..40u16 {
                     let area = Rect::new(1, 0, width, 10);
@@ -7762,7 +7748,7 @@ mod tests {
                     } else {
                         0
                     };
-                    for (index, (ch, style)) in label
+                    for (index, (_ch, style)) in label
                         .spans
                         .iter()
                         .flat_map(|span| span.content.chars().map(move |ch| (ch, span.style)))
@@ -7771,8 +7757,7 @@ mod tests {
                         if index < prefix_width {
                             assert_eq!(style, palette.text_style());
                         } else {
-                            let is_x = ch == 'x';
-                            assert_eq!(style, if is_x { x_style } else { base });
+                            assert_eq!(style, base);
                         }
                     }
                 }

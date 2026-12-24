@@ -378,7 +378,7 @@ impl TuiApp {
                 format!(
                     "{DIFFICULTY} · {} · {} · {field}: {full}",
                     side.label(),
-                    difficulty.name()
+                    difficulty.range_label(self.icon_mode == IconMode::Ascii)
                 ),
             )
         } else if let Some(info) = settings_roles().get(role_index) {
@@ -494,7 +494,6 @@ impl TuiApp {
                 SettingsTableRow::DifficultyHeaderFields => match layout.mode {
                     SettingsLayoutMode::Paired => {
                         if let Some(paired) = layout.paired {
-                            builder.push_cell(paired.tier, "Tier", bold);
                             builder.push_cell(paired.score, "Score", bold);
                             for index in 0..5 {
                                 let column = SettingsColumn::from_index(index);
@@ -517,10 +516,7 @@ impl TuiApp {
                     }
                     SettingsLayoutMode::Stacked => {
                         if let Some(stacked) = layout.stacked {
-                            builder.push_cell(stacked.tier, "Tier", bold);
-                            if stacked.score_visible {
-                                builder.push_cell(stacked.score, "Score", bold);
-                            }
+                            builder.push_cell(stacked.score, "Score", bold);
                             builder.push_cell(stacked.role, "Role", bold);
                             for index in 0..5 {
                                 let column = SettingsColumn::from_index(index);
@@ -538,8 +534,11 @@ impl TuiApp {
                     review_index,
                 } => {
                     if let Some(paired) = layout.paired {
-                        builder.push_cell(paired.tier, difficulty.name(), Style::default());
-                        builder.push_cell(paired.score, difficulty.range(), Style::default());
+                        builder.push_cell(
+                            paired.score,
+                            &difficulty.range_label(self.icon_mode == IconMode::Ascii),
+                            Style::default(),
+                        );
                         for (side_index, role_index) in
                             [implement_index, review_index].into_iter().enumerate()
                         {
@@ -586,19 +585,13 @@ impl TuiApp {
                 } => {
                     if let Some(stacked) = layout.stacked {
                         if show_difficulty {
-                            builder.push_cell(stacked.tier, difficulty.name(), Style::default());
-                            if stacked.score_visible {
-                                builder.push_cell(
-                                    stacked.score,
-                                    difficulty.range(),
-                                    Style::default(),
-                                );
-                            }
+                            builder.push_cell(
+                                stacked.score,
+                                &difficulty.range_label(self.icon_mode == IconMode::Ascii),
+                                Style::default(),
+                            );
                         } else {
-                            builder.push_cell(stacked.tier, "", Style::default());
-                            if stacked.score_visible {
-                                builder.push_cell(stacked.score, "", Style::default());
-                            }
+                            builder.push_cell(stacked.score, "", Style::default());
                         }
                         builder.push_cell(stacked.role, side.label(), Style::default());
                         if let Some(display) = displays.get(role_index) {
@@ -874,7 +867,7 @@ impl TuiApp {
                 };
                 let step = difficulty_minimum_step(action).expect("difficulty step");
                 (
-                    PreferenceValue::Plain(minimum.label().to_owned()),
+                    PreferenceValue::Plain(minimum.threshold().to_owned()),
                     true,
                     Some(difficulty_minimum_hint(step, minimum)),
                 )

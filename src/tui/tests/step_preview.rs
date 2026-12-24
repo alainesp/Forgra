@@ -40,16 +40,19 @@ fn click_title(app: &mut TuiApp, area: Rect, label: &str) {
     app.handle_mouse_event(mouse(MouseEventKind::Down(MouseButton::Left), x, area.y));
 }
 
-const FORECAST_MARKDOWN: &str = "| Step | Provider | Model | Effort | Profile |\n|---|---|---|---|---|\n| Implement | Codex | Astra 6.3 | High | Medium |";
+const FORECAST_MARKDOWN: &str = "| Step | Provider | Model | Effort | Profile |\n|---|---|---|---|---|\n| Implement | Codex | Astra 6.3 | High | 4–6 |";
 
 fn assert_forecast(buffer: &Buffer, color: Color, stacked: bool) {
     let header = "Step       Provider  Model      Effort  Profile";
-    let row = "Implement  Codex     Astra 6.3  High    Medium";
+    let row = "Implement  Codex     Astra 6.3  High    4–6";
     let first = if stacked { "Step: Implement" } else { header };
     let (x, y) =
         text_position(buffer, first).unwrap_or_else(|| panic!("{}", buffer_to_text(buffer)));
     let check = |y, text: &str, bold: usize| {
-        assert_eq!(buffer_row_text(buffer, y, x, text.len() as u16), text);
+        assert_eq!(
+            buffer_row_text(buffer, y, x, crate::tui::display_width(text) as u16),
+            text
+        );
         for (i, c) in text.char_indices() {
             if c != ' ' {
                 let cell = &buffer[(x + i as u16, y)];
@@ -64,7 +67,7 @@ fn assert_forecast(buffer: &Buffer, color: Color, stacked: bool) {
             "Provider: Codex",
             "Model: Astra 6.3",
             "Effort: High",
-            "Profile: Medium",
+            "Profile: 4–6",
         ]
         .into_iter()
         .enumerate()

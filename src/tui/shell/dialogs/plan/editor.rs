@@ -80,7 +80,7 @@ impl PlanDocument {
             };
             reason = format!(
                 "Refactor [{mode}] {outcome} - minimum {} - {selector}\n{reason}",
-                min.label()
+                min.threshold()
             );
         }
         let mut forecast =

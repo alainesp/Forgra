@@ -1295,7 +1295,7 @@ impl ResolvedComposerWorkflowStep {
         let difficulty_text = minimum.map(|value| {
             let icon =
                 activity_icon(ActivityRailItem::Settings, icon_mode).trim_end_matches('\u{fe0e}');
-            format!("{icon} {}", value.label())
+            format!("{icon} {}", value.threshold())
         });
         let details = if collapsed {
             let row = ComposerWorkflowDetailRow {

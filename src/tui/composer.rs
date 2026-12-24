@@ -5498,7 +5498,7 @@ impl TuiApp {
                     matches.push(SlashCommandMetadata {
                         name,
                         description: if preset == InteractivePreset::Review {
-                            "Start a fresh review with Review High permissions".into()
+                            "Start a fresh review with Review 7–8 permissions".into()
                         } else {
                             format!("Switch to {} mode", preset.label())
                         },

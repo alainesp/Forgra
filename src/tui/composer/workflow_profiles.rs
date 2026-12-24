@@ -593,7 +593,7 @@ impl TuiApp {
             let profile = comparison.get(index).unwrap_or(&fallback_profile);
             let [provider, model, effort] =
                 profile_comparison_labels(profile, model_slots.get(index).cloned().flatten());
-            let difficulty = format!("{} ({})", difficulty.name(), difficulty.range());
+            let difficulty = difficulty.range_label(self.icon_mode == IconMode::Ascii);
             rows.push([difficulty, provider, model, effort]);
         }
         Some(ComposerWorkflowProfilesModel {

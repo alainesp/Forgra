@@ -1718,17 +1718,12 @@ fn difficulty_settings_wide_restores_labels_ranges_and_expands_models() {
             "{label}: {header_fields}"
         );
     }
-    assert_eq!(header_fields.matches("Tier").count(), 1, "{header_fields}");
+    assert_eq!(header_fields.matches("Tier").count(), 0, "{header_fields}");
     assert_eq!(header_fields.matches("Score").count(), 1, "{header_fields}");
     let score_x = header_fields.find("Score").unwrap();
-    for (offset, (difficulty, range)) in [
-        (2, ("xHigh", "9-10")),
-        (3, ("High", "7-8")),
-        (4, ("Medium", "4-6")),
-        (5, ("Low", "1-3")),
-    ] {
+    for (offset, range) in [(2, "9–10"), (3, "7–8"), (4, "4–6"), (5, "1–3")] {
         let line = row(offset);
-        assert!(line.starts_with(difficulty), "{line}");
+        assert!(line.starts_with(range), "{line}");
         assert_eq!(
             line.get(score_x..score_x + range.len()),
             Some(range),

@@ -155,16 +155,18 @@ pub(super) fn request_label(r: &ModelRequest, running: Option<bool>, icons: Icon
     }
     text
 }
-fn profile_label(s: &ModelSelection) -> &'static str {
+fn profile_label(s: &ModelSelection) -> String {
+    use crate::artifacts::Difficulty;
     use HarnessRole::*;
     if s.manual {
-        return "Manual";
+        return "Manual".into();
     }
     if let Some(tier) = s.role.and_then(crate::harness_config::role_difficulty) {
         return match (tier, s.difficulty) {
-            (crate::artifacts::Difficulty::XHigh, None) => "xHigh fallback",
-            (crate::artifacts::Difficulty::High, None) => "High fallback",
-            _ => tier.name(),
+            (Difficulty::XHigh, None) | (Difficulty::High, None) => {
+                format!("{} fallback", tier.range_label(false))
+            }
+            _ => tier.range_label(false),
         };
     }
     match s.role {
@@ -176,6 +178,7 @@ fn profile_label(s: &ModelSelection) -> &'static str {
         Some(WorkflowPlan) => "Plan",
         _ => "Workflow",
     }
+    .into()
 }
 
 fn planned_values(s: &ModelSelection) -> ([String; 3], bool) {
@@ -213,13 +216,7 @@ impl Forecast {
                     ];
                 }
                 let [provider, model, effort] = planned_values(s).0;
-                [
-                    title(&s.step),
-                    provider,
-                    model,
-                    effort,
-                    profile_label(s).into(),
-                ]
+                [title(&s.step), provider, model, effort, profile_label(s)]
             })
             .collect(),
         )

@@ -631,7 +631,7 @@ async fn legacy_running_classification_resumes_with_streamed_repair_and_original
         "streamed legacy attempt two",
         "Classification repair attempt",
         "Classification attempt 1 rejected: non-JSON output.",
-        "Low difficulty",
+        "Difficulty: 1–3/10",
     ] {
         assert!(text.contains(expected), "missing {expected:?} in {text}");
     }

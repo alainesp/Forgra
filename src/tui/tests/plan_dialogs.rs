@@ -2628,10 +2628,10 @@ fn difficulty_profile_dialog_auto_and_manual_states_close_without_changes() {
                 "{text}"
             );
             assert!(!text.contains("Missing score uses xHigh."), "{text}");
-            assert!(text.contains("xHigh  (9-10)"), "{text}");
-            assert!(text.contains("High   (7-8)"), "{text}");
-            assert!(text.contains("Medium (4-6)"), "{text}");
-            assert!(text.contains("Low    (1-3)"), "{text}");
+            assert!(text.contains("9–10"), "{text}");
+            assert!(text.contains("7–8"), "{text}");
+            assert!(text.contains("4–6"), "{text}");
+            assert!(text.contains("1–3"), "{text}");
             assert!(!text.contains("Current manual:"), "{text}");
             assert!(
                 !text.contains("Difficulty profiles are inactive."),
@@ -2688,8 +2688,8 @@ fn difficulty_profile_dialog_auto_and_manual_states_close_without_changes() {
             "{text}"
         );
         assert!(!text.contains("[Close]"), "{text}");
-        assert!(text.contains("xHigh  (9-10)"), "{text}");
-        assert!(text.contains("Low    (1-3)"), "{text}");
+        assert!(text.contains("9–10"), "{text}");
+        assert!(text.contains("1–3"), "{text}");
         assert_eq!(
             app.layout.composer_workflow_profiles_dialog.unwrap().height,
             7
@@ -2994,7 +2994,7 @@ fn difficulty_profile_tab_navigation_focuses_reveals_and_opens_titles() {
         assert_eq!(app.composer.focus, focus);
         let buffer = render_to_buffer(&mut app, narrow, 26);
         let hit = composer_workflow_field_hit(&app, step, ComposerWorkflowField::Difficulty).area;
-        assert_eq!(hit.width, 6);
+        assert_eq!(hit.width, 4);
         for x in hit.x..hit.right() {
             assert!(buffer[(x, hit.y)].modifier.contains(Modifier::UNDERLINED));
         }
@@ -3103,12 +3103,7 @@ fn difficulty_profile_dialog_uses_target_catalog_collisions_and_stacked_rows() {
         assert!(!text.contains("[Close]"), "{text}");
         assert!(text.contains("opencode-go/glm-5.4"), "{text}");
         assert!(text.contains("glm-5.4"), "{text}");
-        for expected in [
-            "xHigh  (9-10)",
-            "High   (7-8)",
-            "Medium (4-6)",
-            "Low    (1-3)",
-        ] {
+        for expected in ["9–10", "7–8", "4–6", "1–3"] {
             assert!(text.contains(expected), "{expected}: {text}");
         }
         assert!(
@@ -3163,14 +3158,14 @@ fn difficulty_profile_dialog_uses_target_catalog_collisions_and_stacked_rows() {
     open_dialog_from_header(&mut app, "implement");
     {
         let _guard = super::super::guarded_fs::forbid_io();
-        let buffer = render_to_buffer(&mut app, 38, 40);
+        let buffer = render_to_buffer(&mut app, 30, 40);
         let dialog = app.layout.composer_workflow_profiles_dialog.unwrap();
-        assert_eq!(dialog.width, 38);
+        assert_eq!(dialog.width, 30);
         let text = buffer_area_text(&buffer, dialog);
         assert!(text.contains("Provider:"), "{text}");
         assert!(text.contains("Model:"), "{text}");
         assert!(text.contains("Effort:"), "{text}");
-        assert!(text.contains("xHigh (9-10)"), "{text}");
+        assert!(text.contains("9–10"), "{text}");
         assert!(!text.contains('…'), "{text}");
         let inner_text = buffer_area_text(&buffer, inset_rect(dialog, 1, 1));
         let compact: String = inner_text
@@ -3238,8 +3233,8 @@ fn difficulty_profile_dialog_shows_identical_rows_and_centers_on_small_terminal(
         assert_eq!(dialog.height, 7);
         let text = buffer_area_text(&buffer, dialog);
         assert!(text.matches("Sol 6.2").count() >= 4, "{text}");
-        assert!(text.contains("xHigh  (9-10)"), "{text}");
-        assert!(text.contains("Low    (1-3)"), "{text}");
+        assert!(text.contains("9–10"), "{text}");
+        assert!(text.contains("1–3"), "{text}");
         assert!(!text.contains("[Close]"), "{text}");
     }
     app.handle_composer_popover_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
@@ -3292,14 +3287,14 @@ fn difficulty_profile_dialog_adapts_column_gaps_wraps_stacks_and_resizes() {
                 dialog.width.saturating_sub(4),
             )
         };
-        for (width, gap) in [(51u16, 3usize), (48, 2), (45, 1)] {
+        for (width, gap) in [(48u16, 3usize), (45, 2), (42, 1)] {
             let buffer = render_to_buffer(&mut app, width, 20);
             let dialog = app.layout.composer_workflow_profiles_dialog.unwrap();
             assert_eq!(dialog.width, width);
             assert_eq!(dialog.height, 7, "{width}");
             let header = header_text(&buffer, dialog);
             assert!(
-                header.contains(&format!("Difficulty{}Provider", " ".repeat(3 + gap))),
+                header.contains(&format!("Difficulty{}Provider", " ".repeat(gap))),
                 "{width}: {header:?}"
             );
             assert!(header.contains("Model"), "{header:?}");
@@ -3308,7 +3303,7 @@ fn difficulty_profile_dialog_adapts_column_gaps_wraps_stacks_and_resizes() {
             assert!(text.contains("custommodel"), "{width}: {text}");
             assert!(!text.contains('…'), "{width}: {text}");
         }
-        for width in [42u16, 39] {
+        for width in [39u16, 36] {
             let buffer = render_to_buffer(&mut app, width, 24);
             let dialog = app.layout.composer_workflow_profiles_dialog.unwrap();
             assert_eq!(dialog.width, width);
@@ -3329,18 +3324,18 @@ fn difficulty_profile_dialog_adapts_column_gaps_wraps_stacks_and_resizes() {
             );
             let header = header_text(&buffer, dialog);
             assert!(
-                header.contains(&format!("Difficulty{}Provider", " ".repeat(4))),
+                header.contains("Difficulty Provider"),
                 "{width}: {header:?}"
             );
         }
-        let buffer = render_to_buffer(&mut app, 38, 40);
+        let buffer = render_to_buffer(&mut app, 30, 40);
         let dialog = app.layout.composer_workflow_profiles_dialog.unwrap();
-        assert_eq!(dialog.width, 38);
+        assert_eq!(dialog.width, 30);
         let text = buffer_area_text(&buffer, dialog);
         assert!(text.contains("Provider:"), "{text}");
         assert!(text.contains("Model:"), "{text}");
         assert!(text.contains("Effort:"), "{text}");
-        assert!(text.contains("xHigh (9-10)"), "{text}");
+        assert!(text.contains("9–10"), "{text}");
         assert!(!text.contains("[Close]"), "{text}");
         assert_eq!(app.composer.prompt, "adaptive draft");
 
@@ -3437,8 +3432,8 @@ fn difficulty_profile_legacy_overrides_are_manual_restorable_and_remembered() {
         );
         assert!(!text.contains("[Close]"), "{text}");
         assert!(text.contains("Implement profiles"), "{text}");
-        assert!(text.contains("High   (7-8)"), "{text}");
-        assert!(text.contains("Low    (1-3)"), "{text}");
+        assert!(text.contains("7–8"), "{text}");
+        assert!(text.contains("1–3"), "{text}");
         assert_eq!(
             app.layout.composer_workflow_profiles_dialog.unwrap().height,
             7
@@ -3752,7 +3747,7 @@ fn assert_difficulty_profile_dialog_labels(
     open_dialog_from_header(app, step_id);
     {
         let _guard = super::super::guarded_fs::forbid_io();
-        for width in [140u16, 38] {
+        for width in [140u16, 28] {
             for _ in 0..2 {
                 let buffer = render_to_buffer(app, width, 40);
                 let dialog = app

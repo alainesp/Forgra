@@ -66,12 +66,12 @@ fn plan_preview_difficulty_title_and_copy_without_io() {
                     (false, false) => "▸",
                 };
                 let label = if rating == Difficulty::XHigh {
-                    format!(
-                        "{arrow} Difficulty: 9/10 {} xHigh",
-                        if archived { "-" } else { "·" }
-                    )
+                    format!("{arrow} Difficulty: 9/10")
                 } else {
-                    format!("{arrow} Difficulty: {rating:?}")
+                    format!(
+                        "{arrow} Difficulty: {}",
+                        rating.compact(None, usize::MAX, archived)
+                    )
                 };
                 for _ in 0..2 {
                     let buffer = render_to_buffer(&mut app, 140, 44);
@@ -91,20 +91,8 @@ fn plan_preview_difficulty_title_and_copy_without_io() {
                     for (i, ch) in label.chars().enumerate() {
                         let cell = &buffer[(x + i as u16, area.y)];
                         let value = i >= "▸ Difficulty: ".chars().count();
-                        let is_x = rating == Difficulty::XHigh
-                            && value
-                            && i == label.chars().count() - "xHigh".len();
                         assert_eq!(cell.symbol(), ch.to_string());
-                        assert_eq!(
-                            cell.fg,
-                            if !value {
-                                app.palette.text
-                            } else if is_x {
-                                app.palette.accent
-                            } else {
-                                expected
-                            }
-                        );
+                        assert_eq!(cell.fg, if !value { app.palette.text } else { expected });
                         assert_eq!(cell.modifier.contains(Modifier::BOLD), value);
                         assert_eq!(
                             cell.modifier.contains(Modifier::UNDERLINED),
@@ -173,7 +161,7 @@ fn plan_preview_difficulty_title_and_copy_without_io() {
                             .dialog_area,
                         |h| h.dialog_area,
                     );
-                click_title(&mut app, area, if expanded { "x" } else { &label });
+                click_title(&mut app, area, &label);
                 assert!(app.dialog_body_selection.is_none());
             }
             assert!(!render_to_text(&mut app, 130, 32).contains("Why this rating?"));
@@ -221,14 +209,11 @@ fn xhigh_difficulty_highlights_x_across_surfaces_themes_and_overrides_without_io
             };
             app.palette = palette;
             app.recent_tasks = vec![run];
-            let separator = if archived { "-" } else { "·" };
-            let expected_title = format!("Difficulty: {score}/10 {separator} xHigh");
+            let expected_title = format!("Difficulty: {score}/10");
             let io_guard = crate::tui::guarded_fs::forbid_io();
-            let assert_value_cell = |cell: &Cell, ch: char| {
-                let is_x = ch == 'x';
+            let assert_value_cell = |cell: &Cell, _ch: char| {
                 assert_eq!(
-                    cell.fg,
-                    if is_x { palette.accent } else { palette.error },
+                    cell.fg, palette.error,
                     "{theme} archived={archived} {expected_title}"
                 );
                 assert!(cell.modifier.contains(Modifier::BOLD));
@@ -301,11 +286,11 @@ fn xhigh_difficulty_highlights_x_across_surfaces_themes_and_overrides_without_io
             click_step(&mut app, scope, card);
             let _guard = crate::tui::guarded_fs::forbid_io();
             let collapsed = format!(
-                "{} Difficulty: {score}/10 {separator} xHigh",
+                "{} Difficulty: {score}/10",
                 if archived { ">" } else { "▸" }
             );
             let expanded_label = format!(
-                "{} Difficulty: {score}/10 {separator} xHigh",
+                "{} Difficulty: {score}/10",
                 if archived { "v" } else { "▾" }
             );
             for expanded in [false, true] {
@@ -566,7 +551,7 @@ fn plan_approval_difficulty_saves_passage_feedback_and_expanded_draft() {
     for _ in 0..2 {
         let text = render_to_text(&mut app, 110, 24);
         assert!(text.contains("Plan Checkpoint 1-"));
-        assert!(text.contains("▾ Difficulty: High"));
+        assert!(text.contains("▾ Difficulty: 7–8/10"));
         assert!(text.contains("Why this rating?"));
     }
     key(&mut app, KeyCode::PageDown);
@@ -602,12 +587,12 @@ fn plan_approval_difficulty_saves_passage_feedback_and_expanded_draft() {
     app.handle_key(ctrl_key('a'), &tx, &logs).unwrap();
     assert!(app.dialog_body_selection.is_some());
     let popup = area(&app);
-    click_title(&mut app, popup, "Difficulty: High");
+    click_title(&mut app, popup, "Difficulty: 7–8/10");
     assert!(app.dialog_body_selection.is_none());
     for _ in 0..2 {
         let text = render_to_text(&mut app, 110, 24);
         assert!(text.contains("Why this rating?"));
-        assert!(text.contains("▾ Difficulty: High"));
+        assert!(text.contains("▾ Difficulty: 7–8/10"));
         assert_eq!(approval_body_scroll(&app), row);
         assert_eq!(app.plan_approval_feedback.as_ref().unwrap().edit.text, "x");
     }
@@ -660,12 +645,12 @@ fn plan_approval_difficulty_saves_passage_feedback_and_expanded_draft() {
         let _guard = crate::tui::guarded_fs::forbid_io();
         let text = render_to_text(&mut app, 70, 24);
         assert!(text.contains("Checkpoint artifact could not be loaded."));
-        assert!(!text.contains("Difficulty: High"));
+        assert!(!text.contains("Difficulty: 7–8/10"));
     }
     fs::write(&path, &plan).unwrap();
     project_fixture_tasks(&mut app);
     let guard = crate::tui::guarded_fs::forbid_io();
-    assert!(render_to_text(&mut app, 110, 24).contains("▾ Difficulty: High"));
+    assert!(render_to_text(&mut app, 110, 24).contains("▾ Difficulty: 7–8/10"));
     assert_eq!(approval_body_scroll(&app), expanded_scroll);
     assert_eq!(
         app.plan_approval_feedback.as_ref().unwrap().edit.text,
@@ -679,7 +664,7 @@ fn plan_approval_difficulty_saves_passage_feedback_and_expanded_draft() {
         .find(|e| matches!(e.kind, PaletteEntryKind::PlanApproval { .. }))
         .unwrap();
     app.execute_palette_entry(entry, &tx);
-    assert!(render_to_text(&mut app, 110, 24).contains("▾ Difficulty: High"));
+    assert!(render_to_text(&mut app, 110, 24).contains("▾ Difficulty: 7–8/10"));
     assert_eq!(approval_body_scroll(&app), expanded_scroll);
     render_to_text(&mut app, 52, 24);
     key(&mut app, KeyCode::Char('d'));
@@ -1136,9 +1121,9 @@ fn plan_preview_difficulty_is_pinned_and_reopens_collapsed() {
     let hit = app.layout.completion_result_body_hit.as_ref().unwrap();
     let before = hit.scroll;
     assert!(before > 0);
-    assert!(buffer_area_text(&buffer, popup(&app)).contains("Difficulty: Low"));
+    assert!(buffer_area_text(&buffer, popup(&app)).contains("Difficulty: 1–3/10"));
     let area = popup(&app);
-    click_title(&mut app, area, "Low");
+    click_title(&mut app, area, "1–3/10");
     assert!(render_to_text(&mut app, 110, 28).contains("Why this rating?"));
     key(&mut app, KeyCode::Char('D'));
     render_to_text(&mut app, 110, 28);
@@ -1151,7 +1136,7 @@ fn plan_preview_difficulty_is_pinned_and_reopens_collapsed() {
         before
     );
     let area = popup(&app);
-    click_title(&mut app, area, "Low");
+    click_title(&mut app, area, "1–3/10");
     assert!(render_to_text(&mut app, 110, 28).contains("Why this rating?"));
     key(&mut app, KeyCode::Esc);
     app.show_step_preview(preview());
@@ -1204,7 +1189,7 @@ fn stopped_plan_approval_difficulty_matches_only_the_projected_attempt() {
             .as_ref()
             .unwrap()
             .dialog_area;
-        click_title(&mut app, popup, "xHigh");
+        click_title(&mut app, popup, "9/10");
         assert!(!render_to_text(&mut app, 140, 44).contains("Why this rating?"));
     }
     let run = &mut app.recent_tasks[0];
@@ -1223,7 +1208,7 @@ fn stopped_plan_approval_difficulty_matches_only_the_projected_attempt() {
     project_fixture_tasks(&mut app);
     let text = render_to_text(&mut app, 140, 44);
     assert!(
-        text.contains("Difficulty: Low") && text.contains("Revised"),
+        text.contains("Difficulty: 1–3/10") && text.contains("Revised"),
         "{text}"
     );
     assert!(text.contains("Why this rating?"));
@@ -1285,7 +1270,7 @@ fn difficulty_badge_and_dialog_use_cached_metadata() {
             Difficulty::Medium => app.palette.warning,
             Difficulty::Low => app.palette.success,
         };
-        let expected = format!("Difficulty: {rating:?}");
+        let expected = format!("Difficulty: {}", rating.compact(None, usize::MAX, false));
         let _guard = crate::tui::guarded_fs::forbid_io();
         let assert_label = |buffer: &Buffer, x: u16, y: u16, prefix_color: Color| {
             for (i, ch) in expected.chars().enumerate() {
@@ -1302,7 +1287,7 @@ fn difficulty_badge_and_dialog_use_cached_metadata() {
                 matches!(kind, MainContentHitKind::Difficulty(..))
             })
             .area;
-            assert_eq!(usize::from(area.width), expected.len());
+            assert_eq!(usize::from(area.width), expected.chars().count());
             assert_label(&buffer, area.x, area.y, app.palette.text);
         }
         let hit = main_hit_with_scope(&app, scope, |kind| {
@@ -1399,14 +1384,7 @@ fn difficulty_scored_badge_and_historical_execution_use_cached_plan() {
         let _guard = crate::tui::guarded_fs::forbid_io();
         for _ in 0..2 {
             let frame = render_to_text(&mut app, 160, 44);
-            assert!(
-                frame.contains(if archived {
-                    "Difficulty: 7/10 - High"
-                } else {
-                    "Difficulty: 7/10 · High"
-                }),
-                "{frame}"
-            );
+            assert!(frame.contains("Difficulty: 7/10"), "{frame}");
         }
         let scope = if archived {
             TaskDetailHitScope::ArchivedTasks
@@ -1440,7 +1418,7 @@ fn difficulty_scored_badge_and_historical_execution_use_cached_plan() {
         meta.step_executions[2].difficulty = Some(classification(Difficulty::Low));
         let details = model_execution::selection_details(meta, &meta.step_executions[1]);
         for expected in [
-            "7/10 · High",
+            "Difficulty: 7/10",
             "security permissions",
             "Original forecast",
             "Manual",
@@ -1470,9 +1448,9 @@ fn difficulty_follows_displayed_child_and_hides_during_revision() {
             reason: "The plan changes persistence. Test rollback.".into(),
         });
     app.recent_tasks = vec![first, parent, second];
-    assert!(render_to_text(&mut app, 160, 44).contains("Difficulty: High"));
+    assert!(render_to_text(&mut app, 160, 44).contains("Difficulty: 7–8/10"));
     app.recent_tasks[2].metadata.steps[0].reset_for_retry();
-    assert!(!render_to_text(&mut app, 160, 44).contains("Difficulty: High"));
+    assert!(!render_to_text(&mut app, 160, 44).contains("Difficulty: 7–8/10"));
 }
 
 #[test]
@@ -1517,7 +1495,7 @@ fn saved_forecast_across_difficulty_views() {
             let (_temp, root) = temp_root();
             let label = rating.map_or_else(
                 || "Difficulty unavailable".into(),
-                |r| format!("Difficulty: {r:?}"),
+                |r| format!("Difficulty: {}", r.compact(None, usize::MAX, false)),
             );
             let mut approval = waiting_question_task_with_id(
                 &root,

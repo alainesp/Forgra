@@ -1140,7 +1140,7 @@ fn interactive_slash_commands() -> Vec<SlashCommandMetadata> {
                     name: format!("/{slash_id}-{}", preset.id()),
                     description: if preset == InteractivePreset::Review {
                         format!(
-                            "Start a fresh {} review with Review High permissions",
+                            "Start a fresh {} review with Review 7–8 permissions",
                             harness.label()
                         )
                     } else {

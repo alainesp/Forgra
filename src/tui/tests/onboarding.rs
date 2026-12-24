@@ -151,9 +151,9 @@ fn onboarding_subtasks_threshold_inherits_cycles_resets_and_focuses() {
         for _ in 0..2 {
             let text = render_to_text(&mut app, 120, 40);
             assert!(text.contains("Minimum auto-subtask difficulty"), "{text}");
-            assert!(text.contains("xHigh"), "{text}");
+            assert!(text.contains("9+"), "{text}");
             assert!(
-                text.contains("Automatically runs subtasks only on xHigh Auto Plans."),
+                text.contains("Automatically runs subtasks only on 9+ Auto Plans."),
                 "{text}"
             );
             assert!(
@@ -891,11 +891,11 @@ fn onboarding_plan_difficulty_profiles_render_aligned_read_only_table_without_io
             .position(|line| line.trim() == "Plan difficulty profiles")
             .unwrap_or_else(|| panic!("{lines:#?}"));
         let expected = [
-            "  Difficulty     Implement          Review",
-            "  xHigh  (9-10)  Neon     / XHigh   Neon     / XHigh",
-            "  High   (7-8)   Hydrogen / High    Hydrogen / High",
-            "  Medium (4-6)   Helium   / High    Helium   / High",
-            "  Low    (1-3)   Helium   / Medium  Helium   / Medium",
+            "  Difficulty  Implement          Review",
+            "  9–10        Neon     / XHigh   Neon     / XHigh",
+            "  7–8         Hydrogen / High    Hydrogen / High",
+            "  4–6         Helium   / High    Helium   / High",
+            "  1–3         Helium   / Medium  Helium   / Medium",
         ];
         assert_eq!(&lines[heading + 1..heading + 6], expected, "{lines:#?}");
         assert!(
@@ -926,56 +926,38 @@ fn onboarding_plan_difficulty_profiles_align_ranges_across_inline_wrapped_and_st
         true,
     )));
     let _guard = super::super::guarded_fs::forbid_io();
-    let tiers = [
-        ("xHigh", "(9-10)"),
-        ("High", "(7-8)"),
-        ("Medium", "(4-6)"),
-        ("Low", "(1-3)"),
-    ];
+    let ranges = ["9–10", "7–8", "4–6", "1–3"];
     for width in [120, 40, 24] {
         let lines = onboarding_setup_body_lines(&mut app, width, 200);
-        let mut range_columns = Vec::new();
-        for (name, range) in tiers {
-            let line = lines
+        let heading = lines
+            .iter()
+            .position(|line| line.contains("Plan difficulty"))
+            .unwrap_or_else(|| panic!("{lines:#?}"));
+        for range in ranges {
+            let line = lines[heading..]
                 .iter()
-                .find(|line| line.contains(range))
+                .find(|line| line.trim_start().starts_with(range))
                 .unwrap_or_else(|| panic!("missing {range} at width {width}\n{lines:#?}"));
-            assert!(
-                line.trim_start().starts_with(name),
-                "width {width}: {line:?}\n{lines:#?}"
-            );
-            assert_eq!(line.find(name), Some(2), "width {width}: {line:?}");
-            range_columns.push(line.find('(').unwrap_or_else(|| {
-                panic!("width {width}: missing range column in {line:?}\n{lines:#?}")
-            }));
+            assert_eq!(line.find(range), Some(2), "width {width}: {line:?}");
         }
-        assert!(
-            range_columns
-                .iter()
-                .all(|column| *column == range_columns[0]),
-            "width {width}: {range_columns:?}\n{lines:#?}"
-        );
-        assert_eq!(range_columns[0], 9, "width {width}");
     }
 
     let stacked = onboarding_setup_body_lines(&mut app, 16, 200);
-    for (name, range) in tiers {
-        let range_line = stacked
+    let heading = stacked
+        .iter()
+        .position(|line| line.contains("Plan difficult"))
+        .unwrap_or_else(|| panic!("{stacked:#?}"));
+    for range in ranges {
+        let range_line = stacked[heading..]
             .iter()
             .find(|line| line.trim_start().starts_with(range))
             .unwrap_or_else(|| panic!("missing stacked {range}\n{stacked:#?}"));
-        assert_eq!(range_line.find('('), Some(2), "{stacked:#?}");
-        let range_pos = stacked
-            .iter()
-            .position(|line| line.trim_start().starts_with(range))
-            .unwrap();
-        let name_line = &stacked[range_pos - 1];
-        assert!(name_line.trim_start().starts_with(name), "{stacked:#?}");
+        assert_eq!(range_line.find(range), Some(2), "{stacked:#?}");
     }
 }
 
 #[test]
-fn onboarding_plan_difficulty_profiles_switch_all_ranges_at_difficulty_width_boundary_without_io() {
+fn onboarding_plan_difficulty_profiles_keep_ranges_on_single_lines_without_io() {
     let (_temp, root) = temp_root();
     let mut app = TuiApp::new(root).unwrap();
     app.handle_tui_message(TuiMessage::DoctorFinished(onboarding_doctor_report(
@@ -983,55 +965,21 @@ fn onboarding_plan_difficulty_profiles_switch_all_ranges_at_difficulty_width_bou
         true,
     )));
     let _guard = super::super::guarded_fs::forbid_io();
-    let tiers = [
-        ("xHigh", "(9-10)"),
-        ("High", "(7-8)"),
-        ("Medium", "(4-6)"),
-        ("Low", "(1-3)"),
-    ];
-
-    // Area widths 35 and 36 yield difficulty columns of 12 and 13 cells.
-    let narrow = onboarding_setup_body_lines(&mut app, 35, 200);
-    let narrow_heading = narrow
-        .iter()
-        .position(|line| line.trim() == "Plan difficulty profiles")
-        .unwrap_or_else(|| panic!("{narrow:#?}"));
-    let narrow_table = &narrow[narrow_heading + 1..];
-    for (name, range) in tiers {
-        let range_pos = narrow_table
+    let ranges = ["9–10", "7–8", "4–6", "1–3"];
+    for width in [35, 36] {
+        let lines = onboarding_setup_body_lines(&mut app, width, 200);
+        let heading = lines
             .iter()
-            .position(|line| line.trim_start().starts_with(range))
-            .unwrap_or_else(|| panic!("missing two-line {range}\n{narrow:#?}"));
-        assert!(range_pos > 0, "{narrow:#?}");
-        assert!(
-            narrow_table[range_pos - 1].trim_start().starts_with(name),
-            "expected {name} directly above {range}\n{narrow:#?}"
-        );
-        assert_eq!(narrow_table[range_pos].find('('), Some(2), "{narrow:#?}");
-    }
-
-    let wide = onboarding_setup_body_lines(&mut app, 36, 200);
-    let wide_heading = wide
-        .iter()
-        .position(|line| line.trim() == "Plan difficulty profiles")
-        .unwrap_or_else(|| panic!("{wide:#?}"));
-    let wide_table = &wide[wide_heading + 1..];
-    for (name, range) in tiers {
-        let line = wide_table
-            .iter()
-            .find(|line| line.contains(range))
-            .unwrap_or_else(|| panic!("missing single-line {range}\n{wide:#?}"));
-        assert!(
-            line.trim_start().starts_with(name),
-            "expected {name} and {range} on one line\n{wide:#?}"
-        );
-        assert_eq!(line.find('('), Some(9), "{wide:#?}");
-        assert!(
-            !wide_table
+            .position(|line| line.trim() == "Plan difficulty profiles")
+            .unwrap_or_else(|| panic!("{lines:#?}"));
+        let table = &lines[heading + 1..];
+        for range in ranges {
+            let line = table
                 .iter()
-                .any(|line| line.trim_start().starts_with(range)),
-            "range for {name} must stay beside its name\n{wide:#?}"
-        );
+                .find(|line| line.trim_start().starts_with(range))
+                .unwrap_or_else(|| panic!("missing {range} at width {width}\n{lines:#?}"));
+            assert_eq!(line.find(range), Some(2), "width {width}: {line:?}");
+        }
     }
 }
 
@@ -1075,7 +1023,12 @@ fn onboarding_plan_difficulty_profiles_follow_primary_and_hide_without_primary_w
 
     let missing = table_text(None);
     assert!(!missing.contains("Plan difficulty profiles"), "{missing}");
-    assert!(!missing.contains("xHigh  (9-10)"), "{missing}");
+    assert!(
+        !missing
+            .lines()
+            .any(|line| line.trim_start().starts_with("9–10")),
+        "{missing}"
+    );
 
     let restored = table_text(Some(HarnessKind::Antigravity));
     assert!(restored.contains("Plan difficulty profiles"), "{restored}");
@@ -1126,11 +1079,11 @@ fn onboarding_plan_difficulty_profiles_wrap_long_models_within_columns_without_i
         let review_col = header.find("Review").unwrap();
         let start = lines
             .iter()
-            .position(|line| line.trim_start().starts_with("xHigh  (9-10)"))
+            .position(|line| line.trim_start().starts_with("9–10"))
             .unwrap();
         let end = lines[start + 1..]
             .iter()
-            .position(|line| line.trim_start().starts_with("High   (7-8)"))
+            .position(|line| line.trim_start().starts_with("7–8"))
             .map(|offset| start + 1 + offset)
             .unwrap_or_else(|| panic!("{lines:#?}"));
         let block = &lines[start..end];
@@ -1194,7 +1147,7 @@ fn onboarding_plan_difficulty_profiles_adapt_resize_wrap_and_scroll_without_io()
         })
         .unwrap_or_else(|| panic!("{narrow}"));
     assert!(narrow_header.find("Implement").unwrap() < narrow_header.find("Review").unwrap());
-    assert!(narrow.contains("  xHigh  (9-10)"), "{narrow}");
+    assert!(narrow.contains("  9–10"), "{narrow}");
     assert!(
         !narrow
             .split_once("Plan difficulty profiles")
@@ -1206,7 +1159,7 @@ fn onboarding_plan_difficulty_profiles_adapt_resize_wrap_and_scroll_without_io()
     let narrow_lines = narrow.lines().collect::<Vec<_>>();
     let narrow_xhigh = narrow_lines
         .iter()
-        .position(|line| line.trim_start().starts_with("xHigh  (9-10)"))
+        .position(|line| line.trim_start().starts_with("9–10"))
         .unwrap();
     let narrow_block = &narrow_lines[narrow_xhigh..narrow_xhigh + 2];
     assert!(
@@ -1229,9 +1182,7 @@ fn onboarding_plan_difficulty_profiles_adapt_resize_wrap_and_scroll_without_io()
     assert_eq!(onboarding_body_scroll(&app), hit.max_scroll);
     let scrolled = onboarding_setup_body_lines(&mut app, 24, 32).join("\n");
     assert!(
-        scrolled.contains("Low    (1-3)")
-            && scrolled.contains("Implement")
-            && scrolled.contains("Review"),
+        scrolled.contains("1–3") && scrolled.contains("Implement") && scrolled.contains("Review"),
         "{scrolled}"
     );
     assert!(onboarding_body_scroll(&app) > 0);
@@ -1256,7 +1207,7 @@ fn onboarding_plan_difficulty_profiles_cold_and_warm_render_without_io() {
             let wide = onboarding_setup_body_lines(&mut app, 120, 90).join("\n");
             assert!(wide.contains("Plan difficulty profiles"), "{wide}");
             assert!(
-                wide.contains("Difficulty     Implement          Review"),
+                wide.contains("Difficulty  Implement          Review"),
                 "{wide}"
             );
             assert!(wide.contains("Helium   / Medium"), "{wide}");

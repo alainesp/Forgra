@@ -731,12 +731,12 @@ impl RefactorMinimum {
         ];
         values[(self as isize + delta).rem_euclid(5) as usize]
     }
-    pub fn label(self) -> &'static str {
+    pub fn threshold(self) -> &'static str {
         match self {
-            Self::Low => "Low",
-            Self::Medium => "Medium",
-            Self::High => "High",
-            Self::XHigh => "xHigh",
+            Self::Low => "1+",
+            Self::Medium => "4+",
+            Self::High => "7+",
+            Self::XHigh => "9+",
             Self::Disabled => "Disabled",
         }
     }
@@ -1048,9 +1048,9 @@ impl ModelPreset {
                 "Prioritize correctness with more reasoning for difficult work. Uses more quota."
             }
             Self::Balance => {
-                "Save time and quota. Keep top models for planning, conflicts and xHigh work."
+                "Save time and quota. Keep top models for planning, conflicts and 9–10 work."
             }
-            Self::Cheap => "Minimize routine quota use. Scale capability up from High difficulty.",
+            Self::Cheap => "Minimize routine quota use. Scale capability up from 7+ difficulty.",
         }
     }
 

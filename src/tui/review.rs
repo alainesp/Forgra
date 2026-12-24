@@ -76,7 +76,7 @@ impl ReviewScope {
         let config = load_validated_forgra_config(&repo.root)?;
         anyhow::ensure!(
             requested_review_policy(&config) == ApprovalPolicy::FullAccess,
-            "Review High approval changed"
+            "Review 7–8 approval changed"
         );
         let profile = profile_name_for_role_or_default(&config, ROLE);
         let roles: Vec<_> = config
@@ -106,7 +106,7 @@ impl ReviewScope {
         let config = load_validated_forgra_config(&self.root)?;
         anyhow::ensure!(
             requested_review_policy(&config) == ApprovalPolicy::FullAccess,
-            "Review High approval changed"
+            "Review 7–8 approval changed"
         );
         let configured = profile_for_role_or_default(&config, ROLE)
             .harness
@@ -162,7 +162,7 @@ pub(super) fn verify_review(
                     .as_ref()
                     .map_or(cwd, |repo| &repo.root),
             )?) == ApprovalPolicy::FullAccess,
-            "Review High approval changed"
+            "Review 7–8 approval changed"
         );
     } else {
         let scope =
@@ -631,7 +631,7 @@ impl TuiApp {
         frame.render_widget(
             panel_block(
                 format!(
-                    "{} · Review High · {}",
+                    "{} · Review 7–8 · {}",
                     match p.page {
                         Page::Main => "Review",
                         Page::Branch => "Base branch",

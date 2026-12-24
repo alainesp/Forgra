@@ -3,15 +3,12 @@ use super::*;
 use crate::artifacts::Difficulty;
 
 pub(in crate::tui) const PAIRED_MIN_USABLE_WIDTH: u16 = 80;
-pub(in crate::tui) const STACKED_SCORE_MIN_USABLE_WIDTH: u16 = 55;
 
-const TIER_COLUMN_WIDTH: u16 = 6;
 const SCORE_COLUMN_WIDTH: u16 = 5;
 const ROLE_COLUMN_WIDTH: u16 = 9;
-const PAIRED_BASE_WIDTH: u16 = 80;
+const PAIRED_BASE_WIDTH: u16 = 73;
 const PAIRED_BASE_FIELD_WIDTHS: [u16; 5] = [5, 8, 6, 4, 5];
-const STACKED_BASE_WIDTH: u16 = 55;
-const STACKED_HIDDEN_SCORE_BASE_WIDTH: u16 = 49;
+const STACKED_BASE_WIDTH: u16 = 48;
 const STACKED_BASE_FIELD_WIDTHS: [u16; 5] = [5, 8, 6, 4, 5];
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub(in crate::tui) struct SettingsColumnRect {
@@ -48,7 +45,6 @@ pub(in crate::tui) struct SettingsGeneralColumns {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(in crate::tui) struct SettingsPairedColumns {
-    pub(in crate::tui) tier: SettingsColumnRect,
     pub(in crate::tui) score: SettingsColumnRect,
     pub(in crate::tui) implement: [SettingsColumnRect; 5],
     pub(in crate::tui) review: [SettingsColumnRect; 5],
@@ -57,9 +53,7 @@ pub(in crate::tui) struct SettingsPairedColumns {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(in crate::tui) struct SettingsStackedColumns {
-    pub(in crate::tui) tier: SettingsColumnRect,
     pub(in crate::tui) score: SettingsColumnRect,
-    pub(in crate::tui) score_visible: bool,
     pub(in crate::tui) role: SettingsColumnRect,
     pub(in crate::tui) fields: [SettingsColumnRect; 5],
 }
@@ -320,8 +314,8 @@ fn compact_settings_columns(columns: &mut [SettingsColumnRect], requirements: [u
 }
 
 fn paired_columns(width: u16) -> SettingsPairedColumns {
-    // Compact 80-column layout:
-    // Tier(6) Score(5) Harn.(5) Model(8) Effort(6) Spd(4) Appr.(5) │ ...
+    // Compact 73-column layout:
+    // Score(5) Harn.(5) Model(8) Effort(6) Spd(4) Appr.(5) │ ...
     let mut widths = PAIRED_BASE_FIELD_WIDTHS;
     let mut remaining = width.saturating_sub(PAIRED_BASE_WIDTH);
     let mut stopped = false;
@@ -358,11 +352,7 @@ fn paired_columns(width: u16) -> SettingsPairedColumns {
         }
     }
 
-    let tier = SettingsColumnRect::new(0, TIER_COLUMN_WIDTH);
-    let score = SettingsColumnRect::new(
-        tier.x.saturating_add(tier.width).saturating_add(1),
-        SCORE_COLUMN_WIDTH,
-    );
+    let score = SettingsColumnRect::new(0, SCORE_COLUMN_WIDTH);
     let mut x = score.x.saturating_add(score.width).saturating_add(1);
     let mut implement = [SettingsColumnRect::default(); 5];
     for (index, rect) in implement.iter_mut().enumerate() {
@@ -378,7 +368,6 @@ fn paired_columns(width: u16) -> SettingsPairedColumns {
         review_x = review_x.saturating_add(widths[index]).saturating_add(1);
     }
     SettingsPairedColumns {
-        tier,
         score,
         implement,
         review,
@@ -386,86 +375,52 @@ fn paired_columns(width: u16) -> SettingsPairedColumns {
     }
 }
 
-fn fit_stacked_widths(width: u16) -> ([u16; 8], u16, bool) {
+fn fit_stacked_widths(width: u16) -> ([u16; 7], u16) {
     const GAP: u16 = 1;
-    let score_visible = width >= STACKED_SCORE_MIN_USABLE_WIDTH;
-    if score_visible {
-        let mut widths = [
-            TIER_COLUMN_WIDTH,
-            SCORE_COLUMN_WIDTH,
-            ROLE_COLUMN_WIDTH,
-            STACKED_BASE_FIELD_WIDTHS[0],
-            STACKED_BASE_FIELD_WIDTHS[1],
-            STACKED_BASE_FIELD_WIDTHS[2],
-            STACKED_BASE_FIELD_WIDTHS[3],
-            STACKED_BASE_FIELD_WIDTHS[4],
-        ];
-        let mut remaining = width.saturating_sub(STACKED_BASE_WIDTH);
-        let mut profile = [widths[3], widths[4], widths[5], widths[6], widths[7]];
-        grow_stacked_profile_columns(&mut profile, &mut remaining);
-        widths[3..].copy_from_slice(&profile);
-        return (widths, GAP, true);
-    }
-
     let mut widths = [
-        TIER_COLUMN_WIDTH,
+        SCORE_COLUMN_WIDTH,
         ROLE_COLUMN_WIDTH,
         STACKED_BASE_FIELD_WIDTHS[0],
         STACKED_BASE_FIELD_WIDTHS[1],
         STACKED_BASE_FIELD_WIDTHS[2],
         STACKED_BASE_FIELD_WIDTHS[3],
         STACKED_BASE_FIELD_WIDTHS[4],
-        0,
     ];
-    let mut remaining = width.saturating_sub(STACKED_HIDDEN_SCORE_BASE_WIDTH);
+    let mut remaining = width.saturating_sub(STACKED_BASE_WIDTH);
     let mut profile = [widths[2], widths[3], widths[4], widths[5], widths[6]];
     grow_stacked_profile_columns(&mut profile, &mut remaining);
-    widths[2..7].copy_from_slice(&profile);
+    widths[2..].copy_from_slice(&profile);
     let gaps = 6u16;
     let available = width.saturating_sub(gaps);
-    let active = &mut widths[..7];
-    let mut total: u16 = active.iter().sum();
+    let mut total: u16 = widths.iter().sum();
     while total > available {
         let mut widest = 0usize;
-        for index in 1..active.len() {
-            if active[index] > active[widest] {
+        for index in 1..widths.len() {
+            if widths[index] > widths[widest] {
                 widest = index;
             }
         }
-        if active[widest] == 0 {
+        if widths[widest] == 0 {
             break;
         }
-        active[widest] -= 1;
+        widths[widest] -= 1;
         total -= 1;
     }
-    (widths, GAP, false)
+    (widths, GAP)
 }
 
 fn stacked_columns(width: u16) -> SettingsStackedColumns {
-    let (widths, gap, score_visible) = fit_stacked_widths(width);
+    let (widths, gap) = fit_stacked_widths(width);
     let mut x = 0u16;
-    let mut rects = [SettingsColumnRect::default(); 8];
+    let mut rects = [SettingsColumnRect::default(); 7];
     for (rect, width) in rects.iter_mut().zip(widths) {
         *rect = SettingsColumnRect::new(x, width);
         x = x.saturating_add(width).saturating_add(gap);
     }
-    let (score, score_visible, role, fields_start) = if score_visible {
-        (rects[1], true, rects[2], 3)
-    } else {
-        (SettingsColumnRect::default(), false, rects[1], 2)
-    };
-    let fields = [
-        rects[fields_start],
-        rects[fields_start + 1],
-        rects[fields_start + 2],
-        rects[fields_start + 3],
-        rects[fields_start + 4],
-    ];
+    let fields = [rects[2], rects[3], rects[4], rects[5], rects[6]];
     SettingsStackedColumns {
-        tier: rects[0],
-        score,
-        score_visible,
-        role,
+        score: rects[0],
+        role: rects[1],
         fields,
     }
 }
@@ -966,7 +921,7 @@ mod tests {
         let baseline = paired_columns(111);
         let mut implement = baseline.implement;
         compact_settings_columns(&mut implement[1..], [10, 6, 5, 12]);
-        assert_eq!(implement.map(|column| column.width), [11, 10, 6, 5, 11]);
+        assert_eq!(implement.map(|column| column.width), [11, 10, 6, 5, 12]);
     }
 
     #[test]
@@ -998,7 +953,6 @@ mod tests {
             let mut paired = baseline_paired;
             compact_settings_columns(&mut paired.implement[1..], [9, 6, 5, 12]);
             compact_settings_columns(&mut paired.review[1..], [5, 6, 8, 12]);
-            assert_eq!(paired.tier, baseline_paired.tier);
             assert_eq!(paired.score, baseline_paired.score);
             assert_eq!(paired.divider_x, baseline_paired.divider_x);
             assert_eq!(paired.implement[0], baseline_paired.implement[0]);

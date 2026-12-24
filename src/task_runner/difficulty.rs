@@ -189,7 +189,10 @@ fn finish_transcript(
     let text = match result {
         Some(a @ Progress::Scored(_)) => format!("\n{}\n", a.details(false).unwrap_or_default()),
         Some(Progress::Classified { difficulty, reason }) => {
-            format!("\n{difficulty:?} difficulty\n\n{reason}\n")
+            format!(
+                "\nDifficulty: {}/10\n\n{reason}\n",
+                difficulty.range_label(false)
+            )
         }
         Some(Progress::Skipped { warning }) => format!(
             "\nClassification {}.\n{warning}\n",

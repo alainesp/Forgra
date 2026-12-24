@@ -235,10 +235,10 @@ pub(super) async fn assert_onboarding_ai_requests(
         );
     }
     for (tier, implement, review) in [
-        ("xHigh (9-10)", ImplementXHigh, ReviewXHigh),
-        ("High (7-8)", ImplementHigh, ReviewHigh),
-        ("Medium (4-6)", ImplementMedium, ReviewMedium),
-        ("Low (1-3)", ImplementLow, ReviewLow),
+        ("9–10", ImplementXHigh, ReviewXHigh),
+        ("7–8", ImplementHigh, ReviewHigh),
+        ("4–6", ImplementMedium, ReviewMedium),
+        ("1–3", ImplementLow, ReviewLow),
     ] {
         let row = format!("{tier} {} {}", saved_cell(implement), saved_cell(review));
         assert!(preview.contains(&row), "{row} missing from {preview:?}");

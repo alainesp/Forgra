@@ -1037,11 +1037,12 @@ mod tests {
             classification: Some((Difficulty::High, "reason".into())),
         };
         for (width, expanded, expected) in [
-            (25, false, "▸ Difficulty: High"),
-            (24, false, "Difficulty: High"),
-            (22, false, "High"),
+            (27, false, "▸ Difficulty: 7–8/10"),
+            (25, false, "Difficulty: 7–8/10"),
+            (22, false, "7–8/10"),
             (10, false, "▸"),
-            (19, true, "▾ High"),
+            (21, true, "▾ 7–8/10"),
+            (19, true, "▾"),
             (14, true, "▾"),
             (10, true, "▾"),
             (3, true, "▾"),

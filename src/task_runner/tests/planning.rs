@@ -1460,7 +1460,7 @@ async fn difficulty_repair_succeeds_with_same_profile_and_audits_both_requests()
     ));
     assert!(text.contains("Incomplete."));
     assert!(text.contains("Classification repair attempt"));
-    assert!(text.contains("Medium difficulty"));
+    assert!(text.contains("Difficulty: 4/10"));
     assert!(text.contains("The change is bounded. Verify the output."));
 }
 
@@ -1645,7 +1645,7 @@ async fn difficulty_repair_diagnostics_redact_and_bound_rejected_output() {
     assert!(!text.contains("tail-secret-value"));
     assert!(text.contains("[... omitted"));
     assert!(text.contains("Classification attempt 1 rejected: non-JSON output."));
-    assert!(text.contains("Low difficulty"));
+    assert!(text.contains("Difficulty: 2/10"));
 }
 
 #[tokio::test]

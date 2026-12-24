@@ -154,7 +154,7 @@ impl TuiApp {
                 };
                 let entries = MINIMUM_DIFFICULTIES
                     .iter()
-                    .map(|minimum| minimum.label().to_owned())
+                    .map(|minimum| minimum.threshold().to_owned())
                     .collect::<Vec<_>>();
                 self.render_settings_list_popover(
                     frame,

@@ -2,13 +2,21 @@ use super::*;
 use crate::harness_config::{self, RefactorMinimum};
 use anyhow::ensure;
 
-const OPTIONS: [(RefactorMinimum, &str); 5] = [
-    (RefactorMinimum::Low, "Low    (all)"),
-    (RefactorMinimum::Medium, "Medium (4+)"),
-    (RefactorMinimum::High, "High   (7+)"),
-    (RefactorMinimum::XHigh, "xHigh  (9+)"),
-    (RefactorMinimum::Disabled, "Disabled"),
+const OPTIONS: [RefactorMinimum; 5] = [
+    RefactorMinimum::Low,
+    RefactorMinimum::Medium,
+    RefactorMinimum::High,
+    RefactorMinimum::XHigh,
+    RefactorMinimum::Disabled,
 ];
+
+fn difficulty_option_label(minimum: RefactorMinimum) -> String {
+    if minimum == RefactorMinimum::Low {
+        "1+ (all)".to_owned()
+    } else {
+        minimum.threshold().to_owned()
+    }
+}
 
 #[derive(Debug, Clone)]
 pub(in crate::tui) struct DifficultyPicker {
@@ -51,7 +59,7 @@ impl TuiApp {
             root,
             selected: OPTIONS
                 .iter()
-                .position(|(minimum, _)| *minimum == value)
+                .position(|minimum| *minimum == value)
                 .expect("every minimum has a picker option"),
             return_focus: self.composer.focus,
             error: (!available).then(|| "Git target settings unavailable".into()),
@@ -124,7 +132,7 @@ impl TuiApp {
                 .context("Git target settings unavailable")?
                 .config
         };
-        let value = OPTIONS[picker.selected].0;
+        let value = OPTIONS[picker.selected];
         if picker.step == "replan" {
             harness_config::update_replan_minimum(root, value)?;
             config.replan.minimum_difficulty = value;
@@ -210,7 +218,7 @@ impl TuiApp {
                 let line = Line::from(format!(
                     "{} {}",
                     if selected { ">" } else { " " },
-                    OPTIONS[index].1
+                    difficulty_option_label(OPTIONS[index])
                 ));
                 if selected {
                     line.style(self.palette.selection_style())

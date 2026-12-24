@@ -4273,3 +4273,4399 @@ fn workflow_composer_collapse_cold_warm_typing_and_resize_are_disk_free() {
     assert_eq!(app.composer.prompt, "ab");
     assert!(app.replan_expanded);
 }
+
+fn muse_test_model(
+    value: &str,
+    efforts: &[&str],
+    default_effort: Option<&str>,
+    is_default: bool,
+) -> HarnessModel {
+    let mut model = HarnessModel::plain(value);
+    model.efforts = efforts.iter().map(|effort| (*effort).to_owned()).collect();
+    model.default_effort = default_effort.map(str::to_owned);
+    model.is_default = is_default;
+    model
+}
+
+fn muse_test_catalog_with_models(
+    models: Vec<HarnessModel>,
+    discovered_efforts: &[&str],
+    fallback_efforts: &[&str],
+) -> HarnessCatalog {
+    let mut entry = crate::harness_catalog::HarnessCatalogEntry {
+        models,
+        fallback_efforts: fallback_efforts
+            .iter()
+            .map(|effort| (*effort).to_owned())
+            .collect(),
+        ..Default::default()
+    };
+    entry.discovered_effort_models = discovered_efforts
+        .iter()
+        .map(|model| (*model).to_owned())
+        .collect();
+    HarnessCatalog {
+        harnesses: BTreeMap::from([(HarnessKind::Muse, entry)]),
+    }
+}
+
+fn muse_defaults_for(app: &TuiApp, workflow: &str) -> (Option<String>, Option<String>) {
+    app.workflow_preview_profiles(workflow)
+        .muse_selection_defaults()
+}
+
+fn assert_muse_defaults(
+    app: &TuiApp,
+    workflow: &str,
+    expected_model: Option<&str>,
+    expected_effort: Option<&str>,
+) {
+    let (model, effort) = muse_defaults_for(app, workflow);
+    assert_eq!(
+        (model.as_deref(), effort.as_deref()),
+        (expected_model, expected_effort)
+    );
+}
+
+fn muse_test_role_profile(harness: HarnessKind, model: &str, effort: &str) -> HarnessProfile {
+    HarnessProfile {
+        opencode_agent: None,
+        harness,
+        model: Some(model.to_owned()),
+        effort: Some(effort.to_owned()),
+        codex_service_tier: None,
+        codex_sandbox: None,
+        approval_policy: None,
+    }
+}
+
+#[test]
+fn muse_selection_defaults_ember_after_other_model_ignores_advertised_defaults() {
+    let (_temp, root) = temp_root();
+    let mut app = test_app(root);
+    let workflow = app.composer.workflow_id.clone();
+    for ember_first in [false, true] {
+        let decoy = muse_test_model("muse-ember-1.1-preview", &["high"], Some("high"), true);
+        let other = muse_test_model("muse-wonder-1.0", &["low", "medium"], Some("low"), true);
+        let ember = muse_test_model("muse-ember-1.1", &["low", "high"], Some("low"), false);
+        let models = if ember_first {
+            vec![ember, decoy, other]
+        } else {
+            vec![decoy, other, ember]
+        };
+        app.model_catalog = muse_test_catalog_with_models(
+            models,
+            &[
+                "muse-ember-1.1-preview",
+                "muse-ember-1.1",
+                "muse-wonder-1.0",
+            ],
+            &[],
+        );
+        assert_muse_defaults(&app, &workflow, Some("muse-ember-1.1"), Some("high"));
+    }
+}
+
+#[test]
+fn muse_selection_defaults_confirmed_high_and_unconfirmed_effort_metadata() {
+    let (_temp, root) = temp_root();
+    let mut app = test_app(root);
+    let workflow = app.composer.workflow_id.clone();
+    let ember = |efforts: &[&str]| muse_test_model("muse-ember-1.1", efforts, None, false);
+
+    app.model_catalog = muse_test_catalog_with_models(
+        vec![ember(&["low", "medium", "high"])],
+        &["muse-ember-1.1"],
+        &[],
+    );
+    assert_muse_defaults(&app, &workflow, Some("muse-ember-1.1"), Some("high"));
+
+    app.model_catalog = muse_test_catalog_with_models(
+        vec![ember(&["low", "medium"])],
+        &["muse-ember-1.1"],
+        &["high"],
+    );
+    assert_muse_defaults(&app, &workflow, Some("muse-ember-1.1"), None);
+
+    app.model_catalog =
+        muse_test_catalog_with_models(vec![ember(&[])], &["muse-ember-1.1"], &["high"]);
+    assert_muse_defaults(&app, &workflow, Some("muse-ember-1.1"), None);
+
+    app.model_catalog = muse_test_catalog_with_models(vec![ember(&["high"])], &[], &["high"]);
+    assert_muse_defaults(&app, &workflow, Some("muse-ember-1.1"), None);
+
+    app.model_catalog = muse_test_catalog_with_models(
+        vec![
+            muse_test_model("muse-wonder-1.0", &["high"], Some("high"), true),
+            ember(&["low"]),
+        ],
+        &["muse-wonder-1.0", "muse-ember-1.1"],
+        &["high"],
+    );
+    assert_muse_defaults(&app, &workflow, Some("muse-ember-1.1"), None);
+}
+
+#[test]
+fn muse_selection_defaults_missing_ember_empty_and_absent_muse_catalogs() {
+    let (_temp, root) = temp_root();
+    let mut app = test_app(root);
+    let workflow = app.composer.workflow_id.clone();
+
+    app.model_catalog = muse_test_catalog_with_models(
+        vec![muse_test_model(
+            "muse-wonder-1.0",
+            &["high"],
+            Some("high"),
+            true,
+        )],
+        &["muse-wonder-1.0"],
+        &["high"],
+    );
+    assert_muse_defaults(&app, &workflow, None, None);
+
+    app.model_catalog = muse_test_catalog_with_models(
+        vec![
+            muse_test_model("muse-ember-1.1-preview", &["high"], None, false),
+            muse_test_model("Muse-Ember-1.1", &["high"], None, false),
+        ],
+        &["muse-ember-1.1-preview", "Muse-Ember-1.1"],
+        &[],
+    );
+    assert_muse_defaults(&app, &workflow, None, None);
+
+    app.model_catalog = muse_test_catalog_with_models(vec![], &[], &["high"]);
+    assert_muse_defaults(&app, &workflow, None, None);
+
+    app.model_catalog = HarnessCatalog::default();
+    assert_muse_defaults(&app, &workflow, None, None);
+
+    app.model_catalog = HarnessCatalog {
+        harnesses: BTreeMap::from([(
+            HarnessKind::Codex,
+            crate::harness_catalog::HarnessCatalogEntry {
+                models: vec![muse_test_model("muse-ember-1.1", &["high"], None, false)],
+                ..Default::default()
+            },
+        )]),
+    };
+    assert_muse_defaults(&app, &workflow, None, None);
+}
+
+#[test]
+fn muse_selection_defaults_preserve_muse_role_inheritance_and_block_cross_provider() {
+    let (_temp, root) = temp_root();
+    let mut app = test_app(root);
+    let workflow = app.composer.workflow_id.clone();
+    let plan = app
+        .workflow_graph_for_id(&workflow)
+        .unwrap()
+        .step("plan")
+        .unwrap()
+        .clone();
+    app.model_catalog = muse_test_catalog_with_models(
+        vec![muse_test_model(
+            "muse-wonder-1.0",
+            &["low"],
+            Some("low"),
+            true,
+        )],
+        &["muse-wonder-1.0"],
+        &[],
+    );
+    app.forgra_config.harness_profiles.insert(
+        "muse-plan".to_owned(),
+        muse_test_role_profile(HarnessKind::Muse, "role-muse-model", "role-muse-effort"),
+    );
+    app.forgra_config
+        .roles
+        .insert(HarnessRole::WorkflowPlan, "muse-plan".to_owned());
+
+    assert_muse_defaults(&app, &workflow, None, None);
+    let inherited = app.effective_workflow_step_profile(&workflow, &plan);
+    assert_eq!(inherited.harness, HarnessKind::Muse);
+    assert_eq!(inherited.model.as_deref(), Some("role-muse-model"));
+    assert_eq!(inherited.effort.as_deref(), Some("role-muse-effort"));
+
+    app.update_workflow_node_override(&workflow, "plan", |node| {
+        node.harness = Some(HarnessKind::Muse);
+        node.model = None;
+        node.effort = None;
+    });
+    assert_muse_defaults(&app, &workflow, None, None);
+    let inherited = app.effective_workflow_step_profile(&workflow, &plan);
+    assert_eq!(inherited.harness, HarnessKind::Muse);
+    assert_eq!(inherited.model.as_deref(), Some("role-muse-model"));
+    assert_eq!(inherited.effort.as_deref(), Some("role-muse-effort"));
+
+    app.update_workflow_node_override(&workflow, "plan", |node| {
+        node.harness = Some(HarnessKind::Codex);
+        node.model = None;
+        node.effort = None;
+    });
+    let switched = app.effective_workflow_step_profile(&workflow, &plan);
+    assert_eq!(switched.harness, HarnessKind::Codex);
+    assert_ne!(switched.model.as_deref(), Some("role-muse-model"));
+    assert_ne!(switched.effort.as_deref(), Some("role-muse-effort"));
+
+    app.forgra_config.harness_profiles.insert(
+        "muse-plan".to_owned(),
+        muse_test_role_profile(HarnessKind::Codex, "role-codex-model", "role-codex-effort"),
+    );
+    app.update_workflow_node_override(&workflow, "plan", |node| {
+        node.harness = Some(HarnessKind::Muse);
+        node.model = None;
+        node.effort = None;
+    });
+    let switched = app.effective_workflow_step_profile(&workflow, &plan);
+    assert_eq!(switched.harness, HarnessKind::Muse);
+    assert_eq!(switched.model, None);
+    assert_eq!(switched.effort, None);
+}
+
+#[test]
+fn muse_selection_defaults_explicit_ember_without_high_suppresses_inherited_role_effort() {
+    let (_temp, root) = temp_root();
+    let mut app = test_app(root);
+    let workflow = app.composer.workflow_id.clone();
+    let plan = app
+        .workflow_graph_for_id(&workflow)
+        .unwrap()
+        .step("plan")
+        .unwrap()
+        .clone();
+    app.forgra_config.harness_profiles.insert(
+        "muse-plan".to_owned(),
+        muse_test_role_profile(HarnessKind::Muse, "role-muse-model", "role-muse-effort"),
+    );
+    app.forgra_config
+        .roles
+        .insert(HarnessRole::WorkflowPlan, "muse-plan".to_owned());
+
+    for (efforts, discovered) in [
+        (&["low", "medium"][..], &["muse-ember-1.1"][..]),
+        (&[][..], &["muse-ember-1.1"][..]),
+        (&["high"][..], &[][..]),
+    ] {
+        app.model_catalog = muse_test_catalog_with_models(
+            vec![muse_test_model(
+                "muse-ember-1.1",
+                efforts,
+                Some("low"),
+                false,
+            )],
+            discovered,
+            &["high"],
+        );
+        let (model, effort) = muse_defaults_for(&app, &workflow);
+        assert_eq!(model.as_deref(), Some("muse-ember-1.1"));
+        assert_eq!(effort, None);
+        app.update_workflow_node_override(&workflow, "plan", |node| {
+            node.harness = Some(HarnessKind::Muse);
+            node.model = model.clone();
+            node.effort = effort.clone();
+        });
+        let resolved = app.effective_workflow_step_profile(&workflow, &plan);
+        assert_eq!(resolved.harness, HarnessKind::Muse);
+        assert_eq!(resolved.model.as_deref(), Some("muse-ember-1.1"));
+        assert_eq!(resolved.effort, None);
+    }
+}
+
+#[test]
+fn muse_selection_defaults_workspace_target_caches_and_preselection_fallback() {
+    let (_temp, root) = temp_root();
+    let mut app = test_app(root);
+    let workflow = app.composer.workflow_id.clone();
+    let other = app.state_dir.join("other-target");
+    let second = app.state_dir.join("second-target");
+    let stale = app.state_dir.join("stale-target");
+
+    let workspace_catalog = muse_test_catalog_with_models(
+        vec![muse_test_model(
+            "muse-ember-1.1",
+            &["low", "high"],
+            Some("low"),
+            false,
+        )],
+        &["muse-ember-1.1"],
+        &[],
+    );
+    let target_catalog = muse_test_catalog_with_models(
+        vec![muse_test_model(
+            "muse-ember-1.1",
+            &["low"],
+            Some("low"),
+            false,
+        )],
+        &["muse-ember-1.1"],
+        &[],
+    );
+    let second_target_catalog = muse_test_catalog_with_models(
+        vec![muse_test_model(
+            "muse-wonder-1.0",
+            &["high"],
+            Some("high"),
+            true,
+        )],
+        &["muse-wonder-1.0"],
+        &[],
+    );
+    app.model_catalog = workspace_catalog;
+
+    app.workflow_target_git_root = None;
+    app.workflow_target_settings_cache = Some(CachedWorkflowTargetSettings {
+        root: other.clone(),
+        config: Default::default(),
+        catalog: target_catalog.clone(),
+    });
+    assert_muse_defaults(&app, &workflow, Some("muse-ember-1.1"), Some("high"));
+
+    app.workflow_target_git_root = Some(other.clone());
+    assert_muse_defaults(&app, &workflow, Some("muse-ember-1.1"), None);
+
+    app.workflow_target_settings_cache = None;
+    assert_muse_defaults(&app, &workflow, None, None);
+
+    app.workflow_target_settings_cache = Some(CachedWorkflowTargetSettings {
+        root: stale,
+        config: Default::default(),
+        catalog: target_catalog.clone(),
+    });
+    assert_muse_defaults(&app, &workflow, None, None);
+
+    app.workflow_target_git_root = Some(second.clone());
+    app.workflow_target_settings_cache = Some(CachedWorkflowTargetSettings {
+        root: second,
+        config: Default::default(),
+        catalog: second_target_catalog,
+    });
+    assert_muse_defaults(&app, &workflow, None, None);
+
+    app.workflow_target_git_root = Some(app.state_dir.clone());
+    app.workflow_target_settings_cache = Some(CachedWorkflowTargetSettings {
+        root: app.state_dir.clone(),
+        config: Default::default(),
+        catalog: target_catalog,
+    });
+    assert_muse_defaults(&app, &workflow, Some("muse-ember-1.1"), Some("high"));
+}
+
+#[test]
+fn muse_selection_defaults_repeated_resolution_is_disk_free_and_side_effect_free() {
+    let (_temp, root) = temp_root();
+    let mut app = test_app(root);
+    let workflow = app.composer.workflow_id.clone();
+    let catalog = muse_test_catalog_with_models(
+        vec![
+            muse_test_model("muse-wonder-1.0", &["low"], Some("low"), true),
+            muse_test_model("muse-ember-1.1", &["low", "high"], Some("low"), false),
+        ],
+        &["muse-ember-1.1"],
+        &[],
+    );
+    app.model_catalog = catalog.clone();
+    app.update_workflow_node_override(&workflow, "plan", |node| {
+        node.harness = Some(HarnessKind::Muse);
+        node.model = Some("kept-model".to_owned());
+        node.effort = Some("kept-effort".to_owned());
+    });
+    let config_before = app.forgra_config.clone();
+    let overrides_before = app.workflow_overrides.clone();
+    let catalog_before = app.model_catalog.clone();
+    {
+        let _guard = super::super::guarded_fs::forbid_io();
+        for _ in 0..3 {
+            assert_eq!(
+                muse_defaults_for(&app, &workflow),
+                (Some("muse-ember-1.1".to_owned()), Some("high".to_owned()))
+            );
+        }
+    }
+    let other = app.state_dir.join("other-target");
+    app.workflow_target_git_root = Some(other.clone());
+    app.workflow_target_settings_cache = Some(CachedWorkflowTargetSettings {
+        root: other,
+        config: Default::default(),
+        catalog,
+    });
+    {
+        let _guard = super::super::guarded_fs::forbid_io();
+        for _ in 0..3 {
+            assert_eq!(
+                muse_defaults_for(&app, &workflow),
+                (Some("muse-ember-1.1".to_owned()), Some("high".to_owned()))
+            );
+        }
+    }
+    assert_eq!(app.forgra_config, config_before);
+    assert_eq!(app.workflow_overrides, overrides_before);
+    assert_eq!(app.model_catalog, catalog_before);
+}
+
+fn muse_test_picker_catalog() -> HarnessCatalog {
+    muse_test_catalog_with_models(
+        vec![
+            muse_test_model("muse-wonder-1.0", &["low", "medium"], Some("low"), true),
+            muse_test_model("muse-ember-1.1", &["medium", "high"], Some("medium"), false),
+        ],
+        &["muse-wonder-1.0", "muse-ember-1.1"],
+        &["low", "medium", "high"],
+    )
+}
+
+fn muse_test_profile(model: Option<&str>, effort: Option<&str>) -> HarnessProfile {
+    HarnessProfile {
+        opencode_agent: None,
+        harness: HarnessKind::Muse,
+        model: model.map(str::to_owned),
+        effort: effort.map(str::to_owned),
+        codex_service_tier: None,
+        codex_sandbox: None,
+        approval_policy: None,
+    }
+}
+
+fn set_muse_workflow_step_profile(
+    app: &mut TuiApp,
+    workflow_id: &str,
+    step_id: &str,
+    model: Option<&str>,
+    effort: Option<&str>,
+) {
+    app.update_workflow_node_override(workflow_id, step_id, |node| {
+        node.role_selection = Some(crate::task_options::RoleSelection::Manual);
+        node.follow_opencode_role = false;
+        node.harness = Some(HarnessKind::Muse);
+        node.model = model.map(str::to_owned);
+        node.effort = effort.map(str::to_owned);
+    });
+}
+
+const MUSE_TEST_EDITABLE_TARGETS: [(&str, &str); 7] = [
+    ("plan_implement_review", "plan"),
+    ("plan_implement_review", "replan"),
+    ("plan_implement_review", "implement"),
+    ("plan_implement_review", "refactor"),
+    ("plan_implement_review", "review"),
+    ("plan_implement_review", "git"),
+    ("ask", "ask"),
+];
+
+fn compose_muse_layout(
+    density: ComposerWorkflowLabelDensity,
+    model: Option<&str>,
+    effort: Option<&str>,
+) -> (String, Vec<(ComposerWorkflowDetailField, usize, usize)>) {
+    let model = model.unwrap_or("Auto");
+    let effort = effort.unwrap_or("Auto");
+    let provider = "Muse Code";
+    match density {
+        ComposerWorkflowLabelDensity::Full => {
+            let model_start = provider.len() + 3;
+            let model_end = model_start + model.len();
+            let effort_start = model_end + 3;
+            let effort_end = effort_start + effort.len();
+            (
+                format!("{provider} / {model} / {effort}"),
+                vec![
+                    (ComposerWorkflowDetailField::Harness, 0, provider.len()),
+                    (ComposerWorkflowDetailField::Model, model_start, model_end),
+                    (
+                        ComposerWorkflowDetailField::Effort,
+                        effort_start,
+                        effort_end,
+                    ),
+                ],
+            )
+        }
+        ComposerWorkflowLabelDensity::Tight => {
+            let model_start = provider.len() + 1;
+            let model_end = model_start + model.len();
+            let effort_start = model_end + 1;
+            let effort_end = effort_start + effort.len();
+            (
+                format!("{provider}/{model}/{effort}"),
+                vec![
+                    (ComposerWorkflowDetailField::Harness, 0, provider.len()),
+                    (ComposerWorkflowDetailField::Model, model_start, model_end),
+                    (
+                        ComposerWorkflowDetailField::Effort,
+                        effort_start,
+                        effort_end,
+                    ),
+                ],
+            )
+        }
+        ComposerWorkflowLabelDensity::Minimal => {
+            let model_end = model.len();
+            let effort_start = model_end + 1;
+            let effort_end = effort_start + effort.len();
+            (
+                format!("{model}/{effort}"),
+                vec![
+                    (ComposerWorkflowDetailField::Model, 0, model_end),
+                    (
+                        ComposerWorkflowDetailField::Effort,
+                        effort_start,
+                        effort_end,
+                    ),
+                ],
+            )
+        }
+    }
+}
+
+fn compose_muse_full_detail(model: Option<&str>, effort: Option<&str>) -> String {
+    compose_muse_layout(ComposerWorkflowLabelDensity::Full, model, effort).0
+}
+
+fn composer_workflow_node_for_step<'a>(
+    layout: &'a ComposerWorkflowGraphLayout,
+    step_id: &str,
+) -> &'a ComposerWorkflowNodeVisual {
+    layout
+        .nodes
+        .iter()
+        .find(|node| node.step_id == step_id)
+        .unwrap_or_else(|| panic!("missing workflow node {step_id}"))
+}
+
+fn composer_workflow_full_render_width(app: &mut TuiApp, workflow_id: &str) -> u16 {
+    let graph = app.workflow_graph_for_id(workflow_id).unwrap();
+    let full = app.composer_workflow_graph_layout(workflow_id, &graph);
+    let content_width = composer_workflow_preview_content_width_for_test(&graph, &full);
+    terminal_width_for_composer_workflow_preview_content(app, content_width)
+}
+
+fn muse_model_entries(app: &TuiApp, workflow_id: &str, step_id: &str) -> Vec<(String, String)> {
+    let graph = app.workflow_graph_for_id(workflow_id).unwrap();
+    let step = graph.step(step_id).unwrap();
+    app.workflow_model_entries_for_step(workflow_id, step)
+        .into_iter()
+        .map(|entry| (entry.value, entry.label))
+        .collect()
+}
+
+fn muse_effort_entries(app: &TuiApp, workflow_id: &str, step_id: &str) -> Vec<(String, String)> {
+    let graph = app.workflow_graph_for_id(workflow_id).unwrap();
+    let step = graph.step(step_id).unwrap();
+    app.workflow_effort_entries_for_step(workflow_id, step)
+        .into_iter()
+        .map(|entry| (entry.value, entry.label))
+        .collect()
+}
+
+fn assert_profile_field_hits_do_not_overlap(app: &TuiApp) {
+    let hits = app
+        .layout
+        .composer_workflow_field_hits
+        .iter()
+        .filter(|hit| {
+            matches!(
+                hit.field,
+                ComposerWorkflowField::Harness
+                    | ComposerWorkflowField::Model
+                    | ComposerWorkflowField::Effort
+            )
+        })
+        .collect::<Vec<_>>();
+    for (index, hit) in hits.iter().enumerate() {
+        assert!(
+            hit.area.width > 0 && hit.area.height > 0,
+            "empty workflow field hit: {hit:?}"
+        );
+        for other in hits.iter().skip(index + 1) {
+            let overlap_x = hit.area.x < other.area.x.saturating_add(other.area.width)
+                && other.area.x < hit.area.x.saturating_add(hit.area.width);
+            let overlap_y = hit.area.y < other.area.y.saturating_add(other.area.height)
+                && other.area.y < hit.area.y.saturating_add(hit.area.height);
+            assert!(
+                !(overlap_x && overlap_y),
+                "workflow field hits overlap: {hit:?} and {other:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn workflow_composer_muse_labels_and_click_targets_cover_every_editable_step() {
+    let (_temp, root) = temp_root();
+    let mut app = test_app(root);
+    app.model_catalog = muse_test_picker_catalog();
+    expand_workflow_collapsible_steps(&mut app);
+    let combinations = [
+        (None, None),
+        (Some("muse-ember-1.1"), None),
+        (None, Some("high")),
+        (Some("muse-ember-1.1"), Some("high")),
+    ];
+
+    for (model, effort) in combinations {
+        for (workflow_id, step_id) in MUSE_TEST_EDITABLE_TARGETS {
+            set_muse_workflow_step_profile(&mut app, workflow_id, step_id, model, effort);
+        }
+        let _guard = super::super::guarded_fs::forbid_io();
+        for (workflow_id, step_id) in MUSE_TEST_EDITABLE_TARGETS {
+            app.composer.workflow_id = workflow_id.to_owned();
+            app.composer.popover = None;
+            let graph = app.workflow_graph_for_id(workflow_id).unwrap();
+            let full = app.composer_workflow_graph_layout(workflow_id, &graph);
+            let expected_detail = compose_muse_full_detail(model, effort);
+            assert_eq!(
+                composer_workflow_node_for_step(&full, step_id).detail,
+                expected_detail,
+                "{workflow_id}/{step_id} Full label"
+            );
+            let content_width = composer_workflow_preview_content_width_for_test(&graph, &full);
+            let terminal_width =
+                terminal_width_for_composer_workflow_preview_content(&mut app, content_width);
+            let buffer = render_to_buffer(&mut app, terminal_width, 30);
+            let preview = app.layout.composer_workflow_preview_area.unwrap();
+            let rendered =
+                app.composer_workflow_graph_layout_for_preview(workflow_id, &graph, preview.width);
+            let node = composer_workflow_node_for_step(&rendered, step_id);
+            assert_eq!(node.detail, expected_detail);
+            assert!(!node.collapsed && !node.disabled);
+
+            let expected_model = model.unwrap_or("Auto");
+            let expected_effort = effort.unwrap_or("Auto");
+            let harness =
+                composer_workflow_field_hit(&app, step_id, ComposerWorkflowField::Harness);
+            let model_hit =
+                composer_workflow_field_hit(&app, step_id, ComposerWorkflowField::Model);
+            let effort_hit =
+                composer_workflow_field_hit(&app, step_id, ComposerWorkflowField::Effort);
+            assert_eq!(
+                buffer_area_text(&buffer, harness.area),
+                "Muse Code",
+                "{workflow_id}/{step_id} harness hit"
+            );
+            assert_eq!(
+                buffer_area_text(&buffer, model_hit.area),
+                expected_model,
+                "{workflow_id}/{step_id} model hit"
+            );
+            assert_eq!(
+                buffer_area_text(&buffer, effort_hit.area),
+                expected_effort,
+                "{workflow_id}/{step_id} effort hit"
+            );
+            assert!(model_hit.area.right() <= effort_hit.area.x);
+            assert_profile_field_hits_do_not_overlap(&app);
+        }
+    }
+}
+
+#[test]
+fn workflow_composer_muse_full_tight_minimal_layouts_and_clipping() {
+    let (_temp, root) = temp_root();
+    let mut app = test_app(root);
+    app.model_catalog = muse_test_picker_catalog();
+    let workflow_id = app.composer.workflow_id.clone();
+    let combinations = [
+        (None, None),
+        (Some("muse-ember-1.1"), None),
+        (None, Some("high")),
+        (Some("muse-ember-1.1"), Some("high")),
+    ];
+
+    for (model, effort) in combinations {
+        set_muse_workflow_step_profile(&mut app, &workflow_id, "plan", model, effort);
+        let graph = app.workflow_graph_for_id(&workflow_id).unwrap();
+        let resolver = app.composer_workflow_layout_resolver(&workflow_id, &graph);
+        for density in [
+            ComposerWorkflowLabelDensity::Full,
+            ComposerWorkflowLabelDensity::Tight,
+            ComposerWorkflowLabelDensity::Minimal,
+        ] {
+            let layout = resolver.layout(&graph, &vec![density; graph.steps().len()]);
+            let node = composer_workflow_node_for_step(&layout, "plan");
+            let (expected_detail, expected_segments) = compose_muse_layout(density, model, effort);
+            assert_eq!(node.detail, expected_detail, "{density:?}");
+            let segments = node
+                .detail_segments
+                .iter()
+                .map(|segment| (segment.field, segment.start, segment.end))
+                .collect::<Vec<_>>();
+            assert_eq!(segments, expected_segments, "{density:?}");
+            assert!(
+                node.detail_segments
+                    .iter()
+                    .all(|segment| segment.start < segment.end)
+            );
+            assert!(
+                node.detail_segments
+                    .windows(2)
+                    .all(|pair| pair[0].end < pair[1].start)
+            );
+        }
+    }
+
+    let long_model = format!("muse-ember-1.1-{}", "x".repeat(48));
+    set_muse_workflow_step_profile(
+        &mut app,
+        &workflow_id,
+        "plan",
+        Some(&long_model),
+        Some("high"),
+    );
+    let graph = app.workflow_graph_for_id(&workflow_id).unwrap();
+    let resolver = app.composer_workflow_layout_resolver(&workflow_id, &graph);
+    let clipped_layout = resolver.layout(
+        &graph,
+        &vec![ComposerWorkflowLabelDensity::Full; graph.steps().len()],
+    );
+    let clipped = composer_workflow_node_for_step(&clipped_layout, "plan");
+    assert_eq!(
+        UnicodeWidthStr::width(clipped.detail.as_str()),
+        COMPOSER_WORKFLOW_NODE_ROW_MAX_WIDTH
+    );
+    assert!(clipped.detail.ends_with("..."));
+    assert!(
+        clipped
+            .detail_segments
+            .iter()
+            .all(|segment| segment.end <= COMPOSER_WORKFLOW_NODE_ROW_MAX_WIDTH)
+    );
+    assert!(
+        clipped
+            .detail_segments
+            .iter()
+            .all(|segment| segment.field != ComposerWorkflowDetailField::Effort)
+    );
+
+    let full = app.composer_workflow_graph_layout(&workflow_id, &graph);
+    let content_width = composer_workflow_preview_content_width_for_test(&graph, &full);
+    let terminal_width =
+        terminal_width_for_composer_workflow_preview_content(&mut app, content_width);
+    let _guard = super::super::guarded_fs::forbid_io();
+    let buffer = render_to_buffer(&mut app, terminal_width, 30);
+    let plan_node = composer_workflow_node_for_step(&full, "plan");
+    assert_eq!(plan_node.detail, clipped.detail);
+    let model_hit = composer_workflow_field_hit(&app, "plan", ComposerWorkflowField::Model);
+    assert!(buffer_area_text(&buffer, model_hit.area).starts_with("muse-ember-1.1-"));
+    let entries = app.composer_workflow_title_menu_entries_for_step_id("plan");
+    let debug = format!("{entries:?}");
+    assert!(debug.contains("Effort: high"), "{debug}");
+    assert!(!debug.contains("Model:"), "{debug}");
+    let title = composer_workflow_title_hit(&app, "plan");
+    app.handle_mouse_event(mouse(
+        MouseEventKind::Down(MouseButton::Left),
+        title.area.x,
+        title.area.y,
+    ));
+    let menu = render_to_text(&mut app, terminal_width, 30);
+    assert!(menu.contains("Effort: high"), "{menu}");
+    let effort = popover_hit(&app, |kind| {
+        matches!(kind, PopoverHitKind::ComposerWorkflowTitleMenuEntry(0))
+    });
+    app.handle_mouse_event(mouse(
+        MouseEventKind::Down(MouseButton::Left),
+        effort.area.x,
+        effort.area.y,
+    ));
+    assert!(matches!(
+        app.composer.popover,
+        Some(ComposerPopover::WorkflowEffort { ref step_id, .. }) if step_id == "plan"
+    ));
+    let _ = render_to_buffer(&mut app, terminal_width, 30);
+    app.handle_composer_popover_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+    assert!(app.composer.popover.is_none());
+}
+
+#[test]
+fn workflow_composer_muse_pickers_automatic_models_efforts_and_confirm_cancel() {
+    let (_temp, root) = temp_root();
+    let mut app = test_app(root);
+    app.model_catalog = muse_test_picker_catalog();
+    app.fresh_catalogs.push(HarnessKind::Muse);
+    expand_workflow_collapsible_steps(&mut app);
+    for (workflow_id, step_id) in MUSE_TEST_EDITABLE_TARGETS {
+        set_muse_workflow_step_profile(&mut app, workflow_id, step_id, None, None);
+    }
+    let automatic_model_entries = vec![
+        (String::new(), "Automatic".to_owned()),
+        ("muse-wonder-1.0".to_owned(), "muse-wonder-1.0".to_owned()),
+        ("muse-ember-1.1".to_owned(), "muse-ember-1.1".to_owned()),
+    ];
+    let fallback_effort_entries = vec![
+        (String::new(), "Automatic".to_owned()),
+        ("low".to_owned(), "low".to_owned()),
+        ("medium".to_owned(), "medium".to_owned()),
+        ("high".to_owned(), "high".to_owned()),
+    ];
+    let wonder_effort_entries = vec![
+        (String::new(), "Automatic".to_owned()),
+        ("low".to_owned(), "low".to_owned()),
+        ("medium".to_owned(), "medium".to_owned()),
+    ];
+    let ember_effort_entries = vec![
+        (String::new(), "Automatic".to_owned()),
+        ("medium".to_owned(), "medium".to_owned()),
+        ("high".to_owned(), "high".to_owned()),
+    ];
+    let enter = KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE);
+    let down = KeyEvent::new(KeyCode::Down, KeyModifiers::NONE);
+    let up = KeyEvent::new(KeyCode::Up, KeyModifiers::NONE);
+    let tab = KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE);
+    let esc = KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE);
+    let click_field = |app: &mut TuiApp, step_id: &str, field: ComposerWorkflowField| {
+        let hit = composer_workflow_field_hit(app, step_id, field);
+        app.handle_mouse_event(mouse(
+            MouseEventKind::Down(MouseButton::Left),
+            hit.area.x,
+            hit.area.y,
+        ));
+    };
+
+    for (workflow_id, step_id) in MUSE_TEST_EDITABLE_TARGETS {
+        app.composer.workflow_id = workflow_id.to_owned();
+        app.composer.popover = None;
+        assert_eq!(
+            muse_model_entries(&app, workflow_id, step_id),
+            automatic_model_entries,
+            "{workflow_id}/{step_id} model entries"
+        );
+        assert_eq!(
+            muse_effort_entries(&app, workflow_id, step_id),
+            fallback_effort_entries,
+            "{workflow_id}/{step_id} fallback effort entries"
+        );
+
+        let width = composer_workflow_full_render_width(&mut app, workflow_id);
+        {
+            let _guard = super::super::guarded_fs::forbid_io();
+            let _ = render_to_buffer(&mut app, width, 30);
+            click_field(&mut app, step_id, ComposerWorkflowField::Model);
+            assert!(matches!(
+                &app.composer.popover,
+                Some(ComposerPopover::WorkflowModel {
+                    step_id: actual,
+                    value,
+                    selected_entry: Some(0),
+                }) if actual == step_id && value.is_empty()
+            ));
+            let text = render_to_text(&mut app, width, 30);
+            assert!(text.contains("Automatic"), "{text}");
+            assert!(text.contains("muse-wonder-1.0"), "{text}");
+            assert!(text.contains("muse-ember-1.1"), "{text}");
+            app.handle_composer_popover_key(down);
+            assert!(matches!(
+                app.composer.popover,
+                Some(ComposerPopover::WorkflowModel {
+                    selected_entry: Some(1),
+                    ..
+                })
+            ));
+            app.handle_composer_popover_key(tab);
+            assert!(matches!(
+                app.composer.popover,
+                Some(ComposerPopover::WorkflowModel {
+                    selected_entry: Some(2),
+                    ..
+                })
+            ));
+            app.handle_composer_popover_key(up);
+            assert!(matches!(
+                app.composer.popover,
+                Some(ComposerPopover::WorkflowModel {
+                    selected_entry: Some(1),
+                    ..
+                })
+            ));
+            app.handle_composer_popover_key(esc);
+            assert!(app.composer.popover.is_none());
+            let node = app.workflow_node_override(workflow_id, step_id).unwrap();
+            assert_eq!(node.model, None);
+            assert_eq!(node.effort, None);
+
+            let _ = render_to_buffer(&mut app, width, 30);
+            click_field(&mut app, step_id, ComposerWorkflowField::Model);
+            app.handle_composer_popover_key(down);
+            assert!(matches!(
+                app.composer.popover,
+                Some(ComposerPopover::WorkflowModel {
+                    selected_entry: Some(1),
+                    ..
+                })
+            ));
+        }
+        app.handle_composer_popover_key(enter);
+        assert!(app.composer.popover.is_none());
+        {
+            let node = app.workflow_node_override(workflow_id, step_id).unwrap();
+            assert_eq!(node.model.as_deref(), Some("muse-wonder-1.0"));
+            assert_eq!(node.effort, None);
+            assert_eq!(
+                muse_effort_entries(&app, workflow_id, step_id),
+                wonder_effort_entries,
+                "{workflow_id}/{step_id} wonder effort entries"
+            );
+        }
+
+        let width = composer_workflow_full_render_width(&mut app, workflow_id);
+        {
+            let _guard = super::super::guarded_fs::forbid_io();
+            let buffer = render_to_buffer(&mut app, width, 30);
+            let model_hit =
+                composer_workflow_field_hit(&app, step_id, ComposerWorkflowField::Model);
+            assert_eq!(
+                buffer_area_text(&buffer, model_hit.area),
+                "muse-wonder-1.0",
+                "{workflow_id}/{step_id} wonder model label"
+            );
+            click_field(&mut app, step_id, ComposerWorkflowField::Effort);
+            assert!(matches!(
+                &app.composer.popover,
+                Some(ComposerPopover::WorkflowEffort {
+                    step_id: actual,
+                    value,
+                    selected_entry: Some(0),
+                }) if actual == step_id && value.is_empty()
+            ));
+            let text = render_to_text(&mut app, width, 30);
+            assert!(text.contains("Automatic"), "{text}");
+            app.handle_composer_popover_key(esc);
+            assert!(app.composer.popover.is_none());
+            assert_eq!(
+                app.workflow_node_override(workflow_id, step_id)
+                    .and_then(|node| node.effort.clone()),
+                None
+            );
+
+            let _ = render_to_buffer(&mut app, width, 30);
+            click_field(&mut app, step_id, ComposerWorkflowField::Model);
+            assert!(matches!(
+                app.composer.popover,
+                Some(ComposerPopover::WorkflowModel {
+                    selected_entry: Some(1),
+                    ..
+                })
+            ));
+            app.handle_composer_popover_key(down);
+            assert!(matches!(
+                app.composer.popover,
+                Some(ComposerPopover::WorkflowModel {
+                    selected_entry: Some(2),
+                    ..
+                })
+            ));
+        }
+        app.handle_composer_popover_key(enter);
+        {
+            let node = app.workflow_node_override(workflow_id, step_id).unwrap();
+            assert_eq!(node.model.as_deref(), Some("muse-ember-1.1"));
+            assert_eq!(node.effort, None);
+            assert_eq!(
+                muse_effort_entries(&app, workflow_id, step_id),
+                ember_effort_entries,
+                "{workflow_id}/{step_id} ember effort entries"
+            );
+        }
+
+        let width = composer_workflow_full_render_width(&mut app, workflow_id);
+        {
+            let _guard = super::super::guarded_fs::forbid_io();
+            let buffer = render_to_buffer(&mut app, width, 30);
+            let model_hit =
+                composer_workflow_field_hit(&app, step_id, ComposerWorkflowField::Model);
+            let effort_hit =
+                composer_workflow_field_hit(&app, step_id, ComposerWorkflowField::Effort);
+            assert_eq!(buffer_area_text(&buffer, model_hit.area), "muse-ember-1.1");
+            assert_eq!(buffer_area_text(&buffer, effort_hit.area), "Auto");
+
+            click_field(&mut app, step_id, ComposerWorkflowField::Effort);
+            assert!(matches!(
+                &app.composer.popover,
+                Some(ComposerPopover::WorkflowEffort {
+                    step_id: actual,
+                    value,
+                    selected_entry: Some(0),
+                }) if actual == step_id && value.is_empty()
+            ));
+            app.handle_composer_popover_key(down);
+            app.handle_composer_popover_key(down);
+            assert!(matches!(
+                app.composer.popover,
+                Some(ComposerPopover::WorkflowEffort {
+                    selected_entry: Some(2),
+                    ..
+                })
+            ));
+            app.handle_composer_popover_key(esc);
+            assert!(app.composer.popover.is_none());
+            assert_eq!(
+                app.workflow_node_override(workflow_id, step_id)
+                    .and_then(|node| node.effort.clone()),
+                None
+            );
+
+            let _ = render_to_buffer(&mut app, width, 30);
+            click_field(&mut app, step_id, ComposerWorkflowField::Effort);
+            app.handle_composer_popover_key(down);
+            app.handle_composer_popover_key(down);
+            assert!(matches!(
+                app.composer.popover,
+                Some(ComposerPopover::WorkflowEffort {
+                    selected_entry: Some(2),
+                    ..
+                })
+            ));
+        }
+        app.handle_composer_popover_key(enter);
+        {
+            let node = app.workflow_node_override(workflow_id, step_id).unwrap();
+            assert_eq!(node.model.as_deref(), Some("muse-ember-1.1"));
+            assert_eq!(node.effort.as_deref(), Some("high"));
+        }
+
+        let width = composer_workflow_full_render_width(&mut app, workflow_id);
+        {
+            let _guard = super::super::guarded_fs::forbid_io();
+            let buffer = render_to_buffer(&mut app, width, 30);
+            let model_hit =
+                composer_workflow_field_hit(&app, step_id, ComposerWorkflowField::Model);
+            let effort_hit =
+                composer_workflow_field_hit(&app, step_id, ComposerWorkflowField::Effort);
+            assert_eq!(buffer_area_text(&buffer, model_hit.area), "muse-ember-1.1");
+            assert_eq!(buffer_area_text(&buffer, effort_hit.area), "high");
+
+            click_field(&mut app, step_id, ComposerWorkflowField::Effort);
+            assert!(matches!(
+                &app.composer.popover,
+                Some(ComposerPopover::WorkflowEffort {
+                    step_id: actual,
+                    value,
+                    selected_entry: Some(2),
+                }) if actual == step_id && value == "high"
+            ));
+            app.handle_composer_popover_key(up);
+            assert!(matches!(
+                app.composer.popover,
+                Some(ComposerPopover::WorkflowEffort {
+                    selected_entry: Some(1),
+                    ..
+                })
+            ));
+            app.handle_composer_popover_key(esc);
+            assert!(app.composer.popover.is_none());
+            {
+                let node = app.workflow_node_override(workflow_id, step_id).unwrap();
+                assert_eq!(node.model.as_deref(), Some("muse-ember-1.1"));
+                assert_eq!(node.effort.as_deref(), Some("high"));
+            }
+
+            let _ = render_to_buffer(&mut app, width, 30);
+            click_field(&mut app, step_id, ComposerWorkflowField::Model);
+            assert!(matches!(
+                &app.composer.popover,
+                Some(ComposerPopover::WorkflowModel {
+                    selected_entry: Some(2),
+                    ..
+                })
+            ));
+            app.handle_composer_popover_key(up);
+            app.handle_composer_popover_key(up);
+            assert!(matches!(
+                app.composer.popover,
+                Some(ComposerPopover::WorkflowModel {
+                    selected_entry: Some(0),
+                    ..
+                })
+            ));
+        }
+        app.handle_composer_popover_key(enter);
+        {
+            let node = app.workflow_node_override(workflow_id, step_id).unwrap();
+            assert_eq!(node.model, None);
+        }
+        let width = composer_workflow_full_render_width(&mut app, workflow_id);
+        {
+            let _guard = super::super::guarded_fs::forbid_io();
+            let buffer = render_to_buffer(&mut app, width, 30);
+            let model_hit =
+                composer_workflow_field_hit(&app, step_id, ComposerWorkflowField::Model);
+            assert_eq!(buffer_area_text(&buffer, model_hit.area), "Auto");
+        }
+    }
+}
+
+#[test]
+fn workflow_composer_muse_empty_catalogs_keep_automatic_pickers_without_io() {
+    let (_temp, root) = temp_root();
+    let mut app = test_app(root);
+    let workflow_id = app.composer.workflow_id.clone();
+    set_muse_workflow_step_profile(&mut app, &workflow_id, "plan", None, None);
+    let esc = KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE);
+    for catalog in [
+        HarnessCatalog::default(),
+        muse_test_catalog_with_models(vec![], &[], &[]),
+    ] {
+        app.model_catalog = catalog;
+        let entries = muse_model_entries(&app, &workflow_id, "plan");
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].0, "");
+        assert!(entries[0].1.ends_with("Automatic"), "{entries:?}");
+        let entries = muse_effort_entries(&app, &workflow_id, "plan");
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].0, "");
+        assert!(entries[0].1.ends_with("Automatic"), "{entries:?}");
+        let width = composer_workflow_full_render_width(&mut app, &workflow_id);
+
+        let _guard = super::super::guarded_fs::forbid_io();
+        let buffer = render_to_buffer(&mut app, width, 30);
+        let layout = app.composer_workflow_graph_layout(
+            &workflow_id,
+            &app.workflow_graph_for_id(&workflow_id).unwrap(),
+        );
+        let node = composer_workflow_node_for_step(&layout, "plan");
+        assert_eq!(node.detail, "Muse Code / Auto / Auto");
+        let model_hit = composer_workflow_field_hit(&app, "plan", ComposerWorkflowField::Model);
+        let effort_hit = composer_workflow_field_hit(&app, "plan", ComposerWorkflowField::Effort);
+        assert_eq!(buffer_area_text(&buffer, model_hit.area), "Auto");
+        assert_eq!(buffer_area_text(&buffer, effort_hit.area), "Auto");
+        assert!(model_hit.area.right() <= effort_hit.area.x);
+        assert_profile_field_hits_do_not_overlap(&app);
+
+        app.handle_mouse_event(mouse(
+            MouseEventKind::Down(MouseButton::Left),
+            model_hit.area.x,
+            model_hit.area.y,
+        ));
+        assert!(matches!(
+            app.composer.popover,
+            Some(ComposerPopover::WorkflowModel {
+                ref step_id,
+                ref value,
+                selected_entry: Some(0),
+            }) if step_id == "plan" && value.is_empty()
+        ));
+        let text = render_to_text(&mut app, width, 30);
+        assert!(text.contains("Automatic"), "{text}");
+        app.handle_composer_popover_key(esc);
+        assert!(app.composer.popover.is_none());
+
+        let _ = render_to_buffer(&mut app, width, 30);
+        let effort_hit = composer_workflow_field_hit(&app, "plan", ComposerWorkflowField::Effort);
+        app.handle_mouse_event(mouse(
+            MouseEventKind::Down(MouseButton::Left),
+            effort_hit.area.x,
+            effort_hit.area.y,
+        ));
+        assert!(matches!(
+            app.composer.popover,
+            Some(ComposerPopover::WorkflowEffort {
+                ref step_id,
+                ref value,
+                selected_entry: Some(0),
+            }) if step_id == "plan" && value.is_empty()
+        ));
+        let text = render_to_text(&mut app, width, 30);
+        assert!(text.contains("Automatic"), "{text}");
+        app.handle_composer_popover_key(esc);
+        assert!(app.composer.popover.is_none());
+    }
+}
+
+#[test]
+fn workflow_composer_muse_inherited_values_and_harness_backed_git() {
+    let (_temp, root) = temp_root();
+    let mut app = test_app(root);
+    app.model_catalog = muse_test_picker_catalog();
+    app.forgra_config.harness_profiles.insert(
+        "muse-plan-model".to_owned(),
+        muse_test_profile(Some("muse-ember-1.1"), None),
+    );
+    app.forgra_config
+        .roles
+        .insert(HarnessRole::WorkflowPlan, "muse-plan-model".to_owned());
+    app.forgra_config.harness_profiles.insert(
+        "muse-git-effort".to_owned(),
+        muse_test_profile(None, Some("high")),
+    );
+    app.forgra_config
+        .roles
+        .insert(HarnessRole::Git, "muse-git-effort".to_owned());
+    app.forgra_config.harness_profiles.insert(
+        "muse-ask-both".to_owned(),
+        muse_test_profile(Some("muse-wonder-1.0"), Some("high")),
+    );
+    app.forgra_config
+        .roles
+        .insert(HarnessRole::WorkflowAsk, "muse-ask-both".to_owned());
+    app.forgra_config
+        .harness_profiles
+        .insert("muse-replan-none".to_owned(), muse_test_profile(None, None));
+    app.forgra_config
+        .roles
+        .insert(HarnessRole::Replan, "muse-replan-none".to_owned());
+    expand_workflow_collapsible_steps(&mut app);
+    let workflow_id = app.composer.workflow_id.clone();
+    let graph = app.workflow_graph_for_id(&workflow_id).unwrap();
+    let full = app.composer_workflow_graph_layout(&workflow_id, &graph);
+    assert_eq!(
+        composer_workflow_node_for_step(&full, "plan").detail,
+        "Muse Code / muse-ember-1.1 / Auto"
+    );
+    assert_eq!(
+        composer_workflow_node_for_step(&full, "git").detail,
+        "Muse Code / Auto / high"
+    );
+    assert_eq!(
+        composer_workflow_node_for_step(&full, "replan").detail,
+        "Muse Code / Auto / Auto"
+    );
+    let content_width = composer_workflow_preview_content_width_for_test(&graph, &full);
+    let terminal_width =
+        terminal_width_for_composer_workflow_preview_content(&mut app, content_width);
+    {
+        let _guard = super::super::guarded_fs::forbid_io();
+        let buffer = render_to_buffer(&mut app, terminal_width, 30);
+        let plan_model = composer_workflow_field_hit(&app, "plan", ComposerWorkflowField::Model);
+        let plan_effort = composer_workflow_field_hit(&app, "plan", ComposerWorkflowField::Effort);
+        let replan_model =
+            composer_workflow_field_hit(&app, "replan", ComposerWorkflowField::Model);
+        let replan_effort =
+            composer_workflow_field_hit(&app, "replan", ComposerWorkflowField::Effort);
+        let git_model = composer_workflow_field_hit(&app, "git", ComposerWorkflowField::Model);
+        let git_effort = composer_workflow_field_hit(&app, "git", ComposerWorkflowField::Effort);
+        assert_eq!(buffer_area_text(&buffer, plan_model.area), "muse-ember-1.1");
+        assert_eq!(buffer_area_text(&buffer, plan_effort.area), "Auto");
+        assert_eq!(buffer_area_text(&buffer, replan_model.area), "Auto");
+        assert_eq!(buffer_area_text(&buffer, replan_effort.area), "Auto");
+        assert_eq!(buffer_area_text(&buffer, git_model.area), "Auto");
+        assert_eq!(buffer_area_text(&buffer, git_effort.area), "high");
+        assert_profile_field_hits_do_not_overlap(&app);
+
+        app.handle_mouse_event(mouse(
+            MouseEventKind::Down(MouseButton::Left),
+            git_effort.area.x,
+            git_effort.area.y,
+        ));
+        assert!(matches!(
+            &app.composer.popover,
+            Some(ComposerPopover::WorkflowEffort {
+                step_id,
+                value,
+                selected_entry: Some(3),
+            }) if step_id == "git" && value == "high"
+        ));
+        let text = render_to_text(&mut app, terminal_width, 30);
+        assert!(text.contains("Automatic"), "{text}");
+        app.handle_composer_popover_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+        assert!(app.composer.popover.is_none());
+    }
+
+    app.update_workflow_node_override(&workflow_id, "plan", |node| {
+        node.role_selection = Some(crate::task_options::RoleSelection::Manual);
+        node.follow_opencode_role = false;
+        node.harness = Some(HarnessKind::Muse);
+        node.model = None;
+        node.effort = Some("low".to_owned());
+    });
+    let plan = graph.step("plan").unwrap();
+    let effective = app.effective_workflow_step_profile(&workflow_id, plan);
+    assert_eq!(effective.model.as_deref(), Some("muse-ember-1.1"));
+    assert_eq!(effective.effort.as_deref(), Some("low"));
+    let full = app.composer_workflow_graph_layout(&workflow_id, &graph);
+    assert_eq!(
+        composer_workflow_node_for_step(&full, "plan").detail,
+        "Muse Code / muse-ember-1.1 / low"
+    );
+    let content_width = composer_workflow_preview_content_width_for_test(&graph, &full);
+    let terminal_width =
+        terminal_width_for_composer_workflow_preview_content(&mut app, content_width);
+    {
+        let _guard = super::super::guarded_fs::forbid_io();
+        let buffer = render_to_buffer(&mut app, terminal_width, 30);
+        let plan_model = composer_workflow_field_hit(&app, "plan", ComposerWorkflowField::Model);
+        let plan_effort = composer_workflow_field_hit(&app, "plan", ComposerWorkflowField::Effort);
+        assert_eq!(buffer_area_text(&buffer, plan_model.area), "muse-ember-1.1");
+        assert_eq!(buffer_area_text(&buffer, plan_effort.area), "low");
+    }
+
+    app.composer.workflow_id = "ask".to_owned();
+    app.composer.popover = None;
+    let ask_graph = app.workflow_graph_for_id("ask").unwrap();
+    let ask_full = app.composer_workflow_graph_layout("ask", &ask_graph);
+    assert_eq!(
+        composer_workflow_node_for_step(&ask_full, "ask").detail,
+        "Muse Code / muse-wonder-1.0 / high"
+    );
+    let ask_width = terminal_width_for_composer_workflow_preview_content(
+        &mut app,
+        composer_workflow_preview_content_width_for_test(&ask_graph, &ask_full),
+    );
+    let _guard = super::super::guarded_fs::forbid_io();
+    let buffer = render_to_buffer(&mut app, ask_width, 30);
+    let ask_model = composer_workflow_field_hit(&app, "ask", ComposerWorkflowField::Model);
+    let ask_effort = composer_workflow_field_hit(&app, "ask", ComposerWorkflowField::Effort);
+    assert_eq!(buffer_area_text(&buffer, ask_model.area), "muse-wonder-1.0");
+    assert_eq!(buffer_area_text(&buffer, ask_effort.area), "high");
+    app.handle_mouse_event(mouse(
+        MouseEventKind::Down(MouseButton::Left),
+        ask_model.area.x,
+        ask_model.area.y,
+    ));
+    assert!(matches!(
+        &app.composer.popover,
+        Some(ComposerPopover::WorkflowModel {
+            step_id,
+            value,
+            selected_entry: Some(1),
+        }) if step_id == "ask" && value == "muse-wonder-1.0"
+    ));
+    let _ = render_to_buffer(&mut app, ask_width, 30);
+    app.handle_composer_popover_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+}
+
+#[test]
+fn workflow_composer_muse_mixed_difficulty_profiles_preserve_comparisons() {
+    let (_temp, root) = temp_root();
+    let mut app = test_app(root);
+    app.model_catalog = muse_test_picker_catalog();
+    let workflow_id = app.composer.workflow_id.clone();
+    let roles = [
+        HarnessRole::ImplementXHigh,
+        HarnessRole::ImplementHigh,
+        HarnessRole::ImplementMedium,
+        HarnessRole::ImplementLow,
+    ];
+    let set_profiles = |app: &mut TuiApp, profiles: [(&str, Option<&str>, Option<&str>); 4]| {
+        for (index, (role, (harness, model, effort))) in roles.into_iter().zip(profiles).enumerate()
+        {
+            let harness = match harness {
+                "muse" => HarnessKind::Muse,
+                "opencode" => HarnessKind::OpenCode,
+                _ => HarnessKind::Codex,
+            };
+            let name = format!("muse-mixed-{index}");
+            app.forgra_config.harness_profiles.insert(
+                name.clone(),
+                HarnessProfile {
+                    opencode_agent: None,
+                    harness,
+                    model: model.map(str::to_owned),
+                    effort: effort.map(str::to_owned),
+                    codex_service_tier: None,
+                    codex_sandbox: None,
+                    approval_policy: None,
+                },
+            );
+            app.forgra_config.roles.insert(role, name);
+        }
+    };
+
+    for (profiles, expected_detail, expected_model, expected_effort) in [
+        (
+            [
+                ("muse", None, None),
+                ("muse", None, None),
+                ("muse", None, None),
+                ("muse", None, None),
+            ],
+            "Muse Code / Auto / Auto",
+            "Auto",
+            "Auto",
+        ),
+        (
+            [
+                ("muse", None, None),
+                ("muse", None, None),
+                ("muse", Some("muse-ember-1.1"), None),
+                ("muse", None, None),
+            ],
+            "Muse Code / Multiple / Auto",
+            "Multiple",
+            "Auto",
+        ),
+        (
+            [
+                ("muse", Some("muse-ember-1.1"), None),
+                ("muse", Some("muse-ember-1.1"), Some("high")),
+                ("muse", Some("muse-ember-1.1"), Some("high")),
+                ("muse", Some("muse-ember-1.1"), Some("high")),
+            ],
+            "Muse Code / muse-ember-1.1 / Multiple",
+            "muse-ember-1.1",
+            "Multiple",
+        ),
+        (
+            [
+                ("muse", Some("muse-ember-1.1"), Some("high")),
+                ("opencode", Some("muse-ember-1.1"), Some("high")),
+                ("opencode", Some("muse-ember-1.1"), Some("high")),
+                ("opencode", Some("muse-ember-1.1"), Some("high")),
+            ],
+            "Multiple / muse-ember-1.1 / High",
+            "muse-ember-1.1",
+            "High",
+        ),
+    ] {
+        set_profiles(&mut app, profiles);
+        let graph = app.workflow_graph_for_id(&workflow_id).unwrap();
+        let layout = app.composer_workflow_graph_layout(&workflow_id, &graph);
+        assert_eq!(
+            composer_workflow_node_for_step(&layout, "implement").detail,
+            expected_detail
+        );
+        let width = terminal_width_for_composer_workflow_preview_content(
+            &mut app,
+            composer_workflow_preview_content_width_for_test(&graph, &layout),
+        );
+        let _guard = super::super::guarded_fs::forbid_io();
+        let buffer = render_to_buffer(&mut app, width, 30);
+        let model = composer_workflow_field_hit(&app, "implement", ComposerWorkflowField::Model);
+        let effort = composer_workflow_field_hit(&app, "implement", ComposerWorkflowField::Effort);
+        assert_eq!(buffer_area_text(&buffer, model.area), expected_model);
+        assert_eq!(buffer_area_text(&buffer, effort.area), expected_effort);
+        assert_profile_field_hits_do_not_overlap(&app);
+    }
+
+    let graph = app.workflow_graph_for_id(&workflow_id).unwrap();
+    let plan = graph.step("plan").unwrap();
+    let profile =
+        |harness: HarnessKind, model: Option<&str>, effort: Option<&str>| HarnessProfile {
+            opencode_agent: None,
+            harness,
+            model: model.map(str::to_owned),
+            effort: effort.map(str::to_owned),
+            codex_service_tier: None,
+            codex_sandbox: None,
+            approval_policy: None,
+        };
+    assert_eq!(
+        crate::tui::workflows::workflow_profile_labels(
+            plan,
+            &[
+                profile(HarnessKind::Muse, None, None),
+                profile(HarnessKind::OpenCode, None, None),
+            ],
+            true,
+        ),
+        ["Multiple".to_owned(), "Auto".to_owned(), "Auto".to_owned()]
+    );
+    assert_eq!(
+        crate::tui::workflows::workflow_profile_labels(
+            plan,
+            &[
+                profile(HarnessKind::Codex, None, None),
+                profile(HarnessKind::Muse, None, None),
+            ],
+            true,
+        ),
+        ["Multiple".to_owned(), String::new(), String::new()]
+    );
+    assert_eq!(
+        crate::tui::workflows::workflow_profile_labels(
+            plan,
+            &[
+                profile(HarnessKind::Muse, None, Some("high")),
+                profile(HarnessKind::OpenCode, Some("muse-ember-1.1"), Some("high")),
+            ],
+            true,
+        ),
+        [
+            "Multiple".to_owned(),
+            "Multiple".to_owned(),
+            "High".to_owned(),
+        ]
+    );
+}
+
+#[test]
+fn workflow_composer_muse_collapsed_replan_refactor_menus_and_expansion_without_io() {
+    let (_temp, root) = temp_root();
+    let mut app = test_app(root);
+    app.model_catalog = muse_test_picker_catalog();
+    let workflow_id = app.composer.workflow_id.clone();
+    for step in ["replan", "refactor"] {
+        set_muse_workflow_step_profile(&mut app, &workflow_id, step, None, None);
+    }
+    let graph = app.workflow_graph_for_id(&workflow_id).unwrap();
+    let esc = KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE);
+    let _guard = super::super::guarded_fs::forbid_io();
+    for step in ["replan", "refactor"] {
+        let buffer = render_to_buffer(&mut app, 300, 30);
+        let preview = app.layout.composer_workflow_preview_area.unwrap();
+        let layout =
+            app.composer_workflow_graph_layout_for_preview(&workflow_id, &graph, preview.width);
+        let node = composer_workflow_node_for_step(&layout, step);
+        assert!(node.collapsed && !node.disabled);
+        assert!(node.detail_segments.is_empty());
+        assert!(
+            app.layout
+                .composer_workflow_field_hits
+                .iter()
+                .all(|hit| hit.step_id != step
+                    || matches!(
+                        hit.field,
+                        ComposerWorkflowField::Difficulty | ComposerWorkflowField::Automation
+                    ))
+        );
+        let entries = app.composer_workflow_title_menu_entries_for_step_id(step);
+        let debug = format!("{entries:?}");
+        assert!(debug.contains("Harness: Muse Code"), "{step}: {debug}");
+        assert!(debug.contains("Model: Auto"), "{step}: {debug}");
+        assert!(debug.contains("Effort: Auto"), "{step}: {debug}");
+
+        let title = composer_workflow_title_hit(&app, step);
+        app.handle_mouse_event(mouse(
+            MouseEventKind::Down(MouseButton::Left),
+            title.area.x,
+            title.area.y,
+        ));
+        let menu = render_to_text(&mut app, 300, 30);
+        assert!(menu.contains("Harness: Muse Code"), "{step}: {menu}");
+        assert!(menu.contains("Model: Auto"), "{step}: {menu}");
+        assert!(menu.contains("Effort: Auto"), "{step}: {menu}");
+        let model_entry = popover_hit(&app, |kind| {
+            matches!(kind, PopoverHitKind::ComposerWorkflowTitleMenuEntry(1))
+        });
+        app.handle_mouse_event(mouse(
+            MouseEventKind::Down(MouseButton::Left),
+            model_entry.area.x,
+            model_entry.area.y,
+        ));
+        assert!(matches!(
+            &app.composer.popover,
+            Some(ComposerPopover::WorkflowModel {
+                step_id,
+                value,
+                selected_entry: Some(0),
+            }) if step_id == step && value.is_empty()
+        ));
+        let picker = render_to_text(&mut app, 300, 30);
+        assert!(picker.contains("Automatic"), "{step}: {picker}");
+        app.handle_composer_popover_key(esc);
+        assert!(app.composer.popover.is_none());
+
+        let _ = render_to_buffer(&mut app, 300, 30);
+        let title = composer_workflow_title_hit(&app, step);
+        app.handle_mouse_event(mouse(
+            MouseEventKind::Down(MouseButton::Left),
+            title.area.x,
+            title.area.y,
+        ));
+        let _ = render_to_text(&mut app, 300, 30);
+        let effort_entry = popover_hit(&app, |kind| {
+            matches!(kind, PopoverHitKind::ComposerWorkflowTitleMenuEntry(2))
+        });
+        app.handle_mouse_event(mouse(
+            MouseEventKind::Down(MouseButton::Left),
+            effort_entry.area.x,
+            effort_entry.area.y,
+        ));
+        assert!(matches!(
+            &app.composer.popover,
+            Some(ComposerPopover::WorkflowEffort {
+                step_id,
+                value,
+                selected_entry: Some(0),
+            }) if step_id == step && value.is_empty()
+        ));
+        let picker = render_to_text(&mut app, 300, 30);
+        assert!(picker.contains("Automatic"), "{step}: {picker}");
+        app.handle_composer_popover_key(esc);
+        assert!(app.composer.popover.is_none());
+        let _ = buffer;
+    }
+
+    expand_workflow_collapsible_steps(&mut app);
+    let width = composer_workflow_full_render_width(&mut app, &workflow_id);
+    let buffer = render_to_buffer(&mut app, width, 30);
+    let preview = app.layout.composer_workflow_preview_area.unwrap();
+    let layout =
+        app.composer_workflow_graph_layout_for_preview(&workflow_id, &graph, preview.width);
+    for step in ["replan", "refactor"] {
+        let node = composer_workflow_node_for_step(&layout, step);
+        assert!(!node.collapsed && !node.disabled);
+        let model = composer_workflow_field_hit(&app, step, ComposerWorkflowField::Model);
+        let effort = composer_workflow_field_hit(&app, step, ComposerWorkflowField::Effort);
+        assert_eq!(buffer_area_text(&buffer, model.area), "Auto");
+        assert_eq!(buffer_area_text(&buffer, effort.area), "Auto");
+        let entries = app.composer_workflow_title_menu_entries_for_step_id(step);
+        let debug = format!("{entries:?}");
+        assert!(!debug.contains("Harness:"), "{step}: {debug}");
+        assert!(!debug.contains("Model:"), "{step}: {debug}");
+        assert!(!debug.contains("Effort:"), "{step}: {debug}");
+    }
+}
+
+#[test]
+fn workflow_composer_muse_disabled_steps_keep_restrictions_without_io() {
+    use crate::harness_config::RefactorMinimum;
+    let (_temp, root) = temp_root();
+    let mut app = test_app(root);
+    app.model_catalog = muse_test_picker_catalog();
+    let workflow_id = app.composer.workflow_id.clone();
+    for step in ["replan", "refactor", "review"] {
+        set_muse_workflow_step_profile(&mut app, &workflow_id, step, None, None);
+    }
+    app.forgra_config.replan.minimum_difficulty = RefactorMinimum::Disabled;
+    app.forgra_config.refactor.minimum_difficulty = RefactorMinimum::Disabled;
+    app.forgra_config.review.minimum_impact = ReviewMinimum::Disabled;
+    let graph = app.workflow_graph_for_id(&workflow_id).unwrap();
+    let _guard = super::super::guarded_fs::forbid_io();
+    let buffer = render_to_buffer(&mut app, 300, 30);
+    let full = app.composer_workflow_graph_layout(&workflow_id, &graph);
+    let review = composer_workflow_node_for_step(&full, "review");
+    assert!(review.disabled && !review.collapsed);
+    assert_eq!(review.detail, "Disabled");
+    assert!(review.detail_segments.is_empty());
+    assert!(
+        app.layout
+            .composer_workflow_field_hits
+            .iter()
+            .all(|hit| hit.step_id != "review"
+                || matches!(
+                    hit.field,
+                    ComposerWorkflowField::Difficulty | ComposerWorkflowField::Automation
+                ))
+    );
+    assert!(
+        app.layout
+            .composer_workflow_title_hits
+            .iter()
+            .all(|hit| hit.step_id != "review")
+    );
+    assert!(
+        app.composer_workflow_title_menu_entries_for_step_id("review")
+            .is_empty()
+    );
+    let review_step = graph.step("review").unwrap();
+    assert!(
+        app.workflow_model_entries_for_step(&workflow_id, review_step)
+            .is_empty()
+    );
+    assert!(
+        app.workflow_effort_entries_for_step(&workflow_id, review_step)
+            .is_empty()
+    );
+    let _ = buffer;
+
+    for expanded in [false, true] {
+        app.replan_expanded = expanded;
+        app.refactor_expanded = expanded;
+        let _ = render_to_buffer(&mut app, 300, 30);
+        let full = app.composer_workflow_graph_layout(&workflow_id, &graph);
+        for step in ["replan", "refactor"] {
+            let full_node = composer_workflow_node_for_step(&full, step);
+            assert!(full_node.disabled);
+            if expanded {
+                assert_eq!(full_node.detail, "Muse Code / Auto / Auto");
+                assert!(!full_node.detail_segments.is_empty());
+            } else {
+                assert!(full_node.collapsed);
+                assert!(full_node.detail.contains("Disabled"));
+                assert!(full_node.detail_segments.is_empty());
+            }
+            assert!(
+                app.layout.composer_workflow_field_hits.iter().all(
+                    |hit| hit.step_id != step || hit.field == ComposerWorkflowField::Difficulty
+                )
+            );
+            assert!(
+                app.layout
+                    .composer_workflow_title_hits
+                    .iter()
+                    .all(|hit| hit.step_id != step)
+            );
+            assert!(
+                app.composer_workflow_title_menu_entries_for_step_id(step)
+                    .is_empty()
+            );
+            let step = graph.step(step).unwrap();
+            assert!(
+                app.workflow_model_entries_for_step(&workflow_id, step)
+                    .is_empty()
+            );
+            assert!(
+                app.workflow_effort_entries_for_step(&workflow_id, step)
+                    .is_empty()
+            );
+        }
+    }
+}
+
+#[test]
+fn workflow_composer_muse_narrow_horizontal_scroll_reveals_fields_without_io() {
+    let (_temp, root) = temp_root();
+    let mut app = test_app(root);
+    app.model_catalog = muse_test_picker_catalog();
+    let workflow_id = app.composer.workflow_id.clone();
+    for (target_workflow, step) in MUSE_TEST_EDITABLE_TARGETS {
+        if target_workflow == workflow_id {
+            set_muse_workflow_step_profile(&mut app, &workflow_id, step, None, None);
+        }
+    }
+    expand_workflow_collapsible_steps(&mut app);
+    let graph = app.workflow_graph_for_id(&workflow_id).unwrap();
+    let minimal = app
+        .composer_workflow_layout_resolver(&workflow_id, &graph)
+        .layout(
+            &graph,
+            &vec![ComposerWorkflowLabelDensity::Minimal; graph.steps().len()],
+        );
+    let minimal_width = composer_workflow_preview_content_width_for_test(&graph, &minimal);
+    let preview_content_width = minimal_width.saturating_sub(30).max(40);
+    let render_width =
+        terminal_width_for_composer_workflow_preview_content(&mut app, preview_content_width);
+    app.reconcile_side_panel(render_width);
+    app.set_side_panel_visible(true);
+    let esc = KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE);
+    let _guard = super::super::guarded_fs::forbid_io();
+    let initial = render_to_buffer(&mut app, render_width, 30);
+    let preview = app.layout.composer_workflow_preview_area.unwrap();
+    assert!(minimal_width > usize::from(preview.width));
+    assert_eq!(app.composer.workflow_preview_scroll_x, 0);
+    let initial_strip = buffer_area_text(&initial, preview);
+    assert!(initial_strip.contains("PLAN"), "{initial_strip}");
+    assert!(!initial_strip.contains("GIT"), "{initial_strip}");
+    let plan_model = composer_workflow_field_hit(&app, "plan", ComposerWorkflowField::Model);
+    let plan_effort = composer_workflow_field_hit(&app, "plan", ComposerWorkflowField::Effort);
+    assert_eq!(buffer_area_text(&initial, plan_model.area), "Auto");
+    assert_eq!(buffer_area_text(&initial, plan_effort.area), "Auto");
+    let hidden_entries = format!(
+        "{:?}",
+        app.composer_workflow_title_menu_entries_for_step_id("git")
+    );
+    assert!(
+        hidden_entries.contains("Harness: Muse Code"),
+        "{hidden_entries}"
+    );
+    assert!(hidden_entries.contains("Model: Auto"), "{hidden_entries}");
+    assert!(hidden_entries.contains("Effort: Auto"), "{hidden_entries}");
+    assert!(
+        app.layout
+            .composer_workflow_field_hits
+            .iter()
+            .all(|hit| hit.step_id != "git")
+    );
+
+    for _ in 0..60 {
+        app.handle_mouse_event(mouse(MouseEventKind::ScrollDown, preview.x, preview.y));
+    }
+    let scrolled = render_to_buffer(&mut app, render_width, 30);
+    let preview = app.layout.composer_workflow_preview_area.unwrap();
+    assert!(app.composer.workflow_preview_scroll_x > 0);
+    let scrolled_strip = buffer_area_text(&scrolled, preview);
+    assert!(scrolled_strip.contains("GIT"), "{scrolled_strip}");
+    let git_model = composer_workflow_field_hit(&app, "git", ComposerWorkflowField::Model);
+    let git_effort = composer_workflow_field_hit(&app, "git", ComposerWorkflowField::Effort);
+    assert_eq!(buffer_area_text(&scrolled, git_model.area), "Auto");
+    assert_eq!(buffer_area_text(&scrolled, git_effort.area), "Auto");
+    assert_profile_field_hits_do_not_overlap(&app);
+
+    app.handle_mouse_event(mouse(
+        MouseEventKind::Down(MouseButton::Left),
+        git_model.area.x,
+        git_model.area.y,
+    ));
+    assert!(matches!(
+        &app.composer.popover,
+        Some(ComposerPopover::WorkflowModel {
+            step_id,
+            value,
+            selected_entry: Some(0),
+        }) if step_id == "git" && value.is_empty()
+    ));
+    let picker = render_to_text(&mut app, render_width, 30);
+    assert!(picker.contains("Automatic"), "{picker}");
+    app.handle_composer_popover_key(esc);
+    assert!(app.composer.popover.is_none());
+}
+
+#[test]
+fn workflow_composer_muse_clipped_field_hits_remain_clickable_without_io() {
+    let (_temp, root) = temp_root();
+    let mut app = test_app(root);
+    app.model_catalog = muse_test_picker_catalog();
+    let workflow_id = app.composer.workflow_id.clone();
+    set_muse_workflow_step_profile(&mut app, &workflow_id, "plan", None, None);
+    let esc = KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE);
+    let _guard = super::super::guarded_fs::forbid_io();
+    for (field, expected_popover) in [
+        (ComposerWorkflowField::Model, 0usize),
+        (ComposerWorkflowField::Effort, 1usize),
+    ] {
+        app.composer.workflow_preview_scroll_x = 0;
+        let _ = render_to_buffer(&mut app, 48, 30);
+        let preview = app.layout.composer_workflow_preview_area.unwrap();
+        let hit = composer_workflow_field_hit(&app, "plan", field).area;
+        let last_column =
+            app.composer.workflow_preview_scroll_x + usize::from(hit.right() - preview.x) - 1;
+        app.scroll_composer_workflow_preview(1);
+        app.composer.workflow_preview_scroll_x = last_column;
+        let buffer = render_to_buffer(&mut app, 48, 30);
+        let preview = app.layout.composer_workflow_preview_area.unwrap();
+        let clipped = composer_workflow_field_hit(&app, "plan", field).area;
+        assert_eq!(clipped, Rect::new(preview.x, hit.y, 1, 1), "{field:?}");
+        assert_eq!(buffer_area_text(&buffer, clipped), "o", "{field:?}");
+        app.handle_mouse_event(mouse(
+            MouseEventKind::Down(MouseButton::Left),
+            clipped.x,
+            clipped.y,
+        ));
+        match expected_popover {
+            0 => assert!(matches!(
+                &app.composer.popover,
+                Some(ComposerPopover::WorkflowModel {
+                    step_id,
+                    value,
+                    selected_entry: Some(0),
+                }) if step_id == "plan" && value.is_empty()
+            )),
+            _ => assert!(matches!(
+                &app.composer.popover,
+                Some(ComposerPopover::WorkflowEffort {
+                    step_id,
+                    value,
+                    selected_entry: Some(0),
+                }) if step_id == "plan" && value.is_empty()
+            )),
+        }
+        let _ = render_to_buffer(&mut app, 48, 30);
+        app.handle_composer_popover_key(esc);
+        assert!(app.composer.popover.is_none());
+    }
+}
+
+#[test]
+fn workflow_composer_muse_cold_warm_typing_resize_and_picker_navigation_without_io() {
+    let (_temp, root) = temp_root();
+    let (mut app, tx, logs) = test_app_with_channels(root);
+    app.model_catalog = muse_test_picker_catalog();
+    let workflow_id = app.composer.workflow_id.clone();
+    set_muse_workflow_step_profile(&mut app, &workflow_id, "plan", None, None);
+    set_muse_workflow_step_profile(
+        &mut app,
+        &workflow_id,
+        "git",
+        Some("muse-ember-1.1"),
+        Some("high"),
+    );
+    expand_workflow_collapsible_steps(&mut app);
+    app.focus_pane = FocusPane::Composer;
+    app.composer.focus = ComposerFocus::Prompt;
+    let esc = KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE);
+    let _guard = super::super::guarded_fs::forbid_io();
+    let width = composer_workflow_full_render_width(&mut app, &workflow_id);
+    let cold = render_to_text(&mut app, width, 30);
+    let warm = render_to_text(&mut app, width, 30);
+    assert_eq!(cold, warm);
+    assert!(cold.contains("Muse Code"), "{cold}");
+    assert!(cold.contains("Auto"), "{cold}");
+
+    app.handle_key(
+        KeyEvent::new(KeyCode::Char('a'), KeyModifiers::NONE),
+        &tx,
+        &logs,
+    )
+    .unwrap();
+    let _ = render_to_text(&mut app, width, 30);
+    app.handle_key(
+        KeyEvent::new(KeyCode::Char('b'), KeyModifiers::NONE),
+        &tx,
+        &logs,
+    )
+    .unwrap();
+    let _ = render_to_text(&mut app, width, 30);
+    assert_eq!(app.composer.prompt, "ab");
+
+    for resize_width in [width, 140, 80, 140, width] {
+        let first = render_to_text(&mut app, resize_width, 30);
+        let second = render_to_text(&mut app, resize_width, 30);
+        assert_eq!(first, second, "resize {resize_width}");
+        assert_eq!(app.composer.prompt, "ab");
+        assert_profile_field_hits_do_not_overlap(&app);
+    }
+    assert!(app.composer.popover.is_none());
+
+    let _ = render_to_buffer(&mut app, width, 30);
+    let model_hit = composer_workflow_field_hit(&app, "plan", ComposerWorkflowField::Model);
+    app.handle_mouse_event(mouse(
+        MouseEventKind::Down(MouseButton::Left),
+        model_hit.area.x,
+        model_hit.area.y,
+    ));
+    assert!(matches!(
+        &app.composer.popover,
+        Some(ComposerPopover::WorkflowModel {
+            step_id,
+            value,
+            selected_entry: Some(0),
+        }) if step_id == "plan" && value.is_empty()
+    ));
+    let picker = render_to_text(&mut app, width, 30);
+    assert!(picker.contains("Automatic"), "{picker}");
+    let down = KeyEvent::new(KeyCode::Down, KeyModifiers::NONE);
+    let up = KeyEvent::new(KeyCode::Up, KeyModifiers::NONE);
+    app.handle_composer_popover_key(down);
+    assert!(matches!(
+        app.composer.popover,
+        Some(ComposerPopover::WorkflowModel {
+            selected_entry: Some(1),
+            ..
+        })
+    ));
+    app.handle_composer_popover_key(up);
+    assert!(matches!(
+        app.composer.popover,
+        Some(ComposerPopover::WorkflowModel {
+            selected_entry: Some(0),
+            ..
+        })
+    ));
+    app.handle_composer_popover_key(esc);
+    assert!(app.composer.popover.is_none());
+
+    let _ = render_to_buffer(&mut app, width, 30);
+    let effort_hit = composer_workflow_field_hit(&app, "plan", ComposerWorkflowField::Effort);
+    app.handle_mouse_event(mouse(
+        MouseEventKind::Down(MouseButton::Left),
+        effort_hit.area.x,
+        effort_hit.area.y,
+    ));
+    assert!(matches!(
+        &app.composer.popover,
+        Some(ComposerPopover::WorkflowEffort {
+            step_id,
+            value,
+            selected_entry: Some(0),
+        }) if step_id == "plan" && value.is_empty()
+    ));
+    app.handle_composer_popover_key(down);
+    assert!(matches!(
+        app.composer.popover,
+        Some(ComposerPopover::WorkflowEffort {
+            selected_entry: Some(1),
+            ..
+        })
+    ));
+    app.handle_composer_popover_key(up);
+    assert!(matches!(
+        app.composer.popover,
+        Some(ComposerPopover::WorkflowEffort {
+            selected_entry: Some(0),
+            ..
+        })
+    ));
+    app.handle_composer_popover_key(esc);
+    assert!(app.composer.popover.is_none());
+    {
+        let node = app.workflow_node_override(&workflow_id, "plan").unwrap();
+        assert_eq!(node.model, None);
+        assert_eq!(node.effort, None);
+    }
+
+    app.handle_key(
+        KeyEvent::new(KeyCode::Char('c'), KeyModifiers::NONE),
+        &tx,
+        &logs,
+    )
+    .unwrap();
+    let _ = render_to_text(&mut app, width, 30);
+    assert_eq!(app.composer.prompt, "abc");
+}
+
+fn muse_config_json(root: &Utf8Path) -> serde_json::Value {
+    serde_json::from_str(&fs::read_to_string(tui_config_path(root)).unwrap()).unwrap()
+}
+
+fn muse_reset_override_file(root: &Utf8Path) {
+    let path = tui_config_path(root);
+    if path.exists() {
+        fs::remove_file(path).unwrap();
+    }
+}
+
+fn muse_difficulty_role_selection(
+    workflow_id: &str,
+    step_id: &str,
+) -> Option<crate::task_options::RoleSelection> {
+    (workflow_id == "plan_implement_review" && matches!(step_id, "implement" | "review"))
+        .then_some(crate::task_options::RoleSelection::Manual)
+}
+
+fn muse_set_persisted_step_profile(
+    app: &mut TuiApp,
+    workflow_id: &str,
+    step_id: &str,
+    model: Option<&str>,
+    effort: Option<&str>,
+) {
+    let role_selection = muse_difficulty_role_selection(workflow_id, step_id);
+    app.update_workflow_node_override(workflow_id, step_id, |node| {
+        node.role_selection = role_selection;
+        node.follow_opencode_role = false;
+        node.harness = Some(HarnessKind::Muse);
+        node.model = model.map(str::to_owned);
+        node.effort = effort.map(str::to_owned);
+    });
+}
+
+fn muse_install_role_inheritance(
+    config: &mut crate::harness_config::ForgraConfig,
+    model: &str,
+    effort: &str,
+) {
+    let name = "muse-inherited-role".to_owned();
+    config.harness_profiles.insert(
+        name.clone(),
+        HarnessProfile {
+            opencode_agent: None,
+            harness: HarnessKind::Muse,
+            model: Some(model.to_owned()),
+            effort: Some(effort.to_owned()),
+            codex_service_tier: None,
+            codex_sandbox: None,
+            approval_policy: None,
+        },
+    );
+    for role in [
+        HarnessRole::WorkflowPlan,
+        HarnessRole::Replan,
+        HarnessRole::ImplementMedium,
+        HarnessRole::Refactor,
+        HarnessRole::ReviewHigh,
+        HarnessRole::Git,
+        HarnessRole::WorkflowAsk,
+    ] {
+        config.roles.insert(role, name.clone());
+    }
+}
+
+fn muse_resolved_options(
+    app: &TuiApp,
+    workflow_id: &str,
+    step_id: &str,
+) -> (HarnessKind, HarnessOptions) {
+    let graph = app.workflow_graph_for_id(workflow_id).unwrap();
+    let step = graph.step(step_id).unwrap();
+    crate::task_runner::resolved_step_harness_options(
+        step,
+        step.harness_role.map(HarnessRole::manual_profile),
+        &app.workflow_options(workflow_id),
+        &app.forgra_config,
+        &app.model_catalog,
+    )
+}
+
+fn muse_open_workflow_field(
+    app: &mut TuiApp,
+    workflow_id: &str,
+    step_id: &str,
+    field: ComposerWorkflowField,
+) {
+    app.composer.workflow_id = workflow_id.to_owned();
+    app.composer.popover = None;
+    expand_workflow_collapsible_steps(app);
+    let width = composer_workflow_full_render_width(app, workflow_id);
+    let _ = render_to_buffer(app, width, 30);
+    let hit = composer_workflow_field_hit(app, step_id, field);
+    app.handle_mouse_event(mouse(
+        MouseEventKind::Down(MouseButton::Left),
+        hit.area.x,
+        hit.area.y,
+    ));
+    assert!(
+        app.composer.popover.is_some(),
+        "field {field:?} did not open for {workflow_id}/{step_id}"
+    );
+}
+
+fn muse_select_harness(app: &mut TuiApp, workflow_id: &str, step_id: &str, use_mouse: bool) {
+    muse_select_harness_kind(app, workflow_id, step_id, HarnessKind::Muse, use_mouse);
+}
+
+fn muse_select_harness_kind(
+    app: &mut TuiApp,
+    workflow_id: &str,
+    step_id: &str,
+    harness: HarnessKind,
+    use_mouse: bool,
+) {
+    muse_open_workflow_field(app, workflow_id, step_id, ComposerWorkflowField::Harness);
+    let width = composer_workflow_full_render_width(app, workflow_id);
+    let index = settings_harness_entries()
+        .iter()
+        .position(|candidate| *candidate == harness)
+        .unwrap_or_else(|| panic!("missing harness entry {harness:?}"));
+    if use_mouse {
+        let _ = render_to_buffer(app, width, 30);
+        let entry = popover_hit(
+            app,
+            |kind| matches!(kind, PopoverHitKind::ComposerWorkflowHarnessEntry(hit) if *hit == index),
+        );
+        app.handle_mouse_event(mouse(
+            MouseEventKind::Down(MouseButton::Left),
+            entry.area.x,
+            entry.area.y,
+        ));
+    } else {
+        for _ in 0..settings_harness_entries().len() {
+            match &app.composer.popover {
+                Some(ComposerPopover::WorkflowHarness { selected, .. }) if *selected == index => {
+                    break;
+                }
+                Some(ComposerPopover::WorkflowHarness { selected, .. }) => {
+                    let code = if *selected < index {
+                        KeyCode::Down
+                    } else {
+                        KeyCode::Up
+                    };
+                    app.handle_composer_popover_key(KeyEvent::new(code, KeyModifiers::NONE));
+                }
+                _ => panic!("workflow harness picker is not open"),
+            }
+        }
+        app.handle_composer_popover_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+    }
+    assert!(app.composer.popover.is_none());
+}
+
+fn muse_select_model_entry(
+    app: &mut TuiApp,
+    workflow_id: &str,
+    step_id: &str,
+    value: &str,
+    use_mouse: bool,
+) {
+    muse_open_workflow_field(app, workflow_id, step_id, ComposerWorkflowField::Model);
+    let entries = muse_model_entries(app, workflow_id, step_id);
+    let index = entries
+        .iter()
+        .position(|(entry, _)| entry == value)
+        .unwrap_or_else(|| panic!("missing model {value:?} in {entries:?}"));
+    let width = composer_workflow_full_render_width(app, workflow_id);
+    if use_mouse {
+        let _ = render_to_buffer(app, width, 30);
+        let hit = popover_hit(
+            app,
+            |kind| matches!(kind, PopoverHitKind::ComposerWorkflowModelEntry(i) if *i == index),
+        );
+        app.handle_mouse_event(mouse(
+            MouseEventKind::Down(MouseButton::Left),
+            hit.area.x,
+            hit.area.y,
+        ));
+    } else {
+        for _ in 0..entries.len() * 2 + 4 {
+            let current = match &app.composer.popover {
+                Some(ComposerPopover::WorkflowModel { selected_entry, .. }) => *selected_entry,
+                _ => panic!("workflow model picker is not open"),
+            };
+            if current == Some(index) {
+                break;
+            }
+            let code = match current {
+                Some(current) if current > index => KeyCode::Up,
+                None if index + 1 == entries.len() && index > 0 => KeyCode::Up,
+                _ => KeyCode::Down,
+            };
+            app.handle_composer_popover_key(KeyEvent::new(code, KeyModifiers::NONE));
+        }
+        assert!(matches!(
+            &app.composer.popover,
+            Some(ComposerPopover::WorkflowModel {
+                selected_entry: Some(selected),
+                ..
+            }) if *selected == index
+        ));
+        app.handle_composer_popover_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+    }
+    assert!(app.composer.popover.is_none());
+}
+
+fn muse_select_effort_entry(
+    app: &mut TuiApp,
+    workflow_id: &str,
+    step_id: &str,
+    value: &str,
+    use_mouse: bool,
+) {
+    muse_open_workflow_field(app, workflow_id, step_id, ComposerWorkflowField::Effort);
+    let entries = muse_effort_entries(app, workflow_id, step_id);
+    let index = entries
+        .iter()
+        .position(|(entry, _)| entry == value)
+        .unwrap_or_else(|| panic!("missing effort {value:?} in {entries:?}"));
+    let width = composer_workflow_full_render_width(app, workflow_id);
+    if use_mouse {
+        let _ = render_to_buffer(app, width, 30);
+        let hit = popover_hit(
+            app,
+            |kind| matches!(kind, PopoverHitKind::ComposerWorkflowEffortEntry(i) if *i == index),
+        );
+        app.handle_mouse_event(mouse(
+            MouseEventKind::Down(MouseButton::Left),
+            hit.area.x,
+            hit.area.y,
+        ));
+    } else {
+        for _ in 0..entries.len() * 2 + 4 {
+            let current = match &app.composer.popover {
+                Some(ComposerPopover::WorkflowEffort { selected_entry, .. }) => *selected_entry,
+                _ => panic!("workflow effort picker is not open"),
+            };
+            if current == Some(index) {
+                break;
+            }
+            let code = match current {
+                Some(current) if current > index => KeyCode::Up,
+                None if index + 1 == entries.len() && index > 0 => KeyCode::Up,
+                _ => KeyCode::Down,
+            };
+            app.handle_composer_popover_key(KeyEvent::new(code, KeyModifiers::NONE));
+        }
+        app.handle_composer_popover_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+    }
+    assert!(app.composer.popover.is_none());
+}
+
+fn muse_type_custom_model(
+    app: &mut TuiApp,
+    workflow_id: &str,
+    step_id: &str,
+    text: &str,
+    confirm: bool,
+) {
+    muse_open_workflow_field(app, workflow_id, step_id, ComposerWorkflowField::Model);
+    let value_len = match &app.composer.popover {
+        Some(ComposerPopover::WorkflowModel { value, .. }) => value.chars().count(),
+        _ => panic!("workflow model picker is not open"),
+    };
+    for _ in 0..value_len {
+        app.handle_composer_popover_key(KeyEvent::new(KeyCode::Backspace, KeyModifiers::NONE));
+    }
+    for ch in text.chars() {
+        app.handle_composer_popover_key(KeyEvent::new(KeyCode::Char(ch), KeyModifiers::NONE));
+    }
+    let code = if confirm {
+        KeyCode::Enter
+    } else {
+        KeyCode::Esc
+    };
+    app.handle_composer_popover_key(KeyEvent::new(code, KeyModifiers::NONE));
+    assert!(app.composer.popover.is_none());
+}
+
+#[test]
+fn workflow_composer_muse_harness_entry_apply_defaults_mouse_keyboard_all_steps() {
+    for (label, catalog, expected_model, expected_effort) in [
+        (
+            "confirmed high",
+            muse_test_picker_catalog(),
+            Some("muse-ember-1.1"),
+            Some("high"),
+        ),
+        (
+            "available without confirmed high",
+            muse_test_catalog_with_models(
+                vec![muse_test_model(
+                    "muse-ember-1.1",
+                    &["low", "medium"],
+                    Some("low"),
+                    false,
+                )],
+                &["muse-ember-1.1"],
+                &["high"],
+            ),
+            Some("muse-ember-1.1"),
+            None,
+        ),
+    ] {
+        let (_temp, root) = temp_root();
+        let mut app = test_app(root.clone());
+        app.model_catalog = catalog;
+        for (index, (workflow_id, step_id)) in MUSE_TEST_EDITABLE_TARGETS.iter().enumerate() {
+            for use_mouse in [true, false] {
+                app.workflow_overrides.clear();
+                muse_reset_override_file(&root);
+                app.update_workflow_node_override(workflow_id, step_id, |node| {
+                    node.approval_policy = Some(ApprovalPolicy::Auto);
+                    node.skill = Some(StepSkillOverride::Skill("kept-skill".into()));
+                    node.automation = Some(StepAutomationMode::Automatic);
+                });
+                muse_select_harness(&mut app, workflow_id, step_id, use_mouse);
+                let node = app.workflow_node_override(workflow_id, step_id).unwrap();
+                assert_eq!(
+                    node.role_selection,
+                    muse_difficulty_role_selection(workflow_id, step_id),
+                    "{label} {workflow_id}/{step_id} mouse={use_mouse}"
+                );
+                assert_eq!(node.harness, Some(HarnessKind::Muse));
+                assert_eq!(
+                    node.model.as_deref(),
+                    expected_model,
+                    "{label} {workflow_id}/{step_id} mouse={use_mouse}"
+                );
+                assert_eq!(
+                    node.effort.as_deref(),
+                    expected_effort,
+                    "{label} {workflow_id}/{step_id} mouse={use_mouse}"
+                );
+                assert!(!node.follow_opencode_role);
+                assert_eq!(node.codex_service_tier, None);
+                assert_eq!(node.approval_policy, Some(ApprovalPolicy::Auto));
+                assert_eq!(
+                    node.skill,
+                    Some(StepSkillOverride::Skill("kept-skill".into()))
+                );
+                assert_eq!(node.automation, Some(StepAutomationMode::Automatic));
+
+                let saved = muse_config_json(&root);
+                let step_json = &saved["workflow_overrides"][workflow_id][step_id];
+                match muse_difficulty_role_selection(workflow_id, step_id) {
+                    Some(_) => assert_eq!(step_json["role_selection"], json!("manual")),
+                    None => assert!(step_json.get("role_selection").is_none(), "{step_json}"),
+                }
+                assert_eq!(step_json["harness"], json!("muse"));
+                assert_eq!(step_json["model"], json!(expected_model));
+                match expected_effort {
+                    Some(effort) => assert_eq!(step_json["effort"], json!(effort)),
+                    None => assert!(step_json.get("effort").is_none(), "{step_json}"),
+                }
+                assert_eq!(step_json["approval_policy"], json!("auto"));
+                assert_eq!(step_json["skill"], json!("kept-skill"));
+                assert_eq!(step_json["automation"], json!("auto"));
+
+                let (harness, options) = muse_resolved_options(&app, workflow_id, step_id);
+                assert_eq!(harness, HarnessKind::Muse);
+                assert_eq!(options.model.as_deref(), expected_model);
+                assert_eq!(options.effort.as_deref(), expected_effort);
+                let graph = app.workflow_graph_for_id(workflow_id).unwrap();
+                let step = graph.step(step_id).unwrap();
+                let effective = app.effective_workflow_step_profile(workflow_id, step);
+                assert_eq!(effective.harness, HarnessKind::Muse);
+                assert_eq!(effective.model.as_deref(), expected_model);
+                assert_eq!(effective.effort.as_deref(), expected_effort);
+
+                if use_mouse && index % 2 == 0 {
+                    let restarted = test_app(root.clone());
+                    let node = restarted
+                        .workflow_node_override(workflow_id, step_id)
+                        .unwrap();
+                    assert_eq!(
+                        node.role_selection,
+                        muse_difficulty_role_selection(workflow_id, step_id)
+                    );
+                    assert_eq!(node.harness, Some(HarnessKind::Muse));
+                    assert_eq!(node.model.as_deref(), expected_model);
+                    assert_eq!(node.effort.as_deref(), expected_effort);
+                    assert_eq!(node.approval_policy, Some(ApprovalPolicy::Auto));
+                    assert_eq!(
+                        node.skill,
+                        Some(StepSkillOverride::Skill("kept-skill".into()))
+                    );
+                    assert_eq!(node.automation, Some(StepAutomationMode::Automatic));
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn workflow_composer_muse_missing_ember_clears_overrides_and_inherits_role() {
+    let (_temp, root) = temp_root();
+    let mut app = test_app(root.clone());
+    app.model_catalog = muse_test_catalog_with_models(
+        vec![muse_test_model(
+            "muse-wonder-1.0",
+            &["low", "high"],
+            Some("high"),
+            true,
+        )],
+        &["muse-wonder-1.0"],
+        &["high"],
+    );
+    muse_install_role_inheritance(
+        &mut app.forgra_config,
+        "role-muse-model",
+        "role-muse-effort",
+    );
+    for (index, (workflow_id, step_id)) in MUSE_TEST_EDITABLE_TARGETS.iter().enumerate() {
+        app.workflow_overrides.clear();
+        muse_reset_override_file(&root);
+        let role_selection = muse_difficulty_role_selection(workflow_id, step_id);
+        app.update_workflow_node_override(workflow_id, step_id, |node| {
+            node.role_selection = role_selection;
+            node.follow_opencode_role = false;
+            node.harness = Some(HarnessKind::Codex);
+            node.model = Some("stale-model".into());
+            node.effort = Some("stale-effort".into());
+            node.approval_policy = Some(ApprovalPolicy::Auto);
+        });
+        muse_select_harness(&mut app, workflow_id, step_id, index % 2 == 0);
+        let node = app.workflow_node_override(workflow_id, step_id).unwrap();
+        assert_eq!(node.role_selection, role_selection);
+        assert_eq!(node.harness, Some(HarnessKind::Muse));
+        assert_eq!(node.model, None, "{workflow_id}/{step_id}");
+        assert_eq!(node.effort, None, "{workflow_id}/{step_id}");
+        assert_eq!(node.approval_policy, Some(ApprovalPolicy::Auto));
+
+        let saved = muse_config_json(&root);
+        let step_json = &saved["workflow_overrides"][workflow_id][step_id];
+        assert_eq!(step_json["harness"], json!("muse"));
+        assert!(step_json.get("model").is_none(), "{step_json}");
+        assert!(step_json.get("effort").is_none(), "{step_json}");
+        assert_eq!(step_json["approval_policy"], json!("auto"));
+
+        let graph = app.workflow_graph_for_id(workflow_id).unwrap();
+        let step = graph.step(step_id).unwrap();
+        let effective = app.effective_workflow_step_profile(workflow_id, step);
+        assert_eq!(effective.harness, HarnessKind::Muse);
+        assert_eq!(effective.model.as_deref(), Some("role-muse-model"));
+        assert_eq!(effective.effort.as_deref(), Some("role-muse-effort"));
+        let (harness, options) = muse_resolved_options(&app, workflow_id, step_id);
+        assert_eq!(harness, HarnessKind::Muse);
+        assert_eq!(options.model.as_deref(), Some("role-muse-model"));
+        assert_eq!(options.effort.as_deref(), Some("role-muse-effort"));
+    }
+}
+
+#[test]
+fn workflow_composer_muse_target_catalog_defaults_and_unavailable_inheritance() {
+    let (_temp, root) = temp_root();
+    let mut app = test_app(root.clone());
+    let target = root.join("target");
+    let second = root.join("second");
+    fs::create_dir_all(&target).unwrap();
+    fs::create_dir_all(&second).unwrap();
+    app.model_catalog = muse_test_catalog_with_models(
+        vec![muse_test_model(
+            "muse-ember-1.1",
+            &["low"],
+            Some("low"),
+            false,
+        )],
+        &["muse-ember-1.1"],
+        &[],
+    );
+    let target_catalog = muse_test_catalog_with_models(
+        vec![muse_test_model(
+            "muse-ember-1.1",
+            &["low", "high"],
+            Some("low"),
+            false,
+        )],
+        &["muse-ember-1.1"],
+        &[],
+    );
+    app.workflow_target_git_root = Some(target.clone());
+    app.workflow_target_settings_cache = Some(CachedWorkflowTargetSettings {
+        root: target.clone(),
+        config: Default::default(),
+        catalog: target_catalog,
+    });
+    muse_select_harness(&mut app, "plan_implement_review", "plan", true);
+    let node = app
+        .workflow_node_override("plan_implement_review", "plan")
+        .unwrap();
+    assert_eq!(node.harness, Some(HarnessKind::Muse));
+    assert_eq!(node.model.as_deref(), Some("muse-ember-1.1"));
+    assert_eq!(node.effort.as_deref(), Some("high"));
+    let graph = app.workflow_graph_for_id("plan_implement_review").unwrap();
+    let step = graph.step("plan").unwrap();
+    let options = app.workflow_options("plan_implement_review");
+    let cache = app.workflow_target_settings_cache.as_ref().unwrap();
+    let (harness, resolved) = crate::task_runner::resolved_step_harness_options(
+        step,
+        step.harness_role.map(HarnessRole::manual_profile),
+        &options,
+        &cache.config,
+        &cache.catalog,
+    );
+    assert_eq!(harness, HarnessKind::Muse);
+    assert_eq!(resolved.model.as_deref(), Some("muse-ember-1.1"));
+    assert_eq!(resolved.effort.as_deref(), Some("high"));
+
+    let mut inherited_config = crate::harness_config::ForgraConfig::default();
+    muse_install_role_inheritance(&mut inherited_config, "role-muse-model", "role-muse-effort");
+    let empty_catalog = muse_test_catalog_with_models(
+        vec![muse_test_model(
+            "muse-wonder-1.0",
+            &["high"],
+            Some("high"),
+            true,
+        )],
+        &["muse-wonder-1.0"],
+        &["high"],
+    );
+    app.model_catalog = muse_test_picker_catalog();
+    app.workflow_target_git_root = Some(second.clone());
+    app.workflow_target_settings_cache = Some(CachedWorkflowTargetSettings {
+        root: second,
+        config: inherited_config,
+        catalog: empty_catalog,
+    });
+    app.update_workflow_node_override("plan_implement_review", "plan", |node| {
+        node.role_selection = None;
+        node.harness = Some(HarnessKind::Codex);
+        node.model = Some("stale-model".into());
+        node.effort = Some("stale-effort".into());
+    });
+    muse_select_harness(&mut app, "plan_implement_review", "plan", false);
+    let node = app
+        .workflow_node_override("plan_implement_review", "plan")
+        .unwrap();
+    assert_eq!(node.harness, Some(HarnessKind::Muse));
+    assert_eq!(node.model, None);
+    assert_eq!(node.effort, None);
+    let profiles = app.workflow_preview_profiles("plan_implement_review");
+    let effective = profiles.display_profile(step);
+    assert_eq!(effective.harness, HarnessKind::Muse);
+    assert_eq!(effective.model.as_deref(), Some("role-muse-model"));
+    assert_eq!(effective.effort.as_deref(), Some("role-muse-effort"));
+}
+
+#[test]
+fn workflow_composer_muse_reselect_preserves_choices_and_automatic_switches_manual() {
+    use crate::task_options::RoleSelection;
+
+    let (_temp, root) = temp_root();
+    let mut app = test_app(root.clone());
+    app.model_catalog = muse_test_picker_catalog();
+    muse_install_role_inheritance(
+        &mut app.forgra_config,
+        "role-muse-model",
+        "role-muse-effort",
+    );
+    for (index, (workflow_id, step_id)) in MUSE_TEST_EDITABLE_TARGETS.iter().enumerate() {
+        app.workflow_overrides.clear();
+        muse_reset_override_file(&root);
+        let role_selection = muse_difficulty_role_selection(workflow_id, step_id);
+        app.update_workflow_node_override(workflow_id, step_id, |node| {
+            node.role_selection = role_selection;
+            node.harness = Some(HarnessKind::Muse);
+            node.model = Some("manual-model".into());
+            node.effort = Some("manual-effort".into());
+            node.approval_policy = Some(ApprovalPolicy::Auto);
+        });
+        let before = app
+            .workflow_node_override(workflow_id, step_id)
+            .unwrap()
+            .clone();
+        muse_select_harness(&mut app, workflow_id, step_id, index % 2 == 0);
+        let after = app
+            .workflow_node_override(workflow_id, step_id)
+            .unwrap()
+            .clone();
+        assert_eq!(after, before, "{workflow_id}/{step_id}");
+    }
+
+    let workflow_id = "plan_implement_review";
+    app.workflow_overrides.clear();
+    muse_reset_override_file(&root);
+    app.update_workflow_node_override(workflow_id, "implement", |node| {
+        node.role_selection = Some(RoleSelection::Manual);
+        node.harness = Some(HarnessKind::Muse);
+        node.model = None;
+        node.effort = Some("manual-effort".into());
+    });
+    let implement = app
+        .workflow_graph_for_id(workflow_id)
+        .unwrap()
+        .step("implement")
+        .unwrap()
+        .clone();
+    let before = app.effective_workflow_step_profile(workflow_id, &implement);
+    assert_eq!(before.harness, HarnessKind::Muse);
+    assert_eq!(before.model.as_deref(), Some("role-muse-model"));
+    assert_eq!(before.effort.as_deref(), Some("manual-effort"));
+    muse_select_harness(&mut app, workflow_id, "implement", true);
+    let node = app
+        .workflow_node_override(workflow_id, "implement")
+        .unwrap();
+    assert_eq!(node.model, None);
+    assert_eq!(node.effort.as_deref(), Some("manual-effort"));
+    let after = app.effective_workflow_step_profile(workflow_id, &implement);
+    assert_eq!(after.harness, HarnessKind::Muse);
+    assert_eq!(after.model.as_deref(), Some("role-muse-model"));
+    assert_eq!(after.effort.as_deref(), Some("manual-effort"));
+
+    for step_id in ["implement", "review"] {
+        app.workflow_overrides.clear();
+        muse_reset_override_file(&root);
+        app.update_workflow_node_override(workflow_id, step_id, |node| {
+            node.role_selection = Some(RoleSelection::ByDifficulty);
+            node.harness = Some(HarnessKind::Muse);
+            node.model = Some("legacy-model".into());
+            node.effort = Some("legacy-effort".into());
+        });
+        muse_select_harness(&mut app, workflow_id, step_id, step_id == "implement");
+        let node = app.workflow_node_override(workflow_id, step_id).unwrap();
+        assert_eq!(node.role_selection, Some(RoleSelection::Manual));
+        assert_eq!(node.harness, Some(HarnessKind::Muse));
+        assert_eq!(node.model.as_deref(), Some("muse-ember-1.1"));
+        assert_eq!(node.effort.as_deref(), Some("high"));
+        let saved = muse_config_json(&root);
+        let step_json = &saved["workflow_overrides"][workflow_id][step_id];
+        assert_eq!(step_json["role_selection"], json!("manual"));
+        assert_eq!(step_json["model"], json!("muse-ember-1.1"));
+        assert_eq!(step_json["effort"], json!("high"));
+    }
+}
+
+#[test]
+fn workflow_composer_muse_manual_restoration_preserves_legacy_choices_and_inheritance() {
+    use crate::task_options::RoleSelection;
+
+    let (_temp, root) = temp_root();
+    let mut app = test_app(root.clone());
+    app.model_catalog = muse_test_picker_catalog();
+    for step_id in ["implement", "review"] {
+        app.workflow_overrides.clear();
+        muse_reset_override_file(&root);
+        app.update_workflow_node_override("plan_implement_review", step_id, |node| {
+            node.role_selection = Some(RoleSelection::ByDifficulty);
+            node.harness = Some(HarnessKind::Muse);
+            node.model = Some("legacy-model".into());
+            node.effort = Some("legacy-effort".into());
+            node.approval_policy = Some(ApprovalPolicy::Auto);
+        });
+        title_menu_action(&mut app, step_id, "Use manual settings");
+        let node = app
+            .workflow_node_override("plan_implement_review", step_id)
+            .unwrap();
+        assert_eq!(node.role_selection, Some(RoleSelection::Manual));
+        assert_eq!(node.harness, Some(HarnessKind::Muse));
+        assert_eq!(node.model.as_deref(), Some("legacy-model"));
+        assert_eq!(node.effort.as_deref(), Some("legacy-effort"));
+        assert_eq!(node.approval_policy, Some(ApprovalPolicy::Auto));
+        let saved = muse_config_json(&root);
+        let step_json = &saved["workflow_overrides"]["plan_implement_review"][step_id];
+        assert_eq!(step_json["role_selection"], json!("manual"));
+        assert_eq!(step_json["model"], json!("legacy-model"));
+        assert_eq!(step_json["effort"], json!("legacy-effort"));
+        assert_eq!(step_json["approval_policy"], json!("auto"));
+
+        title_menu_action(&mut app, step_id, "Use profiles");
+        let node = app
+            .workflow_node_override("plan_implement_review", step_id)
+            .unwrap();
+        assert_eq!(node.role_selection, Some(RoleSelection::ByDifficulty));
+        assert_eq!(node.model.as_deref(), Some("legacy-model"));
+        assert_eq!(node.effort.as_deref(), Some("legacy-effort"));
+    }
+
+    app.workflow_overrides.clear();
+    muse_reset_override_file(&root);
+    muse_install_role_inheritance(
+        &mut app.forgra_config,
+        "role-muse-model",
+        "role-muse-effort",
+    );
+    app.update_workflow_node_override("plan_implement_review", "implement", |node| {
+        node.role_selection = Some(RoleSelection::ByDifficulty);
+    });
+    title_menu_action(&mut app, "implement", "Use manual settings");
+    let node = app
+        .workflow_node_override("plan_implement_review", "implement")
+        .unwrap();
+    assert_eq!(node.role_selection, Some(RoleSelection::Manual));
+    assert_eq!(node.harness, Some(HarnessKind::Muse));
+    assert_eq!(node.model, None);
+    assert_eq!(node.effort, None);
+    let step = app
+        .workflow_graph_for_id("plan_implement_review")
+        .unwrap()
+        .step("implement")
+        .unwrap()
+        .clone();
+    let effective = app.effective_workflow_step_profile("plan_implement_review", &step);
+    assert_eq!(effective.harness, HarnessKind::Muse);
+    assert_eq!(effective.model.as_deref(), Some("role-muse-model"));
+    assert_eq!(effective.effort.as_deref(), Some("role-muse-effort"));
+}
+
+#[test]
+fn workflow_composer_muse_model_and_effort_transitions_persist_and_cancel() {
+    use crate::task_options::RoleSelection;
+
+    let (_temp, root) = temp_root();
+    let mut app = test_app(root.clone());
+    app.model_catalog = muse_test_picker_catalog();
+    muse_install_role_inheritance(
+        &mut app.forgra_config,
+        "role-muse-model",
+        "role-muse-effort",
+    );
+    let workflow_id = "plan_implement_review";
+    let step_id = "implement";
+    let options_with_role_effort = |app: &TuiApp| {
+        let (_, options) = muse_resolved_options(app, workflow_id, step_id);
+        assert_eq!(options.model.as_deref(), Some("role-muse-model"));
+        assert_eq!(options.effort.as_deref(), Some("role-muse-effort"));
+    };
+    let options_with = |app: &TuiApp, model: Option<&str>, effort: Option<&str>| {
+        let (harness, options) = muse_resolved_options(app, workflow_id, step_id);
+        assert_eq!(harness, HarnessKind::Muse);
+        assert_eq!(options.model.as_deref(), model);
+        assert_eq!(options.effort.as_deref(), effort);
+    };
+    app.update_workflow_node_override(workflow_id, step_id, |node| {
+        node.role_selection = Some(RoleSelection::Manual);
+        node.harness = Some(HarnessKind::Muse);
+        node.model = Some("muse-wonder-1.0".into());
+        node.effort = Some("low".into());
+        node.approval_policy = Some(ApprovalPolicy::Auto);
+        node.skill = Some(StepSkillOverride::Skill("kept-skill".into()));
+        node.automation = Some(StepAutomationMode::Automatic);
+    });
+
+    muse_select_model_entry(&mut app, workflow_id, step_id, "muse-wonder-1.0", true);
+    let node = app.workflow_node_override(workflow_id, step_id).unwrap();
+    assert_eq!(node.model.as_deref(), Some("muse-wonder-1.0"));
+    assert_eq!(node.effort.as_deref(), Some("low"));
+    assert_eq!(node.approval_policy, Some(ApprovalPolicy::Auto));
+    assert_eq!(
+        node.skill,
+        Some(StepSkillOverride::Skill("kept-skill".into()))
+    );
+    assert_eq!(node.automation, Some(StepAutomationMode::Automatic));
+    options_with(&app, Some("muse-wonder-1.0"), Some("low"));
+
+    muse_select_model_entry(&mut app, workflow_id, step_id, "muse-ember-1.1", false);
+    let node = app.workflow_node_override(workflow_id, step_id).unwrap();
+    assert_eq!(node.model.as_deref(), Some("muse-ember-1.1"));
+    assert_eq!(node.effort, None);
+    let saved = muse_config_json(&root);
+    let step_json = &saved["workflow_overrides"][workflow_id][step_id];
+    assert_eq!(step_json["model"], json!("muse-ember-1.1"));
+    assert!(step_json.get("effort").is_none(), "{step_json}");
+    assert_eq!(step_json["approval_policy"], json!("auto"));
+    assert_eq!(step_json["skill"], json!("kept-skill"));
+    assert_eq!(step_json["automation"], json!("auto"));
+    options_with(&app, Some("muse-ember-1.1"), None);
+
+    muse_select_model_entry(&mut app, workflow_id, step_id, "", true);
+    let node = app.workflow_node_override(workflow_id, step_id).unwrap();
+    assert_eq!(node.model, None);
+    assert_eq!(node.effort, None);
+    assert_eq!(node.approval_policy, Some(ApprovalPolicy::Auto));
+    assert_eq!(
+        node.skill,
+        Some(StepSkillOverride::Skill("kept-skill".into()))
+    );
+    assert_eq!(node.automation, Some(StepAutomationMode::Automatic));
+    let saved = muse_config_json(&root);
+    let step_json = &saved["workflow_overrides"][workflow_id][step_id];
+    assert!(step_json.get("model").is_none(), "{step_json}");
+    assert!(step_json.get("effort").is_none(), "{step_json}");
+    options_with_role_effort(&app);
+
+    muse_select_effort_entry(&mut app, workflow_id, step_id, "low", true);
+    let node = app.workflow_node_override(workflow_id, step_id).unwrap();
+    assert_eq!(node.model, None);
+    assert_eq!(node.effort.as_deref(), Some("low"));
+    options_with(&app, Some("role-muse-model"), Some("low"));
+
+    muse_select_model_entry(&mut app, workflow_id, step_id, "role-muse-model", false);
+    let node = app.workflow_node_override(workflow_id, step_id).unwrap();
+    assert_eq!(node.model, None);
+    assert_eq!(node.effort.as_deref(), Some("low"));
+    let saved = muse_config_json(&root);
+    let step_json = &saved["workflow_overrides"][workflow_id][step_id];
+    assert!(step_json.get("model").is_none(), "{step_json}");
+    assert_eq!(step_json["effort"], json!("low"));
+    options_with(&app, Some("role-muse-model"), Some("low"));
+
+    muse_select_model_entry(&mut app, workflow_id, step_id, "", true);
+    let node = app.workflow_node_override(workflow_id, step_id).unwrap();
+    assert_eq!(node.model, None);
+    assert_eq!(node.effort.as_deref(), Some("low"));
+    options_with(&app, Some("role-muse-model"), Some("low"));
+
+    muse_select_effort_entry(&mut app, workflow_id, step_id, "", false);
+    let node = app.workflow_node_override(workflow_id, step_id).unwrap();
+    assert_eq!(node.model, None);
+    assert_eq!(node.effort, None);
+    options_with_role_effort(&app);
+
+    muse_select_model_entry(&mut app, workflow_id, step_id, "muse-ember-1.1", true);
+    let node = app.workflow_node_override(workflow_id, step_id).unwrap();
+    assert_eq!(node.model.as_deref(), Some("muse-ember-1.1"));
+    assert_eq!(node.effort, None);
+    options_with(&app, Some("muse-ember-1.1"), None);
+
+    muse_select_effort_entry(&mut app, workflow_id, step_id, "high", false);
+    let node = app.workflow_node_override(workflow_id, step_id).unwrap();
+    assert_eq!(node.model.as_deref(), Some("muse-ember-1.1"));
+    assert_eq!(node.effort.as_deref(), Some("high"));
+    options_with(&app, Some("muse-ember-1.1"), Some("high"));
+
+    muse_select_effort_entry(&mut app, workflow_id, step_id, "", true);
+    let node = app.workflow_node_override(workflow_id, step_id).unwrap();
+    assert_eq!(node.model.as_deref(), Some("muse-ember-1.1"));
+    assert_eq!(node.effort, None);
+    options_with(&app, Some("muse-ember-1.1"), None);
+    let saved = muse_config_json(&root);
+    let step_json = &saved["workflow_overrides"][workflow_id][step_id];
+    assert_eq!(step_json["model"], json!("muse-ember-1.1"));
+    assert!(step_json.get("effort").is_none(), "{step_json}");
+
+    muse_type_custom_model(
+        &mut app,
+        workflow_id,
+        step_id,
+        "  custom/muse-model  ",
+        true,
+    );
+    let node = app.workflow_node_override(workflow_id, step_id).unwrap();
+    assert_eq!(node.model.as_deref(), Some("custom/muse-model"));
+    assert_eq!(node.effort, None);
+    options_with(&app, Some("custom/muse-model"), None);
+
+    muse_select_effort_entry(&mut app, workflow_id, step_id, "high", true);
+    let node = app.workflow_node_override(workflow_id, step_id).unwrap();
+    assert_eq!(node.model.as_deref(), Some("custom/muse-model"));
+    assert_eq!(node.effort.as_deref(), Some("high"));
+    muse_type_custom_model(
+        &mut app,
+        workflow_id,
+        step_id,
+        "  custom/muse-model  ",
+        true,
+    );
+    let node = app.workflow_node_override(workflow_id, step_id).unwrap();
+    assert_eq!(node.model.as_deref(), Some("custom/muse-model"));
+    assert_eq!(node.effort.as_deref(), Some("high"));
+    options_with(&app, Some("custom/muse-model"), Some("high"));
+
+    let config_before = fs::read_to_string(tui_config_path(&root)).unwrap();
+    muse_type_custom_model(&mut app, workflow_id, step_id, "cancelled-model", false);
+    let node = app.workflow_node_override(workflow_id, step_id).unwrap();
+    assert_eq!(node.model.as_deref(), Some("custom/muse-model"));
+    assert_eq!(node.effort.as_deref(), Some("high"));
+    assert_eq!(
+        fs::read_to_string(tui_config_path(&root)).unwrap(),
+        config_before
+    );
+
+    muse_open_workflow_field(
+        &mut app,
+        workflow_id,
+        step_id,
+        ComposerWorkflowField::Effort,
+    );
+    app.handle_composer_popover_key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE));
+    app.handle_composer_popover_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+    assert!(app.composer.popover.is_none());
+    assert_eq!(
+        fs::read_to_string(tui_config_path(&root)).unwrap(),
+        config_before
+    );
+
+    let restarted = test_app(root.clone());
+    let node = restarted
+        .workflow_node_override(workflow_id, step_id)
+        .unwrap();
+    assert_eq!(node.model.as_deref(), Some("custom/muse-model"));
+    assert_eq!(node.effort.as_deref(), Some("high"));
+    assert_eq!(node.approval_policy, Some(ApprovalPolicy::Auto));
+    assert_eq!(
+        node.skill,
+        Some(StepSkillOverride::Skill("kept-skill".into()))
+    );
+    assert_eq!(node.automation, Some(StepAutomationMode::Automatic));
+}
+
+#[test]
+fn workflow_composer_muse_model_automatic_and_inherited_selection_rules() {
+    let (_temp, root) = temp_root();
+    let mut app = test_app(root.clone());
+    app.model_catalog = muse_test_picker_catalog();
+    muse_install_role_inheritance(
+        &mut app.forgra_config,
+        "role-muse-model",
+        "role-muse-effort",
+    );
+    let workflow_id = "plan_implement_review";
+    let step_id = "implement";
+    app.update_workflow_node_override(workflow_id, step_id, |node| {
+        node.role_selection = Some(crate::task_options::RoleSelection::Manual);
+        node.harness = Some(HarnessKind::Muse);
+        node.model = Some("muse-wonder-1.0".into());
+        node.effort = Some("low".into());
+    });
+
+    muse_select_model_entry(&mut app, workflow_id, step_id, "", true);
+    let node = app.workflow_node_override(workflow_id, step_id).unwrap();
+    assert_eq!(node.model, None);
+    assert_eq!(node.effort, None);
+    let step = app
+        .workflow_graph_for_id(workflow_id)
+        .unwrap()
+        .step(step_id)
+        .unwrap()
+        .clone();
+    let effective = app.effective_workflow_step_profile(workflow_id, &step);
+    assert_eq!(effective.model.as_deref(), Some("role-muse-model"));
+    assert_eq!(effective.effort.as_deref(), Some("role-muse-effort"));
+
+    muse_select_effort_entry(&mut app, workflow_id, step_id, "low", true);
+    let node = app.workflow_node_override(workflow_id, step_id).unwrap();
+    assert_eq!(node.model, None);
+    assert_eq!(node.effort.as_deref(), Some("low"));
+    muse_select_model_entry(&mut app, workflow_id, step_id, "", true);
+    let node = app.workflow_node_override(workflow_id, step_id).unwrap();
+    assert_eq!(node.model, None);
+    assert_eq!(node.effort.as_deref(), Some("low"));
+    let effective = app.effective_workflow_step_profile(workflow_id, &step);
+    assert_eq!(effective.model.as_deref(), Some("role-muse-model"));
+    assert_eq!(effective.effort.as_deref(), Some("low"));
+
+    muse_select_model_entry(&mut app, workflow_id, step_id, "muse-ember-1.1", false);
+    let node = app.workflow_node_override(workflow_id, step_id).unwrap();
+    assert_eq!(node.model.as_deref(), Some("muse-ember-1.1"));
+    assert_eq!(node.effort, None);
+}
+
+#[test]
+fn workflow_composer_muse_catalog_refresh_updates_pickers_without_rewriting_overrides() {
+    let (_temp, root) = temp_root();
+    let mut app = test_app(root.clone());
+    app.model_catalog = muse_test_catalog_with_models(
+        vec![muse_test_model(
+            "muse-wonder-1.0",
+            &["low"],
+            Some("low"),
+            true,
+        )],
+        &["muse-wonder-1.0"],
+        &["low"],
+    );
+    let workflow_id = "plan_implement_review";
+    muse_set_persisted_step_profile(
+        &mut app,
+        workflow_id,
+        "plan",
+        Some("kept-model"),
+        Some("kept-effort"),
+    );
+    let before_entries = muse_model_entries(&app, workflow_id, "plan");
+    assert!(
+        before_entries
+            .iter()
+            .any(|(value, _)| value == "muse-wonder-1.0")
+    );
+    assert!(
+        !before_entries
+            .iter()
+            .any(|(value, _)| value == "muse-ember-1.1")
+    );
+    let config_before = fs::read_to_string(tui_config_path(&root)).unwrap();
+    let overrides_before = app.workflow_overrides.clone();
+
+    let refreshed = muse_test_picker_catalog();
+    app.handle_tui_message(TuiMessage::Refresh(TuiRefreshMessage::ModelCatalog(
+        CatalogRefresh {
+            catalog: refreshed.clone(),
+            fresh: vec![HarnessKind::Muse],
+            warnings: vec![],
+        },
+    )));
+
+    assert_eq!(app.model_catalog, refreshed);
+    assert_eq!(app.workflow_overrides, overrides_before);
+    assert_eq!(
+        fs::read_to_string(tui_config_path(&root)).unwrap(),
+        config_before
+    );
+    let after_entries = muse_model_entries(&app, workflow_id, "plan");
+    for expected in ["muse-wonder-1.0", "muse-ember-1.1", "kept-model"] {
+        assert!(
+            after_entries.iter().any(|(value, _)| value == expected),
+            "missing {expected} in {after_entries:?}"
+        );
+    }
+    let node = app.workflow_node_override(workflow_id, "plan").unwrap();
+    assert_eq!(node.model.as_deref(), Some("kept-model"));
+    assert_eq!(node.effort.as_deref(), Some("kept-effort"));
+}
+
+#[test]
+fn workflow_composer_muse_partial_discovery_refreshes_picker_without_rewriting_overrides() {
+    let (_temp, root) = temp_root();
+    let mut app = test_app(root.clone());
+    let workflow_id = "plan_implement_review";
+    app.model_catalog = muse_test_catalog_with_models(
+        vec![muse_test_model(
+            "muse-wonder-1.0",
+            &["low"],
+            Some("low"),
+            true,
+        )],
+        &["muse-wonder-1.0"],
+        &[],
+    );
+    muse_set_persisted_step_profile(
+        &mut app,
+        workflow_id,
+        "plan",
+        Some("kept-model"),
+        Some("kept-effort"),
+    );
+    let overrides_before = app.workflow_overrides.clone();
+    let config_before = fs::read_to_string(tui_config_path(&root)).unwrap();
+    let refreshed = muse_test_picker_catalog();
+    app.handle_tui_message(TuiMessage::CatalogPartial(
+        refreshed.clone(),
+        vec![HarnessKind::Muse],
+    ));
+    assert_eq!(app.model_catalog, refreshed);
+    assert_eq!(app.workflow_overrides, overrides_before);
+    assert_eq!(
+        fs::read_to_string(tui_config_path(&root)).unwrap(),
+        config_before
+    );
+    let entries = muse_model_entries(&app, workflow_id, "plan");
+    for expected in ["muse-wonder-1.0", "muse-ember-1.1", "kept-model"] {
+        assert!(
+            entries.iter().any(|(value, _)| value == expected),
+            "missing {expected} in {entries:?}"
+        );
+    }
+    let node = app.workflow_node_override(workflow_id, "plan").unwrap();
+    assert_eq!(node.model.as_deref(), Some("kept-model"));
+    assert_eq!(node.effort.as_deref(), Some("kept-effort"));
+}
+
+#[test]
+fn workflow_composer_muse_review_repair_effort_pinning_tracks_explicit_and_inherited() {
+    let (_temp, root) = temp_root();
+    let mut app = test_app(root.clone());
+    app.model_catalog = muse_test_picker_catalog();
+    muse_install_role_inheritance(&mut app.forgra_config, "muse-ember-1.1", "high");
+    let workflow_id = "plan_implement_review";
+    let repair_reason = |app: &TuiApp| {
+        let graph = app.workflow_graph_for_id(workflow_id).unwrap();
+        let implement = graph.step("implement").unwrap().clone();
+        let mut meta = TaskMetadata::new(workflow_id, root.clone(), None, TaskKind::Workflow, 1);
+        meta.graph = Some(graph);
+        meta.runtime_options = Some(app.workflow_options(workflow_id));
+        let review: crate::workflows::types::ReviewResultV3 =
+            serde_json::from_value(json!({"blockers":[{"impact":"high","issue":"A"}]})).unwrap();
+        let context = crate::task_runner::review_effort::ReviewEffortContext::new(
+            &meta,
+            "review",
+            &implement,
+            &app.forgra_config,
+            &app.model_catalog,
+        );
+        context.resolve(&review, &[0], None)
+    };
+
+    muse_select_harness(&mut app, workflow_id, "implement", true);
+    let node = app
+        .workflow_node_override(workflow_id, "implement")
+        .unwrap();
+    assert_eq!(node.model.as_deref(), Some("muse-ember-1.1"));
+    assert_eq!(node.effort.as_deref(), Some("high"));
+    let explicit = repair_reason(&app);
+    assert_eq!(explicit.reason, "Pinned");
+    assert_eq!(explicit.requested.as_deref(), Some("high"));
+
+    muse_select_effort_entry(&mut app, workflow_id, "implement", "", false);
+    let node = app
+        .workflow_node_override(workflow_id, "implement")
+        .unwrap();
+    assert_eq!(node.model.as_deref(), Some("muse-ember-1.1"));
+    assert_eq!(node.effort, None);
+    let explicit_model = repair_reason(&app);
+    assert_eq!(explicit_model.reason, "Original");
+    assert_eq!(explicit_model.requested, None);
+
+    muse_select_model_entry(&mut app, workflow_id, "implement", "", true);
+    let node = app
+        .workflow_node_override(workflow_id, "implement")
+        .unwrap();
+    assert_eq!(node.model, None);
+    assert_eq!(node.effort, None);
+    let inherited = repair_reason(&app);
+    assert_eq!(inherited.reason, "Original");
+    assert_eq!(inherited.requested.as_deref(), Some("high"));
+}
+
+#[test]
+fn workflow_composer_muse_switch_away_and_back_reapplies_target_defaults() {
+    let (_temp, root) = temp_root();
+    let mut app = test_app(root.clone());
+    app.model_catalog = muse_test_picker_catalog();
+    for (index, (workflow_id, step_id)) in MUSE_TEST_EDITABLE_TARGETS.iter().enumerate() {
+        app.workflow_overrides.clear();
+        muse_reset_override_file(&root);
+        let use_mouse = index % 2 == 0;
+        app.update_workflow_node_override(workflow_id, step_id, |node| {
+            node.role_selection = muse_difficulty_role_selection(workflow_id, step_id);
+            node.follow_opencode_role = false;
+            node.harness = Some(HarnessKind::Codex);
+            node.model = Some("stale-model".into());
+            node.effort = Some("stale-effort".into());
+            node.approval_policy = Some(ApprovalPolicy::Auto);
+            node.skill = Some(StepSkillOverride::Skill("kept-skill".into()));
+            node.automation = Some(StepAutomationMode::Automatic);
+        });
+
+        muse_select_harness_kind(&mut app, workflow_id, step_id, HarnessKind::Muse, use_mouse);
+        let node = app.workflow_node_override(workflow_id, step_id).unwrap();
+        assert_eq!(node.harness, Some(HarnessKind::Muse));
+        assert_eq!(node.model.as_deref(), Some("muse-ember-1.1"));
+        assert_eq!(node.effort.as_deref(), Some("high"));
+        assert_eq!(node.approval_policy, Some(ApprovalPolicy::Auto));
+        assert_eq!(
+            node.skill,
+            Some(StepSkillOverride::Skill("kept-skill".into()))
+        );
+        assert_eq!(node.automation, Some(StepAutomationMode::Automatic));
+        let saved = muse_config_json(&root);
+        let step_json = &saved["workflow_overrides"][workflow_id][step_id];
+        assert_eq!(step_json["harness"], json!("muse"));
+        assert_eq!(step_json["model"], json!("muse-ember-1.1"));
+        assert_eq!(step_json["effort"], json!("high"));
+
+        muse_select_model_entry(
+            &mut app,
+            workflow_id,
+            step_id,
+            "muse-wonder-1.0",
+            !use_mouse,
+        );
+        muse_select_effort_entry(&mut app, workflow_id, step_id, "low", use_mouse);
+        let node = app.workflow_node_override(workflow_id, step_id).unwrap();
+        assert_eq!(node.harness, Some(HarnessKind::Muse));
+        assert_eq!(node.model.as_deref(), Some("muse-wonder-1.0"));
+        assert_eq!(node.effort.as_deref(), Some("low"));
+
+        muse_select_harness_kind(
+            &mut app,
+            workflow_id,
+            step_id,
+            HarnessKind::Codex,
+            use_mouse,
+        );
+        let node = app.workflow_node_override(workflow_id, step_id).unwrap();
+        assert_eq!(node.harness, Some(HarnessKind::Codex));
+        assert_eq!(node.model, None, "{workflow_id}/{step_id}");
+        assert_eq!(node.effort, None, "{workflow_id}/{step_id}");
+        assert_eq!(node.approval_policy, Some(ApprovalPolicy::Auto));
+        assert_eq!(
+            node.skill,
+            Some(StepSkillOverride::Skill("kept-skill".into()))
+        );
+        assert_eq!(node.automation, Some(StepAutomationMode::Automatic));
+        let saved = muse_config_json(&root);
+        let step_json = &saved["workflow_overrides"][workflow_id][step_id];
+        assert_eq!(step_json["harness"], json!("codex"));
+        assert!(step_json.get("model").is_none(), "{step_json}");
+        assert!(step_json.get("effort").is_none(), "{step_json}");
+        let graph = app.workflow_graph_for_id(workflow_id).unwrap();
+        let step = graph.step(step_id).unwrap();
+        let effective = app.effective_workflow_step_profile(workflow_id, step);
+        assert_eq!(effective.harness, HarnessKind::Codex);
+
+        muse_select_harness_kind(
+            &mut app,
+            workflow_id,
+            step_id,
+            HarnessKind::Muse,
+            !use_mouse,
+        );
+        let node = app.workflow_node_override(workflow_id, step_id).unwrap();
+        assert_eq!(node.harness, Some(HarnessKind::Muse));
+        assert_eq!(node.model.as_deref(), Some("muse-ember-1.1"));
+        assert_eq!(node.effort.as_deref(), Some("high"));
+        assert_eq!(node.approval_policy, Some(ApprovalPolicy::Auto));
+        assert_eq!(
+            node.skill,
+            Some(StepSkillOverride::Skill("kept-skill".into()))
+        );
+        assert_eq!(node.automation, Some(StepAutomationMode::Automatic));
+        let saved = muse_config_json(&root);
+        let step_json = &saved["workflow_overrides"][workflow_id][step_id];
+        assert_eq!(step_json["harness"], json!("muse"));
+        assert_eq!(step_json["model"], json!("muse-ember-1.1"));
+        assert_eq!(step_json["effort"], json!("high"));
+        assert_eq!(step_json["approval_policy"], json!("auto"));
+        assert_eq!(step_json["skill"], json!("kept-skill"));
+        assert_eq!(step_json["automation"], json!("auto"));
+        let graph = app.workflow_graph_for_id(workflow_id).unwrap();
+        let step = graph.step(step_id).unwrap();
+        let effective = app.effective_workflow_step_profile(workflow_id, step);
+        assert_eq!(effective.harness, HarnessKind::Muse);
+        assert_eq!(effective.model.as_deref(), Some("muse-ember-1.1"));
+        assert_eq!(effective.effort.as_deref(), Some("high"));
+        let (harness, options) = muse_resolved_options(&app, workflow_id, step_id);
+        assert_eq!(harness, HarnessKind::Muse);
+        assert_eq!(options.model.as_deref(), Some("muse-ember-1.1"));
+        assert_eq!(options.effort.as_deref(), Some("high"));
+    }
+}
+
+#[test]
+fn workflow_composer_muse_automatic_profile_edits_switch_manual_and_preserve_choices() {
+    use crate::task_options::RoleSelection;
+
+    let (_temp, root) = temp_root();
+    let mut app = test_app(root.clone());
+    app.model_catalog = muse_test_picker_catalog();
+    muse_install_role_inheritance(
+        &mut app.forgra_config,
+        "role-muse-model",
+        "role-muse-effort",
+    );
+    let workflow_id = "plan_implement_review";
+    for (index, step_id) in ["implement", "review"].into_iter().enumerate() {
+        app.workflow_overrides.clear();
+        muse_reset_override_file(&root);
+        let graph = app.workflow_graph_for_id(workflow_id).unwrap();
+        let step = graph.step(step_id).unwrap().clone();
+        assert!(
+            crate::task_runner::automatic_roles(&step, &app.workflow_options(workflow_id))
+                .is_some(),
+            "{step_id} must start in automatic difficulty mode"
+        );
+        let effective = app.effective_workflow_step_profile(workflow_id, &step);
+        assert_eq!(effective.harness, HarnessKind::Muse);
+        assert_eq!(effective.model.as_deref(), Some("role-muse-model"));
+        assert_eq!(effective.effort.as_deref(), Some("role-muse-effort"));
+
+        if index == 0 {
+            muse_select_model_entry(&mut app, workflow_id, step_id, "muse-ember-1.1", true);
+            let node = app.workflow_node_override(workflow_id, step_id).unwrap();
+            assert_eq!(node.role_selection, Some(RoleSelection::Manual));
+            assert_eq!(node.harness, Some(HarnessKind::Muse));
+            assert_eq!(node.model.as_deref(), Some("muse-ember-1.1"));
+            assert_eq!(node.effort, None);
+            let saved = muse_config_json(&root);
+            let step_json = &saved["workflow_overrides"][workflow_id][step_id];
+            assert_eq!(step_json["role_selection"], json!("manual"));
+            assert_eq!(step_json["model"], json!("muse-ember-1.1"));
+            assert!(step_json.get("effort").is_none(), "{step_json}");
+            let effective = app.effective_workflow_step_profile(workflow_id, &step);
+            assert_eq!(effective.harness, HarnessKind::Muse);
+            assert_eq!(effective.model.as_deref(), Some("muse-ember-1.1"));
+            assert_eq!(effective.effort, None);
+
+            title_menu_action(&mut app, step_id, "Use profiles");
+            let node = app.workflow_node_override(workflow_id, step_id).unwrap();
+            assert_eq!(node.role_selection, Some(RoleSelection::ByDifficulty));
+            assert_eq!(node.model.as_deref(), Some("muse-ember-1.1"));
+            assert_eq!(node.effort, None);
+            let saved = muse_config_json(&root);
+            let step_json = &saved["workflow_overrides"][workflow_id][step_id];
+            assert_eq!(step_json["role_selection"], json!("by_difficulty"));
+            assert_eq!(step_json["model"], json!("muse-ember-1.1"));
+            assert!(step_json.get("effort").is_none(), "{step_json}");
+            assert!(
+                crate::task_runner::automatic_roles(&step, &app.workflow_options(workflow_id))
+                    .is_some()
+            );
+
+            title_menu_action(&mut app, step_id, "Use manual settings");
+            let node = app.workflow_node_override(workflow_id, step_id).unwrap();
+            assert_eq!(node.role_selection, Some(RoleSelection::Manual));
+            assert_eq!(node.model.as_deref(), Some("muse-ember-1.1"));
+            assert_eq!(node.effort, None);
+            let effective = app.effective_workflow_step_profile(workflow_id, &step);
+            assert_eq!(effective.harness, HarnessKind::Muse);
+            assert_eq!(effective.model.as_deref(), Some("muse-ember-1.1"));
+            assert_eq!(effective.effort, None);
+        } else {
+            muse_select_effort_entry(&mut app, workflow_id, step_id, "low", false);
+            let node = app.workflow_node_override(workflow_id, step_id).unwrap();
+            assert_eq!(node.role_selection, Some(RoleSelection::Manual));
+            assert_eq!(node.harness, Some(HarnessKind::Muse));
+            assert_eq!(node.model, None);
+            assert_eq!(node.effort.as_deref(), Some("low"));
+            let saved = muse_config_json(&root);
+            let step_json = &saved["workflow_overrides"][workflow_id][step_id];
+            assert_eq!(step_json["role_selection"], json!("manual"));
+            assert!(step_json.get("model").is_none(), "{step_json}");
+            assert_eq!(step_json["effort"], json!("low"));
+            let effective = app.effective_workflow_step_profile(workflow_id, &step);
+            assert_eq!(effective.harness, HarnessKind::Muse);
+            assert_eq!(effective.model.as_deref(), Some("role-muse-model"));
+            assert_eq!(effective.effort.as_deref(), Some("low"));
+
+            title_menu_action(&mut app, step_id, "Use profiles");
+            let node = app.workflow_node_override(workflow_id, step_id).unwrap();
+            assert_eq!(node.role_selection, Some(RoleSelection::ByDifficulty));
+            assert_eq!(node.model, None);
+            assert_eq!(node.effort.as_deref(), Some("low"));
+            let saved = muse_config_json(&root);
+            let step_json = &saved["workflow_overrides"][workflow_id][step_id];
+            assert_eq!(step_json["role_selection"], json!("by_difficulty"));
+            assert!(step_json.get("model").is_none(), "{step_json}");
+            assert_eq!(step_json["effort"], json!("low"));
+
+            title_menu_action(&mut app, step_id, "Use manual settings");
+            let node = app.workflow_node_override(workflow_id, step_id).unwrap();
+            assert_eq!(node.role_selection, Some(RoleSelection::Manual));
+            assert_eq!(node.model, None);
+            assert_eq!(node.effort.as_deref(), Some("low"));
+            let effective = app.effective_workflow_step_profile(workflow_id, &step);
+            assert_eq!(effective.harness, HarnessKind::Muse);
+            assert_eq!(effective.model.as_deref(), Some("role-muse-model"));
+            assert_eq!(effective.effort.as_deref(), Some("low"));
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+struct MuseStepExpectation {
+    workflow_id: &'static str,
+    step_id: &'static str,
+    role: HarnessRole,
+    stored_model: Option<&'static str>,
+    stored_effort: Option<&'static str>,
+    effective_model: Option<&'static str>,
+    effective_effort: Option<&'static str>,
+}
+
+impl MuseStepExpectation {
+    fn role_selection(&self) -> Option<crate::task_options::RoleSelection> {
+        matches!(self.step_id, "implement" | "review")
+            .then_some(crate::task_options::RoleSelection::Manual)
+    }
+
+    fn explicit(
+        workflow_id: &'static str,
+        step_id: &'static str,
+        role: HarnessRole,
+        model: Option<&'static str>,
+        effort: Option<&'static str>,
+    ) -> Self {
+        Self {
+            workflow_id,
+            step_id,
+            role,
+            stored_model: model,
+            stored_effort: effort,
+            effective_model: model,
+            effective_effort: effort,
+        }
+    }
+}
+
+fn muse_workflow_targets(workflow_id: &str) -> Vec<(&'static str, &'static str)> {
+    MUSE_TEST_EDITABLE_TARGETS
+        .into_iter()
+        .filter(|(target_workflow, _)| *target_workflow == workflow_id)
+        .collect()
+}
+
+fn muse_expected_role(workflow_id: &str, step_id: &str) -> HarnessRole {
+    match (workflow_id, step_id) {
+        ("plan_implement_review", "plan") => HarnessRole::WorkflowPlan,
+        ("plan_implement_review", "replan") => HarnessRole::Replan,
+        ("plan_implement_review", "implement") => HarnessRole::ImplementMedium,
+        ("plan_implement_review", "refactor") => HarnessRole::Refactor,
+        ("plan_implement_review", "review") => HarnessRole::ReviewHigh,
+        ("plan_implement_review", "git") => HarnessRole::Git,
+        ("ask", "ask") => HarnessRole::WorkflowAsk,
+        other => panic!("unexpected Muse test target {other:?}"),
+    }
+}
+
+fn muse_persist_role_profile(
+    base: &Utf8Path,
+    role: HarnessRole,
+    harness: HarnessKind,
+    model: Option<&str>,
+    effort: Option<&str>,
+) {
+    crate::harness_config::update_role_profile(base, role, |profile| {
+        profile.harness = harness;
+        profile.model = model.map(str::to_owned);
+        profile.effort = effort.map(str::to_owned);
+    })
+    .unwrap();
+}
+
+fn muse_prepare_workflow_app(app: &mut TuiApp, workflow_id: &str, target: &Utf8Path) {
+    app.composer.mode = ComposerMode::Workflow;
+    app.composer.workflow_id = workflow_id.to_owned();
+    app.composer.popover = None;
+    app.explorer.replace_rows(vec![ExplorerRow {
+        name: target.file_name().unwrap_or("target").to_owned(),
+        path: target.to_path_buf(),
+        depth: 0,
+        is_dir: true,
+        expanded: false,
+    }]);
+    app.explorer.selected = 0;
+    app.set_target_from_selected_explorer();
+    assert_same_path(Utf8Path::new(app.target_input.trim()), target);
+    expand_workflow_collapsible_steps(app);
+}
+
+fn muse_fresh_app(root: &Utf8Path) -> TuiApp {
+    let app = test_app(root.to_path_buf());
+    assert!(app.owns_workspace());
+    assert!(
+        app.config_warning.is_none(),
+        "unexpected fresh-app config warning: {:?}",
+        app.config_warning
+    );
+    assert!(
+        app.workflow_overrides.is_empty(),
+        "expected fresh workflow overrides, got {:?}",
+        app.workflow_overrides
+    );
+    app
+}
+
+fn muse_restart_workflow_app(root: &Utf8Path, workflow_id: &str, target: &Utf8Path) -> TuiApp {
+    let (mut app, _app_tx, _log_tx) = test_app_with_channels(root.to_path_buf());
+    assert!(app.owns_workspace());
+    assert!(
+        app.config_warning.is_none(),
+        "unexpected restart config warning: {:?}",
+        app.config_warning
+    );
+    muse_prepare_workflow_app(&mut app, workflow_id, target);
+    app
+}
+
+fn muse_assert_persisted_steps(
+    app: &TuiApp,
+    root: &Utf8Path,
+    workflow_id: &str,
+    expected_steps: &[MuseStepExpectation],
+    context: &str,
+) {
+    assert!(
+        app.config_warning.is_none(),
+        "{context}: unexpected persistence warning: {:?}",
+        app.config_warning
+    );
+    let saved = muse_config_json(root);
+    let workflows = saved["workflow_overrides"].as_object().unwrap();
+    assert_eq!(workflows.len(), 1, "{context}: {workflows:?}");
+    let steps = workflows[workflow_id].as_object().unwrap();
+    assert_eq!(steps.len(), expected_steps.len(), "{context}: {steps:?}");
+    for expected in expected_steps {
+        assert_eq!(expected.workflow_id, workflow_id);
+        let id = expected.step_id;
+        let step = &steps[id];
+        assert_eq!(step["harness"], "muse", "{context}: {id}");
+        let manual = expected.role_selection().map(|_| "manual");
+        for (key, value) in [
+            ("model", expected.stored_model),
+            ("effort", expected.stored_effort),
+            ("role_selection", manual),
+        ] {
+            match value {
+                Some(value) => assert_eq!(step[key], value, "{context}: {id}/{key}"),
+                None => assert!(step.get(key).is_none(), "{context}: {id}/{key} in {step}"),
+            }
+        }
+        let node = WorkflowNodeOverride {
+            harness: Some(HarnessKind::Muse),
+            role_selection: expected.role_selection(),
+            model: expected.stored_model.map(str::to_owned),
+            effort: expected.stored_effort.map(str::to_owned),
+            ..Default::default()
+        };
+        assert_eq!(
+            app.workflow_node_override(workflow_id, id),
+            Some(&node),
+            "{context}: in-memory override for {workflow_id}/{id}"
+        );
+    }
+}
+
+fn muse_assert_diagram_fields(
+    app: &mut TuiApp,
+    workflow_id: &str,
+    expected_steps: &[MuseStepExpectation],
+    context: &str,
+) {
+    assert_eq!(app.composer.mode, ComposerMode::Workflow);
+    assert_eq!(app.composer.workflow_id, workflow_id);
+    assert!(app.composer.popover.is_none());
+    expand_workflow_collapsible_steps(app);
+    let _guard = super::super::guarded_fs::forbid_io();
+    let width = composer_workflow_full_render_width(app, workflow_id);
+    for pass in ["cold", "warm"] {
+        let buffer = render_to_buffer(app, width, 30);
+        for expected in expected_steps {
+            assert_eq!(expected.workflow_id, workflow_id);
+            for (field, value) in [
+                (ComposerWorkflowField::Harness, "Muse Code"),
+                (
+                    ComposerWorkflowField::Model,
+                    expected.effective_model.unwrap_or("Auto"),
+                ),
+                (
+                    ComposerWorkflowField::Effort,
+                    expected.effective_effort.unwrap_or("Auto"),
+                ),
+            ] {
+                let hit = composer_workflow_field_hit(app, expected.step_id, field);
+                assert_eq!(
+                    buffer_area_text(&buffer, hit.area),
+                    value,
+                    "{context} {pass} {workflow_id}/{} {field:?}",
+                    expected.step_id
+                );
+            }
+        }
+    }
+}
+
+fn muse_assert_persisted_and_rendered(
+    app: &mut TuiApp,
+    root: &Utf8Path,
+    workflow_id: &str,
+    expected_steps: &[MuseStepExpectation],
+    context: &str,
+) {
+    muse_assert_persisted_steps(app, root, workflow_id, expected_steps, context);
+    muse_assert_diagram_fields(app, workflow_id, expected_steps, context);
+}
+
+fn muse_assert_runtime_options(
+    options: &TaskOptions,
+    workflow_id: &str,
+    expected_steps: &[MuseStepExpectation],
+    context: &str,
+) {
+    assert_eq!(
+        options.launch_origin,
+        crate::task_options::LaunchOrigin::Diagram,
+        "{context}: expected diagram launch origin for {workflow_id}"
+    );
+    for expected in expected_steps {
+        assert_eq!(expected.workflow_id, workflow_id);
+        let selection = crate::task_options::StepHarnessOverride {
+            harness: Some(HarnessKind::Muse),
+            role_selection: expected.role_selection(),
+            model: expected.stored_model.map(str::to_owned),
+            effort: expected.stored_effort.map(str::to_owned),
+            ..Default::default()
+        };
+        assert_eq!(
+            options.harness_override_for_step(expected.step_id),
+            Some(&selection),
+            "{context}: override for {workflow_id}/{}",
+            expected.step_id
+        );
+    }
+    if workflow_id == "plan_implement_review" {
+        assert!(
+            options.harness_override_for_step("tests").is_none(),
+            "{context}: tests tool step must not have a harness override"
+        );
+    }
+}
+
+fn muse_submit_and_verify(
+    app: &mut TuiApp,
+    root: &Utf8Path,
+    target: &Utf8Path,
+    workflow_id: &str,
+    prompt: &str,
+    expected_steps: &[MuseStepExpectation],
+) -> (
+    crate::harness_config::ForgraConfig,
+    crate::harness_catalog::HarnessCatalog,
+) {
+    assert!(!prompt.trim().is_empty());
+    app.max_active_tasks = 0;
+    assert_eq!(app.composer.mode, ComposerMode::Workflow);
+    assert_eq!(app.composer.workflow_id, workflow_id);
+    assert!(app.composer.popover.is_none());
+    app.composer.focus = ComposerFocus::Prompt;
+    app.focus_pane = FocusPane::Composer;
+    app.composer.set_prompt(prompt.to_owned());
+    let (app_tx, log_tx) = test_channels();
+    app.handle_key(
+        KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
+        &app_tx,
+        &log_tx,
+    )
+    .unwrap();
+    assert_eq!(
+        app.active_tasks.len(),
+        1,
+        "expected exactly one queued task for {workflow_id}; submission error: {:?}",
+        app.error_message
+    );
+    assert!(
+        app.error_message.is_none(),
+        "workflow {workflow_id} submission error: {:?}",
+        app.error_message
+    );
+    let active = app.active_tasks.values().next().unwrap();
+    assert_eq!(
+        active.workflow_id, workflow_id,
+        "queued task workflow mismatch; submission error: {:?}",
+        app.error_message
+    );
+    assert_eq!(
+        active.phase,
+        super::super::scheduler::ActiveTaskPhase::Queued,
+        "queued task phase for {workflow_id}; submission error: {:?}",
+        app.error_message
+    );
+    assert!(
+        !active.has_worker(),
+        "queued task for {workflow_id} must not have a worker"
+    );
+    let task_dir = active
+        .task_dir
+        .as_deref()
+        .unwrap_or_else(|| panic!("queued task for {workflow_id} has no task directory"));
+    let metadata = read_active_task_metadata(active);
+    assert_eq!(
+        metadata.workflow_id, workflow_id,
+        "durable workflow mismatch; submission error: {:?}",
+        app.error_message
+    );
+    assert_same_path(&metadata.target, target);
+    assert_eq!(
+        metadata.status,
+        TaskStatus::Queued,
+        "queued task metadata status for {workflow_id}"
+    );
+    assert!(
+        metadata.step_executions.is_empty(),
+        "queued task for {workflow_id} must not have step executions"
+    );
+    assert!(
+        metadata.steps.iter().all(|step| {
+            step.status == StepStatus::Pending && step.attempts == 0 && step.started_at.is_none()
+        }),
+        "queued task for {workflow_id} must not have started steps: {:?}",
+        metadata.steps
+    );
+    let manifest = super::super::scheduler::read_tui_launch_manifest(task_dir)
+        .unwrap_or_else(|error| panic!("reading launch manifest for {workflow_id}: {error:#}"));
+    match &manifest.operation {
+        crate::launch_manifest::TuiLaunchOperation::Start {
+            workflow_id: manifest_workflow,
+            input,
+            jobs,
+            ..
+        } => {
+            assert_eq!(manifest_workflow, workflow_id);
+            assert_same_path(&input.target, target);
+            assert_eq!(input.user_prompt, prompt);
+            assert_eq!(*jobs, 1);
+        }
+        crate::launch_manifest::TuiLaunchOperation::Resume { .. } => {
+            panic!("expected a start manifest for {workflow_id}")
+        }
+    }
+    let metadata_options = metadata
+        .runtime_options
+        .as_ref()
+        .unwrap_or_else(|| panic!("missing durable runtime_options for {workflow_id}"));
+    muse_assert_runtime_options(
+        metadata_options,
+        workflow_id,
+        expected_steps,
+        "metadata.runtime_options",
+    );
+    let manifest_options = manifest
+        .workflow_options()
+        .unwrap_or_else(|| panic!("missing manifest workflow_options for {workflow_id}"));
+    muse_assert_runtime_options(
+        manifest_options,
+        workflow_id,
+        expected_steps,
+        "manifest.workflow_options",
+    );
+    let base = super::super::scheduler::task_base_from_task_dir(task_dir, metadata.id)
+        .unwrap_or_else(|error| panic!("task base for {workflow_id}: {error:#}"));
+    assert_same_path(&base, root);
+    // prospective_models reapplies the current diagram, so check both durable snapshots first.
+    let (prospective_options, config, catalog) =
+        crate::task_runner::prospective_models(&base, &metadata)
+            .unwrap_or_else(|error| panic!("prospective models for {workflow_id}: {error:#}"));
+    muse_assert_runtime_options(
+        &prospective_options,
+        workflow_id,
+        expected_steps,
+        "prospective options",
+    );
+    let graph = metadata
+        .graph
+        .as_ref()
+        .unwrap_or_else(|| panic!("missing durable graph for {workflow_id}"));
+    for expected in expected_steps {
+        assert_eq!(expected.workflow_id, workflow_id);
+        let step = graph
+            .step(expected.step_id)
+            .unwrap_or_else(|| panic!("{workflow_id}: missing graph step {}", expected.step_id));
+        let role = crate::task_runner::selected_role(step, &prospective_options, &metadata);
+        assert_eq!(
+            role,
+            Some(expected.role),
+            "{workflow_id}/{}: selected role mismatch",
+            expected.step_id
+        );
+        let (harness, resolved) = crate::task_runner::resolved_step_harness_options(
+            step,
+            role,
+            &prospective_options,
+            &config,
+            &catalog,
+        );
+        assert_eq!(
+            harness,
+            HarnessKind::Muse,
+            "{workflow_id}/{}: resolved harness mismatch",
+            expected.step_id
+        );
+        assert_eq!(
+            resolved.model.as_deref(),
+            expected.effective_model,
+            "{workflow_id}/{}: resolved model mismatch",
+            expected.step_id
+        );
+        assert_eq!(
+            resolved.effort.as_deref(),
+            expected.effective_effort,
+            "{workflow_id}/{}: resolved effort mismatch",
+            expected.step_id
+        );
+    }
+    if workflow_id == "plan_implement_review" {
+        let git = graph.step("git").unwrap();
+        assert_eq!(git.harness_role, Some(HarnessRole::Git));
+        assert!(
+            matches!(
+                git.tool_spec(),
+                Some(crate::workflows::types::ToolSpec::Git { .. })
+            ),
+            "git must be the harness-backed Git tool step"
+        );
+        let tests = graph.step("tests").unwrap();
+        assert_eq!(tests.harness_role, None);
+        assert!(
+            matches!(
+                tests.tool_spec(),
+                Some(crate::workflows::types::ToolSpec::RunTests { .. })
+            ),
+            "tests must remain the RunTests tool step"
+        );
+        assert!(
+            crate::task_runner::selected_role(tests, &prospective_options, &metadata).is_none(),
+            "tests tool step must not resolve a harness role"
+        );
+    }
+    (config, catalog)
+}
+
+fn muse_assert_restart_context(
+    app: &mut TuiApp,
+    root: &Utf8Path,
+    workflow_id: &str,
+    expected_steps: &[MuseStepExpectation],
+) {
+    muse_assert_persisted_and_rendered(
+        app,
+        root,
+        workflow_id,
+        expected_steps,
+        &format!("restored {workflow_id}"),
+    );
+}
+
+#[derive(Clone, Copy)]
+enum MuseEdits {
+    ProviderOnly,
+    ModelAndEffort,
+}
+
+#[test]
+fn workflow_composer_muse_supported_catalog_persists_restores_and_launches_all_editable_steps() {
+    for workflow_id in ["plan_implement_review", "ask"] {
+        muse_run_explicit_workflow(workflow_id, MuseEdits::ProviderOnly);
+    }
+}
+
+fn muse_independent_effort(step_id: &str) -> &'static str {
+    match step_id {
+        "plan" | "implement" | "git" => "low",
+        "replan" | "refactor" | "review" | "ask" => "medium",
+        other => panic!("unexpected Muse step for independent effort edits: {other:?}"),
+    }
+}
+
+fn muse_run_explicit_workflow(workflow_id: &'static str, edits: MuseEdits) {
+    let (_temp, root) = temp_git_root();
+    crate::harness_catalog::save_tui_model_catalog(&root, &muse_test_picker_catalog()).unwrap();
+    let mut app = muse_fresh_app(&root);
+    muse_prepare_workflow_app(&mut app, workflow_id, &root);
+    assert!(
+        app.workflow_overrides.is_empty(),
+        "expected fresh overrides for {workflow_id}"
+    );
+    let targets = muse_workflow_targets(workflow_id);
+    assert_eq!(targets.len(), if workflow_id == "ask" { 1 } else { 6 });
+    let mut expectations = Vec::new();
+    for (index, (target_workflow, step_id)) in targets.iter().copied().enumerate() {
+        assert_eq!(target_workflow, workflow_id);
+        let step = app
+            .workflow_graph_for_id(workflow_id)
+            .unwrap()
+            .step(step_id)
+            .unwrap()
+            .clone();
+        assert_ne!(
+            app.effective_workflow_step_profile(workflow_id, &step)
+                .harness,
+            HarnessKind::Muse,
+            "{workflow_id}/{step_id} must start on a non-Muse provider"
+        );
+        let use_mouse = index % 2 == 0;
+        let role = muse_expected_role(workflow_id, step_id);
+        muse_select_harness(&mut app, workflow_id, step_id, use_mouse);
+        expectations.push(MuseStepExpectation::explicit(
+            workflow_id,
+            step_id,
+            role,
+            Some("muse-ember-1.1"),
+            Some("high"),
+        ));
+        muse_assert_persisted_and_rendered(
+            &mut app,
+            &root,
+            workflow_id,
+            &expectations,
+            &format!("{workflow_id}/{step_id} initial Muse selection"),
+        );
+
+        if matches!(edits, MuseEdits::ProviderOnly) {
+            continue;
+        }
+        muse_select_model_entry(&mut app, workflow_id, step_id, "muse-wonder-1.0", use_mouse);
+        *expectations.last_mut().unwrap() = MuseStepExpectation::explicit(
+            workflow_id,
+            step_id,
+            role,
+            Some("muse-wonder-1.0"),
+            None,
+        );
+        muse_assert_persisted_and_rendered(
+            &mut app,
+            &root,
+            workflow_id,
+            &expectations,
+            &format!("{workflow_id}/{step_id} model edit clears effort"),
+        );
+
+        let effort = muse_independent_effort(step_id);
+        muse_select_effort_entry(&mut app, workflow_id, step_id, effort, use_mouse);
+        *expectations.last_mut().unwrap() = MuseStepExpectation::explicit(
+            workflow_id,
+            step_id,
+            role,
+            Some("muse-wonder-1.0"),
+            Some(effort),
+        );
+        muse_assert_persisted_and_rendered(
+            &mut app,
+            &root,
+            workflow_id,
+            &expectations,
+            &format!("{workflow_id}/{step_id} independent effort edit"),
+        );
+    }
+    drop(app);
+
+    let mut app = muse_restart_workflow_app(&root, workflow_id, &root);
+    assert_eq!(
+        app.workflow_target_git_root.as_deref(),
+        Some(root.as_path())
+    );
+    muse_assert_restart_context(&mut app, &root, workflow_id, &expectations);
+    muse_submit_and_verify(
+        &mut app,
+        &root,
+        &root,
+        workflow_id,
+        "Verify persisted Muse selections",
+        &expectations,
+    );
+}
+
+#[test]
+fn workflow_composer_muse_independent_edits_keep_efforts_through_restart_and_launch() {
+    for workflow_id in ["plan_implement_review", "ask"] {
+        muse_run_explicit_workflow(workflow_id, MuseEdits::ModelAndEffort);
+    }
+}
+
+fn muse_nested_target_repo(root: &Utf8Path) -> (Utf8PathBuf, Utf8PathBuf) {
+    let nested = root.join("nested");
+    let subdir = nested.join("src");
+    fs::create_dir_all(&subdir).unwrap();
+    init_git_repo(&nested);
+    fs::write(subdir.join("tracked.txt"), "nested\n").unwrap();
+    commit_all(&nested, "initial");
+    (nested, subdir)
+}
+
+#[test]
+fn workflow_composer_muse_unconfirmed_target_ember_suppresses_inherited_effort() {
+    let (_temp, root) = temp_git_root();
+    crate::harness_catalog::save_tui_model_catalog(&root, &muse_test_picker_catalog()).unwrap();
+    muse_persist_role_profile(
+        &root,
+        HarnessRole::ImplementMedium,
+        HarnessKind::Muse,
+        Some("muse-wonder-1.0"),
+        Some("low"),
+    );
+    let (nested, nested_src) = muse_nested_target_repo(&root);
+    let target_catalog = muse_test_catalog_with_models(
+        vec![muse_test_model(
+            "muse-ember-1.1",
+            &["medium", "high"],
+            Some("medium"),
+            false,
+        )],
+        &[],
+        &["high"],
+    );
+    crate::harness_catalog::save_tui_model_catalog(&nested, &target_catalog).unwrap();
+    muse_persist_role_profile(
+        &nested,
+        HarnessRole::ImplementMedium,
+        HarnessKind::Muse,
+        None,
+        Some("medium"),
+    );
+
+    let workflow_id = "plan_implement_review";
+    let step_id = "implement";
+    let mut app = muse_fresh_app(&root);
+    muse_prepare_workflow_app(&mut app, workflow_id, &nested_src);
+    let cache = app
+        .workflow_target_settings_cache
+        .as_ref()
+        .expect("nested target settings cache");
+    assert_same_path(&cache.root, &nested);
+    let step = app
+        .workflow_graph_for_id(workflow_id)
+        .unwrap()
+        .step(step_id)
+        .unwrap()
+        .clone();
+    let options_before = app.workflow_options(workflow_id);
+    assert!(
+        crate::task_runner::automatic_roles(&step, &options_before).is_some(),
+        "Implement must start in automatic difficulty mode"
+    );
+    assert!(options_before.harness_override_for_step(step_id).is_none());
+    let effective_before = app.effective_workflow_step_profile(workflow_id, &step);
+    assert_eq!(effective_before.harness, HarnessKind::Muse);
+    assert_eq!(
+        effective_before.model, None,
+        "selected target role profile must not use the workspace model"
+    );
+    assert_eq!(
+        effective_before.effort.as_deref(),
+        Some("medium"),
+        "selected target role profile must not use the workspace effort"
+    );
+    assert_muse_defaults(&app, workflow_id, Some("muse-ember-1.1"), None);
+    let model_entries = muse_model_entries(&app, workflow_id, step_id);
+    assert!(
+        model_entries
+            .iter()
+            .any(|(value, _)| value == "muse-ember-1.1"),
+        "target catalog must offer Ember: {model_entries:?}"
+    );
+    let effort_entries = muse_effort_entries(&app, workflow_id, step_id);
+    assert!(
+        effort_entries.iter().any(|(value, _)| value == "high"),
+        "unconfirmed high must remain available as a fallback: {effort_entries:?}"
+    );
+
+    muse_select_harness(&mut app, workflow_id, step_id, true);
+    let expectations = [MuseStepExpectation::explicit(
+        workflow_id,
+        step_id,
+        HarnessRole::ImplementMedium,
+        Some("muse-ember-1.1"),
+        None,
+    )];
+    muse_assert_persisted_and_rendered(
+        &mut app,
+        &root,
+        workflow_id,
+        &expectations,
+        "selected target Ember without confirmed high",
+    );
+    let effort_entries = muse_effort_entries(&app, workflow_id, step_id);
+    assert!(
+        effort_entries.iter().any(|(value, _)| value == "high"),
+        "fallback high must remain offered after selecting Ember: {effort_entries:?}"
+    );
+    assert!(
+        !tui_config_path(&nested).exists(),
+        "workflow overrides must stay in the owning workspace"
+    );
+    drop(app);
+
+    let mut app = muse_restart_workflow_app(&root, workflow_id, &nested_src);
+    let cache = app
+        .workflow_target_settings_cache
+        .as_ref()
+        .expect("restored nested target settings cache");
+    assert_same_path(&cache.root, &nested);
+    assert_muse_defaults(&app, workflow_id, Some("muse-ember-1.1"), None);
+    let restored_role_profile = crate::harness_config::profile_for_role_or_default(
+        &cache.config,
+        HarnessRole::ImplementMedium,
+    );
+    assert_eq!(restored_role_profile.harness, HarnessKind::Muse);
+    assert_eq!(restored_role_profile.model, None);
+    assert_eq!(restored_role_profile.effort.as_deref(), Some("medium"));
+    muse_assert_restart_context(&mut app, &root, workflow_id, &expectations);
+    let (config, catalog) = muse_submit_and_verify(
+        &mut app,
+        &root,
+        &nested_src,
+        workflow_id,
+        "Verify nested target unconfirmed high selection",
+        &expectations,
+    );
+    let role_profile =
+        crate::harness_config::profile_for_role_or_default(&config, HarnessRole::ImplementMedium);
+    assert_eq!(role_profile.harness, HarnessKind::Muse);
+    assert_eq!(role_profile.model, None);
+    assert_eq!(role_profile.effort.as_deref(), Some("medium"));
+    assert!(
+        catalog
+            .efforts_for_model(HarnessKind::Muse, "muse-ember-1.1")
+            .is_none(),
+        "runner resolution must use the nested target catalog without confirmed Ember efforts"
+    );
+    assert!(!tui_config_path(&nested).exists());
+}
+
+#[test]
+fn workflow_composer_muse_conflicting_target_missing_ember_inherits_review_high_muse_profile() {
+    let (_temp, root) = temp_git_root();
+    crate::harness_catalog::save_tui_model_catalog(&root, &muse_test_picker_catalog()).unwrap();
+    muse_persist_role_profile(
+        &root,
+        HarnessRole::ReviewHigh,
+        HarnessKind::Muse,
+        Some("muse-wonder-1.0"),
+        Some("low"),
+    );
+    let (nested, nested_src) = muse_nested_target_repo(&root);
+    let target_catalog = muse_test_catalog_with_models(
+        vec![muse_test_model(
+            "muse-wonder-1.0",
+            &["low", "medium", "high"],
+            Some("low"),
+            true,
+        )],
+        &["muse-wonder-1.0"],
+        &["high"],
+    );
+    crate::harness_catalog::save_tui_model_catalog(&nested, &target_catalog).unwrap();
+    muse_persist_role_profile(
+        &nested,
+        HarnessRole::ReviewHigh,
+        HarnessKind::Muse,
+        Some("muse-wonder-1.0"),
+        Some("medium"),
+    );
+
+    let workflow_id = "plan_implement_review";
+    let step_id = "review";
+    let mut app = muse_fresh_app(&root);
+    muse_prepare_workflow_app(&mut app, workflow_id, &nested_src);
+    let cache = app
+        .workflow_target_settings_cache
+        .as_ref()
+        .expect("nested target settings cache");
+    assert_same_path(&cache.root, &nested);
+    let step = app
+        .workflow_graph_for_id(workflow_id)
+        .unwrap()
+        .step(step_id)
+        .unwrap()
+        .clone();
+    let options_before = app.workflow_options(workflow_id);
+    assert!(
+        crate::task_runner::automatic_roles(&step, &options_before).is_some(),
+        "Review must start in automatic difficulty mode"
+    );
+    assert!(options_before.harness_override_for_step(step_id).is_none());
+    let effective_before = app.effective_workflow_step_profile(workflow_id, &step);
+    assert_eq!(effective_before.harness, HarnessKind::Muse);
+    assert_eq!(effective_before.model.as_deref(), Some("muse-wonder-1.0"));
+    assert_eq!(
+        effective_before.effort.as_deref(),
+        Some("medium"),
+        "selected target role profile must not use the workspace effort"
+    );
+    assert_muse_defaults(&app, workflow_id, None, None);
+    let model_entries = muse_model_entries(&app, workflow_id, step_id);
+    assert!(
+        model_entries
+            .iter()
+            .any(|(value, _)| value == "muse-wonder-1.0"),
+        "target catalog must offer Wonder: {model_entries:?}"
+    );
+    assert!(
+        !model_entries
+            .iter()
+            .any(|(value, _)| value == "muse-ember-1.1"),
+        "target catalog must not offer workspace Ember: {model_entries:?}"
+    );
+
+    muse_select_harness(&mut app, workflow_id, step_id, false);
+    let expectations = [MuseStepExpectation {
+        workflow_id,
+        step_id,
+        role: HarnessRole::ReviewHigh,
+        stored_model: None,
+        stored_effort: None,
+        effective_model: Some("muse-wonder-1.0"),
+        effective_effort: Some("medium"),
+    }];
+    muse_assert_persisted_and_rendered(
+        &mut app,
+        &root,
+        workflow_id,
+        &expectations,
+        "selected target missing Ember inherits ReviewHigh profile",
+    );
+    assert!(
+        !tui_config_path(&nested).exists(),
+        "workflow overrides must stay in the owning workspace"
+    );
+    drop(app);
+
+    let mut app = muse_restart_workflow_app(&root, workflow_id, &nested_src);
+    let cache = app
+        .workflow_target_settings_cache
+        .as_ref()
+        .expect("restored nested target settings cache");
+    assert_same_path(&cache.root, &nested);
+    assert_muse_defaults(&app, workflow_id, None, None);
+    let restored_role_profile =
+        crate::harness_config::profile_for_role_or_default(&cache.config, HarnessRole::ReviewHigh);
+    assert_eq!(restored_role_profile.harness, HarnessKind::Muse);
+    assert_eq!(
+        restored_role_profile.model.as_deref(),
+        Some("muse-wonder-1.0")
+    );
+    assert_eq!(restored_role_profile.effort.as_deref(), Some("medium"));
+    muse_assert_restart_context(&mut app, &root, workflow_id, &expectations);
+    let (config, catalog) = muse_submit_and_verify(
+        &mut app,
+        &root,
+        &nested_src,
+        workflow_id,
+        "Verify nested target inherited Review selection",
+        &expectations,
+    );
+    let role_profile =
+        crate::harness_config::profile_for_role_or_default(&config, HarnessRole::ReviewHigh);
+    assert_eq!(role_profile.harness, HarnessKind::Muse);
+    assert_eq!(role_profile.model.as_deref(), Some("muse-wonder-1.0"));
+    assert_eq!(role_profile.effort.as_deref(), Some("medium"));
+    let target_models = catalog
+        .models_for_harness(HarnessKind::Muse)
+        .into_iter()
+        .map(|model| model.value)
+        .collect::<Vec<_>>();
+    assert_eq!(target_models, ["muse-wonder-1.0"]);
+    assert_eq!(
+        catalog.efforts_for_model(HarnessKind::Muse, "muse-wonder-1.0"),
+        Some(vec![
+            "low".to_owned(),
+            "medium".to_owned(),
+            "high".to_owned()
+        ])
+    );
+    assert!(!tui_config_path(&nested).exists());
+}
+
+#[test]
+fn workflow_composer_muse_empty_catalog_without_role_settings_persists_only_provider() {
+    let (_temp, root) = temp_git_root();
+    crate::harness_catalog::save_tui_model_catalog(
+        &root,
+        &muse_test_catalog_with_models(vec![], &[], &[]),
+    )
+    .unwrap();
+    muse_persist_role_profile(
+        &root,
+        HarnessRole::WorkflowPlan,
+        HarnessKind::Codex,
+        Some("gpt-6.3-astra"),
+        Some("high"),
+    );
+    let workflow_id = "plan_implement_review";
+    let step_id = "plan";
+    let mut app = muse_fresh_app(&root);
+    muse_prepare_workflow_app(&mut app, workflow_id, &root);
+    let step = app
+        .workflow_graph_for_id(workflow_id)
+        .unwrap()
+        .step(step_id)
+        .unwrap()
+        .clone();
+    assert!(
+        app.workflow_options(workflow_id)
+            .harness_override_for_step(step_id)
+            .is_none()
+    );
+    let effective_before = app.effective_workflow_step_profile(workflow_id, &step);
+    assert_eq!(effective_before.harness, HarnessKind::Codex);
+    assert_eq!(effective_before.model.as_deref(), Some("gpt-6.3-astra"));
+    assert_eq!(effective_before.effort.as_deref(), Some("high"));
+    assert!(
+        app.model_catalog
+            .harness(HarnessKind::Muse)
+            .models
+            .is_empty()
+    );
+    assert_muse_defaults(&app, workflow_id, None, None);
+
+    muse_select_harness(&mut app, workflow_id, step_id, true);
+    let expectations = [MuseStepExpectation::explicit(
+        workflow_id,
+        step_id,
+        HarnessRole::WorkflowPlan,
+        None,
+        None,
+    )];
+    muse_assert_persisted_and_rendered(
+        &mut app,
+        &root,
+        workflow_id,
+        &expectations,
+        "empty Muse catalog without Muse role settings",
+    );
+    let saved = muse_config_json(&root);
+    let step_json = &saved["workflow_overrides"][workflow_id][step_id];
+    assert_eq!(step_json, &json!({"harness": "muse"}));
+    drop(app);
+
+    let mut app = muse_restart_workflow_app(&root, workflow_id, &root);
+    muse_assert_restart_context(&mut app, &root, workflow_id, &expectations);
+    let (config, catalog) = muse_submit_and_verify(
+        &mut app,
+        &root,
+        &root,
+        workflow_id,
+        "Verify empty Muse catalog selection",
+        &expectations,
+    );
+    let plan_profile =
+        crate::harness_config::profile_for_role_or_default(&config, HarnessRole::WorkflowPlan);
+    assert_eq!(plan_profile.harness, HarnessKind::Codex);
+    assert_eq!(plan_profile.model.as_deref(), Some("gpt-6.3-astra"));
+    assert_eq!(plan_profile.effort.as_deref(), Some("high"));
+    assert!(catalog.harness(HarnessKind::Muse).models.is_empty());
+}
+
+#[test]
+fn workflow_composer_muse_persist_failure_keeps_last_successful_selection_across_restart() {
+    let (_temp, root) = temp_git_root();
+    crate::harness_catalog::save_tui_model_catalog(&root, &muse_test_picker_catalog()).unwrap();
+    let workflow_id = "plan_implement_review";
+    let step_id = "plan";
+    let mut app = muse_fresh_app(&root);
+    muse_prepare_workflow_app(&mut app, workflow_id, &root);
+
+    muse_select_harness(&mut app, workflow_id, step_id, true);
+    let mut expectations = [MuseStepExpectation::explicit(
+        workflow_id,
+        step_id,
+        HarnessRole::WorkflowPlan,
+        Some("muse-ember-1.1"),
+        Some("high"),
+    )];
+    muse_assert_persisted_and_rendered(
+        &mut app,
+        &root,
+        workflow_id,
+        &expectations,
+        "persistence failure initial Muse selection",
+    );
+    muse_select_model_entry(&mut app, workflow_id, step_id, "muse-wonder-1.0", false);
+    expectations[0] = MuseStepExpectation::explicit(
+        workflow_id,
+        step_id,
+        HarnessRole::WorkflowPlan,
+        Some("muse-wonder-1.0"),
+        None,
+    );
+    muse_assert_persisted_and_rendered(
+        &mut app,
+        &root,
+        workflow_id,
+        &expectations,
+        "persistence failure last successful Wonder selection",
+    );
+    let path = tui_config_path(&root);
+    let before = fs::read(&path).unwrap();
+    let fault = crate::artifacts::set_before_persist_fault_hook({
+        let path = path.clone();
+        move |persist_path| {
+            if persist_path == path.as_std_path() {
+                anyhow::bail!("injected Muse selection persist failure");
+            }
+            Ok(())
+        }
+    });
+    muse_select_effort_entry(&mut app, workflow_id, step_id, "low", true);
+    let warning = app.config_warning.as_deref().unwrap_or_default();
+    assert!(
+        warning.contains("TUI config save failed"),
+        "TUI must report the save failure, got {warning:?}"
+    );
+    assert!(
+        warning.contains("injected Muse selection persist failure"),
+        "TUI warning must include the injected failure, got {warning:?}"
+    );
+    let rendered = {
+        let _guard = super::super::guarded_fs::forbid_io();
+        render_to_text(&mut app, 200, 30)
+    };
+    assert!(
+        rendered.contains("TUI config save failed"),
+        "rendered TUI must report the save failure: {rendered}"
+    );
+    assert_eq!(
+        fs::read(&path).unwrap(),
+        before,
+        "failed persistence must leave the previously persisted file byte-for-byte unchanged"
+    );
+    drop(fault);
+    drop(app);
+
+    let mut app = muse_restart_workflow_app(&root, workflow_id, &root);
+    assert!(
+        app.config_warning.is_none(),
+        "restart must not retain the injected save warning: {:?}",
+        app.config_warning
+    );
+    muse_assert_restart_context(&mut app, &root, workflow_id, &expectations);
+    muse_submit_and_verify(
+        &mut app,
+        &root,
+        &root,
+        workflow_id,
+        "Verify last persisted Muse selection after failed effort save",
+        &expectations,
+    );
+}

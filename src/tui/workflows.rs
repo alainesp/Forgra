@@ -140,6 +140,20 @@ impl WorkflowPreviewProfiles<'_> {
         profile
     }
 
+    pub(super) fn muse_selection_defaults(&self) -> (Option<String>, Option<String>) {
+        const MODEL: &str = "muse-ember-1.1";
+        const EFFORT: &str = "high";
+        let entry = self.catalog.harness(HarnessKind::Muse);
+        let Some(model) = entry.models.iter().find(|model| model.value == MODEL) else {
+            return (None, None);
+        };
+        let effort = entry
+            .model_efforts(HarnessKind::Muse, MODEL)
+            .is_some_and(|efforts| efforts.iter().any(|effort| effort == EFFORT))
+            .then(|| EFFORT.to_owned());
+        (Some(model.value.clone()), effort)
+    }
+
     pub(super) fn minimum(&self, workflow: &str, step: &str) -> Option<RefactorMinimum> {
         if workflow != crate::workflows::PLAN_IMPLEMENT_REVIEW_WORKFLOW_ID {
             return None;
@@ -1413,7 +1427,10 @@ pub(super) fn workflow_profile_labels(
     compact: bool,
 ) -> [String; 3] {
     let first = workflow_step_display_profile(step, profiles.first());
-    let default = if first.harness.real_kind() == HarnessKind::Antigravity {
+    let default = if matches!(
+        first.harness.real_kind(),
+        HarnessKind::Antigravity | HarnessKind::Muse
+    ) {
         "Auto"
     } else {
         ""

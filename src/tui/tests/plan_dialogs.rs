@@ -3599,6 +3599,225 @@ fn difficulty_profile_header_lays_out_scrolls_resizes_and_icon_modes() {
     assert!(implement.area.x.saturating_add(implement.area.width) <= review.area.x);
 }
 
+fn difficulty_profile_test_profile(
+    harness: HarnessKind,
+    model: Option<&str>,
+    effort: Option<&str>,
+) -> HarnessProfile {
+    HarnessProfile {
+        opencode_agent: None,
+        harness,
+        model: model.map(str::to_owned),
+        effort: effort.map(str::to_owned),
+        codex_service_tier: None,
+        codex_sandbox: None,
+        approval_policy: None,
+    }
+}
+
+fn difficulty_profile_roles(step_id: &str) -> [HarnessRole; 4] {
+    match step_id {
+        "implement" => [
+            HarnessRole::ImplementXHigh,
+            HarnessRole::ImplementHigh,
+            HarnessRole::ImplementMedium,
+            HarnessRole::ImplementLow,
+        ],
+        "review" => [
+            HarnessRole::ReviewXHigh,
+            HarnessRole::ReviewHigh,
+            HarnessRole::ReviewMedium,
+            HarnessRole::ReviewLow,
+        ],
+        _ => panic!("not a difficulty step: {step_id}"),
+    }
+}
+
+fn set_difficulty_profile_fixture(app: &mut TuiApp, step_id: &str, profiles: [HarnessProfile; 4]) {
+    for (index, (role, profile)) in difficulty_profile_roles(step_id)
+        .into_iter()
+        .zip(profiles)
+        .enumerate()
+    {
+        let name = format!("difficulty-fixture-{step_id}-{index}");
+        app.forgra_config
+            .harness_profiles
+            .insert(name.clone(), profile);
+        app.forgra_config.roles.insert(role, name);
+    }
+}
+
+fn assert_difficulty_profile_dialog_labels(
+    app: &mut TuiApp,
+    step_id: &str,
+    providers: [&str; 4],
+    models: [&str; 4],
+    efforts: [&str; 4],
+) {
+    open_dialog_from_header(app, step_id);
+    {
+        let _guard = super::super::guarded_fs::forbid_io();
+        for width in [140u16, 38] {
+            for _ in 0..2 {
+                let buffer = render_to_buffer(app, width, 40);
+                let dialog = app
+                    .layout
+                    .composer_workflow_profiles_dialog
+                    .expect("profiles dialog");
+                let text = buffer_area_text(&buffer, dialog);
+                assert!(!text.contains("[Close]"), "{step_id} {width}: {text}");
+                assert!(
+                    !text.contains("Current manual:"),
+                    "{step_id} {width}: {text}"
+                );
+                if width == 140 {
+                    assert_eq!(dialog.height, 7, "{step_id}: {text}");
+                    assert_eq!(
+                        table_column_values(
+                            &buffer,
+                            dialog,
+                            ["Difficulty", "Provider", "Model", "Effort"],
+                            1
+                        ),
+                        providers.map(str::to_owned).to_vec(),
+                        "{step_id}: {text}"
+                    );
+                    assert_eq!(
+                        table_column_values(
+                            &buffer,
+                            dialog,
+                            ["Difficulty", "Provider", "Model", "Effort"],
+                            2
+                        ),
+                        models.map(str::to_owned).to_vec(),
+                        "{step_id}: {text}"
+                    );
+                    assert_eq!(
+                        table_column_values(
+                            &buffer,
+                            dialog,
+                            ["Difficulty", "Provider", "Model", "Effort"],
+                            3
+                        ),
+                        efforts.map(str::to_owned).to_vec(),
+                        "{step_id}: {text}"
+                    );
+                } else {
+                    assert!(dialog.height > 7, "{step_id}: {text}");
+                    for ((provider, model), effort) in
+                        providers.into_iter().zip(models).zip(efforts)
+                    {
+                        assert!(
+                            text.contains(&format!("Provider: {provider}")),
+                            "{step_id}: {text}"
+                        );
+                        assert!(
+                            text.contains(&format!("Model: {model}")),
+                            "{step_id}: {text}"
+                        );
+                        assert!(
+                            text.contains(&format!("Effort: {effort}")),
+                            "{step_id}: {text}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+    app.handle_composer_popover_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+    assert!(app.composer.popover.is_none());
+}
+
+#[test]
+fn difficulty_profile_muse_auto_labels_cover_combinations_modes_and_layouts() {
+    let (_temp, root) = temp_root();
+    let mut app = test_app(root);
+    let workflow = app.composer.workflow_id.clone();
+    let combinations = [
+        (None, None, "Auto", "Auto"),
+        (Some("muse-ember-1.1"), None, "muse-ember-1.1", "Auto"),
+        (None, Some("high"), "Auto", "High"),
+        (
+            Some("muse-ember-1.1"),
+            Some("high"),
+            "muse-ember-1.1",
+            "High",
+        ),
+        (Some("   "), Some("\t "), "Auto", "Auto"),
+    ];
+
+    for manual in [false, true] {
+        if manual {
+            for step_id in ["implement", "review"] {
+                app.update_workflow_node_override(&workflow, step_id, |node| {
+                    node.role_selection = Some(crate::task_options::RoleSelection::Manual);
+                });
+            }
+        }
+        for (configured_model, configured_effort, expected_model, expected_effort) in combinations {
+            let profile = difficulty_profile_test_profile(
+                HarnessKind::Muse,
+                configured_model,
+                configured_effort,
+            );
+            for step_id in ["implement", "review"] {
+                set_difficulty_profile_fixture(
+                    &mut app,
+                    step_id,
+                    std::array::from_fn(|_| profile.clone()),
+                );
+            }
+            for step_id in ["implement", "review"] {
+                assert_difficulty_profile_dialog_labels(
+                    &mut app,
+                    step_id,
+                    ["Muse Code"; 4],
+                    [expected_model; 4],
+                    [expected_effort; 4],
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn difficulty_profile_mixed_providers_preserve_default_and_explicit_labels() {
+    let (_temp, root) = temp_root();
+    let mut app = test_app(root);
+    let workflow = app.composer.workflow_id.clone();
+    let mixed = [
+        difficulty_profile_test_profile(HarnessKind::Muse, None, None),
+        difficulty_profile_test_profile(HarnessKind::Antigravity, Some("Gemini Carbon"), None),
+        difficulty_profile_test_profile(
+            HarnessKind::OpenCode,
+            Some("opencode-go/gpt-6.2-sol"),
+            None,
+        ),
+        difficulty_profile_test_profile(HarnessKind::Codex, Some("gpt-6.2-sol"), Some("high")),
+    ];
+    for step_id in ["implement", "review"] {
+        set_difficulty_profile_fixture(&mut app, step_id, mixed.clone());
+    }
+    for manual in [false, true] {
+        if manual {
+            for step_id in ["implement", "review"] {
+                app.update_workflow_node_override(&workflow, step_id, |node| {
+                    node.role_selection = Some(crate::task_options::RoleSelection::Manual);
+                });
+            }
+        }
+        for step_id in ["implement", "review"] {
+            assert_difficulty_profile_dialog_labels(
+                &mut app,
+                step_id,
+                ["Muse Code", "Antigravity", "OpenCode", "Codex"],
+                ["Auto", "Carbon", "gpt-6.2-sol", "Sol 6.2"],
+                ["Auto", "Auto", "Default", "High"],
+            );
+        }
+    }
+}
+
 #[test]
 fn opencode_chat_foreground_plan_waits_for_consent() -> anyhow::Result<()> {
     for choice in ['1', '2'] {

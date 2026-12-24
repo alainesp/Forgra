@@ -6028,6 +6028,12 @@ impl TuiApp {
                 let profiles = self.workflow_preview_profiles(&workflow_id);
                 let profile = profiles.launch_profile(&step);
                 let changed = profile.harness != harness;
+                let preserve_muse_choices = harness.real_kind() == HarnessKind::Muse
+                    && profiles.is_manual_step(&step)
+                    && profile.harness.real_kind() == HarnessKind::Muse;
+                let muse_defaults = (harness.real_kind() == HarnessKind::Muse
+                    && !preserve_muse_choices)
+                    .then(|| profiles.muse_selection_defaults());
                 self.commit_manual_profile(&workflow_id, step_id, |override_config| {
                     if profile.harness == HarnessKind::OpenCode
                         && !override_config.follow_opencode_role
@@ -6048,7 +6054,13 @@ impl TuiApp {
                     }
                     override_config.follow_opencode_role = false;
                     override_config.harness = Some(harness);
-                    if changed {
+                    if let Some((model, effort)) = muse_defaults {
+                        override_config.model = model;
+                        override_config.effort = effort;
+                    } else if preserve_muse_choices {
+                        // Reselecting the active Muse provider keeps manual
+                        // model and effort choices, including inheritance.
+                    } else if changed {
                         override_config.model = None;
                         override_config.effort = None;
                     }
@@ -6071,6 +6083,36 @@ impl TuiApp {
         };
         let profiles = self.workflow_preview_profiles(&workflow_id);
         let mut profile = profiles.picker_profile(&step);
+        if profile.harness.real_kind() == HarnessKind::Muse {
+            let effective_model = normalized_optional_value(profile.model.as_deref());
+            drop(profiles);
+            let stored_model = self
+                .workflow_node_override(&workflow_id, step_id)
+                .and_then(|node| normalized_optional_value(node.model.as_deref()));
+            let Some(selected_model) = normalized_optional_value(Some(model)) else {
+                let clear_effort = stored_model.is_some();
+                return self.commit_manual_profile(&workflow_id, step_id, |node| {
+                    node.model = None;
+                    if clear_effort {
+                        node.effort = None;
+                    }
+                });
+            };
+            if stored_model.as_deref() == Some(selected_model.as_str()) {
+                return self.commit_manual_profile(&workflow_id, step_id, |node| {
+                    node.model = Some(selected_model);
+                });
+            }
+            if effective_model.as_deref() == Some(selected_model.as_str()) {
+                return self.commit_manual_profile(&workflow_id, step_id, |node| {
+                    node.model = None;
+                });
+            }
+            return self.commit_manual_profile(&workflow_id, step_id, |node| {
+                node.model = Some(selected_model);
+                node.effort = None;
+            });
+        }
         profile.select_model(&profiles.catalog, model);
         if profile.harness == HarnessKind::OpenCode {
             let selection = profile

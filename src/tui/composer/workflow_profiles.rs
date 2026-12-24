@@ -729,17 +729,9 @@ fn composer_workflow_step_title(step_id: &str) -> &'static str {
     }
 }
 
-fn profile_default_model_label(profile: &HarnessProfile) -> &'static str {
+fn profile_default_label(profile: &HarnessProfile) -> &'static str {
     match profile.harness.real_kind() {
-        HarnessKind::Antigravity => "Auto",
-        HarnessKind::OpenCode => "Default",
-        _ => "",
-    }
-}
-
-fn profile_default_effort_label(profile: &HarnessProfile) -> &'static str {
-    match profile.harness.real_kind() {
-        HarnessKind::Antigravity => "Auto",
+        HarnessKind::Antigravity | HarnessKind::Muse => "Auto",
         HarnessKind::OpenCode => "Default",
         _ => "",
     }
@@ -750,13 +742,14 @@ fn profile_comparison_labels(
     disambiguated_model: Option<String>,
 ) -> [String; 3] {
     let provider = profile.harness.display_name().to_owned();
+    let default = profile_default_label(profile);
     let model = disambiguated_model.unwrap_or_else(|| {
         let raw = profile
             .model
             .as_deref()
             .map(str::trim)
             .filter(|model| !model.is_empty())
-            .unwrap_or_else(|| profile_default_model_label(profile));
+            .unwrap_or(default);
         if raw.is_empty() {
             String::new()
         } else {
@@ -768,7 +761,7 @@ fn profile_comparison_labels(
         .as_deref()
         .map(str::trim)
         .filter(|effort| !effort.is_empty())
-        .unwrap_or_else(|| profile_default_effort_label(profile));
+        .unwrap_or(default);
     let effort = if effort.is_empty() {
         String::new()
     } else {

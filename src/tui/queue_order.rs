@@ -141,6 +141,9 @@ impl TuiApp {
     }
 
     pub(super) fn movable_launch(&self, task: &RecentTask) -> Option<Launch> {
+        if task.metadata.in_plan_group() && task.metadata.status != TaskStatus::Queued {
+            return None;
+        }
         if !self.owns_workspace()
             || self.active_tasks.values().any(|active| {
                 active.task_id == Some(task.metadata.id)

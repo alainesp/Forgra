@@ -1251,3 +1251,86 @@ fn difficulty_subtasks_preview_copies_source_without_io() {
     assert!(render_to_text(&mut app, 130, 46).contains("My plan"));
     assert_eq!(projection_load_count(), 0);
 }
+
+#[tokio::test]
+async fn plan_subtasks_controls_render_without_io() {
+    let (_temp, root) = temp_git_root();
+    let mut run = waiting_question_task_with_id(
+        &root,
+        None,
+        "plan_implement_review",
+        "plan",
+        "Approve?",
+        UserQuestionPresentation::PlanApproval {
+            plan_step: "plan".into(),
+        },
+        OffsetDateTime::now_utc(),
+    );
+    run.metadata.step_executions[0].difficulty = Some(subtasks_classification());
+    fs::write(step_artifact_path(&run, "plan"), numbered_plan_lines(60)).unwrap();
+    write_json(task_metadata_path(&run.task_dir), &run.metadata).unwrap();
+    let (mut app, tx, logs) = test_app_with_channels(root);
+    app.selected_task_card = Some(TaskCardSelection::Recent(run.metadata.id));
+    app.recent_tasks = vec![run];
+    project_fixture_tasks(&mut app);
+    let _guard = crate::tui::guarded_fs::forbid_io();
+    for width in [140, 130, 140] {
+        let frame = render_to_text(&mut app, width, 46);
+        assert!(
+            frame.contains(if width == 130 {
+                "Run subtasks"
+            } else {
+                "Run 2 subtasks"
+            }),
+            "{frame}"
+        );
+        app.handle_key(
+            KeyEvent::new(KeyCode::Char('t'), KeyModifiers::NONE),
+            &tx,
+            &logs,
+        )
+        .unwrap();
+        let child = render_to_text(&mut app, width, 46);
+        assert!(
+            child.contains("Run 2 subtasks") && child.contains("Needs parser"),
+            "{child}"
+        );
+        app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE), &tx, &logs)
+            .unwrap();
+    }
+
+    let (sender, mut receiver) = tokio::sync::mpsc::unbounded_channel();
+    app.runtime_tx = Some(sender);
+    for child in [false, true] {
+        render_to_text(&mut app, 140, 46);
+        if child {
+            app.handle_key(
+                KeyEvent::new(KeyCode::Char('t'), KeyModifiers::NONE),
+                &tx,
+                &logs,
+            )
+            .unwrap();
+            render_to_text(&mut app, 140, 46);
+        }
+        for _ in 0..2 {
+            app.handle_key(
+                KeyEvent::new(KeyCode::Char('x'), KeyModifiers::NONE),
+                &tx,
+                &logs,
+            )
+            .unwrap();
+        }
+        assert!(
+            app.splitting.is_some(),
+            "submission from child dialog = {child}"
+        );
+        // This rendering fixture has no frozen execution graph. The background
+        // validator must reject it without replacing the displayed approval.
+        let message = tokio::time::timeout(std::time::Duration::from_secs(5), receiver.recv())
+            .await
+            .unwrap();
+        assert!(matches!(message, Some(TuiMessage::PlanSplit(_, Err(_)))));
+        assert!(receiver.try_recv().is_err());
+        app.splitting = None;
+    }
+}

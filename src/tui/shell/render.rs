@@ -247,7 +247,7 @@ impl TuiApp {
         if matches!(
             visible_modal_dialog,
             Some(VisibleModalDialog::ProtectedUserQuestion)
-        ) && let Some(question) = self.protected_user_question_dialog()
+        ) && let Some(question) = self.pending_user_question_dialog()
         {
             self.clear_transient_overlays();
             let selection_target = self
@@ -375,7 +375,7 @@ impl TuiApp {
             );
             return;
         } else if matches!(visible_modal_dialog, Some(VisibleModalDialog::UserQuestion))
-            && let Some(question) = self.pending_unprotected_user_question_dialog()
+            && let Some(question) = self.pending_user_question_dialog()
         {
             self.clear_transient_overlays();
             self.protect_user_question_dialog(&question);

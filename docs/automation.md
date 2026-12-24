@@ -165,3 +165,7 @@ An unrelated delivery owner leaves new fires eligible. Before preparing a fire, 
 ## OpenCode unattended recovery
 
 Authorize the repository and each Full Access profile, role mapping and explicit primary agent before scheduling a writable run. Workers cannot grant trust. A stalled OpenCode turn retains its worktree for manual recovery. Inspect the task before resuming or retrying. Provider retry waits can occupy a worker indefinitely. Configure a step deadline when a bounded run is required.
+
+## Plan subtask groups
+
+Explicit execution of a suggested split belongs to the owning TUI. The original workflow retains trigger ownership and delivery settings. Automation skips launch recovery for group members and can reconcile the original task's verified delivery.

@@ -230,6 +230,7 @@ pub(crate) fn read_task_dependency_metadata(
 ) -> Result<TaskDependencyMetadata> {
     let metadata = super::ArtifactStore::open(base, id)?.read_metadata()?;
     Ok(TaskDependencyMetadata {
+        group: metadata.plan_group().cloned(),
         target: metadata.target,
         status: metadata.status,
         depends_on: metadata.depends_on,

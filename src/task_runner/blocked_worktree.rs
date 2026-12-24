@@ -335,6 +335,10 @@ pub(crate) fn borrow_chat(
     metadata: &mut TaskMetadata,
     repo: &GitRepo,
 ) -> Result<Utf8PathBuf> {
+    anyhow::ensure!(
+        !metadata.in_plan_group(),
+        "Plan group worktrees cannot be borrowed"
+    );
     if metadata.worktree_recovery.is_none() {
         let retained = single_retained_worktree(metadata).context("No retained worktree")?;
         retained_worktree_owner(metadata, repo, &retained)?;

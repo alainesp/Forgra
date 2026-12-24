@@ -32,7 +32,14 @@ pub(in crate::tui) fn subtask_detail_lines(
                     },
                 );
                 Line::from(format!(
-                    "{}. {}  {}  {}",
+                    "{}{}. {}  {}  {}",
+                    if app.selected_plan_child
+                        == Some((run.metadata.id, child.index.saturating_sub(1)))
+                    {
+                        "> "
+                    } else {
+                        ""
+                    },
                     child.index,
                     status,
                     title,

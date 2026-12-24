@@ -8,6 +8,7 @@ pub(super) struct ChatHistoryResult {
 }
 
 pub(super) enum TuiMessage {
+    PlanSplit(UserQuestionKey, Result<(), String>),
     ChatTree(Box<chat_tree::Update>),
     CatalogPartial(HarnessCatalog, Vec<HarnessKind>),
     CatalogError(String),
@@ -243,6 +244,7 @@ impl TuiMessageEffects {
 impl TuiMessage {
     pub(super) fn effects(&self) -> TuiMessageEffects {
         match self {
+            Self::PlanSplit(..) => TuiMessageEffects::redraw_and_check_work_queues(),
             Self::Efforts(..)
             | Self::CatalogError(_)
             | Self::LinkStatus(_)
@@ -389,6 +391,31 @@ impl TuiApp {
                             .entry(HarnessKind::OpenCode)
                             .or_default();
                         current.publish(entry);
+                    }
+                }
+            }
+            TuiMessage::PlanSplit(key, result) => {
+                if self.splitting.as_ref() == Some(&key) {
+                    self.splitting = None;
+                    match result {
+                        Ok(()) => {
+                            if self
+                                .pending_user_question_dialog()
+                                .is_some_and(|q| q.key == key)
+                            {
+                                self.subtasks = None;
+                                self.user_question_state = None;
+                            }
+                            if let Some(id) = key.workflow_task_id()
+                                && let Some(task) = self.active_task_key_for_task_id(id)
+                            {
+                                self.detach_scheduled_task(task, id);
+                            }
+                            self.release_protected_user_question(&key);
+                            self.saved_user_question_drafts.remove(&key);
+                            self.refresh_tasks();
+                        }
+                        Err(e) => self.error_message = Some(e),
                     }
                 }
             }
@@ -829,6 +856,9 @@ impl TuiApp {
                     && !handled_audit_codebase
                     && !handled_audit_codebase_summary
                     && !quiet_audit_codebase_child
+                    && self
+                        .recent_task(task_id)
+                        .is_none_or(|task| task.metadata.plan_member().is_none())
                 {
                     self.enqueue_completion_result_dialog_for_task(task_id);
                 }

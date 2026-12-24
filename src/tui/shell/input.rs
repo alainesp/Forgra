@@ -684,6 +684,13 @@ impl TuiApp {
         app_tx: &mpsc::UnboundedSender<TuiMessage>,
     ) {
         if view == MainView::Dashboard
+            && key.kind == KeyEventKind::Press
+            && key.modifiers == KeyModifiers::ALT
+            && self.plan_child_key(key.code)
+        {
+            return;
+        }
+        if view == MainView::Dashboard
             && key.modifiers.is_empty()
             && self.notifications.action(key.code)
         {

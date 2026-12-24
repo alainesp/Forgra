@@ -418,6 +418,7 @@ async fn task_delivery_executor_blocks_child_subtask_item_created_directly() {
     let (_temp, root) = temp_git_repo();
     let (store, mut metadata) = completed_task_delivery_fixture(&root, "run side\n");
     metadata.parent_subtask = Some(crate::artifacts::TaskParentSubtask {
+        workflow: None,
         parent_task_id: Uuid::new_v4(),
         index: 1,
         total: 2,

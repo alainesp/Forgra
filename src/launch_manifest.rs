@@ -330,7 +330,14 @@ pub(crate) async fn execute_tui_launch_manifest_with_lock_and_predecessors(
     }
     // A prerequisite can change while a continuation awaits capacity or
     // confirmation. Return it to the scheduler instead of polling in a worker.
-    if control.tui_owned && manifest.answer_order.is_some() && !metadata.depends_on.is_empty() {
+    if metadata.in_plan_group() {
+        anyhow::ensure!(control.tui_owned, "Group execution requires the owning TUI");
+        crate::task_runner::plan_subtasks::baseline(&base, &metadata)?;
+    }
+    if control.tui_owned
+        && (manifest.answer_order.is_some() || metadata.in_plan_group())
+        && !metadata.depends_on.is_empty()
+    {
         let evaluation = crate::task_dependencies::evaluate_task_dependencies(&base, &metadata);
         if !evaluation.is_satisfied() && evaluation.problem_message().is_none() {
             let mut metadata = metadata;
@@ -422,6 +429,7 @@ fn tui_launch_manifest_after_run(
     mut manifest: TuiLaunchManifest,
 ) -> Result<Option<TuiLaunchManifest>> {
     Ok(match outcome.status {
+        TaskStatus::WaitingForDependencies => Some(manifest),
         TaskStatus::WaitingForUser => Some(manifest.recovered_running_manifest()),
         TaskStatus::Blocked | TaskStatus::Stopped
             if launch_was_dependency_blocked_before_execution(outcome)? =>

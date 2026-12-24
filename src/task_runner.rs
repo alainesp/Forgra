@@ -127,6 +127,7 @@ pub(crate) struct InteractivePlan {
     pub attachments: Vec<(String, Vec<u8>)>,
 }
 pub(crate) mod plan_models;
+pub(crate) mod plan_subtasks;
 pub(crate) mod review_effort;
 mod types;
 #[cfg(test)]
@@ -2729,6 +2730,7 @@ impl TaskRunner {
             1,
         );
         parent_metadata.subtasks = Some(TaskSubtasks {
+            workflow: None,
             parallel,
             children: Vec::new(),
         });
@@ -2760,6 +2762,7 @@ impl TaskRunner {
             let child_store = ArtifactStore::find_from(&storage_base, outcome.task_id)?;
             let mut child_metadata = child_store.read_metadata()?;
             child_metadata.parent_subtask = Some(TaskParentSubtask {
+                workflow: None,
                 parent_task_id: parent_metadata.id,
                 index,
                 total,
@@ -2779,6 +2782,7 @@ impl TaskRunner {
         }
 
         parent_metadata.subtasks = Some(TaskSubtasks {
+            workflow: None,
             parallel,
             children: child_refs,
         });
@@ -2954,6 +2958,10 @@ impl TaskRunner {
         let storage_base = normalize_existing_dir(base, "storage base")?;
         let store = ArtifactStore::find_from(&storage_base, task_id)?;
         let mut metadata = store.read_metadata()?;
+        anyhow::ensure!(
+            !metadata.in_plan_group(),
+            "Plan groups require their saved launch"
+        );
         ensure_existing_workflow_task_can_be_prepared(&metadata)?;
         if metadata.graph.is_some() && metadata.prompt_snapshot.is_none() {
             bail!("prepared task lacks a frozen prompt snapshot");
@@ -3092,7 +3100,10 @@ impl TaskRunner {
         }
         let mut metadata =
             wait_for_run_dependencies(base, &store, metadata, TaskStatus::Queued, &control).await?;
-        if matches!(metadata.status, TaskStatus::Blocked | TaskStatus::Stopped) {
+        if matches!(
+            metadata.status,
+            TaskStatus::Blocked | TaskStatus::Stopped | TaskStatus::WaitingForDependencies
+        ) {
             return run_outcome_from_base(base, &metadata);
         }
         let durable_prerequisites;
@@ -3274,7 +3285,8 @@ impl TaskRunner {
         let settings = load_graph_execution_settings(&repo.root, base)?;
         metadata =
             wait_for_run_dependencies(base, &store, metadata, TaskStatus::Queued, &control).await?;
-        if dependency_wait_returned_terminal(&metadata)
+        if metadata.status == TaskStatus::WaitingForDependencies
+            || dependency_wait_returned_terminal(&metadata)
             || (!metadata.depends_on.is_empty()
                 && !evaluate_task_dependencies(base, &metadata).is_satisfied())
         {
@@ -3357,6 +3369,15 @@ impl TaskRunner {
         let _execution_lock = execution_store.acquire_execution_lock()?;
         let saved = execution_store.read_metadata()?;
         let saved_action = saved.action_id(step_id)?;
+        if saved.in_plan_group() {
+            anyhow::ensure!(
+                control.tui_owned
+                    && !(saved.plan_group().is_some()
+                        && matches!(saved_action.as_str(), "plan" | "replan")),
+                "Cannot retry this group step"
+            );
+            plan_subtasks::baseline(base, &saved)?;
+        }
         if matches!(saved_action.as_str(), "plan" | "replan") && saved.has_replan() {
             anyhow::ensure!(
                 saved.latest_step_execution("implement").is_none(),
@@ -3369,6 +3390,7 @@ impl TaskRunner {
             "Cannot retry Refactor after Tests started"
         );
         if saved.no_change().is_some()
+            && (!saved.in_plan_group() || saved_action == "git")
             && matches!(saved_action.as_str(), "tests" | "review" | "git")
         {
             bail!("Retry Implement before retrying downstream steps after a no-change result");
@@ -3387,7 +3409,9 @@ impl TaskRunner {
             metadata =
                 wait_for_run_dependencies(base, &store, metadata, TaskStatus::Queued, &control)
                     .await?;
-            if !evaluate_task_dependencies(base, &metadata).is_satisfied() {
+            if metadata.status == TaskStatus::WaitingForDependencies
+                || !evaluate_task_dependencies(base, &metadata).is_satisfied()
+            {
                 return run_outcome_from_base(base, &metadata);
             }
         }
@@ -3505,6 +3529,13 @@ impl TaskRunner {
     ) -> Result<(ArtifactStore, TaskMetadata, WorkflowGraph, GitRepo)> {
         let store = ArtifactStore::find_from(base, task_id)?;
         let mut metadata = store.read_metadata()?;
+        if metadata.in_plan_group() {
+            anyhow::ensure!(
+                control.tui_owned,
+                "Plan group execution requires the owning TUI"
+            );
+            plan_subtasks::baseline(base, &metadata)?;
+        }
         let mut graph = Self::validated_resume_graph(&store, &metadata)?;
         if reconcile_queued_user_question(&store, &mut metadata)?.is_none() {
             recover_automatic_rework(control, &store, &mut metadata, &graph)?;
@@ -3574,6 +3605,7 @@ impl TaskRunner {
                 // Only the gap between artifact publication and the first question
                 // is undecided. A dismissed or pending checkpoint stays manual.
                 if step.id != "refactor"
+                    && !plan_subtasks::removes_baseline(&metadata, &step.id)
                     && saved.status == StepStatus::Completed
                     && saved.pending_question.is_none()
                     && control
@@ -3602,7 +3634,10 @@ impl TaskRunner {
                 let next = order
                     .iter()
                     .find(|id| should_run_step(&metadata, id, options.retry_step.as_deref()));
-                if next.is_none() && metadata.parent_subtask.is_none() {
+                if next.is_none()
+                    && metadata.parent_subtask.is_none()
+                    && metadata.plan_group().is_none()
+                {
                     if let Err(error) = blocked_worktree::finish_without_execution(
                         &store,
                         &mut metadata,
@@ -3897,6 +3932,17 @@ impl TaskRunner {
                     }
                     step_meta.mark_blocked(message.clone());
                 })?;
+                blocked_worktree::block(
+                    &store,
+                    &mut metadata,
+                    options.codex_process_owner.as_deref(),
+                )?;
+                return Ok(metadata);
+            }
+            if metadata.in_plan_group()
+                && let Err(e) = plan_subtasks::capture(&store, &mut metadata, &run_worktree)
+            {
+                metadata.dependency_blocker = Some(format!("Group verification failed: {e:#}"));
                 blocked_worktree::block(
                     &store,
                     &mut metadata,
@@ -4337,7 +4383,7 @@ impl TaskRunner {
                     }
                 }
             }
-            if plan_preflight_runs {
+            if plan_preflight_runs && metadata.plan_member().is_none() {
                 run_workflow_plan_preflight(
                     store,
                     metadata,
@@ -4556,6 +4602,12 @@ impl TaskRunner {
                 && (step.id == metadata.active_implementation() || step.id == "refactor"))
                 .then(|| GitRepo::head_sha_at(run_worktree))
                 .transpose()?;
+            if metadata.in_plan_group()
+                && step.id == metadata.active_implementation()
+                && let Some(head) = &implementation_head
+            {
+                plan_subtasks::freeze_baseline(store, metadata, &step.id, run_worktree, head)?;
+            }
             let response = self
                 .execute_harness_request_with_events(
                     request,
@@ -4794,7 +4846,10 @@ impl TaskRunner {
                 Ok((output, no_change)) => {
                     let mut decision =
                         control.decision(&metadata.workflow_id, step, &options.run_options);
-                    if step.id == "refactor" && no_change.is_some() {
+                    if (step.id == "refactor"
+                        || plan_subtasks::removes_baseline(metadata, &step.id))
+                        && no_change.is_some()
+                    {
                         decision.automation = StepAutomationMode::Manual;
                     }
                     if step.id == "refactor" && decision.automation == StepAutomationMode::Manual {
@@ -4889,7 +4944,7 @@ impl TaskRunner {
         let review_input =
             match conflict_scope::continuation(store, metadata, step, cwd, repo, Phase::Refresh) {
                 Ok(Continuation::Approved) => {
-                    refresh_final_patch_from_worktree(store, cwd)?;
+                    refresh_final_patch_from_worktree(store, metadata, cwd)?;
                     conflict_scope::finish(store, metadata, step)?;
                     return Ok(LifecycleWorktreeRefreshOutcome::Ready);
                 }
@@ -4923,6 +4978,32 @@ impl TaskRunner {
             );
         }
 
+        // Route the first inherited replay through the same durable conflict
+        // and stale-HEAD handling as any other lifecycle patch.
+        let inherited = if apply_parent_patch_after_refresh && metadata.plan_member().is_some() {
+            let patch = plan_subtasks::baseline(&store.storage_base()?, metadata)?;
+            let path = store.inherited_patch_path();
+            if path.exists() {
+                anyhow::ensure!(
+                    fs::read_to_string(&path)? == patch,
+                    "Inherited patch changed"
+                );
+            } else {
+                crate::artifacts::write_atomic_text(&path, &patch)?;
+            }
+            let p = metadata
+                .parent_subtask
+                .as_mut()
+                .and_then(|p| p.workflow.as_mut())
+                .context("Missing assignment")?;
+            p.inherited_digest = Some(crate::trust_store::sha256_hex(patch.as_bytes()));
+            store.write_runtime_metadata_preserving_user_fields(metadata)?;
+            Some(patch)
+        } else {
+            None
+        };
+        let apply_parent_patch_after_refresh =
+            apply_parent_patch_after_refresh && inherited.is_none();
         let restore_durable_patch = strict_read_only_step(step);
         let patch = if let Some(saved) = &mut replay.pending {
             saved
@@ -4931,6 +5012,8 @@ impl TaskRunner {
                 .context("missing paused lifecycle patch")?
         } else if let Some(input) = review_input {
             input
+        } else if let Some(inherited) = inherited {
+            inherited
         } else if restore_durable_patch {
             read_durable_task_patch(store)?
         } else if preserve_edits {
@@ -5052,7 +5135,7 @@ impl TaskRunner {
                     )));
                 }
                 conflict_scope::finish(store, metadata, step)?;
-                refresh_final_patch_from_worktree(store, cwd)?;
+                refresh_final_patch_from_worktree(store, metadata, cwd)?;
                 return Ok(LifecycleWorktreeRefreshOutcome::Ready);
             }
 
@@ -5153,7 +5236,7 @@ impl TaskRunner {
                 }
             }
             conflict_scope::finish(store, metadata, step)?;
-            refresh_final_patch_from_worktree(store, cwd)?;
+            refresh_final_patch_from_worktree(store, metadata, cwd)?;
             return Ok(LifecycleWorktreeRefreshOutcome::Ready);
         }
     }
@@ -5215,6 +5298,14 @@ impl TaskRunner {
                 "Cannot capture implementation edits from an unresolved index without the original preflight patch"
             );
             let patch = GitRepo::diff_binary(cwd)?;
+            let patch = if patch.is_empty()
+                && step.id == metadata.active_implementation()
+                && plan_subtasks::before_first_mutation(metadata)
+            {
+                plan_subtasks::initial_patch(store, metadata)?
+            } else {
+                patch
+            };
             // A stop between reset and apply must also preserve edits made after handoff.
             if !patch.is_empty() {
                 crate::artifacts::write_atomic_text(&retry_patch, &patch)?;
@@ -7263,6 +7354,10 @@ fn finish_no_change(metadata: &mut TaskMetadata, id: &str) -> Result<()> {
     if id != "refactor" && metadata.step("refactor").is_some() {
         metadata.update_step("refactor", StepTaskMetadata::mark_skipped)?;
     }
+    if metadata.in_plan_group() {
+        metadata.update_step("git", StepTaskMetadata::mark_skipped)?;
+        return Ok(());
+    }
     for downstream in ["tests", "review", "git"] {
         metadata.update_step(downstream, StepTaskMetadata::mark_skipped)?;
     }
@@ -7389,7 +7484,11 @@ fn handle_completed_step(
         StepAutomationMode::Automatic => Ok(StepDisposition::Continue),
         StepAutomationMode::Manual => {
             let question = if metadata.pending_no_change_approval(&step.id).is_some() {
-                NO_CHANGE_QUESTION
+                if plan_subtasks::removes_baseline(metadata, &step.id) {
+                    "Remove the inherited implementation? Approve removal or send back to restore it and retry."
+                } else {
+                    NO_CHANGE_QUESTION
+                }
             } else {
                 ""
             };
@@ -8494,6 +8593,9 @@ fn handle_failed_tests_step(
     )
 }
 
+pub(crate) const GROUP_TESTS_FAILED: &str =
+    "Workflow tests failed. Retry or rework the implementation, or stop the task.";
+
 fn failed_tests_checkpoint_prompt(
     store: &ArtifactStore,
     metadata: &TaskMetadata,
@@ -8502,6 +8604,11 @@ fn failed_tests_checkpoint_prompt(
     base_prompt: &str,
     notice: Option<&str>,
 ) -> String {
+    let base_prompt = if metadata.in_plan_group() {
+        GROUP_TESTS_FAILED
+    } else {
+        base_prompt
+    };
     let mut paragraphs = vec![base_prompt.to_owned()];
     if let Some(notice) = notice.map(str::trim).filter(|notice| !notice.is_empty()) {
         paragraphs.push(notice.to_owned());
@@ -8526,7 +8633,7 @@ fn handle_post_conflict_failed_tests(
         .ok_or_else(|| anyhow!("git tests_step '{tests_step_id}' is missing"))?;
     let tests_value = serde_json::to_value(tests)?;
     // Resume restores this baseline once Tests becomes the latest read-only execution.
-    refresh_final_patch_from_worktree(store, cwd)?;
+    refresh_final_patch_from_worktree(store, metadata, cwd)?;
     // Git owns the command run. Publish its failure in a fresh Tests attempt
     // so the earlier output and elapsed interval remain intact.
     metadata.step_mut(tests_step_id)?.reset_for_retry();
@@ -8966,6 +9073,16 @@ fn publish_completion(
     store: &ArtifactStore,
     metadata: &mut TaskMetadata,
 ) -> Result<()> {
+    if metadata.plan_member().is_some() {
+        plan_subtasks::check_child(store, metadata)?;
+    }
+    plan_subtasks::check_delivery(store, metadata)?;
+    if let Some(g) = metadata.plan_group() {
+        anyhow::ensure!(
+            g.phase == crate::artifacts::GroupPhase::Verified && g.integration.is_some(),
+            "Integration not verified"
+        );
+    }
     let standalone = metadata.parent_subtask.is_none()
         && matches!(metadata.kind, TaskKind::Workflow)
         && graph.mutates_target();
@@ -9023,6 +9140,9 @@ fn finalize_completed_subtask_parent_delivery(
     let Some(parent) = metadata.parent_subtask.as_ref() else {
         return Ok(());
     };
+    if parent.workflow.is_some() {
+        return Ok(());
+    }
     let parent_store = ArtifactStore::find_from(base, parent.parent_task_id)?;
     let parent_metadata = parent_store.read_metadata()?;
     if parent_metadata.status == TaskStatus::CompletedPendingDelivery
@@ -9076,6 +9196,13 @@ async fn wait_for_run_dependencies(
     ready_status: TaskStatus,
     control: &TaskControl,
 ) -> Result<TaskMetadata> {
+    if metadata.in_plan_group() {
+        anyhow::ensure!(
+            control.tui_owned,
+            "Plan subtask execution requires the owning TUI"
+        );
+        plan_subtasks::baseline(base, &metadata)?;
+    }
     if metadata.depends_on.is_empty() {
         return Ok(metadata);
     }
@@ -9102,6 +9229,10 @@ async fn wait_for_run_dependencies(
         }
         if metadata.status != TaskStatus::WaitingForDependencies {
             store.set_task_status(&mut metadata, TaskStatus::WaitingForDependencies)?;
+        }
+        // The owner must release the slot even if a dependency changed after dispatch.
+        if metadata.in_plan_group() {
+            return Ok(metadata);
         }
 
         tokio::select! {
@@ -9284,7 +9415,11 @@ pub(crate) fn actionable_blocked_task_recovery(
     if metadata.status != TaskStatus::Blocked {
         return None;
     }
-    if dependency_blocked_without_step_blockers(metadata) {
+    if metadata
+        .plan_group()
+        .is_some_and(|g| g.pause.is_some() && g.awaiting_integration())
+        || dependency_blocked_without_step_blockers(metadata)
+    {
         return Some(ActionableBlockedTaskRecovery::Dependency);
     }
     // Editing a saved task invalidates downstream checks, including the
@@ -11605,6 +11740,9 @@ pub(crate) fn accept_with_models(
     if no_change {
         let path = checkpoint_worktree(base, &store, &mut metadata)?;
         verify_no_change(&metadata, &path)?;
+        if plan_subtasks::removes_baseline(&metadata, step_id) {
+            plan_subtasks::effective_patch(&store, &metadata, step_id)?;
+        }
         finish_no_change(&mut metadata, step_id)?;
     }
     match approval {
@@ -11629,6 +11767,10 @@ pub(crate) fn accept_with_models(
         WaitingCheckpointStep::Plan { step }
         | WaitingCheckpointStep::Tests { step, .. }
         | WaitingCheckpointStep::Generic { step } => {
+            if metadata.in_plan_group() && step.id == "tests" {
+                let tests: RunTestsResult = serde_json::from_value(store.read_artifact(&step.id)?)?;
+                anyhow::ensure!(tests.passed, GROUP_TESTS_FAILED);
+            }
             complete_existing_step_artifact(&store, &mut metadata, &step)?;
         }
         WaitingCheckpointStep::Review { step, .. } => {
@@ -11642,6 +11784,10 @@ pub(crate) fn accept_with_models(
             complete_existing_step_artifact(&store, &mut metadata, &step)?;
         }
         WaitingCheckpointStep::Failure { step } => {
+            anyhow::ensure!(
+                !metadata.in_plan_group() || matches!(step.id.as_str(), "refactor" | "replan"),
+                "Retry the failed core step"
+            );
             if step.id == "refactor" {
                 refactor::restore(base, &store, &mut metadata)?;
             }
@@ -11729,6 +11875,25 @@ pub fn override_blocking_review_approval(
             "blocking review '{}' contains no validated blockers",
             step.id
         );
+    }
+    if metadata.in_plan_group() {
+        let accepted = Some((
+            metadata
+                .latest_step_execution(step_id)
+                .context("Missing Review")?
+                .sequence,
+            review_minimum(&metadata),
+        ));
+        if let Some(p) = metadata
+            .parent_subtask
+            .as_mut()
+            .and_then(|p| p.workflow.as_mut())
+        {
+            p.review_override = accepted;
+        }
+        if let Some(g) = metadata.subtasks.as_mut().and_then(|s| s.workflow.as_mut()) {
+            g.review_override = accepted;
+        }
     }
     let warning = format!(
         "blocking review override accepted for '{}': {}",
@@ -12022,6 +12187,16 @@ pub(crate) fn reject_checkpoint(
                 metadata.update_step("refactor", StepTaskMetadata::mark_skipped)?;
                 store.publish_checkpoint_approval(&mut metadata, "refactor")?;
             } else {
+                if metadata.pending_no_change_approval(&step.id).is_some()
+                    && plan_subtasks::removes_baseline(&metadata, &step.id)
+                {
+                    let path = checkpoint_worktree(base, &store, &mut metadata)?;
+                    verify_no_change(&metadata, &path)?;
+                    let patch = plan_subtasks::effective_patch(&store, &metadata, &step.id)?;
+                    let applied = GitRepo::apply_patch_three_way_stdin_at(&path, &patch)?;
+                    anyhow::ensure!(applied.success, "Cannot restore inherited patch");
+                    store.write_final_patch(&patch)?;
+                }
                 retry_generic_checkpoint(&store, &mut metadata, &step.id, feedback)?;
             }
         }
@@ -12592,6 +12767,17 @@ fn cleanup_task_inner(base: &Utf8Path, task_id: Uuid, mode: CleanupTaskMode) -> 
         return Ok(false);
     }
     let is_running = metadata.status.is_running();
+    if mode != CleanupTaskMode::Forced && metadata.in_plan_group() {
+        if !plan_subtasks::cleanup_ready(&store, &metadata)? {
+            if matches!(mode, CleanupTaskMode::Age(_)) {
+                return Ok(false);
+            }
+            bail!("Plan group awaits verified completion and delivery");
+        }
+        if metadata.plan_group().is_some() {
+            plan_subtasks::record_parent_cleanup(&store, &metadata)?;
+        }
+    }
     if is_running && mode != CleanupTaskMode::Forced {
         return match mode {
             CleanupTaskMode::Age(_) => Ok(false),
@@ -12720,6 +12906,24 @@ fn apply_subtask_parent_patch_to_worktree(
     let Some(parent) = &metadata.parent_subtask else {
         return Ok(());
     };
+    if parent.workflow.is_some() {
+        let patch = plan_subtasks::baseline(&store.storage_base()?, metadata)?;
+        let inherited = store.inherited_patch_path();
+        if inherited.exists() {
+            anyhow::ensure!(
+                fs::read_to_string(&inherited)? == patch,
+                "Inherited patch changed"
+            );
+        } else {
+            crate::artifacts::write_atomic_text(&inherited, &patch)?;
+        }
+        if !patch.is_empty() {
+            let apply = GitRepo::apply_patch_three_way_at(cwd, &inherited)?;
+            logs.push_git_output(&apply);
+            anyhow::ensure!(apply.success, "Failed to replay inherited implementation");
+        }
+        return Ok(());
+    }
     let parent_store = ArtifactStore::find_from(&store.storage_base()?, parent.parent_task_id)?;
     let patch_path = parent_store.final_patch_path();
     // Siblings may replace the aggregate as soon as it has been read. Keep the
@@ -12768,9 +12972,23 @@ fn apply_subtask_parent_patch_after_refresh(
     }
 }
 
-fn refresh_final_patch_from_worktree(store: &ArtifactStore, cwd: &Utf8Path) -> Result<()> {
+fn refresh_final_patch_from_worktree(
+    store: &ArtifactStore,
+    metadata: &mut TaskMetadata,
+    cwd: &Utf8Path,
+) -> Result<()> {
     let refreshed_patch = GitRepo::diff_binary(cwd)?;
     store.write_final_patch(&refreshed_patch)?;
+    if plan_subtasks::before_first_mutation(metadata)
+        && let Some(member) = metadata
+            .parent_subtask
+            .as_mut()
+            .and_then(|p| p.workflow.as_mut())
+    {
+        // An approved resolution may match HEAD, in which case final.patch is absent.
+        member.refreshed_digest = Some(crate::trust_store::sha256_hex(refreshed_patch.as_bytes()));
+        store.write_runtime_metadata_preserving_user_fields(metadata)?;
+    }
     Ok(())
 }
 
@@ -12779,7 +12997,11 @@ fn task_has_mutating_progress(
     metadata: &TaskMetadata,
     graph: &WorkflowGraph,
 ) -> Result<bool> {
-    if store.final_patch_path().exists() {
+    if store.final_patch_path().exists()
+        || metadata
+            .plan_member()
+            .is_some_and(|p| p.refreshed_digest.is_some())
+    {
         return Ok(true);
     }
     graph.steps().iter().try_fold(false, |found, step| {
@@ -12789,7 +13011,9 @@ fn task_has_mutating_progress(
         let Some(step_meta) = metadata.step(&step.id) else {
             return Ok(false);
         };
-        Ok(step_meta.attempts > 0
+        Ok((step_meta.attempts > 0
+            && (metadata.plan_member().is_none()
+                || metadata.latest_step_execution(&step.id).is_some()))
             || !matches!(step_meta.status, StepStatus::Pending | StepStatus::Skipped))
     })
 }
@@ -12923,13 +13147,17 @@ fn restore_durable_task_patch(
     let worktree_head = GitRepo::head_sha_at(cwd)?;
     // Before a child's first mutation its durable baseline is the parent patch
     // replayed at preflight. Plan approval can cross a process restart.
-    let patch = if metadata.parent_subtask.is_some()
-        && !task_has_mutating_progress(store, metadata, graph)?
-    {
-        read_optional_preflight_patch(&store.inherited_patch_path())?.unwrap_or_default()
-    } else {
-        read_durable_task_patch(store)?
-    };
+    let patch =
+        if metadata.plan_member().is_some() && plan_subtasks::before_first_mutation(metadata) {
+            plan_subtasks::initial_patch(store, metadata)?
+        } else if metadata.parent_subtask.is_some()
+            && metadata.plan_member().is_none()
+            && !task_has_mutating_progress(store, metadata, graph)?
+        {
+            read_optional_preflight_patch(&store.inherited_patch_path())?.unwrap_or_default()
+        } else {
+            read_durable_task_patch(store)?
+        };
     let touched_paths = GitRepo::patch_touched_paths_from_text(&patch);
     shutdown_codex_process_before_worktree_reset(options)?;
     GitRepo::reset_worktree_to(cwd, &worktree_head).with_context(|| {
@@ -13021,6 +13249,12 @@ fn render_lifecycle_prompt(
     let latest_review_at = latest_review.map(|rework| rework.requested_at);
     let rework_at = latest_test.max(latest_review_at);
     let mut prompt = catalog_step_prompt(step, graph, store, rework_at.is_none())?;
+    if let Some(g) = task_metadata.plan_group()
+        && step.id == task_metadata.active_implementation()
+    {
+        let context = plan_subtasks::integration_context(store, &task_metadata)?;
+        prompt = format!("{}\n{}\n\n{prompt}", g.instructions, context);
+    }
     if let Some(revision) = store.active_plan_revision(&task_metadata, &step.id)? {
         prompt = catalog.render(
             "callsite.task.plan_revision",

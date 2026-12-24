@@ -605,7 +605,11 @@ impl TuiApp {
             metadata.status != TaskStatus::Queued || self.promoted_waiting(metadata),
             priority,
             metadata.created_at,
-            metadata.id,
+            metadata
+                .parent_subtask
+                .as_ref()
+                .filter(|p| p.workflow.is_some() && metadata.serial)
+                .map_or(metadata.id, |p| p.parent_task_id),
         )
     }
 
@@ -621,7 +625,11 @@ impl TuiApp {
                     task.metadata.status,
                     TaskStatus::Queued | TaskStatus::WaitingForDependencies
                 ) && (mode == QueuedTaskHydrationMode::Live
-                    || task.metadata.automation_source.is_none())
+                    || task.metadata.automation_source.is_none()
+                    || task.metadata.plan_group().is_some())
+                    && (!task.metadata.in_plan_group()
+                        || (task.metadata.status == TaskStatus::Queued
+                            && self.dashboard_task_projections.get(&task.metadata.id).is_none_or(|p| !p.dependency_wait)))
                     && self.projected_manifest_present(task)
                     && self.dashboard_task_projections.get(&task.metadata.id).is_none_or(|p| p.git_wait.is_none())
                     // A worker can exit before its last queued snapshot is replaced.
@@ -850,7 +858,48 @@ impl TuiApp {
             .is_some_and(|metadata| metadata.serial)
     }
 
+    // The worker has released its slot, but the owner has yet to publish
+    // the next launch. A real dependency or Git wait releases exclusivity.
+    fn serial_group_handoff(&self) -> bool {
+        use crate::artifacts::GroupPhase;
+        self.recent_tasks.iter().any(|task| {
+            let m = &task.metadata;
+            if !m.serial || m.status != TaskStatus::WaitingForDependencies {
+                return false;
+            }
+            let Some(group) = m.plan_group().filter(|g| g.pause.is_none()) else {
+                return false;
+            };
+            match group.phase {
+                GroupPhase::Preparing | GroupPhase::IntegrationReady => true,
+                GroupPhase::Executing => {
+                    let Some(next) = m
+                        .subtasks
+                        .as_ref()
+                        .and_then(|s| s.children.get(group.results.len()))
+                    else {
+                        return group.results.len() == group.outcomes.len();
+                    };
+                    self.recent_task(next.task_id).is_some_and(|child| {
+                        match child.metadata.status {
+                            TaskStatus::Completed | TaskStatus::Running => true,
+                            TaskStatus::WaitingForDependencies => self
+                                .dashboard_task_projections
+                                .get(&next.task_id)
+                                .is_some_and(|p| p.dependency_transition && p.git_wait.is_none()),
+                            _ => false,
+                        }
+                    })
+                }
+                _ => false,
+            }
+        })
+    }
+
     pub(super) fn next_queued_task_key(&self) -> Option<TaskKey> {
+        if self.serial_group_handoff() {
+            return None;
+        }
         self.queued_task_keys_by_order().into_iter().find(|key| {
             self.active_tasks.get(key).is_some_and(|active| {
                 active.live_answer_sender.is_none()
@@ -889,7 +938,11 @@ impl TuiApp {
                 self.queue_rank(task_id),
             ),
             run.metadata.created_at,
-            task_id,
+            run.metadata
+                .parent_subtask
+                .as_ref()
+                .filter(|p| p.workflow.is_some() && run.metadata.serial)
+                .map_or(task_id, |p| p.parent_task_id),
         ))
     }
 
@@ -981,6 +1034,11 @@ impl TuiApp {
             return Ok(true);
         }
         let mut metadata = run.metadata;
+        // Serial predecessors are external delivery owners. The ordinary
+        // dependency evaluation separately checks the group's sibling gate.
+        if metadata.plan_member().is_some() {
+            metadata.parent_subtask = None;
+        }
         metadata.depends_on = run.serial_predecessors;
         Ok(evaluate_task_dependencies(&run.base, &metadata).is_satisfied())
     }
@@ -1030,6 +1088,9 @@ impl TuiApp {
             return Ok(Vec::new());
         }
 
+        if new_metadata.in_plan_group() {
+            return Ok(manifest.serial_predecessors().to_vec());
+        }
         let new_order = (new_metadata.created_at, new_metadata.id);
         let mut predecessors = Vec::new();
         // Exclusivity already waits for running workers. Only FIFO launches
@@ -1045,6 +1106,11 @@ impl TuiApp {
                 let Some(active_metadata) = active_task_metadata(active)? else {
                     continue;
                 };
+                let active_task_id = active_metadata
+                    .parent_subtask
+                    .as_ref()
+                    .filter(|p| p.workflow.is_some())
+                    .map_or(active_task_id, |p| p.parent_task_id);
                 let active_order = (active_metadata.created_at, active_task_id);
                 let is_ahead = active.phase == ActiveTaskPhase::Running
                     || (matches!(
@@ -1054,6 +1120,19 @@ impl TuiApp {
                 if is_ahead {
                     predecessors.push((active_order, active_task_id));
                 }
+            }
+        }
+        for task in &self.recent_tasks {
+            let m = &task.metadata;
+            if m.serial
+                && m.plan_group().is_some()
+                && (m.created_at, m.id) < new_order
+                && matches!(
+                    m.status,
+                    TaskStatus::WaitingForDependencies | TaskStatus::Running | TaskStatus::Queued
+                )
+            {
+                predecessors.push(((m.created_at, m.id), m.id));
             }
         }
         for item in queue_order::earlier_batch_items(new_metadata, &self.recent_tasks) {
@@ -1454,4 +1533,32 @@ pub(super) fn load_harness_settings(
     let harness_config = load_validated_forgra_config(config_base)?;
     let (model_catalog, _warning) = load_tui_model_catalog(config_base);
     Ok((harness_config, model_catalog))
+}
+
+/// Recreate the owner between handoffs, without dispatching a real provider.
+#[cfg(all(test, feature = "tui-harness-tests"))]
+pub(crate) fn assert_plan_subtask_launch(base: &Utf8Path, expected: Uuid) -> Result<()> {
+    let mut app = super::tests::test_app(base.to_owned());
+    app.max_active_tasks = 1;
+    if app.refresh_dependency_waiting_tasks()? {
+        app.refresh_tasks();
+    }
+    app.hydrate_queued_task_window_for_startup_restore()?;
+    assert_eq!(app.active_tasks.len(), 1);
+    let key = app
+        .next_queued_task_key()
+        .context("Expected one ready launch")?;
+    assert_eq!(app.active_tasks[&key].task_id, Some(expected));
+    assert!(app.evaluate_serial_predecessors(key)?);
+    let task = app
+        .recent_tasks
+        .iter_mut()
+        .find(|t| t.metadata.id == expected)
+        .unwrap();
+    if task.metadata.plan_member().is_some() {
+        let serial = task.metadata.serial;
+        task.metadata.status = TaskStatus::Completed;
+        assert_eq!(app.serial_group_handoff(), serial);
+    }
+    Ok(())
 }

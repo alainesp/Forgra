@@ -111,6 +111,9 @@ pub(super) fn recover_prepared_automation_launches(
         if owner == task_id {
             consume_recovered_fire_key(rule_map, state, source, now, report);
         }
+        if metadata.in_plan_group() {
+            continue;
+        }
         // Newer records participate in ownership selection but must remain
         // readable by the version which created them, even if duplicated.
         if let Err(error) = &manifest

@@ -251,7 +251,7 @@ impl ArtifactStore {
         self.latest_execution_from(&metadata, step_id)
     }
 
-    fn latest_execution_from(
+    pub(crate) fn latest_execution_from(
         &self,
         metadata: &TaskMetadata,
         step_id: &str,
@@ -436,6 +436,11 @@ impl ArtifactStore {
         self.step_execution(step_id, attempt)
             .expect("attempt transcript path requires a recorded execution")
             .transcript_path()
+    }
+
+    pub(crate) fn latest_plan_question(root: &Utf8Path, execution: &str) -> Option<String> {
+        let path = latest_prefixed_file(&root.join(execution), "question")?;
+        Some(relative_to_task(root, &path))
     }
 
     pub fn question_path(&self, step_id: &str) -> Utf8PathBuf {
@@ -1761,6 +1766,9 @@ impl ArtifactStore {
             return Ok(());
         };
         let base = self.storage_base()?;
+        if parent_subtask.workflow.is_some() {
+            return Ok(());
+        }
         let parent_store = match ArtifactStore::find_from(&base, parent_subtask.parent_task_id) {
             Ok(store) => store,
             Err(error) if error.is::<UnsupportedRecord>() => return Ok(()),
@@ -2138,7 +2146,12 @@ impl ArtifactStore {
                     bail!("duplicate test rework record index {index} at {other} and {path}");
                 }
                 highest = highest.max(index);
-                visit(sequence, file_index, &path, record);
+                if metadata
+                    .plan_member()
+                    .is_none_or(|p| sequence.is_none_or(|n| n > p.superseded_through))
+                {
+                    visit(sequence, file_index, &path, record);
+                }
             }
         }
         Ok(highest)

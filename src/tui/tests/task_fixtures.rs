@@ -433,6 +433,7 @@ pub(super) fn mark_audit_codebase_task_metadata(
     let path = task_metadata_path(task_dir);
     let mut metadata: TaskMetadata = read_json(&path).unwrap();
     metadata.parent_subtask = parent_task_id.map(|parent_task_id| TaskParentSubtask {
+        workflow: None,
         parent_task_id,
         index: 1,
         total: 1,
@@ -1352,6 +1353,7 @@ pub(super) fn dashboard_subtask_group_tasks(
     first.metadata.steps[0].id = "done".to_owned();
     first.metadata.steps[0].status = step_status_for_task_status(first_status);
     first.metadata.parent_subtask = Some(TaskParentSubtask {
+        workflow: None,
         parent_task_id: parent.metadata.id,
         index: 1,
         total: 2,
@@ -1363,6 +1365,7 @@ pub(super) fn dashboard_subtask_group_tasks(
     second.metadata.steps[0].id = "current".to_owned();
     second.metadata.steps[0].status = step_status_for_task_status(second_status);
     second.metadata.parent_subtask = Some(TaskParentSubtask {
+        workflow: None,
         parent_task_id: parent.metadata.id,
         index: 2,
         total: 2,
@@ -1371,6 +1374,7 @@ pub(super) fn dashboard_subtask_group_tasks(
     });
 
     parent.metadata.subtasks = Some(TaskSubtasks {
+        workflow: None,
         parallel: false,
         children: vec![
             TaskSubtaskRef {

@@ -154,6 +154,10 @@ pub(super) async fn recover(
     progress: Progress<'_>,
 ) -> Result<String> {
     use ActionableBlockedTaskRecovery::*;
+    ensure!(
+        !original.in_plan_group(),
+        "Use the Plan group recovery actions"
+    );
     let token = &control.cancellation_token;
     let base = source.storage_base()?;
     ensure!(

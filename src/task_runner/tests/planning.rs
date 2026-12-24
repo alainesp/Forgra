@@ -3025,3 +3025,505 @@ async fn replan_retry_plan_detaches_revision_history() -> Result<()> {
     accept_plan_approval(&target, id, "replan")?;
     Ok(())
 }
+
+#[tokio::test]
+async fn plan_subtasks_approval_and_ordered_preparation() -> Result<()> {
+    run_plan_group(GroupRun::Normal).await
+}
+
+#[tokio::test]
+async fn plan_subtasks_retry_after_downstream_plan() -> Result<()> {
+    run_plan_group(GroupRun::Retry).await
+}
+
+#[tokio::test]
+async fn plan_subtasks_verified_empty_group() -> Result<()> {
+    run_plan_group(GroupRun::Empty).await
+}
+
+#[tokio::test]
+async fn plan_subtasks_refresh_removal_and_checkpoint_recovery() -> Result<()> {
+    run_plan_group(GroupRun::Recovery).await
+}
+
+enum GroupRun {
+    Normal,
+    Retry,
+    Empty,
+    Recovery,
+}
+
+async fn run_plan_group(case: GroupRun) -> Result<()> {
+    let retry = matches!(case, GroupRun::Retry);
+    let empty = matches!(case, GroupRun::Empty);
+    let recovery = matches!(case, GroupRun::Recovery);
+    let (_temp, target) = temp_git_repo();
+    crate::harness_config::update_replan_minimum(
+        &target,
+        crate::harness_config::RefactorMinimum::Disabled,
+    )?;
+    let mut score =
+        difficulty_response("low", "One local edit is needed. Check the file directly.");
+    score["subtasks"] = json!(
+        (1..=3)
+            .map(|id| json!({
+                "id": id.to_string(), "title": format!("Edit {id}"), "scope": "Implement",
+                "verification": "Check", "complexity": "low", "depends_on": []
+            }))
+            .collect::<Vec<_>>()
+    );
+    score["no_split_reason"] = json!(null);
+    let check =
+        |file, pattern| FakeEffect::run_git(["grep", "--no-index", "-q", pattern, "--", file]);
+    let edit = |effects: Vec<FakeEffect>| {
+        FakeAction::json_with_effects(
+            json!({"changed_files":[],"summary":"Implement assignment","validation_summary":"Scheduled Tests"}),
+            effects,
+        )
+    };
+    let mut actions = vec![
+        implementation_edit("model.txt", "changed\n"),
+        edit(vec![
+            check("model.txt", "changed"),
+            FakeEffect::write_file("consumer.txt".into(), "wrong interface\n".into()),
+        ]),
+    ];
+    if retry {
+        actions.push(edit(vec![
+            check("consumer.txt", "wrong interface"),
+            FakeEffect::write_file("retry.txt".into(), "retry\n".into()),
+        ]));
+    }
+    let mut third = vec![
+        check("model.txt", "changed"),
+        check("consumer.txt", "wrong interface"),
+    ];
+    if retry {
+        third.push(check("retry.txt", "retry"));
+    }
+    third.push(FakeEffect::write_file(
+        "third.txt".into(),
+        "changed\n".into(),
+    ));
+    actions.push(edit(third));
+    const REGRESSION: &str = "git diff --no-index --quiet model.txt consumer.txt\n";
+    actions.push(edit(vec![
+        check("model.txt", "changed"),
+        check("consumer.txt", "wrong interface"),
+        check("third.txt", "changed"),
+        FakeEffect::write_file("consumer.txt".into(), "changed\n".into()),
+        FakeEffect::write_file("integration.sh".into(), REGRESSION.into()),
+        FakeEffect::run_git(["diff", "--no-index", "--quiet", "model.txt", "consumer.txt"]),
+    ]));
+    if empty {
+        actions = (0..4).map(|_| empty_implementation()).collect();
+    }
+    if recovery {
+        actions[1] = edit(vec![
+            check("model.txt", "upstream"),
+            FakeEffect::write_file("model.txt".into(), "changed\n".into()),
+            FakeEffect::write_file("consumer.txt".into(), "wrong interface\n".into()),
+        ]);
+        actions[3] = edit(vec![FakeEffect::run_git([
+            "restore",
+            "--source=HEAD",
+            "--staged",
+            "--worktree",
+            "--",
+            "model.txt",
+            "consumer.txt",
+            "third.txt",
+        ])]);
+        actions.push(edit(vec![
+            FakeEffect::run_git(["diff", "--quiet", "HEAD"]),
+            FakeEffect::write_file("model.txt".into(), "changed\n".into()),
+        ]));
+    }
+    let fake = Arc::new(FakeHarnessAdapter::with_actions([
+        (
+            "plan_worktree_refresh_conflict_resolution".into(),
+            vec![FakeAction::json_with_effects(
+                json!({"resolved":true,"remaining_paths":[],"blocker":null,"summary":"Keep upstream"}),
+                [FakeEffect::write_file_and_stage(
+                    "model.txt".into(),
+                    "upstream\n".into(),
+                )],
+            )],
+        ),
+        (
+            "plan".into(),
+            (0..5)
+                .map(|_| FakeAction::text("Edit file".into()))
+                .collect(),
+        ),
+        (
+            "plan_difficulty".into(),
+            (0..5).map(|_| FakeAction::json(score.clone())).collect(),
+        ),
+        ("implement".into(), actions),
+        (
+            "review".into(),
+            (0..5)
+                .map(|_| FakeAction::json(json!({"blockers":[]})))
+                .collect(),
+        ),
+        (
+            "git".into(),
+            (0..5)
+                .map(|_| FakeAction::json(commit_message_value("Apply edits")))
+                .collect(),
+        ),
+    ]));
+    let runner = fake_builtin_runner(fake.clone())
+        .with_rate_limit_reader(Arc::new(ScriptedRateLimitReader::default()));
+    let options = if recovery {
+        TaskOptions::with_run_test_commands([(
+            "tests".into(),
+            vec![
+                [
+                    "git",
+                    "grep",
+                    "--no-index",
+                    "-q",
+                    "changed",
+                    "--",
+                    "model.txt",
+                ]
+                .map(String::from)
+                .to_vec(),
+            ],
+        )])
+    } else {
+        TaskOptions::default()
+    };
+    let id = runner
+        .start_controlled_with_options(
+            "plan_implement_review",
+            workflow_input(&target, "Make changes"),
+            1,
+            TaskControl::default(),
+            options.with_serial(retry).with_step_automation_overrides(
+                ["implement", "review", "git", "tests"]
+                    .map(|s| (s.into(), StepAutomationMode::Automatic)),
+            ),
+        )
+        .await?
+        .task_id;
+    let store = ArtifactStore::open(&target, id)?;
+    let m = store.read_metadata()?;
+    let e = m.latest_step_execution("plan").unwrap();
+    let Some(crate::artifacts::PlanClassification::Scored(a)) = &e.difficulty else {
+        panic!("missing score")
+    };
+    let request = || plan_subtasks::Approval {
+        answer_order: 7,
+        restored: false,
+        id,
+        sequence: e.sequence,
+        attempt: e.attempt,
+        question: m.step("plan").unwrap().pending_question.clone().unwrap(),
+        markdown: store.read_markdown_artifact("plan").unwrap(),
+        assessment: a.clone(),
+        changes: vec![],
+        refactor: None,
+    };
+    let mut stale = request();
+    stale.markdown.push('!');
+    assert!(plan_subtasks::approve(&target, stale).is_err());
+    assert!(store.read_metadata()?.subtasks.is_none());
+    let mut current = request();
+    if retry {
+        dismiss_plan_approval(&target, id, "plan")?;
+        current.restored = true;
+    }
+    plan_subtasks::approve(&target, current)?;
+    assert!(plan_subtasks::approve(&target, request()).is_err());
+    if recovery {
+        let m = store.read_metadata()?;
+        let child = m.subtasks.as_ref().unwrap().children[0].task_id;
+        let obstacle = crate::artifacts::task_root(&target, child);
+        fs::write(&obstacle, "prevent publication")?;
+        plan_subtasks::reconcile(&target, id)?;
+        let mut m = store.read_metadata()?;
+        assert_eq!(m.status, TaskStatus::Blocked);
+        assert!(m.depends_on.is_empty());
+        assert!(matches!(
+            actionable_blocked_task_recovery(&store, &m),
+            Some(ActionableBlockedTaskRecovery::Dependency)
+        ));
+        fs::remove_file(obstacle)?;
+        m.subtasks
+            .as_mut()
+            .unwrap()
+            .workflow
+            .as_mut()
+            .unwrap()
+            .pause = None;
+        m.dependency_blocker = None;
+        store.set_task_status(&mut m, TaskStatus::WaitingForDependencies)?;
+    }
+    for _ in 0..2 {
+        plan_subtasks::reconcile(&target, id)?;
+    }
+    let m = store.read_metadata()?;
+    assert_eq!(
+        m.status,
+        TaskStatus::WaitingForDependencies,
+        "{:?}",
+        m.dependency_blocker
+    );
+    assert_eq!(
+        m.plan_group().unwrap().phase,
+        crate::artifacts::GroupPhase::Executing
+    );
+    for (i, r) in m.subtasks.unwrap().children.iter().enumerate() {
+        let child = ArtifactStore::open(&target, r.task_id)?;
+        let c = child.read_metadata()?;
+        assert_eq!(
+            crate::launch_manifest::read_tui_launch_manifest(child.root())?.answer_order,
+            (i == 0).then_some(7)
+        );
+        assert_eq!(
+            evaluate_task_dependencies(&target, &c).is_satisfied(),
+            i == 0
+        );
+        assert!(
+            validate_task_dependencies(&target, &target, Uuid::new_v4(), &[r.task_id]).is_err()
+        );
+    }
+    let control = || TaskControl {
+        tui_owned: true,
+        ..Default::default()
+    };
+    for (i, r) in store
+        .read_metadata()?
+        .subtasks
+        .unwrap()
+        .children
+        .iter()
+        .enumerate()
+    {
+        #[cfg(feature = "tui-harness-tests")]
+        crate::tui::assert_plan_subtask_launch(&target, r.task_id)?;
+        let child = ArtifactStore::open(&target, r.task_id)?;
+        let mut c = child.read_metadata()?;
+        if recovery && i == 1 {
+            advance_target(&target, "model.txt", "upstream\n", "Advance target")?;
+        }
+        assert!(evaluate_task_dependencies(&target, &c).is_satisfied());
+        child.set_task_status(&mut c, TaskStatus::Queued)?;
+        let task = runner
+            .start_prepared_with_options(&target, c.id, control(), restore_task_options(&c))
+            .await?;
+        assert_eq!(task.status, TaskStatus::WaitingForUser);
+        if retry && i == 2 {
+            let before = store.read_metadata()?;
+            let published = &before.plan_group().unwrap().results;
+            let selected = &published[1];
+            let selected_store = ArtifactStore::open(&target, selected.id)?;
+            let path = selected_store.patch_path("git");
+            let original = fs::read(&path)?;
+            fs::write(&path, "damaged retry input")?;
+            assert!(plan_subtasks::request_retry(&target, id, selected).is_err());
+            assert_eq!(
+                &store.read_metadata()?.plan_group().unwrap().results,
+                published
+            );
+            fs::write(path, original)?;
+            plan_subtasks::request_retry(&target, id, selected)?;
+            assert!(
+                runner
+                    .resume_controlled(&target, c.id, control())
+                    .await
+                    .is_err()
+            );
+            plan_subtasks::reconcile(&target, id)?;
+            let after = store.read_metadata()?;
+            assert_eq!(
+                after.status,
+                TaskStatus::WaitingForDependencies,
+                "{:?}",
+                after.dependency_blocker
+            );
+            assert_eq!(after.plan_group().unwrap().results, published[..1]);
+            let task = runner
+                .resume_controlled(&target, selected.id, control())
+                .await?;
+            assert_eq!(task.status, TaskStatus::Completed);
+            assert!(!plan_subtasks::before_first_mutation(
+                &selected_store.read_metadata()?
+            ));
+            plan_subtasks::reconcile(&target, id)?;
+            let mut c = child.read_metadata()?;
+            child.set_task_status(&mut c, TaskStatus::Queued)?;
+            let task = runner
+                .start_prepared_with_options(&target, c.id, control(), restore_task_options(&c))
+                .await?;
+            assert_eq!(task.status, TaskStatus::WaitingForUser);
+            assert_eq!(child.read_metadata()?.step("plan").unwrap().attempts, 2);
+        }
+        accept_plan_approval(&target, c.id, "plan")?;
+        let task = runner.resume_controlled(&target, c.id, control()).await?;
+        assert_eq!(
+            task.status,
+            TaskStatus::Completed,
+            "{:?}",
+            child.read_metadata()?.steps
+        );
+        plan_subtasks::reconcile(&target, id)?;
+        let parent = store.read_metadata()?;
+        assert_eq!(
+            parent.plan_group().unwrap().results.len(),
+            i + 1,
+            "{:?}",
+            parent.dependency_blocker
+        );
+    }
+    assert_eq!(store.read_metadata()?.status, TaskStatus::Queued);
+    #[cfg(feature = "tui-harness-tests")]
+    crate::tui::assert_plan_subtask_launch(&target, id)?;
+    if recovery {
+        let manual = |step| TaskControl {
+            tui_owned: true,
+            ..live_control(&[(step, StepAutomationMode::Manual)])
+        };
+        runner.resume_controlled(&target, id, control()).await?;
+        assert!(
+            store
+                .read_metadata()?
+                .pending_no_change_approval("implement")
+                .is_some()
+        );
+        accept_plan_approval(&target, id, "implement")?;
+        runner
+            .resume_controlled(&target, id, manual("tests"))
+            .await?;
+        let question = fs::read(store.question_path("tests"))?;
+        assert!(accept_plan_approval(&target, id, "tests").is_err());
+        assert_eq!(fs::read(store.question_path("tests"))?, question);
+        dismiss_plan_approval(&target, id, "tests")?;
+        assert!(accept_plan_approval(&target, id, "tests").is_err());
+        reject_plan_approval(&target, id, "tests", "Fix only model.txt")?;
+        runner.resume_controlled(&target, id, manual("git")).await?;
+        dismiss_plan_approval(&target, id, "git")?;
+        accept_plan_approval(&target, id, "git")?;
+        assert!(store.read_metadata()?.worktree_recovery.is_some());
+    }
+    runner.resume_controlled(&target, id, control()).await?;
+    let parent = store.read_metadata()?;
+    assert_eq!(
+        parent.plan_group().unwrap().phase,
+        crate::artifacts::GroupPhase::Verified,
+        "{:?}",
+        parent.steps
+    );
+    assert!(
+        plan_subtasks::request_retry(&target, id, &parent.plan_group().unwrap().results[0])
+            .is_err()
+    );
+    let requests = fake.requests();
+    if recovery {
+        assert_eq!(
+            requests
+                .iter()
+                .filter(|r| r.step_id.contains("conflict_resolution"))
+                .count(),
+            1
+        );
+        assert_eq!(parent.active_implementation(), "rework-1");
+        assert_eq!(parent.step("git").unwrap().attempts, 1);
+        assert_eq!(parent.status, TaskStatus::Completed);
+        let patch = fs::read_to_string(store.final_patch_path())?;
+        assert!(patch.contains("model.txt"));
+        assert!(!patch.contains("consumer.txt") && !patch.contains("third.txt"));
+        return Ok(());
+    }
+    assert_eq!(
+        requests.iter().filter(|r| r.step_id == "plan").count(),
+        4 + usize::from(retry)
+    );
+    assert_eq!(
+        requests
+            .iter()
+            .filter(|r| r.step_id == "plan_difficulty")
+            .count(),
+        4 + usize::from(retry)
+    );
+    assert_eq!(
+        requests.iter().filter(|r| r.step_id == "review").count(),
+        4 + usize::from(retry)
+    );
+    let integration = requests.iter().rfind(|r| r.step_id == "implement").unwrap();
+    for index in 1..=3 {
+        assert!(integration.prompt.contains(&format!("Edit {index}")));
+    }
+    let first = parent.plan_group().unwrap().results[0].id;
+    let mut stale = parent.clone();
+    stale.step_mut("tests")?.artifact = stale.step("plan").unwrap().artifact.clone();
+    assert!(plan_subtasks::check_delivery(&store, &stale).is_err());
+    if empty {
+        assert!(
+            parent
+                .plan_group()
+                .unwrap()
+                .integration
+                .as_ref()
+                .unwrap()
+                .empty
+        );
+        assert!(!store.final_patch_path().exists());
+        assert!(requests.iter().all(|r| r.step_id != "git"));
+        assert!(
+            crate::queue::QueueStore::new(target.clone())
+                .list_items()?
+                .is_empty()
+        );
+        cleanup_task(&target, id)?;
+        cleanup_task(&target, first)?;
+        return Ok(());
+    }
+    let child = ArtifactStore::open(&target, first)?;
+    let git_patch = child.patch_path("git");
+    let saved = fs::read(&git_patch)?;
+    fs::write(&git_patch, "different Git result")?;
+    assert!(plan_subtasks::check_delivery(&store, &parent).is_err());
+    fs::write(&git_patch, saved)?;
+    assert!(cleanup_task(&target, first).is_err());
+    let patch = fs::read_to_string(store.final_patch_path())?;
+    assert_eq!(patch.contains("retry.txt"), retry);
+    fs::write(store.final_patch_path(), "wrong patch")?;
+    assert!(plan_subtasks::check_delivery(&store, &parent).is_err());
+    fs::write(store.final_patch_path(), &patch)?;
+    assert!(cleanup_task(&target, id).is_err());
+    for name in ["model.txt", "consumer.txt", "third.txt", "integration.sh"] {
+        assert!(patch.contains(name), "{patch}");
+        assert!(!target.join(name).exists());
+    }
+    let report = crate::queue::QueueExecutor::new(target.clone(), HarnessAdapterMap::new())
+        .drain()
+        .await?;
+    let items = crate::queue::QueueStore::new(target.clone()).list_items()?;
+    let deliveries = items
+        .iter()
+        .filter_map(|item| match item.kind {
+            crate::queue::QueueItemKind::TaskDelivery { task_id, .. } => Some(task_id),
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(deliveries, vec![id]);
+    assert!(report.blocked.is_none(), "{report:?}");
+    assert!(store.read_metadata()?.git_commit.is_some());
+    cleanup_task(&target, first)?;
+    cleanup_task(&target, id)?;
+    for name in ["model.txt", "consumer.txt", "third.txt", "integration.sh"] {
+        assert_eq!(
+            fs::read_to_string(target.join(name))?,
+            if name == "integration.sh" {
+                REGRESSION
+            } else {
+                "changed\n"
+            }
+        );
+    }
+    Ok(())
+}

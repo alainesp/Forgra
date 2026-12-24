@@ -58,11 +58,13 @@ pub(super) fn document(tasks: &[crate::artifacts::Outcome]) -> String {
 pub(in crate::tui) struct SubtasksDialog {
     pub(super) target: DialogBodySelectionTarget,
     source: Arc<str>,
+    split: Option<Arc<plan::SplitIdentity>>,
     key: Option<(MarkdownPreviewCacheKey, u16)>,
     #[cfg(test)]
     pub(in crate::tui) layouts: usize,
     pub(super) body: Option<SelectableDialogBody>,
     pub(super) area: Rect,
+    run: Option<Rect>,
     close: Rect,
     pub(super) scroll: usize,
     reading: DialogReading,
@@ -115,6 +117,10 @@ impl TuiApp {
         self.finish_dialog_body_selection_drag();
         self.subtasks = Some(SubtasksDialog {
             target,
+            split: self
+                .user_question_state
+                .as_ref()
+                .and_then(|s| s.plan_reading.displayed_split.clone()),
             source,
             body: None,
             key: None,
@@ -122,6 +128,7 @@ impl TuiApp {
             layouts: 0,
             scroll: 0,
             area: Rect::default(),
+            run: None,
             close: Rect::default(),
             reading: Default::default(),
             parent_selection: self.dialog_body_selection.take(),
@@ -145,7 +152,10 @@ impl TuiApp {
         let Some(d) = &self.subtasks else {
             return false;
         };
-        if self
+        if d.split.as_ref().is_none_or(|id| {
+            self.pending_user_question_dialog()
+                .is_some_and(|q| q.plan().and_then(|p| p.split.as_ref()) == Some(id))
+        }) && self
             .subtask_owner()
             .is_some_and(|(t, s)| t == d.target && (Arc::ptr_eq(&s, &d.source) || s == d.source))
         {
@@ -165,6 +175,18 @@ impl TuiApp {
     }
 
     pub(in crate::tui) fn render_subtasks(&mut self, frame: &mut Frame<'_>, root: Rect) {
+        let count = self
+            .pending_user_question_dialog()
+            .and_then(|q| {
+                let p = q.plan()?;
+                p.split.as_ref()?;
+                Some(p.suggestions.as_ref()?.0)
+            })
+            .filter(|_| {
+                self.subtasks.as_ref().is_some_and(|d| d.split.is_some())
+                    && self.owns_workspace()
+                    && self.plan_approval_feedback.is_none()
+            });
         let d = self.subtasks.as_mut().unwrap();
         let popup = inset_rect(
             root,
@@ -218,7 +240,7 @@ impl TuiApp {
             selection.row_count = body.row_count();
             selection.body_area = area;
         }
-        let close = if width >= 20 { "[ Close ]" } else { "[x]" };
+        let close = if width >= 20 { "[ Close ]" } else { "[Esc]" };
         d.close = Rect::new(
             area.right().saturating_sub(close.len() as u16),
             popup.y,
@@ -229,7 +251,18 @@ impl TuiApp {
             .borders(Borders::ALL)
             .border_style(self.palette.border_style())
             .title_top(Line::from(close).right_aligned());
-        if width >= 20 {
+        d.run = None;
+        if let Some(count) = count
+            && width >= 24
+        {
+            let label = if width >= 34 {
+                format!("[X] Run {count} subtasks")
+            } else {
+                "Run subtasks".into()
+            };
+            d.run = Some(Rect::new(area.x, popup.y, label.len() as u16, 1));
+            block = block.title(label);
+        } else if width >= 20 {
             block = block.title(" Subtasks ")
         }
         if body.max_scroll(area.height) > 0 {
@@ -266,6 +299,12 @@ impl TuiApp {
     pub(in crate::tui) fn subtasks_key(&mut self, key: KeyEvent) {
         let page = self.subtasks.as_ref().unwrap().area.height as isize;
         match key.code {
+            KeyCode::Char('x' | 'X')
+                if key.kind == KeyEventKind::Press
+                    && (key.modifiers - KeyModifiers::SHIFT).is_empty() =>
+            {
+                self.submit_split();
+            }
             KeyCode::Esc => self.close_subtasks(),
             KeyCode::Up | KeyCode::Left => self.scroll_subtasks(-1),
             KeyCode::Down | KeyCode::Right => self.scroll_subtasks(1),
@@ -281,6 +320,11 @@ impl TuiApp {
     pub(in crate::tui) fn subtasks_mouse(&mut self, m: MouseEvent) {
         let d = self.subtasks.as_ref().unwrap();
         match m.kind {
+            MouseEventKind::Down(MouseButton::Left)
+                if d.run.is_some_and(|r| point_in_rect(m.column, m.row, r)) =>
+            {
+                self.submit_split();
+            }
             MouseEventKind::Down(MouseButton::Left) if point_in_rect(m.column, m.row, d.close) => {
                 self.close_subtasks()
             }

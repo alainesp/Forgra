@@ -455,6 +455,7 @@ fn enqueue_rejects_child_subtask_for_commit_and_pr() {
     let mut metadata = TaskMetadata::new("workflow", root.clone(), None, TaskKind::Workflow, 1);
     metadata.status = TaskStatus::Completed;
     metadata.parent_subtask = Some(crate::artifacts::TaskParentSubtask {
+        workflow: None,
         parent_task_id: Uuid::new_v4(),
         index: 1,
         total: 2,

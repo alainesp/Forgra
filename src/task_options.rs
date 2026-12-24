@@ -193,6 +193,20 @@ impl TaskOptions {
         self.diagnostic.is_some() && self.explain_diagnostic
     }
 
+    pub(crate) fn plan_child(&self, previous: Option<Uuid>) -> Self {
+        let mut options = self.clone();
+        options.depends_on.extend(previous);
+        options.refactor_override = None;
+        options.git_delivery = None;
+        options.tracker_source = None;
+        options.github_source = None;
+        options.automation_source = None;
+        options.diagnostic = None;
+        options.explain_diagnostic = false;
+        options.repair_models.clear();
+        options
+    }
+
     pub fn serial() -> Self {
         Self::default().with_serial(true)
     }

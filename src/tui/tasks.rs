@@ -4465,6 +4465,38 @@ impl TuiApp {
         if matches!(metadata.status, TaskStatus::Queued | TaskStatus::Running) {
             bail!("task {task_id} is already active");
         }
+        let interrupted = metadata
+            .plan_group()
+            .filter(|g| {
+                metadata.status == TaskStatus::Stopped
+                    && g.phase == crate::artifacts::GroupPhase::Executing
+                    && g.pause.is_some()
+            })
+            .and_then(|g| metadata.subtasks.as_ref()?.children.get(g.results.len()))
+            .map(|c| c.task_id);
+        if let Some(id) = interrupted
+            && self.active_task_key_for_task_id(id).is_some()
+        {
+            bail!("Wait for the interrupted child to stop");
+        }
+        if let Some(g) = metadata.subtasks.as_mut().and_then(|s| s.workflow.as_mut())
+            && g.awaiting_integration()
+        {
+            g.pause = None;
+            metadata.dependency_blocker = None;
+            store.set_task_status(&mut metadata, TaskStatus::WaitingForDependencies)?;
+            drop(lock);
+            self.refresh_tasks();
+            if let Some(id) = interrupted
+                && ArtifactStore::open(&self.state_dir, id)?
+                    .read_metadata()?
+                    .status
+                    == TaskStatus::Stopped
+            {
+                return self.launch_resume_task(id, app_tx);
+            }
+            return Ok(());
+        }
         if matches!(metadata.kind, TaskKind::SubtaskGroup { .. }) {
             bail!("resume a stopped aggregate delivery with forgra task resume {task_id}");
         }

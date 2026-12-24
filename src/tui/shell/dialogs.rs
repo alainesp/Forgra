@@ -5985,8 +5985,11 @@ fn review_checklist(question: &UserQuestionDialog) -> Option<&ReviewCheckpoint> 
     }
 }
 
-fn approval_button_label(question: &UserQuestionDialog, button: ApprovalButton) -> &'static str {
+fn approval_button_label(question: &UserQuestionDialog, button: ApprovalButton) -> &str {
     match button {
+        ApprovalButton::RunSubtasks => question
+            .plan()
+            .map_or("Run subtasks", |p| p.run_label.as_str()),
         ApprovalButton::Continue
             if matches!(
                 question.presentation,
@@ -6022,7 +6025,9 @@ fn approval_question_display_text(question: &str) -> std::borrow::Cow<'_, str> {
 fn approval_button_base_style(button: ApprovalButton, palette: ThemePalette) -> Style {
     match button {
         ApprovalButton::Continue => primary_dialog_button_style(palette),
-        ApprovalButton::ViewDiffs => Style::default().fg(palette.accent),
+        ApprovalButton::RunSubtasks | ApprovalButton::ViewDiffs => {
+            Style::default().fg(palette.accent)
+        }
         ApprovalButton::Retry => Style::default().fg(palette.warning),
         ApprovalButton::Block => Style::default().fg(palette.error),
     }
@@ -6243,12 +6248,17 @@ pub(in crate::tui) struct ApprovalDialogBodyLayout {
 fn wrapped_approval_buttons(
     question: &UserQuestionDialog,
     width: u16,
-) -> Vec<Vec<(ApprovalButton, &'static str)>> {
+) -> Vec<Vec<(ApprovalButton, &str)>> {
     let mut rows = Vec::new();
     let mut row = Vec::new();
     let mut used = 0;
     for &button in approval_dialog_buttons_for_question(question).unwrap_or_default() {
         let label = approval_button_label(question, button);
+        let label = if button == ApprovalButton::RunSubtasks && width < 48 {
+            "Run subtasks"
+        } else {
+            label
+        };
         let len = label.len() as u16;
         if !row.is_empty() && used + len > width {
             rows.push(std::mem::take(&mut row));
@@ -6329,12 +6339,15 @@ pub(in crate::tui) fn render_approval_dialog(
             state.as_deref(),
         );
 
-        let button_rows =
-            if (checklist.is_some() || question.step_id == "replan") && feedback.is_none() {
-                wrapped_approval_buttons(question, content_width)
-            } else {
-                Vec::new()
-            };
+        let button_rows = if (checklist.is_some()
+            || question.step_id == "replan"
+            || question.plan().is_some_and(|p| p.split.is_some()))
+            && feedback.is_none()
+        {
+            wrapped_approval_buttons(question, content_width)
+        } else {
+            Vec::new()
+        };
         let extra = button_rows.len().saturating_sub(1) as u16;
         let controls = approval_dialog_footer_height(feedback.is_some(), show_question) + extra;
         let limit = area
@@ -6385,7 +6398,7 @@ pub(in crate::tui) fn render_approval_dialog(
         }
     };
     let tests = match &question.checkpoint_body {
-        Some(CheckpointBody::Tests(result)) => {
+        Some(CheckpointBody::Tests { result, .. }) => {
             let buttons = approval_dialog_buttons_for_question(question).unwrap_or_default();
             let labels = buttons
                 .iter()
@@ -7053,7 +7066,7 @@ fn approval_dialog_title_line(
             Line::from("Refactor Results")
         }
         Some(CheckpointBody::Implementation(..)) => Line::from("Implementation Result"),
-        Some(CheckpointBody::Tests(_)) => tests_checkpoint_title(question),
+        Some(CheckpointBody::Tests { .. }) => tests_checkpoint_title(question),
         Some(CheckpointBody::CommitMessage(_)) => Line::from(GIT_COMMIT_MESSAGE_TITLE),
         Some(CheckpointBody::GitConflictResolution(_)) => Line::from("Conflict Resolution"),
         Some(CheckpointBody::Review(review)) => {
@@ -7161,7 +7174,7 @@ fn approval_dialog_body(
         Some(CheckpointBody::Implementation(result, presentation)) => {
             implementation_checkpoint_body(result, *presentation, body_width, palette, icon_mode)
         }
-        Some(CheckpointBody::Tests(result)) => SelectableDialogBody::from_exact_text(
+        Some(CheckpointBody::Tests { result, .. }) => SelectableDialogBody::from_exact_text(
             completion::tests_checkpoint_text(&question.question, result, palette),
             body_width as usize,
         ),
@@ -7963,6 +7976,16 @@ pub(in crate::tui) fn approval_body_selection_target(
     }
 }
 
+fn tests_retry_required(question: &UserQuestionDialog) -> bool {
+    matches!(
+        question.checkpoint_body,
+        Some(CheckpointBody::Tests {
+            retry_required: true,
+            ..
+        })
+    )
+}
+
 fn approval_dialog_buttons_for_question(
     question: &UserQuestionDialog,
 ) -> Option<&'static [ApprovalButton]> {
@@ -7981,7 +8004,20 @@ fn approval_dialog_buttons_for_question(
         question.presentation,
         UserQuestionPresentation::ConflictScopeApproval { .. }
     ) && question.conflict_review().is_none_or(|r| !r.verified);
-    if unreadable_review {
+    if question.plan().is_some_and(|p| p.split.is_some())
+        && matches!(
+            question.presentation,
+            UserQuestionPresentation::PlanApproval { .. }
+        )
+    {
+        return Some(&[
+            ApprovalButton::Continue,
+            ApprovalButton::RunSubtasks,
+            ApprovalButton::Retry,
+            ApprovalButton::Block,
+        ]);
+    }
+    if unreadable_review || tests_retry_required(question) {
         return Some(&[ApprovalButton::Retry, ApprovalButton::Block]);
     }
     match (
@@ -10572,11 +10608,17 @@ impl TuiApp {
     }
 
     pub(in crate::tui) fn pending_user_question_dialog(&self) -> Option<UserQuestionDialog> {
-        if let Some(dialog) = self.protected_user_question_dialog() {
-            return Some(dialog);
+        let mut dialog = self
+            .protected_user_question_dialog()
+            .or_else(|| self.pending_unprotected_user_question_dialog())?;
+        if (!self.owns_workspace() || self.plan_approval_feedback.is_some())
+            && let Some(CheckpointBody::Plan {
+                document: Some(p), ..
+            }) = &mut dialog.checkpoint_body
+        {
+            p.split = None;
         }
-
-        self.pending_unprotected_user_question_dialog()
+        Some(dialog)
     }
 
     pub(in crate::tui) fn select_visible_modal_dialog(&mut self) -> Option<VisibleModalDialog> {
@@ -11263,7 +11305,7 @@ impl TuiApp {
             }
             _ => None,
         }?;
-        let (question, presentation, question_kind, options, value) = persisted;
+        let (mut question, presentation, question_kind, options, value) = persisted;
         let restored_indices = value
             .as_ref()
             .and_then(|value| value.get("restored_indices"))
@@ -11290,7 +11332,15 @@ impl TuiApp {
                             TestsDialogResult::Unavailable(format!("Result unavailable. {error:#}"))
                         }
                     };
-                    Some(CheckpointBody::Tests(result))
+                    let retry_required = run.metadata.in_plan_group()
+                        && !matches!(&result, TestsDialogResult::Available(tests) if tests.passed);
+                    if retry_required && value.is_none() {
+                        question = crate::task_runner::GROUP_TESTS_FAILED.to_owned();
+                    }
+                    Some(CheckpointBody::Tests {
+                        result,
+                        retry_required,
+                    })
                 } else {
                     let artifact_path = checkpoint_artifact_path(run, step);
                     let output_type_title = queued_schema_title.map(str::to_owned).or_else(|| {
@@ -12542,6 +12592,16 @@ impl TuiApp {
         app_tx: &mpsc::UnboundedSender<TuiMessage>,
         _log_tx: &mpsc::UnboundedSender<TaskEvent>,
     ) -> Result<()> {
+        if self.splitting.is_some() {
+            return Ok(());
+        }
+        if button == ApprovalButton::Continue && tests_retry_required(question) {
+            return Ok(());
+        }
+        if button == ApprovalButton::RunSubtasks {
+            self.submit_split();
+            return Ok(());
+        }
         if button != ApprovalButton::ViewDiffs
             && !self.ensure_workspace_owner("answer task questions")
         {
@@ -12552,6 +12612,7 @@ impl TuiApp {
         }
         let key_id = user_question_key(question);
         match button {
+            ApprovalButton::RunSubtasks => unreachable!(),
             ApprovalButton::Continue => {
                 let reason = self.answer_resume_reason(question.task_id);
                 let blocking_override = review_checklist(question)

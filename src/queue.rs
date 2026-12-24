@@ -2447,6 +2447,19 @@ fn validate_task_delivery_enqueue_request(
 
 fn validate_task_delivery_metadata(patch: &Utf8Path, metadata: &TaskMetadata) -> Result<()> {
     validate_task_delivery_metadata_basics(metadata)?;
+    if let Some(g) = metadata.plan_group() {
+        let r = g
+            .integration
+            .as_ref()
+            .context("Missing verified integration")?;
+        anyhow::ensure!(
+            g.phase == crate::artifacts::GroupPhase::Verified
+                && !r.empty
+                && r.id == metadata.id
+                && r.digest == crate::trust_store::sha256_hex(&std::fs::read(patch)?),
+            "Integration patch is not verified"
+        );
+    }
     if !final_patch_path_is_real(patch) {
         if matches!(metadata.kind, TaskKind::SubtaskGroup { .. }) {
             bail!("subtask group tasks cannot be applied before a parent final patch exists");
@@ -4942,7 +4955,14 @@ impl QueueExecutor {
         patch: &Utf8Path,
         metadata: &TaskMetadata,
     ) -> Result<()> {
-        if let Err(error) = validate_task_delivery_metadata(patch, metadata) {
+        let validation = validate_task_delivery_metadata(patch, metadata).and_then(|()| {
+            if metadata.plan_group().is_some() {
+                let store = ArtifactStore::find_from(&self.store.base, metadata.id)?;
+                crate::task_runner::plan_subtasks::check_delivery(&store, metadata)?;
+            }
+            Ok(())
+        });
+        if let Err(error) = validation {
             let message = format!("{error:#}");
             item.status = QueueItemStatus::Blocked;
             item.error = Some(message);

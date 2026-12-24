@@ -223,3 +223,7 @@ Waiting command results expose `pending_step_id` in JSON. In task metadata, use 
 ## Refactor eligibility
 
 Set `refactor.minimum_difficulty` in `.forgra/config.json` to `low` (all), `medium` (4+), `high` (7+, default), `xhigh` (9+) or `disabled`. CLI and automatic Plan approvals use the threshold saved at task preparation. Refactor defaults to Auto. For a manual checkpoint use `forgra task answer <task_id> refactor --accept`. An explicit retry is unavailable once Tests starts.
+
+## Plan subtask groups
+
+Inspect the original task and its children with the ordinary task commands. The owning TUI coordinates execution, recovery and integration. Saving an approval or rejection for a group member leaves continuation to the TUI. Use the original task ID for delivery and for downstream dependencies.

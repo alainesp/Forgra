@@ -662,7 +662,9 @@ fn project_task_actions(
             projection.dependency_transition =
                 evaluation.is_satisfied() || evaluation.problem_message().is_some();
         }
-        if task.metadata.status == TaskStatus::Queued && !task.metadata.depends_on.is_empty() {
+        if task.metadata.status == TaskStatus::Queued
+            && (task.metadata.in_plan_group() || !task.metadata.depends_on.is_empty())
+        {
             projection.dependency_wait =
                 !evaluate_task_dependencies(base, &task.metadata).is_satisfied();
         }
@@ -672,6 +674,11 @@ fn project_task_actions(
                 || batch_heads.contains_key(&task.metadata.id))
         {
             let mut metadata = task.metadata.clone();
+            // Serial predecessors are external delivery owners. The ordinary
+            // dependency evaluation separately checks the group's sibling gate.
+            if metadata.plan_member().is_some() {
+                metadata.parent_subtask = None;
+            }
             metadata.depends_on = manifest.serial_predecessors().to_vec();
             if let Some(earlier) = batch_heads.get(&metadata.id) {
                 metadata.depends_on.extend_from_slice(earlier);
@@ -1526,11 +1533,25 @@ impl TuiApp {
                 _ => None,
             })
             .collect::<Vec<_>>();
+        let groups = self
+            .recent_tasks
+            .iter()
+            .filter(|r| {
+                self.owns_workspace()
+                    && r.metadata.plan_group().is_some()
+                    && r.metadata.status == TaskStatus::WaitingForDependencies
+            })
+            .map(|r| r.metadata.id)
+            .collect::<Vec<_>>();
         let finishes = self.pending_finishes.clone();
         let tx = app_tx.clone();
         tokio::spawn(async move {
             let snapshot_base = base.clone();
             let result = tokio::task::spawn_blocking(move || {
+                for id in groups {
+                    crate::task_runner::plan_subtasks::reconcile(&snapshot_base, id)
+                        .map_err(|e| format!("{e:#}"))?;
+                }
                 load_task_dashboard_snapshot(
                     &snapshot_base,
                     recent_cache,

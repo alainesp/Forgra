@@ -251,6 +251,9 @@ fn step_display_name(id: &str) -> &str {
 }
 
 #[cfg(all(test, feature = "tui-harness-tests"))]
+pub(crate) use scheduler::assert_plan_subtask_launch;
+
+#[cfg(all(test, feature = "tui-harness-tests"))]
 mod tests;
 
 #[cfg(all(test, feature = "tui-harness-tests"))]

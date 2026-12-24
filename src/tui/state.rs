@@ -229,6 +229,15 @@ pub(super) struct PendingQuit {
 pub(super) enum ConfirmAction {
     ReplaceGlobalDefaults,
     StopBlocker(Uuid),
+    RetryPlanChild {
+        parent: Uuid,
+        result: Box<crate::artifacts::GroupResult>,
+    },
+    StopPlanChild {
+        parent: Uuid,
+        child: Uuid,
+        task_key: TaskKey,
+    },
     ApplyFinal {
         task_id: Uuid,
     },
@@ -294,7 +303,10 @@ pub(super) enum ConfirmAction {
 impl ConfirmAction {
     pub(super) fn task_id_target(&self) -> Option<Uuid> {
         match self {
-            Self::StopBlocker(task_id)
+            Self::RetryPlanChild {
+                parent: task_id, ..
+            }
+            | Self::StopBlocker(task_id)
             | Self::ApplyFinal { task_id }
             | Self::CleanupSelected { task_id } => Some(*task_id),
             Self::AbortInteractiveSession { .. } | Self::CleanupInteractiveSession { .. } => None,
@@ -305,6 +317,7 @@ impl ConfirmAction {
             | Self::ClosePane { .. }
             | Self::QuitWithLiveInteractive
             | Self::QuitWithLiveTerminals
+            | Self::StopPlanChild { .. }
             | Self::AbortTask { .. }
             | Self::ViewImplementationDiffs { .. }
             | Self::AddVisibleFeatureSuggestions { .. }
@@ -321,10 +334,11 @@ impl ConfirmAction {
 
     pub(super) fn task_key_target(&self) -> Option<TaskKey> {
         match self {
-            Self::AbortTask { task_key, .. } | Self::ContinueLimitRisk { task_key } => {
-                Some(*task_key)
-            }
-            Self::StopBlocker(_)
+            Self::StopPlanChild { task_key, .. }
+            | Self::AbortTask { task_key, .. }
+            | Self::ContinueLimitRisk { task_key } => Some(*task_key),
+            Self::RetryPlanChild { .. }
+            | Self::StopBlocker(_)
             | Self::ApplyFinal { .. }
             | Self::CleanupSelected { .. }
             | Self::AbortInteractiveSession { .. }
@@ -352,7 +366,8 @@ impl ConfirmAction {
         match self {
             Self::AbortInteractiveSession { session_id }
             | Self::CleanupInteractiveSession { session_id } => Some(*session_id),
-            Self::StopBlocker(_)
+            Self::RetryPlanChild { .. }
+            | Self::StopBlocker(_)
             | Self::ApplyFinal { .. }
             | Self::CleanupSelected { .. }
             | Self::StopAcpTurn { .. }
@@ -362,6 +377,7 @@ impl ConfirmAction {
             | Self::ClosePane { .. }
             | Self::QuitWithLiveInteractive
             | Self::QuitWithLiveTerminals
+            | Self::StopPlanChild { .. }
             | Self::AbortTask { .. }
             | Self::ViewImplementationDiffs { .. }
             | Self::AddVisibleFeatureSuggestions { .. }
@@ -391,7 +407,10 @@ impl ConfirmAction {
             Self::CleanupSelected { .. } => Some("clean up tasks"),
             Self::AbortInteractiveSession { .. } => Some("abort interactive sessions"),
             Self::CleanupInteractiveSession { .. } => Some("clean up interactive sessions"),
-            Self::StopBlocker(_) | Self::AbortTask { .. } => Some("abort tasks"),
+            Self::RetryPlanChild { .. } => Some("retry Plan subtask"),
+            Self::StopBlocker(_) | Self::StopPlanChild { .. } | Self::AbortTask { .. } => {
+                Some("abort tasks")
+            }
             Self::RunForEachBatch { .. } => Some("run /for-each batches"),
             Self::RunAuditCodebaseFanout { .. } => Some("run /audit-codebase fanout"),
             Self::AddVisibleFeatureSuggestions { .. } => Some("add feature suggestions to backlog"),

@@ -260,7 +260,10 @@ struct DashboardRecentCardSnapshot<'a> {
 impl<'a> DashboardRecentCardSnapshot<'a> {
     fn new(parent: &'a RecentTask, indexes: &DashboardTaskIndexes<'a>) -> Self {
         let mut display = parent;
-        if matches!(parent.metadata.kind, TaskKind::SubtaskGroup { .. })
+        if (matches!(parent.metadata.kind, TaskKind::SubtaskGroup { .. })
+            || parent.metadata.plan_group().is_some_and(|g| {
+                g.phase == crate::artifacts::GroupPhase::Executing && g.pause.is_none()
+            }))
             && let Some(subtasks) = parent.metadata.subtasks.as_ref()
         {
             for child in &subtasks.children {
@@ -2537,12 +2540,17 @@ impl TuiApp {
         parent: &RecentTask,
         indexes: &DashboardTaskIndexes<'_>,
     ) -> Option<DashboardCostSummary> {
-        if !matches!(parent.metadata.kind, TaskKind::SubtaskGroup { .. }) {
+        if parent.metadata.plan_group().is_none()
+            && !matches!(parent.metadata.kind, TaskKind::SubtaskGroup { .. })
+        {
             return None;
         }
         let subtasks = parent.metadata.subtasks.as_ref()?;
         let mut summary = DashboardCostSummary::default();
-        let mut found_child = false;
+        let mut found_child = parent.metadata.plan_group().is_some();
+        if found_child {
+            summary.merge(self.dashboard_task_cost_summary(parent));
+        }
         for child in &subtasks.children {
             let Some(child_run) = indexes.recent(child.task_id) else {
                 continue;
@@ -2573,6 +2581,87 @@ impl TuiApp {
             }
             _ => None,
         }
+    }
+
+    pub(super) fn plan_child_key(&mut self, code: KeyCode) -> bool {
+        let id = match self.resolved_task_card_selection() {
+            Some(TaskCardSelection::Recent(id)) => id,
+            Some(TaskCardSelection::Active(key)) => {
+                match self.active_tasks.get(&key).and_then(|a| a.task_id) {
+                    Some(id) => id,
+                    None => return false,
+                }
+            }
+            _ => return false,
+        };
+        let Some(run) = self.recent_task(id) else {
+            return false;
+        };
+        let parent = run
+            .metadata
+            .parent_subtask
+            .as_ref()
+            .map_or(id, |p| p.parent_task_id);
+        let Some(s) = self
+            .recent_task(parent)
+            .and_then(|r| r.metadata.subtasks.as_ref())
+        else {
+            return false;
+        };
+        let Some(g) = s.workflow.as_ref() else {
+            return false;
+        };
+        let n = s.children.len();
+        if n == 0 {
+            return false;
+        }
+        let index = self
+            .selected_plan_child
+            .filter(|(p, _)| *p == parent)
+            .map_or(g.results.len(), |(_, i)| i)
+            .min(n - 1);
+        match code {
+            KeyCode::Up | KeyCode::Down => {
+                let i = if code == KeyCode::Up {
+                    (index + n - 1) % n
+                } else {
+                    (index + 1) % n
+                };
+                self.status_message = Some(format!(
+                    "Subtask {}/{}  {}  Alt+Enter opens output, Alt+R retries",
+                    i + 1,
+                    n,
+                    s.children[i].title
+                ));
+                self.selected_plan_child = Some((parent, i));
+            }
+            KeyCode::Enter => {
+                self.open_dashboard_task_output_tab(s.children[index].task_id);
+            }
+            KeyCode::Char('r' | 'R') => {
+                if g.phase == crate::artifacts::GroupPhase::Executing
+                    && let Some(result) = g.results.get(index)
+                {
+                    self.confirmation = Some((
+                        format!(
+                            "Retry {}? Interrupt and archive subtask {} and all later work through {}.",
+                            s.children[index].title,
+                            index + 1,
+                            n
+                        ),
+                        ConfirmAction::RetryPlanChild {
+                            parent,
+                            result: Box::new(result.clone()),
+                        },
+                    ));
+                } else {
+                    self.error_message =
+                        Some("Subtask retry requires a published result before integration".into())
+                }
+            }
+            _ => return false,
+        }
+        true
     }
 
     fn selected_dashboard_action_selection(&self) -> Option<TaskCardSelection> {
@@ -3379,6 +3468,25 @@ impl TuiApp {
         suppress_step_failure_dialog_on_finish: bool,
     ) {
         if let TaskCardSelection::Active(task_key) = selection {
+            if let Some(child) = self.active_tasks.get(&task_key).and_then(|a| a.task_id)
+                && let Some(p) = self
+                    .recent_task(child)
+                    .and_then(|t| t.metadata.parent_subtask.as_ref())
+                    .filter(|p| p.workflow.is_some())
+            {
+                self.confirmation = Some((
+                    format!(
+                        "Stop the group and interrupt subtask {}/{}? Resume the parent to continue.",
+                        p.index, p.total
+                    ),
+                    ConfirmAction::StopPlanChild {
+                        parent: p.parent_task_id,
+                        child,
+                        task_key,
+                    },
+                ));
+                return;
+            }
             self.confirmation = Some((
                 "Abort this active task? Metadata, logs, artifacts, patches, and worktrees will remain."
                     .to_owned(),
@@ -5560,10 +5668,21 @@ fn dashboard_step_summary(
 }
 
 fn dashboard_subtask_badge(parent: &RecentTask, display_run: &RecentTask) -> Option<String> {
-    if !matches!(parent.metadata.kind, TaskKind::SubtaskGroup { .. }) {
+    if parent.metadata.plan_group().is_none()
+        && !matches!(parent.metadata.kind, TaskKind::SubtaskGroup { .. })
+    {
         return None;
     }
     let subtasks = parent.metadata.subtasks.as_ref()?;
+    if let Some(g) = parent.metadata.plan_group()
+        && parent.metadata.id == display_run.metadata.id
+    {
+        return Some(if g.pause.is_some() {
+            "Paused".into()
+        } else {
+            format!("{:?}", g.phase)
+        });
+    }
     let total = subtasks.children.len();
     if total == 0 {
         return None;

@@ -268,6 +268,10 @@ pub(super) fn assess_automation_tasks(
             continue;
         }
         summary.unfinished_rule_ids.insert(source.rule_id.clone());
+        if metadata.in_plan_group() {
+            summary.live_owners.push((metadata.id, source.clone()));
+            continue;
+        }
         if disposition == AwaitingRecovery {
             continue;
         }

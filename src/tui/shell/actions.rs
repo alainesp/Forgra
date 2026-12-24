@@ -142,6 +142,39 @@ impl TuiApp {
                 self.kill_all_process_tabs();
                 return Ok(true);
             }
+            ConfirmAction::RetryPlanChild { parent, result } => {
+                if !self.ensure_workspace_owner("retry Plan subtask") {
+                    return Ok(false);
+                }
+                let affected = crate::task_runner::plan_subtasks::request_retry(
+                    &self.state_dir,
+                    parent,
+                    &result,
+                )?;
+                for id in affected {
+                    if let Some(key) = self.active_task_key_for_task_id(id) {
+                        if self.active_tasks[&key].has_worker() {
+                            self.abort_active_task(key, true, true, Some("retry requested"));
+                        } else {
+                            self.detach_scheduled_task(key, id);
+                        }
+                    }
+                }
+                self.request_workflow_refresh(true);
+            }
+            ConfirmAction::StopPlanChild {
+                parent,
+                child,
+                task_key,
+            } => {
+                if self.ensure_workspace_owner("stop Plan group")
+                    && self.active_tasks.get(&task_key).and_then(|a| a.task_id) == Some(child)
+                {
+                    crate::task_runner::plan_subtasks::pause_child(&self.state_dir, parent, child)?;
+                    self.abort_active_task(task_key, true, true, Some("group stop requested"));
+                    self.request_workflow_refresh(true);
+                }
+            }
             ConfirmAction::AbortTask {
                 task_key,
                 suppress_step_failure_dialog_on_finish,

@@ -635,6 +635,7 @@ pub(in crate::tui) struct TaskOutputActionHit {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(in crate::tui) enum ApprovalButton {
+    RunSubtasks,
     Continue,
     ViewDiffs,
     Retry,
@@ -813,7 +814,10 @@ pub(in crate::tui) enum CheckpointBody {
     ConflictScope(String, DisplayedConflictReview),
     Text(String),
     Implementation(ImplementationResult, ImplementationPresentation),
-    Tests(TestsDialogResult),
+    Tests {
+        result: TestsDialogResult,
+        retry_required: bool,
+    },
     CommitMessage(crate::workflows::types::CommitMessage),
     Review(crate::task_runner::ReviewCheckpoint),
     GitConflictResolution(GitConflictResolutionCheckpoint),

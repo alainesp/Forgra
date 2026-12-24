@@ -146,6 +146,7 @@ pub(in crate::tui) fn recover_startup_tasks(
         return Ok(0);
     }
 
+    let mut groups = vec![];
     let mut recovered = 0;
     let mut queue_items = None;
     for entry in fs::read_dir(&tasks_dir).with_context(|| format!("reading {tasks_dir}"))? {
@@ -179,6 +180,10 @@ pub(in crate::tui) fn recover_startup_tasks(
         else {
             continue;
         };
+        if metadata.plan_group().is_some() && metadata.status == TaskStatus::WaitingForDependencies
+        {
+            groups.push(metadata.id);
+        }
         match crate::task_runner::fix::reconcile_attempt(base, &metadata) {
             Ok(true) => {
                 recovered += 1;
@@ -236,6 +241,12 @@ pub(in crate::tui) fn recover_startup_tasks(
             if metadata.status != TaskStatus::Running {
                 continue;
             }
+            if metadata.in_plan_group()
+                && crate::task_runner::plan_subtasks::recover_completion(&store, &mut metadata)?
+            {
+                recovered += 1;
+                continue;
+            }
             crate::user_questions::reconcile_queued_user_question(&store, &mut metadata)?;
             if metadata.status != TaskStatus::Running {
                 continue;
@@ -251,6 +262,9 @@ pub(in crate::tui) fn recover_startup_tasks(
             preserve_tui_launch_manifest_for_recovered_task(&task_dir)?;
             recovered += 1;
         }
+    }
+    for id in groups {
+        crate::task_runner::plan_subtasks::reconcile(base, id)?;
     }
     Ok(recovered)
 }

@@ -76,6 +76,22 @@ pub(crate) fn classify_dependency_delivery(
     task_id: Uuid,
     metadata: &TaskDependencyMetadata,
 ) -> TaskDeliveryState {
+    if metadata.group.is_some() {
+        return match ArtifactStore::open(base, task_id).and_then(|store| {
+            let task = store.read_metadata()?;
+            crate::task_runner::plan_subtasks::check_delivery(&store, &task)
+        }) {
+            Err(e) => TaskDeliveryState::Problem(format!("{e:#}")),
+            Ok(()) => classify_task_delivery_for_group(base, task_id, metadata),
+        };
+    }
+    classify_task_delivery_for_group(base, task_id, metadata)
+}
+fn classify_task_delivery_for_group(
+    base: &Utf8Path,
+    task_id: Uuid,
+    metadata: &TaskDependencyMetadata,
+) -> TaskDeliveryState {
     let queue_items = match QueueStore::new(base.to_path_buf()).list_items() {
         Ok(items) => items,
         Err(error) => {
@@ -97,6 +113,9 @@ pub(crate) fn classify_task_delivery_for_metadata(
     metadata: &TaskMetadata,
     queue_items: &[QueueItem],
 ) -> TaskDeliveryState {
+    if let Err(e) = crate::task_runner::plan_subtasks::check_delivery(store, metadata) {
+        return TaskDeliveryState::Problem(format!("{e:#}"));
+    }
     classify_task_delivery_for_parts(metadata, final_patch_is_real(store), queue_items)
 }
 
@@ -105,6 +124,18 @@ pub(crate) fn classify_task_delivery_for_parts(
     has_final_patch: bool,
     queue_items: &[QueueItem],
 ) -> TaskDeliveryState {
+    if let Some(group) = metadata.plan_group()
+        && task_delivery_status_ready(metadata.status)
+        && (group.phase != crate::artifacts::GroupPhase::Verified
+            || !group
+                .integration
+                .as_ref()
+                .is_some_and(|r| r.id == metadata.id && r.empty != has_final_patch))
+    {
+        return TaskDeliveryState::Problem(
+            "Missing verified integration or mismatched patch".into(),
+        );
+    }
     classify_delivery(
         metadata.id,
         metadata.status,

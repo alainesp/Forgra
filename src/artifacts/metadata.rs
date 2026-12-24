@@ -349,6 +349,8 @@ pub(crate) struct ConflictReview {
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct StepRetryState {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub group_baseline: Option<GroupBaseline>,
     /// Only a committed send-back can select a numbered planning revision.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) planning_revision: Option<usize>,
@@ -811,9 +813,110 @@ impl StepTaskMetadata {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct TaskSubtasks {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workflow: Option<PlanGroup>,
     #[serde(default, skip_serializing_if = "is_default")]
     pub parallel: bool,
     pub children: Vec<TaskSubtaskRef>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum GroupPhase {
+    Preparing,
+    Executing,
+    Invalidating,
+    IntegrationReady,
+    Integrating,
+    Verified,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PlanMember {
+    pub completion: Option<GroupResult>,
+    pub retry_input: Option<GroupResult>,
+    pub superseded_through: u32,
+    pub inherited_digest: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub refreshed_digest: Option<String>,
+    pub review_override: Option<(u32, crate::workflows::types::ReviewMinimum)>,
+    pub outcome: String,
+    pub generation: u32,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct GroupBaseline {
+    pub sequence: u32,
+    pub head: String,
+    pub digest: String,
+    pub empty: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct GroupResult {
+    pub base_head: String,
+    pub id: Uuid,
+    pub generation: u32,
+    pub predecessor: Option<Uuid>,
+    pub implementation: u32,
+    pub tests: u32,
+    pub review: Option<u32>,
+    pub git: Option<u32>,
+    pub digest: String,
+    pub empty: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PlanGroup {
+    pub sequence: u32,
+    pub attempt: u32,
+    pub question: String,
+    pub markdown_digest: String,
+    pub review_override: Option<(u32, crate::workflows::types::ReviewMinimum)>,
+    pub assessment_digest: String,
+    pub outcomes: Vec<String>,
+    pub generation: u32,
+    pub prepared: usize,
+    pub phase: GroupPhase,
+    pub pause: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub answer_order: Option<u64>,
+    pub serial_predecessors: Vec<Uuid>,
+    pub results: Vec<GroupResult>,
+    pub superseded: Vec<GroupResult>,
+    pub retry_input: Option<GroupResult>,
+    pub integration: Option<GroupResult>,
+    pub instructions: String,
+}
+
+impl PlanGroup {
+    pub(crate) fn awaiting_integration(&self) -> bool {
+        matches!(
+            self.phase,
+            GroupPhase::Preparing
+                | GroupPhase::Executing
+                | GroupPhase::Invalidating
+                | GroupPhase::IntegrationReady
+        )
+    }
+}
+
+impl TaskMetadata {
+    pub fn plan_group(&self) -> Option<&PlanGroup> {
+        self.subtasks.as_ref()?.workflow.as_ref()
+    }
+
+    pub fn plan_member(&self) -> Option<&PlanMember> {
+        self.parent_subtask.as_ref()?.workflow.as_ref()
+    }
+
+    pub fn in_plan_group(&self) -> bool {
+        self.plan_group().is_some() || self.plan_member().is_some()
+    }
 }
 
 impl TaskSubtasks {
@@ -834,6 +937,8 @@ pub struct TaskSubtaskRef {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct TaskParentSubtask {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workflow: Option<PlanMember>,
     pub parent_task_id: Uuid,
     pub index: usize,
     pub total: usize,
@@ -1181,6 +1286,7 @@ pub struct PreviousDelivery {
 
 #[derive(Debug)]
 pub(crate) struct TaskDependencyMetadata {
+    pub group: Option<PlanGroup>,
     pub previous_deliveries: Vec<PreviousDelivery>,
     pub target: Utf8PathBuf,
     pub status: TaskStatus,
@@ -1519,7 +1625,12 @@ impl TaskMetadata {
     pub fn latest_step_execution(&self, step_id: &str) -> Option<&StepExecutionRecord> {
         self.step_executions
             .iter()
-            .filter(|record| record.step_id == step_id)
+            .filter(|record| {
+                record.step_id == step_id
+                    && self
+                        .plan_member()
+                        .is_none_or(|p| record.sequence > p.superseded_through)
+            })
             .max_by_key(|record| record.sequence)
     }
 
@@ -1820,6 +1931,7 @@ mod tests {
             TaskMetadata::new("ask", Utf8PathBuf::from("."), None, TaskKind::Workflow, 1);
         metadata.id = task_id;
         metadata.subtasks = Some(TaskSubtasks {
+            workflow: None,
             parallel: false,
             children: vec![TaskSubtaskRef {
                 task_id: subtask_id,
@@ -1828,6 +1940,7 @@ mod tests {
             }],
         });
         metadata.parent_subtask = Some(TaskParentSubtask {
+            workflow: None,
             parent_task_id,
             index: 0,
             total: 1,

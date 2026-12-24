@@ -1451,17 +1451,35 @@ fn read_answer_value(
 async fn answer_user_command(cwd: &Utf8Path, args: AnswerArgs) -> Result<TaskOutcome> {
     let runner = real_runner()?;
     if args.accept {
-        accept_plan_approval(cwd, args.task_id, &args.step_id)?;
+        let saved = accept_plan_approval(cwd, args.task_id, &args.step_id)?;
+        if crate::artifacts::ArtifactStore::find_from(cwd, args.task_id)?
+            .read_metadata()?
+            .in_plan_group()
+        {
+            return Ok(saved);
+        }
         return runner.resume(cwd, args.task_id).await;
     }
     if let Some(feedback) = args.reject {
-        reject_plan_approval(cwd, args.task_id, &args.step_id, &feedback)?;
+        let saved = reject_plan_approval(cwd, args.task_id, &args.step_id, &feedback)?;
+        if crate::artifacts::ArtifactStore::find_from(cwd, args.task_id)?
+            .read_metadata()?
+            .in_plan_group()
+        {
+            return Ok(saved);
+        }
         return runner.resume(cwd, args.task_id).await;
     }
     if let Some(path) = args.reject_file {
         let feedback = std::fs::read_to_string(&path)
             .with_context(|| format!("reading --reject-file {path}"))?;
-        reject_plan_approval(cwd, args.task_id, &args.step_id, &feedback)?;
+        let saved = reject_plan_approval(cwd, args.task_id, &args.step_id, &feedback)?;
+        if crate::artifacts::ArtifactStore::find_from(cwd, args.task_id)?
+            .read_metadata()?
+            .in_plan_group()
+        {
+            return Ok(saved);
+        }
         return runner.resume(cwd, args.task_id).await;
     }
     if args.dismiss {

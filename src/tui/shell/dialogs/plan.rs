@@ -5,7 +5,20 @@ use crate::tui::dashboard::difficulty_label_spans;
 pub(super) use editor::{CellHit, Editor};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct SplitIdentity {
+    task_id: Uuid,
+    sequence: u32,
+    attempt: u32,
+    question: String,
+    restored: bool,
+    markdown_digest: String,
+    assessment: crate::artifacts::Assessment,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(in crate::tui) struct PlanDocument {
+    pub(super) run_label: String,
+    pub(super) split: Option<std::sync::Arc<SplitIdentity>>,
     pub(super) suggestions: Option<(usize, std::sync::Arc<str>)>,
     markdown: String,
     origin: Option<(u32, String)>,
@@ -78,6 +91,40 @@ impl CheckpointBody {
                         execution
                     },
                 );
+                if step == "plan"
+                    && run.metadata.workflow_id == "plan_implement_review"
+                    && run.metadata.parent_subtask.is_none()
+                    && run.metadata.subtasks.is_none()
+                    && run.metadata.latest_step_execution("implement").is_none()
+                    && run.metadata.effective_artifact_id("plan") == "plan"
+                    && doc.suggestions.as_ref().is_some_and(|s| s.0 >= 2)
+                    && let Some(e) = execution
+                    && let Some(crate::artifacts::PlanClassification::Scored(a)) = &e.difficulty
+                {
+                    let original = run.metadata.step("plan");
+                    if let Some(path) = crate::artifacts::ArtifactStore::latest_plan_question(
+                        &run.task_dir,
+                        &e.execution_dir,
+                    ) && original.is_some_and(|s| {
+                        s.pending_question.as_ref() == Some(&path)
+                            || (s.pending_question.is_none()
+                                && s.error.as_deref() == Some("plan approval dismissed"))
+                    }) {
+                        doc.run_label =
+                            format!("[ X Run {} subtasks ]", doc.suggestions.as_ref().unwrap().0);
+                        doc.split = Some(std::sync::Arc::new(SplitIdentity {
+                            task_id: run.metadata.id,
+                            sequence: e.sequence,
+                            attempt: e.attempt,
+                            assessment: a.clone(),
+                            question: path,
+                            restored: original.is_some_and(|s| s.pending_question.is_none()),
+                            markdown_digest: crate::trust_store::sha256_hex(
+                                doc.markdown.as_bytes(),
+                            ),
+                        }));
+                    }
+                }
                 if step == "replan"
                     && let Some(plan) = run.metadata.latest_step_execution("plan")
                     && let Ok(original) =
@@ -132,6 +179,8 @@ impl PlanDocument {
             }
         }
         Self {
+            run_label: String::new(),
+            split: None,
             suggestions,
             score: assessment.and_then(|a| a.score()),
             forecast: model_execution::Forecast::new(execution),
@@ -365,6 +414,7 @@ impl PlanDocument {
         icons: IconMode,
         editing_feedback: bool,
     ) -> Block<'static> {
+        reading.displayed_split = self.split.clone();
         reading.compare_button = None;
         if reading
             .hit
@@ -586,6 +636,7 @@ pub(in crate::tui) struct PlanReading {
     pub(in crate::tui) show_changes: bool,
     pub(in crate::tui) editor: Editor,
     pub(super) execution: Option<u32>,
+    pub(super) displayed_split: Option<std::sync::Arc<SplitIdentity>>,
     pub(super) current: DialogReading,
     rating: DialogReading,
     scroll: usize,
@@ -750,6 +801,98 @@ impl TuiApp {
         true
     }
 
+    pub(super) fn submit_split(&mut self) -> bool {
+        if self.splitting.is_some()
+            || !self.owns_workspace()
+            || self.plan_approval_feedback.is_some()
+        {
+            return true;
+        }
+        let Some(q) = self.pending_user_question_dialog() else {
+            return false;
+        };
+        let Some(plan) = q.plan() else { return false };
+        let Some(identity) = plan.split.as_ref() else {
+            return false;
+        };
+        let SplitIdentity {
+            sequence,
+            attempt,
+            assessment,
+            question,
+            restored,
+            ..
+        } = identity.as_ref().clone();
+        if restored != q.question_path.is_none()
+            || q.task_id != identity.task_id
+            || (self.subtasks.is_none() && self.layout.displayed_question_path != q.question_path)
+            || q.question_path.as_ref().is_some_and(|p| p != &question)
+        {
+            return true;
+        }
+        let Some(tx) = self.runtime_tx.clone() else {
+            return true;
+        };
+        if self
+            .saved_user_question_drafts
+            .get(&q.key)
+            .is_some_and(|s| !s.notes.text.trim().is_empty())
+            || self
+                .user_question_state
+                .as_ref()
+                .is_some_and(|s| !s.notes.text.trim().is_empty())
+        {
+            self.error_message = Some("Resolve unsent Plan feedback first".into());
+            return true;
+        }
+        let answer_order = match self.allocate_answer_order() {
+            Ok(order) => order,
+            Err(e) => {
+                self.error_message = Some(e.to_string());
+                return true;
+            }
+        };
+        let reading = &self.ensure_user_question_state(&q).plan_reading;
+        if reading.execution != Some(sequence) || reading.displayed_split.as_ref() != Some(identity)
+        {
+            return true;
+        }
+        let edits = reading.submission(plan);
+        let request = crate::task_runner::plan_subtasks::Approval {
+            answer_order,
+            restored,
+            id: q.task_id,
+            sequence,
+            attempt,
+            assessment,
+            question,
+            markdown: plan.markdown.clone(),
+            changes: edits
+                .as_ref()
+                .map(|e| e.changes.to_vec())
+                .unwrap_or_default(),
+            refactor: edits.and_then(|e| e.refactor),
+        };
+        self.splitting = Some(q.key.clone());
+        let base = self.state_dir.clone();
+        tokio::task::spawn_blocking(move || {
+            let result = crate::task_runner::plan_subtasks::approve(&base, request)
+                .map_err(|e| format!("{e:#}"));
+            let recovery = if result.is_ok() {
+                crate::task_runner::plan_subtasks::reconcile(&base, q.task_id).err()
+            } else {
+                None
+            };
+            let _ = tx.send(TuiMessage::PlanSplit(q.key, result));
+            if let Some(e) = recovery {
+                let _ = tx.send(TuiMessage::LinkError(format!(
+                    "Plan accepted, group recovery failed: {e:#}"
+                )));
+            }
+        });
+        true
+    }
+
     pub(super) fn plan_dialog_key(
         &mut self,
         preview: bool,
@@ -762,6 +905,14 @@ impl TuiApp {
         };
         if r.editor.picker_key(key) {
             return true;
+        }
+        if !preview
+            && !editing
+            && key.kind == KeyEventKind::Press
+            && (key.modifiers - KeyModifiers::SHIFT).is_empty()
+            && matches!(key.code, KeyCode::Char('x' | 'X'))
+        {
+            return self.submit_split();
         }
         if editing
             && key.kind == KeyEventKind::Press
@@ -848,6 +999,8 @@ mod tests {
     #[test]
     fn plan_difficulty_narrow_titles_keep_a_collapse_target() {
         let plan = PlanDocument {
+            run_label: String::new(),
+            split: None,
             suggestions: None,
             origin: None,
             changes: None,

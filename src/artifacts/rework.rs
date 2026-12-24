@@ -16,6 +16,17 @@ pub(crate) fn reset_rework_descendants(
     let reset_ids = graph.descendant_step_ids_inclusive(implement_step)?;
     store.ensure_metadata_matches_store(metadata)?;
     *metadata = store.mutate_current_metadata(|current| {
+        if let Some(g) = current.subtasks.as_mut().and_then(|s| s.workflow.as_mut()) {
+            ensure!(
+                matches!(
+                    g.phase,
+                    super::GroupPhase::Integrating | super::GroupPhase::Verified
+                ),
+                "Not integrating"
+            );
+            g.phase = super::GroupPhase::Integrating;
+            g.integration = None;
+        }
         // Only the reviewed implementation may acquire a new model. Keep
         // unrelated options from the latest durable snapshot.
         let id = super::configuration_id(implement_step);
@@ -93,6 +104,22 @@ pub(crate) fn reset_rework_descendants(
                 .filter(|s| s.retry_state.rework.is_some())
                 .count()
                 + 1;
+            // Fresh downstream Plans can have archived rounds outside the runtime graph.
+            let number = if current
+                .plan_member()
+                .is_some_and(|p| p.superseded_through > 0)
+            {
+                current
+                    .step_executions
+                    .iter()
+                    .filter_map(|e| super::rework_number(&e.step_id))
+                    .map(|n| n as usize + 1)
+                    .max()
+                    .unwrap_or(1)
+                    .max(number)
+            } else {
+                number
+            };
             next.id = format!("rework-{number}");
             let previous = &mut current.steps[index];
             previous.status = StepStatus::Completed;

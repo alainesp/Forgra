@@ -133,6 +133,16 @@ pub fn evaluate_task_dependencies(
     base: &Utf8Path,
     metadata: &TaskMetadata,
 ) -> TaskDependencyEvaluation {
+    if metadata.in_plan_group()
+        && crate::task_runner::plan_subtasks::baseline(base, metadata).is_err()
+    {
+        return TaskDependencyEvaluation {
+            dependencies: vec![TaskDependencyStatus {
+                task_id: metadata.id,
+                state: TaskDependencyState::Waiting("Waiting for Plan group".into()),
+            }],
+        };
+    }
     TaskDependencyEvaluation {
         dependencies: metadata
             .depends_on
@@ -204,6 +214,20 @@ impl<'a> DependencyValidator<'a> {
 
         let metadata = read_task_dependency_metadata(self.base, current)
             .with_context(|| format!("validating dependency run '{current}'"))?;
+        if let Some(p) = metadata
+            .parent_subtask
+            .as_ref()
+            .filter(|p| p.workflow.is_some())
+        {
+            let owner = read_task_dependency_metadata(self.base, self.new_task_id).ok();
+            anyhow::ensure!(
+                owner
+                    .and_then(|m| m.parent_subtask)
+                    .is_some_and(|s| s.parent_task_id == p.parent_task_id && s.workflow.is_some()),
+                "Depend on parent {}",
+                p.parent_task_id
+            );
+        }
         if metadata.target != self.target {
             bail!(
                 "dependency run '{}' targets '{}', not '{}'",
@@ -242,6 +266,13 @@ fn evaluate_one_dependency(
         return previous_sibling_dependency_state(metadata.status);
     }
 
+    if let Some(p) = metadata
+        .parent_subtask
+        .as_ref()
+        .filter(|p| p.workflow.is_some())
+    {
+        return TaskDependencyState::Problem(format!("Depend on parent {}", p.parent_task_id));
+    }
     if matches!(
         metadata.status,
         TaskStatus::Completed | TaskStatus::CompletedPendingDelivery
@@ -662,6 +693,7 @@ mod tests {
         for (status, expected) in cases {
             let mut previous = write_task(&root, &root, status, Vec::new());
             previous.parent_subtask = Some(TaskParentSubtask {
+                workflow: None,
                 parent_task_id,
                 index: 1,
                 total: 2,
@@ -676,6 +708,7 @@ mod tests {
             let mut owner = TaskMetadata::new("owner", root.clone(), None, TaskKind::Workflow, 1);
             owner.depends_on = vec![previous.id];
             owner.parent_subtask = Some(TaskParentSubtask {
+                workflow: None,
                 parent_task_id,
                 index: 2,
                 total: 2,
@@ -695,6 +728,7 @@ mod tests {
         let parent_task_id = Uuid::new_v4();
         let mut previous = write_mutating_completed_run(&root, true);
         previous.parent_subtask = Some(TaskParentSubtask {
+            workflow: None,
             parent_task_id,
             index: 1,
             total: 2,
@@ -709,6 +743,7 @@ mod tests {
         let mut owner = TaskMetadata::new("owner", root.clone(), None, TaskKind::Workflow, 1);
         owner.depends_on = vec![previous.id];
         owner.parent_subtask = Some(TaskParentSubtask {
+            workflow: None,
             parent_task_id,
             index: 2,
             total: 2,

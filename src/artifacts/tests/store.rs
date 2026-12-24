@@ -2063,6 +2063,7 @@ fn parent_subtask_patch_copy_fault_preserves_parent_patch_and_propagates() {
         1,
     );
     parent.subtasks = Some(TaskSubtasks {
+        workflow: None,
         parallel: false,
         children: vec![TaskSubtaskRef {
             task_id: child.id,
@@ -2075,6 +2076,7 @@ fn parent_subtask_patch_copy_fault_preserves_parent_patch_and_propagates() {
     parent_store.write_final_patch(old_parent_patch).unwrap();
 
     child.parent_subtask = Some(TaskParentSubtask {
+        workflow: None,
         parent_task_id: parent.id,
         index: 1,
         total: 1,
@@ -2132,6 +2134,7 @@ fn completed_subtask_without_patch_clears_parent_aggregate_patch() {
         1,
     );
     parent.subtasks = Some(TaskSubtasks {
+        workflow: None,
         parallel: false,
         children: vec![
             TaskSubtaskRef {
@@ -2150,6 +2153,7 @@ fn completed_subtask_without_patch_clears_parent_aggregate_patch() {
     let parent_store = ArtifactStore::create(&target, &parent).unwrap();
 
     first.parent_subtask = Some(TaskParentSubtask {
+        workflow: None,
         parent_task_id: parent.id,
         index: 1,
         total: 2,
@@ -2157,6 +2161,7 @@ fn completed_subtask_without_patch_clears_parent_aggregate_patch() {
         previous_sibling_id: None,
     });
     second.parent_subtask = Some(TaskParentSubtask {
+        workflow: None,
         parent_task_id: parent.id,
         index: 2,
         total: 2,

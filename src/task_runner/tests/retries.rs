@@ -201,6 +201,11 @@ async fn why_explain_resolves_current_profile_on_resume_and_retry() {
 #[tokio::test]
 async fn verified_no_change_blocks_a_detached_commit_before_retry_or_delivery() -> Result<()> {
     let (_temp, target) = temp_git_repo();
+    // Keep this fixture on the implementation path when classification is unavailable.
+    crate::harness_config::update_replan_minimum(
+        &target,
+        crate::harness_config::RefactorMinimum::Disabled,
+    )?;
     let original = GitRepo::head_sha_at(&target)?;
     let adapter = Arc::new(ScriptedHarnessAdapter::with_actions([
         (

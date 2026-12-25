@@ -121,7 +121,7 @@ pub struct ForgraConfig {
     pub automation: AutomationConfig,
     pub project_environment: ProjectEnvironmentConfig,
     pub worktrees: WorktreeConfig,
-    pub replan: RefactorConfig,
+    pub replan: ReplanConfig,
     pub refactor: RefactorConfig,
     pub subtasks: SubtasksConfig,
     pub review: ReviewConfig,
@@ -355,7 +355,7 @@ struct RawForgraConfig {
     #[serde(default)]
     worktrees: WorktreeConfig,
     #[serde(default)]
-    replan: RefactorConfig,
+    replan: ReplanConfig,
     #[serde(default)]
     refactor: RefactorConfig,
     #[serde(default, deserialize_with = "crate::json_object::deserialize_object")]
@@ -755,6 +755,25 @@ impl RefactorMinimum {
 #[serde(default, deny_unknown_fields)]
 pub struct RefactorConfig {
     pub minimum_difficulty: RefactorMinimum,
+}
+
+pub(crate) fn default_replan_minimum() -> RefactorMinimum {
+    RefactorMinimum::Disabled
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ReplanConfig {
+    #[serde(default = "default_replan_minimum")]
+    pub minimum_difficulty: RefactorMinimum,
+}
+
+impl Default for ReplanConfig {
+    fn default() -> Self {
+        Self {
+            minimum_difficulty: default_replan_minimum(),
+        }
+    }
 }
 
 pub(crate) fn default_subtasks_minimum() -> RefactorMinimum {
@@ -1228,7 +1247,6 @@ pub(crate) fn onboarding_roles() -> impl Iterator<Item = HarnessRoleInfo> {
 pub(crate) struct OnboardingThresholds {
     pub review: crate::workflows::types::ReviewMinimum,
     pub effort: ReviewReworkEffort,
-    pub replan: RefactorMinimum,
     pub subtasks: RefactorMinimum,
     pub refactor: RefactorMinimum,
 }
@@ -1275,7 +1293,6 @@ pub(crate) fn apply_onboarding_config(
         root["review"]["minimum_impact"] = serde_json::json!(settings.review);
         root["review"]["rework_effort"] = serde_json::json!(settings.effort);
         for (step, minimum) in [
-            ("replan", settings.replan),
             ("subtasks", settings.subtasks),
             ("refactor", settings.refactor),
         ] {
@@ -2321,6 +2338,13 @@ mod tests {
                 .unwrap()
                 .replan
                 .minimum_difficulty,
+            Disabled
+        );
+        assert_eq!(
+            load_validated_forgra_config(&root)
+                .unwrap()
+                .refactor
+                .minimum_difficulty,
             High
         );
         update_replan_minimum(&root, Medium).unwrap();
@@ -2346,6 +2370,22 @@ mod tests {
                 .minimum_difficulty,
             XHigh
         );
+        // Missing sections and fields default Replan to Disabled while
+        // Refactor keeps its 7+ default; explicit values are preserved.
+        for raw in ["{}", r#"{"replan":{}}"#, r#"{"refactor":{}}"#] {
+            fs::write(config_path(&root), raw).unwrap();
+            let config = load_validated_forgra_config(&root).unwrap();
+            assert_eq!(config.replan.minimum_difficulty, Disabled, "{raw}");
+            assert_eq!(config.refactor.minimum_difficulty, High, "{raw}");
+        }
+        fs::write(
+            config_path(&root),
+            r#"{"replan":{"minimum_difficulty":"high"}}"#,
+        )
+        .unwrap();
+        let config = load_validated_forgra_config(&root).unwrap();
+        assert_eq!(config.replan.minimum_difficulty, High);
+        assert_eq!(config.refactor.minimum_difficulty, High);
     }
 
     #[test]

@@ -49,6 +49,9 @@ impl TuiApp {
         else {
             return;
         };
+        if step == "replan" && value == RefactorMinimum::Disabled {
+            return;
+        }
         let root = self.workflow_target_git_root.clone();
         let available = root
             .as_deref()
@@ -72,7 +75,11 @@ impl TuiApp {
             KeyCode::Up => picker.selected = previous_index(picker.selected, OPTIONS.len()),
             KeyCode::Down => picker.selected = next_index(picker.selected, OPTIONS.len()),
             KeyCode::Enter => match self.persist_difficulty(&picker) {
-                Ok(()) => return self.restore_workflow_dialog_focus(picker.return_focus),
+                Ok(()) => {
+                    self.restore_workflow_dialog_focus(picker.return_focus);
+                    self.reconcile_replan_focus();
+                    return;
+                }
                 Err(error) => picker.error = Some(format!("{error:#}")),
             },
             _ => {}

@@ -3031,7 +3031,10 @@ mod planning {
 
     impl Workspace {
         fn new(root: Utf8PathBuf) -> Self {
+            write_forgra_config(&root, r#"{"replan":{"minimum_difficulty":"high"}}"#);
             let mut app = test_app(root);
+            app.forgra_config.replan.minimum_difficulty =
+                crate::harness_config::RefactorMinimum::High;
             let (tx, rx) = mpsc::unbounded_channel();
             let (sender, arrivals) = mpsc::unbounded_channel();
             let mut adapters = HarnessAdapterMap::new();
@@ -3051,6 +3054,11 @@ mod planning {
 
         fn launch(&mut self, mode: TaskAutomationMode) -> Run {
             let (temp, root) = temp_git_root();
+            crate::harness_config::update_replan_minimum(
+                &root,
+                crate::harness_config::RefactorMinimum::High,
+            )
+            .unwrap();
             let label = format!("case-{}", self.calls.len());
             let modes = self.app.live_automation.borrow()[FLOW].clone();
             let options = TaskOptions::default()

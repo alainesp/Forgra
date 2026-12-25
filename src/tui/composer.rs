@@ -5718,10 +5718,21 @@ impl TuiApp {
     }
 
     fn composer_focus_available(&self, focus: ComposerFocus) -> bool {
-        focus.workflow_step().is_none()
-            || (self.composer.mode == ComposerMode::Workflow
-                && self.composer.workflow_id == crate::workflows::PLAN_IMPLEMENT_REVIEW_WORKFLOW_ID
-                && self.focused_chat().is_none())
+        let Some(step) = focus.workflow_step() else {
+            return true;
+        };
+        self.composer.mode == ComposerMode::Workflow
+            && self.composer.workflow_id == crate::workflows::PLAN_IMPLEMENT_REVIEW_WORKFLOW_ID
+            && self.focused_chat().is_none()
+            && !self.workflow_step_hidden(&self.composer.workflow_id, step)
+    }
+
+    pub(super) fn reconcile_replan_focus(&mut self) {
+        if self.composer.focus == ComposerFocus::ReplanDifficulty
+            && self.workflow_step_hidden(&self.composer.workflow_id, "replan")
+        {
+            self.composer.focus = ComposerFocus::Implement;
+        }
     }
 
     fn open_composer_workflow_title_menu_for_focused_step(&mut self, step_id: &str) {

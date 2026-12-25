@@ -368,6 +368,7 @@ fn workflow_composer_preview_uses_minimal_labels_and_title_menu_edits_hidden_har
 fn workflow_composer_progressive_labels_match_every_expansion_boundary() {
     let (_temp, root) = temp_root();
     let mut app = test_app(root);
+    app.forgra_config.replan.minimum_difficulty = crate::harness_config::RefactorMinimum::High;
     expand_workflow_collapsible_steps(&mut app);
     let workflow_id = app.composer.workflow_id.clone();
     let graph = app.workflow_graph_for_id(&workflow_id).unwrap();
@@ -678,6 +679,7 @@ fn workflow_composer_disabled_replan_keeps_profile_on_cold_or_warm_render() {
 fn workflow_composer_progressive_labels_skip_disabled_review() {
     let (_temp, root) = temp_root();
     let mut app = test_app(root);
+    app.forgra_config.replan.minimum_difficulty = crate::harness_config::RefactorMinimum::High;
     expand_workflow_collapsible_steps(&mut app);
     app.forgra_config.review.minimum_impact = ReviewMinimum::Disabled;
     let workflow_id = app.composer.workflow_id.clone();
@@ -1167,6 +1169,7 @@ fn workflow_composer_git_node_uses_antigravity_diagram_label() {
 fn workflow_composer_connector_icons_follow_automation_overrides() {
     let (_temp, root) = temp_root();
     let mut app = test_app(root);
+    app.forgra_config.replan.minimum_difficulty = crate::harness_config::RefactorMinimum::High;
     expand_workflow_collapsible_steps(&mut app);
     let workflow_id = app.composer.workflow_id.clone();
     let graph = app.workflow_graph_for_id(&workflow_id).unwrap();
@@ -1291,6 +1294,7 @@ fn workflow_composer_replan_automation_control_without_io() {
 fn workflow_composer_automation_hits_follow_icon_modes() {
     let (_temp, root) = temp_root();
     let mut app = test_app(root);
+    app.forgra_config.replan.minimum_difficulty = crate::harness_config::RefactorMinimum::High;
     app.palette.text = Color::Rgb(101, 102, 103);
     app.palette.muted = Color::Rgb(201, 202, 203);
     let workflow_id = app.composer.workflow_id.clone();
@@ -1395,6 +1399,7 @@ fn workflow_composer_automation_hits_follow_icon_modes() {
 fn workflow_composer_replan_automation_collapsed_expanded_narrow_scrolled_without_io() {
     let (_temp, root) = temp_root();
     let mut app = test_app(root);
+    app.forgra_config.replan.minimum_difficulty = crate::harness_config::RefactorMinimum::High;
     app.icon_mode = IconMode::Unicode;
     let workflow_id = app.composer.workflow_id.clone();
 
@@ -1716,6 +1721,7 @@ fn workflow_composer_connector_automation_click_toggles_and_clears_overrides() {
 fn workflow_composer_plan_replan_automation_clicks_are_independent() {
     let (_temp, root) = temp_root();
     let mut app = test_app(root.clone());
+    app.forgra_config.replan.minimum_difficulty = crate::harness_config::RefactorMinimum::High;
     let workflow_id = app.composer.workflow_id.clone();
     let live = app.live_automation.subscribe();
 
@@ -3529,6 +3535,7 @@ fn difficulty_composer_focus_tracks_resize_and_clipped_clicks() {
     use crate::harness_config::RefactorMinimum::Disabled;
     let (_temp, root) = temp_git_root();
     let (mut app, tx, logs) = test_app_with_channels(root);
+    app.forgra_config.replan.minimum_difficulty = crate::harness_config::RefactorMinimum::High;
     app.focus_pane = FocusPane::Composer;
     app.composer.focus = ComposerFocus::Implement;
     app.forgra_config.refactor.minimum_difficulty = Disabled;
@@ -3605,11 +3612,33 @@ fn difficulty_composer_focus_tracks_resize_and_clipped_clicks() {
     );
 }
 
+fn assert_no_replan_hits(app: &TuiApp) {
+    assert!(
+        app.layout
+            .composer_workflow_field_hits
+            .iter()
+            .all(|hit| hit.step_id != "replan")
+    );
+    assert!(
+        app.layout
+            .composer_workflow_title_hits
+            .iter()
+            .all(|hit| hit.step_id != "replan")
+    );
+    assert!(
+        app.layout
+            .composer_workflow_collapse_hits
+            .iter()
+            .all(|hit| hit.step_id != "replan")
+    );
+}
+
 #[test]
 fn difficulty_composer_columns_disabled_and_cancel() {
     use crate::harness_config::RefactorMinimum::*;
     let (_temp, root) = temp_git_root();
     let mut app = test_app(root);
+    app.forgra_config.replan.minimum_difficulty = crate::harness_config::RefactorMinimum::High;
     expand_workflow_collapsible_steps(&mut app);
     app.composer.set_prompt("draft".into());
     app.composer.cursor = 2;
@@ -3637,6 +3666,11 @@ fn difficulty_composer_columns_disabled_and_cancel() {
                 assert!(strip.is_ascii(), "{strip}");
             }
             for step in ["replan", "refactor"] {
+                if step == "replan" && value == Disabled {
+                    assert!(!strip.contains("REPLAN"), "{strip}");
+                    assert_no_replan_hits(&app);
+                    continue;
+                }
                 let hit =
                     composer_workflow_field_hit(&app, step, ComposerWorkflowField::Difficulty).area;
                 let icon = activity_icon(ActivityRailItem::Settings, mode)
@@ -3714,7 +3748,8 @@ async fn difficulty_composer_nested_owner_validation_retry() {
     let sub = nested.join("src");
     fs::create_dir_all(&sub).unwrap();
     init_git_repo(&nested);
-    let initial = r#"{"refactor":{"minimum_difficulty":"medium"}}"#;
+    let initial =
+        r#"{"replan":{"minimum_difficulty":"high"},"refactor":{"minimum_difficulty":"medium"}}"#;
     write_forgra_config(&nested, initial);
     let catalog = serde_json::from_value(json!({"harnesses":{"codex":{"models":[
         {"value":"target-model","efforts":["medium"]}
@@ -3722,6 +3757,7 @@ async fn difficulty_composer_nested_owner_validation_retry() {
     .unwrap();
     crate::harness_catalog::save_tui_model_catalog(&nested, &catalog).unwrap();
     let mut app = test_app(root.clone());
+    app.forgra_config.replan.minimum_difficulty = crate::harness_config::RefactorMinimum::High;
     app.explorer.replace_rows(vec![ExplorerRow {
         name: "src".into(),
         path: sub.clone(),
@@ -3865,7 +3901,9 @@ fn difficulty_composer_managed_worktree_shares_owner() {
         .unwrap()
         .acquire_pooled_worktree(uuid::Uuid::new_v4(), "implement")
         .unwrap();
+    write_forgra_config(&tree, r#"{"replan":{"minimum_difficulty":"high"}}"#);
     let mut app = test_app(tree.clone());
+    app.forgra_config.replan.minimum_difficulty = crate::harness_config::RefactorMinimum::High;
     assert_eq!(app.state_dir, root);
     open_minimum(&mut app, "replan");
     app.confirm_difficulty(0);
@@ -3897,6 +3935,8 @@ async fn difficulty_composer_refresh_and_task_snapshots() {
     // The subtask threshold is configured through the project writer; the
     // queued launch preparation resolves it from the target repository.
     crate::harness_config::update_subtasks_minimum(&root, Low).unwrap();
+    crate::harness_config::update_replan_minimum(&root, High).unwrap();
+    app.forgra_config.replan.minimum_difficulty = High;
     launch(&mut app);
     let first = *app.active_tasks.keys().next().unwrap();
     let (refresh, mut rx) = mpsc::unbounded_channel();
@@ -3946,6 +3986,7 @@ async fn difficulty_composer_refresh_and_task_snapshots() {
 fn difficulty_composer_unresolved_target_cannot_write_preview_defaults() {
     let (_temp, root) = temp_root();
     let mut app = test_app(root.clone());
+    app.forgra_config.replan.minimum_difficulty = crate::harness_config::RefactorMinimum::High;
     let path = crate::harness_config::config_path(&root);
     let original = fs::read(&path).ok();
     {
@@ -3967,7 +4008,9 @@ fn difficulty_composer_unresolved_target_cannot_write_preview_defaults() {
 fn difficulty_composer_short_picker_mouse_and_passive_owner() {
     let (_temp, root) = temp_git_root();
     let mut app = test_app(root.clone());
+    app.forgra_config.replan.minimum_difficulty = crate::harness_config::RefactorMinimum::High;
     let mut passive = test_app(root.clone());
+    passive.forgra_config.replan.minimum_difficulty = crate::harness_config::RefactorMinimum::High;
     open_minimum(&mut passive, "replan");
     passive.confirm_difficulty(4);
     assert!(render_to_text(&mut passive, 180, 30).contains("Passive TUI"));
@@ -4030,6 +4073,8 @@ fn difficulty_composer_disabled_profiles_restore_overrides_and_block_stale_edito
     use crate::harness_config::RefactorMinimum::*;
     let (_temp, root) = temp_git_root();
     let mut app = test_app(root);
+    app.forgra_config.replan.minimum_difficulty = High;
+    app.forgra_config.refactor.minimum_difficulty = High;
     expand_workflow_collapsible_steps(&mut app);
     app.palette.muted = Color::Rgb(121, 122, 123);
     let workflow = app.composer.workflow_id.clone();
@@ -4074,17 +4119,34 @@ fn difficulty_composer_disabled_profiles_restore_overrides_and_block_stale_edito
             assert_eq!(node.disabled, node.step_id == step);
         }
         let buffer = render_to_buffer(&mut app, 300, 32);
-        let control =
-            composer_workflow_field_hit(&app, step, ComposerWorkflowField::Difficulty).area;
-        assert_eq!(buffer_area_text(&buffer, hit), "custom-model");
-        assert_eq!(buffer[(control.x, control.y)].fg, app.palette.muted);
-        assert_eq!(buffer[(hit.x, hit.y)].fg, app.palette.muted);
-        assert!(
-            app.layout
-                .composer_workflow_field_hits
-                .iter()
-                .all(|hit| hit.step_id != step || hit.field == ComposerWorkflowField::Difficulty)
-        );
+        if step == "replan" {
+            // Disabled Replan is omitted from the diagram entirely.
+            let visual = composer_workflow_node_for_step(&layout, "replan");
+            assert!(visual.hidden() && visual.disabled);
+            assert!(
+                layout
+                    .layout
+                    .nodes
+                    .iter()
+                    .all(|node| graph.steps()[node.step_index].id != "replan")
+            );
+            assert!(
+                !composer_workflow_preview_strip_text(&app, &buffer_to_text(&buffer))
+                    .contains("REPLAN")
+            );
+            assert_no_replan_hits(&app);
+        } else {
+            let control =
+                composer_workflow_field_hit(&app, step, ComposerWorkflowField::Difficulty).area;
+            assert_eq!(buffer_area_text(&buffer, hit), "custom-model");
+            assert_eq!(buffer[(control.x, control.y)].fg, app.palette.muted);
+            assert_eq!(buffer[(hit.x, hit.y)].fg, app.palette.muted);
+            assert!(
+                app.layout.composer_workflow_field_hits.iter().all(
+                    |hit| hit.step_id != step || hit.field == ComposerWorkflowField::Difficulty
+                )
+            );
+        }
         app.forgra_config.replan.minimum_difficulty = High;
         app.forgra_config.refactor.minimum_difficulty = High;
         assert_eq!(
@@ -4133,6 +4195,7 @@ fn click_workflow_collapse_hit(app: &mut TuiApp, step_id: &str, cell_offset: u16
 fn workflow_composer_collapse_defaults_states_independent_toggling_and_restart_without_io() {
     let (_temp, root) = temp_root();
     let mut app = test_app(root.clone());
+    app.forgra_config.replan.minimum_difficulty = crate::harness_config::RefactorMinimum::High;
     assert!(!app.replan_expanded);
     assert!(!app.refactor_expanded);
     let workflow = app.composer.workflow_id.clone();
@@ -4256,6 +4319,7 @@ fn workflow_composer_collapse_defaults_states_independent_toggling_and_restart_w
 fn workflow_composer_collapse_mouse_padding_preserves_focus_draft_cursor_selection() {
     let (_temp, root) = temp_root();
     let mut app = test_app(root);
+    app.forgra_config.replan.minimum_difficulty = crate::harness_config::RefactorMinimum::High;
     let workflow = app.composer.workflow_id.clone();
     let graph = app.workflow_graph_for_id(&workflow).unwrap();
     let selection = ComposerTextSelection {
@@ -4334,6 +4398,7 @@ fn workflow_composer_collapse_mouse_padding_preserves_focus_draft_cursor_selecti
 fn difficulty_composer_collapse_keyboard_left_right_enter_and_rows_without_io() {
     let (_temp, root) = temp_root();
     let (mut app, tx, logs) = test_app_with_channels(root);
+    app.forgra_config.replan.minimum_difficulty = crate::harness_config::RefactorMinimum::High;
     let workflow = app.composer.workflow_id.clone();
     let graph = app.workflow_graph_for_id(&workflow).unwrap();
     let selection = ComposerTextSelection {
@@ -4455,6 +4520,198 @@ fn difficulty_composer_collapse_keyboard_left_right_enter_and_rows_without_io() 
 }
 
 #[test]
+fn disabled_replan_omitted_from_diagram_focus_and_width_without_io() {
+    use crate::harness_config::RefactorMinimum;
+    let (_temp, root) = temp_git_root();
+    let (mut app, tx, logs) = test_app_with_channels(root);
+    assert_eq!(
+        app.forgra_config.replan.minimum_difficulty,
+        RefactorMinimum::Disabled
+    );
+    let workflow = app.composer.workflow_id.clone();
+    let graph = app.workflow_graph_for_id(&workflow).unwrap();
+    {
+        let _guard = super::super::guarded_fs::forbid_io();
+        for _ in 0..2 {
+            let buffer = render_to_buffer(&mut app, 260, 30);
+            let strip = composer_workflow_preview_strip_text(&app, &buffer_to_text(&buffer));
+            assert!(!strip.contains("REPLAN"), "{strip}");
+            assert!(strip.contains("PLAN"), "{strip}");
+            assert!(strip.contains("IMPLEMENT"), "{strip}");
+            assert_no_replan_hits(&app);
+            let layout = app.composer_workflow_graph_layout(&workflow, &graph);
+            let replan = layout
+                .nodes
+                .iter()
+                .find(|node| node.step_id == "replan")
+                .unwrap();
+            assert!(replan.hidden() && replan.disabled);
+            assert!(layout.layout.nodes.iter().all(|node| node.step_index != 1));
+            assert!(
+                layout
+                    .layout
+                    .edges
+                    .iter()
+                    .any(|edge| edge.from == 0 && edge.to == 2)
+            );
+            assert!(
+                layout
+                    .layout
+                    .edges
+                    .iter()
+                    .all(|edge| edge.from != 1 && edge.to != 1)
+            );
+        }
+        let narrow = render_to_buffer(&mut app, 80, 30);
+        let narrow_strip = composer_workflow_preview_strip_text(&app, &buffer_to_text(&narrow));
+        assert!(!narrow_strip.contains("REPLAN"), "{narrow_strip}");
+    }
+    let disabled_layout = app.composer_workflow_graph_layout(&workflow, &graph);
+    let disabled_width = composer_workflow_preview_content_width_for_test(&graph, &disabled_layout);
+
+    // Keyboard navigation skips the hidden Replan difficulty control.
+    app.focus_pane = FocusPane::Composer;
+    app.composer.focus = ComposerFocus::Target;
+    app.handle_key(KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE), &tx, &logs)
+        .unwrap();
+    assert_eq!(app.composer.focus, ComposerFocus::Implement);
+    app.handle_key(
+        KeyEvent::new(KeyCode::BackTab, KeyModifiers::NONE),
+        &tx,
+        &logs,
+    )
+    .unwrap();
+    assert_eq!(app.composer.focus, ComposerFocus::Target);
+
+    // Re-enabling restores the node between Plan and Implement, retaining
+    // the saved expansion choice.
+    app.replan_expanded = true;
+    app.forgra_config.replan.minimum_difficulty = RefactorMinimum::High;
+    if let Some(cache) = app.workflow_target_settings_cache.as_mut() {
+        cache.config.replan.minimum_difficulty = RefactorMinimum::High;
+    }
+    let enabled_layout = app.composer_workflow_graph_layout(&workflow, &graph);
+    let enabled_width = composer_workflow_preview_content_width_for_test(&graph, &enabled_layout);
+    assert!(enabled_width > disabled_width);
+    assert!(
+        enabled_layout
+            .layout
+            .nodes
+            .iter()
+            .any(|node| node.step_index == 1)
+    );
+    assert!(
+        enabled_layout
+            .layout
+            .edges
+            .iter()
+            .any(|edge| edge.from == 0 && edge.to == 1)
+    );
+    assert!(
+        enabled_layout
+            .layout
+            .edges
+            .iter()
+            .any(|edge| edge.from == 1 && edge.to == 2)
+    );
+    let replan = enabled_layout
+        .nodes
+        .iter()
+        .find(|node| node.step_id == "replan")
+        .unwrap();
+    assert!(!replan.hidden() && !replan.disabled && !replan.collapsed);
+    let buffer = render_to_buffer(&mut app, 260, 30);
+    let strip = composer_workflow_preview_strip_text(&app, &buffer_to_text(&buffer));
+    assert!(strip.contains("REPLAN"), "{strip}");
+}
+
+#[test]
+fn composer_disabling_replan_moves_focus_to_implement_and_preserves_draft() {
+    use crate::harness_config::RefactorMinimum;
+    let (_temp, root) = temp_git_root();
+    let (mut app, tx, logs) = test_app_with_channels(root.clone());
+    app.forgra_config.replan.minimum_difficulty = RefactorMinimum::High;
+    if let Some(cache) = app.workflow_target_settings_cache.as_mut() {
+        cache.config.replan.minimum_difficulty = RefactorMinimum::High;
+    }
+    let selection = ComposerTextSelection {
+        anchor: 1,
+        focus: 4,
+        dragging: false,
+    };
+    app.composer.set_prompt("keep this draft".to_owned());
+    app.composer.cursor = 2;
+    app.composer.selection = Some(selection);
+    app.focus_pane = FocusPane::Composer;
+    app.composer.focus = ComposerFocus::ReplanDifficulty;
+    let key = |app: &mut TuiApp, code: KeyCode| {
+        app.handle_key(KeyEvent::new(code, KeyModifiers::NONE), &tx, &logs)
+            .unwrap();
+    };
+    key(&mut app, KeyCode::Enter);
+    assert!(matches!(
+        app.composer.popover,
+        Some(ComposerPopover::Difficulty(_))
+    ));
+    key(&mut app, KeyCode::Down);
+    key(&mut app, KeyCode::Down);
+    key(&mut app, KeyCode::Enter);
+    assert!(app.composer.popover.is_none(), "{:?}", app.error_message);
+    assert_eq!(app.composer.focus, ComposerFocus::Implement);
+    assert_eq!(app.composer.prompt, "keep this draft");
+    assert_eq!(app.composer.cursor, 2);
+    assert_eq!(app.composer.selection, Some(selection));
+    assert_eq!(
+        crate::harness_config::load_validated_forgra_config(&root)
+            .unwrap()
+            .replan
+            .minimum_difficulty,
+        RefactorMinimum::Disabled
+    );
+    let buffer = render_to_buffer(&mut app, 300, 30);
+    let strip = composer_workflow_preview_strip_text(&app, &buffer_to_text(&buffer));
+    assert!(!strip.contains("REPLAN"), "{strip}");
+    assert!(
+        app.layout
+            .composer_workflow_field_hits
+            .iter()
+            .all(|hit| hit.step_id != "replan")
+    );
+}
+
+#[test]
+fn composer_disabling_replan_save_failure_preserves_diagram() {
+    use crate::harness_config::RefactorMinimum;
+    let (_temp, root) = temp_git_root();
+    let owner = test_app(root.clone());
+    assert!(owner.owns_workspace());
+    let mut passive = test_app(root.clone());
+    assert!(!passive.owns_workspace());
+    passive.forgra_config.replan.minimum_difficulty = RefactorMinimum::High;
+    if let Some(cache) = passive.workflow_target_settings_cache.as_mut() {
+        cache.config.replan.minimum_difficulty = RefactorMinimum::High;
+    }
+    passive.composer.focus = ComposerFocus::ReplanDifficulty;
+    open_minimum(&mut passive, "replan");
+    passive.confirm_difficulty(4);
+    assert!(matches!(
+        passive.composer.popover,
+        Some(ComposerPopover::Difficulty(_))
+    ));
+    let text = render_to_text(&mut passive, 300, 32);
+    assert!(text.contains("Passive TUI"), "{text}");
+    passive.handle_composer_popover_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+    assert!(passive.composer.popover.is_none());
+    let text = render_to_text(&mut passive, 300, 32);
+    let strip = composer_workflow_preview_strip_text(&passive, &text);
+    assert!(strip.contains("REPLAN"), "{strip}");
+    assert_eq!(
+        passive.forgra_config.replan.minimum_difficulty,
+        RefactorMinimum::High
+    );
+}
+
+#[test]
 fn workflow_composer_collapse_disabled_steps_inspect_and_edit_difficulty() {
     use crate::harness_config::RefactorMinimum::{Disabled, High, Low, XHigh};
     let (_temp, root) = temp_git_root();
@@ -4479,7 +4736,22 @@ fn workflow_composer_collapse_disabled_steps_inspect_and_edit_difficulty() {
         let preview = app.layout.composer_workflow_preview_area.unwrap();
         let layout =
             app.composer_workflow_graph_layout_for_preview(&workflow, &graph, preview.width);
-        for (step_id, index) in [("replan", 1), ("refactor", 3)] {
+        // Disabled Replan is omitted entirely: no layout node, hits or text.
+        let replan_visual = &layout.nodes[1];
+        assert!(replan_visual.hidden() && replan_visual.disabled);
+        assert!(
+            layout.layout.nodes.iter().all(|node| node.step_index != 1),
+            "disabled Replan must not occupy a diagram node"
+        );
+        assert_no_replan_hits(&app);
+        assert!(
+            !composer_workflow_preview_strip_text(&app, &buffer_to_text(&buffer))
+                .contains("REPLAN")
+        );
+        assert!(!app.set_workflow_step_expanded(&workflow, "replan", true));
+        assert!(!app.replan_expanded);
+        {
+            let (step_id, index) = ("refactor", 3);
             let node = &layout.nodes[index];
             assert!(node.disabled && node.collapsed && node.collapsible);
             assert_eq!(node.title, step_id.to_uppercase());
@@ -4521,16 +4793,16 @@ fn workflow_composer_collapse_disabled_steps_inspect_and_edit_difficulty() {
             assert_eq!(difficulty.y, preview.y + 2);
         }
 
-        click_workflow_collapse_hit(&mut app, "replan", 1);
-        assert!(app.replan_expanded && !app.refactor_expanded);
+        click_workflow_collapse_hit(&mut app, "refactor", 1);
+        assert!(app.refactor_expanded && !app.replan_expanded);
         let buffer = render_to_buffer(&mut app, 300, 30);
         let preview = app.layout.composer_workflow_preview_area.unwrap();
         let layout =
             app.composer_workflow_graph_layout_for_preview(&workflow, &graph, preview.width);
-        let replan = &layout.nodes[1];
-        assert!(replan.disabled && !replan.collapsed);
-        assert!(!replan.detail_segments.is_empty());
-        let model_segment = replan
+        let refactor = &layout.nodes[3];
+        assert!(refactor.disabled && !refactor.collapsed);
+        assert!(!refactor.detail_segments.is_empty());
+        let model_segment = refactor
             .detail_segments
             .iter()
             .find(|segment| segment.field == ComposerWorkflowDetailField::Model)
@@ -4539,11 +4811,11 @@ fn workflow_composer_collapse_disabled_steps_inspect_and_edit_difficulty() {
             .layout
             .nodes
             .iter()
-            .find(|node| node.step_index == 1)
+            .find(|node| node.step_index == 3)
             .unwrap();
         let model_x = crate::tui::workflows::workflow_graph_node_label_x(
             node_layout,
-            crate::tui::display_width(&replan.detail),
+            crate::tui::display_width(&refactor.detail),
         ) + model_segment.start;
         let model_screen_x = usize::from(preview.x)
             .saturating_add(model_x.saturating_sub(app.composer.workflow_preview_scroll_x));
@@ -4564,18 +4836,20 @@ fn workflow_composer_collapse_disabled_steps_inspect_and_edit_difficulty() {
             app.palette.muted
         );
         assert!(
-            app.layout.composer_workflow_field_hits.iter().all(
-                |hit| hit.step_id != "replan" || hit.field == ComposerWorkflowField::Difficulty
-            )
+            app.layout
+                .composer_workflow_field_hits
+                .iter()
+                .all(|hit| hit.step_id != "refactor"
+                    || hit.field == ComposerWorkflowField::Difficulty)
         );
         assert!(
             app.layout
                 .composer_workflow_title_hits
                 .iter()
-                .all(|hit| hit.step_id != "replan")
+                .all(|hit| hit.step_id != "refactor")
         );
         let expanded_difficulty =
-            composer_workflow_field_hit(&app, "replan", ComposerWorkflowField::Difficulty).area;
+            composer_workflow_field_hit(&app, "refactor", ComposerWorkflowField::Difficulty).area;
         assert_eq!(expanded_difficulty.y, preview.y + 1);
         app.handle_mouse_event(mouse(
             MouseEventKind::Down(MouseButton::Left),
@@ -4587,8 +4861,6 @@ fn workflow_composer_collapse_disabled_steps_inspect_and_edit_difficulty() {
             Some(ComposerPopover::Difficulty(_))
         ));
         app.handle_composer_popover_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
-        let refactor = &layout.nodes[3];
-        assert!(refactor.disabled && refactor.collapsed);
     }
     assert_eq!(app.workflow_overrides, overrides);
 
@@ -4606,9 +4878,9 @@ fn workflow_composer_collapse_disabled_steps_inspect_and_edit_difficulty() {
     ] {
         app.replan_expanded = false;
         app.refactor_expanded = false;
-        app.set_workflow_step_expanded(&workflow, step, expanded);
         app.forgra_config.replan.minimum_difficulty = High;
         app.forgra_config.refactor.minimum_difficulty = High;
+        app.set_workflow_step_expanded(&workflow, step, expanded);
         render_to_text(&mut app, 300, 30);
         let hit = composer_workflow_field_hit(&app, step, ComposerWorkflowField::Difficulty).area;
         app.handle_mouse_event(mouse(MouseEventKind::Down(MouseButton::Left), hit.x, hit.y));
@@ -4630,6 +4902,7 @@ fn workflow_composer_collapse_disabled_steps_inspect_and_edit_difficulty() {
 fn workflow_composer_collapse_icons_modes_clipping_resizing_and_reveal_without_io() {
     let (_temp, root) = temp_root();
     let (mut app, tx, logs) = test_app_with_channels(root);
+    app.forgra_config.replan.minimum_difficulty = crate::harness_config::RefactorMinimum::High;
     let workflow = app.composer.workflow_id.clone();
     let graph = app.workflow_graph_for_id(&workflow).unwrap();
     let _guard = super::super::guarded_fs::forbid_io();
@@ -4804,6 +5077,7 @@ fn workflow_composer_collapse_icons_modes_clipping_resizing_and_reveal_without_i
 fn workflow_composer_collapse_keeps_profile_menus_and_connectors_aligned() {
     let (_temp, root) = temp_root();
     let mut app = test_app(root);
+    app.forgra_config.replan.minimum_difficulty = crate::harness_config::RefactorMinimum::High;
     let workflow = app.composer.workflow_id.clone();
     let graph = app.workflow_graph_for_id(&workflow).unwrap();
     let _guard = super::super::guarded_fs::forbid_io();
@@ -4904,6 +5178,7 @@ fn workflow_composer_collapse_keeps_profile_menus_and_connectors_aligned() {
 fn workflow_composer_collapse_cold_warm_typing_and_resize_are_disk_free() {
     let (_temp, root) = temp_root();
     let (mut app, tx, logs) = test_app_with_channels(root);
+    app.forgra_config.replan.minimum_difficulty = crate::harness_config::RefactorMinimum::High;
     app.focus_pane = FocusPane::Composer;
     app.composer.focus = ComposerFocus::Prompt;
     let _guard = super::super::guarded_fs::forbid_io();
@@ -5572,6 +5847,7 @@ fn assert_profile_field_hits_do_not_overlap(app: &TuiApp) {
 fn workflow_composer_muse_labels_and_click_targets_cover_every_editable_step() {
     let (_temp, root) = temp_root();
     let mut app = test_app(root);
+    app.forgra_config.replan.minimum_difficulty = crate::harness_config::RefactorMinimum::High;
     app.model_catalog = muse_test_picker_catalog();
     expand_workflow_collapsible_steps(&mut app);
     let combinations = [
@@ -5758,6 +6034,7 @@ fn workflow_composer_muse_full_tight_minimal_layouts_and_clipping() {
 fn workflow_composer_muse_pickers_automatic_models_efforts_and_confirm_cancel() {
     let (_temp, root) = temp_root();
     let mut app = test_app(root);
+    app.forgra_config.replan.minimum_difficulty = crate::harness_config::RefactorMinimum::High;
     app.model_catalog = muse_test_picker_catalog();
     app.fresh_catalogs.push(HarnessKind::Muse);
     expand_workflow_collapsible_steps(&mut app);
@@ -6152,6 +6429,7 @@ fn workflow_composer_muse_empty_catalogs_keep_automatic_pickers_without_io() {
 fn workflow_composer_muse_inherited_values_and_harness_backed_git() {
     let (_temp, root) = temp_root();
     let mut app = test_app(root);
+    app.forgra_config.replan.minimum_difficulty = crate::harness_config::RefactorMinimum::High;
     app.model_catalog = muse_test_picker_catalog();
     app.forgra_config.harness_profiles.insert(
         "muse-plan-model".to_owned(),
@@ -6458,6 +6736,7 @@ fn workflow_composer_muse_mixed_difficulty_profiles_preserve_comparisons() {
 fn workflow_composer_muse_collapsed_replan_refactor_menus_and_expansion_without_io() {
     let (_temp, root) = temp_root();
     let mut app = test_app(root);
+    app.forgra_config.replan.minimum_difficulty = crate::harness_config::RefactorMinimum::High;
     app.model_catalog = muse_test_picker_catalog();
     let workflow_id = app.composer.workflow_id.clone();
     for step in ["replan", "refactor"] {
@@ -7259,6 +7538,7 @@ fn workflow_composer_muse_harness_entry_apply_defaults_mouse_keyboard_all_steps(
     ] {
         let (_temp, root) = temp_root();
         let mut app = test_app(root.clone());
+        app.forgra_config.replan.minimum_difficulty = crate::harness_config::RefactorMinimum::High;
         app.model_catalog = catalog;
         for (index, (workflow_id, step_id)) in MUSE_TEST_EDITABLE_TARGETS.iter().enumerate() {
             for use_mouse in [true, false] {
@@ -7351,6 +7631,7 @@ fn workflow_composer_muse_harness_entry_apply_defaults_mouse_keyboard_all_steps(
 fn workflow_composer_muse_missing_ember_clears_overrides_and_inherits_role() {
     let (_temp, root) = temp_root();
     let mut app = test_app(root.clone());
+    app.forgra_config.replan.minimum_difficulty = crate::harness_config::RefactorMinimum::High;
     app.model_catalog = muse_test_catalog_with_models(
         vec![muse_test_model(
             "muse-wonder-1.0",
@@ -7507,6 +7788,7 @@ fn workflow_composer_muse_reselect_preserves_choices_and_automatic_switches_manu
 
     let (_temp, root) = temp_root();
     let mut app = test_app(root.clone());
+    app.forgra_config.replan.minimum_difficulty = crate::harness_config::RefactorMinimum::High;
     app.model_catalog = muse_test_picker_catalog();
     muse_install_role_inheritance(
         &mut app.forgra_config,
@@ -8076,6 +8358,7 @@ fn workflow_composer_muse_review_repair_effort_pinning_tracks_explicit_and_inher
 fn workflow_composer_muse_switch_away_and_back_reapplies_target_defaults() {
     let (_temp, root) = temp_root();
     let mut app = test_app(root.clone());
+    app.forgra_config.replan.minimum_difficulty = crate::harness_config::RefactorMinimum::High;
     app.model_catalog = muse_test_picker_catalog();
     for (index, (workflow_id, step_id)) in MUSE_TEST_EDITABLE_TARGETS.iter().enumerate() {
         app.workflow_overrides.clear();
@@ -8369,6 +8652,7 @@ fn muse_persist_role_profile(
 }
 
 fn muse_prepare_workflow_app(app: &mut TuiApp, workflow_id: &str, target: &Utf8Path) {
+    app.forgra_config.replan.minimum_difficulty = crate::harness_config::RefactorMinimum::High;
     app.composer.mode = ComposerMode::Workflow;
     app.composer.workflow_id = workflow_id.to_owned();
     app.composer.popover = None;

@@ -368,6 +368,13 @@ impl TuiApp {
         }
     }
 
+    pub(super) fn workflow_step_hidden(&self, workflow: &str, step: &str) -> bool {
+        step == "replan"
+            && self
+                .workflow_preview_profiles(workflow)
+                .disabled(workflow, step)
+    }
+
     pub(super) fn set_workflow_step_expanded(
         &mut self,
         workflow_id: &str,
@@ -375,6 +382,9 @@ impl TuiApp {
         expanded: bool,
     ) -> bool {
         if workflow_id != crate::workflows::PLAN_IMPLEMENT_REVIEW_WORKFLOW_ID {
+            return false;
+        }
+        if self.workflow_step_hidden(workflow_id, step_id) {
             return false;
         }
         let flag = match step_id {
@@ -427,7 +437,9 @@ impl TuiApp {
                 && (!disabled || minimum.is_some())
                 && !collapsed
             {
-                eligible_steps.push(index);
+                if step.id != "replan" || !disabled {
+                    eligible_steps.push(index);
+                }
                 profiles.candidates(step)
             } else {
                 Vec::new()
@@ -1090,16 +1102,31 @@ pub(super) enum WorkflowSkillChoice {
     Skill(String),
 }
 
-pub(super) fn compact_workflow_edges(graph: &WorkflowGraph) -> Vec<WorkflowGraphEdge> {
+impl ComposerWorkflowNodeVisual {
+    pub(super) fn hidden(&self) -> bool {
+        self.step_id == "replan" && self.disabled
+    }
+}
+
+fn visible_workflow_edges(
+    graph: &WorkflowGraph,
+    visuals: &[ComposerWorkflowNodeVisual],
+) -> Vec<WorkflowGraphEdge> {
+    // Implement requires Plan directly. Exclude hidden Replan before reducing
+    // redundant edges so the direct Plan to Implement edge survives.
     let index_by_id = graph
         .steps()
         .iter()
         .enumerate()
+        .filter(|(index, _)| !visuals[*index].hidden())
         .map(|(index, step)| (step.id.as_str(), index))
         .collect::<BTreeMap<_, _>>();
     let mut direct = Vec::new();
     let mut adjacency = vec![Vec::new(); graph.steps().len()];
     for (child_index, step) in graph.steps().iter().enumerate() {
+        if visuals[child_index].hidden() {
+            continue;
+        }
         for required in step.required_artifacts.iter().chain(&step.run_after) {
             if let Some(parent_index) = index_by_id.get(required.as_str()).copied() {
                 direct.push(WorkflowGraphEdge {
@@ -1145,9 +1172,14 @@ fn workflow_graph_layout(
     palette: ThemePalette,
     icon_mode: IconMode,
 ) -> WorkflowGraphLayout {
-    let edges = compact_workflow_edges(graph);
+    let edges = visible_workflow_edges(graph, visuals);
     let mut diagram = mermaid_text::Graph::new(mermaid_text::Direction::LeftToRight);
+    let mut diagram_step_indices = Vec::new();
     for (index, visual) in visuals.iter().enumerate() {
+        if visual.hidden() {
+            continue;
+        }
+        diagram_step_indices.push(index);
         let node_id = workflow_mermaid_node_id(index);
         diagram.nodes.push(mermaid_text::Node::new(
             node_id.clone(),
@@ -1193,7 +1225,8 @@ fn workflow_graph_layout(
         .nodes
         .iter()
         .enumerate()
-        .filter_map(|(step_index, node)| {
+        .filter_map(|(position, node)| {
+            let step_index = *diagram_step_indices.get(position)?;
             let (x, y) = positions.get(&node.id).copied()?;
             Some(WorkflowGraphNodeLayout {
                 step_index,

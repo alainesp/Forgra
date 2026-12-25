@@ -21,7 +21,8 @@ fn startup_opens_welcome_with_focused_composer() {
     assert!(text.contains("Dashboard"));
     assert!(!text.contains("Architecture"));
     assert!(text.contains("Ask Forgra to work on this repository"));
-    assert!(text.contains("Workflow: plan_implement_review"), "{text}");
+    assert!(text.contains("Workflow: plan_implement"), "{text}");
+    assert!(!text.contains("REPLAN"), "{text}");
     assert!(text.contains("[4 profiles]"));
     assert!(!text.contains("[Workflow]"));
     assert!(!text.contains("[plan_implement_review]"));

@@ -549,6 +549,7 @@ impl TuiApp {
                 match action {
                     SettingsAction::MinimumReplanDifficulty => {
                         self.forgra_config.replan.minimum_difficulty = minimum;
+                        self.reconcile_replan_focus();
                     }
                     SettingsAction::MinimumAutoSubtaskDifficulty => {
                         self.forgra_config.subtasks.minimum_difficulty = minimum;

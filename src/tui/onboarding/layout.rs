@@ -706,13 +706,6 @@ impl Body {
                 },
             ),
             (
-                Focus::Replan,
-                "Minimum replan difficulty",
-                "Replan",
-                w.replan.threshold().to_owned(),
-                "1+ runs for all plans. 4+ starts at 4, 7+ at 7 and 9+ at 9.",
-            ),
-            (
                 Focus::Subtasks,
                 "Minimum auto-subtask difficulty",
                 "Subtasks",

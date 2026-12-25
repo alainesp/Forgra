@@ -216,6 +216,11 @@ async fn pending_task_create_and_start_reuses_same_task_record() {
 #[tokio::test]
 async fn pending_task_start_restores_persisted_runtime_options() {
     let (_temp, target) = temp_git_repo();
+    crate::harness_config::update_replan_minimum(
+        &target,
+        crate::harness_config::RefactorMinimum::High,
+    )
+    .unwrap();
     let fake = Arc::new(FakeHarnessAdapter::with_actions([(
         "plan".into(),
         vec![FakeAction::json(plan_value("started with snapshot"))],
@@ -1180,6 +1185,11 @@ async fn rejected_interactive_import_without_classification_starts_fresh_plan() 
 #[tokio::test]
 async fn difficulty_invalid_output_continues_automatic_plan() {
     let (_temp, target) = temp_git_repo();
+    crate::harness_config::update_replan_minimum(
+        &target,
+        crate::harness_config::RefactorMinimum::High,
+    )
+    .unwrap();
     let fake = Arc::new(FakeHarnessAdapter::with_actions([
         ("plan".into(), vec![FakeAction::text("Add a file".into())]),
         ("replan".into(), vec![FakeAction::text("Add a file".into())]),
@@ -2610,6 +2620,11 @@ fn catalog_default_does_not_replace_runtime_derived_audit_module_limit() {
 #[tokio::test]
 async fn replan_revises_without_reclassifying() -> Result<()> {
     let (_temp, target) = temp_git_repo();
+    crate::harness_config::update_replan_minimum(
+        &target,
+        crate::harness_config::RefactorMinimum::High,
+    )
+    .unwrap();
     let original = format!("{}tail", "long plan ".repeat(9000));
     let mut assessment = difficulty_response("high", "Edit a file. Verify it.");
     assessment["subtasks"] = json!([]);
@@ -2845,6 +2860,11 @@ async fn replan_revises_without_reclassifying() -> Result<()> {
 async fn replan_failure_requires_explicit_fallback() -> Result<()> {
     for (automatic, legacy) in [(true, false), (false, false), (false, true)] {
         let (_temp, target) = temp_git_repo();
+        crate::harness_config::update_replan_minimum(
+            &target,
+            crate::harness_config::RefactorMinimum::High,
+        )
+        .unwrap();
         let fake = Arc::new(FakeHarnessAdapter::with_actions([
             ("plan".into(), vec![FakeAction::text("Original".into())]),
             (
@@ -3135,6 +3155,11 @@ async fn subtasks_minimum_does_not_change_classification_requirement() -> Result
 async fn replan_fallback_send_back_replaces_eligibility_and_recovers_saved_revision() -> Result<()>
 {
     let (_temp, target) = temp_git_repo();
+    crate::harness_config::update_replan_minimum(
+        &target,
+        crate::harness_config::RefactorMinimum::High,
+    )
+    .unwrap();
     let fake = Arc::new(FakeHarnessAdapter::with_actions([
         (
             "plan".into(),
@@ -3213,6 +3238,11 @@ async fn replan_fallback_send_back_replaces_eligibility_and_recovers_saved_revis
 #[tokio::test]
 async fn replan_auto_waits_for_blocking_question_then_uses_revision() -> Result<()> {
     let (_temp, target) = temp_git_repo();
+    crate::harness_config::update_replan_minimum(
+        &target,
+        crate::harness_config::RefactorMinimum::High,
+    )
+    .unwrap();
     let fake = Arc::new(FakeHarnessAdapter::with_actions([
         ("plan".into(), vec![FakeAction::text("Original".into())]),
         (
@@ -3270,6 +3300,11 @@ async fn replan_auto_waits_for_blocking_question_then_uses_revision() -> Result<
 #[tokio::test]
 async fn replan_retry_plan_detaches_revision_history() -> Result<()> {
     let (_temp, target) = temp_git_repo();
+    crate::harness_config::update_replan_minimum(
+        &target,
+        crate::harness_config::RefactorMinimum::High,
+    )
+    .unwrap();
     let fake = Arc::new(FakeHarnessAdapter::with_actions([
         (
             "plan".into(),
@@ -7378,6 +7413,11 @@ async fn plan_and_replan_automation_checkpoints_are_independent() -> Result<()> 
         (Automatic, Automatic),
     ] {
         let (_temp, target) = temp_git_repo();
+        crate::harness_config::update_replan_minimum(
+            &target,
+            crate::harness_config::RefactorMinimum::High,
+        )
+        .unwrap();
         let fake = planning_fake("high", vec![FakeAction::text("Revised plan".into())]);
         let runner = fake_builtin_runner(fake.clone());
         let options = TaskOptions::default().with_step_automation_overrides([
@@ -7621,6 +7661,11 @@ fn planning_automation_decision_precedence_and_rework_mapping() {
 #[tokio::test]
 async fn fresh_plan_auto_only_persists_and_waits_at_replan_manual() -> Result<()> {
     let (_temp, target) = temp_git_repo();
+    crate::harness_config::update_replan_minimum(
+        &target,
+        crate::harness_config::RefactorMinimum::High,
+    )
+    .unwrap();
     let fake = Arc::new(FakeHarnessAdapter::with_actions([
         (
             "plan".into(),
@@ -7767,6 +7812,11 @@ async fn fresh_plan_auto_only_launch_manifest_contains_replan_manual() -> Result
 #[tokio::test]
 async fn live_replan_manual_leaves_saved_plan_and_options_unchanged() -> Result<()> {
     let (_temp, target) = temp_git_repo();
+    crate::harness_config::update_replan_minimum(
+        &target,
+        crate::harness_config::RefactorMinimum::High,
+    )
+    .unwrap();
     let fake = Arc::new(FakeHarnessAdapter::with_actions([
         (
             "plan".into(),
@@ -7831,6 +7881,11 @@ async fn live_replan_manual_leaves_saved_plan_and_options_unchanged() -> Result<
 async fn live_replan_update_affects_next_decision_without_rewriting_saved_options() -> Result<()> {
     use StepAutomationMode::{Automatic, Manual};
     let (_temp, target) = temp_git_repo();
+    crate::harness_config::update_replan_minimum(
+        &target,
+        crate::harness_config::RefactorMinimum::High,
+    )
+    .unwrap();
     let fake = Arc::new(FakeHarnessAdapter::with_actions([
         (
             "plan".into(),
@@ -8045,6 +8100,11 @@ async fn retry_plan_mixed_automation_replacement_uses_own_assessment() -> Result
     // replacement through a fresh assessment and approval; the revision is auto.
     {
         let (_temp, target) = temp_git_repo();
+        crate::harness_config::update_replan_minimum(
+            &target,
+            crate::harness_config::RefactorMinimum::High,
+        )
+        .unwrap();
         let fake = Arc::new(FakeHarnessAdapter::with_actions([
             (
                 "plan".into(),
@@ -8140,6 +8200,11 @@ async fn retry_plan_mixed_automation_replacement_uses_own_assessment() -> Result
     // the replacement automatically and pauses only at the new revision.
     {
         let (_temp, target) = temp_git_repo();
+        crate::harness_config::update_replan_minimum(
+            &target,
+            crate::harness_config::RefactorMinimum::High,
+        )
+        .unwrap();
         let fake = Arc::new(FakeHarnessAdapter::with_actions([
             (
                 "plan".into(),
@@ -8230,6 +8295,11 @@ async fn retry_plan_mixed_automation_replacement_uses_own_assessment() -> Result
     // removes the runtime Replan and sends the replacement original onward.
     {
         let (_temp, target) = temp_git_repo();
+        crate::harness_config::update_replan_minimum(
+            &target,
+            crate::harness_config::RefactorMinimum::High,
+        )
+        .unwrap();
         let fake = Arc::new(FakeHarnessAdapter::with_actions([
             (
                 "plan".into(),
@@ -8324,6 +8394,11 @@ async fn retry_replan_mixed_automation_new_revision_keeps_original_assessment() 
     // and pauses for its own approval, without Plan or classification.
     {
         let (_temp, target) = temp_git_repo();
+        crate::harness_config::update_replan_minimum(
+            &target,
+            crate::harness_config::RefactorMinimum::High,
+        )
+        .unwrap();
         let fake = planning_fake(
             "high",
             vec![
@@ -8411,6 +8486,11 @@ async fn retry_replan_mixed_automation_new_revision_keeps_original_assessment() 
     // another original or revised approval before Implement.
     {
         let (_temp, target) = temp_git_repo();
+        crate::harness_config::update_replan_minimum(
+            &target,
+            crate::harness_config::RefactorMinimum::High,
+        )
+        .unwrap();
         let fake = planning_fake(
             "high",
             vec![
@@ -8500,6 +8580,11 @@ async fn retry_replan_mixed_automation_new_revision_keeps_original_assessment() 
 async fn live_changes_leave_pending_planning_approvals_actionable() -> Result<()> {
     use StepAutomationMode::{Automatic, Manual};
     let (_temp, target) = temp_git_repo();
+    crate::harness_config::update_replan_minimum(
+        &target,
+        crate::harness_config::RefactorMinimum::High,
+    )
+    .unwrap();
     let fake = planning_fake("high", vec![FakeAction::text("Revised plan".into())]);
     let runner = fake_builtin_runner(fake.clone());
     let id = runner
@@ -8578,6 +8663,11 @@ async fn live_changes_leave_pending_planning_approvals_actionable() -> Result<()
 async fn interrupted_replan_recovery_uses_effective_replan_mode() -> Result<()> {
     use StepAutomationMode::{Automatic, Manual};
     let (_temp, target) = temp_git_repo();
+    crate::harness_config::update_replan_minimum(
+        &target,
+        crate::harness_config::RefactorMinimum::High,
+    )
+    .unwrap();
     let fake = planning_fake("high", vec![FakeAction::text("Revised plan".into())]);
     let runner = fake_builtin_runner(fake.clone());
     let id = runner
@@ -8749,6 +8839,11 @@ async fn replan_fallback_uses_effective_plan_automation() -> Result<()> {
     ];
     for case in &cases {
         let (_temp, target) = temp_git_repo();
+        crate::harness_config::update_replan_minimum(
+            &target,
+            crate::harness_config::RefactorMinimum::High,
+        )
+        .unwrap();
         let fake = Arc::new(FakeHarnessAdapter::with_actions([
             (
                 "plan".into(),
@@ -8956,6 +9051,43 @@ fn planning_fake(tier: &str, replan_actions: Vec<FakeAction>) -> Arc<FakeHarness
     ]))
 }
 
+#[tokio::test]
+async fn fresh_task_without_saved_replan_setting_skips_replan_by_default() -> Result<()> {
+    let (_temp, target) = temp_git_repo();
+    let fake = planning_fake("high", vec![FakeAction::text("Revised plan".into())]);
+    let runner = fake_builtin_runner(fake.clone());
+    let id = runner
+        .start_controlled_with_options(
+            "plan_implement_review",
+            workflow_input(&target, "request"),
+            1,
+            TaskControl::default(),
+            TaskOptions::default()
+                .with_step_automation_overrides([("plan".into(), StepAutomationMode::Automatic)]),
+        )
+        .await?
+        .task_id;
+    assert_eq!(fake.calls(), ["plan", "plan_difficulty", "implement"]);
+    let store = ArtifactStore::open(&target, id)?;
+    let saved = store.read_metadata()?;
+    assert_eq!(
+        saved.runtime_options.as_ref().unwrap().replan_minimum,
+        crate::harness_config::RefactorMinimum::Disabled
+    );
+    assert!(saved.step("replan").is_none());
+    let implement = fake
+        .requests()
+        .into_iter()
+        .find(|request| request.step_id == "implement")
+        .unwrap();
+    assert!(
+        implement.prompt.contains("Original plan"),
+        "{}",
+        implement.prompt
+    );
+    Ok(())
+}
+
 fn remove_saved_replan_override(options: &TaskOptions) -> TaskOptions {
     let mut value = serde_json::to_value(options).unwrap();
     if let Some(overrides) = value
@@ -9016,6 +9148,11 @@ fn saved_subtasks_minimum(
 async fn legacy_automatic_plan_restores_automatic_replan() -> Result<()> {
     use StepAutomationMode::{Automatic, Manual};
     let (_temp, target) = temp_git_repo();
+    crate::harness_config::update_replan_minimum(
+        &target,
+        crate::harness_config::RefactorMinimum::High,
+    )
+    .unwrap();
     let fake = planning_fake("high", vec![FakeAction::text("Revised plan".into())]);
     let runner = fake_builtin_runner(fake.clone());
     let id = prepare_legacy_planning_task(
@@ -9090,6 +9227,11 @@ async fn legacy_manual_or_missing_plan_restores_manual_replan() -> Result<()> {
         ),
     ] {
         let (_temp, target) = temp_git_repo();
+        crate::harness_config::update_replan_minimum(
+            &target,
+            crate::harness_config::RefactorMinimum::High,
+        )
+        .unwrap();
         let fake = planning_fake("high", vec![FakeAction::text("Revised plan".into())]);
         let runner = fake_builtin_runner(fake.clone());
         let id = prepare_legacy_planning_task(&runner, &target, prepared, true)?;
@@ -9160,6 +9302,11 @@ async fn explicit_independent_planning_settings_survive_conflicting_caller() -> 
         (Manual, Automatic, Automatic, Manual),
     ] {
         let (_temp, target) = temp_git_repo();
+        crate::harness_config::update_replan_minimum(
+            &target,
+            crate::harness_config::RefactorMinimum::High,
+        )
+        .unwrap();
         let fake = planning_fake("high", vec![FakeAction::text("Revised plan".into())]);
         let runner = fake_builtin_runner(fake.clone());
         let id = prepare_legacy_planning_task(
@@ -9248,6 +9395,11 @@ async fn legacy_saved_decisions_govern_manifest_execution_and_continuation() -> 
     };
     use StepAutomationMode::Automatic;
     let (_temp, target) = temp_git_repo();
+    crate::harness_config::update_replan_minimum(
+        &target,
+        crate::harness_config::RefactorMinimum::High,
+    )
+    .unwrap();
     update_subtasks_minimum(&target, RefactorMinimum::Medium)?;
     let fake = planning_fake("high", vec![FakeAction::text("Revised plan".into())]);
     let (pending, prepared_manifest) = prepare_triggered_workflow_launch(
@@ -9406,6 +9558,11 @@ async fn legacy_manifest_change_and_checkout_deferral_leave_saved_options_untouc
 async fn legacy_replan_question_preserves_recovered_automatic_mode() -> Result<()> {
     use StepAutomationMode::{Automatic, Manual};
     let (_temp, target) = temp_git_repo();
+    crate::harness_config::update_replan_minimum(
+        &target,
+        crate::harness_config::RefactorMinimum::High,
+    )
+    .unwrap();
     let fake = planning_fake(
         "high",
         vec![
@@ -9474,6 +9631,11 @@ async fn legacy_planning_settings_survive_plan_and_replan_retry() -> Result<()> 
     use crate::harness_config::RefactorMinimum;
     use StepAutomationMode::{Automatic, Manual};
     let (_temp, target) = temp_git_repo();
+    crate::harness_config::update_replan_minimum(
+        &target,
+        crate::harness_config::RefactorMinimum::High,
+    )
+    .unwrap();
     crate::harness_config::update_subtasks_minimum(&target, RefactorMinimum::Medium)?;
     let fake = Arc::new(FakeHarnessAdapter::with_actions([
         (
@@ -9717,6 +9879,11 @@ async fn legacy_replan_remains_unscheduled_when_ineligible() -> Result<()> {
 async fn legacy_snapshot_persist_failure_propagates_without_running_harness() -> Result<()> {
     use StepAutomationMode::{Automatic, Manual};
     let (_temp, target) = temp_git_repo();
+    crate::harness_config::update_replan_minimum(
+        &target,
+        crate::harness_config::RefactorMinimum::High,
+    )
+    .unwrap();
     let fake = planning_fake("high", vec![FakeAction::text("Revised plan".into())]);
     let runner = fake_builtin_runner(fake.clone());
     let id = prepare_legacy_planning_task(

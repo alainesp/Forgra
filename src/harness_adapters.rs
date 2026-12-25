@@ -2054,6 +2054,8 @@ mod tests {
             // Preparation froze the subtask threshold from project
             // configuration, whose absent-setting default is now xHigh.
             expected_options.subtasks_minimum = crate::harness_config::RefactorMinimum::XHigh;
+            // The absent Replan setting now freezes as Disabled.
+            expected_options.replan_minimum = crate::harness_config::RefactorMinimum::Disabled;
             assert_eq!(&saved_options, &expected_options);
         }
         Ok(())

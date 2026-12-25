@@ -2512,6 +2512,7 @@ fn difficulty_profile_header_falls_back_to_manual_label_and_keeps_title_menu() {
 
     let (_temp, root) = temp_root();
     let mut app = test_app(root);
+    app.forgra_config.replan.minimum_difficulty = crate::harness_config::RefactorMinimum::High;
     let workflow = app.composer.workflow_id.clone();
     app.update_workflow_node_override(&workflow, "implement", |node| {
         node.role_selection = Some(RoleSelection::Manual);
@@ -2902,6 +2903,7 @@ fn difficulty_profile_picker_hints_follow_automatic_mode_and_cancel_cleanly() {
 fn difficulty_profile_tab_navigation_focuses_reveals_and_opens_titles() {
     let (_temp, root) = temp_root();
     let (mut app, app_tx, log_tx) = test_app_with_channels(root);
+    app.forgra_config.replan.minimum_difficulty = crate::harness_config::RefactorMinimum::High;
     app.composer.prompt = "navigate".to_owned();
     app.focus_pane = FocusPane::Composer;
     app.composer.focus = ComposerFocus::Prompt;
@@ -3513,6 +3515,7 @@ fn difficulty_profile_legacy_overrides_are_manual_restorable_and_remembered() {
 fn difficulty_profile_typing_dialog_and_navigation_are_cold_warm_disk_free() {
     let (_temp, root) = temp_root();
     let (mut app, app_tx, log_tx) = test_app_with_channels(root);
+    app.forgra_config.replan.minimum_difficulty = crate::harness_config::RefactorMinimum::High;
     app.focus_pane = FocusPane::Composer;
     app.composer.focus = ComposerFocus::Prompt;
     let _guard = super::super::guarded_fs::forbid_io();

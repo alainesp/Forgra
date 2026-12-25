@@ -696,6 +696,44 @@ fn workflow_difficulty_settings_hints_values_widths_and_review_independence() {
 }
 
 #[test]
+fn settings_replan_toggle_restores_expanded_diagram_and_repairs_focus() {
+    let (_temp, root) = temp_root();
+    let mut app = test_app(root);
+    let workflow = app.composer.workflow_id.clone();
+    let graph = app.workflow_graph_for_id(&workflow).unwrap();
+    app.open_core_tab(MainView::Settings);
+    render_to_text(&mut app, 140, 46);
+    let replan = main_hit(&app, |kind| {
+        matches!(
+            kind,
+            MainContentHitKind::SettingsAction(SettingsAction::MinimumReplanDifficulty)
+        )
+    });
+    let change = |app: &mut TuiApp, direction| {
+        app.handle_mouse_event(mouse(
+            MouseEventKind::Down(MouseButton::Left),
+            replan.area.x,
+            replan.area.y,
+        ));
+        app.handle_settings_key(KeyEvent::new(direction, KeyModifiers::NONE));
+        app.handle_settings_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+    };
+    change(&mut app, KeyCode::Down);
+    assert!(app.set_workflow_step_expanded(&workflow, "replan", true));
+    let enabled = app.composer_workflow_graph_layout(&workflow, &graph);
+    app.composer.focus = ComposerFocus::ReplanDifficulty;
+    change(&mut app, KeyCode::Up);
+    assert_eq!(app.composer.focus, ComposerFocus::Implement);
+    let disabled = app.composer_workflow_graph_layout(&workflow, &graph);
+    assert_eq!(disabled.layout.nodes.len() + 1, enabled.layout.nodes.len());
+    change(&mut app, KeyCode::Down);
+    assert_eq!(
+        app.composer_workflow_graph_layout(&workflow, &graph),
+        enabled
+    );
+}
+
+#[test]
 fn workflow_difficulty_settings_picker_keyboard_mouse_cancel_and_persistence() {
     use crate::harness_config::{RefactorMinimum, load_validated_forgra_config};
 
@@ -729,7 +767,7 @@ fn workflow_difficulty_settings_picker_keyboard_mouse_cancel_and_persistence() {
         app.settings.popover,
         Some(SettingsPopover::MinimumDifficulty {
             action: SettingsAction::MinimumReplanDifficulty,
-            selected: 2
+            selected: 4
         })
     ));
 
@@ -738,7 +776,7 @@ fn workflow_difficulty_settings_picker_keyboard_mouse_cancel_and_persistence() {
         app.settings.popover,
         Some(SettingsPopover::MinimumDifficulty {
             action: SettingsAction::MinimumReplanDifficulty,
-            selected: 3
+            selected: 0
         })
     ));
     {
@@ -752,7 +790,7 @@ fn workflow_difficulty_settings_picker_keyboard_mouse_cancel_and_persistence() {
                 )
             });
             let line = buffer_row_text(&buffer, row.area.y, row.area.x, row.area.width);
-            assert!(line.contains("[7+ ▾]  Runs Replan on 7+ plans."), "{line}");
+            assert!(line.contains("[Disabled ▾]  Skips Replan."), "{line}");
             assert!(buffer_to_text(&buffer).contains("Minimum replan difficulty"));
         }
     }
@@ -761,7 +799,7 @@ fn workflow_difficulty_settings_picker_keyboard_mouse_cancel_and_persistence() {
     assert_eq!(fs::read_to_string(&path).unwrap(), initial);
     assert_eq!(
         app.forgra_config.replan.minimum_difficulty,
-        RefactorMinimum::High
+        RefactorMinimum::Disabled
     );
 
     app.handle_settings_key(key(KeyCode::Char(' ')));
@@ -777,13 +815,16 @@ fn workflow_difficulty_settings_picker_keyboard_mouse_cancel_and_persistence() {
     assert_eq!(fs::read_to_string(&path).unwrap(), initial);
     assert_eq!(
         app.forgra_config.replan.minimum_difficulty,
-        RefactorMinimum::High
+        RefactorMinimum::Disabled
     );
 
     app.handle_settings_key(key(KeyCode::Enter));
-    for _ in 0..3 {
-        app.handle_settings_key(key(KeyCode::Up));
-    }
+    app.handle_settings_key(key(KeyCode::Up));
+    assert!(matches!(
+        app.settings.popover,
+        Some(SettingsPopover::MinimumDifficulty { selected: 3, .. })
+    ));
+    app.handle_settings_key(key(KeyCode::Down));
     assert!(matches!(
         app.settings.popover,
         Some(SettingsPopover::MinimumDifficulty { selected: 4, .. })
@@ -1054,7 +1095,7 @@ fn workflow_difficulty_settings_picker_keyboard_mouse_cancel_and_persistence() {
 /// Drive the workflow-difficulty pickers the way
 /// `workflow_difficulty_settings_picker_keyboard_mouse_cancel_and_persistence`
 /// does, as a reusable fixture for end-to-end scenarios: start from the
-/// default minimums (High for Replan, xHigh for automatic subtasks),
+/// default minimums (Disabled for Replan, xHigh for automatic subtasks),
 /// confirm Low for Replan and for automatic subtasks, and prove the saved
 /// `.forgra/config.json` plus a freshly opened owning TUI both carry Low
 /// while the Refactor minimum stays High and Review stays enabled.
@@ -1069,7 +1110,7 @@ pub(crate) fn save_low_automatic_split_thresholds(root: &Utf8Path) {
     );
     assert_eq!(
         app.forgra_config.replan.minimum_difficulty,
-        RefactorMinimum::High
+        RefactorMinimum::Disabled
     );
     assert_eq!(
         app.forgra_config.refactor.minimum_difficulty,
@@ -1105,7 +1146,7 @@ pub(crate) fn save_low_automatic_split_thresholds(root: &Utf8Path) {
         app.handle_settings_key(key(KeyCode::Enter));
         assert!(app.settings.popover.is_none());
     };
-    confirm_low(&mut app, SettingsAction::MinimumReplanDifficulty, 2);
+    confirm_low(&mut app, SettingsAction::MinimumReplanDifficulty, 4);
     confirm_low(&mut app, SettingsAction::MinimumAutoSubtaskDifficulty, 3);
     drop(app);
 
@@ -2420,7 +2461,7 @@ fn settings_preferences_layout_and_scroll_without_io() {
             assert_eq!(line.chars().nth(34), Some('['));
             assert_eq!(line.contains(" ▾]"), matches!(offset, 5..=7 | 9..=11));
             if offset == 5 {
-                assert!(line.contains("[7+ ▾]  Runs Replan on 7+ plans."), "{line}");
+                assert!(line.contains("[Disabled ▾]  Skips Replan."), "{line}");
             }
             if offset == 6 {
                 assert!(

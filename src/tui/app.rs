@@ -489,7 +489,6 @@ impl TuiApp {
             let mut wizard = OnboardingWizard::new(None)
                 .with_effort(forgra_config.review.rework_effort)
                 .with_settings(config.tasks.max_active, forgra_config.review.minimum_impact);
-            wizard.replan = forgra_config.replan.minimum_difficulty;
             wizard.subtasks = forgra_config.subtasks.minimum_difficulty;
             wizard.refactor = forgra_config.refactor.minimum_difficulty;
             wizard.model_preset = config.onboarding.model_preset;

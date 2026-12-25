@@ -992,6 +992,11 @@ async fn fix_replays_saved_changes_without_consuming_the_recovery_snapshot() -> 
 #[tokio::test]
 async fn resume_restores_persisted_runtime_options() {
     let (_temp, target) = temp_git_repo();
+    crate::harness_config::update_replan_minimum(
+        &target,
+        crate::harness_config::RefactorMinimum::High,
+    )
+    .unwrap();
     write_test_skill(&target, "runtime-skill");
     let fake = Arc::new(FakeHarnessAdapter::with_actions([(
         "plan".into(),

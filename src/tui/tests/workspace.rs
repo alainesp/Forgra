@@ -1474,6 +1474,7 @@ fn difficulty_composer_modes_restore_selections_and_render_without_io() {
     use crate::task_options::RoleSelection;
     let (_temp, root) = temp_root();
     let (mut app, tx, logs) = test_app_with_channels(root.clone());
+    app.forgra_config.replan.minimum_difficulty = crate::harness_config::RefactorMinimum::High;
     expand_workflow_collapsible_steps(&mut app);
     let workflow = app.composer.workflow_id.clone();
     let graph = app.workflow_graph_for_id(&workflow).unwrap();

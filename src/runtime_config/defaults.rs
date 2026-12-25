@@ -433,12 +433,20 @@ mod tests {
         )
         .unwrap();
         assert!(initialize(&legacy, &path).unwrap());
+        let legacy_config = harness::load_validated_forgra_config(&legacy).unwrap();
         assert_eq!(
-            harness::load_validated_forgra_config(&legacy)
-                .unwrap()
-                .subtasks
-                .minimum_difficulty,
+            legacy_config.subtasks.minimum_difficulty,
             RefactorMinimum::XHigh
+        );
+        // A snapshot without `replan` seeds the Disabled default, while
+        // Refactor keeps its 7+ default.
+        assert_eq!(
+            legacy_config.replan.minimum_difficulty,
+            RefactorMinimum::Disabled
+        );
+        assert_eq!(
+            legacy_config.refactor.minimum_difficulty,
+            RefactorMinimum::High
         );
     }
 

@@ -637,6 +637,11 @@ async fn fix_retries_capture_and_resolves_saved_implement_preflight_before_resum
 #[tokio::test]
 async fn retry_step_restores_persisted_run_test_override() {
     let (_temp, target) = temp_git_repo();
+    crate::harness_config::update_replan_minimum(
+        &target,
+        crate::harness_config::RefactorMinimum::High,
+    )
+    .unwrap();
     let marker = target.join(".forgra/retry-check-count");
     let command = recording_test_command(&target, "retry-check", &marker, false);
     let runner = fake_runner(

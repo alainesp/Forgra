@@ -223,7 +223,7 @@ Set the threshold in `.forgra/config.json` before preparing a task.
 }
 ```
 
-Choose `low` for every plan, `medium` for scores 4–10, `high` for 7–10 (default), `xhigh` for 9–10 or `disabled` to skip Replan.
+Choose `low` for every plan, `medium` for scores 4–10, `high` for 7–10, `xhigh` for 9–10 or `disabled` (default) to skip Replan. A missing `replan` section or `minimum_difficulty` field also means `disabled`; enable Replan in Settings under **Preferences → Workflow → Minimum replan difficulty** or with this configuration.
 
 Plan and Replan default to Manual. Each Automatic setting skips only its own approval. For a planning approval, check JSON `pending_step_id` to choose the command.
 

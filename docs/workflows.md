@@ -453,7 +453,7 @@ Opening an existing transcript leaves the file unchanged. Forgra groups older re
 
 When restoring older tasks with a Replan step but no saved Replan mode, Forgra uses the saved Plan mode for Replan, defaulting to Manual. An explicit saved Replan choice always survives restoration.
 
-New tasks and imported proposals use the target project's saved Replan threshold. The original risk-adjusted rating governs both optional steps and downstream model routing. An unavailable assessment keeps its warning and counts as 9–10. Tasks created without Replan keep their stored workflow.
+New tasks and imported proposals use the target project's saved Replan threshold, which defaults to **Disabled** when no `replan.minimum_difficulty` is saved, so Replan is skipped unless explicitly enabled. The original risk-adjusted rating governs both optional steps and downstream model routing. An unavailable assessment keeps its warning and counts as 9–10. Tasks created without Replan keep their stored workflow, and existing tasks keep the threshold frozen at preparation.
 
 The editable prompt `workflow.plan_implement_review.replan` requires `{{plan}}`. A fresh read-only session receives the complete original Markdown and repository access. It checks repository references and ownership, traces correctness through callers, examines edge cases, specifies deterministic regression tests and simplifies implementation choices, in that order. It preserves scope and user decisions, asks only about blocking decisions and returns a complete plan, unchanged if warranted. It never implements changes or runs scheduled validation.
 

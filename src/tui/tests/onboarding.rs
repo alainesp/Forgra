@@ -100,7 +100,7 @@ fn disabled_review_onboarding_gray_effort_and_help_without_io() {
         .unwrap();
     assert_eq!(
         app.onboarding.as_ref().unwrap().setup_focus,
-        OnboardingSetupFocus::Replan
+        OnboardingSetupFocus::Subtasks
     );
     app.onboarding.as_mut().unwrap().setup_focus = OnboardingSetupFocus::Review;
     app.handle_onboarding_key(KeyEvent::new(KeyCode::BackTab, KeyModifiers::NONE), &tx)
@@ -143,13 +143,17 @@ fn onboarding_subtasks_threshold_inherits_cycles_resets_and_focuses() {
     {
         let wizard = app.onboarding.as_mut().unwrap();
         assert_eq!(wizard.subtasks, RefactorMinimum::XHigh);
-        assert_eq!(wizard.replan, RefactorMinimum::Low);
+        assert_eq!(
+            app.forgra_config.replan.minimum_difficulty,
+            RefactorMinimum::Low
+        );
         wizard.set_step(OnboardingStep::Tasks);
     }
     {
         let _guard = super::super::guarded_fs::forbid_io();
         for _ in 0..2 {
             let text = render_to_text(&mut app, 120, 40);
+            assert!(!text.contains("Minimum replan difficulty"), "{text}");
             assert!(text.contains("Minimum auto-subtask difficulty"), "{text}");
             assert!(text.contains("9+"), "{text}");
             assert!(
@@ -177,10 +181,9 @@ fn onboarding_subtasks_threshold_inherits_cycles_resets_and_focuses() {
             );
         }
     }
-    // Review-disabled focus sequence: Review -> Replan -> Subtasks -> Refactor.
+    // Review-disabled focus sequence: Review -> Subtasks -> Refactor.
     app.onboarding.as_mut().unwrap().setup_focus = OnboardingSetupFocus::Review;
     for expected in [
-        OnboardingSetupFocus::Replan,
         OnboardingSetupFocus::Subtasks,
         OnboardingSetupFocus::Refactor,
         OnboardingSetupFocus::MaxActive,
@@ -234,8 +237,8 @@ fn onboarding_subtasks_threshold_inherits_cycles_resets_and_focuses() {
         RefactorMinimum::XHigh
     );
 
-    // With Review enabled, Subtasks also sits between Replan and Refactor,
-    // after Effort in the full sequence.
+    // With Review enabled, Subtasks sits after Effort and before Refactor
+    // in the full sequence.
     {
         let wizard = app.onboarding.as_mut().unwrap();
         wizard.minimum = ReviewMinimum::Medium;
@@ -243,7 +246,6 @@ fn onboarding_subtasks_threshold_inherits_cycles_resets_and_focuses() {
     }
     for expected in [
         OnboardingSetupFocus::Effort,
-        OnboardingSetupFocus::Replan,
         OnboardingSetupFocus::Subtasks,
         OnboardingSetupFocus::Refactor,
     ] {
@@ -717,7 +719,6 @@ fn onboarding_controls_scroll_reset_and_navigate_without_io() {
         for key in [
             KeyCode::Char(' '),
             KeyCode::BackTab,
-            KeyCode::Tab,
             KeyCode::Tab,
             KeyCode::Tab,
             KeyCode::Tab,
@@ -4140,7 +4141,7 @@ fn onboarding_tabs_revalidate_primary_and_keep_layout_without_io() {
                 ('1', Harnesses, 4),
                 ('2', Automation, 3),
                 ('3', Models, 3),
-                ('4', Tasks, 18),
+                ('4', Tasks, 15),
             ] {
                 key(&mut app, KeyCode::Char(digit));
                 assert_eq!(app.onboarding.as_ref().unwrap().step, step);

@@ -3850,6 +3850,189 @@ fn agent_progress_stays_visible_in_chat_without_dialog_or_palette() {
     );
 }
 
+#[test]
+fn compacting_chat_shows_only_centered_status_and_reclaims_top_row() {
+    use crate::agent_progress::{Context, Entry, Status, Update};
+    let (_temp, root) = temp_root();
+    let mut app = test_app(root);
+    clear_startup_tab(&mut app);
+    let mut tab = codex_session_stub("Chat");
+    tab.semantic_transcript
+        .push(TranscriptEvent::agent(chat_fold_agent_lines(
+            "probe line",
+            24,
+        )));
+    tab.semantic_transcript_version = 1;
+    let mut options = codex_launch_options("");
+    options.compact = true;
+    tab.active_options = Some(options);
+    let id = app.push_tab(MainTabKind::CodexSession(Box::new(tab)));
+    app.activate_tab_by_id(id);
+    let send = |app: &mut TuiApp, update| {
+        app.handle_codex_session_event_with_sender(
+            id,
+            1,
+            CodexSessionEvent::Progress(update),
+            None,
+        );
+    };
+
+    // Dedicated compaction alone reserves no top row in a chat. The
+    // context reading lives in the composer header, not on that row.
+    let area = ratatui::layout::Rect::new(0, 0, 80, 20);
+    assert_eq!(app.progress_content_area(area, id), area);
+    send(
+        &mut app,
+        Update::Context(Some(Context {
+            used: 169_240,
+            capacity: Some(272_000),
+        })),
+    );
+    assert_eq!(app.progress_content_area(area, id), area);
+
+    // The centered status keeps its narrow-width behavior: at widths
+    // where only the animated icon fits, the label is dropped rather
+    // than restored above the transcript.
+    let palette = ThemePalette::default();
+    let session = codex_session_tab_ref(&app, id);
+    for frame in 0..4 {
+        let icon = super::super::tui_running_status_icon(IconMode::Unicode, frame);
+        assert_eq!(
+            session
+                .live_status(IconMode::Unicode, frame, palette, 2)
+                .unwrap()
+                .to_string(),
+            icon
+        );
+        assert_eq!(
+            session
+                .live_status(IconMode::Unicode, frame, palette, 1)
+                .unwrap()
+                .to_string(),
+            icon
+        );
+        assert!(
+            session
+                .live_status(IconMode::Unicode, frame, palette, 0)
+                .is_none()
+        );
+    }
+    assert_eq!(
+        session
+            .live_status(IconMode::Unicode, 0, palette, 80)
+            .unwrap()
+            .to_string(),
+        format!(
+            "{} Compacting",
+            super::super::tui_running_status_icon(IconMode::Unicode, 0)
+        )
+    );
+
+    // Cold and warm repaints at wide and narrow widths, with no I/O.
+    super::super::projections::reset_projection_load_counts();
+    let mut wide_body = None;
+    {
+        let _guard = super::super::guarded_fs::forbid_io();
+        for _pass in 0..2 {
+            let buffer = render_to_buffer(&mut app, 130, 36);
+            let text = buffer_to_text(&buffer);
+            assert!(!text.contains("Compacting\u{2026}"), "{text}");
+            assert_eq!(text.matches("Compacting").count(), 1, "{text}");
+            assert_eq!(text.matches("Ctx 62%").count(), 1, "{text}");
+            assert!(text.contains("probe line"), "{text}");
+            assert!(app.layout.progress_hits.is_empty());
+            let body = chat_fold_body_area(&app, id);
+            if wide_body.is_none() {
+                wide_body = Some(body);
+            }
+            assert_eq!(Some(body), wide_body);
+            let composer = app.layout.composer.unwrap();
+            let header = buffer_row_text(&buffer, composer.y, composer.x, composer.width);
+            assert!(header.contains("Ctx 62%"), "{header}");
+            let (label_x, status_y) = text_position_in_row(&buffer, " Compacting", composer.y)
+                .unwrap_or_else(|| panic!("missing Compacting status in {header}"));
+            assert_eq!(status_y, composer.y);
+            let status_x = label_x - 1;
+            let status_width = 1 + super::super::display_width(" Compacting") as u16;
+            let icon = buffer[(status_x, status_y)].symbol();
+            assert!(
+                (0..4).any(
+                    |frame| super::super::tui_running_status_icon(IconMode::Unicode, frame) == icon
+                ),
+                "animated icon {icon:?} in {header}"
+            );
+            assert_eq!(buffer[(status_x, status_y)].fg, app.palette.accent);
+            assert!(
+                buffer[(status_x, status_y)]
+                    .modifier
+                    .contains(Modifier::BOLD)
+            );
+            let (ctx_x, ctx_y) = text_position_in_row(&buffer, "Ctx 62%", composer.y)
+                .unwrap_or_else(|| panic!("missing context in {header}"));
+            assert_eq!(ctx_y, composer.y);
+            assert!(status_x + status_width < ctx_x, "{header}");
+        }
+        for width in [64, 40, 32] {
+            let buffer = render_to_buffer(&mut app, width, 28);
+            let text = buffer_to_text(&buffer);
+            assert!(
+                !text.contains("Compacting\u{2026}"),
+                "width {width}: {text}"
+            );
+            assert!(
+                text.matches("Compacting").count() <= 1,
+                "width {width}: {text}"
+            );
+            if let Some((_, y)) = text_position(&buffer, "Compacting") {
+                assert_eq!(y, app.layout.composer.unwrap().y, "width {width}: {text}");
+            }
+            assert!(app.layout.progress_hits.is_empty());
+        }
+    }
+    assert_eq!(super::super::projections::projection_load_count(), 0);
+    assert_eq!(super::super::projections::dashboard_audit_load_count(), 0);
+    let wide_body = wide_body.expect("wide transcript body");
+
+    // Ordinary progress still reserves its row while compaction runs,
+    // shifting the transcript down by exactly that row.
+    send(
+        &mut app,
+        Update::Checklist(vec![
+            Entry {
+                status: Status::Completed,
+                text: "First done".into(),
+            },
+            Entry {
+                status: Status::Active,
+                text: "Second active".into(),
+            },
+        ]),
+    );
+    assert_eq!(
+        app.progress_content_area(area, id),
+        ratatui::layout::Rect::new(0, 1, 80, 19)
+    );
+    let buffer = render_to_buffer(&mut app, 130, 36);
+    let text = buffer_to_text(&buffer);
+    assert!(text.contains("Checklist 1/2 · Second active"), "{text}");
+    assert!(!text.contains("Compacting\u{2026}"), "{text}");
+    assert_eq!(text.matches("Compacting").count(), 1, "{text}");
+    let body = chat_fold_body_area(&app, id);
+    assert_eq!(body.y, wide_body.y + 1, "{text}");
+    assert_eq!(body.height, wide_body.height - 1, "{text}");
+
+    // A provider notice likewise keeps its row, crowding out the
+    // removed label: only the centered status remains.
+    send(
+        &mut app,
+        Update::ProviderNotice(Some("Provider notice probe".into())),
+    );
+    let text = render_to_text(&mut app, 130, 36);
+    assert!(text.contains("Provider notice probe"), "{text}");
+    assert!(!text.contains("Compacting\u{2026}"), "{text}");
+    assert_eq!(text.matches("Compacting").count(), 1, "{text}");
+}
+
 #[tokio::test]
 async fn codex_async_plan_chat_uses_dialogs_and_continues_the_same_turn() {
     let _shim = crate::codex_process_pool::CodexAppServerShim::new_with_mode("ask-chat");

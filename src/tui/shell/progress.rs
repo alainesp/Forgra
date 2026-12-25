@@ -331,20 +331,11 @@ impl TuiApp {
         )
     }
 
-    fn compacting(&self, id: u64) -> bool {
-        matches!(
-            self.tab_by_id(id).map(|tab| &tab.kind),
-            Some(MainTabKind::CodexSession(tab))
-                if tab.active_options.as_ref().is_some_and(|options| options.compact)
-        )
-    }
-
     pub(in crate::tui) fn progress_content_area(&self, mut area: Rect, id: u64) -> Rect {
         if area.height >= 2
             && area.width > 0
             && let Some(progress) = self.tab_progress(id)
-            && (self.compacting(id)
-                || progress.notice.is_some()
+            && (progress.notice.is_some()
                 || !progress.entries.is_empty()
                 || !progress.agents.is_empty()
                 || (progress.context.is_some() && self.show_progress_context(id)))
@@ -367,15 +358,11 @@ impl TuiApp {
         {
             let row = Rect { height: 1, ..area };
             frame.render_widget(
-                if self.compacting(id) {
-                    Line::from("Compacting\u{2026}")
-                } else {
-                    progress.summary(
-                        self.palette,
-                        self.show_progress_context(id),
-                        row.width.into(),
-                    )
-                },
+                progress.summary(
+                    self.palette,
+                    self.show_progress_context(id),
+                    row.width.into(),
+                ),
                 row,
             );
             if self.agent_progress_progress(id).is_some() {

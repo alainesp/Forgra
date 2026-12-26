@@ -332,6 +332,7 @@ pub(super) fn codex_session_agent_state(tab: &CodexSessionTab) -> AgentSessionSt
 pub(super) enum CodexSessionEvent {
     ActiveTools(usize),
     Approval(crate::harness_adapters::approval::Resolution),
+    OpenCodeStartupNotice(crate::artifacts::TranscriptEvent),
     Delivery {
         session: Uuid,
         id: Uuid,
@@ -1523,6 +1524,19 @@ impl TuiApp {
                 let _ = saved.send(self.record_delivery(tab_id, session, id, status));
             }
             CodexSessionEvent::ActiveTools(count) => tab.active_tools = count,
+            CodexSessionEvent::OpenCodeStartupNotice(notice) => {
+                let before = codex_session_retention_marker(tab);
+                if tab.ask.is_some() {
+                    // Ask replay counts every non-prompt record in the reply,
+                    // including setup notices, when positioning corrections.
+                    tab.turn_body_bytes += notice.body().len().max(1);
+                    append_codex_session_semantic_event(tab, notice);
+                } else {
+                    acp_chat::insert_prompt_notice(tab, notice);
+                }
+                clear_transcript_selection =
+                    tab.history.is_none() && codex_session_retention_marker(tab) != before;
+            }
             CodexSessionEvent::Progress(update) => {
                 let reset = matches!(update, crate::agent_progress::Update::Reset);
                 if reset || matches!(update, crate::agent_progress::Update::AnswerContinuation) {
@@ -1548,10 +1562,12 @@ impl TuiApp {
                 let id = tab.session_id;
                 let index = tab.active_turn_index.expect("Running Ask reply");
                 if let Some(message) = notice.as_ref() {
-                    append_codex_session_semantic_event(
-                        tab,
-                        crate::artifacts::TranscriptEvent::agent(format!("{message}\n\n")),
-                    );
+                    let event = crate::artifacts::TranscriptEvent::agent(format!("{message}\n\n"));
+                    if opencode_turn {
+                        acp_chat::insert_prompt_notice(tab, event);
+                    } else {
+                        append_codex_session_semantic_event(tab, event);
+                    }
                     self.status_message = Some(message.clone());
                 }
                 let result = self
@@ -1992,11 +2008,22 @@ impl TuiApp {
             }
             let tab = app.codex_session_tab_mut_by_id(tab_id).unwrap();
             let generation = tab.turn_generation;
+            // A previous turn's refresh can finish while OpenCode is starting.
+            // Never restore a request whose result has already been consumed.
+            let refresh_history = draft.harness == InteractiveHarness::OpenCode
+                && draft.session_id == id
+                && draft.ask.is_none()
+                && draft.history_request.is_some()
+                && draft.history_request != tab.history_request;
             draft.reply = None;
             draft.reply_request = None;
             *tab = draft;
             tab.turn_generation = generation;
             let draft_id = tab.session_id;
+            if refresh_history {
+                tab.history_request = None;
+                app.request_chat_history(tab_id, false);
+            }
             if let Some((active, _)) = &mut app.chat_composer
                 && *active == id
             {
@@ -3561,6 +3588,15 @@ fn begin_codex_session_turn(
     tab.follow_tail = true;
     tab.cancellation_token = CancellationToken::new();
     if let Some(event) = launch_prompt_marker(tab.turn_generation, &options) {
+        if tab.harness == InteractiveHarness::OpenCode && !opencode_warning_emitted {
+            let (_, read_only) = acp_chat::turn_approval(&options, tab.ask.is_some());
+            if !read_only {
+                append_codex_session_semantic_event(
+                    tab,
+                    crate::acp::opencode_writable_warning_event(),
+                );
+            }
+        }
         append_codex_session_semantic_event(tab, event);
     }
     tab.active_options = Some(options.clone());

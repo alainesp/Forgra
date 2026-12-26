@@ -1,8 +1,48 @@
 use super::*;
 use crate::acp::{self, AcpDialog, Host, PendingAnswer, Session};
+use crate::artifacts::TranscriptEvent;
 
 fn session_file(state_dir: &Utf8Path, id: Uuid) -> Utf8PathBuf {
     interactive_session_dir(state_dir, id).join("acp.json")
+}
+
+pub(super) fn insert_prompt_notice(tab: &mut CodexSessionTab, notice: TranscriptEvent) {
+    // Normal chat logs put approvals before the marker. Ask replay places
+    // its context notice immediately after the prompt, ahead of the reply.
+    let marker = format!("codex-turn:{}", tab.turn_generation);
+    let index = tab.semantic_transcript.iter().rposition(|event| {
+        event.item_id() == Some(marker.as_str()) && native_prompt_text(event).is_some()
+    });
+    let Some(index) = index else {
+        append_codex_session_semantic_event(tab, notice);
+        return;
+    };
+    tab.semantic_transcript
+        .insert(index + usize::from(tab.ask.is_some()), notice);
+    trim_bounded_semantic_events(
+        &mut tab.semantic_transcript,
+        &mut tab.semantic_overflow,
+        tab.markdown_log_path.as_str(),
+    );
+    tab.semantic_transcript_version = tab.semantic_transcript_version.wrapping_add(1);
+}
+
+pub(super) fn turn_approval(
+    options: &InteractiveLaunchOptions,
+    ask: bool,
+) -> (crate::harness_adapters::approval::Resolution, bool) {
+    let restricted = ask || options.restricted_read_only();
+    let approval = crate::harness_adapters::approval::Resolution::resolve(
+        &options.harness_options,
+        if restricted {
+            CodexSandboxMode::ReadOnly
+        } else {
+            CodexSandboxMode::WorkspaceWrite
+        },
+        !restricted && options.preset != InteractivePreset::Review,
+    );
+    let read_only = restricted || approval.sandbox == CodexSandboxMode::ReadOnly;
+    (approval, read_only)
 }
 
 struct ChatHost<'a> {
@@ -12,11 +52,20 @@ struct ChatHost<'a> {
     fallback: Option<Uuid>,
     context: CodexSessionTurnContext<'a>,
     writer: CodexSessionLogWriter,
-    marker: Option<crate::artifacts::TranscriptEvent>,
+    marker: Option<TranscriptEvent>,
     pending_ask: Option<(String, Option<String>)>,
     live_usage: Option<crate::acp::live_usage::LiveUsageHandle>,
     opencode_warning_emitted: bool,
 }
+
+impl ChatHost<'_> {
+    fn persist_event(&mut self, event: &TranscriptEvent) -> Result<()> {
+        self.writer.write_semantic_event(event)?;
+        self.writer.flush()?;
+        Ok(())
+    }
+}
+
 impl Host for ChatHost<'_> {
     fn live_usage(&self) -> Option<crate::acp::live_usage::LiveUsageHandle> {
         self.live_usage.clone()
@@ -25,7 +74,13 @@ impl Host for ChatHost<'_> {
         if self.opencode_warning_emitted {
             return Ok(());
         }
-        self.event(acp::opencode_writable_warning_event())?;
+        let warning = acp::opencode_writable_warning_event();
+        if self.marker.is_some() {
+            // The tab already shows this warning with the provisional prompt.
+            self.persist_event(&warning)?;
+        } else {
+            self.event(warning)?;
+        }
         self.opencode_warning_emitted = true;
         Ok(())
     }
@@ -138,8 +193,7 @@ impl Host for ChatHost<'_> {
             ))
             .map_err(|_| anyhow!("Forgra session owner closed"))?;
         if let Some(marker) = self.marker.take() {
-            self.writer.write_semantic_event(&marker)?;
-            self.writer.flush()?;
+            self.persist_event(&marker)?;
         }
         if let Some((id, notice)) = self.pending_ask.take() {
             persist_ask_opened(&self.context.app_tx, self.context.identity, id, notice).await?;
@@ -179,9 +233,20 @@ impl Host for ChatHost<'_> {
             .context("chat usage receiver closed")?;
         receipt.await.context("chat usage was not saved")?
     }
-    fn event(&mut self, event: crate::artifacts::TranscriptEvent) -> Result<()> {
-        self.writer.write_semantic_event(&event)?;
-        self.writer.flush()?;
+    fn event(&mut self, event: TranscriptEvent) -> Result<()> {
+        self.persist_event(&event)?;
+        // Until prompt_sent flushes the marker, a saved prefix would replace
+        // the live prompt with just the startup notices.
+        if self.context.harness == InteractiveHarness::OpenCode && self.marker.is_some() {
+            return self
+                .context
+                .app_tx
+                .send(codex_session_event_message(
+                    self.context.identity,
+                    CodexSessionEvent::OpenCodeStartupNotice(event),
+                ))
+                .context("chat startup notice receiver closed");
+        }
         push_persisted_event(
             &self.writer.markdown,
             self.context.output_buffer,
@@ -263,24 +328,14 @@ pub(super) async fn run_acp_chat(
         live_usage: live_handle,
     };
     let mut options = launch.options.clone();
-    let review = launch.options.preset == InteractivePreset::Review;
-    let restricted = launch.ask.is_some() || launch.options.restricted_read_only();
-    let mut approval = crate::harness_adapters::approval::Resolution::resolve(
-        &launch.options.harness_options,
-        if restricted {
-            CodexSandboxMode::ReadOnly
-        } else {
-            CodexSandboxMode::WorkspaceWrite
-        },
-        !restricted && !review,
-    );
+    let (mut approval, read_only) = turn_approval(&launch.options, launch.ask.is_some());
     review_restriction(&launch.cwd, launch.harness, &launch.options, &mut approval)?;
     let build_turn = |resume, steer| acp::Turn {
         approval: approval.clone(),
         cwd: &launch.cwd,
         environment: &launch.project_environment,
         options: &launch.options.harness_options,
-        read_only: restricted || approval.sandbox == CodexSandboxMode::ReadOnly,
+        read_only,
         plan: launch.options.preset == InteractivePreset::Plan,
         prompt: "",
         images: &[],

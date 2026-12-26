@@ -491,7 +491,20 @@ async fn opencode_ask_full_access_continue_plan_cancel_restart_and_revoke() -> a
     assert!(render_to_text(&mut app, 120, 32).contains("actual checkout"));
     app.handle_key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE), &tx, &logs)?;
     app.handle_key(enter, &tx, &logs)?;
+    while app.focused_chat().unwrap().pending_first_send.is_some() {
+        let message = receive_tui_message(&mut rx).await;
+        app.handle_tui_message_with_sender(message, &tx);
+    }
+    let prompt = "ASK_SHELL_73";
+    let approval = "OpenCode Full Access · forgra-readonly";
+    let text = opencode_prompt_frame(&mut app, prompt, 0);
+    assert!(text.find(prompt) < text.find(approval), "{text}");
+    assert!(app.focused_chat().unwrap().turn_body_bytes > 0);
     wait_for_chat_idle(&mut app, &mut rx, &tx).await;
+    let text = opencode_prompt_frame(&mut app, prompt, 0);
+    let context = text.find("Using saved Ask context").unwrap();
+    assert!(text.find(prompt).unwrap() < context, "{text}");
+    assert!(context < text.find(approval).unwrap(), "{text}");
     assert!(scope.trusted(true)?);
     assert!(!crate::opencode_trust::repo_is_trusted(&root));
     let key = app.focused_ask().unwrap();
@@ -712,6 +725,7 @@ async fn opencode_ask_continuation_is_read_only_and_falls_back_on_provider_misma
     fs::write(root.join("notes.md"), "changed").unwrap();
     app.composer.set_prompt("First follow-up".into());
     app.handle_key(enter, &tx, &logs).unwrap();
+    opencode_prompt_frame(&mut app, "First follow-up", 0);
     wait_for_chat_idle(&mut app, &mut rx, &tx).await;
     assert!(app.error_message.is_none(), "{:?}", app.error_message);
     let text = render_to_text(&mut app, 140, 38);
@@ -1609,6 +1623,7 @@ fn opencode_chat_ask_user_without_eligible_profile() -> anyhow::Result<()> {
     Ok(())
 }
 
+const WARNING_PREFIX: &str = "Warning: OpenCode uses";
 const OPENCODE_APPROVAL_WARNING: &str =
     "Locally allowed actions can bypass Forgra approval dialogs.";
 
@@ -1621,6 +1636,261 @@ fn opencode_warning_count(path: &Utf8Path) -> usize {
 
 fn opencode_chat_transcript(app: &TuiApp) -> Utf8PathBuf {
     app.focused_chat().unwrap().markdown_log_path.clone()
+}
+
+fn opencode_prompt_frame(app: &mut TuiApp, prompt: &str, warnings: usize) -> String {
+    let _guard = super::super::guarded_fs::forbid_io();
+    let frame = render_to_buffer(app, 180, 40);
+    let text = buffer_area_text(
+        &frame,
+        app.layout.codex_session_transcript_body_hits[0].area,
+    );
+    assert_eq!(text.matches(WARNING_PREFIX).count(), warnings, "{text}");
+    assert_eq!(text.matches(prompt).count(), 1, "{text}");
+    if warnings > 0 {
+        assert!(text.rfind(WARNING_PREFIX) < text.find(prompt), "{text}");
+    }
+    text
+}
+
+#[tokio::test]
+async fn opencode_startup_frames_preserve_prompt_through_saved_history() -> anyhow::Result<()> {
+    let _shim = crate::harness_adapters::opencode_acp_shim();
+    let (_temp, root) = temp_git_root();
+    crate::opencode_trust::trust_opencode_repository_only(&root)?;
+    let mut app = test_app(root);
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    let (logs, _) = mpsc::unbounded_channel();
+    app.runtime_tx = Some(tx.clone());
+    app.set_side_panel_visible(false);
+    app.open_chat_draft(InteractiveHarness::OpenCode, InteractivePreset::Default, 0);
+    app.composer.chat_approval = Some(ApprovalPolicy::ProviderAuto);
+    for (previous, prompt) in ["first submission", "second submission"]
+        .into_iter()
+        .enumerate()
+    {
+        app.composer.set_prompt(prompt.into());
+        app.handle_key(
+            KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
+            &tx,
+            &logs,
+        )?;
+        let initial = opencode_prompt_frame(&mut app, prompt, 1);
+        assert_eq!(initial.matches("Approval:").count(), previous, "{initial}");
+        assert_eq!(opencode_prompt_frame(&mut app, prompt, 1), initial);
+        {
+            let _guard = super::super::guarded_fs::forbid_io();
+            handle_terminal_event(&mut app, &tx, &logs, Event::Resize(96, 24))?;
+            app.handle_key(
+                KeyEvent::new(KeyCode::Char('x'), KeyModifiers::NONE),
+                &tx,
+                &logs,
+            )?;
+            for _ in 0..2 {
+                let frame = render_to_text(&mut app, 96, 24);
+                assert_eq!(frame.matches(prompt).count(), 1, "{frame}");
+                assert_eq!(frame.matches(WARNING_PREFIX).count(), 1, "{frame}");
+            }
+        }
+        let mut notice = false;
+        let mut dispatched = false;
+        while app
+            .focused_chat()
+            .is_some_and(|chat| chat.status.is_running() || chat.history_request.is_some())
+        {
+            let message = receive_tui_message(&mut rx).await;
+            if let TuiMessage::Session(TuiSessionMessage::CodexEvent { event, .. }) = &message {
+                match event {
+                    CodexSessionEvent::OpenCodeStartupNotice(_) => {
+                        assert!(!dispatched && !notice);
+                        notice = true;
+                    }
+                    CodexSessionEvent::PromptSent => {
+                        assert!(notice);
+                        dispatched = true;
+                    }
+                    _ => {}
+                }
+            }
+            app.handle_tui_message_with_sender(message, &tx);
+            assert!(app.error_message.is_none(), "{:?}", app.error_message);
+            if !dispatched {
+                let chat = app.focused_chat().unwrap();
+                assert!(chat.history_request.is_none() && chat.pending_history.is_none());
+                assert_eq!(chat.turn_body_bytes, 0);
+            }
+            let text = opencode_prompt_frame(&mut app, prompt, 1);
+            assert_eq!(
+                text.matches("Approval:").count(),
+                previous + usize::from(notice),
+                "{text}"
+            );
+            if notice {
+                assert!(
+                    text.find(WARNING_PREFIX) < text.rfind("Approval:"),
+                    "{text}"
+                );
+                assert!(text.rfind("Approval:") < text.find(prompt), "{text}");
+            }
+        }
+        assert!(dispatched);
+        let chat = app.focused_chat().unwrap();
+        assert!(chat.history.is_some() && chat.semantic_transcript.is_empty());
+        assert_eq!(opencode_warning_count(&chat.markdown_log_path), 1);
+        assert_eq!(app.composer.prompt, "x");
+    }
+    Ok(())
+}
+
+#[test]
+fn opencode_startup_notice_preserves_scrolled_prompt_selection() -> anyhow::Result<()> {
+    let (_temp, root) = temp_git_root();
+    crate::opencode_trust::trust_opencode_repository_only(&root)?;
+    let (mut app, tx, logs) = test_app_with_channels(root);
+    app.captured_chat_launches = Some(vec![]);
+    app.open_chat_draft(InteractiveHarness::OpenCode, InteractivePreset::Default, 0);
+    let id = app.active_pane_tab_id().unwrap();
+    let prompt = (1..=40)
+        .map(|i| format!("prompt line {i}"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    app.composer.set_prompt(prompt);
+    app.handle_key(
+        KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
+        &tx,
+        &logs,
+    )?;
+
+    let _guard = super::super::guarded_fs::forbid_io();
+    let tail = render_to_text(&mut app, 100, 20);
+    assert!(tail.contains("prompt line 40") && !tail.contains(WARNING_PREFIX));
+    app.scroll_codex_session_by_id(id, -4);
+    let frame = render_to_buffer(&mut app, 100, 20);
+    let area = app.layout.codex_session_transcript_body_hits[0].area;
+    let (x, y) = text_position_in_area(&frame, area, "prompt line").unwrap();
+    assert!(app.handle_codex_session_transcript_mouse_down(x, y));
+    assert!(app.handle_codex_session_transcript_mouse_drag(x + 13, y));
+    app.finish_codex_session_transcript_selection_drag();
+    let selected = |app: &TuiApp| {
+        let range = app
+            .codex_session_transcript_selection
+            .as_ref()
+            .unwrap()
+            .range();
+        let cache = app.focused_chat().unwrap().render_cache.as_ref().unwrap();
+        cache.body.selected_text(range).unwrap()
+    };
+    let before = selected(&app);
+    let generation = app.focused_chat().unwrap().turn_generation;
+    for turn in [generation - 1, generation] {
+        let notice = TranscriptEvent::tool_output(
+            Some("approval".into()),
+            Some("opencode".into()),
+            "Startup approval",
+        );
+        app.handle_codex_session_event_with_sender(
+            id,
+            turn,
+            CodexSessionEvent::OpenCodeStartupNotice(notice),
+            None,
+        );
+        let frame = render_to_buffer(&mut app, 100, 20);
+        assert_eq!(
+            text_position_in_area(&frame, area, "prompt line"),
+            Some((x, y))
+        );
+        assert_eq!(selected(&app), before);
+        assert!(!app.focused_chat().unwrap().follow_tail);
+    }
+    app.scroll_codex_session_by_id(id, -100);
+    let top = render_to_text(&mut app, 100, 20);
+    assert_eq!(top.matches("Startup approval").count(), 1, "{top}");
+    assert!(
+        top.contains(WARNING_PREFIX) && top.contains("> prompt line 1"),
+        "{top}"
+    );
+    Ok(())
+}
+
+#[test]
+fn opencode_failed_startup_restores_input_and_removes_provisional_warning() -> anyhow::Result<()> {
+    let (_temp, root) = temp_git_root();
+    crate::opencode_trust::trust_opencode_repository_only(&root)?;
+    let (mut app, tx, logs) = test_app_with_channels(root);
+    app.captured_chat_launches = Some(vec![]);
+    app.open_chat_draft(InteractiveHarness::OpenCode, InteractivePreset::Default, 0);
+    let id = app.active_pane_tab_id().unwrap();
+    let enter = KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE);
+    app.composer.set_prompt("unsent text".into());
+    app.handle_key(enter, &tx, &logs)?;
+    opencode_prompt_frame(&mut app, "unsent text", 1);
+    app.handle_codex_session_event(
+        id,
+        CodexSessionEvent::Failed {
+            error: "startup failed".into(),
+        },
+    );
+    let chat = app.focused_chat().unwrap();
+    assert!(chat.is_draft && chat.semantic_transcript.is_empty());
+    assert_eq!(app.composer.prompt, "unsent text");
+    app.error_message = None;
+    app.composer.set_prompt("/review inspect startup".into());
+    app.handle_key(enter, &tx, &logs)?;
+    opencode_prompt_frame(&mut app, "inspect startup", 0);
+    Ok(())
+}
+
+#[tokio::test]
+async fn opencode_failed_follow_up_does_not_revive_old_history_request() -> anyhow::Result<()> {
+    let _shim = crate::harness_adapters::opencode_acp_shim();
+    let (_temp, root) = temp_git_root();
+    crate::opencode_trust::trust_opencode_repository_only(&root)?;
+    let mut app = test_app(root);
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    let (logs, _) = mpsc::unbounded_channel();
+    let (history_tx, mut history_rx) = mpsc::unbounded_channel();
+    app.runtime_tx = Some(history_tx);
+    let enter = KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE);
+    app.open_chat_draft(InteractiveHarness::OpenCode, InteractivePreset::Plan, 0);
+    app.composer.set_prompt("first plan".into());
+    app.handle_key(enter, &tx, &logs)?;
+    wait_for_chat_idle(&mut app, &mut rx, &tx).await;
+    let old_request = app.focused_chat().unwrap().history_request.unwrap();
+
+    // The provider no longer offers the command when it resumes the session.
+    app.set_chat_preset(InteractivePreset::Default);
+    let prompt = "/provider unavailable";
+    app.composer.set_prompt(prompt.into());
+    let mut options = codex_launch_options(prompt);
+    options.provider_command = true;
+    assert!(app.submit_focused_codex_session_turn(options, &tx));
+    app.composer.clear_prompt();
+    opencode_prompt_frame(&mut app, prompt, 1);
+    while app.focused_chat().unwrap().history_request == Some(old_request) {
+        app.handle_tui_message(receive_tui_message(&mut history_rx).await);
+    }
+    opencode_prompt_frame(&mut app, prompt, 1);
+    wait_for_chat_idle(&mut app, &mut rx, &tx).await;
+    let error = app.error_message.take().unwrap();
+    assert!(error.contains("unavailable in current session"), "{error}");
+    assert_eq!(app.composer.prompt, prompt);
+    assert_ne!(
+        app.focused_chat().unwrap().history_request,
+        Some(old_request)
+    );
+    assert_eq!(opencode_warning_count(&opencode_chat_transcript(&app)), 1);
+
+    app.composer.set_prompt("retry turn".into());
+    app.handle_key(enter, &tx, &logs)?;
+    wait_for_chat_idle(&mut app, &mut rx, &tx).await;
+    while app.focused_chat().unwrap().history_request.is_some() {
+        app.handle_tui_message(receive_tui_message(&mut history_rx).await);
+    }
+    let text = opencode_prompt_frame(&mut app, "retry turn", 1);
+    assert!(!text.contains(prompt), "{text}");
+    assert_eq!(opencode_warning_count(&opencode_chat_transcript(&app)), 1);
+    assert!(app.focused_chat().unwrap().semantic_transcript.is_empty());
+    Ok(())
 }
 
 fn saved_opencode_approval(
@@ -1648,6 +1918,7 @@ async fn opencode_writable_warning_once_across_modes_turns_and_reopen() -> anyho
     app.open_chat_draft(InteractiveHarness::OpenCode, InteractivePreset::Plan, 0);
     app.composer.set_prompt("plan it".into());
     app.handle_key(enter, &tx, &logs)?;
+    opencode_prompt_frame(&mut app, "plan it", 0);
     wait_for_chat_idle(&mut app, &mut rx, &tx).await;
     assert!(app.error_message.is_none(), "{:?}", app.error_message);
     let session_id = app.focused_chat().unwrap().session_id;
@@ -1661,6 +1932,7 @@ async fn opencode_writable_warning_once_across_modes_turns_and_reopen() -> anyho
     app.set_chat_preset(InteractivePreset::Default);
     app.composer.set_prompt("writable one".into());
     app.handle_key(enter, &tx, &logs)?;
+    opencode_prompt_frame(&mut app, "writable one", 1);
     wait_for_chat_idle(&mut app, &mut rx, &tx).await;
     assert!(app.error_message.is_none(), "{:?}", app.error_message);
     assert_eq!(opencode_warning_count(&transcript), 1);
@@ -1688,6 +1960,7 @@ async fn opencode_writable_warning_once_across_modes_turns_and_reopen() -> anyho
     reopened.set_chat_preset(InteractivePreset::Default);
     let (tx, mut rx) = mpsc::unbounded_channel();
     assert!(reopened.submit_focused_codex_session_turn(codex_launch_options("after reopen"), &tx,));
+    opencode_prompt_frame(&mut reopened, "after reopen", 1);
     wait_for_chat_idle(&mut reopened, &mut rx, &tx).await;
     assert!(
         reopened.error_message.is_none(),
@@ -1781,6 +2054,11 @@ async fn opencode_queued_writable_reply_skips_warning_and_records_approval() -> 
 
     app.composer.set_prompt("finish first".into());
     app.handle_key(enter, &tx, &logs)?;
+    while !app.focused_chat().unwrap().queued_turns.is_empty() {
+        let message = receive_tui_message(&mut rx).await;
+        app.handle_tui_message_with_sender(message, &tx);
+    }
+    opencode_prompt_frame(&mut app, "queued follow-up", 1);
     wait_for_chat_idle(&mut app, &mut rx, &tx).await;
     assert!(app.error_message.is_none(), "{:?}", app.error_message);
     assert_eq!(opencode_warning_count(&transcript), 1);
@@ -1876,6 +2154,7 @@ async fn opencode_agent_change_keeps_warning_and_fresh_clear_reset_it() -> anyho
 
     app.composer.set_prompt("/fresh replacement".into());
     app.handle_key(enter, &tx, &logs)?;
+    opencode_prompt_frame(&mut app, "replacement", 1);
     wait_for_chat_idle(&mut app, &mut rx, &tx).await;
     assert!(app.error_message.is_none(), "{:?}", app.error_message);
     let fresh = app.focused_chat().unwrap().session_id;
@@ -1890,6 +2169,7 @@ async fn opencode_agent_change_keeps_warning_and_fresh_clear_reset_it() -> anyho
     assert!(app.focused_chat().unwrap().is_draft);
     app.composer.set_prompt("after clear".into());
     app.handle_key(enter, &tx, &logs)?;
+    opencode_prompt_frame(&mut app, "after clear", 1);
     wait_for_chat_idle(&mut app, &mut rx, &tx).await;
     assert!(app.error_message.is_none(), "{:?}", app.error_message);
     let cleared = app.focused_chat().unwrap().session_id;
@@ -1935,6 +2215,8 @@ async fn opencode_fork_receives_its_own_warning_once() -> anyhow::Result<()> {
     assert_eq!(opencode_warning_count(&child_transcript), 1);
 
     assert!(app.submit_focused_codex_session_turn(codex_launch_options("forked"), &tx));
+    // The parent's warning is inside the collapsed fork history.
+    opencode_prompt_frame(&mut app, "forked", 1);
     assert!(capture_tui_state(&app).tabs.iter().any(|tab| {
         matches!(tab.kind, WorkspaceTabKindState::Chat { session_id } if session_id == child)
     }));

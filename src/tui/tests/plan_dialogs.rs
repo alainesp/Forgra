@@ -1656,20 +1656,15 @@ async fn interactive_proposal_provider_round_trip() {
                     app.composer.set_prompt(input.into());
                 }
                 key(&mut app, KeyCode::Enter);
+                if harness == InteractiveHarness::Muse && input.is_empty() {
+                    assert!(app.plan_ready());
+                    assert!(!app.focused_chat().unwrap().status.is_running());
+                    assert!(render_to_text(&mut app, 120, 35).contains("Grant permission"));
+                    key(&mut app, KeyCode::Char('1'));
+                }
                 while app.focused_chat().unwrap().status.is_running() {
                     app.handle_tui_message_with_sender(receive_tui_message(&mut rx).await, &tx);
-                    if harness == InteractiveHarness::Muse
-                        && app.pending_user_question_dialog().is_some()
-                    {
-                        assert!(input.is_empty());
-                        assert!(render_to_text(&mut app, 120, 35).contains("Grant permission"));
-                        app.handle_key(
-                            KeyEvent::new(KeyCode::Char('1'), KeyModifiers::NONE),
-                            &tx,
-                            &logs,
-                        )
-                        .unwrap();
-                    }
+                    assert!(app.pending_user_question_dialog().is_none());
                 }
                 assert!(
                     app.error_message.is_none(),
@@ -1824,6 +1819,15 @@ fn plan_implementation_markers_persist_for_foreground_and_background_and_restart
         for background in [false, true] {
             for plan_turns in [1, 2] {
                 let (_tmp, root) = writable_chat_root(harness);
+                write_forgra_config(
+                    &root,
+                    r#"{
+                    "roles":{"implement_medium":"work","plan":"planning"},
+                    "harness_profiles":{
+                        "work":{"harness":"antigravity","approval_policy":"auto"},
+                        "planning":{"harness":"codex","approval_policy":"ask_user"}
+                    }}"#,
+                );
                 let (mut app, tx, logs, _origin, session_id) =
                     open_test_seeded_plan(root.clone(), harness, plan_turns);
                 if background {
@@ -1851,6 +1855,29 @@ fn plan_implementation_markers_persist_for_foreground_and_background_and_restart
                 let launches = app.captured_chat_launches.as_ref().unwrap();
                 assert_eq!(launches.len(), 1);
                 assert_eq!(launches[0].preset, InteractivePreset::Default);
+                assert_eq!(
+                    launches[0].harness_options.approval_policy,
+                    Some(ApprovalPolicy::Auto)
+                );
+                if harness == InteractiveHarness::Muse {
+                    // MSP crosses from read-only Plan into a fresh writable chat.
+                    assert_eq!(
+                        launches[0].prompt,
+                        "Implement the following plan\n\nPlan body"
+                    );
+                    let loaded = load_interactive_sessions(&root).unwrap();
+                    let original = loaded.iter().find(|r| r.id == session_id).unwrap();
+                    assert_eq!(original.turns.len(), plan_turns as usize);
+                    let fresh = loaded.iter().find(|r| r.id != session_id).unwrap();
+                    assert_eq!(fresh.turns.len(), 1);
+                    let launch = fresh.turns[0].acp_launch.as_ref().unwrap();
+                    assert_eq!(launch.preset, InteractivePreset::Default);
+                    assert_eq!(
+                        launch.harness_options.approval_policy,
+                        Some(ApprovalPolicy::Auto)
+                    );
+                    continue;
+                }
                 assert_eq!(launches[0].prompt, "Implement the plan you just proposed.");
                 let record = app
                     .interactive_sessions
@@ -1919,6 +1946,11 @@ fn plan_number_background_implementation_preserves_view_and_starts_origin() {
     let launches = app.captured_chat_launches.as_ref().unwrap();
     assert_eq!(launches.len(), 1);
     assert_eq!(launches[0].prompt, "Implement the plan you just proposed.");
+    let session = app.codex_session_tab_ref_by_id(origin).unwrap().session_id;
+    assert_eq!(
+        app.chat_input(session).unwrap().interactive_preset,
+        InteractivePreset::Default
+    );
     assert!(
         app.codex_session_tab_ref_by_id(origin)
             .unwrap()

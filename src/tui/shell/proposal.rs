@@ -4,6 +4,8 @@ const CLEAR_SESSION_CONTEXT_PERCENT: u128 = 40;
 
 #[derive(Debug, Clone)]
 pub(in crate::tui) struct PlanProposal {
+    muse_consent: Option<Box<MusePlanConsent>>,
+    pub(in crate::tui) displayed_permissions: Option<permissions::Displayed>,
     pub(in crate::tui) generation: u64,
     pub(in crate::tui) text: String,
     pub(in crate::tui) shown: bool,
@@ -11,6 +13,17 @@ pub(in crate::tui) struct PlanProposal {
     pub(in crate::tui) chat: Option<(u64, Uuid)>,
     pub(in crate::tui) missing: usize,
     pub(in crate::tui) dialog: Option<PlanDialog>,
+}
+
+#[derive(Debug, Clone)]
+struct MusePlanConsent {
+    origin: PlanOrigin,
+    choice: PlanChoice,
+    foreground: bool,
+    question: crate::harness_adapters::HarnessUserQuestion,
+    consent: crate::muse_trust::Consent,
+    cwd: Utf8PathBuf,
+    options: InteractiveLaunchOptions,
 }
 
 #[derive(Debug, Clone)]
@@ -30,6 +43,8 @@ struct PlanChoiceRow {
 impl PlanProposal {
     pub(in crate::tui) fn new(generation: u64, text: String) -> Self {
         Self {
+            muse_consent: None,
+            displayed_permissions: None,
             generation,
             text,
             shown: false,
@@ -38,6 +53,12 @@ impl PlanProposal {
             missing: 0,
             dialog: None,
         }
+    }
+
+    pub(in crate::tui) fn muse_question(
+        &self,
+    ) -> Option<&crate::harness_adapters::HarnessUserQuestion> {
+        Some(&self.muse_consent.as_ref()?.question)
     }
 
     fn rows(&self, ask: bool, blocked: bool) -> Vec<PlanChoiceRow> {
@@ -255,13 +276,99 @@ impl TuiApp {
     }
 
     fn plan_overlay_allowed(&self) -> bool {
-        self.current_visible_modal_dialog().is_none()
-            && !self.non_footer_transient_overlay_open()
-            && self.harness_limits_overlay.is_none()
-            && self.recovery_picker.is_none()
-            && self.opencode_view.is_none()
-            && self.onboarding.is_none()
-            && self.pending_quit.is_none()
+        !self.notice_obstructed() && !self.notifications.details_open() && !self.tree.open
+    }
+
+    // Ask for repository consent on the source proposal. Creating the
+    // destination first would discard the selection and transfer its lease.
+    pub(in crate::tui) fn preflight_muse_plan(
+        &mut self,
+        plan: PlanImplementation<'_>,
+        cwd: &Utf8Path,
+        composer: &ComposerState,
+        options: &InteractiveLaunchOptions,
+    ) -> Result<bool> {
+        let request = options.muse_request(cwd, false, Default::default());
+        crate::muse::validate_workspace(&request)?;
+        let Some(consent) = crate::muse_trust::missing(&request, true)? else {
+            return Ok(true);
+        };
+        let snapshot = options
+            .permissions
+            .as_deref()
+            .context("Missing Muse permissions")?;
+        let displayed = self.plan_permission_baseline(cwd, composer, snapshot.clone());
+        let proposal = self
+            .plan_proposal_mut(plan.origin)
+            .context("Stale proposal")?;
+        proposal.displayed_permissions = Some(displayed);
+        proposal.muse_consent = Some(Box::new(MusePlanConsent {
+            origin: plan.origin,
+            choice: plan.choice,
+            foreground: plan.foreground,
+            question: consent.question(),
+            consent,
+            cwd: cwd.to_owned(),
+            options: options.clone(),
+        }));
+        if !plan.foreground {
+            self.status_message = Some("Open the planning chat to review Muse access".into());
+        }
+        Ok(false)
+    }
+
+    pub(in crate::tui) fn answer_muse_plan(
+        &mut self,
+        tab_id: u64,
+        generation: u64,
+        answer: HarnessLiveAnswer,
+        tx: &mpsc::UnboundedSender<TuiMessage>,
+    ) -> Result<()> {
+        let tab = self
+            .codex_session_tab_mut_by_id(tab_id)
+            .context("Plan closed")?;
+        let pending = tab
+            .proposal
+            .as_mut()
+            .filter(|plan| plan.generation == generation)
+            .and_then(|plan| plan.muse_consent.take())
+            .context("Stale Muse consent")?;
+        let token = crate::acp::question_request_token(&pending.question.question)
+            .context("Missing Muse consent token")?;
+        if !crate::muse::consent_approved(answer, token, "Grant permission")? {
+            return Ok(());
+        }
+        let origin = pending.origin;
+        anyhow::ensure!(
+            tab.harness == InteractiveHarness::Muse
+                && tab.cwd == pending.cwd
+                && !tab.transcript_only
+                && !tab.awaiting_validation()
+                && self.resolve_plan_origin(origin).is_some_and(|p| {
+                    p.rows()
+                        .iter()
+                        .any(|row| row.choice == pending.choice && row.enabled)
+                }),
+            "Plan changed. Reopen the proposal and retry."
+        );
+        let composer = self
+            .chat_input(origin.session_id)
+            .context("Missing planning chat")?
+            .clone();
+        chat_tree::check_launch(&self.state_dir, origin.session_id, &pending.cwd)?;
+        let mut options = pending.options;
+        options.capture_permissions(&pending.cwd, InteractiveHarness::Muse, &composer)?;
+        self.reconcile_permissions(&pending.cwd, &options, Some((origin, &composer)))?;
+        let request = options.muse_request(&pending.cwd, false, Default::default());
+        crate::muse::validate_workspace(&request)?;
+        pending.consent.grant(&request)?;
+        let mut snapshot = *options.permissions.context("Missing Muse permissions")?;
+        snapshot.confirm_muse_chat();
+        let displayed = self.plan_permission_baseline(&pending.cwd, &composer, snapshot);
+        if let Some(proposal) = self.plan_proposal_mut(origin) {
+            proposal.displayed_permissions = Some(displayed);
+        }
+        self.perform_plan_choice(origin, pending.choice, pending.foreground, None, tx)
     }
 
     pub(in crate::tui) fn plan_visible(&self) -> bool {
@@ -294,6 +401,16 @@ impl TuiApp {
             .and_then(|tab| tab.progress.context);
         let palette = self.palette;
         let ascii = self.icon_mode == IconMode::Ascii;
+        let preview = self.permission_preview(
+            self.composer.interactive_harness,
+            InteractivePreset::Default,
+        );
+        // A delayed numeric choice must compare against the frame on which
+        // it was selected, even if another refresh paints before its deadline.
+        let pending = self
+            .pending_plan_choice
+            .as_ref()
+            .is_some_and(|p| Some(p.origin) == self.focused_plan_origin());
         let Some(plan) = self.plan_mut() else { return };
         if plan.dialog.is_none() {
             return;
@@ -377,9 +494,11 @@ impl TuiApp {
         } else {
             "Send to plan_implement_review"
         };
+        let mut displayed = false;
         let lines = rows
             .iter()
             .skip(offset)
+            .take(height)
             .map(|row| {
                 let selected = dialog.selected == row.choice;
                 let style = if selected {
@@ -416,9 +535,37 @@ impl TuiApp {
                     };
                     line.push_span(Span::styled(suffix.as_str(), color));
                 }
+                if matches!(
+                    row.choice,
+                    PlanChoice::ImplementCurrent
+                        | PlanChoice::ImplementClear
+                        | PlanChoice::ContinueWithoutAttachments
+                ) {
+                    let remaining = usize::from(actions.width).saturating_sub(line.width());
+                    let label = format!(" · {}", preview.label);
+                    if display_width(&label) <= remaining {
+                        displayed = true;
+                        let full = format!("{label} · {}", preview.detail);
+                        line.push_span(Span::styled(
+                            if display_width(&full) <= remaining {
+                                full
+                            } else {
+                                label
+                            },
+                            if preview.warning {
+                                Style::default().fg(palette.warning)
+                            } else {
+                                style
+                            },
+                        ));
+                    }
+                }
                 line
             })
             .collect::<Vec<_>>();
+        if displayed && !pending && preview.displayed.is_some() {
+            plan.displayed_permissions = preview.displayed;
+        }
         frame.render_widget(Paragraph::new(lines), actions);
         self.set_cursor_target(None);
     }
@@ -678,6 +825,15 @@ impl TuiApp {
         let Some(origin) = self.focused_plan_origin() else {
             return Ok(());
         };
+        if matches!(
+            choice,
+            PlanChoice::ImplementCurrent
+                | PlanChoice::ImplementClear
+                | PlanChoice::ContinueWithoutAttachments
+        ) && let Some(dialog) = self.plan_mut().and_then(|plan| plan.dialog.as_mut())
+        {
+            dialog.selected = choice;
+        }
         self.perform_plan_choice(origin, choice, true, None, tx)
     }
 
@@ -723,7 +879,7 @@ impl TuiApp {
         if snapshot.missing > 0 {
             match choice {
                 PlanChoice::ContinueWithoutAttachments => {
-                    self.start_ask_implementation(implementation, foreground, tx);
+                    self.start_ask_implementation(implementation, tx);
                 }
                 PlanChoice::CancelWarning => {
                     if foreground {
@@ -745,9 +901,9 @@ impl TuiApp {
                     return Ok(());
                 }
                 if snapshot.ask.is_some() {
-                    self.start_ask_implementation(implementation, foreground, tx);
+                    self.start_ask_implementation(implementation, tx);
                 } else {
-                    self.start_standalone_implementation(implementation, foreground, tx)?;
+                    self.start_standalone_implementation(implementation, tx)?;
                 }
             }
             PlanChoice::AddDetails => {
@@ -904,10 +1060,10 @@ impl TuiApp {
     fn start_ask_implementation(
         &mut self,
         plan: PlanImplementation<'_>,
-        foreground: bool,
         tx: &mpsc::UnboundedSender<TuiMessage>,
     ) {
         let origin = plan.origin;
+        let foreground = plan.foreground;
         let include_context = plan.choice != PlanChoice::ImplementClear;
         let confirmed = plan.choice == PlanChoice::ContinueWithoutAttachments;
         if !self.ensure_workspace_owner("implement plan") {
@@ -982,46 +1138,13 @@ impl TuiApp {
         } else {
             display.clone()
         };
-        if foreground && harness != InteractiveHarness::OpenCode {
-            let id = self.next_tab_id;
-            let draft = self.new_chat_draft(id, harness, cwd);
-            if let Some(plan) = self.plan_proposal_mut(origin) {
-                plan.chat = Some((id, draft.session_id));
-                if let Some(dialog) = plan.dialog.as_mut() {
-                    dialog.selected = PlanChoice::Destination;
-                    dialog.actions = Rect::default();
-                }
-                plan.missing = 0;
-            }
-            self.push_tab_with_id_dashboard_pane(id, MainTabKind::CodexSession(Box::new(draft)));
-            self.composer.interactive_preset = InteractivePreset::Default;
-            self.composer.implementation_target = Some((harness, target.clone()));
-            *self.composer.active_target_config_mut() = target;
-            if include_context {
-                self.composer.ask_implementation = Some((display.clone(), prompt));
-            }
-            self.composer.set_prompt(display.clone());
-            self.composer.image_attachments = context.images;
-            self.composer.text_files = context.files;
-            self.focus_pane = FocusPane::Composer;
-            self.composer.focus = ComposerFocus::Prompt;
-            if let Err(error) =
-                self.submit_interactive_launch(None, &display, tx, SubmissionIntent::Automatic)
-            {
-                self.error_message = Some(format!("Cannot start implementation: {error:#}"));
-            }
-            return;
-        }
-        let base_config = self
-            .chat_composer
-            .as_ref()
-            .map(|(_, composer)| composer.config())
-            .unwrap_or_else(|| self.composer.config());
-        let mut config = base_config;
+        let mut config = origin_composer.config();
         config.mode = ComposerMode::Interactive;
         config.interactive_harness = harness;
         let mut composer = ComposerState::from_config_with_history(config, Vec::new());
         composer.interactive_preset = InteractivePreset::Default;
+        composer.chat_approval = origin_composer.chat_approval;
+        composer.opencode_approval = origin_composer.opencode_approval;
         composer.implementation_target = Some((harness, target.clone()));
         *composer.active_target_config_mut() = target;
         if include_context {
@@ -1085,10 +1208,10 @@ impl TuiApp {
     fn start_standalone_implementation(
         &mut self,
         plan: PlanImplementation<'_>,
-        foreground: bool,
         tx: &mpsc::UnboundedSender<TuiMessage>,
     ) -> Result<()> {
         let origin = plan.origin;
+        let foreground = plan.foreground;
         let clear = plan.choice == PlanChoice::ImplementClear;
         let Some(snapshot) = self.resolve_plan_origin(origin) else {
             return Ok(());
@@ -1108,6 +1231,8 @@ impl TuiApp {
             false,
             Some(tab),
         );
+        // A displayed Plan agent is not an explicit implementation choice.
+        target.agent_selection = origin_composer.active_target_config().agent_selection;
         if harness == InteractiveHarness::Codex {
             target.effort = origin_composer.active_target_config().effort;
             if target.codex_service_tier.is_none() {
@@ -1116,50 +1241,8 @@ impl TuiApp {
                 ));
             }
         }
-        if foreground
-            && !matches!(
-                harness,
-                InteractiveHarness::OpenCode | InteractiveHarness::Muse
-            )
-            && !(clear && self.in_chat_tree(origin.session_id))
-        {
-            let id = origin.tab_id;
-            let tab = self.codex_session_tab_mut_by_id(id).unwrap();
-            let text = tab
-                .proposal
-                .take()
-                .map_or_else(|| snapshot.text.clone(), |plan| plan.text);
-            let prompt = if clear {
-                self.clear_chat_in_place();
-                self.composer.chat_approval = origin_composer.chat_approval;
-                format!("Implement the following plan\n\n{}", text)
-            } else {
-                if harness == InteractiveHarness::Antigravity {
-                    tab.acp_edits = target.harness_options();
-                }
-                "Implement the plan you just proposed.".into()
-            };
-            self.composer.interactive_preset = InteractivePreset::Default;
-            self.composer.implementation_target = Some((harness, target.clone()));
-            *self.composer.active_target_config_mut() = target;
-            self.composer.set_prompt(prompt.clone());
-            self.focus_pane = FocusPane::Composer;
-            self.composer.focus = ComposerFocus::Prompt;
-            let intent = if clear {
-                SubmissionIntent::Automatic
-            } else {
-                SubmissionIntent::ImplementInSession
-            };
-            self.submit_interactive_launch(None, &prompt, tx, intent)?;
-            return Ok(());
-        }
         if !clear {
             let cwd = tab.cwd.clone();
-            if harness == InteractiveHarness::Antigravity
-                && let Some(tab) = self.codex_session_tab_mut_by_id(origin.tab_id)
-            {
-                tab.acp_edits = target.harness_options();
-            }
             let mut composer = origin_composer;
             composer.interactive_preset = InteractivePreset::Default;
             composer.implementation_target = Some((harness, target.clone()));
@@ -1180,28 +1263,27 @@ impl TuiApp {
                     return Ok(());
                 }
             };
-            if let Some(tab) = self.codex_session_tab_mut_by_id(origin.tab_id) {
-                tab.proposal = None;
+            if harness == InteractiveHarness::Antigravity
+                && let Some(tab) = self.codex_session_tab_mut_by_id(origin.tab_id)
+            {
+                tab.acp_edits = composer.active_target_config().harness_options();
             }
-            let selections = composer.chat_selections();
-            let input = composer.snapshot_input(self.correction_count(origin.session_id));
-            let submitted = self.submit_plan_implementation_turn(
-                origin.tab_id,
-                harness,
-                selections,
-                input,
-                options,
-                tx,
-            );
+            let submitted = self.submit_chat_turn(origin.tab_id, options, Some(&composer), tx);
             if submitted && self.error_message.is_none() {
                 composer.clear_submitted_prompt_and_attachments();
                 composer.slash_completion = None;
                 composer.file_completion = None;
                 composer.reset_caret_blink();
-                self.reset_file_mention_candidate_refresh_session();
-            }
-            if let Some(state) = self.chat_input_mut(origin.session_id) {
-                *state = composer;
+                if foreground {
+                    self.reset_file_mention_candidate_refresh_session();
+                }
+                if let Some(state) = self.chat_input_mut(origin.session_id) {
+                    *state = composer;
+                }
+                if foreground {
+                    self.focus_pane = FocusPane::Composer;
+                    self.composer.focus = ComposerFocus::Prompt;
+                }
             }
             if !submitted {
                 self.error_message = Some("Cannot start implementation in this session".into());
@@ -1237,6 +1319,8 @@ impl TuiApp {
             ComposerState::from_config_with_history(config, origin_composer.prompt_history.clone());
         let mut recovery =
             ComposerState::from_config_with_history(origin_composer.config(), Vec::new());
+        recovery.chat_approval = origin_composer.chat_approval;
+        recovery.opencode_approval = origin_composer.opencode_approval;
         recovery.failed_inputs = origin_composer.failed_inputs.clone();
         if origin_loaded {
             fresh.focus = origin_composer.focus;

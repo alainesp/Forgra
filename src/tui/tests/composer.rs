@@ -2024,7 +2024,7 @@ fn interactive_composer_plan_and_review_presets_use_read_only_intent() {
         &root,
         InteractiveLaunchOptions {
             opencode_approval: None,
-            opencode_scope: None,
+            permissions: None,
             agent_selection: None,
             provider_command: false,
             text_files: vec![],
@@ -2053,7 +2053,7 @@ fn interactive_composer_plan_and_review_presets_use_read_only_intent() {
         &root,
         InteractiveLaunchOptions {
             opencode_approval: None,
-            opencode_scope: None,
+            permissions: None,
             agent_selection: None,
             provider_command: false,
             text_files: vec![],

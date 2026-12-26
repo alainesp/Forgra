@@ -334,7 +334,8 @@ pub(super) enum AskAction {
 }
 
 pub(super) struct ReviewTrust {
-    scope: ReviewScope,
+    pub(super) scope: ReviewScope,
+    pub(super) key: String,
     skill: Option<String>,
     prompt: String,
     intent: SubmissionIntent,
@@ -569,9 +570,11 @@ impl View {
         skill: Option<String>,
         prompt: &str,
         intent: SubmissionIntent,
+        key: String,
     ) -> Self {
         Self::ReviewTrust(Box::new(ReviewTrust {
             scope,
+            key,
             skill,
             prompt: prompt.into(),
             intent,
@@ -1029,6 +1032,7 @@ impl TuiApp {
                 self.focused_chat().map(|c| {
                     (
                         c.session_id,
+                        &c.cwd,
                         c.turn_generation,
                         c.active_turn_generation,
                         c.is_draft,
@@ -1051,6 +1055,7 @@ impl TuiApp {
             scope.launch_id() == t.scope.launch_id() && key == t.key,
             "OpenCode repository, draft, profile or agent changed. Retry submission."
         );
+        self.permission_previews.invalidate();
         let full = matches!(d, Decision::Full);
         if matches!(d, Decision::Forget) {
             let changed = t.scope.forget()?;
@@ -1125,7 +1130,6 @@ impl TuiApp {
         }
         ensure!(
             self.composer.interactive_harness == InteractiveHarness::OpenCode
-                && self.composer.interactive_preset.persistent() == InteractivePreset::Default
                 && self.focused_ask().is_none(),
             "OpenCode chat changed. Retry submission."
         );
@@ -1168,7 +1172,10 @@ impl TuiApp {
                     prompt,
                     tx,
                     intent.clone(),
-                    Some(confirmation),
+                    LaunchConfirmation {
+                        chat: Some(confirmation),
+                        review: None,
+                    },
                 )
             }
             TrustAction::Forget => {
@@ -1267,17 +1274,20 @@ impl TuiApp {
                 KeyCode::Up | KeyCode::Left => t.confirm = false,
                 KeyCode::Enter if !t.confirm => return Ok(()),
                 KeyCode::Enter => {
-                    let cwd = self.chat_launch_cwd()?;
-                    if let Err(error) = t.scope.grant(&cwd) {
-                        self.error_message = Some(format!("{error:#}"));
-                        return Ok(());
-                    }
-                    return self.submit_interactive_launch(
-                        t.skill.take(),
+                    let result = self.submit_scoped_launch(
+                        t.skill.clone(),
                         &t.prompt,
                         tx,
                         t.intent.clone(),
+                        LaunchConfirmation {
+                            chat: None,
+                            review: Some(t),
+                        },
                     );
+                    if result.is_ok() && self.error_message.is_none() {
+                        self.review_picker = None;
+                    }
+                    return result;
                 }
                 _ => {}
             },

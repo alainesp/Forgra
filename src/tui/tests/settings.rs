@@ -4928,7 +4928,7 @@ fn removed_harness_settings_block_tui_launch_until_manually_corrected() {
         assert!(load_recent_tasks(&root).unwrap().is_empty());
         let options = InteractiveLaunchOptions {
             opencode_approval: None,
-            opencode_scope: None,
+            permissions: None,
             agent_selection: None,
             provider_command: false,
             text_files: vec![],

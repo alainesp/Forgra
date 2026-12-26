@@ -92,6 +92,10 @@ impl Resolution {
     pub fn fallback(&mut self, reason: &str) {
         self.effective = Policy::Auto;
         self.provider_setting = "user".into();
+        self.add_reason(reason);
+    }
+
+    pub fn add_reason(&mut self, reason: &str) {
         self.reason = Some(match &self.reason {
             Some(prev) => format!("{prev}. {reason}"),
             None => reason.into(),
@@ -145,6 +149,13 @@ fn matching_workspace(response: &Value, params: &Value) -> bool {
     let Some(cwd) = params["cwd"].as_str().map(Utf8Path::new) else {
         return false;
     };
+    matching_roots(response, cwd)
+        && params
+            .get("threadId")
+            .is_none_or(|id| id == &response["thread"]["id"])
+}
+
+fn matching_roots(response: &Value, cwd: &Utf8Path) -> bool {
     response.get("cwd").is_none_or(|v| same_path(v, cwd))
         && response["thread"]
             .get("cwd")
@@ -153,23 +164,51 @@ fn matching_workspace(response: &Value, params: &Value) -> bool {
             v.as_array()
                 .is_some_and(|roots| roots.len() == 1 && same_path(&roots[0], cwd))
         })
-        && params
-            .get("threadId")
-            .is_none_or(|id| id == &response["thread"]["id"])
 }
 
-fn sandbox_kind(params: &Value) -> &'static str {
-    match params["sandbox"].as_str() {
-        Some("workspace-write") => "workspaceWrite",
-        Some("read-only") => "readOnly",
-        Some("danger-full-access") => "dangerFullAccess",
+fn matching_writable_roots(roots: &Value, kind: &str, allowed: &[&Utf8Path]) -> bool {
+    roots.as_array().is_some_and(|paths| {
+        paths.iter().all(|path| {
+            kind == "workspaceWrite" && allowed.iter().any(|root| same_path(path, root))
+        })
+    })
+}
+
+// Older thread/start replies omit some settings. Reject any reported
+// permission or workspace that contradicts the interactive launch.
+pub(crate) fn check_codex_chat(response: &Value, cwd: &Utf8Path, expected: Sandbox) -> Result<()> {
+    let kind = sandbox_kind(expected.cli_value());
+    let compatible = response.get("sandbox").is_none_or(|sandbox| {
+        sandbox["type"] == kind
+            && (expected == Sandbox::DangerFullAccess
+                || sandbox.get("networkAccess").is_none_or(|v| v == false)
+                    && sandbox
+                        .get("writableRoots")
+                        .is_none_or(|roots| matching_writable_roots(roots, kind, &[cwd])))
+    });
+    ensure!(
+        matching_roots(response, cwd)
+            && response
+                .get("approvalPolicy")
+                .is_none_or(|p| p == "on-request")
+            && compatible,
+        "Codex returned different chat permissions. No prompt submitted."
+    );
+    Ok(())
+}
+
+fn sandbox_kind(sandbox: &str) -> &'static str {
+    match sandbox {
+        "workspace-write" => "workspaceWrite",
+        "read-only" => "readOnly",
+        "danger-full-access" => "dangerFullAccess",
         _ => "",
     }
 }
 
 fn confirmed(response: &Value, params: &Value, root: &Utf8Path) -> bool {
     let sandbox = &response["sandbox"];
-    let kind = sandbox_kind(params);
+    let kind = sandbox_kind(params["sandbox"].as_str().unwrap_or_default());
     let Some(cwd) = response["cwd"].as_str().map(Utf8Path::new) else {
         return false;
     };
@@ -184,11 +223,7 @@ fn confirmed(response: &Value, params: &Value, root: &Utf8Path) -> bool {
         && sandbox["type"] == kind
         && sandbox["networkAccess"] == false
         && (kind == "readOnly" && sandbox.get("writableRoots").is_none()
-            || sandbox["writableRoots"].as_array().is_some_and(|roots| {
-                roots
-                    .iter()
-                    .all(|v| kind == "workspaceWrite" && (same_path(v, cwd) || same_path(v, root)))
-            }))
+            || matching_writable_roots(&sandbox["writableRoots"], kind, &[cwd, root]))
 }
 
 pub(crate) async fn open_codex(
@@ -221,7 +256,8 @@ pub(crate) async fn open_codex(
             let stale = if resume {
                 response["approvalsReviewer"] != params["approvalsReviewer"]
                     || response["approvalPolicy"] != params["approvalPolicy"]
-                    || response["sandbox"]["type"] != sandbox_kind(&params)
+                    || response["sandbox"]["type"]
+                        != sandbox_kind(params["sandbox"].as_str().unwrap_or_default())
             } else {
                 response
                     .get("approvalsReviewer")
@@ -259,6 +295,24 @@ pub(crate) async fn open_codex(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn interactive_permissions_reject_conflicting_codex_roots() {
+        use serde_json::json;
+        let cwd = Utf8Path::new("chat");
+        let check = |response| check_codex_chat(&response, cwd, Sandbox::WorkspaceWrite);
+        assert!(check(json!({"thread":{"id":"saved"}})).is_ok());
+        assert!(check(json!({"sandbox":{"type":"workspaceWrite","writableRoots":[cwd]}})).is_ok());
+        for response in [
+            json!({"runtimeWorkspaceRoots":["elsewhere"]}),
+            json!({"thread":{"cwd":"elsewhere"}}),
+            json!({"sandbox":{"type":"workspaceWrite","writableRoots":[cwd, "elsewhere"]}}),
+            json!({"sandbox":{"type":"dangerFullAccess"}}),
+            json!({"approvalPolicy":"never"}),
+        ] {
+            assert!(check(response).is_err());
+        }
+    }
+
     #[test]
     fn native_approval_requires_matching_workspace_and_sandbox() {
         use serde_json::json;

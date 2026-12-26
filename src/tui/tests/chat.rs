@@ -2646,6 +2646,10 @@ fn standalone_chat_options_use_launch_project_config_and_trust() {
             app.error_message
         );
         let options = &launches[0].harness_options;
+        if harness == OpenCode && preset == Mode::Plan {
+            assert!(launches[0].restricted_read_only());
+            assert!(!crate::opencode_trust::launch_trust_for_repo(&target).full_access);
+        }
         assert_eq!(
             options.approval_policy,
             Some(ApprovalPolicy::AskUser),
@@ -2665,7 +2669,7 @@ fn standalone_chat_options_use_launch_project_config_and_trust() {
 }
 
 #[test]
-fn plan_handoff_options_use_managed_worktree_config() -> anyhow::Result<()> {
+fn plan_handoff_options_use_owner_permissions_and_worktree_speed() -> anyhow::Result<()> {
     use crate::harness_adapters::CodexServiceTier;
     use crate::runtime_config::load_validated_forgra_config;
     let (_temp, owner) = temp_git_root();
@@ -2709,9 +2713,12 @@ fn plan_handoff_options_use_managed_worktree_config() -> anyhow::Result<()> {
 
     assert_eq!(
         options.harness_options.approval_policy,
-        Some(ApprovalPolicy::AskUser)
+        Some(ApprovalPolicy::FullAccess)
     );
-    assert_eq!(options.harness_options.codex_sandbox, None);
+    assert_eq!(
+        options.harness_options.codex_sandbox,
+        Some(CodexSandboxMode::DangerFullAccess)
+    );
     assert_eq!(
         options.harness_options.codex_service_tier,
         Some(CodexServiceTier::Fast)
@@ -3211,11 +3218,96 @@ async fn acp_compact_failure_stops_follow_up() {
 }
 
 #[tokio::test]
-async fn muse_reopens_completed_chat_and_fork_after_restart() {
+async fn muse_nested_chat_rejects_new_parent_on_resume_and_fork() -> anyhow::Result<()> {
     let (_temp, root) = temp_git_root();
+    let cwd = root.join("nested");
+    fs::create_dir(&cwd)?;
+    init_git_repo(&cwd);
+    fs::write(cwd.join("proposal-test"), "")?;
     let (tx, mut rx) = mpsc::unbounded_channel();
     let (logs, _) = mpsc::unbounded_channel();
     let mut app = test_app(root.clone());
+    app.target_input = cwd.to_string();
+    app.open_chat_draft(InteractiveHarness::Muse, InteractivePreset::Plan, 0);
+    for attempt in 0..2 {
+        app.composer.set_prompt("probe-plan-question".into());
+        app.handle_key(
+            KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
+            &tx,
+            &logs,
+        )?;
+        while app.focused_chat().unwrap().status.is_running() {
+            app.handle_tui_message_with_sender(receive_tui_message(&mut rx).await, &tx);
+        }
+        if attempt == 0 {
+            assert!(app.error_message.is_none(), "{:?}", app.error_message);
+            let id = app.focused_chat().unwrap().session_id;
+            let path = interactive_session_metadata_path(&root, id).with_file_name("muse.json");
+            let session = crate::muse::Recovery::thread(&path)?;
+            let dest = path.with_file_name("fork.json");
+            fs::rename(cwd.join(".git"), cwd.join("saved.git"))?;
+            let err = crate::muse::fork(&path, &dest, &cwd, &session)
+                .await
+                .unwrap_err();
+            assert!(err.to_string().contains("owner"), "{err}");
+            assert!(!dest.exists());
+        }
+    }
+    assert!(app.error_message.unwrap().contains("owner changed"));
+    assert_eq!(app.composer.prompt, "probe-plan-question");
+    let requests = fs::read_to_string(cwd.join("requests.jsonl"))?;
+    assert!(!requests.contains("session/resume"));
+    assert_eq!(requests.matches("turn/start").count(), 1);
+    Ok(())
+}
+
+#[tokio::test]
+async fn muse_legacy_subdirectory_chat_resumes_and_forks() -> anyhow::Result<()> {
+    let (_temp, root) = temp_git_root();
+    let cwd = root.join("subdir");
+    fs::create_dir(&cwd)?;
+    fs::write(cwd.join("proposal-test"), "")?;
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    let (logs, _) = mpsc::unbounded_channel();
+    let mut app = test_app(root.clone());
+    app.target_input = cwd.to_string();
+    app.open_chat_draft(InteractiveHarness::Muse, InteractivePreset::Plan, 0);
+    for _ in 0..2 {
+        app.composer.set_prompt("probe-plan-question".into());
+        app.handle_key(
+            KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
+            &tx,
+            &logs,
+        )?;
+        while app.focused_chat().unwrap().status.is_running() {
+            app.handle_tui_message_with_sender(receive_tui_message(&mut rx).await, &tx);
+        }
+        assert!(app.error_message.is_none(), "{:?}", app.error_message);
+        // Before owner-based inheritance the catalog target was the chat directory.
+        let id = app.focused_chat().unwrap().session_id;
+        let path = interactive_session_metadata_path(&root, id).with_file_name("muse.json");
+        let mut state: serde_json::Value = crate::artifacts::read_json(&path)?;
+        state["version"] = json!(1);
+        state["target"] = json!(cwd);
+        crate::artifacts::write_json(&path, &state)?;
+    }
+    let requests = fs::read_to_string(cwd.join("requests.jsonl"))?;
+    assert_eq!(requests.matches("session/resume").count(), 1);
+    assert_eq!(requests.matches("turn/start").count(), 2);
+    app.fork_chat(&tx)?;
+    app.drain_opencode_fork().await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn muse_reopens_completed_chat_and_fork_after_restart() {
+    let (_temp, root) = temp_git_root();
+    let cwd = root.join("subdir");
+    fs::create_dir(&cwd).unwrap();
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    let (logs, _) = mpsc::unbounded_channel();
+    let mut app = test_app(root.clone());
+    app.target_input = cwd.to_string();
     app.open_chat_draft(InteractiveHarness::Muse, InteractivePreset::Plan, 0);
     app.composer.set_prompt("Original reply probe-plan".into());
     app.handle_key(
@@ -3252,6 +3344,7 @@ async fn muse_reopens_completed_chat_and_fork_after_restart() {
         app.open_interactive_session_card(id);
         let chat = app.focused_chat().unwrap();
         assert_eq!(chat.session_id, id);
+        assert_eq!(chat.cwd, cwd);
         assert_eq!(chat.thread_id.as_deref(), Some(thread));
         assert!(!chat.transcript_only);
         loop {
@@ -3268,6 +3361,12 @@ async fn muse_reopens_completed_chat_and_fork_after_restart() {
         );
         assert!(!app.plan_ready());
     }
+    // A new nested repository changes the configuration owner, even at the same cwd.
+    init_git_repo(&cwd);
+    app.fork_chat(&tx).unwrap();
+    let error = app.drain_opencode_fork().await.unwrap_err();
+    assert!(error.to_string().contains("Invalid Muse fork owner"));
+
     let path = interactive_session_metadata_path(&root, parent).with_file_name("muse.json");
     crate::muse::Recovery::retry(&path).unwrap();
     let record = app
@@ -3586,7 +3685,7 @@ fn live_antigravity_native_chat_lifecycle() {
     app.composer.interactive_harness = InteractiveHarness::Antigravity;
     let options = |prompt: &str| InteractiveLaunchOptions {
         opencode_approval: None,
-        opencode_scope: None,
+        permissions: None,
         agent_selection: None,
         provider_command: false,
         text_files: vec![],
@@ -4315,7 +4414,7 @@ async fn muse_consent_worker_cancellation_preserves_newer_draft() {
     );
 }
 
-fn muse_consent_fixture(root: &camino::Utf8Path) -> camino::Utf8PathBuf {
+pub(super) fn muse_consent_fixture(root: &camino::Utf8Path) -> camino::Utf8PathBuf {
     let script = root.join(".git/muse-fixture");
     fs::create_dir_all(&script).unwrap();
     fs::write(script.join("turn-start"),r#"{"jsonrpc":"2.0","id":"$id","result":{"commandId":"$command","turnId":"t","status":"accepted","startedNewTurn":true,"disposition":"started"}}
@@ -4345,6 +4444,15 @@ async fn muse_consent_queued_follow_up_cancellation_recovers_remaining_inputs() 
         app.handle_tui_message_with_sender(receive_tui_message(&mut rx).await, &tx);
         assert!(app.pending_user_question_dialog().is_none());
     }
+    let requests = fs::read_to_string(script.join("requests")).unwrap();
+    assert!(requests.contains("promptUnmatched"), "{requests}");
+    let first = app.interactive_sessions[0].turns[0]
+        .approval
+        .as_ref()
+        .unwrap();
+    assert_eq!(first.requested, ApprovalPolicy::AskUser);
+    assert_eq!(first.effective, ApprovalPolicy::AskUser);
+    assert_eq!(first.provider_setting, "promptUnmatched");
     for prompt in ["second", "third"] {
         app.composer.chat_approval = Some(crate::harness_adapters::ApprovalPolicy::FullAccess);
         app.composer.set_prompt(prompt.into());

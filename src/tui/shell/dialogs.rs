@@ -13564,7 +13564,26 @@ impl TuiApp {
                 } else {
                     codex_live_answer_text(&answer, &question.options)
                 };
-            self.answer_codex_session_user_question(tab_id, turn_generation, answer, &answer_text)?;
+            if question.question_kind == Some(HarnessQuestionKind::MuseConsent)
+                && self.codex_session_tab_ref_by_id(tab_id).is_some_and(|tab| {
+                    tab.proposal
+                        .as_ref()
+                        .and_then(|p| p.muse_question())
+                        .is_some()
+                })
+            {
+                if let Err(error) = self.answer_muse_plan(tab_id, turn_generation, answer, app_tx) {
+                    self.error_message = Some(format!("Cannot start implementation: {error:#}"));
+                }
+            } else {
+                self.answer_codex_session_user_question(
+                    tab_id,
+                    turn_generation,
+                    answer,
+                    &answer_text,
+                )?;
+                self.status_message = Some(format!("sent {session_label} session response"));
+            }
             if let Some(id) = question.explain_id() {
                 self.explanations.remove(&id);
             }
@@ -13572,7 +13591,6 @@ impl TuiApp {
             self.release_protected_user_question(&key_id);
             self.user_question_state = None;
             self.saved_user_question_drafts.remove(&key_id);
-            self.status_message = Some(format!("sent {session_label} session response"));
             self.sync_modal_dialog_reveal_override();
             return Ok(());
         }

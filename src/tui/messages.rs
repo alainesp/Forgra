@@ -44,6 +44,7 @@ pub(super) enum TuiMessage {
         Box<Result<tasks::ArtifactPreviewSource, String>>,
     ),
     TranscriptCopy(Uuid, u64, Result<String, String>),
+    PermissionPreview(Box<permissions::PreviewResult>),
     ReviewRows(Uuid, Result<Vec<ReviewRow>, String>),
     DoctorFinished(DoctorReport),
     Task(TuiTaskMessage),
@@ -148,8 +149,7 @@ pub(super) enum TuiTaskMessage {
 pub(super) enum TuiSessionMessage {
     OutputReady(TuiSessionOutputTarget),
     CodexEvent {
-        tab_id: u64,
-        turn_generation: u64,
+        identity: CodexSessionTurnIdentity,
         event: CodexSessionEvent,
     },
 }
@@ -290,6 +290,7 @@ impl TuiMessage {
             | Self::ChatHistory(..)
             | Self::TranscriptLoaded(..)
             | Self::TranscriptCopy(..)
+            | Self::PermissionPreview(..)
             | Self::ReviewRows(..)
             | Self::Onboarding(_) => TuiMessageEffects::redraw(),
         }
@@ -578,6 +579,7 @@ impl TuiApp {
                     }
                 }
             }
+            TuiMessage::PermissionPreview(result) => self.finish_permission_preview(*result),
             TuiMessage::ReviewRows(id, rows) => self.publish_review_rows(id, rows),
             TuiMessage::Refresh(message) => self.handle_refresh_message(message),
             TuiMessage::Projection(message) => {
@@ -928,12 +930,23 @@ impl TuiApp {
                     self.drain_codex_session_output_buffer(tab_id);
                 }
             },
-            TuiSessionMessage::CodexEvent {
-                tab_id,
-                turn_generation,
-                event,
-            } => {
-                self.handle_codex_session_event_with_sender(tab_id, turn_generation, event, app_tx);
+            TuiSessionMessage::CodexEvent { identity, event } => {
+                // A replacement session can reuse a tab and generation. Never
+                // attribute a late provider confirmation to its successor.
+                if self
+                    .codex_session_tab_ref_by_id(identity.tab_id)
+                    .is_some_and(|tab| {
+                        tab.session_id == identity.session_id
+                            && tab.active_turn_index == Some(identity.turn_index)
+                    })
+                {
+                    self.handle_codex_session_event_with_sender(
+                        identity.tab_id,
+                        identity.turn_generation,
+                        event,
+                        app_tx,
+                    );
+                }
             }
         }
     }

@@ -7,7 +7,7 @@ pub(crate) mod fixture;
 mod recovery;
 mod run;
 pub(crate) use recovery::Recovery;
-pub(crate) use run::{Chat, consent, execute, fork};
+pub(crate) use run::{Chat, consent, consent_approved, execute, fork, validate_workspace};
 mod transport;
 pub(crate) mod usage;
 

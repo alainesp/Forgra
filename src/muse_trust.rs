@@ -51,7 +51,7 @@ fn read(root: &Utf8Path, path: &Utf8Path) -> Result<Grants> {
     Ok(record)
 }
 
-#[derive(Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 struct Profiles {
     fingerprints: BTreeMap<String, String>,
     roles: BTreeMap<String, Vec<HarnessRole>>,
@@ -109,6 +109,19 @@ impl Grants {
             Scope::ChatFullAccess => self.chat_full_access,
         }
     }
+}
+
+fn chat_scope(full: bool) -> Scope {
+    if full {
+        Scope::ChatFullAccess
+    } else {
+        Scope::Chat
+    }
+}
+
+pub(crate) fn chat_grants(root: &Utf8Path, full: bool) -> Result<(bool, bool)> {
+    let grants = read(root, &trust_path(root, HarnessKind::Muse)?)?;
+    Ok((grants.enabled(chat_scope(full)), grants.workspace))
 }
 
 pub(crate) fn status(root: &Utf8Path) -> Result<(String, bool)> {
@@ -272,7 +285,7 @@ impl Policy {
     }
 }
 
-#[derive(PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Consent {
     root: Utf8PathBuf,
     path: Utf8PathBuf,
@@ -467,11 +480,7 @@ fn inspect(req: &HarnessRequest, chat: bool) -> Result<(Policy, Option<(Consent,
     );
     let role = req.harness_role.context("Missing Muse role")?;
     let (scope, profile, profiles, granted) = if chat {
-        let scope = if full {
-            Scope::ChatFullAccess
-        } else {
-            Scope::Chat
-        };
+        let scope = chat_scope(full);
         (scope, None, Profiles::default(), grants.enabled(scope))
     } else {
         let cfg = crate::runtime_config::load_validated_forgra_config(root)?;

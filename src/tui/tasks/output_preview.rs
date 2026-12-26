@@ -423,7 +423,7 @@ fn legacy_prompt_replacement_preserves_preview_offsets() {
     turn.turn_generation = Some(1);
     turn.acp_launch = Some(InteractiveLaunchOptions {
         opencode_approval: None,
-        opencode_scope: None,
+        permissions: None,
         agent_selection: None,
         provider_command: false,
         text_files: vec![],

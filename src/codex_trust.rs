@@ -113,6 +113,15 @@ impl DangerousCodexProfile {
         Ok(sha256_hex(&serde_json::to_vec(self)?))
     }
 
+    fn trusted_fingerprint(
+        &self,
+        acknowledgement: Option<&CodexTrustAcknowledgement>,
+    ) -> Result<Option<String>> {
+        let fingerprint = self.fingerprint()?;
+        let granted = acknowledgement.and_then(|ack| ack.profiles.get(&self.name));
+        Ok((granted == Some(&fingerprint)).then_some(fingerprint))
+    }
+
     fn profile_entries(&self) -> Vec<String> {
         let mut entries = Vec::new();
         if self.approval_policy.is_some() {
@@ -378,17 +387,34 @@ fn dangerous_codex_config(config: &ForgraConfig) -> Result<Option<DangerousCodex
     Ok(Some(DangerousCodexConfig { profiles }))
 }
 
+/// Bind queued chat permissions to the exact grant, including the role mapping.
+pub(crate) fn trusted_role_fingerprint(
+    root: &Utf8Path,
+    config: &ForgraConfig,
+    role: HarnessRole,
+) -> Result<Option<String>> {
+    let Some(dangerous) = dangerous_codex_config(config)? else {
+        return Ok(None);
+    };
+    let Some(profile) = dangerous
+        .profiles
+        .values()
+        .find(|p| p.roles.contains(&role))
+    else {
+        return Ok(None);
+    };
+    let path = trust_path_for_repo(root)?;
+    let acknowledgement = read_codex_trust_acknowledgement(&path).ok().flatten();
+    profile.trusted_fingerprint(acknowledgement.as_ref())
+}
+
 fn untrusted_profiles_for_acknowledgement(
     dangerous: &DangerousCodexConfig,
     acknowledgement: Option<&CodexTrustAcknowledgement>,
 ) -> Result<BTreeSet<String>> {
     let mut untrusted = BTreeSet::new();
     for (profile_name, profile) in &dangerous.profiles {
-        let current_fingerprint = profile.fingerprint()?;
-        let trusted = acknowledgement
-            .and_then(|acknowledgement| acknowledgement.profiles.get(profile_name))
-            .is_some_and(|fingerprint| *fingerprint == current_fingerprint);
-        if !trusted {
+        if profile.trusted_fingerprint(acknowledgement)?.is_none() {
             untrusted.insert(profile_name.clone());
         }
     }

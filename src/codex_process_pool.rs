@@ -1266,8 +1266,9 @@ fn main() {
     let ask = env::var("FORGRA_CODEX_PROCESS_POOL_MODE").as_deref()==Ok("ask-chat");
     let review_test = ask && std::path::Path::new("review-test").exists();
     let proposal_test = ask && std::path::Path::new("proposal-test").exists();
+    let approval_test = ask && std::path::Path::new("approval-test").exists();
     let full_review = review_test && std::path::Path::new("full-review").exists();
-    let acp = ask && ((full_review && args==["acp","--dangerously-skip-permissions"]) || args==["acp","--sandbox"] || ((review_test || proposal_test || std::path::Path::new("image-output").exists()) && args==["acp"]));
+    let acp = ask && (((full_review || approval_test) && args==["acp","--dangerously-skip-permissions"]) || args==["acp","--sandbox"] || ((review_test || proposal_test || approval_test || std::path::Path::new("image-output").exists()) && args==["acp"]));
     if !acp && (args.len() != 2 || args[0] != "app-server" || args[1] != "--stdio") {
         std::process::exit(2);
     }
@@ -1361,7 +1362,9 @@ fn main() {
                         continue;
                     }
                     "session/new" | "session/resume" if !line.contains("expired") => {
-                        let modes = if proposal_test {
+                        let modes = if approval_test {
+                            "{\"currentModeId\":\"default\",\"availableModes\":[{\"id\":\"plan\"},{\"id\":\"auto\"},{\"id\":\"default\"}]}"
+                        } else if proposal_test {
                             "{\"currentModeId\":\"plan\",\"availableModes\":[{\"id\":\"plan\"},{\"id\":\"default\"}]}"
                         } else if std::path::Path::new("plan-mode").exists() {
                             "{\"currentModeId\":\"plan\",\"availableModes\":[{\"id\":\"plan\"}]}"
@@ -1429,6 +1432,12 @@ fn main() {
                 }
                 "thread/resume" | "session/resume" if line.contains("expired")=>{
                     writeln!(stdout,"{{\"id\":{id},\"error\":{{\"code\":-1,\"message\":\"expired\"}}}}").unwrap();
+                    stdout.flush().unwrap();
+                    continue;
+                }
+                "session/set_mode" if approval_test=>{
+                    let mode=json_field_string(&line,"modeId").unwrap();
+                    write_response(&mut stdout,&id,&format!("{{\"currentModeId\":{}}}",json_string(&mode)));
                     stdout.flush().unwrap();
                     continue;
                 }
@@ -1552,6 +1561,7 @@ fn main() {
                     "{\"stopReason\":\"end_turn\"}"
                 }
                 "session/prompt"=>{
+                    if approval_test { std::fs::write("approval-args",args.join(" ")).unwrap(); }
                     if review_test || proposal_test { assert_eq!(args, ["acp"]); }
                     if let Ok(status) = std::fs::read_to_string("compact-status") {
                         writeln!(stdout,"{{\"method\":\"session/update\",\"params\":{{\"sessionId\":\"saved\",\"update\":{{\"sessionUpdate\":\"compaction_update\",\"status\":{},\"compactionId\":\"maintenance\"}}}}}}",json_string(&status)).unwrap();

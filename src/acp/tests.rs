@@ -177,7 +177,7 @@ struct TestHost {
     ask: bool,
     images: Option<crate::tui::image_history::ImageStore>,
     trust_root: Option<Utf8PathBuf>,
-    scope: Option<String>,
+    scope: Option<crate::opencode_trust::chat::Authorization>,
     primary_status: Option<Delivery>,
     revoke_on_dispatch: Option<&'static str>,
     review_revoked: std::sync::Arc<std::sync::atomic::AtomicBool>,
@@ -218,8 +218,8 @@ impl Host for TestHost {
             .as_ref()
             .map(|_| crate::workflows::types::HarnessRole::ImplementMedium)
     }
-    fn opencode_scope(&self) -> Option<&str> {
-        self.scope.as_deref()
+    fn opencode_scope(&self) -> Option<&crate::opencode_trust::chat::Authorization> {
+        self.scope.as_ref()
     }
 
     fn verified_full_review(&self) -> Result<bool> {

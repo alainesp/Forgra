@@ -167,7 +167,6 @@ fn composer_slash_commands_filter_and_complete() {
     .unwrap();
     let matches = slash_command_matches(&app.composer.prompt, &app.workflows);
     let workflow_slash_count = app.workflows.len();
-    assert_eq!(matches.len(), workflow_slash_count + 22);
     assert_eq!(matches[0].name, format!("/{}", app.workflows[0].id));
     assert!(!app.workflows.iter().any(|workflow| workflow.id == "triage"));
     assert!(!matches.iter().any(|command| command.name == "/triage"));
@@ -181,62 +180,62 @@ fn composer_slash_commands_filter_and_complete() {
     ));
     assert!(!matches.iter().any(|command| command.name == "/research"));
     assert!(!matches.iter().any(|command| command.name == "/claude"));
-    let interactive_start = workflow_slash_count;
-    assert_eq!(matches[interactive_start].name, "/codex");
-    assert_eq!(matches[interactive_start + 1].name, "/codex-plan");
-    assert_eq!(matches[interactive_start + 3].name, "/antigravity");
-    assert_eq!(matches[interactive_start + 5].name, "/antigravity-review");
-    assert_eq!(matches[interactive_start + 6].name, "/agy");
-    assert_eq!(matches[interactive_start + 8].name, "/agy-review");
-    assert_eq!(matches[interactive_start + 9].name, "/opencode");
-    assert_eq!(matches[interactive_start + 10].name, "/opencode-plan");
-    assert_eq!(matches[interactive_start + 11].name, "/opencode-review");
-    assert!(matches!(
-        &matches[interactive_start + 11].kind,
-        SlashCommandKind::InteractiveSelector {
-            harness: InteractiveHarness::OpenCode,
-            preset: InteractivePreset::Review,
+    let mut commands = matches[workflow_slash_count..].iter();
+    for (name, harness) in [
+        ("codex", InteractiveHarness::Codex),
+        ("antigravity", InteractiveHarness::Antigravity),
+        ("agy", InteractiveHarness::Antigravity),
+        ("opencode", InteractiveHarness::OpenCode),
+        ("muse", InteractiveHarness::Muse),
+    ] {
+        for (suffix, preset) in [
+            ("", InteractivePreset::Default),
+            ("-plan", InteractivePreset::Plan),
+            ("-review", InteractivePreset::Review),
+        ] {
+            let command = commands.next().expect("interactive shortcut");
+            assert_eq!(command.name, format!("/{name}{suffix}"));
+            assert_eq!(
+                command.kind,
+                SlashCommandKind::InteractiveSelector { harness, preset }
+            );
         }
-    ));
-    assert_eq!(matches[interactive_start + 12].name, "/audit-codebase");
+    }
+    let utilities = commands.as_slice();
+    assert_eq!(utilities.len(), 10);
+    assert_eq!(utilities[0].name, "/audit-codebase");
+    assert!(matches!(utilities[0].kind, SlashCommandKind::AuditCodebase));
+    assert_eq!(utilities[1].name, "/backlog");
+    assert_eq!(utilities[2].name, "/exit");
+    assert_eq!(utilities[3].name, "/for-each --items");
     assert!(matches!(
-        matches[interactive_start + 12].kind,
-        SlashCommandKind::AuditCodebase
-    ));
-    assert_eq!(matches[interactive_start + 13].name, "/backlog");
-    assert_eq!(matches[interactive_start + 14].name, "/exit");
-    assert_eq!(matches[interactive_start + 15].name, "/for-each --items");
-    assert!(matches!(
-        &matches[interactive_start + 15].kind,
+        &utilities[3].kind,
         SlashCommandKind::ForEachTemplate {
             template: ForEachTemplateKind::Items
         }
     ));
-    assert_eq!(
-        matches[interactive_start + 16].name,
-        "/for-each --from-prompt"
-    );
+    assert_eq!(utilities[4].name, "/for-each --from-prompt");
     assert!(matches!(
-        &matches[interactive_start + 16].kind,
+        &utilities[4].kind,
         SlashCommandKind::ForEachTemplate {
             template: ForEachTemplateKind::FromPrompt
         }
     ));
     assert!(!matches.iter().any(|command| command.name == "/for-each"));
-    assert_eq!(matches[interactive_start + 17].name, "/git");
+    assert_eq!(utilities[5].name, "/git");
     assert!(
         !matches
             .iter()
             .any(|command| command.name == "/plan-subtasks")
     );
-    assert_eq!(matches[interactive_start + 18].name, "/quit");
-    assert_eq!(matches[interactive_start + 19].name, "/serial");
-    assert_eq!(matches[interactive_start + 20].name, "/suggest-features");
+    assert_eq!(utilities[6].name, "/quit");
+    assert_eq!(utilities[7].name, "/serial");
+    assert_eq!(utilities[8].name, "/suggest-features");
     assert!(matches!(
-        matches[interactive_start + 20].kind,
+        utilities[8].kind,
         SlashCommandKind::SuggestFeatures
     ));
-    assert_eq!(matches[interactive_start + 21].name, "/terminal");
+    assert_eq!(utilities[9].name, "/terminal");
     assert_eq!(
         app.composer.slash_completion,
         Some(SlashCommandCompletion { selected: 0 })

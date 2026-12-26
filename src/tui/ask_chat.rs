@@ -1037,6 +1037,7 @@ impl TuiApp {
         if next.map(|t| t.0) == self.chat_composer.as_ref().map(|(id, _)| *id) {
             return;
         }
+        self.permission_previews.invalidate();
         if let Some((id, global)) = self.chat_composer.take() {
             let draft = std::mem::replace(&mut self.composer, global);
             if self
@@ -1075,6 +1076,7 @@ impl TuiApp {
                 .clone_from(&self.composer.prompt_history);
         }
         self.chat_composer = Some((id, std::mem::replace(&mut self.composer, draft)));
+        self.show_recovered_review(id);
     }
 
     pub(super) fn continue_ask(&mut self, id: Uuid) {

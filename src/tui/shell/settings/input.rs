@@ -595,6 +595,9 @@ impl TuiApp {
         if !matches!(action, Action::Inspect) && !self.ensure_workspace_owner("update Muse trust") {
             return;
         }
+        if !matches!(action, Action::Inspect) {
+            self.permission_previews.invalidate();
+        }
         match update(&self.state_dir, action, Scope::ALL.get(selected).copied()) {
             Ok(record) => {
                 self.settings.popover = Some(SettingsPopover::MuseTrust {

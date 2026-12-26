@@ -1869,8 +1869,12 @@ mod redraw_scheduler_tests {
             TuiSessionOutputTarget::Process { tab_id: 1 },
         ));
         let codex_output = TuiMessage::Session(TuiSessionMessage::CodexEvent {
-            tab_id: 1,
-            turn_generation: 1,
+            identity: CodexSessionTurnIdentity {
+                tab_id: 1,
+                session_id: uuid::Uuid::nil(),
+                turn_index: 1,
+                turn_generation: 1,
+            },
             event: CodexSessionEvent::Output {
                 chunk: "chunk".to_owned(),
             },

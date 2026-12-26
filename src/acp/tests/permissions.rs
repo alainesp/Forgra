@@ -24,9 +24,22 @@ async fn writable_opencode_rejects_remapped_queue_and_revocation_during_open() -
         ..test_turn(&root, &env, &opts)
     };
     grant("first")?;
-    host.scope = Some(
-        crate::opencode_trust::chat::Scope::load(&root, host.role().unwrap(), None)?.launch_id(),
-    );
+    let role = host.role().unwrap();
+    let load = || crate::opencode_trust::chat::Scope::load(&root, role, None);
+    host.scope = Some(load()?.authorization());
+    writable_opencode_scope(&turn, &host)?;
+    // Adding an independent grant is harmless. Revoking the grant used by
+    // the queued turn must still stop dispatch in either direction.
+    load()?.grant(true)?;
+    writable_opencode_scope(&turn, &host)?;
+    crate::opencode_trust::revoke_opencode_profile_trust(&root, "first")?;
+    assert!(writable_opencode_scope(&turn, &host).is_err());
+    host.scope = Some(load()?.authorization());
+    writable_opencode_scope(&turn, &host)?;
+    grant("first")?;
+    load()?.forget()?;
+    assert!(writable_opencode_scope(&turn, &host).is_err());
+    host.scope = Some(load()?.authorization());
     writable_opencode_scope(&turn, &host)?;
     grant("second")?;
     let error = writable_opencode_scope(&turn, &host).unwrap_err();
@@ -84,7 +97,7 @@ async fn writable_opencode_revoked_steering_is_not_sent() -> Result<()> {
         };
         if chat {
             scope()?.grant(true)?;
-            host.scope = Some(scope()?.launch_id());
+            host.scope = Some(scope()?.authorization());
         } else {
             crate::opencode_trust::trust_opencode_config(&root, &settings)?;
         }
@@ -147,6 +160,8 @@ async fn revoked_review_blocks_steering_before_dispatch() {
     let env = ProjectCommandEnvironment::default();
     let opts = HarnessOptions::default();
     let (steer, rx) = mpsc::unbounded_channel();
+    let correction = Steer::from("correction");
+    let id = correction.id;
     let turn = Turn {
         steer: Some(rx),
         ..test_turn(&root, &env, &opts)
@@ -155,7 +170,7 @@ async fn revoked_review_blocks_steering_before_dispatch() {
         boot(&mut server, "session/new").await;
         assert_eq!(server.read().await.unwrap()["method"], "session/prompt");
         revoked.store(true, std::sync::atomic::Ordering::SeqCst);
-        steer.send("correction".into()).unwrap();
+        steer.send(correction).unwrap();
     };
     let (result, ()) = tokio::time::timeout(Duration::from_secs(5), async {
         tokio::join!(
@@ -167,7 +182,9 @@ async fn revoked_review_blocks_steering_before_dispatch() {
     .unwrap();
     let error = result.err().unwrap();
     assert!(error.to_string().contains("Review authorization revoked"));
-    assert!(deliveries.lock().unwrap().is_empty());
+    assert_eq!(*deliveries.lock().unwrap(), [(id, Delivery::NotSent)]);
+    drop(client);
+    assert!(server.read().await.is_err());
 }
 
 #[tokio::test]
@@ -1016,7 +1033,7 @@ fn writable_opencode_chat_grant_requires_runtime_scope() -> Result<()> {
     };
     load()?.grant(true)?;
     assert!(writable_opencode_scope(&turn, &host).is_err());
-    host.scope = Some(load()?.launch_id());
+    host.scope = Some(load()?.authorization());
     writable_opencode_scope(&turn, &host)?;
     load()?.forget()?;
     assert!(writable_opencode_scope(&turn, &host).is_err());

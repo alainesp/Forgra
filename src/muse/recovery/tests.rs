@@ -356,7 +356,10 @@ impl Chat for TestChat<'_> {
         }
         Ok(())
     }
-    fn approval(&self, _: approval::Resolution) -> Result<()> {
+    fn approval(&mut self, _: approval::Resolution) -> Result<()> {
+        Ok(())
+    }
+    fn verify_permissions(&self) -> Result<()> {
         Ok(())
     }
     async fn opened(&mut self, _: &str) -> Result<()> {

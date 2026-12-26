@@ -42,6 +42,64 @@ pub(crate) struct Scope {
     launch: String,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum FullAccessGrant {
+    Agent,
+    Profile(String),
+}
+
+/// A queued turn must keep the authorization it was submitted with. An
+/// independent grant can authorize a new submission after revocation.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct Authorization {
+    pub id: String,
+    dispatch_id: String,
+    pub repository: bool,
+    grant: Option<FullAccessGrant>,
+}
+
+impl Authorization {
+    pub fn same_permissions(&self, other: &Self, full: bool) -> bool {
+        self.repository == other.repository && (!full || self.grant == other.grant)
+    }
+
+    pub fn needs_confirmation(&self, full: bool) -> bool {
+        !self.repository || (full && self.grant.is_none())
+    }
+
+    pub fn confirm(&mut self, full: bool) {
+        self.repository = true;
+        if full {
+            self.grant = Some(FullAccessGrant::Agent);
+        }
+    }
+
+    pub fn verify(&self, scope: &Scope, full: bool) -> Result<()> {
+        ensure!(
+            self.dispatch_id == scope.dispatch_id(),
+            "OpenCode repository, role or agent changed. Retry submission."
+        );
+        ensure!(
+            self.repository && scope.repository,
+            "OpenCode writable execution requires repository trust"
+        );
+        if full {
+            let trusted = match &self.grant {
+                Some(FullAccessGrant::Agent) => scope.record.agents.contains(&scope.agent),
+                Some(FullAccessGrant::Profile(id)) => {
+                    scope.profile.trusted_fingerprint() == Some(id.as_str())
+                }
+                None => false,
+            };
+            ensure!(
+                trusted,
+                "OpenCode authorization changed. Full Access is not trusted. Retry submission."
+            );
+        }
+        Ok(())
+    }
+}
+
 enum Change {
     TrustRepository,
     GrantAgent,
@@ -50,34 +108,38 @@ enum Change {
 
 impl Scope {
     pub fn load(cwd: &Utf8Path, role: HarnessRole, id: Option<&str>) -> Result<Self> {
+        let root = GitRepo::verified_state_root(cwd)?;
+        let common = GitRepo::discover_common_dir(cwd)?.context("Missing OpenCode repository")?;
+        let config = crate::runtime_config::load_validated_forgra_config(&root)?;
+        Self::from_verified(cwd, &root, &common, role, id, config)
+    }
+
+    pub(crate) fn from_verified(
+        cwd: &Utf8Path,
+        root: &Utf8Path,
+        common: &Utf8Path,
+        role: HarnessRole,
+        id: Option<&str>,
+        config: ForgraConfig,
+    ) -> Result<Self> {
         let agent = id.map_or(Agent::ProviderDefault, |id| Agent::Named(id.into()));
         agent.validate()?;
-        let root = GitRepo::verified_state_root(cwd)?;
-        let repo = GitRepo::require(cwd)?;
-        let common = repo.common_dir()?;
         let repository = sha256_hex(common.as_str().as_bytes());
-        let trust = trust_path(&root, HarnessKind::OpenCode)?;
+        let trust = trust_path(root, HarnessKind::OpenCode)?;
         let path = trust.with_file_name("forgra-opencode-chat-trust.json");
         let existing = read_trust_record(&trust)?;
         let present = existing.is_some();
+        let preset = config.model_preset;
         let profile = AgentScope::from_record(
-            &root,
+            root,
             role,
             id,
             trust,
             existing.unwrap_or_else(OpenCodeTrustRecord::empty),
-        )?;
-        let config = crate::runtime_config::load_repo_launch_config(&repo.root, &root)?;
-        let name = config.roles.get(&role);
-        let selected = name.and_then(|n| config.harness_profiles.get(n));
-        let identity = serde_json::json!([
-            profile.launch_id(),
-            cwd,
-            repository,
-            name,
-            selected,
-            config.model_preset
-        ]);
+            config,
+        );
+        // The profile ID already includes the role, mapped name, settings and agent.
+        let identity = serde_json::json!([profile.launch_id(), cwd, repository, preset]);
         let launch = sha256_hex(identity.to_string().as_bytes());
         let mut record: Record = match crate::trust_store::read_optional_trust(&path)? {
             None => Record {
@@ -114,13 +176,39 @@ impl Scope {
     pub fn launch_id(&self) -> String {
         self.launch.clone()
     }
-    pub fn authorized(&self) -> bool {
-        self.repository && (self.profile.trusted() || self.record.agents.contains(&self.agent))
-    }
-    pub fn needs_confirmation(&self, full: bool) -> bool {
-        !self.repository || (full && !self.authorized())
+
+    // Consent covers the entire launch. Queued turns retain their submitted
+    // settings and recheck the original grant within this execution scope.
+    fn dispatch_id(&self) -> String {
+        let identity = serde_json::json!([
+            self.cwd,
+            self.profile.root,
+            self.record.repository,
+            self.profile.role,
+            self.agent,
+        ]);
+        sha256_hex(identity.to_string().as_bytes())
     }
 
+    pub fn authorization(&self) -> Authorization {
+        let grant = if self.record.agents.contains(&self.agent) {
+            Some(FullAccessGrant::Agent)
+        } else {
+            self.profile
+                .trusted_fingerprint()
+                .map(|id| FullAccessGrant::Profile(id.to_owned()))
+        };
+        Authorization {
+            id: self.launch_id(),
+            dispatch_id: self.dispatch_id(),
+            repository: self.repository,
+            grant,
+        }
+    }
+    #[cfg(test)]
+    pub fn authorized(&self) -> bool {
+        !self.authorization().needs_confirmation(true)
+    }
     pub fn grant(&self, full_access: bool) -> Result<()> {
         self.update(if full_access {
             Change::GrantAgent

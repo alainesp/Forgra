@@ -520,7 +520,7 @@ pub(crate) trait Host {
     fn verified_full_review(&self) -> Result<bool> {
         Ok(false)
     }
-    fn opencode_scope(&self) -> Option<&str> {
+    fn opencode_scope(&self) -> Option<&crate::opencode_trust::chat::Authorization> {
         None
     }
     fn trust_root(&self) -> Option<Utf8PathBuf> {
@@ -811,20 +811,8 @@ fn writable_opencode_scope(turn: &Turn<'_>, host: &impl Host) -> Result<(Utf8Pat
                 role,
                 turn.options.opencode_agent.as_deref(),
             )?;
-            let id = scope.launch_id();
-            ensure!(
-                id == expected,
-                "OpenCode repository, profile or agent changed. Retry submission."
-            );
-            ensure!(
-                scope.repository,
-                "OpenCode writable execution requires repository trust"
-            );
-            ensure!(
-                !turn.options.full_access_requested() || scope.authorized(),
-                "OpenCode Full Access is not trusted. Retry submission."
-            );
-            return Ok((scope.profile.root, id));
+            expected.verify(&scope, turn.options.full_access_requested())?;
+            return Ok((scope.profile.root, expected.id.clone()));
         }
         let scope = crate::opencode_trust::AgentScope::load(
             &target,
@@ -852,12 +840,14 @@ fn writable_opencode_scope(turn: &Turn<'_>, host: &impl Host) -> Result<(Utf8Pat
 }
 
 impl<W, R> Connection<W, R> {
-    fn recheck_writable_scope(&self, turn: &Turn<'_>, host: &impl Host) -> Result<()> {
+    fn recheck_authorization(&self, turn: &Turn<'_>, host: &impl Host) -> Result<()> {
         if let Some(expected) = &self.writable_scope {
             ensure!(
                 writable_opencode_scope(turn, host)?.1 == *expected,
                 "OpenCode repository, profile or agent changed. Retry submission."
             );
+        } else {
+            host.verified_full_review()?;
         }
         Ok(())
     }
@@ -2342,7 +2332,7 @@ async fn run_prompt<W: tokio::io::AsyncWrite + Unpin, R: tokio::io::AsyncRead + 
     }
     host.before_prompt(&session).await?;
     if let Err(error) = invalidate_balance(&turn, host, &mut session)
-        .and_then(|()| client.recheck_writable_scope(&turn, host))
+        .and_then(|()| client.recheck_authorization(&turn, host))
     {
         // A queued correction may already have been marked dispatched by before_prompt.
         host.primary_response(Delivery::NotSent).await?;
@@ -2551,18 +2541,17 @@ async fn run_prompt<W: tokio::io::AsyncWrite + Unpin, R: tokio::io::AsyncRead + 
                     Some((id, blocks)) => (Some(id), blocks),
                     None => (None, prompt_blocks(&input, &[])?),
                 };
-                host.verified_full_review()?;
                 check_ask_consent(&turn, host)?;
                 invalidate_balance(&turn, host, &mut session)?;
                 if let Some(id) = submission {
-                    if let Err(error) = client.recheck_writable_scope(&turn, host) {
+                    if let Err(error) = client.recheck_authorization(&turn, host) {
                         host.delivery(id, Delivery::NotSent).await?;
                         return Err(error);
                     }
                     host.delivery(id, Delivery::Dispatched).await?;
                 }
                 // Saving dispatch can yield while trust changes. No ACP write has happened yet.
-                if let Err(error) = client.recheck_writable_scope(&turn, host) {
+                if let Err(error) = client.recheck_authorization(&turn, host) {
                     if let Some(id) = submission {
                         host.delivery(id, Delivery::NotSent).await?;
                     }

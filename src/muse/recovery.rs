@@ -63,6 +63,19 @@ pub(super) struct State {
 }
 
 impl State {
+    // Version 1 chat targets were the launch directory, even inside a
+    // subdirectory or managed worktree. Version 2 pins the verified owner,
+    // including when that owner happens to equal the launch directory.
+    pub(super) const OWNER_BOUND_CHAT: u8 = 2;
+
+    pub(super) fn bind_chat_target(&mut self, target: &Utf8Path) {
+        if self.version == 1 && self.invocation == "chat" && self.target.as_ref() == Some(&self.cwd)
+        {
+            self.target = Some(target.to_owned());
+            self.version = Self::OWNER_BOUND_CHAT;
+        }
+    }
+
     // Forked sessions on MSP v1 omit createdByClient. Bind them to the
     // original session and the exact command that created the child.
     pub fn owns_session(&self, session: &Value) -> bool {
@@ -168,7 +181,8 @@ impl Recovery {
         let state: State = read_json(path)
             .map_err(|_| anyhow::anyhow!("Unreadable Muse recovery record at {path}"))?;
         ensure!(
-            state.version == 1
+            (state.version == 1
+                || (state.version == State::OWNER_BOUND_CHAT && state.invocation == "chat"))
                 && state.result.as_ref().is_none_or(|o| state.complete
                     && o.actual.thread_id.as_ref() == Some(&state.session)
                     && o.actual.turn_id == state.turn
@@ -236,8 +250,21 @@ impl Recovery {
         );
         Ok(())
     }
-    pub fn clears_model(path: &Utf8Path, model: Option<&str>) -> Result<bool> {
-        let state = Self::load(path)?;
+    pub fn clears_model(
+        path: &Utf8Path,
+        model: Option<&str>,
+        chat_owner: Option<&Utf8Path>,
+    ) -> Result<bool> {
+        let mut state = Self::load(path)?;
+        // Check ownership before asking for grants, even if changing policy
+        // or clearing the model will start a new provider session.
+        if let Some(target) = chat_owner {
+            state.bind_chat_target(target);
+            ensure!(
+                state.target.as_deref() == Some(target),
+                "Muse repository owner changed. Use /fresh."
+            );
+        }
         Ok(state.complete && state.model.is_some() && model.is_none())
     }
     pub fn needs_handoff(

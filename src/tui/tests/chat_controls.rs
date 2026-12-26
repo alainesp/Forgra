@@ -923,11 +923,12 @@ fn chat_modes_header_aligns_and_prioritizes_notice() {
     let (_temp, root) = temp_root();
     let mut app = test_app(root);
     app.open_chat_draft(InteractiveHarness::Codex, InteractivePreset::Plan, 0);
+    app.seed_permission_preview(InteractiveHarness::Codex, InteractivePreset::Plan);
     let buffer = render_to_buffer(&mut app, 120, 28);
     let area = app.layout.composer.unwrap();
     let (x, y) = text_position_in_row(&buffer, "Plan", area.y).expect("right-aligned Plan label");
     assert_eq!(
-        x + super::super::display_width("Plan") as u16,
+        x + super::super::display_width("Plan / Ask the User") as u16,
         area.right(),
         "Plan is right-aligned"
     );
@@ -946,7 +947,10 @@ fn chat_modes_header_aligns_and_prioritizes_notice() {
     assert_eq!(hit.y, area.y);
     let (x, y) = text_position_in_row(&buffer, "Plan", area.y).expect("Plan remains visible");
     assert_eq!(buffer[(x, y)].fg, app.palette.renamed);
-    assert_eq!(x + super::super::display_width("Plan") as u16, area.right());
+    assert_eq!(
+        x + super::super::display_width("Plan / Ask the User") as u16,
+        area.right()
+    );
     assert!(hit.right() < x, "notice precedes the right-side mode label");
     assert!(
         app.layout
@@ -971,6 +975,7 @@ fn chat_header_orders_fields_for_every_provider_and_mode() {
             let (_temp, root) = temp_root();
             let mut app = test_app(root);
             app.open_chat_draft(harness, preset, 0);
+            app.seed_permission_preview(harness, preset);
             let config = app.effective_composer_target_config(harness, preset);
             let unspecified = match harness {
                 InteractiveHarness::Muse => "Automatic",
@@ -1009,20 +1014,30 @@ fn chat_header_orders_fields_for_every_provider_and_mode() {
                     header.starts_with(&expected_left),
                     "{harness:?} {preset:?}: {header}"
                 );
-                assert!(header.ends_with("Plan"), "{harness:?} {preset:?}: {header}");
+                assert!(
+                    header.ends_with("Plan / Ask the User"),
+                    "{harness:?} {preset:?}: {header}"
+                );
                 let (mode_x, _) = text_position_in_row(&buffer, "Plan", area.y).unwrap();
                 assert_eq!(
-                    mode_x + super::super::display_width("Plan") as u16,
+                    mode_x + super::super::display_width("Plan / Ask the User") as u16,
                     area.right(),
                     "{harness:?} {preset:?}: {header}"
                 );
-            } else if harness == InteractiveHarness::OpenCode {
-                let left = header
-                    .strip_suffix("Ask the User")
-                    .expect("OpenCode default approval");
-                assert_eq!(left.trim_end(), expected_left);
             } else {
-                assert_eq!(header.trim_end(), expected_left, "{harness:?} {preset:?}");
+                let pending = if matches!(
+                    harness,
+                    InteractiveHarness::OpenCode | InteractiveHarness::Muse
+                ) {
+                    "Git trust required · "
+                } else {
+                    ""
+                };
+                let label = format!("Implement 4–6 · {pending}Ask the User");
+                assert_eq!(
+                    header.strip_suffix(&label).unwrap().trim_end(),
+                    expected_left
+                );
             }
             assert!(!header.contains("Read-Only") && !header.contains("Ctx"));
             let controls = app
@@ -1090,6 +1105,13 @@ fn chat_header_ask_read_only_and_opencode_full_access_transition() {
         let tab = app.codex_session_tab_mut_by_id(tab_id).unwrap();
         tab.status = CodexSessionStatus::Running;
         tab.active_turn_index = Some(index);
+        tab.turn_generation = 1;
+        tab.active_turn_generation = Some(1);
+        let header = running_chat_header_text(&mut app);
+        assert!(header.trim_end().ends_with("Plan / Read-Only"), "{header}");
+        let (persisted, mut receipt) = tokio::sync::oneshot::channel();
+        app.handle_codex_session_event(tab_id, CodexSessionEvent::AcpLaunchStarted(persisted));
+        receipt.try_recv().unwrap().unwrap();
         let header = running_chat_header_text(&mut app);
         assert!(
             header.trim_end().ends_with("Plan / Full Access"),

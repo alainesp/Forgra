@@ -44,6 +44,20 @@ impl GitRepo {
         Ok(slot.owner)
     }
 
+    /// Only fall back to the chat directory outside Git. Invalid gitfiles and
+    /// unverifiable worktree owners must fail both launch and fork.
+    pub(crate) fn verified_chat_location(
+        cwd: &Utf8Path,
+    ) -> Result<(Utf8PathBuf, Option<Utf8PathBuf>)> {
+        let common = Self::discover_common_dir(cwd)?;
+        let root = if common.is_some() {
+            Self::verified_state_root(cwd)?
+        } else {
+            cwd.to_owned()
+        };
+        Ok((root, common))
+    }
+
     pub(crate) fn common_dir(&self) -> Result<Utf8PathBuf> {
         Self::discover_common_dir(&self.root)?
             .with_context(|| format!("no Git repository found at {}", self.root))

@@ -2805,13 +2805,19 @@ fn chat_header_approvals_pending_confirmation_and_review_precedence() {
     app.open_chat_draft(InteractiveHarness::Codex, InteractivePreset::Default, 0);
     let header = composer_header_line_text(&mut app, 180, 30);
     assert!(!header.contains("Full Access") && !header.contains("Ask the User"));
+    assert!(header.contains("Loading approvals"), "{header}");
     app.composer.chat_approval = Some(ApprovalPolicy::FullAccess);
+    app.seed_permission_preview(InteractiveHarness::Codex, InteractivePreset::Default);
+    app.seed_permission_preview(InteractiveHarness::Codex, InteractivePreset::Plan);
     let header = composer_header_line_text(&mut app, 180, 30);
     assert!(header.trim_end().ends_with("Full Access"), "{header}");
     assert!(!header.contains(" / Full Access"), "{header}");
     app.composer.interactive_preset = InteractivePreset::Plan;
     let header = composer_header_line_text(&mut app, 180, 30);
-    assert!(header.trim_end().ends_with("Plan"), "{header}");
+    assert!(
+        header.trim_end().ends_with("Plan / Ask the User"),
+        "{header}"
+    );
     assert!(!header.contains("Full Access"), "{header}");
     app.composer.interactive_preset = InteractivePreset::Default;
 
@@ -2860,7 +2866,10 @@ fn chat_header_approvals_pending_confirmation_and_review_precedence() {
     app.codex_session_tab_mut_by_id(id).unwrap().status = CodexSessionStatus::Idle;
     app.codex_session_tab_mut_by_id(id).unwrap().active_options = None;
     let header = composer_header_line_text(&mut app, 180, 30);
-    assert!(header.trim_end().ends_with("Plan"), "{header}");
+    assert!(
+        header.trim_end().ends_with("Plan / Ask the User"),
+        "{header}"
+    );
     app.set_chat_preset(InteractivePreset::Default);
     let header = composer_header_line_text(&mut app, 180, 30);
     assert!(header.trim_end().ends_with("Full Access"), "{header}");
@@ -2899,6 +2908,7 @@ fn chat_header_right_aligns_modes_access_policies_and_review_for_all_providers()
             ApprovalPolicy::FullAccess,
         ] {
             app.composer.chat_approval = Some(policy);
+            app.seed_permission_preview(harness, InteractivePreset::Default);
             let buffer = render_to_buffer(&mut app, 200, 30);
             let area = app.layout.composer.unwrap();
             let header = buffer_row_text(&buffer, area.y, area.x, area.width);
@@ -2918,16 +2928,20 @@ fn chat_header_right_aligns_modes_access_policies_and_review_for_all_providers()
             assert!(!header.contains(&format!(" / {label}")), "{header}");
         }
 
-        // Mode alone keeps Access hidden and stays right-aligned.
+        // Plan keeps its own policy and stays right-aligned.
+        app.seed_permission_preview(harness, InteractivePreset::Plan);
         app.composer.chat_approval = None;
         app.composer.interactive_preset = InteractivePreset::Plan;
         let buffer = render_to_buffer(&mut app, 200, 30);
         let area = app.layout.composer.unwrap();
         let header = buffer_row_text(&buffer, area.y, area.x, area.width);
-        assert!(header.trim_end().ends_with("Plan"), "{harness:?}: {header}");
+        assert!(
+            header.trim_end().ends_with("Plan / Ask the User"),
+            "{harness:?}: {header}"
+        );
         let (plan_x, _) = text_position_in_row(&buffer, "Plan", area.y).unwrap();
         assert_eq!(
-            plan_x + super::super::display_width("Plan") as u16,
+            plan_x + super::super::display_width("Plan / Ask the User") as u16,
             area.right(),
             "{harness:?}: {header}"
         );
@@ -3041,8 +3055,7 @@ async fn codex_session_auto_approval_policy_resolves_allowlisted_command_without
     assert!(matches!(
         message,
         TuiMessage::Session(TuiSessionMessage::CodexEvent {
-            tab_id: 7,
-            turn_generation: 3,
+            identity: CodexSessionTurnIdentity { tab_id: 7, turn_index: 1, turn_generation: 3, .. },
             event: CodexSessionEvent::Output { ref chunk },
         }) if chunk.contains("Codex approval approve:")
     ));
@@ -3086,8 +3099,7 @@ async fn codex_session_auto_approval_policy_prompts_when_decision_asks() {
     assert!(matches!(
         output,
         TuiMessage::Session(TuiSessionMessage::CodexEvent {
-            tab_id: 8,
-            turn_generation: 4,
+            identity: CodexSessionTurnIdentity { tab_id: 8, turn_index: 1, turn_generation: 4, .. },
             event: CodexSessionEvent::Output { ref chunk },
         }) if chunk.contains("Codex approval ask:")
     ));
@@ -3100,8 +3112,13 @@ async fn codex_session_auto_approval_policy_prompts_when_decision_asks() {
     .await
     .unwrap();
     let TuiMessage::Session(TuiSessionMessage::CodexEvent {
-        tab_id: 8,
-        turn_generation: 4,
+        identity:
+            CodexSessionTurnIdentity {
+                tab_id: 8,
+                turn_index: 1,
+                turn_generation: 4,
+                ..
+            },
         event:
             CodexSessionEvent::UserQuestion {
                 explain: None,
@@ -3133,6 +3150,67 @@ async fn codex_session_approval_ask_user_policy_prompts_even_for_allowlisted_com
     let mut options = codex_launch_options("prompt");
     options.harness_options.approval_policy = Some(ApprovalPolicy::AskUser);
     assert_codex_prompt(options, "item/commandExecution/requestApproval").await;
+}
+
+#[tokio::test]
+async fn review_codex_only_prompts_for_classified_inspections() {
+    let (_temp, root) = temp_git_root();
+    let command = "item/commandExecution/requestApproval";
+    let mut options = codex_launch_options("inspect");
+    options.preset = InteractivePreset::Review;
+    options.harness_options.approval_policy = Some(ApprovalPolicy::AskUser);
+    assert_codex_prompt(options.clone(), command).await;
+    for policy in [ApprovalPolicy::AskUser, ApprovalPolicy::Auto] {
+        options.harness_options.approval_policy = Some(policy);
+        for (method, params, allowed) in [
+            (command, json!({"command": "git diff --stat"}), true),
+            (command, json!({"command": "git remote -v"}), false),
+            (command, json!({"command": "cargo test"}), false),
+            (
+                command,
+                json!({"command": "git status", "additionalPermissions": {"network": true}}),
+                false,
+            ),
+            (command, json!({"command": "git reset --hard"}), false),
+            (
+                "item/fileChange/requestApproval",
+                json!({"path":"tracked.txt"}),
+                false,
+            ),
+            (
+                "item/permissions/requestApproval",
+                json!({"permissions":{}}),
+                false,
+            ),
+        ] {
+            if allowed && policy == ApprovalPolicy::AskUser {
+                continue;
+            }
+            let (app_tx, mut rx) = mpsc::unbounded_channel();
+            let result = resolve_codex_session_approval(CodexSessionApprovalRequest {
+                context: CodexSessionApprovalContext {
+                    identity: CodexSessionTurnIdentity {
+                        tab_id: 1,
+                        session_id: uuid::Uuid::new_v4(),
+                        turn_index: 0,
+                        turn_generation: 1,
+                    },
+                    base_dir: &root,
+                    options: &options,
+                    cancellation_token: CancellationToken::new(),
+                    output_buffer: None,
+                    app_tx,
+                },
+                method,
+                params: &params,
+            });
+            tokio::select! {
+                biased;
+                decision = result => assert_eq!(decision.unwrap(), allowed, "{method} {params}"),
+                message = rx.recv() => panic!("Unexpected dialog for {method} {params}: {}", message.is_some()),
+            }
+        }
+    }
 }
 
 #[tokio::test]
@@ -3467,7 +3545,10 @@ fn review_once_then_fix_in_same_chat() {
         )
         .unwrap();
         app.handle_key(enter, &tx, &logs).unwrap();
-        assert_eq!(app.composer.prompt, "Check null handling");
+        assert_eq!(app.composer.prompt, "/review Check null handling");
+        app.seed_permission_preview(harness, InteractivePreset::Review);
+        let header = composer_header_line_text(&mut app, 180, 32);
+        assert!(header.contains("Review / Ask the User"), "{header}");
         app.composer.set_prompt("Fix findings 1 and 2".into());
         if harness == InteractiveHarness::OpenCode {
             assert_eq!(app.composer.chat_approval, Some(ApprovalPolicy::FullAccess));
@@ -3587,6 +3668,19 @@ async fn review_antigravity_full_access_persists_permission_without_dialog() {
     app.open_chat_draft(InteractiveHarness::Antigravity, InteractivePreset::Plan, 0);
     app.composer.chat_approval = Some(ApprovalPolicy::AskUser);
     app.composer.set_prompt("/review".into());
+    app.runtime_tx = Some(tx.clone());
+    {
+        let _guard = super::super::guarded_fs::forbid_io();
+        assert!(render_to_text(&mut app, 150, 32).contains("Loading approvals"));
+    }
+    loop {
+        let message = receive_tui_message(&mut rx).await;
+        let ready = matches!(message, TuiMessage::PermissionPreview(_));
+        app.handle_tui_message_with_sender(message, &tx);
+        if ready {
+            break;
+        }
+    }
     let enter = KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE);
     for _ in 0..2 {
         for _ in 0..2 {
@@ -3691,13 +3785,13 @@ fn review_cross_provider_consent_cancel_grant_revoke_and_outside_git() {
         key(&mut app, KeyCode::Down);
         key(&mut app, KeyCode::Enter);
         let launch = &app.captured_chat_launches.as_ref().unwrap()[0];
-        assert!(super::super::verify_review(&root, harness, launch).unwrap());
+        assert!(launch.verify_permissions(&root).is_ok());
         if harness == InteractiveHarness::OpenCode {
             assert!(crate::opencode_trust::repo_is_trusted(&root));
             assert!(!crate::opencode_trust::launch_trust_for_repo(&root).full_access);
         }
         super::super::revoke_review(&root).unwrap();
-        assert!(super::super::verify_review(&root, harness, launch).is_err());
+        assert!(launch.verify_permissions(&root).is_err());
 
         let (_tmp, outside) = temp_root();
         write_forgra_config(&outside, REVIEW_FULL_CONFIG);
@@ -3744,6 +3838,9 @@ async fn review_provider_replay_and_default_permissions() {
                 assert!(reply.contains("Second finding"), "{harness:?}: {reply}");
             }
             if input == "/fresh" {
+                if harness == InteractiveHarness::Muse {
+                    write_forgra_config(&root, REVIEW_FULL_CONFIG);
+                }
                 if harness == InteractiveHarness::Antigravity {
                     write_forgra_config(&root, REVIEW_FULL_CONFIG);
                     fs::write(root.join("full-review"), "").unwrap();
@@ -3788,6 +3885,22 @@ async fn review_provider_replay_and_default_permissions() {
             app.interactive_sessions[2].linked_session,
             Some(app.interactive_sessions[1].id)
         );
+        if harness == InteractiveHarness::Muse {
+            let saved = load_interactive_sessions(&root).unwrap();
+            let replay = saved
+                .iter()
+                .find(|r| r.id == app.interactive_sessions[2].id)
+                .unwrap();
+            let approval = replay.turns[0].approval.as_ref().unwrap();
+            assert_eq!(approval.requested, ApprovalPolicy::FullAccess);
+            assert_eq!(approval.effective, ApprovalPolicy::Auto);
+            assert_eq!(approval.provider_setting, "promptUnmatched");
+            assert_eq!(approval.sandbox, CodexSandboxMode::ReadOnly);
+            let sandbox = approval.provider_sandbox.as_deref().unwrap();
+            assert!(sandbox.contains("writes false, shell true"));
+            let reason = approval.reason.as_deref().unwrap();
+            assert!(reason.contains("Full Access") && reason.contains("commands"));
+        }
         if harness == InteractiveHarness::Antigravity {
             let replay = &app.interactive_sessions[2].turns[0];
             assert_eq!(
@@ -3849,7 +3962,8 @@ fn native_approval_chat_picker_cold_and_warm_render_is_disk_free() {
             render_to_text(&mut app, 120, 30).contains("Forget Full Access"),
             open
         );
-        for _ in 0..if open { 2 } else { 3 } {
+        // With no explicit selection every provider starts on Use profile.
+        for _ in 0..3 {
             app.handle_composer_popover_key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE));
         }
         app.handle_composer_popover_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));

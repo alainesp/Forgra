@@ -682,6 +682,7 @@ impl TuiApp {
     }
 
     pub(in crate::tui) fn invalidate_pending_project_refresh(&mut self) {
+        self.permission_previews.invalidate();
         if let Some(pending) = self.project_refresh_pending.as_mut() {
             pending.invalidated = true;
         }
@@ -793,6 +794,7 @@ impl TuiApp {
     }
 
     fn apply_project_refresh_snapshot(&mut self, snapshot: ProjectRefreshSnapshot) {
+        self.permission_previews.invalidate();
         let mut warnings = Vec::new();
         match snapshot.explorer_rows {
             Ok(rows) => self.explorer.replace_rows(rows),

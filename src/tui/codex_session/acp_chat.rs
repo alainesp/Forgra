@@ -27,24 +27,6 @@ pub(super) fn insert_prompt_notice(tab: &mut CodexSessionTab, notice: Transcript
     tab.semantic_transcript_version = tab.semantic_transcript_version.wrapping_add(1);
 }
 
-pub(super) fn turn_approval(
-    options: &InteractiveLaunchOptions,
-    ask: bool,
-) -> (crate::harness_adapters::approval::Resolution, bool) {
-    let restricted = ask || options.restricted_read_only();
-    let approval = crate::harness_adapters::approval::Resolution::resolve(
-        &options.harness_options,
-        if restricted {
-            CodexSandboxMode::ReadOnly
-        } else {
-            CodexSandboxMode::WorkspaceWrite
-        },
-        !restricted && options.preset != InteractivePreset::Review,
-    );
-    let read_only = restricted || approval.sandbox == CodexSandboxMode::ReadOnly;
-    (approval, read_only)
-}
-
 struct ChatHost<'a> {
     tools: LiveTools,
     ask_role: HarnessRole,
@@ -121,17 +103,23 @@ impl Host for ChatHost<'_> {
         )
     }
     fn verified_full_review(&self) -> Result<bool> {
-        verify_review(
-            self.context.base_dir,
-            self.context.harness,
-            self.context.options,
-        )
+        let options = self.context.options;
+        options.verify_permissions(self.context.base_dir)?;
+        Ok(options.preset == InteractivePreset::Review
+            && options.harness_options.full_access_requested())
     }
-    fn opencode_scope(&self) -> Option<&str> {
-        self.context.options.opencode_scope.as_deref()
+    fn opencode_scope(&self) -> Option<&crate::opencode_trust::chat::Authorization> {
+        self.context.options.opencode_scope()
     }
     fn trust_root(&self) -> Option<Utf8PathBuf> {
-        Some(self.context.base_dir.to_path_buf())
+        // The writable scope binds the exact chat cwd before resolving its owner.
+        if self.opencode_scope().is_some() {
+            return Some(self.context.base_dir.to_owned());
+        }
+        Some(self.context.options.permissions.as_ref().map_or_else(
+            || self.context.base_dir.to_path_buf(),
+            |snapshot| snapshot.root.clone(),
+        ))
     }
     async fn delivery(&mut self, id: Uuid, status: Delivery) -> Result<()> {
         self.context.delivery(id, status).await
@@ -160,7 +148,6 @@ impl Host for ChatHost<'_> {
         self.compact
     }
     async fn before_prompt(&mut self, session: &Session) -> Result<()> {
-        self.verified_full_review()?;
         anyhow::ensure!(
             !self.compact
                 || session
@@ -331,8 +318,7 @@ pub(super) async fn run_acp_chat(
         live_usage: live_handle,
     };
     let mut options = launch.options.clone();
-    let (mut approval, read_only) = turn_approval(&launch.options, launch.ask.is_some());
-    review_restriction(&launch.cwd, launch.harness, &launch.options, &mut approval)?;
+    let (approval, read_only) = launch.options.turn_approval(launch.ask.is_some());
     let build_turn = |resume, steer| acp::Turn {
         approval: approval.clone(),
         cwd: &launch.cwd,

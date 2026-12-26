@@ -759,6 +759,13 @@ async fn ask_plan_handoffs_preserve_origin_and_open_only_one_destination() {
                 press(&mut app, KeyCode::Up);
                 press(&mut app, KeyCode::Enter);
             }
+            if choice != 4 && harness == InteractiveHarness::Muse {
+                assert_eq!(app.focused_ask(), Some(key));
+                assert!(app.captured_chat_launches.as_ref().unwrap().is_empty());
+                assert!(render_to_text(&mut app, 140, 36).contains("Writable chat"));
+                press(&mut app, KeyCode::Char('1'));
+                assert!(app.error_message.is_none(), "{:?}", app.error_message);
+            }
             let destination = app.active_pane_tab_id().unwrap();
             assert_ne!(chat, destination, "{harness:?}");
             if choice != 4 {

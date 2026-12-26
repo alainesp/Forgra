@@ -96,9 +96,13 @@ pub(in crate::tui) fn refresh(tab: &mut CodexSessionTab, items: &[SteeringSubmis
 }
 
 fn same_policy(launch: &InteractiveLaunchOptions, active: &InteractiveLaunchOptions) -> bool {
+    if let (Some(a), Some(b)) = (&launch.permissions, &active.permissions) {
+        return a.same_effective_permissions(b)
+            && launch.opencode_launch_id() == active.opencode_launch_id();
+    }
     launch.preset == active.preset
         && launch.harness_options.opencode_agent == active.harness_options.opencode_agent
-        && launch.opencode_scope == active.opencode_scope
+        && launch.opencode_launch_id() == active.opencode_launch_id()
         && codex_session_sandbox_mode(launch) == codex_session_sandbox_mode(active)
         && launch.harness_options.codex_approval_policy()
             == active.harness_options.codex_approval_policy()
@@ -677,11 +681,8 @@ impl TuiApp {
                                 Some("Clear the draft before restoring a message".into());
                         } else {
                             let input = self.composer.failed_inputs.remove(i);
-                            let target = input.review.clone();
                             self.composer.restore_input(input);
-                            if let Some(target) = target {
-                                self.recover_review_target(session, target);
-                            }
+                            self.show_recovered_review(session);
                             self.focus_pane = FocusPane::Composer;
                         }
                         return true;
@@ -690,7 +691,7 @@ impl TuiApp {
                 let Some(record) = record else { return true };
                 let cwd = record.cwd.clone();
                 let ask = record.ask.as_ref().map(|a| a.key);
-                if let Err(e) = self.restore_steer(&item, &cwd, ask) {
+                if let Err(e) = self.restore_steer(&item, record.harness, &cwd, ask) {
                     self.error_message = Some(format!("{e:#}"));
                 }
             }
@@ -766,12 +767,30 @@ impl TuiApp {
             rect,
         );
     }
+    pub(in crate::tui) fn running_review(&self) -> bool {
+        self.focused_chat().is_some_and(|tab| {
+            tab.status.is_running()
+                && tab
+                    .active_options
+                    .as_ref()
+                    .is_some_and(|o| o.preset == InteractivePreset::Review)
+        })
+    }
+
     fn restore_steer(
         &mut self,
         item: &SteeringSubmission,
+        harness: InteractiveHarness,
         cwd: &Utf8Path,
         ask: Option<AskKey>,
     ) -> Result<()> {
+        if let Some(key) = ask {
+            anyhow::ensure!(
+                self.focused_chat()
+                    .is_some_and(|tab| tab.ask == Some(key) && !tab.transcript_only),
+                "Close this transcript, choose Continue on the original Ask, then press Ctrl+R"
+            );
+        }
         anyhow::ensure!(
             !self.composer.has_chat_input(),
             "Clear the draft before restoring a message"
@@ -800,18 +819,35 @@ impl TuiApp {
         if self.focused_chat().is_none_or(|tab| tab.transcript_only) {
             anyhow::ensure!(cwd.is_dir(), "Original working directory unavailable");
             let target = std::mem::replace(&mut self.target_input, cwd.to_string());
-            self.open_chat_draft(InteractiveHarness::Codex, item.launch.preset, 0);
+            self.open_chat_draft(harness, item.launch.preset, 0);
             self.target_input = target;
             anyhow::ensure!(
                 self.focused_chat()
-                    .is_some_and(|tab| tab.is_draft && tab.cwd == cwd)
+                    .is_some_and(|tab| tab.is_draft && tab.harness == harness && tab.cwd == cwd)
                     && !self.composer.has_chat_input(),
                 "Cannot open empty draft"
             );
-            self.status_message =
-                Some("New Codex draft without previous conversation context".into());
+            self.status_message = Some(format!(
+                "New {} draft without previous conversation context",
+                harness.label()
+            ));
         }
-        self.composer.set_prompt(item.original.clone());
+        // Plain text can still steer a live Review. Remember its mode in case
+        // the turn ends before Enter.
+        if ask.is_none() && item.launch.preset == InteractivePreset::Review {
+            if self.running_review() {
+                self.composer.set_prompt(item.original.clone());
+                self.composer.recovered_command = Some(RecoveredCommand::ReviewClarification);
+            } else {
+                self.composer
+                    .set_prompt(format!("/review {}", item.original));
+            }
+        } else {
+            if ask.is_none() {
+                self.composer.interactive_preset = item.launch.preset;
+            }
+            self.composer.set_prompt(item.original.clone());
+        }
         self.composer.image_attachments = images;
         self.composer.focus = ComposerFocus::Prompt;
         self.focus_pane = FocusPane::Composer;

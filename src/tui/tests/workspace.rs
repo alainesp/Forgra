@@ -3855,7 +3855,7 @@ fn review_detached_fresh_failure_restores_read_only_submission() {
             assert_eq!(launches[3].preset, InteractivePreset::Review);
             assert_eq!(
                 launches[3].harness_options.codex_sandbox,
-                Some(CodexSandboxMode::ReadOnly)
+                (harness != InteractiveHarness::Muse).then_some(CodexSandboxMode::ReadOnly)
             );
         }
     }
@@ -3924,10 +3924,12 @@ async fn review_git_targets_clear_on_final_selection_and_restore_command_on_fail
         );
         assert!(app.focused_chat().unwrap().is_draft);
         assert_eq!(app.composer.prompt, "/review");
-        assert!(app.review_picker.is_none());
-        key(&mut app, KeyCode::Enter);
         assert!(app.review_picker.is_some());
-        assert_eq!(app.captured_chat_launches.unwrap().len(), 3);
+        assert!(render_to_text(&mut app, 130, 32).contains("Recovered review"));
+        key(&mut app, KeyCode::Enter);
+        let launches = app.captured_chat_launches.unwrap();
+        assert_eq!(launches.len(), 4);
+        assert_eq!(launches[3].review, launches[2].review);
     }
 }
 

@@ -1421,6 +1421,9 @@ fn run_opencode_acp_fixture(state_path: &Path) -> std::io::Result<()> {
                 send_result(&mut stdout, &id, "{}")?;
             }
             Some("session/prompt") => {
+                if line.contains("INTERACTIVE_APPROVAL_PROBE") {
+                    std::fs::write(".git/approval-agent", &mode)?;
+                }
                 if line.contains("ASK_SIMULATE_MUTATION") {
                     assert_eq!(mode, "forgra-readonly");
                     std::fs::write("unexpected-change.txt", "simulated shell write")?;

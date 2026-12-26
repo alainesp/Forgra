@@ -775,7 +775,11 @@ impl TuiApp {
     }
 
     pub(in crate::tui) fn notice_obstructed(&self) -> bool {
-        self.non_footer_transient_overlay_open()
+        self.composer.slash_completion.is_some() || self.obstructed_except_slash()
+    }
+
+    pub(in crate::tui) fn obstructed_except_slash(&self) -> bool {
+        self.non_footer_overlay_except_slash()
             || self.harness_limits_overlay.is_some()
             || self.onboarding.is_some()
             || self.opencode_view.is_some()
@@ -784,12 +788,20 @@ impl TuiApp {
             || self.pending_quit.is_some()
     }
     pub(super) fn non_footer_transient_overlay_open(&self) -> bool {
+        self.composer.slash_completion.is_some() || self.non_footer_overlay_except_slash()
+    }
+
+    fn non_footer_overlay_except_slash(&self) -> bool {
         self.subtask_details.is_some()
             || self.dashboard_checklist_dialog.is_some()
-            || self.other_non_footer_overlay_open()
+            || self.other_overlay_except_slash()
     }
 
     pub(super) fn other_non_footer_overlay_open(&self) -> bool {
+        self.composer.slash_completion.is_some() || self.other_overlay_except_slash()
+    }
+
+    fn other_overlay_except_slash(&self) -> bool {
         self.progress_dialog.is_some()
             || self.git_view.menu.is_some()
             || self.command_palette.is_some()
@@ -800,7 +812,6 @@ impl TuiApp {
             || self.settings.popover.is_some()
             || self.charts.picker.is_some()
             || self.composer.popover.is_some()
-            || self.composer.slash_completion.is_some()
             || self.composer.file_completion.is_some()
     }
 

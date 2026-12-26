@@ -36,6 +36,7 @@ mod onboarding_fixtures;
 mod opencode;
 mod opencode_limits;
 mod panes;
+mod permissions;
 mod plan_dialogs;
 mod previews;
 mod project_picker;
@@ -644,8 +645,13 @@ async fn assert_codex_prompt(options: InteractiveLaunchOptions, method: &str) {
     .await
     .unwrap();
     let TuiMessage::Session(TuiSessionMessage::CodexEvent {
-        tab_id: 9,
-        turn_generation: 5,
+        identity:
+            CodexSessionTurnIdentity {
+                tab_id: 9,
+                turn_index: 1,
+                turn_generation: 5,
+                ..
+            },
         event:
             CodexSessionEvent::UserQuestion {
                 explain: None,
@@ -953,7 +959,7 @@ fn codex_session_stub(title: &str) -> CodexSessionTab {
 fn codex_launch_options(prompt: &str) -> InteractiveLaunchOptions {
     InteractiveLaunchOptions {
         opencode_approval: None,
-        opencode_scope: None,
+        permissions: None,
         agent_selection: None,
         provider_command: false,
         text_files: vec![],
@@ -2972,6 +2978,9 @@ fn writable_chat_root(harness: InteractiveHarness) -> (TempDir, Utf8PathBuf) {
     let (temp, root) = temp_git_root();
     if harness == InteractiveHarness::OpenCode {
         crate::opencode_trust::trust_opencode_repository_only(&root).unwrap();
+    } else if harness == InteractiveHarness::Muse {
+        use crate::muse_trust::{Action, Scope, update};
+        update(&root, Action::Grant, Some(Scope::Chat)).unwrap();
     }
     (temp, root)
 }

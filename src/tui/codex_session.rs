@@ -29,9 +29,68 @@ const CODEX_SESSION_STOP_BUTTON_ROWS: u16 = 3;
 pub(super) const CODEX_SESSION_LOG_DIR: &str = "codex-sessions";
 
 #[derive(Debug, Clone)]
-struct LinkedStartup {
+pub(super) struct LinkedStartup {
     origin: Uuid,
     recovery: FailedChatInput,
+    replay: bool,
+    skill: Option<String>,
+}
+
+impl LinkedStartup {
+    pub(super) fn new(
+        origin: Uuid,
+        mut recovery: FailedChatInput,
+        replay: bool,
+        options: &InteractiveLaunchOptions,
+    ) -> Self {
+        recovery.remember_turn(options);
+        recovery.prompt.clone_from(&options.prompt);
+        recovery.pastes.clear();
+        Self {
+            origin,
+            recovery,
+            replay,
+            skill: options.skill.clone(),
+        }
+    }
+
+    fn into_recovery(self, at_origin: bool) -> FailedChatInput {
+        let mut input = self.recovery;
+        input.command = None;
+        let prompt = &input.prompt;
+        // Reconstruct commands only once the retry destination is known.
+        // A saved Git target must never become a writable chat prompt.
+        if input.review.is_some() {
+            input.prompt = "/review".into();
+        } else if let Some(skill) = self.skill {
+            if at_origin && input.preset != InteractivePreset::Review {
+                input.prompt = format!("/fresh /{skill} {prompt}");
+                input.command = Some(RecoveredCommand::FreshSkill(skill));
+            } else {
+                input.prompt = format!("/{} /{skill} {prompt}", input.preset.id());
+            }
+        } else if at_origin && input.preset != InteractivePreset::Review {
+            // A later Ctrl+R must use this input, even if a newer turn was sent.
+            if prompt.trim().is_empty() {
+                input.prompt = "/fresh".into();
+                input.command = Some(RecoveredCommand::FreshAttachments);
+            } else {
+                input.prompt = format!("/fresh {prompt}");
+            }
+        } else {
+            // A newly discovered skill must not change a literal replay.
+            if let Some(line) = slash_command_line(prompt) {
+                input.command = Some(RecoveredCommand::LiteralSlash(
+                    input.preset,
+                    split_slash_command_line(line).0.to_owned(),
+                ));
+            }
+            if input.preset == InteractivePreset::Review || input.command.is_some() {
+                input.prompt = format!("/{} {prompt}", input.preset.id());
+            }
+        }
+        input
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -124,6 +183,15 @@ pub(super) struct PendingFoldReveal {
 }
 
 impl CodexSessionTab {
+    fn question_generation(&self) -> Option<u64> {
+        if self.pending_question.is_some() {
+            self.active_turn_generation
+        } else {
+            let plan = self.proposal.as_ref()?;
+            plan.muse_question().map(|_| plan.generation)
+        }
+    }
+
     pub(super) fn has_saved_thread(&self) -> bool {
         let before_send = self.pending_first_send.as_ref().map_or(self, |p| &p.draft);
         before_send
@@ -449,8 +517,9 @@ impl TuiApp {
                 && tab.harness == harness
                 && state.interactive_preset == draft_preset
                 && !state.has_chat_input())
-            .then_some(t.id)
+            .then_some((t.id, tab.session_id))
         });
+        let preview = self.take_dashboard_preview(&cwd, harness, preset, reuse.map(|(_, id)| id));
         self.composer.strip_selector(strip);
         let prompt = std::mem::take(&mut self.composer.prompt);
         let pastes = std::mem::take(&mut self.composer.collapsed_pastes);
@@ -458,7 +527,7 @@ impl TuiApp {
         self.composer.clear_prompt();
         self.composer.slash_completion = None;
         self.composer.popover = None;
-        if let Some(id) = reuse {
+        if let Some((id, _)) = reuse {
             self.activate_tab_by_id(id);
         } else {
             let id = self.next_tab_id;
@@ -466,6 +535,9 @@ impl TuiApp {
             self.push_tab_with_id_dashboard_pane(id, MainTabKind::CodexSession(Box::new(tab)));
         }
         self.composer.popover = None;
+        if preview.is_some() {
+            self.composer.displayed_permissions = preview;
+        }
         self.composer.set_prompt(prompt);
         self.composer.collapsed_pastes = pastes;
         self.composer.image_attachments = images;
@@ -551,10 +623,13 @@ impl TuiApp {
             if !success {
                 return;
             }
-            let fresh = ComposerState::from_config_with_history(
+            let mut fresh = ComposerState::from_config_with_history(
                 config,
                 app.composer.prompt_history.clone(),
             );
+            // Explicit Default choices follow the composer. A trust dialog's
+            // OpenCode override belongs to the original conversation.
+            fresh.chat_approval = app.composer.chat_approval;
             app.clear_codex_session_transcript_selection_for_tab(old_id);
             app.reset_file_mention_candidate_refresh_session();
             app.chat_composer.as_mut().unwrap().0 = draft.session_id;
@@ -567,6 +642,8 @@ impl TuiApp {
                 // Leave the original owner addressable by events until it can be reopened from disk.
                 let mut recovery =
                     ComposerState::from_config_with_history(previous.config(), Vec::new());
+                recovery.chat_approval = previous.chat_approval;
+                recovery.opencode_approval = previous.opencode_approval;
                 recovery.failed_inputs = previous.failed_inputs;
                 let original = app.codex_session_tab_mut_by_id(old_id).unwrap();
                 original.detached_by_clear = true;
@@ -598,7 +675,7 @@ impl TuiApp {
         harness: InteractiveHarness,
         options: InteractiveLaunchOptions,
         app_tx: &mpsc::UnboundedSender<TuiMessage>,
-        linked: Option<(Uuid, Utf8PathBuf, FailedChatInput)>,
+        linked: Option<(Utf8PathBuf, LinkedStartup)>,
     ) {
         if let Err(error) = crate::runtime_config::check_launch_harness_settings(&self.state_dir) {
             self.error_message = Some(error.to_string());
@@ -610,7 +687,7 @@ impl TuiApp {
             .map(|tab| (self.active_pane_tab_id().unwrap(), tab.cwd.clone()));
         let cwd = match linked
             .as_ref()
-            .map(|(_, cwd, _)| Ok(cwd.clone()))
+            .map(|(cwd, _)| Ok(cwd.clone()))
             .or_else(|| {
                 draft
                     .as_ref()
@@ -657,22 +734,7 @@ impl TuiApp {
         replay.submitted = Some(false);
         replay.selections = Some(self.composer.chat_selections());
         let acp_launch = Some(replay);
-        let linked_startup = linked.map(|(origin, _, mut recovery)| {
-            let prompt = match &options.skill {
-                Some(skill) => format!("/{skill} {}", options.prompt),
-                None => options.prompt.clone(),
-            };
-            // Once detached, recovery happens in a standalone draft. A Git
-            // target description alone would submit as a writable prompt.
-            let prompt = match options.review {
-                Some(ReviewTarget::Custom) => format!("/review {prompt}"),
-                Some(_) => "/review".into(),
-                None => prompt,
-            };
-            recovery.prompt = prompt;
-            recovery.pastes.clear();
-            LinkedStartup { origin, recovery }
-        });
+        let linked_startup = linked.map(|(_, startup)| startup);
         let session_title = interactive_session_title(harness, &options);
         let session_attachments = options.image_attachments.clone();
         let (options, prompt_snapshot) = match catalog_interactive_launch_options(&cwd, options) {
@@ -735,9 +797,10 @@ impl TuiApp {
         first.requested_effort = requested_effort(harness, &options);
         tab.session_id = record.id;
         if let Some(linked) = linked_startup {
-            let input = self
+            let mut input = self
                 .composer
-                .snapshot_input(self.correction_count(linked.origin));
+                .snapshot_input(linked.recovery.corrections_before);
+            input.preset = options.preset;
             let mut pending = PendingFirstSend::capture(tab.clone(), input);
             pending.linked = Some(linked);
             tab.pending_first_send = Some(pending);
@@ -812,22 +875,21 @@ impl TuiApp {
         options: InteractiveLaunchOptions,
         app_tx: &mpsc::UnboundedSender<TuiMessage>,
     ) -> bool {
-        self.submit_focused_codex_session_turn_with_intent(
-            options,
-            &SubmissionIntent::Automatic,
-            app_tx,
-        )
-    }
-
-    pub(super) fn submit_focused_codex_session_turn_with_intent(
-        &mut self,
-        mut options: InteractiveLaunchOptions,
-        intent: &SubmissionIntent,
-        app_tx: &mpsc::UnboundedSender<TuiMessage>,
-    ) -> bool {
         let Some(tab_id) = self.active_pane_tab_id() else {
             return false;
         };
+        self.submit_chat_turn(tab_id, options, None, app_tx)
+    }
+
+    // A delayed implementation may run while an unrelated composer has focus.
+    // Capture both saved selections and recovery input from the same source.
+    pub(super) fn submit_chat_turn(
+        &mut self,
+        tab_id: u64,
+        mut options: InteractiveLaunchOptions,
+        plan_composer: Option<&ComposerState>,
+        app_tx: &mpsc::UnboundedSender<TuiMessage>,
+    ) -> bool {
         let Some(index) = self.tab_index_by_id(tab_id) else {
             return false;
         };
@@ -859,13 +921,16 @@ impl TuiApp {
             return true;
         }
         if let Some(key) = tab.ask {
-            if let Err(error) = self.submit_ask_turn(key, tab_id, options, app_tx) {
+            if plan_composer.is_some() {
+                self.error_message = Some("Cannot send implementation as Ask follow-up".into());
+            } else if let Err(error) = self.submit_ask_turn(key, tab_id, options, app_tx) {
                 self.error_message = Some(format!("Cannot send Ask follow-up: {error:#}"));
             }
             return true;
         }
         let harness = tab.harness;
-        if harness != self.composer.interactive_harness {
+        let composer = plan_composer.unwrap_or(&self.composer);
+        if harness != composer.interactive_harness {
             return false;
         }
         let session_id = tab.session_id;
@@ -893,7 +958,7 @@ impl TuiApp {
         }
         let mut replay = options.clone();
         replay.submitted = Some(false);
-        replay.selections = Some(self.composer.chat_selections());
+        replay.selections = Some(composer.chat_selections());
         let acp_launch = Some(replay);
         let session_title =
             (!options.compact).then(|| interactive_session_title(harness, &options));
@@ -924,9 +989,11 @@ impl TuiApp {
                 .then(|| codex_requested_service_tier_label(&options).to_owned()),
             requested_effort(harness, &options),
             acp_launch,
-            intent.implement_from_plan(),
+            plan_composer.is_some(),
         );
-        let corrections_before = self.correction_count(session_id);
+        let composer = plan_composer.unwrap_or(&self.composer);
+        let mut input = composer.snapshot_input(self.correction_count(session_id));
+        input.remember_turn(&options);
         let MainTabKind::CodexSession(tab) = &mut self.tabs[index].kind else {
             return false;
         };
@@ -940,184 +1007,6 @@ impl TuiApp {
         }
         if is_running {
             tab.acp_edits = HarnessOptions::default();
-            let mut input = self.composer.snapshot_input(corrections_before);
-            input.review = options
-                .review
-                .clone()
-                .filter(|target| *target != ReviewTarget::Custom);
-            tab.queued_turns
-                .push_back_with_turn_index(options, turn_index)
-                .input = Some(input);
-            tab.pending_fold_reveal = None;
-            tab.follow_tail = true;
-            self.status_message = Some(format!(
-                "queued {} prompt ({})",
-                harness.label(),
-                tab.queued_turns.len()
-            ));
-            return true;
-        }
-        let session_attachments = options.image_attachments.clone();
-        tab.output_buffer = shared_codex_session_output_buffer(
-            tab_id,
-            tab.markdown_log_path.clone(),
-            app_tx.clone(),
-        );
-        tab.proposal = None;
-        if !options.compact {
-            tab.pending_first_send = Some(PendingFirstSend::capture(
-                tab.as_ref().clone(),
-                self.composer.snapshot_input(corrections_before),
-            ));
-        }
-        tab.resolve_acp_defaults = false;
-        tab.acp_edits = HarnessOptions::default();
-        let launch = begin_codex_session_turn(
-            tab_id,
-            tab,
-            options,
-            turn_index,
-            Some(self.live_acp_usage.clone()),
-            opencode_warning_emitted,
-        );
-        self.mark_interactive_session_running(
-            session_id,
-            tab_id,
-            session_title,
-            session_attachments,
-        );
-        #[cfg(all(test, feature = "tui-harness-tests"))]
-        if let Some(launches) = &mut self.captured_chat_launches {
-            launches.push(launch.options);
-            return true;
-        }
-        spawn_codex_session_turn(launch, app_tx.clone());
-        true
-    }
-
-    pub(super) fn submit_plan_implementation_turn(
-        &mut self,
-        tab_id: u64,
-        composer_harness: InteractiveHarness,
-        selections: HarnessOptions,
-        input: FailedChatInput,
-        mut options: InteractiveLaunchOptions,
-        app_tx: &mpsc::UnboundedSender<TuiMessage>,
-    ) -> bool {
-        let Some(index) = self.tab_index_by_id(tab_id) else {
-            return false;
-        };
-        let MainTabKind::CodexSession(tab) = &self.tabs[index].kind else {
-            return false;
-        };
-        if tab.transcript_only {
-            if self.ensure_workspace_owner("submit a reply") {
-                self.error_message = Some("This conversation is read-only".into());
-            }
-            return true;
-        }
-        if tab.awaiting_validation() {
-            self.error_message = Some(
-                tab.history_error
-                    .clone()
-                    .unwrap_or_else(|| "Waiting for transcript validation".into()),
-            );
-            return true;
-        }
-        if tab.is_draft {
-            return false;
-        }
-        if tab.pending_first_send.is_some()
-            && !options.compact
-            && !tab.active_options.as_ref().is_some_and(|o| o.compact)
-        {
-            self.error_message = Some("Waiting for the first message to be sent".into());
-            return true;
-        }
-        if tab.ask.is_some() {
-            self.error_message = Some("Cannot send implementation as Ask follow-up".into());
-            return true;
-        }
-        let harness = tab.harness;
-        if harness != composer_harness {
-            return false;
-        }
-        let session_id = tab.session_id;
-        let cwd = tab.cwd.clone();
-        let is_running = tab.status.is_running();
-        if tab.cancellation_token.is_cancelled() && tab.active_turn_generation.is_some() {
-            self.error_message = Some(
-                "The provider is finishing the cancellation. Your prompt is still in the composer."
-                    .into(),
-            );
-            return true;
-        }
-        if harness.is_acp() && (tab.thread_id.is_some() || is_running) {
-            if options.agent_selection.is_none()
-                && let Some(agent) = &tab.acp_edits.opencode_agent
-            {
-                options.harness_options.opencode_agent = Some(agent.clone());
-            }
-            if !tab.resolve_acp_defaults || tab.acp_edits.model.is_some() {
-                options.harness_options.model = tab.acp_edits.model.clone();
-            }
-            if !tab.resolve_acp_defaults || tab.acp_edits.effort.is_some() {
-                options.harness_options.effort = tab.acp_edits.effort.clone();
-            }
-        }
-        let mut replay = options.clone();
-        replay.submitted = Some(false);
-        replay.selections = Some(selections);
-        let acp_launch = Some(replay);
-        let session_title =
-            (!options.compact).then(|| interactive_session_title(harness, &options));
-        let Some(record) = self
-            .interactive_sessions
-            .iter()
-            .find(|record| record.id == session_id)
-        else {
-            self.error_message = Some("Cannot continue without the saved session".into());
-            return true;
-        };
-        let opencode_warning_emitted = record.opencode_warning_emitted();
-        let (options, _) = match catalog_interactive_launch_options_from_snapshot(
-            &cwd,
-            options,
-            record.prompt_snapshot.clone(),
-        ) {
-            Ok(prepared) => prepared,
-            Err(error) => {
-                self.error_message = Some(format!("{error:#}"));
-                return true;
-            }
-        };
-        let turn_index = self.add_interactive_session_pending_turn(
-            session_id,
-            options.harness_options.model.clone(),
-            (harness == InteractiveHarness::Codex)
-                .then(|| codex_requested_service_tier_label(&options).to_owned()),
-            requested_effort(harness, &options),
-            acp_launch,
-            true,
-        );
-        let MainTabKind::CodexSession(tab) = &mut self.tabs[index].kind else {
-            return false;
-        };
-        if turn_index.is_none() {
-            self.error_message = Some(if is_running {
-                "Could not persist queued turn".into()
-            } else {
-                "Could not persist the new turn".into()
-            });
-            return true;
-        }
-        if is_running {
-            tab.acp_edits = HarnessOptions::default();
-            let mut input = input;
-            input.review = options
-                .review
-                .clone()
-                .filter(|target| *target != ReviewTarget::Custom);
             tab.queued_turns
                 .push_back_with_turn_index(options, turn_index)
                 .input = Some(input);
@@ -1661,8 +1550,24 @@ impl TuiApp {
             CodexSessionEvent::Approval(approval) => {
                 let session_id = tab.session_id;
                 let index = tab.active_turn_index;
+                // Muse may have granted chat access on the provider worker.
+                if tab.harness == InteractiveHarness::Muse {
+                    if let Some(options) = &mut tab.active_options
+                        && let Some(snapshot) = &mut options.permissions
+                    {
+                        snapshot.confirm_muse_chat();
+                    }
+                    self.permission_previews.invalidate();
+                }
                 self.update_interactive_session(session_id, |record| {
-                    if let Some(turn) = record.turns.iter_mut().find(|t| Some(t.index) == index) {
+                    if let Some(turn) = record.turns.iter_mut().find(|t| Some(t.index) == index)
+                        && !turn.status.is_terminal()
+                        && turn
+                            .turn_generation
+                            .is_none_or(|generation| generation == turn_generation)
+                    {
+                        // Approval can arrive before the provider's Started event.
+                        turn.turn_generation = Some(turn_generation);
                         turn.approval = Some(approval);
                     }
                 });
@@ -2060,33 +1965,41 @@ impl TuiApp {
                 Some("Delivery uncertain. Check the conversation before retrying.".into());
             return;
         }
+        // Dispatch can fail because authorization changed after submission.
+        // Recheck the restored draft on the next idle frame.
+        self.permission_previews.invalidate();
         // After /clear or a lease transfer the source is no longer the retry target.
-        let origin = match pending.linked {
-            Some(linked) if pending.cleared => {
-                pending.draft =
-                    self.new_chat_draft(tab_id, pending.draft.harness, pending.draft.cwd.clone());
-                pending.input = linked.recovery;
-                None
-            }
-            Some(linked) if self.in_chat_tree(id) => {
-                pending.input = linked.recovery;
-                None
-            }
-            Some(linked) => Some(linked.origin),
-            None => None,
-        };
-        let input = pending.input;
         let cleared = pending.cleared;
-        self.restore_chat_tab(tab_id, id, pending.draft, move |app, draft_id| {
-            let recipient = origin
-                .filter(|id| app.chat_input_mut(*id).is_some())
-                .unwrap_or(draft_id);
+        if cleared && pending.linked.is_some() {
+            pending.draft =
+                self.new_chat_draft(tab_id, pending.draft.harness, pending.draft.cwd.clone());
+        }
+        let detached = cleared || self.in_chat_tree(id);
+        let PendingFirstSend {
+            draft,
+            input,
+            linked,
+            ..
+        } = *pending;
+        self.restore_chat_tab(tab_id, id, draft, move |app, draft_id| {
+            let origin = linked
+                .as_ref()
+                .filter(|link| !detached && app.chat_input(link.origin).is_some())
+                .map(|link| link.origin);
+            let recipient = origin.unwrap_or(draft_id);
+            let input = match linked {
+                Some(link) if origin.is_none() || link.replay => {
+                    link.into_recovery(origin.is_some())
+                }
+                _ => input,
+            };
             if let Some(state) = app.chat_input_mut(recipient) {
                 if state.has_chat_input() {
                     state.failed_inputs.push(input);
                     app.status_message = Some("Recover unsent message with Ctrl+R".into());
                 } else {
                     state.restore_input(input);
+                    app.show_recovered_review(recipient);
                 }
             }
             if draft_id != id {
@@ -3270,7 +3183,7 @@ impl TuiApp {
     pub(super) fn active_codex_session_has_pending_request(&self) -> bool {
         matches!(
             self.active_pane_tab().map(|tab| &tab.kind),
-            Some(MainTabKind::CodexSession(tab)) if tab.pending_question.is_some()
+            Some(MainTabKind::CodexSession(tab)) if tab.question_generation().is_some()
         )
     }
 
@@ -3282,27 +3195,45 @@ impl TuiApp {
         let MainTabKind::CodexSession(session) = &tab.kind else {
             return None;
         };
-        let turn_generation = session.active_turn_generation?;
-        let pending = session.pending_question.as_ref()?;
+        let turn_generation = session.question_generation()?;
         let key = UserQuestionKey::codex_session(tab_id, turn_generation);
         if self.dismissed_user_questions.contains(&key) {
             return None;
         }
+        let (question, options, kind, restored_indices, explain) =
+            if let Some(pending) = &session.pending_question {
+                (
+                    &pending.question,
+                    &pending.options,
+                    pending.kind,
+                    &pending.restored_indices,
+                    pending.explain.clone(),
+                )
+            } else {
+                let consent = session.proposal.as_ref()?.muse_question()?;
+                (
+                    &consent.question,
+                    &consent.options,
+                    consent.kind,
+                    &consent.restored_indices,
+                    None,
+                )
+            };
         Some(UserQuestionDialog {
             failed_git: false,
             finish_without_patch: false,
-            explain: pending.explain.clone(),
+            explain,
             key,
             question_path: None,
             task_id: Uuid::nil(),
             step_id: codex_session_question_step_id(tab_id, turn_generation),
-            question: pending.question.clone(),
+            question: question.clone(),
             presentation: UserQuestionPresentation::Question,
-            options: pending.options.clone(),
+            options: options.clone(),
             checkpoint_body: None,
             live_task_key: None,
-            question_kind: Some(pending.kind),
-            restored_indices: pending.restored_indices.clone(),
+            question_kind: Some(kind),
+            restored_indices: restored_indices.clone(),
         })
     }
 
@@ -3326,12 +3257,8 @@ impl TuiApp {
             .iter()
             .filter_map(|tab| match &tab.kind {
                 MainTabKind::CodexSession(session) => session
-                    .pending_question
-                    .as_ref()
-                    .zip(session.active_turn_generation)
-                    .map(|(_, turn_generation)| {
-                        UserQuestionKey::codex_session(tab.id, turn_generation)
-                    }),
+                    .question_generation()
+                    .map(|generation| UserQuestionKey::codex_session(tab.id, generation)),
                 _ => None,
             })
             .collect()
@@ -3373,10 +3300,8 @@ impl TuiApp {
             return None;
         };
         session
-            .pending_question
-            .as_ref()
-            .zip(session.active_turn_generation)
-            .map(|(_, turn_generation)| UserQuestionKey::codex_session(tab_id, turn_generation))
+            .question_generation()
+            .map(|generation| UserQuestionKey::codex_session(tab_id, generation))
     }
 
     pub(super) fn answer_codex_session_user_question(
@@ -3608,6 +3533,8 @@ fn begin_codex_session_turn(
         && !options.restricted_read_only()
     {
         let input = FailedChatInput {
+            preset: options.preset,
+            command: None,
             prompt: options
                 .display_prompt
                 .clone()
@@ -3622,6 +3549,11 @@ fn begin_codex_session_turn(
         let mut draft = tab.clone();
         draft.queued_turns.clear();
         tab.pending_first_send = Some(PendingFirstSend::capture(draft, input));
+    }
+    if let Some(pending) = &mut tab.pending_first_send
+        && pending.linked.is_none()
+    {
+        pending.input.remember_turn(&options);
     }
     tab.progress = Default::default();
     tab.proposal = None;
@@ -3646,7 +3578,7 @@ fn begin_codex_session_turn(
     tab.cancellation_token = CancellationToken::new();
     if let Some(event) = launch_prompt_marker(tab.turn_generation, &options) {
         if tab.harness == InteractiveHarness::OpenCode && !opencode_warning_emitted {
-            let (_, read_only) = acp_chat::turn_approval(&options, tab.ask.is_some());
+            let (_, read_only) = options.turn_approval(tab.ask.is_some());
             if !read_only {
                 append_codex_session_semantic_event(
                     tab,
@@ -3889,11 +3821,7 @@ fn codex_session_event_message(
     identity: CodexSessionTurnIdentity,
     event: CodexSessionEvent,
 ) -> TuiMessage {
-    TuiMessage::Session(TuiSessionMessage::CodexEvent {
-        tab_id: identity.tab_id,
-        turn_generation: identity.turn_generation,
-        event,
-    })
+    TuiMessage::Session(TuiSessionMessage::CodexEvent { identity, event })
 }
 
 async fn persist_ask_opened(
@@ -3969,8 +3897,9 @@ pub(super) async fn run_codex_session_turn(
     }
     if launch.ask.is_none() {
         chat_tree::check_launch(&launch.state_dir, launch.identity.session_id, &launch.cwd)?;
+        launch.options.check_launch_settings(launch.harness)?;
     }
-    verify_review(&launch.cwd, launch.harness, &launch.options)?;
+    launch.options.verify_permissions(&launch.cwd)?;
     if let Some(target) = &launch.options.review
         && !target.prepare(&launch.cwd, &mut launch.options.prompt)?
     {
@@ -4051,16 +3980,7 @@ pub(super) async fn run_codex_session_turn(
         return Ok(CodexSessionEvent::Stopped);
     }
     let requested_service_tier = codex_requested_service_tier_label(&options).to_owned();
-    let mut approval = crate::harness_adapters::approval::Resolution::resolve(
-        &options.harness_options,
-        if options.preset == InteractivePreset::Default && ask.is_none() {
-            CodexSandboxMode::WorkspaceWrite
-        } else {
-            CodexSandboxMode::ReadOnly
-        },
-        options.preset == InteractivePreset::Default && ask.is_none() && options.review.is_none(),
-    );
-    review_restriction(&cwd, InteractiveHarness::Codex, &options, &mut approval)?;
+    let (mut approval, _) = options.turn_approval(ask.is_some());
     approval.apply(&mut options.harness_options);
     let resumed = if let Some(thread_id) = thread_id {
         const RESUME_FAILURE: &str = "Cannot resume the saved Codex thread in this directory. Use Continue with saved chat context from the palette, /fresh or /clear.";
@@ -4159,6 +4079,13 @@ pub(super) async fn run_codex_session_turn(
         (id, thread)
     };
     approval.apply(&mut options.harness_options);
+    if options.permissions.is_some() {
+        crate::harness_adapters::approval::check_codex_chat(
+            &thread_response,
+            &cwd,
+            approval.sandbox,
+        )?;
+    }
     if approval.reason.is_some() || approval.requested == ApprovalPolicy::ProviderAuto {
         let event = crate::artifacts::TranscriptEvent::tool_output(
             Some("approval".into()),
@@ -4200,7 +4127,6 @@ pub(super) async fn run_codex_session_turn(
         let _ = log_writer.flush();
         return Ok(CodexSessionEvent::Stopped);
     }
-    verify_review(&cwd, InteractiveHarness::Codex, &options)?;
     // Once turn/start is sent the provider may already be processing it.
     let mut params = codex_session_turn_start_params(&cwd, &options, &thread_id)?;
     if ask.is_some() {
@@ -4214,6 +4140,12 @@ pub(super) async fn run_codex_session_turn(
     effort::use_thread_model(&mut params, model);
     if let Some(id) = fallback {
         steering::save_delivery(&app_tx, identity, id, Delivery::Dispatched).await?;
+    }
+    if let Err(error) = options.verify_permissions(&cwd) {
+        if let Some(id) = fallback {
+            steering::save_delivery(&app_tx, identity, id, Delivery::NotSent).await?;
+        }
+        return Err(error);
     }
     if cancellation_token.is_cancelled() || dispatch_claimed.swap(true, Ordering::AcqRel) {
         return Ok(CodexSessionEvent::Stopped);
@@ -4680,6 +4612,7 @@ async fn wait_for_codex_session_turn(
             context.identity,
             CodexSessionEvent::Progress(crate::agent_progress::Update::AnswerContinuation),
         ));
+        options.verify_permissions(context.base_dir)?;
         let response = client
             .turn_start(params, CODEX_SESSION_METHOD_TIMEOUT)
             .await
@@ -4821,6 +4754,10 @@ async fn read_codex_provider_turn(
             options.skill = None;
             let input = codex_session_turn_input(context.base_dir, &options)?;
             context.delivery(request.id, Delivery::Dispatched).await?;
+            if options.verify_permissions(context.base_dir).is_err() {
+                context.delivery(request.id, Delivery::NotSent).await?;
+                continue;
+            }
             let rpc = client.begin_turn_steer(thread_id, turn_id, input).await?;
             pending.insert(
                 rpc,
@@ -5533,12 +5470,15 @@ pub(super) async fn resolve_codex_session_approval(
     } else {
         options.harness_options.codex_approval_policy()
     };
-    let decision = codex_approval_decision(policy, method, params, base_dir);
     if review && !elicitation && policy != ApprovalPolicy::FullAccess {
-        return Ok(policy == ApprovalPolicy::Auto
-            && method == "item/commandExecution/requestApproval"
-            && decision.approved() == Some(true));
+        let inspection = method == "item/commandExecution/requestApproval"
+            && codex_approval_decision(ApprovalPolicy::Auto, method, params, base_dir).approved()
+                == Some(true);
+        if !inspection || policy != ApprovalPolicy::AskUser {
+            return Ok(inspection && policy == ApprovalPolicy::Auto);
+        }
     }
+    let decision = codex_approval_decision(policy, method, params, base_dir);
     if policy != ApprovalPolicy::AskUser {
         let chunk = format!(
             "\nCodex approval {}: {}\n",
@@ -6627,7 +6567,7 @@ mod tests {
     fn test_codex_launch_options(prompt: &str) -> InteractiveLaunchOptions {
         InteractiveLaunchOptions {
             opencode_approval: None,
-            opencode_scope: None,
+            permissions: None,
             agent_selection: None,
             provider_command: false,
             text_files: vec![],

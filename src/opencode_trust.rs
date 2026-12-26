@@ -81,6 +81,11 @@ impl OpenCodeTrustCommandReport {
 }
 
 impl OpenCodeTrustRecord {
+    fn trusts_profile(&self, name: &str, fingerprint: &str) -> bool {
+        self.full_access
+            && self.full_access_profiles.get(name).map(String::as_str) == Some(fingerprint)
+    }
+
     fn empty() -> Self {
         Self {
             version: TRUST_VERSION,
@@ -170,6 +175,27 @@ fn dangerous_entries(profiles: &BTreeMap<String, (String, Vec<HarnessRole>)>) ->
     entries
 }
 
+// Inherited policies use the configured profile, independently of writable
+// chat grants and any agent override in the composer.
+pub(crate) fn trusted_role_fingerprint(
+    root: &Utf8Path,
+    config: &ForgraConfig,
+    role: HarnessRole,
+) -> Result<Option<String>> {
+    let Some(name) = config.roles.get(&role) else {
+        return Ok(None);
+    };
+    let Some((fingerprint, _)) = full_access_profiles(config).remove(name) else {
+        return Ok(None);
+    };
+    let record = read_trust_record(&trust_path_for_repo(root)?)
+        .ok()
+        .flatten();
+    Ok(record
+        .filter(|r| r.trusts_profile(name, &fingerprint))
+        .map(|_| fingerprint))
+}
+
 pub fn evaluate_opencode_trust(
     repo_root: &Utf8Path,
     config: &ForgraConfig,
@@ -181,9 +207,9 @@ pub fn evaluate_opencode_trust(
     let mut untrusted = BTreeSet::new();
     let mut affected_roles = BTreeSet::new();
     for (name, (fingerprint, roles)) in &profiles {
-        let trusted = record.as_ref().is_some_and(|record| {
-            record.full_access && record.full_access_profiles.get(name) == Some(fingerprint)
-        });
+        let trusted = record
+            .as_ref()
+            .is_some_and(|record| record.trusts_profile(name, fingerprint));
         if !trusted {
             untrusted.insert(name.clone());
             affected_roles.extend(roles.iter().copied());
@@ -272,10 +298,20 @@ impl AgentScope {
     }
 
     pub(crate) fn at_root(root: &Utf8Path, role: HarnessRole, agent: Option<&str>) -> Result<Self> {
+        let config = crate::harness_config::load_validated_forgra_config(root)?;
+        Self::for_config(root, role, agent, config)?
+            .context("OpenCode writable execution requires repository trust")
+    }
+
+    pub(crate) fn for_config(
+        root: &Utf8Path,
+        role: HarnessRole,
+        agent: Option<&str>,
+        config: ForgraConfig,
+    ) -> Result<Option<Self>> {
         let path = trust_path(root, HarnessKind::OpenCode)?;
-        let record = read_trust_record(&path)?
-            .context("OpenCode writable execution requires repository trust")?;
-        Self::from_record(root, role, agent, path, record)
+        Ok(read_trust_record(&path)?
+            .map(|record| Self::from_record(root, role, agent, path, record, config)))
     }
 
     fn from_record(
@@ -284,8 +320,8 @@ impl AgentScope {
         agent: Option<&str>,
         path: Utf8PathBuf,
         record: OpenCodeTrustRecord,
-    ) -> Result<Self> {
-        let mut config = crate::harness_config::load_validated_forgra_config(root)?;
+        mut config: ForgraConfig,
+    ) -> Self {
         let name = config.roles.get(&role).cloned();
         let profile = name
             .as_ref()
@@ -300,7 +336,7 @@ impl AgentScope {
                 .clone_from(&agent);
             full_access_profiles(&config).remove(n).map(|entry| entry.0)
         });
-        Ok(Self {
+        Self {
             root: root.to_owned(),
             role,
             agent,
@@ -309,7 +345,7 @@ impl AgentScope {
             fingerprint,
             path,
             record,
-        })
+        }
     }
 
     // Bind a turn to its settings independently of changes to unrelated grants.
@@ -346,6 +382,10 @@ impl AgentScope {
                 .into_iter()
                 .flatten()
                 .any(|k| self.record.full_access_profiles.get(k) == self.fingerprint.as_ref())
+    }
+
+    pub(crate) fn trusted_fingerprint(&self) -> Option<&str> {
+        self.fingerprint.as_deref().filter(|_| self.trusted())
     }
 
     pub fn require_full_access(&self) -> Result<()> {

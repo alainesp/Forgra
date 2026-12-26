@@ -270,8 +270,8 @@ mod tests {
         source["target"] = json!(root);
         source["model"] = json!("muse-ember-1.1");
         crate::artifacts::write_json(&parent, &source).unwrap();
-        assert!(Recovery::clears_model(&parent, None).unwrap());
-        assert!(!Recovery::clears_model(&parent, Some("muse-ember-1.1")).unwrap());
+        assert!(Recovery::clears_model(&parent, None, Some(&root)).unwrap());
+        assert!(!Recovery::clears_model(&parent, Some("muse-ember-1.1"), Some(&root)).unwrap());
         assert!(
             crate::muse::fork(&parent, &child, &root, "foreign")
                 .await

@@ -56,13 +56,13 @@ pub(super) fn revoke_review(root: &Utf8Path) -> Result<()> {
     Ok(())
 }
 
-#[derive(PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub(super) struct ReviewScope {
     pub root: Utf8PathBuf,
     pub harness: InteractiveHarness,
     pub agent: Option<String>,
     pub profile: String,
-    fingerprint: String,
+    pub(super) fingerprint: String,
     path: Utf8PathBuf,
 }
 
@@ -72,29 +72,40 @@ impl ReviewScope {
         harness: InteractiveHarness,
         agent: Option<String>,
     ) -> Result<Self> {
-        let repo = crate::git::GitRepo::require(cwd)?;
-        let config = load_validated_forgra_config(&repo.root)?;
+        let (root, common) = GitRepo::verified_chat_location(cwd)?;
+        let common = common.context("Review Full Access requires a Git repository")?;
+        let config = load_validated_forgra_config(&root)?;
+        Self::from_verified(&root, &common, &config, harness, agent)
+    }
+
+    pub(super) fn from_verified(
+        root: &Utf8Path,
+        common: &Utf8Path,
+        config: &crate::harness_config::ForgraConfig,
+        harness: InteractiveHarness,
+        agent: Option<String>,
+    ) -> Result<Self> {
         anyhow::ensure!(
-            requested_review_policy(&config) == ApprovalPolicy::FullAccess,
+            requested_review_policy(config) == ApprovalPolicy::FullAccess,
             "Review 7–8 approval changed"
         );
-        let profile = profile_name_for_role_or_default(&config, ROLE);
+        let profile = profile_name_for_role_or_default(config, ROLE);
         let roles: Vec<_> = config
             .roles
             .iter()
             .filter(|(_, name)| **name == profile)
             .collect();
         let identity = serde_json::json!({
-            "repository": repo.common_dir()?,
+            "repository": common,
             "review_high": profile,
             "roles": roles,
-            "settings": profile_for_role_or_default(&config, ROLE),
+            "settings": profile_for_role_or_default(config, ROLE),
             "selected": harness.harness_kind(),
             "agent": agent,
         });
         Ok(Self {
-            path: review_path(&repo.root)?,
-            root: repo.root,
+            path: review_path(root)?,
+            root: root.to_owned(),
             harness,
             agent,
             profile,
@@ -102,31 +113,42 @@ impl ReviewScope {
         })
     }
 
+    #[cfg(all(test, feature = "tui-harness-tests"))]
     pub fn trusted(&self) -> Result<bool> {
-        let config = load_validated_forgra_config(&self.root)?;
-        anyhow::ensure!(
-            requested_review_policy(&config) == ApprovalPolicy::FullAccess,
-            "Review 7–8 approval changed"
-        );
-        let configured = profile_for_role_or_default(&config, ROLE)
-            .harness
-            .real_kind();
+        Ok(self
+            .trusted_fingerprint(load_validated_forgra_config(&self.root)?)?
+            .is_some())
+    }
+
+    // Provider grants cover only privileged settings. Review-specific
+    // grants are bound to the complete Review scope.
+    pub(super) fn trusted_fingerprint(
+        &self,
+        config: crate::harness_config::ForgraConfig,
+    ) -> Result<Option<String>> {
         if self.harness == InteractiveHarness::OpenCode {
-            if !crate::opencode_trust::repo_is_trusted(&self.root) {
-                return Ok(false);
+            let Some(agent) = crate::opencode_trust::AgentScope::for_config(
+                &self.root,
+                ROLE,
+                self.agent.as_deref(),
+                config,
+            )?
+            else {
+                return Ok(None);
+            };
+            if let Some(fingerprint) = agent.trusted_fingerprint() {
+                return Ok(Some(fingerprint.to_owned()));
             }
-            if crate::opencode_trust::AgentScope::at_root(&self.root, ROLE, self.agent.as_deref())?
-                .trusted()
-            {
-                return Ok(true);
-            }
-        } else if configured == HarnessKind::Codex
-            && config.roles.get(&ROLE) == Some(&self.profile)
-            && !evaluate_codex_trust(&self.root, &config)?.affects_role(ROLE)
+        } else if self.harness == InteractiveHarness::Codex
+            && let Some(fingerprint) =
+                crate::codex_trust::trusted_role_fingerprint(&self.root, &config, ROLE)?
         {
-            return Ok(true);
+            return Ok(Some(fingerprint));
         }
-        Ok(grants(&self.path)?.fingerprints.contains(&self.fingerprint))
+        Ok(grants(&self.path)?
+            .fingerprints
+            .get(&self.fingerprint)
+            .cloned())
     }
 
     pub fn grant(&self, cwd: &Utf8Path) -> Result<()> {
@@ -144,69 +166,12 @@ impl ReviewScope {
     }
 }
 
-pub(super) fn verify_review(
-    cwd: &Utf8Path,
-    harness: InteractiveHarness,
-    options: &InteractiveLaunchOptions,
-) -> Result<bool> {
-    if harness == InteractiveHarness::Muse
-        || options.preset != InteractivePreset::Review
-        || !options.harness_options.full_access_requested()
-    {
-        return Ok(false);
-    }
-    if harness == InteractiveHarness::Antigravity {
-        anyhow::ensure!(
-            requested_review_policy(&load_validated_forgra_config(
-                crate::git::GitRepo::discover(cwd)?
-                    .as_ref()
-                    .map_or(cwd, |repo| &repo.root),
-            )?) == ApprovalPolicy::FullAccess,
-            "Review 7–8 approval changed"
-        );
-    } else {
-        let scope =
-            ReviewScope::load(cwd, harness, options.harness_options.opencode_agent.clone())?;
-        anyhow::ensure!(
-            scope.trusted()?,
-            "Review Full Access authorization changed. Retry the review."
-        );
-    }
-    Ok(true)
-}
-
-pub(super) fn review_restriction(
-    cwd: &Utf8Path,
-    harness: InteractiveHarness,
-    options: &InteractiveLaunchOptions,
-    approval: &mut crate::harness_adapters::approval::Resolution,
-) -> Result<()> {
-    if options.preset == InteractivePreset::Review
-        && harness != InteractiveHarness::Antigravity
-        && crate::git::GitRepo::discover(cwd)?.is_none()
-    {
-        anyhow::ensure!(
-            approval.effective == ApprovalPolicy::Auto
-                && approval.sandbox == CodexSandboxMode::ReadOnly,
-            "Review repository changed"
-        );
-        approval.requested = requested_review_policy(&load_validated_forgra_config(cwd)?);
-        approval.reason =
-            Some("Outside Git, Review is restricted to read-only Auto (Conservative)".into());
-    }
-    Ok(())
-}
-
 impl TuiApp {
     pub(super) fn chat_launch_cwd(&self) -> Result<Utf8PathBuf> {
         match self.focused_chat() {
             Some(chat) => Ok(chat.cwd.clone()),
             None => codex_session_launch_dir(&self.target_input, &self.base_dir),
         }
-    }
-
-    pub(super) fn review_policy(&self) -> ApprovalPolicy {
-        requested_review_policy(&self.forgra_config)
     }
 }
 
@@ -472,7 +437,27 @@ impl ReviewPicker {
     }
 }
 
+impl FailedChatInput {
+    pub(super) fn remember_turn(&mut self, options: &InteractiveLaunchOptions) {
+        self.preset = options.preset;
+        self.review = options
+            .review
+            .clone()
+            .filter(|target| *target != ReviewTarget::Custom);
+    }
+}
+
 impl TuiApp {
+    pub(super) fn show_recovered_review(&mut self, session: Uuid) {
+        if self
+            .focused_chat()
+            .is_some_and(|chat| chat.session_id == session)
+            && let Some(target) = self.composer.recovered_review.take()
+        {
+            self.recover_review_target(session, target);
+        }
+    }
+
     pub(super) fn recover_review_target(&mut self, session: Uuid, target: ReviewTarget) {
         let mut picker = ReviewPicker::main(session);
         picker.page = Page::Recovered;
@@ -567,12 +552,20 @@ impl TuiApp {
                             });
                         }
                         _ => {
-                            return self.submit_interactive_launch(
+                            self.error_message = None;
+                            let result = self.submit_interactive_launch(
                                 None,
                                 &target.description(),
                                 tx,
                                 SubmissionIntent::Review(target),
                             );
+                            if result.is_err()
+                                || self.error_message.is_some()
+                                || self.opencode_view.is_some()
+                            {
+                                self.review_picker = Some(p);
+                            }
+                            return result;
                         }
                     }
                 }
@@ -610,46 +603,65 @@ impl TuiApp {
     }
     pub(super) fn render_review(&mut self, frame: &mut Frame<'_>, area: Rect) {
         let muse = self.composer.interactive_harness == InteractiveHarness::Muse;
-        let mut policy = self.review_policy();
-        if muse && policy != ApprovalPolicy::AskUser {
-            policy = ApprovalPolicy::Auto;
-        }
+        let preview =
+            self.permission_preview(self.composer.interactive_harness, InteractivePreset::Review);
+        let idle = self
+            .focused_chat()
+            .is_some_and(|tab| !tab.status.is_running());
         let Some(p) = &mut self.review_picker else {
             return;
         };
         p.hits.clear();
         let outer = centered_rect(
-            74,
+            88,
             if p.page == Page::Main {
-                if muse { 7 } else { 6 }
+                6 + u16::from(muse) + u16::from(preview.warning)
             } else {
                 15
             },
             area,
         );
         frame.render_widget(Clear, outer);
-        frame.render_widget(
-            panel_block(
-                format!(
-                    "{} · Review 7–8 · {}",
-                    match p.page {
-                        Page::Main => "Review",
-                        Page::Branch => "Base branch",
-                        Page::Recovered => "Recovered review",
-                        Page::Commit => "Commit",
-                    },
-                    policy.display_label()
-                ),
-                self.palette,
-            ),
-            outer,
-        );
+        let title = match p.page {
+            Page::Main => "Review",
+            Page::Branch => "Base branch",
+            Page::Recovered => "Recovered review",
+            Page::Commit => "Commit",
+        };
+        let mut heading = format!("{title} · Review 7–8 · {}", preview.label);
+        let available = usize::from(outer.width.saturating_sub(4));
+        if display_width(&heading) > available {
+            heading = format!("{title} · {}", preview.label);
+        }
+        // The idle header shows this same Review preview. On narrow screens
+        // it can be the only visible label, unless the picker covers it.
+        let header_visible = idle
+            && self
+                .layout
+                .composer_access
+                .is_some_and(|rect| !outer.intersects(rect));
+        let heading_visible = outer.height > 1 && display_width(&heading) <= available;
+        if self.opencode_view.is_none()
+            && (heading_visible || header_visible)
+            && preview.displayed.is_some()
+        {
+            self.composer.displayed_permissions = preview.displayed;
+        }
+        frame.render_widget(panel_block(heading, self.palette), outer);
         let mut inner = inner_panel_rect(outer);
         if inner.height == 0 {
             return;
         }
         let rows = p.matches();
-        if muse && p.page == Page::Main {
+        if preview.warning && inner.height > 1 {
+            frame.render_widget(
+                Paragraph::new(preview.detail).style(Style::default().fg(self.palette.warning)),
+                Rect { height: 1, ..inner },
+            );
+            inner.y += 1;
+            inner.height -= 1;
+        }
+        if muse && p.page == Page::Main && inner.height > 1 {
             frame.render_widget(
                 Paragraph::new("Muse shell commands may change files without a dialog.")
                     .style(Style::default().fg(self.palette.error)),

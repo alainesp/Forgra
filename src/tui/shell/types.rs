@@ -997,6 +997,8 @@ pub(in crate::tui) struct UiLayout {
     pub(in crate::tui) progress_hits: Vec<(Rect, u64)>,
     pub(in crate::tui) main_content: Option<Rect>,
     pub(in crate::tui) composer: Option<Rect>,
+    pub(in crate::tui) composer_access: Option<Rect>,
+    pub(in crate::tui) pending_header_permissions: Option<permissions::Displayed>,
     pub(in crate::tui) commit_cancel: Option<Rect>,
     pub(in crate::tui) reply_hit: Option<(u64, Uuid, Rect)>,
     pub(in crate::tui) plan_ready_hit: Option<(u64, u64, Rect)>,

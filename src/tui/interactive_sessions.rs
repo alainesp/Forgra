@@ -1514,10 +1514,29 @@ impl TuiApp {
         let owners = self
             .interactive_sessions
             .iter()
-            .filter_map(|r| r.live_tab_id.map(|tab| (r.id, tab)))
+            .filter(|r| r.live_tab_id.is_some())
+            .map(|r| (r.id, r))
             .collect::<BTreeMap<_, _>>();
         for record in &mut records {
-            record.live_tab_id = owners.get(&record.id).copied();
+            let owner = owners.get(&record.id);
+            record.live_tab_id = owner.and_then(|r| r.live_tab_id);
+            // Correction permissions are intentionally absent from disk. A rejected
+            // correction may still need them to start its queued follow-up.
+            if let Some(previous) =
+                owner.and_then(|r| r.turns.iter().find(|t| t.status.is_running()))
+                && !previous.steering.is_empty()
+                && let Some(turn) = record.turns.iter_mut().find(|t| {
+                    t.index == previous.index && t.turn_generation == previous.turn_generation
+                })
+            {
+                for item in &mut turn.steering {
+                    if let Some(saved) = previous.steering.iter().find(|s| s.id == item.id) {
+                        item.launch
+                            .permissions
+                            .clone_from(&saved.launch.permissions);
+                    }
+                }
+            }
         }
         // Local reports have no execution row. A newly opened Ask may also
         // still be waiting for its first metadata write.
@@ -2143,7 +2162,7 @@ mod tests {
             &root,
             InteractiveLaunchOptions {
                 opencode_approval: None,
-                opencode_scope: None,
+                permissions: None,
                 agent_selection: None,
                 provider_command: false,
                 text_files: vec![],
@@ -2207,7 +2226,7 @@ mod tests {
         record.push_pending_turn(None, None);
         record.turns[0].acp_launch = Some(InteractiveLaunchOptions {
             opencode_approval: None,
-            opencode_scope: None,
+            permissions: None,
             agent_selection: None,
             provider_command: false,
             text_files: vec![],
@@ -2739,7 +2758,7 @@ mod tests {
         let matching_turn = matching.push_pending_turn(Some("gpt-5.3-codex".to_owned()), None);
         matching.turns[0].acp_launch = Some(InteractiveLaunchOptions {
             opencode_approval: None,
-            opencode_scope: None,
+            permissions: None,
             agent_selection: None,
             provider_command: false,
             text_files: vec![],
@@ -3019,7 +3038,7 @@ mod tests {
         ));
         let launch = InteractiveLaunchOptions {
             opencode_approval: None,
-            opencode_scope: None,
+            permissions: None,
             agent_selection: None,
             provider_command: false,
             text_files: vec![],
@@ -3076,7 +3095,7 @@ mod tests {
                 None,
                 Some(InteractiveLaunchOptions {
                     opencode_approval: None,
-                    opencode_scope: None,
+                    permissions: None,
                     agent_selection: None,
                     provider_command: false,
                     text_files: vec![],

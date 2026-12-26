@@ -380,7 +380,17 @@ pub(super) struct ComposerImageAttachment {
 }
 
 #[derive(Debug, Clone)]
+pub(super) enum RecoveredCommand {
+    FreshSkill(String),
+    FreshAttachments,
+    LiteralSlash(InteractivePreset, String),
+    ReviewClarification,
+}
+
+#[derive(Debug, Clone)]
 pub(super) struct FailedChatInput {
+    pub(super) preset: InteractivePreset,
+    pub(super) command: Option<RecoveredCommand>,
     pub(super) text_files: Vec<opencode::Snapshot>,
     pub(super) review: Option<ReviewTarget>,
     pub(super) corrections_before: usize,
@@ -392,6 +402,9 @@ pub(super) struct FailedChatInput {
 
 #[derive(Debug, Clone)]
 pub(super) struct ComposerState {
+    pub(super) recovered_review: Option<ReviewTarget>,
+    pub(super) recovered_command: Option<RecoveredCommand>,
+    pub(super) displayed_permissions: Option<permissions::Displayed>,
     pub(super) text_files: Vec<opencode::Snapshot>,
     pub(super) opencode_approval: Option<ApprovalPolicy>,
     pub(super) chat_approval: Option<ApprovalPolicy>,
@@ -438,13 +451,18 @@ pub(super) enum SubmissionIntent {
     Review(ReviewTarget),
     Automatic,
     Queue,
-    ImplementInSession,
 }
 
-impl SubmissionIntent {
-    pub(super) fn implement_from_plan(&self) -> bool {
-        matches!(self, Self::ImplementInSession)
-    }
+#[derive(Default)]
+pub(super) struct LaunchConfirmation<'a> {
+    pub chat: Option<opencode::Confirmation<'a>>,
+    pub review: Option<&'a opencode::ReviewTrust>,
+}
+
+enum DraftCommand<'a> {
+    Inline(ChatModeInput<'a>),
+    Session(SubmissionIntent),
+    Known(SlashCommandMetadata),
 }
 
 fn interactive_builtin(command: &SlashCommandMetadata) -> bool {
@@ -459,13 +477,6 @@ fn interactive_builtin(command: &SlashCommandMetadata) -> bool {
 }
 
 impl ComposerState {
-    fn opencode_chat_policy(&self, profile: Option<ApprovalPolicy>) -> ApprovalPolicy {
-        self.opencode_approval
-            .or(self.chat_approval)
-            .or(profile)
-            .unwrap_or(ApprovalPolicy::AskUser)
-    }
-
     pub(super) fn chat_selections(&self) -> HarnessOptions {
         let mut settings = self.active_target_config().harness_options();
         settings.approval_policy = self.chat_approval;
@@ -483,6 +494,9 @@ impl ComposerState {
             selection_preferred_column: None,
             ask_implementation: None,
             implementation_target: None,
+            recovered_review: None,
+            recovered_command: None,
+            displayed_permissions: None,
             opencode_approval: None,
             chat_approval: None,
             failed_inputs: Vec::new(),
@@ -547,6 +561,7 @@ impl ComposerState {
     }
 
     pub(super) fn set_prompt(&mut self, prompt: String) {
+        self.recovered_command = None;
         self.prompt = prompt;
         self.cursor = self.prompt.len();
         self.clear_selection();
@@ -556,6 +571,7 @@ impl ComposerState {
     }
 
     pub(super) fn clear_prompt(&mut self) {
+        self.recovered_command = None;
         self.prompt.clear();
         self.cursor = 0;
         self.clear_selection();
@@ -565,6 +581,7 @@ impl ComposerState {
     }
 
     pub(super) fn clear_submitted_prompt_and_attachments(&mut self) {
+        self.displayed_permissions = None;
         self.clear_prompt();
         self.text_files.clear();
         self.image_attachments.clear();
@@ -631,6 +648,8 @@ impl ComposerState {
 
     pub(super) fn snapshot_input(&self, corrections_before: usize) -> FailedChatInput {
         FailedChatInput {
+            preset: self.interactive_preset,
+            command: self.recovered_command.clone(),
             text_files: self.text_files.clone(),
             review: None,
             corrections_before,
@@ -642,7 +661,11 @@ impl ComposerState {
     }
 
     pub(super) fn restore_input(&mut self, input: FailedChatInput) {
+        self.interactive_preset = input.preset.persistent();
+        self.displayed_permissions = None;
+        self.recovered_review = input.review;
         self.set_prompt(input.prompt);
+        self.recovered_command = input.command;
         self.collapsed_pastes = input.pastes;
         self.text_files = input.text_files;
         self.image_attachments = input.images;
@@ -1308,7 +1331,7 @@ pub(super) struct InteractiveLaunchOptions {
     #[serde(skip)]
     pub(super) opencode_approval: Option<ApprovalPolicy>,
     #[serde(skip)]
-    pub(super) opencode_scope: Option<String>,
+    pub(super) permissions: Option<Box<permissions::Snapshot>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(super) agent_selection: Option<AgentSelection>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -1518,6 +1541,8 @@ impl TuiApp {
         self.layout.plan_ready_hit = None;
         self.layout.composer_toggle = None;
         self.layout.composer = None;
+        self.layout.composer_access = None;
+        self.layout.pending_header_permissions = None;
         self.layout.composer_prompt = None;
         self.layout.commit_cancel = None;
         self.layout.composer_control_hits.clear();
@@ -1893,7 +1918,7 @@ impl TuiApp {
             .iter()
             .map(|workflow| workflow.id.clone())
             .collect::<Vec<_>>();
-        let skill_names = self.cached_skill_names.clone();
+        let skill_names = self.discovered_skill_names().to_vec();
         if let Some(cache) = self.composer.prompt_render_cache.as_ref()
             && cache.matches(
                 &self.composer.prompt,
@@ -1961,13 +1986,40 @@ impl TuiApp {
         if self.focused_chat().is_some() {
             return self.composer_interactive_chat_header_line(area, y);
         }
+        // The Dashboard remains in Workflow mode until Enter transfers the
+        // draft. A complete provider shortcut already identifies its role.
+        if self.composer.mode == ComposerMode::Workflow
+            && let Some(DraftCommand::Known(SlashCommandMetadata {
+                kind: SlashCommandKind::InteractiveSelector { harness, preset },
+                ..
+            })) =
+                slash_command_line(&self.composer.prompt).and_then(|line| self.draft_command(line))
+        {
+            let preview = self.permission_preview(harness, preset);
+            let mut line = Line::from(format!(" {} / {}", harness.label(), preset.label()));
+            let width = usize::from(area.width);
+            if line.width() + 3 + display_width(&preview.label) <= width {
+                let style = if preview.warning {
+                    Style::default().fg(self.palette.warning)
+                } else {
+                    self.palette.muted_style()
+                };
+                line.push_span(Span::styled(format!(" / {}", preview.label), style));
+                if (preset != InteractivePreset::Plan || preview.warning)
+                    && line.width() + 3 + display_width(&preview.detail) <= width
+                {
+                    line.push_span(Span::styled(format!(" · {}", preview.detail), style));
+                }
+                self.record_header_permissions(preview.displayed);
+            }
+            return line;
+        }
         let prefix_before_name = display_width(" ")
             .saturating_add(display_width("Workflow"))
             .saturating_add(display_width(": "));
         if self.composer.mode == ComposerMode::Workflow
             && self.composer.workflow_id == crate::workflows::PLAN_IMPLEMENT_REVIEW_WORKFLOW_ID
             && self.chat_composer.is_none()
-            && self.focused_chat().is_none()
             && area.width as usize > prefix_before_name
             && let Some(geometry) = workflow_header
         {
@@ -1976,16 +2028,15 @@ impl TuiApp {
         let mut spans = Vec::new();
         let mut x = area.x;
         push_raw(&mut spans, &mut x, " ");
-        if self.focused_chat().is_none() {
-            self.push_composer_control(
-                &mut spans,
-                &mut x,
-                y,
-                ComposerChip::Mode,
-                self.composer.mode.label().to_owned(),
-            );
-            push_raw(&mut spans, &mut x, ": ");
-        }
+        self.push_composer_control(
+            &mut spans,
+            &mut x,
+            y,
+            ComposerChip::Mode,
+            self.composer.mode.label().to_owned(),
+        );
+        push_raw(&mut spans, &mut x, ": ");
+        let mut shown = InteractivePreset::Default;
         match self.composer.mode {
             ComposerMode::Workflow => {
                 self.push_composer_control(
@@ -1997,25 +2048,12 @@ impl TuiApp {
                 );
             }
             ComposerMode::Interactive => {
-                if self.plan_ready() {
-                    if x + 10 <= area.right() {
-                        self.layout.plan_ready_hit = self
-                            .active_pane_tab_id()
-                            .zip(self.focused_chat())
-                            .map(|(id, t)| (id, t.turn_generation, Rect::new(x, y, 10, 1)));
-                    }
-                    push_styled(
-                        &mut spans,
-                        &mut x,
-                        "Plan ready | ",
-                        self.palette.composer_accent_style(),
-                    );
-                }
-                let target_config = self.effective_composer_target_config(
-                    self.composer.interactive_harness,
-                    self.composer.interactive_preset,
-                );
-                let unspecified = match self.composer.interactive_harness {
+                let (destination, mode) = self.draft_permission_target();
+                let provider = self.composer.interactive_harness;
+                shown = mode;
+                let target_config = self
+                    .effective_composer_target_config(provider, self.composer.interactive_preset);
+                let unspecified = match provider {
                     InteractiveHarness::Muse => "Automatic",
                     InteractiveHarness::Antigravity => "Auto",
                     InteractiveHarness::OpenCode => "Default",
@@ -2026,18 +2064,9 @@ impl TuiApp {
                     &mut x,
                     y,
                     ComposerChip::Target,
-                    self.composer.interactive_harness.label().to_owned(),
+                    provider.label().to_owned(),
                 );
                 self.push_composer_header_separator(&mut spans, &mut x);
-                if self.focused_ask().is_some() {
-                    push_styled(
-                        &mut spans,
-                        &mut x,
-                        "Read-only",
-                        Style::default().fg(self.palette.skipped),
-                    );
-                    self.push_composer_header_separator(&mut spans, &mut x);
-                }
                 self.push_composer_control(
                     &mut spans,
                     &mut x,
@@ -2054,16 +2083,11 @@ impl TuiApp {
                     target_config
                         .effort
                         .as_deref()
-                        .filter(|effort| {
-                            !is_default_acp_effort(
-                                self.composer.interactive_harness.harness_kind(),
-                                effort,
-                            )
-                        })
+                        .filter(|effort| !is_default_acp_effort(provider.harness_kind(), effort))
                         .unwrap_or(unspecified)
                         .to_owned(),
                 );
-                if self.composer.interactive_harness == InteractiveHarness::Codex {
+                if provider == InteractiveHarness::Codex {
                     self.push_composer_header_separator(&mut spans, &mut x);
                     self.push_composer_control(
                         &mut spans,
@@ -2077,65 +2101,40 @@ impl TuiApp {
                             .to_owned(),
                     );
                 }
-                if let Some(chat) = self.focused_chat()
-                    && chat.ask.is_none()
-                    && let Some((label, style)) = self.interactive_chat_header_access(chat)
-                {
+                let preview = self.draft_approval_preview(destination, mode);
+                let mode_width = if mode == InteractivePreset::Default {
+                    0
+                } else {
+                    mode.label().len() + 1
+                };
+                let required = usize::from(spans_width(&spans))
+                    + 3
+                    + display_width(&preview.label)
+                    + mode_width;
+                if required <= usize::from(area.width) {
                     self.push_composer_header_separator(&mut spans, &mut x);
-                    push_styled(&mut spans, &mut x, label, style);
+                    if required + display_width(&preview.detail) + 3 <= usize::from(area.width)
+                        && (mode != InteractivePreset::Plan || preview.warning)
+                    {
+                        spans.push(Span::styled(
+                            format!("{} · ", preview.detail),
+                            self.palette.muted_style(),
+                        ));
+                    }
+                    let style = if preview.warning {
+                        Style::default().fg(self.palette.warning)
+                    } else {
+                        self.palette.muted_style()
+                    };
+                    spans.push(Span::styled(preview.label, style));
+                    self.record_header_permissions(preview.displayed);
                 }
             }
         }
-
-        let notice_spans = self
-            .chat_composer
-            .is_some()
-            .then(|| self.composer_dialog_notice_spans())
-            .flatten();
-        let mut notice_spans = notice_spans
-            .map(|spans| truncate_spans_to_width(spans, area.width))
-            .filter(|spans| !spans.is_empty());
-        let notice_width = notice_spans
-            .as_ref()
-            .map(|spans| spans_width(spans))
-            .unwrap_or(0);
-        let shown = if self.focused_chat().is_some_and(|t| {
-            t.status.is_running()
-                && t.active_options
-                    .as_ref()
-                    .is_some_and(|o| o.preset == InteractivePreset::Review)
-        }) {
-            InteractivePreset::Review
-        } else {
-            self.composer.interactive_preset.persistent()
-        };
-        let mode = (self.composer.mode == ComposerMode::Interactive
-            && shown != InteractivePreset::Default)
+        let mode = (shown != InteractivePreset::Default)
             .then(|| shown.label())
-            .filter(|label| {
-                usize::from(notice_width) + usize::from(notice_width > 0) + label.len()
-                    <= usize::from(area.width)
-            });
-        let mode_width = mode.map_or(0, |label| label.len() as u16);
-        let separator = if mode.is_some() { " · " } else { "" };
-        let mut right_width =
-            notice_width + mode_width + u16::from(mode_width > 0 && notice_width > 0);
-        let mut context = None;
-        if let Some(ctx) = self.focused_chat().and_then(|tab| tab.progress.context) {
-            let base = Style::default().fg(self.palette.accent);
-            let span = Span::styled(ctx.label(), ctx.style(base, self.palette));
-            let width = span.width() as u16;
-            let suffix = mode_width + display_width(separator) as u16;
-            let notice_prefix = notice_width.saturating_add(u16::from(notice_width > 0));
-            let remaining = area
-                .width
-                .saturating_sub(spans_width(&spans))
-                .saturating_sub(notice_prefix);
-            if width + suffix < remaining {
-                right_width = notice_prefix + width + suffix;
-                context = Some(span);
-            }
-        }
+            .filter(|label| label.len() <= usize::from(area.width));
+        let right_width = mode.map_or(0, |label| label.len() as u16);
         let left_max_width = area
             .width
             .saturating_sub(right_width.saturating_add(u16::from(right_width > 0)));
@@ -2148,25 +2147,6 @@ impl TuiApp {
         if right_width > 0 && gap > 0 {
             spans.push(Span::raw(" ".repeat(gap.into())));
         }
-        if let Some(notice) = notice_spans.take() {
-            let notice_x = area
-                .x
-                .saturating_add(area.width.saturating_sub(right_width));
-            self.layout.composer_dialog_notice_hit = Some(Rect {
-                x: notice_x,
-                y,
-                width: notice_width,
-                height: 1,
-            });
-            spans.extend(notice);
-            if mode.is_some() || context.is_some() {
-                spans.push(Span::raw(" "));
-            }
-        }
-        if let Some(span) = context {
-            spans.push(span);
-            spans.push(Span::raw(separator));
-        }
         if let Some(label) = mode {
             spans.push(Span::styled(
                 label,
@@ -2174,6 +2154,20 @@ impl TuiApp {
             ));
         }
         Line::from(spans)
+    }
+
+    fn record_header_permissions(&mut self, displayed: Option<permissions::Displayed>) {
+        if displayed.is_some()
+            && !self.tree.open
+            && !self.obstructed_except_slash()
+            && !self.notifications.details_open()
+        {
+            if self.composer.slash_completion.is_some() {
+                self.layout.pending_header_permissions = displayed;
+            } else {
+                self.composer.displayed_permissions = displayed;
+            }
+        }
     }
 
     fn composer_interactive_chat_header_line(&mut self, area: Rect, y: u16) -> Line<'static> {
@@ -2201,6 +2195,11 @@ impl TuiApp {
         let notice_width = notice_spans
             .as_ref()
             .map_or(0, |spans| usize::from(spans_width(spans)));
+        let idle = self
+            .focused_chat()
+            .is_some_and(|chat| chat.ask.is_none() && !chat.status.is_running());
+        let (provider, mode) = self.draft_permission_target();
+        let preview = idle.then(|| self.draft_approval_preview(provider, mode));
         let (mut fields, right_fields, plan_ready, plan_hit, context) = {
             let chat = self
                 .focused_chat()
@@ -2240,8 +2239,18 @@ impl TuiApp {
             } else {
                 self.composer.interactive_preset.persistent()
             };
+            let shown = if idle { mode } else { shown };
             let mode = (shown != InteractivePreset::Default).then(|| shown.label().to_owned());
-            let access = self.interactive_chat_header_access(chat);
+            let access = if let Some(preview) = &preview {
+                let style = if preview.warning {
+                    Style::default().fg(self.palette.warning)
+                } else {
+                    self.palette.muted_style()
+                };
+                Some((preview.label.as_str(), style))
+            } else {
+                self.interactive_chat_header_access(chat)
+            };
             let palette = self.palette;
             let mut fields = Vec::new();
             let mut right_fields = Vec::new();
@@ -2497,9 +2506,29 @@ impl TuiApp {
         } else {
             INTERACTIVE_HEADER_RIGHT_GAP_MIN
         };
-        let right_width = right_width_for(&right_selected, context.is_some(), right_gap)
-            .min(width)
-            .min(usize::from(u16::MAX)) as u16;
+        // Use spare room for the role and downgrade explanation only after
+        // protecting the ordinary header controls, context and notices.
+        let mut detail = None;
+        let mut right_width = right_width_for(&right_selected, context.is_some(), right_gap);
+        if let Some(preview) = preview
+            && right_fields
+                .iter()
+                .zip(&right_selected)
+                .any(|(field, selected)| {
+                    *selected && field.kind == InteractiveHeaderFieldKind::Access
+                })
+        {
+            self.record_header_permissions(preview.displayed);
+            let left = interactive_header_selected_width(&fields, &selected, action_selected);
+            let extra = display_width(&preview.detail) + 3;
+            if left + extra + right_width + 2 <= width
+                && (mode != InteractivePreset::Plan || preview.warning)
+            {
+                detail = Some(preview.detail);
+                right_width += extra;
+            }
+        }
+        let right_width = right_width.min(width).min(usize::from(u16::MAX)) as u16;
 
         let palette = self.palette;
         let mut right_spans = Vec::new();
@@ -2529,6 +2558,10 @@ impl TuiApp {
         }
         if right_selected.iter().any(|selected| *selected) {
             push_right_group_gap(&mut right_spans, &mut right_x);
+            if let Some(detail) = detail {
+                right_x = right_x.saturating_add((display_width(&detail) + 3) as u16);
+                right_spans.push(Span::styled(format!("{detail} · "), palette.muted_style()));
+            }
             let mut first_field = true;
             for (field, is_selected) in right_fields.iter().zip(&right_selected) {
                 if !is_selected {
@@ -2544,6 +2577,9 @@ impl TuiApp {
                 }
                 first_field = false;
                 let field_width = display_width(&field.label).min(usize::from(u16::MAX)) as u16;
+                if idle && field.kind == InteractiveHeaderFieldKind::Access {
+                    self.layout.composer_access = Some(Rect::new(right_x, y, field_width, 1));
+                }
                 right_spans.push(Span::styled(field.label.clone(), field.style));
                 right_x = right_x.saturating_add(field_width);
             }
@@ -2644,39 +2680,21 @@ impl TuiApp {
         &self,
         chat: &CodexSessionTab,
     ) -> Option<&InteractiveSessionTurnRecord> {
+        let generation = chat.active_turn_generation?;
         let index = chat.active_turn_index?;
+        if !chat.status.is_running() || generation != chat.turn_generation {
+            return None;
+        }
         self.interactive_sessions
             .iter()
             .find(|record| record.id == chat.session_id)?
             .turns
             .iter()
-            .find(|turn| turn.index == index)
-    }
-
-    fn interactive_chat_ask_full_access_active(&self, chat: &CodexSessionTab) -> bool {
-        if !chat.status.is_running() {
-            return false;
-        }
-        let Some(turn) = self.interactive_chat_active_turn(chat) else {
-            return false;
-        };
-        if !turn.status.is_running() {
-            return false;
-        }
-        if let (Some(turn_generation), Some(active_generation)) =
-            (turn.turn_generation, chat.active_turn_generation)
-            && turn_generation != active_generation
-        {
-            return false;
-        }
-        if let Some(turn_generation) = turn.turn_generation
-            && turn_generation != chat.turn_generation
-        {
-            return false;
-        }
-        turn.approval
-            .as_ref()
-            .is_some_and(|approval| approval.effective == ApprovalPolicy::FullAccess)
+            .find(|turn| {
+                turn.index == index
+                    && turn.turn_generation == Some(generation)
+                    && !turn.status.is_terminal()
+            })
     }
 
     fn interactive_chat_header_access(
@@ -2684,30 +2702,16 @@ impl TuiApp {
         chat: &CodexSessionTab,
     ) -> Option<(&'static str, Style)> {
         let palette = self.palette;
-        if chat.ask.is_some() {
-            if chat.harness == InteractiveHarness::OpenCode
-                && self.interactive_chat_ask_full_access_active(chat)
-            {
-                return Some((
-                    ApprovalPolicy::FullAccess.display_label(),
-                    palette.muted_style(),
-                ));
-            }
+        let turn = self.interactive_chat_active_turn(chat);
+        let policy = turn.and_then(|t| t.approval.as_ref()).map(|a| a.effective);
+        if chat.ask.is_some()
+            && !(chat.harness == InteractiveHarness::OpenCode
+                && turn.is_some_and(|t| t.status.is_running())
+                && policy == Some(ApprovalPolicy::FullAccess))
+        {
             return Some(("Read-Only", Style::default().fg(palette.skipped)));
         }
-        let policy = if chat.status.is_running() {
-            self.interactive_chat_active_turn(chat)
-                .and_then(|turn| turn.approval.as_ref())
-                .map(|approval| approval.effective)
-        } else if slash_command_line(&self.composer.prompt)
-            .is_some_and(|line| split_slash_command_line(line).0 == "/review")
-        {
-            Some(self.review_policy())
-        } else {
-            self.displayed_chat_policy()
-                .filter(|_| self.composer.interactive_preset == InteractivePreset::Default)
-        }?;
-        Some((policy.display_label(), palette.muted_style()))
+        Some((policy?.display_label(), palette.muted_style()))
     }
 
     fn composer_dialog_notice_spans(&self) -> Option<Vec<Span<'static>>> {
@@ -3615,6 +3619,17 @@ impl TuiApp {
         let height = (matches.len() as u16).saturating_add(2).clamp(3, 8);
         let width = area.width.saturating_sub(4).clamp(36, 120);
         let popup = self.composer_slash_rect(width, height, area);
+        // The menu usually sits above the chat header, but can overlap it
+        // when clamped to a short terminal.
+        if let Some(displayed) = self.layout.pending_header_permissions.take()
+            && self
+                .layout
+                .composer_access
+                .or(self.layout.composer)
+                .is_some_and(|area| !popup.intersects(area))
+        {
+            self.composer.displayed_permissions = Some(displayed);
+        }
         frame.render_widget(Clear, popup);
         let items = if matches.is_empty() {
             vec![ListItem::new("No slash commands")]
@@ -5349,6 +5364,69 @@ impl TuiApp {
         self.focused_chat().is_some()
     }
 
+    fn replay_launch(&self) -> Option<&InteractiveLaunchOptions> {
+        let id = self.focused_chat()?.session_id;
+        self.interactive_sessions
+            .iter()
+            .find(|r| r.id == id)?
+            .last_replay()
+    }
+
+    fn draft_command<'a>(&self, line: &'a str) -> Option<DraftCommand<'a>> {
+        let (token, rest) = split_slash_command_line(line);
+        if self.chat_modes_enabled() {
+            if let Some(mode) = chat_mode_input(line, self.discovered_skill_names()) {
+                return Some(DraftCommand::Inline(mode));
+            }
+            if token == "/compact" {
+                return Some(DraftCommand::Session(SubmissionIntent::Compact));
+            }
+            if token == "/fresh" {
+                let recovered_files = matches!(
+                    self.composer.recovered_command,
+                    Some(RecoveredCommand::FreshAttachments)
+                );
+                let intent = if rest.trim().is_empty() && !recovered_files {
+                    SubmissionIntent::Replay
+                } else {
+                    SubmissionIntent::Replacement
+                };
+                return Some(DraftCommand::Session(intent));
+            }
+        }
+        slash_command_by_name_with_skills(token, &self.workflows, self.discovered_skill_names())
+            .map(DraftCommand::Known)
+    }
+
+    fn recovered_review_clarification(&self) -> bool {
+        matches!(
+            self.composer.recovered_command,
+            Some(RecoveredCommand::ReviewClarification)
+        ) && slash_command_line(&self.composer.prompt).is_none()
+            && !self.running_review()
+    }
+
+    fn draft_permission_target(&self) -> (InteractiveHarness, InteractivePreset) {
+        let provider = self.composer.interactive_harness;
+        let mode = self.composer.interactive_preset.persistent();
+        if self.review_picker.is_some() || self.recovered_review_clarification() {
+            return (provider, InteractivePreset::Review);
+        }
+        match slash_command_line(&self.composer.prompt).and_then(|line| self.draft_command(line)) {
+            Some(DraftCommand::Inline(input)) => (provider, input.preset),
+            Some(DraftCommand::Known(command)) if self.chat_command_allowed(&command) => {
+                match command.kind {
+                    SlashCommandKind::InteractiveSelector { harness, preset } => (harness, preset),
+                    _ => (provider, mode),
+                }
+            }
+            Some(DraftCommand::Session(SubmissionIntent::Replay)) => {
+                (provider, self.replay_launch().map_or(mode, |l| l.preset))
+            }
+            _ => (provider, mode),
+        }
+    }
+
     fn mode_skill_completion(&self) -> Option<&str> {
         if !self.chat_modes_enabled() {
             return None;
@@ -5565,6 +5643,16 @@ impl TuiApp {
     }
 
     fn discovered_skill_names(&self) -> &[String] {
+        // A recovered /fresh argument was literal even if it names a skill.
+        // Suppress skill matching only while its restored selectors still match.
+        if let Some(RecoveredCommand::LiteralSlash(preset, token)) =
+            &self.composer.recovered_command
+            && let Some(mode) = chat_mode_input(&self.composer.prompt, &[])
+            && mode.preset == *preset
+            && split_slash_command_line(mode.rest).0 == token
+        {
+            return &[];
+        }
         &self.cached_skill_names
     }
 
@@ -5626,17 +5714,6 @@ impl TuiApp {
         }
         entries
     }
-    fn displayed_chat_policy(&self) -> Option<ApprovalPolicy> {
-        if self.composer.interactive_harness == InteractiveHarness::OpenCode {
-            let profile = profile_for_role_or_default(
-                self.composer_profiles(),
-                interactive_preset_role(InteractivePreset::Default),
-            );
-            Some(self.composer.opencode_chat_policy(profile.approval_policy))
-        } else {
-            self.composer.chat_approval
-        }
-    }
     fn choose_chat_approval(&mut self, index: usize) {
         if self.chat_approval_available()
             && self.ensure_workspace_owner("update chat approval")
@@ -5646,7 +5723,9 @@ impl TuiApp {
             match action {
                 ChatApprovalAction::Forget => self.forget_chat_access(),
                 ChatApprovalAction::Select(policy) => {
-                    self.composer.opencode_approval = None;
+                    if self.composer.interactive_harness == InteractiveHarness::OpenCode {
+                        self.composer.opencode_approval = None;
+                    }
                     self.composer.chat_approval = *policy;
                     self.persist_composer_config();
                 }
@@ -5668,7 +5747,7 @@ impl TuiApp {
         self.composer.popover = match picker {
             ChatPicker::Approval => Some(ComposerPopover::ChatApproval {
                 selected: {
-                    let policy = self.displayed_chat_policy();
+                    let policy = self.composer.selected_chat_override();
                     self.chat_approval_entries()
                         .iter()
                         .position(|(_, action)| matches!(action, ChatApprovalAction::Select(p) if *p == policy))
@@ -6504,22 +6583,6 @@ impl TuiApp {
                             }
                             ComposerMode::Interactive => {
                                 if let Some(harness) = InteractiveHarness::all().nth(selected) {
-                                    if harness != InteractiveHarness::Codex {
-                                        if self.composer.interactive_harness
-                                            == InteractiveHarness::Codex
-                                        {
-                                            self.composer
-                                                .targets
-                                                .entry(InteractiveHarness::Codex)
-                                                .or_default()
-                                                .codex_service_tier = None;
-                                        }
-                                        self.composer
-                                            .targets
-                                            .entry(harness)
-                                            .or_default()
-                                            .codex_service_tier = None;
-                                    }
                                     self.composer.interactive_harness = harness;
                                 }
                             }
@@ -7751,9 +7814,8 @@ impl TuiApp {
         }
         if let Some(line) = slash_command_line(&self.composer.prompt) {
             let line = line.to_owned();
-            if self.chat_modes_enabled()
-                && let Some(mode) = chat_mode_input(&line, self.discovered_skill_names())
-            {
+            let draft = self.draft_command(&line);
+            if let Some(DraftCommand::Inline(mode)) = draft {
                 let standalone = mode.rest.is_empty();
                 if mode.preset == InteractivePreset::Review && !standalone {
                     if !self.ensure_workspace_owner("start review") {
@@ -7813,33 +7875,25 @@ impl TuiApp {
                 self.open_chat_picker(picker);
                 return Ok(false);
             }
-            if self.focused_chat().is_some() && matches!(token, "/fresh" | "/clear" | "/compact") {
-                let prompt = rest.trim();
-                let intent = match token {
-                    "/clear" => {
-                        if prompt.is_empty() {
-                            self.clear_chat_in_place();
-                        } else {
-                            self.error_message = Some("Use /clear without arguments.".into());
-                        }
-                        return Ok(false);
-                    }
-                    "/compact" => SubmissionIntent::Compact,
-                    _ if prompt.is_empty() => SubmissionIntent::Replay,
-                    _ => SubmissionIntent::Replacement,
-                };
-                self.submit_interactive_launch(None, prompt, app_tx, intent)?;
+            if self.focused_chat().is_some() && token == "/clear" {
+                if rest.trim().is_empty() {
+                    self.clear_chat_in_place();
+                } else {
+                    self.error_message = Some("Use /clear without arguments.".into());
+                }
                 return Ok(false);
             }
+            let command = match draft {
+                Some(DraftCommand::Session(intent)) => {
+                    self.submit_interactive_launch(None, rest.trim(), app_tx, intent)?;
+                    return Ok(false);
+                }
+                Some(DraftCommand::Known(command)) => Some(command),
+                _ => None,
+            };
             if let Some(session) = self.focused_acp_session() {
                 let acp_harness = session.harness;
-                let is_builtin = slash_command_by_name_with_skills(
-                    token,
-                    &self.workflows,
-                    self.discovered_skill_names(),
-                )
-                .is_some();
-                if !is_builtin
+                if command.is_none()
                     && let Some(command_name) = token.strip_prefix('/')
                     && session.acp_settings.as_ref().is_some_and(|s| {
                         s.available_commands()
@@ -7859,12 +7913,9 @@ impl TuiApp {
             }
             if self.focused_chat().is_some()
                 && !matches!(token, "/quit" | "/exit")
-                && !slash_command_by_name_with_skills(
-                    token,
-                    &self.workflows,
-                    self.discovered_skill_names(),
-                )
-                .is_some_and(|command| self.chat_command_allowed(&command))
+                && !command
+                    .as_ref()
+                    .is_some_and(|c| self.chat_command_allowed(c))
             {
                 self.error_message = Some(format!("{token} is unavailable in this chat"));
                 return Ok(false);
@@ -7875,22 +7926,14 @@ impl TuiApp {
                 self.error_message = Some(format!("{token} does not accept image attachments"));
                 return Ok(false);
             }
-            if let Some(command) = slash_command_by_name_with_skills(
-                token,
-                &self.workflows,
-                self.discovered_skill_names(),
-            ) && self.apply_slash_selector_command(&command)
-            {
-                return Ok(false);
-            }
-            if let Some(command) = slash_command_by_name_with_skills(
-                token,
-                &self.workflows,
-                self.discovered_skill_names(),
-            ) && let SlashCommandKind::Skill { skill } = command.kind
-            {
-                self.submit_interactive_skill_command(skill, rest.trim_start(), app_tx)?;
-                return Ok(false);
+            if let Some(command) = command {
+                if self.apply_slash_selector_command(&command) {
+                    return Ok(false);
+                }
+                if let SlashCommandKind::Skill { skill } = command.kind {
+                    self.submit_interactive_skill_command(skill, rest.trim_start(), app_tx)?;
+                    return Ok(false);
+                }
             }
             if matches!(token, "/exit" | "/quit") {
                 if self.focused_chat().is_some() {
@@ -9111,8 +9154,7 @@ impl TuiApp {
         rest: &str,
         app_tx: &mpsc::UnboundedSender<TuiMessage>,
         intent: SubmissionIntent,
-        confirmation: Option<opencode::Confirmation<'_>>,
-        config_root: &Utf8Path,
+        consent: LaunchConfirmation<'_>,
         config: &crate::harness_config::ForgraConfig,
     ) -> Result<()> {
         let Some(session) = self.focused_chat() else {
@@ -9132,7 +9174,14 @@ impl TuiApp {
             return Ok(());
         }
         let harness = session.harness;
-        let preset = self.composer.interactive_preset;
+        let confirmation = consent.chat;
+        let replay = intent == SubmissionIntent::Replay;
+        let saved = replay.then(|| self.replay_launch()).flatten();
+        let preset = saved.map_or(self.composer.interactive_preset.persistent(), |l| l.preset);
+        if consent.review.is_some() && preset != InteractivePreset::Review {
+            self.error_message = Some("Replay changed. Retry submission.".into());
+            return Ok(());
+        }
         let linked = (session.session_id, session.cwd.clone());
         let compact = intent == SubmissionIntent::Compact;
         let attached =
@@ -9143,6 +9192,10 @@ impl TuiApp {
         }
         if intent == SubmissionIntent::Replay && attached {
             self.error_message = Some("Use /fresh <prompt> to send new attachments.".into());
+            return Ok(());
+        }
+        if intent == SubmissionIntent::Replacement && !attached && rest.trim().is_empty() {
+            self.error_message = Some("Restore the attachment or enter a fresh prompt.".into());
             return Ok(());
         }
         if session.is_draft || (!compact && session.status.is_running()) {
@@ -9161,7 +9214,7 @@ impl TuiApp {
             return Ok(());
         }
         let mut options = InteractiveLaunchOptions {
-            opencode_scope: None,
+            permissions: None,
             opencode_approval: self.composer.opencode_approval,
             agent_selection: (harness == InteractiveHarness::OpenCode)
                 .then(|| self.composer.active_target_config().agent_selection),
@@ -9185,7 +9238,6 @@ impl TuiApp {
                 harness,
                 preset,
                 self.focused_ask_role(),
-                config_root,
                 config,
             ),
             image_attachments: vec![],
@@ -9199,6 +9251,9 @@ impl TuiApp {
             && preset == InteractivePreset::Default
             && session.ask.is_none();
         if compact {
+            if !self.prepare_permissions(harness, &mut options) {
+                return Ok(());
+            }
             if check_trust
                 && !self.check_opencode_chat(&mut options, rest, intent, confirmation, &[])
             {
@@ -9213,14 +9268,10 @@ impl TuiApp {
             }
             return Ok(());
         }
-        let mut recovery = self.composer.snapshot_input(0);
-        let replay = intent == SubmissionIntent::Replay;
+        let mut recovery = self
+            .composer
+            .snapshot_input(self.correction_count(linked.0));
         if replay {
-            let saved = self
-                .interactive_sessions
-                .iter()
-                .find(|r| r.id == linked.0)
-                .and_then(|r| r.last_replay());
             let Some(saved) = saved else {
                 self.error_message =
                     Some("Exact replay unavailable. Use /fresh <prompt> or /clear.".into());
@@ -9259,8 +9310,7 @@ impl TuiApp {
             );
             if saved.preset == InteractivePreset::Review {
                 options.review = Some(saved.review.clone().unwrap_or(ReviewTarget::Custom));
-                let (_, config) = self.chat_launch_config(&session.cwd)?;
-                self.resolve_review_target_config(harness, &mut options, &config);
+                self.resolve_review_target_config(harness, &mut options, config);
             }
             options.prompt = saved.prompt.clone();
             recovery.text_files = match opencode::recover(&saved.text_files, &self.state_dir) {
@@ -9312,13 +9362,35 @@ impl TuiApp {
                 });
             }
             recovery.images = images;
-            if options.review.is_some() && !self.prepare_review(harness, &mut options, &intent) {
+            if options.review.is_some()
+                && !self.prepare_review(
+                    harness,
+                    &mut options,
+                    &intent,
+                    consent.review,
+                    &recovery.images,
+                )
+            {
                 return Ok(());
             }
-        } else if !self.validate_composer_image_input(
-            harness.harness_kind(),
-            options.harness_options.model.as_deref(),
-        ) {
+        } else {
+            // Ordinary /fresh arguments are literal. Only a recovered replay
+            // carries a skill, and only while its visible selector still matches.
+            let (selector, prompt) = split_slash_command_line(rest);
+            if let Some(RecoveredCommand::FreshSkill(skill)) = &self.composer.recovered_command
+                && selector.strip_prefix('/') == Some(skill.as_str())
+            {
+                options.skill = Some(skill.clone());
+                options.prompt = prompt.trim_start().to_owned();
+            }
+            if !self.validate_composer_image_input(
+                harness.harness_kind(),
+                options.harness_options.model.as_deref(),
+            ) {
+                return Ok(());
+            }
+        }
+        if options.review.is_none() && !self.prepare_permissions(harness, &mut options) {
             return Ok(());
         }
         if confirmation.is_some() && (!check_trust || options.review.is_some()) {
@@ -9345,12 +9417,8 @@ impl TuiApp {
             .display_prompt
             .get_or_insert_with(|| options.prompt.clone());
         let previous_id = linked.0;
-        self.open_native_chat(
-            harness,
-            options,
-            app_tx,
-            Some((linked.0, linked.1, recovery)),
-        );
+        let startup = LinkedStartup::new(previous_id, recovery, replay, &options);
+        self.open_native_chat(harness, options, app_tx, Some((linked.1, startup)));
         if self.error_message.is_none()
             && let Some(previous) = self.chat_drafts.get_mut(&previous_id)
         {
@@ -9407,25 +9475,86 @@ impl TuiApp {
         self.submit_interactive_launch(Some(skill), prompt, app_tx, SubmissionIntent::Queue)
     }
 
+    fn prepare_permissions(
+        &mut self,
+        harness: InteractiveHarness,
+        options: &mut InteractiveLaunchOptions,
+    ) -> bool {
+        if self.focused_ask().is_none()
+            && let Err(error) = self.chat_launch_cwd().and_then(|cwd| {
+                options.capture_permissions(&cwd, harness, &self.composer)?;
+                self.reconcile_permissions(&cwd, options, None)
+            })
+        {
+            self.error_message = Some(format!("Cannot prepare chat permissions. {error:#}"));
+            return false;
+        }
+        true
+    }
+
+    fn launch_confirmation_key(
+        &self,
+        options: &InteractiveLaunchOptions,
+        replay_images: &[ComposerImageAttachment],
+    ) -> String {
+        let images = replay_images
+            .iter()
+            .map(|image| crate::trust_store::sha256_hex(&image.png_bytes))
+            .collect::<Vec<_>>();
+        self.chat_confirmation_key(&(options, images))
+    }
+
     fn prepare_review(
         &mut self,
         harness: InteractiveHarness,
         options: &mut InteractiveLaunchOptions,
         intent: &SubmissionIntent,
+        consent: Option<&opencode::ReviewTrust>,
+        replay_images: &[ComposerImageAttachment],
     ) -> bool {
-        match self.apply_review_preset(harness, options) {
-            Ok(None) => return true,
-            Ok(Some(scope)) => {
-                self.opencode_view = Some(opencode::View::review(
-                    scope,
-                    options.skill.clone(),
-                    &options.prompt,
-                    intent.clone(),
-                ));
-            }
-            Err(error) => self.error_message = Some(format!("Cannot prepare review. {error:#}")),
+        if !self.prepare_permissions(harness, options) {
+            return false;
         }
-        false
+        let scope = options
+            .permissions
+            .as_deref()
+            .and_then(permissions::Snapshot::pending_review);
+        if let Some(consent) = consent {
+            let result = self.chat_launch_cwd().and_then(|cwd| {
+                anyhow::ensure!(
+                    scope.as_ref() == Some(&consent.scope)
+                        && self.launch_confirmation_key(options, replay_images) == consent.key
+                        && self.ensure_workspace_owner("trust Review Full Access"),
+                    "Review draft, permissions or repository changed. Retry submission."
+                );
+                let chat = self
+                    .focused_chat()
+                    .filter(|tab| !tab.transcript_only && !tab.awaiting_validation())
+                    .context("Review chat is unavailable. Retry submission.")?;
+                chat_tree::check_launch(&self.state_dir, chat.session_id, &cwd)?;
+                consent.scope.grant(&cwd)?;
+                self.permission_previews.invalidate();
+                options
+                    .permissions
+                    .as_deref_mut()
+                    .context("Missing Review permissions")?
+                    .confirm_review(&cwd)
+            });
+            if let Err(error) = result {
+                self.error_message = Some(format!("{error:#}"));
+                return false;
+            }
+        } else if let Some(scope) = scope {
+            self.opencode_view = Some(opencode::View::review(
+                scope,
+                options.skill.clone(),
+                &options.prompt,
+                intent.clone(),
+                self.launch_confirmation_key(options, replay_images),
+            ));
+            return false;
+        }
+        true
     }
 
     fn resolve_review_target_config(
@@ -9444,46 +9573,6 @@ impl TuiApp {
         options.harness_options.effort = target.effort;
     }
 
-    fn apply_review_preset(
-        &mut self,
-        harness: InteractiveHarness,
-        options: &mut InteractiveLaunchOptions,
-    ) -> Result<Option<ReviewScope>> {
-        let cwd = self.chat_launch_cwd()?;
-        let repo = crate::git::GitRepo::discover(&cwd)?;
-        let config = crate::runtime_config::load_validated_forgra_config(
-            repo.as_ref().map_or(&cwd, |r| &r.root),
-        )?;
-        self.resolve_review_target_config(harness, options, &config);
-        let policy = requested_review_policy(&config);
-        let settings = &mut options.harness_options;
-        if harness == InteractiveHarness::Muse {
-            settings.approval_policy = Some(if policy == ApprovalPolicy::AskUser {
-                policy
-            } else {
-                ApprovalPolicy::Auto
-            });
-            settings.codex_sandbox = None;
-            return Ok(None);
-        }
-        settings.approval_policy = Some(policy);
-        settings.codex_sandbox = Some(CodexSandboxMode::ReadOnly);
-        if harness != InteractiveHarness::Antigravity && repo.is_none() {
-            settings.approval_policy = Some(ApprovalPolicy::Auto);
-            self.status_message =
-                Some("Outside Git, Review is read-only with Auto (Conservative)".into());
-        } else if policy == ApprovalPolicy::FullAccess {
-            settings.codex_sandbox = None;
-            if harness != InteractiveHarness::Antigravity {
-                let scope = ReviewScope::load(&cwd, harness, settings.opencode_agent.clone())?;
-                if !scope.trusted()? {
-                    return Ok(Some(scope));
-                }
-            }
-        }
-        Ok(None)
-    }
-
     fn preflight_opencode_chat(
         &mut self,
         cwd: &Utf8Path,
@@ -9491,20 +9580,36 @@ impl TuiApp {
         confirmation: Option<opencode::Confirmation<'_>>,
         pending: impl FnOnce(&Self, &InteractiveLaunchOptions) -> (opencode::TrustAction, String),
     ) -> Result<bool> {
+        let snapshot = options
+            .permissions
+            .as_deref()
+            .context("Missing OpenCode permissions")?;
+        if confirmation.is_none() && !snapshot.needs_chat_confirmation() {
+            return Ok(true);
+        }
         let scope = opencode::ChatScope::load(
             cwd,
             interactive_preset_role(InteractivePreset::Default),
             options.harness_options.opencode_agent.as_deref(),
         )?;
+        anyhow::ensure!(
+            options.opencode_launch_id() == Some(scope.launch_id().as_str()),
+            "OpenCode repository, profile or agent changed. Retry submission."
+        );
+        let (action, key) = pending(self, options);
         if let Some(decision) = confirmation {
-            let (_, key) = pending(self, options);
-            if let Some(policy) = self.apply_chat_decision(&scope, &key, decision)? {
-                options.opencode_approval = Some(policy);
-                options.harness_options.approval_policy = Some(policy);
+            let policy = self.apply_chat_decision(&scope, &key, decision)?;
+            if policy.is_some() {
+                options.opencode_approval = policy;
             }
-        } else if scope.needs_confirmation(options.harness_options.full_access_requested()) {
+            let snapshot = options
+                .permissions
+                .as_deref_mut()
+                .context("Missing OpenCode permissions")?;
+            snapshot.confirm_chat(policy);
+            snapshot.apply(&mut options.harness_options);
+        } else {
             if self.opencode_view.is_none() {
-                let (action, key) = pending(self, options);
                 self.opencode_view = Some(opencode::View::trust(
                     scope,
                     action,
@@ -9514,7 +9619,6 @@ impl TuiApp {
             }
             return Ok(false);
         }
-        options.opencode_scope = Some(scope.launch_id());
         Ok(true)
     }
 
@@ -9532,17 +9636,13 @@ impl TuiApp {
         );
         let result = self.chat_launch_cwd().and_then(|cwd| {
             self.preflight_opencode_chat(&cwd, options, confirmation, |app, options| {
-                let images = replay_images
-                    .iter()
-                    .map(|image| crate::trust_store::sha256_hex(&image.png_bytes))
-                    .collect::<Vec<_>>();
                 (
                     opencode::TrustAction::Chat {
                         skill: options.skill.clone(),
                         prompt: prompt.into(),
                         intent,
                     },
-                    app.chat_confirmation_key(&(options, images)),
+                    app.launch_confirmation_key(options, replay_images),
                 )
             })
         });
@@ -9567,7 +9667,13 @@ impl TuiApp {
         app_tx: &mpsc::UnboundedSender<TuiMessage>,
         intent: SubmissionIntent,
     ) -> Result<()> {
-        self.submit_scoped_launch(skill, raw_prompt, app_tx, intent, None)
+        self.submit_scoped_launch(
+            skill,
+            raw_prompt,
+            app_tx,
+            intent,
+            LaunchConfirmation::default(),
+        )
     }
 
     pub(super) fn submit_scoped_launch(
@@ -9576,9 +9682,19 @@ impl TuiApp {
         raw_prompt: &str,
         app_tx: &mpsc::UnboundedSender<TuiMessage>,
         intent: SubmissionIntent,
-        confirmation: Option<opencode::Confirmation<'_>>,
+        consent: LaunchConfirmation<'_>,
     ) -> Result<()> {
+        let confirmation = consent.chat;
         let chat = self.focused_chat();
+        let intent = if matches!(
+            intent,
+            SubmissionIntent::Automatic | SubmissionIntent::Queue
+        ) && self.recovered_review_clarification()
+        {
+            SubmissionIntent::Review(ReviewTarget::Custom)
+        } else {
+            intent
+        };
         let clear_for_review = matches!(intent, SubmissionIntent::Review(_))
             && chat.is_some_and(|t| !t.is_draft && t.ask.is_none());
         if !clear_for_review
@@ -9588,7 +9704,7 @@ impl TuiApp {
             self.status_message = Some("Still sending".into());
             return Ok(());
         }
-        let (config_root, config) = match self
+        let config = match self
             .chat_launch_cwd()
             .and_then(|cwd| self.chat_launch_config(&cwd))
         {
@@ -9602,14 +9718,7 @@ impl TuiApp {
             intent,
             SubmissionIntent::Replay | SubmissionIntent::Replacement | SubmissionIntent::Compact
         ) {
-            return self.submit_session_command(
-                raw_prompt,
-                app_tx,
-                intent,
-                confirmation,
-                &config_root,
-                &config,
-            );
+            return self.submit_session_command(raw_prompt, app_tx, intent, consent, &config);
         }
         let selected_harness = self.composer.interactive_harness;
         let preset = self.composer.interactive_preset.persistent();
@@ -9650,7 +9759,6 @@ impl TuiApp {
             selected_harness,
             preset,
             self.focused_ask_role(),
-            &config_root,
             &config,
         );
         if selected_harness == InteractiveHarness::OpenCode
@@ -9687,7 +9795,7 @@ impl TuiApp {
                     && !prompt.trim_start().starts_with('/')
             });
         let mut options = InteractiveLaunchOptions {
-            opencode_scope: None,
+            permissions: None,
             opencode_approval: self.composer.opencode_approval,
             agent_selection: (selected_harness == InteractiveHarness::OpenCode)
                 .then(|| self.composer.active_target_config().agent_selection),
@@ -9706,16 +9814,20 @@ impl TuiApp {
             image_attachments: Vec::new(),
         };
         if let SubmissionIntent::Review(target) = &intent {
-            if !self.prepare_review(selected_harness, &mut options, &intent) {
-                return Ok(());
-            }
+            self.resolve_review_target_config(selected_harness, &mut options, &config);
             if *target != ReviewTarget::Custom {
                 options.display_prompt = Some(target.description());
             }
             options.review = Some(target.clone());
+            if !self.prepare_review(selected_harness, &mut options, &intent, consent.review, &[]) {
+                return Ok(());
+            }
         } else if let Some(active) = active_review {
             options.preset = active.preset;
             options.harness_options = active.harness_options.clone();
+            options.permissions.clone_from(&active.permissions);
+        } else if !self.prepare_permissions(selected_harness, &mut options) {
+            return Ok(());
         }
         let image_model = options.harness_options.model.clone();
         let active_images = intent == SubmissionIntent::Automatic
@@ -9764,6 +9876,7 @@ impl TuiApp {
             self.clear_chat_then(move |app| {
                 app.composer.restore_input(input);
                 app.composer.chat_approval = approval;
+                app.composer.opencode_approval = options.opencode_approval;
                 app.open_native_chat(selected_harness, options, &tx, None);
             });
             return Ok(());
@@ -9771,14 +9884,17 @@ impl TuiApp {
         if clear_for_review {
             // Move only this submission to the new draft for history and first-send recovery.
             let prompt = std::mem::take(&mut self.composer.prompt);
+            let command = self.composer.recovered_command.take();
             let pastes = std::mem::take(&mut self.composer.collapsed_pastes);
             let images = std::mem::take(&mut self.composer.image_attachments);
             let files = std::mem::take(&mut self.composer.text_files);
             let reply_approval = self.composer.chat_approval;
             self.clear_chat_in_place();
             self.composer.chat_approval = reply_approval;
+            self.composer.opencode_approval = options.opencode_approval;
             self.composer.text_files = files;
             self.composer.set_prompt(prompt);
+            self.composer.recovered_command = command;
             self.composer.collapsed_pastes = pastes;
             self.composer.image_attachments = images;
         }
@@ -9788,8 +9904,7 @@ impl TuiApp {
             | SubmissionIntent::Compact
             | SubmissionIntent::ProviderCommand
             | SubmissionIntent::Queue
-            | SubmissionIntent::Review(_)
-            | SubmissionIntent::ImplementInSession => false,
+            | SubmissionIntent::Review(_) => false,
             SubmissionIntent::Automatic => match self.try_steering(options.clone()) {
                 Ok(sent) => sent,
                 Err(error) => {
@@ -9804,9 +9919,7 @@ impl TuiApp {
             return Ok(());
         }
         let options_review = options.review.is_some();
-        if !steering
-            && !self.submit_focused_codex_session_turn_with_intent(options.clone(), &intent, app_tx)
-        {
+        if !steering && !self.submit_focused_codex_session_turn(options.clone(), app_tx) {
             self.open_native_chat(selected_harness, options, app_tx, None);
             if self.tree.open {
                 // The replacement worker clears input only after durable publication.
@@ -9961,7 +10074,8 @@ impl TuiApp {
         display: &str,
         raw_prompt: &str,
     ) -> Result<Option<InteractiveLaunchOptions>> {
-        let (config_root, config) = match self.chat_launch_config(cwd) {
+        crate::runtime_config::check_launch_harness_settings(&self.state_dir)?;
+        let config = match self.chat_launch_config(cwd) {
             Ok(settings) => settings,
             Err(error) => {
                 self.error_message = Some(error.to_string());
@@ -9977,14 +10091,8 @@ impl TuiApp {
         {
             return Ok(None);
         }
-        let harness_options = self.interactive_harness_options_for_project(
-            composer,
-            harness,
-            preset,
-            None,
-            &config_root,
-            &config,
-        );
+        let harness_options =
+            self.interactive_harness_options_for_project(composer, harness, preset, None, &config);
         let writable =
             harness == InteractiveHarness::OpenCode && preset == InteractivePreset::Default;
         anyhow::ensure!(
@@ -10000,7 +10108,7 @@ impl TuiApp {
             return Ok(None);
         }
         let mut options = InteractiveLaunchOptions {
-            opencode_scope: None,
+            permissions: None,
             opencode_approval: composer.opencode_approval,
             agent_selection: (harness == InteractiveHarness::OpenCode)
                 .then(|| composer.active_target_config().agent_selection),
@@ -10018,6 +10126,14 @@ impl TuiApp {
             harness_options,
             image_attachments: Vec::new(),
         };
+        let checked = options
+            .capture_permissions(cwd, harness, composer)
+            .and_then(|_| self.reconcile_permissions(cwd, &options, Some((plan.origin, composer))));
+        if plan.foreground {
+            checked?;
+        } else {
+            checked.context("Background implementation stopped")?;
+        }
         if writable {
             let ready = self.preflight_opencode_chat(
                 cwd,
@@ -10055,6 +10171,11 @@ impl TuiApp {
         }
         options.image_attachments =
             self.persist_plan_image_attachments(&composer.image_attachments)?;
+        if harness == InteractiveHarness::Muse
+            && !self.preflight_muse_plan(plan, cwd, composer, &options)?
+        {
+            return Ok(None);
+        }
         self.error_message = None;
         Ok(Some(options))
     }
@@ -10493,12 +10614,8 @@ impl TuiApp {
         harness: InteractiveHarness,
         preset: InteractivePreset,
     ) -> HarnessOptions {
-        self.interactive_harness_options_with(
-            &self.composer,
-            harness,
-            preset,
-            self.focused_ask_role(),
-        )
+        self.interactive_harness_options_for_launch(self.composer_profiles_root(), harness, preset)
+            .unwrap()
     }
 
     pub(super) fn interactive_harness_options_for_launch(
@@ -10507,33 +10624,19 @@ impl TuiApp {
         harness: InteractiveHarness,
         preset: InteractivePreset,
     ) -> Result<HarnessOptions> {
-        let (config_root, config) = self.chat_launch_config(cwd)?;
-        Ok(self.interactive_harness_options_for_project(
+        let config = self.chat_launch_config(cwd)?;
+        let ask = self.focused_ask_role();
+        let mut options = self.interactive_harness_options_for_project(
             &self.composer,
             harness,
             preset,
-            self.focused_ask_role(),
-            &config_root,
-            &config,
-        ))
-    }
-
-    #[cfg(all(test, feature = "tui-harness-tests"))]
-    pub(super) fn interactive_harness_options_with(
-        &self,
-        composer: &ComposerState,
-        harness: InteractiveHarness,
-        preset: InteractivePreset,
-        ask: Option<HarnessRole>,
-    ) -> HarnessOptions {
-        self.interactive_harness_options_for_project(
-            composer,
-            harness,
-            preset,
             ask,
-            self.composer_profiles_root(),
-            self.composer_profiles(),
-        )
+            &config,
+        );
+        if ask.is_none() {
+            permissions::Snapshot::load(cwd, harness, preset, &self.composer)?.apply(&mut options);
+        }
+        Ok(options)
     }
 
     fn interactive_harness_options_for_project(
@@ -10542,7 +10645,6 @@ impl TuiApp {
         harness: InteractiveHarness,
         preset: InteractivePreset,
         ask: Option<HarnessRole>,
-        project_root: &Utf8Path,
         project: &crate::harness_config::ForgraConfig,
     ) -> HarnessOptions {
         if let Some(role) = ask {
@@ -10553,52 +10655,20 @@ impl TuiApp {
             restrict_ask(&mut options);
             return options;
         }
-        let config = gate_repo_codex_config(project_root, project.clone())
-            .map(|(config, _trust)| config)
-            .unwrap_or_else(|_| project.clone());
-        let config =
-            if harness == InteractiveHarness::OpenCode && preset == InteractivePreset::Default {
-                config
-            } else {
-                crate::opencode_trust::gate_repo_opencode_config(project_root, config.clone())
-                    .map(|(config, _trust)| config)
-                    .unwrap_or(config)
-            };
         let mut options = self
-            .composer_launch_target_config_for(composer, harness, preset, &config)
+            .composer_launch_target_config_for(composer, harness, preset, project)
             .harness_options();
-        let profile = profile_for_role_or_default(&config, interactive_preset_role(preset));
-        options.approval_policy = if preset == InteractivePreset::Default {
-            if harness == InteractiveHarness::OpenCode {
-                Some(composer.opencode_chat_policy(profile.approval_policy))
-            } else {
-                composer.chat_approval.or(profile.approval_policy)
-            }
-        } else {
-            profile.approval_policy
-        };
-        if matches!(
-            harness,
-            InteractiveHarness::OpenCode | InteractiveHarness::Muse
-        ) {
-            options.codex_sandbox = None;
-        } else {
-            options.codex_sandbox = profile.codex_sandbox;
-        }
+        let profile = profile_for_role_or_default(project, interactive_preset_role(preset));
         if harness == InteractiveHarness::Codex && options.codex_service_tier.is_none() {
             options.codex_service_tier = profile.codex_service_tier;
         }
         options
     }
 
-    fn chat_launch_config(
-        &self,
-        cwd: &Utf8Path,
-    ) -> Result<(Utf8PathBuf, crate::harness_config::ForgraConfig)> {
+    fn chat_launch_config(&self, cwd: &Utf8Path) -> Result<crate::harness_config::ForgraConfig> {
         let root = crate::git::GitRepo::discover(cwd)?
             .map_or_else(|| self.state_dir.clone(), |repo| repo.root);
-        let config = crate::runtime_config::load_repo_launch_config(&root, &self.state_dir)?;
-        Ok((root, config))
+        crate::runtime_config::load_repo_launch_config(&root, &self.state_dir)
     }
 
     fn composer_effort_entries(&self) -> Vec<PickerEntry> {

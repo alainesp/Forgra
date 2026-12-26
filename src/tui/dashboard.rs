@@ -8919,7 +8919,7 @@ mod tests {
         let root = Utf8PathBuf::from_path_buf(temp.path().to_path_buf()).unwrap();
         let launch = |preset| InteractiveLaunchOptions {
             opencode_approval: None,
-            opencode_scope: None,
+            permissions: None,
             agent_selection: None,
             provider_command: false,
             text_files: vec![],
@@ -9057,7 +9057,7 @@ mod tests {
             }
             let launch = |preset| InteractiveLaunchOptions {
                 opencode_approval: None,
-                opencode_scope: None,
+                permissions: None,
                 agent_selection: None,
                 provider_command: false,
                 text_files: vec![],

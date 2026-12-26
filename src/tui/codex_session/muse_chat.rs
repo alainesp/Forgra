@@ -49,8 +49,43 @@ impl crate::muse::Chat for Host<'_> {
             _ => Ok(()),
         }
     }
-    fn approval(&self, audit: crate::harness_adapters::approval::Resolution) -> Result<()> {
+    fn approval(&mut self, mut audit: crate::harness_adapters::approval::Resolution) -> Result<()> {
+        if let Some(snapshot) = &self.context.options.permissions {
+            let mut approval = snapshot.resolve();
+            approval.effective = audit.effective;
+            approval.provider_setting = audit.provider_setting;
+            approval.provider_sandbox = audit.provider_sandbox;
+            if let Some(reason) = audit.reason {
+                approval.add_reason(&reason);
+            }
+            if approval.requested != approval.effective {
+                let event = crate::artifacts::TranscriptEvent::tool_output(
+                    Some("approval".into()),
+                    Some("muse".into()),
+                    approval.notice_for_provider(true, "Muse"),
+                );
+                self.stream(
+                    crate::harness_adapters::HarnessStreamEvent::SemanticTranscript {
+                        step_id: "chat".into(),
+                        event,
+                    },
+                )?;
+            }
+            audit = approval;
+        }
         self.send(CodexSessionEvent::Approval(audit))
+    }
+    fn verify_permissions(&self) -> Result<()> {
+        self.context
+            .options
+            .verify_permissions(self.context.base_dir)
+    }
+    fn verify_consent(&self) -> Result<()> {
+        self.verify_permissions()?;
+        if let Some(snapshot) = &self.context.options.permissions {
+            snapshot.verify_muse_consent()?;
+        }
+        Ok(())
     }
     async fn opened(&mut self, id: &str) -> Result<()> {
         self.id = id.into();
@@ -101,6 +136,58 @@ impl crate::muse::Chat for Host<'_> {
     }
 }
 
+// Plan consent and MSP dispatch must use the same role, catalog and posture.
+impl InteractiveLaunchOptions {
+    pub(in crate::tui) fn muse_request(
+        &self,
+        cwd: &Utf8Path,
+        ask: bool,
+        mut execution: HarnessExecution,
+    ) -> HarnessRequest {
+        let write =
+            !ask && self.preset == InteractivePreset::Default && !self.restricted_read_only();
+        let role = if ask {
+            HarnessRole::WorkflowAsk
+        } else if write {
+            HarnessRole::WorkflowImplement
+        } else if self.preset == InteractivePreset::Review {
+            HarnessRole::WorkflowReview
+        } else {
+            HarnessRole::WorkflowPlan
+        };
+        execution.workspace.catalog_root = Some(
+            self.permissions
+                .as_ref()
+                .map_or_else(|| cwd.to_owned(), |s| s.root.clone()),
+        );
+        HarnessRequest {
+            harness: HarnessKind::Muse,
+            harness_role: Some(role),
+            step_id: "chat".into(),
+            skill: None,
+            skill_source: None,
+            prompt: self.prompt.clone(),
+            image_attachments: self.image_attachments.clone(),
+            cwd: cwd.to_owned(),
+            output_schema: Value::Null,
+            output_format: StepArtifactFormat::Markdown,
+            timeout: Duration::ZERO,
+            mode: if write {
+                StepMode::Mutating
+            } else {
+                StepMode::ReadOnly
+            },
+            permission: if write {
+                PermissionPosture::WorkspaceWrite
+            } else {
+                PermissionPosture::ReadOnly
+            },
+            options: self.harness_options.clone(),
+            execution,
+        }
+    }
+}
+
 pub(super) async fn run(
     mut launch: CodexSessionTurnLaunch,
     app_tx: mpsc::UnboundedSender<TuiMessage>,
@@ -117,7 +204,15 @@ pub(super) async fn run(
         .join("muse.json");
     let mut options = launch.options.clone();
     let reset_model = path.try_exists()?
-        && crate::muse::Recovery::clears_model(&path, options.harness_options.model.as_deref())?;
+        && crate::muse::Recovery::clears_model(
+            &path,
+            options.harness_options.model.as_deref(),
+            options
+                .permissions
+                .as_ref()
+                .filter(|_| !handoff)
+                .map(|s| s.root.as_path()),
+        )?;
     let notice = if let Some(key) = launch.ask
         && (!path.try_exists()? || reset_model)
     {
@@ -126,10 +221,7 @@ pub(super) async fn run(
         None
     };
     let plan = is_plan_request(&options);
-    let write = launch.ask.is_none()
-        && options.preset == InteractivePreset::Default
-        && !options.restricted_read_only();
-    let mut prompt = options.prompt.clone();
+    let prompt = &mut options.prompt;
     if plan {
         prompt.push_str("\n\nEnclose the complete final proposed plan in <proposed_plan>...</proposed_plan>. Never use these tags for questions or ordinary responses.");
     }
@@ -145,41 +237,12 @@ pub(super) async fn run(
             crate::trust_store::sha256_hex(content.as_bytes()) == source.content_sha256,
             "Muse skill changed"
         );
-        prompt = format!("Selected skill {skill}:\n{content}\n\n{prompt}");
+        *prompt = format!("Selected skill {skill}:\n{content}\n\n{prompt}");
     }
-    let role = if launch.ask.is_some() {
-        HarnessRole::WorkflowAsk
-    } else if write {
-        HarnessRole::WorkflowImplement
-    } else if options.preset == InteractivePreset::Review {
-        HarnessRole::WorkflowReview
-    } else {
-        HarnessRole::WorkflowPlan
-    };
-    let mut request = HarnessRequest {
-        harness: HarnessKind::Muse,
-        harness_role: Some(role),
-        step_id: "chat".into(),
-        skill: None,
-        skill_source: None,
-        prompt: prompt.clone(),
-        image_attachments: options.image_attachments,
-        cwd: launch.cwd.clone(),
-        output_schema: Value::Null,
-        output_format: StepArtifactFormat::Markdown,
-        timeout: Duration::ZERO,
-        mode: if write {
-            StepMode::Mutating
-        } else {
-            StepMode::ReadOnly
-        },
-        permission: if write {
-            PermissionPosture::WorkspaceWrite
-        } else {
-            PermissionPosture::ReadOnly
-        },
-        options: options.harness_options,
-        execution: HarnessExecution::new(
+    let mut request = options.muse_request(
+        &launch.cwd,
+        launch.ask.is_some(),
+        HarnessExecution::new(
             HarnessExecutionControl::new(launch.cancellation_token.clone(), 0),
             Default::default(),
             HarnessExecutionWorkspace::new(
@@ -187,13 +250,12 @@ pub(super) async fn run(
                 Some(launch.cwd.clone()),
                 launch.project_environment,
             )
-            .with_catalog_root(&launch.cwd)
             .with_muse(Some(crate::muse::Recovery {
                 path: path.clone(),
                 fresh: handoff || reset_model,
             })),
         ),
-    };
+    );
     let context = CodexSessionTurnContext {
         evidence: None,
         harness: launch.harness,
@@ -233,11 +295,14 @@ pub(super) async fn run(
             !history.is_empty(),
             "Previous Muse context unavailable. Use /fresh."
         );
-        prompt = format!("Previous conversation:{history}\n\nCurrent question:\n{prompt}");
+        request.prompt = format!(
+            "Previous conversation:{history}\n\nCurrent question:\n{}",
+            request.prompt
+        );
         request.execution.workspace.muse_recovery =
             Some(crate::muse::Recovery { path, fresh: true });
     }
-    let outcome = crate::muse::execute(&request, &prompt, false, Some(&mut host)).await;
+    let outcome = crate::muse::execute(&request, &request.prompt, false, Some(&mut host)).await;
     if launch.cancellation_token.is_cancelled() {
         return Ok(CodexSessionEvent::Stopped);
     }

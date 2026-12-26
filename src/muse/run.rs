@@ -9,6 +9,7 @@ use crate::{
     artifacts::{HarnessInvocationActual, StepUsageMetrics, TranscriptEvent},
     harness_adapters::{HarnessLiveAnswer, HarnessRequest, HarnessUserQuestion},
     muse_trust::{Consent, Policy, resolve},
+    workflows::types::HarnessRole,
 };
 use anyhow::bail;
 use camino::Utf8Path;
@@ -19,7 +20,11 @@ pub(super) type Rpc = Connection<BufReader<ChildStdout>, ChildStdin>;
 #[async_trait::async_trait]
 pub(crate) trait Chat: Send {
     fn stream(&mut self, event: HarnessStreamEvent) -> Result<()>;
-    fn approval(&self, audit: crate::harness_adapters::approval::Resolution) -> Result<()>;
+    fn approval(&mut self, audit: crate::harness_adapters::approval::Resolution) -> Result<()>;
+    fn verify_permissions(&self) -> Result<()>;
+    fn verify_consent(&self) -> Result<()> {
+        self.verify_permissions()
+    }
     async fn opened(&mut self, id: &str) -> Result<()>;
     async fn sent(&mut self) -> Result<()>;
     async fn question(&mut self, question: HarnessUserQuestion) -> Result<HarnessLiveAnswer>;
@@ -50,7 +55,7 @@ pub(super) fn string<'a>(v: &'a Value, key: &str) -> Result<&'a str> {
         .with_context(|| format!("Missing MSP {key}"))
 }
 
-fn validate_workspace(req: &HarnessRequest) -> Result<()> {
+pub(crate) fn validate_workspace(req: &HarnessRequest) -> Result<()> {
     ensure!(
         req.image_attachments.is_empty(),
         "Muse image support is unverified. Remove images before submission."
@@ -68,7 +73,11 @@ fn validate_workspace(req: &HarnessRequest) -> Result<()> {
     Ok(())
 }
 
-fn consent_approved(response: HarnessLiveAnswer, token: &str, action: &str) -> Result<bool> {
+pub(crate) fn consent_approved(
+    response: HarnessLiveAnswer,
+    token: &str,
+    action: &str,
+) -> Result<bool> {
     let index = response.selected_index;
     let label = [action, "Cancel"]
         .get(index)
@@ -108,7 +117,7 @@ pub(crate) async fn consent(req: &HarnessRequest, host: Option<&mut dyn Chat>) -
 
 async fn confirm(
     req: &HarnessRequest,
-    host: Option<&mut dyn Chat>,
+    mut host: Option<&mut dyn Chat>,
     question: HarnessUserQuestion,
 ) -> Result<bool> {
     let action = question
@@ -122,7 +131,7 @@ async fn confirm(
         .to_owned();
     let cancel = &req.execution.control.cancellation_token;
     let ask = async {
-        if let Some(host) = host {
+        if let Some(host) = host.as_mut() {
             return host.question(question).await;
         }
         super::dialog::workflow_question(req, question, &token).await
@@ -136,6 +145,11 @@ async fn confirm(
         return Ok(false);
     }
     validate_workspace(req)?;
+    // The chat directory may have acquired a different Git owner while the
+    // question was open. Check it before granting access to the catalog root.
+    if let Some(host) = host {
+        host.verify_consent()?;
+    }
     Ok(true)
 }
 
@@ -220,6 +234,9 @@ pub(crate) async fn execute(
         .stderr(Stdio::piped())
         .kill_on_drop(true);
     configure_async_process_group(&mut cmd, ProcessTermination::ProcessTree);
+    if let Some(host) = chat.as_ref() {
+        host.verify_permissions()?;
+    }
     let mut child = cmd.spawn().context("Muse launcher failed")?;
     let mut tree =
         AsyncProcessTree::attach(&child, "Muse execution", ProcessTermination::ProcessTree);
@@ -426,13 +443,19 @@ async fn run(
     if let Some(r) = recovery
         && r.path.try_exists()?
     {
-        let saved = Recovery::load(&r.path)?;
+        let mut saved = Recovery::load(&r.path)?;
         if !r.fresh
             && (!saved.complete
                 || chat.is_some()
                 || saved.attempt == req.execution.control.attempt
                 || saved.result.is_none())
         {
+            if chat.is_some()
+                && req.harness_role != Some(HarnessRole::WorkflowAsk)
+                && let Some(target) = &ws.catalog_root
+            {
+                saved.bind_chat_target(target);
+            }
             ensure!(
                 saved.workspace == root
                     && saved.cwd == req.cwd
@@ -548,7 +571,11 @@ async fn run(
         "Mismatched Muse session"
     );
     let mut state = old.unwrap_or_else(|| State {
-        version: 1,
+        version: if chat.is_some() && req.harness_role != Some(HarnessRole::WorkflowAsk) {
+            State::OWNER_BOUND_CHAT
+        } else {
+            1
+        },
         owner: recovery.map(|r| r.path.clone()).unwrap_or_default(),
         workspace: root.to_owned(),
         cwd: req.cwd.clone(),
@@ -608,8 +635,12 @@ async fn run(
         confirm_mode(rpc, session, "promptUnmatched").await?;
         audit.effective = crate::harness_adapters::ApprovalPolicy::Auto;
         audit.provider_setting = "promptUnmatched".into();
-        audit.reason =
-            Some("Muse Native Auto could not be confirmed. Using conservative approval".into());
+        let reason = "Muse Native Auto could not be confirmed. Using conservative approval";
+        if chat.is_some() {
+            audit.add_reason(reason);
+        } else {
+            audit.reason = Some(reason.into());
+        }
     }
     req.execution.output.record_approval(&audit);
     if let Some(host) = chat.as_mut() {
@@ -648,14 +679,17 @@ async fn run(
             p.plan_answer(answer)?
         );
     }
-    if let Some(host) = chat.as_mut() {
-        host.opened(id).await?;
-    }
+    let mut opening = chat.is_some();
     loop {
         ensure!(
             resolve(req, chat.is_some())? == policy,
             "Muse authorization changed"
         );
+        if opening && let Some(host) = chat.as_mut() {
+            host.verify_permissions()?;
+            host.opened(id).await?;
+            opening = false;
+        }
         if !continuing {
             let command = Uuid::now_v7();
             state.command = Some(command);
@@ -708,11 +742,17 @@ async fn run(
                 } => {
                     use crate::acp::Delivery;
                     let host = chat.as_mut().context("Missing Muse chat")?;
-                    if !input.images.is_empty() || resolve(req,true)? != policy {
+                    let authorized = || resolve(req, true).is_ok_and(|current| current == policy);
+                    if !input.images.is_empty() || !authorized() {
                         host.delivery(input.id, Delivery::NotSent).await?;
                         continue;
                     }
                     host.delivery(input.id, Delivery::Dispatched).await?;
+                    // Recheck both the chat directory and the grant after saving dispatch.
+                    if host.verify_permissions().is_err() || !authorized() {
+                        host.delivery(input.id, Delivery::NotSent).await?;
+                        continue;
+                    }
                     let command = Uuid::now_v7();
                     state.command = Some(command);
                     state.save()?;
@@ -1310,13 +1350,15 @@ pub(crate) async fn fork(
     id: &str,
 ) -> Result<()> {
     let mut state = Recovery::load(source)?;
+    let (target, _) = crate::git::GitRepo::verified_chat_location(root)?;
+    state.bind_chat_target(&target);
     ensure!(
         state.complete
             && state.session == id
             && state.workspace == root
             && state.cwd == root
             && state.invocation == "chat"
-            && state.target.as_deref() == Some(root)
+            && state.target == Some(target)
             && !dest.try_exists()?,
         "Invalid Muse fork owner"
     );

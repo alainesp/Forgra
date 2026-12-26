@@ -48,8 +48,7 @@ mod deps {
         tasks_root, utf8_path_buf, write_json,
     };
     pub(super) use crate::codex_trust::{
-        evaluate_codex_trust, gate_repo_codex_config, revoke_codex_profile_trust,
-        trust_codex_profile,
+        evaluate_codex_trust, revoke_codex_profile_trust, trust_codex_profile,
     };
     pub(super) use crate::command_display::{
         normalize_codex_shell_wrapper_lines, normalize_shell_command_display,
@@ -169,6 +168,7 @@ mod onboarding;
 mod output_buffer;
 mod owner;
 mod panes;
+mod permissions;
 mod process;
 mod project_launcher;
 mod project_picker;

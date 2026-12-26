@@ -747,8 +747,10 @@ fn completion_result_dialog_ctrl_a_copies_source_markdown() {
 
     take_test_clipboard_text();
     app.handle_key(ctrl_key('a'), &app_tx, &log_tx).unwrap();
+    render_to_text(&mut app, 160, 100);
     render_to_text(&mut app, 42, 16);
     render_to_text(&mut app, 200, 60);
+    render_to_text(&mut app, 160, 100);
     app.handle_key(ctrl_key('c'), &app_tx, &log_tx).unwrap();
     assert_eq!(take_test_clipboard_text().as_deref(), Some(answer));
 }
@@ -1454,6 +1456,14 @@ fn completion_result_dialog_short_markdown_fits_without_scroll() {
 
     finish_task_ok(&mut app, task_key, task_id, task_dir, TaskStatus::Completed);
     show_dashboard_for_modal(&mut app);
+    let _guard = super::super::guarded_fs::forbid_io();
+    for _ in 0..2 {
+        render_to_buffer(&mut app, 160, 100);
+        let body = app.layout.completion_result_body_hit.as_ref().unwrap();
+        assert_eq!(body.dialog_area.width, 144);
+        assert_eq!(body.dialog_area.height as usize, body.row_count + 6);
+        assert_eq!(body.max_scroll, 0);
+    }
     render_to_buffer(&mut app, 100, 16);
     let body = app
         .layout
@@ -1491,6 +1501,49 @@ fn completion_result_dialog_short_markdown_fits_without_scroll() {
         );
         assert_eq!(bottom_border_y, button.area.y.saturating_add(2));
     }
+}
+
+#[test]
+fn portrait_ask_result_reflows_and_restores_the_passage_and_controls_without_io() {
+    let (_temp, root) = temp_root();
+    let answer = (0..120)
+        .map(|n| format!("Paragraph {n} {}", "wrapped ".repeat(15)))
+        .collect::<Vec<_>>()
+        .join("\n\n");
+    let (id, dir) = write_completed_ask_task(&root, "ask", "Question", &answer);
+    let mut app = test_app(root);
+    let key = seed_active_task_for_finished_task(&mut app, id, dir.clone());
+    finish_task_ok(&mut app, key, id, dir, TaskStatus::Completed);
+    show_dashboard_for_modal(&mut app);
+    let _guard = super::super::guarded_fs::forbid_io();
+    render_to_buffer(&mut app, 160, 100);
+    app.handle_completion_result_dialog_key(KeyEvent::new(KeyCode::PageDown, KeyModifiers::NONE));
+    let buffer = render_to_buffer(&mut app, 160, 100);
+    let hit = app.layout.completion_result_body_hit.as_ref().unwrap();
+    assert_eq!(hit.dialog_area.width, 144);
+    assert!(hit.scroll > 0);
+    let passage = buffer_area_text(&buffer, hit.text_area);
+    let rows = hit.row_count;
+    render_to_buffer(&mut app, 110, 40);
+    let narrow = app.layout.completion_result_body_hit.as_ref().unwrap();
+    assert!(narrow.row_count > rows);
+    let buffer = render_to_buffer(&mut app, 160, 100);
+    let restored = app.layout.completion_result_body_hit.as_ref().unwrap();
+    // A generated blank line can reflow onto the start of its paragraph.
+    let visible = buffer_area_text(&buffer, restored.text_area);
+    assert_eq!(
+        visible.trim_start().lines().next(),
+        passage.trim_start().lines().next()
+    );
+    assert_eq!(app.layout.completion_result_button_hits.len(), 3);
+    let close = completion_result_button_hit(&app, CompletionResultDialogButton::Close).area;
+    assert_eq!(buffer_area_text(&buffer, close), "[ Close ]");
+    app.handle_mouse_event(mouse(
+        MouseEventKind::Down(MouseButton::Left),
+        close.x,
+        close.y,
+    ));
+    assert!(app.pending_completion_result_dialog().is_none());
 }
 
 #[test]
@@ -3316,6 +3369,62 @@ fn model_picker_provider_warnings_reach_workflow_and_role_entries() {
 }
 
 #[test]
+fn portrait_review_stays_by_the_card_when_five_checklist_rows_fit() {
+    let (_temp, root) = temp_root();
+    let run = seed_review_approval_run(
+        &root,
+        json!({"blockers": [{"impact": "high", "issue": "review line\n".repeat(12)}]}),
+    );
+    let mut app = test_app(root);
+    app.selected_task_card = Some(TaskCardSelection::Recent(run.metadata.id));
+    let question = app.pending_user_question_dialog().unwrap();
+    let _guard = super::super::guarded_fs::forbid_io();
+    for height in [100, 80, 100] {
+        let mut terminal = Terminal::new(TestBackend::new(160, height)).unwrap();
+        let card_area = Rect::new(0, 0, 120, height - 13);
+        terminal
+            .draw(|frame| {
+                let hits = render_approval_dialog(
+                    frame,
+                    frame.area(),
+                    &question,
+                    ApprovalDialogRenderOptions {
+                        feedback: None,
+                        state: None,
+                        reading: &mut DialogReading::default(),
+                        selection: None,
+                        has_active_tasks: false,
+                        palette: app.palette,
+                        icon_mode: app.icon_mode,
+                        anchor: Some(DialogAnchor {
+                            card_area,
+                            task_card: true,
+                            connector_style: Default::default(),
+                            ownership_arrow: true,
+                            subtask_indicator: None,
+                        }),
+                        focused_button: None,
+                    },
+                );
+                let hit = hits.approval_body.unwrap();
+                if height == 100 {
+                    assert_eq!(hit.dialog_area, Rect::new(0, 89, 144, 11));
+                    assert_eq!(hit.viewport_height, 5);
+                    assert!(hit.max_scroll > 0);
+                } else {
+                    assert_eq!(hit.dialog_area, centered_rect(102, 18, frame.area()));
+                    assert_eq!(hit.max_scroll, 0);
+                }
+                assert_eq!(hits.approval_buttons.len(), 3);
+                for button in hits.approval_buttons {
+                    assert_eq!(button.area.intersection(hit.dialog_area), button.area);
+                }
+            })
+            .unwrap();
+    }
+}
+
+#[test]
 fn adaptive_card_dialogs_anchor_and_keep_filtered_details() {
     for audit in [false, true] {
         let (_temp, root) = temp_root();
@@ -3375,6 +3484,21 @@ fn adaptive_card_dialogs_anchor_and_keep_filtered_details() {
                 &logs,
             )
             .unwrap();
+        }
+        for _ in 0..2 {
+            let buffer = render_to_buffer(&mut app, 160, 100);
+            let hit = if audit {
+                app.layout.audit_findings_body_hit.as_ref()
+            } else {
+                app.layout.feature_suggestions_body_hit.as_ref()
+            }
+            .unwrap();
+            assert_eq!(hit.dialog_area.width, 144);
+            let card = main_hit(
+                &app,
+                |kind| matches!(kind, MainContentHitKind::DashboardCard(TaskCardSelection::Recent(id)) if *id == task_id),
+            );
+            assert_dashboard_connector_below(&buffer, card.area, "↑│");
         }
     }
 }
@@ -4331,6 +4455,7 @@ fn workflow_agent_progress_dialog_sizes_to_longest_line() {
     let frame_guard = override_tui_running_status_frame(2);
     let buffer = render_to_buffer(&mut app, 200, 40);
     assert_eq!(popup_width(&buffer), 76);
+    assert_eq!(popup_width(&render_to_buffer(&mut app, 160, 100)), 76);
     // The active marker is the shared animated running icon for this frame.
     let icon = tui_running_status_icon(app.icon_mode, 2);
     let text = buffer_to_text(&buffer);

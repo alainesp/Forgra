@@ -452,6 +452,19 @@ fn subtask_details_guarded_rendering_navigation_and_resize_do_not_load_projectio
     )
     .unwrap();
     assert!(app.subtask_details.is_some());
+    let mut popup_width = |height| {
+        render_to_buffer(&mut app, 200, height);
+        app.subtask_details
+            .as_ref()
+            .unwrap()
+            .rendered
+            .as_ref()
+            .unwrap()
+            .popup
+            .width
+    };
+    assert_eq!(popup_width(110), popup_width(40));
+    assert!(popup_width(110) < 180);
     let _ = render_to_buffer(&mut app, 120, 32);
     app.handle_key(
         KeyEvent::new(KeyCode::Down, KeyModifiers::NONE),

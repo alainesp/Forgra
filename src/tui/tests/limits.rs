@@ -232,6 +232,17 @@ fn harness_limits_overlay_renders_above_footer_and_clamps_horizontally() {
     assert!(overlay.width <= 44);
     assert!(buffer_to_text(&buffer).contains("Harness Limits"));
     assert!(buffer_to_text(&buffer).contains("Codex"));
+    let mut width = |height| {
+        render_to_buffer(&mut app, 160, height);
+        app.harness_limits_overlay
+            .as_ref()
+            .unwrap()
+            .area
+            .unwrap()
+            .width
+    };
+    assert_eq!(width(100), width(40));
+    assert!(width(100) < 144);
 }
 
 #[test]

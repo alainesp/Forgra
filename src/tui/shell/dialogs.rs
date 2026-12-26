@@ -925,11 +925,12 @@ pub(in crate::tui) fn render_step_failure_dialog(
         icon_mode,
         anchor,
     } = options;
-    let (popup, body) = fit_reading(
+    let (popup, body) = fit_dialog(
         area,
         step_failure_width(area, dialog),
         STEP_FAILURE_DIALOG_MIN_WIDTH,
         anchor.as_ref(),
+        DialogSizing::Workflow,
         |w| {
             let model = SelectableDialogBody::from_exact_text(
                 Text::from(dialog.reason.clone()),
@@ -1070,6 +1071,7 @@ pub(in crate::tui) fn render_completion_result_dialog(
             COMPLETION_RESULT_DIALOG_MIN_WIDTH,
             COMPLETION_RESULT_DIALOG_MAX_WIDTH,
         )
+        .max(portrait_min_width(area))
         .min(area.width);
     let preview = dialog.origin.is_some();
     if matches!(dialog.result, CompletionResult::Plan(_)) {
@@ -1118,7 +1120,7 @@ pub(in crate::tui) fn render_completion_result_dialog(
         labels.iter().map(|s| s.len() as u16).sum::<u16>() + gap * (labels.len() - 1) as u16;
     let padding = if width < row_width + 6 { 0 } else { 2 };
     let width = if let Some(history) = &dialog.history {
-        let max_width = width.max((u32::from(area.width) * 9 / 10) as u16);
+        let max_width = width.max(dialog_limit(area.width));
         crate::tui::tasks::history_dialog_width(
             history,
             icon_mode,
@@ -1129,22 +1131,22 @@ pub(in crate::tui) fn render_completion_result_dialog(
     } else {
         width
     };
-    let tests = match &dialog.result {
-        CompletionResult::Tests(result) => Some(TestsSizing::new(
+    let sizing = match &dialog.result {
+        CompletionResult::Tests(result) => DialogSizing::tests(
             &result.text(palette),
             completion_result_title_line(dialog, palette, icon_mode, usize::MAX).width(),
             row_width,
             2 + 2 * padding,
-        )),
-        _ => None,
+        ),
+        _ => DialogSizing::Workflow,
     };
-    let compact = tests.is_some();
+    let compact = matches!(sizing, DialogSizing::Tests { .. });
     let (popup, (body, stacked)) = fit_dialog(
         area,
         width,
         COMPLETION_RESULT_DIALOG_MIN_WIDTH,
         anchor.as_ref(),
-        tests,
+        sizing,
         |w| {
             let body_width = w.saturating_sub(2 + 2 * padding).max(1);
             let stacked = preview && body_width < row_width;
@@ -1365,11 +1367,12 @@ pub(in crate::tui) fn render_feature_suggestions_dialog(
         FEATURE_SUGGESTIONS_DIALOG_MIN_WIDTH,
         FEATURE_SUGGESTIONS_DIALOG_MAX_WIDTH,
     );
-    let (centered_popup, blocks) = fit_reading(
+    let (centered_popup, blocks) = fit_dialog(
         area,
         width,
         FEATURE_SUGGESTIONS_DIALOG_MIN_WIDTH,
         anchor,
+        DialogSizing::Workflow,
         |w| {
             let model = feature_suggestion_render_blocks(dialog, w.saturating_sub(6).max(1));
             let rows = feature_suggestion_blocks_rendered_row_count(&model);
@@ -1543,8 +1546,13 @@ pub(in crate::tui) fn render_audit_findings_dialog(
         AUDIT_FINDINGS_DIALOG_MIN_WIDTH,
         AUDIT_FINDINGS_DIALOG_MAX_WIDTH,
     );
-    let (popup, (blocks, empty_lines)) =
-        fit_reading(area, width, AUDIT_FINDINGS_DIALOG_MIN_WIDTH, anchor, |w| {
+    let (popup, (blocks, empty_lines)) = fit_dialog(
+        area,
+        width,
+        AUDIT_FINDINGS_DIALOG_MIN_WIDTH,
+        anchor,
+        DialogSizing::Workflow,
+        |w| {
             let model = audit_finding_render_blocks(dialog, w.saturating_sub(6).max(1));
             let empty_lines = if model.is_empty() {
                 audit_empty_lines(dialog, w.saturating_sub(6))
@@ -1585,7 +1593,8 @@ pub(in crate::tui) fn render_audit_findings_dialog(
                     }
                 },
             }
-        });
+        },
+    );
     render_dialog_backdrop(frame, area, popup, palette, icon_mode, anchor);
     frame.render_widget(Clear, popup);
 
@@ -2986,17 +2995,30 @@ fn completion_result_dialog_for_run_with_usage(
     Some(dialog)
 }
 
-struct TestsSizing {
-    preferred: u16,
-    minimum: u16,
+fn dialog_limit(dimension: u16) -> u16 {
+    (u32::from(dimension) * 9 / 10) as u16
 }
 
-impl TestsSizing {
-    fn new(text: &Text<'_>, title: usize, buttons: u16, chrome: u16) -> Self {
+fn portrait_min_width(area: Rect) -> u16 {
+    if u32::from(area.width) < 2 * u32::from(area.height) {
+        dialog_limit(area.width)
+    } else {
+        0
+    }
+}
+
+enum DialogSizing {
+    Standard,
+    Workflow,
+    Tests { preferred: u16, minimum: u16 },
+}
+
+impl DialogSizing {
+    fn tests(text: &Text<'_>, title: usize, buttons: u16, chrome: u16) -> Self {
         let minimum = buttons.saturating_add(chrome);
         let body = text.width().saturating_add(usize::from(chrome));
         let preferred = body.max(title + 2);
-        Self {
+        Self::Tests {
             preferred: u16::try_from(preferred).unwrap_or(u16::MAX).max(minimum),
             minimum,
         }
@@ -3010,7 +3032,14 @@ pub(super) fn fit_reading<T>(
     anchor: Option<&DialogAnchor>,
     measure: impl FnMut(u16) -> Reading<T>,
 ) -> (Rect, T) {
-    fit_dialog(area, width, minimum, anchor, None, measure)
+    fit_dialog(
+        area,
+        width,
+        minimum,
+        anchor,
+        DialogSizing::Standard,
+        measure,
+    )
 }
 
 // Measure once per distinct width and retain the winning rendered model.
@@ -3021,25 +3050,28 @@ fn fit_dialog<T>(
     width: u16,
     minimum: u16,
     anchor: Option<&DialogAnchor>,
-    tests: Option<TestsSizing>,
+    sizing: DialogSizing,
     mut measure: impl FnMut(u16) -> Reading<T>,
 ) -> (Rect, T) {
     let card = anchor.filter(|a| a.task_card).map(|a| a.card_area);
-    let limit = |n: u16| (u32::from(n) * 9 / 10) as u16;
     let width = width.min(area.width);
-    let widest = width.max(limit(area.width));
-    // Start Tests at their natural width, even when a narrower layout
-    // could show the entire result by wrapping.
-    let (width, widest, minimum) = match &tests {
-        Some(size) => {
-            let preferred = size.preferred.min(widest);
-            (preferred, preferred, size.minimum)
+    let widest = width.max(dialog_limit(area.width));
+    // Enforce the floor both when measuring content and when considering
+    // narrower spaces beside a card.
+    let floor = portrait_min_width(area);
+    let (width, widest, minimum) = match sizing {
+        DialogSizing::Standard => (width, widest, minimum),
+        DialogSizing::Workflow => (width.max(floor), widest, minimum.max(floor)),
+        DialogSizing::Tests { preferred, minimum } => {
+            // Start Tests at their natural width even if wrapping would fit.
+            let preferred = preferred.max(floor).min(widest);
+            (preferred, preferred, minimum.max(floor))
         }
-        None => (width, widest, minimum),
     };
+    let prefer_fewer_rows = matches!(sizing, DialogSizing::Tests { .. });
     let mut layouts = vec![(width, measure(width))];
     let original = layouts[0].1.baseline.min(area.height);
-    let tallest = original.max(limit(area.height));
+    let tallest = original.max(dialog_limit(area.height));
     let mut best = None;
     let mut spaces = Vec::new();
     if let Some(c) = card {
@@ -3077,7 +3109,7 @@ fn fit_dialog<T>(
             let m = &layouts[index].1;
             let height = (m.rows + m.chrome as usize)
                 .max(m.baseline as usize)
-                .min(h.min(m.baseline.max(limit(area.height))) as usize)
+                .min(h.min(m.baseline.max(dialog_limit(area.height))) as usize)
                 as u16;
             let visible = height.saturating_sub(m.chrome) as usize;
             let loss = (
@@ -3086,7 +3118,7 @@ fn fit_dialog<T>(
                 } else {
                     (m.progress)(&m.model, visible)
                 }),
-                if tests.is_some() { m.rows } else { 0 },
+                if prefer_fewer_rows { m.rows } else { 0 },
                 m.title.saturating_sub(candidate.saturating_sub(2) as usize),
             );
             if initial.is_some_and(|old| loss >= old) {
@@ -3603,6 +3635,77 @@ mod tests {
             });
             assert_eq!((rect.width, rect.height), (190.min(w), 58.min(h)));
         }
+    }
+
+    #[test]
+    fn portrait_workflow_width_precedes_measurement_and_preserves_wider_dialogs() {
+        for (columns, rows, preferred, expected) in [
+            (119, 60, 52, 107),
+            (120, 60, 52, 52),
+            (121, 60, 52, 52),
+            (200, 60, 52, 52),
+            (80, 100, 52, 72),
+            (80, 100, 76, 76),
+            (120, 80, 52, 108),
+            (160, 100, 52, 144),
+            (u16::MAX, u16::MAX, 52, 58_981),
+            (3, 4, 52, 3),
+            (1, 1, 52, 1),
+            (0, 1, 52, 0),
+        ] {
+            let area = Rect::new(0, 0, columns, rows);
+            let (popup, ()) = fit_dialog(area, preferred, 44, None, DialogSizing::Workflow, |w| {
+                assert_eq!(w, expected, "{columns}×{rows}");
+                Reading {
+                    rows: 1,
+                    chrome: 6,
+                    baseline: 8,
+                    title: 0,
+                    model: (),
+                    progress: |_, n| (n, 0),
+                }
+            });
+            assert_eq!(popup, centered_rect(expected, 8, area));
+        }
+        let confirmation =
+            |height| confirmation_layout(Rect::new(0, 0, 160, height), "OK?", None).0;
+        assert_eq!(confirmation(100).width, confirmation(40).width);
+        assert!(confirmation(100).width < 144);
+    }
+
+    #[test]
+    fn portrait_card_rejects_narrow_sides_and_requires_five_rows_or_the_whole_body() {
+        let area = Rect::new(0, 0, 100, 60);
+        let fit = |card_area, rows| {
+            let anchor = DialogAnchor {
+                card_area,
+                task_card: true,
+                ownership_arrow: true,
+                connector_style: Style::default(),
+                subtask_indicator: None,
+            };
+            fit_dialog(area, 76, 44, Some(&anchor), DialogSizing::Workflow, |w| {
+                assert_eq!(w, 90);
+                Reading {
+                    rows,
+                    chrome: 6,
+                    baseline: 8,
+                    title: 0,
+                    model: (),
+                    progress: |_, n| (n, 0),
+                }
+            })
+            .0
+        };
+        // The 63-column space to the right would show all the text.
+        let card = Rect::new(0, 0, 35, 47);
+        let below = fit(card, 30);
+        assert_eq!(below, Rect::new(0, 49, 90, 11));
+        assert!(!dialog_connector_rects(card, below).is_empty());
+        let taller = Rect::new(0, 0, 35, 48);
+        assert_eq!(fit(taller, 30), centered_rect(90, 36, area));
+        assert_eq!(fit(taller, 4), Rect::new(0, 50, 90, 10));
+        assert_eq!(fit(Rect::new(0, 0, 8, 48), 30).x, 10);
     }
 
     #[test]
@@ -5338,13 +5441,16 @@ fn ordinary_question_layout<'a>(
         };
         let hint_rows = usize::from(multi && !text_only);
         let content_rows = lines.len() + option_rows + hint_rows + usize::from(editor_rows);
-        let (rows, chrome, baseline) = if compact {
+        let (rows, chrome, baseline) = if compact && !permission {
             // The explanation replaces the question and uses the full height.
             (0, area.height, area.height)
         } else {
             let panel_rows = usize::from(panel_rows);
-            let desired =
-                (content_rows + 6 + usize::from(editing && !text_only)).max(8) + panel_rows;
+            let desired = if permission {
+                content_rows + 5
+            } else {
+                (content_rows + 6 + usize::from(editing && !text_only)).max(8) + panel_rows
+            };
             let fixed = 2 + option_rows + hint_rows + usize::from(editor_rows) + panel_rows;
             (
                 lines.len(),
@@ -5397,12 +5503,24 @@ fn ordinary_question_layout<'a>(
         }
         let natural = (body_width.max(action_width) + 6)
             .max(UnicodeWidthStr::width(title) + 2 + usize::from(header_action));
-        let width = natural.min(area.width as usize) as u16;
-        let model = measure(width).model;
-        let height = (model.6 + 5).min(area.height as usize) as u16;
-        (centered_rect(width, height, area), model)
+        // Muse can use the full terminal width and normally stays centered.
+        let floor = portrait_min_width(area);
+        let width = (natural.min(area.width as usize) as u16).max(floor);
+        if let Some(card) = card.filter(|a| floor > 0 && a.task_card) {
+            fit_reading(area, width, floor, Some(card), measure)
+        } else {
+            let layout = measure(width);
+            (centered_rect(width, layout.baseline, area), layout.model)
+        }
     } else {
-        fit_reading(area, width, USER_QUESTION_DIALOG_MIN_WIDTH, card, measure)
+        fit_dialog(
+            area,
+            width,
+            USER_QUESTION_DIALOG_MIN_WIDTH,
+            card,
+            DialogSizing::Workflow,
+            measure,
+        )
     };
 
     let rows = popup.height.saturating_sub(2 + panel_rows);
@@ -6572,32 +6690,33 @@ pub(in crate::tui) fn render_approval_dialog(
             None => layout,
         }
     };
-    let tests = match &question.checkpoint_body {
+    let sizing = match &question.checkpoint_body {
         Some(CheckpointBody::Tests { result, .. }) => {
             let buttons = approval_dialog_buttons_for_question(question).unwrap_or_default();
             let labels = buttons
                 .iter()
                 .map(|&b| approval_button_label(question, b).len());
             let gaps = buttons.len().saturating_sub(1) * APPROVAL_BUTTON_GAP.len();
-            Some(TestsSizing::new(
+            DialogSizing::tests(
                 &completion::tests_checkpoint_text(&question.question, result, palette),
                 tests_checkpoint_title(question).width(),
                 (labels.sum::<usize>() + gaps) as u16,
                 2 + APPROVAL_DIALOG_CONTENT_HORIZONTAL_MARGIN * 2,
-            ))
+            )
         }
-        _ => None,
+        _ => DialogSizing::Workflow,
     };
     let mut layout = fit_dialog(
         area,
         width,
         APPROVAL_DIALOG_MIN_WIDTH,
         anchor.as_ref(),
-        tests,
+        sizing,
         measure,
     );
-    // Keep all findings visible if anchoring alone would force the checklist to scroll.
+    // In landscape keep all findings visible if anchoring alone would force scrolling.
     if checklist.is_some()
+        && portrait_min_width(area) == 0
         && anchor.is_some()
         && layout.1.0.row_count() + usize::from(layout.1.3) + 4 > usize::from(layout.0.height)
     {

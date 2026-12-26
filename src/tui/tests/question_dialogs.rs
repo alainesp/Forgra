@@ -904,6 +904,40 @@ fn show_chat_acp_question(
 }
 
 #[test]
+fn portrait_chat_question_uses_full_window_and_keeps_other_draft_without_io() {
+    let (_temp, root) = temp_root();
+    let (mut app, tx, logs) = test_app_with_channels(root.clone());
+    let tab_id = open_acp_chat(&mut app, &root, InteractiveHarness::OpenCode);
+    app.split_active_pane_right();
+    let (_, mut answers) = show_chat_acp_question(&mut app, tab_id, "Choose?", &["First", "Other"]);
+    let _guard = super::super::guarded_fs::forbid_io();
+    for _ in 0..2 {
+        render_to_buffer(&mut app, 160, 100);
+        assert_eq!(app.layout.user_question_option_hits[1].area.width, 144 - 6);
+    }
+    let other = app.layout.user_question_option_hits[1].area;
+    app.handle_mouse_event_with_channels(
+        mouse(MouseEventKind::Down(MouseButton::Left), other.x, other.y),
+        &tx,
+        &logs,
+    )
+    .unwrap();
+    app.handle_user_question_paste("my answer");
+    for (height, expected) in [(80, 120), (100, 144)] {
+        let text = render_to_text(&mut app, 160, height);
+        assert_eq!(
+            app.layout.user_question_option_hits[1].area.width,
+            expected - 6
+        );
+        assert!(text.contains("my answer"));
+        let state = app.user_question_state.as_ref().unwrap();
+        assert_eq!(state.selected_option, 1);
+        assert!(state.editing_notes);
+        assert!(answers.try_recv().is_err());
+    }
+}
+
+#[test]
 fn live_acp_question_non_default_digit_choice_holds_visible_selection_before_sending() {
     let (_temp, root) = temp_root();
     let (mut app, app_tx, log_tx) = test_app_with_channels(root);
@@ -2171,6 +2205,11 @@ fn acp_permission_dialog_shows_title_and_expands_json_for_both_providers() {
             &prompt,
             &["Allow once", "Deny"],
         );
+        let _guard = super::super::guarded_fs::forbid_io();
+        for _ in 0..2 {
+            render_to_buffer(&mut app, 160, 100);
+            assert_eq!(app.layout.user_question_option_hits[0].area.width, 144 - 6);
+        }
         let text = render_to_text(&mut app, 100, 30);
         assert!(text.contains(heading), "{text}");
         assert!(text.contains("Run the focused tests"), "{text}");
@@ -3286,6 +3325,10 @@ fn muse_consent_immediate_correlated_actions_without_io() {
             &["Grant permission", "Cancel"],
         );
         let _guard = super::super::guarded_fs::forbid_io();
+        for _ in 0..2 {
+            render_to_buffer(&mut app, 120, 80);
+            assert_eq!(app.layout.user_question_option_hits[1].area.width, 108 - 6);
+        }
         let text = render_to_text(&mut app, 180, 50);
         assert!(
             text.contains("> 2. Cancel") && !text.contains(&token),
@@ -3313,6 +3356,12 @@ fn muse_permission_scrolls_and_keeps_actions_visible() {
         &["Allow", "Deny"],
     );
     let _guard = super::super::guarded_fs::forbid_io();
+    for _ in 0..2 {
+        render_to_buffer(&mut app, 80, 42);
+        let hit = app.layout.approval_body_hit.as_ref().unwrap();
+        assert_eq!(hit.dialog_area.width, 72);
+        assert_eq!(app.layout.user_question_option_hits.len(), 2);
+    }
     let text = render_to_text(&mut app, 180, 20);
     let hit = app.layout.approval_body_hit.as_ref().unwrap();
     assert!(hit.dialog_area.width < 50);

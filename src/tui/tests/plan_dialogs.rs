@@ -369,11 +369,17 @@ fn plan_approval_feedback_mode_keeps_text_while_scrolling_body() {
         },
         OffsetDateTime::UNIX_EPOCH + time::Duration::days(1),
     );
-    fs::write(step_artifact_path(&run, "plan"), numbered_plan_lines(80)).unwrap();
+    fs::write(step_artifact_path(&run, "plan"), numbered_plan_lines(180)).unwrap();
 
     let (mut app, app_tx, log_tx) = test_app_with_channels(root);
     app.selected_task_card = Some(TaskCardSelection::Recent(run.metadata.id));
-    render_to_text(&mut app, 100, 18);
+    for _ in 0..2 {
+        let _guard = super::super::guarded_fs::forbid_io();
+        render_to_text(&mut app, 160, 100);
+        let hit = app.layout.approval_body_hit.as_ref().unwrap();
+        assert_eq!(hit.dialog_area.width, 144);
+        assert!(hit.viewport_height >= 5);
+    }
     let retry = approval_button_hit(&app, ApprovalButton::Retry);
     app.handle_mouse_event_with_channels(
         mouse(
@@ -385,6 +391,7 @@ fn plan_approval_feedback_mode_keeps_text_while_scrolling_body() {
         &log_tx,
     )
     .unwrap();
+    let _guard = super::super::guarded_fs::forbid_io();
     for ch in "needs changes".chars() {
         app.handle_key(
             KeyEvent::new(KeyCode::Char(ch), KeyModifiers::NONE),
@@ -418,6 +425,9 @@ fn plan_approval_feedback_mode_keeps_text_while_scrolling_body() {
     let text = render_to_text(&mut app, 100, 18);
     assert!(approval_body_scroll(&app) > after_wheel);
     assert!(text.contains("> needs changes"));
+    let scroll = approval_body_scroll(&app);
+    assert!(render_to_text(&mut app, 160, 100).contains("> needs changes"));
+    assert_eq!(approval_body_scroll(&app), scroll);
     assert_eq!(
         app.plan_approval_feedback
             .as_ref()

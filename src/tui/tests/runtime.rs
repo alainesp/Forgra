@@ -1137,7 +1137,9 @@ fn adaptive_failure_grows_rewraps_and_shrinks_on_content_change() {
     app.step_failure_dialogs.front_mut().unwrap().body_scroll = 25;
     render_to_buffer(&mut app, 200, 60);
     render_to_buffer(&mut app, 200, 130);
-    assert_eq!(app.layout.step_failure_body_hit.as_ref().unwrap().scroll, 0);
+    let hit = app.layout.step_failure_body_hit.as_ref().unwrap();
+    assert_eq!(hit.dialog_area.width, 180);
+    assert_eq!(hit.scroll, 0);
     render_to_buffer(&mut app, 200, 60);
     assert_eq!(
         app.layout.step_failure_body_hit.as_ref().unwrap().scroll,
@@ -1172,8 +1174,10 @@ fn adaptive_failure_grows_rewraps_and_shrinks_on_content_change() {
         ),
         (52, 8, 0)
     );
-    render_to_buffer(&mut app, 4, 2);
-    assert!(app.layout.step_failure_body_hit.is_none());
+    for (w, h) in [(4, 2), (4, 5), (1, 3)] {
+        render_to_buffer(&mut app, w, h);
+        assert!(app.layout.step_failure_body_hit.is_none());
+    }
 }
 
 #[test]

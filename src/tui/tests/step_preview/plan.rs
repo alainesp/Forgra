@@ -639,9 +639,10 @@ fn replan_approval_toggles_saved_diff_without_io() {
     let click = |app: &mut TuiApp, x: u16, y: u16| {
         app.handle_mouse_event(mouse(MouseEventKind::Down(MouseButton::Left), x, y));
     };
-    for (w, h, label) in [
-        (130, 46, "[V] Compare plan to replan"),
-        (42, 18, "[V] Compare"),
+    for (w, h, expected, label) in [
+        (160, 100, 144, "[V] Compare plan to replan"),
+        (130, 46, 102, "[V] Compare plan to replan"),
+        (42, 18, 42, "[V] Compare"),
     ] {
         for _ in 0..2 {
             let buffer = render_to_buffer(&mut app, w, h);
@@ -662,6 +663,7 @@ fn replan_approval_toggles_saved_diff_without_io() {
                 .as_ref()
                 .expect("approval body")
                 .dialog_area;
+            assert_eq!(area.width, expected);
             assert_eq!(button.y, area.y);
             assert_eq!(
                 button.right(),

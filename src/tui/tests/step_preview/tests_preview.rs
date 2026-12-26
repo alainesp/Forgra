@@ -7,11 +7,11 @@ fn waiting_failed_tests_checkpoint_renders_structured_tests_dialog() {
     let (mut app, _tx, _logs) = test_app_with_channels(root);
     app.selected_task_card = Some(TaskCardSelection::Recent(run.metadata.id));
     let _guard = crate::tui::guarded_fs::forbid_io();
-    for _ in 0..2 {
-        let text = render_to_text(&mut app, 120, 34);
+    for (height, expected) in [(80, 108), (80, 108), (34, 39), (80, 108)] {
+        let text = render_to_text(&mut app, 120, height);
         assert_structured_tests_checkpoint(&text, "Tests");
         let popup = app.layout.approval_body_hit.as_ref().unwrap().dialog_area;
-        assert_eq!((popup.width, popup.height), (39, 10));
+        assert_eq!((popup.width, popup.height), (expected, 10));
     }
     for button in [
         ApprovalButton::Continue,

@@ -522,11 +522,16 @@ fn tests_preview_sizes_to_buttons_unicode_and_unavailable_text_without_io() {
     let _guard = crate::tui::guarded_fs::forbid_io();
     for (dialog, width, height) in [(short, 36, 8), (wide, 66, 9), (missing, missing_width, 7)] {
         app.show_step_preview(dialog);
-        for _ in 0..2 {
-            let text = render_to_text(&mut app, 220, 36);
+        for (columns, rows, expected) in [
+            (161, 90, 144),
+            (161, 90, 144),
+            (220, 36, width),
+            (161, 90, 144),
+        ] {
+            let text = render_to_text(&mut app, columns, rows);
             let hit = app.layout.completion_result_body_hit.as_ref().unwrap();
             let popup = hit.dialog_area;
-            assert_eq!((popup.width, popup.height), (width, height));
+            assert_eq!((popup.width, popup.height), (expected, height));
             assert!(text.contains("[ View Artifacts ]   [ Close ]"), "{text}");
         }
         let close = completion_result_button_hit(&app, CompletionResultDialogButton::Close);

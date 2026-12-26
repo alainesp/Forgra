@@ -431,10 +431,10 @@ fn history_dialog_expands_to_smallest_useful_width_without_io() {
     app.show_step_preview(expanded);
     {
         let _guard = crate::tui::guarded_fs::forbid_io();
-        for width in [220, 220] {
-            let buffer = render_to_buffer(&mut app, width, 40);
+        for (height, expected) in [(120, 198), (120, 198), (40, 131), (40, 131)] {
+            let buffer = render_to_buffer(&mut app, 220, height);
             let hit = app.layout.completion_result_body_hit.as_ref().unwrap();
-            assert_eq!(hit.dialog_area.width, 131);
+            assert_eq!(hit.dialog_area.width, expected);
             let text = buffer_area_text(&buffer, hit.text_area);
             assert!(text.starts_with("Step"), "{text}");
             for header in [

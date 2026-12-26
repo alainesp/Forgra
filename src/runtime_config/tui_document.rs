@@ -17,6 +17,15 @@ use crate::task_options::StepSkillOverride;
 use crate::workflows::types::{HarnessKind, StepAutomationMode};
 
 pub(crate) const TUI_CONFIG_FILE: &str = "tui.json";
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum ModelImages {
+    #[default]
+    Auto,
+    Blocks,
+    Labels,
+}
+
 const DEFAULT_MAX_AUTO_OPEN_PANES: usize = 6;
 const MIN_MAX_AUTO_OPEN_PANES: usize = 1;
 const MAX_MAX_AUTO_OPEN_PANES: usize = 12;
@@ -29,6 +38,7 @@ const DEFAULT_WORKFLOW_ID: &str = "plan_implement_review";
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct ValidatedTuiDocument {
     pub(crate) footer: Option<ValidatedFooterConfig>,
+    pub(crate) model_images: ModelImages,
     pub(crate) icons: Option<IconModeId>,
     pub(crate) theme: Option<ThemeId>,
     pub(crate) colors: BTreeMap<ColorToken, ColorValue>,
@@ -472,6 +482,8 @@ fn default_workflow_id() -> String {
 #[serde(deny_unknown_fields)]
 struct RawTuiConfig {
     footer: Option<RawFooterConfig>,
+    #[serde(default)]
+    model_images: ModelImages,
     icons: Option<String>,
     theme: Option<String>,
     colors: Option<BTreeMap<String, String>>,
@@ -696,6 +708,7 @@ fn validate_raw_document(raw: RawTuiConfig) -> Result<ValidatedTuiDocument> {
     Ok(ValidatedTuiDocument {
         footer,
         icons,
+        model_images: raw.model_images,
         theme,
         colors,
         composer,
@@ -1209,6 +1222,12 @@ pub(crate) fn update_onboarding_apply(
 pub(crate) fn update_tasks(base: &Utf8Path, tasks: Value) -> Result<()> {
     update_document(base, UpdateContext::Tui, |root| {
         root.insert("tasks".to_owned(), tasks);
+    })
+}
+
+pub(crate) fn update_model_images(base: &Utf8Path, mode: ModelImages) -> Result<()> {
+    update_document(base, UpdateContext::Tui, |root| {
+        root.insert("model_images".into(), json!(mode));
     })
 }
 

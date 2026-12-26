@@ -2973,7 +2973,10 @@ fn workspace_restore_chat_loading_and_recovery() {
     )
     .unwrap();
     assert!(!capture_tui_state(&app).tabs.iter().any(|t| t.id == id));
-    app.handle_codex_session_event(id, CodexSessionEvent::AcpLaunchStarted);
+    app.handle_codex_session_event(
+        id,
+        CodexSessionEvent::AcpLaunchStarted(tokio::sync::oneshot::channel().0),
+    );
     app.handle_codex_session_event(id, CodexSessionEvent::PromptSent);
     let record = &mut app.interactive_sessions[0];
     let session = record.id;

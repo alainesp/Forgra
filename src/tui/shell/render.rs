@@ -206,6 +206,14 @@ impl TuiApp {
     }
 
     pub(in crate::tui) fn render(&mut self, frame: &mut Frame<'_>) {
+        self.images.begin(self.icon_mode);
+        self.render_content(frame);
+        self.images
+            .start_pending(&self.state_dir, self.runtime_tx.as_ref());
+        self.images.finish(frame);
+    }
+
+    fn render_content(&mut self, frame: &mut Frame<'_>) {
         self.invalidate_chat_dialog(false);
         self.tree.hit = None;
         self.tree.anchor = None;
@@ -318,6 +326,7 @@ impl TuiApp {
                         .explain_id()
                         .filter(|_| !self.user_question_submission_pending_for(&question.key))
                         .map(|id| self.explanations.entry(id).or_default()),
+                    images: Some(&mut self.images),
                     feedback: feedback.as_ref(),
                     state: self.user_question_state.as_mut(),
                     reading: &mut reading,
@@ -447,6 +456,7 @@ impl TuiApp {
                         .explain_id()
                         .filter(|_| !self.user_question_submission_pending_for(&question.key))
                         .map(|id| self.explanations.entry(id).or_default()),
+                    images: Some(&mut self.images),
                     feedback: feedback.as_ref(),
                     state: self.user_question_state.as_mut(),
                     reading: &mut reading,
@@ -566,6 +576,7 @@ impl TuiApp {
             let palette = self.palette;
             let icon_mode = self.icon_mode;
             let mut reading = std::mem::take(&mut self.card_reading);
+            let mut images = std::mem::take(&mut self.images);
             let hits = {
                 let dialog = self
                     .pending_feature_suggestions_dialog_mut()
@@ -575,11 +586,13 @@ impl TuiApp {
                     root,
                     dialog,
                     &mut reading,
+                    &mut images,
                     run_dialog_anchor.as_ref(),
                     palette,
                     icon_mode,
                 )
             };
+            self.images = images;
             self.card_reading = reading;
             self.layout.feature_suggestion_row_hits = hits.rows;
             self.layout.feature_suggestion_add_hits = hits.adds;
@@ -595,6 +608,7 @@ impl TuiApp {
             let palette = self.palette;
             let icon_mode = self.icon_mode;
             let mut reading = std::mem::take(&mut self.card_reading);
+            let mut images = std::mem::take(&mut self.images);
             let hits = {
                 let dialog = self
                     .pending_audit_findings_dialog_mut()
@@ -604,11 +618,13 @@ impl TuiApp {
                     root,
                     dialog,
                     &mut reading,
+                    &mut images,
                     run_dialog_anchor.as_ref(),
                     palette,
                     icon_mode,
                 )
             };
+            self.images = images;
             self.card_reading = reading;
             self.layout.audit_finding_row_hits = hits.rows;
             self.layout.audit_finding_action_hits = hits.actions;
@@ -642,6 +658,7 @@ impl TuiApp {
                 .cloned();
             let palette = self.palette;
             let icon_mode = self.icon_mode;
+            let mut images = std::mem::take(&mut self.images);
             let hits = {
                 let dialog = self
                     .pending_completion_result_dialog_mut()
@@ -651,6 +668,7 @@ impl TuiApp {
                     root,
                     dialog,
                     CompletionResultDialogRenderOptions {
+                        images: Some(&mut images),
                         focused_button,
                         reading: &mut reading,
                         selection: dialog_selection.as_mut(),
@@ -660,6 +678,7 @@ impl TuiApp {
                     },
                 )
             };
+            self.images = images;
             self.layout.completion_result_button_hits = hits.buttons;
             self.layout.completion_result_body_hit = hits.body;
             self.finish_plan_selection(
@@ -1596,6 +1615,8 @@ impl TuiApp {
                     )),
                     area,
                 );
+                self.images
+                    .paint(frame, inner, scroll, &preview.images, false);
                 if let Some(part) = preview.answer_part {
                     part.render(frame, area, palette);
                 }

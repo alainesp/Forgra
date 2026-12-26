@@ -8,7 +8,7 @@ use crate::runtime_config::tui_document::{
 };
 
 pub(super) use crate::runtime_config::{default_max_active_tasks, effective_max_active_tasks};
-pub(super) use tui_document::GitConfig;
+pub(super) use tui_document::{GitConfig, ModelImages};
 
 pub(super) const DEFAULT_SIDE_PANEL_WIDTH: u16 = 32;
 pub(super) const MIN_SIDE_PANEL_WIDTH: u16 = 20;
@@ -207,6 +207,7 @@ pub(super) fn default_label_definitions() -> Vec<ConfiguredLabel<Color>> {
 pub(super) struct TuiConfig {
     pub(super) project_tests_pending: bool,
     pub(super) footer: FooterConfig,
+    pub(super) model_images: ModelImages,
     pub(super) icon_mode: IconMode,
     pub(super) theme_id: String,
     pub(super) theme: ThemePalette,
@@ -225,6 +226,7 @@ impl Default for TuiConfig {
     fn default() -> Self {
         Self {
             footer: FooterConfig::default(),
+            model_images: ModelImages::default(),
             icon_mode: IconMode::default(),
             theme_id: default_theme_id().to_owned(),
             theme: default_theme_palette(),
@@ -1029,6 +1031,7 @@ fn tui_config_from_document(document: ValidatedTuiDocument) -> TuiConfig {
     TuiConfig {
         footer,
         icon_mode,
+        model_images: document.model_images,
         theme_id,
         theme,
         composer,

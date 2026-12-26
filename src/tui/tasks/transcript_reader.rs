@@ -94,6 +94,7 @@ impl SteeringSpan {
 #[derive(Debug, Clone)]
 pub(in crate::tui) struct SemanticTranscriptSource {
     pub(in crate::tui) window: Option<WorkflowWindow>,
+    pub(in crate::tui) includes_ask_answer: bool,
     pub(in crate::tui) answer_part: Option<AnswerPart>,
     pub(in crate::tui) preceding_prompt: Option<String>,
     pub(in crate::tui) preceding_bytes: usize,
@@ -119,6 +120,7 @@ impl SemanticTranscriptSource {
     pub(in crate::tui) fn from_replay(events: Vec<TranscriptEvent>) -> Self {
         Self {
             window: None,
+            includes_ask_answer: false,
             answer_part: None,
             preceding_prompt: None,
             preceding_bytes: 0,
@@ -274,6 +276,8 @@ impl IndexedFile {
             {
                 if self.index.owners[i] != i
                     || context_compaction_notice_body(event).is_some()
+                    || (self.index.bodies[i].is_empty()
+                        && image_history::reference(event).is_some())
                     || trailing
                 {
                     continue;
@@ -600,8 +604,8 @@ pub(in crate::tui) fn streamed_message(event: &TranscriptEvent) -> bool {
             if method == codex_session::PLAN_STREAM)
 }
 
-// Read physical v3 bodies, before folding, revision projection or pagination.
-pub(in crate::tui) fn read_reply(
+#[cfg(test)]
+fn read_reply(
     path: &Utf8Path,
     generation: u64,
     harness: InteractiveHarness,
@@ -609,6 +613,75 @@ pub(in crate::tui) fn read_reply(
     marker: Option<&ReplyMarker>,
     legacy_launch: Option<&InteractiveLaunchOptions>,
 ) -> anyhow::Result<(bool, String)> {
+    let (proposal, text, _) =
+        verified_reply(path, generation, harness, plan_mode, marker, legacy_launch)?;
+    Ok((proposal, text))
+}
+
+pub(in crate::tui) fn execution_images(
+    path: &Utf8Path,
+    harness: InteractiveHarness,
+) -> anyhow::Result<Vec<uuid::Uuid>> {
+    let mut file = fs::File::open(path)?;
+    let end = file.metadata()?.len();
+    let mut index = TranscriptIndex::default();
+    index.extend(&file, path, 0..end)?;
+    anyhow::ensure!(
+        !index.damaged && index.gaps.is_empty(),
+        "Incomplete image transcript"
+    );
+    verify_transcript_end(&mut file, &index, end)?;
+    Ok(image_ids(&index, 0, harness))
+}
+
+fn verify_transcript_end(
+    file: &mut fs::File,
+    index: &TranscriptIndex,
+    end: u64,
+) -> anyhow::Result<()> {
+    let last = index.bodies.last().context("No transcript")?.end;
+    anyhow::ensure!(
+        end > 0 && end.checked_sub(last).is_some_and(|n| n <= 1),
+        "Incomplete transcript"
+    );
+    file.seek(SeekFrom::Start(end - 1))?;
+    let mut newline = [0];
+    file.read_exact(&mut newline)?;
+    anyhow::ensure!(newline == [b'\n'], "Torn transcript");
+    Ok(())
+}
+
+fn image_ids(
+    index: &TranscriptIndex,
+    mut start: usize,
+    harness: InteractiveHarness,
+) -> Vec<uuid::Uuid> {
+    // Codex resumes an interview with a new provider turn. ACP forms
+    // suspend the same prompt, including images already delivered.
+    if harness == InteractiveHarness::Codex
+        && let Some(i) = (start..index.events.len()).rev().find(|&i| {
+            matches!(&index.events[i],
+            TranscriptEvent::ToolCall { method, .. } if method == crate::user_questions::EXCHANGE)
+        })
+    {
+        start = i + 1;
+    }
+    (start..index.events.len())
+        .filter(|&i| index.bodies[i].is_empty())
+        .filter_map(|i| crate::tui::image_history::reference(&index.events[i]))
+        .collect()
+}
+
+// Return text and receipts together, only after verifying the physical v3
+// bodies before folding, revision projection or pagination.
+pub(in crate::tui) fn verified_reply(
+    path: &Utf8Path,
+    generation: u64,
+    harness: InteractiveHarness,
+    plan_mode: bool,
+    marker: Option<&ReplyMarker>,
+    legacy_launch: Option<&InteractiveLaunchOptions>,
+) -> anyhow::Result<(bool, String, Vec<uuid::Uuid>)> {
     use anyhow::ensure;
     use sha2::{Digest, Sha256};
     let mut file = fs::File::open(path)?;
@@ -676,15 +749,7 @@ pub(in crate::tui) fn read_reply(
             "Uncertain prompt boundary"
         );
     }
-    let last = index.bodies.last().context("No transcript")?.end;
-    ensure!(
-        end > 0 && end.checked_sub(last).is_some_and(|n| n <= 1),
-        "Incomplete transcript"
-    );
-    file.seek(SeekFrom::Start(end - 1))?;
-    let mut newline = [0];
-    file.read_exact(&mut newline)?;
-    ensure!(newline == [b'\n'], "Torn transcript");
+    verify_transcript_end(&mut file, &index, end)?;
     let candidates = || (prompt + 1..events.len()).rev();
     let native = |e: &TranscriptEvent| matches!(e, TranscriptEvent::ToolOutput { method: Some(m), .. } if m == codex_session::PLAN_STREAM);
     let mut selected = Vec::new();
@@ -700,7 +765,16 @@ pub(in crate::tui) fn read_reply(
     };
     let mut proposal = matches!(marker, Some(ReplyMarker::Message { proposal: true, .. }));
     ensure!(!proposal || plan_mode, "Unexpected proposal");
-    if harness == InteractiveHarness::Codex {
+    if harness == InteractiveHarness::Codex
+        || (harness == InteractiveHarness::Muse
+            && matches!(
+                marker,
+                Some(ReplyMarker::Message {
+                    source: ReplySource::Assistant { .. },
+                    ..
+                })
+            ))
+    {
         let source = match marker {
             Some(ReplyMarker::Message { source, .. }) => source.clone(),
             _ => {
@@ -729,16 +803,19 @@ pub(in crate::tui) fn read_reply(
                 }
             }
         };
+        // Muse proposals are embedded in the assistant Markdown. Only a
+        // native Codex plan has a separate stream and revision identity.
+        let native_plan = proposal && harness == InteractiveHarness::Codex;
         let (id, revision) = match source {
-            ReplySource::Plan { turn, revision } if proposal => (turn, revision),
-            ReplySource::Assistant { key, revision } if !proposal => (key, revision),
+            ReplySource::Plan { turn, revision } if native_plan => (turn, revision),
+            ReplySource::Assistant { key, revision } if !native_plan => (key, revision),
             _ => anyhow::bail!("Inconsistent source"),
         };
         ensure!(!id.is_empty(), "Missing identity");
         let mut latest = revision;
         for i in candidates() {
             let e = &events[i];
-            if !(if proposal {
+            if !(if native_plan {
                 native(e)
             } else {
                 crate::codex_semantic::assistant_marker(e)
@@ -746,7 +823,7 @@ pub(in crate::tui) fn read_reply(
                 continue;
             }
             if e.item_id() != Some(&id) {
-                ensure!(!proposal || !selected.is_empty(), "Conflicting plan");
+                ensure!(!native_plan || !selected.is_empty(), "Conflicting plan");
                 continue;
             }
             let rev = e.status().context("Missing revision")?.parse::<usize>()?;
@@ -835,8 +912,18 @@ pub(in crate::tui) fn read_reply(
     if let Some(ReplyMarker::Message { digest, .. }) = marker {
         ensure!(Sha256::digest(&buf)[..] == digest[..], "Reply changed");
     }
-    let text = String::from_utf8(buf)?;
+    let mut text = String::from_utf8(buf)?;
+    // Older v3 transcripts can split a data URL over several records and
+    // have no image receipts. Scrub only after verifying the original bytes.
+    if let std::borrow::Cow::Owned(safe) = crate::log_redaction::scrub_images(&text) {
+        text = safe;
+    }
     ensure!(!text.trim().is_empty(), "Blank reply");
+    let ids = if marker.is_some() {
+        image_ids(&index, prompt + 1, harness)
+    } else {
+        Vec::new()
+    };
     if harness == InteractiveHarness::Codex {
         return Ok((
             proposal,
@@ -845,15 +932,16 @@ pub(in crate::tui) fn read_reply(
             } else {
                 text
             },
+            ids,
         ));
     }
     if proposal || (marker.is_none() && plan_mode) {
         if let Some(plan) = codex_session::proposed_plan(&text) {
-            return Ok((true, plan));
+            return Ok((true, plan, ids));
         }
         ensure!(!proposal, "Missing proposal");
     }
-    Ok((false, text))
+    Ok((false, text, ids))
 }
 
 impl TranscriptIndex {
@@ -926,13 +1014,35 @@ impl TranscriptIndex {
         // Resolve revisions before pagination. Keep physical lengths for steering
         // offsets but exclude obsolete records from all page and copy ranges.
         let mut latest = std::collections::HashMap::new();
+        let mut references = Vec::new();
         for (i, event) in self.events.iter().enumerate().rev() {
-            if crate::codex_semantic::assistant_marker(event)
-                && let Some(id) = event.item_id()
-                && *latest.entry(id).or_insert(event.status()) != event.status()
-            {
-                self.owners[i] = usize::MAX;
+            if image_history::reference(event).is_some() {
+                references.push(i);
+                continue;
             }
+            if (crate::codex_semantic::assistant_marker(event)
+                || matches!(event, TranscriptEvent::ToolOutput { method: Some(m), .. }
+                    if m == codex_session::PLAN_STREAM))
+                && let Some(id) = event.item_id()
+            {
+                let assistant = crate::codex_semantic::assistant_marker(event);
+                let (revision, owner) =
+                    *latest.entry((assistant, id)).or_insert((event.status(), i));
+                if revision != event.status() {
+                    // Native Plan totals include physical revisions. Conversation
+                    // projection suppresses obsolete Plan text after pagination.
+                    if assistant {
+                        self.owners[i] = usize::MAX;
+                    }
+                    // A corrected message can reuse a published receipt. Keep
+                    // that receipt reachable on the replacement's pages. The
+                    // owner manifest selects the surviving IDs and positions.
+                    for &reference in &references {
+                        self.owners[reference] = owner;
+                    }
+                }
+            }
+            references.clear();
         }
         self.rebuild_sections();
         Ok(())
@@ -958,6 +1068,13 @@ impl TranscriptIndex {
                 bytes += self.body_len(i);
             }
             self.stream_bytes.push(bytes);
+            // A reference belongs to its message. Preserve its physical
+            // offset for replay without spending a separate page item.
+            if image_history::reference(event).is_some()
+                && (!starts.is_empty() || self.owners[i] != i)
+            {
+                continue;
+            }
             if self.gaps.contains(&i) {
                 previous = None;
             }
@@ -1085,47 +1202,74 @@ impl TranscriptIndex {
     }
 }
 
-pub(super) fn copy_folded_transcript(
-    path: &Utf8Path,
-    folds: &TranscriptFoldState,
-) -> Result<String, String> {
-    indexed_copy(path, folds).map_err(|error| format!("{error:#}"))
+#[cfg(test)]
+fn copy_folded_transcript(path: &Utf8Path, folds: &TranscriptFoldState) -> Result<String, String> {
+    indexed_copy(path, folds, None).map_err(|error| format!("{error:#}"))
 }
 
-fn indexed_copy(path: &Utf8Path, folds: &TranscriptFoldState) -> anyhow::Result<String> {
+pub(super) fn indexed_copy(
+    path: &Utf8Path,
+    folds: &TranscriptFoldState,
+    base: Option<&Utf8Path>,
+) -> anyhow::Result<String> {
+    let owner = base.map(|root| {
+        (
+            root,
+            image_history::display::Scope::Artifact(path.to_owned()),
+        )
+    });
     let Some(source) = indexed_history(path, folds, true, None)? else {
         return match read_copyable_transcript_aware(path, FILE_SIZE_LIMIT)
             .map_err(anyhow::Error::msg)?
             .content
         {
             TranscriptAwareContent::Semantic(source) => {
-                copy_history(&source, folds, InteractiveHarness::Codex)
+                copy_history(&source, folds, InteractiveHarness::Codex, owner)
             }
             TranscriptAwareContent::Plain(bytes) => Ok(String::from_utf8(bytes)?),
         };
     };
     let mut complete = folds.clone();
     complete.groups.clear();
-    copy_history(&source, &complete, InteractiveHarness::Codex)
+    copy_history(&source, &complete, InteractiveHarness::Codex, owner)
 }
 
 pub(in crate::tui) fn copy_history(
     source: &SemanticTranscriptSource,
     folds: &TranscriptFoldState,
     harness: InteractiveHarness,
+    owner: Option<(&Utf8Path, image_history::display::Scope)>,
 ) -> anyhow::Result<String> {
-    let projected = crate::tui::codex_session::conversation_events(&source.events, harness);
+    let images = owner
+        .filter(|_| {
+            source.includes_ask_answer
+                || source
+                    .events
+                    .iter()
+                    .any(|e| image_history::reference(e).is_some())
+        })
+        .map(|(base, scope)| (scope.load(base), scope));
+    let offsets = images
+        .as_ref()
+        .and_then(|(catalog, scope)| Some(catalog.as_ref().ok()?.direct_offsets(scope).collect()));
     let mut rendered = render_semantic_at(
-        &projected,
+        &source.events,
         folds,
         ThemePalette::default(),
         SemanticTranscriptRenderOptions {
+            direct_offsets: offsets.as_ref(),
+            harness: Some(harness),
             copy_markdown: true,
             ..Default::default()
         },
         |i| source.event_offsets[i],
     );
     rendered.omit_waiting_cues();
+    if let Some((catalog, scope)) = images {
+        let slots = &mut rendered.positions.images;
+        slots.ask_answer = source.includes_ask_answer;
+        slots.copy_labels(scope, catalog, &mut rendered.text);
+    }
     let mut output = source
         .warning
         .as_ref()
@@ -1494,16 +1638,28 @@ pub(in crate::tui) fn indexed_session_history(
         let prefix = &full.stream_bytes;
         let first = prefix.partition_point(|&n| n <= selected.start) - 1;
         let mut span = SteeringSpan::default();
+        let references: Vec<_> = full
+            .owners
+            .iter()
+            .enumerate()
+            .filter_map(|(i, owner)| {
+                (range.contains(owner) && image_history::reference(&full.events[i]).is_some())
+                    .then_some(i)
+            })
+            .collect();
         continues |= selected.end < prefix[range.end];
         for i in range.clone() {
+            // Every page needs the message's references, even when the
+            // physical records follow the last chunk. Charge steering units
+            // only on the page that actually contains those records.
             if prefix[i] >= selected.end && selected.end < prefix[range.end] {
-                break;
+                continue;
             }
             if prefix[i + 1] == prefix[i] {
                 let units = full.body_len(i).max(1);
                 if prefix[i] < selected.start {
                     preceding_bytes += units;
-                } else {
+                } else if crate::tui::image_history::reference(&full.events[i]).is_none() {
                     span.skip(units);
                 }
             } else {
@@ -1521,6 +1677,14 @@ pub(in crate::tui) fn indexed_session_history(
         let mut events = vec![event];
         let mut body_lengths = vec![span];
         let mut event_offsets = vec![base + full.offsets[first]];
+        for i in references {
+            events.push(full.events[i].clone());
+            event_offsets.push(base + full.offsets[i]);
+            body_lengths.push(SteeringSpan {
+                len: usize::from(range.contains(&i) && selected.end == prefix[range.end]),
+                ..Default::default()
+            });
+        }
         if fork && hidden_end == 0 {
             events.insert(0, full.events[0].clone());
             body_lengths.insert(0, SteeringSpan::default());
@@ -1528,6 +1692,7 @@ pub(in crate::tui) fn indexed_session_history(
         }
         return Ok(Some(SemanticTranscriptSource {
             window,
+            includes_ask_answer: false,
             answer_part,
             preceding_prompt,
             preceding_bytes,
@@ -1800,7 +1965,9 @@ pub(in crate::tui) fn indexed_session_history(
     }
     let mut records = index.events.into_iter().zip(offsets);
     let mut gap = false;
-    for (i, &owner) in full.owners.iter().enumerate().skip(range.start) {
+    // Match the physical selection above, including earlier receipts
+    // inherited by a revision in this window.
+    for (i, &owner) in full.owners.iter().enumerate() {
         gap |= full.gaps.contains(&i);
         if !range.contains(&owner) || omitted.contains(&owner) {
             // Updates shown on an earlier page consume steering positions
@@ -1853,6 +2020,7 @@ pub(in crate::tui) fn indexed_session_history(
     }
     Ok(Some(SemanticTranscriptSource {
         window,
+        includes_ask_answer: false,
         answer_part,
         preceding_prompt,
         preceding_bytes,
@@ -2006,6 +2174,7 @@ fn semantic_transcript_content(
     }
     Some(SemanticTranscriptSource {
         window: None,
+        includes_ask_answer: false,
         answer_part: None,
         preceding_prompt: None,
         preceding_bytes: 0,
@@ -2446,7 +2615,11 @@ mod tests {
             folds.section = window.next;
         }
         assert_eq!(visited, offsets);
-        assert!(indexed_copy(&path, &folds).unwrap().contains("result 900"));
+        assert!(
+            indexed_copy(&path, &folds, None)
+                .unwrap()
+                .contains("result 900")
+        );
     }
 
     #[test]
@@ -2657,7 +2830,7 @@ mod tests {
             let page = indexed_history(&path, &folds, false, None)
                 .unwrap()
                 .unwrap();
-            let copy = copy_history(&page, &folds, InteractiveHarness::Antigravity).unwrap();
+            let copy = copy_history(&page, &folds, InteractiveHarness::Antigravity, None).unwrap();
             count += copy.matches("Model Scope?\nYou Tests").count();
         }
         assert_eq!(count, 1);
@@ -3002,6 +3175,312 @@ mod tests {
     }
 
     #[test]
+    fn indexed_transcript_image_history_preserves_verified_reply_and_offsets() {
+        use sha2::{Digest, Sha256};
+        let (_temp, root) = temp_utf8_dir();
+        let path = root.join("chat.md");
+        let mut log =
+            encode_transcript_event(&codex_session_prompt_marker_event(7, "ask").unwrap()).unwrap();
+        let id = uuid::Uuid::new_v4().to_string();
+        let text = format!("Before ![image](forgra:image/{id}) after");
+        log += &encode_transcript_event(&TranscriptEvent::agent(&text)).unwrap();
+        let offset = log.len();
+        let event =
+            TranscriptEvent::tool_output(Some(crate::tui::image_history::METHOD.into()), None, "")
+                .with_item_id(Some(id));
+        log += &encode_transcript_event(&event).unwrap();
+        let marker = ReplyMarker::Message {
+            boundary: log.len() as u64,
+            source: ReplySource::Agent {},
+            proposal: false,
+            bytes: text.len(),
+            digest: Sha256::digest(&text).into(),
+        };
+        fs::write(&path, log).unwrap();
+        let source = indexed_history(&path, &Default::default(), false, None)
+            .unwrap()
+            .unwrap();
+        assert_eq!(source.indexes[0].totals().items, 2);
+        assert_eq!(source.event_offsets.last(), Some(&offset));
+        assert_eq!(source.events.last(), Some(&event));
+        assert_eq!(
+            read_reply(
+                &path,
+                7,
+                InteractiveHarness::OpenCode,
+                false,
+                Some(&marker),
+                None
+            )
+            .unwrap(),
+            (false, text)
+        );
+    }
+
+    #[test]
+    fn image_history_muse_reply_verifies_the_completed_revision() {
+        use sha2::{Digest, Sha256};
+        let (_temp, root) = temp_utf8_dir();
+        let path = root.join("reply.md");
+        let mut log =
+            encode_transcript_event(&codex_session_prompt_marker_event(1, "ask").unwrap()).unwrap();
+        let id = uuid::Uuid::new_v4().to_string();
+        let plan = format!("Use ![diagram](forgra:image/{id})");
+        let text = format!("<proposed_plan>{plan}</proposed_plan>");
+        for (rev, body) in [("1", "earlier"), ("2", text.as_str())] {
+            let message = TranscriptEvent::tool_output(
+                Some(crate::codex_semantic::ASSISTANT_MESSAGE.into()),
+                None,
+                body,
+            )
+            .with_item_id(Some("reply".into()))
+            .with_status(Some(rev.into()));
+            log += &encode_transcript_event(&message).unwrap();
+        }
+        log += &encode_transcript_event(
+            &TranscriptEvent::tool_output(Some(crate::tui::image_history::METHOD.into()), None, "")
+                .with_item_id(Some(id)),
+        )
+        .unwrap();
+        fs::write(&path, &log).unwrap();
+        for proposal in [false, true] {
+            let marker = ReplyMarker::Message {
+                boundary: log.len() as u64,
+                source: ReplySource::Assistant {
+                    key: "reply".into(),
+                    revision: 2,
+                },
+                proposal,
+                bytes: text.len(),
+                digest: Sha256::digest(&text).into(),
+            };
+            assert_eq!(
+                read_reply(
+                    &path,
+                    1,
+                    InteractiveHarness::Muse,
+                    proposal,
+                    Some(&marker),
+                    None
+                )
+                .unwrap(),
+                (proposal, if proposal { plan.clone() } else { text.clone() })
+            );
+        }
+    }
+
+    #[test]
+    fn indexed_transcript_image_history_keeps_references_on_every_answer_page() {
+        let (_temp, root) = temp_utf8_dir();
+        let path = root.join("chat.md");
+        let body = format!("![plot](plot.png){}", "a".repeat(SECTION_BYTES));
+        let mut log = encode_transcript_event(&TranscriptEvent::agent(&body)).unwrap();
+        let offset = log.len();
+        let image =
+            TranscriptEvent::tool_output(Some(crate::tui::image_history::METHOD.into()), None, "")
+                .with_item_id(Some(uuid::Uuid::new_v4().to_string()));
+        log += &encode_transcript_event(&image).unwrap();
+        fs::write(&path, log).unwrap();
+        let mut position = 0;
+        let mut folds = TranscriptFoldState::default();
+        for page in 0..body.len().div_ceil(CHUNK_BYTES) {
+            folds.section = Some(page);
+            let source = indexed_history(&path, &folds, false, None)
+                .unwrap()
+                .unwrap();
+            assert_eq!(source.events.last(), Some(&image));
+            assert_eq!(source.event_offsets, [0, offset]);
+            assert_eq!(source.preceding_bytes, position);
+            position += source
+                .body_lengths
+                .iter()
+                .map(|span| span.len)
+                .sum::<usize>();
+        }
+        assert_eq!(position, body.len() + 1);
+    }
+
+    #[test]
+    fn image_history_reply_receipts_stay_inside_the_verified_response() {
+        use sha2::{Digest, Sha256};
+        let (_temp, root) = temp_utf8_dir();
+        let path = root.join("reply.md");
+        let encode = |event| encode_transcript_event(&event).unwrap();
+        let image = |id: uuid::Uuid, body| {
+            encode(
+                TranscriptEvent::tool_output(Some(image_history::METHOD.into()), None, body)
+                    .with_item_id(Some(id.to_string())),
+            )
+        };
+        let direct = uuid::Uuid::new_v4();
+        let mut log = encode(codex_session_prompt_marker_event(7, "ask").unwrap());
+        let early = uuid::Uuid::new_v4();
+        log += &image(early, "");
+        log += &encode(TranscriptEvent::tool_call(
+            crate::user_questions::EXCHANGE,
+            None,
+            serde_json::Value::Null,
+            "question",
+        ));
+        log += &image(uuid::Uuid::new_v4(), "not an image receipt");
+        log += &image(direct, "");
+        log += &encode(TranscriptEvent::agent("answer"));
+        let marker = ReplyMarker::Message {
+            boundary: log.len() as u64,
+            source: ReplySource::Agent {},
+            proposal: false,
+            bytes: 6,
+            digest: Sha256::digest("answer").into(),
+        };
+        log += &image(uuid::Uuid::new_v4(), "");
+        fs::write(&path, log).unwrap();
+        let read = |generation| {
+            verified_reply(
+                &path,
+                generation,
+                InteractiveHarness::OpenCode,
+                false,
+                Some(&marker),
+                None,
+            )
+        };
+        assert_eq!(read(7).unwrap().2, [early, direct]);
+        let mut index = TranscriptIndex::default();
+        index
+            .extend(
+                &fs::File::open(&path).unwrap(),
+                &path,
+                0..fs::metadata(&path).unwrap().len(),
+            )
+            .unwrap();
+        assert_eq!(image_ids(&index, 0, InteractiveHarness::Codex)[0], direct);
+        assert_eq!(image_ids(&index, 0, InteractiveHarness::OpenCode)[0], early);
+        assert!(read(8).is_err());
+    }
+
+    #[test]
+    fn image_history_copy_checks_legacy_fragments_before_scrubbing_payloads() {
+        use sha2::{Digest, Sha256};
+        let (_temp, root) = temp_utf8_dir();
+        let path = root.join("reply.md");
+        let parts = ["Before data:im", "age/png;base64,privatepayload after"];
+        let mut log =
+            encode_transcript_event(&codex_session_prompt_marker_event(7, "ask").unwrap()).unwrap();
+        for part in parts {
+            log += &encode_transcript_event(&TranscriptEvent::agent(part)).unwrap();
+        }
+        let text = parts.concat();
+        let marker = ReplyMarker::Message {
+            boundary: log.len() as u64,
+            source: ReplySource::Agent {},
+            proposal: false,
+            bytes: text.len(),
+            digest: Sha256::digest(&text).into(),
+        };
+        let read = || {
+            read_reply(
+                &path,
+                7,
+                InteractiveHarness::OpenCode,
+                false,
+                Some(&marker),
+                None,
+            )
+        };
+        fs::write(&path, &log).unwrap();
+        assert_eq!(read().unwrap().1, "Before [image omitted] after");
+        fs::write(&path, log.replace("privatepayload", "alteredpayload")).unwrap();
+        assert!(read().is_err());
+    }
+
+    #[test]
+    fn image_history_ask_copy_requires_a_complete_transcript() {
+        let (_temp, root) = temp_utf8_dir();
+        let path = root.join("transcript.md");
+        let id = uuid::Uuid::new_v4();
+        let event = TranscriptEvent::tool_output(Some(image_history::METHOD.into()), None, "")
+            .with_item_id(Some(id.to_string()));
+        let log = encode_transcript_event(&event).unwrap()
+            + &encode_transcript_event(&TranscriptEvent::agent("Final")).unwrap();
+        fs::write(&path, &log).unwrap();
+        assert_eq!(
+            execution_images(&path, InteractiveHarness::Codex).unwrap(),
+            [id]
+        );
+        for torn in [
+            log.trim_end().to_owned(),
+            format!("{log}<!-- forgra:transcript-"),
+        ] {
+            fs::write(&path, torn).unwrap();
+            assert!(execution_images(&path, InteractiveHarness::Codex).is_err());
+        }
+    }
+
+    #[test]
+    fn image_history_corrected_page_maps_receipt_before_window_and_final_event() {
+        use crate::codex_semantic::ASSISTANT_MESSAGE;
+        let (_temp, root) = temp_utf8_dir();
+        let path = root.join("chat.md");
+        let revision = |status: &str, body: &str| {
+            TranscriptEvent::tool_output(Some(ASSISTANT_MESSAGE.into()), None, body)
+                .with_item_id(Some("reply".into()))
+                .with_status(Some(status.into()))
+        };
+        let image = TranscriptEvent::tool_output(Some(image_history::METHOD.into()), None, "")
+            .with_item_id(Some(Uuid::new_v4().to_string()));
+        let mut log = encode_transcript_event(&revision("1", "Draft")).unwrap();
+        let offset = log.len();
+        log += &encode_transcript_event(&image).unwrap();
+        log += &notice("notice").repeat(260);
+        let end = log.len();
+        let reply = revision("2", "Final");
+        log += &encode_transcript_event(&reply).unwrap();
+        fs::write(&path, log).unwrap();
+        let source = indexed_history(&path, &Default::default(), false, None)
+            .unwrap()
+            .unwrap();
+        assert_eq!(source.events.first(), Some(&image));
+        assert_eq!(source.event_offsets.first(), Some(&offset));
+        assert_eq!(source.events.last(), Some(&reply));
+        assert_eq!(source.event_offsets.last(), Some(&end));
+    }
+
+    #[test]
+    fn image_history_corrected_pages_keep_the_unchanged_receipt() {
+        use crate::tui::image_history::{reference, tests::execution};
+        let (_temp, root) = temp_utf8_dir();
+        let path = root.join("chat.md");
+        let (store, chart) = execution(&root, "ask");
+        let mut tracker = crate::codex_semantic::AssistantMessages::default();
+        let mut log = String::new();
+        let mut receipts = Vec::new();
+        for text in [
+            format!("Draft {chart}"),
+            format!("Final {chart}\n\n{}", "a".repeat(SECTION_BYTES)),
+        ] {
+            let params = serde_json::json!({"item":{"id":"m","type":"agentMessage","text":text}});
+            for event in tracker.observe_images("item/completed", &params, Some(&store)) {
+                receipts.extend(reference(&event));
+                log += &encode_transcript_event(&event).unwrap();
+            }
+        }
+        assert_eq!(receipts.len(), 1);
+        fs::write(&path, log).unwrap();
+        let mut folds = TranscriptFoldState::default();
+        for page in 0..=SECTION_BYTES / CHUNK_BYTES {
+            folds.section = Some(page);
+            let source = indexed_history(&path, &folds, false, None)
+                .unwrap()
+                .unwrap();
+            let ids = source.events.iter().filter_map(reference).collect();
+            let current = store.metadata(ids).unwrap();
+            assert_eq!(current.len(), 1);
+            assert_eq!(current[0].id, receipts[0]);
+            assert!(!source.events.iter().any(|e| e.body().contains("Draft")));
+        }
+    }
+
+    #[test]
     fn indexed_transcript_codex_message_revisions_and_copy() {
         let (_temp, root) = temp_utf8_dir();
         let path = root.join("transcript.md");
@@ -3320,7 +3799,8 @@ mod tests {
                 copy_history(
                     &source,
                     &TranscriptFoldState::default(),
-                    InteractiveHarness::Codex
+                    InteractiveHarness::Codex,
+                    None,
                 )
                 .unwrap()
                 .contains("edit")
@@ -3339,7 +3819,7 @@ mod tests {
         )
         .unwrap();
         assert_eq!(
-            indexed_copy(&path, &TranscriptFoldState::default()).unwrap(),
+            indexed_copy(&path, &TranscriptFoldState::default(), None).unwrap(),
             body
         );
     }

@@ -3093,11 +3093,9 @@ impl TaskRunner {
                 && input.image_attachments.is_empty(),
             "Incomplete interactive plan"
         );
-        anyhow::ensure!(
-            crate::artifacts::decode_transcript_events(&import.transcript)?
-                .is_some_and(|events| !events.is_empty()),
-            "Missing planning transcript"
-        );
+        let transcript = crate::artifacts::decode_transcript_events(&import.transcript)?
+            .filter(|events| !events.is_empty())
+            .context("Missing planning transcript")?;
         let (base, mut metadata) =
             self.prepare_metadata(workflow, input.clone(), 1, options.clone(), Some(base))?;
         let id = metadata.id;
@@ -3155,6 +3153,12 @@ impl TaskRunner {
             metadata.add_step_execution_artifact_path(sequence, format!("{dir}/{name}"));
         }
         let store = ArtifactStore::create(staged, &metadata)?;
+        crate::tui::image_history::ImageStore::execution(&store, "plan", sequence)?.import(
+            &base,
+            &import.source,
+            &import.plan,
+            &transcript,
+        )?;
         let manifest = TuiLaunchManifest::start_workflow(workflow.to_owned(), input, 1, options)
             .with_prepared_minimum(staged, id)?;
         write_tui_launch_manifest(store.root(), &manifest)?;
@@ -4791,6 +4795,21 @@ impl TaskRunner {
             };
             request.execution.output.selection = Some(Box::new(selection.clone()));
 
+            let images = metadata
+                .step_execution(&step.id, attempt)
+                .map(|e| {
+                    crate::tui::image_history::ImageStore::execution(store, &step.id, e.sequence)
+                })
+                .transpose()?;
+            request.execution.output.images = images.clone();
+            if request.harness.real_kind() == HarnessKind::Muse
+                && step.artifact_format == StepArtifactFormat::Json
+            {
+                request.execution.output.muse_validation = Some(Arc::new(MuseValidation::Step(
+                    Box::new(step.clone()),
+                    metadata.input.clone(),
+                )));
+            }
             request.execution.workspace.diagnostic = crate::diagnostic::origin(metadata).is_some();
             let native_requested = request.codex_approval_policy()
                 == crate::harness_adapters::ApprovalPolicy::ProviderAuto;
@@ -5040,6 +5059,32 @@ impl TaskRunner {
                 .is_some_and(|a| a.review_blocked);
             let validated = validate_response(step, &response, &validation_context);
             match validated.and_then(|mut output| {
+                if let Some(images) = &images
+                    && !images.take_prepared()
+                {
+                    let mut events = Vec::new();
+                    match &mut output {
+                        HarnessOutput::Markdown(body) => {
+                            let capture = images.handoff(body);
+                            *body = capture.text;
+                            events = capture.events;
+                            anyhow::ensure!(
+                                !body.trim().is_empty(),
+                                "Empty Markdown after image capture"
+                            );
+                        }
+                        HarnessOutput::Json(value) => {
+                            images.prose(value, &mut events);
+                            validate_json(value, &step.output_schema)?;
+                            validate_workflow_output_semantics(step, value, &validation_context)?;
+                        }
+                    }
+                    if !events.is_empty() {
+                        let boundary =
+                            store.append_attempt_transcript_events(&step.id, attempt, &events)?;
+                        send_transcript_boundary(control, &step.id, boundary);
+                    }
+                }
                 let no_change = if step.mode == StepMode::Mutating {
                     let mut value = output.as_json()?.clone();
                     let marker = enrich_mutating_output(
@@ -7188,6 +7233,11 @@ impl TaskRunner {
         let authoritative_prompt = prompt.clone();
         let (transcript_step_id, transcript_attempt, execution_sequence) =
             begin_conflict_resolution_execution(store, metadata, parent_step_id)?;
+        let images = crate::tui::image_history::ImageStore::execution(
+            store,
+            &transcript_step_id,
+            execution_sequence,
+        )?;
         if let Some(apply_log) = apply_log {
             record_conflict_resolution_text_artifact(
                 store,
@@ -7296,12 +7346,18 @@ impl TaskRunner {
                 ),
             };
             request.execution.output.selection = Some(Box::new(selection));
+            request.execution.output.images = Some(images.clone());
+            if request.harness.real_kind() == HarnessKind::Muse {
+                request.execution.output.muse_validation = Some(Arc::new(
+                    MuseValidation::Resolver(original_conflicts.to_vec()),
+                ));
+            }
             let mut stream_capture = transcript_stream_capture_for_attempt(
                 store,
                 &transcript_step_id,
                 transcript_attempt,
             )?;
-            let response = self
+            let mut response = self
                 .execute_audited_harness_request(
                     request.clone(),
                     store,
@@ -7337,21 +7393,31 @@ impl TaskRunner {
                 }
                 .into());
             }
+            let mut events = Vec::new();
             let validated = (|| -> Result<(Value, ConflictResolutionResult)> {
-                let value = response
+                let mut value = response
                     .output
                     .as_ref()
                     .and_then(HarnessOutput::json)
                     .cloned()
                     .ok_or_else(|| anyhow!("conflict-resolution harness did not return JSON"))?;
-                validate_json(&value, &schema)?;
-                let parsed: ConflictResolutionResult = serde_json::from_value(value.clone())?;
-                validate_conflict_resolution_contract(&parsed, original_conflicts)
-                    .map_err(|error| anyhow!(error))?;
+                validate_resolver_output(&value, &schema, original_conflicts)?;
+                if !images.take_prepared() {
+                    images.prose(&mut value, &mut events);
+                }
+                let parsed = validate_resolver_output(&value, &schema, original_conflicts)?;
                 Ok((value, parsed))
             })();
             match validated {
                 Ok((value, parsed)) => {
+                    if !events.is_empty() {
+                        let boundary = store.append_attempt_transcript_events(
+                            &transcript_step_id,
+                            transcript_attempt,
+                            &events,
+                        )?;
+                        send_transcript_boundary(control, &transcript_step_id, boundary);
+                    }
                     record_conflict_resolution_output_artifact(
                         store,
                         metadata,
@@ -7360,6 +7426,7 @@ impl TaskRunner {
                         &value,
                     )?;
                     complete_conflict_resolution_execution(store, metadata, execution_sequence)?;
+                    response.output = Some(HarnessOutput::Json(value));
                     return Ok(ConflictResolutionHarnessOutcome {
                         response,
                         resolution: parsed,
@@ -7487,6 +7554,12 @@ impl TaskRunner {
                 ),
             };
             request.execution.output.selection = Some(Box::new(selection.clone()));
+            request.execution.output.images = metadata
+                .step_execution(&step.id, attempt)
+                .map(|e| {
+                    crate::tui::image_history::ImageStore::execution(store, &step.id, e.sequence)
+                })
+                .transpose()?;
             let mut stream_capture =
                 transcript_stream_capture_for_attempt(store, &step.id, attempt)?;
             let read_only_snapshot = Some(ReadOnlyWorktreeGuard::capture(cwd)?);
@@ -10360,6 +10433,18 @@ fn git_conflict_resolution_continuation_pending(
 
 fn conflict_resolution_transcript_step_id(parent_step_id: &str) -> String {
     format!("{parent_step_id}_conflict_resolution")
+}
+
+fn validate_resolver_output(
+    value: &Value,
+    schema: &Value,
+    conflicts: &[String],
+) -> Result<ConflictResolutionResult> {
+    validate_json(value, schema)?;
+    let parsed = serde_json::from_value(value.clone())?;
+    validate_conflict_resolution_contract(&parsed, conflicts)
+        .map_err(|error| anyhow!("{}", crate::log_redaction::scrub_images(&error)))?;
+    Ok(parsed)
 }
 
 fn conflict_resolution_display_label(parent_step_id: &str) -> String {
@@ -14207,6 +14292,37 @@ struct WorkflowOutputSemanticContext<'a> {
     input: Option<&'a WorkflowInput>,
 }
 
+// Muse checkpoints completed output before returning to the runner. Apply the
+// same validation there before replacing any prose in the recoverable value.
+#[derive(Debug)]
+pub(crate) enum MuseValidation {
+    Step(Box<Step>, Option<WorkflowInput>),
+    Resolver(Vec<String>),
+}
+
+impl MuseValidation {
+    pub(crate) fn validate(&self, request: &HarnessRequest, value: &mut Value) -> Result<()> {
+        match self {
+            Self::Resolver(paths) => {
+                validate_resolver_output(value, &request.output_schema, paths)?;
+                Ok(())
+            }
+            Self::Step(step, input) => validate_step_json(
+                step,
+                value,
+                &WorkflowOutputSemanticContext {
+                    task_worktree: request
+                        .execution
+                        .workspace
+                        .workspace_writable_root
+                        .as_deref(),
+                    input: input.as_ref(),
+                },
+            ),
+        }
+    }
+}
+
 impl WorkflowOutputSemanticContext<'_> {
     fn empty() -> Self {
         Self {
@@ -14214,6 +14330,16 @@ impl WorkflowOutputSemanticContext<'_> {
             input: None,
         }
     }
+}
+
+fn validate_step_json(
+    step: &Step,
+    value: &mut Value,
+    context: &WorkflowOutputSemanticContext<'_>,
+) -> Result<()> {
+    strip_harness_implementation_file_line_stats(step, value);
+    validate_json(value, &step.output_schema)?;
+    validate_workflow_output_semantics(step, value, context)
 }
 
 fn validate_response(
@@ -14229,9 +14355,7 @@ fn validate_response(
                 .ok_or_else(|| anyhow!("harness did not return JSON output"))?
                 .as_json()?
                 .clone();
-            strip_harness_implementation_file_line_stats(step, &mut value);
-            validate_json(&value, &step.output_schema)?;
-            validate_workflow_output_semantics(step, &value, context)?;
+            validate_step_json(step, &mut value, context)?;
             Ok(HarnessOutput::Json(value))
         }
         StepArtifactFormat::Markdown => {
@@ -14269,6 +14393,12 @@ fn validate_workflow_output_semantics(
         }
         _ => Ok(()),
     }
+    .map_err(
+        |error| match crate::log_redaction::scrub_images(&format!("{error:#}")) {
+            std::borrow::Cow::Owned(safe) => anyhow!(safe),
+            std::borrow::Cow::Borrowed(_) => error,
+        },
+    )
 }
 
 fn validate_implementation_result_semantics(step: &Step, value: &Value) -> Result<()> {
@@ -14777,7 +14907,7 @@ fn retry_prompt_for_invalid_output(
 
 fn concise_structured_validation_error(error: &anyhow::Error) -> String {
     bounded_prompt_text(
-        format!("{error:#}")
+        crate::log_redaction::scrub_images(&format!("{error:#}"))
             .lines()
             .next()
             .unwrap_or("structured output was invalid"),
@@ -14787,12 +14917,16 @@ fn concise_structured_validation_error(error: &anyhow::Error) -> String {
 
 fn rejected_output_for_retry(response: &HarnessResponse) -> String {
     let output = match response.output.as_ref() {
-        Some(HarnessOutput::Json(value)) => serde_json::to_string_pretty(value)
-            .unwrap_or_else(|_| "<JSON output could not be serialized>".to_owned()),
+        Some(HarnessOutput::Json(value)) => {
+            let mut safe = value.clone();
+            crate::log_redaction::scrub_payload(&mut safe, false);
+            serde_json::to_string_pretty(&safe)
+                .unwrap_or_else(|_| "<JSON output could not be serialized>".to_owned())
+        }
         Some(HarnessOutput::Markdown(value)) => value.clone(),
         None => "<no structured output returned>".to_owned(),
     };
-    bounded_head_tail(&output, 16 * 1024)
+    bounded_head_tail(&crate::log_redaction::scrub_images(&output), 16 * 1024)
 }
 
 fn bounded_head_tail(value: &str, end_bytes: usize) -> String {

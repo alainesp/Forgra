@@ -1501,7 +1501,22 @@ impl TuiApp {
                 _ => None,
             });
         let session = snapshot.as_deref().or(session);
+        use image_history::display::Scope;
+        let scope = if file_tab {
+            self.interactive_sessions
+                .iter()
+                .find(|r| r.transcript_path.as_deref() == Some(path))
+                .map(|r| Scope::Session(r.id, r.ask.as_ref().map(|a| a.key)))
+        } else if path.starts_with(tasks_root(&self.state_dir)) {
+            Some(Scope::Artifact(path.to_owned()))
+        } else {
+            None
+        };
         let key = TaskArtifactPreviewCacheKey {
+            direct_offsets: scope
+                .as_ref()
+                .map(|s| self.images.direct_offsets(s))
+                .unwrap_or_default(),
             path: path.to_path_buf(),
             file: if session.is_some() {
                 FileSignature::Session(if background { revision } else { generation })
@@ -1610,9 +1625,35 @@ impl TuiApp {
         {
             job.use_cached();
         }
-        self.task_artifact_preview_cache
-            .get(&tab_id)
-            .expect("artifact preview cache was populated")
+        let cache = self
+            .task_artifact_preview_cache
+            .get_mut(&tab_id)
+            .expect("artifact preview cache was populated");
+        if !cache.positions.images.empty()
+            && (cache.images.fresh() || !cache.images.current(&self.images, area))
+            && let Some(scope) = scope
+        {
+            cache.positions.images.revision = revision;
+            let next = self.images.project(
+                &cache.positions.images,
+                scope,
+                area,
+                cache.images.unmap(cache.line_count),
+            );
+            cache.images.replace(
+                next,
+                &mut cache.text,
+                &mut cache.positions,
+                &mut cache.semantic_header_lines,
+                &mut cache.call_rows,
+                &mut cache.links,
+            );
+            cache.line_count = cache.text.lines.len();
+            if artifact_name_is_transcript(path.as_str()) {
+                cache.suffix_signatures = transcript_suffix_signatures(&cache.text);
+            }
+        }
+        cache
     }
 
     pub(super) fn request_step_history(&mut self, task_key: TaskKey, folds: TranscriptFoldState) {
@@ -1688,6 +1729,14 @@ impl TuiApp {
             .render_cache()
             .is_some_and(|cache| cache.has_running_commands);
         let key = LiveSemanticTranscriptRenderCacheKey {
+            direct_offsets: active
+                .task_id
+                .zip(active.semantic_transcript.step_id.clone())
+                .map(|(task, step)| {
+                    self.images
+                        .direct_offsets(&image_history::display::Scope::Step(task, step, None))
+                })
+                .unwrap_or_default(),
             version: active.semantic_transcript.version(),
             fold_signature: fold_state.signature(),
             palette: self.palette,
@@ -1717,6 +1766,9 @@ impl TuiApp {
                 &fold_state,
                 self.palette,
                 SemanticTranscriptRenderOptions {
+                    preceding_prompt: None,
+                    direct_offsets: Some(&key.direct_offsets),
+                    harness: None,
                     viewport_width: Some(usize::from(viewport_width)),
                     copy_markdown: false,
                     agent_markdown: Some(markdown_options),
@@ -1752,6 +1804,7 @@ impl TuiApp {
             active
                 .semantic_transcript
                 .update_render_cache(LiveSemanticTranscriptRenderCache {
+                    images: Default::default(),
                     links,
                     positions: rendered.positions,
                     call_rows: rendered.call_lines,
@@ -1795,7 +1848,36 @@ impl TuiApp {
         viewport_height: u16,
         viewport_width: u16,
     ) -> Option<ActiveSemanticTranscriptViewport> {
-        let cache = self.active_semantic_transcript_cache(task_key, tab_id, viewport_width)?;
+        self.active_semantic_transcript_cache(task_key, tab_id, viewport_width)?;
+        let active = self.active_tasks.get_mut(&task_key)?;
+        let live = &mut active.semantic_transcript;
+        let scope = active
+            .task_id
+            .zip(live.step_id.clone())
+            .map(|(task, step)| image_history::display::Scope::Step(task, step, None));
+        let cache = live.render_cache.as_mut()?;
+        let area = Rect::new(0, 0, viewport_width, viewport_height);
+        if !cache.positions.images.empty()
+            && (cache.images.fresh() || !cache.images.current(&self.images, area))
+            && let Some(scope) = scope
+        {
+            cache.positions.images.live = true;
+            let next = self.images.project(
+                &cache.positions.images,
+                scope,
+                area,
+                cache.images.unmap(cache.line_count),
+            );
+            cache.images.replace(
+                next,
+                &mut cache.text,
+                &mut cache.positions,
+                &mut cache.header_lines,
+                &mut cache.call_rows,
+                &mut cache.links,
+            );
+            cache.line_count = cache.text.lines.len();
+        }
         let max_scroll = cache
             .line_count
             .saturating_sub(usize::from(viewport_height).max(1));
@@ -2497,6 +2579,8 @@ impl TuiApp {
                     _ => 0,
                 };
                 frame.render_widget(Paragraph::new(text), inner);
+                self.images
+                    .paint(frame, inner, content_scroll, &preview.images, false);
                 if let Some(view) = self
                     .task_artifact_views
                     .get_mut(&tab_id)
@@ -2584,6 +2668,14 @@ impl TuiApp {
                 );
             }
             frame.render_widget(Paragraph::new(viewport.text), area);
+            if let Some(cache) = self
+                .active_tasks
+                .get(&task_key)
+                .and_then(|a| a.semantic_transcript.render_cache())
+            {
+                self.images
+                    .paint(frame, area, viewport.scroll, &cache.images, false);
+            }
             if viewport.new_output {
                 self.paint_new_output(frame, area, tab_id, NewOutputTarget::Live);
             }
@@ -3763,15 +3855,19 @@ impl TuiApp {
                 .map(|view| view.folds.clone())
                 .or_else(|| self.transcript_fold_states.get(&tab_id).cloned())
                 .unwrap_or_default();
+            let base = self.state_dir.clone();
+            let copy = move || {
+                indexed_copy(&path, &folds, Some(&base)).map_err(|error| format!("{error:#}"))
+            };
             if let Some(tx) = self.runtime_tx.clone() {
                 let request = Uuid::new_v4();
                 self.pending_transcript_copy = Some(request);
                 std::thread::spawn(move || {
-                    let result = copy_folded_transcript(&path, &folds);
+                    let result = copy();
                     let _ = tx.send(TuiMessage::TranscriptCopy(request, tab_id, result));
                 });
             } else {
-                self.publish_artifact_copy(copy_folded_transcript(&path, &folds));
+                self.publish_artifact_copy(copy());
             }
             return;
         }

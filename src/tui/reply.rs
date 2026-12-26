@@ -10,6 +10,7 @@ pub(super) struct ResolvedReply {
     pub turn: Option<(u32, u64, Option<ReplyMarker>)>,
     pub proposal: bool,
     pub text: Arc<str>,
+    pub images: Option<(image_history::ImageStore, Vec<Uuid>)>,
 }
 
 impl InteractiveSessionRecord {
@@ -61,6 +62,7 @@ impl ResolvedReply {
     ) -> Option<Self> {
         let turn = record.reply_turn()?;
         let ask = record.ask.as_ref().map(|a| a.key);
+        let mut history = None;
         let (proposal, text) = if let Some(turn) = turn {
             let launch = record.plan_launch(turn)?;
             let path = if let Some(key) = ask {
@@ -88,7 +90,7 @@ impl ResolvedReply {
             let plan = launch.preset == InteractivePreset::Plan
                 && !launch.provider_command
                 && launch.review.is_none();
-            tasks::read_reply(
+            let (proposal, text, ids) = tasks::verified_reply(
                 &path,
                 turn.turn_generation?,
                 record.harness,
@@ -96,11 +98,34 @@ impl ResolvedReply {
                 turn.reply.as_ref(),
                 (ask.is_some() || record.turns.len() == 1).then_some(launch),
             )
-            .ok()?
+            .ok()?;
+            if !ids.is_empty() || text.contains("forgra:image/") {
+                let images = image_history::ImageStore::turn(
+                    base,
+                    record.id,
+                    turn.index,
+                    turn.turn_generation?,
+                    ask,
+                );
+                history = Some((images, ids));
+            }
+            (proposal, text)
         } else {
             let key = ask?;
-            let (store, _) = key.validated_task(base).ok()?;
-            (false, key.copy_answer(&store).ok()?)
+            let (store, meta) = key.validated_task(base).ok()?;
+            let text = key.copy_answer(&store).ok()?;
+            if meta.is_user_ask() {
+                let images =
+                    image_history::ImageStore::execution(&store, "ask", key.sequence).ok()?;
+                let path = store.execution(key.sequence).ok()?.transcript_path();
+                let ids = image_history::source::direct(base, &path)
+                    .and_then(|_| tasks::execution_images(&path, record.harness))
+                    .unwrap_or_default();
+                if !ids.is_empty() || text.contains("forgra:image/") {
+                    history = Some((images, ids));
+                }
+            }
+            (false, text)
         };
         (text.len() <= tasks::COPY_LIMIT).then(|| Self {
             request,
@@ -110,6 +135,7 @@ impl ResolvedReply {
             turn: turn.map(|t| (t.index, t.turn_generation.unwrap(), t.reply.clone())),
             proposal,
             text: text.into(),
+            images: history,
         })
     }
 
@@ -164,6 +190,74 @@ impl TuiApp {
             .iter()
             .find(|r| r.id == tab.session_id && r.live_tab_id == Some(id))?;
         reply.matches(tab, record).then_some((id, reply))
+    }
+
+    pub(super) fn copy_reply(
+        &mut self,
+        id: u64,
+        request: Uuid,
+        tx: &mpsc::UnboundedSender<TuiMessage>,
+    ) {
+        let Some((active, reply)) = self.current_reply() else {
+            return;
+        };
+        if active != id || reply.request != request {
+            return;
+        }
+        let text = reply.text.clone();
+        let Some((images, ids)) = reply.images.clone() else {
+            let proposal = reply.proposal;
+            self.pending_transcript_copy = None;
+            self.copy_reply_text(&text, proposal);
+            return;
+        };
+        // The original may have changed since the reply was verified.
+        // Verify it on demand and recheck the active generation on delivery.
+        let copy = Uuid::new_v4();
+        self.pending_transcript_copy = Some(copy);
+        let tx = tx.clone();
+        std::thread::spawn(move || {
+            let result = images
+                .clipboard(text.to_string(), ids)
+                .map_err(|e| e.to_string());
+            let _ = tx.send(TuiMessage::ReplyCopy(copy, id, request, result));
+        });
+    }
+
+    pub(super) fn publish_reply_copy(
+        &mut self,
+        copy: Uuid,
+        id: u64,
+        request: Uuid,
+        result: Result<String, String>,
+    ) {
+        if self.pending_transcript_copy != Some(copy) {
+            return;
+        }
+        self.pending_transcript_copy = None;
+        if let Some((active, reply)) = self.current_reply()
+            && active == id
+            && reply.request == request
+        {
+            match result {
+                Ok(text) if text.len() <= tasks::COPY_LIMIT => {
+                    self.copy_reply_text(&text, reply.proposal)
+                }
+                Ok(_) => self.error_message = Some("Reply exceeds the copy limit".into()),
+                Err(error) => self.error_message = Some(format!("Could not copy reply: {error}")),
+            }
+        }
+    }
+
+    fn copy_reply_text(&mut self, text: &str, plan: bool) {
+        match clipboard::set_clipboard_text(text) {
+            Ok(()) => {
+                self.clear_error_message();
+                self.status_message =
+                    Some(if plan { "Copied plan" } else { "Copied reply" }.into());
+            }
+            Err(error) => self.error_message = Some(format!("clipboard unavailable: {error:#}")),
+        }
     }
 
     pub(super) fn publish_reply(&mut self, id: u64, reply: ResolvedReply) {

@@ -2027,7 +2027,10 @@ fn chat_clear_detached_codex_releases_only_replayable_stopped_turns() {
             &logs,
         )
         .unwrap();
-        app.handle_codex_session_event(id, CodexSessionEvent::AcpLaunchStarted);
+        app.handle_codex_session_event(
+            id,
+            CodexSessionEvent::AcpLaunchStarted(tokio::sync::oneshot::channel().0),
+        );
         app.handle_codex_session_event(id, CodexSessionEvent::PromptSent);
         let record = &mut app.interactive_sessions[0];
         let session = record.id;

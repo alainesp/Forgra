@@ -134,6 +134,24 @@ impl CodexAppServerMessage {
     fn raw_len(&self) -> usize {
         codex_app_server_jsonl_message_len(self.raw())
     }
+
+    fn completed_generation(&self) -> bool {
+        let Self::Notification { method, params, .. } = self else {
+            return false;
+        };
+        let completed = |item: &Value| {
+            item["type"] == "imageGeneration"
+                && item["status"] == "completed"
+                && item["failure"].is_null()
+        };
+        match method.as_str() {
+            "item/completed" => codex_notification_item(params).is_some_and(completed),
+            "turn/completed" => params["turn"]["items"]
+                .as_array()
+                .is_some_and(|items| items.iter().any(completed)),
+            _ => false,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -313,6 +331,7 @@ pub struct CodexAppServerInterleavedMessages {
     messages: Vec<CodexAppServerMessage>,
     heartbeat: bool,
     retained_bytes: usize,
+    image_bytes: usize,
     dropped: CodexAppServerDroppedMessageStats,
     cap: usize,
 }
@@ -323,6 +342,7 @@ impl Default for CodexAppServerInterleavedMessages {
             messages: Vec::new(),
             heartbeat: false,
             retained_bytes: 0,
+            image_bytes: 0,
             dropped: CodexAppServerDroppedMessageStats::default(),
             cap: HARNESS_OUTPUT_TAIL_CAP,
         }
@@ -332,6 +352,17 @@ impl Default for CodexAppServerInterleavedMessages {
 impl CodexAppServerInterleavedMessages {
     fn push(&mut self, message: CodexAppServerMessage) -> Result<(), Box<CodexAppServerMessage>> {
         let raw_len = message.raw_len();
+        // turn/start cannot yield before acknowledgement. Keep completed
+        // generations in arrival order without displacing the text tail.
+        if !self.heartbeat && message.completed_generation() {
+            let total = self.image_bytes.saturating_add(raw_len);
+            if total > crate::tui::image_history::MAX_STREAM_BYTES {
+                return Err(Box::new(message));
+            }
+            self.image_bytes = total;
+            self.messages.push(message);
+            return Ok(());
+        }
         let oversized = raw_len > self.cap && !codex_app_server_message_is_control(&message);
         let total = self.retained_bytes + if oversized { 0 } else { raw_len };
         let target_cap = codex_app_server_retained_tail_cap(
@@ -353,7 +384,9 @@ impl CodexAppServerInterleavedMessages {
         }
         if self.retained_bytes > target_cap {
             self.messages.retain(|message| {
-                if self.retained_bytes <= target_cap || codex_app_server_message_is_control(message)
+                if self.retained_bytes <= target_cap
+                    || codex_app_server_message_is_control(message)
+                    || (!self.heartbeat && message.completed_generation())
                 {
                     return true;
                 }
@@ -367,7 +400,9 @@ impl CodexAppServerInterleavedMessages {
 
     fn would_drop_output(&self, next: &CodexAppServerMessage, mut excess: usize) -> bool {
         for event in self.messages.iter().chain([next]) {
-            if codex_app_server_message_is_control(event) {
+            if codex_app_server_message_is_control(event)
+                || (!self.heartbeat && event.completed_generation())
+            {
                 continue;
             }
             if must_replay(event, self.heartbeat) {
@@ -1275,6 +1310,8 @@ async fn drain_stderr(
 ) -> Result<()> {
     let mut bytes = [0_u8; 8192];
     let mut pending = 0;
+    let mut images = crate::log_redaction::ImageStream::default();
+    let mut objects = crate::log_redaction::StderrObjects::default();
     loop {
         let read = reader.read(&mut bytes[pending..]).await?;
         let end = pending + read;
@@ -1293,10 +1330,16 @@ async fn drain_stderr(
                 rest = &rest[len..];
             }
         }
+        let chunk = objects.filter(&String::from_utf8_lossy(&bytes[..end - pending]));
+        let mut safe = images.filter(&chunk);
+        if read == 0 {
+            safe.push_str(&images.finish());
+            safe.push_str(objects.finish());
+        }
         stderr
             .lock()
             .expect("codex app-server stderr buffer lock")
-            .push(&String::from_utf8_lossy(&bytes[..end - pending]));
+            .push(&safe);
         if read == 0 {
             return Ok(());
         }
@@ -1329,7 +1372,8 @@ fn codex_app_server_jsonl_message_len(raw: &str) -> usize {
 }
 
 pub(crate) fn codex_app_server_bounded_fatal_text(label: &str, text: &str) -> String {
-    let (tail, dropped_bytes) = bounded_utf8_tail(text, CODEX_APP_SERVER_FATAL_DIAGNOSTIC_CAP);
+    let safe = crate::log_redaction::provider_log(text);
+    let (tail, dropped_bytes) = bounded_utf8_tail(&safe, CODEX_APP_SERVER_FATAL_DIAGNOSTIC_CAP);
     codex_app_server_diagnostic_text(
         label,
         tail,
@@ -1706,6 +1750,51 @@ mod tests {
         assert!(fatal.ends_with(&suffix));
     }
 
+    #[tokio::test]
+    async fn image_history_stderr_scrubs_structured_errors_before_truncation() {
+        let stderr = Arc::new(Mutex::new(CodexAppServerStderrBuffer {
+            cap: 1024,
+            ..Default::default()
+        }));
+        let raw = format!(
+            "prefix {}\nnext failure",
+            serde_json::to_string_pretty(&serde_json::json!({
+                "nested":[{"type":"image","bytes":[241,242]}],
+                "imageBase64":"privatepayload".repeat(800)
+            }))
+            .unwrap()
+        );
+        drain_stderr(raw.as_bytes(), stderr.clone()).await.unwrap();
+        let text = stderr.lock().unwrap().take().to_log_text();
+        assert!(!text.contains("241") && !text.contains("privatepayload"));
+        assert!(text.starts_with("prefix ") && text.ends_with("next failure"));
+    }
+
+    #[tokio::test]
+    async fn image_history_removes_fragments_before_fatal_tail_truncation() {
+        let stderr = Arc::new(Mutex::new(CodexAppServerStderrBuffer {
+            cap: 5000,
+            ..Default::default()
+        }));
+        let raw = format!(
+            "{}data:image/png;base64,{} hidden failure",
+            ".".repeat(8188),
+            "privatepayload".repeat(4096)
+        );
+        drain_stderr(raw.as_bytes(), stderr.clone()).await.unwrap();
+        let tail = stderr.lock().unwrap().take();
+        for text in [tail.to_log_text(), tail.to_fatal_error_text()] {
+            assert!(!text.contains("privatepayload"));
+            assert!(text.ends_with("hidden failure"));
+        }
+        let response = serde_json::json!({
+            "data": [{"type":"imageGeneration", "result":"privatepayload".repeat(4096)}],
+            "message":"failure"
+        });
+        let text = codex_app_server_bounded_fatal_text("RPC", &response.to_string());
+        assert!(text.contains("failure") && !text.contains("privatepayload"));
+    }
+
     #[test]
     fn replay_keeps_requests_and_completion_in_order_under_pressure() {
         let mut messages = CodexAppServerInterleavedMessages {
@@ -1778,6 +1867,55 @@ mod tests {
         assert_eq!(pending.raw().len(), 1000);
         assert!(messages.dropped.is_empty());
         assert_eq!(messages.into_replay_messages()[0].raw(), raw);
+    }
+
+    #[test]
+    fn image_history_turn_start_replays_oversized_generation_before_empty_summary() {
+        use base64::{Engine, engine::general_purpose::STANDARD};
+        let (_temp, root) = crate::test_support::temp_utf8_dir();
+        let (store, chart) = crate::tui::image_history::tests::execution(&root, "ask");
+        let data = chart.split_once(',').unwrap().1.trim_end_matches(')');
+        let mut bytes = STANDARD.decode(data).unwrap();
+        bytes.resize(HARNESS_OUTPUT_TAIL_CAP, 0);
+        let mut messages = CodexAppServerInterleavedMessages::default();
+        for frame in [
+            json!({"method":"item/completed","params":{"threadId":"t","turnId":"u","item":{
+                "type":"imageGeneration","status":"completed","id":"i","result":STANDARD.encode(bytes)
+            }}}),
+            json!({"method":"turn/completed","params":{
+                "threadId":"t","turn":{"id":"u","status":"completed"}
+            }}),
+        ] {
+            let message = CodexAppServerMessage::parse_raw_json_rpc(frame.to_string());
+            assert!(messages.push(message).is_ok());
+        }
+        let mut tracker = crate::codex_semantic::AssistantMessages::default();
+        tracker.direct.bind("t", "u", None);
+        for frame in messages.into_replay_messages() {
+            if let CodexAppServerMessage::Notification { method, params, .. } = frame {
+                tracker.observe_images(&method, &params, Some(&store));
+            }
+        }
+        let answer = tracker.image_answer().unwrap();
+        assert!(answer.starts_with("![Image](forgra:image/"));
+    }
+
+    #[test]
+    fn image_history_turn_start_preserves_text_before_large_summary() {
+        let mut messages = CodexAppServerInterleavedMessages::default();
+        for frame in [
+            json!({"method":"item/agentMessage/delta","params":{"delta":"before"}}),
+            json!({"method":"turn/completed","params":{"turn":{"items":[
+                {"type":"imageGeneration","status":"completed","result":"a".repeat(HARNESS_OUTPUT_TAIL_CAP)}
+            ]}}}),
+        ] {
+            assert!(
+                messages
+                    .push(CodexAppServerMessage::parse_raw_json_rpc(frame.to_string()))
+                    .is_ok()
+            );
+        }
+        assert_eq!(messages.into_replay_messages().len(), 2);
     }
 
     #[test]

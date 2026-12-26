@@ -482,6 +482,12 @@ pub(crate) fn opencode_writable_warning_event() -> TranscriptEvent {
 }
 
 pub(crate) trait Host {
+    fn images(&self) -> Option<crate::tui::image_history::ImageStore> {
+        None
+    }
+    fn workflow_output(&self) -> Option<crate::workflows::types::StepArtifactFormat> {
+        None
+    }
     fn ask_checkout(&self) -> bool {
         false
     }
@@ -1835,6 +1841,8 @@ fn response(msg: &Value, method: &str, provider: Provider) -> Result<Value> {
                 }
             }
         }
+        let mut error = error.clone();
+        crate::log_redaction::scrub_payload(&mut error, true);
         bail!(
             "{} {method}: {}",
             provider.command_name(),
@@ -1904,6 +1912,180 @@ pub(crate) async fn run_prepared(
     result
 }
 
+#[derive(Default)]
+struct AgentMessage {
+    key: Option<String>,
+    // Byte lengths in the extracted handoff and the redacted transcript.
+    published: Option<(usize, usize)>,
+    // Measuring a direct block can extract destinations in an open paragraph.
+    // Publish those receipts only when the paragraph closes.
+    deferred: Vec<TranscriptEvent>,
+    deferred_until: usize,
+    direct: Vec<(uuid::Uuid, usize, usize)>,
+}
+
+impl AgentMessage {
+    fn key(&mut self) -> &str {
+        self.key
+            .get_or_insert_with(|| uuid::Uuid::new_v4().to_string())
+    }
+
+    fn image_offset(
+        &mut self,
+        store: &crate::tui::image_history::ImageStore,
+        body: &str,
+        pending: &str,
+        format: Option<crate::workflows::types::StepArtifactFormat>,
+    ) -> usize {
+        let redact = crate::log_redaction::redact_secrets;
+        if format != Some(crate::workflows::types::StepArtifactFormat::Json)
+            && body.len() <= crate::tui::image_history::MAX_STREAM_BYTES
+            && body.contains("![")
+            && (pending.contains("![") || pending.contains("]:"))
+        {
+            let capture = store.capture_markdown(self.key().to_owned(), body, Some(redact));
+            if !capture.events.is_empty() {
+                self.deferred_until = body.len();
+                self.deferred.extend(capture.events);
+            }
+            return redact(&capture.text).len();
+        }
+        match self.published {
+            Some((_, length)) => length + redact(pending).len(),
+            None => redact(body).len(),
+        }
+    }
+
+    fn chunk(
+        &mut self,
+        host: &mut impl Host,
+        pending: &mut String,
+        body: &str,
+        text: &str,
+    ) -> Result<()> {
+        if self.published.is_some() {
+            pending.push_str(text);
+        } else {
+            emit_agent_chunk(host, pending, text)?;
+        }
+        if !text.contains('\n')
+            || host.workflow_output() == Some(crate::workflows::types::StepArtifactFormat::Json)
+            || !body.contains("![")
+        {
+            return Ok(());
+        }
+        let plan = host
+            .workflow_output()
+            .and_then(|_| body.trim_start().strip_prefix("<forgra_plan>"));
+        if let Some(store) = host.images()
+            && let Some((end, capture)) = store.completed_blocks(
+                self.deferred_until,
+                self.key(),
+                plan.unwrap_or(body),
+                Some(crate::log_redaction::redact_secrets),
+            )
+        {
+            let raw_start = body.len() - pending.len();
+            let start = self.published.map_or(raw_start, |(length, _)| length);
+            // Agent text is append-only. Hold receipts with the text while
+            // destinations or replacement spans can still change. A later
+            // capture reuses these IDs without issuing another receipt.
+            self.deferred.extend(capture.events);
+            if plan.is_none()
+                && !capture.unresolved_images
+                && !capture.text.contains("[image omitted]")
+                && end > raw_start
+                && let Some(retained) = capture.text.get(start..)
+            {
+                let safe = crate::log_redaction::redact_secrets(retained);
+                let length = self.published.map_or_else(
+                    || crate::log_redaction::redact_secrets(&body[..raw_start]).len(),
+                    |(_, length)| length,
+                ) + safe.len();
+                if !safe.is_empty() {
+                    host.event(TranscriptEvent::agent(safe))?;
+                }
+                pending.drain(..end - raw_start);
+                self.published = Some((capture.text.len(), length));
+                for event in self.deferred.drain(..) {
+                    host.event(event)?;
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+fn complete_agent(
+    message: &mut AgentMessage,
+    host: &mut impl Host,
+    pending: &mut String,
+    body: &mut String,
+    final_answer: bool,
+) -> Result<()> {
+    if (!pending.is_empty() || message.published.is_some())
+        && body.contains("![")
+        && (!final_answer
+            || host.workflow_output() != Some(crate::workflows::types::StepArtifactFormat::Json))
+        && let Some(store) = host.images()
+    {
+        let prefix = body
+            .strip_suffix(pending.as_str())
+            .context("Unexpected ACP message boundary")?;
+        let prefix = message.published.take().map_or_else(
+            || crate::log_redaction::scrub_images(prefix).len(),
+            |(length, _)| length,
+        );
+        let plan = host.workflow_output().and_then(|_| {
+            body.trim()
+                .strip_prefix("<forgra_plan>")?
+                .strip_suffix("</forgra_plan>")
+        });
+        let mut capture = store.capture_markdown(
+            message.key().to_owned(),
+            plan.unwrap_or(body),
+            Some(crate::log_redaction::redact_secrets),
+        );
+        let start = if let Some(plan) = plan {
+            let start = body.len() - body.trim_start().len() + "<forgra_plan>".len();
+            capture.text = format!(
+                "{}{}{}",
+                &body[..start],
+                capture.text,
+                &body[start + plan.len()..]
+            );
+            start
+        } else {
+            0
+        };
+        let changes = message
+            .direct
+            .drain(..)
+            .filter_map(|(id, raw, initial)| {
+                let offset = capture.retained_offset(body, raw, start);
+                (offset != initial).then_some((id, offset))
+            })
+            .collect();
+        store.reposition(changes);
+        *pending = capture
+            .text
+            .get(prefix..)
+            .context("Invalid ACP image offset")?
+            .to_owned();
+        // Classify Plan questions from the same retained Markdown that
+        // went to the transcript. JSON still goes untouched to validation.
+        if host.workflow_output() != Some(crate::workflows::types::StepArtifactFormat::Json) {
+            *body = capture.text;
+        }
+        flush_agent_text(host, pending)?;
+        for event in message.deferred.drain(..).chain(capture.events) {
+            host.event(event)?;
+        }
+        return Ok(());
+    }
+    flush_agent_text(host, pending)
+}
+
 fn flush_agent_text(host: &mut impl Host, pending: &mut String) -> Result<()> {
     if !pending.is_empty() {
         host.event(TranscriptEvent::agent(
@@ -1919,12 +2101,22 @@ pub(super) fn emit_agent_chunk(
     pending: &mut String,
     text: &str,
 ) -> Result<()> {
-    if let Some(end) = text.rfind('\n') {
-        pending.push_str(&text[..=end]);
+    let previous = pending.len();
+    pending.push_str(text);
+    // A reference definition can precede the image. Keep either marker
+    // through completion, even when the provider split it between chunks.
+    if let Some(end) = text.rfind('\n')
+        && !pending.trim_start().starts_with('{')
+        && !pending.contains("![")
+        && !pending.contains("]:")
+        && !pending
+            .as_bytes()
+            .windows(5)
+            .any(|s| s.eq_ignore_ascii_case(b"data:"))
+    {
+        pending.truncate(previous + end + 1);
         flush_agent_text(host, pending)?;
         pending.push_str(&text[end + 1..]);
-    } else {
-        pending.push_str(text);
     }
     Ok(())
 }
@@ -2181,6 +2373,8 @@ async fn run_prompt<W: tokio::io::AsyncWrite + Unpin, R: tokio::io::AsyncRead + 
     let mut calls = BTreeMap::<String, Value>::new();
     let mut launches = BTreeSet::new();
     let mut assistant_message = None::<String>;
+    let mut markdown = AgentMessage::default();
+    let mut direct = crate::tui::image_history::DirectImages::default();
     host.progress(crate::agent_progress::Update::Reset);
     if open_code && let Some(context) = session.opencode_progress_context() {
         host.progress(crate::agent_progress::Update::Context(Some(context)));
@@ -2228,7 +2422,21 @@ async fn run_prompt<W: tokio::io::AsyncWrite + Unpin, R: tokio::io::AsyncRead + 
                     settlement_deadline = (!settlement_done).then_some(now + budget);
                 }
             }
-            flush_agent_text(host, pending_text)?;
+            complete_agent(&mut markdown, host, pending_text, &mut result.text, true)?;
+            if result.text.trim().is_empty()
+                && !host.is_compaction()
+                && (host.workflow_output().is_none()
+                    || (host.role() == Some(crate::workflows::types::HarnessRole::WorkflowAsk)
+                        && host.workflow_output()
+                            == Some(crate::workflows::types::StepArtifactFormat::Markdown)))
+                && let Some(answer) = direct.answer()
+            {
+                result.text = answer;
+                host.event(TranscriptEvent::agent(&result.text))?;
+                if let Some(store) = host.images() {
+                    store.mark_prepared();
+                }
+            }
             result.usage.tool_calls = calls.len() as u64;
         }
         let settling = settlement_deadline.is_some();
@@ -2265,6 +2473,8 @@ async fn run_prompt<W: tokio::io::AsyncWrite + Unpin, R: tokio::io::AsyncRead + 
                     settlement_done = false;
                     settlement_deadline = None;
                     result.text.clear();
+                    markdown = AgentMessage::default();
+                    direct = Default::default();
                     assistant_message = None;
                     TurnEvent::Prompt(PromptKind::Primary, input,None)
                 }
@@ -2686,11 +2896,12 @@ async fn run_prompt<W: tokio::io::AsyncWrite + Unpin, R: tokio::io::AsyncRead + 
                     }
                 } else if method == "session/update" {
                     let u = &params["update"];
-                    let current = current_prompt_update(u, &outstanding_prompts);
+                    let current = current_prompt_update(params, &outstanding_prompts)
+                        && current_prompt_update(u, &outstanding_prompts);
                     if matches!(
                         u["sessionUpdate"].as_str(),
                         Some("current_mode_update" | "config_option_update")
-                    ) && (!current || !current_prompt_update(params, &outstanding_prompts))
+                    ) && !current
                     {
                         continue;
                     }
@@ -2726,30 +2937,79 @@ async fn run_prompt<W: tokio::io::AsyncWrite + Unpin, R: tokio::io::AsyncRead + 
                         }
                     }
                     match u["sessionUpdate"].as_str() {
-                        Some("agent_message_chunk") if current => {
-                            if let Some(s) = u
-                                .pointer("/content/text")
-                                .and_then(Value::as_str)
-                                .filter(|s| !s.is_empty())
+                        Some("agent_message_chunk") if current_update => {
+                            let content = &u["content"];
+                            let image = content["type"] == "image";
+                            let text = content["text"].as_str().filter(|s| {
+                                !s.is_empty()
+                                    && matches!(content["type"].as_str(), None | Some("text"))
+                            });
+                            if (!image && text.is_none())
+                                || [params, u, content].iter().any(|v| {
+                                    v["_meta"].get("opencode/child-session").is_some()
+                                        || v.get("sessionId")
+                                            .is_some_and(|id| id != session.session_id.as_str())
+                                })
+                                || !current_prompt_update(content, &outstanding_prompts)
                             {
-                                usage.observe_text(u, &outstanding_prompts, s);
-                                let message_id = u["messageId"].as_str();
-                                if message_id
-                                    .is_some_and(|id| assistant_message.as_deref() != Some(id))
-                                {
-                                    flush_agent_text(host, pending_text)?;
+                                continue;
+                            }
+                            if let Some(id) = u["messageId"].as_str() {
+                                if assistant_message.as_deref() != Some(id) {
+                                    complete_agent(
+                                        &mut markdown,
+                                        host,
+                                        pending_text,
+                                        &mut result.text,
+                                        false,
+                                    )?;
                                     result.text.clear();
+                                    markdown = AgentMessage::default();
                                 }
-                                if let Some(id) = message_id {
-                                    assistant_message = Some(id.to_owned());
+                                assistant_message = Some(id.to_owned());
+                            }
+                            if image {
+                                if let Some(store) = host.images() {
+                                    // A block boundary also ends ordinary text. Keep
+                                    // unfinished Markdown and credentials buffered.
+                                    let offset = markdown.image_offset(
+                                        &store,
+                                        &result.text,
+                                        pending_text,
+                                        host.workflow_output(),
+                                    );
+                                    if crate::log_redaction::can_split_at_image(pending_text)
+                                        && markdown.published.is_none()
+                                    {
+                                        flush_agent_text(host, pending_text)?;
+                                    }
+                                    if let Some(event) =
+                                        direct.acp(&store, provider.display_name(), content, offset)
+                                    {
+                                        if let Some(id) =
+                                            crate::tui::image_history::reference(&event)
+                                        {
+                                            markdown.direct.push((id, result.text.len(), offset));
+                                        }
+                                        host.event(event)?;
+                                    }
                                 }
+                            } else if let Some(s) = text {
+                                usage.observe_text(u, &outstanding_prompts, s);
                                 result.text.push_str(s);
-                                emit_agent_chunk(host, pending_text, s)?;
+                                markdown.chunk(host, pending_text, &result.text, s)?;
                             }
                         }
                         Some("tool_call" | "tool_call_update") => {
-                            if u["sessionUpdate"] == "tool_call" {
-                                flush_agent_text(host, pending_text)?;
+                            if current && u["sessionUpdate"] == "tool_call" {
+                                complete_agent(
+                                    &mut markdown,
+                                    host,
+                                    pending_text,
+                                    &mut result.text,
+                                    false,
+                                )?;
+                                markdown = AgentMessage::default();
                                 result.text.clear();
                                 assistant_message = None;
                             }
@@ -2884,7 +3144,9 @@ fn tool_event(id: &str, state: &Value) -> TranscriptEvent {
         }
     }
     if body.is_empty() && !state["rawOutput"].is_null() {
-        body = state["rawOutput"].to_string();
+        let mut output = state["rawOutput"].clone();
+        crate::log_redaction::scrub_payload(&mut output, false);
+        body = output.to_string();
     }
     TranscriptEvent::ToolOutput {
         method: Some("acp/tool".into()),

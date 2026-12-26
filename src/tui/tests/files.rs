@@ -651,7 +651,7 @@ fn markdown_local_launch_and_fallback() {
     }
     let reveal = Request::Reveal(root.clone());
     for name in ["big", "app.exe", "shortcut.LNK", "unknown", "unsafe.zip"] {
-        assert_eq!(click(&mut app, name, 0), [reveal.clone()]);
+        assert_eq!(click(&mut app, name, 0), std::slice::from_ref(&reveal));
     }
     for name in [
         "archive.ZIP",

@@ -388,10 +388,23 @@ impl CompletionResult {
                         palette.muted_style(),
                     )))
                 } else {
+                    let mut documents = vec![];
                     let mut text = Text::default();
                     for (index, row) in rows.into_iter().enumerate() {
                         if index > 0 {
                             text.push_line(Line::default());
+                        }
+                        if row.issue.contains("![") {
+                            let prefix = Line::styled(
+                                format!("[{}] ", row.impact.label()),
+                                review_severity_color(row.impact, palette),
+                            );
+                            let mut doc =
+                                review_issue_preview(row.issue.trim(), prefix, width, palette);
+                            let line = text.lines.len();
+                            text.lines.append(&mut doc.text.lines);
+                            documents.push((line, doc));
+                            continue;
                         }
                         let mut issue = row.issue.trim().lines();
                         text.push_line(Line::from(vec![
@@ -403,10 +416,41 @@ impl CompletionResult {
                         ]));
                         text.extend(issue.map(|line| Line::from(line.to_owned())));
                     }
-                    text
+                    let mut body = SelectableDialogBody::from_exact_text(text, usize::from(width));
+                    for (line, doc) in documents {
+                        body.attach_markdown(line, doc);
+                    }
+                    return body;
                 }
             }
             Self::Git(message) => commit_message_body_text(message),
+            Self::Json(text) if text.contains("![") => {
+                let mut lines = vec![];
+                let mut documents = vec![];
+                for line in text.lines() {
+                    if let Some((label, field)) = crate::tui::image_history::json_image_field(line)
+                    {
+                        lines.push(Line::raw(format!("{label}:")));
+                        push_implementation_markdown_field(
+                            &mut lines,
+                            &mut documents,
+                            &field,
+                            "",
+                            width,
+                            palette,
+                            icon_mode,
+                        );
+                    } else {
+                        lines.push(Line::raw(line.to_owned()));
+                    }
+                }
+                let mut body =
+                    SelectableDialogBody::from_exact_text(Text::from(lines), usize::from(width));
+                for (line, doc) in documents {
+                    body.attach_markdown(line, doc);
+                }
+                return body;
+            }
             Self::Json(text) | Self::Unavailable(text) => Text::from(text.clone()),
         };
         SelectableDialogBody::from_exact_text(text, usize::from(width))

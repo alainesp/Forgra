@@ -25,6 +25,7 @@ mod git_history;
 mod git_panel;
 mod git_status;
 mod global_defaults;
+mod image_history;
 mod input;
 mod limit_fixtures;
 mod limits;

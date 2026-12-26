@@ -459,6 +459,34 @@ Readings belong to the running task or chat and survive detaching its view. A ne
 - Bracketed and clipboard pastes never submit automatically or persist draft images. Three or more physical lines render as one transient marker while preserving full prompt text; prompt history stores the expanded text. On Windows, an empty bracketed paste reads a clipboard image when an editable prompt is focused and reports `No image found on clipboard` briefly if none exists.
 - Visible live buffers are bounded while local terminal bytes and Codex/Antigravity/OpenCode session logs and metadata remain durable under `.forgra/terminal/`, `.forgra/interactive/`, and `.forgra/codex-sessions/`.
 
+### Model images
+
+Choose **Settings → General → Workspace → Model images**. Use Left or Right to cycle, or press Enter or click the value. Forgra saves `model_images` in `.forgra/tui.json`. **Save as global defaults** includes this preference.
+
+| Value | Display |
+| --- | --- |
+| Auto (`auto`, default) | Use Sixel, Kitty or iTerm2 graphics when detected. Use colored cells elsewhere, including inside tmux. |
+| Blocks (`blocks`) | Use colored half-blocks, or background-colored spaces with ASCII icons. Skip startup graphics queries. |
+| Labels (`labels`) | Show text and links. Read image metadata only until you open an image. Skip startup graphics queries. |
+
+Chat, Ask and workflow views show previews below completed Markdown paragraphs or at the position of a generated image. Full answers and results can include additional generated images even when the only written reference is a download link. An imported Plan shows the images embedded in the proposal. Interactive checklists keep compact labels. A preview fits within the content width and 40% of the pane height. Scrolling or opening a popup can temporarily switch native images to colored cells. Text selection excludes the graphical rows.
+
+**Ctrl+click** an image or its label to follow an enclosing link or open the checked original in the system viewer. A remote image shows its description and host. Forgra contacts no remote image host while rendering. A **current file** label identifies a historical reference without a snapshot. If that file changed since preview, Forgra refreshes the preview and asks you to Ctrl+click again. Unsupported local formats use ordinary file navigation.
+
+If you see only colored cells after switching to Auto, restart Forgra in Auto to run the capability check. Choose Blocks if your terminal leaves graphics behind, or Labels to avoid decoding. An unavailable label can mean an expired worktree, a missing or altered original, a failed capture or a size limit. The rest of the reply remains readable.
+
+### Assistant image history
+
+Forgra saves images as assistant Markdown blocks finish, including progress before an interruption. Codex can also return completed generated images. Antigravity and OpenCode can send [ACP image blocks](https://agentclientprotocol.com/protocol/v1/content) in the current prompt’s assistant stream. Tool results, uploads, resource blocks and child sessions do not supply assistant images. Muse uses assistant Markdown and retains its references through recovery. Each chat reply or Ask continuation has its own history. A fork keeps independent copies. Cleanup removes the owner's copies and leaves separately shared input attachments subject to their usual rules. Generated images are never added automatically to a later prompt.
+
+PNG, JPEG, WebP, GIF and BMP originals can be up to 20 MiB each. Each reply or workflow execution can retain 100 MiB of distinct content. Forgra checks the first frame and marks images above 16,384 pixels on either axis or a 64 MiB decoded budget as too large to preview when their headers can be read safely. Animated images show their first frame. The JPEG budget includes space for progressive decoding. To limit memory used by repeated Markdown references, capture allows up to 1,024 placements and 2 MiB of combined link, local destination and alt text per message.
+
+An image-only chat reply or Ask answer contains short `forgra:image/<id>` Markdown references in provider order. Written answers keep their Markdown except for extracted data URLs. Failed captures show an unavailable label with the reason alongside the original description. Generated images that the answer does not mention remain in the execution history. When a later paragraph embeds the same image, it takes over the placement. Separate enclosing links keep separate placements and share the original.
+
+**Copy reply** preserves the written Markdown and existing links. It substitutes encoded `file:///` links for extracted images and appends unmentioned generated images in order. A download link to the verified Codex file already counts as a mention. Forgra checks saved originals again when you copy. If an original is missing or damaged, the copied text says **Image unavailable** in place of its extracted reference. The links refer to this machine and depend on the saved history. Copying leaves the answer, Plan imports and subsequent prompts unchanged.
+
+History resolution checks the saved digest first. Forgra reads an external Codex file only during the verified provider turn. A missing saved copy of that file is unavailable on replay. A current local file can stand in for a missing or damaged original only if ownership and digest still match. Ask continuations resolve local files in their target checkout, even if the original Ask execution still has a leased worktree. Older replies without history can use a verified current file, identified as such, without changing the saved reply. Forgra never downloads remote image links.
+
 ### Switching chat worktrees
 
 Click the branch symbol at the right of the chat header (`@` in ASCII mode) or choose **Switch chat worktree** in the command palette. This works in standalone Codex, Antigravity and OpenCode chats, including drafts. Finish active turns, pending questions and queued messages first. Ask continuations, transcript views and passive workspaces cannot switch.

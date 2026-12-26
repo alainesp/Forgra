@@ -1,6 +1,6 @@
+mod graphics;
 use super::*;
 
-#[cfg(any(windows, test))]
 use termwiz::input::{
     InputEvent as TermwizInputEvent, KeyCode as TermwizKeyCode, KeyEvent as TermwizKeyEvent,
     Modifiers as TermwizModifiers, MouseButtons as TermwizMouseButtons,
@@ -10,18 +10,13 @@ use termwiz::input::{
 const TERMINAL_MOUSE_CAPTURE_ENABLE_SEQUENCE: &str = "\x1b[?1000h\x1b[?1002h\x1b[?1006h";
 const TERMINAL_MOUSE_CAPTURE_DISABLE_SEQUENCE: &str =
     "\x1b[?1006l\x1b[?1015l\x1b[?1003l\x1b[?1002l\x1b[?1000l";
-#[cfg(any(windows, test))]
 const SGR_MOUSE_REPORT_PREFIX: &[u8] = b"\x1b[<";
-#[cfg(any(windows, test))]
 const MAX_VT_REPORT_LEN: usize = 64;
-#[cfg(any(windows, test))]
 const FOCUS_LOST_REPORT: &[u8] = b"\x1b[O";
-#[cfg(any(windows, test))]
 const FOCUS_GAINED_REPORT: &[u8] = b"\x1b[I";
-#[cfg(any(windows, test))]
 const BRACKETED_PASTE_START: &[u8] = b"\x1b[200~";
-#[cfg(any(windows, test))]
 const BRACKETED_PASTE_END: &[u8] = b"\x1b[201~";
+const VT_INPUT_GAP: Duration = Duration::from_millis(50);
 
 pub(super) type TuiTerminal = Terminal<CrosstermBackend<io::Stdout>>;
 
@@ -284,7 +279,6 @@ fn record_restore_error(first_error: &mut Option<anyhow::Error>, result: Result<
     }
 }
 
-#[cfg(any(windows, test))]
 #[derive(Debug)]
 pub(in crate::tui) struct WindowsVtInputConverter {
     parser: termwiz::input::InputParser,
@@ -293,6 +287,8 @@ pub(in crate::tui) struct WindowsVtInputConverter {
     // The ASCII framing of the next Win32 report is itself read as UTF-16.
     #[cfg(windows)]
     pending_win32_surrogate: Option<u16>,
+    probe: Option<graphics::Probe>,
+    filter_late_reports: bool,
     pending_vt_report: Vec<u8>,
     discard_partial_input: bool,
     bracketed_paste_active: bool,
@@ -300,13 +296,11 @@ pub(in crate::tui) struct WindowsVtInputConverter {
     discarding_paste: bool,
 }
 
-#[cfg(any(windows, test))]
 #[derive(Debug, Default)]
 struct WindowsVtMouseState {
     pressed: Option<MouseButton>,
 }
 
-#[cfg(any(windows, test))]
 impl WindowsVtInputConverter {
     pub(in crate::tui) fn new() -> Self {
         Self {
@@ -315,6 +309,8 @@ impl WindowsVtInputConverter {
             pending_utf16_surrogate: None,
             #[cfg(windows)]
             pending_win32_surrogate: None,
+            probe: None,
+            filter_late_reports: false,
             pending_vt_report: Vec::new(),
             discard_partial_input: false,
             bracketed_paste_active: false,
@@ -342,6 +338,7 @@ impl WindowsVtInputConverter {
         self.parse_bytes_with_key_modifiers(bytes, maybe_more, KeyModifiers::NONE)
     }
 
+    #[cfg(any(windows, test))]
     pub(in crate::tui) fn parse_utf16_unit(
         &mut self,
         unit: u16,
@@ -363,8 +360,12 @@ impl WindowsVtInputConverter {
         self.parse_bytes(&[], false)
     }
 
+    #[cfg(any(windows, test))]
     fn discard_pending(&mut self) {
         *self = Self {
+            // Redraw recovery drops queued keystrokes. The terminal can
+            // still answer the startup queries after input resumes.
+            filter_late_reports: self.filter_late_reports,
             bracketed_paste_active: self.bracketed_paste_active,
             bracketed_paste_marker_match: self.bracketed_paste_marker_match,
             discarding_paste: self.bracketed_paste_active || self.bracketed_paste_marker_match != 0,
@@ -447,6 +448,23 @@ impl WindowsVtInputConverter {
             }
 
             self.pending_vt_report.push(byte);
+            if let Some(probe) = &mut self.probe {
+                let consumed = probe.consume(&mut self.pending_vt_report);
+                if probe.finishing && (!consumed || self.pending_vt_report.is_empty()) {
+                    self.probe = None;
+                }
+                if consumed {
+                    continue;
+                }
+            }
+            // Capability selection has a deadline. The replies themselves
+            // can arrive much later, interleaved with ordinary input.
+            if self.probe.is_none()
+                && self.filter_late_reports
+                && graphics::Probe::default().consume(&mut self.pending_vt_report)
+            {
+                continue;
+            }
             match decode_vt_report(&self.pending_vt_report, modifiers) {
                 VtReport::SgrMouse(button) => {
                     const MODIFIERS: u16 = 4 | 8 | 16;
@@ -501,11 +519,20 @@ impl WindowsVtInputConverter {
         }
 
         if !maybe_more {
-            termwiz_bytes.append(&mut self.pending_vt_report);
+            if self.probe.as_ref().is_some_and(|p| p.finishing) {
+                self.probe = None;
+                // Never replay an identifiable partial terminal answer as typing.
+                if graphics::reply_prefix(&self.pending_vt_report) {
+                    self.pending_vt_report.clear();
+                }
+            }
+            if self.probe.is_none() {
+                termwiz_bytes.append(&mut self.pending_vt_report);
+            }
         }
 
         events.extend(self.parse_termwiz_bytes(&termwiz_bytes, maybe_more, modifiers));
-        if !maybe_more {
+        if !maybe_more && self.pending_vt_report.is_empty() {
             self.reset_inactive_bracketed_paste_marker();
         }
         // Finish the report that began while editing was locked. Resetting
@@ -624,7 +651,6 @@ fn decode_utf16_unit(pending: &mut Option<u16>, unit: u16) -> Option<char> {
     }
 }
 
-#[cfg(any(windows, test))]
 enum VtReport {
     Partial,
     Complete(Event),
@@ -635,7 +661,6 @@ enum VtReport {
 }
 
 // Decode Enter, Escape and keypad CSI u reports before Termwiz sees lock-state bits.
-#[cfg(any(windows, test))]
 const CSI_U_CODES: &[(&[u8], KeyCode)] = &[
     (b"13", KeyCode::Enter),
     (b"27", KeyCode::Esc),
@@ -670,7 +695,6 @@ const CSI_U_CODES: &[(&[u8], KeyCode)] = &[
     (b"57427", KeyCode::KeypadBegin),
 ];
 
-#[cfg(any(windows, test))]
 fn decode_vt_report(pending: &[u8], native_modifiers: KeyModifiers) -> VtReport {
     if pending.len() > MAX_VT_REPORT_LEN {
         return VtReport::Unrecognized;
@@ -713,7 +737,6 @@ fn decode_vt_report(pending: &[u8], native_modifiers: KeyModifiers) -> VtReport 
     VtReport::Unrecognized
 }
 
-#[cfg(any(windows, test))]
 fn decode_csi_u_suffix(key: KeyCode, suffix: &[u8], native_modifiers: KeyModifiers) -> VtReport {
     // Kitty CSI u encodes modifiers as a one-based bitmask, defaulting to 1.
     let mask = match suffix {
@@ -744,7 +767,6 @@ fn decode_csi_u_suffix(key: KeyCode, suffix: &[u8], native_modifiers: KeyModifie
     VtReport::Complete(Event::Key(KeyEvent::new(key, modifiers)))
 }
 
-#[cfg(any(windows, test))]
 impl WindowsVtMouseState {
     fn event_kind(&mut self, buttons: TermwizMouseButtons) -> Option<MouseEventKind> {
         if buttons.contains(TermwizMouseButtons::VERT_WHEEL) {
@@ -784,7 +806,6 @@ impl WindowsVtMouseState {
     }
 }
 
-#[cfg(any(windows, test))]
 fn termwiz_mouse_button(buttons: TermwizMouseButtons) -> Option<MouseButton> {
     if buttons.contains(TermwizMouseButtons::LEFT) {
         Some(MouseButton::Left)
@@ -797,7 +818,6 @@ fn termwiz_mouse_button(buttons: TermwizMouseButtons) -> Option<MouseButton> {
     }
 }
 
-#[cfg(any(windows, test))]
 fn convert_termwiz_key(key: TermwizKeyEvent) -> Option<KeyEvent> {
     let modifiers = convert_termwiz_modifiers(key.modifiers);
     let code = match key.key {
@@ -841,7 +861,6 @@ fn convert_termwiz_key(key: TermwizKeyEvent) -> Option<KeyEvent> {
     ))
 }
 
-#[cfg(any(windows, test))]
 fn apply_native_key_modifiers(mut key: KeyEvent, modifiers: KeyModifiers) -> KeyEvent {
     key.modifiers |= modifiers;
     if key.code == KeyCode::Tab && key.modifiers.contains(KeyModifiers::SHIFT) {
@@ -850,7 +869,6 @@ fn apply_native_key_modifiers(mut key: KeyEvent, modifiers: KeyModifiers) -> Key
     key
 }
 
-#[cfg(any(windows, test))]
 fn convert_termwiz_modifiers(modifiers: TermwizModifiers) -> KeyModifiers {
     let mut converted = KeyModifiers::empty();
     if modifiers.intersects(
@@ -874,7 +892,6 @@ fn convert_termwiz_modifiers(modifiers: TermwizModifiers) -> KeyModifiers {
     converted
 }
 
-#[cfg(any(windows, test))]
 fn usize_to_terminal_coord(value: usize) -> u16 {
     value.min(u16::MAX as usize) as u16
 }
@@ -889,7 +906,10 @@ where
 {
     (|| {
         terminal.hide_cursor()?;
-        terminal.draw(|frame| app.render(frame))?;
+        terminal.draw(|frame| {
+            app.render(frame);
+            app.images.flush_cleanup();
+        })?;
         if let Some(target) = app.cursor_target() {
             terminal.set_cursor_position(target)?;
             terminal.show_cursor()?;
@@ -924,10 +944,12 @@ pub(super) fn draw_console_frame<B: ratatui::backend::Backend<Error = io::Error>
         // Use Ratatui's manual draw path to avoid a second size query. A failed
         // flush may have swapped buffers already, or left a partial frame in either.
         if repaint || area != terminal.get_frame().area() {
+            app.images.clear_native();
             terminal.resize(area).context("resize and clear console")?;
             terminal.current_buffer_mut().reset();
         }
         app.render(&mut terminal.get_frame());
+        app.images.flush_cleanup();
         terminal
             .apply_buffer()
             .context("draw and flush console frame")?;
@@ -983,15 +1005,29 @@ impl TerminalEventReader {
 }
 
 #[cfg(not(windows))]
-pub(super) struct TerminalEventReader;
+pub(super) struct TerminalEventReader {
+    pending: VecDeque<Event>,
+    probed: Option<(WindowsVtInputConverter, Option<Instant>)>,
+    size: Option<(u16, u16)>,
+}
 
 #[cfg(not(windows))]
 impl TerminalEventReader {
     pub(super) fn new() -> Result<Self> {
-        Ok(Self)
+        Ok(Self {
+            pending: VecDeque::new(),
+            probed: None,
+            size: None,
+        })
     }
 
     fn poll(&mut self, timeout: Duration) -> Result<bool> {
+        if !self.pending.is_empty() {
+            return Ok(true);
+        }
+        if self.probed.is_some() {
+            return self.poll_probed(timeout, graphics::unix_read, graphics::unix_size);
+        }
         match event::poll(timeout) {
             Ok(ready) => Ok(ready),
             Err(error) if error.kind() == io::ErrorKind::Interrupted => Ok(false),
@@ -999,7 +1035,48 @@ impl TerminalEventReader {
         }
     }
 
+    fn poll_probed(
+        &mut self,
+        timeout: Duration,
+        read: impl FnOnce(&mut [u8], Duration) -> io::Result<usize>,
+        size: impl FnOnce() -> Option<(u16, u16)>,
+    ) -> Result<bool> {
+        if let Some((parser, deadline)) = &mut self.probed {
+            let mut bytes = [0; 4096];
+            let wait = deadline.map_or(timeout, |d| {
+                timeout.min(d.saturating_duration_since(Instant::now()))
+            });
+            let n = match read(&mut bytes, wait) {
+                Ok(n) => n,
+                Err(error) if error.kind() == io::ErrorKind::Interrupted => 0,
+                Err(error) => return Err(error).context("read terminal input"),
+            };
+            if n > 0 {
+                self.pending.extend(parser.parse_bytes(&bytes[..n], true));
+                *deadline = (!parser.bracketed_paste_active).then(|| Instant::now() + VT_INPUT_GAP);
+            }
+            if deadline.is_some_and(|d| Instant::now() >= d) {
+                *deadline = None;
+                if !parser.bracketed_paste_active
+                    && !graphics::reply_prefix(&parser.pending_vt_report)
+                {
+                    self.pending.extend(parser.flush());
+                }
+            }
+            // Crossterm normally reports SIGWINCH alongside keyboard input.
+            if let Some((w, h)) = size()
+                && self.size.replace((w, h)) != Some((w, h))
+            {
+                self.pending.push_back(Event::Resize(w, h));
+            }
+        }
+        Ok(!self.pending.is_empty())
+    }
+
     fn read_available(&mut self) -> Result<Vec<Event>> {
+        if self.probed.is_some() || !self.pending.is_empty() {
+            return Ok(self.pending.drain(..).collect());
+        }
         let first = match event::read() {
             Ok(event) => event,
             Err(error) if error.kind() == io::ErrorKind::Interrupted => return Ok(Vec::new()),
@@ -1054,15 +1131,13 @@ mod windows_terminal_events {
     use winapi::um::winnt::HANDLE;
     use winapi::um::winuser;
 
-    const VT_INPUT_GAP: Duration = Duration::from_millis(50);
-
     pub(super) struct WindowsTerminalEventReader {
         input: HANDLE,
         output: HANDLE,
         pub(super) converter: WindowsVtInputConverter,
-        flush_deadline: Option<Instant>,
+        pub(super) flush_deadline: Option<Instant>,
         native_mouse: NativeMouseButtons,
-        pending: VecDeque<Event>,
+        pub(super) pending: VecDeque<Event>,
     }
 
     impl WindowsTerminalEventReader {
@@ -1182,6 +1257,9 @@ mod windows_terminal_events {
                 }
                 for record in records {
                     self.convert_record(&record, &mut events)?;
+                }
+                if self.converter.probe.is_some() {
+                    break;
                 }
             }
             Ok(events)

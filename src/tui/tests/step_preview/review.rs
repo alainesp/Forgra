@@ -595,6 +595,7 @@ fn tests_preview_prefers_visible_content_then_fewer_wraps_and_requires_five_rows
                     frame.area(),
                     dialog,
                     CompletionResultDialogRenderOptions {
+                        images: None,
                         focused_button: CompletionResultDialogButton::Close,
                         reading: &mut DialogReading::default(),
                         selection: None,

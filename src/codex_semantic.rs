@@ -11,6 +11,64 @@ use crate::artifacts::{
 };
 use crate::command_display::{command_display_from_fields, json_value_display_text};
 
+// A tool can emit output between two chunks of a different item, including
+// halfway through the data URL scheme. Never share their redaction state.
+#[derive(Default)]
+pub(crate) struct ImageStreams {
+    items: std::collections::HashMap<(String, Option<String>), DeltaStream>,
+}
+
+#[derive(Default)]
+struct DeltaStream {
+    filter: crate::log_redaction::ImageStream,
+    event: Option<crate::artifacts::TranscriptEventMetadata>,
+}
+
+impl ImageStreams {
+    pub(crate) fn filter(&mut self, method: &str, params: &Value, text: &str) -> String {
+        let key = (method.to_owned(), codex_item_id(params));
+        self.items.entry(key).or_default().filter.filter(text)
+    }
+
+    pub(crate) fn filter_event(
+        &mut self,
+        method: &str,
+        params: &Value,
+        event: &mut TranscriptEvent,
+    ) {
+        let stream = self
+            .items
+            .entry((method.into(), codex_item_id(params)))
+            .or_default();
+        stream.event = Some(event.metadata());
+        *event.body_mut() = stream.filter.filter(event.body());
+    }
+
+    // A normal word can end in a partial signature. Publish that suffix
+    // once the item ends, with the same metadata as its last delta.
+    pub(crate) fn finish(
+        &mut self,
+        method: &str,
+        params: &Value,
+    ) -> Vec<(String, Option<crate::artifacts::TranscriptEventMetadata>)> {
+        let mut events = Vec::new();
+        if matches!(method, "item/completed" | "turn/completed") {
+            let id = codex_item_id(params);
+            self.items.retain(|(_, item), stream| {
+                if method == "item/completed" && *item != id {
+                    return true;
+                }
+                let tail = stream.filter.finish();
+                if !tail.is_empty() {
+                    events.push((tail, stream.event.take()));
+                }
+                false
+            });
+        }
+        events
+    }
+}
+
 pub(crate) fn codex_notification_transcript_event(
     method: &str,
     params: &Value,
@@ -373,9 +431,11 @@ fn codex_status_text(item: &Value) -> Option<String> {
 
 fn codex_status_body(method: &str, params: &Value, raw: &str) -> String {
     let body = if params.is_null() || params.as_object().is_some_and(|object| object.is_empty()) {
-        raw.to_owned()
+        crate::log_redaction::provider_log(raw)
     } else {
-        serde_json::to_string_pretty(params).unwrap_or_else(|_| raw.to_owned())
+        let mut safe = params.clone();
+        crate::log_redaction::scrub_payload(&mut safe, true);
+        serde_json::to_string_pretty(&safe).unwrap_or_default()
     };
     if body.trim().is_empty() {
         format!("{method}\n")
@@ -526,6 +586,12 @@ pub(crate) fn async_message(item: &Value) -> bool {
 // identity so provider IDs can safely repeat on resume or after an interview.
 #[derive(Default)]
 pub(crate) struct AssistantMessages {
+    pub(crate) structured: bool,
+    pub(crate) direct: crate::tui::image_history::DirectImages,
+    plans: bool,
+    buffered: usize,
+    images: Option<crate::tui::image_history::ImageStore>,
+    references: Vec<TranscriptEvent>,
     items: std::collections::HashMap<AssistantKey, AssistantItem>,
     order: Vec<AssistantKey>,
     anonymous: usize,
@@ -551,19 +617,69 @@ impl AssistantKey {
 
 #[derive(Default)]
 struct AssistantItem {
+    pending: String,
+    truncated: bool,
+    stream: crate::log_redaction::ImageStream,
+    captured: Option<([u8; 32], String)>,
     key: String,
-    // Retain only a prefix fingerprint, even for very long provider turns.
+    // Reconciliation uses a fingerprint even when the bounded image buffer fills.
     digest: Sha256,
     bytes: usize,
     revision: usize,
     notification: bool,
     commentary: bool,
+    phased: bool,
     question: bool,
     completed: bool,
     fragmented: bool,
+    written: bool,
+    published_images: bool,
 }
 
 impl AssistantMessages {
+    // Native workflow Plans use the same revision and image semantics, but
+    // have their own anonymous ordinals and are never assistant candidates.
+    pub(crate) fn observe_plans(
+        &mut self,
+        method: &str,
+        params: &Value,
+        images: &crate::tui::image_history::ImageStore,
+    ) -> Vec<TranscriptEvent> {
+        self.plans = true;
+        let method = match method {
+            "item/plan/delta" => "item/agentMessage/delta",
+            "item/agentMessage/delta" => {
+                self.last = None;
+                return Vec::new();
+            }
+            other => other,
+        };
+        self.observe_images(method, params, Some(images))
+    }
+
+    fn accepts(&self, item: &Value) -> bool {
+        if self.plans {
+            codex_item_type(item) == Some("plan")
+        } else {
+            matches!(
+                codex_item_type(item),
+                Some("agentMessage" | "agent_message")
+            )
+        }
+    }
+
+    pub(crate) fn observe_images(
+        &mut self,
+        method: &str,
+        params: &Value,
+        images: Option<&crate::tui::image_history::ImageStore>,
+    ) -> Vec<TranscriptEvent> {
+        self.images = images.cloned();
+        let mut events = self.observe(method, params);
+        events.append(&mut self.references);
+        events
+    }
+
     pub(crate) fn final_reply(&self) -> Option<(String, usize, usize, [u8; 32])> {
         let item = self
             .order
@@ -579,6 +695,16 @@ impl AssistantMessages {
                 item.digest.clone().finalize().into(),
             )
         })
+    }
+
+    pub(crate) fn image_answer(&self) -> Option<String> {
+        if self.order.iter().any(|key| {
+            let i = &self.items[key];
+            !i.notification && !i.question && !i.commentary && i.written
+        }) {
+            return None;
+        }
+        self.direct.answer()
     }
 
     fn register(&mut self, key: &AssistantKey) {
@@ -607,13 +733,61 @@ impl AssistantMessages {
                 {
                     state.fragmented |= state.bytes > 0 && self.last.as_ref() != Some(&key);
                     self.last = Some(key);
-                    return vec![state.event(delta)];
+                    if self.images.is_some() && !state.truncated {
+                        if self.buffered.saturating_add(delta.len())
+                            <= crate::tui::image_history::MAX_STREAM_BYTES
+                        {
+                            state.pending.push_str(delta);
+                            self.buffered += delta.len();
+                        } else {
+                            self.buffered -= state.pending.len();
+                            state.pending = String::new();
+                            state.truncated = true;
+                        }
+                    }
+                    let check_block = delta.contains('\n') && !state.notification;
+                    let delta = state.stream.filter_assistant(delta);
+                    let mut events = Vec::new();
+                    if !delta.is_empty() {
+                        events.push(state.event(&delta));
+                    }
+                    if check_block
+                        && (!self.structured || state.commentary)
+                        && let Some(store) = &self.images
+                        && let Some((end, capture)) =
+                            store.progress(&state.key, &state.pending, None)
+                    {
+                        if capture.replaces_prefix(&state.pending[..end], state.published_images) {
+                            // Publish the short destinations now. A later delta
+                            // may already have begun another data URL.
+                            let mut retained = capture.text;
+                            state.stream = Default::default();
+                            retained
+                                .push_str(&state.stream.filter_assistant(&state.pending[end..]));
+                            state.revision += 1;
+                            state.bytes = 0;
+                            state.digest = Sha256::new();
+                            state.fragmented = false;
+                            events.clear();
+                            events.push(state.event(&retained));
+                        }
+                        state.published_images = true;
+                        events.extend(capture.events);
+                    }
+                    return events;
                 }
             }
             "item/started" | "item/completed" => {
                 if let Some(item) = codex_notification_item(params) {
                     if codex_item_is_tool(item) {
                         self.last = None;
+                    }
+                    if method == "item/completed"
+                        && let Some(store) = &self.images
+                        && let Some(event) = self.direct.codex_item(store, params, item, false)
+                    {
+                        self.last = None;
+                        return vec![event];
                     }
                     let started = method == "item/started";
                     let mut ordinal = self.anonymous;
@@ -633,10 +807,13 @@ impl AssistantMessages {
                 let mut seen = std::collections::HashSet::new();
                 let mut events = Vec::new();
                 for item in params["turn"]["items"].as_array().into_iter().flatten() {
-                    if !matches!(
-                        codex_item_type(item),
-                        Some("agentMessage" | "agent_message")
-                    ) {
+                    if !self.accepts(item) {
+                        if let Some(store) = &self.images
+                            && let Some(event) = self.direct.codex_item(store, params, item, true)
+                        {
+                            self.last = None;
+                            events.push(event);
+                        }
                         continue;
                     }
                     let key = codex_item_id(item)
@@ -645,6 +822,10 @@ impl AssistantMessages {
                         summary.push((self.items.contains_key(&key), key));
                     }
                     events.extend(self.item(item, false, &mut ordinal));
+                    events.append(&mut self.references);
+                }
+                if let Some(store) = &self.images {
+                    self.direct.reconcile(store, params);
                 }
                 // Reorder only the streamed slots present in the summary.
                 // Insert summary-only items before their next streamed anchor
@@ -665,6 +846,37 @@ impl AssistantMessages {
                 }
                 order.extend(summary.map(|(_, key)| key));
                 self.order = order;
+                // Some providers complete with deltas only. A terminal success
+                // confirms these messages even if the summary omitted them.
+                if params["turn"]["status"] == "completed" {
+                    for key in &self.order {
+                        let state = self.items.get_mut(key).unwrap();
+                        if state.completed || state.notification || state.question {
+                            continue;
+                        }
+                        let tail = state.stream.finish();
+                        if !tail.is_empty() {
+                            events.push(state.event(&tail));
+                        }
+                        if state.markdown(self.structured, &state.pending)
+                            && let Some(store) = &self.images
+                        {
+                            let capture = store.markdown(state.key.clone(), &state.pending);
+                            if capture.replaces_prefix(&state.pending, state.published_images)
+                                || state.fragmented
+                                || (!capture.events.is_empty()
+                                    && (self.last.as_ref() != Some(key) || !events.is_empty()))
+                            {
+                                state.revision += 1;
+                                state.bytes = 0;
+                                state.digest = Sha256::new();
+                                events.push(state.event(&capture.text));
+                            }
+                            events.extend(capture.events);
+                            state.completed = true;
+                        }
+                    }
+                }
                 return events;
             }
             "item/plan/delta" | "warning" | "guardianWarning" | "configWarning"
@@ -681,25 +893,67 @@ impl AssistantMessages {
         started: bool,
         ordinal: &mut usize,
     ) -> Option<TranscriptEvent> {
-        if !matches!(
-            codex_item_type(item),
-            Some("agentMessage" | "agent_message")
-        ) {
+        if !self.accepts(item) {
             return None;
         }
         let key = AssistantKey::next(item, ordinal);
         self.register(&key);
         let state = self.items.entry(key.clone()).or_default();
         if let Some(phase) = item["phase"].as_str() {
+            state.phased = true;
             state.commentary = matches!(phase, "commentary" | "progress");
         }
         let was_notification = state.notification;
         state.notification |= async_message(item);
         state.question |= codex_async_questions(item).is_some();
+        if state.notification && !was_notification {
+            // Delivery may be identified only in the turn summary, even for
+            // a question with no text to reconcile.
+            state.retire_images(self.images.as_ref());
+        }
         if state.question || (started && (!state.notification || state.bytes != 0)) {
             return None;
         }
-        let text = item["text"].as_str().filter(|s| !s.is_empty())?;
+        let pending = std::mem::take(&mut state.pending);
+        self.buffered -= pending.len();
+        let tail = state.stream.finish();
+        let Some(text) = item["text"]
+            .as_str()
+            .filter(|s| !s.is_empty() || state.completed)
+            .or_else(|| (!pending.is_empty() && !state.truncated).then_some(pending.as_str()))
+        else {
+            return (!tail.is_empty()).then(|| state.event(&tail));
+        };
+        let markdown = !state.notification && state.markdown(self.structured, text);
+        if !markdown {
+            state.retire_images(self.images.as_ref());
+        }
+        let text = if !started
+            && markdown
+            && let Some(store) = &self.images
+        {
+            let digest: [u8; 32] = Sha256::digest(text).into();
+            if state
+                .captured
+                .as_ref()
+                .is_none_or(|(hash, _)| *hash != digest)
+            {
+                if state.key.is_empty() {
+                    state.key = uuid::Uuid::new_v4().to_string();
+                }
+                let capture = store.markdown(state.key.clone(), text);
+                state.fragmented |= !capture.events.is_empty()
+                    && state.bytes > 0
+                    && (self.last.as_ref() != Some(&key)
+                        || capture.replaces_prefix(text, state.published_images));
+                self.references.extend(capture.events);
+                state.captured = Some((digest, capture.text));
+            }
+            state.captured.as_ref().unwrap().1.clone()
+        } else {
+            crate::log_redaction::scrub_images(text).into_owned()
+        };
+        let text = text.as_str();
         // A populated async start is already a snapshot. Ignore echoed deltas
         // but still accept a corrected completion or turn summary.
         state.completed = true;
@@ -724,15 +978,40 @@ impl AssistantMessages {
             state.revision += 1;
             state.digest = Sha256::new();
             state.bytes = 0;
+            state.written = false;
         }
         self.last = Some(key);
         let missing = &text[state.bytes..];
-        (!missing.is_empty()).then(|| state.event(missing))
+        // An explicitly empty correction still supersedes the prior revision.
+        (!missing.is_empty() || (text.is_empty() && state.revision > 0))
+            .then(|| state.event(missing))
     }
 }
 
 impl AssistantItem {
+    fn retire_images(&mut self, store: Option<&crate::tui::image_history::ImageStore>) {
+        if (self.published_images || self.captured.is_some())
+            && let Some(store) = store
+        {
+            store.clear_message(self.key.clone());
+            self.captured = None;
+            self.published_images = false;
+        }
+    }
+
+    fn markdown(&self, structured: bool, text: &str) -> bool {
+        // Unphased progress is common. Reserve JSON handoffs (including
+        // malformed objects awaiting repair) for validation by the runner.
+        text.contains("![")
+            && (!structured
+                || self.commentary
+                || (!self.phased
+                    && !text.trim_start().starts_with('{')
+                    && serde_json::from_str::<serde::de::IgnoredAny>(text).is_err()))
+    }
+
     fn event(&mut self, body: &str) -> TranscriptEvent {
+        self.written |= !body.trim().is_empty();
         self.digest.update(body);
         self.bytes += body.len();
         if self.key.is_empty() {
@@ -802,11 +1081,11 @@ fn codex_turn_error_body(params: &Value, raw: &str) -> Option<String> {
 }
 
 fn diagnostic_body(message: Option<&str>, raw: &str, fallback: &str) -> String {
-    let body = message.unwrap_or(raw);
+    let body = crate::log_redaction::provider_log(message.unwrap_or(raw));
     ensure_trailing_newline(if body.trim().is_empty() {
         fallback
     } else {
-        body
+        &body
     })
 }
 
@@ -831,7 +1110,9 @@ fn codex_item_error_body(item: &Value) -> Option<String> {
     if let Some(message) = codex_error_message(error) {
         return Some(ensure_trailing_newline(message));
     }
-    json_value_display_text(error).map(|text| ensure_trailing_newline(&text))
+    let mut safe = error.clone();
+    crate::log_redaction::scrub_payload(&mut safe, false);
+    json_value_display_text(&safe).map(|text| ensure_trailing_newline(&text))
 }
 
 fn ensure_trailing_newline(text: &str) -> String {

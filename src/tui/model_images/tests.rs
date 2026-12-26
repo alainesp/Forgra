@@ -1,0 +1,1177 @@
+use super::*;
+use base64::{Engine, engine::general_purpose::STANDARD};
+use image::{DynamicImage, ImageFormat, Rgba, RgbaImage};
+use image_history::tests::sample;
+use ratatui::backend::TestBackend;
+
+fn setup() -> (
+    tempfile::TempDir,
+    Utf8PathBuf,
+    Scope,
+    image_history::ImageStore,
+) {
+    let dir = tempfile::tempdir().unwrap();
+    let base = Utf8PathBuf::from_path_buf(dir.path().to_owned()).unwrap();
+    let (store, _) = image_history::tests::execution(&base, "plan");
+    let task = fs::read_dir(tasks_root(&base))
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .file_name()
+        .into_string()
+        .unwrap()
+        .parse()
+        .unwrap();
+    (dir, base, Scope::Step(task, "plan".into(), Some(1)), store)
+}
+
+fn input(bytes: Vec<u8>) -> String {
+    format!("![chart](data:image/png;base64,{})", STANDARD.encode(bytes))
+}
+
+fn doc(text: &str) -> MarkdownPreviewText {
+    assistant_preview(
+        text,
+        ThemePalette::default(),
+        MarkdownPreviewOptions {
+            max_width: Some(30),
+            ..Default::default()
+        },
+    )
+}
+
+#[test]
+fn metadata_and_formats() {
+    let (_dir, base, scope, store) = setup();
+    for format in [
+        ImageFormat::Png,
+        ImageFormat::Jpeg,
+        ImageFormat::WebP,
+        ImageFormat::Gif,
+        ImageFormat::Bmp,
+    ] {
+        store.markdown(format!("{format:?}"), &input(sample(format)));
+    }
+    let catalog = scope.load(&base).unwrap();
+    assert_eq!(catalog.entries.len(), 5);
+    for entry in catalog.entries {
+        assert_eq!(entry.dimensions, Some((3, 2)));
+        let source = entry.original_ref();
+        let (_, digest, _) = source.decode().unwrap();
+        assert_eq!(digest, entry.digest.unwrap());
+        let path = source.viewer_path(None).unwrap().unwrap();
+        fs::write(path, b"damaged").unwrap();
+        assert!(source.decode().is_err());
+        assert!(source.viewer_path(None).is_err());
+    }
+    // A metadata lookup must not open or decode these damaged originals.
+    assert!(
+        scope
+            .load(&base)
+            .unwrap()
+            .entries
+            .iter()
+            .all(|m| m.available)
+    );
+}
+
+#[test]
+fn animated_preview_is_first_frame_and_never_enlarges() {
+    let (_dir, base, scope, store) = setup();
+    let mut bytes = vec![];
+    {
+        let mut encoder = image::codecs::gif::GifEncoder::new(&mut bytes);
+        for color in [[255, 0, 0, 255], [0, 255, 0, 255]] {
+            encoder
+                .encode_frame(image::Frame::new(RgbaImage::from_pixel(4, 4, Rgba(color))))
+                .unwrap();
+        }
+    }
+    store.markdown("animated".into(), &input(bytes));
+    let entry = scope.load(&base).unwrap().entries.remove(0);
+    let format = Images::new(ModelImages::Blocks).format(Rect::new(0, 0, 80, 25));
+    let p = Prepared::new(&entry.original_ref(), format).unwrap();
+    assert_eq!(p.blocks, vec![([255, 0, 0], [255, 0, 0])]);
+    assert_eq!(
+        format.fit((900, 900)).unwrap().size,
+        ratatui::layout::Size::new(20, 10)
+    );
+    assert_eq!(
+        Format { width: 1, ..format }
+            .fit((200, 100))
+            .unwrap()
+            .size
+            .width,
+        1
+    );
+    assert!(
+        Format {
+            height: 2,
+            ..format
+        }
+        .fit((2, 2))
+        .is_none()
+    );
+}
+
+#[test]
+fn paragraph_links_duplicates_labels_and_selection() {
+    let (_dir, base, scope, store) = setup();
+    let chart = input(sample(ImageFormat::Png));
+    let capture=store.markdown("a".into(),&format!("first {chart} and {chart} last\n\nnext [{chart}](https://example.org)\n\n![remote](https://pictures.invalid/a.png)"));
+    let area = Rect::new(0, 0, 30, 20);
+    let body = SelectableTextBody::from_markdown_preview(doc(&capture.text), 30);
+    let mut slots = Slots::default();
+    slots.result = true;
+    slots.collect(&body.documents);
+    let mut images = Images::new(ModelImages::Auto);
+    images.catalogs.insert(
+        slots.index(scope.clone()),
+        Ok(Arc::new(scope.load(&base).unwrap())),
+    );
+    for mode in [ModelImages::Auto, ModelImages::Blocks, ModelImages::Labels] {
+        images.mode = mode;
+        let mut view = body.clone();
+        let projection = images.project(&slots, scope.clone(), area, body.row_count());
+        assert_eq!(projection.placements.len(), 4);
+        assert_eq!(
+            projection
+                .placements
+                .iter()
+                .filter(|p| p.key.is_some())
+                .count(),
+            if mode == ModelImages::Labels { 0 } else { 2 }
+        );
+        let placement = &projection.placements[0];
+        assert!(view.rows[placement.at - 1].text.contains("last"));
+        assert!(
+            matches!(&projection.placements[2].action,Action::Navigate(dest, None) if dest=="https://example.org")
+        );
+        assert!(
+            projection.placements[3]
+                .label
+                .as_ref()
+                .unwrap()
+                .contains("pictures.invalid")
+        );
+        view.insert_images(projection, area.width);
+        let (anchor, focus) = view.select_all_positions().unwrap();
+        let selected = view
+            .selected_text(SelectableTextRange { anchor, focus })
+            .unwrap();
+        assert!(selected.contains(&capture.text), "{selected:?}");
+        assert!(!selected.contains('▀'));
+    }
+}
+
+#[test]
+fn only_assistant_messages_supply_markdown_image_slots() {
+    use crate::artifacts::TranscriptEvent;
+    let markdown = "![plot](plot.png)";
+    let stdout = serde_json::json!({"summary":markdown}).to_string();
+    let mut events = vec![
+        codex_session_prompt_marker_event(2, markdown).unwrap(),
+        TranscriptEvent::tool_output(Some("harness/stdout".into()), None, &stdout),
+        TranscriptEvent::tool_output(Some("workflow/stdout".into()), None, &stdout),
+        TranscriptEvent::tool_output(Some("read_file".into()), None, markdown),
+        TranscriptEvent::agent(format!("\x60{markdown}\x60\n\n[plot](plot.png)")),
+    ];
+    let render = |events: &[TranscriptEvent]| {
+        render_semantic_transcript_with_options(
+            events,
+            &Default::default(),
+            ThemePalette::default(),
+            SemanticTranscriptRenderOptions {
+                agent_markdown: Some(Default::default()),
+                ..Default::default()
+            },
+        )
+    };
+    let logs = render(&events);
+    assert!(logs.positions.images.empty());
+    assert!(
+        logs.text
+            .lines
+            .iter()
+            .any(|l| l.to_string().contains("plot"))
+    );
+    events.push(TranscriptEvent::agent(markdown));
+    assert!(!render(&events).positions.images.empty());
+}
+
+#[test]
+fn image_history_structured_replies_render_each_captured_field_once() {
+    use crate::artifacts::TranscriptEvent;
+    let (temp, store) = image_history::tests::session();
+    let root = Utf8Path::from_path(temp.path()).unwrap();
+    let record = load_interactive_sessions(root).unwrap().remove(0);
+    let scope = Scope::Session(record.id, None);
+    let path = root.join("validation.png");
+    fs::write(&path, sample(ImageFormat::Bmp)).unwrap();
+    let mut value = serde_json::json!({
+        "summary": format!("Completed {}", input(sample(ImageFormat::Png))),
+        "validation_summary": "Checked ![local](validation.png)",
+        "blockers": [{"issue": format!("Finding {}", input(sample(ImageFormat::Gif)))}],
+        "changed_files": ["![ignored](ignored.png)"]
+    });
+    let raw = crate::log_redaction::redact_transcript_text(&value.to_string());
+    let mut fields = vec![];
+    store.prose(&mut value, &mut fields);
+    fs::remove_file(path).unwrap();
+    let catalog = Arc::new(scope.load(root).unwrap());
+    let mut acp = vec![TranscriptEvent::agent(&raw)];
+    acp.extend(fields.clone());
+    let mut codex = acp.clone();
+    codex[0] = TranscriptEvent::tool_output(
+        Some(crate::codex_semantic::ASSISTANT_MESSAGE.into()),
+        None,
+        raw,
+    )
+    .with_item_id(Some("original".into()))
+    .with_status(Some("0".into()));
+    let ids = fields.iter().filter_map(image_history::reference).collect();
+    let mut muse = vec![TranscriptEvent::agent(value.to_string())];
+    muse.extend(store.recovered_events(ids).unwrap());
+    for events in [codex, acp, muse] {
+        let rendered = render_semantic_transcript_with_options(
+            &events,
+            &Default::default(),
+            ThemePalette::default(),
+            SemanticTranscriptRenderOptions {
+                agent_markdown: Some(Default::default()),
+                ..Default::default()
+            },
+        );
+        let text = rendered.text.to_string();
+        for label in ["Completed", "Checked", "Finding"] {
+            assert_eq!(text.matches(label).count(), 1, "{text}");
+        }
+        assert!(!text.contains("ignored.png"));
+        let slots = rendered.positions.images;
+        assert_eq!(slots.receipts.len(), 3);
+        let mut images = Images::new(ModelImages::Blocks);
+        images
+            .catalogs
+            .insert(slots.index(scope.clone()), Ok(catalog.clone()));
+        let layout = images.project(
+            &slots,
+            scope.clone(),
+            Rect::new(0, 0, 50, 30),
+            rendered.text.lines.len(),
+        );
+        assert_eq!(layout.placements.len(), 3, "{text}");
+        assert!(layout.placements.iter().all(|p| p.key.is_some()), "{text}");
+    }
+}
+
+#[test]
+fn late_definition_keeps_both_images_in_the_same_markdown_document() {
+    let prefix = "![first](a.png) and ![second][b]\n\n";
+    let definition = "[b]: b.gif\n\n";
+    for streamed in [true, false] {
+        let (temp, store) = image_history::tests::session();
+        let root = Utf8Path::from_path(temp.path()).unwrap();
+        let record = load_interactive_sessions(root).unwrap().remove(0);
+        let scope = Scope::Session(record.id, None);
+        fs::write(root.join("a.png"), sample(ImageFormat::Png)).unwrap();
+        fs::write(root.join("b.gif"), sample(ImageFormat::Gif)).unwrap();
+        let mut messages = crate::codex_semantic::AssistantMessages::default();
+        let mut events = messages.observe_images(
+            "item/agentMessage/delta",
+            &serde_json::json!({"itemId":"m","delta":prefix}),
+            Some(&store),
+        );
+        assert_eq!(
+            events.iter().filter_map(image_history::reference).count(),
+            1
+        );
+        let (method, params) = if streamed {
+            (
+                "item/agentMessage/delta",
+                serde_json::json!({"itemId":"m","delta":definition}),
+            )
+        } else {
+            (
+                "item/completed",
+                serde_json::json!({"item":{
+                    "type":"agentMessage","id":"m","text":format!("{prefix}{definition}")
+                }}),
+            )
+        };
+        events.extend(messages.observe_images(method, &params, Some(&store)));
+        let rendered = render_semantic_transcript_with_options(
+            &events,
+            &Default::default(),
+            ThemePalette::default(),
+            SemanticTranscriptRenderOptions {
+                agent_markdown: Some(Default::default()),
+                ..Default::default()
+            },
+        );
+        let slots = rendered.positions.images;
+        assert_eq!(slots.receipts.len(), 2);
+        let mut images = Images::new(ModelImages::Blocks);
+        images.catalogs.insert(
+            slots.index(scope.clone()),
+            Ok(Arc::new(scope.load(root).unwrap())),
+        );
+        let layout = images.project(&slots, scope.clone(), Rect::new(0, 0, 40, 12), 1);
+        assert_eq!(layout.placements.len(), 2);
+        assert!(layout.placements.iter().all(|p| p.key.is_some()));
+    }
+}
+
+#[test]
+fn direct_offsets_survive_folded_tool_updates() {
+    use crate::artifacts::TranscriptEvent;
+    let id = Uuid::new_v4();
+    let command = |method: &str| {
+        TranscriptEvent::tool_output(Some(method.into()), Some("command".into()), "")
+            .with_item_id(Some("run".into()))
+    };
+    let events = [
+        command("item/started"),
+        TranscriptEvent::tool_output(Some(image_history::METHOD.into()), None, "")
+            .with_item_id(Some(id.to_string())),
+        TranscriptEvent::agent("Béfo"),
+        command("item/commandExecution/outputDelta"),
+        TranscriptEvent::agent("re:after"),
+    ];
+    let offsets = BTreeMap::from([(id, "Béfore:".len())]);
+    let render = render_semantic_transcript_with_options(
+        &events,
+        &Default::default(),
+        ThemePalette::default(),
+        SemanticTranscriptRenderOptions {
+            agent_markdown: Some(Default::default()),
+            direct_offsets: Some(&offsets),
+            ..Default::default()
+        },
+    );
+    let row = render.positions.images.receipts[0].0;
+    assert_eq!(render.text.lines[row - 1].to_string(), "Béfore:");
+    assert_eq!(render.text.lines[row].to_string(), "after");
+}
+
+#[test]
+fn result_download_links_and_direct_generations() {
+    let (_dir, base, scope, store) = setup();
+    let mut provider = image_history::DirectImages::default();
+    let mut ids = vec![];
+    for format in [ImageFormat::Png, ImageFormat::Bmp, ImageFormat::Png] {
+        let event=provider.acp(&store,"OpenCode",&serde_json::json!({"type":"image","mimeType":"image/png","data":STANDARD.encode(sample(format))}),ids.len()).unwrap();
+        ids.push(image_history::reference(&event).unwrap());
+    }
+    let mut images = Images::new(ModelImages::Blocks);
+    let mut slots = Slots::default();
+    slots.result = true;
+    slots.collect(&[(0, doc("[download](sample.png)"))]);
+    let catalog = Arc::new(scope.load(&base).unwrap());
+    images
+        .catalogs
+        .insert(slots.index(scope.clone()), Ok(catalog.clone()));
+    let rect = Rect::new(0, 0, 30, 20);
+    let result = images.project(&slots, scope.clone(), rect, 5);
+    assert_eq!(result.placements.len(), 2);
+    for (i, p) in result.placements.iter().enumerate() {
+        assert_eq!(p.at, 5);
+        assert_eq!(
+            p.key.as_ref().unwrap().source,
+            catalog.entries[i].original_ref()
+        );
+    }
+    slots.result = false;
+    slots.receipts = ids.into_iter().enumerate().collect();
+    images
+        .catalogs
+        .insert(slots.index(scope.clone()), Ok(catalog));
+    let transcript = images.project(&slots, scope, rect, 5);
+    assert_eq!(
+        transcript
+            .placements
+            .iter()
+            .map(|p| p.at)
+            .collect::<Vec<_>>(),
+        [0, 1]
+    );
+}
+
+#[test]
+fn bounded_queue_stale_results_and_lru() {
+    let (_dir, base, scope, store) = setup();
+    store.markdown("a".into(), &input(sample(ImageFormat::Png)));
+    let source = scope.load(&base).unwrap().entries[0].original_ref();
+    let mut images = Images::new(ModelImages::Auto);
+    let key = |n| Preview {
+        source: source.clone(),
+        format: Images::new(ModelImages::Auto).format(Rect::new(0, 0, n, 40)),
+    };
+    for n in 1..=20 {
+        for _ in 0..2 {
+            images.queue.request(Job::Preview(key(n)), false)
+        }
+    }
+    images.queue.request(Job::Preview(key(21)), true);
+    assert_eq!(images.queue.pending.len(), 8);
+    assert_eq!(images.queue.pending.front(), Some(&Job::Preview(key(21))));
+    images.begin(IconMode::Ascii);
+    images.publish(Publication {
+        worker: 0,
+        generation: 0,
+        job: Job::Preview(key(21)),
+        result: Err("obsolete".into()),
+    });
+    assert!(images.failures.is_empty());
+    let mut cache = Cache::default();
+    let preview = || Prepared {
+        blocks: Vec::with_capacity(LIMIT / 16),
+        native: None,
+        dimensions: (1, 1),
+        digest: String::new(),
+        current_file: false,
+    };
+    cache.insert(key(1), preview());
+    cache.insert(key(2), preview());
+    assert!(cache.get(&key(1)).is_some());
+    cache.insert(key(3), preview());
+    assert!(cache.get(&key(2)).is_none() && cache.get(&key(1)).is_some());
+    assert!(cache.used <= LIMIT);
+}
+
+#[test]
+fn native_overlay_clipping_restore_and_cleanup() {
+    let (_dir, base, scope, store) = setup();
+    let mut png = Cursor::new(vec![]);
+    let frame = DynamicImage::ImageRgba8(RgbaImage::from_pixel(64, 64, Rgba([255, 127, 0, 255])));
+    frame.write_to(&mut png, ImageFormat::Png).unwrap();
+    let captured = store.markdown("chart".into(), &input(png.into_inner()));
+    let mut slots = Slots::default();
+    slots.result = true;
+    slots.collect(&[(0, doc(&captured.text))]);
+    let mut images = Images::new(ModelImages::Auto);
+    let area = Rect::new(0, 0, 30, 12);
+    let mut terminal = Terminal::new(TestBackend::new(area.width, area.height)).unwrap();
+    for proto in [Protocol::Sixel, Protocol::Iterm, Protocol::Kitty] {
+        images.native = Some(proto);
+        images.catalogs.insert(
+            slots.index(scope.clone()),
+            Ok(Arc::new(scope.load(&base).unwrap())),
+        );
+        let layout = images.project(&slots, scope.clone(), area, 1);
+        let key = layout.placements[0].key.clone().unwrap();
+        let preview = Prepared::from_frame(frame.clone(), String::new(), key.format).unwrap();
+        assert!(preview.native.is_some());
+        images.cache.insert(key, preview);
+        for (top, covered) in [(0, false), (2, false), (0, true), (0, false)] {
+            terminal
+                .draw(|f| {
+                    images.begin(IconMode::Unicode);
+                    images.paint(f, area, top, &layout, false);
+                    if covered {
+                        f.render_widget(Clear, Rect::new(1, 2, 2, 2))
+                    }
+                    images.finish(f);
+                    let first = f.buffer_mut()[(0, 1)].symbol();
+                    if top > 0 || covered {
+                        assert_eq!(first, "▀")
+                    } else {
+                        assert!(first.contains('\x1b'))
+                    }
+                })
+                .unwrap();
+        }
+        terminal
+            .draw(|f| {
+                images.begin(IconMode::Unicode);
+                images.finish(f);
+            })
+            .unwrap();
+    }
+    assert!(images.graphics.cleanup.contains("a=d,d=I"));
+}
+
+#[test]
+fn kitty_split_panes_have_independent_placements_and_cleanup() {
+    let (_dir, base, scope, store) = setup();
+    let capture = store.markdown("m".into(), &input(sample(ImageFormat::Png)));
+    let mut slots = Slots::default();
+    slots.result = true;
+    slots.collect(&[(0, doc(&capture.text))]);
+    let mut images = Images::new(ModelImages::Auto);
+    images.native = Some(Protocol::Kitty);
+    images.catalogs.insert(
+        slots.index(scope.clone()),
+        Ok(Arc::new(scope.load(&base).unwrap())),
+    );
+    let left = Rect::new(0, 0, 30, 12);
+    let right = Rect::new(30, 0, 30, 12);
+    let layout = images.project(&slots, scope, left, 1);
+    let key = layout.placements[0].key.clone().unwrap();
+    let prepared = Prepared::new(&key.source, key.format).unwrap();
+    images.cache.insert(key, prepared);
+    let mut terminal = Terminal::new(TestBackend::new(60, 12)).unwrap();
+    let mut draw = |both| {
+        let mut symbols = Vec::new();
+        terminal
+            .draw(|frame| {
+                images.begin(IconMode::Unicode);
+                if both {
+                    images.paint(frame, left, 0, &layout, false);
+                }
+                images.paint(frame, right, 0, &layout, false);
+                images.finish(frame);
+                for x in [0, 30] {
+                    symbols.push(frame.buffer_mut()[(x, 1)].symbol().to_owned());
+                }
+            })
+            .unwrap();
+        symbols
+    };
+    let first = draw(true);
+    assert_ne!(first[0], first[1]);
+    assert_eq!(first, draw(true));
+    assert_eq!(draw(false)[1], first[1]);
+    for (i, data) in first.iter().enumerate() {
+        let id = data.split_once("i=").unwrap().1.split(',').next().unwrap();
+        assert!(id.parse::<u32>().is_ok());
+        assert_eq!(images.graphics.cleanup.contains(id), i == 0);
+    }
+}
+
+#[test]
+fn late_generation_replaces_the_error_on_an_image_only_reply() {
+    let (temp, store) = image_history::tests::session();
+    let root = Utf8Path::from_path(temp.path()).unwrap();
+    let record = load_interactive_sessions(root).unwrap().remove(0);
+    let scope = Scope::Session(record.id, None);
+    let home = tempfile::tempdir().unwrap();
+    let home = Utf8Path::from_path(home.path()).unwrap();
+    let thread = Uuid::new_v4();
+    let dir = home.join("generated_images").join(thread.to_string());
+    fs::create_dir_all(&dir).unwrap();
+    let file = dir.join("chart.png");
+    let text = format!("![plot]({})", url::Url::from_file_path(&file).unwrap());
+    let capture = store.markdown("reply".into(), &text);
+    assert_eq!(capture.text, text);
+    let mut slots = Slots::default();
+    slots.collect_message(&[(0, doc(&capture.text))], Some("reply"), None, 1);
+    slots.receipts.push((1, capture.current[0]));
+    let project = |slots: &Slots| {
+        let mut images = Images::new(ModelImages::Auto);
+        images.catalogs.insert(
+            slots.index(scope.clone()),
+            Ok(Arc::new(scope.load(root).unwrap())),
+        );
+        images.project(slots, scope.clone(), Rect::new(0, 0, 30, 10), 1)
+    };
+    let before = project(&slots);
+    assert!(
+        before.placements[0]
+            .label
+            .as_ref()
+            .unwrap()
+            .contains("unavailable")
+    );
+    fs::write(&file, sample(ImageFormat::Png)).unwrap();
+    let mut provider = image_history::DirectImages::default();
+    provider.bind(&thread.to_string(), "t", Some(home.to_owned()));
+    let event = provider
+        .codex_item(
+            &store,
+            &serde_json::json!({"threadId":thread,"turn":{"id":"t"}}),
+            &serde_json::json!({"type":"imageGeneration","status":"completed",
+                "id":"a","savedPath":file,"fileId":"f"}),
+            true,
+        )
+        .unwrap();
+    let id = image_history::reference(&event).unwrap();
+    slots.receipts.push((1, id));
+    fs::remove_file(file).unwrap();
+    let after = project(&slots);
+    assert_eq!(after.placements.len(), 1);
+    assert!(
+        after.placements[0]
+            .key
+            .as_ref()
+            .unwrap()
+            .source
+            .decode()
+            .is_ok()
+    );
+    assert_eq!(
+        store
+            .clipboard(text.clone(), vec![capture.current[0], id])
+            .unwrap(),
+        text
+    );
+}
+
+#[test]
+fn missing_snapshot_labels_the_verified_current_file() {
+    let (temp, store) = image_history::tests::session();
+    let root = Utf8Path::from_path(temp.path()).unwrap();
+    let record = load_interactive_sessions(root).unwrap().remove(0);
+    let scope = Scope::Session(record.id, None);
+    let path = root.join("plot.png");
+    fs::write(&path, sample(ImageFormat::Png)).unwrap();
+    let saved = store.markdown("reply".into(), "![plot](plot.png)");
+    let catalog = scope.load(root).unwrap();
+    let source = catalog.entries[0].original_ref();
+    fs::remove_file(source.viewer_path(None).unwrap().unwrap()).unwrap();
+    let mut slots = Slots::default();
+    slots.result = true;
+    slots.collect(&[(0, doc(&saved.text))]);
+    let mut images = Images::new(ModelImages::Blocks);
+    images
+        .catalogs
+        .insert(slots.index(scope.clone()), Ok(Arc::new(catalog)));
+    let area = Rect::new(0, 0, 40, 12);
+    let initial = images.project(&slots, scope.clone(), area, 1);
+    let key = initial.placements[0].key.clone().unwrap();
+    let prepared = Prepared::new(&key.source, key.format).unwrap();
+    let job = Job::Preview(key);
+    images.queue.wanted.insert(job.clone());
+    images.publish(Publication {
+        worker: 0,
+        generation: 0,
+        job,
+        result: Ok(Output::Preview(prepared)),
+    });
+    assert!(!initial.current(&images, area));
+    let ready = images.project(&slots, scope, area, 1);
+    assert_eq!(ready.placements[0].label.as_deref(), Some("[current file]"));
+    assert_eq!(source.viewer_path(None).unwrap(), Some(path.clone()));
+    fs::write(path, sample(ImageFormat::Bmp)).unwrap();
+    assert!(source.viewer_path(None).is_err());
+}
+
+#[test]
+fn legacy_preview_checks_current_digest_before_viewer() {
+    let (temp, _store) = image_history::tests::session();
+    let root = Utf8Path::from_path(temp.path()).unwrap();
+    let mut record = load_interactive_sessions(root).unwrap().remove(0);
+    record.turns[0].turn_generation = None;
+    save_interactive_session(root, &record).unwrap();
+    let scope = Scope::Session(record.id, None);
+    let path = root.join("photo.png");
+    fs::write(&path, sample(ImageFormat::Png)).unwrap();
+    let source = scope
+        .load(root)
+        .unwrap()
+        .legacy("photo.png", None, false)
+        .unwrap();
+    let (_, digest, _) = source.decode().unwrap();
+    let mut data = Cursor::new(vec![]);
+    DynamicImage::new_rgb8(7, 8)
+        .write_to(&mut data, ImageFormat::Png)
+        .unwrap();
+    fs::write(&path, data.into_inner()).unwrap();
+    assert_eq!(source.viewer_path(Some(&digest)).unwrap(), None);
+    let (_, new, _) = source.decode().unwrap();
+    assert_eq!(source.viewer_path(Some(&new)).unwrap(), Some(path));
+    record.turns[0].turn_generation = Some(72);
+    save_interactive_session(root, &record).unwrap();
+    assert!(source.viewer_path(Some(&new)).is_err());
+}
+
+#[test]
+fn ascii_fallback_and_manifest_failure() {
+    let (_dir, base, scope, store) = setup();
+    let text = format!("{} and ![broken](no.png)", input(sample(ImageFormat::Png)));
+    let captured = store.markdown("msg".into(), &text);
+    let mut slots = Slots::default();
+    slots.result = true;
+    slots.collect(&[(0, doc(&captured.text))]);
+    let mut images = Images::new(ModelImages::Blocks);
+    let area = Rect::new(0, 0, 30, 12);
+    images.begin(IconMode::Ascii);
+    images.catalogs.insert(
+        slots.index(scope.clone()),
+        Ok(Arc::new(scope.load(&base).unwrap())),
+    );
+    let layout = images.project(&slots, scope, area, 1);
+    let p = &layout.placements[0];
+    assert!(
+        layout.placements[1]
+            .label
+            .as_ref()
+            .unwrap()
+            .contains("unavailable")
+    );
+    let key = p.key.clone().unwrap();
+    let pic = Prepared::new(&key.source, key.format).unwrap();
+    images.cache.insert(key, pic);
+    let mut terminal = Terminal::new(TestBackend::new(30, 12)).unwrap();
+    terminal
+        .draw(|frame| {
+            images.paint(frame, area, 0, &layout, false);
+            images.finish(frame);
+            let cell = &frame.buffer_mut()[(0, p.at as u16)];
+            assert_eq!(cell.symbol(), " ");
+            assert_eq!(cell.bg, Color::Rgb(0, 0, 0));
+        })
+        .unwrap();
+}
+
+#[test]
+fn failed_preview_stays_actionable_without_a_redraw_loop() {
+    let (_dir, base, scope, store) = setup();
+    let capture = store.markdown(
+        "m".into(),
+        &format!("[{}](#after)\n\n# After", input(sample(ImageFormat::Png))),
+    );
+    let mut slots = Slots::default();
+    slots.result = true;
+    slots.collect(&[(0, doc(&capture.text))]);
+    let mut images = Images::new(ModelImages::Blocks);
+    images.catalogs.insert(
+        slots.index(scope.clone()),
+        Ok(Arc::new(scope.load(&base).unwrap())),
+    );
+    let area = Rect::new(0, 0, 30, 12);
+    let mut terminal = Terminal::new(TestBackend::new(30, 12)).unwrap();
+    for attempt in 0..3 {
+        images.begin(IconMode::Unicode);
+        let mut body = SelectableTextBody::from_markdown_preview(doc(&capture.text), 30);
+        let layout = images.project(&slots, scope.clone(), area, body.row_count());
+        body.insert_images(layout, area.width);
+        terminal
+            .draw(|f| {
+                images.paint(f, area, 0, &body.images, true);
+                images.finish(f);
+            })
+            .unwrap();
+        if attempt == 0 {
+            let job = images.queue.pending.pop_front().unwrap();
+            assert!(matches!(job, Job::Preview(_)));
+            images.publish(Publication {
+                worker: 0,
+                generation: 0,
+                job,
+                result: Err("Damaged".into()),
+            });
+            continue;
+        }
+        assert!(images.queue.pending.is_empty());
+        let row = body
+            .rows
+            .iter()
+            .position(|r| r.text.contains("Damaged"))
+            .unwrap();
+        let heading = body
+            .rows
+            .iter()
+            .position(|r| r.text.contains("After"))
+            .unwrap();
+        assert!(matches!(
+            images.hit(0, row as u16, true),
+            Some((_, Action::Navigate(dest, Some(target)))) if dest == "#after" && target == heading
+        ));
+        let selected = body.selected_text(SelectableTextRange {
+            anchor: SelectableTextPosition { row, column: 0 },
+            focus: SelectableTextPosition {
+                row,
+                column: body.rows[row].display_width,
+            },
+        });
+        assert_eq!(selected.as_deref(), Some("[image unavailable: Damaged]"));
+    }
+}
+
+#[test]
+fn damaged_turn_preserves_only_missing_receipt_labels_and_rejects_stale_rows() {
+    let (_dir, base, scope, store) = setup();
+    let mut provider = image_history::DirectImages::default();
+    let event = provider.acp(&store, "OpenCode", &serde_json::json!({
+        "type": "image", "mimeType": "image/png", "data": STANDARD.encode(sample(ImageFormat::Png))
+    }), 0).unwrap();
+    let mut slots = Slots::default();
+    slots
+        .receipts
+        .push((1, image_history::reference(&event).unwrap()));
+    slots.receipts.push((2, Uuid::new_v4()));
+    let mut catalog = scope.load(&base).unwrap();
+    catalog.failure = Some("Damaged".into());
+    let mut images = Images::new(ModelImages::Labels);
+    images
+        .catalogs
+        .insert(slots.index(scope.clone()), Ok(Arc::new(catalog)));
+    let layout = images.project(&slots, scope, Rect::new(0, 0, 30, 12), 2);
+    assert_eq!(layout.placements.len(), 2);
+    assert!(matches!(layout.placements[0].action, Action::Open(..)));
+    assert_eq!(
+        layout.placements[1].label.as_deref(),
+        Some("[image unavailable: Damaged]")
+    );
+
+    let mut shortened = SelectableTextBody::from_exact_text(Text::from("short"), 30);
+    shortened.insert_images(layout, 30);
+    assert_eq!(shortened.row_count(), 1);
+    assert!(shortened.images.fresh());
+}
+
+#[test]
+fn generated_labels_copy_once_without_graphical_padding() {
+    let (_dir, base, scope, store) = setup();
+    let mut provider = image_history::DirectImages::default();
+    let mut slots = Slots::default();
+    let data = STANDARD.encode(sample(ImageFormat::Png));
+    let event = provider
+        .acp(
+            &store,
+            "OpenCode",
+            &serde_json::json!({
+                "type": "image", "mimeType": "image/png", "data": data
+            }),
+            0,
+        )
+        .unwrap();
+    slots
+        .receipts
+        .push((1, image_history::reference(&event).unwrap()));
+    let mut images = Images::new(ModelImages::Blocks);
+    images.catalogs.insert(
+        slots.index(scope.clone()),
+        Ok(Arc::new(scope.load(&base).unwrap())),
+    );
+    let layout = images.project(&slots, scope, Rect::new(0, 0, 30, 12), 2);
+    let mut body = SelectableTextBody::from_exact_text(Text::from("before\nafter"), 30);
+    body.insert_images(layout, 30);
+    let (anchor, focus) = body.select_all_positions().unwrap();
+    assert_eq!(body.row_count(), 4);
+    assert_eq!(
+        body.selected_text(SelectableTextRange { anchor, focus })
+            .as_deref(),
+        Some("before\n[image]\nafter")
+    );
+}
+
+#[test]
+fn current_file_label_in_a_two_row_pane_can_finish_checking() {
+    let (temp, _) = image_history::tests::session();
+    let root = Utf8Path::from_path(temp.path()).unwrap();
+    let record = load_interactive_sessions(root).unwrap().remove(0);
+    fs::write(root.join("photo.png"), sample(ImageFormat::Png)).unwrap();
+    let scope = Scope::Session(record.id, None);
+    let mut slots = Slots::default();
+    slots.collect(&[(0, doc("![photo](photo.png)"))]);
+    let area = Rect::new(0, 0, 30, 2);
+    let mut terminal = Terminal::new(TestBackend::new(30, 2)).unwrap();
+    for mode in [ModelImages::Auto, ModelImages::Blocks, ModelImages::Labels] {
+        let mut images = Images::new(mode);
+        images.catalogs.insert(
+            slots.index(scope.clone()),
+            Ok(Arc::new(scope.load(root).unwrap())),
+        );
+        let layout = images.project(&slots, scope.clone(), area, 1);
+        terminal
+            .draw(|frame| images.paint(frame, area, 0, &layout, false))
+            .unwrap();
+        if mode == ModelImages::Labels {
+            assert!(images.queue.pending.is_empty());
+            continue;
+        }
+        let Some(Job::Preview(key)) = images.queue.pending.pop_front() else {
+            panic!()
+        };
+        let prepared = Prepared::new(&key.source, key.format).unwrap();
+        assert!(prepared.blocks.is_empty());
+        images.cache.insert(key, prepared);
+        let ready = images.project(&slots, scope.clone(), area, 1);
+        assert!(matches!(
+            ready.placements[0].action,
+            Action::Open(_, Some(_))
+        ));
+    }
+}
+
+#[test]
+fn historical_and_saved_replies_with_the_same_path_stay_independent() {
+    use crate::artifacts::TranscriptEvent;
+    let (temp, _) = image_history::tests::session();
+    let root = Utf8Path::from_path(temp.path()).unwrap();
+    let mut record = load_interactive_sessions(root).unwrap().remove(0);
+    record.turns[0].turn_generation = None;
+    let turn = record.push_running_turn(None, None);
+    record.mark_turn_running(Some(turn), 8);
+    save_interactive_session(root, &record).unwrap();
+    let store = image_history::ImageStore::turn(root, record.id, turn, 8, None);
+    let scope = Scope::Session(record.id, None);
+    let path = root.join("plot.png");
+    let markdown = "![plot](plot.png)";
+    fs::write(&path, sample(ImageFormat::Png)).unwrap();
+    let saved = store.markdown("new".into(), markdown);
+    let catalog = Arc::new(scope.load(root).unwrap());
+    let original = catalog.entries[0].original_ref();
+    fs::write(path, sample(ImageFormat::Bmp)).unwrap();
+    let mut events = vec![TranscriptEvent::agent(markdown)];
+    for same_page in [false, true] {
+        if same_page {
+            events.push(codex_session_prompt_marker_event(8, "again").unwrap());
+            events.push(TranscriptEvent::agent(markdown));
+            events.extend(saved.events.clone());
+        }
+        let rendered = render_semantic_transcript_with_options(
+            &events,
+            &Default::default(),
+            ThemePalette::default(),
+            SemanticTranscriptRenderOptions {
+                agent_markdown: Some(Default::default()),
+                ..Default::default()
+            },
+        );
+        let mut slots = rendered.positions.images;
+        slots.live = same_page;
+        let mut images = Images::new(ModelImages::Blocks);
+        images
+            .catalogs
+            .insert(slots.index(scope.clone()), Ok(catalog.clone()));
+        let layout = images.project(
+            &slots,
+            scope.clone(),
+            Rect::new(0, 0, 30, 20),
+            rendered.text.lines.len(),
+        );
+        let historical = &layout.placements[0];
+        assert_eq!(historical.label.as_deref(), Some("[current file]"));
+        let current = &historical.key.as_ref().unwrap().source;
+        assert!(current.current_file());
+        assert_ne!(current.decode().unwrap().1, original.decode().unwrap().1);
+        if same_page {
+            let latest = &layout.placements[1];
+            assert_eq!(latest.key.as_ref().unwrap().source, original);
+            assert!(matches!(&latest.action, Action::Open(source, _) if *source == original));
+        }
+    }
+}
+
+#[test]
+fn result_uses_regenerated_snapshot_and_paragraph_revision_refreshes() {
+    let (temp, store) = image_history::tests::session();
+    let root = Utf8Path::from_path(temp.path()).unwrap();
+    let record = load_interactive_sessions(root).unwrap().remove(0);
+    let scope = Scope::Session(record.id, None);
+    let path = root.join("plot.png");
+    let text = "![plot](plot.png) draft";
+    fs::write(&path, sample(ImageFormat::Png)).unwrap();
+    store.markdown("commentary".into(), text);
+    fs::write(path, sample(ImageFormat::Bmp)).unwrap();
+    let saved = store.markdown("final".into(), text);
+    let mut images = Images::new(ModelImages::Blocks);
+    let slots = |text| {
+        let mut slots = Slots::default();
+        slots.result = true;
+        slots.collect(&[(0, doc(text))]);
+        slots
+    };
+    let first = slots(text);
+    let catalog = scope.load(root).unwrap();
+    let original = catalog.entries[1].original_ref();
+    images
+        .catalogs
+        .insert(first.index(scope.clone()), Ok(Arc::new(catalog)));
+    let area = Rect::new(0, 0, 30, 20);
+    let layout = images.project(&first, scope.clone(), area, 1);
+    let p = &layout.placements[0];
+    assert_eq!(p.key.as_ref().unwrap().source, original);
+    assert!(matches!(&p.action, Action::Open(source, _) if *source == original));
+    let updated = format!("{text} now complete\n\nnext");
+    assert!(store.markdown("final".into(), &updated).events.is_empty());
+    assert!(original.decode().is_err());
+    let next = slots(&updated);
+    assert_ne!(next.index(scope.clone()), first.index(scope.clone()));
+    assert_eq!(
+        next.index(scope.clone()),
+        slots(&format!("{updated} paragraph")).index(scope.clone())
+    );
+    images.catalogs.insert(
+        next.index(scope.clone()),
+        Ok(Arc::new(scope.load(root).unwrap())),
+    );
+    let layout = images.project(&next, scope.clone(), area, 3);
+    let fresh = &layout.placements[0].key.as_ref().unwrap().source;
+    assert!(fresh.decode().is_ok() && fresh.viewer_path(None).is_ok());
+
+    // A named correction can be separated from its retained receipt.
+    let marker = |rev: &str, body: &str| {
+        crate::artifacts::TranscriptEvent::tool_output(
+            Some(crate::codex_semantic::ASSISTANT_MESSAGE.into()),
+            None,
+            body,
+        )
+        .with_item_id(Some("final".into()))
+        .with_status(Some(rev.into()))
+    };
+    let events = [
+        marker("1", text),
+        saved.events[0].clone(),
+        marker("2", &updated),
+    ];
+    let corrected = render_semantic_transcript_with_options(
+        &events,
+        &Default::default(),
+        ThemePalette::default(),
+        SemanticTranscriptRenderOptions {
+            agent_markdown: Some(Default::default()),
+            ..Default::default()
+        },
+    )
+    .positions
+    .images;
+    images.catalogs.insert(
+        corrected.index(scope.clone()),
+        Ok(Arc::new(scope.load(root).unwrap())),
+    );
+    let transcript = images.project(&corrected, scope, area, 3);
+    assert_eq!(
+        transcript.placements[0].key.as_ref().unwrap().source,
+        *fresh
+    );
+}
+
+#[test]
+fn later_generated_label_selection_survives_reflow() {
+    let (_dir, base, scope, store) = setup();
+    let mut slots = Slots::default();
+    let mut provider = image_history::DirectImages::default();
+    for format in [ImageFormat::Png, ImageFormat::Bmp] {
+        let event = provider.acp(&store, "OpenCode", &serde_json::json!({
+            "type": "image", "mimeType": "image/png", "data": STANDARD.encode(sample(format))
+        }), 0).unwrap();
+        slots
+            .receipts
+            .push((1, image_history::reference(&event).unwrap()));
+    }
+    let mut images = Images::new(ModelImages::Labels);
+    images.catalogs.insert(
+        slots.index(scope.clone()),
+        Ok(Arc::new(scope.load(&base).unwrap())),
+    );
+    let mut view = |mode| {
+        images.mode = mode;
+        let mut body = SelectableTextBody::from_exact_text(Text::from("before\nafter"), 30);
+        body.insert_images(
+            images.project(&slots, scope.clone(), Rect::new(0, 0, 30, 12), 2),
+            30,
+        );
+        body
+    };
+    let old = view(ModelImages::Labels);
+    let next = view(ModelImages::Blocks);
+    let mapped = |column| {
+        next.remap_position(&old, SelectableTextPosition { row: 2, column })
+            .unwrap()
+    };
+    assert_eq!(mapped(1).row, 3);
+    assert_eq!(
+        next.selected_text(SelectableTextRange {
+            anchor: mapped(1),
+            focus: mapped(6)
+        })
+        .as_deref(),
+        Some("image")
+    );
+}
+
+#[test]
+fn workflow_rows_roundtrip_and_revision_rejection() {
+    let (_dir, base, scope, store) = setup();
+    let first = store.markdown("a".into(), &input(sample(ImageFormat::Png)));
+    let catalog = scope.load(&base).unwrap();
+    let original = catalog.entries[0].original_ref();
+    let mut slots = Slots::default();
+    slots.receipts.push((1, catalog.entries[0].id));
+    slots.collect(&[(0, doc(&first.text))]);
+    let mut images = Images::new(ModelImages::Blocks);
+    images
+        .catalogs
+        .insert(slots.index(scope.clone()), Ok(Arc::new(catalog)));
+    let next = images.project(&slots, scope, Rect::new(0, 0, 30, 12), 2);
+    let mut rows = WorkflowRows {
+        offsets: vec![0, 10],
+        blocks: vec![(1, FoldId::Call(22))],
+        ..Default::default()
+    };
+    let mut headers = rows.blocks.clone();
+    let mut calls = vec![1..2, 0..1];
+    let mut links = document_links(&[(1, doc("[next](https://example.org)"))]);
+    let mut text = Text::from("diagram\nnext");
+    let mut layout = Projection::default();
+    layout.replace(
+        next,
+        &mut text,
+        &mut rows,
+        &mut headers,
+        &mut calls,
+        &mut links,
+    );
+    assert_eq!(rows.offsets, [0, 0, 10]);
+    assert_eq!(headers[0].0, 2);
+    assert_eq!(links[0].row, 2);
+    assert_eq!(calls[0], 2..3);
+    layout.replace(
+        Projection::default(),
+        &mut text,
+        &mut rows,
+        &mut headers,
+        &mut calls,
+        &mut links,
+    );
+    assert_eq!(rows.offsets, [0, 10]);
+    assert_eq!(rows.blocks, headers);
+    assert_eq!(links[0].row, 1);
+    assert_eq!(calls[0], 1..2);
+    assert_eq!(text, Text::from("diagram\nnext"));
+    store.markdown("a".into(), &input(sample(ImageFormat::Bmp)));
+    assert!(original.decode().is_err());
+    assert!(original.viewer_path(None).is_err());
+}
+
+#[test]
+fn missing_manifest_preserves_labels_but_retired_receipts_disappear() {
+    let (_dir, base, scope, store) = setup();
+    let mut slots = Slots::default();
+    let mut images = Images::new(ModelImages::Labels);
+    let missing = Uuid::new_v4();
+    slots.receipts.push((1, missing));
+    let area = Rect::new(0, 0, 60, 30);
+    let mut load = |slots: &Slots| {
+        images.catalogs.insert(
+            slots.index(scope.clone()),
+            Ok(Arc::new(scope.load(&base).unwrap())),
+        );
+        images.project(slots, scope.clone(), area, 1)
+    };
+    let layout = load(&slots);
+    assert_eq!(
+        layout.placements[0].label.as_deref(),
+        Some("[image unavailable: Missing image history]")
+    );
+    let capture = store.markdown("msg".into(), &input(sample(ImageFormat::Gif)));
+    store.clear_message("msg".into());
+    slots.receipts.push((1, capture.current[0]));
+    assert_eq!(load(&slots).placements.len(), 1);
+}
+
+#[test]
+fn reference_image_selection_keeps_definition_and_paragraph_breaks() {
+    let (_dir, base, scope, _store) = setup();
+    let source = "First ![chart][x]\n\nNext paragraph\n\n[x]: https://example.org/chart.png";
+    let mut view = SelectableTextBody::from_markdown_preview(doc(source), 30);
+    let mut slots = Slots::default();
+    slots.collect(&view.documents);
+    let mut images = Images::new(ModelImages::Labels);
+    images.catalogs.insert(
+        slots.index(scope.clone()),
+        Ok(Arc::new(scope.load(&base).unwrap())),
+    );
+    let layout = images.project(&slots, scope, Rect::new(0, 0, 30, 20), view.row_count());
+    view.insert_images(layout, 30);
+    let (anchor, focus) = view.select_all_positions().unwrap();
+    assert_eq!(
+        view.selected_text(SelectableTextRange { anchor, focus })
+            .as_deref(),
+        Some(source)
+    );
+}

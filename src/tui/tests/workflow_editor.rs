@@ -4234,7 +4234,7 @@ fn workflow_composer_collapse_defaults_states_independent_toggling_and_restart_w
                 assert!(node.collapsible);
                 assert_eq!(node.collapsed, !expanded);
                 assert_eq!(node.difficulty_row, if expanded { 1 } else { 2 });
-                assert_eq!(node.disabled, false);
+                assert!(!node.disabled);
                 assert!(node.difficulty.is_some());
                 let expected_title = step.id.to_uppercase();
                 if expanded {

@@ -19,8 +19,407 @@ pub(crate) fn initialize_redaction_patterns() {
     let _ = provider_token_regex();
 }
 
+// PNG, JPEG, GIF, WebP and BMP. '?' is one variable base64 digit.
+const IMAGE_SIGNATURES: [&str; 6] = [
+    "iVBORw0KGgo",
+    "/9j/",
+    "R0lGODlh",
+    "R0lGODdh",
+    "UklGR??????XRUJQ",
+    "Qk??????AAAA",
+];
+
+fn image_payloads() -> &'static Regex {
+    static DATA: OnceLock<Regex> = OnceLock::new();
+    DATA.get_or_init(|| {
+        let signatures = IMAGE_SIGNATURES.join("|").replace('?', "[a-zA-Z0-9+/]");
+        Regex::new(&format!(
+            r#"(?i:data:image(?:/|\\/)[^\s"'<>`),]*,[^\s"'<>`)]+)|(?:{signatures})[a-zA-Z0-9+/]{{24,}}={{0,2}}"#
+        ))
+        .unwrap()
+    })
+}
+
+pub(crate) fn scrub_images(text: &str) -> std::borrow::Cow<'_, str> {
+    // The provider envelope can itself contain serialized assistant JSON.
+    // Keep the original whitespace and key order unless a field is sensitive.
+    if text.trim_start().starts_with(['{', '['])
+        && text.contains('"')
+        && let Ok(mut object) = serde_json::from_str::<serde_json::Value>(text)
+        && scrub_fields(&mut object, false, false)
+    {
+        return std::borrow::Cow::Owned(object.to_string());
+    }
+    image_payloads().replace_all(text, "[image omitted]")
+}
+
+enum Payload {
+    Url,
+    Base64,
+}
+
+impl Payload {
+    fn contains(&self, c: char) -> bool {
+        match self {
+            Self::Url => !c.is_whitespace() && !matches!(c, ')' | '>' | '"' | '\'' | '<' | '`'),
+            Self::Base64 => c.is_ascii_alphanumeric() || matches!(c, '+' | '/' | '='),
+        }
+    }
+}
+
+// Only defer suffixes that can still become a match in image_payloads.
+// The longest signature needs 16 characters followed by 24 base64 digits.
+fn incomplete_image(text: &str) -> usize {
+    // A MIME name or an empty data URL in a code example is ordinary
+    // text. Hold a partial header until a payload actually follows it.
+    let token = text
+        .rsplit(|c| !Payload::Url.contains(c))
+        .next()
+        .unwrap_or("");
+    for (i, _) in token.rmatch_indices(['d', 'D']) {
+        let header = &token[i..];
+        if [r"data:image/", r"data:image\/"].iter().any(|prefix| {
+            header
+                .get(..prefix.len())
+                .is_some_and(|s| s.eq_ignore_ascii_case(prefix))
+        }) && (!header.contains(',') || header.ends_with(','))
+        {
+            return header.len();
+        }
+    }
+    let bytes = text.as_bytes();
+    let tail = &bytes[bytes.len().saturating_sub(39)..];
+    for i in 0..tail.len() {
+        let suffix = &tail[i..];
+        if [b"data:image/".as_slice(), br"data:image\/"]
+            .iter()
+            .any(|url| {
+                url.get(..suffix.len())
+                    .is_some_and(|prefix| prefix.eq_ignore_ascii_case(suffix))
+            })
+        {
+            return suffix.len();
+        }
+        for signature in IMAGE_SIGNATURES {
+            if suffix[0] == signature.as_bytes()[0]
+                && suffix.len() < signature.len() + 24
+                && suffix
+                    .iter()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'/'))
+                && suffix
+                    .iter()
+                    .zip(signature.bytes())
+                    .all(|(&b, s)| s == b'?' || b == s)
+            {
+                return suffix.len();
+            }
+        }
+    }
+    0
+}
+
+// An ACP image can interrupt a text token. Only release plain prose when
+// the rest of the line cannot complete an image payload or a credential.
+pub(crate) fn can_split_at_image(text: &str) -> bool {
+    text.ends_with(char::is_whitespace)
+        && !text.contains(['[', '!', '=', ':'])
+        && !text
+            .split(|c: char| !c.is_alphanumeric() && !matches!(c, '_' | '-'))
+            .any(|word| is_secret_key_name(word) || word.split('-').any(is_auth_scheme))
+}
+
+#[derive(Default)]
+pub(crate) struct ImageStream {
+    object: Option<String>,
+    started: bool,
+    oversized: bool,
+    overlap: String,
+    hiding: Option<Payload>,
+}
+
+impl ImageStream {
+    pub(crate) fn filter(&mut self, chunk: &str) -> String {
+        self.filter_bounded(chunk, crate::harness_output::HARNESS_OUTPUT_TAIL_CAP)
+    }
+
+    pub(crate) fn filter_assistant(&mut self, chunk: &str) -> String {
+        // A delta-only reply may have no other copy at completion.
+        self.filter_bounded(chunk, crate::tui::image_history::MAX_STREAM_BYTES)
+    }
+
+    fn filter_bounded(&mut self, chunk: &str, limit: usize) -> String {
+        // Structured assistant text may split the field name, MIME type and
+        // byte array across arbitrary deltas. Check the complete object first.
+        if !self.started {
+            // An array of content blocks can arrive one byte at a time.
+            // Once a Markdown label starts, release its opening brackets.
+            let first = chunk.trim_start_matches(|c: char| c.is_whitespace() || c == '[');
+            if first.is_empty()
+                && (chunk.contains('[') || !self.overlap.is_empty())
+                && self.overlap.len().saturating_add(chunk.len()) <= limit
+            {
+                self.overlap.push_str(chunk);
+                return String::new();
+            }
+            self.started = !chunk.trim_start().is_empty();
+            if first.starts_with('{') {
+                self.object = Some(std::mem::take(&mut self.overlap));
+            }
+        }
+        if let Some(object) = &mut self.object {
+            if object.len().saturating_add(chunk.len()) > limit {
+                self.oversized = true;
+            }
+            if !self.oversized {
+                object.push_str(chunk);
+            }
+            return String::new();
+        }
+        self.filter_text(chunk)
+    }
+
+    fn filter_text(&mut self, mut chunk: &str) -> String {
+        if let Some(payload) = &self.hiding {
+            chunk = chunk.trim_start_matches(|c| payload.contains(c));
+            if chunk.is_empty() {
+                return String::new();
+            }
+            self.hiding = None;
+        }
+        let mut text = std::mem::take(&mut self.overlap);
+        let mut cursor = 0;
+        text.push_str(chunk);
+        let mut safe = String::new();
+        for found in image_payloads().find_iter(&text) {
+            if cursor < found.start() {
+                safe.push_str(&text[cursor..found.start()]);
+            }
+            safe.push_str("[image omitted]");
+            cursor = found.end();
+            if cursor == text.len() {
+                self.hiding = Some(if found.as_str()[..5].eq_ignore_ascii_case("data:") {
+                    Payload::Url
+                } else {
+                    Payload::Base64
+                });
+            }
+        }
+        let end = text.len() - incomplete_image(&text[cursor..]);
+        safe.push_str(&text[cursor..end]);
+        self.overlap.push_str(&text[end..]);
+        safe
+    }
+
+    pub(crate) fn finish(&mut self) -> String {
+        self.hiding = None;
+        self.started = false;
+        if let Some(object) = self.object.take() {
+            if std::mem::take(&mut self.oversized) {
+                return "[oversized diagnostic omitted]".into();
+            }
+            return scrub_images(&object).into_owned();
+        }
+        std::mem::take(&mut self.overlap)
+    }
+}
+
+// Sanitize before truncating a diagnostic tail. Individual deltas can be
+// arbitrary fragments, so raw JSONL keeps their envelope only.
+pub(crate) fn scrub_payload(value: &mut serde_json::Value, raw: bool) {
+    scrub_fields(value, raw, false);
+}
+
+// Container names, source paths and file lists are also commonly called
+// image(s). Only establish a payload context for binary fields or byte arrays.
+fn scrub_image_value(value: &mut serde_json::Value, raw: bool) -> bool {
+    if let Some(items) = value.as_array_mut() {
+        if !items.is_empty() && items.iter().all(|v| v.as_u64().is_some_and(|b| b <= 255)) {
+            *value = serde_json::Value::String("[payload omitted]".into());
+            return true;
+        }
+        let mut changed = false;
+        for item in items {
+            changed |= scrub_image_value(item, raw);
+        }
+        return changed;
+    }
+    let binary = ["bytes", "blob", "data"]
+        .iter()
+        .any(|key| value.get(key).is_some())
+        || value
+            .get("source")
+            .is_some_and(|s| s.is_array() || s.is_object());
+    scrub_fields(value, raw, binary)
+}
+
+fn scrub_fields(value: &mut serde_json::Value, raw: bool, image_context: bool) -> bool {
+    use serde_json::Value;
+    let mut changed = false;
+    match value {
+        Value::Array(items) => {
+            for item in items {
+                changed |= scrub_fields(item, raw, image_context);
+            }
+        }
+        Value::Object(fields) => {
+            if raw
+                && fields
+                    .get("method")
+                    .and_then(Value::as_str)
+                    .is_some_and(|s| s.ends_with("/outputDelta"))
+                && let Some(output) = fields.get_mut("params").and_then(|v| v.get_mut("output"))
+            {
+                *output = Value::String("[payload omitted]".into());
+                changed = true;
+            }
+            let image = image_context
+                || ["type", "kind", "method"].iter().any(|key| {
+                    fields
+                        .get(*key)
+                        .and_then(Value::as_str)
+                        .is_some_and(|s| s.to_ascii_lowercase().contains("image"))
+                })
+                || ["mimeType", "mime_type", "media_type", "mediaType"]
+                    .iter()
+                    .any(|key| {
+                        fields.get(*key).and_then(Value::as_str).is_some_and(|s| {
+                            s.get(..6).is_some_and(|p| p.eq_ignore_ascii_case("image/"))
+                        })
+                    });
+            for (key, field) in fields {
+                if (raw && key == "delta")
+                    || matches!(
+                        key.as_str(),
+                        "base64"
+                            | "b64_json"
+                            | "imageBase64"
+                            | "image_data"
+                            | "imageData"
+                            | "partial_image_b64"
+                            | "partialImageB64"
+                            | "partialImage"
+                            | "imageBytes"
+                            | "image_base64"
+                            | "inlineData"
+                            | "inline_data"
+                    )
+                    || (image
+                        && matches!(
+                            key.as_str(),
+                            "result"
+                                | "data"
+                                | "bytes"
+                                | "blob"
+                                | "content"
+                                | "source"
+                                | "image"
+                                | "images"
+                        ))
+                {
+                    if field != "[payload omitted]" {
+                        *field = Value::String("[payload omitted]".into());
+                        changed = true;
+                    }
+                } else if matches!(key.as_str(), "image" | "images") {
+                    changed |= scrub_image_value(field, raw);
+                } else {
+                    changed |= scrub_fields(field, raw, image);
+                }
+            }
+        }
+        Value::String(text) => {
+            if let std::borrow::Cow::Owned(s) = scrub_images(text) {
+                *text = s;
+                changed = true;
+            }
+        }
+        _ => {}
+    }
+    changed
+}
+
+// Hold structured diagnostics across reads, including pretty-printed and
+// prefixed objects. Never feed an oversized object's tail to the log buffer.
+#[derive(Default)]
+pub(crate) struct StderrObjects {
+    object: String,
+    depth: usize,
+    quoted: bool,
+    escaped: bool,
+}
+
+impl StderrObjects {
+    pub(crate) fn filter(&mut self, chunk: &str) -> String {
+        use crate::harness_output::HARNESS_OUTPUT_TAIL_CAP;
+        let mut output = String::new();
+        for ch in chunk.chars() {
+            if self.depth == 0 && ch != '{' {
+                output.push(ch);
+                continue;
+            }
+            if self.object.len() <= HARNESS_OUTPUT_TAIL_CAP {
+                self.object.push(ch);
+            }
+            if self.escaped {
+                self.escaped = false;
+            } else if self.quoted && ch == '\\' {
+                self.escaped = true;
+            } else if ch == '"' {
+                self.quoted = !self.quoted;
+            } else if !self.quoted && ch == '{' {
+                self.depth += 1;
+            } else if !self.quoted && ch == '}' {
+                self.depth -= 1;
+                if self.depth == 0 {
+                    if self.object.len() > HARNESS_OUTPUT_TAIL_CAP {
+                        output.push_str("[oversized diagnostic omitted]");
+                    } else if let Ok(mut value) =
+                        serde_json::from_str::<serde_json::Value>(&self.object)
+                    {
+                        scrub_payload(&mut value, true);
+                        output.push_str(&value.to_string());
+                    } else if self.object[1..].trim_start().starts_with('"') {
+                        output.push_str("[invalid diagnostic omitted]");
+                    } else {
+                        output.push_str(&self.object);
+                    }
+                    self.object.clear();
+                }
+            }
+        }
+        output
+    }
+
+    pub(crate) fn finish(&self) -> &'static str {
+        if self.depth == 0 {
+            ""
+        } else {
+            "[incomplete diagnostic omitted]"
+        }
+    }
+}
+
+pub(crate) fn provider_log(text: &str) -> String {
+    text.split_inclusive('\n')
+        .map(|line| {
+            if let Ok(mut value) = serde_json::from_str::<serde_json::Value>(line)
+                && (value.is_object() || value.is_array())
+            {
+                scrub_payload(&mut value, true);
+                let mut output = value.to_string();
+                if line.ends_with('\n') {
+                    output.push('\n');
+                }
+                output
+            } else {
+                scrub_images(line).into_owned()
+            }
+        })
+        .collect()
+}
+
 pub(crate) fn redact_secrets(text: &str) -> String {
-    let redacted = replace_url_userinfo(text);
+    let redacted = replace_url_userinfo(&scrub_images(text));
     let redacted = replace_authorization_headers(&redacted);
     let redacted = replace_bearer_basic_tokens(&redacted);
     let redacted = replace_secret_option_values(&redacted);

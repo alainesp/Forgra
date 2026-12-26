@@ -1,10 +1,12 @@
 use super::*;
 use crate::git::{GitRepo, task_target_relative_path};
 use crate::tui::{ask_chat::AskKey, chat_tree};
+use anyhow::Context;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum Owner {
     Stable,
+    AskCheckout(AskKey, Utf8PathBuf),
     Chat {
         id: Uuid,
         cwd: Utf8PathBuf,
@@ -148,6 +150,10 @@ impl Scope {
         fresh.root = self.checkout.clone();
         let actual = match &self.owner {
             Owner::Stable => return Ok(()),
+            Owner::AskCheckout(key, cwd) => {
+                key.checkout(&self.workspace, cwd)?;
+                return Ok(());
+            }
             Owner::Chat { id, cwd, .. } => fresh.chat(*id, cwd)?,
             Owner::Task { id, step, ask, .. } => fresh.task(*id, step.clone(), *ask)?.0,
         };
@@ -162,6 +168,146 @@ impl Scope {
             _ => None,
         }
     }
+}
+
+pub(in crate::tui) enum ImageScope<'a> {
+    Execution(Uuid, &'a str, u32),
+    Chat(Uuid, Utf8PathBuf),
+    Ask(AskKey, Utf8PathBuf),
+}
+
+// Automatic reads use the same lease checks as navigation, but never follow
+// redirects or grant access to privileged task artifacts.
+pub(in crate::tui) fn read_image(
+    base: &Utf8Path,
+    owner: ImageScope<'_>,
+    dest: &str,
+) -> Result<(Utf8PathBuf, Vec<u8>)> {
+    use crate::tui::image_history::source::{direct, read};
+    let raw = dest.split('#').next().unwrap_or("");
+    let decoded = decoded_local_path(raw)?;
+    let drive = decoded.as_bytes().get(1) == Some(&b':');
+    ensure!(
+        !decoded.is_empty() && !decoded[if drive { 2 } else { 0 }..].contains(':'),
+        "Remote or unsafe image path"
+    );
+    let path = Utf8Path::new(&decoded);
+    let mut initial = Scope {
+        workspace: base.to_owned(),
+        checkout: base.to_owned(),
+        root: base.to_owned(),
+        owner: Owner::Stable,
+    };
+    let (scope, cwd) = match owner {
+        ImageScope::Chat(id, cwd) => {
+            direct(base, &cwd)?;
+            (initial.chat(id, &cwd)?, cwd)
+        }
+        // An Ask continuation runs in its target checkout. A retained tree
+        // belongs to the original execution, even while its lease is valid.
+        ImageScope::Ask(key, cwd) => {
+            direct(base, &cwd)?;
+            ordinary(cwd.strip_prefix(base)?)?;
+            initial.owner = Owner::AskCheckout(key, cwd.clone());
+            initial.verify()?;
+            (initial, cwd)
+        }
+        ImageScope::Execution(id, step, sequence) => {
+            let meta = ArtifactStore::open(base, id)?.read_metadata()?;
+            direct(base, &meta.target)?;
+            ordinary(meta.target.strip_prefix(base)?)?;
+            let execution = meta
+                .latest_step_execution(step)
+                .context("Missing image execution")?;
+            // A resolver owns the images, but borrows the invoking step's
+            // worktree. Require the current parent's explicit transcript route.
+            let owner = if execution.role
+                == Some(crate::workflows::types::HarnessRole::ConflictResolution)
+            {
+                let parent = step
+                    .strip_suffix("_conflict_resolution")
+                    .context("Invalid resolver")?;
+                let current = meta
+                    .latest_step_execution(parent)
+                    .context("Missing resolver owner")?;
+                ensure!(
+                    current
+                        .transcript_routes
+                        .iter()
+                        .any(|&(_, dest)| dest == sequence),
+                    "Unrouted resolver"
+                );
+                current
+            } else {
+                execution
+            };
+            ensure!(
+                meta.id == id
+                    && execution.sequence == sequence
+                    && !crate::artifacts::task_root(base, id)
+                        .join("interactive-owner.json")
+                        .try_exists()?
+                    && meta
+                        .step(&owner.step_id)
+                        .is_some_and(|s| s.attempts == owner.attempt),
+                "Stale image execution"
+            );
+            initial.task(id, owner.step_id.clone(), None)?
+        }
+    };
+    direct(base, &scope.root)?;
+    direct(&scope.root, &cwd)?;
+    // Pin the linked checkout through verification and the read. A new
+    // pool owner checks the same gitfile before resetting the slot.
+    let _pin = if scope.leased() {
+        let gitfile = scope.root.join(".git");
+        direct(base, &gitfile)?;
+        ensure!(gitfile.is_file(), "Invalid worktree gitfile");
+        let pin = std::fs::File::open(gitfile)?;
+        pin.try_lock_shared()
+            .context("Worktree is being reassigned")?;
+        scope.verify()?;
+        Some(pin)
+    } else {
+        None
+    };
+    // Explicit workspace outputs have their own root even when the owner
+    // runs in a subdirectory or a leased checkout. Never grant task access.
+    let path = path.strip_prefix(".").unwrap_or(path);
+    let runtime = base.join(".forgra");
+    let workspace_output = path.starts_with(".forgra")
+        || (path.starts_with(&runtime) && !path.starts_with(runtime.join("worktrees")));
+    let (root, requested) = if workspace_output {
+        (base, normalize(base, &base.join(path))?)
+    } else {
+        ensure!(!scope.current() || !path.is_absolute(), "Released worktree");
+        (
+            scope.root.as_path(),
+            normalize(&scope.root, &cwd.join(path))?,
+        )
+    };
+    if workspace_output {
+        output(requested.strip_prefix(&runtime)?)?;
+    } else {
+        ordinary(requested.strip_prefix(root)?)?;
+    }
+    direct(root, &requested)?;
+    let target_scope = if workspace_output {
+        Scope {
+            root: base.to_owned(),
+            owner: Owner::Stable,
+            ..scope.clone()
+        }
+    } else {
+        scope.clone()
+    };
+    let target = Target::check(target_scope, requested, workspace_output, false)?;
+    let bytes = read(&target.scope.root, &target.requested)?;
+    target.verify()?;
+    if workspace_output {
+        scope.verify()?;
+    }
+    Ok((target.requested, bytes))
 }
 
 fn ordinary(relative: &Utf8Path) -> Result<()> {

@@ -342,12 +342,25 @@ pub fn validate_json(value: &Value, schema: &Value) -> Result<()> {
         return Ok(());
     }
 
+    // Validate the original. Replacing an image object with a string could
+    // otherwise make the instance schema-valid and hide the actual error.
+    let mut safe = value.clone();
+    crate::log_redaction::scrub_payload(&mut safe, false);
+    let mask = safe != *value;
     let errors = validator
         .iter_errors(value)
-        .map(|error| format!("{} at {}", error, error.instance_path))
+        .map(|error| {
+            if mask {
+                format!("{} at {}", error.masked(), error.instance_path)
+            } else {
+                format!("{} at {}", error, error.instance_path)
+            }
+        })
         .collect::<Vec<_>>()
         .join("; ");
-    bail!("{errors}");
+    // Schema errors can quote the entire rejected value, including in the
+    // final failure saved after the structured repair budget is exhausted.
+    bail!("{}", crate::log_redaction::scrub_images(&errors));
 }
 
 pub fn insert_patch_output_fields(

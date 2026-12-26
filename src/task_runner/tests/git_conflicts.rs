@@ -947,13 +947,24 @@ async fn git_conflict_resolution_repairs_invalid_structured_output_once() {
                     assert!(request.prompt.contains("failed validation"));
                     assert!(request.prompt.contains("Rejected model output"));
                     assert!(request.prompt.contains("\"resolved\": true"));
+                    let images = request.execution.output.images.as_ref().unwrap();
+                    let mut png = std::io::Cursor::new(vec![]);
+                    image::DynamicImage::new_rgb8(2, 1)
+                        .write_to(&mut png, image::ImageFormat::Png)?;
+                    fs::write(request.cwd.join("plot.png"), png.get_ref())?;
+                    let capture = images.markdown("progress".into(), "![chart](plot.png)");
+                    let id = capture.events[0].item_id().unwrap().parse()?;
+                    assert_eq!(images.resolve(id)?.bytes, *png.get_ref());
+                    fs::remove_file(request.cwd.join("plot.png"))?;
+                    use base64::{Engine, engine::general_purpose::STANDARD};
+                    let payload = STANDARD.encode(png.get_ref());
                     fs::write(request.cwd.join("README.md"), "resolved after repair\n")?;
                     crate::git::run_git_status_at(&request.cwd, ["add", "--", "README.md"])?;
                     scripted_json_response(json!({
                         "resolved": true,
                         "remaining_paths": [],
                         "blocker": null,
-                        "summary": "resolved after structured repair"
+                        "summary": format!("resolved after structured repair ![chart](data:image/png;base64,{payload})")
                     }))
                 }),
             ],
@@ -1032,7 +1043,36 @@ async fn git_conflict_resolution_repairs_invalid_structured_output_once() {
     let output: serde_json::Value =
         read_json(resolver_dir.join(CONFLICT_RESOLUTION_OUTPUT_FILE)).unwrap();
     assert_eq!(output["resolved"], true);
-    assert_eq!(output["summary"], "resolved after structured repair");
+    let id = output["summary"]
+        .as_str()
+        .unwrap()
+        .strip_prefix("resolved after structured repair ![chart](forgra:image/")
+        .unwrap()
+        .strip_suffix(')')
+        .unwrap()
+        .parse()
+        .unwrap();
+    let images = crate::tui::image_history::ImageStore::execution(
+        &store,
+        &resolver.step_id,
+        resolver.sequence,
+    )
+    .unwrap();
+    assert!(images.resolve(id).is_ok());
+    let transcript = fs::read_to_string(
+        store
+            .execution(resolver.sequence)
+            .unwrap()
+            .transcript_path(),
+    )
+    .unwrap();
+    assert!(
+        crate::artifacts::decode_transcript_events(&transcript)
+            .unwrap()
+            .unwrap()
+            .iter()
+            .any(|e| crate::tui::image_history::reference(e) == Some(id))
+    );
     assert!(!resolver_dir.join("conflict_resolution_prompt.md").exists());
     assert!(
         !resolver_dir

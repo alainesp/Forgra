@@ -3389,6 +3389,7 @@ fn portrait_review_stays_by_the_card_when_five_checklist_rows_fit() {
                     frame.area(),
                     &question,
                     ApprovalDialogRenderOptions {
+                        images: None,
                         feedback: None,
                         state: None,
                         reading: &mut DialogReading::default(),

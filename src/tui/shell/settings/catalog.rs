@@ -63,6 +63,7 @@ pub(super) const PREFERENCES: &[PreferenceRow] = &[
     PreferenceRow::Control("Review rework effort", SettingsAction::ReviewEffort),
     PreferenceRow::Control("Auto review reworks", SettingsAction::AutoReviewReworks),
     PreferenceRow::Heading("Workspace"),
+    PreferenceRow::Control("Model images", SettingsAction::ModelImages),
     PreferenceRow::Control(
         "Save as global defaults",
         SettingsAction::SaveGlobalDefaults,

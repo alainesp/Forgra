@@ -175,7 +175,10 @@ fn harness_limits_draft_survives_tab_switch_until_acp_reports_model() {
     app.open_core_tab(MainView::Dashboard);
     app.composer.mode = ComposerMode::Workflow;
     assert_eq!(models_footer(&mut app, 100), ["Agy loading"]);
-    app.handle_codex_session_event(id, CodexSessionEvent::AcpLaunchStarted);
+    app.handle_codex_session_event(
+        id,
+        CodexSessionEvent::AcpLaunchStarted(tokio::sync::oneshot::channel().0),
+    );
     app.handle_codex_session_event(id, CodexSessionEvent::AcpOpened {
         session: crate::acp::Session {
             provider: Some(HarnessKind::Antigravity),

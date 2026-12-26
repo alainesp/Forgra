@@ -387,14 +387,20 @@ impl InteractiveSessionRecord {
         let workspace = ContainmentRoots::from_existing_dirs([(base, "workspace")])?;
         let ask = self.ask.as_ref().map(|a| a.key);
         let mut background = None;
+        let mut background_images = Vec::new();
         let mut events = if let Some(key) = ask {
             key.checkout(base, &self.cwd)?;
             let (store, metadata) = key.validated_task(base)?;
+            let answer = redact(&key.answer(&store)?);
             background = Some(format!(
-                "Original Ask question\n{}\n\nOriginal Ask answer\n{}",
-                redact(ask_chat::question(&metadata)),
-                redact(&key.answer(&store)?)
+                "Original Ask question\n{}\n\nOriginal Ask answer\n{answer}",
+                redact(ask_chat::question(&metadata))
             ));
+            if metadata.is_user_ask() && answer.contains("![") {
+                background_images =
+                    image_history::ImageStore::execution(&store, "ask", key.sequence)?
+                        .answer_events(answer)?;
+            }
             let mut events = Vec::new();
             for turn in turns {
                 let part = key.plan_events(base, turn.index)?;
@@ -524,6 +530,9 @@ impl InteractiveSessionRecord {
         let mut transcript = String::new();
         if let Some(text) = background {
             transcript.push_str(&encode_transcript_event(&TranscriptEvent::agent(text))?);
+            for image in background_images {
+                transcript.push_str(&encode_transcript_event(&image)?);
+            }
         }
         for mut event in conversation.into_owned() {
             if let TranscriptEvent::ToolCall { method, params, .. } = &mut event
@@ -1364,6 +1373,7 @@ pub(super) fn cleanup_interactive_session(base: &Utf8Path, session_id: Uuid) -> 
             artifact_paths.insert(path);
         }
     }
+    image_history::cleanup(base, session_id)?;
     for path in artifact_paths {
         crate::artifacts::remove_file_if_exists(&path)
             .with_context(|| format!("removing interactive session artifact {path}"))?;
@@ -1619,17 +1629,6 @@ impl TuiApp {
             index
         })
         .and_then(|update| update.persistence.ok().map(|()| update.result))
-    }
-
-    pub(super) fn mark_interactive_session_turn_running(
-        &mut self,
-        session_id: Uuid,
-        turn_index: Option<u32>,
-        turn_generation: u64,
-    ) {
-        self.update_interactive_session(session_id, |record| {
-            record.mark_turn_running(turn_index, turn_generation);
-        });
     }
 
     pub(super) fn mark_interactive_session_turn_finished(
@@ -3094,7 +3093,12 @@ mod tests {
             )
             .unwrap();
         }
-        app.handle_codex_session_event(tab_id, CodexSessionEvent::AcpLaunchStarted);
+        let (persisted, mut receipt) = tokio::sync::oneshot::channel();
+        app.handle_codex_session_event(tab_id, CodexSessionEvent::AcpLaunchStarted(persisted));
+        receipt.try_recv().unwrap().unwrap();
+        let saved =
+            read_interactive_session(&interactive_session_metadata_path(&root, record.id)).unwrap();
+        assert_eq!(saved.turns[1].turn_generation, Some(2));
         app.handle_codex_session_event(
             tab_id,
             CodexSessionEvent::Failed {

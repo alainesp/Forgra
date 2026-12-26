@@ -884,8 +884,14 @@ impl ArtifactStore {
             return Ok(());
         }
         let execution = self.acquire_execution_for_write(step_id, None)?;
-        write_optional_text(execution.stdout_path(), stdout)?;
-        write_optional_text(execution.stderr_path(), stderr)?;
+        write_optional_text(
+            execution.stdout_path(),
+            &crate::log_redaction::scrub_images(stdout),
+        )?;
+        write_optional_text(
+            execution.stderr_path(),
+            &crate::log_redaction::scrub_images(stderr),
+        )?;
         Ok(())
     }
 
@@ -895,7 +901,10 @@ impl ArtifactStore {
             return Ok(());
         }
         let execution = self.acquire_execution_for_write(step_id, None)?;
-        append_text_file(&execution.stdout_path(), text)
+        append_text_file(
+            &execution.stdout_path(),
+            &crate::log_redaction::scrub_images(text),
+        )
     }
 
     pub fn append_stderr_log(&self, step_id: &str, text: &str) -> Result<()> {
@@ -904,7 +913,10 @@ impl ArtifactStore {
             return Ok(());
         }
         let execution = self.acquire_execution_for_write(step_id, None)?;
-        append_text_file(&execution.stderr_path(), text)
+        append_text_file(
+            &execution.stderr_path(),
+            &crate::log_redaction::scrub_images(text),
+        )
     }
 
     pub fn read_logs(&self, step_id: &str) -> Result<(String, String)> {
@@ -1958,19 +1970,33 @@ impl ArtifactStore {
         &self,
         metadata: &TaskMetadata,
     ) -> Result<HashMap<u32, Option<RetryCause>>> {
+        // Opening the store itself reads history, before a caller can check
+        // an individual execution path. Check each component before descent.
+        let check = |path: &Utf8Path| -> Result<bool> {
+            match path.symlink_metadata() {
+                Ok(meta) if crate::path_containment::redirected(&meta) => {
+                    bail!("Redirected task history: {path}")
+                }
+                Ok(_) => Ok(true),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+                Err(e) => Err(e.into()),
+            }
+        };
         let mut retries = HashMap::new();
         for entry in self.root.read_dir_utf8()? {
             let entry = entry?;
             if entry.file_name().starts_with("muse-") && entry.path().extension() == Some("json") {
+                check(entry.path())?;
                 crate::muse::Recovery::validate(entry.path())?;
             }
             if entry.file_name().starts_with("acp-") && entry.path().extension() == Some("json") {
+                check(entry.path())?;
                 crate::harness_adapters::AcpRecovery::validate_record(entry.path())?;
             }
         }
         let mut tests_indexes = std::collections::HashSet::new();
         for (sequence, dir) in self.numbered_record_dirs(metadata) {
-            if !dir.try_exists()? {
+            if !check(&dir)? {
                 continue;
             }
             let execution = sequence.and_then(|seq| metadata.execution(seq));
@@ -1978,6 +2004,9 @@ impl ArtifactStore {
                 let entry = entry?;
                 let path = entry.path();
                 let name = entry.file_name();
+                if matches!(path.extension(), Some("json" | "md")) {
+                    check(path)?;
+                }
                 let validate_owner = |step: &str| -> Result<()> {
                     if step == "checks" || execution.is_none_or(|e| e.step_id != step) {
                         return Err(

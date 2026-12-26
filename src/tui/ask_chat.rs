@@ -7,7 +7,7 @@ use crate::path_containment::ContainmentRoots;
 
 const HISTORY_BUDGET: usize = 64 * 1024;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct AskKey {
     pub task: Uuid,
@@ -713,6 +713,7 @@ pub(super) fn bounded_ask_history(
             positions.next().context("Missing Ask tool record")?
         });
     }
+    combined.includes_ask_answer = last && selected.is_none_or(|s| s.0.is_none());
     combined.events = original;
     Ok((offset as u64, combined))
 }
@@ -827,6 +828,7 @@ fn replay_original(
             .rposition(|(i, e)| {
                 !folded[i]
                     && !matches!(e, TranscriptEvent::Agent { .. })
+                    && image_history::reference(e).is_none()
                     && context_compaction_notice_body(e).is_none()
             })
             .map_or(0, |i| i + 1);
@@ -838,9 +840,13 @@ fn replay_original(
             .collect::<String>();
         if let Some(commentary) = tail.trim_end().strip_suffix(answer.trim()) {
             // Keep inline notices and folded tool records in their original positions.
-            if message
-                .iter()
-                .any(|e| !matches!(e, TranscriptEvent::Agent { .. }))
+            if activity
+                .get(index + 1)
+                .and_then(image_history::reference)
+                .is_some()
+                || message
+                    .iter()
+                    .any(|e| !matches!(e, TranscriptEvent::Agent { .. }))
             {
                 keep_streamed_answer = true;
             } else {

@@ -11,7 +11,8 @@ fn path_at(
         SelectableTextRowSource::Exact { line, .. } => Some(line),
         _ => None,
     };
-    let offset = line(body.rows.last()?)?.checked_sub(line(body.rows.get(row)?)?)?;
+    let last = body.rows.iter().rev().find_map(line)?;
+    let offset = last.checked_sub(line(body.rows.get(row)?)?)?;
     result.changed_files.iter().rev().nth(offset).cloned()
 }
 

@@ -852,6 +852,7 @@ pub(in crate::tui) enum CheckpointBody {
         document: Option<PlanDocument>,
     },
     ConflictScope(String, DisplayedConflictReview),
+    Markdown(String),
     Text(String),
     Implementation(ImplementationResult, ImplementationPresentation),
     Tests {

@@ -642,7 +642,7 @@ mod tests {
         values.iter().map(|value| (*value).to_owned()).collect()
     }
 
-    fn harness_request_for_command_contract(
+    pub(super) fn harness_request_for_command_contract(
         cwd: Utf8PathBuf,
         harness_role: Option<HarnessRole>,
         options: HarnessOptions,

@@ -107,6 +107,7 @@ impl TaskArtifactView {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(in crate::tui) struct TaskArtifactPreviewCacheKey {
+    pub(super) direct_offsets: BTreeMap<Uuid, usize>,
     pub(in crate::tui) path: Utf8PathBuf,
     pub(in crate::tui) file: FileSignature,
     pub(in crate::tui) palette: ThemePalette,
@@ -119,6 +120,7 @@ pub(in crate::tui) struct TaskArtifactPreviewCacheKey {
 }
 
 pub(in crate::tui) struct TaskArtifactPreviewCache {
+    pub(in crate::tui) images: model_images::Projection,
     pub(super) positions: WorkflowRows,
     pub(super) suffix_signatures: Vec<u64>,
     pub(super) terminal: Option<Box<vt100::Parser>>,
@@ -242,9 +244,16 @@ impl ArtifactPreviewSource {
             restore_preview_steering(history, record);
         }
         crate::tui::codex_session::project_saved_commands(record, &mut history.events);
-        if let std::borrow::Cow::Owned(events) =
+        if let std::borrow::Cow::Owned(mut events) =
             crate::tui::codex_session::conversation_events(&history.events, record.harness)
         {
+            // render_blocks projects named revisions after reading their
+            // identities. Keep them intact until that point.
+            for (projected, raw) in events.iter_mut().zip(&history.events) {
+                if streamed_message(raw) && !matches!(raw, TranscriptEvent::Agent { .. }) {
+                    projected.clone_from(raw);
+                }
+            }
             history.events = events;
         }
         Some(())
@@ -314,6 +323,9 @@ pub(in crate::tui::tasks) fn renderable_artifact_text(
                 fold_state,
                 palette,
                 SemanticTranscriptRenderOptions {
+                    preceding_prompt: semantic.preceding_prompt.as_deref(),
+                    direct_offsets: Some(&key.direct_offsets),
+                    harness: None,
                     viewport_width: Some(usize::from(key.preview_width)),
                     copy_markdown: false,
                     agent_markdown: Some(markdown_options),
@@ -343,13 +355,22 @@ pub(in crate::tui::tasks) fn renderable_artifact_text(
             } else {
                 let source_text = sanitize_plain_text(&source);
                 let mut links = vec![];
+                let mut slots = model_images::Slots::default();
                 let text = if path.extension() == Some("md") || path.extension() == Some("markdown")
                 {
                     let lines = source_text.lines().map(str::to_owned).collect::<Vec<_>>();
                     let mut doc =
                         markdown_preview_text_with_source_map(&lines, palette, markdown_options);
                     let text = std::mem::take(&mut doc.text);
-                    links = document_links(&[(0, doc)]);
+                    let docs = [(0, doc)];
+                    if matches!(
+                        path.file_name(),
+                        Some("output.md" | "plan.md" | "replan.md")
+                    ) {
+                        slots.result = true;
+                        slots.collect(&docs);
+                    }
+                    links = document_links(&docs);
                     text
                 } else {
                     let rendered = if path.extension() == Some("json") {
@@ -363,6 +384,7 @@ pub(in crate::tui::tasks) fn renderable_artifact_text(
                     highlighted_file_text_without_line_numbers(path, &lines, palette)
                 };
                 let mut result = plain(text);
+                result.positions.images = slots;
                 result.links = links;
                 result
             };
@@ -420,6 +442,7 @@ fn legacy_prompt_replacement_preserves_preview_offsets() {
     assert!(record.needs_transcript_replay());
     let mut source = SemanticTranscriptSource {
         window: None,
+        includes_ask_answer: false,
         answer_part: None,
         preceding_prompt: None,
         preceding_bytes: 0,
@@ -517,6 +540,7 @@ fn prepend_artifact_preview_banner(
         0,
         Line::from(Span::styled(banner, Style::default().fg(color))),
     );
+    render.positions.images.map(|row| row + 1);
     for (row, _) in &mut render.positions.blocks {
         *row += 1;
     }
@@ -570,7 +594,7 @@ pub(in crate::tui) fn wrap_calls(
 ) -> (Text<'static>, Vec<(usize, FoldId)>) {
     let mut row_map = Vec::new();
     let track = !positions.blocks.is_empty();
-    let map_links = !links.is_empty() || track;
+    let map_links = !links.is_empty() || track || !positions.images.empty();
     let mut source_offset = 0;
     let mut calls = calls.iter_mut().peekable();
     let mut inside = false;
@@ -647,6 +671,9 @@ pub(in crate::tui) fn wrap_calls(
         }
         lines.extend(wrapped);
     }
+    positions
+        .images
+        .map(|line| row_map.get(line).copied().unwrap_or(visual_line));
     for (row, _) in &mut positions.blocks {
         *row = row_map.get(*row).copied().unwrap_or(visual_line);
     }
@@ -784,6 +811,7 @@ pub(super) fn prepare_artifact(
         None
     };
     TaskArtifactPreviewCache {
+        images: Default::default(),
         positions: render.positions,
         suffix_signatures: if artifact_name_is_transcript(key.path.as_str()) {
             transcript_suffix_signatures(&text)
@@ -824,4 +852,44 @@ fn preview_limit_artifact_and_replay_boundaries() {
             assert!(replay.ends_with(b"tail"));
         }
     }
+}
+
+#[cfg(test)]
+#[test]
+fn image_history_session_preview_keeps_owning_message_for_reused_receipt() {
+    let (temp, store) = crate::tui::image_history::tests::session();
+    let root = Utf8Path::from_path(temp.path()).unwrap();
+    let record = load_interactive_sessions(root).unwrap().remove(0);
+    let path = root.join("transcript.md");
+    fs::write(
+        root.join("plot.png"),
+        crate::tui::image_history::tests::sample(image::ImageFormat::Png),
+    )
+    .unwrap();
+    let mut tracker = crate::codex_semantic::AssistantMessages::default();
+    let mut log = String::new();
+    let mut key = None;
+    for text in ["First ![chart](plot.png)", "Corrected ![chart](plot.png)"] {
+        let params = serde_json::json!({"item":{"type":"agentMessage","id":"a","text":text}});
+        for event in tracker.observe_images("item/completed", &params, Some(&store)) {
+            if crate::codex_semantic::assistant_marker(&event) {
+                key = event.item_id().map(str::to_owned);
+            }
+            log += &crate::artifacts::encode_transcript_event(&event).unwrap();
+        }
+    }
+    assert_eq!(log.matches(crate::tui::image_history::METHOD).count(), 1);
+    fs::write(&path, log).unwrap();
+    let source = ArtifactPreviewSource::session(&path, &record).unwrap();
+    let TranscriptAwareContent::Semantic(history) = &source.content else {
+        panic!()
+    };
+    assert!(
+        history
+            .events
+            .iter()
+            .any(|e| e.body().starts_with("Corrected")
+                && e.item_id() == key.as_deref()
+                && e.item_id().is_some())
+    );
 }

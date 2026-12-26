@@ -1529,6 +1529,7 @@ async fn git_commit_message_preserves_full_adapter_logs() {
             "implement".into(),
             vec![scripted_action(|request| {
                 fs::write(request.cwd.join("README.md"), "implemented\n")?;
+                image::DynamicImage::new_rgb8(2, 3).save(request.cwd.join("progress.png"))?;
                 scripted_json_response(json!({
                     "changed_files": [],
                     "summary": "implementation complete",
@@ -1550,6 +1551,13 @@ async fn git_commit_message_preserves_full_adapter_logs() {
                 let stdout_tail = stdout_tail.clone();
                 let stderr_tail = stderr_tail.clone();
                 move |request| {
+                    let store = request.execution.output.images.as_ref().unwrap();
+                    let capture = store.markdown("git-progress".into(), "![plot](progress.png)");
+                    let id = crate::tui::image_history::reference(&capture.events[0]).unwrap();
+                    assert_eq!(
+                        store.resolve(id)?.bytes,
+                        fs::read(request.cwd.join("progress.png"))?
+                    );
                     if let Some(path) = &request.execution.output.stdout_log_path {
                         let mut file = fs::OpenOptions::new()
                             .create(true)
@@ -1606,6 +1614,12 @@ async fn git_commit_message_preserves_full_adapter_logs() {
     let first_execution = store.step_execution("git", 1).unwrap();
     let stdout = fs::read_to_string(first_execution.stdout_path()).unwrap();
     let stderr = fs::read_to_string(first_execution.stderr_path()).unwrap();
+    assert!(
+        first_execution
+            .root()
+            .join("images/manifest.json")
+            .is_file()
+    );
     assert!(stdout.contains("adapter stdout start"));
     assert!(stdout.contains("adapter stdout tail"));
     assert!(stdout.len() > HARNESS_OUTPUT_TAIL_CAP);

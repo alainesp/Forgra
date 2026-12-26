@@ -79,6 +79,7 @@ pub struct CodexProcessOwner {
 }
 
 pub(crate) struct CodexPooledClient {
+    pub(crate) codex_home: Option<camino::Utf8PathBuf>,
     owner: Arc<CodexProcessOwner>,
     worker: Arc<CodexWorkerHandle>,
     checkout_kind: CodexProcessCheckoutKind,
@@ -294,6 +295,7 @@ impl CodexProcessPool {
     ) -> Result<CodexPooledClient> {
         let (worker, serialization) = self.checkout_current_worker(&owner.key).await?;
         Ok(CodexPooledClient {
+            codex_home: None,
             owner,
             worker: worker.handle,
             checkout_kind: worker.kind,
@@ -472,8 +474,11 @@ impl CodexPooledClient {
     }
 
     pub(crate) async fn initialize(&mut self) -> Result<CodexInitializeInfo> {
-        self.call(|reply| CodexWorkerCommand::Initialize { reply })
-            .await
+        let info = self
+            .call(|reply| CodexWorkerCommand::Initialize { reply })
+            .await?;
+        self.codex_home.clone_from(&info.codex_home);
+        Ok(info)
     }
 
     pub(crate) async fn read_account(
@@ -1195,7 +1200,7 @@ fn codex_thread_read_error_is_fatal(error: &anyhow::Error) -> bool {
     codex_process_error_is_fatal(error)
 }
 
-#[cfg(all(test, feature = "tui-harness-tests"))]
+#[cfg(test)]
 pub(crate) use tests::CodexAppServerShim;
 
 #[cfg(test)]
@@ -1262,7 +1267,7 @@ fn main() {
     let review_test = ask && std::path::Path::new("review-test").exists();
     let proposal_test = ask && std::path::Path::new("proposal-test").exists();
     let full_review = review_test && std::path::Path::new("full-review").exists();
-    let acp = ask && ((full_review && args==["acp","--dangerously-skip-permissions"]) || args==["acp","--sandbox"] || ((review_test || proposal_test) && args==["acp"]));
+    let acp = ask && ((full_review && args==["acp","--dangerously-skip-permissions"]) || args==["acp","--sandbox"] || ((review_test || proposal_test || std::path::Path::new("image-output").exists()) && args==["acp"]));
     if !acp && (args.len() != 2 || args[0] != "app-server" || args[1] != "--stdio") {
         std::process::exit(2);
     }
@@ -1542,6 +1547,10 @@ fn main() {
                     stdout.write_all(b"{\"method\":\"session/update\",\"params\":{\"sessionId\":\"saved\",\"update\":{\"sessionUpdate\":\"agent_message_chunk\",\"content\":{\"type\":\"text\",\"text\":\"1. First finding\\n2. Second finding\"}}}}\n").unwrap();
                     "{\"stopReason\":\"end_turn\"}"
                 }
+                "session/prompt" if line.contains("probe-images") => {
+                    writeln!(stdout, "{}", std::fs::read_to_string("image-output").unwrap()).unwrap();
+                    "{\"stopReason\":\"end_turn\"}"
+                }
                 "session/prompt"=>{
                     if review_test || proposal_test { assert_eq!(args, ["acp"]); }
                     if let Ok(status) = std::fs::read_to_string("compact-status") {
@@ -1552,7 +1561,9 @@ fn main() {
                 }
                 "turn/start"=>{
                     write_response(&mut stdout,&id,"{\"turn\":{\"id\":\"reply\"}}");
-                    if proposal_test && line.contains("probe-plan") {
+                    if line.contains("probe-images") {
+                        writeln!(stdout, "{}", std::fs::read_to_string("image-output").unwrap()).unwrap();
+                    } else if proposal_test && line.contains("probe-plan") {
                         if line.contains("probe-plan-question") {
                             stdout.write_all(b"{\"method\":\"item/completed\",\"params\":{\"thread_id\":\"old\",\"item\":{\"type\":\"plan\",\"text\":\"stale\"}}}\n").unwrap();
                             stdout.write_all(b"{\"method\":\"item/completed\",\"params\":{\"turn_id\":\"old\",\"item\":{\"type\":\"plan\",\"text\":\"stale\"}}}\n").unwrap();

@@ -3,7 +3,7 @@ use crate::path_containment::ContainmentRoots;
 use anyhow::{Result, bail, ensure};
 
 mod launch;
-mod resolve;
+pub(in crate::tui) mod resolve;
 use launch::Action;
 pub(in crate::tui) use launch::Request;
 pub(in crate::tui) use resolve::Scope;
@@ -29,8 +29,7 @@ struct Local {
     end: Option<usize>,
 }
 
-fn local(dest: &str) -> Result<Local> {
-    let (raw, fragment) = dest.split_once('#').unwrap_or((dest, ""));
+fn decoded_local_path(raw: &str) -> Result<String> {
     let file = raw
         .get(..5)
         .is_some_and(|s| s.eq_ignore_ascii_case("file:"));
@@ -43,14 +42,11 @@ fn local(dest: &str) -> Result<Local> {
     } else {
         raw
     };
-    let decoded = decode(raw)?.replace('\\', "/");
-    let anchor = decode(fragment)?;
+    let mut decoded = decode(raw)?.replace('\\', "/");
     ensure!(!decoded.starts_with("//"), "Remote path");
-    let decoded = if file && decoded.as_bytes().get(2) == Some(&b':') {
-        &decoded[1..]
-    } else {
-        &decoded
-    };
+    if file && decoded.as_bytes().get(2) == Some(&b':') {
+        decoded.remove(0);
+    }
     let drive = decoded.as_bytes().get(1) == Some(&b':');
     ensure!(
         !decoded.starts_with('/') || cfg!(unix),
@@ -62,7 +58,19 @@ fn local(dest: &str) -> Result<Local> {
             "Invalid drive path"
         );
     }
-    let (path, line, end) = super::reference::location(decoded, &anchor)?;
+    ensure!(
+        !(file || drive) || Utf8Path::new(&decoded).is_absolute(),
+        "Invalid local path"
+    );
+    Ok(decoded)
+}
+
+fn local(dest: &str) -> Result<Local> {
+    let (raw, fragment) = dest.split_once('#').unwrap_or((dest, ""));
+    let decoded = decoded_local_path(raw)?;
+    let anchor = decode(fragment)?;
+    let drive = decoded.as_bytes().get(1) == Some(&b':');
+    let (path, line, end) = super::reference::location(&decoded, &anchor)?;
     ensure!(
         !(path[if drive { 2 } else { 0 }..].contains(':')
             || line.is_some()
@@ -81,7 +89,6 @@ fn local(dest: &str) -> Result<Local> {
         "Unsupported link scheme or location"
     );
     let path = Utf8PathBuf::from(path);
-    ensure!(!(file || drive) || path.is_absolute(), "Invalid local path");
     ensure!(
         !path.as_str().is_empty() || !anchor.is_empty(),
         "Empty link"
@@ -249,6 +256,78 @@ impl TuiApp {
         y: u16,
         open: impl Fn(&Request) -> Result<()> + Send + 'static,
     ) -> bool {
+        let modal = self.current_visible_modal_dialog().is_some();
+        if let Some((scope, action)) = self.images.hit(x, y, modal) {
+            use image_history::display::Scope as ImageScope;
+            use model_images::Action as ImageAction;
+            match action {
+                ImageAction::Open(source, expected) => {
+                    let tx = self.runtime_tx.clone();
+                    let started = std::thread::Builder::new()
+                        .name("forgra-image-viewer".into())
+                        .spawn(move || {
+                            let message = match source.viewer_path(expected.as_deref()) {
+                                Ok(Some(path)) => match open(&Request::Registered(path)) {
+                                    Ok(()) => return,
+                                    Err(error) => {
+                                        TuiMessage::LinkError(format!("Cannot open image: {error}"))
+                                    }
+                                },
+                                Ok(None) => TuiMessage::CurrentImageChanged(None),
+                                Err(error) if source.current_file() => {
+                                    TuiMessage::CurrentImageChanged(Some(error.to_string()))
+                                }
+                                Err(error) => {
+                                    TuiMessage::LinkStatus(format!("Image unavailable: {error}"))
+                                }
+                            };
+                            if let Some(tx) = tx {
+                                let _ = tx.send(message);
+                            }
+                        });
+                    if let Err(error) = started {
+                        self.error_message = Some(format!("Cannot open image: {error}"));
+                    }
+                }
+                ImageAction::Notice(reason) => self.status_message = Some(reason),
+                ImageAction::Navigate(dest, anchor_row) => {
+                    let task = match &scope {
+                        ImageScope::Session(_, ask) => ask.map(|key| (key.task, "ask".to_owned())),
+                        ImageScope::Step(id, step, _) => Some((*id, step.clone())),
+                        ImageScope::Artifact(path) => self.recent_tasks.iter().find_map(|r| {
+                            let e = r.metadata.step_executions.iter().find(|e| {
+                                Some(r.task_dir.join(&e.execution_dir).as_path()) == path.parent()
+                            })?;
+                            Some((r.metadata.id, e.step_id.clone()))
+                        }),
+                    };
+                    let id = self
+                        .layout
+                        .pane_hits
+                        .iter()
+                        .find(|p| !modal && p.content.contains((x, y).into()))
+                        .and_then(|p| p.tab_id)
+                        .or_else(|| self.active_tab_id());
+                    if let Some(id) = id {
+                        let hit = Hit {
+                            surface: if matches!(scope, ImageScope::Session(..)) {
+                                Surface::Chat
+                            } else {
+                                Surface::Other
+                            },
+                            id,
+                            dest,
+                            anchor_row,
+                            task,
+                        };
+                        if let Err(error) = self.follow_link(hit, open) {
+                            self.error_message = Some(format!("Cannot open link: {error:#}"));
+                        }
+                    }
+                }
+            }
+            return true;
+        }
         let Some(hit) = self.document_hit(x, y) else {
             return false;
         };
@@ -418,7 +497,7 @@ impl MarkdownPreviewText {
             .collect()
     }
 
-    fn anchor_row(&self, base: usize, dest: &str) -> Option<usize> {
+    pub(in crate::tui) fn anchor_row(&self, base: usize, dest: &str) -> Option<usize> {
         let anchor = percent_encoding::percent_decode_str(dest.strip_prefix('#')?)
             .decode_utf8()
             .ok()?;

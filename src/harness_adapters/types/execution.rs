@@ -258,6 +258,8 @@ impl Default for HarnessExecutionControl {
 
 #[derive(Debug, Clone, Default)]
 pub struct HarnessExecutionOutput {
+    pub(crate) images: Option<crate::tui::image_history::ImageStore>,
+    pub(crate) muse_validation: Option<Arc<crate::task_runner::MuseValidation>>,
     pub(crate) approval: Option<watch::Sender<Option<Resolution>>>,
     pub(crate) selection: Option<Box<crate::artifacts::ModelSelection>>,
     pub(crate) effort_warnings: Option<mpsc::UnboundedSender<String>>,
@@ -290,6 +292,8 @@ impl HarnessExecutionOutput {
     ) -> Self {
         Self {
             event_sender,
+            images: None,
+            muse_validation: None,
             approval: None,
             selection: None,
             effort_warnings: None,

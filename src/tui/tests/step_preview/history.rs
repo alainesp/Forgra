@@ -1391,7 +1391,7 @@ fn projection_retains_retry_attempts_and_missing_audit_contributions() {
         &run.metadata.step_executions[1].execution_dir,
         "harness-invocations.json",
     );
-    write_json(&first_path, &[first_audit.clone()]).unwrap();
+    write_json(&first_path, &std::slice::from_ref(&first_audit)).unwrap();
     fs::create_dir_all(second_path.parent().unwrap()).unwrap();
     let single = crate::tui::task_cost::estimate_harness_invocations_cost_result(
         &[first_audit],
@@ -1408,7 +1408,7 @@ fn projection_retains_retry_attempts_and_missing_audit_contributions() {
     };
 
     // Both attempts recorded: the step total prices each attempt once.
-    write_json(&second_path, &[second_audit.clone()]).unwrap();
+    write_json(&second_path, &std::slice::from_ref(&second_audit)).unwrap();
     let projection = project(&run);
     assert!(
         (projection.cost.known_usd - 2.0 * single).abs() < 1e-9,

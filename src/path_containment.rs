@@ -5,6 +5,17 @@ use std::path::PathBuf;
 use anyhow::{Context, Result, anyhow, bail};
 use camino::{Utf8Component, Utf8Path, Utf8PathBuf};
 
+pub(crate) fn redirected(meta: &fs::Metadata) -> bool {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        if meta.file_attributes() & 0x400 != 0 {
+            return true;
+        }
+    }
+    meta.is_symlink()
+}
+
 #[derive(Debug, Clone)]
 pub(crate) struct ContainmentRoots {
     roots: Vec<Utf8PathBuf>,

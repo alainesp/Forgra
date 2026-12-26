@@ -248,14 +248,31 @@ pub(super) async fn handle_codex_notification(
     {
         bail!("unexpected tool use during Plan classification");
     }
+    for (tail, metadata) in final_message.logs.finish(method, params) {
+        append_stdout(request, stdout, &tail).await?;
+        if let Some(metadata) = metadata {
+            emit_semantic_transcript_event(request, metadata.into_event(tail));
+        }
+    }
     if method == "item/completed"
         && let Some(item) = codex_notification_item(params)
     {
         // Capture the anonymous ordinal before observe advances it.
         final_message.set_completed_item(item);
     }
-    for event in final_message.messages.observe(method, params) {
+    final_message.messages.structured = request.output_format == StepArtifactFormat::Json;
+    let images = request.execution.output.images.as_ref();
+    for event in final_message
+        .messages
+        .observe_images(method, params, images)
+    {
         emit_semantic_transcript_event(request, event);
+    }
+    let plans = images.filter(|_| request.output_format == StepArtifactFormat::Markdown);
+    if let Some(store) = plans {
+        for event in final_message.plans.observe_plans(method, params, store) {
+            emit_semantic_transcript_event(request, event);
+        }
     }
     if method == "item/agentMessage/delta"
         && final_message
@@ -264,36 +281,37 @@ pub(super) async fn handle_codex_notification(
     {
         return Ok(());
     }
-    if method != "item/agentMessage/delta"
-        && let Some(event) = codex_notification_transcript_event(method, params, raw)
+    let tracked_delta =
+        method == "item/agentMessage/delta" || (plans.is_some() && method == "item/plan/delta");
+    if !tracked_delta
+        && let Some(mut event) = codex_notification_transcript_event(method, params, raw)
     {
+        if method.ends_with("/outputDelta") || method == "item/plan/delta" {
+            if method == "item/plan/delta" {
+                final_message.push_delta(method, params, event.body());
+            }
+            final_message.logs.filter_event(method, params, &mut event);
+            if !event.body().is_empty() {
+                let safe = event.body().to_owned();
+                emit_semantic_transcript_event(request, event);
+                append_stdout(request, stdout, &safe).await?;
+            }
+            return Ok(());
+        }
         emit_semantic_transcript_event(request, event);
     }
     match method {
-        "item/agentMessage/delta" => {
+        "item/agentMessage/delta" | "item/plan/delta" => {
             if let Some(delta) = params.get("delta").and_then(Value::as_str) {
                 final_message.push_delta(method, params, delta);
-                append_stdout(request, stdout, delta).await?;
-            }
-        }
-        "item/plan/delta" => {
-            if let Some(delta) = params.get("delta").and_then(Value::as_str) {
-                final_message.push_delta(method, params, delta);
-                append_stdout(request, stdout, delta).await?;
+                let safe = final_message.logs.filter(method, params, delta);
+                append_stdout(request, stdout, &safe).await?;
             }
         }
         "item/commandExecution/outputDelta"
         | "command/exec/outputDelta"
         | "process/outputDelta"
-        | "item/fileChange/outputDelta" => {
-            if let Some(delta) = params
-                .get("delta")
-                .or_else(|| params.get("output"))
-                .and_then(Value::as_str)
-            {
-                append_stdout(request, stdout, delta).await?;
-            }
-        }
+        | "item/fileChange/outputDelta" => {}
         "warning" | "guardianWarning" | "configWarning" | "deprecationNotice" => {
             let message = params.get("message").and_then(Value::as_str).unwrap_or(raw);
             append_stderr(request, stderr, &format!("{message}\n")).await?;
@@ -355,7 +373,8 @@ pub(super) fn ensure_turn_succeeded(turn: &Value) -> Result<()> {
                 .and_then(|error| error.get("message"))
                 .and_then(Value::as_str)
                 .unwrap_or("Codex app-server turn failed");
-            if codex_windows_sandbox_process_launch_failed(message) {
+            let message = crate::log_redaction::scrub_images(message);
+            if codex_windows_sandbox_process_launch_failed(&message) {
                 bail!("{message}{}", codex_windows_sandbox_process_launch_hint());
             }
             bail!("Codex app-server turn failed: {message}")
@@ -390,7 +409,9 @@ fn final_turn_text(
 
 #[derive(Default)]
 pub(crate) struct CodexFinalMessageTracker {
-    messages: crate::codex_semantic::AssistantMessages,
+    logs: crate::codex_semantic::ImageStreams,
+    pub(super) messages: crate::codex_semantic::AssistantMessages,
+    plans: crate::codex_semantic::AssistantMessages,
     last_output: StreamedItem,
     last_assistant: Option<AssistantKey>,
     previous_output: Option<(AssistantKey, String)>,
@@ -467,6 +488,10 @@ impl CodexFinalMessageTracker {
         self.last_assistant = key;
     }
 
+    pub(crate) fn plan_deltas(&self) -> &str {
+        self.plan.text.trim_start()
+    }
+
     pub(crate) fn finish(&self, turn: &Value, native_plan: bool) -> String {
         if native_plan {
             // The summary may contain only the last assistant message, even
@@ -535,6 +560,8 @@ pub(super) async fn append_stdout(
     stdout: &mut BoundedTextTail,
     chunk: &str,
 ) -> Result<()> {
+    let safe = crate::log_redaction::scrub_images(chunk);
+    let chunk = safe.as_ref();
     stdout.push(chunk);
     if let Some(sender) = &request.execution.output.event_sender {
         let _ = sender.send(HarnessStreamEvent::Stdout {
@@ -558,6 +585,8 @@ pub(super) async fn append_stderr(
     stderr: &mut BoundedTextTail,
     chunk: &str,
 ) -> Result<()> {
+    let safe = crate::log_redaction::provider_log(chunk);
+    let chunk = safe.as_str();
     stderr.push(chunk);
     if let Some(sender) = &request.execution.output.event_sender {
         let _ = sender.send(HarnessStreamEvent::Stderr {
@@ -580,6 +609,134 @@ pub(super) async fn append_stderr(
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[tokio::test]
+    async fn image_history_codex_workflow_synthesizes_only_ask() -> Result<()> {
+        use crate::tui::image_history::{reference, tests::execution};
+        let _shim = crate::codex_process_pool::CodexAppServerShim::new_with_mode("ask-chat");
+        for (role, text) in [
+            (HarnessRole::WorkflowAsk, ""),
+            (HarnessRole::WorkflowAsk, "Existing [link](where)"),
+            (HarnessRole::WorkflowPlan, ""),
+        ] {
+            let (_temp, root) = crate::test_support::temp_utf8_dir();
+            let (store, chart) = execution(&root, "codex");
+            let encoded = chart.split_once(',').unwrap().1.trim_end_matches(')');
+            let item =
+                json!({"type":"imageGeneration","status":"completed","id":"art","result":encoded});
+            let notice = json!({"method":"item/completed","params":{
+                "threadId":"saved","turnId":"reply","item":item
+            }});
+            let summary = json!({"method":"turn/completed","params":{"threadId":"saved","turn":{
+                "id":"reply","status":"completed","items":[item,{"type":"agentMessage","text":text}]
+            }}});
+            std::fs::write(root.join("image-output"), format!("{notice}\n{summary}"))?;
+            let mut request = crate::harness_adapters::tests::harness_request_for_command_contract(
+                root,
+                Some(role),
+                HarnessOptions::default(),
+                PermissionPosture::ReadOnly,
+                StepArtifactFormat::Markdown,
+            );
+            let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+            request.prompt = "probe-images".into();
+            request.execution.output.images = Some(store.clone());
+            request.execution.output.event_sender = Some(tx);
+            let response = super::super::run_codex_app_server(request).await?;
+            let mut ids = vec![];
+            while let Ok(event) = rx.try_recv() {
+                if let HarnessStreamEvent::SemanticTranscript { event, .. } = event {
+                    assert!(!event.body().contains(encoded));
+                    ids.extend(reference(&event));
+                }
+            }
+            assert!(!response.stderr.contains(encoded));
+            assert_eq!(ids.len(), 1);
+            assert!(store.resolve(ids[0]).is_ok());
+            let answer = response.output.unwrap();
+            if role == HarnessRole::WorkflowAsk && text.is_empty() {
+                assert_eq!(
+                    answer.markdown().unwrap(),
+                    format!("![Image](forgra:image/{})", ids[0])
+                );
+                assert!(store.take_prepared());
+            } else {
+                assert_eq!(answer.markdown().unwrap(), text);
+            }
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn image_history_workflow_plan_replays_completed_markdown_and_references() -> Result<()> {
+        use crate::tui::image_history::{reference, tests::execution};
+        let (_temp, root) = crate::test_support::temp_utf8_dir();
+        let (store, chart) = execution(&root, "plan");
+        let body = format!("Build {chart} now");
+        let mut request = crate::harness_adapters::tests::harness_request_for_command_contract(
+            root,
+            Some(HarnessRole::WorkflowPlan),
+            HarnessOptions::default(),
+            PermissionPosture::ReadOnly,
+            StepArtifactFormat::Markdown,
+        );
+        request.execution.output.images = Some(store.clone());
+        for (streamed, completed) in [(false, true), (true, true), (false, false)] {
+            let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+            request.execution.output.event_sender = Some(tx);
+            let mut tracker = CodexFinalMessageTracker::default();
+            let mut input = Vec::new();
+            if streamed {
+                for part in body.as_bytes().chunks(7) {
+                    input.push((
+                        "item/plan/delta",
+                        json!({"itemId":"p","delta":std::str::from_utf8(part)?}),
+                    ));
+                }
+            }
+            let item = json!({"id":"p","type":"plan","text":body});
+            if completed {
+                input.push(("item/completed", json!({"item":item})));
+            }
+            let turn = json!({"status":"completed","items":[item]});
+            input.push(("turn/completed", json!({"turn":turn})));
+            for (method, params) in input {
+                handle_codex_notification(
+                    &request,
+                    &mut Default::default(),
+                    &mut Default::default(),
+                    &mut tracker,
+                    method,
+                    &params,
+                    "",
+                )
+                .await?;
+            }
+            let events: Vec<_> = std::iter::from_fn(|| rx.try_recv().ok())
+                .filter_map(|event| match event {
+                    HarnessStreamEvent::SemanticTranscript { event, .. } => Some(event),
+                    _ => None,
+                })
+                .collect();
+            let image = events.iter().find_map(reference).unwrap();
+            assert!(store.resolve(image).is_ok());
+            let retained = store.handoff(&tracker.finish(&turn, true));
+            assert_eq!(
+                retained.text,
+                format!("Build ![chart](forgra:image/{image}) now")
+            );
+            assert!(retained.events.is_empty());
+            let index = events.iter().position(|e| reference(e).is_some()).unwrap();
+            assert_eq!(events[index - 1].body(), retained.text);
+            assert!(
+                events[..index - 1]
+                    .iter()
+                    .all(|e| e.item_id() == events[index - 1].item_id()
+                        && e.status() != events[index - 1].status())
+            );
+        }
+        Ok(())
+    }
 
     #[test]
     fn rate_limit_requires_structured_retryable_http_429() {

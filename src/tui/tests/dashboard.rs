@@ -1156,7 +1156,7 @@ fn dashboard_checklist_dialog_opens_for_workflow_card_and_scrolls() {
         .unwrap()
         .scroll
         .offset;
-    assert!(offset < usize::MAX && offset <= 12, "offset {offset}");
+    assert!(offset <= 12, "offset {offset}");
     app.handle_key(
         KeyEvent::new(KeyCode::Home, KeyModifiers::NONE),
         &app_tx,
@@ -1254,7 +1254,7 @@ fn dashboard_checklist_dialog_anchors_to_card_with_connector_and_fallback() {
     );
     let _guard = super::super::guarded_fs::forbid_io();
     let _ = render_to_buffer(&mut app, 168, 40);
-    let hit = app.layout.dashboard_checklist_hits[0].clone();
+    let hit = app.layout.dashboard_checklist_hits[0];
     click_dashboard_checklist(&mut app, hit);
     let buffer = render_to_buffer(&mut app, 168, 40);
     let dialog = app.dashboard_checklist_dialog.as_ref().unwrap();
@@ -1443,7 +1443,7 @@ fn dashboard_checklist_dialog_tracks_live_progress_resize_and_clamps_scroll() {
         .unwrap()
         .scroll
         .offset;
-    assert!(offset < usize::MAX && offset <= 40, "offset {offset}");
+    assert!(offset <= 40, "offset {offset}");
     assert!(offset > 10, "offset {offset}");
 
     // Shrinking the checklist clamps the retained scroll back into range.

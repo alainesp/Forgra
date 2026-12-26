@@ -548,6 +548,13 @@ impl GitRepo {
                 self.remove_pool_slot_files(&slot.id)?;
                 continue;
             }
+            // After claiming the slot, skip it if a reader still holds
+            // the old checkout. New readers cannot verify the old lease.
+            let gitfile = path.join(".git");
+            if gitfile.is_file() && !fs::File::open(gitfile).is_ok_and(|f| f.try_lock().is_ok()) {
+                remove_file_if_exists(self.pool_slot_lease_path(&slot.id))?;
+                continue;
+            }
             let reset = self.reset_pooled_worktree(&path);
             if let Err(error) = reset {
                 slot.reset_error = Some(format!("{error:#}"));
@@ -1402,6 +1409,22 @@ mod tests {
             repo.release_pooled_worktree(&next, next_run, "implement")
                 .unwrap()
         );
+    }
+
+    #[cfg_attr(not(feature = "full-test-suite"), ignore = "run with cargo test-all")]
+    #[test]
+    fn image_history_pool_reassignment_skips_pinned_readers() {
+        let (_temp, repo) = temp_git_repo();
+        let task = Uuid::new_v4();
+        let path = repo.acquire_pooled_worktree(task, "ask").unwrap();
+        let pin = fs::File::open(path.join(".git")).unwrap();
+        pin.try_lock_shared().unwrap();
+        repo.release_pooled_worktree(&path, task, "ask").unwrap();
+        let next = repo.acquire_pooled_worktree(Uuid::new_v4(), "ask").unwrap();
+        assert_ne!(next, path);
+        drop(pin);
+        let reused = repo.acquire_pooled_worktree(Uuid::new_v4(), "ask").unwrap();
+        assert_eq!(reused, path);
     }
 
     #[cfg_attr(not(feature = "full-test-suite"), ignore = "run with cargo test-all")]

@@ -480,6 +480,9 @@ fn effective_fake_prompt(request: &HarnessRequest) -> Result<String> {
 }
 
 async fn emit_fake_output(request: &HarnessRequest, stdout: &str, stderr: &str) -> Result<()> {
+    let stdout = crate::log_redaction::scrub_images(stdout);
+    let stderr = crate::log_redaction::scrub_images(stderr);
+    let (stdout, stderr) = (stdout.as_ref(), stderr.as_ref());
     emit_fake_stream(
         request,
         StreamKind::Stdout,
@@ -508,7 +511,12 @@ async fn emit_fake_chunks(
     kind: StreamKind,
 ) -> Result<String> {
     let mut text = String::new();
-    for chunk in chunks {
+    let mut filter = crate::log_redaction::ImageStream::default();
+    for chunk in chunks.into_iter().map(Some).chain([None]) {
+        let chunk = match chunk {
+            Some(text) => filter.filter(&text),
+            None => filter.finish(),
+        };
         match kind {
             StreamKind::Stdout => emit_fake_output(request, &chunk, "").await?,
             StreamKind::Stderr => emit_fake_output(request, "", &chunk).await?,

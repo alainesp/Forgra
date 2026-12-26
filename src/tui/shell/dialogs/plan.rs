@@ -343,6 +343,7 @@ impl PlanDocument {
             &mut reading.rating,
             width,
             &body,
+            None,
             |w| self.editable_body(&reading.editor, w, palette, icons).0,
             &mut reading.scroll,
             selected.as_deref_mut(),

@@ -383,6 +383,7 @@ impl TuiApp {
                     self.reset_max_active_tasks();
                 }
             }
+            SettingsAction::ModelImages => self.cycle_model_images(1),
             SettingsAction::DashboardTaskAge => {
                 if trigger == SettingsActionTrigger::Keyboard {
                     self.reset_dashboard_max_age_hours();
@@ -459,6 +460,25 @@ impl TuiApp {
         }
     }
 
+    fn cycle_model_images(&mut self, delta: isize) {
+        if !self.ensure_workspace_owner("update TUI settings") {
+            return;
+        }
+        let modes = [ModelImages::Auto, ModelImages::Blocks, ModelImages::Labels];
+        let index = modes
+            .iter()
+            .position(|&m| m == self.images.mode)
+            .unwrap_or_default();
+        let mode = modes[(index as isize + delta).rem_euclid(3) as usize];
+        match crate::runtime_config::tui_document::update_model_images(&self.state_dir, mode) {
+            Ok(()) => {
+                self.images.mode = mode;
+                self.images.invalidate();
+            }
+            Err(e) => self.error_message = Some(format!("TUI config save failed: {e:#}")),
+        }
+    }
+
     fn adjust_settings_action(&mut self, action: SettingsAction, delta: isize) {
         if let Some(owner_action) = settings_adjust_owner_action(action)
             && !self.ensure_workspace_owner(owner_action)
@@ -467,6 +487,7 @@ impl TuiApp {
         }
         match action {
             SettingsAction::MaxActiveTasks => self.adjust_max_active_tasks(delta),
+            SettingsAction::ModelImages => self.cycle_model_images(delta),
             SettingsAction::DashboardTaskAge => self.adjust_dashboard_max_age_hours(delta),
             _ => {}
         }

@@ -12,6 +12,90 @@ use tokio::io::{DuplexStream, ReadHalf, WriteHalf};
 use tokio::sync::oneshot;
 
 type Wire = Connection<WriteHalf<DuplexStream>, ReadHalf<DuplexStream>>;
+
+#[test]
+fn image_history_acp_error_scrubs_nested_payloads() {
+    let msg = json!({"error":{"message":"failed","details":[
+        {"type":"image","source":{"bytes":[241,242]}},{"imageBase64":"privatepayload"}
+    ]}});
+    let error = response(&msg, "session/prompt", Provider::OpenCode)
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("failed"));
+    assert!(!error.contains("241") && !error.contains("privatepayload"));
+}
+
+#[test]
+fn image_history_retains_question_markdown_before_acp_classification() {
+    let (_temp, root) = crate::test_support::temp_utf8_dir();
+    let (images, chart) = crate::tui::image_history::tests::execution(&root, "plan");
+    let (mut host, _) = test_host();
+    host.images = Some(images.clone());
+    let mut text = format!("Which layout should we use?\n\n{chart}");
+    complete_agent(
+        &mut AgentMessage::default(),
+        &mut host,
+        &mut text.clone(),
+        &mut text,
+        true,
+    )
+    .unwrap();
+    use crate::harness_adapters::acp_workflow::plan::{Reply, classify};
+    let Reply::Question(q) = classify(&text) else {
+        panic!("expected question")
+    };
+    assert!(q.question.contains("forgra:image/") && !q.question.contains("base64"));
+    let id = crate::tui::image_history::reference(host.events.last().unwrap()).unwrap();
+    assert!(images.resolve(id).is_ok());
+    assert!(images.handoff(&text).events.is_empty());
+}
+
+#[test]
+fn image_history_scrubs_nested_raw_tool_results() {
+    let event = tool_event(
+        "tool",
+        &json!({"rawOutput":{"result":[
+        {"type":"image","data":[17,42,99]}, {"imageBase64":"privatepayload"}
+    ],"label":"keep"}}),
+    );
+    assert!(event.body().contains("keep"));
+    assert!(!event.body().contains("privatepayload") && !event.body().contains("42"));
+}
+
+#[tokio::test]
+async fn image_history_ignores_stale_acp_text_and_tool_boundaries() {
+    let (_temp, root) = crate::test_support::temp_utf8_dir();
+    let (mut client, mut server) = wires();
+    let (mut host, _) = test_host();
+    let env = ProjectCommandEnvironment::default();
+    let opts = HarnessOptions::default();
+    let turn = test_turn(&root, &env, &opts);
+    let script = async {
+        boot(&mut server, "session/new").await;
+        let prompt = server.read().await.unwrap();
+        let text = |s| json!({"sessionUpdate":"agent_message_chunk","content":{"text":s}});
+        update(&mut server, text("![start](")).await;
+        for u in [
+            json!({"sessionUpdate":"tool_call","toolCallId":"late"}),
+            text("wrong"),
+        ] {
+            server
+                .send(json!({"method":"session/update","params":{
+                    "sessionId":"s","promptId":999,"update":u
+                }}))
+                .await
+                .unwrap();
+        }
+        update(&mut server, text("plot)")).await;
+        finish(&mut server, &prompt, Value::Null).await;
+    };
+    let (result, ()) = tokio::join!(
+        run_connected(&mut client, turn, &mut host, Duration::ZERO),
+        script
+    );
+    assert_eq!(result.unwrap().text, "![start](plot)");
+}
+
 fn wire(stream: DuplexStream) -> Wire {
     let (read, input) = tokio::io::split(stream);
     Connection {
@@ -35,6 +119,8 @@ fn wires() -> (Wire, Wire) {
 fn test_host() -> (TestHost, mpsc::UnboundedReceiver<(Value, ReplySender)>) {
     let (questions, rx) = mpsc::unbounded_channel();
     let host = TestHost {
+        ask: false,
+        images: None,
         trust_root: None,
         scope: None,
         primary_status: None,
@@ -88,6 +174,8 @@ fn test_turn<'a>(
 type ReplySender = oneshot::Sender<Value>;
 type DeliveryLog = std::sync::Arc<std::sync::Mutex<Vec<(uuid::Uuid, Delivery)>>>;
 struct TestHost {
+    ask: bool,
+    images: Option<crate::tui::image_history::ImageStore>,
     trust_root: Option<Utf8PathBuf>,
     scope: Option<String>,
     primary_status: Option<Delivery>,
@@ -111,10 +199,21 @@ struct TestHost {
     questions: mpsc::UnboundedSender<(Value, ReplySender)>,
 }
 impl Host for TestHost {
+    fn images(&self) -> Option<crate::tui::image_history::ImageStore> {
+        self.images.clone()
+    }
+    fn workflow_output(&self) -> Option<crate::workflows::types::StepArtifactFormat> {
+        self.images
+            .as_ref()
+            .map(|_| crate::workflows::types::StepArtifactFormat::Markdown)
+    }
     fn trust_root(&self) -> Option<Utf8PathBuf> {
         self.trust_root.clone()
     }
     fn role(&self) -> Option<crate::workflows::types::HarnessRole> {
+        if self.ask {
+            return Some(crate::workflows::types::HarnessRole::WorkflowAsk);
+        }
         self.trust_root
             .as_ref()
             .map(|_| crate::workflows::types::HarnessRole::ImplementMedium)
@@ -555,3 +654,408 @@ fn opencode_usd_update(amount: f64, used: u64, size: u64) -> Value {
 }
 
 const MINUTE: Duration = Duration::from_secs(60);
+
+#[tokio::test(start_paused = true)]
+async fn image_history_acp_wire_orders_blocks_and_synthesizes_only_ask() {
+    use crate::tui::image_history::{reference, tests::execution};
+    for (provider, mixed, ask) in [
+        (Provider::Antigravity, true, true),
+        (Provider::OpenCode, true, true),
+        (Provider::Antigravity, false, true),
+        (Provider::Antigravity, false, false),
+    ] {
+        let (_temp, root) = crate::test_support::temp_utf8_dir();
+        let (images, chart) = execution(&root, if ask { "ask" } else { "plan" });
+        let encoded = chart.split_once(',').unwrap().1.trim_end_matches(')');
+        let (mut client, mut server) = wires();
+        client.provider = provider;
+        let (mut host, _) = test_host();
+        host.images = Some(images.clone());
+        host.ask = ask;
+        let env = ProjectCommandEnvironment::default();
+        let opts = HarnessOptions::default();
+        let mut turn = test_turn(&root, &env, &opts);
+        let open = provider == Provider::OpenCode;
+        turn.read_only = !open;
+        let script = async {
+            if open {
+                let init = server.read().await.unwrap();
+                server.send(json!({"id":init["id"],"result":{"protocolVersion":1,"agentCapabilities":{}}})).await.unwrap();
+                let new = server.read().await.unwrap();
+                server
+                    .send(json!({"id":new["id"],"result":{"sessionId":"s",
+                        "modes":{"currentModeId":"build","availableModes":[{"id":"build"}]},
+                        "configOptions":[{"category":"mode","id":"mode","currentValue":"build",
+                            "options":[{"value":"build","name":"Build"}]},
+                            {"category":"model","id":"model","currentValue":"p/m",
+                            "options":[{"value":"p/m","name":"Model"}]}]
+                    }}))
+                    .await
+                    .unwrap();
+            } else {
+                boot(&mut server, "session/new").await;
+            }
+            let prompt = server.read().await.unwrap();
+            assert_eq!(prompt["method"], "session/prompt");
+            let image = json!({"type":"image","data":encoded,"mimeType":"image/png",
+                "uri":"https://invalid.example/ignored"});
+            let chunk = |value: Value| json!({"sessionUpdate":"agent_message_chunk","messageId":"final","content":value});
+            for ignored in [
+                json!({"sessionUpdate":"agent_message_chunk","content":image,"promptId":9999}),
+                json!({"sessionUpdate":"agent_message_chunk","content":image,
+                    "_meta":{"opencode/child-session":{"id":"child"}}}),
+                chunk(json!({"type":"resource","resource":image,"text":"unexpected"})),
+                json!({"sessionUpdate":"user_message_chunk","content":image}),
+                json!({"sessionUpdate":"tool_call_update","toolCallId":"tool","content":[image]}),
+            ] {
+                update(&mut server, ignored).await;
+            }
+            if mixed {
+                update(&mut server, chunk(json!({"type":"text","text":"Before "}))).await;
+            } else if ask {
+                update(
+                    &mut server,
+                    json!({"sessionUpdate":"agent_message_chunk","messageId":"progress",
+                        "content":{"type":"text","text":"Drawing..."}}),
+                )
+                .await;
+            }
+            update(&mut server, chunk(image)).await;
+            if mixed {
+                update(&mut server, chunk(json!({"type":"text","text":"after"}))).await;
+            } else {
+                update(
+                    &mut server,
+                    chunk(json!({"type":"image","mimeType":"image/png","data":"!"})),
+                )
+                .await;
+            }
+            finish(&mut server, &prompt, Value::Null).await;
+            Ok::<_, anyhow::Error>(())
+        };
+        let (result, ()) = tokio::try_join!(
+            run_connected(&mut client, turn, &mut host, Duration::from_secs(20)),
+            script
+        )
+        .unwrap();
+        let events = &host.events;
+        let ids: Vec<_> = events.iter().filter_map(reference).collect();
+        assert!(images.resolve(ids[0]).is_ok());
+        assert!(!events.iter().any(|e| e.body().contains(encoded)));
+        if mixed {
+            assert_eq!(result.text, "Before after");
+            assert_eq!(ids.len(), 1);
+            assert_eq!(images.metadata(ids.clone()).unwrap()[0].placement, 7..7);
+            let at = events.iter().position(|e| reference(e).is_some()).unwrap();
+            assert_eq!(events[at - 1].body(), "Before ");
+            assert_eq!(events[at + 1].body(), "after");
+        } else if ask {
+            assert!(events.iter().any(|e| e.body() == "Drawing..."));
+            assert_eq!(
+                result.text,
+                format!("![Image](forgra:image/{})\n\nImage unavailable", ids[0])
+            );
+            assert!(images.take_prepared());
+        } else {
+            assert!(result.text.is_empty() && !images.take_prepared());
+        }
+    }
+}
+
+#[tokio::test]
+async fn image_history_acp_placement_uses_retained_bytes_and_preserves_redaction() {
+    use crate::tui::image_history::{reference, tests::execution};
+    use base64::{Engine, engine::general_purpose::STANDARD};
+    let (_temp, root) = crate::test_support::temp_utf8_dir();
+    let (images, chart) = execution(&root, "ask");
+    let data = chart.split_once(',').unwrap().1.trim_end_matches(')');
+    let mut other = STANDARD.decode(data).unwrap();
+    other.push(0);
+    let (mut client, mut server) = wires();
+    let (mut host, _) = test_host();
+    host.ask = true;
+    host.images = Some(images.clone());
+    let env = ProjectCommandEnvironment::default();
+    let opts = HarnessOptions::default();
+    let script = async {
+        boot(&mut server, "session/new").await;
+        let prompt = server.read().await.unwrap();
+        for content in [
+            json!({"type":"text","text":"Bearer "}),
+            json!({"type":"image","mimeType":"image/png","data":data}),
+            json!({"type":"text","text":"abcdefghijk\napi-key "}),
+            json!({"type":"image","mimeType":"image/png","data":data}),
+            json!({"type":"text","text":format!("= sensitivevalue\n\n{chart}\n\nAfter {chart} ")}),
+            json!({"type":"image","mimeType":"image/png","data":STANDARD.encode(other)}),
+            json!({"type":"text","text":"end"}),
+        ] {
+            update(
+                &mut server,
+                json!({"sessionUpdate":"agent_message_chunk","content":content}),
+            )
+            .await;
+        }
+        finish(&mut server, &prompt, Value::Null).await;
+    };
+    let (result, ()) = tokio::join!(
+        run_connected(
+            &mut client,
+            test_turn(&root, &env, &opts),
+            &mut host,
+            Duration::ZERO
+        ),
+        script
+    );
+    let text = result.unwrap().text;
+    let retained: String = host.events.iter().map(TranscriptEvent::body).collect();
+    assert_eq!(retained, crate::log_redaction::redact_secrets(&text));
+    assert!(!retained.contains("abcdefghijk") && !retained.contains(data));
+    assert!(!retained.contains("sensitivevalue"));
+    let ids = host.events.iter().filter_map(reference).collect();
+    let placements = images.metadata(ids).unwrap();
+    assert_eq!(placements.len(), 2);
+    let position = placements
+        .iter()
+        .find(|e| e.direct)
+        .unwrap()
+        .placement
+        .clone();
+    assert_eq!(&retained[position.start..], "end");
+}
+
+#[test]
+fn image_history_acp_direct_block_measures_unfinished_markdown() -> Result<()> {
+    use crate::tui::image_history::{reference, tests::execution};
+    let (_temp, root) = crate::test_support::temp_utf8_dir();
+    let (store, chart) = execution(&root, "ask");
+    for mut text in [format!("{chart} "), "![x](data:image/png;base64,!) ".into()] {
+        let (mut host, _) = test_host();
+        host.images = Some(store.clone());
+        let mut message = AgentMessage::default();
+        let mut pending = String::new();
+        message.chunk(&mut host, &mut pending, &text, &text)?;
+        let offset = message.image_offset(&store, &text, &pending, host.workflow_output());
+        assert!(host.events.is_empty());
+        let tail = "after\n\n";
+        text.push_str(tail);
+        message.chunk(&mut host, &mut pending, &text, tail)?;
+        assert_eq!(host.events.iter().filter_map(reference).count(), 1);
+        complete_agent(&mut message, &mut host, &mut pending, &mut text, true)?;
+        assert_eq!(text.get(offset..), Some(tail));
+        assert_eq!(host.events.iter().filter_map(reference).count(), 1);
+    }
+    Ok(())
+}
+
+#[test]
+fn image_history_acp_streams_plain_blocks_after_markdown_images() -> Result<()> {
+    let (_temp, root) = crate::test_support::temp_utf8_dir();
+    let (store, chart) = crate::tui::image_history::tests::execution(&root, "ask");
+    let (mut host, _) = test_host();
+    host.images = Some(store);
+    let mut message = AgentMessage::default();
+    let mut pending = String::new();
+    let mut text = format!("{chart}\n\n");
+    message.chunk(&mut host, &mut pending, &text, &text)?;
+    let delta = "Next paragraph\n\nunfinished";
+    text.push_str(delta);
+    message.chunk(&mut host, &mut pending, &text, delta)?;
+    assert_eq!(host.events.last().unwrap().body(), "Next paragraph\n\n");
+    complete_agent(&mut message, &mut host, &mut pending, &mut text, true)?;
+    assert_eq!(host.events.last().unwrap().body(), "unfinished");
+    Ok(())
+}
+
+#[test]
+fn image_history_acp_late_definitions_preserve_reply_bytes() -> Result<()> {
+    use crate::tui::image_history::{reference, tests::execution};
+    let (_temp, root) = crate::test_support::temp_utf8_dir();
+    let (store, chart) = execution(&root, "ask");
+    for (body, definition) in [
+        (
+            format!("[{chart}][link]\n\n"),
+            "[link]: https://example.org\n\n",
+        ),
+        (
+            format!("{chart} ![long alternative text for the second image][bad]\n\n"),
+            "[bad]: data:image/png;base64,!",
+        ),
+    ] {
+        let (mut host, _) = test_host();
+        host.images = Some(store.clone());
+        let mut message = AgentMessage::default();
+        let mut pending = String::new();
+        let mut text = body;
+        message.chunk(&mut host, &mut pending, &text, &text)?;
+        assert!(host.events.is_empty());
+        assert!(message.deferred.iter().any(|e| reference(e).is_some()));
+        text.push_str(definition);
+        message.chunk(&mut host, &mut pending, &text, definition)?;
+        complete_agent(&mut message, &mut host, &mut pending, &mut text, true)?;
+        let retained: String = host.events.iter().map(TranscriptEvent::body).collect();
+        assert_eq!(retained, text);
+        assert!(text.contains("forgra:image/") && !text.contains("base64"));
+    }
+    Ok(())
+}
+
+#[test]
+fn image_history_acp_late_reference_keeps_published_inline_id() -> Result<()> {
+    use crate::tui::image_history::{reference, tests::execution};
+    let (_temp, root) = crate::test_support::temp_utf8_dir();
+    let (store, chart) = execution(&root, "ask");
+    let (mut host, _) = test_host();
+    host.images = Some(store.clone());
+    let mut message = AgentMessage::default();
+    let mut pending = String::new();
+    let mut text = format!("![chart][x] {chart}\n\n");
+    message.chunk(&mut host, &mut pending, &text, &text)?;
+    assert!(host.events.is_empty());
+    let first = message.deferred.iter().find_map(reference).unwrap();
+    let definition = format!(
+        "[x]: {}\n\n",
+        chart.trim_start_matches("![chart](").trim_end_matches(')')
+    );
+    text.push_str(&definition);
+    message.chunk(&mut host, &mut pending, &text, &definition)?;
+    complete_agent(&mut message, &mut host, &mut pending, &mut text, true)?;
+    assert!(text.contains(&format!("![chart](forgra:image/{first})")));
+    assert_eq!(
+        host.events
+            .iter()
+            .map(TranscriptEvent::body)
+            .collect::<String>(),
+        text
+    );
+    assert_eq!(host.events.iter().filter_map(reference).count(), 2);
+    Ok(())
+}
+
+#[test]
+fn image_history_acp_withheld_markdown_owns_its_saved_local_receipt() -> Result<()> {
+    use crate::tui::image_history::{reference, tests::session};
+    let (temp, store) = session();
+    let mut png = std::io::Cursor::new(vec![]);
+    image::DynamicImage::new_rgb8(3, 2).write_to(&mut png, image::ImageFormat::Png)?;
+    let bytes = png.into_inner();
+    for (start, end) in [
+        ("<forgra_plan>\n\n![saved](chart.png)\n\n", "</forgra_plan>"),
+        ("![saved](chart.png) ![later][ref]\n\n", "[ref]: chart.png"),
+    ] {
+        let (mut host, _) = test_host();
+        host.images = Some(store.clone());
+        let mut message = AgentMessage::default();
+        let mut pending = String::new();
+        let mut text = start.to_owned();
+        let file = temp.path().join("chart.png");
+        std::fs::write(&file, &bytes)?;
+        message.chunk(&mut host, &mut pending, &text, start)?;
+        assert!(host.events.is_empty());
+        let saved = message.deferred.iter().find_map(reference).unwrap();
+        std::fs::remove_file(file)?;
+        text.push_str(end);
+        message.chunk(&mut host, &mut pending, &text, end)?;
+        complete_agent(&mut message, &mut host, &mut pending, &mut text, true)?;
+        assert_eq!(host.events[0].body(), text);
+        assert_eq!(reference(&host.events[1]), Some(saved));
+        assert_eq!(store.resolve(saved)?.bytes, bytes);
+    }
+    Ok(())
+}
+
+#[test]
+fn image_history_acp_fragmented_definitions_publish_at_block_end() -> Result<()> {
+    use crate::tui::image_history::{reference, tests::execution};
+    let (_temp, root) = crate::test_support::temp_utf8_dir();
+    let (store, chart) = execution(&root, "ask");
+    let data = chart.split_once(',').unwrap().1.trim_end_matches(')');
+    for body in [
+        format!("[x]: data:image/png;base64,{data}\n\nBefore ![one][x]\n\n"),
+        format!("Before ![one][x]\n\n[x]: data:image/png;base64,{data}\n\n"),
+    ] {
+        let (mut host, _) = test_host();
+        host.images = Some(store.clone());
+        let mut message = AgentMessage::default();
+        let mut pending = String::new();
+        let mut text = String::new();
+        for part in body.as_bytes().chunks(4) {
+            let delta = std::str::from_utf8(part)?;
+            text.push_str(delta);
+            message.chunk(&mut host, &mut pending, &text, delta)?;
+        }
+        let id = host.events.iter().find_map(reference).unwrap();
+        assert!(store.resolve(id).is_ok());
+        text.push_str("tail");
+        message.chunk(&mut host, &mut pending, &text, "tail")?;
+        complete_agent(&mut message, &mut host, &mut pending, &mut text, true)?;
+        assert_eq!(host.events.iter().filter_map(reference).count(), 1);
+        assert_eq!(
+            host.events
+                .iter()
+                .map(TranscriptEvent::body)
+                .collect::<String>(),
+            text
+        );
+        assert!(text.contains(&format!("forgra:image/{id}")) && !text.contains(data));
+        assert!(store.handoff(&text).events.is_empty());
+    }
+    Ok(())
+}
+
+#[test]
+fn image_history_acp_late_escaped_definition_repositions_direct_block() -> Result<()> {
+    use crate::tui::image_history::{DirectImages, reference, tests::execution};
+    let (_temp, root) = crate::test_support::temp_utf8_dir();
+    let (store, chart) = execution(&root, "ask");
+    let (mut host, _) = test_host();
+    host.images = Some(store.clone());
+    let mut message = AgentMessage::default();
+    let mut pending = String::new();
+    let data = chart.split_once(',').unwrap().1.trim_end_matches(')');
+    let mut body = format!("[x]: data&#58;image/png;base64,{data}\n\n");
+    message.chunk(&mut host, &mut pending, &body, &body)?;
+    let initial = message.image_offset(&store, &body, &pending, host.workflow_output());
+    use base64::{Engine, engine::general_purpose::STANDARD};
+    let mut other = STANDARD.decode(data)?;
+    other.push(0);
+    let content = json!({"type":"image","mimeType":"image/png","data":STANDARD.encode(other)});
+    let event = DirectImages::default()
+        .acp(&store, "OpenCode", &content, initial)
+        .unwrap();
+    let id = reference(&event).unwrap();
+    message.direct.push((id, body.len(), initial));
+    host.event(event)?;
+    let tail = "Later ![chart][x]";
+    body.push_str(tail);
+    message.chunk(&mut host, &mut pending, &body, tail)?;
+    complete_agent(&mut message, &mut host, &mut pending, &mut body, true)?;
+    assert_eq!(
+        host.events
+            .iter()
+            .map(TranscriptEvent::body)
+            .collect::<String>(),
+        body
+    );
+    assert!(body.starts_with("[x]: forgra:image/"));
+    let entries = store.metadata(vec![id])?;
+    let offset = entries.iter().find(|e| e.id == id).unwrap().placement.start;
+    assert_eq!(body.get(offset..), Some(tail));
+    Ok(())
+}
+
+#[test]
+fn image_history_acp_wrapped_plan_repositions_unicode_definitions() -> Result<()> {
+    use crate::tui::image_history::tests::execution;
+    let (_temp, root) = crate::test_support::temp_utf8_dir();
+    let (store, chart) = execution(&root, "plan");
+    let data = chart.split_once(',').unwrap().1.trim_end_matches(')');
+    let leading = "  <forgra_plan>\n";
+    let prefix = format!("🦀 Plan\n\n[x]: data&#58;image/png;base64,{data}\n\n");
+    let inner = format!("{prefix}After ![chart][x] {chart}");
+    let mut capture = store.markdown("plan".into(), &inner);
+    let raw = format!("{leading}{inner}</forgra_plan>");
+    capture.text = format!("{leading}{}</forgra_plan>", capture.text);
+    let offset = capture.retained_offset(&raw, leading.len() + prefix.len(), leading.len());
+    assert!(capture.text[offset..].starts_with("After ![chart]"));
+    Ok(())
+}

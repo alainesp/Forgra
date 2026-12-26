@@ -227,6 +227,7 @@ impl TuiApp {
                     &mut d.reading,
                     width,
                     &body,
+                    None,
                     |_| old,
                     &mut d.scroll,
                     self.dialog_body_selection.as_mut(),

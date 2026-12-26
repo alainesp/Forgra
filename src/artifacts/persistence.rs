@@ -63,7 +63,11 @@ pub(crate) fn write_atomic_bytes(path: &Path, bytes: &[u8]) -> Result<()> {
 }
 
 pub(crate) fn write_atomic_text_noclobber(path: impl AsRef<Path>, text: &str) -> Result<bool> {
-    stage_atomic_bytes(path.as_ref(), text.as_bytes(), persist_temp_file_noclobber)
+    write_atomic_bytes_noclobber(path, text.as_bytes())
+}
+
+pub(crate) fn write_atomic_bytes_noclobber(path: impl AsRef<Path>, bytes: &[u8]) -> Result<bool> {
+    stage_atomic_bytes(path.as_ref(), bytes, persist_temp_file_noclobber)
 }
 
 fn stage_atomic_bytes<T>(

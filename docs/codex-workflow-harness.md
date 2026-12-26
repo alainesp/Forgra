@@ -2,6 +2,20 @@
 
 This runbook covers Forgra's Codex app-server boundary. General workflow, artifact, and resume contracts live in [Workflows](workflows.md).
 
+## Assistant images
+
+The [Model images setting](tui.md#model-images) controls display independently of capture. Auto probes at startup and falls back to blocks in tmux, on an inconclusive response or when only part of the image is visible. Blocks and Labels skip probes. In Labels mode, Forgra reads the manifest and defers loading image bytes until activation. Restart in Auto after changing terminals. Use Blocks to isolate terminal graphics problems from missing history.
+
+For display, follow the v3 receipt to the exact session turn, Ask answer or step execution. The current message revision controls placement. Use the saved digest and owner checks again on Ctrl+click. An enclosing Markdown link has priority. Remote references stay local to the text until navigation. A legacy **current file** preview can differ from the original reply and needs a second click if it changes. A missing receipt or an unavailable original must leave the surrounding response usable. A download link alone does not replace a generated preview in a full result. The separate **Copy reply** action still counts a verified download destination as a mention.
+
+The assistant tracker reconciles streamed text with completed items and the turn summary. Image references use the existing v3 event framing described in [Execution transcripts](workflows.md#execution-transcripts). Keep encoded image payloads out of raw JSONL, semantic events and diagnostic tails. Only assistant prose may initiate Markdown capture. The tracker publishes images at closed block boundaries and retains unfinished syntax and reference definitions until the message ends. A corrected completion updates the current placements while earlier receipts remain in history. Neither raw logs nor tool output authorize file reads.
+
+Chat and workflow adapters accept completed `imageGeneration` items from `item/completed` and `turn/completed` for the active thread and turn. They prefer valid inline `result` bytes. A repeated item ID can supply a missing result. The completed summary establishes the relative order of the generations it lists, including any that had no earlier notification. If the summary adds a saved path after an inline result, Forgra verifies that the file matches the saved digest before associating it with the original receipt. If the summary identifies streamed prose as an asynchronous notification or question, its images leave the current reply. The earlier receipts remain in the transcript.
+
+For a Codex file, require a local `savedPath` in the initialized Codex home's `generated_images/<thread-id>/` directory and matching completion evidence. The [v2 thread item schema](https://github.com/openai/codex/blob/main/codex-rs/app-server-protocol/schema/json/v2/ThreadListResponse.json) distinguishes a display spelling from a saved path. Display paths, URIs, attachment IDs alone, inspected images and generation inputs cannot authorize file reads. Historical replay never uses the saved provider path as authority to reopen an external file.
+
+For an image-only response, chat and the Markdown Ask role record short references in provider order. Other workflow roles still need their usual output, including a native Plan when requested. Structured handoffs pass validation before extraction and again after transformation.
+
 ## Module map
 
 The integration has two ownership levels.

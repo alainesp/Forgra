@@ -1077,6 +1077,7 @@ pub async fn run() -> Result<()> {
         &mut shutdown_signals,
     )
     .await;
+    app.images.clear_native();
     let restore_result = terminal_guard.restore();
     let trace_result = app.save_explorer_trace();
     app.pending_plan_choice = None;
@@ -1253,6 +1254,7 @@ async fn run_loop(
 
     let mut redraw = RedrawScheduler::new(app.next_animation_redraw_at(Instant::now()));
     let mut terminal_events = TerminalEventReader::new()?;
+    terminal_events.detect_images(&mut app.images);
     let mut terminal_title = TerminalTitleEmitter::default();
     let mut composer_paste_enter_guard = ComposerPlainEnterPasteGuard::default();
     let mut check_work_queues = false;

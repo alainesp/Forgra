@@ -254,11 +254,106 @@ async fn muse_saved_markdown_plan_accepts_free_text_and_choices() -> Result<()> 
     Ok(())
 }
 
-struct TestChat<'a>(&'a Utf8Path);
+#[tokio::test]
+async fn image_history_muse_completed_answers_survive_recovery() -> Result<()> {
+    for format in [StepArtifactFormat::Markdown, StepArtifactFormat::Json] {
+        let (_dir, root) = crate::test_support::temp_git_repo();
+        let mut req = request(&root, "ask");
+        req.output_format = format;
+        let (images, chart) = crate::tui::image_history::tests::execution(&root, "ask");
+        req.execution.output.images = Some(images.clone());
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        req.execution.output.event_sender = Some(tx);
+        let body = format!("Example {chart} after");
+        let text = if format == StepArtifactFormat::Markdown {
+            body
+        } else {
+            json!({"ok":true,"summary":body}).to_string()
+        };
+        turn(&root, &text);
+        let adapters = HarnessAdapterMap::real();
+        let first = adapters.execute(req.clone()).await?;
+        let mut events = vec![];
+        while let Ok(event) = rx.try_recv() {
+            if let HarnessStreamEvent::SemanticTranscript { event, .. } = event {
+                events.push(event);
+            }
+        }
+        let id = events
+            .iter()
+            .find_map(crate::tui::image_history::reference)
+            .unwrap();
+        assert!(images.resolve(id).is_ok());
+        assert!(first.stdout.contains(&format!("forgra:image/{id}")));
+        assert_eq!(events[events.len() - 2].body(), first.stdout);
+        assert_eq!(
+            crate::tui::image_history::reference(events.last().unwrap()),
+            Some(id)
+        );
+        assert!(images.take_prepared());
+        let path = &req.execution.workspace.muse_recovery.as_ref().unwrap().path;
+        assert!(!fs::read_to_string(path)?.contains("base64"));
+        let saved = Recovery::load(path)?.result.unwrap();
+        assert_eq!(saved.text, first.stdout);
+        let replay = adapters.execute(req).await?;
+        assert_eq!(replay.stdout, first.stdout);
+        let replayed: Vec<_> = std::iter::from_fn(|| rx.try_recv().ok())
+            .filter_map(|event| match event {
+                HarnessStreamEvent::SemanticTranscript { event, .. } => Some(event),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(replayed[0].body(), first.stdout);
+        assert_eq!(crate::tui::image_history::reference(&replayed[1]), Some(id));
+        assert!(images.take_prepared());
+        assert_eq!(requests(&root, "turn/start").len(), 1);
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn image_history_muse_plan_question_and_interrupted_final() -> Result<()> {
+    let (_dir, root) = crate::test_support::temp_git_repo();
+    let mut req = request(&root, "plan");
+    req.output_format = StepArtifactFormat::Markdown;
+    let (images, chart) = crate::tui::image_history::tests::execution(&root, "plan");
+    req.execution.output.images = Some(images);
+    turn(&root, &format!("Which layout should we use?\n\n{chart}"));
+    let q = execute(&req, "Plan", true, None).await?.question.unwrap();
+    let path = &req.execution.workspace.muse_recovery.as_ref().unwrap().path;
+    assert!(q.question.contains("forgra:image/") && !fs::read_to_string(path)?.contains("base64"));
+
+    let (_dir, root) = crate::test_support::temp_git_repo();
+    let mut req = request(&root, "chat");
+    let (_session, images) = crate::tui::image_history::tests::session();
+    req.execution.output.images = Some(images.clone());
+    turn(&root, &format!("Finished diagram {chart} after"));
+    let frames = root.join(".git/muse-fixture/turn-start");
+    fs::write(
+        &frames,
+        fs::read_to_string(&frames)?
+            .replace("\"terminal\":\"completed\"", "\"terminal\":\"cancelled\""),
+    )?;
+    let mut chat = TestChat(&root, vec![]);
+    assert!(execute(&req, "chat", false, Some(&mut chat)).await.is_err());
+    assert_eq!(chat.1.len(), 2);
+    let id = crate::tui::image_history::reference(&chat.1[1]).unwrap();
+    assert_eq!(
+        chat.1[0].body(),
+        format!("Finished diagram ![chart](forgra:image/{id}) after")
+    );
+    assert!(images.resolve(id).is_ok());
+    Ok(())
+}
+
+struct TestChat<'a>(&'a Utf8Path, Vec<crate::artifacts::TranscriptEvent>);
 
 #[async_trait::async_trait]
 impl Chat for TestChat<'_> {
-    fn stream(&mut self, _: HarnessStreamEvent) -> Result<()> {
+    fn stream(&mut self, event: HarnessStreamEvent) -> Result<()> {
+        if let HarnessStreamEvent::SemanticTranscript { event, .. } = event {
+            self.1.push(event);
+        }
         Ok(())
     }
     fn approval(&self, _: approval::Resolution) -> Result<()> {
@@ -292,7 +387,7 @@ impl Chat for TestChat<'_> {
 async fn muse_recovery_and_fork_validate_before_accessing_parent() -> Result<()> {
     let (_dir, root) = crate::test_support::temp_git_repo();
     let req = request(&root, "chat");
-    let mut chat = TestChat(&root);
+    let mut chat = TestChat(&root, vec![]);
     turn(&root, "reply");
     execute(&req, "First", false, Some(&mut chat)).await?;
     let parent = root.join(".git/muse-fixture/state.json");
@@ -303,7 +398,7 @@ async fn muse_recovery_and_fork_validate_before_accessing_parent() -> Result<()>
     reply(&root, "initialize", init, &[]);
     fs::write(
         root.join(".git/muse-fixture/shutdown-stderr"),
-        "stdin_closed",
+        r#"stdin_closed {"imageBase64":"privatepayload","nested":{"type":"image","bytes":[241,242]}}"#,
     )?;
     let before = fs::read_to_string(root.join(".git/muse-fixture/requests"))?;
     let error = execute(&req, "Next", false, Some(&mut chat))
@@ -312,6 +407,7 @@ async fn muse_recovery_and_fork_validate_before_accessing_parent() -> Result<()>
         .unwrap();
     let message = format!("{error:#}");
     assert!(message.contains("stdin_closed"), "{message}");
+    assert!(!message.contains("privatepayload") && !message.contains("241"));
     assert!(
         message.contains("Unsupported MSP compatibility epoch"),
         "{message}"
@@ -351,7 +447,7 @@ async fn muse_recovery_and_fork_validate_before_accessing_parent() -> Result<()>
 async fn muse_chat_checks_the_recorded_turn_and_cursor_before_continuing() -> Result<()> {
     let (_dir, root) = crate::test_support::temp_git_repo();
     let req = request(&root, "chat");
-    let mut chat = TestChat(&root);
+    let mut chat = TestChat(&root, vec![]);
     turn(&root, "reply");
     execute(&req, "First", false, Some(&mut chat)).await?;
     reply(
@@ -538,7 +634,7 @@ async fn muse_approval_rechecks_index_after_live_decision() -> Result<()> {
         &[],
     );
     reply(&root, "turn/interrupt", json!({}), &[]);
-    let error = execute(&req, "Read", false, Some(&mut TestChat(&root)))
+    let error = execute(&req, "Read", false, Some(&mut TestChat(&root, vec![])))
         .await
         .err()
         .unwrap();
@@ -736,5 +832,63 @@ async fn muse_consent_workflow_waits_before_msp_and_rejects_stale_answers() -> R
     );
     assert!(!crate::trust_store::trust_path(&root, HarnessKind::Muse)?.exists());
     assert!(crate::muse_trust::missing(&req, false)?.is_none());
+    Ok(())
+}
+
+#[tokio::test]
+async fn image_history_muse_fragment_and_correction_recover_only_the_final_revision() -> Result<()>
+{
+    let (_dir, root) = crate::test_support::temp_git_repo();
+    let mut req = request(&root, "ask");
+    req.output_format = StepArtifactFormat::Markdown;
+    let (store, chart) = crate::tui::image_history::tests::execution(&root, "ask");
+    req.execution.output.images = Some(store.clone());
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    req.execution.output.event_sender = Some(tx);
+    let item = |rev, text: &str, status| {
+        json!({"turnId":"t","kind":"agentMessage","messagePhase":"finalAnswer",
+            "itemId":"agent","revision":rev,"text":text,"status":status})
+    };
+    let first = format!("Draft {chart}\n\n");
+    reply(
+        &root,
+        "turn/start",
+        json!({"commandId":"$command","turnId":"t",
+            "status":"accepted","startedNewTurn":true,"disposition":"started"}),
+        &[
+            json!({"jsonrpc":"2.0","method":"item/started","params":{"sessionId":"chat",
+                "item":item(1, "", "running")}}),
+            json!({"jsonrpc":"2.0","method":"item/delta","params":{"sessionId":"chat",
+                "turnId":"t","itemId":"agent","delta":&first[..12]}}),
+            json!({"jsonrpc":"2.0","method":"item/delta","params":{"sessionId":"chat",
+                "turnId":"t","itemId":"agent","delta":&first[12..]}}),
+            json!({"jsonrpc":"2.0","method":"item/completed","params":{"sessionId":"chat",
+                "item":item(2, &first, "completed")}}),
+            json!({"jsonrpc":"2.0","method":"item/completed","params":{"sessionId":"chat",
+                "item":item(3, "Correction", "completed")}}),
+            json!({"jsonrpc":"2.0","method":"item/delta","params":{"sessionId":"chat",
+                "turnId":"t","itemId":"agent","delta":first}}),
+            json!({"jsonrpc":"2.0","method":"turn/completed","params":{"sessionId":"chat",
+                "turnId":"t","terminal":"completed","viewCursor":"done"}}),
+        ],
+    );
+    let adapters = HarnessAdapterMap::real();
+    assert_eq!(adapters.execute(req.clone()).await?.stdout, "Correction");
+    let mut ids = Vec::new();
+    while let Ok(event) = rx.try_recv() {
+        if let HarnessStreamEvent::SemanticTranscript { event, .. } = event {
+            assert!(!event.body().contains("base64"));
+            ids.extend(crate::tui::image_history::reference(&event));
+        }
+    }
+    assert_eq!(ids.len(), 1);
+    assert!(store.resolve(ids[0]).is_ok());
+    assert!(store.metadata(ids)?.is_empty());
+    assert_eq!(adapters.execute(req).await?.stdout, "Correction");
+    while let Ok(event) = rx.try_recv() {
+        if let HarnessStreamEvent::SemanticTranscript { event, .. } = event {
+            assert!(crate::tui::image_history::reference(&event).is_none());
+        }
+    }
     Ok(())
 }

@@ -107,6 +107,10 @@ pub(super) async fn run_codex_app_server_turn(
         mut evidence,
     } = start_codex_app_server_turn(request, stderr).await?;
     let mut final_message = CodexFinalMessageTracker::default();
+    final_message
+        .messages
+        .direct
+        .bind(&thread_id, &turn_id, client.codex_home.clone());
     let mut usage_tracker = CodexUsageTracker::continuing(retained_usage.0, retained_usage.1);
     usage_tracker.set_context(
         actual_invocation.model.as_deref(),
@@ -595,7 +599,20 @@ async fn wait_for_codex_turn(runtime: &mut CodexTurnRuntime<'_>) -> Result<Codex
                     Some(HarnessRole::WorkflowPlan | HarnessRole::Replan)
                 ) && runtime.request.output_format
                     == StepArtifactFormat::Markdown;
-                let text = runtime.final_message.finish(&turn, native_plan);
+                let mut text = runtime.final_message.finish(&turn, native_plan);
+                if runtime.request.harness_role == Some(HarnessRole::WorkflowAsk)
+                    && runtime.request.output_format == StepArtifactFormat::Markdown
+                    && let Some(answer) = runtime.final_message.messages.image_answer()
+                {
+                    text = answer;
+                    emit_semantic_transcript_event(
+                        runtime.request,
+                        crate::artifacts::TranscriptEvent::agent(&text),
+                    );
+                    if let Some(store) = &runtime.request.execution.output.images {
+                        store.mark_prepared();
+                    }
+                }
                 return Ok(CodexTurnOutcome::Completed(text));
             }
             CodexTurnMessageOutcome::UserQuestion(user_question) => {
@@ -1171,6 +1188,11 @@ async fn start_continuation(
         bail!("Codex continuation reused the previous turn id");
     }
     *runtime.final_message = CodexFinalMessageTracker::default();
+    runtime.final_message.messages.direct.bind(
+        runtime.thread_id,
+        &next_turn_id,
+        runtime.client.codex_home.clone(),
+    );
     runtime.idle = Idle::new();
     runtime.heartbeat = None;
     runtime.pending_read = None;

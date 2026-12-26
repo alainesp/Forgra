@@ -19,7 +19,9 @@ pub(crate) fn classify(text: &str) -> Reply<'_> {
         .strip_prefix("<forgra_plan>")
         .and_then(|s| s.strip_suffix("</forgra_plan>"))
         .map(|plan| plan.trim_matches(['\r', '\n']));
-    let blocks = prose(body.unwrap_or(text));
+    // A host without an image store cannot supply retained Markdown. Keep
+    // payloads out of the interview fields while returning Plans verbatim.
+    let blocks = prose(&crate::log_redaction::scrub_images(body.unwrap_or(text)));
     if let Some((decision, mut options)) = decision(&blocks, body.is_some()) {
         let other_index = options.len();
         options.push(UserQuestionOption {
@@ -32,8 +34,9 @@ pub(crate) fn classify(text: &str) -> Reply<'_> {
             description: "Write your own answer".into(),
             recommended: false,
         });
+        let text = crate::log_redaction::scrub_images(text);
         let question = if text.starts_with(decision) {
-            text.to_owned()
+            text.into_owned()
         } else {
             format!("{decision}\n\n{text}")
         };
@@ -309,6 +312,19 @@ fn choices(blocks: &[Block]) -> Vec<UserQuestionOption> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn image_history_plan_question_without_capture_omits_payload() {
+        let diagram = "![chart](data:image/png;base64,privatepayload)";
+        let text = format!("Which layout should we use?\n\n{diagram}");
+        let Reply::Question(question) = classify(&text) else {
+            panic!("missing interview question");
+        };
+        assert!(question.question.contains("Which layout"));
+        assert!(!question.question.contains("privatepayload"));
+        let wrapped = format!("<forgra_plan>{diagram}</forgra_plan>");
+        assert!(matches!(classify(&wrapped), Reply::Plan(body) if body == diagram));
+    }
 
     #[test]
     fn acp_plan_requires_one_complete_nonempty_envelope() {

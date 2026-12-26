@@ -67,6 +67,9 @@ impl ChatHost<'_> {
 }
 
 impl Host for ChatHost<'_> {
+    fn images(&self) -> Option<image_history::ImageStore> {
+        Some(self.context.images())
+    }
     fn live_usage(&self) -> Option<crate::acp::live_usage::LiveUsageHandle> {
         self.live_usage.clone()
     }

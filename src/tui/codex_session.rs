@@ -347,7 +347,7 @@ pub(super) enum CodexSessionEvent {
     },
     PromptSent,
     MuseOpened(String),
-    AcpLaunchStarted,
+    AcpLaunchStarted(tokio::sync::oneshot::Sender<Result<()>>),
     AcpOpened {
         session: crate::acp::Session,
     },
@@ -1629,10 +1629,16 @@ impl TuiApp {
             CodexSessionEvent::MuseOpened(id) => {
                 tab.thread_id = Some(id);
             }
-            CodexSessionEvent::AcpLaunchStarted => {
+            CodexSessionEvent::AcpLaunchStarted(persisted) => {
                 let id = tab.session_id;
                 let index = tab.active_turn_index;
-                self.mark_interactive_session_turn_running(id, index, turn_generation);
+                let result = self
+                    .update_interactive_session(id, |record| {
+                        record.mark_turn_running(index, turn_generation);
+                    })
+                    .context("Missing interactive session")
+                    .and_then(|update| update.persistence);
+                let _ = persisted.send(result);
             }
             CodexSessionEvent::AcpOpened { session } => {
                 if tab.ask.is_none() {
@@ -2381,26 +2387,63 @@ impl TuiApp {
             .as_ref()
             .filter(|selection| selection.tab_id == tab_id && selection.off_page.is_none())
             .map(|selection| selection.range());
-        let Some((session_id, body, header_lines, scroll, row_count, version, paused)) =
-            self.codex_session_tab_mut_by_id(tab_id).map(|tab| {
+        let Some((session_id, body, header_lines, scroll, row_count, version, paused)) = self
+            .tabs
+            .iter_mut()
+            .find(|t| t.id == tab_id)
+            .and_then(|t| match &mut t.kind {
+                MainTabKind::CodexSession(tab) => Some(tab.as_mut()),
+                _ => None,
+            })
+            .map(|tab| {
+                let refresh = tab
+                    .render_cache
+                    .as_ref()
+                    .is_some_and(|cache| !cache.body.images.current(&self.images, inner));
                 let previous = tab
                     .render_cache
                     .as_ref()
                     .filter(|cache| {
-                        !tab.follow_tail
-                            && (cache.key.viewport_width != inner.width
+                        (!tab.follow_tail || (refresh && selection.is_some()))
+                            && (refresh
+                                || cache.key.viewport_width != inner.width
                                 || cache.key.semantic_version != tab.semantic_transcript_version)
                     })
                     .map(|cache| cache.body.clone());
-                let transcript_body = codex_session_transcript_body(
+                if refresh {
+                    tab.render_cache = None;
+                }
+                let mut transcript_body = codex_session_transcript_body(
                     tab,
                     &fold_state,
                     palette,
                     markdown_options,
                     inner.width,
-                    icon_mode,
-                    animation_frame,
+                    (icon_mode, animation_frame),
+                    &self.images,
                 );
+                let ask_answer = tab.ask.is_some()
+                    && tab
+                        .history
+                        .as_ref()
+                        .is_some_and(|(_, h)| h.includes_ask_answer);
+                if (ask_answer || !transcript_body.body.image_slots.empty())
+                    && transcript_body.body.images.fresh()
+                {
+                    let scope = image_history::display::Scope::Session(tab.session_id, tab.ask);
+                    let end = transcript_body.body.row_count();
+                    let slots = &mut Arc::make_mut(&mut transcript_body.body).image_slots;
+                    slots.ask_answer = ask_answer;
+                    let layout = self.images.project(slots, scope, inner, end);
+                    for (row, _) in &mut transcript_body.header_lines {
+                        *row = layout.map(*row)
+                    }
+                    Arc::make_mut(&mut transcript_body.body).insert_images(layout, inner.width);
+                    if let Some(cache) = &mut tab.render_cache {
+                        cache.body = transcript_body.body.clone();
+                        cache.header_lines.clone_from(&transcript_body.header_lines);
+                    }
+                }
                 if let Some(old) = previous {
                     let remap = |position| transcript_body.body.remap_position(&old, position);
                     if let Some(top) = remap(SelectableTextPosition {
@@ -2523,6 +2566,7 @@ impl TuiApp {
             part.render(frame, session_area, palette);
         }
         render_selectable_text_body(frame, inner, &body, scroll, selection_range, palette);
+        self.images.paint(frame, inner, scroll, &body.images, false);
         if inner.height > 1
             && let Some(row) = body.pinned_call_row(scroll)
             && let Some(&(_, id)) = header_lines.iter().find(|(line, _)| *line == row)
@@ -2653,14 +2697,23 @@ impl TuiApp {
     }
 
     pub(super) fn pin_chat_section(&mut self, tab_id: u64) {
-        if let Some(MainTabKind::CodexSession(tab)) =
-            self.tabs.iter().find(|t| t.id == tab_id).map(|t| &t.kind)
+        if let Some(MainTabKind::CodexSession(tab)) = self
+            .tabs
+            .iter_mut()
+            .find(|t| t.id == tab_id)
+            .map(|t| &mut t.kind)
             && let Some((_, history)) = &tab.history
         {
-            self.transcript_fold_states
-                .entry(tab_id)
-                .or_default()
-                .pin_section(&history.page_counts);
+            let folds = self.transcript_fold_states.entry(tab_id).or_default();
+            let previous = folds.signature();
+            folds.pin_section(&history.page_counts);
+            // Pinning the visible page changes no rows. Keep its image layout
+            // available to a copy or drag before the next draw.
+            if let Some(cache) = &mut tab.render_cache
+                && cache.key.fold_signature == previous
+            {
+                cache.key.fold_signature = folds.signature();
+            }
         }
     }
 
@@ -2940,7 +2993,11 @@ impl TuiApp {
                         boundary as usize + overflow.dropped_events + i.saturating_sub(marker)
                     }));
                     source.events.extend(live.into_iter().skip(absorbed));
-                    tasks::copy_history(&source, &folds, record.harness)
+                    let scope = image_history::display::Scope::Session(
+                        record.id,
+                        record.ask.as_ref().map(|a| a.key),
+                    );
+                    tasks::copy_history(&source, &folds, record.harness, Some((&base, scope)))
                 })()
                 .map_err(|e| format!("{e:#}"));
                 let _ = tx.send(TuiMessage::TranscriptCopy(request, tab_id, result));
@@ -2998,8 +3055,8 @@ impl TuiApp {
             self.palette,
             markdown_options,
             hit.area.width,
-            self.icon_mode,
-            tui_running_status_frame(),
+            (self.icon_mode, tui_running_status_frame()),
+            &self.images,
         )
         .body;
         let row_count = body.row_count();
@@ -3788,12 +3845,6 @@ fn spawn_codex_session_turn(
     app_tx: mpsc::UnboundedSender<TuiMessage>,
 ) {
     let identity = launch.identity;
-    if launch.harness != InteractiveHarness::Codex {
-        let _ = app_tx.send(codex_session_event_message(
-            identity,
-            CodexSessionEvent::AcpLaunchStarted,
-        ));
-    }
     thread::spawn(move || {
         let runtime = match tokio::runtime::Builder::new_current_thread()
             .enable_all()
@@ -3814,7 +3865,19 @@ fn spawn_codex_session_turn(
         // Finish dropping the launch (including its Ask execution lock) before
         // the UI can mark the tab idle and accept the next reply.
         let event = runtime
-            .block_on(run_codex_session_turn(launch, app_tx.clone()))
+            .block_on(async {
+                if launch.harness != InteractiveHarness::Codex {
+                    let (persisted, receipt) = tokio::sync::oneshot::channel();
+                    app_tx
+                        .send(codex_session_event_message(
+                            identity,
+                            CodexSessionEvent::AcpLaunchStarted(persisted),
+                        ))
+                        .map_err(|_| anyhow!("Interactive session closed"))?;
+                    receipt.await.context("Could not save turn generation")??;
+                }
+                run_codex_session_turn(launch, app_tx.clone()).await
+            })
             .unwrap_or_else(|error| CodexSessionEvent::Failed {
                 error: format!("{error:#}"),
             });
@@ -4321,6 +4384,17 @@ struct CodexSessionTurnContext<'a> {
 }
 
 impl<'a> CodexSessionTurnContext<'a> {
+    fn images(&self) -> image_history::ImageStore {
+        let id = self.identity;
+        image_history::ImageStore::turn(
+            self.state_dir,
+            id.session_id,
+            id.turn_index,
+            id.turn_generation,
+            self.ask,
+        )
+    }
+
     fn publish_tools(&self, count: usize) {
         let _ = self.app_tx.send(codex_session_event_message(
             self.identity,
@@ -4384,7 +4458,13 @@ impl CodexSessionLogWriter {
         let encoded = encode_transcript_event(event)?;
         self.markdown
             .write_all(encoded.as_bytes())
-            .context("writing Codex session markdown log")
+            .context("writing Codex session markdown log")?;
+        if image_history::reference(event).is_some() {
+            self.markdown
+                .flush()
+                .context("flushing assistant image reference")?;
+        }
+        Ok(())
     }
 
     fn write_raw_message(&mut self, message: &CodexAppServerMessage) -> Result<()> {
@@ -4395,6 +4475,7 @@ impl CodexSessionLogWriter {
         {
             raw = std::borrow::Cow::Owned(raw.replace(input, r#""[REDACTED]""#));
         }
+        let raw = crate::log_redaction::provider_log(&raw);
         self.jsonl
             .write_all(raw.as_bytes())
             .and_then(|_| self.jsonl.write_all(b"\n"))
@@ -4649,7 +4730,15 @@ async fn read_codex_provider_turn(
     let mut pending = std::collections::BTreeMap::<u64, (Uuid, tokio::time::Instant)>::new();
     let mut plan = is_plan_request(context.options)
         .then(crate::harness_adapters::CodexFinalMessageTracker::default);
-    let mut stream = PlanStream::default();
+    let images = context.images();
+    messages
+        .direct
+        .bind(thread_id, turn_id, client.codex_home.clone());
+    let mut stream = PlanStream {
+        images: Some(images.clone()),
+        ..Default::default()
+    };
+    let mut tool_output = crate::codex_semantic::ImageStreams::default();
     let mut proposal = None;
     let mut turn_complete = false;
     let mut interrupt = None;
@@ -4682,6 +4771,28 @@ async fn read_codex_provider_turn(
                                 revision: stream.revision,
                             },
                             &stream.visible,
+                        ))
+                    } else if !context.options.compact
+                        && let Some(answer) = messages.image_answer()
+                    {
+                        let key = Uuid::new_v4().to_string();
+                        let event = crate::artifacts::TranscriptEvent::tool_output(
+                            Some(crate::codex_semantic::ASSISTANT_MESSAGE.into()),
+                            None,
+                            &answer,
+                        )
+                        .with_item_id(Some(key.clone()))
+                        .with_status(Some("0".into()));
+                        log_writer.write_semantic_event(&event)?;
+                        push_persisted_event(
+                            &log_writer.markdown,
+                            context.output_buffer,
+                            context.identity.turn_generation,
+                            event,
+                        );
+                        Some(ReplyCandidate::new(
+                            ReplySource::Assistant { key, revision: 0 },
+                            &answer,
                         ))
                     } else {
                         messages
@@ -4785,13 +4896,15 @@ async fn read_codex_provider_turn(
                     && let Some(plan) = &mut plan
                     && let Some(event) = stream.observe(plan, &method, &params, turn_id)
                 {
-                    log_writer.write_semantic_event(&event)?;
-                    push_persisted_event(
-                        &log_writer.markdown,
-                        context.output_buffer,
-                        context.identity.turn_generation,
-                        event,
-                    );
+                    for event in std::iter::once(event).chain(stream.references.drain(..)) {
+                        log_writer.write_semantic_event(&event)?;
+                        push_persisted_event(
+                            &log_writer.markdown,
+                            context.output_buffer,
+                            context.identity.turn_generation,
+                            event,
+                        );
+                    }
                 }
                 if let Some(evidence) = &mut context.evidence {
                     evidence.observe(&method, &params, thread_id, turn_id);
@@ -4863,11 +4976,20 @@ async fn read_codex_provider_turn(
                 {
                     continue;
                 }
-                let mut events = messages.observe(&method, &params);
+                let mut events = messages.observe_images(&method, &params, Some(&images));
+                for (tail, metadata) in tool_output.finish(&method, &params) {
+                    if let Some(metadata) = metadata {
+                        events.push(metadata.into_event(tail));
+                    }
+                }
                 if method != "item/agentMessage/delta"
                     && !(plan.is_some() && method == "item/plan/delta")
-                    && let Some(event) = codex_notification_transcript_event(&method, &params, "")
+                    && let Some(mut event) =
+                        codex_notification_transcript_event(&method, &params, "")
                 {
+                    if method.ends_with("/outputDelta") || method == "item/plan/delta" {
+                        tool_output.filter_event(&method, &params, &mut event);
+                    }
                     events.push(event);
                 }
                 for event in events {
@@ -4902,7 +5024,7 @@ async fn read_codex_provider_turn(
                             let requested = codex_session_effort(context.options);
                             proposal = plan
                                 .take()
-                                .map(|p| p.finish(turn, true))
+                                .map(|_| stream.visible.trim().to_owned())
                                 .filter(|s| !s.is_empty());
                             if question_deadline.is_none() || turn["status"] != "interrupted" {
                                 ensure_codex_session_turn_succeeded(turn)
@@ -5091,6 +5213,11 @@ pub(super) const ACP_PLAN_QUESTION: &str = "forgra/acp-plan-question";
 // supersedes just this turn's earlier plan, never adjacent assistant messages.
 #[derive(Default)]
 struct PlanStream {
+    images: Option<image_history::ImageStore>,
+    references: Vec<crate::artifacts::TranscriptEvent>,
+    captured: Option<([u8; 32], String)>,
+    filter: crate::log_redaction::ImageStream,
+    published_images: bool,
     item: Option<String>,
     visible: String,
     revision: usize,
@@ -5114,13 +5241,38 @@ impl PlanStream {
                 if self.completed || self.item.as_deref() != id {
                     *tracker = Default::default();
                     self.visible.clear();
+                    self.filter = Default::default();
+                    if self.item.as_deref() != id {
+                        self.reset_item(turn_id);
+                    }
                     self.revision += 1;
                     self.item = id.map(str::to_owned);
                     self.completed = false;
                 }
                 tracker.observe_plan(method, params);
-                self.visible.push_str(delta);
-                delta.to_owned()
+                if delta.contains('\n')
+                    && let Some(store) = &self.images
+                    && let Some((end, capture)) =
+                        store.progress(&format!("plan-{turn_id}"), tracker.plan_deltas(), None)
+                {
+                    let raw = tracker.plan_deltas();
+                    let replace = capture.replaces_prefix(&raw[..end], self.published_images);
+                    self.references = capture.events;
+                    self.published_images = true;
+                    if replace {
+                        self.filter = Default::default();
+                        self.visible = capture.text;
+                        self.visible.push_str(&self.filter.filter(&raw[end..]));
+                        self.revision += 1;
+                        return Some(self.event(turn_id, self.visible.clone()));
+                    }
+                }
+                let delta = self.filter.filter(delta);
+                if delta.is_empty() {
+                    return None;
+                }
+                self.visible.push_str(&delta);
+                delta
             }
             "item/completed" | "turn/completed" => {
                 if method == "item/completed" {
@@ -5128,13 +5280,42 @@ impl PlanStream {
                     if item["type"] != "plan" {
                         return None;
                     }
+                    let id = item["id"].as_str().or_else(|| params["itemId"].as_str());
+                    if self.item.as_deref() != id {
+                        self.reset_item(turn_id);
+                        self.item = id.map(str::to_owned);
+                    }
                     tracker.observe_plan(method, params);
                     self.completed = true;
                 } else if params["turn"]["id"] != turn_id {
                     return None;
                 }
-                let text = tracker.finish(&params["turn"], true);
-                if text.is_empty() || self.visible.trim() == text {
+                let mut text = tracker.finish(&params["turn"], true);
+                if let Some(images) = &self.images
+                    && (self.published_images || self.captured.is_some())
+                    && !text.contains("![")
+                {
+                    images.clear_message(format!("plan-{turn_id}"));
+                    self.published_images = false;
+                    self.captured = None;
+                }
+                if let Some(images) = &self.images
+                    && text.contains("![")
+                {
+                    use sha2::{Digest, Sha256};
+                    let hash: [u8; 32] = Sha256::digest(&text).into();
+                    if self.captured.as_ref().is_none_or(|(h, _)| *h != hash) {
+                        let capture = images.markdown(format!("plan-{turn_id}"), &text);
+                        self.references = capture.events;
+                        self.captured = Some((hash, capture.text));
+                    }
+                    text = self.captured.as_ref().unwrap().1.clone();
+                } else if let std::borrow::Cow::Owned(safe) =
+                    crate::log_redaction::scrub_images(&text)
+                {
+                    text = safe;
+                }
+                if text.is_empty() || (self.visible.trim() == text && self.references.is_empty()) {
                     return None;
                 }
                 // Publish the whole correction even when it only extends
@@ -5145,11 +5326,23 @@ impl PlanStream {
             }
             _ => return None,
         };
-        Some(
-            crate::artifacts::TranscriptEvent::tool_output(Some(PLAN_STREAM.into()), None, body)
-                .with_item_id(Some(turn_id.into()))
-                .with_status(Some(self.revision.to_string())),
-        )
+        Some(self.event(turn_id, body))
+    }
+
+    fn reset_item(&mut self, turn_id: &str) {
+        if (self.published_images || self.captured.is_some())
+            && let Some(store) = &self.images
+        {
+            store.clear_message(format!("plan-{turn_id}"));
+        }
+        self.captured = None;
+        self.published_images = false;
+    }
+
+    fn event(&self, turn_id: &str, body: String) -> crate::artifacts::TranscriptEvent {
+        crate::artifacts::TranscriptEvent::tool_output(Some(PLAN_STREAM.into()), None, body)
+            .with_item_id(Some(turn_id.into()))
+            .with_status(Some(self.revision.to_string()))
     }
 }
 
@@ -5881,8 +6074,8 @@ fn codex_session_transcript_body(
     palette: ThemePalette,
     markdown_options: MarkdownPreviewOptions,
     viewport_width: u16,
-    icon_mode: IconMode,
-    animation_frame: usize,
+    (icon_mode, animation_frame): (IconMode, usize),
+    images: &model_images::Images,
 ) -> CodexSessionTranscriptBody {
     let key = codex_session_render_cache_key(
         tab,
@@ -5916,8 +6109,11 @@ fn codex_session_transcript_body(
             palette,
             markdown_options,
             viewport_width,
-            icon_mode,
-            animation_frame,
+            (icon_mode, animation_frame),
+            &images.direct_offsets(&image_history::display::Scope::Session(
+                tab.session_id,
+                tab.ask,
+            )),
         );
         let rebuild_count = tab
             .render_cache
@@ -5954,8 +6150,8 @@ fn codex_session_transcript_body_for_read(
     palette: ThemePalette,
     markdown_options: MarkdownPreviewOptions,
     viewport_width: u16,
-    icon_mode: IconMode,
-    animation_frame: usize,
+    (icon_mode, animation_frame): (IconMode, usize),
+    images: &model_images::Images,
 ) -> CodexSessionTranscriptBody {
     let key = codex_session_render_cache_key(
         tab,
@@ -5979,8 +6175,11 @@ fn codex_session_transcript_body_for_read(
         palette,
         markdown_options,
         viewport_width,
-        icon_mode,
-        animation_frame,
+        (icon_mode, animation_frame),
+        &images.direct_offsets(&image_history::display::Scope::Session(
+            tab.session_id,
+            tab.ask,
+        )),
     )
 }
 
@@ -5990,8 +6189,8 @@ fn build_codex_session_transcript_body(
     palette: ThemePalette,
     markdown_options: MarkdownPreviewOptions,
     viewport_width: u16,
-    icon_mode: IconMode,
-    animation_frame: usize,
+    (icon_mode, animation_frame): (IconMode, usize),
+    direct_offsets: &BTreeMap<Uuid, usize>,
 ) -> CodexSessionTranscriptBody {
     let mut transcript = codex_session_transcript_text(
         tab,
@@ -6000,7 +6199,13 @@ fn build_codex_session_transcript_body(
         markdown_options,
         icon_mode,
         animation_frame,
+        direct_offsets,
     );
+    transcript.positions.images.live = tab.status.is_running()
+        && tab
+            .history
+            .as_ref()
+            .is_none_or(|(_, h)| fold_state.at_tail(&h.page_counts));
     let headers = std::mem::take(&mut transcript.header_lines);
     let has_running_commands = transcript.has_running_commands;
     let body = Arc::new(transcript.selectable_body(usize::from(viewport_width)));
@@ -6058,7 +6263,48 @@ fn codex_session_markdown_options_for_body_area(
 #[cfg(all(test, feature = "tui-harness-tests"))]
 #[test]
 fn muse_proposal_requires_complete_envelope() {
+    use crate::artifacts::TranscriptEvent;
+    let revision = |n: &str, body: &str| {
+        TranscriptEvent::tool_output(
+            Some(crate::codex_semantic::ASSISTANT_MESSAGE.into()),
+            None,
+            body,
+        )
+        .with_item_id(Some("reply".into()))
+        .with_status(Some(n.into()))
+    };
+    let events = [
+        revision("1", "<proposed_plan>Old</proposed_plan>"),
+        revision("2", "<proposed_plan>Build ![x](file)</proposed_plan>"),
+        TranscriptEvent::tool_output(Some(image_history::METHOD.into()), None, "")
+            .with_item_id(Some(Uuid::new_v4().to_string())),
+    ];
+    assert!(transcript_has_proposal(
+        &events,
+        InteractiveHarness::Muse,
+        "Build ![x](file)"
+    ));
+    assert!(!transcript_has_proposal(
+        &events,
+        InteractiveHarness::Muse,
+        "Old"
+    ));
+    let display = conversation_events(&events, InteractiveHarness::Muse);
+    assert_eq!(display[0].body(), "");
+    assert_eq!(display[1].body(), "Build ![x](file)");
     let event = crate::artifacts::TranscriptEvent::agent("<proposed_plan>Build</proposed_plan>");
+    let mut progress = events.to_vec();
+    progress.push(event.clone());
+    assert!(transcript_has_proposal(
+        &progress,
+        InteractiveHarness::Muse,
+        "Build"
+    ));
+    assert!(!transcript_has_proposal(
+        &progress,
+        InteractiveHarness::Muse,
+        "Build ![x](file)"
+    ));
     assert!(transcript_has_proposal(
         &[event],
         InteractiveHarness::Muse,
@@ -6080,6 +6326,17 @@ pub(super) fn transcript_has_proposal(
 ) -> bool {
     use crate::artifacts::TranscriptEvent;
     if harness != InteractiveHarness::Codex {
+        // Muse writes the complete final reply as either a revision or an
+        // Agent event. Progress may also have published image revisions.
+        if harness == InteractiveHarness::Muse
+            && let Some(event) = events.iter().rev().find(|e| {
+                matches!(e, TranscriptEvent::Agent { .. })
+                    || crate::codex_semantic::assistant_marker(e)
+            })
+        {
+            return acp_chat::proposed_plan(event.body())
+                .is_some_and(|plan| plan == crate::log_redaction::redact_secrets(proposal));
+        }
         // ACP saves redacted agent chunks, including the proposal delimiters.
         let text: String = events
             .iter()
@@ -6131,7 +6388,7 @@ pub(super) fn conversation_events(
         } = event
             && (method == PLAN_STREAM || method == crate::codex_semantic::ASSISTANT_MESSAGE)
         {
-            let latest = revisions.entry(turn).or_insert(status);
+            let latest = revisions.entry((method, turn)).or_insert(status);
             projected.to_mut()[index] =
                 TranscriptEvent::agent(if *latest == status { body.as_str() } else { "" });
         }
@@ -6202,14 +6459,15 @@ pub(super) fn conversation_events(
                 }
             }
             _ if native_prompt_text(event).is_some() => secret_answers = 0,
-            TranscriptEvent::Agent { body }
-                if harness != InteractiveHarness::Codex
-                    && acp_chat::proposed_plan(body).is_some() =>
+            _ if harness != InteractiveHarness::Codex
+                && matches!(&projected[index], TranscriptEvent::Agent { .. })
+                && acp_chat::proposed_plan(projected[index].body()).is_some() =>
             {
-                projected.to_mut()[index] = TranscriptEvent::agent(
-                    body.replace("<proposed_plan>", "")
-                        .replace("</proposed_plan>", ""),
-                );
+                let body = projected[index]
+                    .body()
+                    .replace("<proposed_plan>", "")
+                    .replace("</proposed_plan>", "");
+                projected.to_mut()[index] = TranscriptEvent::agent(body);
             }
             _ => {}
         }
@@ -6240,6 +6498,7 @@ fn codex_session_transcript_text(
     markdown_options: MarkdownPreviewOptions,
     icon_mode: IconMode,
     animation_frame: usize,
+    direct_offsets: &BTreeMap<Uuid, usize>,
 ) -> SemanticTranscriptRender {
     if tab.is_draft {
         return SemanticTranscriptRender {
@@ -6306,12 +6565,17 @@ fn codex_session_transcript_text(
     } else {
         &tab.semantic_transcript
     };
-    let events = conversation_events(events, tab.harness);
     render_semantic_at(
-        &events,
+        events,
         fold_state,
         palette,
         SemanticTranscriptRenderOptions {
+            preceding_prompt: tab
+                .history
+                .as_ref()
+                .and_then(|(_, h)| h.preceding_prompt.as_deref()),
+            harness: Some(tab.harness),
+            direct_offsets: Some(direct_offsets),
             viewport_width: markdown_options.max_width,
             copy_markdown: false,
             agent_markdown: Some(markdown_options),
@@ -6346,6 +6610,7 @@ pub(super) fn ensure_codex_session_turn_succeeded(turn: &Value) -> Result<()> {
                 .and_then(|error| error.get("message"))
                 .and_then(Value::as_str)
                 .unwrap_or("Codex app-server turn failed");
+            let message = crate::log_redaction::scrub_images(message);
             bail!("Codex app-server turn failed: {message}")
         }
         Some(status) => bail!("Codex app-server turn ended with status {status}"),
@@ -6557,6 +6822,104 @@ mod tests {
         assert_eq!(display[1].body(), "[REDACTED]");
         assert_eq!(display[3].body(), "public");
         assert_eq!(history[1].body(), "private");
+    }
+
+    #[test]
+    fn image_history_buffered_plan_delta_does_not_emit_empty_revision() {
+        let mut stream = PlanStream::default();
+        let mut tracker = Default::default();
+        let mut events = Vec::new();
+        for delta in ["d", "o this"] {
+            events.extend(stream.observe(
+                &mut tracker,
+                "item/plan/delta",
+                &json!({"delta":delta}),
+                "t",
+            ));
+        }
+        events.extend(stream.observe(
+            &mut tracker,
+            "turn/completed",
+            &json!({"turn":{"id":"t"}}),
+            "t",
+        ));
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].body(), "do this");
+        assert!(transcript_has_proposal(
+            &events,
+            InteractiveHarness::Codex,
+            "do this"
+        ));
+    }
+
+    #[test]
+    fn image_history_completion_only_plans_recapture_changed_files() {
+        use crate::tui::image_history::{
+            reference,
+            tests::{sample, session},
+        };
+        let (dir, store) = session();
+        let mut stream = PlanStream {
+            images: Some(store.clone()),
+            ..Default::default()
+        };
+        let mut tracker = Default::default();
+        let mut ids = Vec::new();
+        for (item, format) in [
+            ("one", image::ImageFormat::Png),
+            ("two", image::ImageFormat::Gif),
+        ] {
+            let bytes = sample(format);
+            std::fs::write(dir.path().join("chart"), &bytes).unwrap();
+            stream
+                .observe(
+                    &mut tracker,
+                    "item/completed",
+                    &json!({"item":{"type":"plan","id":item,"text":"![chart](chart)"}}),
+                    "turn",
+                )
+                .unwrap();
+            let id = reference(&stream.references.pop().unwrap()).unwrap();
+            assert_eq!(store.resolve(id).unwrap().bytes, bytes);
+            ids.push(id);
+        }
+        assert_eq!(store.metadata(ids.clone()).unwrap()[0].id, ids[1]);
+    }
+
+    #[test]
+    fn image_history_plan_replacement_retires_completed_item_images() {
+        use crate::tui::image_history::{reference, tests::execution};
+        let (_temp, root) = crate::test_support::temp_utf8_dir();
+        let (store, chart) = execution(&root, "plan");
+        let mut stream = PlanStream {
+            images: Some(store.clone()),
+            ..Default::default()
+        };
+        let mut tracker = Default::default();
+        stream
+            .observe(
+                &mut tracker,
+                "item/completed",
+                &json!({"item":{"type":"plan","id":"first","text":chart}}),
+                "turn",
+            )
+            .unwrap();
+        let id = reference(&stream.references.pop().unwrap()).unwrap();
+        assert_eq!(store.metadata(vec![id]).unwrap().len(), 1);
+        stream.observe(
+            &mut tracker,
+            "item/plan/delta",
+            &json!({"itemId":"second","delta":"Replacement"}),
+            "turn",
+        );
+        stream.observe(
+            &mut tracker,
+            "turn/completed",
+            &json!({"turn":{"id":"turn","status":"completed"}}),
+            "turn",
+        );
+        assert!(store.metadata(vec![id]).unwrap().is_empty());
+        assert!(store.resolve(id).is_ok());
     }
 
     #[test]

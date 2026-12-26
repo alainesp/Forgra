@@ -631,11 +631,29 @@ pub(crate) fn transcript_probe_body_range(probe: &str) -> Option<std::ops::Range
 
 pub fn encode_transcript_event(event: &TranscriptEvent) -> Result<String> {
     let mut metadata = event.metadata();
-    metadata.body_bytes = Some(event.body().len());
+    for field in [
+        &mut metadata.command,
+        &mut metadata.name,
+        &mut metadata.status,
+        &mut metadata.method,
+        &mut metadata.item_id,
+    ]
+    .into_iter()
+    .flatten()
+    {
+        if let std::borrow::Cow::Owned(safe) = crate::log_redaction::scrub_images(field) {
+            *field = safe;
+        }
+    }
+    if let Some(params) = &mut metadata.params {
+        crate::log_redaction::scrub_payload(params, false);
+    }
+    let body = crate::log_redaction::scrub_images(event.body());
+    metadata.body_bytes = Some(body.len());
     let metadata = serde_json::to_string(&metadata)?.replace("--", "\\u002d\\u002d");
     let mut encoded = format!("{TRANSCRIPT_V3_MARKER_PREFIX}{metadata} -->\n");
-    encoded.push_str(event.body());
-    if !event.body().is_empty() && !event.body().ends_with('\n') {
+    encoded.push_str(&body);
+    if !body.is_empty() && !body.ends_with('\n') {
         encoded.push('\n');
     }
     Ok(encoded)

@@ -16,6 +16,8 @@ pub(super) enum TuiMessage {
         Option<(u64, crate::harness_catalog::MuseDiscovery)>,
     ),
     CatalogError(String),
+    ModelImage(Box<model_images::Publication>),
+    CurrentImageChanged(Option<String>),
     LinkError(String),
     LinkStatus(String),
     Efforts(
@@ -33,6 +35,7 @@ pub(super) enum TuiMessage {
         Box<Result<tasks::SemanticTranscriptSource, String>>,
     ),
     ChatReply(u64, Box<reply::ResolvedReply>),
+    ReplyCopy(Uuid, u64, Uuid, Result<String, String>),
     ChatHistory(Uuid, u64, Box<ChatHistoryResult>),
     TranscriptLoaded(
         Uuid,
@@ -251,6 +254,8 @@ impl TuiMessage {
             Self::PlanSplit(..) => TuiMessageEffects::redraw_and_check_work_queues(),
             Self::Efforts(..)
             | Self::CatalogError(_)
+            | Self::ModelImage(_)
+            | Self::CurrentImageChanged(_)
             | Self::LinkStatus(_)
             | Self::LinkError(_)
             | Self::ChatTree(_)
@@ -281,6 +286,7 @@ impl TuiMessage {
             | Self::ArtifactEntries(..)
             | Self::StepHistory(..)
             | Self::ChatReply(..)
+            | Self::ReplyCopy(..)
             | Self::ChatHistory(..)
             | Self::TranscriptLoaded(..)
             | Self::TranscriptCopy(..)
@@ -423,6 +429,14 @@ impl TuiApp {
                     }
                 }
             }
+            TuiMessage::CurrentImageChanged(error) => {
+                self.images.invalidate();
+                self.status_message = Some(error.map_or_else(
+                    || "Image changed. Refreshing preview. Ctrl+click again to open.".into(),
+                    |reason| format!("Image unavailable: {reason}"),
+                ));
+            }
+            TuiMessage::ModelImage(publication) => self.images.publish(*publication),
             TuiMessage::LinkStatus(status) => self.status_message = Some(status),
             TuiMessage::LinkError(error) => self.error_message = Some(error),
             TuiMessage::CatalogError(error) => self.model_catalog_warning = Some(error),
@@ -522,6 +536,9 @@ impl TuiApp {
                 }
             }
             TuiMessage::ChatReply(id, reply) => self.publish_reply(id, *reply),
+            TuiMessage::ReplyCopy(copy, id, request, result) => {
+                self.publish_reply_copy(copy, id, request, result)
+            }
             TuiMessage::ChatHistory(request, tab, result) => {
                 if let Some(mut recovered) = result.recovered
                     && let Some(chat) = self.codex_session_tab_mut_by_id(tab)

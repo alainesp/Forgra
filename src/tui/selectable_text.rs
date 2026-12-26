@@ -4,6 +4,8 @@ use unicode_width::UnicodeWidthChar;
 
 #[derive(Debug, Clone)]
 pub(in crate::tui) struct SelectableTextBody {
+    pub(super) image_slots: model_images::Slots,
+    pub(super) images: model_images::Projection,
     pub(super) documents: Vec<(usize, MarkdownPreviewText)>,
     pub(in crate::tui) rows: Vec<SelectableTextRow>,
     copy_source: SelectableTextCopySource,
@@ -43,6 +45,7 @@ pub(in crate::tui) enum SelectableTextRowSource {
         end_column: usize,
     },
     Markdown(Option<MarkdownSourceLineSpan>),
+    Image(Option<model_images::LabelId>),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -137,11 +140,17 @@ impl ExactTextBuilder {
         }
     }
 
+    pub(in crate::tui) fn line_count(&self) -> usize {
+        self.source_lines.len()
+    }
+
     pub(in crate::tui) fn finish(mut self) -> SelectableTextBody {
         if self.rows.is_empty() {
             self.push_block([Line::default()], None);
         }
         SelectableTextBody {
+            image_slots: Default::default(),
+            images: Default::default(),
             rows: self.rows,
             documents: vec![],
             table: None,
@@ -172,6 +181,48 @@ struct TablePrefix {
 }
 
 impl SelectableTextBody {
+    pub(super) fn insert_images(&mut self, layout: model_images::Projection, width: u16) {
+        // Input can rebuild a shorter body before the next frame replaces the
+        // dialog's projection. Discard the whole stale mapping in that case.
+        if layout
+            .additions()
+            .next_back()
+            .is_some_and(|(at, ..)| at > self.rows.len())
+        {
+            return;
+        }
+        layout.remap_ranges(&mut self.call_rows);
+        for (_, range) in &mut self.fold_rows {
+            layout.remap_ranges(std::slice::from_mut(range));
+        }
+        for (at, label, height, id) in layout.additions().rev() {
+            let count = height + usize::from(label.is_some());
+            for (base, doc) in &mut self.documents {
+                if *base >= at {
+                    *base += count;
+                } else if at < *base + doc.layout.len() {
+                    let relative = at - *base;
+                    doc.layout
+                        .splice(relative..relative, std::iter::repeat_n(vec![], count));
+                    doc.line_source_spans
+                        .splice(relative..relative, std::iter::repeat_n(None, count));
+                }
+            }
+            let extra = label.into_iter().chain(std::iter::repeat_n("", height));
+            self.rows.splice(
+                at..at,
+                extra.map(|text| {
+                    let line = Line::raw(text.to_owned());
+                    wrap_line_with_source(line, usize::from(width).max(1), None, |_, _| {
+                        SelectableTextRowSource::Image((!text.is_empty()).then_some(id))
+                    })
+                    .remove(0)
+                }),
+            );
+        }
+        self.images = layout;
+    }
+
     pub(super) fn prepend_table(
         &mut self,
         text: Text<'static>,
@@ -345,7 +396,7 @@ impl SelectableTextBody {
                     span.start += offset;
                     span.end += offset;
                 }
-                SelectableTextRowSource::Markdown(_) => {}
+                SelectableTextRowSource::Markdown(_) | SelectableTextRowSource::Image(_) => {}
             }
         }
         let prepended_rows = prefix.rows.len();
@@ -457,7 +508,7 @@ impl SelectableTextBody {
                 .unwrap_or_default();
             return Some(format!("{}\n\n{}", table.markdown, body));
         }
-        if !self.documents.is_empty()
+        if (!self.documents.is_empty() || !self.images.fresh())
             && let Some(text) = self.selected_rows_text(start, end, all)
         {
             return Some(text);
@@ -477,6 +528,74 @@ impl SelectableTextBody {
     }
 
     fn selected_rows_text(
+        &self,
+        mut start: SelectableTextPosition,
+        end: SelectableTextPosition,
+        all: bool,
+    ) -> Option<String> {
+        // Labels have screen coordinates but no source offsets. Keep the original
+        // Markdown documents intact for link navigation and selection reflow.
+        let mut parts = Vec::new();
+        let mut shift = 0;
+        for (at, label, height, id) in self.images.additions() {
+            let row = at + shift;
+            let count = height + usize::from(label.is_some());
+            shift += count;
+            if row > end.row {
+                break;
+            }
+            if row + count <= start.row {
+                continue;
+            }
+            // A blank run inside Markdown is already skipped by copy_fragment.
+            if (label.is_none() || (all && matches!(id, model_images::LabelId::Embedded(_))))
+                && self
+                    .documents
+                    .iter()
+                    .any(|(base, doc)| *base < row && row + count < *base + doc.layout.len())
+            {
+                continue;
+            }
+            if start.row < row {
+                let stop = SelectableTextPosition {
+                    row: row - 1,
+                    column: self.rows[row - 1].display_width,
+                };
+                if let Some(text) = self.copy_rows(start, stop, all) {
+                    parts.push(text);
+                }
+            }
+            if let Some(text) = label
+                && start.row <= row
+            {
+                let left = if start.row == row { start.column } else { 0 };
+                let right = if end.row == row {
+                    end.column
+                } else {
+                    self.rows[row].display_width
+                };
+                if left < right {
+                    parts.push(substring_by_char_range(
+                        text,
+                        char_offset_for_display_column(text, 0, left),
+                        char_offset_for_display_column(text, 0, right),
+                    ));
+                }
+            }
+            start = SelectableTextPosition {
+                row: row + count,
+                column: 0,
+            };
+        }
+        if start <= end
+            && let Some(text) = self.copy_rows(start, end, all)
+        {
+            parts.push(text);
+        }
+        (!parts.is_empty()).then(|| parts.join("\n"))
+    }
+
+    fn copy_rows(
         &self,
         start: SelectableTextPosition,
         end: SelectableTextPosition,
@@ -531,7 +650,8 @@ impl SelectableTextBody {
             } else {
                 end
             };
-            parts.push(doc.copy_fragment(*base, cursor, stop, all));
+            let whole = all && cursor.row <= *base && stop.row + 1 == limit;
+            parts.push(doc.copy_fragment(*base, cursor, stop, whole));
             cursor = SelectableTextPosition {
                 row: limit,
                 column: 0,
@@ -668,6 +788,12 @@ impl SelectableTextBody {
         previous: &Self,
         position: SelectableTextPosition,
     ) -> Option<SelectableTextPosition> {
+        if let SelectableTextRowSource::Image(Some(id)) = previous.rows.get(position.row)?.source {
+            let row = self.rows.iter().position(
+                |row| matches!(row.source, SelectableTextRowSource::Image(Some(key)) if key == id),
+            )?;
+            return Some(self.clamp_position(SelectableTextPosition { row, ..position }));
+        }
         if let (Some(old), Some(new)) = (&previous.table, &self.table) {
             if position.row == 0 {
                 return Some(self.clamp_position(position));

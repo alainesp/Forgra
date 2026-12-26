@@ -59,7 +59,7 @@ impl Run {
             kind: self.kind,
         }
     }
-    pub(super) fn width(&self) -> usize {
+    pub(in crate::tui) fn width(&self) -> usize {
         markdown_width(&self.span.content)
     }
 }

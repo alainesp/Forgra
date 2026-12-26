@@ -920,7 +920,10 @@ fn interactive_proposal_dialog_and_dispatch() {
                     },
                 );
             } else {
-                app.handle_codex_session_event(id, CodexSessionEvent::AcpLaunchStarted);
+                app.handle_codex_session_event(
+                    id,
+                    CodexSessionEvent::AcpLaunchStarted(tokio::sync::oneshot::channel().0),
+                );
             }
             app.handle_codex_session_event(id, CodexSessionEvent::PromptSent);
             let session = app.focused_chat().unwrap().session_id;

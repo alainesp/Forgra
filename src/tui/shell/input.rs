@@ -940,25 +940,7 @@ impl TuiApp {
                     && let Some((id, request, rect)) = self.layout.reply_hit
                     && point_in_rect(mouse.column, mouse.row, rect)
                 {
-                    if let Some((active, reply)) = self.current_reply()
-                        && active == id
-                        && reply.request == request
-                    {
-                        let text = reply.text.clone();
-                        let plan = reply.proposal;
-                        self.pending_transcript_copy = None;
-                        match set_clipboard_text(&text) {
-                            Ok(()) => {
-                                self.clear_error_message();
-                                self.status_message =
-                                    Some(if plan { "Copied plan" } else { "Copied reply" }.into());
-                            }
-                            Err(error) => {
-                                self.error_message =
-                                    Some(format!("clipboard unavailable: {error:#}"))
-                            }
-                        }
-                    }
+                    self.copy_reply(id, request, app_tx);
                     return Ok(false);
                 }
                 if let Some(checklist_hit) =
@@ -1380,13 +1362,17 @@ impl TuiApp {
             }
             VisibleModalDialog::FeatureSuggestions => {
                 self.clear_transient_overlays();
-                self.handle_feature_suggestions_dialog_mouse_down(column, row, app_tx);
+                if !ctrl || !self.activate_document_link(column, row) {
+                    self.handle_feature_suggestions_dialog_mouse_down(column, row, app_tx);
+                }
                 self.sync_modal_dialog_reveal_override();
                 Ok(Some(false))
             }
             VisibleModalDialog::AuditFindings => {
                 self.clear_transient_overlays();
-                self.handle_audit_findings_dialog_mouse_down(column, row, app_tx);
+                if !ctrl || !self.activate_document_link(column, row) {
+                    self.handle_audit_findings_dialog_mouse_down(column, row, app_tx);
+                }
                 self.sync_modal_dialog_reveal_override();
                 Ok(Some(false))
             }

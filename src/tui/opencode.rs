@@ -1505,23 +1505,46 @@ impl TuiApp {
                 let source = interactive_session_dir(&state, parent.0).join("muse.json");
                 let dest = interactive_session_dir(&state, record.id).join("muse.json");
                 let path = record.transcript_path.as_deref().context("Missing Muse transcript path")?;
-                let history = fork_history(&title, &id, events)?;
                 crate::muse::fork(&source, &dest, &root, &id).await?;
-                ensure!(
-                    crate::artifacts::write_atomic_text_noclobber(path, &history)?,
-                    "Fork transcript already exists"
-                );
-                save_interactive_session(&state, &record)?;
+                publish_with_images(&state, parent.0, record.id, events, |events| {
+                    let history = fork_history(&title, &id, events)?;
+                    ensure!(
+                        crate::artifacts::write_atomic_text_noclobber(path, &history)?,
+                        "Fork transcript already exists"
+                    );
+                    save_interactive_session(&state, &record)
+                })?;
                 return Ok(View::Forked(Box::new(record)));
             }
             let mut session = sessions::fork(&root, &id).await?;
             session.writable_agent = default_agent;
-            publish_fork(&state, &record, &session, &fork_history(&title, &id, events)?)
+            publish_with_images(&state, parent.0, record.id, events, |events| {
+                publish_fork(&state, &record, &session, &fork_history(&title, &id, events)?)
+            })
                 .with_context(||format!("OpenCode created fork {} but Forgra could not save it. Check OpenCode directly before trying again.",session.session_id))?;
             Ok(View::Forked(Box::new(record)))
         });
         Ok(())
     }
+}
+
+fn publish_with_images(
+    state: &Utf8Path,
+    parent: Uuid,
+    child: Uuid,
+    events: Vec<crate::artifacts::TranscriptEvent>,
+    publish: impl FnOnce(Vec<crate::artifacts::TranscriptEvent>) -> Result<()>,
+) -> Result<()> {
+    let dir = interactive_session_dir(state, child).join("images");
+    ensure!(!dir.try_exists()?, "Fork images already exist");
+    if let Err(error) = image_history::ImageStore::fork(state, parent, child, &events)
+        .and_then(|()| publish(events))
+    {
+        image_history::cleanup(state, child)
+            .with_context(|| format!("Cleaning up fork images after {error:#}"))?;
+        return Err(error);
+    }
+    Ok(())
 }
 
 // Publish metadata last. A partial fork must never appear as a usable chat.
@@ -1566,7 +1589,13 @@ fn fork_history(
         {
             continue;
         }
-        let key = event.item_id().map(|key| format!("inherited/{key}"));
+        let key = event.item_id().map(|key| {
+            if image_history::reference(&event).is_some() {
+                key.to_owned()
+            } else {
+                format!("inherited/{key}")
+            }
+        });
         log.push_str(&encode_transcript_event(&event.with_item_id(key))?);
     }
     log.push_str(&encode_transcript_event(&marker("forgra/fork-end"))?);
@@ -1576,6 +1605,40 @@ fn fork_history(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn image_history_failed_fork_publication_removes_only_child_images() -> Result<()> {
+        let (_dir, root) = crate::test_support::temp_utf8_dir();
+        let mut parent = InteractiveSessionRecord::new(
+            InteractiveHarness::Codex,
+            "original".into(),
+            root.clone(),
+            None,
+            vec![],
+            vec![],
+            1,
+        );
+        let turn = parent.push_running_turn(None, None);
+        parent.mark_turn_running(Some(turn), 7);
+        save_interactive_session(&root, &parent)?;
+        let images = image_history::ImageStore::turn(&root, parent.id, turn, 7, None);
+        let mut png = std::io::Cursor::new(vec![]);
+        image::DynamicImage::new_rgb8(2, 1).write_to(&mut png, image::ImageFormat::Png)?;
+        fs::write(root.join("plot"), png.get_ref())?;
+        let capture = images.markdown("original".into(), "![plot](plot)");
+        let id = image_history::reference(&capture.events[0]).unwrap();
+        let child = Uuid::new_v4();
+        let dir = interactive_session_dir(&root, child).join("images");
+        let result = publish_with_images(&root, parent.id, child, capture.events, |_| {
+            assert!(dir.is_dir());
+            anyhow::bail!("publication failed")
+        });
+        assert_eq!(result.unwrap_err().to_string(), "publication failed");
+        assert!(!dir.exists());
+        assert_eq!(images.resolve(id)?.bytes, *png.get_ref());
+        Ok(())
+    }
+
     #[test]
     fn opencode_interrupted_fork_does_not_publish_incomplete_history() {
         let (_dir, root) = crate::test_support::temp_git_repo();

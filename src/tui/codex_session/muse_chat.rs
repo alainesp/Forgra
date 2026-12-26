@@ -214,6 +214,7 @@ pub(super) async fn run(
         id: String::new(),
         claimed: launch.dispatch_claimed,
     };
+    request.execution.output.images = Some(host.context.images());
     if !crate::muse::consent(&request, Some(&mut host)).await? {
         return Ok(CodexSessionEvent::Stopped);
     }
@@ -241,18 +242,22 @@ pub(super) async fn run(
         return Ok(CodexSessionEvent::Stopped);
     }
     let outcome = outcome?;
-    let event = crate::artifacts::TranscriptEvent::agent(crate::log_redaction::redact_secrets(
-        &outcome.text,
-    ));
-    let reply = ReplyCandidate::new(ReplySource::Agent {}, event.body());
-    host.writer.write_semantic_event(&event)?;
-    host.writer.flush()?;
-    push_persisted_event(
-        &host.writer.markdown,
-        host.context.output_buffer,
-        launch.identity.turn_generation,
-        event,
-    );
+    let body = crate::log_redaction::redact_secrets(&outcome.text);
+    let reply = if let Some((key, revision)) = outcome.streamed_reply {
+        ReplyCandidate::new(ReplySource::Assistant { key, revision }, &body)
+    } else {
+        let event = crate::artifacts::TranscriptEvent::agent(body);
+        let reply = ReplyCandidate::new(ReplySource::Agent {}, event.body());
+        host.writer.write_semantic_event(&event)?;
+        host.writer.flush()?;
+        push_persisted_event(
+            &host.writer.markdown,
+            host.context.output_buffer,
+            launch.identity.turn_generation,
+            event,
+        );
+        reply
+    };
     let proposal = plan
         .then(|| acp_chat::proposed_plan(&outcome.text))
         .flatten();

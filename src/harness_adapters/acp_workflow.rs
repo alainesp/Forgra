@@ -610,6 +610,12 @@ fn fingerprint(dialog: &AcpDialog, request: &HarnessRequest) -> Option<String> {
 }
 
 impl Host for WorkflowHost<'_> {
+    fn images(&self) -> Option<crate::tui::image_history::ImageStore> {
+        self.request.execution.output.images.clone()
+    }
+    fn workflow_output(&self) -> Option<StepArtifactFormat> {
+        Some(self.request.output_format)
+    }
     fn approval(&mut self, approval: &super::approval::Resolution) -> Result<()> {
         self.request.execution.output.record_approval(approval);
         Ok(())

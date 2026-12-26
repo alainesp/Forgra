@@ -28,6 +28,7 @@ impl FoldId {
 
 #[derive(Debug, Clone, Default)]
 pub(super) struct WorkflowRows {
+    pub(super) images: model_images::Slots,
     pub(super) blocks: Vec<(usize, FoldId)>,
     // Character position at each soft wrap, including one separator per source line.
     pub(super) offsets: Vec<usize>,
@@ -40,6 +41,9 @@ pub(super) struct TranscriptFoldState {
     pub(super) groups: BTreeMap<usize, GroupSummary>,
     pub(super) movement: preview_layout::Navigation,
     pub(super) anchor: Option<(FoldId, usize)>,
+    // Image rows share the preceding text offset. Keep a separate displacement
+    // so restoring a paused viewport doesn't jump to the last row of a preview.
+    anchor_image_row: usize,
     // Source position at the opposite edge of the viewport during a shift.
     pub(super) overlap: Option<usize>,
     pub(super) seen_size: Option<u64>,
@@ -264,16 +268,18 @@ impl TranscriptFoldState {
     // The same offset may identify both a group and its first call. Keep
     // the discriminator as well as the wrapped displacement within the block.
     pub(super) fn remember_row(&mut self, positions: &WorkflowRows, top: usize) {
+        self.anchor_image_row = 0;
         self.anchor = positions
             .blocks
             .iter()
             .rev()
             .find(|p| p.0 <= top)
             .map(|&(row, id)| {
-                let within = positions
-                    .offsets
-                    .get(top)
-                    .map_or(top - row, |offset| offset - positions.offsets[row]);
+                let within = positions.offsets.get(top).map_or(top - row, |offset| {
+                    let before = positions.offsets[row..top].partition_point(|n| n < offset);
+                    self.anchor_image_row = top - row - before;
+                    offset - positions.offsets[row]
+                });
                 (id, within)
             });
     }
@@ -328,8 +334,12 @@ impl TranscriptFoldState {
                 return Some(start);
             }
             let target = positions.offsets[start] + within;
-            let count = positions.offsets[start..end].partition_point(|&offset| offset <= target);
-            Some(start + count.saturating_sub(1))
+            let offsets = &positions.offsets[start..end];
+            let last = offsets
+                .partition_point(|&offset| offset <= target)
+                .saturating_sub(1);
+            let first = offsets[..last].partition_point(|&offset| offset < offsets[last]);
+            Some(start + (first + self.anchor_image_row).min(last))
         });
         let jump = self
             .header_jump
@@ -724,6 +734,9 @@ impl SemanticTranscriptRender {
                     .add_modifier
                     .contains(Modifier::DIM)
             {
+                self.positions.images.map(|row| {
+                    row.saturating_sub(row.min(m.lines.end).saturating_sub(m.lines.start))
+                });
                 self.text.lines.drain(m.lines.clone());
             }
         }
@@ -745,6 +758,14 @@ impl SemanticTranscriptRender {
         }
         builder.push_block(lines, None);
         let mut body = builder.finish();
+        let mut images = self.positions.images;
+        images.map(|line| {
+            body.rows_for_exact_line(line)
+                .first()
+                .copied()
+                .unwrap_or(body.rows.len())
+        });
+        body.image_slots = images;
         for (line, preview) in self.documents {
             body.attach_markdown(line, preview);
         }
@@ -770,7 +791,10 @@ impl SemanticTranscriptRender {
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub(super) struct SemanticTranscriptRenderOptions {
+pub(super) struct SemanticTranscriptRenderOptions<'a> {
+    pub(super) direct_offsets: Option<&'a BTreeMap<Uuid, usize>>,
+    pub(super) preceding_prompt: Option<&'a str>,
+    pub(super) harness: Option<InteractiveHarness>,
     pub(super) viewport_width: Option<usize>,
     pub(super) agent_markdown: Option<MarkdownPreviewOptions>,
     pub(super) copy_markdown: bool,
@@ -922,24 +946,30 @@ fn render_blocks(
 ) -> SemanticTranscriptRender {
     // Raw replay and export can bypass interactive history projection.
     let legacy;
-    let events = if events.iter().any(|event| match event {
-        TranscriptEvent::ToolCall { method, params, .. }
-            if codex_session::is_codex_question(method) =>
-        {
-            params["questions"]
-                .as_array()
-                .is_some_and(|qs| qs.iter().any(codex_session::secret_question))
-        }
-        TranscriptEvent::ToolOutput {
-            method: Some(method),
-            ..
-        } => {
-            method == codex_session::ACP_PLAN_QUESTION
-                || crate::codex_semantic::assistant_marker(event)
-        }
-        _ => false,
-    }) {
-        legacy = codex_session::conversation_events(events, InteractiveHarness::Codex);
+    let raw = events;
+    let events = if options.harness.is_some()
+        || events.iter().any(|event| match event {
+            TranscriptEvent::ToolCall { method, params, .. }
+                if codex_session::is_codex_question(method) =>
+            {
+                params["questions"]
+                    .as_array()
+                    .is_some_and(|qs| qs.iter().any(codex_session::secret_question))
+            }
+            TranscriptEvent::ToolOutput {
+                method: Some(method),
+                ..
+            } => {
+                method == codex_session::ACP_PLAN_QUESTION
+                    || method == codex_session::PLAN_STREAM
+                    || crate::codex_semantic::assistant_marker(event)
+            }
+            _ => false,
+        }) {
+        legacy = codex_session::conversation_events(
+            events,
+            options.harness.unwrap_or(InteractiveHarness::Codex),
+        );
         legacy.as_ref()
     } else {
         events
@@ -961,10 +991,27 @@ fn render_blocks(
     let resolved = resolved_questions(events);
     let last_prompt = events.iter().rposition(|e| native_prompt_text(e).is_some());
     let mut blocks = blocks.into_iter();
+    let mut agent_bytes = 0;
+    let mut pending_images = Vec::new();
+    let mut prompt = options.preceding_prompt;
+    let replaced = replaced_summaries(raw, events);
     while let Some(block) = blocks.next() {
+        if matches!(&block, ConversationBlock::Message(i) if replaced.contains(i)) {
+            continue;
+        }
         let connected = std::mem::take(&mut follows_comment);
         let joined;
         let message_offset;
+        let mut image_message = None;
+        let mut json_receipts = false;
+        if !matches!(block, ConversationBlock::JoinedAgent(..))
+            && !matches!(&block, ConversationBlock::Message(i)
+            if matches!(events[*i], TranscriptEvent::Agent { .. })
+                || image_history::reference(&events[*i]).is_some())
+        {
+            agent_bytes = 0;
+            pending_images.clear();
+        }
         let event = match block {
             ConversationBlock::Activity(mut calls) => {
                 if fold_state.turn_ended {
@@ -1009,6 +1056,31 @@ fn render_blocks(
                 continue;
             }
             ConversationBlock::Message(i) => {
+                if let Some(id) = crate::tui::image_history::reference(&events[i]) {
+                    if let Some(&offset) = options.direct_offsets.and_then(|map| map.get(&id))
+                        && offset > agent_bytes
+                    {
+                        pending_images
+                            .push((offset - agent_bytes, positions.images.receipts.len()));
+                    }
+                    positions.images.receipts.push((lines.len(), id));
+                    follows_comment = connected;
+                    continue;
+                }
+                if last_prompt == Some(i) {
+                    positions.images.live_start = lines.len();
+                }
+                if native_prompt_text(&events[i]).is_some() {
+                    prompt = events[i].item_id();
+                }
+                if crate::codex_semantic::assistant_marker(&raw[i]) {
+                    image_message = raw[i].item_id().map(str::to_owned);
+                } else if matches!(raw[i], TranscriptEvent::Agent { .. }) {
+                    json_receipts = raw.get(i + 1).and_then(image_history::reference).is_some();
+                } else if matches!(&raw[i], TranscriptEvent::ToolOutput { method: Some(method), .. } if method == codex_session::PLAN_STREAM)
+                {
+                    image_message = raw[i].item_id().map(|turn| format!("plan-{turn}"));
+                }
                 message_offset = offset.filter(|_| fold_state.workflow).map(|f| f(i));
                 if matches!(&events[i], TranscriptEvent::ToolCall { method, status: Some(status), .. } if method == crate::user_questions::EXCHANGE && status == "resolved")
                 {
@@ -1163,6 +1235,9 @@ fn render_blocks(
             positions.blocks.push((lines.len(), FoldId::Call(id)));
         }
         if let Some((marker, body)) = codex_session_user_marker(event, options.icon_mode) {
+            if !messages.is_empty() && positions.images.answer_end.is_none() {
+                positions.images.answer_end = Some(lines.len().saturating_sub(1));
+            }
             messages.push(push_user_message(&mut lines, marker, body, palette, false));
             continue;
         }
@@ -1186,6 +1261,8 @@ fn render_blocks(
         }
         if let Some(body) = structured_stdout_body(event) {
             let start = lines.len();
+            // A log can resemble a structured answer. Keep the human-readable
+            // summary, but only assistant messages may initiate image reads.
             push_agent_body_lines_with_options(
                 &mut documents,
                 &mut lines,
@@ -1243,13 +1320,46 @@ fn render_blocks(
         match event {
             TranscriptEvent::Agent { body } => {
                 let start = lines.len();
-                push_human_body_lines_with_options(
-                    &mut documents,
-                    &mut lines,
-                    body,
-                    Style::default().fg(palette.text),
-                    palette,
-                    options,
+                let first = documents.len();
+                if options.copy_markdown {
+                    positions.images.copy_embeds(body);
+                }
+                // ACP may retain a sensitive or unfinished line across a direct
+                // image. Its saved offset counts redacted UTF-8 bytes, including
+                // chunks that were already emitted before the receipt.
+                let mut cursor = 0;
+                let mut push = |text: &str| {
+                    push_human_body_lines_with_options(
+                        &mut documents,
+                        &mut lines,
+                        text,
+                        Style::default().fg(palette.text),
+                        palette,
+                        options,
+                        json_receipts,
+                    );
+                    lines.len()
+                };
+                let mut row = start;
+                for (at, receipt) in pending_images.drain(..) {
+                    if let Some(prefix) = body.get(cursor..at) {
+                        if !prefix.is_empty() {
+                            row = push(prefix);
+                        }
+                        positions.images.receipts[receipt].0 = row;
+                        cursor = at;
+                    }
+                }
+                if cursor < body.len() || cursor == 0 {
+                    push(&body[cursor..]);
+                }
+                agent_bytes += body.len();
+                let generation = prompt.and_then(|id| id.strip_prefix("codex-turn:")?.parse().ok());
+                positions.images.collect_message(
+                    &documents[first..],
+                    image_message.as_deref(),
+                    generation,
+                    lines.len(),
                 );
                 follows_comment = lines[start..].iter().any(|line| !line_is_empty(line));
             }
@@ -1270,6 +1380,7 @@ fn render_blocks(
     if fold_state.workflow {
         positions.blocks.extend(header_lines.iter().copied());
     }
+    positions.images.answer_end.get_or_insert(lines.len());
     SemanticTranscriptRender {
         positions,
         documents,
@@ -1784,6 +1895,39 @@ fn push_human_body_lines(lines: &mut Vec<Line<'static>>, body: &str, style: Styl
     }
 }
 
+// Validated workflow fields follow the provider's original JSON. The named
+// summary owns the saved image and the extracted destinations. Suppress only
+// the corresponding structured preview, preserving the raw transcript.
+fn replaced_summaries(raw: &[TranscriptEvent], events: &[TranscriptEvent]) -> BTreeSet<usize> {
+    let mut replaced = BTreeSet::new();
+    let mut candidate: Option<usize> = None;
+    for (i, event) in raw.iter().enumerate() {
+        if let TranscriptEvent::ToolOutput {
+            name: Some(name), ..
+        } = event
+            && crate::codex_semantic::assistant_marker(event)
+            && name != "async"
+        {
+            if name == "summary"
+                && let Some(index) = candidate
+                && let Ok(value) = serde_json::from_str::<serde_json::Value>(events[index].body())
+                && let Some(original) = value["summary"].as_str()
+                && (original == event.body()
+                    || (original.contains("![") && event.body().contains("forgra:image/")))
+            {
+                replaced.insert(index);
+                candidate = None;
+            }
+        } else if matches!(events[i], TranscriptEvent::Agent { .. })
+            || matches!(event, TranscriptEvent::ToolOutput { method: Some(m), .. }
+                if matches!(m.as_str(), "workflow/stdout" | "harness/stdout"))
+        {
+            candidate = Some(i);
+        }
+    }
+    replaced
+}
+
 fn push_human_body_lines_with_options(
     documents: &mut Vec<(usize, MarkdownPreviewText)>,
     lines: &mut Vec<Line<'static>>,
@@ -1791,7 +1935,42 @@ fn push_human_body_lines_with_options(
     style: Style,
     palette: ThemePalette,
     options: SemanticTranscriptRenderOptions,
+    json_receipts: bool,
 ) {
+    // Muse checkpoints retain one validated JSON message and its receipts.
+    // Project each image-bearing field into its own Markdown document while
+    // keeping them together for collect_message, including on restored runs.
+    if json_receipts
+        && body.contains("![")
+        && let Ok(mut value) = serde_json::from_str::<serde_json::Value>(body)
+        && value.is_object()
+    {
+        let summary = value["summary"]
+            .is_string()
+            .then(|| value["summary"].take());
+        if let Some(summary) = summary.as_ref().and_then(serde_json::Value::as_str) {
+            push_agent_body_lines_with_options(
+                documents,
+                lines,
+                summary.trim(),
+                style,
+                palette,
+                options,
+            );
+        }
+        let pretty = serde_json::to_string_pretty(&value).unwrap_or_default();
+        for line in pretty.lines() {
+            if let Some((label, field)) = image_history::json_image_field(line) {
+                lines.push(Line::styled(format!("{label}:"), style));
+                push_agent_body_lines_with_options(
+                    documents, lines, &field, style, palette, options,
+                );
+            } else if summary.is_none() {
+                lines.push(Line::styled(line.to_owned(), style));
+            }
+        }
+        return;
+    }
     if options.agent_markdown.is_none() && !options.copy_markdown {
         push_human_body_lines(lines, body, style);
         return;
@@ -3297,6 +3476,7 @@ fn workflow_transcript_navigation_preserves_net_distance_across_replacements() {
     let positions = |start| WorkflowRows {
         blocks: (0..512).map(|i| (i, FoldId::Call(start + i))).collect(),
         offsets: (0..512).collect(),
+        ..Default::default()
     };
     let details = DetailPages {
         headers: &[],
@@ -3305,6 +3485,29 @@ fn workflow_transcript_navigation_preserves_net_distance_across_replacements() {
         height: 12,
     };
     let first = positions(0);
+    let preview = WorkflowRows {
+        blocks: vec![(0, FoldId::Call(1))],
+        offsets: vec![0, 8, 8, 8, 8, 12, 24],
+        ..Default::default()
+    };
+    for row in 1..=4 {
+        let mut paused = TranscriptFoldState::default();
+        paused.remember_row(&preview, row);
+        assert_eq!(
+            paused.position_workflow(
+                &window,
+                &preview,
+                DetailPages {
+                    height: 2,
+                    ..details
+                },
+                Some(row),
+                5,
+                false,
+            ),
+            Some(row)
+        );
+    }
     let wrapped = |width| {
         let mut rows = WorkflowRows {
             blocks: vec![(0, FoldId::Call(42))],
@@ -3426,6 +3629,7 @@ fn workflow_transcript_navigation_preserves_net_distance_across_replacements() {
     let short = WorkflowRows {
         blocks: vec![(0, FoldId::Call(767))],
         offsets: vec![0],
+        ..Default::default()
     };
     let top = backward.position_workflow(&before_answer, &short, details, end, 0, false);
     assert_eq!(backward.anchor, Some((FoldId::Call(767), 0)));

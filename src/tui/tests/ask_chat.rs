@@ -408,6 +408,57 @@ fn ask_replay_shows_original_images_without_fallback_instructions() {
 }
 
 #[test]
+fn image_history_ask_replay_keeps_trailing_receipt_after_the_answer() {
+    let (_temp, root) = temp_root();
+    let text = "Chart ![disk](plot.png)";
+    let (id, dir) = write_completed_ask_task(&root, "ask", "Question", text);
+    let receipt =
+        TranscriptEvent::tool_output(Some(crate::tui::image_history::METHOD.into()), None, "")
+            .with_item_id(Some(uuid::Uuid::new_v4().to_string()));
+    let events = [TranscriptEvent::agent(text), receipt.clone()];
+    fs::write(
+        dir.join("01-ask/transcript.md"),
+        events.iter().map(encoded_transcript).collect::<String>(),
+    )
+    .unwrap();
+    let mut app = test_app(root.clone());
+    app.continue_ask(id);
+    let record = app.focused_ask().unwrap().load(&root).unwrap().unwrap();
+    let (_, source) =
+        crate::tui::ask_chat::indexed_ask_history(&root, &record, &Default::default(), false)
+            .unwrap();
+    assert_eq!(source.events.last(), Some(&receipt));
+    assert_eq!(source.events[source.events.len() - 2].body(), text);
+}
+
+#[test]
+fn image_history_ask_replay_keeps_answer_split_by_receipt_once() {
+    use crate::tui::image_history::METHOD;
+    let (_temp, root) = temp_root();
+    let (id, dir) = write_completed_ask_task(&root, "ask", "Question", "Before after");
+    let path = dir.join("01-ask/transcript.md");
+    let image = TranscriptEvent::tool_output(Some(METHOD.into()), None, "")
+        .with_item_id(Some(uuid::Uuid::new_v4().to_string()));
+    let answer = [
+        TranscriptEvent::agent("Before "),
+        image,
+        TranscriptEvent::agent("after"),
+    ];
+    let log = answer.iter().map(encoded_transcript).collect::<String>();
+    fs::write(&path, log).unwrap();
+    let mut app = test_app(root.clone());
+    app.continue_ask(id);
+    let record = app.focused_ask().unwrap().load(&root).unwrap().unwrap();
+    let (_, source) =
+        crate::tui::ask_chat::indexed_ask_history(&root, &record, &Default::default(), false)
+            .unwrap();
+    assert_eq!(source.events[1..], answer);
+    let index = &source.indexes[0];
+    assert!(index.streamed_answer(&path, "Before after").unwrap());
+    assert!(!index.streamed_answer(&path, "Changed after").unwrap());
+}
+
+#[test]
 fn ask_replay_keeps_answer_split_by_folded_command_updates_once() {
     let (_temp, root) = temp_root();
     let (id, dir) = write_completed_ask_task(&root, "ask", "Question", "Unique answer");

@@ -766,6 +766,7 @@ fn copy_reply_header_and_click() {
                 turn: Some((index, 1, None)),
                 proposal: false,
                 text: text.into(),
+                images: None,
             },
         );
         for mode in [IconMode::Nerd, IconMode::Unicode, IconMode::Ascii] {

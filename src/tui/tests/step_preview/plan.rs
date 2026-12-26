@@ -1354,11 +1354,21 @@ async fn check_split_controls(disabled: bool) {
         );
         // This rendering fixture has no frozen execution graph. The background
         // validator must reject it without replacing the displayed approval.
-        let message = tokio::time::timeout(std::time::Duration::from_secs(5), receiver.recv())
-            .await
-            .unwrap();
+        let message = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            loop {
+                match receiver.recv().await {
+                    Some(msg @ TuiMessage::ModelImage(_)) => app.handle_tui_message(msg),
+                    message => break message,
+                }
+            }
+        })
+        .await
+        .unwrap();
         assert!(matches!(message, Some(TuiMessage::PlanSplit(_, Err(_)))));
-        assert!(receiver.try_recv().is_err());
+        while let Ok(message) = receiver.try_recv() {
+            assert!(matches!(message, TuiMessage::ModelImage(_)));
+            app.handle_tui_message(message);
+        }
         app.splitting = None;
     }
 }

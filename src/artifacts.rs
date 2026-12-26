@@ -46,8 +46,8 @@ use self::persistence::ensure_parent_dir;
 #[cfg(test)]
 pub(crate) use self::persistence::set_before_persist_fault_hook;
 pub(crate) use self::persistence::{
-    copy_file_atomic, remove_file_if_exists, write_atomic_bytes, write_atomic_text,
-    write_atomic_text_noclobber,
+    copy_file_atomic, remove_file_if_exists, write_atomic_bytes, write_atomic_bytes_noclobber,
+    write_atomic_text, write_atomic_text_noclobber,
 };
 pub(crate) use self::records::GitConflictResolutionContinuation;
 use self::records::NumberedJsonRecord;

@@ -821,6 +821,11 @@ impl TuiApp {
                     .is_none()
                     .then_some("default".to_owned()),
             ),
+            SettingsAction::ModelImages => (
+                PreferenceValue::Plain(format!("{:?}", self.images.mode)),
+                false,
+                Some("cycle".into()),
+            ),
             SettingsAction::DashboardTaskAge => (
                 PreferenceValue::Plain(dashboard_max_age_summary_label(
                     self.dashboard_max_age_hours,

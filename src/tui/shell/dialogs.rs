@@ -310,6 +310,7 @@ fn reflow_reading(
     reading: &mut DialogReading,
     width: u16,
     body: &SelectableDialogBody,
+    previous_images: Option<&model_images::Projection>,
     old: impl FnOnce(u16) -> SelectableDialogBody,
     scroll: &mut usize,
     selection: Option<&mut DialogBodySelectionState>,
@@ -321,13 +322,22 @@ fn reflow_reading(
         reading.column = 0;
     }
     reading.desired = *scroll;
-    let Some(previous_width) = reading.width.replace(width).filter(|&w| w != width) else {
+    let Some(previous_width) = reading.width.replace(width) else {
         return;
     };
+    let previous_images = previous_images.filter(|p| p.same_document(&body.images, previous_width));
+    if previous_width == width
+        && previous_images.is_none_or(|p| p.additions().eq(body.images.additions()))
+    {
+        return;
+    }
     if *scroll == 0 && reading.column == 0 && selection.is_none() {
         return;
     }
-    let previous = old(previous_width);
+    let mut previous = old(previous_width);
+    if let Some(layout) = previous_images {
+        previous.insert_images(layout.clone(), previous_width);
+    }
     let remap = |pos: SelectableTextPosition| {
         if let Some(mapped) = body.remap_position(&previous, pos) {
             return mapped;
@@ -993,6 +1003,7 @@ pub(in crate::tui) fn render_step_failure_dialog(
         reading,
         content_area.width,
         &body,
+        None,
         |w| SelectableDialogBody::from_exact_text(Text::from(dialog.reason.clone()), w as usize),
         &mut dialog.body_scroll,
         selection.as_deref_mut(),
@@ -1042,6 +1053,7 @@ pub(in crate::tui) fn render_step_failure_dialog(
 }
 
 pub(in crate::tui) struct CompletionResultDialogRenderOptions<'a> {
+    pub(in crate::tui) images: Option<&'a mut model_images::Images>,
     pub(in crate::tui) focused_button: CompletionResultDialogButton,
     pub(in crate::tui) reading: &'a mut DialogReading,
     pub(in crate::tui) selection: Option<&'a mut DialogBodySelectionState>,
@@ -1057,6 +1069,7 @@ pub(in crate::tui) fn render_completion_result_dialog(
     options: CompletionResultDialogRenderOptions<'_>,
 ) -> CompletionResultDialogHits {
     let CompletionResultDialogRenderOptions {
+        images,
         focused_button,
         reading,
         selection,
@@ -1151,8 +1164,17 @@ pub(in crate::tui) fn render_completion_result_dialog(
             let body_width = w.saturating_sub(2 + 2 * padding).max(1);
             let stacked = preview && body_width < row_width;
             let body = completion_body(dialog, body_width, palette, icon_mode);
+            let extra = images.as_ref().map_or(0, |images| {
+                images.result_space(
+                    Rect::new(0, 0, body_width, area.height),
+                    dialog.task_id,
+                    &dialog.step_id,
+                    dialog.execution,
+                    &body,
+                )
+            });
             let layout = Reading {
-                rows: body.row_count(),
+                rows: body.row_count() + extra,
                 chrome: 6 + u16::from(stacked),
                 baseline: completion_result_popup_rect(
                     area,
@@ -1173,7 +1195,6 @@ pub(in crate::tui) fn render_completion_result_dialog(
             }
         },
     );
-    let rendered_row_count = body.row_count();
     render_dialog_backdrop(frame, area, popup, palette, icon_mode, anchor.as_ref());
     frame.render_widget(Clear, popup);
     let mut selection = selection;
@@ -1216,11 +1237,30 @@ pub(in crate::tui) fn render_completion_result_dialog(
             .max(1)
     };
     let content_area = Rect::new(inner.x, inner.y, inner.width, body_height);
+    let mut body = body;
+    let mut images = images;
+    if let Some(images) = images.as_deref_mut()
+        && !matches!(
+            dialog.result,
+            CompletionResult::Tests(_) | CompletionResult::Unavailable(_)
+        )
+    {
+        images.result(
+            &mut body,
+            content_area,
+            dialog.task_id,
+            &dialog.step_id,
+            dialog.execution,
+            false,
+        );
+    }
+    let rendered_row_count = body.row_count();
     let mut scroll = dialog.body_scroll;
     reflow_reading(
         reading,
         content_area.width,
         &body,
+        images.as_ref().and_then(|images| images.dialog.as_ref()),
         |w| completion_body(dialog, w, palette, icon_mode),
         &mut scroll,
         selection.as_deref_mut(),
@@ -1266,6 +1306,9 @@ pub(in crate::tui) fn render_completion_result_dialog(
         palette,
     );
 
+    if let Some(images) = images {
+        images.paint(frame, content_area, dialog.body_scroll, &body.images, true);
+    }
     let mut x = centered_paragraph_x(inner.x, inner.width, row_width);
     let mut buttons = Vec::new();
     let labels = if hide_buttons { &[][..] } else { labels };
@@ -1324,10 +1367,13 @@ pub(in crate::tui) struct CardReading {
 
 impl CardReading {
     fn refit(&mut self, key: (Uuid, usize), start: usize, lines: &[String], scroll: &mut usize) {
-        let offset = scroll
-            .checked_sub(self.start)
-            .and_then(|i| self.offsets.get(i))
-            .copied();
+        let offset = scroll.checked_sub(self.start).and_then(|i| {
+            let offset = *self.offsets.get(i)?;
+            // Blank graphics rows share the following text's offset. Preserve
+            // the distance from that text when the card wraps again.
+            let last = self.offsets.partition_point(|&n| n <= offset) - 1;
+            Some((offset, last - i))
+        });
         self.offsets.clear();
         let mut count = 0;
         for line in lines {
@@ -1335,25 +1381,28 @@ impl CardReading {
             count += line.chars().filter(|c| !c.is_whitespace()).count();
         }
         if self.key == Some(key)
-            && let Some(offset) = offset
+            && let Some((offset, distance)) = offset
             && !lines.is_empty()
         {
-            *scroll = start
-                + self
-                    .offsets
-                    .partition_point(|&n| n <= offset)
-                    .saturating_sub(1);
+            let last = self
+                .offsets
+                .partition_point(|&n| n <= offset)
+                .saturating_sub(1);
+            let first = self.offsets.partition_point(|&n| n < self.offsets[last]);
+            *scroll = start + last.saturating_sub(distance).max(first);
         }
         self.key = Some(key);
         self.start = start;
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(in crate::tui) fn render_feature_suggestions_dialog(
     frame: &mut Frame<'_>,
     area: Rect,
     dialog: &mut FeatureSuggestionsDialog,
     reading: &mut CardReading,
+    images: &mut model_images::Images,
     anchor: Option<&DialogAnchor>,
     palette: ThemePalette,
     icon_mode: IconMode,
@@ -1367,7 +1416,7 @@ pub(in crate::tui) fn render_feature_suggestions_dialog(
         FEATURE_SUGGESTIONS_DIALOG_MIN_WIDTH,
         FEATURE_SUGGESTIONS_DIALOG_MAX_WIDTH,
     );
-    let (centered_popup, blocks) = fit_dialog(
+    let (centered_popup, mut blocks) = fit_dialog(
         area,
         width,
         FEATURE_SUGGESTIONS_DIALOG_MIN_WIDTH,
@@ -1421,6 +1470,28 @@ pub(in crate::tui) fn render_feature_suggestions_dialog(
         height: inner.height.max(1),
     };
 
+    let indent = feature_suggestion_reason_indent_width(content_area.width.into()) as u16;
+    let image_area = Rect::new(
+        content_area.x + indent,
+        content_area.y,
+        content_area.width.saturating_sub(indent),
+        content_area.height,
+    );
+    let mut projection = model_images::Projection::default();
+    for block in &mut blocks {
+        block.start = projection.map(block.start);
+        if block.index == dialog.selected && !block.slots.empty() {
+            projection = detail_images(
+                images,
+                &mut block.slots,
+                &mut block.reason_lines,
+                block.start + 1,
+                image_area,
+                dialog.task_id,
+                SUGGEST_FEATURES_STEP_ID,
+            );
+        }
+    }
     let rendered_row_count = feature_suggestion_blocks_rendered_row_count(&blocks);
     let max_scroll = rendered_row_count.saturating_sub(content_area.height as usize);
     if let Some(block) = blocks.iter().find(|b| b.index == dialog.selected) {
@@ -1516,6 +1587,8 @@ pub(in crate::tui) fn render_feature_suggestions_dialog(
         }
     }
 
+    images.paint(frame, image_area, dialog.scroll, &projection, true);
+
     FeatureSuggestionsDialogHits {
         rows: row_hits,
         adds: add_hits,
@@ -1531,11 +1604,13 @@ pub(in crate::tui) fn render_feature_suggestions_dialog(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(in crate::tui) fn render_audit_findings_dialog(
     frame: &mut Frame<'_>,
     area: Rect,
     dialog: &mut AuditFindingsDialog,
     reading: &mut CardReading,
+    images: &mut model_images::Images,
     anchor: Option<&DialogAnchor>,
     palette: ThemePalette,
     icon_mode: IconMode,
@@ -1546,7 +1621,7 @@ pub(in crate::tui) fn render_audit_findings_dialog(
         AUDIT_FINDINGS_DIALOG_MIN_WIDTH,
         AUDIT_FINDINGS_DIALOG_MAX_WIDTH,
     );
-    let (popup, (blocks, empty_lines)) = fit_dialog(
+    let (popup, (mut blocks, empty_lines)) = fit_dialog(
         area,
         width,
         AUDIT_FINDINGS_DIALOG_MIN_WIDTH,
@@ -1610,6 +1685,28 @@ pub(in crate::tui) fn render_audit_findings_dialog(
         height: inner.height.max(1),
     };
 
+    let indent = audit_finding_detail_indent_width(content_area.width.into()) as u16;
+    let image_area = Rect::new(
+        content_area.x + indent,
+        content_area.y,
+        content_area.width.saturating_sub(indent),
+        content_area.height,
+    );
+    let mut projection = model_images::Projection::default();
+    for block in &mut blocks {
+        block.start = projection.map(block.start);
+        if block.index == dialog.selected && !block.slots.empty() {
+            projection = detail_images(
+                images,
+                &mut block.slots,
+                &mut block.detail_lines,
+                block.start + 1,
+                image_area,
+                dialog.summary_task_id,
+                AUDIT_CODEBASE_SUMMARY_STEP_ID,
+            );
+        }
+    }
     let rendered_row_count = audit_finding_blocks_rendered_row_count(&blocks);
     let max_scroll = rendered_row_count.saturating_sub(content_area.height as usize);
 
@@ -1757,6 +1854,8 @@ pub(in crate::tui) fn render_audit_findings_dialog(
             }
         }
     }
+
+    images.paint(frame, image_area, dialog.scroll, &projection, true);
 
     AuditFindingsDialogHits {
         rows: row_hits,
@@ -2200,6 +2299,7 @@ struct FeatureSuggestionRenderBlock {
     index: usize,
     start: usize,
     title: String,
+    slots: model_images::Slots,
     reason_lines: Vec<String>,
 }
 
@@ -2209,6 +2309,60 @@ impl FeatureSuggestionRenderBlock {
             .saturating_add(1)
             .saturating_add(self.reason_lines.len())
     }
+}
+
+fn detail_lines(fields: Vec<String>, width: usize) -> (Vec<String>, model_images::Slots) {
+    let mut lines = vec![];
+    let mut slots = model_images::Slots::default();
+    for field in fields {
+        if !field.contains("![") {
+            lines.extend(dialog_wrap_plain_lines(&field, width));
+            continue;
+        }
+        let doc = assistant_preview(
+            &field,
+            ThemePalette::default(),
+            MarkdownPreviewOptions {
+                max_width: Some(width),
+                ..Default::default()
+            },
+        );
+        let start = lines.len();
+        lines.extend(doc.text.lines.iter().map(ToString::to_string));
+        slots.collect(&[(start, doc)]);
+    }
+    (lines, slots)
+}
+
+fn detail_images(
+    images: &mut model_images::Images,
+    slots: &mut model_images::Slots,
+    lines: &mut Vec<String>,
+    start: usize,
+    area: Rect,
+    task: Uuid,
+    step: &str,
+) -> model_images::Projection {
+    slots.result = true;
+    slots.embedded_only = true;
+    slots.map(|r| r + start);
+    let projection = images.project(
+        slots,
+        image_history::display::Scope::Step(task, step.to_owned(), None),
+        area,
+        start + lines.len(),
+    );
+    for (at, label, height, _) in projection.additions().rev() {
+        let row = at - start;
+        lines.splice(
+            row..row,
+            label
+                .into_iter()
+                .map(str::to_owned)
+                .chain(std::iter::repeat_n(String::new(), height)),
+        );
+    }
+    projection
 }
 
 fn feature_suggestion_render_blocks(
@@ -2244,12 +2398,13 @@ fn feature_suggestion_render_blocks(
                             )
                         },
                     ))
-                    .flat_map(|line| dialog_wrap_plain_lines(&line, reason_width))
                     .collect()
             } else {
                 Vec::new()
             };
+            let (reason_lines, slots) = detail_lines(reason_lines, reason_width);
             let block = FeatureSuggestionRenderBlock {
+                slots,
                 index,
                 start,
                 title,
@@ -2490,6 +2645,7 @@ struct AuditFindingRenderBlock {
     is_gap: bool,
     start: usize,
     title: String,
+    slots: model_images::Slots,
     detail_lines: Vec<String>,
 }
 
@@ -2533,11 +2689,9 @@ fn audit_finding_render_blocks(
                 format!("Fix prompt: {}", finding.fix_prompt),
             ]);
         }
-        let detail_lines = details
-            .into_iter()
-            .flat_map(|line| dialog_wrap_plain_lines(&line, detail_width))
-            .collect::<Vec<_>>();
+        let (detail_lines, slots) = detail_lines(details, detail_width);
         let block = AuditFindingRenderBlock {
+            slots,
             index,
             is_gap: false,
             start: block_start,
@@ -2568,11 +2722,9 @@ fn audit_finding_render_blocks(
                     format!("Investigation: {}", gap.investigation),
                 ]);
             }
-            let detail_lines = details
-                .into_iter()
-                .flat_map(|line| dialog_wrap_plain_lines(&line, detail_width))
-                .collect::<Vec<_>>();
+            let (detail_lines, slots) = detail_lines(details, detail_width);
             let block = AuditFindingRenderBlock {
+                slots,
                 index,
                 is_gap: true,
                 start: block_start,
@@ -3568,6 +3720,77 @@ mod tests {
     }
 
     #[test]
+    fn model_images_card_reading_keeps_each_graphics_row() {
+        let mut reading = CardReading::default();
+        let key = (Uuid::new_v4(), 1);
+        let lines = ["before", "", "", "", "after"].map(str::to_owned);
+        let mut scroll = 0;
+        reading.refit(key, 5, &lines, &mut scroll);
+        for row in (5..10).rev() {
+            scroll = row;
+            reading.refit(key, 5, &lines, &mut scroll);
+            assert_eq!(scroll, row);
+        }
+        scroll = 9;
+        reading.refit(
+            key,
+            3,
+            &["before".into(), "".into(), "after".into()],
+            &mut scroll,
+        );
+        assert_eq!(scroll, 5);
+    }
+
+    #[test]
+    fn model_images_reflow_dialog_selection_when_a_label_appears() {
+        let source = "![map](https://example.org/map.png)\n\nFollowing paragraph";
+        let body =
+            |w| completion_markdown_body(source, w, ThemePalette::default(), IconMode::Ascii);
+        let mut images = model_images::Images::default();
+        let area = Rect::new(0, 0, 40, 10);
+        let mut before = body(area.width);
+        let mut after = before.clone();
+        images.result(&mut before, area, Uuid::nil(), "plan", Some(1), true);
+        images.result(&mut after, area, Uuid::nil(), "plan", Some(1), false);
+        let row = before
+            .rows
+            .iter()
+            .position(|r| r.text.contains("Following"))
+            .unwrap();
+        let mut scroll = row;
+        let mut reading = DialogReading {
+            width: Some(area.width),
+            ..Default::default()
+        };
+        let mut selection = DialogBodySelectionState {
+            target: DialogBodySelectionTarget::Approval {
+                task_id: Uuid::nil(),
+                step_id: "plan".into(),
+            },
+            anchor: DialogBodySelectionPosition { row, column: 0 },
+            focus: DialogBodySelectionPosition { row, column: 9 },
+            dragging: false,
+            body_area: area,
+            scroll,
+            row_count: before.row_count(),
+        };
+        reflow_reading(
+            &mut reading,
+            area.width,
+            &after,
+            Some(&before.images),
+            body,
+            &mut scroll,
+            Some(&mut selection),
+        );
+        assert_eq!(scroll, row + 1);
+        assert_eq!(
+            after.selected_text(selection.range()).as_deref(),
+            Some("Following")
+        );
+    }
+
+    #[test]
     fn adaptive_markdown_selection_tracks_wrapped_endpoints() {
         let source = "alpha beta gamma delta epsilon zeta eta theta iota kappa lambda";
         let body =
@@ -3589,7 +3812,15 @@ mod tests {
             row_count: body(16).row_count(),
         };
         let wide = body(100);
-        reflow_reading(&mut reading, 100, &wide, body, &mut 0, Some(&mut selection));
+        reflow_reading(
+            &mut reading,
+            100,
+            &wide,
+            None,
+            body,
+            &mut 0,
+            Some(&mut selection),
+        );
         assert_eq!(selection.anchor.column, 2);
         assert_eq!(selection.focus.column, body(16).rows[0].display_width + 2);
         assert_eq!(
@@ -4149,6 +4380,7 @@ mod tests {
                 &mut reading,
                 10,
                 &narrow,
+                None,
                 |w| {
                     implementation_checkpoint_body(
                         &result,
@@ -4746,6 +4978,7 @@ pub(in crate::tui) fn render_user_question_dialog(
     options: UserQuestionDialogRenderOptions<'_>,
 ) -> UserQuestionDialogHits {
     let UserQuestionDialogRenderOptions {
+        images,
         mut panel,
         feedback,
         mut state,
@@ -4771,6 +5004,7 @@ pub(in crate::tui) fn render_user_question_dialog(
             area,
             question,
             ApprovalDialogRenderOptions {
+                images,
                 feedback,
                 state: state.as_deref_mut(),
                 selection,
@@ -5263,6 +5497,7 @@ pub(in crate::tui) fn render_user_question_dialog(
 }
 
 pub(in crate::tui) struct UserQuestionDialogRenderOptions<'a> {
+    pub(in crate::tui) images: Option<&'a mut model_images::Images>,
     pub(in crate::tui) panel: Option<&'a mut explain::Panel>,
     pub(in crate::tui) feedback: Option<&'a DialogTextEditState>,
     pub(in crate::tui) state: Option<&'a mut UserQuestionUiState>,
@@ -6120,7 +6355,7 @@ fn checkpoint_artifact_path(run: &RecentTask, step_id: &str) -> Utf8PathBuf {
         .unwrap_or_else(|| run.task_dir.join("missing-execution-artifact"))
 }
 
-fn checkpoint_artifact_text(path: &Utf8Path) -> Option<String> {
+fn checkpoint_artifact_text(path: &Utf8Path) -> Option<CheckpointBody> {
     crate::tui::projections::record_projection_load();
     let is_json = path
         .extension()
@@ -6128,9 +6363,10 @@ fn checkpoint_artifact_text(path: &Utf8Path) -> Option<String> {
     if is_json {
         return read_json::<serde_json::Value>(path)
             .ok()
-            .and_then(|value| serde_json::to_string_pretty(&value).ok());
+            .and_then(|value| serde_json::to_string_pretty(&value).ok())
+            .map(CheckpointBody::Text);
     }
-    fs::read_to_string(path).ok()
+    fs::read_to_string(path).ok().map(CheckpointBody::Markdown)
 }
 
 fn failure_checkpoint_body_text(run: &RecentTask, step_id: &str, question: &str) -> String {
@@ -6517,6 +6753,7 @@ pub(in crate::tui) struct ApprovalDialogRenderResult {
 }
 
 pub(in crate::tui) struct ApprovalDialogRenderOptions<'a> {
+    pub(in crate::tui) images: Option<&'a mut model_images::Images>,
     pub(in crate::tui) feedback: Option<&'a DialogTextEditState>,
     pub(in crate::tui) state: Option<&'a mut UserQuestionUiState>,
     pub(in crate::tui) reading: &'a mut DialogReading,
@@ -6571,6 +6808,7 @@ pub(in crate::tui) fn render_approval_dialog(
     options: ApprovalDialogRenderOptions<'_>,
 ) -> ApprovalDialogRenderResult {
     let ApprovalDialogRenderOptions {
+        images,
         feedback,
         mut state,
         reading,
@@ -6588,6 +6826,24 @@ pub(in crate::tui) fn render_approval_dialog(
         .min(area.width);
     let show_question = approval_dialog_shows_footer_question(question);
     let checklist = review_checklist(question);
+    let image_owner = match (&question.presentation, &question.checkpoint_body) {
+        (
+            UserQuestionPresentation::PlanApproval { plan_step },
+            Some(CheckpointBody::Plan {
+                document: Some(_),
+                execution,
+            }),
+        ) => Some((plan_step, *execution)),
+        (
+            UserQuestionPresentation::Checkpoint { step },
+            Some(CheckpointBody::Implementation(..) | CheckpointBody::Markdown(_)),
+        ) => Some((step, None)),
+        (
+            UserQuestionPresentation::ReviewApproval { review_step },
+            Some(CheckpointBody::Review(_)),
+        ) => Some((review_step, None)),
+        _ => None,
+    };
     let repair = state
         .as_deref()
         .filter(|_| checklist.is_some())
@@ -6658,7 +6914,17 @@ pub(in crate::tui) fn render_approval_dialog(
         let controls = controls + errors.len().saturating_sub(1) as u16;
         let (spacer, pinned) = pinned_body(content_width, limit, controls, body.row_count());
         let footer_height = controls + spacer + pinned.len() as u16;
-        let wrapped_body_row_count = body.row_count();
+        let extra = match (images.as_ref(), image_owner) {
+            (Some(images), Some((step, sequence))) if checklist.is_none() => images.result_space(
+                Rect::new(0, 0, content_width, limit),
+                question.task_id,
+                step,
+                sequence,
+                &body,
+            ),
+            _ => 0,
+        };
+        let wrapped_body_row_count = body.row_count() + extra;
         let desired_height = u16::try_from(wrapped_body_row_count)
             .unwrap_or(u16::MAX)
             .saturating_add(footer_height)
@@ -6792,6 +7058,19 @@ pub(in crate::tui) fn render_approval_dialog(
         Paragraph::new(pinned_lines).style(palette.text_style()),
         info,
     );
+    let mut body = body;
+    let mut images = images;
+    if let (Some(images), Some((step, sequence))) = (images.as_deref_mut(), image_owner) {
+        images.result(
+            &mut body,
+            chunks[0],
+            question.task_id,
+            step,
+            sequence,
+            checklist.is_some(),
+        );
+    }
+    let wrapped_body_row_count = body.row_count();
     let body_layout = approval_dialog_body_layout(chunks[0], wrapped_body_row_count);
     let plan_unavailable = matches!(
         question.checkpoint_body,
@@ -6815,6 +7094,7 @@ pub(in crate::tui) fn render_approval_dialog(
             reading,
             chunks[0].width,
             &body,
+            images.as_ref().and_then(|images| images.dialog.as_ref()),
             |w| approval_dialog_body(question, w, palette, icon_mode, Some(state)).0,
             &mut offset,
             selection.as_deref_mut(),
@@ -6941,6 +7221,9 @@ pub(in crate::tui) fn render_approval_dialog(
         selection.as_deref(),
         palette,
     );
+    if let Some(images) = images {
+        images.paint(frame, chunks[0], scroll, &body.images, true);
+    }
     let approval_body_hit_area = Rect {
         x: inner.x,
         y: body_layout.body_area.y,
@@ -7369,6 +7652,7 @@ fn approval_dialog_title_line(
         }
         Some(
             CheckpointBody::Plan { .. }
+            | CheckpointBody::Markdown(_)
             | CheckpointBody::Text(_)
             | CheckpointBody::ConflictScope(..),
         )
@@ -7487,7 +7771,11 @@ fn approval_dialog_body(
             let draft = state.and_then(|state| state.review.as_ref());
             return review_dialog_body(review, body_width, palette, draft);
         }
-        Some(CheckpointBody::Text(body) | CheckpointBody::ConflictScope(body, _)) => {
+        Some(
+            CheckpointBody::Markdown(body)
+            | CheckpointBody::Text(body)
+            | CheckpointBody::ConflictScope(body, _),
+        ) => {
             if matches!(
                 question.presentation,
                 UserQuestionPresentation::ReviewApproval { .. }
@@ -8000,6 +8288,34 @@ fn review_severity_color(impact: ReviewImpact, palette: ThemePalette) -> Color {
     }
 }
 
+fn review_issue_preview(
+    issue: &str,
+    prefix: Line<'static>,
+    width: u16,
+    palette: ThemePalette,
+) -> MarkdownPreviewText {
+    let indent = prefix.width();
+    let mut preview = assistant_preview(
+        issue,
+        palette,
+        MarkdownPreviewOptions {
+            max_width: Some(usize::from(width).saturating_sub(indent).max(1)),
+            ..Default::default()
+        },
+    );
+    if let (Some(line), Some(runs)) = (preview.text.lines.first_mut(), preview.layout.first_mut()) {
+        runs.splice(
+            0..0,
+            prefix
+                .spans
+                .iter()
+                .map(|s| Run::decoration(s.content.to_string(), s.style)),
+        );
+        line.spans.splice(0..0, prefix.spans);
+    }
+    preview
+}
+
 fn review_dialog_body(
     review: &ReviewCheckpoint,
     body_width: u16,
@@ -8008,6 +8324,7 @@ fn review_dialog_body(
 ) -> (SelectableDialogBody, Vec<usize>) {
     let mut builder = ExactTextBuilder::new(usize::from(body_width));
     let mut checkbox_rows = Vec::new();
+    let mut documents = vec![];
     let mut focus = None;
     let colors = palette.review_focus;
     if review.artifact.blockers.is_empty() {
@@ -8037,9 +8354,16 @@ fn review_dialog_body(
             ),
         ]);
         let indent = first.width();
-        first.push_span(issue.next().unwrap_or_default().to_owned());
-        let lines = std::iter::once(first).chain(issue.map(|line| Line::from(line.to_owned())));
-        let rows = builder.push_block(lines, Some(indent));
+        let rows = if row.issue.contains("![") {
+            let mut doc = review_issue_preview(row.issue.trim(), first, body_width, palette);
+            let lines = std::mem::take(&mut doc.text.lines);
+            documents.push((builder.line_count(), doc));
+            builder.push_block(lines, Some(indent))
+        } else {
+            first.push_span(issue.next().unwrap_or_default().to_owned());
+            let lines = std::iter::once(first).chain(issue.map(|line| Line::from(line.to_owned())));
+            builder.push_block(lines, Some(indent))
+        };
         checkbox_rows.push(rows.start);
         if focused {
             let style = Style::default()
@@ -8051,6 +8375,9 @@ fn review_dialog_body(
     }
     let mut body = builder.finish();
     body.focus = focus;
+    for (line, doc) in documents {
+        body.attach_markdown(line, doc);
+    }
     (body, checkbox_rows)
 }
 
@@ -8753,8 +9080,11 @@ impl TuiApp {
                 let hit = self.layout.completion_result_body_hit.as_ref()?;
                 let identity = TaskStepDialogIdentity::from_dialog(dialog);
                 let target = task_step_body_selection_target(kind, &identity);
-                let body =
+                let mut body =
                     completion_body(dialog, hit.text_area.width, self.palette, self.icon_mode);
+                if let Some(layout) = &self.images.dialog {
+                    body.insert_images(layout.clone(), hit.text_area.width);
+                }
                 let row_count = body.row_count();
                 Some((target, body, hit.text_area, hit.scroll, row_count))
             }
@@ -8834,13 +9164,16 @@ impl TuiApp {
                         ));
                     }
                     let hit = self.layout.approval_body_hit.as_ref()?;
-                    let (body, _) = approval_dialog_body(
+                    let (mut body, _) = approval_dialog_body(
                         &question,
                         hit.text_area.width,
                         self.palette,
                         self.icon_mode,
                         self.user_question_state.as_ref(),
                     );
+                    if let Some(layout) = &self.images.dialog {
+                        body.insert_images(layout.clone(), hit.text_area.width);
+                    }
                     let row_count = body.row_count();
                     return Some((target, body, hit.text_area, hit.scroll, row_count));
                 }
@@ -9931,20 +10264,25 @@ impl TuiApp {
         row_width: u16,
         viewport_height: usize,
     ) {
+        let projection = self.images.dialog.clone().unwrap_or_default();
         let Some(dialog) = self.pending_feature_suggestions_dialog_mut() else {
             return;
         };
         let viewport_height = viewport_height.max(1);
         let rendered_row_count = feature_suggestion_rendered_row_count(dialog, row_width);
-        let max_scroll = rendered_row_count.saturating_sub(viewport_height);
+        let max_scroll = projection
+            .map(rendered_row_count)
+            .saturating_sub(viewport_height);
         dialog.scroll = if delta.is_negative() {
             dialog.scroll.saturating_sub(delta.unsigned_abs())
         } else {
             dialog.scroll.saturating_add(delta as usize).min(max_scroll)
         };
-        if let Some(index) =
-            feature_suggestion_index_at_rendered_row(dialog, row_width, dialog.scroll)
-        {
+        if let Some(index) = feature_suggestion_index_at_rendered_row(
+            dialog,
+            row_width,
+            projection.unmap(dialog.scroll),
+        ) {
             dialog.selected = index.min(dialog.features.len().saturating_sub(1));
         }
     }
@@ -10275,18 +10613,23 @@ impl TuiApp {
         row_width: u16,
         viewport_height: usize,
     ) {
+        let projection = self.images.dialog.clone().unwrap_or_default();
         let Some(dialog) = self.pending_audit_findings_dialog_mut() else {
             return;
         };
         let viewport_height = viewport_height.max(1);
         let rendered_row_count = audit_finding_rendered_row_count(dialog, row_width);
-        let max_scroll = rendered_row_count.saturating_sub(viewport_height);
+        let max_scroll = projection
+            .map(rendered_row_count)
+            .saturating_sub(viewport_height);
         dialog.scroll = if delta.is_negative() {
             dialog.scroll.saturating_sub(delta.unsigned_abs())
         } else {
             dialog.scroll.saturating_add(delta as usize).min(max_scroll)
         };
-        if let Some(index) = audit_finding_index_at_rendered_row(dialog, row_width, dialog.scroll) {
+        if let Some(index) =
+            audit_finding_index_at_rendered_row(dialog, row_width, projection.unmap(dialog.scroll))
+        {
             dialog.selected = index.min(audit_visible_card_count(dialog).saturating_sub(1));
             dialog.selected_action = AuditFindingAction::Backlog;
         }
@@ -11675,17 +12018,16 @@ impl TuiApp {
                                         );
                                     Some(CheckpointBody::Implementation(result, presentation))
                                 }
-                                Err(_) => checkpoint_artifact_text(&artifact_path)
-                                    .map(CheckpointBody::Text),
+                                Err(_) => checkpoint_artifact_text(&artifact_path),
                             }
                         }
                         Some("CommitMessage") => match read_json::<CommitMessage>(&artifact_path) {
                             Ok(message) if validate_commit_message_contract(&message).is_ok() => {
                                 Some(CheckpointBody::CommitMessage(message))
                             }
-                            _ => checkpoint_artifact_text(&artifact_path).map(CheckpointBody::Text),
+                            _ => checkpoint_artifact_text(&artifact_path),
                         },
-                        _ => checkpoint_artifact_text(&artifact_path).map(CheckpointBody::Text),
+                        _ => checkpoint_artifact_text(&artifact_path),
                     }
                 }
             }

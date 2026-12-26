@@ -468,6 +468,7 @@ impl TuiApp {
         let (config, warning) = load_tui_config(&self.state_dir);
         self.footer_config = config.footer;
         self.icon_mode = config.icon_mode;
+        self.images.mode = config.model_images;
         self.theme_id = config.theme_id;
         self.palette = config.theme;
         self.max_auto_open_panes = config.panes.max_auto_open;

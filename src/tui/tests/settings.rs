@@ -165,6 +165,7 @@ fn settings_action_order_matches_keyboard_navigation_contract() {
         SettingsAction::MinimumReviewImpact,
         SettingsAction::ReviewEffort,
         SettingsAction::AutoReviewReworks,
+        SettingsAction::ModelImages,
         SettingsAction::SaveGlobalDefaults,
         SettingsAction::RerunOnboarding,
         SettingsAction::LabelDefinitions,
@@ -1371,7 +1372,7 @@ fn disabled_review_settings_gray_effort_preserves_choice_and_skips_navigation() 
     app.handle_settings_key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE));
     assert_eq!(
         app.settings.selection,
-        SettingsSelection::Action(SettingsAction::SaveGlobalDefaults)
+        SettingsSelection::Action(SettingsAction::ModelImages)
     );
     app.handle_settings_key(KeyEvent::new(KeyCode::Up, KeyModifiers::NONE));
     assert_eq!(
@@ -2420,7 +2421,7 @@ fn settings_preferences_layout_and_scroll_without_io() {
     for _ in 0..2 {
         let buffer = render_to_buffer(&mut app, 180, 52);
         let panel = app.layout.preference_panels[0];
-        assert_eq!(panel.height, 17);
+        assert_eq!(panel.height, 18);
         let x = panel.x + 1;
         for (offset, title) in [
             (1, "Tasks"),
@@ -2440,7 +2441,7 @@ fn settings_preferences_layout_and_scroll_without_io() {
                         && matches!(hit.kind, MainContentHitKind::SettingsAction(_)))
             );
         }
-        for (offset, action) in [2, 3, 5, 6, 7, 9, 10, 11, 13, 14, 15]
+        for (offset, action) in [2, 3, 5, 6, 7, 9, 10, 11, 13, 14, 15, 16]
             .into_iter()
             .zip(preference_actions())
         {
@@ -4654,7 +4655,7 @@ fn settings_general_omits_files_status_and_renders_without_io() {
         assert_eq!(app.layout.role_panels[0].height, 11, "{width}x{height}");
         assert_eq!(app.layout.role_panels[1].height, 8, "{width}x{height}");
         let preferences = app.layout.preference_panels[0];
-        assert_eq!(preferences.height, 17, "{width}x{height}");
+        assert_eq!(preferences.height, 18, "{width}x{height}");
         // Surplus height stays blank below Preferences.
         assert!(
             preferences.y + preferences.height < height,
@@ -4690,13 +4691,13 @@ fn difficulty_settings_short_terminal_redistributes_height_and_caps_panels() {
 
     render_to_buffer(&mut app, 120, 47);
     assert_eq!(app.layout.role_panels[1].height, 8);
-    assert_eq!(app.layout.preference_panels[0].height, 17);
+    assert_eq!(app.layout.preference_panels[0].height, 18);
     let preferences = app.layout.preference_panels[0];
     assert!(preferences.y + preferences.height < 47);
 
     render_to_buffer(&mut app, 120, 60);
     assert_eq!(app.layout.role_panels[1].height, 8);
-    assert_eq!(app.layout.preference_panels[0].height, 17);
+    assert_eq!(app.layout.preference_panels[0].height, 18);
     let preferences = app.layout.preference_panels[0];
     assert!(preferences.y + preferences.height < 60);
 }

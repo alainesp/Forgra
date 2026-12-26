@@ -55,6 +55,7 @@ pub(super) struct TaskTranscriptReplayCache {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct LiveSemanticTranscriptRenderCacheKey {
+    pub(super) direct_offsets: BTreeMap<Uuid, usize>,
     pub(super) version: u64,
     pub(super) fold_signature: u64,
     pub(super) palette: ThemePalette,
@@ -65,6 +66,7 @@ pub(super) struct LiveSemanticTranscriptRenderCacheKey {
 
 #[derive(Debug, Clone)]
 pub(super) struct LiveSemanticTranscriptRenderCache {
+    pub(super) images: model_images::Projection,
     pub(super) positions: WorkflowRows,
     pub(super) links: Vec<DocumentLink>,
     pub(super) call_rows: Vec<std::ops::Range<usize>>,
@@ -201,8 +203,8 @@ pub(super) struct ActiveTaskSemanticTranscriptState {
     events: Vec<crate::artifacts::TranscriptEvent>,
     overflow: SemanticOverflowStats,
     version: u64,
-    render_cache: Option<LiveSemanticTranscriptRenderCache>,
-    step_id: Option<String>,
+    pub(super) render_cache: Option<LiveSemanticTranscriptRenderCache>,
+    pub(super) step_id: Option<String>,
     transcript_path: Option<Utf8PathBuf>,
 }
 

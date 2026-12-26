@@ -6,7 +6,7 @@ use super::{
 use crate::harness_adapters::HarnessStreamEvent;
 use crate::log_redaction::redact_secrets;
 use crate::{
-    artifacts::{HarnessInvocationActual, StepUsageMetrics},
+    artifacts::{HarnessInvocationActual, StepUsageMetrics, TranscriptEvent},
     harness_adapters::{HarnessLiveAnswer, HarnessRequest, HarnessUserQuestion},
     muse_trust::{Consent, Policy, resolve},
 };
@@ -33,6 +33,10 @@ pub(crate) struct Outcome {
     #[serde(skip)]
     pub stderr: String,
     pub text: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub images: Vec<Uuid>,
+    #[serde(skip)]
+    pub streamed_reply: Option<(String, usize)>,
     pub question: Option<HarnessUserQuestion>,
     pub actual: HarnessInvocationActual,
     pub usage: StepUsageMetrics,
@@ -230,7 +234,10 @@ pub(crate) async fn execute(
             }
             retained.extend_from_slice(&buf[..n.min(65536 - retained.len())]);
         }
-        redact_secrets(&String::from_utf8_lossy(&retained))
+        let mut objects = crate::log_redaction::StderrObjects::default();
+        let mut safe = objects.filter(&String::from_utf8_lossy(&retained));
+        safe.push_str(objects.finish());
+        redact_secrets(&safe)
     });
     let mut rpc = Connection::new(
         BufReader::new(child.stdout.take().unwrap()),
@@ -684,6 +691,8 @@ async fn run(
         *active = Some((id.into(), turn.clone()));
         out.actual.turn_id = Some(turn.clone());
         let mut items = Items::default();
+        out.images.clear();
+        out.streamed_reply = None;
         loop {
             let idle = req.execution.idle_recovery.policy;
             let event = tokio::select! {
@@ -775,8 +784,25 @@ async fn run(
                 | "session/modelChanged"
                 | "session/reasoningEffortChanged" => {
                     ensure!(p["sessionId"] == id, "Missing Muse event owner");
-                    if method == "item/completed" {
-                        items.observe(p, &turn)?;
+                    let completed = method == "item/completed" && items.observe(p, &turn)?;
+                    if let Some(store) = &req.execution.output.images
+                        && method.starts_with("item/")
+                    {
+                        let markdown = chat.is_some()
+                            || req.output_format
+                                == crate::workflows::types::StepArtifactFormat::Markdown;
+                        for event in items
+                            .images(method, p, &turn, completed, markdown, plan, store, &mut out)?
+                        {
+                            if let Some(host) = chat.as_mut() {
+                                host.stream(HarnessStreamEvent::SemanticTranscript {
+                                    step_id: req.step_id.clone(),
+                                    event,
+                                })?;
+                            } else {
+                                emit_workflow_event(req, event);
+                            }
+                        }
                     }
                     state
                         .activity
@@ -785,7 +811,10 @@ async fn run(
                 _ => {}
             }
         }
-        out.text = items.finish()?;
+        out.text = match items.retained.take() {
+            Some(body) => body,
+            None => items.finish()?,
+        };
         state.activity = Default::default();
         if let Some(last) = out.records.last_mut() {
             last.effective_effort = out.actual.effort.clone();
@@ -833,6 +862,10 @@ async fn run(
                 }
             }
         }
+        if chat.is_none() && req.output_format == crate::workflows::types::StepArtifactFormat::Json
+        {
+            out.prepare_json(req);
+        }
         state.complete = true;
         if chat.is_none() && !state.owner.as_str().is_empty() {
             if policy.write {
@@ -861,17 +894,255 @@ async fn run(
     }
 }
 
+fn emit_workflow_event(req: &HarnessRequest, event: TranscriptEvent) {
+    if let Some(sender) = &req.execution.output.event_sender {
+        let _ = sender.send(HarnessStreamEvent::SemanticTranscript {
+            step_id: req.step_id.clone(),
+            event,
+        });
+    }
+}
+
+impl Outcome {
+    fn prepare_json(&mut self, req: &HarnessRequest) {
+        if !self.text.contains("![") && !self.text.contains("\\u") {
+            return;
+        }
+        let Some(store) = &req.execution.output.images else {
+            return;
+        };
+        let Some(mut value) = crate::acp::parse_json_output(&self.text) else {
+            return;
+        };
+        let validate = |value: &mut Value| match &req.execution.output.muse_validation {
+            Some(validation) => validation.validate(req, value),
+            None => crate::artifacts::validate_json(value, &req.output_schema),
+        };
+        // Leave invalid responses to the runner's usual repair path.
+        if validate(&mut value).is_err() {
+            return;
+        }
+        let mut events = vec![];
+        store.prose(&mut value, &mut events);
+        if !events.is_empty() && validate(&mut value).is_ok() {
+            self.text = value.to_string();
+            self.images.extend(
+                events
+                    .iter()
+                    .filter_map(crate::tui::image_history::reference),
+            );
+        }
+    }
+}
+
 #[derive(Default)]
 struct Items {
+    retained: Option<String>,
+    streams: std::collections::HashMap<String, MessageStream>,
+    buffered: usize,
     seen: std::collections::HashSet<(String, String)>,
     messages: Vec<(String, u64, String)>,
 }
 
+#[derive(Default)]
+struct MessageStream {
+    text: String,
+    final_answer: bool,
+    closed: bool,
+    revision: Option<u64>,
+    published: Option<(String, usize)>,
+}
+
 impl Items {
-    fn observe(&mut self, p: &Value, turn: &str) -> Result<()> {
+    // Only started assistant items own delta buffers. These are transient,
+    // separate from the redacted progress notice and the recovery checkpoint.
+    #[allow(clippy::too_many_arguments)]
+    fn images(
+        &mut self,
+        method: &str,
+        params: &Value,
+        turn: &str,
+        completed: bool,
+        markdown: bool,
+        plan: bool,
+        store: &crate::tui::image_history::ImageStore,
+        out: &mut Outcome,
+    ) -> Result<Vec<TranscriptEvent>> {
+        let item = &params["item"];
+        let done = method == "item/completed"
+            || (method == "item/updated"
+                && matches!(
+                    item["status"].as_str(),
+                    Some("completed" | "failed" | "cancelled")
+                ));
+        let mut terminal_text = String::new();
+        let stream = if method == "item/delta" {
+            if params.get("turnId").is_some_and(|t| t != turn)
+                || params.get("field").is_some_and(|f| f != "text")
+            {
+                return Ok(vec![]);
+            }
+            let Some(stream) = self.streams.get_mut(string(params, "itemId")?) else {
+                return Ok(vec![]);
+            };
+            let delta = params["delta"].as_str().unwrap_or_default();
+            if stream.closed {
+                return Ok(vec![]);
+            }
+            if self.buffered.saturating_add(delta.len())
+                > crate::tui::image_history::MAX_STREAM_BYTES
+            {
+                // Never join the next delta across a missing fragment.
+                self.buffered -= stream.text.len();
+                stream.text = String::new();
+                stream.closed = true;
+                return Ok(vec![]);
+            }
+            self.buffered += delta.len();
+            stream.text.push_str(delta);
+            if !delta.contains('\n') {
+                return Ok(vec![]);
+            }
+            stream
+        } else {
+            if item["kind"] != "agentMessage" || item["turnId"] != turn {
+                return Ok(vec![]);
+            }
+            let id = string(item, "itemId")?;
+            let revision = item["revision"]
+                .as_u64()
+                .context("Missing Muse item revision")?;
+            let stream = self.streams.entry(id.into()).or_default();
+            if stream.revision.is_some_and(|r| r >= revision) && !completed {
+                return Ok(vec![]);
+            }
+            stream.revision = Some(revision);
+            stream.final_answer = item["messagePhase"] == "finalAnswer";
+            if done {
+                stream.closed = true;
+                self.buffered -= stream.text.len();
+                terminal_text = std::mem::take(&mut stream.text);
+                // A terminal update can close progress, but only the native
+                // completed item establishes final-answer evidence.
+                if item["status"] != "completed" || (stream.final_answer && !completed) {
+                    return Ok(vec![]);
+                }
+            } else if let Some(text) = item["text"].as_str() {
+                self.buffered -= stream.text.len();
+                stream.text.clear();
+                stream.closed = self.buffered.saturating_add(text.len())
+                    > crate::tui::image_history::MAX_STREAM_BYTES;
+                if !stream.closed {
+                    stream.text.push_str(text);
+                    self.buffered += text.len();
+                }
+            }
+            stream
+        };
+        if stream.final_answer && !markdown {
+            return Ok(vec![]);
+        }
+        let final_answer = stream.final_answer;
+        let joined;
+        let source = if completed {
+            if out.streamed_reply.is_none()
+                && !self.messages.iter().any(|(_, _, s)| s.contains("!["))
+            {
+                return Ok(vec![]);
+            }
+            joined = joined_messages(&self.messages);
+            joined.as_str()
+        } else if done {
+            item["text"].as_str().unwrap_or(&terminal_text)
+        } else {
+            if !stream.text.contains("![") {
+                return Ok(vec![]);
+            }
+            if final_answer && !self.messages.is_empty() {
+                // All final items share one reply and one placement key. A
+                // streaming successor must retain the completed prefix too.
+                let mut prefix = joined_messages(&self.messages);
+                prefix.push('\n');
+                prefix.push_str(&stream.text);
+                joined = prefix;
+                joined.as_str()
+            } else {
+                stream.text.as_str()
+            }
+        };
+        let redact: fn(&str) -> String = if final_answer {
+            redact_secrets
+        } else {
+            crate::log_redaction::redact_transcript_text
+        };
+        let published = if final_answer {
+            &mut out.streamed_reply
+        } else {
+            &mut stream.published
+        };
+        if !source.contains("![") && published.is_none() {
+            return Ok(vec![]);
+        }
+        let key = published
+            .as_ref()
+            .map_or_else(|| Uuid::new_v4().to_string(), |(k, _)| k.clone());
+        let wrapped = plan && final_answer && source.trim_start().starts_with("<forgra_plan>");
+        let body = if wrapped {
+            let inner = source.trim_start().strip_prefix("<forgra_plan>").unwrap();
+            if done {
+                inner
+                    .trim_end()
+                    .strip_suffix("</forgra_plan>")
+                    .unwrap_or(inner)
+                    .trim_matches(['\r', '\n'])
+            } else {
+                inner.trim_start_matches(['\r', '\n'])
+            }
+        } else {
+            source
+        };
+        let capture = if done {
+            if !body.contains("![") {
+                store.clear_message(key.clone());
+            }
+            store.capture_markdown(key.clone(), body, Some(redact))
+        } else if let Some((_, capture)) = store.progress(&key, body, Some(redact)) {
+            capture
+        } else {
+            return Ok(vec![]);
+        };
+        if !final_answer && capture.events.is_empty() && published.is_none() {
+            return Ok(vec![]);
+        }
+        let (key, revision) = published.get_or_insert((key, 0));
+        *revision += 1;
+        let message = TranscriptEvent::tool_output(
+            Some(crate::codex_semantic::ASSISTANT_MESSAGE.into()),
+            None,
+            redact(&capture.text),
+        )
+        .with_item_id(Some(key.clone()))
+        .with_status(Some(revision.to_string()));
+        if completed {
+            out.images = capture.current;
+            self.retained = Some(
+                if wrapped && source.trim_end().ends_with("</forgra_plan>") {
+                    format!("<forgra_plan>{}</forgra_plan>", capture.text)
+                } else if wrapped {
+                    // A missing close tag must still fail Plan classification.
+                    format!("<forgra_plan>{}", capture.text)
+                } else {
+                    capture.text
+                },
+            );
+        }
+        Ok(std::iter::once(message).chain(capture.events).collect())
+    }
+
+    fn observe(&mut self, p: &Value, turn: &str) -> Result<bool> {
         let i = &p["item"];
         if i["kind"] != "agentMessage" || i["messagePhase"] != "finalAnswer" {
-            return Ok(());
+            return Ok(false);
         }
         ensure!(
             i["turnId"] == turn && i["status"] == "completed",
@@ -882,27 +1153,31 @@ impl Items {
         let body = string(i, "text")?;
         if let Some((_, last, text)) = self.messages.iter_mut().find(|m| m.0 == id) {
             ensure!(rev != *last || body == text, "Conflicting Muse revision");
-            if rev > *last {
-                *last = rev;
-                *text = body.into();
+            if rev <= *last {
+                return Ok(false);
             }
+            *last = rev;
+            *text = body.into();
         } else {
             self.messages.push((id.into(), rev, body.into()));
         }
-        Ok(())
+        Ok(true)
     }
-    fn finish(self) -> Result<String> {
+    fn finish(&self) -> Result<String> {
         ensure!(
             !self.messages.is_empty(),
             "Muse completed without final assistant content"
         );
-        Ok(self
-            .messages
-            .into_iter()
-            .map(|m| m.2)
-            .collect::<Vec<_>>()
-            .join("\n"))
+        Ok(joined_messages(&self.messages))
     }
+}
+
+fn joined_messages(messages: &[(String, u64, String)]) -> String {
+    messages
+        .iter()
+        .map(|(_, _, text)| text.as_str())
+        .collect::<Vec<_>>()
+        .join("\n")
 }
 
 fn matches_completion(state: &State, view: &Value) -> bool {
@@ -1159,4 +1434,39 @@ fn muse_consent_requires_one_matching_live_choice() {
         invalid.answer[key] = value;
         assert!(consent_approved(invalid, "current").is_err());
     }
+}
+
+#[test]
+fn image_history_muse_streaming_successor_preserves_completed_prefix() -> Result<()> {
+    let (_dir, root) = crate::test_support::temp_utf8_dir();
+    let (store, chart) = crate::tui::image_history::tests::execution(&root, "ask");
+    let mut items = Items::default();
+    let mut out = Outcome::default();
+    let mut observe = |id: &str, body: &str, done: bool| -> Result<_> {
+        let (method, status, rev) = if done {
+            ("item/completed", "completed", 2)
+        } else {
+            ("item/started", "running", 1)
+        };
+        let params = json!({"item":{"turnId":"t","kind":"agentMessage","messagePhase":"finalAnswer",
+            "itemId":id,"revision":rev,"text":body,"status":status}});
+        let completed = done && items.observe(&params, "t")?;
+        items.images(
+            method, &params, "t", completed, true, false, &store, &mut out,
+        )
+    };
+    let first = observe("a", &chart, true)?;
+    let id = crate::tui::image_history::reference(&first[1]).unwrap();
+    let second = format!("Second {}\n\n", chart.replace("chart", "other"));
+    let progress = observe("b", &second, false)?;
+    assert!(progress[0].body().contains(&id.to_string()));
+    assert!(store.metadata(vec![id])?.iter().any(|m| m.id == id));
+    let completed = observe("b", &second, true)?;
+    assert!(
+        completed
+            .iter()
+            .all(|e| crate::tui::image_history::reference(e).is_none())
+    );
+    assert_eq!(out.images[0], id);
+    Ok(())
 }

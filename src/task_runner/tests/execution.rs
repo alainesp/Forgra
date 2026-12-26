@@ -1,6 +1,174 @@
 use super::*;
 
 #[test]
+fn image_history_validation_rejects_payloads_without_echoing_them() -> Result<()> {
+    let step = mutating_step::<ImplementationResult>("implement", HarnessKind::FakeCodex, vec![])?;
+    for path in [
+        json!("data:image/png;base64,privatepayload"),
+        json!({"nested":{"type":"image","bytes":[241,242],"data":"privatepayload"}}),
+        json!("../ordinary"),
+    ] {
+        let mut value = json!({"summary":"ok","validation_summary":"ok","changed_files":[path]});
+        let error = validate_step_json(&step, &mut value, &WorkflowOutputSemanticContext::empty())
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("changed_files"), "{error}");
+        assert!(!error.contains("241") && !error.contains("privatepayload"));
+        assert_eq!(error.contains("ordinary"), path == "../ordinary");
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn image_history_exhausted_validation_redacts_retry_and_failure() -> Result<()> {
+    let (_temp, target) = temp_git_repo();
+    let mut step = read_only_step::<GateResult>("plan", HarnessKind::FakeCodex, vec![])?;
+    step.retries.structured_repair_retries = 0;
+    let invalid = || {
+        FakeAction::json(json!({
+            "passed":"data:image/png;base64,privatepayload","summary":"test"
+        }))
+    };
+    let fake = Arc::new(FakeHarnessAdapter::with_actions([(
+        "plan".into(),
+        vec![invalid(), invalid()],
+    )]));
+    let runner = fake_runner(Box::new(SingleStepWorkflow { step }), fake);
+    let outcome = runner
+        .start(
+            "single",
+            WorkflowInput {
+                user_prompt: "test".into(),
+                target: target.clone(),
+                input: None,
+                image_attachments: vec![],
+            },
+            1,
+        )
+        .await?;
+    assert_eq!(outcome.status, TaskStatus::WaitingForUser);
+    let store = ArtifactStore::open(&target, outcome.task_id)?;
+    let retries = store.failure_retries_for_step("plan")?;
+    assert_eq!(retries.len(), 1);
+    let metadata = store.read_metadata()?;
+    for error in [
+        &retries[0].error,
+        metadata.step("plan").unwrap().error.as_ref().unwrap(),
+    ] {
+        assert!(
+            error.contains("passed") && !error.contains("privatepayload"),
+            "{error}"
+        );
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn image_history_validates_original_handoff_before_capture() -> Result<()> {
+    use base64::{Engine, engine::general_purpose::STANDARD};
+    let (_temp, target) = temp_git_repo();
+    let mut step =
+        mutating_step::<ImplementationResult>("implement", HarnessKind::FakeCodex, vec![])?;
+    step.retries.structured_repair_retries = 1;
+    let mut out = std::io::Cursor::new(Vec::new());
+    image::DynamicImage::new_rgb8(3, 2).write_to(&mut out, image::ImageFormat::Png)?;
+    let payload = STANDARD.encode(out.get_ref());
+    let local = out.get_ref().clone();
+    let prose = format!("Diagram ![result](data:image/png;base64,{payload})");
+    let invalid = prose.clone();
+    let adapter = Arc::new(ScriptedHarnessAdapter::with_actions([(
+        "implement".into(),
+        vec![
+            scripted_action(move |_| {
+                scripted_json_response(json!({"summary":invalid,"changed_files":[]}))
+            }),
+            scripted_action(move |request| {
+                fs::write(request.cwd.join("diagram.png"), &local)?;
+                scripted_json_response(
+                    json!({"summary":prose,"changed_files":[],"validation_summary":"verified ![local](diagram.png)"}),
+                )
+            }),
+        ],
+    )]));
+    let runner = scripted_runner(Box::new(SingleStepWorkflow { step }), adapter);
+    let outcome = runner
+        .start(
+            "single",
+            WorkflowInput {
+                user_prompt: "implement".into(),
+                target: target.clone(),
+                input: None,
+                image_attachments: vec![],
+            },
+            1,
+        )
+        .await?;
+    assert_eq!(outcome.status, TaskStatus::Completed);
+    let store = ArtifactStore::open(&target, outcome.task_id)?;
+    let meta = store.read_metadata()?;
+    assert!(
+        !store
+            .execution(meta.step_execution("implement", 1).unwrap().sequence)?
+            .root()
+            .join("images")
+            .exists()
+    );
+    let artifact = store.read_artifact("implement")?;
+    let id = artifact["summary"]
+        .as_str()
+        .unwrap()
+        .strip_prefix("Diagram ![result](forgra:image/")
+        .unwrap()
+        .strip_suffix(')')
+        .unwrap()
+        .parse()?;
+    let sequence = meta.step_execution("implement", 2).unwrap().sequence;
+    let images = crate::tui::image_history::ImageStore::execution(&store, "implement", sequence)?;
+    assert_eq!(images.resolve(id)?.bytes, *out.get_ref());
+    let transcript = fs::read_to_string(store.execution(sequence)?.transcript_path())?;
+    let events = crate::artifacts::decode_transcript_events(&transcript)?.unwrap();
+    let refs: Vec<_> = events
+        .iter()
+        .filter_map(crate::tui::image_history::reference)
+        .collect();
+    assert_eq!(refs.len(), 2);
+    let messages = events
+        .windows(2)
+        .filter(|pair| crate::tui::image_history::reference(&pair[1]).is_some())
+        .map(|pair| &pair[0])
+        .collect::<Vec<_>>();
+    assert_eq!(messages.len(), 2);
+    assert_ne!(messages[0].item_id(), messages[1].item_id());
+    assert!(
+        messages
+            .iter()
+            .any(|event| event.body().contains(&id.to_string()))
+    );
+    assert!(
+        messages
+            .iter()
+            .any(|event| event.body().contains("diagram.png"))
+    );
+    assert_eq!(images.resolve(refs[1])?.bytes, out.into_inner());
+    for attempt in [1, 2] {
+        let dir = store
+            .execution(meta.step_execution("implement", attempt).unwrap().sequence)?
+            .root();
+        for file in fs::read_dir(dir)? {
+            let file = file?;
+            if file.file_type()?.is_file() {
+                assert!(
+                    !fs::read_to_string(file.path())?.contains(&payload),
+                    "{:?}",
+                    file.path()
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
+#[test]
 fn step_started_transcript_boundary_is_stable_across_later_appends() {
     let (_temp, root) = temp_utf8_dir();
     let metadata = TaskMetadata::new("test", root.clone(), None, TaskKind::Workflow, 1);

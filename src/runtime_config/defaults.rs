@@ -161,7 +161,15 @@ fn portable(config: &Value, tui: &Value) -> Result<Snapshot> {
     let mut preferences = select(
         tui,
         &[
-            "footer", "icons", "theme", "colors", "panes", "tasks", "git", "labels",
+            "footer",
+            "icons",
+            "model_images",
+            "theme",
+            "colors",
+            "panes",
+            "tasks",
+            "git",
+            "labels",
         ],
     );
     if let Some(preset) = tui.pointer("/onboarding/model_preset")

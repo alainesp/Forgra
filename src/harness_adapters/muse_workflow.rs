@@ -24,16 +24,31 @@ pub(super) async fn execute(request: HarnessRequest) -> Result<HarnessResponse> 
         .await
         .context(approval::ApprovalStop)?;
     let stdout = redact_secrets(&result.text);
+    if !result.images.is_empty()
+        && let Some(store) = &request.execution.output.images
+    {
+        store.mark_prepared();
+    }
     let output = if result.question.is_some() {
         None
     } else {
-        if let Some(sender) = &request.execution.output.event_sender {
-            let _ = sender.send(HarnessStreamEvent::SemanticTranscript {
-                step_id: request.step_id.clone(),
-                event: TranscriptEvent::Agent {
-                    body: stdout.clone(),
-                },
-            });
+        if result.streamed_reply.is_none()
+            && let Some(sender) = &request.execution.output.event_sender
+        {
+            // Structured replies and restored checkpoints have no live message.
+            let mut events = vec![TranscriptEvent::agent(stdout.clone())];
+            if !result.images.is_empty()
+                && let Some(store) = &request.execution.output.images
+                && let Ok(images) = store.recovered_events(result.images)
+            {
+                events.extend(images);
+            }
+            for event in events {
+                let _ = sender.send(HarnessStreamEvent::SemanticTranscript {
+                    step_id: request.step_id.clone(),
+                    event,
+                });
+            }
         }
         match request.output_format {
             StepArtifactFormat::Markdown => Some(HarnessOutput::Markdown(result.text)),

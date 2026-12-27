@@ -3197,6 +3197,13 @@ fn open_test_ask_plan_for_background_clear(
     (app, tx, logs, origin)
 }
 
+#[track_caller]
+fn assert_no_interactive_difficulty_labels(text: &str) {
+    for label in ["Implement 4–6", "Review 7–8"] {
+        assert!(!text.contains(label), "{text}");
+    }
+}
+
 fn composer_header_line_text(app: &mut TuiApp, width: u16, height: u16) -> String {
     let text = render_to_text(app, width, height);
     let composer = app.layout.composer.expect("composer layout");

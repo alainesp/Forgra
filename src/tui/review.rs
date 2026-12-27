@@ -87,7 +87,7 @@ impl ReviewScope {
     ) -> Result<Self> {
         anyhow::ensure!(
             requested_review_policy(config) == ApprovalPolicy::FullAccess,
-            "Review 7–8 approval changed"
+            "Review approval changed"
         );
         let profile = profile_name_for_role_or_default(config, ROLE);
         let roles: Vec<_> = config
@@ -615,7 +615,7 @@ impl TuiApp {
         let outer = centered_rect(
             88,
             if p.page == Page::Main {
-                6 + u16::from(muse) + u16::from(preview.warning)
+                6 + u16::from(muse) + u16::from(preview.detail.is_some())
             } else {
                 15
             },
@@ -628,11 +628,8 @@ impl TuiApp {
             Page::Recovered => "Recovered review",
             Page::Commit => "Commit",
         };
-        let mut heading = format!("{title} · Review 7–8 · {}", preview.label);
+        let heading = format!("{title} · {}", preview.label);
         let available = usize::from(outer.width.saturating_sub(4));
-        if display_width(&heading) > available {
-            heading = format!("{title} · {}", preview.label);
-        }
         // The idle header shows this same Review preview. On narrow screens
         // it can be the only visible label, unless the picker covers it.
         let header_visible = idle
@@ -653,9 +650,11 @@ impl TuiApp {
             return;
         }
         let rows = p.matches();
-        if preview.warning && inner.height > 1 {
+        if let Some(detail) = preview.detail
+            && inner.height > 1
+        {
             frame.render_widget(
-                Paragraph::new(preview.detail).style(Style::default().fg(self.palette.warning)),
+                Paragraph::new(detail).style(Style::default().fg(self.palette.warning)),
                 Rect { height: 1, ..inner },
             );
             inner.y += 1;

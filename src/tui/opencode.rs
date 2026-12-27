@@ -669,7 +669,7 @@ impl View {
                     String::new()
                 };
                 let body = Text::from(format!(
-                    "{} Cancel\n{} Trust Review Full Access\n\n{} can modify the actual checkout without tool prompts. This choice persists for Review 7–8 profile {} in {}.{}",
+                    "{} Cancel\n{} Trust Review Full Access\n\n{} can modify the actual checkout without tool prompts. This choice persists for Review profile {} in {}.{}",
                     if t.confirm { " " } else { ">" },
                     if t.confirm { ">" } else { " " },
                     scope.harness.label(),

@@ -470,7 +470,7 @@ impl TuiApp {
             if ask {
                 "Implement with Ask context"
             } else {
-                "Implement in this session"
+                "Implement plan"
             },
             "Implement in a clear session",
         ];
@@ -542,16 +542,17 @@ impl TuiApp {
                         | PlanChoice::ContinueWithoutAttachments
                 ) {
                     let remaining = usize::from(actions.width).saturating_sub(line.width());
-                    let label = format!(" · {}", preview.label);
+                    let mut label = format!(" · {}", preview.label);
                     if display_width(&label) <= remaining {
                         displayed = true;
-                        let full = format!("{label} · {}", preview.detail);
+                        if let Some(detail) = &preview.detail
+                            && display_width(&label) + 3 + display_width(detail) <= remaining
+                        {
+                            label.push_str(" · ");
+                            label.push_str(detail);
+                        }
                         line.push_span(Span::styled(
-                            if display_width(&full) <= remaining {
-                                full
-                            } else {
-                                label
-                            },
+                            label,
                             if preview.warning {
                                 Style::default().fg(palette.warning)
                             } else {

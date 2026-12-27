@@ -105,7 +105,7 @@ impl Cache {
 impl Snapshot {
     fn pending(&self) -> Option<&'static str> {
         match &self.authorization {
-            Authorization::Review { grant: None, .. } => Some("Review trust required"),
+            Authorization::Review { grant: None, .. } => Some("Trust required"),
             Authorization::MuseChat { granted: false, .. }
                 if self.requested == Policy::FullAccess =>
             {
@@ -129,13 +129,10 @@ impl Snapshot {
         }
     }
 
-    // Keep the resolver's complete reasons in history. The header usually has
-    // room for just the requested role, policy and a short explanation.
-    fn detail(&self, approval: &Resolution) -> String {
-        let role = role(self.mode);
-        let Some(reason) = &approval.reason else {
-            return role.into();
-        };
+    // Keep the resolver's complete reasons in history. The header already
+    // identifies the mode and shows the effective policy.
+    fn detail(&self, approval: &Resolution) -> Option<String> {
+        let reason = approval.reason.as_deref()?;
         let why = if self.mode == Mode::Review
             && self.common_dir.is_none()
             && matches!(self.provider, Provider::Codex | Provider::OpenCode)
@@ -154,16 +151,18 @@ impl Snapshot {
         } else if self.requested == Policy::ProviderAuto {
             if approval.effective == Policy::ProviderAuto {
                 "dangerous sandbox ignored"
+            } else if self.mode == Mode::Default {
+                "needs writable chat"
             } else {
                 "needs writable Default chat"
             }
         } else {
-            reason.as_str()
+            reason
         };
-        format!(
-            "{role} requested {} · {why}",
+        Some(format!(
+            "Requested {} · {why}",
             self.requested.display_label()
-        )
+        ))
     }
 
     fn description(&self) -> String {
@@ -174,8 +173,7 @@ impl Snapshot {
             .unwrap_or_default();
         let pending = self.pending().map(|p| format!(", {p}")).unwrap_or_default();
         format!(
-            "{} requested {}, effective {} ({}{agent}{pending})",
-            role(self.mode),
+            "requested {}, effective {} ({}{agent}{pending})",
             self.requested.display_label(),
             approval.effective.display_label(),
             approval.sandbox.cli_value()
@@ -183,18 +181,10 @@ impl Snapshot {
     }
 }
 
-fn role(mode: Mode) -> &'static str {
-    match mode {
-        Mode::Default => "Implement 4–6",
-        Mode::Plan => "Plan",
-        Mode::Review => "Review 7–8",
-    }
-}
-
 pub(in crate::tui) struct Preview {
     pub displayed: Option<Displayed>,
     pub label: String,
-    pub detail: String,
+    pub detail: Option<String>,
     pub warning: bool,
 }
 
@@ -298,22 +288,23 @@ impl TuiApp {
                     "Loading approvals…"
                 }
                 .into(),
-                detail: warning.unwrap_or(role(mode)).to_owned(),
+                detail: warning.map(str::to_owned),
                 warning: warning.is_some(),
             };
         };
         let approval = snapshot.resolve();
         let mut label = approval.effective.display_label().to_owned();
         let mut detail = snapshot.detail(&approval);
-        if let Some(pending) = snapshot.pending() {
+        let pending = snapshot.pending();
+        if let Some(pending) = pending {
             label = format!("{pending} · {label}");
         }
         if let Some(error) = warning {
             label = format!("Stale · {label}");
-            detail = format!("Refresh failed · {error}");
+            detail = Some(format!("Refresh failed · {error}"));
         }
         Preview {
-            warning: warning.is_some() || approval.reason.is_some() || snapshot.pending().is_some(),
+            warning: detail.is_some() || pending.is_some(),
             displayed: Some(Displayed {
                 key,
                 snapshot: value,
@@ -372,14 +363,15 @@ impl TuiApp {
                     "Muse workspace trust changed to {}",
                     if *b { "enabled" } else { "disabled" }
                 )
-            } else if previous.description() == current.description() {
-                format!("Authorization changed for {}", current.description())
             } else {
-                format!(
-                    "Permissions changed from {} to {}",
-                    previous.description(),
-                    current.description()
-                )
+                let mode = current.mode.label();
+                let before = previous.description();
+                let after = current.description();
+                if before == after {
+                    format!("Authorization changed for {mode} · {after}")
+                } else {
+                    format!("Permissions changed for {mode} from {before} to {after}")
+                }
             };
         let fresh = self.permission_previews.publish(key, current.clone());
         if let Some(origin) = origin {

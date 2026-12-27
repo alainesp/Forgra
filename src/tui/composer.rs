@@ -1987,7 +1987,7 @@ impl TuiApp {
             return self.composer_interactive_chat_header_line(area, y);
         }
         // The Dashboard remains in Workflow mode until Enter transfers the
-        // draft. A complete provider shortcut already identifies its role.
+        // draft. A complete provider shortcut already identifies its mode.
         if self.composer.mode == ComposerMode::Workflow
             && let Some(DraftCommand::Known(SlashCommandMetadata {
                 kind: SlashCommandKind::InteractiveSelector { harness, preset },
@@ -2005,10 +2005,10 @@ impl TuiApp {
                     self.palette.muted_style()
                 };
                 line.push_span(Span::styled(format!(" / {}", preview.label), style));
-                if (preset != InteractivePreset::Plan || preview.warning)
-                    && line.width() + 3 + display_width(&preview.detail) <= width
+                if let Some(detail) = preview.detail
+                    && line.width() + 3 + display_width(&detail) <= width
                 {
-                    line.push_span(Span::styled(format!(" · {}", preview.detail), style));
+                    line.push_span(Span::styled(format!(" · {detail}"), style));
                 }
                 self.record_header_permissions(preview.displayed);
             }
@@ -2113,11 +2113,11 @@ impl TuiApp {
                     + mode_width;
                 if required <= usize::from(area.width) {
                     self.push_composer_header_separator(&mut spans, &mut x);
-                    if required + display_width(&preview.detail) + 3 <= usize::from(area.width)
-                        && (mode != InteractivePreset::Plan || preview.warning)
+                    if let Some(detail) = preview.detail
+                        && required + display_width(&detail) + 3 <= usize::from(area.width)
                     {
                         spans.push(Span::styled(
-                            format!("{} · ", preview.detail),
+                            format!("{detail} · "),
                             self.palette.muted_style(),
                         ));
                     }
@@ -2506,7 +2506,7 @@ impl TuiApp {
         } else {
             INTERACTIVE_HEADER_RIGHT_GAP_MIN
         };
-        // Use spare room for the role and downgrade explanation only after
+        // Use spare room for the fallback explanation only after
         // protecting the ordinary header controls, context and notices.
         let mut detail = None;
         let mut right_width = right_width_for(&right_selected, context.is_some(), right_gap);
@@ -2519,13 +2519,13 @@ impl TuiApp {
                 })
         {
             self.record_header_permissions(preview.displayed);
-            let left = interactive_header_selected_width(&fields, &selected, action_selected);
-            let extra = display_width(&preview.detail) + 3;
-            if left + extra + right_width + 2 <= width
-                && (mode != InteractivePreset::Plan || preview.warning)
-            {
-                detail = Some(preview.detail);
-                right_width += extra;
+            if let Some(text) = preview.detail {
+                let left = interactive_header_selected_width(&fields, &selected, action_selected);
+                let extra = display_width(&text) + 3;
+                if left + extra + right_width + 2 <= width {
+                    detail = Some(text);
+                    right_width += extra;
+                }
             }
         }
         let right_width = right_width.min(width).min(usize::from(u16::MAX)) as u16;
@@ -5576,7 +5576,7 @@ impl TuiApp {
                     matches.push(SlashCommandMetadata {
                         name,
                         description: if preset == InteractivePreset::Review {
-                            "Start a fresh review with Review 7–8 permissions".into()
+                            "Start a fresh review".into()
                         } else {
                             format!("Switch to {} mode", preset.label())
                         },

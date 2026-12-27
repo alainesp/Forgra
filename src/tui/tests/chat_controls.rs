@@ -516,11 +516,16 @@ fn chat_modes_drafts_and_queued_turns_keep_their_own_mode() {
             app.cached_skill_names = vec!["plan".into(), "my-skill".into()];
             let dashboard = app.active_pane_tab_id().unwrap();
             app.composer.set_prompt("/".into());
+            let commands = app.composer_slash_command_matches();
             assert!(
-                !app.composer_slash_command_matches()
+                !commands
                     .iter()
                     .any(|c| matches!(c.kind, SlashCommandKind::ChatMode(_)))
             );
+            assert!(commands.iter().any(|c| {
+                c.name == format!("/{}-review", harness.id())
+                    && c.description == format!("Start a fresh {} review", harness.label())
+            }));
             app.composer.clear_prompt();
             app.open_chat_draft(harness, InteractivePreset::Review, 0);
             let id = app.active_pane_tab_id().unwrap();
@@ -531,9 +536,13 @@ fn chat_modes_drafts_and_queued_turns_keep_their_own_mode() {
             for _ in 0..2 {
                 app.composer.set_prompt(command.clone());
                 app.refresh_slash_completion(false);
+                let suggestion = &app.composer_slash_command_matches()[0];
                 assert!(
-                    matches!(app.composer_slash_command_matches()[0].kind, SlashCommandKind::ChatMode(mode) if mode == preset)
+                    matches!(suggestion.kind, SlashCommandKind::ChatMode(mode) if mode == preset)
                 );
+                if preset == InteractivePreset::Review {
+                    assert_eq!(suggestion.description, "Start a fresh review");
+                }
                 app.handle_key(enter, &tx, &logs).unwrap();
                 if preset == InteractivePreset::Review {
                     assert!(app.review_picker.is_some());
@@ -971,12 +980,18 @@ fn chat_modes_header_aligns_and_prioritizes_notice() {
 #[test]
 fn chat_header_orders_fields_for_every_provider_and_mode() {
     for harness in InteractiveHarness::all() {
-        for preset in [InteractivePreset::Default, InteractivePreset::Plan] {
-            let (_temp, root) = temp_root();
+        for preset in InteractivePreset::all() {
+            let (_temp, root) = if preset == InteractivePreset::Review {
+                temp_git_root()
+            } else {
+                temp_root()
+            };
             let mut app = test_app(root);
-            app.open_chat_draft(harness, preset, 0);
-            app.seed_permission_preview(harness, preset);
-            let config = app.effective_composer_target_config(harness, preset);
+            app.open_chat_draft(harness, preset.persistent(), 0);
+            if preset == InteractivePreset::Review {
+                app.composer.set_prompt("/review inspect".into());
+            }
+            let config = app.effective_composer_target_config(harness, preset.persistent());
             let unspecified = match harness {
                 InteractiveHarness::Muse => "Automatic",
                 InteractiveHarness::Antigravity => "Auto",
@@ -1006,37 +1021,58 @@ fn chat_header_orders_fields_for_every_provider_and_mode() {
             }
             parts.extend(speed.clone());
             let expected_left = format!(" {}", parts.join(" / "));
-            let buffer = render_to_buffer(&mut app, 180, 30);
-            let area = app.layout.composer.unwrap();
-            let header = buffer_row_text(&buffer, area.y, area.x, area.width);
-            if preset == InteractivePreset::Plan {
-                assert!(
-                    header.starts_with(&expected_left),
-                    "{harness:?} {preset:?}: {header}"
-                );
-                assert!(
-                    header.ends_with("Plan / Ask the User"),
-                    "{harness:?} {preset:?}: {header}"
-                );
-                let (mode_x, _) = text_position_in_row(&buffer, "Plan", area.y).unwrap();
+            let mode = match preset {
+                InteractivePreset::Default => "",
+                InteractivePreset::Plan => "Plan / ",
+                InteractivePreset::Review => "Review / ",
+            };
+            let header_area = |app: &TuiApp| {
+                let mut area = app.layout.composer.unwrap();
+                if let Some(button) = app.tree.anchor {
+                    area.width = button.x - area.x - 2;
+                }
+                area
+            };
+            {
+                let _guard = super::super::guarded_fs::forbid_io();
+                let buffer = render_to_buffer(&mut app, 180, 30);
+                let area = header_area(&app);
+                let header = buffer_row_text(&buffer, area.y, area.x, area.width);
+                let loading = format!("{mode}Loading approvals…");
                 assert_eq!(
-                    mode_x + super::super::display_width("Plan / Ask the User") as u16,
-                    area.right(),
-                    "{harness:?} {preset:?}: {header}"
+                    header.strip_suffix(&loading).unwrap().trim_end(),
+                    expected_left
                 );
-            } else {
-                let pending = if matches!(
+            }
+            app.seed_permission_preview(harness, preset);
+            let _guard = super::super::guarded_fs::forbid_io();
+            let buffer = render_to_buffer(&mut app, 180, 30);
+            let area = header_area(&app);
+            let header = buffer_row_text(&buffer, area.y, area.x, area.width);
+            assert_no_interactive_difficulty_labels(&header);
+            let pending = if preset == InteractivePreset::Default
+                && matches!(
                     harness,
                     InteractiveHarness::OpenCode | InteractiveHarness::Muse
                 ) {
-                    "Git trust required · "
-                } else {
-                    ""
-                };
-                let label = format!("Implement 4–6 · {pending}Ask the User");
+                "Git trust required · "
+            } else {
+                ""
+            };
+            let label = format!("{mode}{pending}Ask the User");
+            assert_eq!(
+                header.strip_suffix(&label).map(str::trim_end),
+                Some(expected_left.as_str()),
+                "{harness:?} {preset:?}: {header}"
+            );
+            if preset != InteractivePreset::Default {
+                let (mode_x, mode_y) =
+                    text_position_in_row(&buffer, preset.label(), area.y).unwrap();
+                assert_eq!(buffer[(mode_x, mode_y)].fg, app.palette.renamed);
                 assert_eq!(
-                    header.strip_suffix(&label).unwrap().trim_end(),
-                    expected_left
+                    mode_x + super::super::display_width(&label) as u16,
+                    area.right(),
+                    "{harness:?} {preset:?}: {header}"
                 );
             }
             assert!(!header.contains("Read-Only") && !header.contains("Ctx"));
@@ -1060,10 +1096,6 @@ fn chat_header_orders_fields_for_every_provider_and_mode() {
             assert!(app.layout.composer_control_hits.iter().all(|hit| {
                 hit.y == area.y && hit.x_start >= area.x && hit.x_end < area.right()
             }));
-            if preset == InteractivePreset::Plan {
-                let (mode_x, mode_y) = text_position_in_row(&buffer, "Plan", area.y).unwrap();
-                assert_eq!(buffer[(mode_x, mode_y)].fg, app.palette.renamed);
-            }
         }
     }
 }

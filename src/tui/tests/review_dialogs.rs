@@ -2883,7 +2883,7 @@ fn chat_header_right_aligns_modes_access_policies_and_review_for_all_providers()
         app.set_side_panel_visible(false);
         app.open_chat_draft(harness, InteractivePreset::Default, 0);
 
-        // Neither mode nor access is shown for an idle, default, unapproved chat.
+        // Default is implicit while the first approval preview loads.
         let buffer = render_to_buffer(&mut app, 200, 30);
         let area = app.layout.composer.unwrap();
         let header = buffer_row_text(&buffer, area.y, area.x, area.width);
@@ -2891,14 +2891,8 @@ fn chat_header_right_aligns_modes_access_policies_and_review_for_all_providers()
             header.trim_start().starts_with(harness.label()),
             "{harness:?}: {header}"
         );
-        assert!(
-            !header.trim_end().ends_with("Plan"),
-            "{harness:?}: {header}"
-        );
-        assert!(
-            !header.trim_end().ends_with("Review"),
-            "{harness:?}: {header}"
-        );
+        assert!(header.ends_with("Loading approvals…"), "{header}");
+        assert_no_interactive_difficulty_labels(&header);
 
         // Access alone is anchored to the right edge for every approval policy.
         for policy in [
@@ -3631,6 +3625,8 @@ async fn review_picker_mouse_and_filter_are_disk_free() {
         let _guard = super::super::guarded_fs::forbid_io();
         key(&mut app, KeyCode::Char(c));
         let screen = render_to_text(&mut app, 110, 32);
+        assert!(screen.contains("Commit · Loading approvals…"), "{screen}");
+        assert_no_interactive_difficulty_labels(&screen);
         assert!(screen.contains("initial"));
         assert!(screen.contains("Filter: i"));
         assert!(!screen.contains("Esc to go back"));
@@ -3743,6 +3739,12 @@ fn review_scope_matches_provider_and_rejects_changed_or_malformed_grants() {
         super::super::requested_review_policy(&saved),
         ApprovalPolicy::Auto
     );
+    assert_eq!(
+        super::super::ReviewScope::load(&root, harness, None)
+            .unwrap_err()
+            .to_string(),
+        "Review approval changed"
+    );
     write_forgra_config(&root, REVIEW_FULL_CONFIG);
     assert!(!changed.trusted().unwrap());
 }
@@ -3757,6 +3759,17 @@ fn review_cross_provider_consent_cancel_grant_revoke_and_outside_git() {
         app.open_chat_draft(harness, InteractivePreset::Default, 0);
         app.composer.chat_approval = Some(ApprovalPolicy::Auto);
         app.composer.set_prompt("/review inspect".into());
+        app.seed_permission_preview(harness, InteractivePreset::Review);
+        {
+            let _guard = super::super::guarded_fs::forbid_io();
+            let header = composer_header_line_text(&mut app, 180, 32);
+            assert_no_interactive_difficulty_labels(&header);
+            assert!(
+                header.contains("Review / Trust required · Full Access"),
+                "{header}"
+            );
+            assert_eq!(header.matches("Review").count(), 1, "{header}");
+        }
         let key = |app: &mut TuiApp, code| {
             app.handle_key(KeyEvent::new(code, KeyModifiers::NONE), &tx, &logs)
                 .unwrap();
@@ -3776,11 +3789,15 @@ fn review_cross_provider_consent_cancel_grant_revoke_and_outside_git() {
         key(&mut app, KeyCode::Down);
         key(&mut app, KeyCode::Enter);
         assert!(app.captured_chat_launches.as_ref().unwrap().is_empty());
-        let dialog = render_to_text(&mut app, 130, 32);
+        let dialog = render_to_text(&mut app, 240, 32);
+        assert_no_interactive_difficulty_labels(&dialog);
         assert!(dialog.contains("> Cancel"));
-        assert!(dialog.contains("audit"));
+        assert!(dialog.contains("can modify the actual checkout without tool prompts"));
+        assert!(dialog.contains("Review profile audit"));
+        assert!(dialog.contains(root.as_str()), "{dialog}");
         if harness == InteractiveHarness::OpenCode {
-            assert!(dialog.contains("plugins"));
+            assert!(dialog.contains("repository configuration and plugins"));
+            assert!(dialog.contains("Primary agent default"));
         }
         key(&mut app, KeyCode::Down);
         key(&mut app, KeyCode::Enter);
@@ -3799,6 +3816,18 @@ fn review_cross_provider_consent_cancel_grant_revoke_and_outside_git() {
         app.captured_chat_launches = Some(vec![]);
         app.open_chat_draft(harness, InteractivePreset::Default, 0);
         app.composer.set_prompt("/review inspect".into());
+        app.seed_permission_preview(harness, InteractivePreset::Review);
+        {
+            let _guard = super::super::guarded_fs::forbid_io();
+            let header = composer_header_line_text(&mut app, 220, 32);
+            assert_no_interactive_difficulty_labels(&header);
+            assert!(
+                header.contains("Requested Full Access · outside Git"),
+                "{header}"
+            );
+            assert!(header.ends_with("Review / Auto (Conservative)"), "{header}");
+            assert_eq!(header.matches("Review").count(), 1, "{header}");
+        }
         app.handle_key(
             KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
             &tx,

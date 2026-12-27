@@ -18,6 +18,23 @@ fn profile(provider: InteractiveHarness, policy: Option<ApprovalPolicy>) -> Stri
     .to_string()
 }
 
+fn assert_review_heading(screen: &str, policy: &str) {
+    assert_no_interactive_difficulty_labels(screen);
+    let expected = format!("Review · {policy}");
+    let heading = screen
+        .lines()
+        .find(|line| line.contains(&expected))
+        .unwrap_or_else(|| panic!("missing {expected} in {screen}"));
+    assert_eq!(heading.matches("Review").count(), 1, "{heading}");
+}
+
+fn assert_permission_change(app: &TuiApp, mode: InteractivePreset) {
+    let message = app.error_message.as_deref().expect("permission change");
+    assert_no_interactive_difficulty_labels(message);
+    assert_eq!(message.matches(mode.label()).count(), 1, "{message}");
+    assert!(message.contains("submit again"), "{message}");
+}
+
 #[test]
 fn interactive_permissions_all_sixty_role_policies() -> anyhow::Result<()> {
     let mut cases = 0;
@@ -298,6 +315,22 @@ fn interactive_permissions_cross_provider_and_explicit_default() -> anyhow::Resu
         assert_eq!(resolved.effective, AskUser);
         assert_ne!(resolved.sandbox, DangerFullAccess);
         assert!(resolved.reason.unwrap().contains("provider"));
+    }
+    app.open_chat_draft(Codex, Default, 0);
+    app.seed_permission_preview(Codex, Default);
+    {
+        let _guard = super::super::guarded_fs::forbid_io();
+        for width in [200, 40, 200] {
+            let header = composer_header_line_text(&mut app, width, 32);
+            assert_no_interactive_difficulty_labels(&header);
+            assert!(header.contains("Ask the User"), "{header}");
+            assert_eq!(
+                header.contains("Requested Full Access · no matching Codex trust"),
+                width == 200,
+                "{header}"
+            );
+            assert!(!header.contains("Default"), "{header}");
+        }
     }
     app.composer.chat_approval = Some(FullAccess);
     app.composer.opencode_approval = Some(AskUser);
@@ -1046,11 +1079,7 @@ async fn check_interactive_requests(provider: InteractiveHarness) -> anyhow::Res
             let enter = KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE);
             if mode == Review {
                 app.open_review();
-                let text = render_to_text(&mut app, 180, 35);
-                assert!(
-                    text.contains(&format!("Review 7–8 · {}", expected.display_label())),
-                    "{text}"
-                );
+                assert_review_heading(&render_to_text(&mut app, 180, 35), expected.display_label());
                 app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE), &tx, &logs)?;
             }
             let prefix = match mode {
@@ -1060,8 +1089,29 @@ async fn check_interactive_requests(provider: InteractiveHarness) -> anyhow::Res
             };
             app.composer
                 .set_prompt(format!("{prefix}INTERACTIVE_APPROVAL_PROBE"));
-            let header = composer_header_line_text(&mut app, 240, 35);
-            assert!(header.contains(expected.display_label()), "{header}");
+            let header = {
+                let _guard = super::super::guarded_fs::forbid_io();
+                composer_header_line_text(&mut app, 240, 35)
+            };
+            assert_no_interactive_difficulty_labels(&header);
+            let label = expected.display_label();
+            if mode == Default {
+                assert!(header.contains(label), "{header}");
+                assert!(!header.contains(&format!("Default / {label}")), "{header}");
+            } else {
+                let suffix = format!("{} / {label}", mode.label());
+                assert!(header.contains(&suffix), "{header}");
+                assert_eq!(header.matches(mode.label()).count(), 1, "{header}");
+            }
+            if requested != expected {
+                let why = if requested == FullAccess {
+                    "Muse limits this mode"
+                } else {
+                    "needs writable Default chat"
+                };
+                let detail = format!("Requested {} · {why}", requested.display_label());
+                assert!(header.contains(&detail), "{header}");
+            }
             app.handle_key(enter, &tx, &logs)?;
             while app.focused_chat().unwrap().status.is_running() {
                 app.handle_tui_message_with_sender(receive_tui_message(&mut rx).await, &tx);
@@ -1316,7 +1366,7 @@ async fn interactive_permissions_compare_only_after_paint_and_keep_input() -> an
         }
         app.handle_key(enter(), &tx, &logs)?;
         if !repaint {
-            assert!(app.error_message.as_ref().unwrap().contains("submit again"));
+            assert_permission_change(&app, Plan);
             assert_eq!(app.composer.prompt, original);
             assert_eq!(app.composer.collapsed_pastes.len(), 1);
             assert_eq!(app.composer.image_attachments.len(), 1);
@@ -1344,7 +1394,7 @@ async fn interactive_permissions_review_picker_retries_same_target_and_binds_con
     app.runtime_tx = Some(worker);
     {
         let _guard = super::super::guarded_fs::forbid_io();
-        assert!(render_to_text(&mut app, 130, 30).contains("Review 7–8 · Loading approvals"));
+        assert_review_heading(&render_to_text(&mut app, 130, 30), "Loading approvals…");
         render_to_text(&mut app, 50, 15);
     }
     app.handle_tui_message(next_preview(&mut rx).await);
@@ -1352,14 +1402,21 @@ async fn interactive_permissions_review_picker_retries_same_target_and_binds_con
         let _guard = super::super::guarded_fs::forbid_io();
         for code in [KeyCode::Down, KeyCode::Up] {
             app.handle_key(KeyEvent::new(code, KeyModifiers::NONE), &tx, &logs)?;
-            assert!(render_to_text(&mut app, 130, 30).contains("Review 7–8 · Ask the User"));
+            assert_review_heading(&render_to_text(&mut app, 130, 30), "Ask the User");
         }
     }
     write_forgra_config(&root, REVIEW_FULL_CONFIG);
     app.handle_key(enter(), &tx, &logs)?;
-    assert!(app.error_message.as_ref().unwrap().contains("submit again"));
+    assert_permission_change(&app, Review);
     assert_eq!(app.composer.interactive_preset, Plan);
     assert!(app.review_picker.is_some() && app.opencode_view.is_none());
+    {
+        let _guard = super::super::guarded_fs::forbid_io();
+        assert_review_heading(
+            &render_to_text(&mut app, 130, 30),
+            "Trust required · Full Access",
+        );
+    }
     let subdir = root.join("other");
     fs::create_dir(&subdir)?;
     let tab_id = app.active_pane_tab_id().unwrap();
@@ -1475,13 +1532,14 @@ fn interactive_permissions_review_compares_the_authorizing_grant() -> anyhow::Re
     app.captured_chat_launches = Some(vec![]);
     app.open_review();
     app.seed_permission_preview(Codex, Review);
-    assert!(render_to_text(&mut app, 160, 40).contains("Review 7–8 · Full Access"));
+    assert_review_heading(&render_to_text(&mut app, 160, 40), "Full Access");
     let before = Snapshot::load(&root, Codex, Review, &app.composer)?;
     grant("second", false)?;
     assert!(before.same_permissions(&Snapshot::load(&root, Codex, Review, &app.composer)?));
     grant("second", true)?;
     app.handle_key(enter(), &tx, &logs)?;
     assert!(app.captured_chat_launches.as_ref().unwrap().is_empty());
+    assert_permission_change(&app, Review);
     assert!(
         app.error_message
             .as_deref()
@@ -1509,7 +1567,11 @@ async fn interactive_permissions_implementation_rechecks_selection_even_after_re
         {
             let _guard = super::super::guarded_fs::forbid_io();
             let screen = render_to_text(&mut app, 180, 32);
-            assert!(screen.contains("Loading approvals"), "{screen}");
+            assert_no_interactive_difficulty_labels(&screen);
+            assert!(
+                screen.contains("Implement in a clear session · Loading approvals…"),
+                "{screen}"
+            );
             render_to_text(&mut app, 46, 24);
         }
         app.handle_tui_message(next_preview(&mut rx).await);
@@ -1517,8 +1579,13 @@ async fn interactive_permissions_implementation_rechecks_selection_even_after_re
             let _guard = super::super::guarded_fs::forbid_io();
             for width in [180, 46, 180] {
                 let screen = render_to_text(&mut app, width, 32);
+                assert_no_interactive_difficulty_labels(&screen);
                 if width == 180 {
-                    assert!(screen.contains("Implement 4–6"), "{screen}");
+                    assert!(
+                        screen.contains("Implement in a clear session · Ask the User"),
+                        "{screen}"
+                    );
+                    assert!(!screen.contains("Ask the User ·"), "{screen}");
                 }
             }
         }
@@ -1551,13 +1618,7 @@ async fn interactive_permissions_implementation_rechecks_selection_even_after_re
                 PlanChoice::ImplementCurrent
             }
         );
-        assert!(
-            app.error_message
-                .as_ref()
-                .is_some_and(|s| s.contains("submit again")),
-            "{:?}",
-            app.error_message
-        );
+        assert_permission_change(&app, Default);
         assert!(app.captured_chat_launches.as_ref().unwrap().is_empty());
         app.activate_tab_by_id(id);
         app.handle_key(enter(), &tx, &logs)?;
@@ -1600,7 +1661,15 @@ fn interactive_permissions_muse_plan_consent_precedes_replacement() -> anyhow::R
         let (mut app, tx, logs, origin) = open_test_plan_for(root.clone(), Muse);
         let session = app.focused_chat().unwrap().session_id;
         app.seed_permission_preview(Muse, Default);
-        render_to_text(&mut app, 180, 36);
+        {
+            let _guard = super::super::guarded_fs::forbid_io();
+            let screen = render_to_text(&mut app, 180, 36);
+            assert_no_interactive_difficulty_labels(&screen);
+            assert!(
+                screen.contains("Implement plan · chat-full-access grant required · Full Access"),
+                "{screen}"
+            );
+        }
         if background {
             plan_number_key(&mut app, &tx, '2');
             let pending = app.pending_plan_choice.clone().unwrap();
@@ -1859,6 +1928,39 @@ fn interactive_permissions_shortcut_keeps_controls_on_the_selected_provider() ->
     assert_eq!(launch.preset, Plan);
     assert_eq!(launch.harness_options.model.as_deref(), Some("saved-codex"));
     Ok(())
+}
+
+#[test]
+fn interactive_permissions_dashboard_shortcuts_show_each_mode_once() {
+    for provider in InteractiveHarness::all() {
+        let (_tmp, root) = writable_chat_root(provider);
+        let mut app = test_app(root);
+        app.set_side_panel_visible(false);
+        for mode in InteractivePreset::all() {
+            let suffix = match mode {
+                Default => "",
+                Plan => "-plan",
+                Review => "-review",
+            };
+            app.composer
+                .set_prompt(format!("/{}{suffix} inspect", provider.id()));
+            for ready in [false, true] {
+                let policy = if ready {
+                    app.seed_permission_preview(provider, mode);
+                    "Ask the User"
+                } else {
+                    "Loading approvals…"
+                };
+                let _guard = super::super::guarded_fs::forbid_io();
+                let expected = format!("{} / {} / {policy}", provider.label(), mode.label());
+                for width in [180, 72, 180] {
+                    let header = composer_header_line_text(&mut app, width, 32);
+                    let (preview, _) = header.split_once('[').expect("composer toggle");
+                    assert_eq!(preview.trim(), expected);
+                }
+            }
+        }
+    }
 }
 
 #[test]

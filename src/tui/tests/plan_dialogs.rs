@@ -804,9 +804,10 @@ fn interactive_proposal_context_defaults_and_resize() {
     use crate::agent_progress::Context;
 
     for harness in InteractiveHarness::all() {
-        let (_tmp, root) = temp_git_root();
+        let (_tmp, root) = writable_chat_root(harness);
         let (mut app, tx, logs) = test_app_with_channels(root);
         app.open_chat_draft(harness, InteractivePreset::Plan, 0);
+        app.seed_permission_preview(harness, InteractivePreset::Default);
         let id = app.active_pane_tab_id().unwrap();
         let tab = app.codex_session_tab_mut_by_id(id).unwrap();
         tab.is_draft = false;
@@ -849,11 +850,12 @@ fn interactive_proposal_context_defaults_and_resize() {
                     .find(|line| line.contains("1. Implement"))
                     .unwrap();
                 assert!(
-                    first.contains(&format!("Implement in this session{suffix}")),
+                    first.contains(&format!("Implement plan{suffix} · Ask the User")),
                     "{text}"
                 );
                 assert_eq!(first.contains("(Ctx"), !suffix.is_empty());
-                assert!(text.contains("2. Implement in a clear session"));
+                assert!(text.contains("2. Implement in a clear session · Ask the User"));
+                assert_no_interactive_difficulty_labels(&text);
                 if matches!(used, 80 | 100) {
                     let pos = text_position(&buffer, suffix.trim()).unwrap();
                     let expected = if used == 80 {

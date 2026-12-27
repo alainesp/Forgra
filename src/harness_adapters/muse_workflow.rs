@@ -12,11 +12,7 @@ pub(super) async fn execute(request: HarnessRequest) -> Result<HarnessResponse> 
             .as_ref()
             .context("Muse requires a pinned skill source")?;
         ensure!(&source.name == skill, "Muse skill source mismatch");
-        let contents = std::fs::read_to_string(&source.path)?;
-        ensure!(
-            crate::trust_store::sha256_hex(contents.as_bytes()) == source.content_sha256,
-            "Pinned skill changed"
-        );
+        let contents = source.verified_contents()?;
         prompt = format!("Selected skill {skill}:\n{contents}\n\n{prompt}");
     }
     let (prompt, plan) = acp_workflow::workflow_prompt(&request, prompt)?;

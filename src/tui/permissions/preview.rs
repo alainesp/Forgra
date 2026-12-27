@@ -105,6 +105,12 @@ impl Cache {
 impl Snapshot {
     fn pending(&self) -> Option<&'static str> {
         match &self.authorization {
+            Authorization::Claude {
+                repository: false, ..
+            } if self.mode == Mode::Default => Some("repository trust required"),
+            Authorization::Claude { full: false, .. } if self.requested == Policy::FullAccess => {
+                Some("Claude Code Full Access grant required")
+            }
             Authorization::Review { grant: None, .. } => Some("Trust required"),
             Authorization::MuseChat { granted: false, .. }
                 if self.requested == Policy::FullAccess =>
@@ -121,7 +127,10 @@ impl Snapshot {
             Authorization::None
                 if self.common_dir.is_none()
                     && self.mode == Mode::Default
-                    && matches!(self.provider, Provider::Muse | Provider::OpenCode) =>
+                    && matches!(
+                        self.provider,
+                        Provider::Muse | Provider::OpenCode | Provider::Claude
+                    ) =>
             {
                 Some("Git trust required")
             }

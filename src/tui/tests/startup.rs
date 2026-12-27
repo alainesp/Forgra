@@ -401,6 +401,7 @@ fn async_project_refresh_discards_stale_results_and_gates_pending_worker() {
         }),
         git_history: Ok(GitHistorySnapshot::default()),
         backlog_items: Ok(Vec::new()),
+        claude_skills: vec![],
         skill_names: Ok(vec!["stale".to_owned()]),
         worktrees: Ok(WorktreeSnapshot::default()),
         forgra_config: None,
@@ -459,6 +460,7 @@ fn synchronous_project_refresh_invalidates_pending_async_snapshot() {
         }),
         git_history: Ok(GitHistorySnapshot::default()),
         backlog_items: Ok(Vec::new()),
+        claude_skills: vec![],
         skill_names: Ok(vec!["stale".to_owned()]),
         worktrees: Ok(WorktreeSnapshot::default()),
         forgra_config: None,
@@ -1354,7 +1356,13 @@ fn review_during_startup_recovers_both_inputs_independently() {
         assert_ne!(old_id, review_id);
         let launch = &app.captured_chat_launches.as_ref().unwrap()[1];
         assert_eq!(launch.review, Some(super::super::ReviewTarget::Custom));
-        assert_eq!(launch.skill.as_deref(), Some("inspect"));
+        assert_eq!(
+            launch.skill.as_deref(),
+            (harness != InteractiveHarness::Claude).then_some("inspect")
+        );
+        if harness == InteractiveHarness::Claude {
+            assert!(launch.prompt.contains("/inspect"));
+        }
         assert!(launch.prompt.contains("one\ntwo\nthree"));
         assert_eq!(launch.image_attachments.len(), 1);
         assert_eq!(launch.display_prompt.as_deref(), Some(input.as_str()));

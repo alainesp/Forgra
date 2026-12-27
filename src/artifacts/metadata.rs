@@ -1238,6 +1238,8 @@ pub struct TaskMetadata {
     /// OpenCode integration from preserved pre-removal OpenCode records.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub acp_backed: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub claude_acp_backed: bool,
     pub title: String,
     pub prompt: String,
     #[serde(rename = "task_id")]
@@ -1343,6 +1345,7 @@ impl TaskMetadata {
         let title = task_title_from_prompt(&prompt);
         Self {
             acp_backed: false,
+            claude_acp_backed: false,
             title,
             prompt,
             id: Uuid::new_v4(),
@@ -1385,45 +1388,46 @@ impl TaskMetadata {
         self.updated_at = OffsetDateTime::now_utc();
     }
 
-    pub(crate) fn uses_acp_opencode(&self) -> bool {
-        let is_opencode = |harness: crate::workflows::types::HarnessKind| {
-            harness.real_kind() == crate::workflows::types::HarnessKind::OpenCode
-        };
+    fn uses_provider(&self, provider: crate::workflows::types::HarnessKind) -> bool {
+        let matches_provider =
+            |harness: crate::workflows::types::HarnessKind| harness.real_kind() == provider;
         self.steps.iter().any(|step| {
-            step.harness.is_some_and(is_opencode)
+            step.harness.is_some_and(matches_provider)
                 || step
                     .latest_harness_invocation
                     .as_ref()
-                    .is_some_and(|invocation| is_opencode(invocation.harness))
+                    .is_some_and(|invocation| matches_provider(invocation.harness))
                 || step
                     .explanation_usage
                     .iter()
-                    .any(|usage| is_opencode(usage.harness))
+                    .any(|usage| matches_provider(usage.harness))
         }) || self.step_executions.iter().any(|execution| {
             execution
                 .invocation
                 .as_ref()
-                .is_some_and(|invocation| is_opencode(invocation.harness))
+                .is_some_and(|invocation| matches_provider(invocation.harness))
                 || execution
                     .forecast
                     .iter()
-                    .any(|selection| is_opencode(selection.harness))
+                    .any(|selection| matches_provider(selection.harness))
                 || execution
                     .requests
                     .iter()
-                    .any(|request| is_opencode(request.selection.harness))
+                    .any(|request| matches_provider(request.selection.harness))
         }) || self.graph.as_ref().is_some_and(|graph| {
             graph.steps().iter().any(|step| {
                 matches!(step.kind, crate::workflows::types::StepKind::Harness)
-                    && is_opencode(step.harness)
+                    && matches_provider(step.harness)
             })
-        }) || self.runtime_options.as_ref().is_some_and(|options| {
-            options.uses_harness_kind(crate::workflows::types::HarnessKind::OpenCode)
-        })
+        }) || self
+            .runtime_options
+            .as_ref()
+            .is_some_and(|options| options.uses_harness_kind(provider))
     }
 
     pub(crate) fn sync_acp_backed_marker(&mut self) {
-        self.acp_backed |= self.uses_acp_opencode();
+        self.acp_backed |= self.uses_provider(crate::workflows::types::HarnessKind::OpenCode);
+        self.claude_acp_backed |= self.uses_provider(crate::workflows::types::HarnessKind::Claude);
     }
 
     pub fn tracker_source(&self) -> Option<crate::connectors::TrackerItemSource> {

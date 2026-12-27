@@ -168,6 +168,32 @@ fn artifact_store_writes_metadata_and_artifacts() {
 }
 
 #[test]
+fn claude_invocation_history_requires_task_marker_and_rejects_nested_fake_provider() {
+    let (_temp, store) = temp_store();
+    store.acquire_execution_for_write("git", Some(1)).unwrap();
+    let path = store.harness_invocations_path("git");
+    let mut history = json!([{
+        "step_id":"git", "invocation_index":1, "attempt":1,
+        "mode":"read_only", "harness":"claude", "cwd":store.root(),
+        "started_at":time::OffsetDateTime::UNIX_EPOCH, "status":"running"
+    }]);
+    let reject = |history: &Value| {
+        write_json(&path, history).unwrap();
+        let before = fs::read(&path).unwrap();
+        let error = read_task_for_scan(&store.metadata_path()).unwrap_err();
+        assert!(error.is::<UnsupportedRecord>() && error.to_string().contains("claude"));
+        assert_eq!(fs::read(&path).unwrap(), before);
+    };
+    reject(&history);
+    let mut metadata = store.read_metadata().unwrap();
+    metadata.claude_acp_backed = true;
+    store.replace_metadata(&metadata).unwrap();
+    read_task_for_scan(&store.metadata_path()).unwrap();
+    history[0]["actual"] = json!({"provider":"fake_claude"});
+    reject(&history);
+}
+
+#[test]
 fn artifact_store_reads_empty_harness_invocation_audits_as_empty() {
     let (_temp, store) = temp_store();
     store.acquire_execution_for_write("git", Some(1)).unwrap();
@@ -635,6 +661,16 @@ fn unsupported_acp_session_blocks_discovery_without_rewriting_files() {
     .unwrap();
     assert!(read_task_for_scan(&store.metadata_path()).is_ok());
     let mut session: Value = read_json(&path).unwrap();
+    session["provider"] = json!("claude");
+    write_json(&path, &session).unwrap();
+    let bytes = fs::read(&path).unwrap();
+    assert!(
+        read_task_for_scan(&store.metadata_path())
+            .unwrap_err()
+            .is::<UnsupportedRecord>()
+    );
+    assert_eq!(fs::read(&path).unwrap(), bytes);
+    session.as_object_mut().unwrap().remove("provider");
     session["unexpected"] = json!(true);
     write_json(&path, &session).unwrap();
     let bytes = fs::read(&path).unwrap();

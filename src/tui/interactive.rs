@@ -7,6 +7,7 @@ pub(super) enum InteractiveHarness {
     Antigravity,
     OpenCode,
     Muse,
+    Claude,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -32,6 +33,10 @@ const INTERACTIVE_AGENT_INFOS: &[InteractiveHarnessInfo] = &[
         harness: InteractiveHarness::Muse,
         kind: HarnessKind::Muse,
     },
+    InteractiveHarnessInfo {
+        harness: InteractiveHarness::Claude,
+        kind: HarnessKind::Claude,
+    },
 ];
 
 impl InteractiveHarness {
@@ -46,6 +51,7 @@ impl InteractiveHarness {
             "antigravity" | "agy" => Some(Self::Antigravity),
             "opencode" => Some(Self::OpenCode),
             "muse" => Some(Self::Muse),
+            "claude" => Some(Self::Claude),
             _ => None,
         }
     }
@@ -67,6 +73,9 @@ impl InteractiveHarness {
         self.info().kind
     }
 
+    pub(super) fn supports_text_files(self) -> bool {
+        matches!(self, Self::Claude | Self::OpenCode)
+    }
     pub(super) fn is_acp(self) -> bool {
         self.harness_kind().is_acp()
     }

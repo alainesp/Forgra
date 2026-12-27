@@ -179,7 +179,6 @@ fn composer_slash_commands_filter_and_complete() {
         SlashCommandKind::WorkflowSelector { workflow_id } if workflow_id == "ask"
     ));
     assert!(!matches.iter().any(|command| command.name == "/research"));
-    assert!(!matches.iter().any(|command| command.name == "/claude"));
     let mut commands = matches[workflow_slash_count..].iter();
     for (name, harness) in [
         ("codex", InteractiveHarness::Codex),
@@ -187,6 +186,7 @@ fn composer_slash_commands_filter_and_complete() {
         ("agy", InteractiveHarness::Antigravity),
         ("opencode", InteractiveHarness::OpenCode),
         ("muse", InteractiveHarness::Muse),
+        ("claude", InteractiveHarness::Claude),
     ] {
         for (suffix, preset) in [
             ("", InteractivePreset::Default),

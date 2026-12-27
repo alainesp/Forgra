@@ -50,7 +50,9 @@ pub(crate) use self::codex_questions::{
     codex_user_question_options, codex_user_question_text,
 };
 pub use self::fake::{FakeAction, FakeEffect, FakeHarnessAdapter, FakeHarnessCall};
-pub use self::routing::{AntigravityAdapter, CodexAdapter, MuseAdapter, OpenCodeAdapter};
+pub use self::routing::{
+    AntigravityAdapter, ClaudeAdapter, CodexAdapter, MuseAdapter, OpenCodeAdapter,
+};
 pub(crate) use self::stream_display::{
     CodexJsonlDisplayFormatter, normalize_codex_jsonl_display_text,
 };

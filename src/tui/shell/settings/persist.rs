@@ -289,7 +289,7 @@ impl TuiApp {
             .effective_role_profile(role)
             .for_display(&self.model_catalog);
         // Workflow pickers retain their separate fallback effort choices.
-        if profile.harness == HarnessKind::Muse {
+        if matches!(profile.harness, HarnessKind::Muse | HarnessKind::Claude) {
             let efforts = profile
                 .model
                 .as_deref()

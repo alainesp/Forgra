@@ -132,7 +132,53 @@ pub(crate) fn pre_removal_opencode_harness_id(value: &Value) -> Option<&str> {
     None
 }
 
+pub(crate) fn validate_claude_marker(path: &camino::Utf8Path, value: &Value) -> Result<()> {
+    validate_claude_references(path, value, value["claude_acp_backed"] == true)
+}
+
+pub(crate) fn validate_claude_references(
+    path: &camino::Utf8Path,
+    value: &Value,
+    marked: bool,
+) -> Result<()> {
+    fn check(value: &Value, marked: bool, marked_explanations: bool) -> Result<(), &str> {
+        match value {
+            Value::Array(items) => {
+                for item in items {
+                    check(item, marked, marked_explanations)?;
+                }
+            }
+            Value::Object(map) => {
+                for (key, item) in map {
+                    if matches!(
+                        key.as_str(),
+                        "harness" | "provider" | "actual_provider" | "interactive_harness"
+                    ) && let Some(id) = item.as_str()
+                        && (matches!(id, "fake_claude" | "fake-claude")
+                            || (id == "claude" && !marked))
+                    {
+                        return Err(id);
+                    }
+                    // A mixed chat can authorize its Explain history independently.
+                    let child_marked =
+                        marked || (marked_explanations && key == "explanation_usage");
+                    check(item, child_marked, marked_explanations)?;
+                }
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+    check(value, marked, value["claude_explanations"] == true).map_err(|id| {
+        UnsupportedRecord(format!(
+            "{path}: unsupported harness '{id}' in retired Claude record"
+        ))
+        .into()
+    })
+}
+
 fn parse_task_metadata(path: &camino::Utf8Path, value: Value) -> Result<TaskMetadata> {
+    validate_claude_marker(path, &value)?;
     if value.get("acp_backed").and_then(Value::as_bool) != Some(true)
         && let Some(id) = pre_removal_opencode_harness_id(&value)
     {

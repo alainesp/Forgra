@@ -36,9 +36,15 @@ fn assert_permission_change(app: &TuiApp, mode: InteractivePreset) {
 }
 
 #[test]
-fn interactive_permissions_all_sixty_role_policies() -> anyhow::Result<()> {
+fn interactive_permissions_all_role_policies() -> anyhow::Result<()> {
     let mut cases = 0;
-    for provider in [Codex, Antigravity, OpenCode, Muse] {
+    for provider in [
+        Codex,
+        Antigravity,
+        OpenCode,
+        Muse,
+        InteractiveHarness::Claude,
+    ] {
         let (_temp, root) = temp_git_root();
         let app = test_app(root.clone());
         for policy in [
@@ -75,12 +81,16 @@ fn interactive_permissions_all_sixty_role_policies() -> anyhow::Result<()> {
                 let snapshot = Snapshot::load(&root, provider, mode, &app.composer)?;
                 let requested = policy.unwrap_or(AskUser);
                 let effective = match (provider, mode, requested) {
-                    (_, Plan | Review, ProviderAuto) | (Muse, Plan | Review, FullAccess) => Auto,
+                    (_, Plan | Review, ProviderAuto)
+                    | (Muse, Plan | Review, FullAccess)
+                    | (InteractiveHarness::Claude, Plan, FullAccess) => Auto,
                     _ => requested,
                 };
                 let sandbox = match (provider, mode, effective) {
-                    (OpenCode, Plan, _) | (Muse, Plan | Review, _) => ReadOnly,
-                    (Muse, Default, _) => WorkspaceWrite,
+                    (OpenCode, Plan, _) | (Muse | InteractiveHarness::Claude, Plan | Review, _) => {
+                        ReadOnly
+                    }
+                    (Muse | InteractiveHarness::Claude, Default, _) => WorkspaceWrite,
                     (_, _, FullAccess) => DangerFullAccess,
                     (_, Default, _) => WorkspaceWrite,
                     _ => ReadOnly,
@@ -104,7 +114,7 @@ fn interactive_permissions_all_sixty_role_policies() -> anyhow::Result<()> {
             }
         }
     }
-    assert_eq!(cases, 60);
+    assert_eq!(cases, 75);
     Ok(())
 }
 
@@ -1042,6 +1052,9 @@ async fn check_interactive_requests(provider: InteractiveHarness) -> anyhow::Res
                 _ => requested,
             };
             match provider {
+                InteractiveHarness::Claude => {
+                    unreachable!("Claude uses the embedded adapter fixture")
+                }
                 Codex if requested == FullAccess => {
                     crate::codex_trust::trust_codex_config(&root, &cfg)?;
                 }
@@ -1151,6 +1164,9 @@ async fn check_interactive_requests(provider: InteractiveHarness) -> anyhow::Res
                 );
             }
             match provider {
+                InteractiveHarness::Claude => {
+                    unreachable!("Claude uses the embedded adapter fixture")
+                }
                 Codex => {
                     let requests = fs::read_to_string(root.join("requests.jsonl"))?;
                     let turn = requests

@@ -1895,10 +1895,7 @@ impl TuiApp {
                     lines.push(Line::from(format!(
                         "{}: {} / {} models",
                         cap.name,
-                        if matches!(h, HarnessKind::Antigravity | HarnessKind::OpenCode)
-                            && !cap.available
-                            && cap.executable_available()
-                        {
+                        if h.is_acp() && !cap.available && cap.executable_available() {
                             format!("ACP unverified / {}", cap.auth)
                         } else {
                             cap.auth.clone()
@@ -2438,6 +2435,13 @@ impl TuiApp {
             }
 
             let mut providers = Vec::new();
+            if self.limit_relevance.claude {
+                providers.push(FooterRenderedField {
+                    field,
+                    spans: self.claude_limits.footer(self.palette),
+                    view: LimitsView::Claude,
+                });
+            }
             if self.limit_relevance.muse {
                 providers.push(FooterRenderedField {
                     field,
@@ -2665,6 +2669,15 @@ impl TuiApp {
                 detail.push(HarnessLimitsDetailRow::ResetCredits { known_empty: false });
             }
         }
+        if view == LimitsView::Claude
+            || (view == LimitsView::Overview && self.limit_relevance.claude)
+        {
+            if view == LimitsView::Overview {
+                detail.push(HarnessLimitsDetailRow::Text(String::new()));
+                detail.push(HarnessLimitsDetailRow::Text("Claude Code".into()));
+            }
+            detail.extend(self.claude_limits.rows(now_epoch));
+        }
         if view == LimitsView::Muse || (view == LimitsView::Overview && self.limit_relevance.muse) {
             if view == LimitsView::Overview {
                 detail.push(HarnessLimitsDetailRow::Text(String::new()));
@@ -2762,6 +2775,7 @@ impl TuiApp {
         let mut title = Line::from(match overlay.view {
             LimitsView::Overview => "Harness Limits",
             LimitsView::Codex => "Codex Harness Limits",
+            LimitsView::Claude => "Claude Code Harness Limits",
             LimitsView::Muse => "Muse Harness Limits",
             LimitsView::Antigravity => "Antigravity Harness Limits",
             LimitsView::OpenCode => "OpenCode Harness Limits",

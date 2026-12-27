@@ -142,7 +142,8 @@ impl TuiApp {
         mut launch: InteractiveLaunchOptions,
     ) -> Result<bool> {
         let Some(tab) = self.focused_chat().filter(|t| {
-            t.status.is_running()
+            t.harness != InteractiveHarness::Claude
+                && t.status.is_running()
                 && !t.active_options.as_ref().is_some_and(|o| o.compact)
                 && !t.is_draft
                 && t.pending_first_send.is_none()

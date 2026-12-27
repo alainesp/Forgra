@@ -203,6 +203,8 @@ fn reconcile_counter(total: &mut u64, reported: &Value, regressed: &mut bool) ->
 /// ACP prompt replies are aggregates. Steering and idle recovery can overlap, but all
 /// their replies and the cumulative session charge belong to one Forgra turn.
 pub(super) struct TurnUsage {
+    claude_context: Option<(u64, Option<u64>)>,
+    claude_thinking: Option<u64>,
     compactions: u64,
     live: LiveTracker,
     turn_id: String,
@@ -317,8 +319,16 @@ impl TurnUsage {
     }
 
     pub(super) fn new(session: &Session, live: Option<LiveUsageHandle>) -> Self {
-        let opening_usd = session.last_session_usd;
+        // Claude Code reports the total for this CLI process. A resumed
+        // session starts a new process and a new balance.
+        let opening_usd = if session.provider() == Provider::Claude {
+            Some(0.0)
+        } else {
+            session.last_session_usd
+        };
         Self {
+            claude_context: None,
+            claude_thinking: None,
             compactions: 0,
             live: LiveTracker {
                 handle: live.unwrap_or_default(),
@@ -660,6 +670,13 @@ impl TurnUsage {
             None => None,
         };
         if let Some(id) = prompt {
+            if session.provider() == Provider::Claude {
+                self.claude_context = super::usage_context_values(update).or(self.claude_context);
+                self.claude_thinking = update
+                    .pointer("/_meta/acpAdapter/thinkingTokens")
+                    .and_then(Value::as_u64)
+                    .or(self.claude_thinking);
+            }
             self.observe_tokens(
                 id,
                 &update["usage"],
@@ -733,6 +750,14 @@ impl TurnUsage {
         let (terminal_total, exact_usd, partial_usd) =
             self.accounting.charges(open_code, &self.prompts);
         if let Some(first) = records.first_mut() {
+            if session.provider() == Provider::Claude {
+                if let Some((used, capacity)) = self.claude_context {
+                    first.context_used_tokens = Some(used);
+                    first.context_window_tokens = capacity;
+                }
+                first.reasoning_tokens = self.claude_thinking;
+                first.effective_effort = session.current_value("thought_level").map(str::to_owned);
+            }
             first.reported_turn_usd = exact_usd.clone();
             first.reported_turn_usd_partial = partial_usd.clone();
         }

@@ -6,9 +6,9 @@ use std::path::PathBuf;
 use anyhow::{Context, Result, anyhow, bail};
 use camino::{Utf8Path, Utf8PathBuf};
 use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
 
 use crate::git::GitRepo;
+use crate::trust_store::sha256_hex;
 use crate::workflows::types::HarnessKind;
 
 const PROJECT_SKILL_ROOTS: &[&str] = &[
@@ -53,17 +53,29 @@ impl PinnedSkillSource {
             .with_context(|| format!("canonicalizing skill source '{path}'"))?;
         let canonical = Utf8PathBuf::from_path_buf(canonical)
             .map_err(|path| anyhow!("skill source path is not UTF-8: {}", path.display()))?;
-        let content_sha256 = skill_file_sha256(&canonical)?;
+        let bytes =
+            fs::read(&canonical).with_context(|| format!("reading skill source '{canonical}'"))?;
         Ok(Self {
             name,
             path: canonical,
-            content_sha256,
+            content_sha256: sha256_hex(&bytes),
         })
     }
 
     pub fn verify(&self) -> Result<()> {
-        let actual = skill_file_sha256(&self.path)
+        self.read_verified_bytes().map(drop)
+    }
+
+    // Embed exactly the bytes we verified, even if the file changes afterwards.
+    pub(crate) fn verified_contents(&self) -> Result<String> {
+        String::from_utf8(self.read_verified_bytes()?)
+            .with_context(|| format!("skill source '{}' is not UTF-8", self.path))
+    }
+
+    fn read_verified_bytes(&self) -> Result<Vec<u8>> {
+        let bytes = fs::read(&self.path)
             .with_context(|| format!("verifying pinned skill source '{}'", self.path))?;
+        let actual = sha256_hex(&bytes);
         if actual != self.content_sha256 {
             bail!(
                 "pinned skill source '{}' for skill '{}' changed: expected SHA-256 {}, found {}",
@@ -73,7 +85,7 @@ impl PinnedSkillSource {
                 actual
             );
         }
-        Ok(())
+        Ok(bytes)
     }
 }
 
@@ -86,6 +98,18 @@ pub struct SkillRegistry {
 impl SkillRegistry {
     pub fn discover(base: &Utf8Path) -> Result<Self> {
         Self::discover_with_home(base, home_dir())
+    }
+
+    pub(crate) fn claude(base: &Utf8Path) -> Result<Self> {
+        use crate::claude_trust::{Action, update};
+        let mut registry = Self::default();
+        if !update(base, Action::Inspect, None).is_ok_and(|g| g.repository) {
+            return Ok(registry);
+        }
+        for dir in project_scan_dirs(base)?.into_iter().chain(home_dir()) {
+            registry.scan_root(&dir.join(".claude/skills"));
+        }
+        Ok(registry)
     }
 
     pub fn discover_with_home(base: &Utf8Path, home: Option<Utf8PathBuf>) -> Result<Self> {
@@ -220,6 +244,7 @@ pub fn skill_command_token(harness: HarnessKind, skill: &str) -> String {
         HarnessKind::Codex | HarnessKind::FakeCodex => format!("${skill}"),
         HarnessKind::Antigravity | HarnessKind::FakeAntigravity => format!("/{skill}"),
         HarnessKind::Muse
+        | HarnessKind::Claude
         | HarnessKind::OpenCode
         | HarnessKind::FakeOpenCode
         | HarnessKind::FakeMuse => format!("/{skill}"),
@@ -240,12 +265,6 @@ fn read_skill_at(path: &Utf8Path) -> Result<Option<DiscoveredSkill>> {
         name,
         sources: vec![skill_file],
     }))
-}
-
-fn skill_file_sha256(path: &Utf8Path) -> Result<String> {
-    let bytes = fs::read(path).with_context(|| format!("reading skill source '{path}'"))?;
-    let digest = Sha256::digest(&bytes);
-    Ok(digest.iter().map(|byte| format!("{byte:02x}")).collect())
 }
 
 fn skill_name_from_text(text: &str, fallback: &str) -> Result<String> {
@@ -424,6 +443,12 @@ mod tests {
             "5b87aeb4871f58b2ca367525e36c307c9ac9262d89084ecbb87ae0017f63b306"
         );
         pin.verify().unwrap();
+        assert_eq!(
+            pin.verified_contents().unwrap(),
+            fs::read_to_string(&skill_file).unwrap()
+        );
+        fs::write(&skill_file, "modified").unwrap();
+        assert!(pin.verified_contents().is_err());
     }
 
     #[test]

@@ -49,7 +49,8 @@ pub(crate) enum Readiness {
 impl HarnessCapability {
     pub(crate) fn executable_available(&self) -> bool {
         self.available
-            || (matches!(self.name.as_str(), "antigravity" | "muse") && self.path.is_some())
+            || (matches!(self.name.as_str(), "antigravity" | "muse" | "claude")
+                && self.path.is_some())
     }
 
     pub(crate) fn readiness(&self) -> Readiness {
@@ -268,6 +269,9 @@ fn check_harness(harness: HarnessKind, options: DoctorOptions) -> HarnessCapabil
     if harness == HarnessKind::Muse {
         return muse_launcher(crate::commands::resolve_muse().ok());
     }
+    if harness == HarnessKind::Claude {
+        return crate::claude::diagnose();
+    }
     let status = command_status(harness.command_name(), VERSION_ARGS);
     let acp_available = status.version.is_some()
         && command_status(harness.command_name(), &["acp", "--help"])
@@ -416,6 +420,9 @@ fn harness_adapter_detail(harness: HarnessKind) -> Option<&'static str> {
         HarnessKind::Antigravity => Some(
             "agy acp (ACP v1), --sandbox for read-only roles unless Full Access is selected, sign in with agy acp --login",
         ),
+        HarnessKind::Claude => {
+            Some("Claude Code (embedded ACP v1), restricted inspection, forgra trust claude")
+        }
         HarnessKind::Muse => Some("muse serve (MSP), run CLI Doctor for a live probe"),
         HarnessKind::OpenCode => Some(
             "opencode acp (ACP v1), OPENCODE_CONFIG_CONTENT read-only agent for read-only roles, repository trust with forgra trust opencode",
@@ -612,6 +619,11 @@ mod tests {
                     HarnessKind::Muse,
                     "muse",
                     "muse serve (MSP), run CLI Doctor for a live probe"
+                ),
+                (
+                    HarnessKind::Claude,
+                    "claude",
+                    "Claude Code (embedded ACP v1), restricted inspection, forgra trust claude"
                 ),
             ]
         );

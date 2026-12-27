@@ -1,5 +1,122 @@
 use super::*;
 
+fn opened_claude(turn: &Turn<'_>) -> (Session, bool, Resolution) {
+    let session = serde_json::from_value(json!({
+        "provider": "claude", "session_id": "s", "cwd": turn.cwd
+    }))
+    .unwrap();
+    (session, false, turn.approval.clone())
+}
+
+#[tokio::test(start_paused = true)]
+async fn claude_idle_cancels_without_sending_a_second_prompt() {
+    let (mut client, mut server) = wires();
+    client.provider = Provider::Claude;
+    client.writable_scope = Some("inspect".into());
+    let (mut host, _) = test_host();
+    host.idle_timeout = Some(Duration::from_secs(30));
+    let env = ProjectCommandEnvironment::default();
+    let opts = HarnessOptions::default();
+    let turn = test_turn(Utf8Path::new("."), &env, &opts);
+    let opened = opened_claude(&turn);
+    let script = async {
+        assert_eq!(server.read().await.unwrap()["method"], "session/prompt");
+        assert_eq!(server.read().await.unwrap()["method"], "session/cancel");
+    };
+    let (result, ()) = tokio::join!(
+        run_connected_with_session(&mut client, turn, &mut host, Duration::ZERO, Some(opened)),
+        script
+    );
+    assert!(result.err().unwrap().to_string().contains("fresh session"));
+    assert!(host.recoveries.is_empty());
+}
+
+#[tokio::test]
+async fn claude_rechecks_repository_trust_after_a_review_dialog() -> Result<()> {
+    use crate::claude_trust::{Action, Scope, update};
+    let (_temp, root) = crate::test_support::temp_git_repo();
+    update(&root, Action::Grant, Some(Scope::Repository))?;
+    let (mut client, mut server) = wires();
+    client.provider = Provider::Claude;
+    client.writable_scope = Some("review".into());
+    let (mut host, mut questions) = test_host();
+    host.trust_root = Some(root.clone());
+    host.role_override = Some(crate::workflows::types::HarnessRole::ReviewHigh);
+    let env = ProjectCommandEnvironment::default();
+    let opts = HarnessOptions {
+        approval_policy: Some(ApprovalPolicy::AskUser),
+        ..Default::default()
+    };
+    let turn = test_turn(&root, &env, &opts);
+    let opened = opened_claude(&turn);
+    let script = async {
+        assert_eq!(server.read().await.unwrap()["method"], "session/prompt");
+        permission(&mut server, 27).await;
+        let (_, reply) = questions.recv().await.unwrap();
+        update(&root, Action::Revoke, Some(Scope::Repository)).unwrap();
+        reply
+            .send(json!({"outcome":{"outcome":"selected","optionId":"ok"}}))
+            .unwrap();
+    };
+    let (result, ()) = tokio::join!(
+        run_connected_with_session(
+            &mut client,
+            turn,
+            &mut host,
+            Duration::from_secs(5),
+            Some(opened)
+        ),
+        script
+    );
+    let error = result.err().unwrap().to_string();
+    assert!(error.contains("authorization changed"), "{error}");
+    Ok(())
+}
+
+#[test]
+fn claude_review_and_default_chat_recheck_independent_grants() -> Result<()> {
+    use crate::claude_trust::{Action, Scope, update};
+    use crate::workflows::types::HarnessRole::{ImplementMedium, ReviewHigh};
+    let (_temp, root) = crate::test_support::temp_git_repo();
+    let (mut host, _) = test_host();
+    host.trust_root = Some(root.clone());
+    host.role_override = Some(ReviewHigh);
+    let env = ProjectCommandEnvironment::default();
+    let manual = HarnessOptions::default();
+    let full = HarnessOptions {
+        approval_policy: Some(ApprovalPolicy::FullAccess),
+        ..Default::default()
+    };
+    let review = test_turn(&root, &env, &manual);
+    let full_review = test_turn(&root, &env, &full);
+    let default_chat = Turn {
+        read_only: false,
+        ..test_turn(&root, &env, &full)
+    };
+    let grant = |scope| update(&root, Action::Grant, Some(scope));
+    assert_eq!(claude::scope(&review, &host)?, "inspect");
+    grant(Scope::Repository)?;
+    assert_eq!(claude::scope(&review, &host)?, "review");
+    grant(Scope::ChatFullAccess)?;
+    assert!(claude::scope(&full_review, &host).is_err());
+    host.role_override = Some(ImplementMedium);
+    assert_eq!(claude::scope(&default_chat, &host)?, "write");
+    update(&root, Action::Revoke, Some(Scope::ChatFullAccess))?;
+    grant(Scope::ReviewChatFullAccess)?;
+    assert!(claude::scope(&default_chat, &host).is_err());
+    host.role_override = Some(ReviewHigh);
+    assert_eq!(claude::scope(&full_review, &host)?, "review");
+    let (mut client, _server) = wires();
+    client.provider = Provider::Claude;
+    client.writable_scope = Some("review".into());
+    client.recheck_authorization(&full_review, &host)?;
+    update(&root, Action::Revoke, Some(Scope::Repository))?;
+    assert!(client.recheck_authorization(&full_review, &host).is_err());
+    assert!(client.recheck_authorization(&review, &host).is_err());
+    assert_eq!(claude::scope(&review, &host)?, "inspect");
+    Ok(())
+}
+
 #[tokio::test]
 async fn opencode_resolves_display_model_and_resets_default_effort() {
     let (mut client, mut server) = wires();
@@ -1192,7 +1309,7 @@ fn opencode_concurrent_catalog_writers_preserve_confirmed_empty_variants() {
                 if id=="provider/two"{config.as_array_mut().unwrap().push(json!({"category":"thought_level","currentValue":"high","options":[{"value":"high","name":"High"}]}));}
                 let session=Session{provider:Some(Provider::OpenCode.harness_kind()),session_id:id.into(),completed_compaction_ids:Default::default(),last_session_usd:None, opencode_context: None,cwd:root.clone(),config,commands:Value::Null,images:None,writable_agent:None};
                 barrier.wait();
-                crate::harness_catalog::persist_opencode_session_catalog(root,&session).unwrap();
+                crate::harness_catalog::persist_acp_session_catalog(root,&session).unwrap();
             });
         }
     });

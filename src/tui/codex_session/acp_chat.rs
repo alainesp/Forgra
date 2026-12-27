@@ -125,12 +125,12 @@ impl Host for ChatHost<'_> {
         self.context.delivery(id, status).await
     }
     fn session(&mut self, session: &Session) -> Result<()> {
-        if let Err(error) = crate::harness_catalog::persist_opencode_session_catalog(
-            self.context.state_dir,
-            session,
-        ) {
+        if let Err(error) =
+            crate::harness_catalog::persist_acp_session_catalog(self.context.state_dir, session)
+        {
             let _ = self.context.app_tx.send(TuiMessage::CatalogError(format!(
-                "OpenCode catalog save failed: {error:#}"
+                "{} catalog save failed: {error:#}",
+                session.provider().display_name()
             )));
         }
         self.context
@@ -335,11 +335,14 @@ pub(super) async fn run_acp_chat(
     };
     let mut prepared = None;
     let resume = if let Some(key) = launch.ask {
-        let can_resume = key.acp_resume(&launch.state_dir, &launch.cwd)?;
+        let can_resume = !launch.fresh_ask && key.acp_resume(&launch.state_dir, &launch.cwd)?;
         if can_resume {
             prepared = tokio::select! {
                 _=launch.cancellation_token.cancelled()=>return Ok(CodexSessionEvent::Stopped),
-                result=acp::prepare(build_turn(true,None),&mut host)=>result.ok(),
+                result = acp::prepare(build_turn(true, None), &mut host) => match launch.harness {
+                    InteractiveHarness::Claude => Some(result?),
+                    _ => result.ok(),
+                },
             };
         }
         let mut notice = if prepared.is_none() {
@@ -370,6 +373,15 @@ pub(super) async fn run_acp_chat(
     } else {
         !handoff && (launch.thread_id.is_some() || path.try_exists()?)
     };
+    if launch.harness == InteractiveHarness::Claude
+        && let Some(name) = &options.skill
+    {
+        anyhow::ensure!(
+            !read_only && launch.ask.is_none() && options.preset == InteractivePreset::Default,
+            "Claude Code skills require a writable Default chat"
+        );
+        crate::skills::SkillRegistry::claude(&launch.cwd)?.require(name)?;
+    }
     let proposing = !options.provider_command && is_plan_request(&options);
     let mut prompt = if options.compact {
         "/compact".to_owned()

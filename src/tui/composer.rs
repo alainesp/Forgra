@@ -2054,7 +2054,7 @@ impl TuiApp {
                 let target_config = self
                     .effective_composer_target_config(provider, self.composer.interactive_preset);
                 let unspecified = match provider {
-                    InteractiveHarness::Muse => "Automatic",
+                    InteractiveHarness::Muse | InteractiveHarness::Claude => "Automatic",
                     InteractiveHarness::Antigravity => "Auto",
                     InteractiveHarness::OpenCode => "Default",
                     InteractiveHarness::Codex => "",
@@ -2208,7 +2208,7 @@ impl TuiApp {
             let target_config =
                 self.effective_composer_target_config(harness, self.composer.interactive_preset);
             let unspecified = match harness {
-                InteractiveHarness::Muse => "Automatic",
+                InteractiveHarness::Muse | InteractiveHarness::Claude => "Automatic",
                 InteractiveHarness::Antigravity => "Auto",
                 InteractiveHarness::OpenCode => "Default",
                 InteractiveHarness::Codex => "",
@@ -2522,7 +2522,12 @@ impl TuiApp {
             if let Some(text) = preview.detail {
                 let left = interactive_header_selected_width(&fields, &selected, action_selected);
                 let extra = display_width(&text) + 3;
-                if left + extra + right_width + 2 <= width {
+                let reply_width = if self.current_reply().is_some() {
+                    display_width(tasks::copy_icon(self.icon_mode)) + " Copy".len() + 2
+                } else {
+                    0
+                };
+                if left + extra + right_width + 2 + reply_width <= width {
                     detail = Some(text);
                     right_width += extra;
                 }
@@ -3581,7 +3586,7 @@ impl TuiApp {
             }
             ComposerPopover::WorkflowSkill { step_id, selected } => {
                 let entries = self
-                    .workflow_skill_entries()
+                    .workflow_skill_entries(step_id)
                     .into_iter()
                     .map(|entry| entry.label)
                     .collect::<Vec<_>>();
@@ -5501,14 +5506,17 @@ impl TuiApp {
                     });
                 }
             }
-            if session.harness == InteractiveHarness::OpenCode {
+            if session.harness.supports_text_files() {
                 for (name, description) in [
                     ("/agent", "Select primary agent"),
                     ("/attach", "Attach workspace text"),
                     ("/fork", "Fork into a separate chat"),
                     ("/provider", "Run an advertised command"),
                 ] {
-                    if name.starts_with(prefix) {
+                    if name.starts_with(prefix)
+                        && (session.harness == InteractiveHarness::OpenCode
+                            || matches!(name, "/attach" | "/provider"))
+                    {
                         matches.push(SlashCommandMetadata {
                             name: name.into(),
                             description: description.into(),
@@ -5518,9 +5526,7 @@ impl TuiApp {
                 }
             }
             for (name, description) in commands {
-                if session.harness == InteractiveHarness::OpenCode
-                    && "/provider".starts_with(prefix)
-                {
+                if session.harness.supports_text_files() && "/provider".starts_with(prefix) {
                     matches.push(SlashCommandMetadata {
                         name: format!("/provider {name}"),
                         description: description.clone(),
@@ -5538,7 +5544,20 @@ impl TuiApp {
             }
         }
         matches.retain(|command| self.chat_command_allowed(command));
-        if self.composer.interactive_harness == InteractiveHarness::OpenCode
+        if self.focused_chat().is_some_and(|chat| {
+            chat.ask.is_some()
+                && chat.harness == InteractiveHarness::Claude
+                && !chat.status.is_running()
+        }) && slash_command_line(&self.composer.prompt)
+            .is_some_and(|line| "/fresh".starts_with(line))
+        {
+            matches.push(SlashCommandMetadata {
+                name: "/fresh".into(),
+                description: "Ask a new question with saved read-only context".into(),
+                kind: SlashCommandKind::Acp,
+            });
+        }
+        if self.composer.interactive_harness.supports_text_files()
             && self.focused_ask().is_some()
             && let Some(line) = slash_command_line(&self.composer.prompt)
             && "/attach".starts_with(line)
@@ -5588,6 +5607,7 @@ impl TuiApp {
                 (
                     command.name != prefix,
                     !interactive_builtin(command),
+                    prefix == "/cl" && command.name != "/clear",
                     prefix == "/e" && command.kind == SlashCommandKind::Exit,
                 )
             });
@@ -5652,6 +5672,14 @@ impl TuiApp {
             && split_slash_command_line(mode.rest).0 == token
         {
             return &[];
+        }
+        if self.composer.interactive_harness == InteractiveHarness::Claude {
+            let mode = chat_mode_input(&self.composer.prompt, &[])
+                .map_or(self.composer.interactive_preset, |mode| mode.preset);
+            if mode != InteractivePreset::Default || self.focused_ask().is_some() {
+                return &[];
+            }
+            return &self.cached_claude_skills;
         }
         &self.cached_skill_names
     }
@@ -5911,7 +5939,7 @@ impl TuiApp {
             None => 0,
             Some(StepSkillOverride::None) => 1,
             Some(StepSkillOverride::Skill(skill)) => self
-                .workflow_skill_entries()
+                .workflow_skill_entries(&step.id)
                 .iter()
                 .position(|entry| entry.choice == WorkflowSkillChoice::Skill(skill.clone()))
                 .unwrap_or(0),
@@ -6173,7 +6201,10 @@ impl TuiApp {
         };
         let profiles = self.workflow_preview_profiles(&workflow_id);
         let mut profile = profiles.picker_profile(&step);
-        if profile.harness.real_kind() == HarnessKind::Muse {
+        if matches!(
+            profile.harness.real_kind(),
+            HarnessKind::Muse | HarnessKind::Claude
+        ) {
             let effective_model = normalized_optional_value(profile.model.as_deref());
             drop(profiles);
             let stored_model = self
@@ -6295,7 +6326,7 @@ impl TuiApp {
         if !self.can_commit_workflow_field(step_id) {
             return false;
         }
-        let entries = self.workflow_skill_entries();
+        let entries = self.workflow_skill_entries(step_id);
         if let Some(entry) = entries.get(selected).cloned() {
             let workflow_id = self.composer.workflow_id.clone();
             self.update_workflow_node_override(&workflow_id, step_id, |override_config| {
@@ -6583,6 +6614,7 @@ impl TuiApp {
                             }
                             ComposerMode::Interactive => {
                                 if let Some(harness) = InteractiveHarness::all().nth(selected) {
+                                    self.reconcile_composer_speed();
                                     self.composer.interactive_harness = harness;
                                 }
                             }
@@ -6683,25 +6715,16 @@ impl TuiApp {
                     } else {
                         let next = normalized_optional_value(Some(&model));
                         let target = self.composer.active_target_config_mut();
-                        if active_harness == InteractiveHarness::Muse && target.model != next {
+                        if matches!(
+                            active_harness,
+                            InteractiveHarness::Muse | InteractiveHarness::Claude
+                        ) && target.model != next
+                        {
                             target.effort = None;
                         }
                         target.model = next;
                     }
-                    if self.composer.active_harness() == InteractiveHarness::Codex {
-                        let inherited = self.composer_role_speed();
-                        let active = self.effective_composer_target_config(
-                            InteractiveHarness::Codex,
-                            self.composer.interactive_preset,
-                        );
-                        if let Some(speed) = self.composer_catalog().speed_downgrade(
-                            active.model.as_deref(),
-                            active.codex_service_tier.unwrap_or(inherited),
-                        ) {
-                            self.composer.active_target_config_mut().codex_service_tier =
-                                (speed != inherited).then_some(speed);
-                        }
-                    }
+                    self.reconcile_composer_speed();
                     self.persist_composer_config();
                     if open_effort_after_selection {
                         self.composer.popover = self.effort_popover(true);
@@ -7151,7 +7174,7 @@ impl TuiApp {
                 step_id,
                 mut selected,
             } => {
-                let entries = self.workflow_skill_entries();
+                let entries = self.workflow_skill_entries(&step_id);
                 match key.code {
                     KeyCode::Esc => {}
                     KeyCode::Down | KeyCode::Tab => {
@@ -7794,22 +7817,25 @@ impl TuiApp {
         log_tx: &mpsc::UnboundedSender<TaskEvent>,
     ) -> Result<bool> {
         if self.focused_ask().is_some() {
-            if self.composer.interactive_harness == InteractiveHarness::OpenCode
-                && let Some(line) = slash_command_line(&self.composer.prompt)
-                && let ("/attach", query) = split_slash_command_line(line)
-            {
-                let query = query.trim().to_owned();
-                self.pick_attachment(&query, app_tx);
-                return Ok(false);
-            }
-            if !slash_command_line(&self.composer.prompt).is_some_and(|line| {
-                matches!(
-                    split_slash_command_line(line).0,
-                    "/plan" | "/default" | "/model" | "/effort"
-                )
-            }) {
-                self.error_message = Some("Command unavailable in read-only Ask chats".into());
-                return Ok(false);
+            let harness = self.composer.interactive_harness;
+            match slash_command_line(&self.composer.prompt).map(split_slash_command_line) {
+                Some(("/attach", query)) if harness.supports_text_files() => {
+                    let query = query.trim().to_owned();
+                    self.pick_attachment(&query, app_tx);
+                    return Ok(false);
+                }
+                Some(("/fresh", prompt)) if harness == InteractiveHarness::Claude => {
+                    if prompt.trim().is_empty() {
+                        self.error_message =
+                            Some("Use /fresh <question> in a Claude Code Ask chat.".into());
+                        return Ok(false);
+                    }
+                }
+                Some(("/plan" | "/default" | "/model" | "/effort", _)) => {}
+                _ => {
+                    self.error_message = Some("Command unavailable in read-only Ask chats".into());
+                    return Ok(false);
+                }
             }
         }
         if let Some(line) = slash_command_line(&self.composer.prompt) {
@@ -7845,11 +7871,16 @@ impl TuiApp {
                 self.fork_chat(app_tx)?;
                 return Ok(false);
             }
-            if self.composer.interactive_harness == InteractiveHarness::OpenCode
-                && self.composer.mode == ComposerMode::Interactive
+            if matches!(
+                self.composer.interactive_harness,
+                InteractiveHarness::OpenCode | InteractiveHarness::Claude
+            ) && self.composer.mode == ComposerMode::Interactive
             {
                 match token {
-                    "/agent" if self.focused_ask().is_none() => {
+                    "/agent"
+                        if self.composer.interactive_harness == InteractiveHarness::OpenCode
+                            && self.focused_ask().is_none() =>
+                    {
                         self.pick_agent();
                         return Ok(false);
                     }
@@ -7861,7 +7892,9 @@ impl TuiApp {
                         self.submit_provider_command(rest, app_tx)?;
                         return Ok(false);
                     }
-                    "/fork" => {
+                    "/fork"
+                        if self.composer.interactive_harness == InteractiveHarness::OpenCode =>
+                    {
                         self.fork_chat(app_tx)?;
                         return Ok(false);
                     }
@@ -7903,7 +7936,10 @@ impl TuiApp {
                 {
                     self.composer.mode = ComposerMode::Interactive;
                     self.composer.interactive_harness = acp_harness;
-                    if acp_harness == InteractiveHarness::OpenCode {
+                    if matches!(
+                        acp_harness,
+                        InteractiveHarness::OpenCode | InteractiveHarness::Claude
+                    ) {
                         self.submit_provider_command(&line, app_tx)?;
                     } else {
                         self.submit_interactive_composer(app_tx)?;
@@ -9247,9 +9283,34 @@ impl TuiApp {
             options.harness_options.model = effective.model;
             options.harness_options.effort = effective.effort;
         }
-        let check_trust = harness == InteractiveHarness::OpenCode
-            && preset == InteractivePreset::Default
-            && session.ask.is_none();
+        if let Some(key) = session.ask {
+            // A fresh Ask stays attached to the answer. Never send it through
+            // the standalone chat path, which can be writable.
+            anyhow::ensure!(
+                harness == InteractiveHarness::Claude
+                    && intent == SubmissionIntent::Replacement
+                    && !rest.trim().is_empty(),
+                "Use /fresh <question> in a Claude Code Ask chat."
+            );
+            let tab = self.active_pane_tab_id().context("Missing Ask tab")?;
+            if !self.validate_composer_image_input(
+                harness.harness_kind(),
+                options.harness_options.model.as_deref(),
+            ) || !self.prepare_attachments(harness, &mut options)?
+            {
+                return Ok(());
+            }
+            self.error_message = None;
+            match self.submit_ask_turn(key, tab, options, true, app_tx) {
+                Ok(()) => self.clear_submitted_composer_prompt(),
+                Err(error) => {
+                    self.error_message = Some(format!("Cannot start fresh Ask: {error:#}"))
+                }
+            }
+            return Ok(());
+        }
+        let check_trust =
+            harness == InteractiveHarness::OpenCode && preset == InteractivePreset::Default;
         if compact {
             if !self.prepare_permissions(harness, &mut options) {
                 return Ok(());
@@ -9790,7 +9851,8 @@ impl TuiApp {
             .focused_chat()
             .and_then(|t| t.active_options.as_ref())
             .filter(|o| {
-                o.preset == InteractivePreset::Review
+                selected_harness != InteractiveHarness::Claude
+                    && o.preset == InteractivePreset::Review
                     && intent == SubmissionIntent::Automatic
                     && !prompt.trim_start().starts_with('/')
             });
@@ -9979,12 +10041,16 @@ impl TuiApp {
         selected_harness: InteractiveHarness,
         options: &mut InteractiveLaunchOptions,
     ) -> Result<bool> {
-        if selected_harness == InteractiveHarness::OpenCode {
+        if matches!(
+            selected_harness,
+            InteractiveHarness::OpenCode | InteractiveHarness::Claude
+        ) {
             options.text_files.clone_from(&self.composer.text_files);
             opencode::persist(&mut options.text_files, &self.state_dir, self.focused_ask())?;
         } else if !self.composer.text_files.is_empty() {
             self.error_message = Some(
-                "Switch back to OpenCode or remove the text attachments before sending.".into(),
+                "Select OpenCode or Claude Code, or remove the text attachments before sending."
+                    .into(),
             );
             return Ok(false);
         }
@@ -10160,12 +10226,16 @@ impl TuiApp {
             }
             composer.opencode_approval = options.opencode_approval;
         }
-        if harness == InteractiveHarness::OpenCode {
+        if matches!(
+            harness,
+            InteractiveHarness::OpenCode | InteractiveHarness::Claude
+        ) {
             options.text_files.clone_from(&composer.text_files);
             crate::tui::opencode::persist(&mut options.text_files, &self.state_dir, None)?;
         } else if !composer.text_files.is_empty() {
             self.error_message = Some(
-                "Switch back to OpenCode or remove the text attachments before sending.".into(),
+                "Select OpenCode or Claude Code, or remove the text attachments before sending."
+                    .into(),
             );
             return Ok(None);
         }
@@ -10694,6 +10764,23 @@ impl TuiApp {
             target_config.model.as_deref(),
             target_config.effort.as_deref(),
         )
+    }
+
+    fn reconcile_composer_speed(&mut self) {
+        if self.composer.active_harness() == InteractiveHarness::Codex {
+            let inherited = self.composer_role_speed();
+            let active = self.effective_composer_target_config(
+                InteractiveHarness::Codex,
+                self.composer.interactive_preset,
+            );
+            if let Some(speed) = self.composer_catalog().speed_downgrade(
+                active.model.as_deref(),
+                active.codex_service_tier.unwrap_or(inherited),
+            ) {
+                self.composer.active_target_config_mut().codex_service_tier =
+                    (speed != inherited).then_some(speed);
+            }
+        }
     }
 
     fn composer_speed_entries(&self) -> Vec<(String, Option<CodexServiceTierOverride>, bool)> {

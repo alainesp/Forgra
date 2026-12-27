@@ -1052,6 +1052,7 @@ mod tests {
             agent_selection: None,
             ask: None,
             acp: None,
+            claude_explanations: false,
             empty_review: false,
             suppress_reply: false,
             opencode_approval: None,

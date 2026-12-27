@@ -157,6 +157,17 @@ enum WorktreeCommand {
 enum TrustCommand {
     Codex(TrustCodexArgs),
     Opencode(TrustOpencodeArgs),
+    /// Inspect, grant or revoke Claude Code repository and Full Access permissions.
+    Claude {
+        #[arg(value_enum, default_value = "inspect")]
+        action: crate::claude_trust::Action,
+        #[arg(value_enum)]
+        scope: Option<crate::claude_trust::Scope>,
+        #[arg(long)]
+        target: Option<Utf8PathBuf>,
+        #[arg(long)]
+        json: bool,
+    },
     /// Workspace trust enables project instructions, skills and integrations.
     Muse {
         #[arg(value_enum, default_value = "inspect")]
@@ -902,6 +913,17 @@ fn run_worktree_command(command: WorktreeCommand) -> Result<()> {
 
 fn run_trust_command(command: TrustCommand) -> Result<()> {
     match command {
+        TrustCommand::Claude {
+            target,
+            action,
+            scope,
+            json,
+        } => {
+            let target = target.unwrap_or(current_utf8_dir()?);
+            let report = crate::claude_trust::update(&target, action, scope)?;
+            let text = serde_json::to_string_pretty(&report)?;
+            print_value_or_text(json, &report, || text)
+        }
         TrustCommand::Muse {
             target,
             action,

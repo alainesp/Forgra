@@ -111,3 +111,7 @@ The [bundled Google table](../src/tui/task_cost/google.rs) covers 30 identifiers
 | April 1, 2027 | GPT-5.1, GPT-5.3 Codex and GPT-5.4 Nano |
 
 Use the exact deployment ID when checking provider availability. A scheduled cutoff controls the offline estimate even if the provider later changes its schedule.
+
+## Claude Code via ACP
+
+[Claude Code adapter v0.23.0](https://github.com/adroit-app/acp-adapter/blob/v0.23.0/docs/spec/claude.md) exposes limited token data through ACP v1. Forgra records the reported context window and turn charge when available. Context occupancy is not billed input. Missing input or output counts remain incomplete in task and chat usage. Charts can use the reported charge or the existing Anthropic rates when the model and usage are attributable. Subscription windows in Harness Limits are independent of API-equivalent costs.

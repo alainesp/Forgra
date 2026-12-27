@@ -210,6 +210,7 @@ pub(super) struct ProjectRefreshSnapshot {
     pub(super) git_status: std::result::Result<GitStatusSnapshot, String>,
     pub(super) git_history: std::result::Result<GitHistorySnapshot, String>,
     pub(super) backlog_items: std::result::Result<Vec<BacklogItem>, String>,
+    pub(super) claude_skills: Vec<String>,
     pub(super) skill_names: std::result::Result<Vec<String>, String>,
     pub(super) worktrees: std::result::Result<WorktreeSnapshot, String>,
     pub(super) forgra_config: Option<(

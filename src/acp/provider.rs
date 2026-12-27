@@ -30,12 +30,14 @@ pub(crate) enum Provider {
     #[default]
     Antigravity,
     OpenCode,
+    Claude,
 }
 
 impl Provider {
     pub(crate) fn from_harness(harness: HarnessKind) -> Self {
         match harness.real_kind() {
             HarnessKind::OpenCode => Self::OpenCode,
+            HarnessKind::Claude => Self::Claude,
             _ => Self::Antigravity,
         }
     }
@@ -44,6 +46,7 @@ impl Provider {
         match self {
             Self::Antigravity => HarnessKind::Antigravity,
             Self::OpenCode => HarnessKind::OpenCode,
+            Self::Claude => HarnessKind::Claude,
         }
     }
 
@@ -104,6 +107,7 @@ pub(crate) fn launch_spec(
 ) -> Result<LaunchSpec> {
     let mut env = Vec::new();
     let args = match provider {
+        Provider::Claude => bail!("Claude requires scoped launch"),
         Provider::Antigravity => antigravity_command_args(
             turn.options.full_access_requested(),
             turn.read_only || turn.approval.requested == ApprovalPolicy::ProviderAuto,

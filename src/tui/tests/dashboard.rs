@@ -32,7 +32,10 @@ fn ordinary_character_input_and_dashboard_redraw_do_not_cross_projection_loaders
         let _ = capture_tui_state(&app);
     }
     assert_eq!(
-        app.workflow_skill_entries().last().unwrap().label,
+        app.workflow_skill_entries("implement")
+            .last()
+            .unwrap()
+            .label,
         "cached-skill"
     );
 

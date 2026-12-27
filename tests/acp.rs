@@ -1,3 +1,5 @@
+#[path = "support/claude.rs"]
+mod claude;
 #[path = "support/muse.rs"]
 mod muse;
 mod support;
@@ -129,6 +131,7 @@ impl Workspace {
         cmd.current_dir(&self.root)
             .env("PATH", &self.paths)
             .env("LOCALAPPDATA", self._temp.path())
+            .env("CLAUDE_CONFIG_DIR", self._temp.path().join("claude-home"))
             .env("FORGRA_FAKE_AGENT_RECORD", &self.records)
             .env("FORGRA_FAKE_AGENT_MODE", "integration")
             .env(
@@ -1128,7 +1131,11 @@ fn muse_reconstructs_gap_and_replays_only_the_pending_permission() {
 fn muse_workflow_delivers_only_through_the_local_queue() {
     let ws = Workspace::with_profile("muse", "native", json!({"harness":"muse"}));
     let init = muse::initialize(muse::RELEASE_155, "durable").to_string();
-    let run = |args: &[&str]| ws.run_with_env(args, &[("FORGRA_FIXTURE_MUSE_INIT", &init)]);
+    workflow_delivers_only_through_the_local_queue(&ws, &[("FORGRA_FIXTURE_MUSE_INIT", &init)]);
+}
+
+fn workflow_delivers_only_through_the_local_queue(ws: &Workspace, env: &[(&str, &str)]) {
+    let run = |args: &[&str]| ws.run_with_env(args, env);
     let path = ws.root.join(".forgra/config.json");
     let mut config = read_json_file(&path);
     config["automation"] = json!({"enabled":true,"rules":[]});

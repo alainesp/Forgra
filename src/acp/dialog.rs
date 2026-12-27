@@ -180,9 +180,10 @@ impl AcpDialog {
         let label = provider.display_name();
         let (question, automatic) = match msg["method"].as_str() {
             Some("session/request_permission") => {
-                if provider == Provider::OpenCode
-                    && read_only
-                    && p["toolCall"]["kind"] == "execute"
+                if (provider == Provider::Claude
+                    || (provider == Provider::OpenCode
+                        && read_only
+                        && p["toolCall"]["kind"] == "execute"))
                     && let Some(choices) = p.get_mut("options").and_then(Value::as_array_mut)
                 {
                     // A persistent grant would let later commands skip review.
@@ -974,6 +975,20 @@ fn permission_response(
             .map(selected)
     };
     let decline = || select("reject_once").unwrap_or_else(cancelled);
+    if provider == Provider::Claude {
+        if read_only && matches!(tool["kind"].as_str(), Some("edit" | "delete" | "move")) {
+            return Some(decline());
+        }
+        if tool["rawInput"].get("questions").is_some()
+            || tool["name"] == "AskUserQuestion"
+            || tool["title"] == "AskUserQuestion"
+        {
+            return None;
+        }
+        if policy == ApprovalPolicy::FullAccess {
+            return Some(select("allow_once").unwrap_or_else(decline));
+        }
+    }
     if provider == Provider::OpenCode && read_only {
         if policy == ApprovalPolicy::FullAccess {
             return Some(select("allow_once").unwrap_or_else(decline));
@@ -1015,6 +1030,17 @@ fn permission_response(
         Some(decline())
     }
 }
+
+// Auto and saved permission replay must inspect the same path spellings.
+pub(crate) const FILE_PATH_KEYS: &[&str] = &[
+    "Path",
+    "TargetFile",
+    "AbsolutePath",
+    "path",
+    "filePath",
+    "file_path",
+    "notebook_path",
+];
 
 // All supplied spellings must identify the same action before Auto can decide.
 fn action_input<'a>(
@@ -1083,11 +1109,7 @@ fn auto_permission_decision(tool: &Value, cwd: &Utf8Path) -> Option<bool> {
             }
         }
         Some("edit") => {
-            let path = action_input(
-                raw,
-                &["Path", "TargetFile", "AbsolutePath", "path", "filePath"],
-                same_path,
-            )?;
+            let path = action_input(raw, FILE_PATH_KEYS, same_path)?;
             if tool["locations"].as_array().into_iter().flatten().any(|l| {
                 l["path"]
                     .as_str()

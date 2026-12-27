@@ -821,6 +821,7 @@ impl TuiApp {
                 warnings.push(format!("Git history refresh failed: {error}"));
             }
         }
+        self.cached_claude_skills = snapshot.claude_skills;
         match snapshot.skill_names {
             Ok(names) => self.cached_skill_names = names,
             Err(error) => warnings.push(format!("Skill refresh failed: {error}")),
@@ -978,6 +979,9 @@ fn load_project_refresh_snapshot(
         git_status: try_load_git_status(git_base_dir).map_err(|error| format!("{error:#}")),
         git_history: try_load_git_history(git_base_dir).map_err(|error| format!("{error:#}")),
         backlog_items: load_backlog_items(state_dir).map_err(|error| format!("{error:#}")),
+        claude_skills: crate::skills::SkillRegistry::claude(base_dir)
+            .map(|r| r.names().map(str::to_owned).collect())
+            .unwrap_or_default(),
         skill_names: try_load_discovered_skill_names(base_dir)
             .map_err(|error| format!("{error:#}")),
         worktrees: crate::git::worktree_inventory(state_dir, true)

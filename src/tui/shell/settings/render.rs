@@ -294,7 +294,7 @@ impl TuiApp {
                     .effective_role_profile(info.role)
                     .for_display(&self.model_catalog);
                 let unspecified = match profile.harness.real_kind() {
-                    HarnessKind::Antigravity | HarnessKind::Muse => "Auto",
+                    HarnessKind::Antigravity | HarnessKind::Muse | HarnessKind::Claude => "Auto",
                     HarnessKind::OpenCode => "Default",
                     _ => "",
                 };
@@ -349,7 +349,12 @@ impl TuiApp {
     ) -> (String, String) {
         const GENERAL: &str = "Settings · General";
         const DIFFICULTY: &str = "Plan Difficulty";
-        let defaults = || (format!("{GENERAL} · Muse trust [m]"), DIFFICULTY.to_owned());
+        let defaults = || {
+            (
+                format!("{GENERAL} · Muse trust [m] · Claude trust [c]"),
+                DIFFICULTY.to_owned(),
+            )
+        };
         let SettingsSelection::Role(role_index) = self.settings.selection else {
             return defaults();
         };

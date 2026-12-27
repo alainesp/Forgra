@@ -168,7 +168,7 @@ impl HarnessProfile {
             let model = normalized_optional_value(Some(selection));
             if matches!(
                 self.harness.real_kind(),
-                HarnessKind::OpenCode | HarnessKind::Muse
+                HarnessKind::OpenCode | HarnessKind::Muse | HarnessKind::Claude
             ) && self.model != model
             {
                 self.effort = None;
@@ -194,7 +194,7 @@ impl HarnessProfile {
             self.effort.clone_from(effort);
         }
         if harness_changed {
-            if next.real_kind() == HarnessKind::Muse {
+            if matches!(next.real_kind(), HarnessKind::Muse | HarnessKind::Claude) {
                 self.codex_sandbox = None;
                 self.codex_service_tier = None;
             }
@@ -1119,7 +1119,7 @@ pub(crate) fn preset_selection(
         Explain | WorkflowImplement | WorkflowReview | Fast => unreachable!("normalized role"),
     };
     let choices = match (harness.real_kind(), preset) {
-        (HarnessKind::Muse, _) => return None,
+        (HarnessKind::Muse | HarnessKind::Claude, _) => return None,
         (HarnessKind::Codex, Quality) => [
             (ASTRA, "medium"),
             (ASTRA, "medium"),
@@ -4312,8 +4312,8 @@ mod tests {
     fn rejects_unknown_harness_and_unknown_role_ids() {
         for raw in [
             r#"{"harness_profiles":{"bad":{"harness":"missing-harness"}}}"#,
-            r#"{"harness_profiles":{"bad":{"harness":"claude"}}}"#,
-            r#"{"harnesses":{"enabled":["claude"]}}"#,
+            r#"{"harness_profiles":{"bad":{"harness":"fake_claude"}}}"#,
+            r#"{"harnesses":{"enabled":["fake_claude"]}}"#,
         ] {
             let harness_error = parse_forgra_config(raw).unwrap_err().to_string();
             assert!(

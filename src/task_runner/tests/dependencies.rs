@@ -751,7 +751,7 @@ async fn prepared_start_reports_removed_harness_before_waiting_for_dependencies(
         )
         .unwrap();
     let path = crate::runtime_config::tui_document::tui_config_path(&target);
-    let stale = r#"{"composer":{"interactive_harness":"claude"}}"#;
+    let stale = r#"{"composer":{"interactive_harness":"fake_claude"}}"#;
     fs::write(&path, stale).unwrap();
     // A cancelled wait would immediately return Stopped if start entered polling.
     let control = TaskControl::default();

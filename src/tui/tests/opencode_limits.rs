@@ -1213,7 +1213,7 @@ async fn harness_limits_overview_coalesces_and_follows_up_only_while_open() {
 
     write_forgra_config(
         &root,
-        r#"{"harness_profiles":{"git":{"harness":"claude"}}}"#,
+        r#"{"harness_profiles":{"git":{"harness":"fake_claude"}}}"#,
     );
     app.open_limits_view(Rect::default(), LimitsView::Overview);
     assert!(service(&mut app));

@@ -3855,8 +3855,13 @@ fn review_detached_fresh_failure_restores_read_only_submission() {
             assert_eq!(launches[3].preset, InteractivePreset::Review);
             assert_eq!(
                 launches[3].harness_options.codex_sandbox,
-                (harness != InteractiveHarness::Muse).then_some(CodexSandboxMode::ReadOnly)
+                (!matches!(
+                    harness,
+                    InteractiveHarness::Muse | InteractiveHarness::Claude
+                ))
+                .then_some(CodexSandboxMode::ReadOnly)
             );
+            assert!(launches[3].turn_approval(false).1);
         }
     }
 }

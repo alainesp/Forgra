@@ -11,7 +11,7 @@ pub(crate) async fn compatible(root: &Utf8Path) -> Result<bool> {
         ),
     )
     .await;
-    shutdown_opencode_discovery(&mut c).await;
+    shutdown_discovery(&mut c).await;
     Ok(result??["protocolVersion"] == 1)
 }
 async fn connect(root: &Utf8Path) -> Result<(Connection, Value)> {

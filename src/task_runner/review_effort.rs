@@ -415,11 +415,14 @@ pub(super) fn submission_context(
     {
         catalog.validate_image_input(harness, profile.model.as_deref())?;
     }
-    if harness == HarnessKind::Codex
+    if let Some(roots) = SkillRoots::for_harness(harness)
         && let Some(skill) = resolved_step_skill(step, opts)
-        && !verified_skill_pin(meta, step, &skill)?
+        && !verified_skill_pin(meta, step, &skill, roots)?
     {
-        bail!("Codex requires a pinned source for skill '{skill}'. Choose another provider.");
+        bail!(
+            "{} requires a pinned source for skill '{skill}'. Choose another provider.",
+            harness.display_name()
+        );
     }
     if harness == HarnessKind::OpenCode {
         if !crate::opencode_trust::repo_is_trusted(&root) {

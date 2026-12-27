@@ -72,6 +72,26 @@ impl TuiApp {
             return;
         };
         match &popover {
+            SettingsPopover::ClaudeTrust { selected, grants } => {
+                let entries = crate::claude_trust::Scope::ALL
+                    .into_iter()
+                    .zip(grants)
+                    .map(|(scope, on)| {
+                        format!("{}  {}", if *on { "Saved" } else { "Off  " }, scope.label())
+                    })
+                    .collect::<Vec<_>>();
+                self.render_settings_list_popover(
+                    frame,
+                    area,
+                    ListPopoverRender {
+                        title: "Claude repository grants · + grant  - revoke  Esc close",
+                        entries: &entries,
+                        selected: *selected,
+                        hit_kind: PopoverHitKind::ClaudeTrustOption,
+                        hint: None,
+                    },
+                );
+            }
             SettingsPopover::MuseTrust { selected, grants } => {
                 let entries = crate::muse_trust::Scope::ALL
                     .into_iter()

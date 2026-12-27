@@ -2627,7 +2627,7 @@ async fn generated_commit_prefill_uses_staged_scope_and_quotes_subject_body() {
     adapters.insert(HarnessKind::Antigravity, fake.clone());
 
     let path = tui_config_path(&root);
-    for stale in [r#"{"composer":{"interactive_harness":"claude"}}"#] {
+    for stale in [r#"{"composer":{"interactive_harness":"fake_claude"}}"#] {
         fs::write(&path, stale).unwrap();
         let error = generate_git_commit_prefill(&root, adapters.clone(), CancellationToken::new())
             .await

@@ -133,6 +133,11 @@ const FALLBACK_HARNESS_CATALOGS: &[FallbackHarnessCatalogEntryInfo] = &[
         efforts: &[],
         models: &[],
     },
+    FallbackHarnessCatalogEntryInfo {
+        harness: HarnessKind::Claude,
+        efforts: &[],
+        models: &[],
+    },
 ];
 #[derive(Debug, Clone, Copy)]
 struct FallbackHarnessCatalogEntryInfo {
@@ -274,7 +279,7 @@ impl HarnessCatalog {
         _role: Option<HarnessRole>,
     ) -> Option<String> {
         let harness = harness.real_kind();
-        if harness == HarnessKind::Muse {
+        if matches!(harness, HarnessKind::Muse | HarnessKind::Claude) {
             return None;
         }
         let models = self.models_for_harness(harness);
@@ -641,16 +646,19 @@ impl HarnessCatalog {
     /// cached catalog. The provider session remains authoritative at runtime;
     /// this preserves learned display names and variant ordering for later
     /// previews and pickers.
-    pub(crate) fn learn_opencode_session(&mut self, session: &crate::acp::Session) -> bool {
-        if session.provider() != crate::acp::provider::Provider::OpenCode {
+    pub(crate) fn learn_acp_session(&mut self, session: &crate::acp::Session) -> bool {
+        if session.provider() == crate::acp::provider::Provider::Antigravity {
             return false;
         }
-        let discovered = self.harness(HarnessKind::OpenCode);
+        let discovered = self.harness(session.provider().harness_kind());
         let Some(learned) = session.model_catalog(&discovered) else {
             return false;
         };
-        let entry = self.harnesses.entry(HarnessKind::OpenCode).or_default();
-        let agents = crate::acp::opencode::agents(&session.config);
+        let entry = self
+            .harnesses
+            .entry(session.provider().harness_kind())
+            .or_default();
+        let agents = learned.opencode_agents;
         let mut changed = !agents.is_empty() && agents != entry.opencode_agents;
         if changed {
             entry.opencode_agents = agents;
@@ -682,11 +690,11 @@ impl HarnessCatalog {
     }
 }
 
-pub(crate) fn persist_opencode_session_catalog(
+pub(crate) fn persist_acp_session_catalog(
     base: &Utf8Path,
     session: &crate::acp::Session,
 ) -> Result<bool> {
-    if session.provider() != crate::acp::provider::Provider::OpenCode {
+    if session.provider() == crate::acp::provider::Provider::Antigravity {
         return Ok(false);
     }
     let _lock = catalog_lock(base)?;
@@ -694,13 +702,13 @@ pub(crate) fn persist_opencode_session_catalog(
     if let Some(warning) = warning {
         bail!("{warning}")
     }
-    if !catalog.learn_opencode_session(session) {
+    if !catalog.learn_acp_session(session) {
         return Ok(false);
     }
     if let Some(model) = session.current_value("model") {
         catalog
             .harnesses
-            .entry(HarnessKind::OpenCode)
+            .entry(session.provider().harness_kind())
             .or_default()
             .effort_generations
             .insert(model.to_owned(), generation());
@@ -789,6 +797,9 @@ async fn refresh_with_muse(
         let priority = priority.clone();
         let unchanged = unchanged.as_ref();
         async move {
+            if kind == HarnessKind::Claude && crate::commands::resolve_command("claude").is_err() {
+                return;
+            }
             let result = if kind == HarnessKind::OpenCode {
                 discover_opencode_catalog(&base, priority, unchanged, |entry| {
                     let _ = tx.send((kind, Ok((entry, vec![]))));
@@ -805,6 +816,7 @@ async fn refresh_with_muse(
         discover(HarnessKind::Codex),
         discover(HarnessKind::Antigravity),
         discover(HarnessKind::OpenCode),
+        discover(HarnessKind::Claude),
         async move {
             if let Some(result) = muse.await {
                 let _ = muse_tx.send((HarnessKind::Muse, result.map(|entry| (entry, vec![]))));
@@ -931,7 +943,9 @@ async fn refresh_with_muse(
             report.warnings.push(format!("{error} {state}"));
         }
     };
-    tokio::join!(workers.0, workers.1, workers.2, workers.3, collect);
+    tokio::join!(
+        workers.0, workers.1, workers.2, workers.3, workers.4, collect
+    );
     report.fresh.sort();
     report
 }
@@ -1119,6 +1133,11 @@ async fn discover_harness_catalog(
                 .await?,
             Vec::new(),
         )),
+        HarnessKind::Claude => {
+            let program = crate::commands::resolve_command("claude")?;
+            crate::claude::validate(&program, &Default::default()).await?;
+            Ok((crate::acp::claude::discover(&program).await?, vec![]))
+        }
         HarnessKind::Muse => Ok((crate::muse::catalog().await?, vec![])),
         HarnessKind::OpenCode => discover_opencode_catalog(base, vec![], None, |_| {}).await,
         _ => unreachable!("real_kind normalizes fake harness variants"),
@@ -2775,7 +2794,7 @@ gemini-pro-orchestrator-neon\tOrchestrator (Neon)",
         };
         let mut old_cache = serde_json::to_value(&cached).unwrap();
         old_cache["harnesses"]["opencode"] = serde_json::json!({"models":[]});
-        old_cache["harnesses"]["claude"] = serde_json::json!({"models":[{"value":"sonnet"}]});
+        old_cache["harnesses"]["fake_claude"] = serde_json::json!({"models":[{"value":"sonnet"}]});
         write_json(tui_model_catalog_path(&root), &old_cache).unwrap();
         let before = fs::read(tui_model_catalog_path(&root)).unwrap();
         assert!(load_tui_model_catalog(&root).1.is_some());
@@ -2936,7 +2955,7 @@ gemini-pro-orchestrator-neon\tOrchestrator (Neon)",
 
         let settings = crate::harness_config::config_path(&root);
         fs::create_dir_all(settings.parent().unwrap()).unwrap();
-        fs::write(&settings, r#"{"harnesses":{"enabled":["claude"]}}"#).unwrap();
+        fs::write(&settings, r#"{"harnesses":{"enabled":["fake_claude"]}}"#).unwrap();
         let cached = HarnessCatalog::with_static_fallbacks();
         let skipped =
             refresh_with_muse(root.clone(), cached.clone(), vec![], None, |_| {}, async {

@@ -131,6 +131,9 @@ pub(super) struct InteractiveSessionRecord {
     pub(super) ask: Option<AskSession>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(super) acp: Option<bool>,
+    // Explain can use Claude even when the parent chat uses another provider.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub(super) claude_explanations: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(super) linked_session: Option<Uuid>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -593,6 +596,7 @@ impl InteractiveSessionRecord {
         Self {
             ask: None,
             acp: harness.is_acp().then_some(true),
+            claude_explanations: false,
             empty_review: false,
             suppress_reply: false,
             agent_selection: None,
@@ -1053,15 +1057,15 @@ pub(super) fn interactive_sessions_dir(base: &Utf8Path) -> Utf8PathBuf {
     interactive_transcript_dir(base).join(INTERACTIVE_SESSIONS_DIR)
 }
 
-pub(super) fn read_interactive_session(path: &Utf8Path) -> Result<InteractiveSessionRecord> {
-    let record: InteractiveSessionRecord = read_json(path)?;
-    if record.ask.is_some()
-        || path.parent().and_then(Utf8Path::file_name) != Some(record.id.to_string().as_str())
-    {
-        return Err(
-            crate::artifacts::UnsupportedRecord(format!("{path}: session ID mismatch")).into(),
-        );
-    }
+pub(super) fn read_chat_record(path: &Utf8Path) -> Result<InteractiveSessionRecord> {
+    let value: serde_json::Value = read_json(path)?;
+    crate::artifacts::validate_claude_references(
+        path,
+        &value,
+        value["harness"] == "claude" && value["acp"] == true,
+    )?;
+    let record: InteractiveSessionRecord = serde_json::from_value(value)
+        .map_err(|error| crate::artifacts::UnsupportedRecord(format!("{path}: {error}")))?;
     if record.acp != record.harness.is_acp().then_some(true) {
         return Err(crate::artifacts::UnsupportedRecord(format!(
             "{path}: invalid acp marker for {}",
@@ -1075,7 +1079,28 @@ pub(super) fn read_interactive_session(path: &Utf8Path) -> Result<InteractiveSes
     }
     let session = path.with_file_name("acp.json");
     if record.acp == Some(true) && session.try_exists()? {
-        read_json::<crate::acp::Session>(session)?;
+        let saved = read_json::<crate::acp::Session>(&session)?;
+        if (record.harness == InteractiveHarness::Claude
+            || saved.provider == Some(HarnessKind::Claude))
+            && (saved.provider != Some(record.harness.harness_kind()) || saved.cwd != record.cwd)
+        {
+            return Err(crate::artifacts::UnsupportedRecord(format!(
+                "{session}: Claude Code provider or workspace mismatch"
+            ))
+            .into());
+        }
+    }
+    Ok(record)
+}
+
+pub(super) fn read_interactive_session(path: &Utf8Path) -> Result<InteractiveSessionRecord> {
+    let record = read_chat_record(path)?;
+    if record.ask.is_some()
+        || path.parent().and_then(Utf8Path::file_name) != Some(record.id.to_string().as_str())
+    {
+        return Err(
+            crate::artifacts::UnsupportedRecord(format!("{path}: session ID mismatch")).into(),
+        );
     }
     Ok(record)
 }
@@ -1083,11 +1108,19 @@ pub(super) fn read_interactive_session(path: &Utf8Path) -> Result<InteractiveSes
 pub(super) fn read_terminal_result(
     path: &Utf8Path,
     session_id: Uuid,
+    harness: InteractiveHarness,
 ) -> Result<Option<InteractiveSessionTerminalResult>> {
     if !path.try_exists()? {
         return Ok(None);
     }
-    let result: InteractiveSessionTerminalResult = read_json(path)?;
+    let value: serde_json::Value = read_json(path)?;
+    crate::artifacts::validate_claude_references(
+        path,
+        &value,
+        harness == InteractiveHarness::Claude,
+    )?;
+    let result: InteractiveSessionTerminalResult = serde_json::from_value(value)
+        .map_err(|error| crate::artifacts::UnsupportedRecord(format!("{path}: {error}")))?;
     if result.format_version != INTERACTIVE_SESSION_TERMINAL_RESULT_FORMAT_VERSION
         || result.session_id != session_id
     {
@@ -1183,6 +1216,8 @@ impl InteractiveSessionRecord {
             .find(|t| t.index == snapshot.origin_index)
             .context("missing explanation turn")?;
         snapshot.publish(&mut turn.explanation_usage);
+        self.claude_explanations |=
+            snapshot.harness == HarnessKind::Claude && self.harness != InteractiveHarness::Claude;
         Ok(())
     }
 }
@@ -1226,10 +1261,11 @@ fn write_interactive_session(base: &Utf8Path, record: &InteractiveSessionRecord)
 
 pub(super) fn save_interactive_session_terminal_result(
     base: &Utf8Path,
+    harness: InteractiveHarness,
     terminal_result: &InteractiveSessionTerminalResult,
 ) -> Result<()> {
     let path = interactive_session_terminal_result_path(base, terminal_result.session_id);
-    read_terminal_result(&path, terminal_result.session_id)?;
+    read_terminal_result(&path, terminal_result.session_id, harness)?;
     crate::artifacts::write_json(path, terminal_result)
 }
 
@@ -1243,7 +1279,7 @@ pub(super) fn recover_running_interactive_sessions_on_startup(base: &Utf8Path) -
             continue;
         }
         let result_path = metadata_path.with_file_name(INTERACTIVE_SESSION_TERMINAL_RESULT_FILE);
-        let terminal_result = match read_terminal_result(&result_path, record.id) {
+        let terminal_result = match read_terminal_result(&result_path, record.id, record.harness) {
             Ok(result) => result,
             Err(error) if error.is::<crate::artifacts::UnsupportedRecord>() => {
                 tracing::warn!("{error:#}");
@@ -1285,7 +1321,7 @@ pub(super) fn cleanup_interactive_session(base: &Utf8Path, session_id: Uuid) -> 
     let record = read_interactive_session(&path)
         .with_context(|| format!("reading interactive session {session_id}"))?;
     let terminal_result_path = interactive_session_terminal_result_path(base, session_id);
-    read_terminal_result(&terminal_result_path, session_id)?;
+    read_terminal_result(&terminal_result_path, session_id, record.harness)?;
     let artifact_roots = interactive_session_cleanup_artifact_roots(base)?;
     let attachment_roots = interactive_session_cleanup_attachment_roots(base);
     let mut artifact_paths = BTreeSet::new();
@@ -1810,6 +1846,7 @@ impl TuiApp {
             && read_terminal_result(
                 &interactive_session_terminal_result_path(&self.state_dir, record.id),
                 record.id,
+                record.harness,
             )
             .is_ok()
     }
@@ -2148,6 +2185,80 @@ mod tests {
     use super::*;
 
     #[test]
+    fn claude_terminal_usage_requires_a_matching_chat_on_recovery() {
+        let (_temp, root) = crate::test_support::temp_utf8_dir();
+        let mut chat = usage_session(InteractiveHarness::OpenCode, &root);
+        let turn = chat.push_running_turn(None, None);
+        save_interactive_session(&root, &chat).unwrap();
+        let path = interactive_session_metadata_path(&root, chat.id);
+        let original = fs::read(&path).unwrap();
+        let terminal = interactive_session_terminal_result_path(&root, chat.id);
+        let mut result = InteractiveSessionTerminalResult::successful(
+            chat.id,
+            turn,
+            1,
+            None,
+            chat.created_at,
+            StepUsageMetrics::default(),
+            vec![RequestUsageRecord {
+                provider: Some("claude".into()),
+                ..Default::default()
+            }],
+        );
+        write_json(&terminal, &result).unwrap();
+        let bytes = fs::read(&terminal).unwrap();
+        assert!(read_terminal_result(&terminal, chat.id, InteractiveHarness::Claude).is_ok());
+        assert_eq!(
+            recover_running_interactive_sessions_on_startup(&root).unwrap(),
+            0
+        );
+        assert!(cleanup_interactive_session(&root, chat.id).is_err());
+        assert_eq!(fs::read(&path).unwrap(), original);
+        assert_eq!(fs::read(&terminal).unwrap(), bytes);
+        result.request_usage[0].provider = Some("fake_claude".into());
+        write_json(&terminal, &result).unwrap();
+        assert!(read_terminal_result(&terminal, chat.id, InteractiveHarness::Claude).is_err());
+    }
+
+    #[test]
+    fn claude_explanation_preserves_other_chat_providers_and_rejects_retired_usage() {
+        let (_temp, root) = crate::test_support::temp_git_repo();
+        for harness in [InteractiveHarness::Codex, InteractiveHarness::OpenCode] {
+            let mut chat = usage_session(harness, &root);
+            let index = chat.push_running_turn(None, None);
+            let mut explanation = crate::tui::explain::sample_usage(index, chat.created_at);
+            explanation.harness = HarnessKind::Claude;
+            chat.publish_explanation(&explanation).unwrap();
+            save_interactive_session(&root, &chat).unwrap();
+            let path = interactive_session_metadata_path(&root, chat.id);
+            let loaded = read_interactive_session(&path).unwrap();
+            assert_eq!(loaded.harness, harness);
+            assert_eq!(
+                loaded.turns[0].explanation_usage[0].harness,
+                HarnessKind::Claude
+            );
+            let mut mixed = chat.clone();
+            mixed.turns[0].request_usage.push(RequestUsageRecord {
+                provider: Some("claude".into()),
+                ..Default::default()
+            });
+            write_json(&path, &mixed).unwrap();
+            let bytes = fs::read(&path).unwrap();
+            assert!(save_interactive_session(&root, &chat).is_err());
+            assert_eq!(fs::read(&path).unwrap(), bytes);
+            let mut retired = serde_json::to_value(&chat).unwrap();
+            retired
+                .as_object_mut()
+                .unwrap()
+                .remove("claude_explanations");
+            write_json(&path, &retired).unwrap();
+            let bytes = fs::read(&path).unwrap();
+            assert!(save_interactive_session(&root, &chat).is_err());
+            assert_eq!(fs::read(path).unwrap(), bytes);
+        }
+    }
+
+    #[test]
     fn interactive_preset_override_is_rendered_from_persisted_launch_snapshot() {
         let (_temp, root) = crate::test_support::temp_git_repo();
         let mut catalog = PromptCatalog::load_from_owner(&root).unwrap();
@@ -2348,6 +2459,7 @@ mod tests {
         let claude_chat_path = interactive_session_metadata_path(&root, claude_chat_id);
         let mut legacy_claude_chat = serde_json::to_value(&chat).unwrap();
         legacy_claude_chat["harness"] = serde_json::json!("claude");
+        legacy_claude_chat.as_object_mut().unwrap().remove("acp");
         legacy_claude_chat["id"] = serde_json::json!(claude_chat_id);
         legacy_claude_chat["transcript_path"] = serde_json::json!(transcript);
         crate::artifacts::write_json(&claude_chat_path, &legacy_claude_chat).unwrap();
@@ -2478,6 +2590,7 @@ mod tests {
         let terminal_result_path = interactive_session_terminal_result_path(&root, session_id);
         save_interactive_session_terminal_result(
             &root,
+            record.harness,
             &InteractiveSessionTerminalResult::successful(
                 session_id,
                 1,
@@ -2799,7 +2912,7 @@ mod tests {
         });
         checkpoint.requested_effort = Some("medium".into());
         checkpoint.effective_effort = Some("high".into());
-        save_interactive_session_terminal_result(&root, &checkpoint).unwrap();
+        save_interactive_session_terminal_result(&root, matching.harness, &checkpoint).unwrap();
 
         let mut mismatched = InteractiveSessionRecord::new(
             InteractiveHarness::Codex,
@@ -2815,6 +2928,7 @@ mod tests {
         save_interactive_session(&root, &mismatched).unwrap();
         save_interactive_session_terminal_result(
             &root,
+            mismatched.harness,
             &InteractiveSessionTerminalResult::successful(
                 mismatched.id,
                 mismatched_turn,
@@ -2956,7 +3070,7 @@ mod tests {
             0
         );
         assert!(cleanup_interactive_session(&root, record.id).is_err());
-        assert!(save_interactive_session_terminal_result(&root, &result).is_err());
+        assert!(save_interactive_session_terminal_result(&root, record.harness, &result).is_err());
         let mut app = TuiApp::new(root.clone()).unwrap();
         app.open_interactive_session_card(record.id);
         assert!(app.focused_chat().is_none());

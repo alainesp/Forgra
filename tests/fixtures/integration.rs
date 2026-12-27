@@ -1,3 +1,4 @@
+mod claude;
 use anyhow::{Context, Result, bail};
 use serde_json::{Value, json};
 use std::{
@@ -12,6 +13,7 @@ const IMPLEMENTATION_CONTENT: &str = "changed by fake harness\n";
 pub(super) fn run(mode: &str, harness: &str, args: &[String], record: &Path) -> Result<()> {
     match (mode, harness, args.first().map(String::as_str)) {
         ("identity", "muse", _) | ("integration", "muse", _) => muse_probe(args),
+        ("integration", "claude", _) => claude::run(args, record),
         ("integration", "agy", Some("acp")) => run_fake_acp(record),
         ("integration", "opencode", Some("acp")) => run_fake_opencode_acp(record),
         ("identity", "codex", Some("--version")) if args.len() == 1 => {

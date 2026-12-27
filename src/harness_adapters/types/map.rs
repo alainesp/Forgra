@@ -6,7 +6,7 @@ use async_trait::async_trait;
 
 use super::{HarnessRequest, HarnessResponse};
 use crate::harness_adapters::routing::{
-    AntigravityAdapter, CodexAdapter, MuseAdapter, OpenCodeAdapter,
+    AntigravityAdapter, ClaudeAdapter, CodexAdapter, MuseAdapter, OpenCodeAdapter,
 };
 use crate::workflows::types::{HarnessKind, HarnessRole, PermissionPosture, StepMode};
 
@@ -30,6 +30,7 @@ impl HarnessAdapterMap {
         map.insert(HarnessKind::Muse, Arc::new(MuseAdapter));
         map.insert(HarnessKind::Codex, Arc::new(CodexAdapter));
         map.insert(HarnessKind::Antigravity, Arc::new(AntigravityAdapter));
+        map.insert(HarnessKind::Claude, Arc::new(ClaudeAdapter));
         map.insert(HarnessKind::OpenCode, Arc::new(OpenCodeAdapter));
         map
     }

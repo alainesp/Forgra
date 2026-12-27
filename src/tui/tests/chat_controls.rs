@@ -263,8 +263,15 @@ fn chat_effort_completion_and_drafts() {
             app.composer.set_prompt("/ex".into());
             assert_eq!(app.composer_slash_command_matches()[0].name, "/exit");
             app.cached_skill_names.push("e".into());
+            app.cached_claude_skills.push("e".into());
             app.composer.set_prompt("/e".into());
-            assert_eq!(app.composer_slash_command_matches()[0].name, "/e");
+            // Review is a one-turn command. Its draft retains the persistent mode.
+            let restricted =
+                harness == InteractiveHarness::Claude && preset == InteractivePreset::Plan;
+            assert_eq!(
+                app.composer_slash_command_matches()[0].name,
+                if restricted { "/effort" } else { "/e" }
+            );
             app.composer.set_prompt("/ef".into());
             app.refresh_slash_completion(false);
             key(&mut app, KeyCode::Esc);
@@ -514,6 +521,7 @@ fn chat_modes_drafts_and_queued_turns_keep_their_own_mode() {
             let (mut app, tx, logs) = test_app_with_channels(root.clone());
             app.captured_chat_launches = Some(Vec::new());
             app.cached_skill_names = vec!["plan".into(), "my-skill".into()];
+            app.cached_claude_skills = vec!["my-skill".into()];
             let dashboard = app.active_pane_tab_id().unwrap();
             app.composer.set_prompt("/".into());
             let commands = app.composer_slash_command_matches();
@@ -568,9 +576,11 @@ fn chat_modes_drafts_and_queued_turns_keep_their_own_mode() {
             app.handle_key(enter, &tx, &logs).unwrap();
             let first = &app.captured_chat_launches.as_ref().unwrap()[0];
             assert_eq!(first.preset, preset);
-            assert_eq!(first.skill.as_deref(), Some("my-skill"));
+            let restricted =
+                harness == InteractiveHarness::Claude && preset != InteractivePreset::Default;
+            assert_eq!(first.skill.as_deref(), (!restricted).then_some("my-skill"));
             assert!(first.prompt.contains("inspect\nrouting\nnow"));
-            assert!(!first.prompt.contains("/my-skill"));
+            assert_eq!(first.prompt.contains("/my-skill"), restricted);
             assert_eq!(first.image_attachments.len(), 1);
             app.handle_codex_session_event(id, CodexSessionEvent::PromptSent);
             assert_eq!(app.composer.prompt_history.last(), Some(&input));
@@ -625,9 +635,14 @@ fn chat_modes_enter_sends_partial_skill_literally() {
         app.captured_chat_launches = Some(Vec::new());
         app.cached_skill_names = vec!["inspect".into()];
         app.open_chat_draft(harness, InteractivePreset::Default, 0);
+        app.cached_claude_skills = vec!["inspect".into()];
         app.handle_composer_paste_text("/plan /ins");
-        assert!(app.composer.slash_completion.is_some());
-        assert_eq!(app.composer_slash_command_matches()[0].name, "/inspect");
+        if harness == InteractiveHarness::Claude {
+            assert!(app.composer_slash_command_matches().is_empty());
+        } else {
+            assert!(app.composer.slash_completion.is_some());
+            assert_eq!(app.composer_slash_command_matches()[0].name, "/inspect");
+        }
         app.handle_key(
             KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
             &tx,
@@ -782,7 +797,10 @@ fn copy_reply_header_and_click() {
             app.icon_mode = mode;
             for width in [120, 121] {
                 let buffer = render_to_buffer(&mut app, width, 30);
-                let (_, _, area) = app.layout.reply_hit.unwrap();
+                let (_, _, area) = app
+                    .layout
+                    .reply_hit
+                    .unwrap_or_else(|| panic!("{harness:?} {mode:?} {width}"));
                 let label = format!("{} Copy", tasks::copy_icon(mode));
                 assert_eq!(buffer_row_text(&buffer, area.y, area.x, area.width), label);
                 let focus = app.focus_pane;
@@ -993,7 +1011,7 @@ fn chat_header_orders_fields_for_every_provider_and_mode() {
             }
             let config = app.effective_composer_target_config(harness, preset.persistent());
             let unspecified = match harness {
-                InteractiveHarness::Muse => "Automatic",
+                InteractiveHarness::Muse | InteractiveHarness::Claude => "Automatic",
                 InteractiveHarness::Antigravity => "Auto",
                 InteractiveHarness::OpenCode => "Default",
                 InteractiveHarness::Codex => "",
@@ -1053,7 +1071,9 @@ fn chat_header_orders_fields_for_every_provider_and_mode() {
             let pending = if preset == InteractivePreset::Default
                 && matches!(
                     harness,
-                    InteractiveHarness::OpenCode | InteractiveHarness::Muse
+                    InteractiveHarness::OpenCode
+                        | InteractiveHarness::Muse
+                        | InteractiveHarness::Claude
                 ) {
                 "Git trust required · "
             } else {
@@ -2041,6 +2061,11 @@ fn steering_survives_stop_and_picker_protects_draft() {
         }
         app.composer.set_prompt("recover me".into());
         app.handle_key(enter, &tx, &logs).unwrap();
+        if harness == InteractiveHarness::Claude {
+            assert!(app.interactive_sessions[0].turns[0].steering.is_empty());
+            assert_eq!(app.focused_chat().unwrap().queued_turns.len(), 2);
+            continue;
+        }
         assert_eq!(app.interactive_sessions[0].turns[0].steering.len(), 1);
         if harness == InteractiveHarness::Antigravity {
             let saved = &app.interactive_sessions[0].turns[0].steering[0]

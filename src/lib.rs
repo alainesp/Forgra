@@ -6,6 +6,8 @@ pub mod automation;
 pub(crate) mod bounded_http;
 pub(crate) mod bounded_process;
 mod checkout_gate;
+mod claude;
+mod claude_trust;
 pub mod cli;
 pub(crate) mod codex_app_server;
 pub(crate) mod codex_process_pool;
@@ -58,6 +60,9 @@ pub(crate) mod user_questions;
 pub mod workflows;
 
 pub async fn run() -> anyhow::Result<()> {
+    if claude::private_command().await? {
+        return Ok(());
+    }
     crash::init();
     log_redaction::initialize_redaction_patterns();
     cli::run().await

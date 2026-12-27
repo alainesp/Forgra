@@ -582,6 +582,53 @@ fn ask_replay_keeps_compaction_inline_without_repeating_the_answer() {
 }
 
 #[test]
+fn claude_ask_fresh_requires_new_input_and_keeps_the_read_only_answer() {
+    let (_temp, root) = temp_root();
+    let (id, _) = write_completed_ask_task(&root, "ask", "Original", "Saved answer");
+    let store = ArtifactStore::open(&root, id).unwrap();
+    let mut metadata = store.read_metadata().unwrap();
+    metadata.steps[0].harness = Some(HarnessKind::Claude);
+    store.replace_metadata(&metadata).unwrap();
+    let before = fs::read(store.metadata_path()).unwrap();
+    let (mut app, tx, logs) = test_app_with_channels(root.clone());
+    app.continue_ask(id);
+    let key = app.focused_ask().unwrap();
+    let session = app.focused_chat().unwrap().session_id;
+    app.update_interactive_session(session, |record| {
+        record.ask.as_mut().unwrap().thread_id = Some(uuid::Uuid::new_v4().to_string());
+    })
+    .unwrap()
+    .persistence
+    .unwrap();
+    assert!(key.acp_resume(&root, &root).is_err());
+    app.captured_chat_launches = Some(Vec::new());
+    for _ in 0..2 {
+        let _guard = crate::tui::guarded_fs::forbid_io();
+        app.composer.set_prompt("/fr".into());
+        app.refresh_slash_completion(false);
+        assert_eq!(app.composer_slash_command_matches()[0].name, "/fresh");
+        render_to_text(&mut app, 120, 32);
+    }
+    app.composer.set_prompt("/fresh".into());
+    app.submit_slash_command(&tx, &logs).unwrap();
+    assert!(app.error_message.take().unwrap().contains("<question>"));
+    assert!(app.captured_chat_launches.as_ref().unwrap().is_empty());
+    app.composer.set_prompt("/fresh Explain more".into());
+    app.submit_slash_command(&tx, &logs).unwrap();
+    assert!(app.error_message.is_none(), "{:?}", app.error_message);
+    assert_eq!(app.focused_ask(), Some(key));
+    assert_eq!(app.focused_chat().unwrap().session_id, session);
+    let launches = app.captured_chat_launches.unwrap();
+    assert_eq!(launches.len(), 1);
+    let mut launch = launches[0].clone();
+    assert!(launch.turn_approval(true).1);
+    key.saved_context(&root, &mut launch).unwrap();
+    assert!(launch.prompt.contains("Saved answer"));
+    assert_eq!(launch.prompt.matches("Explain more").count(), 1);
+    assert_eq!(fs::read(store.metadata_path()).unwrap(), before);
+}
+
+#[test]
 fn ask_plan_queue_keeps_raw_skill_images_and_frozen_mode() {
     for harness in InteractiveHarness::all() {
         let (_tmp, root) = temp_root();
@@ -627,13 +674,21 @@ fn ask_plan_queue_keeps_raw_skill_images_and_frozen_mode() {
         let queue = &app.focused_chat().unwrap().queued_turns;
         assert_eq!(queue.len(), 2);
         assert_eq!(queue[0].preset, InteractivePreset::Plan);
-        assert_eq!(queue[0].skill.as_deref(), Some("inspect"));
+        let claude = harness == InteractiveHarness::Claude;
+        assert_eq!(queue[0].skill.as_deref(), (!claude).then_some("inspect"));
         assert_eq!(queue[0].image_attachments.len(), 1);
         assert_eq!(queue[0].prompt.matches("routing").count(), 1);
         assert_eq!(queue[1].preset, InteractivePreset::Default);
         assert_eq!(queue[1].prompt, "next");
         let saved = key.load(&root).unwrap().unwrap();
-        assert_eq!(saved.ask.unwrap().launches[&2].prompt, "routing");
+        assert_eq!(
+            saved.ask.unwrap().launches[&2].prompt,
+            if claude {
+                "/inspect routing"
+            } else {
+                "routing"
+            }
+        );
         assert_eq!(
             saved.composer_settings.unwrap().0,
             InteractivePreset::Default
@@ -643,7 +698,8 @@ fn ask_plan_queue_keeps_raw_skill_images_and_frozen_mode() {
 
 #[tokio::test]
 async fn ask_plan_handoffs_preserve_origin_and_open_only_one_destination() {
-    for harness in InteractiveHarness::all() {
+    // The app-server shim cannot host the embedded Claude worker. See tests/support/claude.rs.
+    for harness in InteractiveHarness::all().filter(|h| *h != InteractiveHarness::Claude) {
         let _open = (harness == InteractiveHarness::OpenCode)
             .then(crate::harness_adapters::opencode_acp_shim);
         let _shim = (harness != InteractiveHarness::OpenCode)

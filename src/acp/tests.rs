@@ -120,6 +120,7 @@ fn test_host() -> (TestHost, mpsc::UnboundedReceiver<(Value, ReplySender)>) {
     let (questions, rx) = mpsc::unbounded_channel();
     let host = TestHost {
         ask: false,
+        role_override: None,
         images: None,
         trust_root: None,
         scope: None,
@@ -175,6 +176,7 @@ type ReplySender = oneshot::Sender<Value>;
 type DeliveryLog = std::sync::Arc<std::sync::Mutex<Vec<(uuid::Uuid, Delivery)>>>;
 struct TestHost {
     ask: bool,
+    role_override: Option<crate::workflows::types::HarnessRole>,
     images: Option<crate::tui::image_history::ImageStore>,
     trust_root: Option<Utf8PathBuf>,
     scope: Option<crate::opencode_trust::chat::Authorization>,
@@ -211,6 +213,9 @@ impl Host for TestHost {
         self.trust_root.clone()
     }
     fn role(&self) -> Option<crate::workflows::types::HarnessRole> {
+        if self.role_override.is_some() {
+            return self.role_override;
+        }
         if self.ask {
             return Some(crate::workflows::types::HarnessRole::WorkflowAsk);
         }

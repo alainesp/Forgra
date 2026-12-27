@@ -2143,7 +2143,7 @@ async fn onboarding_stop_during_detection_cancels_harness_and_keeps_local_comman
     app.onboarding.as_mut().unwrap().step = OnboardingStep::Tests;
 
     let config_path = crate::harness_config::config_path(&root);
-    let stale = r#"{"harness_profiles":{"plan":{"harness":"claude"}}}"#;
+    let stale = r#"{"harness_profiles":{"plan":{"harness":"fake_claude"}}}"#;
     fs::write(&config_path, stale).unwrap();
     app.start_onboarding_detection_if_needed_with_adapters(&app_tx, adapters.clone());
     while app.onboarding.as_ref().unwrap().detection_pending {

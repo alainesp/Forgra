@@ -312,6 +312,9 @@ impl TuiApp {
         }
         self.settings_sync_selected_side();
         match key.code {
+            KeyCode::Char('c') if self.settings.page == SettingsPage::General => {
+                self.claude_grants(0, crate::claude_trust::Action::Inspect)
+            }
             KeyCode::Char('m') if self.settings.page == SettingsPage::General => {
                 self.muse_grants(0, crate::muse_trust::Action::Inspect)
             }
@@ -590,6 +593,26 @@ impl TuiApp {
         }
     }
 
+    fn claude_grants(&mut self, selected: usize, action: crate::claude_trust::Action) {
+        use crate::claude_trust::{Action, Scope, update};
+        if !matches!(action, Action::Inspect) && !self.ensure_workspace_owner("update Claude trust")
+        {
+            return;
+        }
+        if !matches!(action, Action::Inspect) {
+            self.permission_previews.invalidate();
+        }
+        match update(&self.state_dir, action, Scope::ALL.get(selected).copied()) {
+            Ok(record) => {
+                self.settings.popover = Some(SettingsPopover::ClaudeTrust {
+                    selected,
+                    grants: Scope::ALL.map(|s| record.enabled(s)),
+                })
+            }
+            Err(e) => self.error_message = Some(format!("Claude trust update failed. {e:#}")),
+        }
+    }
+
     fn muse_grants(&mut self, selected: usize, action: crate::muse_trust::Action) {
         use crate::muse_trust::{Action, Scope, update};
         if !matches!(action, Action::Inspect) && !self.ensure_workspace_owner("update Muse trust") {
@@ -632,6 +655,21 @@ impl TuiApp {
             return;
         }
         match popover {
+            SettingsPopover::ClaudeTrust {
+                mut selected,
+                grants,
+            } => {
+                use crate::claude_trust::Action;
+                match key.code {
+                    KeyCode::Esc => return,
+                    KeyCode::Up | KeyCode::BackTab => selected = (selected + 3) % 4,
+                    KeyCode::Down | KeyCode::Tab => selected = (selected + 1) % 4,
+                    KeyCode::Char('+') => return self.claude_grants(selected, Action::Grant),
+                    KeyCode::Char('-') => return self.claude_grants(selected, Action::Revoke),
+                    _ => {}
+                }
+                self.settings.popover = Some(SettingsPopover::ClaudeTrust { selected, grants });
+            }
             SettingsPopover::MuseTrust {
                 mut selected,
                 grants,

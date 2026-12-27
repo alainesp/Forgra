@@ -2944,7 +2944,7 @@ fn workflow_composer_skill_picker_mouse_click_commits_and_stays_open() {
     ));
 
     let skill_index = app
-        .workflow_skill_entries()
+        .workflow_skill_entries("implement")
         .iter()
         .position(|entry| entry.choice == WorkflowSkillChoice::Skill("test-skill".to_owned()))
         .unwrap();

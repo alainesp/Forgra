@@ -39,15 +39,15 @@ pub struct AcpRecovery {
 }
 
 impl AcpRecovery {
-    pub(crate) fn validate_record(path: &camino::Utf8Path) -> Result<()> {
+    pub(crate) fn validate_record(path: &camino::Utf8Path) -> Result<Option<HarnessKind>> {
         if path.as_str().ends_with(".session.json") {
-            read_json::<Session>(path)?;
+            Ok(read_json::<Session>(path)?.provider)
         } else if path.as_str().ends_with(".answer.json") {
             read_json::<QueueAnswer>(path)?;
+            Ok(None)
         } else {
-            read_json::<Pause>(path)?;
+            Ok(read_json::<Pause>(path)?.provider)
         }
-        Ok(())
     }
 
     pub(crate) fn continues_in_workspace(
@@ -167,6 +167,13 @@ impl AcpRecovery {
         path: Utf8PathBuf,
         raw: Option<&str>,
     ) -> Result<(Self, Option<String>)> {
+        // An automatic drain without a saved answer also starts a new ACP
+        // session. Only an explicit queue retry can release an uncertain turn.
+        if claude_submission_pending(&path)? {
+            return Err(approval::ApprovalStop).context(
+                "A Claude Code conflict prompt may already have been delivered. Inspect the retained work before an explicit queue retry.",
+            );
+        }
         let mut clarification = raw.map(str::to_owned);
         let receipt_path = path.with_extension("answer.json");
         let mut answer = None;
@@ -188,6 +195,13 @@ impl AcpRecovery {
             },
             clarification,
         ))
+    }
+
+    pub(crate) fn retry_queue(path: &camino::Utf8Path) -> Result<()> {
+        if claude_submission_pending(path)? {
+            write_json(claude_submission_path(path), &false)?;
+        }
+        Ok(())
     }
 
     pub(crate) fn for_step(store: &ArtifactStore, step: &str, fresh: bool) -> Result<Self> {
@@ -426,6 +440,24 @@ impl LiveQuestions {
     }
 }
 
+// A worker can disappear after the CLI accepted the prompt but before
+// ACP replied. Never reconstruct a submission from that uncertain state.
+fn claude_submission_path(path: &camino::Utf8Path) -> Utf8PathBuf {
+    path.with_file_name(format!(
+        "claude-submission-{}",
+        path.file_name().expect("ACP recovery filename")
+    ))
+}
+
+fn claude_submission_pending(path: &camino::Utf8Path) -> Result<bool> {
+    let marker = claude_submission_path(path);
+    Ok(marker.try_exists()? && read_json::<bool>(&marker)?)
+}
+
+fn claude_submission(request: &HarnessRequest) -> Option<&camino::Utf8Path> {
+    recovery_path(request).filter(|_| request.harness == HarnessKind::Claude)
+}
+
 fn recovery_path(request: &HarnessRequest) -> Option<&camino::Utf8Path> {
     request
         .execution
@@ -514,24 +546,16 @@ fn fingerprint(dialog: &AcpDialog, request: &HarnessRequest) -> Option<String> {
             })?;
             Some([raw[from].as_str()?, raw[to].as_str()?])
         }
-        _ => None,
-    };
-    let fields: &[&str] = match action["kind"].as_str()? {
-        "move" => &[],
+        "read" | "edit" | "delete"
+            if acp::FILE_PATH_KEYS
+                .iter()
+                .any(|key| raw[key].as_str().is_some_and(|s| !s.trim().is_empty())) =>
+        {
+            None
+        }
         // A shell command can reach beyond its declared cwd and locations.
-        "execute" => return None,
-        "read" | "edit" | "delete" => &["Path", "TargetFile", "AbsolutePath", "path", "filePath"],
         _ => return None,
     };
-    if move_paths.is_none()
-        && !fields.iter().any(|field| {
-            action["rawInput"][field]
-                .as_str()
-                .is_some_and(|s| !s.trim().is_empty())
-        })
-    {
-        return None;
-    }
     let workspace = request
         .execution
         .workspace
@@ -542,25 +566,19 @@ fn fingerprint(dialog: &AcpDialog, request: &HarnessRequest) -> Option<String> {
         "ACP workspace",
     )])
     .ok()?;
-    let scoped_paths = [
-        "Path",
-        "TargetFile",
-        "AbsolutePath",
-        "path",
-        "filePath",
-        "Cwd",
-        "cwd",
-    ]
-    .into_iter()
-    .filter_map(|key| action["rawInput"][key].as_str())
-    .chain(move_paths.into_iter().flatten())
-    .chain(
-        action["locations"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .map(|location| location["path"].as_str().unwrap_or("")),
-    );
+    let scoped_paths = acp::FILE_PATH_KEYS
+        .iter()
+        .copied()
+        .chain(["Cwd", "cwd"])
+        .filter_map(|key| raw[key].as_str())
+        .chain(move_paths.into_iter().flatten())
+        .chain(
+            action["locations"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .map(|location| location["path"].as_str().unwrap_or("")),
+        );
     for path in scoped_paths {
         let path = camino::Utf8Path::new(path);
         let absolute = request.cwd.join(path);
@@ -612,6 +630,10 @@ fn fingerprint(dialog: &AcpDialog, request: &HarnessRequest) -> Option<String> {
 impl Host for WorkflowHost<'_> {
     fn images(&self) -> Option<crate::tui::image_history::ImageStore> {
         self.request.execution.output.images.clone()
+    }
+    fn inspection_only(&self) -> bool {
+        let workspace = &self.request.execution.workspace;
+        workspace.diagnostic || workspace.explanation
     }
     fn workflow_output(&self) -> Option<StepArtifactFormat> {
         Some(self.request.output_format)
@@ -683,11 +705,11 @@ impl Host for WorkflowHost<'_> {
     }
     fn session(&mut self, s: &Session) -> Result<()> {
         if let Some(root) = self.trust_root()
-            && let Err(error) = crate::harness_catalog::persist_opencode_session_catalog(&root, s)
+            && let Err(error) = crate::harness_catalog::persist_acp_session_catalog(&root, s)
         {
             self.event(crate::artifacts::TranscriptEvent::tool_output(
-                Some("opencode/catalog".into()),
-                Some("OpenCode".into()),
+                Some(format!("{}/catalog", s.provider().command_name())),
+                Some(s.provider().display_name().into()),
                 format!("Catalog save failed: {error:#}"),
             ))?;
         }
@@ -751,6 +773,20 @@ impl Host for WorkflowHost<'_> {
             });
         }
         self.session = Some(s.clone());
+        Ok(())
+    }
+    async fn before_prompt(&mut self, _session: &Session) -> Result<()> {
+        if let Some(path) = claude_submission(self.request) {
+            write_json(claude_submission_path(path), &true)?;
+        }
+        Ok(())
+    }
+    async fn primary_response(&mut self, status: acp::Delivery) -> Result<()> {
+        if status == acp::Delivery::NotSent
+            && let Some(path) = claude_submission(self.request)
+        {
+            write_json(claude_submission_path(path), &false)?;
+        }
         Ok(())
     }
     async fn prompt_sent(&mut self) -> Result<()> {
@@ -1100,6 +1136,13 @@ fn workflow_approval(
 
 pub(super) async fn execute(request: HarnessRequest) -> Result<HarnessResponse> {
     let recovery = request.execution.workspace.acp_recovery.as_ref();
+    let submission = claude_submission(&request);
+    if let Some(path) = submission
+        && claude_submission_pending(path)?
+        && !recovery.is_some_and(|r| r.fresh)
+    {
+        return Err(approval::ApprovalStop).context("An interrupted Claude Code prompt may already have been delivered. Inspect the worktree and transcript before an explicit retry-step.");
+    }
     let prior = match recovery {
         Some(r) => AcpRecovery::active_pause(&r.path, r.fresh)?,
         None => None,
@@ -1117,7 +1160,31 @@ pub(super) async fn execute(request: HarnessRequest) -> Result<HarnessResponse> 
         );
     }
     let resume = prior.is_some();
-    let mut prompt = prompt_with_requested_skill(&request)?;
+    let mut prompt = if request.harness == HarnessKind::Claude
+        && let Some(name) = &request.skill
+    {
+        anyhow::ensure!(
+            request.permission == PermissionPosture::WorkspaceWrite
+                && request.mode == crate::workflows::types::StepMode::Mutating,
+            "Claude Code skills require a writable workflow step"
+        );
+        let root = request
+            .execution
+            .workspace
+            .catalog_root
+            .as_deref()
+            .context("Missing Claude Code skill target")?;
+        let registry = crate::skills::SkillRegistry::claude(root)?;
+        let source = crate::skills::PinnedSkillSource::resolve(&registry, name)?;
+        anyhow::ensure!(
+            request.skill_source.as_ref() == Some(&source),
+            "Claude Code skill source changed"
+        );
+        let contents = source.verified_contents()?;
+        format!("Selected skill {name}\n{contents}\n\n{}", request.prompt)
+    } else {
+        prompt_with_requested_skill(&request)?
+    };
     if let Some(pause) = prior.as_ref().filter(|p| {
         !p.consumed && !p.live_form_field && (p.fingerprint.is_some() || p.form.is_some())
     }) {
@@ -1179,7 +1246,7 @@ pub(super) async fn execute(request: HarnessRequest) -> Result<HarnessResponse> 
     let approval = workflow_approval(&request, prior.as_ref());
     approval.apply(&mut options);
     if resume
-        && request.harness.real_kind() != HarnessKind::OpenCode
+        && request.harness.real_kind() == HarnessKind::Antigravity
         && request.harness_role != Some(crate::workflows::types::HarnessRole::Explain)
     {
         options.model = None;
@@ -1217,6 +1284,9 @@ pub(super) async fn execute(request: HarnessRequest) -> Result<HarnessResponse> 
         request.timeout,
     )
     .await?;
+    if let Some(path) = submission {
+        write_json(claude_submission_path(path), &false)?;
+    }
     if result.question.is_none()
         && let Some(r) = recovery
         && r.path.try_exists()?
@@ -1583,6 +1653,21 @@ mod tests {
         );
         assert!(check(json!({"from":"README.md"})).is_none());
         assert!(check(json!({"from":"README.md","to":"../outside"})).is_none());
+    }
+
+    #[test]
+    fn claude_queue_recovery_requires_explicit_retry_after_uncertain_submission() {
+        let (_temp, root) = crate::test_support::temp_utf8_dir();
+        let path = root.join("item-acp.json");
+        let marker = claude_submission_path(&path);
+        write_json(&marker, &true).unwrap();
+        for answer in [None, Some("yes")] {
+            let error = AcpRecovery::for_queue(path.clone(), answer).unwrap_err();
+            assert!(error.is::<approval::ApprovalStop>());
+            assert!(read_json::<bool>(&marker).unwrap());
+        }
+        AcpRecovery::retry_queue(&path).unwrap();
+        assert!(AcpRecovery::for_queue(path, None).unwrap().0.fresh);
     }
 
     #[test]

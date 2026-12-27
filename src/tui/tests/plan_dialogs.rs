@@ -1441,7 +1441,8 @@ fn interactive_proposal_attachment_only_requests_and_redirected_roots() {
 
 #[tokio::test]
 async fn interactive_proposal_send_preserves_history_at_capacity() {
-    for harness in InteractiveHarness::all() {
+    // The app-server shim cannot host the embedded Claude worker. See tests/support/claude.rs.
+    for harness in InteractiveHarness::all().filter(|h| *h != InteractiveHarness::Claude) {
         let _open = (harness == InteractiveHarness::OpenCode)
             .then(crate::harness_adapters::opencode_acp_shim);
         let _shim = (harness != InteractiveHarness::OpenCode)
@@ -1621,9 +1622,12 @@ async fn interactive_proposal_send_preserves_history_at_capacity() {
 #[tokio::test]
 async fn interactive_proposal_provider_round_trip() {
     let _shim = crate::codex_process_pool::CodexAppServerShim::new_with_mode("ask-chat");
-    for harness in
-        InteractiveHarness::all().filter(|harness| *harness != InteractiveHarness::OpenCode)
-    {
+    for harness in InteractiveHarness::all().filter(|harness| {
+        !matches!(
+            harness,
+            InteractiveHarness::OpenCode | InteractiveHarness::Claude
+        )
+    }) {
         for clear in [false, true] {
             let (_tmp, root) = temp_git_root();
             fs::write(root.join("proposal-test"), "").unwrap();

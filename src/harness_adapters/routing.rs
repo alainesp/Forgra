@@ -40,3 +40,12 @@ impl HarnessAdapter for MuseAdapter {
         muse_workflow::execute(request).await
     }
 }
+#[derive(Debug, Clone, Copy)]
+pub struct ClaudeAdapter;
+
+#[async_trait]
+impl HarnessAdapter for ClaudeAdapter {
+    async fn execute(&self, request: HarnessRequest) -> Result<HarnessResponse> {
+        acp_workflow::execute(request).await
+    }
+}

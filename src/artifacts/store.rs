@@ -1991,7 +1991,16 @@ impl ArtifactStore {
             }
             if entry.file_name().starts_with("acp-") && entry.path().extension() == Some("json") {
                 check(entry.path())?;
-                crate::harness_adapters::AcpRecovery::validate_record(entry.path())?;
+                let provider = crate::harness_adapters::AcpRecovery::validate_record(entry.path())?;
+                if provider == Some(crate::workflows::types::HarnessKind::Claude)
+                    && !metadata.claude_acp_backed
+                {
+                    return Err(super::UnsupportedRecord(format!(
+                        "{}: Claude Code recovery requires a marked task",
+                        entry.path()
+                    ))
+                    .into());
+                }
             }
         }
         let mut tests_indexes = std::collections::HashSet::new();
@@ -2057,7 +2066,14 @@ impl ArtifactStore {
                     return Err(UnsupportedRecord(path.to_string()).into());
                 }
                 if name == "harness-invocations.json" {
-                    read_json::<Vec<HarnessInvocationAudit>>(path)?;
+                    let history: Value = read_json(path)?;
+                    super::json::validate_claude_references(
+                        path,
+                        &history,
+                        metadata.claude_acp_backed,
+                    )?;
+                    serde_json::from_value::<Vec<HarnessInvocationAudit>>(history)
+                        .map_err(|error| UnsupportedRecord(format!("{path}: {error}")))?;
                     continue;
                 }
                 let Some((prefix, _)) = super::records::numbered_json_name(name) else {

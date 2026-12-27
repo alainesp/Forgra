@@ -553,7 +553,21 @@ impl TuiApp {
         }
     }
 
-    pub(super) fn workflow_skill_entries(&self) -> Vec<WorkflowSkillEntry> {
+    pub(super) fn workflow_skill_entries(&self, step_id: &str) -> Vec<WorkflowSkillEntry> {
+        let names = if let Some(step) = self.composer_workflow_step(step_id)
+            && self
+                .effective_workflow_step_profile(&self.composer.workflow_id, &step)
+                .harness
+                == HarnessKind::Claude
+        {
+            if step.mode == StepMode::Mutating {
+                self.cached_claude_skills.as_slice()
+            } else {
+                &[]
+            }
+        } else {
+            self.cached_skill_names.as_slice()
+        };
         let mut entries = vec![
             WorkflowSkillEntry {
                 label: "default".to_owned(),
@@ -564,14 +578,10 @@ impl TuiApp {
                 choice: WorkflowSkillChoice::None,
             },
         ];
-        entries.extend(
-            self.cached_skill_names
-                .iter()
-                .map(|name| WorkflowSkillEntry {
-                    label: name.clone(),
-                    choice: WorkflowSkillChoice::Skill(name.clone()),
-                }),
-        );
+        entries.extend(names.iter().map(|name| WorkflowSkillEntry {
+            label: name.clone(),
+            choice: WorkflowSkillChoice::Skill(name.clone()),
+        }));
         entries
     }
 
@@ -1458,7 +1468,7 @@ pub(super) fn workflow_profile_labels(
     let first = workflow_step_display_profile(step, profiles.first());
     let default = if matches!(
         first.harness.real_kind(),
-        HarnessKind::Antigravity | HarnessKind::Muse
+        HarnessKind::Antigravity | HarnessKind::Muse | HarnessKind::Claude
     ) {
         "Auto"
     } else {

@@ -1166,7 +1166,7 @@ When defaults create `tui.json`, **Project Tests** opens directly. Imported Proj
 
 ## Onboarding and validation
 
-On first launch without a [Project Tests import](#global-defaults) and each time you choose **Settings → Rerun Onboarding**, the wizard preselects **Full Access** and enables every harness Doctor detects as available. It chooses the primary by readiness, preferring ready over unknown and then attention. Ties favor Codex, Antigravity, OpenCode and Muse in that order. Missing harnesses stay disabled.
+On first launch without a [Project Tests import](#global-defaults) and each time you choose **Settings → Rerun Onboarding**, the wizard preselects **Full Access** and enables every harness Doctor detects as available. It chooses the primary by readiness, preferring ready over unknown and then attention. Ties favor Codex, Antigravity, OpenCode, Muse and Claude Code in that order. Missing harnesses stay disabled.
 
 The full wizard keeps your selections as you switch tabs. Opening or skipping it grants no permissions and leaves saved automation and push preferences unchanged. Git availability and workspace ownership warnings appear on every tab when applicable.
 
@@ -1184,7 +1184,19 @@ The four setup tabs share the size of the tallest page within the terminal. At 8
 
 Onboarding preserves customized Explain settings. If Explain follows Ask, it picks up the new Ask settings.
 
-### Model presets
+### Claude Code
+
+Choose **Claude Code** in the composer or start `/claude`, `/claude-plan` or `/claude-review`. Quality, Balance and Cheap leave the Claude model and effort on Automatic. The pickers use advertised choices and Forgra checks explicit selections again before sending.
+
+In the owning TUI, open **Settings → General**, press **c**, select a [grant](cli.md#claude-code), then use **+** to grant or **-** to revoke. Default chats require repository trust. Review starts with file inspection. **Trusted Review shell commands can change your checkout** even with direct edits disabled. Ask continuations and Plan remain restricted. Project and user `.claude/skills` apply to trusted writable runs only.
+
+Attach text or supported images, answer questions and review proposed plans as in other ACP chats. Use `/provider` for advertised commands and `/compact` when available. Queue replies while a turn runs. Claude Code has no live steering, forks, external session import or child-session navigation. Use `/fresh` for an explicit new session if reopening fails. Check prior output before resubmitting uncertain input.
+
+In a Claude Code Ask conversation, use `/fresh <question>` when the original session belongs to a task worktree or cannot reopen. Forgra starts a restricted session in the checkout with the saved answer and completed follow-ups. This keeps the conversation attached to the original Ask. Bare `/fresh` never replays an Ask question.
+
+Harness Limits and the footer display Claude subscription windows separately from Antigravity and OpenCode. Refresh happens in the background. A failed refresh leaves the previous sample marked stale. Claude windows do not drive predictive scheduling.
+
+## Model presets
 
 In **Settings → General**, Classification sits between Plan and Replan. It assesses difficulty and suggests subtasks. When its mapping is missing, Forgra copies the project Plan provider, optional model, optional effort and Codex Speed in memory. The first role edit saves that copy alongside the edit. The two roles then change independently. Automatic fields stay automatic as presets change. Saved global defaults include the separate selection.
 

@@ -14,6 +14,7 @@ pub enum HarnessKind {
     #[serde(rename = "opencode")]
     OpenCode,
     Muse,
+    Claude,
     FakeCodex,
     #[serde(rename = "fake_antigravity")]
     FakeAntigravity,
@@ -23,8 +24,13 @@ pub enum HarnessKind {
 }
 
 impl HarnessKind {
-    pub const REAL_HARNESSES: &'static [Self] =
-        &[Self::Codex, Self::Antigravity, Self::OpenCode, Self::Muse];
+    pub const REAL_HARNESSES: &'static [Self] = &[
+        Self::Codex,
+        Self::Antigravity,
+        Self::OpenCode,
+        Self::Muse,
+        Self::Claude,
+    ];
 
     pub fn from_harness_id(id: &str) -> Option<Self> {
         match id {
@@ -32,12 +38,14 @@ impl HarnessKind {
             "antigravity" | "agy" => Some(Self::Antigravity),
             "opencode" => Some(Self::OpenCode),
             "muse" => Some(Self::Muse),
+            "claude" => Some(Self::Claude),
             _ => None,
         }
     }
 
     pub fn harness_id(self) -> &'static str {
         match self {
+            Self::Claude => "claude",
             Self::Codex => "codex",
             Self::Antigravity => "antigravity",
             Self::OpenCode => "opencode",
@@ -51,6 +59,7 @@ impl HarnessKind {
 
     pub fn command_name(self) -> &'static str {
         match self {
+            Self::Claude => "claude",
             Self::Codex | Self::FakeCodex => "codex",
             Self::Antigravity | Self::FakeAntigravity => "agy",
             Self::OpenCode | Self::FakeOpenCode => "opencode",
@@ -64,6 +73,7 @@ impl HarnessKind {
             Self::Antigravity => "Antigravity",
             Self::OpenCode => "OpenCode",
             Self::Muse => "Muse Code",
+            Self::Claude => "Claude Code",
             Self::FakeCodex => "fake-codex",
             Self::FakeAntigravity => "fake-antigravity",
             Self::FakeOpenCode => "fake-opencode",
@@ -73,6 +83,7 @@ impl HarnessKind {
 
     pub fn real_kind(self) -> Self {
         match self {
+            Self::Claude => self,
             Self::Codex | Self::FakeCodex => Self::Codex,
             Self::Antigravity | Self::FakeAntigravity => Self::Antigravity,
             Self::OpenCode | Self::FakeOpenCode => Self::OpenCode,
@@ -85,7 +96,10 @@ impl HarnessKind {
     }
 
     pub fn is_acp(self) -> bool {
-        matches!(self.real_kind(), Self::Antigravity | Self::OpenCode)
+        matches!(
+            self.real_kind(),
+            Self::Antigravity | Self::OpenCode | Self::Claude
+        )
     }
 }
 
@@ -313,7 +327,7 @@ mod tests {
                 .iter()
                 .map(|harness| harness.harness_id())
                 .collect::<Vec<_>>(),
-            ["codex", "antigravity", "opencode", "muse"]
+            ["codex", "antigravity", "opencode", "muse", "claude"]
         );
 
         for (kind, harness_id, command_name, display_name) in [
@@ -326,6 +340,7 @@ mod tests {
             ),
             (HarnessKind::OpenCode, "opencode", "opencode", "OpenCode"),
             (HarnessKind::Muse, "muse", "muse", "Muse Code"),
+            (HarnessKind::Claude, "claude", "claude", "Claude Code"),
         ] {
             assert_eq!(kind.harness_id(), harness_id);
             assert_eq!(kind.command_name(), command_name);
@@ -361,7 +376,7 @@ mod tests {
     fn removed_harness_ids_are_absent_from_selectors_and_schema() {
         let schema = serde_json::to_value(schemars::schema_for!(HarnessKind)).unwrap();
         let variants = schema["enum"].as_array().unwrap();
-        for id in ["claude", "fake_claude", "fake-claude"] {
+        for id in ["fake_claude", "fake-claude"] {
             assert_eq!(HarnessKind::from_harness_id(id), None);
             assert!(serde_json::from_value::<HarnessKind>(json!(id)).is_err());
             assert!(!variants.contains(&json!(id)));

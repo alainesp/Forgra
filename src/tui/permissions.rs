@@ -25,6 +25,10 @@ enum Authorization {
     Profile {
         fingerprint: String,
     },
+    Claude {
+        repository: bool,
+        full: bool,
+    },
     OpenCodeChat(ChatAuthorization),
     OpenCodeReadOnly {
         repository: bool,
@@ -191,6 +195,9 @@ impl Snapshot {
             (Provider::OpenCode, _) => Authorization::OpenCodeReadOnly {
                 repository: crate::opencode_trust::repo_is_trusted(root),
             },
+            (Provider::Claude, Mode::Default | Mode::Review) => {
+                Self::claude_authorization(root, mode)?
+            }
             (Provider::Muse, Mode::Default) => {
                 let (granted, workspace) =
                     crate::muse_trust::chat_grants(root, snapshot.requested == Policy::FullAccess)?;
@@ -199,6 +206,19 @@ impl Snapshot {
             _ => Authorization::None,
         };
         Ok(snapshot)
+    }
+
+    fn claude_authorization(root: &Utf8Path, mode: Mode) -> Result<Authorization> {
+        use crate::claude_trust::{Action, Scope, update};
+        let grants = update(root, Action::Inspect, None)?;
+        Ok(Authorization::Claude {
+            repository: grants.repository,
+            full: grants.enabled(if mode == Mode::Review {
+                Scope::ReviewChatFullAccess
+            } else {
+                Scope::ChatFullAccess
+            }),
+        })
     }
 
     fn from_profile(
@@ -345,6 +365,27 @@ impl Snapshot {
             result.fallback("Outside Git, Review is restricted to read-only Auto (Conservative)");
             result.sandbox = Sandbox::ReadOnly;
         }
+        if self.provider == Provider::Claude {
+            result.sandbox = if self.mode == Mode::Default {
+                Sandbox::WorkspaceWrite
+            } else {
+                Sandbox::ReadOnly
+            };
+            if self.mode == Mode::Plan && policy == Policy::FullAccess {
+                result.fallback("Claude Code Plan uses restricted inspection");
+            }
+            if review
+                && matches!(
+                    self.authorization,
+                    Authorization::Claude {
+                        repository: true,
+                        ..
+                    }
+                )
+            {
+                result.add_reason("Review shell commands can change files in the checkout");
+            }
+        }
         if self.provider == Provider::Muse {
             // Full Access changes the MSP approval mode, never the OS sandbox.
             result.sandbox = if self.mode == Mode::Default {
@@ -367,7 +408,7 @@ impl Snapshot {
         settings.approval_policy = Some(approval.effective);
         settings.opencode_agent.clone_from(&self.agent);
         settings.codex_sandbox = match self.provider {
-            Provider::Muse => None,
+            Provider::Muse | Provider::Claude => None,
             _ if self.mode == Mode::Review => {
                 (approval.sandbox == Sandbox::ReadOnly).then_some(Sandbox::ReadOnly)
             }
@@ -474,6 +515,12 @@ impl Snapshot {
                         && &self.review_scope(&config)? == scope
                         && scope.trusted_fingerprint(config)? == *grant,
                     "Review Full Access authorization changed. Retry the review."
+                );
+            }
+            Authorization::Claude { .. } => {
+                ensure!(
+                    Self::claude_authorization(&root, self.mode)? == self.authorization,
+                    "Claude Code trust changed. Retry submission."
                 );
             }
             Authorization::OpenCodeReadOnly { repository } => {

@@ -2978,6 +2978,9 @@ fn writable_chat_root(harness: InteractiveHarness) -> (TempDir, Utf8PathBuf) {
     let (temp, root) = temp_git_root();
     if harness == InteractiveHarness::OpenCode {
         crate::opencode_trust::trust_opencode_repository_only(&root).unwrap();
+    } else if harness == InteractiveHarness::Claude {
+        use crate::claude_trust::{Action, Scope, update};
+        update(&root, Action::Grant, Some(Scope::Repository)).unwrap();
     } else if harness == InteractiveHarness::Muse {
         use crate::muse_trust::{Action, Scope, update};
         update(&root, Action::Grant, Some(Scope::Chat)).unwrap();

@@ -1540,7 +1540,7 @@ mod dashboard_notifications {
             "config": [{"id":"model","currentValue":"p/session","options":[{"value":"p/session"}]}]
         }))
         .unwrap();
-        assert!(catalog.learn_opencode_session(&session));
+        assert!(catalog.learn_acp_session(&session));
         save_tui_model_catalog(&root, &catalog).unwrap();
         let (mut catalog, warning) = load_tui_model_catalog(&root);
         assert!(warning.is_none());

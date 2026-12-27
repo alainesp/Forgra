@@ -602,7 +602,15 @@ impl TuiApp {
         self.review_key(KeyEvent::new(code, KeyModifiers::NONE), tx)
     }
     pub(super) fn render_review(&mut self, frame: &mut Frame<'_>, area: Rect) {
-        let muse = self.composer.interactive_harness == InteractiveHarness::Muse;
+        let shell_warning = match self.composer.interactive_harness {
+            InteractiveHarness::Muse => {
+                Some("Muse shell commands may change files without a dialog.")
+            }
+            InteractiveHarness::Claude => {
+                Some("Trusted Claude shell commands may change files in this checkout.")
+            }
+            _ => None,
+        };
         let preview =
             self.permission_preview(self.composer.interactive_harness, InteractivePreset::Review);
         let idle = self
@@ -615,7 +623,7 @@ impl TuiApp {
         let outer = centered_rect(
             88,
             if p.page == Page::Main {
-                6 + u16::from(muse) + u16::from(preview.detail.is_some())
+                6 + u16::from(shell_warning.is_some()) + u16::from(preview.detail.is_some())
             } else {
                 15
             },
@@ -660,10 +668,12 @@ impl TuiApp {
             inner.y += 1;
             inner.height -= 1;
         }
-        if muse && p.page == Page::Main && inner.height > 1 {
+        if let Some(warning) = shell_warning
+            && p.page == Page::Main
+            && inner.height > 1
+        {
             frame.render_widget(
-                Paragraph::new("Muse shell commands may change files without a dialog.")
-                    .style(Style::default().fg(self.palette.error)),
+                Paragraph::new(warning).style(Style::default().fg(self.palette.error)),
                 Rect { height: 1, ..inner },
             );
             inner.y += 1;

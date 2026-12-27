@@ -42,6 +42,8 @@ path = "tests/cli.rs"
 required-features = ["cli-integration-tests"]
 
 [dependencies]
+acp-adapter = "=0.23.0"
+agent-client-protocol = { version = "5.6.1", features = ["stdio"] }
 anyhow = "1.0.98"
 base64 = "0.22"
 arboard = "3"
@@ -65,7 +67,7 @@ syntect = "5.3.0"
 tempfile = "3.20.0"
 thiserror = "2.0.12"
 time = { version = "0.3.41", features = ["formatting", "local-offset", "macros", "parsing", "serde"] }
-tokio = { version = "1.45.1", features = ["fs", "io-util", "macros", "process", "rt-multi-thread", "signal", "time"] }
+tokio = { version = "1.45.1", features = ["fs", "io-std", "io-util", "macros", "process", "rt-multi-thread", "signal", "time"] }
 tokio-util = "0.7.18"
 tracing = "0.1.41"
 tracing-appender = "0.2.3"

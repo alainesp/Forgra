@@ -1380,6 +1380,9 @@ impl QueueStore {
             self.persist_item(&paused)?;
         }
         crate::muse::Recovery::retry(&self.logs_dir().join(format!("{id}-muse.json")))?;
+        crate::harness_adapters::AcpRecovery::retry_queue(
+            &self.logs_dir().join(format!("{id}-acp.json")),
+        )?;
         self.write_item(&item)?;
         self.append_log(id, "queued for retry")?;
         Ok(item)

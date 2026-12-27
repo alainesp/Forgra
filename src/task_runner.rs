@@ -943,12 +943,57 @@ fn step_emits_harness_request_with_skill(step: &Step) -> bool {
     )
 }
 
-fn verified_skill_pin(metadata: &TaskMetadata, step: &Step, skill: &str) -> Result<bool> {
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum SkillRoots {
+    Shared,
+    Claude,
+}
+
+impl SkillRoots {
+    fn for_harness(harness: HarnessKind) -> Option<Self> {
+        match harness.real_kind() {
+            HarnessKind::Codex | HarnessKind::Muse => Some(Self::Shared),
+            HarnessKind::Claude => Some(Self::Claude),
+            _ => None,
+        }
+    }
+
+    // Preserve existing pins. A colon cannot occur in a workflow step ID.
+    fn key(self, step: &Step) -> String {
+        let id = crate::artifacts::configuration_id(&step.id);
+        match self {
+            Self::Shared => id.to_owned(),
+            Self::Claude => format!("claude:{id}"),
+        }
+    }
+}
+
+fn request_skill_source(
+    metadata: &TaskMetadata,
+    step: &Step,
+    harness: HarnessKind,
+    skill: Option<&str>,
+) -> Option<PinnedSkillSource> {
+    let name = skill?;
+    let key = SkillRoots::for_harness(harness)?.key(step);
+    metadata
+        .pinned_skill_sources
+        .get(&key)
+        .filter(|pin| pin.name == name)
+        .cloned()
+}
+
+fn verified_skill_pin(
+    metadata: &TaskMetadata,
+    step: &Step,
+    skill: &str,
+    roots: SkillRoots,
+) -> Result<bool> {
     validate_skill_name(skill)
         .with_context(|| format!("invalid skill selected for step '{}'", step.id))?;
     let Some(pin) = metadata
         .pinned_skill_sources
-        .get(crate::artifacts::configuration_id(&step.id))
+        .get(&roots.key(step))
         .filter(|pin| pin.name == skill)
     else {
         return Ok(false);
@@ -968,7 +1013,7 @@ fn reconcile_pinned_skill_sources(
     retry_step: Option<&str>,
 ) -> Result<bool> {
     let has_mutating_progress = has_mutating_workflow_progress(metadata, graph);
-    let mut registry = None::<SkillRegistry>;
+    let mut registries = BTreeMap::new();
     let mut changed = false;
 
     for step in graph.steps() {
@@ -986,22 +1031,19 @@ fn reconcile_pinned_skill_sources(
         if !step_emits_harness_request_with_skill(step) {
             continue;
         }
-        // Pin before mutation if Plan could route this step to Codex or Muse.
-        let needs_pin = if metadata
+        // Different difficulty roles can select the same name from different
+        // sources. Pin each reachable source before any mutating progress.
+        let roots: BTreeSet<_> = if metadata
             .step("plan")
             .is_some_and(|plan| plan.status != StepStatus::Completed)
             || retry_step == Some("plan")
         {
             possible_step_profiles(Some(metadata), step, run_options, harness_config, catalog)
-                .iter()
-                .any(|(_, p)| {
-                    matches!(
-                        p.harness.real_kind(),
-                        HarnessKind::Codex | HarnessKind::Muse
-                    )
-                })
+                .into_iter()
+                .filter_map(|(_, p)| SkillRoots::for_harness(p.harness))
+                .collect()
         } else {
-            matches!(
+            SkillRoots::for_harness(
                 resolved_step_harness_profile(
                     step,
                     selected_role(step, run_options, metadata),
@@ -1009,59 +1051,58 @@ fn reconcile_pinned_skill_sources(
                     harness_config,
                     catalog,
                 )
-                .harness
-                .real_kind(),
-                HarnessKind::Codex | HarnessKind::Muse
+                .harness,
             )
+            .into_iter()
+            .collect()
         };
-        if !needs_pin {
-            continue;
-        }
-
-        let Some(skill) = resolved_step_skill(step, run_options) else {
-            if metadata.pinned_skill_sources.contains_key(&step.id) {
-                if has_mutating_progress {
-                    bail!(
-                        "cannot remove pinned skill source for step '{}' after mutating progress",
-                        step.id
-                    );
+        let skill = resolved_step_skill(step, run_options);
+        for source in roots {
+            let key = source.key(step);
+            let Some(skill) = &skill else {
+                if metadata.pinned_skill_sources.contains_key(&key) {
+                    if has_mutating_progress {
+                        bail!(
+                            "cannot remove pinned skill source for step '{}' after mutating progress",
+                            step.id
+                        );
+                    }
+                    metadata.pinned_skill_sources.remove(&key);
+                    changed = true;
                 }
-                metadata.pinned_skill_sources.remove(&step.id);
-                changed = true;
+                continue;
+            };
+            if verified_skill_pin(metadata, step, skill, source)? {
+                continue;
             }
-            continue;
-        };
-        if verified_skill_pin(metadata, step, &skill)? {
-            continue;
-        }
-
-        if has_mutating_progress {
-            bail!(
-                "cannot create or change pinned skill source for step '{}' after mutating progress",
-                step.id
-            );
-        }
-
-        let Some(target) = preparation_target else {
-            bail!(
-                "missing or mismatched pinned skill source for step '{}'",
-                step.id
-            );
-        };
-        let registry = match registry.as_ref() {
-            Some(registry) => registry,
-            None => {
-                registry = Some(
-                    SkillRegistry::discover(target)
-                        .with_context(|| format!("discovering skills for target '{target}'"))?,
+            if has_mutating_progress {
+                bail!(
+                    "cannot create or change pinned skill source for step '{}' after mutating progress",
+                    step.id
                 );
-                registry.as_ref().expect("registry was just initialized")
             }
-        };
-        let pin = PinnedSkillSource::resolve(registry, &skill)
-            .with_context(|| format!("pinning skill selected for step '{}'", step.id))?;
-        metadata.pinned_skill_sources.insert(step.id.clone(), pin);
-        changed = true;
+            let Some(target) = preparation_target else {
+                bail!(
+                    "missing or mismatched pinned skill source for step '{}'",
+                    step.id
+                );
+            };
+            let registry = match registries.entry(source) {
+                std::collections::btree_map::Entry::Occupied(entry) => entry.into_mut(),
+                std::collections::btree_map::Entry::Vacant(entry) => {
+                    let registry = match source {
+                        SkillRoots::Claude => SkillRegistry::claude(target),
+                        SkillRoots::Shared => SkillRegistry::discover(target),
+                    }
+                    .with_context(|| format!("discovering skills for target '{target}'"))?;
+                    entry.insert(registry)
+                }
+            };
+            let pin = PinnedSkillSource::resolve(registry, skill)
+                .with_context(|| format!("pinning skill selected for step '{}'", step.id))?;
+            metadata.pinned_skill_sources.insert(key, pin);
+            changed = true;
+        }
     }
     Ok(changed)
 }
@@ -1251,11 +1292,9 @@ impl GraphExecutionOptions {
         );
         if let Some(audit) = &saved {
             restore_invocation_profile(audit, &mut profile, &mut selection);
-            if matches!(
-                profile.harness.real_kind(),
-                HarnessKind::Codex | HarnessKind::Muse
-            ) && let Some(skill) = resolved_step_skill(step, &self.run_options)
-                && !verified_skill_pin(meta, step, &skill)
+            if let Some(roots) = SkillRoots::for_harness(profile.harness)
+                && let Some(skill) = resolved_step_skill(step, &self.run_options)
+                && !verified_skill_pin(meta, step, &skill, roots)
                     .context(crate::harness_adapters::approval::ApprovalStop)?
             {
                 return Err(anyhow!("Missing pinned skill '{skill}' for the original request. Restore it before retrying."))
@@ -2183,6 +2222,12 @@ fn begin_harness_invocation_audit(
 ) -> Result<u32> {
     if request.step_id == parent_step_id {
         metadata.step_mut(parent_step_id)?.harness = Some(request.harness);
+    }
+    // Publish the marker before the first Claude history file. An interrupted
+    // write between the audit and its summary must leave a readable task.
+    if request.harness == HarnessKind::Claude && !metadata.claude_acp_backed {
+        metadata.claude_acp_backed = true;
+        store.write_runtime_metadata_preserving_user_fields(metadata)?;
     }
     metadata.acp_backed |= request.harness.real_kind() == HarnessKind::OpenCode;
     let mut invocations = store.read_harness_invocations(parent_step_id)?;
@@ -3327,6 +3372,7 @@ impl TaskRunner {
                 )
                 .await;
         }
+        let settings = load_graph_execution_settings(&repo.root, &store.storage_base()?)?;
         if metadata.status == TaskStatus::Backlog {
             store.set_task_status(&mut metadata, TaskStatus::Queued)?;
         }
@@ -3338,7 +3384,6 @@ impl TaskRunner {
         ) {
             return run_outcome_from_base(base, &metadata);
         }
-        let settings = load_graph_execution_settings(&repo.root, &store.storage_base()?)?;
         settings.validate_images(
             &metadata,
             &graph,
@@ -4744,20 +4789,7 @@ impl TaskRunner {
                 harness_role: role,
                 step_id: step.id.clone(),
                 skill: skill.clone(),
-                skill_source: skill
-                    .as_ref()
-                    .filter(|_| {
-                        matches!(
-                            harness.real_kind(),
-                            HarnessKind::Codex | HarnessKind::FakeCodex | HarnessKind::Muse
-                        )
-                    })
-                    .and_then(|_| {
-                        metadata
-                            .pinned_skill_sources
-                            .get(crate::artifacts::configuration_id(&step.id))
-                            .cloned()
-                    }),
+                skill_source: request_skill_source(metadata, step, harness, skill.as_deref()),
                 prompt: request_prompt.clone(),
                 image_attachments: image_attachments.clone(),
                 cwd: cwd.clone(),
@@ -7501,20 +7533,7 @@ impl TaskRunner {
                 harness_role: step.harness_role,
                 step_id: step.id.clone(),
                 skill: skill.clone(),
-                skill_source: skill
-                    .as_ref()
-                    .filter(|_| {
-                        matches!(
-                            harness.real_kind(),
-                            HarnessKind::Codex | HarnessKind::FakeCodex | HarnessKind::Muse
-                        )
-                    })
-                    .and_then(|_| {
-                        metadata
-                            .pinned_skill_sources
-                            .get(crate::artifacts::configuration_id(&step.id))
-                            .cloned()
-                    }),
+                skill_source: request_skill_source(metadata, step, harness, skill.as_deref()),
                 prompt: prompt.clone(),
                 image_attachments: Vec::new(),
                 cwd: process_cwd.to_path_buf(),

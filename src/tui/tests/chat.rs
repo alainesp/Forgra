@@ -271,7 +271,10 @@ fn interactive_harness_metadata_round_trips() {
         InteractiveHarness::from_id("agy"),
         Some(InteractiveHarness::Antigravity)
     );
-    assert_eq!(InteractiveHarness::from_id("claude"), None);
+    assert_eq!(
+        InteractiveHarness::from_id("claude"),
+        Some(InteractiveHarness::Claude)
+    );
     assert_eq!(InteractiveHarness::from_id("missing"), None);
 
     for (preset, id, label) in [
@@ -1747,7 +1750,11 @@ fn chat_draft_first_send_and_queued_followup() {
             let (_temp, root) = writable_chat_root(harness);
             let (mut app, tx, logs) = test_app_with_channels(root.clone());
             app.captured_chat_launches = Some(Vec::new());
-            app.cached_skill_names = vec!["grill-me".into()];
+            if harness == InteractiveHarness::Claude {
+                app.cached_claude_skills = vec!["grill-me".into()];
+            } else {
+                app.cached_skill_names = vec!["grill-me".into()];
+            }
             app.open_chat_draft(harness, InteractivePreset::Default, 0);
             let id = app.active_pane_tab_id().unwrap();
             let cwd = app.focused_chat().unwrap().cwd.clone();
@@ -1920,18 +1927,30 @@ fn chat_clear_completion_input_and_render_are_disk_free() {
                     render_to_text(&mut app, 120, 30);
                 }
                 let rows = app.composer_slash_command_matches();
-                assert_eq!(rows[0].name, "/cl");
-                assert_eq!(rows[1].name, "/clear");
-                assert!(app.slash_enter_submits_prompt());
-                app.handle_key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE), &tx, &logs)
-                    .unwrap();
+                if harness == InteractiveHarness::Claude {
+                    assert!(rows.iter().all(|row| row.name != "/cl"));
+                } else {
+                    assert_eq!(rows[0].name, "/cl");
+                    assert!(app.slash_enter_submits_prompt());
+                }
+                let index = rows.iter().position(|row| row.name == "/clear").unwrap();
+                for _ in 0..index {
+                    app.handle_key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE), &tx, &logs)
+                        .unwrap();
+                }
                 assert!(!app.slash_enter_submits_prompt());
                 render_to_text(&mut app, 120, 30);
             }
             if click {
-                let hit = popover_hit(&app, |kind| {
-                    matches!(kind, PopoverHitKind::ComposerSlashCommand(1))
-                });
+                let index = app
+                    .composer_slash_command_matches()
+                    .iter()
+                    .position(|row| row.name == "/clear")
+                    .unwrap();
+                let hit = popover_hit(
+                    &app,
+                    |kind| matches!(kind, PopoverHitKind::ComposerSlashCommand(i) if *i==index),
+                );
                 app.handle_mouse_event_with_channels(
                     mouse(
                         MouseEventKind::Down(MouseButton::Left),
@@ -2623,7 +2642,7 @@ fn standalone_chat_options_use_launch_project_config_and_trust() {
                 crate::opencode_trust::trust_opencode_config(&owner, &owner_settings).unwrap();
                 crate::opencode_trust::trust_opencode_repository_only(&target).unwrap();
             }
-            Antigravity | Muse => unreachable!(),
+            Antigravity | Muse | InteractiveHarness::Claude => unreachable!(),
         }
         let (mut app, tx, logs) = test_app_with_channels(owner);
         app.target_input = target.to_string();
@@ -2914,6 +2933,7 @@ fn codex_terminal_metadata_save_failure_blocks_queued_turn_and_preserves_recover
     };
     save_interactive_session_terminal_result(
         &root,
+        InteractiveHarness::Codex,
         &InteractiveSessionTerminalResult::successful(
             session_id,
             turn_index,

@@ -4894,17 +4894,17 @@ fn removed_harness_settings_block_tui_launch_until_manually_corrected() {
         (
             crate::harness_config::config_path(&root),
             "harness_profiles.plan.harness",
-            r#"{"harness_profiles":{"plan":{"harness":"claude"}}}"#,
+            r#"{"harness_profiles":{"plan":{"harness":"fake_claude"}}}"#,
         ),
         (
             tui_config_path(&root),
             "composer.interactive_harness",
-            r#"{"composer":{"interactive_harness":"claude"}}"#,
+            r#"{"composer":{"interactive_harness":"fake_claude"}}"#,
         ),
         (
             tui_config_path(&root),
-            "composer.targets.claude",
-            r#"{"composer":{"targets":{"claude":{"model":"sonnet"}}}}"#,
+            "composer.targets.fake_claude",
+            r#"{"composer":{"targets":{"fake_claude":{"model":"sonnet"}}}}"#,
         ),
     ] {
         fs::create_dir_all(path.parent().unwrap()).unwrap();

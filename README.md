@@ -1,6 +1,6 @@
 # Forgra
 
-Forgra is a Rust CLI and terminal workspace for AI coding with **Codex**, **Antigravity**, **OpenCode**, and **Muse Code**. Ask questions about a repository, chat with an agent, or take a change from a plan to a reviewed patch.
+Forgra is a Rust CLI and terminal workspace for AI coding with **Codex**, **Antigravity**, **OpenCode**, **Muse Code**, and **Claude Code**. Ask questions about a repository, chat with an agent, or take a change from a plan to a reviewed patch.
 
 You can **[automate almost the entire development process](#integrations-and-automation)**. Forgra can pick up a labeled issue, plan and implement a change, run configured tests, review the patch, fix findings, and open a GitHub pull request. You choose which steps need your approval.
 
@@ -54,6 +54,7 @@ You need **Rust 1.92+** with Cargo, **Git** (2.45+ recommended for conflict reco
 | Antigravity | Use an ACP-capable `agy` and sign in with a personal Google account via `agy` or `agy acp --login` | `/agy` |
 | OpenCode 2 | Check `opencode acp --help`, then run `opencode auth login` if your provider requires it | `/opencode` |
 | Muse Code | Install the `muse` launcher and authenticate in Muse (`muse --version` to verify; Windows also checks `%LOCALAPPDATA%\Programs\muse\muse.cmd`) | `/muse` |
+| Claude Code | Install Claude Code 2.1.248+ and run `claude auth login`. See [restricted execution and trust](docs/cli.md#claude-code). | `/claude` |
 
 ```sh
 git clone https://github.com/alainesp/Forgra.git
@@ -62,6 +63,10 @@ cargo install --path . --locked --bin forgra
 ```
 
 Make sure Cargo's `bin` directory is on your `PATH`. For a local build, run `cargo build --locked --release --bin forgra` and use the binary in `target/release`.
+
+Claude Code runs through the embedded Rust ACP adapter. No additional ACP executable or Node.js installation is needed.
+
+**Building on Rust 1.92** requires `rustup toolchain install 1.92.0` and Python 3.9+. Run `python scripts/cargo-1.92.py build --release --bin forgra` from this repository. The [build helper](scripts/cargo-1.92.py) runs Cargo outside the optional configuration includes and backports one match guard in a temporary copy of the locked adapter. It leaves the registry and lockfile unchanged.
 
 ### Open your project
 
@@ -227,7 +232,9 @@ Set [tool approvals](docs/cli.md#tool-approvals) per role in `.forgra/config.jso
 | `ask_user` | You review requests interactively. |
 | `auto` | Forgra checks commands and paths locally and asks when unsure. |
 | `provider_auto` | The provider reviews eligible requests. Codex and Antigravity can authorize actions outside the workspace. OpenCode's local permissions can allow actions without a prompt. |
-| `full_access` | Forgra approves tool requests automatically. Codex, writable OpenCode, and Muse workflow profiles require explicit trust. Antigravity skips permission checks without a repository trust prompt. |
+| `full_access` | Forgra approves tool requests automatically. Codex, writable OpenCode, Muse and Claude Code workflow profiles require explicit trust. Antigravity skips permission checks without a repository trust prompt. |
+
+Claude Code requires explicit repository trust for writable runs. Trusted Review can run shell commands that change the checkout. [Grant each Full Access scope separately](docs/cli.md#claude-code).
 
 Writable OpenCode runs require trust in the project's configuration and plugins. OpenCode **Continue** needs separate consent for Full Access because shell commands can change the original checkout. Muse grants are separate for workspace, workflow Full Access, chat, and chat Full Access; ordinary writable workflow steps need no workspace grant, and Ask and Plan disable shell commands. The CLI-only Windows unsandboxed-workflow exception makes matching workflow shells run as your Windows account with network access. See [Muse trust](docs/muse.md#repository-grants). [Repository trust](docs/cli.md#trust-and-connectors) stays in `.git/info/` and never transfers through global defaults.
 

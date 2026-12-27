@@ -1496,6 +1496,12 @@ impl TuiApp {
     pub(in crate::tui) fn open_limits_view(&mut self, anchor: Rect, view: LimitsView) {
         self.clear_transient_overlays();
         self.layout.banked_reset_hits.clear();
+        if self.owns_workspace()
+            && self.limit_relevance.claude
+            && matches!(view, LimitsView::Claude | LimitsView::Overview)
+        {
+            self.claude_limits.next = None;
+        }
         if self.owns_workspace() && self.limit_relevance.muse && self.muse_limits.shows_in(view) {
             self.muse_limits.on_open(crate::muse::usage::now());
         }
@@ -2258,6 +2264,14 @@ impl TuiApp {
                         }
                         self.execute_palette_entry(entry, app_tx);
                     }
+                }
+            }
+            PopoverHitKind::ClaudeTrustOption(index) => {
+                if let Some(SettingsPopover::ClaudeTrust { selected, .. }) =
+                    &mut self.settings.popover
+                    && index < 4
+                {
+                    *selected = index;
                 }
             }
             PopoverHitKind::MuseTrustOption(index) => {

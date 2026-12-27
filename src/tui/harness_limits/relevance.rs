@@ -6,6 +6,7 @@ use crate::task_runner::{possible_step_profiles, selected_role};
 pub(in crate::tui) enum QuotaModel {
     Codex,
     Muse,
+    Claude,
     Antigravity(Option<String>),
     OpenCode(Option<String>),
 }
@@ -62,6 +63,7 @@ impl QuotaModel {
     pub(in crate::tui) fn new(harness: HarnessKind, model: Option<String>) -> Option<Self> {
         match harness.real_kind() {
             HarnessKind::Muse => Some(Self::Muse),
+            HarnessKind::Claude => Some(Self::Claude),
             HarnessKind::Codex => Some(Self::Codex),
             HarnessKind::Antigravity => Some(Self::Antigravity(model)),
             HarnessKind::OpenCode => Some(Self::OpenCode(Self::active_opencode_model(model))),
@@ -78,6 +80,7 @@ impl QuotaModel {
         match self {
             Self::Codex => Self::Codex,
             Self::Muse => Self::Muse,
+            Self::Claude => Self::Claude,
             Self::Antigravity(_) => Self::Antigravity(Some(model)),
             Self::OpenCode(_) => Self::OpenCode(Self::active_opencode_model(Some(model))),
         }
@@ -132,6 +135,7 @@ impl StepQuota {
 #[derive(Default)]
 pub(in crate::tui) struct LimitRelevance {
     pub(in crate::tui) codex: bool,
+    pub(in crate::tui) claude: bool,
     pub(in crate::tui) muse: bool,
     pub(in crate::tui) codex_read_due: bool,
     pub(in crate::tui) opencode: bool,
@@ -264,6 +268,7 @@ impl TuiApp {
     fn composer_quota_models(&mut self) -> Vec<QuotaModel> {
         if self.composer.mode == ComposerMode::Interactive {
             match self.composer.interactive_harness {
+                InteractiveHarness::Claude => return vec![QuotaModel::Claude],
                 InteractiveHarness::Muse => return vec![QuotaModel::Muse],
                 InteractiveHarness::Codex => return vec![QuotaModel::Codex],
                 InteractiveHarness::OpenCode => {
@@ -465,6 +470,10 @@ impl TuiApp {
             if !(session.status.is_running() || active.is_some()) {
                 continue;
             }
+            if session.harness == InteractiveHarness::Claude {
+                models.push(QuotaModel::Claude);
+                continue;
+            }
             if session.harness == InteractiveHarness::Muse {
                 models.push(QuotaModel::Muse);
                 continue;
@@ -557,6 +566,15 @@ impl TuiApp {
             }
         }
         self.limit_relevance.opencode_models = opencode_models;
+        let claude = models.contains(&QuotaModel::Claude)
+            || HARNESS_ROLE_INFOS.iter().any(|info| {
+                profile_for_role_or_default(&self.forgra_config, info.role).harness
+                    == HarnessKind::Claude
+            });
+        if self.limit_relevance.claude != claude {
+            self.claude_limits.invalidate();
+            self.limit_relevance.claude = claude;
+        }
         let muse = models.contains(&QuotaModel::Muse);
         if muse != self.limit_relevance.muse {
             self.muse_limits.invalidate();
@@ -570,7 +588,10 @@ impl TuiApp {
         self.agy_limits.models = models
             .into_iter()
             .filter_map(|model| match model {
-                QuotaModel::Codex | QuotaModel::Muse | QuotaModel::OpenCode(_) => None,
+                QuotaModel::Codex
+                | QuotaModel::Claude
+                | QuotaModel::Muse
+                | QuotaModel::OpenCode(_) => None,
                 QuotaModel::Antigravity(name) => Some(name),
             })
             .collect();

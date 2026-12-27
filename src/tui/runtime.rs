@@ -1429,6 +1429,12 @@ async fn run_loop(
             if app.service_antigravity_limits(&app_tx, now, &probe_shutdown) {
                 redraw.request(RedrawRequest::StateRefresh);
             }
+            if app.limit_relevance.claude
+                && app.owns_workspace()
+                && app.claude_limits.service(&app_tx, now)
+            {
+                redraw.request(RedrawRequest::StateRefresh);
+            }
             if app.service_muse_limits(&app_tx, now) {
                 redraw.request(RedrawRequest::StateRefresh);
             }
@@ -1533,6 +1539,7 @@ async fn run_loop(
             opencode_limits_refresh: app
                 .next_opencode_limits_deadline(now)
                 .into_iter()
+                .chain(app.claude_limits.next)
                 .chain(app.muse_limits.next)
                 .min(),
             github_sync: next_connector_sync,

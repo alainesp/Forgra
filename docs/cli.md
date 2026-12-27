@@ -23,7 +23,7 @@ Maintainers can run [macOS 26](../.github/workflows/macos.yml) from GitHub Actio
 
 ## First run
 
-Install Git and Rust 1.92 or newer with Cargo. In the Forgra source checkout, run `cargo build --release --bin forgra`. Add the absolute path of its `target/release` directory to your PATH or substitute the full executable path below.
+Install Git and Rust 1.92 or newer with Cargo. For 1.92 use the [build helper](../scripts/cargo-1.92.py) as described in the [README](../README.md). In the Forgra source checkout, run `cargo build --release --bin forgra`. Add the absolute path of its `target/release` directory to your PATH or substitute the full executable path below.
 
 Install a harness on PATH. The default Ask role uses Codex. Run `codex login` for ChatGPT sign-in or configure [API key access](https://developers.openai.com/codex/auth/). For Antigravity, install an ACP-capable `agy`. Sign in through an interactive `agy` session or use `agy acp --login` with a **personal Google Account**. ACP reuses the cached credentials. See [Google's ACP guide](https://antigravity.google/docs/ide/extensions/acp/). For OpenCode 2, install `opencode` and run `opencode acp --help`; authenticate with `opencode auth login` if your configured provider requires it. For Muse Code, install the `muse` launcher and authenticate in Muse itself; Forgra resolves `muse` on `PATH` and, on Windows, `%LOCALAPPDATA%\Programs\muse\muse.cmd` as a fallback. See [Muse Code compatibility](muse.md). Forgra discovers OpenCode models with `opencode models --standalone`. Read-only OpenCode runs validate a Forgra-managed `forgra-readonly` agent before submission and do not require repository trust; untrusted repositories disable OpenCode project config and plugins. For writable runs, grant repository trust through the writable chat dialog, `forgra trust opencode`, Settings or [onboarding](tui.md#onboarding-and-validation). Review the project configuration and plugins first.
 
@@ -177,6 +177,7 @@ Queue execution is intentionally not exposed as a general manual drain command. 
 
 | Command | Purpose and class | Safety or recovery semantics |
 | --- | --- | --- |
+| `forgra trust claude [inspect\|grant\|revoke] [scope] [--target <path>] [--json]` | Manages [Claude Code grants](#claude-code). **Local.** | Defaults to inspection. Grants are independent and stay in Git’s local info directory. |
 | `forgra trust codex` | Acknowledges each dangerous Codex repository profile. **Local.** | Replaces `.git/info/forgra-codex-trust.json` with a `profiles` map of current dangerous profile fingerprints, removing stale entries. Safe configurations do nothing. Only matching fingerprints grant trust. Unsupported or malformed records block updates and remain intact. CLI and TUI writers share a persistent `.git/info/forgra-codex-trust.lock` file and retry for up to 250 ms before reporting a busy writer. |
 | `forgra trust opencode` | Trusts repository OpenCode configuration/plugins and acknowledges current Full Access OpenCode profiles in mapped roles. **Local.** | Writes `.git/info/forgra-opencode-trust.json` with `version: 1`, `full_access`, and per-profile `full_access_profiles` fingerprints. The record's presence grants repository trust for project config and plugins. Profile authorization requires a matching explicitly acknowledged fingerprint; stale profile entries are dropped. Unsupported or malformed records fail closed and remain intact. Writers share `.git/info/forgra-opencode-trust.lock` and retry for up to 250 ms before reporting a busy writer. |
 | `forgra trust muse inspect [--target <path>] [--json]` | Shows saved Muse repository grants. **Local.** | The default action is `inspect`. Scopes are independent; inspect grants no permission. |
@@ -204,6 +205,31 @@ See [Automation](automation.md) for trigger, recovery, concurrency, and failure 
 ## Resolving a Git wait
 
 A [checkout wait](worktrees.md#checkout-delivery-coordination) concerns direct prerequisites, including recorded serial predecessors. Independent launches can proceed. A deferred run, start, resume or retry exits unsuccessfully and identifies the blocking task and workspace. Task preparation and answer persistence remain available. After saving an answer, use `forgra task resume <task_id>` once delivery clears. In the owning workspace, resume the blocker or use `forgra task stop <task_id>` to stop an idle blocker while retaining its work. For a stopped subtask group awaiting delivery, use `forgra task resume <parent_task_id>` to enqueue its saved aggregate patch without rerunning children. For outstanding deliveries use `forgra queue cancel <item_id>`. Explicit queue retry restores the pause. From the target checkout, `forgra task release-orphan <task_id>` checks that the task directory is absent and no execution or delivery owner remains. Restore access to the owning workspace before attempting recovery.
+
+## Claude Code
+
+Install the native `claude` CLI on PATH and run `claude auth login`. Claude Code manages credentials. `forgra doctor --json` checks the version, [restricted mode and tool flags](https://code.claude.com/docs/en/cli-reference), sign-in and a disposable session through the embedded ACP v1 adapter. Forgra requires version 2.1.248 or newer and stops before submitting a prompt if it cannot confirm the required controls. Use `claude` for the harness identifier.
+
+Inspect the repository before trusting it. Run these commands from its root or pass `--target <path>`.
+
+```sh
+forgra trust claude inspect --json
+forgra trust claude grant repository
+forgra trust claude revoke repository
+```
+
+| Scope | What granting it permits |
+| --- | --- |
+| `repository` | Writable runs with project configuration, hooks, integrations and skills. Review gains shell access and keeps project customization disabled. **Shell commands can change files**, including the checkout in Review chat. |
+| `workflow-full-access` | One-time tool approvals for the current Full Access profiles and role mappings. Repeat after changing a profile or mapping. |
+| `chat-full-access` | One-time tool approvals in Default chats. |
+| `review-chat-full-access` | One-time tool approvals in Review chats. Direct editing tools remain disabled. |
+
+Each Full Access scope additionally requires repository trust to take effect. Granting or revoking one leaves the other grants intact. Forgra locks and atomically updates `.git/info/forgra-claude-trust.json`. Queue confirmation grants no Claude permission. Claude can still deny tools, and questions still need answers.
+
+### Optional authenticated smoke test
+
+In a disposable Git repository with one committed README, run Doctor and select Claude Code in onboarding. Ask for a summary of the README, close and reopen the chat, then ask a follow-up. Verify restricted Review before granting repository trust. Grant only `repository`, run a small Plan through Git with Ask User and a configured test command, then inspect the queue, patch and `git status --short`. Check the chat history and Harness Limits. Revoke the grant and confirm a new Default chat cannot submit. Use a disposable remote if exercising publication.
 
 ## OpenCode diagnostics and profiles
 

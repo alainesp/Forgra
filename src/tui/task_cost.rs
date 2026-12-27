@@ -1019,6 +1019,7 @@ fn provider_from_harness(harness: HarnessKind) -> Option<Provider> {
         HarnessKind::Codex => Some(Provider::OpenAi),
         HarnessKind::Antigravity => Some(Provider::Antigravity),
         HarnessKind::OpenCode => Some(Provider::OpenCode),
+        HarnessKind::Claude => Some(Provider::Anthropic),
         HarnessKind::Muse => Some(Provider::Muse),
         HarnessKind::FakeCodex
         | HarnessKind::FakeAntigravity
@@ -1034,7 +1035,7 @@ fn provider_from_id(provider: &str) -> Option<Provider> {
     match provider.trim().to_ascii_lowercase().as_str() {
         "google" | "google-ai-studio" | "gemini" => Some(Provider::Google),
         "openai" | "codex" => Some(Provider::OpenAi),
-        "anthropic" => Some(Provider::Anthropic),
+        "anthropic" | "claude" => Some(Provider::Anthropic),
         "antigravity" | "agy" => Some(Provider::Antigravity),
         "opencode" | "opencode-go" | "opencode-go/" => Some(Provider::OpenCode),
         _ => None,
@@ -2424,7 +2425,10 @@ mod tests {
             tokens_read: 1_000_000,
             ..StepUsageMetrics::default()
         };
-        for (provider, model) in [("opencode", "gpt-5.2"), ("claude", "claude-sonnet-5-5")] {
+        for (provider, model) in [
+            ("opencode", "gpt-5.2"),
+            ("fake_claude", "claude-sonnet-5-5"),
+        ] {
             let step = step(
                 Some(HarnessKind::Codex),
                 Some(provider),

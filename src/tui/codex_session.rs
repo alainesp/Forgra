@@ -923,7 +923,7 @@ impl TuiApp {
         if let Some(key) = tab.ask {
             if plan_composer.is_some() {
                 self.error_message = Some("Cannot send implementation as Ask follow-up".into());
-            } else if let Err(error) = self.submit_ask_turn(key, tab_id, options, app_tx) {
+            } else if let Err(error) = self.submit_ask_turn(key, tab_id, options, false, app_tx) {
                 self.error_message = Some(format!("Cannot send Ask follow-up: {error:#}"));
             }
             return true;
@@ -1217,11 +1217,12 @@ impl TuiApp {
         })
     }
 
-    fn submit_ask_turn(
+    pub(super) fn submit_ask_turn(
         &mut self,
         key: AskKey,
         tab_id: u64,
         mut options: InteractiveLaunchOptions,
+        fresh: bool,
         app_tx: &mpsc::UnboundedSender<TuiMessage>,
     ) -> Result<()> {
         anyhow::ensure!(self.owns_workspace(), "Passive TUI cannot submit a reply");
@@ -1238,6 +1239,10 @@ impl TuiApp {
         };
         let id = tab.session_id;
         let running = tab.status.is_running();
+        anyhow::ensure!(
+            !fresh || (tab.harness == InteractiveHarness::Claude && !running),
+            "Start a fresh Claude Code Ask only when the previous reply has stopped"
+        );
         anyhow::ensure!(
             !running || !tab.cancellation_token.is_cancelled(),
             "Still stopping the previous reply"
@@ -1331,7 +1336,7 @@ impl TuiApp {
                 ask_turn_paths(&key.dir(&tab.state_dir), index).markdown,
                 app_tx.clone(),
             );
-            let launch = begin_codex_session_turn(
+            let mut launch = begin_codex_session_turn(
                 tab_id,
                 tab,
                 options,
@@ -1339,6 +1344,12 @@ impl TuiApp {
                 Some(live_usage_store),
                 opencode_warning_emitted,
             );
+            launch.fresh_ask = fresh;
+            #[cfg(all(test, feature = "tui-harness-tests"))]
+            if let Some(launches) = &mut self.captured_chat_launches {
+                launches.push(launch.options);
+                return Ok(());
+            }
             spawn_codex_session_turn(launch, app_tx.clone());
         }
         Ok(())
@@ -1539,12 +1550,11 @@ impl TuiApp {
                 {
                     tab.active_quota_model = Some(model.to_owned());
                 }
-                let opencode =
-                    (tab.harness == InteractiveHarness::OpenCode).then(|| session.clone());
+                let learned = tab.harness.supports_text_files().then(|| session.clone());
                 tab.acp_settings = Some(session);
                 tab.acp_settings_live = true;
-                if let Some(session) = opencode {
-                    self.model_catalog.learn_opencode_session(&session);
+                if let Some(session) = learned {
+                    self.model_catalog.learn_acp_session(&session);
                 }
             }
             CodexSessionEvent::Approval(approval) => {
@@ -3610,6 +3620,7 @@ fn begin_codex_session_turn(
             .unwrap_or_default(),
         fallback: None,
         ask: tab.ask,
+        fresh_ask: false,
         ask_role: tab.ask_role,
         _ask_lock: tab.ask_lock.clone(),
         harness: tab.harness,
@@ -3638,6 +3649,7 @@ fn begin_codex_session_turn(
 }
 
 pub(super) struct CodexSessionTurnLaunch {
+    fresh_ask: bool,
     dispatch_claimed: Arc<AtomicBool>,
     fallback: Option<Uuid>,
     ask: Option<AskKey>,
@@ -4515,10 +4527,14 @@ fn persist_codex_session_terminal_success(
         crate::artifacts::copy_file_atomic(&partial, &transcript)?;
         crate::artifacts::remove_file_if_exists(partial)?;
         let path = dir.join("terminal-result.json");
-        read_terminal_result(&path, terminal_result.session_id)?;
+        read_terminal_result(&path, terminal_result.session_id, context.harness)?;
         write_json(path, &terminal_result)
     } else {
-        save_interactive_session_terminal_result(context.state_dir, &terminal_result)
+        save_interactive_session_terminal_result(
+            context.state_dir,
+            context.harness,
+            &terminal_result,
+        )
     }
     .with_context(|| {
         format!(

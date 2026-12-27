@@ -56,6 +56,8 @@ pub struct TuiLaunchManifest {
     version: u32,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     acp_backed: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    claude_acp_backed: bool,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     serial_predecessors: Vec<Uuid>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -95,6 +97,7 @@ impl TuiLaunchManifest {
             launch_id: Some(Uuid::new_v4()),
             version: TUI_LAUNCH_MANIFEST_VERSION,
             acp_backed: false,
+            claude_acp_backed: false,
             serial_predecessors: Vec::new(),
             answer_order: None,
             audit_codebase: None,
@@ -107,6 +110,9 @@ impl TuiLaunchManifest {
     fn refresh_acp_backed(&mut self) {
         self.acp_backed = self.workflow_options().is_some_and(|options| {
             options.uses_harness_kind(crate::workflows::types::HarnessKind::OpenCode)
+        });
+        self.claude_acp_backed = self.workflow_options().is_some_and(|options| {
+            options.uses_harness_kind(crate::workflows::types::HarnessKind::Claude)
         });
     }
 
@@ -508,6 +514,7 @@ pub fn read_tui_launch_manifest(task_dir: &Utf8Path) -> Result<TuiLaunchManifest
     {
         return Err(NewerLaunchManifest(version).into());
     }
+    crate::artifacts::validate_claude_marker(&path, &value)?;
     let legacy_opencode =
         crate::artifacts::pre_removal_opencode_harness_id(value.get("options").unwrap_or(&value))
             .map(str::to_owned);

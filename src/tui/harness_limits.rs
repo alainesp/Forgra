@@ -1,5 +1,7 @@
 use super::*;
 mod antigravity;
+mod claude;
+pub(super) use claude::ClaudeLimits;
 mod opencode;
 mod relevance;
 use crate::codex_app_server::{CodexAppServerMethodRejected, CodexAppServerMethodTimeout};
@@ -245,7 +247,10 @@ async fn refresh_harness_limits_with_snapshot(
                 Some(status) => status,
                 None => read_codex_limit_status(|| collect_codex_limits(&base)).await,
             },
-            HarnessKind::Antigravity | HarnessKind::OpenCode | HarnessKind::Muse => continue,
+            HarnessKind::Antigravity
+            | HarnessKind::OpenCode
+            | HarnessKind::Muse
+            | HarnessKind::Claude => continue,
             HarnessKind::FakeCodex
             | HarnessKind::FakeAntigravity
             | HarnessKind::FakeOpenCode
@@ -2544,7 +2549,7 @@ mod refresh_tests {
         let (_temp, root) = crate::test_support::temp_utf8_dir();
         let path = crate::harness_config::config_path(&root);
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
-        let stale = r#"{"harness_profiles":{"git":{"harness":"claude"}}}"#;
+        let stale = r#"{"harness_profiles":{"git":{"harness":"fake_claude"}}}"#;
         std::fs::write(&path, stale).unwrap();
         let refresh = refresh_harness_limits(root.clone(), true).await;
         assert!(refresh.entries.unwrap().is_empty());

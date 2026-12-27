@@ -211,6 +211,7 @@ fn targeted_backlog_refresh_invalidates_pending_async_snapshot() {
             git_status: Ok(GitStatusSnapshot::default()),
             git_history: Ok(GitHistorySnapshot::default()),
             backlog_items: Ok(Vec::new()),
+            claude_skills: vec![],
             skill_names: Ok(Vec::new()),
             worktrees: Ok(WorktreeSnapshot::default()),
             forgra_config: None,

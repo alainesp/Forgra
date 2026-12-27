@@ -851,7 +851,7 @@ async fn selected_paths_commit_runs_and_commits() {
     queue.recover_interrupted().unwrap();
     let executor = QueueExecutor::new(root.clone(), adapters);
     let path = crate::runtime_config::tui_document::tui_config_path(&root);
-    let stale = r#"{"workflow_overrides":{"ask":{"ask":{"harness":"claude"}}}}"#;
+    let stale = r#"{"workflow_overrides":{"ask":{"ask":{"harness":"fake_claude"}}}}"#;
     fs::write(&path, stale).unwrap();
     let error = executor.drain().await.unwrap_err();
     assert!(format!("{error:#}").contains("workflow_overrides.ask.ask.harness"));

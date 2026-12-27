@@ -113,27 +113,27 @@ fn removed_harness_settings_block_cli_launch_until_manually_corrected() {
         (
             "config.json",
             "harnesses.enabled[0]",
-            r#"{"harnesses":{"enabled":["claude"]}}"#,
+            r#"{"harnesses":{"enabled":["fake_claude"]}}"#,
         ),
         (
             "config.json",
             "harness_profiles.quick.harness",
-            r#"{"harness_profiles":{"quick":{"harness":"claude"}}}"#,
+            r#"{"harness_profiles":{"quick":{"harness":"fake_claude"}}}"#,
         ),
         (
             "tui.json",
             "composer.interactive_harness",
-            r#"{"composer":{"interactive_harness":"claude"}}"#,
+            r#"{"composer":{"interactive_harness":"fake_claude"}}"#,
         ),
         (
             "tui.json",
-            "composer.targets.claude",
-            r#"{"composer":{"targets":{"claude":{}}}}"#,
+            "composer.targets.fake_claude",
+            r#"{"composer":{"targets":{"fake_claude":{}}}}"#,
         ),
         (
             "tui.json",
             "workflow_overrides.ask.ask.harness",
-            r#"{"workflow_overrides":{"ask":{"ask":{"harness":"claude"}}}}"#,
+            r#"{"workflow_overrides":{"ask":{"ask":{"harness":"fake_claude"}}}}"#,
         ),
     ] {
         let path = dir.join(file);

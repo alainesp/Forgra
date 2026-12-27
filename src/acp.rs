@@ -1,4 +1,5 @@
 //! Bidirectional ACP v1 connection owned by one Forgra turn.
+pub(crate) mod claude;
 mod dialog;
 mod idle;
 mod modes;
@@ -10,7 +11,8 @@ pub(crate) mod live_usage;
 pub(crate) mod sessions;
 mod usage;
 pub(crate) use dialog::{
-    AcpDialog, DialogAnswer, dialog_selection, encode_dialog_selection, validate_form_answer,
+    AcpDialog, DialogAnswer, FILE_PATH_KEYS, dialog_selection, encode_dialog_selection,
+    validate_form_answer,
 };
 use provider::Provider;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
@@ -162,7 +164,7 @@ impl Session {
 
     pub(crate) fn changes_model(&self, model: Option<&str>) -> bool {
         let Some(model) = model else { return false };
-        if self.provider() == Provider::OpenCode {
+        if self.provider() != Provider::Antigravity {
             return self.current_value("model") != Some(model);
         }
         let Some((id, label)) = self.current_choice("model") else {
@@ -251,7 +253,7 @@ impl Session {
     }
 
     pub(crate) fn current_model_selection(&self) -> (Option<String>, Option<String>) {
-        if self.provider() == Provider::OpenCode {
+        if self.provider() != Provider::Antigravity {
             // OpenCode selections are persisted as the exact provider/model value.
             let model = self.current_value("model").map(str::to_owned);
             let effort = self
@@ -282,7 +284,7 @@ impl Session {
         for (label, id) in self.select_option_entries("model")? {
             match provider {
                 Provider::Antigravity => catalog.add_antigravity_choice(&id, &label),
-                Provider::OpenCode => catalog.models.push(HarnessModel {
+                Provider::OpenCode | Provider::Claude => catalog.models.push(HarnessModel {
                     display: Some(label),
                     ..HarnessModel::plain(id)
                 }),
@@ -300,7 +302,9 @@ impl Session {
                     .into_iter()
                     .filter_map(|(name, id)| match provider {
                         Provider::Antigravity => Some(effort_name(&id, &name).to_owned()),
-                        Provider::OpenCode => (!id.eq_ignore_ascii_case("default")).then_some(id),
+                        Provider::OpenCode | Provider::Claude => {
+                            (!id.eq_ignore_ascii_case("default")).then_some(id)
+                        }
                     })
                     .collect()
             } else {
@@ -318,14 +322,16 @@ impl Session {
                         .or_insert_with(|| label.clone());
                 }
             }
-            Provider::OpenCode => {
+            Provider::OpenCode | Provider::Claude => {
                 catalog
                     .discovered_effort_models
                     .clone_from(&discovered.discovered_effort_models);
                 if let Some(model) = current {
                     catalog.discovered_effort_models.insert(model);
                 }
-                catalog.opencode_agents = opencode::agents(&self.config);
+                if provider == Provider::OpenCode {
+                    catalog.opencode_agents = opencode::agents(&self.config);
+                }
                 catalog
                     .fallback_efforts
                     .clone_from(&discovered.fallback_efforts);
@@ -487,6 +493,9 @@ pub(crate) trait Host {
     }
     fn workflow_output(&self) -> Option<crate::workflows::types::StepArtifactFormat> {
         None
+    }
+    fn inspection_only(&self) -> bool {
+        false
     }
     fn ask_checkout(&self) -> bool {
         false
@@ -841,7 +850,13 @@ fn writable_opencode_scope(turn: &Turn<'_>, host: &impl Host) -> Result<(Utf8Pat
 
 impl<W, R> Connection<W, R> {
     fn recheck_authorization(&self, turn: &Turn<'_>, host: &impl Host) -> Result<()> {
-        if let Some(expected) = &self.writable_scope {
+        if self.provider == Provider::Claude {
+            host.verified_full_review()?;
+            ensure!(
+                self.writable_scope.as_deref() == Some(claude::scope(turn, host)?),
+                "Claude Code authorization changed. Retry submission."
+            );
+        } else if let Some(expected) = &self.writable_scope {
             ensure!(
                 writable_opencode_scope(turn, host)?.1 == *expected,
                 "OpenCode repository, profile or agent changed. Retry submission."
@@ -854,9 +869,25 @@ impl<W, R> Connection<W, R> {
 }
 
 impl Connection {
-    fn spawn(turn: &Turn<'_>, host: &impl Host) -> Result<Self> {
+    async fn spawn(turn: &Turn<'_>, host: &mut impl Host) -> Result<Self> {
         let provider = host.provider();
         let review = host.verified_full_review()?;
+        if provider == Provider::Claude {
+            let scope = claude::scope(turn, host)?;
+            let program = crate::commands::resolve_command("claude")?;
+            crate::claude::validate(&program, &turn.cancellation).await?;
+            ensure!(
+                scope == claude::scope(turn, host)?,
+                "Claude Code trust changed during preflight"
+            );
+            let mut command = claude::command(&program, scope)?;
+            if scope == "write" {
+                turn.environment.apply_to_tokio_command(&mut command);
+                command.env("FORGRA_CLAUDE_PROGRAM", &program);
+            }
+            command.current_dir(turn.cwd);
+            return Self::start_process(provider, command, Some(scope.into()));
+        }
         let mut root = host.trust_root();
         let mut writable_scope = None;
         if provider == Provider::OpenCode && !review && !turn.read_only {
@@ -877,8 +908,16 @@ impl Connection {
         for (key, value) in &spec.env {
             command.env(key, value);
         }
+        command.current_dir(turn.cwd);
+        Self::start_process(provider, command, writable_scope)
+    }
+
+    fn start_process(
+        provider: Provider,
+        mut command: tokio::process::Command,
+        writable_scope: Option<String>,
+    ) -> Result<Self> {
         command
-            .current_dir(turn.cwd)
             .kill_on_drop(true)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -890,6 +929,7 @@ impl Connection {
         let label = match provider {
             Provider::Antigravity => "Antigravity ACP",
             Provider::OpenCode => "OpenCode ACP",
+            Provider::Claude => "Claude Code ACP",
         };
         let tree = AsyncProcessTree::attach(&child, label, ProcessTermination::ProcessTree);
         let input = child.stdin.take().context("opening ACP stdin")?;
@@ -923,25 +963,7 @@ impl Connection {
         if !crate::opencode_trust::repo_is_trusted(base) {
             command.env("OPENCODE_DISABLE_PROJECT_CONFIG", "true");
         }
-        configure_async_process_group(&mut command, ProcessTermination::ProcessTree);
-        let mut child = command
-            .spawn()
-            .with_context(|| format!("starting {} acp", provider.command_name()))?;
-        let label = "OpenCode ACP";
-        let tree = AsyncProcessTree::attach(&child, label, ProcessTermination::ProcessTree);
-        let input = child.stdin.take().context("opening ACP stdin")?;
-        let lines = BufReader::new(child.stdout.take().context("opening ACP stdout")?).lines();
-        Ok(Self {
-            writable_scope: None,
-            provider,
-            process: Some(OwnedProcess { child, tree, label }),
-            input,
-            lines,
-            next_id: 0,
-            steering: false,
-            embedded: false,
-            setup: BTreeMap::new(),
-        })
+        Self::start_process(provider, command, None)
     }
 }
 
@@ -1209,7 +1231,7 @@ where
     Ok(probe.discovery.efforts)
 }
 
-async fn shutdown_opencode_discovery(client: &mut Connection) {
+async fn shutdown_discovery(client: &mut Connection) {
     let _ = client.input.shutdown().await;
     if let Some(process) = client.process.as_mut()
         && matches!(
@@ -1227,7 +1249,7 @@ pub(crate) async fn discover_opencode_model_efforts_report(
 ) -> Result<OpenCodeEffortDiscovery> {
     let mut client = Connection::spawn_opencode_discovery(base)?;
     let result = probe_opencode_model_efforts_outcome(&mut client, base, models).await;
-    shutdown_opencode_discovery(&mut client).await;
+    shutdown_discovery(&mut client).await;
     result.map(|probe| probe.discovery)
 }
 
@@ -1238,7 +1260,7 @@ pub(crate) async fn discover_opencode_model_efforts(
 ) -> Result<BTreeMap<String, Vec<String>>> {
     let mut client = Connection::spawn_opencode_discovery(base)?;
     let result = probe_opencode_model_efforts_outcome(&mut client, base, models).await;
-    shutdown_opencode_discovery(&mut client).await;
+    shutdown_discovery(&mut client).await;
     let probe = result?;
     if let Some(error) = probe.cleanup_error {
         return Err(error);
@@ -1267,6 +1289,11 @@ impl<W: tokio::io::AsyncWrite + Unpin, R: tokio::io::AsyncRead + Unpin> Connecti
         })??;
         Ok(())
     }
+    async fn cancel_session(&mut self, session: &Session) {
+        let message = json!({"method":"session/cancel","params":{"sessionId":session.session_id}});
+        let _ = tokio::time::timeout(Duration::from_secs(1), self.send(message)).await;
+    }
+
     async fn start(&mut self, method: &str, params: Value) -> Result<u64> {
         self.next_id += 1;
         let id = self.next_id;
@@ -1506,8 +1533,9 @@ impl<W: tokio::io::AsyncWrite + Unpin, R: tokio::io::AsyncRead + Unpin> Connecti
             provider.command_name()
         );
         let caps = &init["agentCapabilities"];
-        self.steering = init["_meta"]["steering"]["supported"] == true
-            || caps["_meta"]["steering"]["supported"] == true;
+        self.steering = provider != Provider::Claude
+            && (init["_meta"]["steering"]["supported"] == true
+                || caps["_meta"]["steering"]["supported"] == true);
         self.embedded = caps["promptCapabilities"]["embeddedContext"] == true;
         let mut params = json!({"cwd":turn.cwd,"mcpServers":[]});
         if provider == Provider::OpenCode
@@ -1533,6 +1561,14 @@ impl<W: tokio::io::AsyncWrite + Unpin, R: tokio::io::AsyncRead + Unpin> Connecti
                 "ACP session belongs to {}; retry explicitly in the restored workspace",
                 prior.cwd
             );
+            if provider == Provider::Claude {
+                claude::receipt(
+                    turn.session_file
+                        .context("Missing Claude Code session record")?,
+                    prior,
+                    false,
+                )?;
+            }
             params["sessionId"] = json!(prior.session_id);
             let method = if caps
                 .pointer("/sessionCapabilities/resume")
@@ -1618,9 +1654,12 @@ impl<W: tokio::io::AsyncWrite + Unpin, R: tokio::io::AsyncRead + Unpin> Connecti
         }
         // Retain the recovery file immediately, but publish only the configured session.
         if new_session && let Some(path) = turn.session_file {
+            if provider == Provider::Claude {
+                claude::receipt(path, &session, true)?;
+            }
             write_json(path, &session)?;
         }
-        if provider != Provider::OpenCode {
+        if provider == Provider::Antigravity {
             let saved_model = prior.as_ref().and_then(|s| s.current_value("model"));
             let saved_effort = prior
                 .as_ref()
@@ -1720,7 +1759,7 @@ impl<W: tokio::io::AsyncWrite + Unpin, R: tokio::io::AsyncRead + Unpin> Connecti
         }
         // ACP may advertise commands immediately after the resume response.
         if (host.is_compaction()
-            || (provider == Provider::OpenCode && turn.prompt.starts_with("/provider ")))
+            || (provider != Provider::Antigravity && turn.prompt.starts_with("/provider ")))
             && session.commands.is_null()
         {
             let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
@@ -1821,6 +1860,9 @@ fn response(msg: &Value, method: &str, provider: Provider) -> Result<Value> {
             .to_ascii_lowercase();
         if error["code"] == -32000 || message.contains("authentication required") {
             match provider {
+                Provider::Claude => {
+                    bail!("Claude Code authentication required. Run `claude auth login`")
+                }
                 Provider::Antigravity => {
                     bail!("Antigravity authentication required. Sign in using agy acp --login");
                 }
@@ -1866,7 +1908,7 @@ pub(crate) struct Prepared {
 }
 
 pub(crate) async fn prepare(turn: Turn<'_>, host: &mut impl Host) -> Result<Box<Prepared>> {
-    let mut client = Connection::spawn(&turn, host)?;
+    let mut client = Connection::spawn(&turn, host).await?;
     let opened = client.open(&turn, host).await?;
     Ok(Box::new(Prepared { client, opened }))
 }
@@ -1887,7 +1929,7 @@ pub(crate) async fn run_prepared(
 ) -> Result<Outcome> {
     let (mut client, opened) = match prepared {
         Some(prepared) => (prepared.client, Some(prepared.opened)),
-        None => (Connection::spawn(&turn, host)?, None),
+        None => (Connection::spawn(&turn, host).await?, None),
     };
     let result = run_connected_with_session(&mut client, turn, host, timeout, opened).await;
     let _ = client.input.shutdown().await;
@@ -2302,7 +2344,7 @@ async fn run_prompt<W: tokio::io::AsyncWrite + Unpin, R: tokio::io::AsyncRead + 
     let explicit = turn
         .prompt
         .strip_prefix("/provider ")
-        .filter(|_| provider == Provider::OpenCode);
+        .filter(|_| provider != Provider::Antigravity);
     let mut prompt = prompt_blocks(turn.prompt, turn.images)?;
     if let Some(command) = explicit {
         let command = command.trim_start().trim_start_matches('/');
@@ -2312,14 +2354,16 @@ async fn run_prompt<W: tokio::io::AsyncWrite + Unpin, R: tokio::io::AsyncRead + 
             .context("Specify a provider command")?;
         ensure!(
             session.available_commands().iter().any(|(n, _)| n == name),
-            "OpenCode command '{name}' unavailable in current session"
+            "{} command '{name}' unavailable in current session",
+            provider.display_name()
         );
         prompt[0]["text"] = json!(format!("/{command}"));
     }
     let resources = host.resources()?;
     ensure!(
-        resources.is_empty() || (provider == Provider::OpenCode && client.embedded),
-        "OpenCode does not advertise embedded text resources"
+        resources.is_empty() || (provider != Provider::Antigravity && client.embedded),
+        "{} does not advertise embedded text resources",
+        provider.display_name()
     );
     prompt.extend(resources);
     let mut usage = TurnUsage::new(&session, host.live_usage());
@@ -2354,6 +2398,9 @@ async fn run_prompt<W: tokio::io::AsyncWrite + Unpin, R: tokio::io::AsyncRead + 
     host.prompt_sent().await?;
     let mut dialog_options = turn.options.clone();
     approval.apply(&mut dialog_options);
+    if provider == Provider::Claude {
+        dialog_options.approval_policy = Some(approval.effective);
+    }
     let mut result = Outcome {
         approval: Some(approval.clone()),
         ..Default::default()
@@ -2476,7 +2523,7 @@ async fn run_prompt<W: tokio::io::AsyncWrite + Unpin, R: tokio::io::AsyncRead + 
                         turn.steer = None;
                         continue;
                     };
-                    if open_code && !client.steering {
+                    if provider == Provider::Claude || (open_code && !client.steering) {
                         host.delivery(input.id, Delivery::Queued).await?;
                         continue;
                     }
@@ -2509,8 +2556,12 @@ async fn run_prompt<W: tokio::io::AsyncWrite + Unpin, R: tokio::io::AsyncRead + 
                 if open_code {
                     if let Some(at)=retry_at.take(){ idle.restart(at, host);host.progress(crate::agent_progress::Update::ProviderNotice(None)); continue; }
                     let Some(stall) = idle.warn_or_stall(host)? else { continue };
-                    let _=tokio::time::timeout(Duration::from_secs(1),client.send(json!({"method":"session/cancel","params":{"sessionId":session.session_id}}))).await;
+                    client.cancel_session(&session).await;
                     return Err(stall.into());
+                }
+                if provider == Provider::Claude {
+                    client.cancel_session(&session).await;
+                    bail!("Claude Code stopped responding. Inspect the interrupted turn before retrying in a fresh session.");
                 }
                 let continuation = idle.recover(host)?;
                 TurnEvent::Prompt(PromptKind::Recovery, continuation,None)
@@ -2590,7 +2641,7 @@ async fn run_prompt<W: tokio::io::AsyncWrite + Unpin, R: tokio::io::AsyncRead + 
                 if retry_at.is_some() {
                     host.progress(crate::agent_progress::Update::ProviderNotice(None));
                 }
-                let _=tokio::time::timeout(Duration::from_secs(1),client.send(json!({"method":"session/cancel","params":{"sessionId":session.session_id}}))).await;
+                client.cancel_session(&session).await;
                 let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
                 while (!outstanding_prompts.is_empty() || !steering_requests.is_empty())
                     && let Ok(Ok(message)) = tokio::time::timeout_at(deadline, client.read()).await
@@ -2630,6 +2681,10 @@ async fn run_prompt<W: tokio::io::AsyncWrite + Unpin, R: tokio::io::AsyncRead + 
                 let (dialog, _) = pending.take().expect("active dialog");
                 match answer {
                     DialogAnswer::Reply(value) => {
+                        // A permission dialog may have been open while a grant was revoked.
+                        if provider == Provider::Claude {
+                            client.recheck_authorization(&turn, host)?;
+                        }
                         client
                             .reply_dialog(&dialog, value, &mut result, host)
                             .await?;
@@ -2844,11 +2899,24 @@ async fn run_prompt<W: tokio::io::AsyncWrite + Unpin, R: tokio::io::AsyncRead + 
                             usage.observe_tool(tool, &outstanding_prompts, id, tool);
                         }
                     }
+                    if provider == Provider::Claude {
+                        client.recheck_authorization(&turn, host)?;
+                        if msg["method"] == "session/request_permission"
+                            && msg["params"]["toolCall"]["kind"] == "execute"
+                            && !matches!(client.writable_scope.as_deref(), Some("write" | "review"))
+                        {
+                            bail!(
+                                "Claude Code requested shell access outside the authorized tool set"
+                            );
+                        }
+                    }
                     match AcpDialog::new_for(
                         provider,
                         &msg,
                         &dialog_options,
-                        turn.read_only,
+                        turn.read_only
+                            || (provider == Provider::Claude
+                                && client.writable_scope.as_deref() != Some("write")),
                         turn.cwd,
                     ) {
                         Ok(Some(mut dialog)) => {

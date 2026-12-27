@@ -977,6 +977,40 @@ fn permission_replies_use_only_the_grants_allowed_by_the_effective_policy() {
 }
 
 #[test]
+fn claude_auto_checks_every_spelling_of_the_edit_path() {
+    let (_temp, root) = crate::test_support::temp_utf8_dir();
+    let opts = HarnessOptions {
+        approval_policy: Some(ApprovalPolicy::Auto),
+        ..Default::default()
+    };
+    let decide = |raw: Value| {
+        AcpDialog::new_for(
+            Provider::Claude,
+            &json!({
+                "id": 1,
+                "method": "session/request_permission",
+                "params": {
+                    "sessionId": "s",
+                    "toolCall": {"kind":"edit", "rawInput":raw},
+                    "options": [{"optionId":"ok", "kind":"allow_once", "name":"Allow once"}]
+                }
+            }),
+            &opts,
+            false,
+            &root,
+        )
+        .unwrap()
+        .unwrap()
+        .automatic
+    };
+    for key in ["file_path", "notebook_path"] {
+        let allowed = decide(json!({(key): "src/lib.rs"})).unwrap();
+        assert_eq!(allowed["outcome"]["optionId"], "ok");
+        assert!(decide(json!({"path":"src/lib.rs", (key):"../outside"})).is_none());
+    }
+}
+
+#[test]
 fn permission_decision_supports_absolute_path_and_normalized_locations() {
     let (_temp, root) = crate::test_support::temp_utf8_dir();
     let file = root.join("src/lib.rs");

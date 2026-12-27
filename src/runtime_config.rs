@@ -250,32 +250,32 @@ mod tests {
     }
 
     #[test]
-    fn check_launch_harness_settings_rejects_removed_claude_selectors() {
+    fn check_launch_harness_settings_rejects_fake_claude_selectors() {
         for (file_name, setting, content) in [
             (
                 "config.json",
                 "harnesses.enabled[0]",
-                r#"{"harnesses":{"enabled":["claude"]}}"#,
+                r#"{"harnesses":{"enabled":["fake_claude"]}}"#,
             ),
             (
                 "config.json",
                 "harness_profiles.quick.harness",
-                r#"{"harness_profiles":{"quick":{"harness":"claude"}}}"#,
+                r#"{"harness_profiles":{"quick":{"harness":"fake_claude"}}}"#,
             ),
             (
                 "tui.json",
                 "composer.interactive_harness",
-                r#"{"composer":{"interactive_harness":"claude"}}"#,
+                r#"{"composer":{"interactive_harness":"fake_claude"}}"#,
             ),
             (
                 "tui.json",
-                "composer.targets.claude",
-                r#"{"composer":{"targets":{"claude":{}}}}"#,
+                "composer.targets.fake_claude",
+                r#"{"composer":{"targets":{"fake_claude":{}}}}"#,
             ),
             (
                 "tui.json",
                 "workflow_overrides.ask.ask.harness",
-                r#"{"workflow_overrides":{"ask":{"ask":{"harness":"claude"}}}}"#,
+                r#"{"workflow_overrides":{"ask":{"ask":{"harness":"fake_claude"}}}}"#,
             ),
         ] {
             let (_temp, root) = crate::test_support::temp_utf8_dir();
@@ -287,7 +287,7 @@ mod tests {
                 .unwrap_err()
                 .to_string();
             assert!(
-                error.contains("claude")
+                error.contains("fake_claude")
                     && error.contains(file_name)
                     && error.contains(setting.split('.').next().unwrap()),
                 "{error}"

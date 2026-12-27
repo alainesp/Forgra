@@ -272,8 +272,10 @@ impl AskKey {
                     context.add_image(image, self.saved_image(base, image));
                 }
                 for file in &input.text_files {
-                    if record.harness == InteractiveHarness::OpenCode
-                        && let Ok(copy) = file.copy_from_ask(base, self)
+                    if matches!(
+                        record.harness,
+                        InteractiveHarness::OpenCode | InteractiveHarness::Claude
+                    ) && let Ok(copy) = file.copy_from_ask(base, self)
                     {
                         context.files.push(copy);
                         if opencode::validate(&context.files).is_ok() {
@@ -356,16 +358,11 @@ impl AskKey {
         if !path.try_exists()? {
             return Ok(None);
         }
-        let mut record: InteractiveSessionRecord = read_json(&path)?;
+        let mut record = super::interactive_sessions::read_chat_record(&path)?;
         anyhow::ensure!(
-            record.ask.as_ref().map(|a| a.key) == Some(self)
-                && record.acp == record.harness.is_acp().then_some(true),
+            record.ask.as_ref().map(|a| a.key) == Some(self),
             "Invalid Ask chat identity in {path}"
         );
-        let muse = dir.join("muse.json");
-        if record.harness == InteractiveHarness::Muse && muse.try_exists()? {
-            crate::muse::Recovery::validate(&muse)?;
-        }
         record.live_tab_id = None;
         Ok(Some(record))
     }
@@ -383,7 +380,7 @@ impl AskKey {
             return Ok(false);
         };
         let path = self.dir(base).join("terminal-result.json");
-        if !read_terminal_result(&path, record.id)?
+        if !read_terminal_result(&path, record.id, record.harness)?
             .is_some_and(|r| record.apply_successful_terminal_result(&r, None))
         {
             // A restart can be days after the last recorded activity.
@@ -953,7 +950,10 @@ fn initial_settings(
 ) -> HarnessOptions {
     let mut options = HarnessOptions::default();
     if let Some(s) = summary {
-        options.model = if harness == InteractiveHarness::OpenCode {
+        options.model = if matches!(
+            harness,
+            InteractiveHarness::OpenCode | InteractiveHarness::Claude
+        ) {
             // OpenCode requires exact provider/model identifiers. Prefer the
             // saved request when an older record stored a display label as the
             // observed model.
@@ -1191,6 +1191,7 @@ impl TuiApp {
         {
             HarnessKind::Antigravity => InteractiveHarness::Antigravity,
             HarnessKind::OpenCode => InteractiveHarness::OpenCode,
+            HarnessKind::Claude => InteractiveHarness::Claude,
             HarnessKind::Muse => InteractiveHarness::Muse,
             _ => InteractiveHarness::Codex,
         };
@@ -1295,13 +1296,16 @@ impl TuiApp {
         self.interactive_sessions
             .retain(|r| r.ask.as_ref().is_none_or(|a| a.key != key));
         self.invalidate_session_usage(record.id);
-        tab.transcript_only = restoring
-            && (!self.owns_workspace()
-                || if harness.is_acp() {
-                    tab.acp_settings.is_none()
-                } else {
-                    tab.thread_id.as_deref().is_none_or(|s| s.trim().is_empty())
-                });
+        let can_continue = match harness {
+            // Even without a resumable session, /fresh can use saved Ask context.
+            InteractiveHarness::Claude => true,
+            _ if harness.is_acp() => tab.acp_settings.is_some(),
+            _ => tab
+                .thread_id
+                .as_deref()
+                .is_some_and(|s| !s.trim().is_empty()),
+        };
+        tab.transcript_only = restoring && (!self.owns_workspace() || !can_continue);
         self.interactive_sessions.push(record);
         Ok(tab)
     }
@@ -1474,11 +1478,22 @@ impl AskKey {
     pub fn acp_resume(self, base: &Utf8Path, cwd: &Utf8Path) -> Result<bool> {
         let record = self.load(base)?.context("Missing Ask session")?;
         let Some(session) = self.resume_session(base, cwd, &record)? else {
+            anyhow::ensure!(
+                record.harness != InteractiveHarness::Claude
+                    || record
+                        .ask
+                        .as_ref()
+                        .is_some_and(|ask| ask.first_turn == 0 && ask.thread_id.is_none()),
+                "Claude Code continuation unavailable. Use /fresh <question> to continue with saved read-only context."
+            );
             return Ok(false);
         };
         let path = self.dir(base).join("acp.json");
         let ask = record.ask.context("Missing Ask link")?;
         if ask.thread_id.is_none() || !path.try_exists()? {
+            if record.harness == InteractiveHarness::Claude {
+                crate::acp::claude::receipt(&path, &session, true)?;
+            }
             write_json(path, &session)?;
         }
         Ok(true)
@@ -1508,7 +1523,13 @@ impl AskKey {
             }
             let saved = crate::harness_adapters::AcpRecovery::path(&store, "ask")
                 .with_extension("session.json");
-            read_json::<crate::acp::Session>(saved).ok()
+            let prior = read_json::<crate::acp::Session>(&saved).ok();
+            if harness == InteractiveHarness::Claude
+                && let Some(session) = &prior
+            {
+                crate::acp::claude::receipt(&saved, session, false)?;
+            }
+            prior
         };
         Ok(prior.filter(|s| {
             !s.session_id.trim().is_empty()

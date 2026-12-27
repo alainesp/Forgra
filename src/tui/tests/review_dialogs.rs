@@ -3470,10 +3470,13 @@ fn review_once_then_fix_in_same_chat() {
             let screen = render_to_text(&mut app, 110, 32);
             assert!(!screen.contains("Enter to review"));
             assert!(!screen.contains("Esc to cancel"));
-            let muse = harness == InteractiveHarness::Muse;
-            let mut lines = screen.lines().skip((32 - if muse { 7 } else { 6 }) / 2);
+            let shell = matches!(
+                harness,
+                InteractiveHarness::Muse | InteractiveHarness::Claude
+            );
+            let mut lines = screen.lines().skip((32 - if shell { 7 } else { 6 }) / 2);
             assert!(lines.next().unwrap().contains("Review"));
-            if muse {
+            if shell {
                 assert!(lines.next().unwrap().contains("may change files"));
             }
             assert!(lines.next().unwrap().contains("Review current changes"));
@@ -3485,7 +3488,11 @@ fn review_once_then_fix_in_same_chat() {
         assert_eq!(launch.review, Some(super::super::ReviewTarget::Current));
         assert_eq!(
             launch.harness_options.codex_sandbox,
-            (harness != InteractiveHarness::Muse).then_some(CodexSandboxMode::ReadOnly)
+            (!matches!(
+                harness,
+                InteractiveHarness::Muse | InteractiveHarness::Claude
+            ))
+            .then_some(CodexSandboxMode::ReadOnly)
         );
         assert_eq!(
             launch.harness_options.approval_policy,
@@ -3494,6 +3501,13 @@ fn review_once_then_fix_in_same_chat() {
         let index = app.focused_chat().unwrap().active_turn_index.unwrap();
         app.handle_codex_session_event(id, CodexSessionEvent::PromptSent);
         assert_eq!(app.composer.prompt_history.last().unwrap(), "/review");
+        if harness == InteractiveHarness::Claude {
+            app.composer.set_prompt("Check null handling".into());
+            app.handle_key(enter, &tx, &logs).unwrap();
+            assert!(app.interactive_sessions[0].turns[0].steering.is_empty());
+            assert_eq!(app.focused_chat().unwrap().queued_turns.len(), 1);
+            continue;
+        }
         if harness == InteractiveHarness::OpenCode {
             app.composer.chat_approval = Some(ApprovalPolicy::FullAccess);
         }
@@ -3849,9 +3863,12 @@ fn review_cross_provider_consent_cancel_grant_revoke_and_outside_git() {
 #[tokio::test]
 async fn review_provider_replay_and_default_permissions() {
     let _shim = crate::codex_process_pool::CodexAppServerShim::new_with_mode("ask-chat");
-    for harness in
-        InteractiveHarness::all().filter(|harness| *harness != InteractiveHarness::OpenCode)
-    {
+    for harness in InteractiveHarness::all().filter(|harness| {
+        !matches!(
+            harness,
+            InteractiveHarness::OpenCode | InteractiveHarness::Claude
+        )
+    }) {
         let (_tmp, root) = temp_git_root();
         fs::write(root.join("tracked.txt"), "changed").unwrap();
         fs::write(root.join("review-test"), "").unwrap();
@@ -4180,5 +4197,26 @@ async fn native_approval_codex_verifies_before_submission_and_resets_reviewer() 
                 ApprovalPolicy::ProviderAuto
             );
         }
+    }
+}
+
+#[test]
+fn claude_cold_warm_typing_and_limits_are_disk_free() {
+    let (_temp, root) = temp_git_root();
+    let (mut app, tx, logs) = test_app_with_channels(root);
+    app.open_chat_draft(InteractiveHarness::Claude, InteractivePreset::Default, 0);
+    let _guard = super::super::guarded_fs::forbid_io();
+    for width in [160, 120, 160] {
+        app.handle_key(
+            KeyEvent::new(KeyCode::Char('x'), KeyModifiers::NONE),
+            &tx,
+            &logs,
+        )
+        .unwrap();
+        app.sync_limit_relevance();
+        let text = render_to_text(&mut app, width, 36);
+        assert!(text.contains("Claude Code"), "{text}");
+        assert!(app.limit_relevance.claude);
+        assert!(!app.claude_limits.rows(0).is_empty());
     }
 }

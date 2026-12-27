@@ -67,6 +67,9 @@ impl<W: tokio::io::AsyncWrite + Unpin, R: tokio::io::AsyncRead + Unpin> Connecti
         config: &Value,
         updates: &[ModeUpdate],
     ) -> Result<Resolution> {
+        if self.provider == Provider::Claude {
+            return self.configure_claude(turn, session, config).await;
+        }
         if self.provider == Provider::OpenCode {
             return self.configure_opencode_mode(turn, session).await;
         }
@@ -237,7 +240,7 @@ impl<W: tokio::io::AsyncWrite + Unpin, R: tokio::io::AsyncRead + Unpin> Connecti
         Ok(())
     }
 
-    async fn select_mode(
+    pub(super) async fn select_mode(
         &mut self,
         session: &mut Session,
         config: &Value,
@@ -322,7 +325,8 @@ impl<W: tokio::io::AsyncWrite + Unpin, R: tokio::io::AsyncRead + Unpin> Connecti
                 && evidence
                     .iter()
                     .all(|v| v.confirms(desired, config_id.as_ref())),
-            "Antigravity did not confirm {desired} mode"
+            "{} did not confirm {desired} mode",
+            self.provider.display_name()
         );
         updates.apply(session, &reply);
         Ok(())

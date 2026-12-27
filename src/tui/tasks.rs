@@ -1409,6 +1409,9 @@ impl TuiApp {
         area: Rect,
     ) -> &TaskArtifactPreviewCache {
         let markdown_options = TuiApp::markdown_preview_options_for_area(area, self.icon_mode);
+        let workflow_fix_report = self
+            .fix_report_origin(path)
+            .is_some_and(|o| o.item.is_none());
         let mut default_folds = TranscriptFoldState::default();
         let file_tab = self.tabs.iter().any(|tab|tab.id==tab_id && matches!(&tab.kind,MainTabKind::File(file) if file.transcript_max_scroll.is_some()));
         let workflow = artifact_name_is_transcript(path.as_str())
@@ -1513,6 +1516,7 @@ impl TuiApp {
             None
         };
         let key = TaskArtifactPreviewCacheKey {
+            workflow_fix_report,
             workflow_output: matches!(scope, Some(Scope::Artifact(_))),
             direct_offsets: scope
                 .as_ref()

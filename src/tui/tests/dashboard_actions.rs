@@ -1240,7 +1240,7 @@ fn dashboard_resume_reopens_blocked_tests_and_review_dialogs() {
 }
 
 #[tokio::test]
-async fn fix_popup_and_dashboard_preserve_selection_and_draft() {
+async fn fix_queue_preserves_selection_and_draft_and_reuses_pending_investigation() {
     let (_temp, root) = temp_git_root();
     let (mut app, tx, logs) = test_app_with_channels(root.clone());
     let (id, _) = write_step_error_task(
@@ -1251,10 +1251,13 @@ async fn fix_popup_and_dashboard_preserve_selection_and_draft() {
     );
     app.refresh_tasks();
     app.selected_task_card = Some(TaskCardSelection::Recent(id));
-    app.enqueue_step_failure_dialog_for_task(id);
-    show_dashboard_for_modal(&mut app);
+    app.queue_items = vec![write_task_delivery_queue_item(
+        &root,
+        id,
+        QueueItemStatus::Conflict,
+    )];
+    app.open_core_tab(MainView::Queue);
     app.composer.prompt = "draft".into();
-    app.reveal_pending_modal_dialogs();
     let mut catalog = crate::prompt_catalog::PromptCatalog::load_from_owner(&root).unwrap();
     catalog
         .save_override(
@@ -1266,11 +1269,17 @@ async fn fix_popup_and_dashboard_preserve_selection_and_draft() {
     let before = fs::read(task_metadata_path(&task_root(&root, id))).unwrap();
     {
         let _guard = super::super::guarded_fs::forbid_io();
-        for width in [55, 100, 100] {
-            assert!(render_to_text(&mut app, width, 24).contains("Fix"));
+        for width in [55, 55, 140, 140] {
+            assert!(render_to_text(&mut app, width, 32).contains("[ F Fix ]"));
         }
     }
-    let (area, origin) = app.layout.fix_popup.unwrap();
+    let origin = app.queue_fix().unwrap();
+    let area = main_hit_with_scope(
+        &app,
+        TaskDetailHitScope::Tab,
+        |kind| matches!(kind, MainContentHitKind::QueueAction(QueueAction::Fix(o)) if *o == origin),
+    )
+    .area;
     let mut passive = test_app(root.clone());
     assert!(!passive.launch_fix(Some(origin), &tx));
     assert_passive_error(&passive);
@@ -1281,11 +1290,6 @@ async fn fix_popup_and_dashboard_preserve_selection_and_draft() {
         area.x,
         area.y,
     ));
-    assert!(
-        app.pending_step_failure_dialog().is_none(),
-        "{:?}",
-        app.error_message
-    );
     let ask = origin.pending(&root).unwrap().unwrap();
     let m = ArtifactStore::open(&root, ask)
         .unwrap()

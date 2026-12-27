@@ -639,7 +639,6 @@ pub(in crate::tui) struct DialogAnchor {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(in crate::tui) enum DashboardCardAction {
     MoveToFront(queue_order::Launch),
-    Fix(crate::diagnostic::Origin),
     Favorite(bool),
     Abort,
     Resume,
@@ -1044,7 +1043,6 @@ pub(in crate::tui) struct UiLayout {
     pub(in crate::tui) project_picker_area: Option<Rect>,
     pub(in crate::tui) project_picker_row_hits: Vec<ProjectPickerRowHit>,
     pub(in crate::tui) confirmation_button_hits: Vec<ConfirmationButtonHit>,
-    pub(in crate::tui) fix_popup: Option<(Rect, crate::diagnostic::Origin)>,
     pub(in crate::tui) step_failure_button_hits: Vec<StepFailureDialogButtonHit>,
     pub(in crate::tui) step_failure_body_hit: Option<DialogBodyHit>,
     pub(in crate::tui) completion_result_button_hits: Vec<CompletionResultDialogButtonHit>,

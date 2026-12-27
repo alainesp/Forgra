@@ -107,6 +107,7 @@ impl TaskArtifactView {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(in crate::tui) struct TaskArtifactPreviewCacheKey {
+    pub(super) workflow_fix_report: bool,
     pub(super) workflow_output: bool,
     pub(super) direct_offsets: BTreeMap<Uuid, usize>,
     pub(in crate::tui) path: Utf8PathBuf,
@@ -349,7 +350,10 @@ pub(in crate::tui::tasks) fn renderable_artifact_text(
             }
         }
         TranscriptAwareContent::Plain(bytes) => {
-            let source = String::from_utf8_lossy(bytes);
+            let mut source = String::from_utf8_lossy(bytes);
+            if key.workflow_fix_report && tail_banner.is_none() {
+                crate::tui::fix::hide_legacy_workflow_retry(source.to_mut());
+            }
             let marked = transcript_source_has_markers(&source);
             let mut preview = if marked {
                 plain(transcript_artifact_preview_text(&source, palette))

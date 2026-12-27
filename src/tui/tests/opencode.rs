@@ -17,7 +17,7 @@ fn ask_override_app(root: &Utf8Path) -> TuiApp {
 fn opencode_ask_fix_skips_consent_and_reuses_pending() -> anyhow::Result<()> {
     let (_temp, root) = temp_git_root();
     let mut app = ask_override_app(&root);
-    let (tx, logs) = test_channels();
+    let (tx, _) = test_channels();
     let (id, _) = write_step_error_task(
         &root,
         "test",
@@ -25,17 +25,18 @@ fn opencode_ask_fix_skips_consent_and_reuses_pending() -> anyhow::Result<()> {
         &[("implement", Some("failed"))],
     );
     app.refresh_tasks();
-    app.enqueue_step_failure_dialog_for_task(id);
-    show_dashboard_for_modal(&mut app);
-    app.reveal_pending_modal_dialogs();
-    render_to_text(&mut app, 140, 32);
-    let origin = app.popup_fix().unwrap();
-    app.handle_key(
-        KeyEvent::new(KeyCode::Char('F'), KeyModifiers::SHIFT),
+    app.queue_items = vec![write_task_delivery_queue_item(
+        &root,
+        id,
+        QueueItemStatus::Failed,
+    )];
+    let origin = app.queue_fix().unwrap();
+    drive_core_tab_key(
+        &mut app,
+        MainView::Queue,
+        shift_key(KeyCode::Char('F')),
         &tx,
-        &logs,
-    )?;
-    assert!(app.pending_step_failure_dialog().is_none());
+    );
     let ask = origin.pending(&root)?.unwrap();
     let saved = ArtifactStore::open(&root, ask)?
         .read_metadata()?

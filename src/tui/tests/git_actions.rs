@@ -468,6 +468,7 @@ fn dashboard_git_section_folds_groups_and_keeps_delivery_actions() {
         app.queue_items[0].status = status;
         let text = render_to_text(&mut app, 180, 32);
         assert!(text.contains(label), "{status:?}: {text}");
+        assert!(!text.contains("Fix"), "{status:?}: {text}");
         assert!(text.contains("Parent task"), "{status:?}: {text}");
         assert!(text.contains("3/3"), "{status:?}: {text}");
         assert!(text.contains("current"), "{status:?}: {text}");
@@ -489,16 +490,6 @@ fn dashboard_git_section_folds_groups_and_keeps_delivery_actions() {
             } if *id == parent_id
         )
     });
-    main_hit_with_scope(&app, TaskDetailHitScope::Dashboard, |kind| {
-        matches!(
-            kind,
-            MainContentHitKind::DashboardAction {
-                action: DashboardCardAction::Fix(origin),
-                ..
-            } if origin.source == parent_id
-        )
-    });
-
     drive_core_tab_key(
         &mut app,
         MainView::Dashboard,

@@ -73,7 +73,7 @@ pub(crate) async fn finish(
         .try_acquire_execution_lock()?
         .context("Source is busy")?;
     if ask.root().join(REPAIR).try_exists()? {
-        return interrupted_report(&ask, &source);
+        return interrupted_report(&ask, &source, origin);
     }
     let (m, item) = origin.validate(base, target)?;
     ensure!(
@@ -129,16 +129,22 @@ pub(crate) async fn finish(
             Err(error) => format!("Automatic recovery could not be verified. {error:#}"),
         }
     };
-    let report = format!(
-        "# Fix investigation for {}\n\n## Repair, verification and next actions\n\n{outcome}\n\n## Failure and supporting evidence\n\n{facts}\n\n## Likely cause and remaining blockers\n\n{}",
-        m.id, analysis.as_deref().unwrap_or("Explain was unavailable. The root cause is uncertain. Review the recorded evidence before trying again.")
-    );
-    let actions = if origin.item.is_some() {
-        "Shift+F Try Again | Q Open Queue | Ask follow-up (read-only) | Esc Close"
+    let (actions, fallback) = if origin.item.is_some() {
+        (
+            "Shift+F Try Again | Q Open Queue | Ask follow-up (read-only) | Esc Close",
+            "Explain was unavailable. The root cause is uncertain. Review the recorded evidence before trying again.",
+        )
     } else {
-        "Shift+F Try Again | Ask follow-up (read-only) | Esc Close"
+        (
+            "Ask follow-up (read-only) | Esc Close",
+            "Explain was unavailable. The root cause is uncertain. Review the recorded evidence.",
+        )
     };
-    let report = format!("{actions}\n\n{report}");
+    let report = format!(
+        "{actions}\n\n# Fix investigation for {}\n\n## Repair, verification and next actions\n\n{outcome}\n\n## Failure and supporting evidence\n\n{facts}\n\n## Likely cause and remaining blockers\n\n{}",
+        m.id,
+        analysis.as_deref().unwrap_or(fallback)
+    );
     save_report(&ask, &source, &report)
 }
 
@@ -346,11 +352,16 @@ pub(crate) fn preparation_report(
         .find_map(|s| s.error.as_deref())
         .or(diagnostic.dependency_blocker.as_deref())
         .unwrap_or("The cause is uncertain.");
+    let advice = if crate::diagnostic::origin(&diagnostic).is_some_and(|o| o.item.is_some()) {
+        "Review the blocker and try again."
+    } else {
+        "Review the blocker."
+    };
     save_report(
         &ask,
         &ArtifactStore::open(base, source.id)?,
         &format!(
-            "# Fix investigation for {}\n\nExplain was blocked during preparation. {reason}\n\nNo repair or verification ran. Review the blocker and try again.\n\n## Failure and supporting evidence\n\n{facts}",
+            "# Fix investigation for {}\n\nExplain was blocked during preparation. {reason}\n\nNo repair or verification ran. {advice}\n\n## Failure and supporting evidence\n\n{facts}",
             source.id
         ),
     )
@@ -376,13 +387,18 @@ fn copy_report(ask: &ArtifactStore, source: &ArtifactStore) -> Result<()> {
     Ok(())
 }
 
-fn interrupted_report(ask: &ArtifactStore, source: &ArtifactStore) -> Result<()> {
+fn interrupted_report(ask: &ArtifactStore, source: &ArtifactStore, origin: Origin) -> Result<()> {
     let facts = fs::read_to_string(ask.root().join(REPAIR))?;
+    let action = if origin.item.is_some() {
+        "Resume or Try Again"
+    } else {
+        "Resume"
+    };
     save_report(
         ask,
         source,
         &format!(
-            "# Fix investigation for {}\n\nFix was interrupted during repair or verification. The result is uncertain. No request was resent. Review the saved task and any pending approval before choosing Resume or Try Again.\n\n## Failure and supporting evidence\n\n{facts}",
+            "# Fix investigation for {}\n\nFix was interrupted during repair or verification. The result is uncertain. No request was resent. Review the saved task and any pending approval before choosing {action}.\n\n## Failure and supporting evidence\n\n{facts}",
             source.task_id()
         ),
     )
@@ -414,7 +430,7 @@ pub(crate) fn reconcile_attempt(base: &Utf8Path, m: &TaskMetadata) -> Result<boo
     if root.join(REPORT).try_exists()? {
         copy_report(&ask, &source)?;
     } else {
-        interrupted_report(&ask, &source)?;
+        interrupted_report(&ask, &source, origin)?;
     }
     Ok(true)
 }

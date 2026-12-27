@@ -82,28 +82,23 @@ impl TuiApp {
                 }
                 VisibleModalDialog::StepFailure => {
                     self.clear_transient_overlays();
-                    if is_fix_key(key) {
-                        if self.launch_fix(self.popup_fix(), app_tx) {
-                            self.dismiss_step_failure_dialog();
-                        }
-                    } else {
-                        self.handle_step_failure_dialog_key(key);
-                    }
+                    self.handle_step_failure_dialog_key(key);
                     self.sync_modal_dialog_reveal_override();
                     return Ok(false);
                 }
                 VisibleModalDialog::CompletionResult => {
                     self.clear_transient_overlays();
-                    let fix = self
+                    let queue_fix = self
                         .pending_completion_result_dialog()
-                        .and_then(|d| d.fix_origin);
-                    if let Some(origin) = fix
+                        .and_then(CompletionResultDialog::queue_fix_origin);
+                    if let Some(origin) = queue_fix
                         && is_fix_key(key)
                     {
                         if self.launch_fix(Some(origin), app_tx) {
                             self.dismiss_completion_result_dialog();
                         }
-                    } else if let Some(id) = fix.and_then(|o| o.item)
+                    } else if let Some(id) = queue_fix.and_then(|o| o.item)
+                        && key.kind == KeyEventKind::Press
                         && matches!(key.code, KeyCode::Char('q' | 'Q'))
                     {
                         if self.open_fix_queue_item(id) {
@@ -746,8 +741,6 @@ impl TuiApp {
             (MainView::Dashboard, KeyCode::Char('f')) if key.modifiers.is_empty() => {
                 self.toggle_selected_dashboard_favorite()
             }
-            (MainView::Dashboard, _) if is_fix_key(key) => self.fix_selected_card(false, app_tx),
-            (MainView::ArchivedTasks, _) if is_fix_key(key) => self.fix_selected_card(true, app_tx),
             (MainView::Queue, _) if is_fix_key(key) => {
                 self.launch_fix(self.queue_fix(), app_tx);
             }
@@ -770,7 +763,7 @@ impl TuiApp {
             }
             (MainView::ArchivedTasks, KeyCode::Enter) => self.open_selected_archived_task(),
             (MainView::ArchivedTasks, KeyCode::Char('t')) => self.open_selected_archived_terminal(),
-            (MainView::ArchivedTasks, KeyCode::Char('f')) => {
+            (MainView::ArchivedTasks, KeyCode::Char('f')) if key.modifiers.is_empty() => {
                 self.toggle_selected_archived_task_favorite()
             }
             (MainView::ArchivedTasks, KeyCode::Char('r')) => {
@@ -1397,15 +1390,7 @@ impl TuiApp {
                     self.sync_modal_dialog_reveal_override();
                     return Ok(Some(false));
                 }
-                if let Some((area, o)) = self.layout.fix_popup
-                    && area.contains((column, row).into())
-                {
-                    if self.popup_fix() == Some(o) && self.launch_fix(Some(o), app_tx) {
-                        self.dismiss_step_failure_dialog();
-                    }
-                } else {
-                    self.handle_step_failure_dialog_mouse_down(column, row);
-                }
+                self.handle_step_failure_dialog_mouse_down(column, row);
                 self.sync_modal_dialog_reveal_override();
                 Ok(Some(false))
             }
@@ -2850,7 +2835,7 @@ impl TuiApp {
 }
 
 fn is_fix_key(key: KeyEvent) -> bool {
-    key.code == KeyCode::Char('F')
-        && (key.modifiers.is_empty() || key.modifiers == KeyModifiers::SHIFT)
-        || key.code == KeyCode::Char('f') && key.modifiers == KeyModifiers::SHIFT
+    key.kind == KeyEventKind::Press
+        && (key.code == KeyCode::Char('F') && key.modifiers.is_empty()
+            || matches!(key.code, KeyCode::Char('f' | 'F')) && key.modifiers == KeyModifiers::SHIFT)
 }

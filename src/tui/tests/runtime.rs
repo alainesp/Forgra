@@ -648,24 +648,24 @@ fn refresh_tasks_quarantines_corrupt_metadata_and_keeps_valid_tasks() {
 #[tokio::test]
 async fn fix_blocked_card_rebuilds_resume_and_projects_local_report_after_restart() {
     let (_temp, root) = temp_git_root();
-    let (mut app, tx, _) = test_app_with_channels(root.clone());
-    app.max_active_tasks = 0;
-    let outcome = TaskRunner::new(
+    let mut app = test_app(root.clone());
+    let runner = TaskRunner::new(
         crate::workflows::built_in_registry().unwrap(),
         HarnessAdapterMap::real(),
-    )
-    .prepare_start_with_options(
-        "plan_implement_review",
-        WorkflowInput {
-            user_prompt: "saved workflow".into(),
-            target: root.clone(),
-            input: None,
-            image_attachments: Vec::new(),
-        },
-        1,
-        TaskOptions::default(),
-    )
-    .unwrap();
+    );
+    let outcome = runner
+        .prepare_start_with_options(
+            "plan_implement_review",
+            WorkflowInput {
+                user_prompt: "saved workflow".into(),
+                target: root.clone(),
+                input: None,
+                image_attachments: Vec::new(),
+            },
+            1,
+            TaskOptions::default(),
+        )
+        .unwrap();
     let id = outcome.task_id;
     let store = ArtifactStore::open(&root, id).unwrap();
     let mut m = store.read_metadata().unwrap();
@@ -673,9 +673,20 @@ async fn fix_blocked_card_rebuilds_resume_and_projects_local_report_after_restar
     app.refresh_tasks();
     assert!(!app.dashboard_task_card_resume_action_available(app.recent_task(id).unwrap()));
     let origin = crate::diagnostic::Origin::workflow(&m).unwrap();
-    assert!(app.launch_fix(Some(origin), &tx), "{:?}", app.error_message);
-    let attempt = origin.pending(&root).unwrap().unwrap();
+    // A workflow investigation that was already in progress before the UI change.
+    let attempt = runner
+        .prepare_start_with_options(
+            "ask",
+            m.input.clone().unwrap(),
+            1,
+            TaskOptions::for_diagnostic(origin),
+        )
+        .unwrap()
+        .task_id;
     let ask = ArtifactStore::open(&root, attempt).unwrap();
+    crate::artifacts::write_json(ask.root().join("fix-source.json"), &(origin, m.updated_at))
+        .unwrap();
+    seed_active_task_for_finished_task(&mut app, attempt, ask.root().to_owned());
     let mut diagnostic = ask.read_metadata().unwrap();
     diagnostic.step_mut("ask").unwrap().attempts = 1;
     diagnostic.step_mut("ask").unwrap().status = StepStatus::Failed;
@@ -718,10 +729,11 @@ async fn fix_blocked_card_rebuilds_resume_and_projects_local_report_after_restar
     show_dashboard_for_modal(&mut app);
     app.reveal_pending_modal_dialogs();
     let _guard = super::super::guarded_fs::forbid_io();
-    for width in [120, 100, 100] {
+    for width in [60, 60, 120, 120] {
         let frame = render_to_text(&mut app, width, 36);
         assert!(frame.contains("Ready to resume"), "{frame}");
-        assert!(frame.contains("Try Again"));
+        assert!(frame.contains("[ Ask follow-up ]"), "{frame}");
+        assert!(!frame.contains("Try Again") && !frame.contains("Shift+F"));
     }
     drop(_guard);
     let key = super::super::ask_chat::AskKey {
@@ -729,7 +741,10 @@ async fn fix_blocked_card_rebuilds_resume_and_projects_local_report_after_restar
         sequence: diagnostic.step_executions.last().unwrap().sequence,
     };
     key.validated_task(&root).unwrap();
-    assert!(key.answer(&ask).unwrap().contains("Ready to resume"));
+    let report = key.answer(&ask).unwrap();
+    assert!(report.contains("Ready to resume"));
+    assert!(report.starts_with("Ask follow-up (read-only) | Esc Close"));
+    assert!(!report.contains("trying again"));
     assert_eq!(ask.read_metadata().unwrap().status, TaskStatus::Failed);
     let mut options = HarnessOptions::default();
     key.apply_approval(&root, InteractiveHarness::Codex, &mut options)
@@ -775,6 +790,8 @@ async fn fix_interrupted_repair_is_reported_once_and_missing_source_copy_is_retr
     assert_eq!(origin.pending(&root)?, None);
     let report = fs::read_to_string(ask.root().join(crate::task_runner::fix::REPORT))?;
     assert!(report.contains("interrupted") && report.contains("saved evidence"));
+    assert!(report.contains("before choosing Resume."));
+    assert!(!report.contains("Try Again"));
     let copy = store.root().join(format!("fix-{attempt}.md"));
     assert_eq!(fs::read_to_string(&copy)?, report);
     fs::remove_file(&copy)?;
@@ -804,8 +821,12 @@ async fn fix_invalid_owner_prompt_catalog_still_publishes_local_report() -> anyh
         &[("implement", Some("saved failure"))],
     );
     app.refresh_tasks();
-    let m = &app.recent_task(source).unwrap().metadata;
-    let origin = crate::diagnostic::Origin::workflow(m).unwrap();
+    app.queue_items = vec![write_task_delivery_queue_item(
+        &root,
+        source,
+        QueueItemStatus::Failed,
+    )];
+    let origin = app.queue_fix().unwrap();
     // Automation accepts uppercase IDs, but the prompt catalog rejects them.
     crate::artifacts::write_json(
         crate::artifacts::forgra_root(&root).join("config.json"),
@@ -855,17 +876,88 @@ async fn fix_local_report_without_explain_execution_opens_read_only_follow_up() 
     crate::task_runner::fix::preparation_report(&root, attempt, &m, "local evidence")?;
     let ask = ArtifactStore::open(&root, attempt)?;
     assert!(ask.read_metadata()?.step_executions.is_empty());
+    let path = ask.root().join(crate::task_runner::fix::REPORT);
+    let copy = task_root(&root, source).join(format!("fix-{attempt}.md"));
+    let saved = fs::read_to_string(&path)?;
+    assert!(!saved.contains("try again"));
+    let legacy = saved.replace("Review the blocker.", "Review the blocker and try again.");
+    for file in [&path, &copy] {
+        fs::write(file, &legacy)?;
+    }
     let mut app = test_app(root.clone());
-    app.refresh_tasks();
-    app.continue_ask(attempt);
+    app.enqueue_completion_result_dialog_for_task(attempt);
+    show_dashboard_for_modal(&mut app);
+    app.reveal_pending_modal_dialogs();
+    {
+        let _guard = super::super::guarded_fs::forbid_io();
+        for width in [26, 26, 140, 140] {
+            let buffer = render_to_buffer(&mut app, width, 36);
+            let frame = buffer_to_text(&buffer);
+            assert!(
+                !frame.contains("Retry") && !frame.contains("try again"),
+                "{frame}"
+            );
+            assert_eq!(app.layout.completion_result_button_hits.len(), 2);
+            let ask = completion_result_button_hit(&app, CompletionResultDialogButton::Continue);
+            assert_button_focused(&buffer, &app, ask.area);
+            completion_result_button_hit(&app, CompletionResultDialogButton::Close);
+        }
+    }
+    assert_shift_f_inert(&mut app, attempt);
+    assert!(matches!(
+        &app.pending_completion_result_dialog().unwrap().result,
+        CompletionResult::Markdown(report) if report == &saved
+    ));
+    for file in [&path, &copy] {
+        let preview = app.task_artifact_preview(1, file, Rect::new(0, 0, 120, 32));
+        let text = preview.text.to_string();
+        assert!(
+            text.contains("local evidence") && !text.contains("try again"),
+            "{text}"
+        );
+    }
+    let (tx, logs) = test_channels();
+    app.handle_key(
+        KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
+        &tx,
+        &logs,
+    )?;
     let key = app.focused_ask().expect("local follow-up");
     app.refresh_tasks();
     assert!(app.asks_for_task(attempt).any(|r| r.live_tab_id.is_some()));
-    assert!(key.answer(&ask)?.contains("local evidence"));
+    assert_eq!(key.answer(&ask)?, legacy);
+    assert_eq!(fs::read_to_string(copy)?, legacy);
+    let frame = render_to_text(&mut app, 140, 40);
+    assert!(
+        frame.contains("local evidence") && !frame.contains("try again"),
+        "{frame}"
+    );
     let mut options = HarnessOptions::default();
     key.apply_approval(&root, InteractiveHarness::Codex, &mut options)?;
     assert_eq!(options.codex_sandbox, Some(CodexSandboxMode::ReadOnly));
     Ok(())
+}
+
+#[test]
+fn fix_legacy_retry_hints_are_hidden_only_in_generated_positions() {
+    use super::super::fix::hide_legacy_workflow_retry;
+
+    let actions = "Shift+F Try Again | Ask follow-up (read-only) | Esc Close";
+    let interrupted = "Fix was interrupted during repair or verification. The result is uncertain. No request was resent. Review the saved task and any pending approval before choosing Resume or Try Again.";
+    let fallback = "Explain was unavailable. The root cause is uncertain. Review the recorded evidence before trying again.";
+    for newline in ["\n", "\r\n"] {
+        let evidence = format!(
+            "## Failure and supporting evidence\n\n{actions}\n{interrupted}\n{fallback}\nTry Again"
+        );
+        let mut report = format!("{actions}\n\n# Fix investigation for task\n\n{evidence}\n\n## Likely cause and remaining blockers\n\n{fallback}").replace('\n', newline);
+        hide_legacy_workflow_retry(&mut report);
+        assert_eq!(report, format!("Ask follow-up (read-only) | Esc Close\n\n# Fix investigation for task\n\n{evidence}\n\n## Likely cause and remaining blockers\n\nExplain was unavailable. The root cause is uncertain. Review the recorded evidence.").replace('\n', newline));
+        let mut report = format!("# Fix investigation for task\n\n{interrupted}\n\n{evidence}")
+            .replace('\n', newline);
+        let expected = report.replacen("Resume or Try Again.", "Resume.", 1);
+        hide_legacy_workflow_retry(&mut report);
+        assert_eq!(report, expected);
+    }
 }
 
 #[test]
@@ -991,40 +1083,138 @@ fn fix_failed_test_evidence_and_new_execution() {
     }
 }
 
+fn assert_shift_f_inert(app: &mut TuiApp, task: uuid::Uuid) {
+    let (tx, logs) = test_channels();
+    app.focus_pane = FocusPane::Main;
+    let status = app.status_message.clone();
+    for key in [
+        shift_key(KeyCode::Char('F')),
+        shift_key(KeyCode::Char('f')),
+        KeyEvent::new(KeyCode::Char('F'), KeyModifiers::NONE),
+    ] {
+        app.handle_key(key, &tx, &logs).unwrap();
+        assert!(app.error_message.is_none(), "{:?}", app.error_message);
+        assert_eq!(app.status_message, status);
+        assert!(app.active_tasks.is_empty());
+        assert!(!app.recent_task(task).unwrap().metadata.favorite);
+    }
+}
+
 #[test]
-fn fix_grouped_child_and_parent_delivery() {
-    let (_temp, root) = temp_root();
-    let mut app = test_app(root.clone());
-    let (parent, first, second) = dashboard_subtask_group_tasks(
-        &root,
-        TaskStatus::Failed,
-        TaskStatus::Completed,
-        TaskStatus::Failed,
-    );
-    let child = second.metadata.id;
-    let group = parent.metadata.id;
-    app.recent_tasks = vec![parent, first, second];
-    for expected in [child, group] {
-        if expected == group {
+fn fix_is_absent_from_failed_blocked_grouped_and_delivery_cards() {
+    for (status, grouped, delivery) in [
+        (TaskStatus::Failed, false, false),
+        (TaskStatus::Blocked, false, false),
+        (TaskStatus::Failed, true, false),
+        (TaskStatus::Failed, true, true),
+        (TaskStatus::Completed, false, true),
+    ] {
+        let (_temp, root) = temp_root();
+        let mut app = test_app(root.clone());
+        app.set_side_panel_visible(false);
+        app.recent_tasks = if grouped {
+            let (parent, first, second) =
+                dashboard_subtask_group_tasks(&root, status, TaskStatus::Completed, status);
+            vec![parent, first, second]
+        } else {
+            vec![persist_dashboard_recent_task(
+                &root,
+                dashboard_recent_task(&root, "test", status),
+            )]
+        };
+        let id = app.recent_tasks[0].metadata.id;
+        if delivery {
             app.queue_items = vec![write_task_delivery_queue_item(
                 &root,
-                group,
+                id,
                 QueueItemStatus::Conflict,
             )];
         }
+        project_fixture_tasks(&mut app);
+        app.selected_task_card = Some(TaskCardSelection::Recent(id));
+        assert_cards_without_fix(&mut app, TaskDetailHitScope::Dashboard);
+        assert_shift_f_inert(&mut app, id);
+        drive_core_tab_key(
+            &mut app,
+            MainView::Dashboard,
+            KeyEvent::new(KeyCode::Char('f'), KeyModifiers::NONE),
+            &test_channels().0,
+        );
+        assert!(app.recent_task(id).unwrap().metadata.favorite);
+    }
+}
+
+fn assert_cards_without_fix(app: &mut TuiApp, scope: TaskDetailHitScope) {
+    let _guard = super::super::guarded_fs::forbid_io();
+    for width in [55, 55, 140, 140] {
+        let frame = render_to_text(app, width, 36);
+        assert!(!frame.contains("Fix"), "{frame}");
+        let actions: Vec<_> = app
+            .layout
+            .main_content_hits
+            .iter()
+            .filter_map(|hit| {
+                if let MainContentHitKind::DashboardAction { action, .. } = hit.kind
+                    && hit.scope == scope
+                {
+                    Some(action)
+                } else {
+                    None
+                }
+            })
+            .collect();
+        assert!(actions.contains(&DashboardCardAction::Cleanup), "{frame}");
+        assert!(
+            actions.iter().all(|action| matches!(
+                action,
+                DashboardCardAction::Favorite(_)
+                    | DashboardCardAction::Resume
+                    | DashboardCardAction::Queue
+                    | DashboardCardAction::Cleanup
+            )),
+            "{actions:?}"
+        );
+    }
+}
+
+#[test]
+fn fix_is_absent_from_step_failure_and_its_old_mouse_target() {
+    let (_temp, root) = temp_root();
+    let (id, _) = write_step_error_task(
+        &root,
+        "test",
+        TaskStatus::Failed,
+        &[("implement", Some("failure"))],
+    );
+    let mut app = test_app(root);
+    app.enqueue_step_failure_dialog_for_task(id);
+    show_dashboard_for_modal(&mut app);
+    app.reveal_pending_modal_dialogs();
+    {
         let _guard = super::super::guarded_fs::forbid_io();
-        for width in [95, 140, 140] {
-            render_to_buffer(&mut app, width, 32);
-            main_hit_with_scope(&app, TaskDetailHitScope::Dashboard, |kind| {
-                matches!(
-                    kind,
-                    MainContentHitKind::DashboardAction {
-                        action: DashboardCardAction::Fix(o), ..
-                    } if o.source == expected
-                )
-            });
+        for width in [48, 48, 140, 140] {
+            let frame = render_to_text(&mut app, width, 32);
+            assert!(!frame.contains("Fix"), "{frame}");
+            assert_eq!(app.layout.step_failure_button_hits.len(), 2);
+            step_failure_button_hit(&app, StepFailureDialogButton::OpenRun);
+            step_failure_button_hit(&app, StepFailureDialogButton::Dismiss);
         }
     }
+    assert_shift_f_inert(&mut app, id);
+    let body = app
+        .layout
+        .step_failure_body_hit
+        .as_ref()
+        .unwrap()
+        .content_area;
+    app.handle_mouse_event(mouse(
+        MouseEventKind::Down(MouseButton::Left),
+        body.right() - 9,
+        body.y - 1,
+    ));
+    assert!(app.pending_step_failure_dialog().is_some());
+    assert!(app.active_tasks.is_empty());
+    assert!(app.error_message.is_none());
 }
 
 #[test]
@@ -1056,12 +1246,24 @@ fn fix_queue_eligibility_and_evidence() {
     app.recent_tasks = vec![run];
     app.recent_tasks[0].metadata.updated_at = OffsetDateTime::now_utc() - time::Duration::hours(24);
     app.queue_items = vec![push];
-    for view in [MainView::ArchivedTasks, MainView::Queue] {
-        app.open_core_tab(view);
+    app.open_core_tab(MainView::ArchivedTasks);
+    let id = app.recent_tasks[0].metadata.id;
+    app.archived_task_card = Some(TaskCardSelection::Recent(id));
+    assert_cards_without_fix(&mut app, TaskDetailHitScope::ArchivedTasks);
+    assert_shift_f_inert(&mut app, id);
+    drive_core_tab_key(
+        &mut app,
+        MainView::ArchivedTasks,
+        KeyEvent::new(KeyCode::Char('f'), KeyModifiers::NONE),
+        &test_channels().0,
+    );
+    assert!(app.recent_task(id).unwrap().metadata.favorite);
+    app.open_core_tab(MainView::Queue);
+    {
         let _guard = super::super::guarded_fs::forbid_io();
         for width in [80, 140, 140] {
             let text = render_to_text(&mut app, width, 32);
-            assert!(text.contains("Fix"), "{text}");
+            assert!(text.contains("[ F Fix ]"), "{text}");
         }
     }
     let mut publication = item.clone();
@@ -1108,6 +1310,110 @@ fn fix_queue_eligibility_and_evidence() {
         app.queue_items[0].status = status;
         assert!(app.queue_fix().is_none());
     }
+}
+
+#[tokio::test]
+async fn fix_queue_report_opens_original_item_and_retries_by_key_and_mouse() -> anyhow::Result<()> {
+    use CompletionResultDialogButton::{Close, Continue, OpenQueue, TryAgain};
+    for mouse_input in [false, true] {
+        let (_temp, root) = temp_git_root();
+        let (source, _) = write_step_error_task(
+            &root,
+            "test",
+            TaskStatus::Failed,
+            &[("implement", Some("failure"))],
+        );
+        let m = ArtifactStore::open(&root, source)?.read_metadata()?;
+        let item = write_task_delivery_queue_item(&root, source, QueueItemStatus::Failed);
+        let origin = crate::diagnostic::Origin::delivery(&m, std::slice::from_ref(&item)).unwrap();
+        let attempt = crate::task_runner::fix::local_attempt(
+            &root,
+            m.input.clone().unwrap(),
+            &TaskOptions::for_diagnostic(origin),
+            &anyhow::anyhow!("Explain unavailable"),
+        )?;
+        crate::artifacts::write_json(
+            attempt.task_dir.join("fix-source.json"),
+            &(origin, m.updated_at),
+        )?;
+        crate::task_runner::fix::finish(
+            &root,
+            attempt.task_id,
+            origin,
+            &root,
+            &TaskControl::default(),
+            |_| panic!("Unexpected workflow repair"),
+            &|_| panic!("Unexpected approval"),
+        )
+        .await?;
+        let path = attempt.task_dir.join(crate::task_runner::fix::REPORT);
+        let saved = fs::read_to_string(&path)?;
+        assert!(saved.starts_with("Shift+F Try Again | Q Open Queue"));
+        let (mut app, tx, logs) = test_app_with_channels(root.clone());
+        app.max_active_tasks = 0;
+        for action in [OpenQueue, TryAgain] {
+            app.enqueue_completion_result_dialog_for_task(attempt.task_id);
+            show_dashboard_for_modal(&mut app);
+            app.reveal_pending_modal_dialogs();
+            assert!(matches!(
+                &app.pending_completion_result_dialog().unwrap().result,
+                CompletionResult::Markdown(report) if report == &saved
+            ));
+            {
+                let _guard = super::super::guarded_fs::forbid_io();
+                for width in [42, 42, 140, 140] {
+                    let frame = render_to_text(&mut app, width, 36);
+                    let buttons: Vec<_> = app
+                        .layout
+                        .completion_result_button_hits
+                        .iter()
+                        .map(|h| h.button)
+                        .collect();
+                    assert_eq!(buttons, [TryAgain, Continue, OpenQueue, Close], "{frame}");
+                    assert!(
+                        frame.contains(if width == 42 {
+                            "Retry"
+                        } else {
+                            "[ Try Again ]"
+                        }),
+                        "{frame}"
+                    );
+                }
+            }
+            if mouse_input {
+                let area = completion_result_button_hit(&app, action).area;
+                app.runtime_tx = Some(tx.clone());
+                app.handle_mouse_event_with_channels(
+                    mouse(MouseEventKind::Down(MouseButton::Left), area.x, area.y),
+                    &tx,
+                    &logs,
+                )?;
+                app.runtime_tx = None;
+            } else {
+                app.handle_key(
+                    shift_key(KeyCode::Char(if action == OpenQueue { 'Q' } else { 'f' })),
+                    &tx,
+                    &logs,
+                )?;
+            }
+            assert!(
+                app.pending_completion_result_dialog().is_none(),
+                "{:?}",
+                app.error_message
+            );
+            if action == OpenQueue {
+                assert_eq!(app.active_core_view(), Some(MainView::Queue));
+                assert_eq!(app.queue_items[app.selected_queue_item].id, item.id);
+                assert!(origin.pending(&root)?.is_none());
+            }
+        }
+        assert_ne!(
+            origin.pending(&root)?.expect("new investigation"),
+            attempt.task_id
+        );
+        assert_eq!(fs::read_to_string(path)?, saved);
+    }
+    Ok(())
 }
 
 #[test]

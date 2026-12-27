@@ -170,7 +170,7 @@ Use the Dashboard to track tasks, open diffs, and inspect earlier attempts. Type
 | [Standalone chat](docs/tui.md#composer-workflows) | Switch modes with `/plan` or `/default`, inspect changes with `/review`, and adjust `/model` or `/effort`. |
 | [Running chat](docs/tui.md#steering-and-recovering-chat-messages) | Press `Enter` to correct the current turn or `Ctrl+Enter` to queue a follow-up. With an empty draft, `Ctrl+R` restores an unsent or unconfirmed message. |
 | [Agent questions](docs/tui.md#explain-a-question) | Press `E` for **Explain** (`Alt+E` while editing) to get repository context without losing your draft. |
-| Failed or blocked work | Press `Shift+F` for **Fix** to investigate a task or delivery. Forgra can attempt and verify repairs for eligible failures in isolation. |
+| Failed delivery or automatic push | In [Queue](docs/tui.md#queue-investigations-and-workflow-recovery), select the item and click **Fix** or press `Shift+F` to investigate. For an existing workflow repair marked **Ready to resume**, choose **Resume** on the task card. |
 | [Usage](docs/tui.md#provider-quotas) | Click a footer quota to see reset times or redeem an eligible Codex reset credit. Open [Charts](docs/tui.md#charts-contract) to compare token usage, estimated costs, and code changes. |
 
 ### Run a workflow across many items

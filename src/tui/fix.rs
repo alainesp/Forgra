@@ -1,9 +1,67 @@
 use super::*;
-use crate::artifacts::StepStatus;
 use crate::diagnostic::{Origin, evidence, owner};
 use crate::prompt_catalog::{PromptCatalog, PromptValues};
 
+// Only edit the generated instructions in the display copy. Evidence and
+// provider output may quote the very same shortcuts.
+pub(super) fn hide_legacy_workflow_retry(report: &mut String) {
+    const ACTIONS: &str = "Shift+F Try Again | Ask follow-up (read-only) | Esc Close";
+    const FALLBACK: &str = "Explain was unavailable. The root cause is uncertain. Review the recorded evidence before trying again.";
+    const INTERRUPTED: &str = "Fix was interrupted during repair or verification. The result is uncertain. No request was resent. Review the saved task and any pending approval before choosing Resume or Try Again.";
+    const BLOCKED: &str = "No repair or verification ran. Review the blocker and try again.";
+
+    if report.lines().next() == Some(ACTIONS) {
+        report.replace_range(.."Shift+F Try Again | ".len(), "");
+        let mut end = report.lines().rev();
+        if end.next() == Some(FALLBACK)
+            && end.next() == Some("")
+            && end.next() == Some("## Likely cause and remaining blockers")
+        {
+            let end = report.trim_end().len();
+            report.replace_range(end - " before trying again.".len()..end, ".");
+        }
+        return;
+    }
+    if !report.starts_with("# Fix investigation for ") {
+        return;
+    }
+    let Some((intro, _)) = report.split_once("\n## Failure and supporting evidence") else {
+        return;
+    };
+    let intro = intro.trim_end();
+    let suffix = match intro.lines().nth(2) {
+        Some(INTERRUPTED) if intro.ends_with(INTERRUPTED) => " or Try Again.",
+        Some(line)
+            if line.starts_with("Explain was blocked during preparation. ")
+                && intro.lines().last() == Some(BLOCKED) =>
+        {
+            " and try again."
+        }
+        _ => return,
+    };
+    report.replace_range(intro.len() - suffix.len()..intro.len(), ".");
+}
+
 impl TuiApp {
+    // A report lives on the investigation and as fix-<attempt>.md on its source.
+    pub(super) fn fix_report_origin(&self, path: &Utf8Path) -> Option<Origin> {
+        let name = path.file_name()?;
+        let original = name == crate::task_runner::fix::REPORT;
+        let attempt = if original {
+            path.parent()?.file_name()?
+        } else {
+            name.strip_prefix("fix-")?.strip_suffix(".md")?
+        };
+        let run = self.recent_task(attempt.parse().ok()?)?;
+        let origin = crate::diagnostic::origin(&run.metadata)?;
+        let owner = if original {
+            run.metadata.id
+        } else {
+            origin.source
+        };
+        (path.parent()? == crate::artifacts::task_root(&self.state_dir, owner)).then_some(origin)
+    }
+
     pub(super) fn is_active_diagnostic(&self, task_key: TaskKey) -> bool {
         self.active_tasks
             .get(&task_key)
@@ -16,17 +74,6 @@ impl TuiApp {
         Origin::delivery(&run.metadata, std::slice::from_ref(item))
     }
 
-    pub(super) fn popup_fix(&self) -> Option<Origin> {
-        let dialog = self.pending_step_failure_dialog()?;
-        let m = &self.recent_task(dialog.task_id)?.metadata;
-        Origin::workflow(m).filter(|_| {
-            m.steps.iter().any(|s| {
-                s.id == dialog.step_id
-                    && matches!(s.status, StepStatus::Failed | StepStatus::Blocked)
-            })
-        })
-    }
-
     pub(super) fn launch_fix(
         &mut self,
         origin: Option<Origin>,
@@ -35,7 +82,7 @@ impl TuiApp {
         if !self.ensure_workspace_owner("diagnose failures") {
             return false;
         }
-        let Some(origin) = origin else {
+        let Some(origin) = origin.filter(|origin| origin.item.is_some()) else {
             self.error_message = Some("Select a current failure or refresh tasks and queue".into());
             return false;
         };

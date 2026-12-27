@@ -777,12 +777,16 @@ fn replay_original(
     if !include_prompt {
         result.clear();
     }
+    let display_answer = || -> Result<String> {
+        let mut answer = key.answer(store)?;
+        if crate::diagnostic::origin(metadata).is_some_and(|o| o.item.is_none()) {
+            super::fix::hide_legacy_workflow_retry(&mut answer);
+        }
+        Ok(answer)
+    };
     if key.sequence == 0 {
         if include_answer {
-            result.push(TranscriptEvent::agent(format!(
-                "\n\n{}",
-                key.answer(store)?
-            )));
+            result.push(TranscriptEvent::agent(format!("\n\n{}", display_answer()?)));
         }
         return Ok(result);
     }
@@ -793,10 +797,10 @@ fn replay_original(
     } else if let Some((size, tail)) = paged.and_then(tasks::IndexedFile::final_answer_tail) {
         let path = execution.output_path(StepArtifactFormat::Markdown);
         (!matches_answer_tail(&path, size, tail)?)
-            .then(|| key.answer(store))
+            .then(display_answer)
             .transpose()?
     } else {
-        let answer = key.answer(store)?;
+        let answer = display_answer()?;
         let streamed = if let Some(index) = paged {
             index.streamed_answer(&execution.transcript_path(), &answer)?
         } else {

@@ -196,16 +196,18 @@ impl TaskStepDialogKind {
 }
 
 impl CompletionResultDialog {
+    pub(super) fn queue_fix_origin(&self) -> Option<crate::diagnostic::Origin> {
+        self.fix_origin.filter(|origin| origin.item.is_some())
+    }
+
     fn buttons(&self) -> &'static [CompletionResultDialogButton] {
         use CompletionResultDialogButton::*;
         if self.fix_approval.is_some() {
             &[Close, ApproveFix]
-        } else if let Some(origin) = self.fix_origin {
-            if origin.item.is_some() {
-                &[TryAgain, Continue, OpenQueue, Close]
-            } else {
-                &[TryAgain, Continue, Close]
-            }
+        } else if self.queue_fix_origin().is_some() {
+            &[TryAgain, Continue, OpenQueue, Close]
+        } else if self.fix_origin.is_some() {
+            &[Continue, Close]
         } else if self.step_id == crate::harness_adapters::PLAN_DIFFICULTY_INVOCATION {
             &[CompletionResultDialogButton::Close]
         } else if self.origin.is_some() {
@@ -1094,7 +1096,7 @@ pub(in crate::tui) fn render_completion_result_dialog(
     }
     let (labels, gap): (&[&str], u16) = match width.saturating_sub(2) {
         _ if dialog.fix_approval.is_some() => (&["[ Close ]", "[ Approve ]"], 1),
-        57.. if dialog.fix_origin.is_some_and(|o| o.item.is_some()) => (
+        57.. if dialog.queue_fix_origin().is_some() => (
             &[
                 "[ Try Again ]",
                 "[ Ask follow-up ]",
@@ -1103,13 +1105,9 @@ pub(in crate::tui) fn render_completion_result_dialog(
             ],
             1,
         ),
-        _ if dialog.fix_origin.is_some_and(|o| o.item.is_some()) => {
-            (&["Retry", "Ask", "Queue", "Close"], 1)
-        }
-        42.. if dialog.fix_origin.is_some() => {
-            (&["[ Try Again ]", "[ Ask follow-up ]", "[ Close ]"], 1)
-        }
-        _ if dialog.fix_origin.is_some() => (&["Retry", "Ask", "Close"], 1),
+        _ if dialog.queue_fix_origin().is_some() => (&["Retry", "Ask", "Queue", "Close"], 1),
+        27.. if dialog.fix_origin.is_some() => (&["[ Ask follow-up ]", "[ Close ]"], 1),
+        _ if dialog.fix_origin.is_some() => (&["Ask", "Close"], 1),
         _ if dialog.step_id == crate::harness_adapters::PLAN_DIFFICULTY_INVOCATION => {
             (&[COMPLETION_RESULT_CLOSE_LABEL], 0)
         }
@@ -3110,10 +3108,13 @@ fn completion_result_dialog_for_run_with_usage(
     run: &RecentTask,
     usage: &BTreeMap<u32, crate::tui::task_cost::AttemptUsage>,
 ) -> Option<CompletionResultDialog> {
-    if crate::diagnostic::origin(&run.metadata).is_some()
-        && let Ok(report) =
+    if let Some(origin) = crate::diagnostic::origin(&run.metadata)
+        && let Ok(mut report) =
             std::fs::read_to_string(run.task_dir.join(crate::task_runner::fix::REPORT))
     {
+        if origin.item.is_none() {
+            crate::tui::fix::hide_legacy_workflow_retry(&mut report);
+        }
         let mut dialog = CompletionResultDialog::for_step_with_usage(
             run,
             "ask",
@@ -3121,7 +3122,7 @@ fn completion_result_dialog_for_run_with_usage(
             None,
             usage,
         );
-        dialog.fix_origin = crate::diagnostic::origin(&run.metadata);
+        dialog.fix_origin = Some(origin);
         dialog.title = "Fix investigation".into();
         dialog.result = CompletionResult::Markdown(report);
         return Some(dialog);
@@ -9600,11 +9601,11 @@ impl TuiApp {
                 }
             }
             (_, TaskStepDialogButtonAction::TryAgain) => {
-                let origin = self
+                if let Some(origin) = self
                     .pending_completion_result_dialog()
-                    .and_then(|d| d.fix_origin);
-                if let Some(tx) = self.runtime_tx.clone()
-                    && self.launch_fix(origin, &tx)
+                    .and_then(CompletionResultDialog::queue_fix_origin)
+                    && let Some(tx) = self.runtime_tx.clone()
+                    && self.launch_fix(Some(origin), &tx)
                 {
                     self.dismiss_completion_result_dialog();
                 }

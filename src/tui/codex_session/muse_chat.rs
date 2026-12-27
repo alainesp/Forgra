@@ -58,7 +58,7 @@ impl crate::muse::Chat for Host<'_> {
             if let Some(reason) = audit.reason {
                 approval.add_reason(&reason);
             }
-            if approval.requested != approval.effective {
+            if approval.requested != approval.effective || approval.reason.is_some() {
                 let event = crate::artifacts::TranscriptEvent::tool_output(
                     Some("approval".into()),
                     Some("muse".into()),

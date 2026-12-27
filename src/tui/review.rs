@@ -604,7 +604,7 @@ impl TuiApp {
     pub(super) fn render_review(&mut self, frame: &mut Frame<'_>, area: Rect) {
         let shell_warning = match self.composer.interactive_harness {
             InteractiveHarness::Muse => {
-                Some("Muse shell commands may change files without a dialog.")
+                Some("In Git, Muse shell commands may change files without a dialog.")
             }
             InteractiveHarness::Claude => {
                 Some("Trusted Claude shell commands may change files in this checkout.")

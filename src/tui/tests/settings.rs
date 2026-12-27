@@ -6891,7 +6891,12 @@ fn muse_settings_grants_and_cached_render_are_independent() {
     ));
     for _ in 0..2 {
         let _guard = super::super::guarded_fs::forbid_io();
-        let _ = render_to_buffer(&mut app, 160, 45);
+        let text = render_to_text(&mut app, 160, 45);
+        assert!(
+            text.contains("local user")
+                && text.contains("network")
+                && text.contains("Unsandboxed shell")
+        );
         app.handle_settings_key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE));
         let _ = render_to_buffer(&mut app, 110, 30);
     }
@@ -6912,6 +6917,15 @@ fn muse_settings_grants_and_cached_render_are_independent() {
             .unwrap()
             .enabled(Scope::ChatFullAccess)
     );
+    for _ in 0..2 {
+        app.handle_settings_key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE));
+    }
+    for (key, enabled) in [('+', true), ('-', false)] {
+        app.handle_settings_key(KeyEvent::new(KeyCode::Char(key), KeyModifiers::NONE));
+        let grants = update(&root, Action::Inspect, None).unwrap();
+        assert_eq!(grants.enabled(Scope::UnsandboxedShell), enabled);
+        assert!(grants.enabled(Scope::ChatFullAccess));
+    }
 }
 
 #[test]

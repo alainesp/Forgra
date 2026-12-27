@@ -54,7 +54,13 @@ fn validate_host(init: &Value, durability: &str) -> Result<Compatibility> {
         ),
         Failure::Fingerprint
     );
-    ensure!(init["sandboxAvailability"] == "available", Failure::Sandbox);
+    ensure!(
+        matches!(
+            init["sandboxAvailability"].as_str(),
+            Some("available" | "unavailable")
+        ),
+        Failure::Sandbox
+    );
     ensure!(init["experimentalApi"] == false, Failure::Experimental);
     ensure!(
         init["grantedCapabilities"]
@@ -94,7 +100,7 @@ enum Failure {
     Epoch,
     #[error("Malformed stable MSP fingerprint.")]
     Fingerprint,
-    #[error("Muse sandbox unavailable.")]
+    #[error("Missing or invalid MSP sandboxAvailability.")]
     Sandbox,
     #[error("MSP experimental API must be disabled.")]
     Experimental,
@@ -104,7 +110,9 @@ enum Failure {
     Durability,
     #[error("Muse timed out during model discovery.")]
     Timeout,
-    #[error("Muse disconnected during model discovery.")]
+    #[error(
+        "Muse disconnected during model discovery. Check that muse serve supports --disable-sandbox."
+    )]
     Disconnect,
     #[error("Muse returned no models.")]
     Empty,
@@ -112,7 +120,7 @@ enum Failure {
     Launcher,
     #[error("Muse discovery could not start.")]
     Startup,
-    #[error("Muse initialization failed.")]
+    #[error("Muse initialization failed. Check that muse serve supports --disable-sandbox.")]
     Initialization,
     #[error("Muse discovery session failed.")]
     Session,
@@ -353,6 +361,39 @@ async fn probe(
     Ok((entry.context(Failure::Empty)?, compatibility))
 }
 
+enum HostKind<'a> {
+    Probe,
+    Fork,
+    Execution(&'a crate::muse_trust::Policy),
+}
+
+fn serve_command(exe: &Path, host: HostKind<'_>) -> tokio::process::Command {
+    let mut cmd = muse_command(exe);
+    cmd.args(["serve", "--disable-sandbox"]);
+    let (write, shell, trusted) = match host {
+        HostKind::Probe => {
+            cmd.arg("--no-session-log");
+            (false, false, false)
+        }
+        HostKind::Fork => (false, false, false),
+        HostKind::Execution(policy) => (policy.write, policy.shell, policy.trusted),
+    };
+    if !write {
+        cmd.arg("--disable-write");
+    }
+    if !shell {
+        cmd.arg("--disable-shell");
+    }
+    if trusted {
+        cmd.arg("--trust-workspace");
+    }
+    cmd.stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    configure_async_process_group(&mut cmd, ProcessTermination::ProcessTree);
+    cmd
+}
+
 type ProbeConnection =
     Connection<BufReader<tokio::process::ChildStdout>, tokio::process::ChildStdin>;
 
@@ -362,18 +403,8 @@ async fn restricted_probe<T>(
     stage: &mut Stage,
     operation: impl AsyncFnOnce(ProbeConnection, &Path, &mut Stage) -> Result<T>,
 ) -> Result<T> {
-    let mut cmd = muse_command(exe);
-    cmd.current_dir(root)
-        .args([
-            "serve",
-            "--no-session-log",
-            "--disable-write",
-            "--disable-shell",
-        ])
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
-    configure_async_process_group(&mut cmd, ProcessTermination::ProcessTree);
+    let mut cmd = serve_command(exe, HostKind::Probe);
+    cmd.current_dir(root);
     let mut child = cmd.spawn().context("Muse launcher failed")?;
     let mut tree =
         AsyncProcessTree::attach(&child, "Muse discovery", ProcessTermination::ProcessTree);
@@ -485,15 +516,27 @@ pub(crate) async fn diagnose() -> HarnessCapability {
         auth: "unknown".into(),
         adapter: "Muse Code launcher unavailable".into(),
     };
+    let trust = std::env::current_dir()
+        .ok()
+        .and_then(|cwd| camino::Utf8PathBuf::from_path_buf(cwd).ok())
+        .and_then(|path| crate::muse_trust::status(&path).ok());
+    let grants = trust
+        .as_ref()
+        .map_or("repository grants unknown", |(info, _)| info);
+    let posture = format!(
+        "Muse OS sandbox disabled (--disable-sandbox). {} {grants}.",
+        crate::muse_trust::SHELL_WARNING
+    );
     let started = tokio::time::Instant::now();
     let Ok(exe) = resolve_muse() else {
         log_failure(1, Stage::Launcher, started, Failure::Launcher, false);
+        report.adapter.push_str(&format!(". {posture}"));
         return report;
     };
     report.path = Some(exe.display().to_string());
     let Ok(dir) = tempfile::tempdir() else {
         log_failure(1, Stage::Startup, started, Failure::Startup, false);
-        report.adapter = "cannot isolate Muse discovery".into();
+        report.adapter = format!("cannot isolate Muse discovery. {posture}");
         return report;
     };
     let root = dir.path();
@@ -503,10 +546,6 @@ pub(crate) async fn diagnose() -> HarnessCapability {
     match probe(&exe, root, &mut stage).await {
         Ok((entry, compatibility)) => {
             let n = entry.models.len();
-            let trust = std::env::current_dir()
-                .ok()
-                .and_then(|cwd| camino::Utf8PathBuf::from_path_buf(cwd).ok())
-                .and_then(|path| crate::muse_trust::status(&path).ok());
             let allowance = usage::reading(&exe, root).await;
             report.auth = if allowance.is_some() {
                 "Current subscription verified, inference access unverified"
@@ -516,11 +555,8 @@ pub(crate) async fn diagnose() -> HarnessCapability {
             .into();
             report.available =
                 allowance.is_some() && trust.as_ref().is_some_and(|(_, ready)| *ready);
-            let grants = trust
-                .map(|(info, _)| info)
-                .unwrap_or_else(|| "repository grants unknown".into());
             report.adapter = format!(
-                "MSP v1 epoch 2, sandbox available, conservative mode verified, {n} provider models. {grants}. {}",
+                "MSP v1 epoch 2, conservative mode verified, {n} provider models. {posture} {}",
                 allowance
                     .map(|a| a.label(usage::now()))
                     .unwrap_or_else(|| "No current allowance".into())
@@ -534,7 +570,7 @@ pub(crate) async fn diagnose() -> HarnessCapability {
         Err(e) => {
             let reason = Failure::classify(stage, &e);
             log_failure(1, stage, started, reason, false);
-            report.adapter = reason.to_string();
+            report.adapter = format!("{reason} {posture}");
         }
     }
     report
@@ -671,10 +707,13 @@ mod tests {
                 }
             }
             init["schema"]["fingerprint"] = json!(fixture::FUTURE);
-            assert_eq!(
-                validate_host(&init, durability).unwrap(),
-                Compatibility::Unseen
-            );
+            for availability in ["available", "unavailable"] {
+                init["sandboxAvailability"] = json!(availability);
+                assert_eq!(
+                    validate_host(&init, durability).unwrap(),
+                    Compatibility::Unseen
+                );
+            }
         }
     }
 
@@ -695,7 +734,7 @@ mod tests {
             (
                 "",
                 "sandboxAvailability",
-                json!("unavailable"),
+                json!("unknown"),
                 Failure::Sandbox,
             ),
             ("", "experimentalApi", json!(true), Failure::Experimental),

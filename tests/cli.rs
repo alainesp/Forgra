@@ -296,11 +296,12 @@ fn muse_doctor_reports_only_unseen_compatible_fingerprints() {
             let fake = FakeCodex::new();
             let count = fake.workdir.join("count");
             let mut cmd = fake.forgra();
+            let mut init = muse::initialize(fingerprint, "ephemeral");
+            if json {
+                init["sandboxAvailability"] = serde_json::json!("unavailable");
+            }
             cmd.env("FORGRA_FIXTURE_MUSE_COUNT", &count)
-                .env(
-                    "FORGRA_FIXTURE_MUSE_INIT",
-                    muse::initialize(fingerprint, "ephemeral").to_string(),
-                )
+                .env("FORGRA_FIXTURE_MUSE_INIT", init.to_string())
                 .arg("doctor");
             if json {
                 cmd.arg("--json");
@@ -337,6 +338,10 @@ fn muse_doctor_reports_only_unseen_compatible_fingerprints() {
             } else {
                 for detail in [
                     "conservative mode verified",
+                    "sandbox disabled",
+                    "local user",
+                    "outside the worktree",
+                    "network",
                     "provider models",
                     "No current allowance",
                 ] {
@@ -1554,7 +1559,9 @@ impl FakeCodex {
         let temp = tempdir().unwrap();
         let workdir = temp.path().join("work");
         std::fs::create_dir_all(&workdir).unwrap();
-        let path_env = support::install(temp.path(), &["codex", "muse"]);
+        // Keep Doctor independent of locally installed ACP providers and their probes.
+        support::install(temp.path(), &["codex", "muse"]);
+        let path_env = temp.path().as_os_str().to_owned();
 
         Self {
             _temp: temp,

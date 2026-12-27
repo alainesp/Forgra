@@ -1,6 +1,6 @@
 use super::*;
 use crate::artifacts::{ArtifactStore, read_json, write_json};
-use crate::harness_adapters::{HarnessQuestionKind, HarnessUserQuestion};
+use crate::harness_adapters::{HarnessQuestionKind, HarnessRequest, HarnessUserQuestion};
 use crate::muse_trust::Policy;
 use crate::trust_store::sha256_hex;
 use camino::{Utf8Path, Utf8PathBuf};
@@ -157,9 +157,85 @@ impl State {
         );
         Ok(())
     }
+
+    pub(super) fn completed_result(
+        self,
+        policy: &Policy,
+        prompt: &str,
+    ) -> Result<Option<run::Outcome>> {
+        let previous = self
+            .prompt_sha256
+            .as_deref()
+            .context("Missing Muse prompt identity. Retry explicitly.")?;
+        if self.policy.write {
+            self.verify_snapshot()?;
+        }
+        let result = self
+            .result
+            .context("Missing durable Muse result. Inspect the workspace and retry explicitly.")?;
+        if previous == sha256_hex(prompt.as_bytes()) {
+            return Ok(Some(result));
+        }
+        // Structured repairs and queue clarifications can share the attempt.
+        // A change in shell isolation only permits reuse of the exact result.
+        ensure!(
+            self.policy.can_resume(policy),
+            "Muse prompt changed since the sandboxed turn. Retry explicitly."
+        );
+        Ok(None)
+    }
 }
 
 impl Recovery {
+    pub(super) fn prior(
+        &self,
+        req: &HarnessRequest,
+        root: &Utf8Path,
+        chat: bool,
+        policy: &Policy,
+    ) -> Result<Option<State>> {
+        if !self.path.try_exists()? {
+            return Ok(None);
+        }
+        let mut saved = Self::load(&self.path)?;
+        // Explicit step Retry must not bypass confirmation or discard an
+        // interrupted writable turn, even when a provider question is pending.
+        let interrupted_write = !chat && !saved.complete && saved.policy.write;
+        if (self.fresh && !interrupted_write)
+            || (!chat
+                && saved.complete
+                && saved.result.is_some()
+                && saved.attempt != req.execution.control.attempt)
+        {
+            return Ok(None);
+        }
+        let target = &req.execution.workspace.catalog_root;
+        if chat
+            && req.harness_role != Some(crate::workflows::types::HarnessRole::WorkflowAsk)
+            && let Some(target) = target
+        {
+            saved.bind_chat_target(target);
+        }
+        ensure!(
+            saved.workspace == root
+                && saved.cwd == req.cwd
+                && saved.target == *target
+                && saved.invocation == req.step_id,
+            "Muse workspace or invocation changed. Retry explicitly or use /fresh."
+        );
+        ensure!(
+            saved.policy.matches_except_sandbox(policy),
+            "Muse restrictions changed. Inspect retained work before retrying."
+        );
+        if !chat || !saved.complete {
+            ensure!(
+                saved.model == req.options.model && saved.effort == req.options.effort,
+                "Muse selection changed. Restore the original model and effort before retrying."
+            );
+        }
+        Ok(Some(saved))
+    }
+
     pub fn task(
         kind: crate::workflows::types::HarnessKind,
         store: &ArtifactStore,
@@ -267,15 +343,14 @@ impl Recovery {
         }
         Ok(state.complete && state.model.is_some() && model.is_none())
     }
-    pub fn needs_handoff(
-        path: &Utf8Path,
-        req: &crate::harness_adapters::HarnessRequest,
-    ) -> Result<bool> {
+    pub fn needs_handoff(path: &Utf8Path, req: &HarnessRequest) -> Result<bool> {
         let state = Self::load(path)?;
         Ok(state.complete
             && ((state.model.is_some() && req.options.model.is_none())
                 || state.cwd != req.cwd
-                || state.policy != crate::muse_trust::resolve(req, true)?))
+                || !state
+                    .policy
+                    .can_resume(&crate::muse_trust::resolve(req, true)?)))
     }
     pub fn thread(path: &Utf8Path) -> Result<String> {
         let state = Self::load(path)?;
@@ -302,6 +377,9 @@ impl Recovery {
     }
     pub fn answer(path: &Utf8Path, question: &str, value: &Value) -> Result<()> {
         let mut state = Self::load(path)?;
+        state
+            .policy
+            .verify_saved_answer(&state.cwd, state.target.as_deref())?;
         let p = state.pending.as_mut().context("No pending Muse request")?;
         ensure!(
             question == p.question.question

@@ -1128,8 +1128,91 @@ fn muse_reconstructs_gap_and_replays_only_the_pending_permission() {
 }
 
 #[test]
+fn muse_legacy_grants_do_not_authorize_shell_or_survive_an_update() {
+    let ws = Workspace::with_profile("muse", "native", json!({"harness":"muse"}));
+    let inspect = || ws.run_json(&["trust", "muse", "inspect", "--json"]);
+    let mut legacy = inspect();
+    assert_eq!(legacy["unsandboxed_shell"], false);
+    legacy.as_object_mut().unwrap().remove("unsandboxed_shell");
+    legacy["windows_unsandboxed_workflow"] = json!({"native":"old"});
+    legacy["workflow_full_access"] = json!({"native":"old"});
+    legacy["chat_full_access"] = json!(true);
+    legacy["workspace"] = json!(true);
+    let path = ws.root.join(".git/info/forgra-muse-trust.json");
+    fs::write(&path, legacy.to_string()).unwrap();
+    let report = inspect();
+    assert_eq!(report["unsandboxed_shell"], false);
+    assert!(report.get("windows_unsandboxed_workflow").is_none());
+    for action in ["grant", "revoke"] {
+        let output = ws
+            .command(
+                &["trust", "muse", action, "windows-unsandboxed-workflow"],
+                &[],
+            )
+            .output()
+            .unwrap();
+        assert!(!output.status.success());
+        assert!(String::from_utf8_lossy(&output.stderr).contains("grant unsandboxed-shell"));
+    }
+    assert_eq!(read_json_file(&path), legacy);
+    for (action, enabled) in [("grant", true), ("revoke", false)] {
+        ws.run_json(&["trust", "muse", action, "unsandboxed-shell", "--json"]);
+        let record = read_json_file(&path);
+        assert_eq!(record, inspect());
+        assert_eq!(record["unsandboxed_shell"], enabled);
+        assert!(record.get("windows_unsandboxed_workflow").is_none());
+        for key in ["workspace", "chat_full_access", "workflow_full_access"] {
+            assert_eq!(record[key], legacy[key]);
+        }
+    }
+}
+
+#[test]
+fn muse_automation_stops_before_ungranted_implementation() {
+    for grant in [false, true] {
+        let ws = Workspace::with_profile("muse", "native", json!({"harness":"muse"}));
+        if grant {
+            ws.run_json(&["trust", "muse", "grant", "unsandboxed-shell", "--json"]);
+        }
+        let path = ws.root.join(".forgra/config.json");
+        let mut config = read_json_file(&path);
+        config["automation"] = json!({"enabled":true,"rules":[{
+            "id":"muse","trigger":{"type":"schedule","every":{"seconds":3600}},
+            "action":{"workflow_id":"plan_implement_review","automation":"auto",
+                "prompt_template":"Implement the fixture change"}
+        }]});
+        fs::write(path, config.to_string()).unwrap();
+        let report = ws.run_json(&["automation", "run", "--once", "--json"]);
+        let launch = &report["launched_tasks"][0];
+        assert!(launch["task_dir"].is_string(), "{report}");
+        let task = task_metadata(Path::new(launch["task_dir"].as_str().unwrap()));
+        let step = |name| {
+            task["steps"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|s| s["id"] == name)
+                .unwrap()
+        };
+        assert_eq!(step("plan")["status"], "completed", "{report}");
+        if grant {
+            assert_eq!(step("implement")["status"], "completed", "{report}");
+        } else {
+            assert_eq!(step("implement")["status"], "failed", "{report}");
+            assert!(
+                step("implement")
+                    .to_string()
+                    .contains("grant unsandboxed-shell")
+            );
+            assert!(!ws.root.join("fixture-implementation.txt").exists());
+        }
+    }
+}
+
+#[test]
 fn muse_workflow_delivers_only_through_the_local_queue() {
     let ws = Workspace::with_profile("muse", "native", json!({"harness":"muse"}));
+    ws.run_json(&["trust", "muse", "grant", "unsandboxed-shell", "--json"]);
     let init = muse::initialize(muse::RELEASE_155, "durable").to_string();
     workflow_delivers_only_through_the_local_queue(&ws, &[("FORGRA_FIXTURE_MUSE_INIT", &init)]);
 }

@@ -8,37 +8,42 @@ Muse onboarding presets and new Settings assignments use Automatic model and eff
 
 ## Repository grants
 
-Use `forgra trust muse inspect --json` to see saved grants. Use `forgra trust muse grant SCOPE` or `forgra trust muse revoke SCOPE` with an optional `--target PATH`. In Settings → General, press `m` to inspect saved grants. Select a scope and press `+` to grant it or `-` to revoke it. The four scopes in Settings are independent.
+On Windows, Linux and macOS, Forgra starts every native `muse serve` host with `--disable-sandbox`. There is no sandbox toggle or fallback. If the launcher rejects this flag, install a compatible Muse release before retrying. The flag leaves the approval mode, enabled tools and workspace trust unchanged.
 
-- `workspace` enables project instructions, skills and integrations on writable runs.
-- `workflow-full-access` authorizes current Full Access Muse profiles and their role mappings. Repeat the grant after changing them.
-- `chat` allows ordinary writable chats. `chat-full-access` authorizes writable chats with Full Access selected.
+**Shell commands run as the local user. They can access files beyond the worktree and use the network.** Locally permitted commands can change files without a dialog. A workflow still runs in its isolated task worktree and goes through patch capture and queue delivery. A standalone chat runs in its selected directory.
 
-Before starting Muse, the owning TUI asks for a missing writable chat grant or a missing or stale workflow Full Access grant. **Grant permission** saves only the displayed scope in the configuration repository and continues the waiting launch once. Workflow hosts start in the isolated task worktree. Ordinary writable workflow steps need no grant. Workspace trust stays independent.
+| Operation | Shell | Direct writes | Required repository permissions |
+| --- | --- | --- | --- |
+| Implementation, refactoring, conflict resolution | Enabled | Enabled | `unsandboxed-shell` and, for Full Access, `workflow-full-access` |
+| Writable chat | Enabled | Enabled | `unsandboxed-shell` and either `chat` or `chat-full-access` for the selected mode |
+| Review inside Git | Enabled | Disabled | `unsandboxed-shell` |
+| Review outside Git | Disabled | Disabled | None |
+| Ask, Plan, Classification and restricted diagnostics | Disabled | Disabled | None |
+| Discovery, usage probes and forks | Disabled | Disabled | None |
 
-A workflow grant covers all listed Full Access profiles and role mappings. Changing a covered profile or mapping while the dialog is open invalidates the decision. Launch again to review the new settings. An override must match the configured profile. Invalid configuration and unreadable trust records block the launch.
+Inspect or change one grant in the repository with these commands. Add `--target PATH` to select another repository.
 
-**Cancel** is selected initially. Enter on Cancel or Esc leaves the message unsent or the workflow stopped with its worktree retained. Resume checks current trust again. CLI, automation, queue delivery and passive windows cannot approve a launch interactively. Automatic step settings never grant permission.
+```powershell
+forgra trust muse inspect --json
+forgra trust muse grant unsandboxed-shell
+forgra trust muse revoke unsandboxed-shell
+```
 
-Native Muse tool requests during a turn offer one-time choices. They cannot change repository grants. A saved repository grant survives later launch failures.
+Grants live in Git's local `info/forgra-muse-trust.json`. A verified Forgra worktree uses the owner's permissions. The shell grant defaults to off and lasts until explicitly revoked. The retired `windows-unsandboxed-workflow` grant gives no authorization. The next trust update removes that field and preserves the other grants. Run the new grant command only if you accept the exposure for all shell-enabled Muse roles in this repository.
 
-Ask and Plan disable direct writes and shell commands. Review disables direct writes but permits shell commands that can change files without a dialog. Review in a standalone chat operates in the checkout. Accepting a Muse plan for implementation opens a new writable session with its own trust check.
+The optional `workspace` grant enables project instructions, skills and integrations on writable runs. It is independent of shell access. The `workflow-full-access` grant covers current Full Access profiles and role mappings. Repeat that grant after changing them. An override must match the configured profile. Native tool decisions apply once and never grant repository access.
 
-### Windows workflow shells
+In Settings → General, press `m`, select a scope and press `+` to grant or `-` to revoke. At first use the owning TUI lists all missing permissions together. **Cancel** is selected initially. **Grant permission** verifies the repository and configuration again, saves the displayed permissions together and continues the waiting launch once. Invalid configuration or unreadable trust records block authorization. Cancel or Esc leaves a message unsent or stops the step with recoverable work retained. Declining Git Review stops it. Accepting a plan for implementation opens a separately authorized writable session.
 
-Muse’s Windows sandbox may spend several minutes refreshing file permissions. Its separate Windows account can also cause Git to reject a worktree with a dubious ownership error. Full Access normally leaves this sandbox enabled.
-
-For a repository where you trust every mapped Full Access workflow profile, run `forgra trust muse grant windows-unsandboxed-workflow` after granting `workflow-full-access`. This CLI-only exception starts matching writable workflow hosts with `--disable-sandbox`. **Shell commands run as your Windows account and can access files outside the worktree and use the network.** The working directory stays in the task worktree. Chats, read-only steps, other profiles and workspace trust are unchanged.
-
-Check the saved profile fingerprints with `forgra trust muse inspect --json`. Use `forgra trust muse revoke windows-unsandboxed-workflow` to restore sandboxing for future launches. Revoking workflow Full Access also clears the exception. Changed profiles or role mappings require fresh grants. A saved Muse turn cannot resume under a different sandbox policy.
+CLI, automation, queue delivery and passive windows cannot approve a launch interactively. They stop at the first affected step with grant instructions. Resume or retry after reviewing permissions. Revocation blocks subsequent launches, submissions, corrections, queued replies and provider answers. It does not interrupt commands already running.
 
 ## Interrupted work
 
-If a submitted writable workflow turn is interrupted without a pending question, inspect the retained worktree before choosing **Resume** in the owning TUI. **Retry in fresh session** sends the step prompt again with the retained edits in place. The previous turn may already have run commands. **Cancel** is selected by default and keeps the interrupted record. This also works for a Plan subtask after enabling or revoking the [Windows sandbox exception](#windows-workflow-shells).
+If a submitted writable workflow turn is interrupted without a pending question, inspect the retained worktree before choosing **Resume** in the owning TUI. **Retry in fresh session** sends the step prompt again with the retained edits in place. The previous turn may already have run commands. **Cancel** is selected by default and keeps the interrupted record. Plan subtasks use the same recovery path.
 
-Forgra verifies the workspace, step, model, effort and permissions before retrying. Only the sandbox setting may differ. It archives the interrupted record under the task directory before saving the fresh turn. Unattended runs cannot confirm this retry.
+Forgra verifies the workspace, step, model, effort and permissions before retrying. Only the sandbox setting may differ. It archives the interrupted record under the task directory before saving the fresh turn. Choosing **Retry** on an interrupted writable step requires the same confirmation, including when replacing a pending request. Unattended runs cannot confirm this retry.
 
-A completed workflow turn can supply its saved result for the same prompt after Forgra verifies the workspace, invocation, restrictions and model selection. Writable results also require unchanged HEAD, index and worktree edits. A pending question follows the saved request path below.
+After authorization, a completed workflow turn can supply its saved result and original audit for the same prompt after Forgra verifies the workspace, invocation, restrictions and model selection. Only sandbox posture may differ. Shell-disabled sessions, including pending Plan interviews, can continue across this change. Forgra never resumes a previously sandboxed shell-enabled session. Completed chats hand their conversation to a fresh session. An incompatible pending request needs an explicit retry. Writable results also require unchanged HEAD, index and worktree edits. A pending question follows the saved request path below.
 
 Forgra saves the session, turn and pending request before presenting a workflow or queue wait. For a saved permission, submit JSON such as `{"museRequest":"REQUEST_TOKEN","index":1}` with the displayed request token and the one-based number of the desired choice. Pass the JSON to `forgra task answer <task_id> <step_id> --answer-json <json>` for a workflow or `forgra queue answer <item_id> <json>` for a delivery conflict. Generic queue confirmation cannot grant permission. Saved answers to native Muse requests contain choice positions only. Use a live TUI session for native free-text answers, notes and multi-question interviews.
 
@@ -48,13 +53,13 @@ A changed or expired request requires a fresh decision or explicit retry. Check 
 
 Install Muse Code separately and authenticate in Muse. Forgra resolves `muse` on `PATH` first; on Windows it falls back to `%LOCALAPPDATA%\Programs\muse\muse.cmd` when the launcher is not on `PATH`. Run `muse --version` and `forgra doctor --json` from the same shell. Doctor sets `MUSE_NO_AUTO_UPDATE=1` and `MUSE_LOGIN=0` for its child processes. It leaves the configured backend, authentication and [Contributor mode](https://dev.meta.ai/docs/muse-code/subscriptions) unchanged. Contributor mode can allow Meta to use submitted content and responses for training.
 
-Doctor starts `muse serve --no-session-log --disable-write --disable-shell` in a temporary directory with an explicit workspace root. It never requests workspace trust, enables experimental methods, attaches to a daemon or disables the OS sandbox. Workspace trust can activate repository rules, skills and integrations. Even with direct writes disabled, a shell-enabled session can run locally permitted commands and change files without a Forgra dialog.
+Doctor starts `muse serve --disable-sandbox --no-session-log --disable-write --disable-shell` in a temporary directory with an explicit workspace root. It never requests workspace trust, enables experimental methods or attaches to a daemon. Doctor reports the sandbox policy and repository permissions separately. The flag does not apply to `muse --version` or `muse usage --json`. Workspace trust can activate repository rules, skills and integrations. Even with direct writes disabled, a shell-enabled session can run locally permitted commands and change files without a Forgra dialog.
 
 ## MSP compatibility
 
 Durable execution and restricted probes validate each connection before sending `initialized`. The server must identify itself as `muse` and report integer schema version 1 and compatibility epoch 2. The stable `schema.fingerprint` must start with exactly `sha256:` followed by 64 ASCII hexadecimal digits. Forgra compares the digits case-insensitively. Neither the launcher version nor the experimental fingerprint can substitute for this field.
 
-The host must report an available sandbox, `experimentalApi: false`, an empty `grantedCapabilities` array and the requested session durability. Execution requires `durable` and enables user-input dialogs. Discovery and sessionless usage require `ephemeral` and disable those dialogs. Missing, mistyped or invalid fields stop initialization even for a known fingerprint.
+The [Muse host security model](https://meta-models.github.io/muse-code-sdk/next/guides/host-operations/#security-model) defines `sandboxAvailability` as an enforcement capability. Both `available` and `unavailable` are valid with the required launch flag. The host must report `experimentalApi: false`, an empty `grantedCapabilities` array and the requested session durability. Execution requires `durable` and enables user-input dialogs. Discovery and sessionless usage require `ephemeral` and disable those dialogs. Missing, mistyped or invalid fields stop initialization even for a known fingerprint.
 
 | Recorded Windows release | Stable fingerprint |
 | --- | --- |

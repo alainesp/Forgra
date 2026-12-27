@@ -236,7 +236,7 @@ Set [tool approvals](docs/cli.md#tool-approvals) per role in `.forgra/config.jso
 
 Claude Code requires explicit repository trust for writable runs. Trusted Review can run shell commands that change the checkout. [Grant each Full Access scope separately](docs/cli.md#claude-code).
 
-Writable OpenCode runs require trust in the project's configuration and plugins. OpenCode **Continue** needs separate consent for Full Access because shell commands can change the original checkout. Muse grants are separate for workspace, workflow Full Access, chat, and chat Full Access; ordinary writable workflow steps need no workspace grant, and Ask and Plan disable shell commands. The CLI-only Windows unsandboxed-workflow exception makes matching workflow shells run as your Windows account with network access. See [Muse trust](docs/muse.md#repository-grants). [Repository trust](docs/cli.md#trust-and-connectors) stays in `.git/info/` and never transfers through global defaults.
+Writable OpenCode runs require trust in the project's configuration and plugins. OpenCode **Continue** needs separate consent for Full Access because shell commands can change the original checkout. Every native Muse host starts with `--disable-sandbox`. Shell commands can run as the local user, access files outside the worktree and use the network. Writable steps, writable chats and Review inside Git require the repository's `unsandboxed-shell` grant. Workspace trust, Full Access and chat permissions stay independent. Ask and Plan disable shell and direct writes. See [Muse trust](docs/muse.md#repository-grants). [Repository trust](docs/cli.md#trust-and-connectors) stays in `.git/info/` and never transfers through global defaults.
 
 ## Integrations and automation
 

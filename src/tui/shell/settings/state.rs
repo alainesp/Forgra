@@ -355,7 +355,7 @@ pub(in crate::tui) enum SettingsPopover {
     },
     MuseTrust {
         selected: usize,
-        grants: [bool; 4],
+        grants: [bool; crate::muse_trust::Scope::ALL.len()],
     },
     Harness {
         selected: usize,

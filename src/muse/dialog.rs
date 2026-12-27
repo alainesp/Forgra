@@ -220,6 +220,10 @@ async fn live_request(rpc: &mut Rpc, state: &State, p: &Value, approval: bool) -
     Ok(request.clone())
 }
 
+#[derive(Debug, thiserror::Error)]
+#[error("Muse authorization changed. No answer was sent. Check repository grants and retry.")]
+pub(super) struct AnswerBlocked;
+
 pub(super) async fn dialog(
     rpc: &mut Rpc,
     req: &HarnessRequest,
@@ -315,14 +319,17 @@ pub(super) async fn dialog(
             responses.push(input_answer(&p["questions"][position], &answer)?);
         }
     }
-    ensure!(
-        crate::muse_trust::resolve(req, chat.is_some())? == state.policy,
-        "Muse trust changed"
-    );
     let live = live_request(rpc, state, p, approval).await?;
     if approval {
         state.verify_snapshot()?;
     }
+    if let Some(host) = chat.as_ref() {
+        host.verify_permissions().context(AnswerBlocked)?;
+    }
+    state
+        .policy
+        .recheck(req, chat.is_some())
+        .context(AnswerBlocked)?;
     let current = state.pending.as_mut().context("Missing Muse request")?;
     ensure!(
         question_at(&live, approval, count - 1)?.identity == current.identity,
@@ -780,6 +787,18 @@ mod tests {
         assert_eq!(review_decision(&shell, &state), None);
         state.snapshot().unwrap();
         state.save().unwrap();
+        let answer = json!({"museRequest":token,"index":1});
+        assert!(Recovery::answer(&path, &text, &answer).is_err());
+        state.policy.unsandboxed = true;
+        state.save().unwrap();
+        assert!(Recovery::answer(&path, &text, &answer).is_err());
+        use crate::muse_trust::{Action, Scope, update};
+        update(&root, Action::Grant, Some(Scope::UnsandboxedShell)).unwrap();
+        update(&root, Action::Grant, Some(Scope::Workspace)).unwrap();
+        assert!(Recovery::answer(&path, &text, &answer).is_err());
+        update(&root, Action::Revoke, Some(Scope::Workspace)).unwrap();
+        let pending = Recovery::load(&path).unwrap().pending.unwrap();
+        assert!(pending.answer.is_none());
         Recovery::validate_queue(&path, &token).unwrap();
         assert!(Recovery::validate_queue(&path, "wrong").is_err());
         assert!(Recovery::validate_queue(&root.join("missing.json"), &token).is_err());
@@ -792,7 +811,6 @@ mod tests {
         ] {
             assert!(Recovery::answer(&path, &text, &bad).is_err());
         }
-        let answer = json!({"museRequest":token,"index":1});
         Recovery::answer(
             &path,
             &text,

@@ -1543,12 +1543,37 @@ fn run_opencode_acp_fixture(state_path: &Path) -> std::io::Result<()> {
 // This path also runs from the standalone rustc fixture, without serde.
 fn muse_chat() {
     let args = env::args().skip(1).collect::<Vec<_>>();
+    assert_eq!(args.iter().filter(|a| *a == "--disable-sandbox").count(), 1);
     let review = Path::new("review-test").exists();
     let script = Path::new(".git/muse-fixture");
+    if script.is_dir() {
+        writeln!(
+            OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(script.join("launches"))
+                .unwrap(),
+            "{}",
+            args.join(" ")
+        )
+        .unwrap();
+        if script.join("reject-flag").exists() {
+            eprintln!("unrecognized option --disable-sandbox");
+            std::process::exit(2);
+        }
+    }
     let interview = r#"{"sessionId":"chat","turnId":"t","userInputId":"form","viewCursor":"prompt","questions":[{"id":"a","question":"First?","options":[{"label":"alpha"}],"selection":{"mode":"single"}},{"id":"b","question":"Second?","options":[{"label":"left"},{"label":"right"}],"selection":{"mode":"multiple"}}]}"#;
     let proposal = Path::new("proposal-test").exists();
     if !review && !script.is_dir() && !proposal {
-        assert_eq!(args, ["serve", "--disable-write", "--disable-shell"]);
+        assert_eq!(
+            args,
+            [
+                "serve",
+                "--disable-sandbox",
+                "--disable-write",
+                "--disable-shell"
+            ]
+        );
     }
     for line in std::io::stdin().lock().lines() {
         let line = line.unwrap();
@@ -1611,15 +1636,15 @@ fn muse_chat() {
             let text=if review{
                 writeln!(OpenOptions::new().create(true).append(true).open("requests.jsonl").unwrap(),"{line}").unwrap();
                 if line.contains("Fix findings 1 and 2"){
-                    assert_eq!(args,["serve"]);assert!(line.contains("Second finding"));
-                }else{assert_eq!(args,["serve","--disable-write"]);}
+                    assert_eq!(args,["serve","--disable-sandbox"]);assert!(line.contains("Second finding"));
+                }else{assert_eq!(args,["serve","--disable-sandbox","--disable-write"]);}
                 "First finding. Second finding"
             }else if proposal{
                 if line.contains("Implement the following plan"){
-                    assert_eq!(args,["serve"]);
+                    assert_eq!(args,["serve","--disable-sandbox"]);
                     "Implemented"
                 }else{
-                    assert_eq!(args,["serve","--disable-write","--disable-shell"]);
+                    assert_eq!(args,["serve","--disable-sandbox","--disable-write","--disable-shell"]);
                     if line.contains("probe-plan-question"){"Ordinary reply"}else{"<proposed_plan>Ship it</proposed_plan>"}
                 }
             }else{

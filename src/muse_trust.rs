@@ -19,7 +19,9 @@ pub(crate) enum Action {
 pub(crate) enum Scope {
     Workspace,
     WorkflowFullAccess,
-    /// Run approved Full Access workflow shells as the Windows user without filesystem or network isolation.
+    /// Allow Muse commands as the local user, with access outside the worktree and to the network.
+    UnsandboxedShell,
+    #[value(hide = true)]
     WindowsUnsandboxedWorkflow,
     Chat,
     ChatFullAccess,
@@ -34,8 +36,11 @@ pub(crate) struct Grants {
     chat: bool,
     chat_full_access: bool,
     workflow_full_access: BTreeMap<String, String>,
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    windows_unsandboxed_workflow: BTreeMap<String, String>,
+    #[serde(default)]
+    unsandboxed_shell: bool,
+    // Validate legacy data, but never convert it to permission or write it back.
+    #[serde(default, rename = "windows_unsandboxed_workflow", skip_serializing)]
+    _retired: BTreeMap<String, String>,
 }
 
 fn read(root: &Utf8Path, path: &Utf8Path) -> Result<Grants> {
@@ -82,29 +87,50 @@ fn profiles(root: &Utf8Path, cfg: &crate::harness_config::ForgraConfig) -> Resul
 }
 
 impl Scope {
-    // Keep disabling the Windows sandbox an explicit CLI-only action.
-    pub(crate) const ALL: [Self; 4] = [
+    pub(crate) const ALL: [Self; 5] = [
         Self::Workspace,
         Self::WorkflowFullAccess,
         Self::Chat,
         Self::ChatFullAccess,
+        Self::UnsandboxedShell,
     ];
+    fn command(self) -> &'static str {
+        match self {
+            Self::Chat => "chat",
+            Self::ChatFullAccess => "chat-full-access",
+            Self::WorkflowFullAccess => "workflow-full-access",
+            Self::UnsandboxedShell => "unsandboxed-shell",
+            Self::Workspace => "workspace",
+            Self::WindowsUnsandboxedWorkflow => unreachable!(),
+        }
+    }
+
     pub(crate) fn label(self) -> &'static str {
         match self {
             Self::Workspace => "Trusted workspace (instructions, skills, integrations)",
             Self::WorkflowFullAccess => "Full Access for mapped workflow profiles",
-            Self::WindowsUnsandboxedWorkflow => "Windows workflow shells without sandbox",
+            Self::UnsandboxedShell => "Unsandboxed shell (including Git Review)",
+            Self::WindowsUnsandboxedWorkflow => unreachable!(),
             Self::Chat => "Writable chat",
             Self::ChatFullAccess => "Full Access chat",
         }
     }
 }
 impl Grants {
+    pub(crate) fn for_verified_root(root: &Utf8Path) -> Result<Self> {
+        read(root, &trust_path(root, HarnessKind::Muse)?)
+    }
+
+    pub(crate) fn chat_enabled(&self, full: bool) -> bool {
+        self.enabled(chat_scope(full))
+    }
+
     pub(crate) fn enabled(&self, scope: Scope) -> bool {
         match scope {
             Scope::Workspace => self.workspace,
             Scope::WorkflowFullAccess => !self.workflow_full_access.is_empty(),
-            Scope::WindowsUnsandboxedWorkflow => !self.windows_unsandboxed_workflow.is_empty(),
+            Scope::UnsandboxedShell => self.unsandboxed_shell,
+            Scope::WindowsUnsandboxedWorkflow => false,
             Scope::Chat => self.chat,
             Scope::ChatFullAccess => self.chat_full_access,
         }
@@ -119,10 +145,7 @@ fn chat_scope(full: bool) -> Scope {
     }
 }
 
-pub(crate) fn chat_grants(root: &Utf8Path, full: bool) -> Result<(bool, bool)> {
-    let grants = read(root, &trust_path(root, HarnessKind::Muse)?)?;
-    Ok((grants.enabled(chat_scope(full)), grants.workspace))
-}
+pub(crate) const SHELL_WARNING: &str = "Shell commands run as the local user, can access files outside the worktree and use the network.";
 
 pub(crate) fn status(root: &Utf8Path) -> Result<(String, bool)> {
     let grants = update(root, Action::Inspect, None)?;
@@ -133,7 +156,7 @@ pub(crate) fn status(root: &Utf8Path) -> Result<(String, bool)> {
         .all(|(k, v)| grants.workflow_full_access.get(k) == Some(v));
     Ok((
         format!(
-            "workspace trust {}, writable chat {}, Full Access chat {}, workflow Full Access {}, Windows unsandboxed workflow profiles {:?}",
+            "workspace trust {}, writable chat {}, Full Access chat {}, workflow Full Access {}, unsandboxed-shell {}",
             grants.workspace,
             grants.chat,
             grants.chat_full_access,
@@ -144,94 +167,50 @@ pub(crate) fn status(root: &Utf8Path) -> Result<(String, bool)> {
             } else {
                 "missing or stale"
             },
-            grants
-                .windows_unsandboxed_workflow
-                .keys()
-                .collect::<Vec<_>>()
+            grants.unsandboxed_shell
         ),
-        ready && grants.chat,
+        ready && grants.chat && grants.unsandboxed_shell,
     ))
 }
 
 pub(crate) fn update(root: &Utf8Path, action: Action, scope: Option<Scope>) -> Result<Grants> {
-    // Use Git's spelling for both sides of the serialized grant fingerprint.
-    let repo = crate::git::GitRepo::require(root)?;
-    let root = &repo.root;
+    ensure!(
+        scope != Some(Scope::WindowsUnsandboxedWorkflow),
+        "windows-unsandboxed-workflow is retired. No authorization transfers. Use forgra trust muse grant unsandboxed-shell or forgra trust muse revoke unsandboxed-shell. {SHELL_WARNING}"
+    );
+    let root = &crate::git::GitRepo::verified_state_root(root)?;
     let path = trust_path(root, HarnessKind::Muse)?;
     if matches!(action, Action::Inspect) {
         return read(root, &path);
     }
     let _guard = lock_trust(&path, "Muse")?;
-    apply(root, &path, action, scope, None)
+    let mut record = read(root, &path)?;
+    let scope = scope.context("Specify a Muse trust scope")?;
+    let grant = matches!(action, Action::Grant);
+    let fingerprints = if grant && scope == Scope::WorkflowFullAccess {
+        let cfg = crate::runtime_config::load_validated_forgra_config(root)?;
+        let active = profiles(root, &cfg)?.fingerprints;
+        ensure!(!active.is_empty(), "No mapped Muse Full Access profiles");
+        active
+    } else {
+        BTreeMap::new()
+    };
+    record.set(scope, grant, &fingerprints);
+    write_json(&path, &record)?;
+    Ok(record)
 }
 
-fn apply(
-    root: &Utf8Path,
-    path: &Utf8Path,
-    action: Action,
-    scope: Option<Scope>,
-    checked: Option<(&HarnessRequest, &Consent)>,
-) -> Result<Grants> {
-    let mut record = read(root, path)?;
-    if let Some((req, expected)) = checked {
-        let (_, current) = inspect(req, expected.scope != Scope::WorkflowFullAccess)?;
-        let (current, granted) = current.context("Muse permission no longer applicable")?;
-        ensure!(
-            &current == expected,
-            "Muse permission changed. Launch again to review it."
-        );
-        if expected.scope != Scope::WorkflowFullAccess {
-            crate::runtime_config::load_validated_forgra_config(root)?;
-        }
-        if granted
-            && (expected.scope != Scope::WorkflowFullAccess
-                || record.workflow_full_access == expected.profiles.fingerprints)
-        {
-            return Ok(record);
-        }
-        ensure!(
-            !req.execution.control.cancellation_token.is_cancelled(),
-            "Muse launch cancelled"
-        );
-    }
-    let grant = matches!(action, Action::Grant);
-    match scope.context("Specify a Muse trust scope")? {
-        Scope::Workspace => record.workspace = grant,
-        Scope::Chat => record.chat = grant,
-        Scope::ChatFullAccess => record.chat_full_access = grant,
-        Scope::WindowsUnsandboxedWorkflow => {
-            record.windows_unsandboxed_workflow = if grant {
-                ensure!(cfg!(windows), "This grant requires Windows");
-                let cfg = crate::runtime_config::load_validated_forgra_config(root)?;
-                let active = profiles(root, &cfg)?.fingerprints;
-                ensure!(
-                    !active.is_empty() && active == record.workflow_full_access,
-                    "Grant workflow-full-access for the current Muse profiles first"
-                );
-                active
-            } else {
-                BTreeMap::new()
-            };
-        }
-        Scope::WorkflowFullAccess => {
-            record.workflow_full_access = if let Some((_, expected)) = checked {
-                expected.profiles.fingerprints.clone()
-            } else if grant {
-                let cfg = crate::runtime_config::load_validated_forgra_config(root)?;
-                let active = profiles(root, &cfg)?.fingerprints;
-                ensure!(!active.is_empty(), "No mapped Muse Full Access profiles");
-                active
-            } else {
-                BTreeMap::new()
-            };
+impl Grants {
+    fn set(&mut self, scope: Scope, grant: bool, fingerprints: &BTreeMap<String, String>) {
+        match scope {
+            Scope::Workspace => self.workspace = grant,
+            Scope::Chat => self.chat = grant,
+            Scope::ChatFullAccess => self.chat_full_access = grant,
+            Scope::UnsandboxedShell => self.unsandboxed_shell = grant,
+            Scope::WorkflowFullAccess => self.workflow_full_access.clone_from(fingerprints),
+            Scope::WindowsUnsandboxedWorkflow => unreachable!(),
         }
     }
-    // Revoking or replacing Full Access must not revive an older sandbox exception.
-    record
-        .windows_unsandboxed_workflow
-        .retain(|name, hash| record.workflow_full_access.get(name) == Some(hash));
-    write_json(path, &record)?;
-    Ok(record)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -247,6 +226,49 @@ pub(crate) struct Policy {
 }
 
 impl Policy {
+    pub fn matches_except_sandbox(&self, current: &Self) -> bool {
+        Self {
+            unsandboxed: current.unsandboxed,
+            ..self.clone()
+        } == *current
+    }
+
+    pub fn can_resume(&self, current: &Self) -> bool {
+        self == current || (!self.shell && self.matches_except_sandbox(current))
+    }
+
+    pub(crate) fn recheck(&self, req: &HarnessRequest, chat: bool) -> Result<()> {
+        ensure!(resolve(req, chat)? == *self, "Muse authorization changed");
+        Ok(())
+    }
+
+    // Saved decisions are local. Submission also checks the live request,
+    // including its role and any Full Access profile fingerprint.
+    pub(crate) fn verify_saved_answer(
+        &self,
+        cwd: &Utf8Path,
+        target: Option<&Utf8Path>,
+    ) -> Result<()> {
+        if !self.shell {
+            return Ok(());
+        }
+        ensure!(
+            self.unsandboxed,
+            "This sandboxed Muse request cannot resume. Inspect retained work and retry explicitly."
+        );
+        let (owner, _) = shell_location(cwd, target)?.context("Missing Muse repository")?;
+        let grants = Grants::for_verified_root(&owner)?;
+        ensure!(
+            grants.unsandboxed_shell,
+            "Before answering, review shell access and run forgra trust muse grant unsandboxed-shell in the target repository."
+        );
+        ensure!(
+            !self.write || grants.workspace == self.trusted,
+            "Muse workspace trust changed. Inspect retained work before retrying."
+        );
+        Ok(())
+    }
+
     pub fn audit(&self) -> crate::harness_adapters::approval::Resolution {
         use crate::harness_adapters::CodexSandboxMode;
         let requested = self.requested.unwrap_or(if self.write {
@@ -263,9 +285,9 @@ impl Policy {
             requested,
             effective,
             provider_setting: self.mode.clone(),
-            sandbox: if self.unsandboxed {
-                CodexSandboxMode::DangerFullAccess
-            } else if self.write {
+            // The generic field describes direct file access. The provider
+            // detail records MSP host isolation and shell eligibility separately.
+            sandbox: if self.write {
                 CodexSandboxMode::WorkspaceWrite
             } else {
                 CodexSandboxMode::ReadOnly
@@ -279,7 +301,11 @@ impl Policy {
             )),
             review_blocked: false,
             reason: self.shell.then(|| {
-                "Muse may run locally permitted commands that change files without a dialog".into()
+                if self.unsandboxed {
+                    format!("{SHELL_WARNING} Locally permitted commands may change files without a dialog")
+                } else {
+                    "Muse may run locally permitted commands that change files without a dialog".into()
+                }
             }),
         }
     }
@@ -289,7 +315,10 @@ impl Policy {
 pub(crate) struct Consent {
     root: Utf8PathBuf,
     path: Utf8PathBuf,
-    scope: Scope,
+    scopes: Vec<Scope>,
+    chat: bool,
+    common_dir: Utf8PathBuf,
+    config: Option<Box<crate::harness_config::ForgraConfig>>,
     policy: Policy,
     role: HarnessRole,
     options: crate::harness_adapters::HarnessOptions,
@@ -298,27 +327,26 @@ pub(crate) struct Consent {
 }
 
 impl Consent {
-    fn command(&self) -> &'static str {
-        match self.scope {
-            Scope::Chat => "chat",
-            Scope::ChatFullAccess => "chat-full-access",
-            Scope::WorkflowFullAccess => "workflow-full-access",
-            Scope::Workspace | Scope::WindowsUnsandboxedWorkflow => unreachable!(),
-        }
-    }
-
     pub(crate) fn question(&self) -> crate::harness_adapters::HarnessUserQuestion {
         let safe = |s: &str| crate::log_redaction::redact_secrets(s).replace(char::is_control, " ");
-        let mut question = format!(
-            "Muse repository permission\n{}\n{} ({})\nMuse can write files and run shell commands.",
-            safe(self.root.as_str()),
-            self.scope.label(),
-            self.command()
-        );
-        if self.scope != Scope::Chat {
+        let mut question = format!("Muse repository permission\n{}", safe(self.root.as_str()));
+        for scope in &self.scopes {
+            question.push_str(&format!("\n{} ({})", scope.label(), scope.command()));
+        }
+        question.push_str(&format!("\n{SHELL_WARNING}"));
+        if self.policy.write {
+            question.push_str("\nMuse can write files and run shell commands.");
+        } else {
+            question.push_str(
+                "\nReview disables direct writes. Shell commands can still change files.",
+            );
+        }
+        if self.policy.mode == "allowAll" {
             question.push_str("\nFull Access allows tools without further approval.");
         }
-        if let Some(name) = &self.profile {
+        if self.scopes.contains(&Scope::WorkflowFullAccess)
+            && let Some(name) = &self.profile
+        {
             question.push_str(&format!(
                 "\nRequested by {} using {}. Covered profiles:",
                 crate::harness_config::role_id(self.role),
@@ -340,9 +368,11 @@ impl Consent {
             "disabled"
         };
         question.push_str(&format!(
-            "\nWorkspace trust stays {workspace} and is independent.\nSaved for this repository. Revoke in Settings or run\nforgra trust muse revoke {}",
-            self.command()
+            "\nWorkspace trust for this run is {workspace}. Its grant is independent.\nSaved for this repository. Revoke in Settings or run"
         ));
+        for scope in &self.scopes {
+            question.push_str(&format!("\nforgra trust muse revoke {}", scope.command()));
+        }
         Self::confirmation(question, "Grant permission")
     }
 
@@ -371,48 +401,69 @@ impl Consent {
 
     pub(crate) fn grant(self, req: &HarnessRequest) -> Result<()> {
         let _guard = lock_trust(&self.path, "Muse")?;
-        apply(
-            &self.root,
-            &self.path,
-            Action::Grant,
-            Some(self.scope),
-            Some((req, &self)),
-        )?;
+        let (_, current) = inspect(req, self.chat, true)?;
+        let mut current = current.context("Muse permission no longer applicable")?;
+        // A concurrent grant can satisfy part of this request. Never add a
+        // newly missing scope or overwrite a grant the user did not see.
+        let remaining = std::mem::replace(&mut current.scopes, self.scopes.clone());
         ensure!(
-            resolve(req, self.scope != Scope::WorkflowFullAccess)? == self.policy,
-            "Muse authorization changed"
+            current == self && remaining.iter().all(|scope| self.scopes.contains(scope)),
+            "Muse permission changed. Launch again to review it."
         );
-        Ok(())
+        ensure!(
+            !req.execution.control.cancellation_token.is_cancelled(),
+            "Muse launch cancelled"
+        );
+        if !remaining.is_empty() {
+            let mut record = read(&self.root, &self.path)?;
+            for scope in remaining {
+                record.set(scope, true, &self.profiles.fingerprints);
+            }
+            write_json(&self.path, &record)?;
+        }
+        self.policy.recheck(req, self.chat)
     }
 }
 
 pub(crate) fn missing(req: &HarnessRequest, chat: bool) -> Result<Option<Consent>> {
-    let Some((request, false)) = inspect(req, chat)?.1 else {
-        return Ok(None);
-    };
-    if chat {
-        crate::runtime_config::load_validated_forgra_config(&request.root)?;
-    }
-    Ok(Some(request))
+    Ok(inspect(req, chat, true)?.1.filter(|c| !c.scopes.is_empty()))
 }
 
 pub(crate) fn resolve(req: &HarnessRequest, chat: bool) -> Result<Policy> {
-    let (policy, decision) = inspect(req, chat)?;
-    if let Some((request, false)) = decision {
+    let (policy, decision) = inspect(req, chat, false)?;
+    if let Some(request) = decision.filter(|c| !c.scopes.is_empty()) {
+        let commands = request
+            .scopes
+            .iter()
+            .map(|s| format!("forgra trust muse grant {}", s.command()))
+            .collect::<Vec<_>>()
+            .join(" and ");
         anyhow::bail!(
-            "{}. Run forgra trust muse grant {} in the target repository",
-            if chat {
-                "Muse chat requires explicit consent"
-            } else {
-                "Muse Full Access profile is untrusted or stale"
-            },
-            request.command()
+            "Muse repository permission missing or stale. {SHELL_WARNING} Run {commands} in the target repository, then retry."
         );
     }
     Ok(policy)
 }
 
-fn inspect(req: &HarnessRequest, chat: bool) -> Result<(Policy, Option<(Consent, bool)>)> {
+// A task's process directory can be below a managed worktree, or inside
+// an independent nested repository that must not inherit the target's grants.
+fn shell_location(
+    cwd: &Utf8Path,
+    target: Option<&Utf8Path>,
+) -> Result<Option<(Utf8PathBuf, Utf8PathBuf)>> {
+    let (owner, common) = crate::git::GitRepo::verified_chat_location(cwd)?;
+    let Some(common) = common else {
+        return Ok(None);
+    };
+    let target = target.context("Muse shell requires a configuration repository")?;
+    ensure!(
+        target == owner || crate::git::GitRepo::verified_state_root(target)? == owner,
+        "Muse repository changed. Verify the target and working directory before retrying."
+    );
+    Ok(Some((owner, common)))
+}
+
+fn inspect(req: &HarnessRequest, chat: bool, consent: bool) -> Result<(Policy, Option<Consent>)> {
     use HarnessRole::*;
     let ws = &req.execution.workspace;
     let review = matches!(
@@ -442,31 +493,29 @@ fn inspect(req: &HarnessRequest, chat: bool) -> Result<(Policy, Option<(Consent,
         write,
         shell: write || review,
         trusted: false,
-        unsandboxed: false,
+        unsandboxed: true,
         mode: "promptUnmatched".into(),
         requested,
     };
-    if !write {
+    if !policy.shell {
         return Ok((policy, None));
     }
-    let root = ws
-        .catalog_root
-        .as_deref()
-        .context("Muse write requires a configuration repository")?;
-    let repo = crate::git::GitRepo::require(root)?;
-    let root = &repo.root;
-    let path = trust_path(root, HarnessKind::Muse)?;
-    let grants = read(root, &path)?;
-    policy.trusted = grants.workspace;
-    let full = requested == Some(ApprovalPolicy::FullAccess);
-    policy.mode = match requested {
-        Some(ApprovalPolicy::FullAccess) => "allowAll",
-        Some(ApprovalPolicy::Auto | ApprovalPolicy::AskUser) => "promptUnmatched",
-        _ => "onRequest",
-    }
-    .into();
-    if !chat && !full {
+    let Some((root, common_dir)) = shell_location(&req.cwd, ws.catalog_root.as_deref())? else {
+        ensure!(review, "Muse shell requires a Git repository");
+        policy.shell = false;
         return Ok((policy, None));
+    };
+    let path = trust_path(&root, HarnessKind::Muse)?;
+    let grants = read(&root, &path)?;
+    let full = write && requested == Some(ApprovalPolicy::FullAccess);
+    if write {
+        policy.trusted = grants.workspace;
+        policy.mode = match requested {
+            Some(ApprovalPolicy::FullAccess) => "allowAll",
+            Some(ApprovalPolicy::Auto | ApprovalPolicy::AskUser) => "promptUnmatched",
+            _ => "onRequest",
+        }
+        .into();
     }
     ensure!(
         req.harness.real_kind() == HarnessKind::Muse,
@@ -479,48 +528,60 @@ fn inspect(req: &HarnessRequest, chat: bool) -> Result<(Policy, Option<(Consent,
         "Remove incompatible provider options from the Muse request"
     );
     let role = req.harness_role.context("Missing Muse role")?;
-    let (scope, profile, profiles, granted) = if chat {
+    let mut scopes = Vec::new();
+    if !grants.unsandboxed_shell {
+        scopes.push(Scope::UnsandboxedShell);
+    }
+    let mut config = (consent || (full && !chat))
+        .then(|| crate::runtime_config::load_validated_forgra_config(&root).map(Box::new))
+        .transpose()?;
+    // Chat verifies inherited approval separately. A single source profile
+    // can expand to several role profiles, so an explicit chat override must
+    // also be independent of their copies of the inherited approval.
+    if chat && let Some(cfg) = &mut config {
+        for profile in cfg.harness_profiles.values_mut() {
+            profile.approval_policy = None;
+        }
+    }
+    let mut profile = None;
+    let mut covered = Profiles::default();
+    if chat && write {
         let scope = chat_scope(full);
-        (scope, None, Profiles::default(), grants.enabled(scope))
-    } else {
-        let cfg = crate::runtime_config::load_validated_forgra_config(root)?;
+        if !grants.enabled(scope) {
+            scopes.push(scope);
+        }
+    } else if full {
+        let cfg = config.as_deref().context("Missing Muse configuration")?;
         let name = cfg
             .roles
             .get(&role.manual_profile())
             .context("Missing Muse role mapping")?;
-        let current = profiles(root, &cfg)?;
+        covered = profiles(&root, cfg)?;
         ensure!(
             cfg.harness_profiles.get(name).is_some_and(
                 |p| p.harness == HarnessKind::Muse && p.harness_options() == req.options
-            ) && current.fingerprints.contains_key(name),
+            ) && covered.fingerprints.contains_key(name),
             "Muse Full Access options differ from the configured profile. Remove overrides or update the mapped Muse profile."
         );
-        let fingerprint = &current.fingerprints[name];
-        let granted = grants.workflow_full_access.get(name) == Some(fingerprint);
-        policy.unsandboxed = cfg!(windows)
-            && granted
-            && grants.windows_unsandboxed_workflow.get(name) == Some(fingerprint);
-        (
-            Scope::WorkflowFullAccess,
-            Some(name.clone()),
-            current,
-            granted,
-        )
-    };
+        if grants.workflow_full_access.get(name) != covered.fingerprints.get(name) {
+            scopes.push(Scope::WorkflowFullAccess);
+        }
+        profile = Some(name.clone());
+    }
     Ok((
         policy.clone(),
-        Some((
-            Consent {
-                root: root.clone(),
-                path,
-                scope,
-                policy,
-                role,
-                options: req.options.clone(),
-                profile,
-                profiles,
-            },
-            granted,
-        )),
+        Some(Consent {
+            root,
+            path,
+            scopes,
+            chat,
+            common_dir,
+            config,
+            policy,
+            role,
+            options: req.options.clone(),
+            profile,
+            profiles: covered,
+        }),
     ))
 }

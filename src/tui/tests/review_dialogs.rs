@@ -3910,8 +3910,14 @@ async fn review_provider_replay_and_default_permissions() {
                 if harness == InteractiveHarness::Muse
                     && app.pending_user_question_dialog().is_some()
                 {
-                    assert!(input.starts_with("Fix"));
-                    assert!(render_to_text(&mut app, 120, 35).contains("Grant permission"));
+                    let text = render_to_text(&mut app, 120, 35);
+                    assert!(text.contains("Grant permission"));
+                    if !input.starts_with("Fix") {
+                        assert_eq!(input, "/review");
+                        assert!(
+                            text.contains("unsandboxed-shell") && !text.contains("Writable chat")
+                        );
+                    }
                     app.handle_key(
                         KeyEvent::new(KeyCode::Char('1'), KeyModifiers::NONE),
                         &tx,

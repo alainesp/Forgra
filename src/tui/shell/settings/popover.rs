@@ -108,7 +108,7 @@ impl TuiApp {
                         entries: &entries,
                         selected: *selected,
                         hit_kind: PopoverHitKind::MuseTrustOption,
-                        hint: None,
+                        hint: Some(crate::muse_trust::SHELL_WARNING),
                     },
                 );
             }
@@ -402,8 +402,24 @@ impl TuiApp {
             .max(display_width(render.title) as u16)
             .saturating_add(8)
             .clamp(24, 110);
-        let popup = self.settings_popover_rect(width, height, area);
+        let extra = if render.hint.is_some() { 3 } else { 0 };
+        let mut popup = self.settings_popover_rect(width, height + extra, area);
         frame.render_widget(Clear, popup);
+        if let Some(hint) = render.hint
+            && popup.height > extra + 2
+        {
+            popup.height -= extra;
+            frame.render_widget(
+                Paragraph::new(hint)
+                    .wrap(ratatui::widgets::Wrap { trim: true })
+                    .style(Style::default().fg(self.palette.warning)),
+                Rect {
+                    y: popup.bottom(),
+                    height: extra,
+                    ..popup
+                },
+            );
+        }
         let items = render
             .entries
             .iter()

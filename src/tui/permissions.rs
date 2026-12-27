@@ -3,6 +3,7 @@
 use super::*;
 use crate::git::GitRepo;
 use crate::harness_adapters::approval::Resolution;
+use crate::muse_trust::{Grants as MuseGrants, Scope as MuseScope};
 use crate::opencode_trust::chat::Authorization as ChatAuthorization;
 use crate::runtime_config::load_validated_forgra_config;
 use ApprovalPolicy as Policy;
@@ -38,6 +39,7 @@ enum Authorization {
         grant: Option<String>,
     },
     MuseChat {
+        shell: bool,
         granted: bool,
         workspace: bool,
     },
@@ -198,10 +200,14 @@ impl Snapshot {
             (Provider::Claude, Mode::Default | Mode::Review) => {
                 Self::claude_authorization(root, mode)?
             }
-            (Provider::Muse, Mode::Default) => {
-                let (granted, workspace) =
-                    crate::muse_trust::chat_grants(root, snapshot.requested == Policy::FullAccess)?;
-                Authorization::MuseChat { granted, workspace }
+            (Provider::Muse, Mode::Default | Mode::Review) => {
+                let grants = MuseGrants::for_verified_root(root)?;
+                Authorization::MuseChat {
+                    shell: grants.enabled(MuseScope::UnsandboxedShell),
+                    granted: mode == Mode::Review
+                        || grants.chat_enabled(snapshot.requested == Policy::FullAccess),
+                    workspace: mode == Mode::Default && grants.enabled(MuseScope::Workspace),
+                }
             }
             _ => Authorization::None,
         };
@@ -471,7 +477,8 @@ impl Snapshot {
     }
 
     pub(super) fn confirm_muse_chat(&mut self) {
-        if let Authorization::MuseChat { granted, .. } = &mut self.authorization {
+        if let Authorization::MuseChat { shell, granted, .. } = &mut self.authorization {
+            *shell = true;
             *granted = true;
         }
     }
@@ -529,17 +536,26 @@ impl Snapshot {
                     "OpenCode repository trust changed. Retry submission."
                 );
             }
-            Authorization::MuseChat { granted, workspace } => {
-                let (current, trusted) =
-                    crate::muse_trust::chat_grants(&root, self.requested == Policy::FullAccess)?;
+            Authorization::MuseChat {
+                shell,
+                granted,
+                workspace,
+            } => {
+                let grants = MuseGrants::for_verified_root(&root)?;
                 ensure!(
-                    trusted == *workspace,
-                    "Muse workspace trust changed. Retry submission."
+                    !shell || grants.enabled(MuseScope::UnsandboxedShell),
+                    "Muse shell authorization changed. Review unsandboxed-shell before submitting again."
                 );
-                ensure!(
-                    !granted || current,
-                    "Muse chat authorization changed. Retry submission."
-                );
+                if self.mode == Mode::Default {
+                    ensure!(
+                        grants.enabled(MuseScope::Workspace) == *workspace,
+                        "Muse workspace trust changed. Retry submission."
+                    );
+                    ensure!(
+                        !granted || grants.chat_enabled(self.requested == Policy::FullAccess),
+                        "Muse chat authorization changed. Retry submission."
+                    );
+                }
             }
             _ if self.inherited_antigravity_full_access()
                 && self.configured == HarnessKind::Antigravity =>

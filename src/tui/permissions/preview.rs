@@ -118,6 +118,7 @@ impl Snapshot {
                 Some("chat-full-access grant required")
             }
             Authorization::MuseChat { granted: false, .. } => Some("chat grant required"),
+            Authorization::MuseChat { shell: false, .. } => Some("shell grant required"),
             Authorization::OpenCodeChat(scope) if !scope.repository => {
                 Some("repository trust required")
             }

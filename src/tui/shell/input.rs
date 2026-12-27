@@ -2275,9 +2275,9 @@ impl TuiApp {
                 }
             }
             PopoverHitKind::MuseTrustOption(index) => {
-                if let Some(SettingsPopover::MuseTrust { selected, .. }) =
+                if let Some(SettingsPopover::MuseTrust { selected, grants }) =
                     &mut self.settings.popover
-                    && index < 4
+                    && index < grants.len()
                 {
                     *selected = index;
                 }

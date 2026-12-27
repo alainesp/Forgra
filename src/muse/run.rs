@@ -153,23 +153,12 @@ async fn confirm(
     Ok(true)
 }
 
-async fn confirm_retry(req: &HarnessRequest, saved: &State, policy: &Policy) -> Result<()> {
-    // A new sandbox grant can only apply to a fresh session with the same profile.
-    let previous = Policy {
-        unsandboxed: policy.unsandboxed,
-        ..saved.policy.clone()
-    };
+async fn confirm_retry(req: &HarnessRequest) -> Result<()> {
     ensure!(
-        previous == *policy
-            && saved.model == req.options.model
-            && saved.effort == req.options.effort,
-        "Muse permissions or selection changed. Restore the original settings or retry the step explicitly."
+        req.execution.control.muse_consent && req.execution.live_question_channels().is_some(),
+        "Muse delivery uncertain. Inspect the retained worktree and confirm a fresh session in the owning TUI."
     );
-    let sandbox = if policy.unsandboxed {
-        "Shell commands will run as your Windows account without Muse filesystem or network isolation."
-    } else {
-        "The Muse shell sandbox will be enabled."
-    };
+    let sandbox = crate::muse_trust::SHELL_WARNING;
     let question = Consent::confirmation(
         format!(
             "Retry interrupted Muse step {}?\nThe previous turn may have made changes. Inspect the retained worktree before retrying.\nA fresh session will receive the step prompt again and keep existing edits. {sandbox}",
@@ -178,11 +167,13 @@ async fn confirm_retry(req: &HarnessRequest, saved: &State, policy: &Policy) -> 
         "Retry in fresh session",
     );
     ensure!(confirm(req, None, question).await?, "Muse retry cancelled");
-    ensure!(
-        resolve(req, false)? == *policy,
-        "Muse authorization changed"
-    );
     Ok(())
+}
+
+enum SessionStart {
+    Fresh,
+    Resume(State),
+    Retry(State),
 }
 
 pub(crate) async fn execute(
@@ -206,34 +197,49 @@ pub(crate) async fn execute(
         "Muse launch cancelled"
     );
     let policy = resolve(req, chat.is_some())?;
+    // Handle local recovery before opening a host. A verified result does
+    // not need a provider connection, and retains its original approval audit.
+    let mut start = SessionStart::Fresh;
+    if let Some(recovery) = &ws.muse_recovery
+        && let Some(mut saved) = recovery.prior(req, root, chat.is_some(), &policy)?
+    {
+        if saved.complete && chat.is_none() {
+            if let Some(result) = saved.completed_result(&policy, prompt)? {
+                if let Some(audit) = &result.actual.approval {
+                    req.execution.output.record_approval(audit);
+                }
+                return Ok(result);
+            }
+        } else if chat.is_none() && policy.shell && (recovery.fresh || saved.pending.is_none()) {
+            confirm_retry(req).await?;
+            start = SessionStart::Retry(saved);
+        } else {
+            ensure!(
+                saved.policy.can_resume(&policy),
+                "Muse restrictions changed. Inspect retained work and retry explicitly or use /fresh."
+            );
+            ensure!(
+                saved.complete || saved.pending.is_some(),
+                "Muse delivery uncertain. Inspect the workspace and retry explicitly."
+            );
+            if saved.pending.is_some() {
+                saved.verify_snapshot()?;
+            }
+            saved.policy.clone_from(&policy);
+            start = SessionStart::Resume(saved);
+        }
+        // Snapshot verification and human confirmation can both take time.
+        policy.recheck(req, chat.is_some())?;
+    }
     #[cfg(not(test))]
-    let mut cmd = muse_command(&resolve_muse()?);
+    let exe = resolve_muse()?;
     #[cfg(test)]
-    let fixture = crate::test_support::muse_fixture()?;
-    #[cfg(test)]
-    let mut cmd = muse_command(&fixture.1);
+    let (_fixture, exe) = crate::test_support::muse_fixture()?;
+    let mut cmd = serve_command(&exe, HostKind::Execution(&policy));
     ws.project_environment.apply_to_tokio_command(&mut cmd);
     cmd.env("MUSE_NO_AUTO_UPDATE", "1")
         .env("MUSE_LOGIN", "0")
-        .current_dir(&req.cwd)
-        .arg("serve");
-    if policy.unsandboxed {
-        cmd.arg("--disable-sandbox");
-    }
-    if !policy.write {
-        cmd.arg("--disable-write");
-    }
-    if !policy.shell {
-        cmd.arg("--disable-shell");
-    }
-    if policy.trusted {
-        cmd.arg("--trust-workspace");
-    }
-    cmd.stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .kill_on_drop(true);
-    configure_async_process_group(&mut cmd, ProcessTermination::ProcessTree);
+        .current_dir(&req.cwd);
     if let Some(host) = chat.as_ref() {
         host.verify_permissions()?;
     }
@@ -266,9 +272,15 @@ pub(crate) async fn execute(
         biased;
         _ = req.execution.control.cancellation_token.cancelled() => Err(anyhow::anyhow!("Muse cancelled")),
         _ = tokio::time::sleep(req.timeout), if !req.timeout.is_zero() => Err(anyhow::anyhow!("Muse turn timed out")),
-        result = run(&mut rpc, req, root, policy, prompt, plan, &mut chat, &mut active) => result,
+        result = run(&mut rpc, req, root, policy, start, prompt, plan, &mut chat, &mut active) => result,
     };
-    if let Some((id, turn)) = active {
+    // Revocation blocks new input, including answers, without cancelling
+    // commands the user has already authorized.
+    if let Some((id, turn)) = active
+        && !result
+            .as_ref()
+            .is_err_and(|e| e.is::<super::dialog::AnswerBlocked>())
+    {
         let _ = timeout(
             Duration::from_secs(2),
             rpc.call(
@@ -429,6 +441,7 @@ async fn run(
     req: &HarnessRequest,
     root: &Utf8Path,
     policy: Policy,
+    start: SessionStart,
     prompt: &str,
     plan: bool,
     chat: &mut Option<&mut dyn Chat>,
@@ -437,83 +450,11 @@ async fn run(
     initialize(rpc).await?;
     let ws = &req.execution.workspace;
     let recovery = ws.muse_recovery.as_ref();
-    let prompt_sha256 = crate::trust_store::sha256_hex(prompt.as_bytes());
-    let mut old = None;
-    let mut retry = None;
-    if let Some(r) = recovery
-        && r.path.try_exists()?
-    {
-        let mut saved = Recovery::load(&r.path)?;
-        if !r.fresh
-            && (!saved.complete
-                || chat.is_some()
-                || saved.attempt == req.execution.control.attempt
-                || saved.result.is_none())
-        {
-            if chat.is_some()
-                && req.harness_role != Some(HarnessRole::WorkflowAsk)
-                && let Some(target) = &ws.catalog_root
-            {
-                saved.bind_chat_target(target);
-            }
-            ensure!(
-                saved.workspace == root
-                    && saved.cwd == req.cwd
-                    && saved.target == ws.catalog_root
-                    && saved.invocation == req.step_id,
-                "Muse workspace or invocation changed. Retry explicitly or use /fresh."
-            );
-            // An interrupted turn without a pending question cannot be resumed safely.
-            // Only the owning TUI can authorize a new submission here.
-            if !saved.complete
-                && saved.pending.is_none()
-                && chat.is_none()
-                && policy.write
-                && req.execution.control.muse_consent
-                && req.execution.live_question_channels().is_some()
-            {
-                confirm_retry(req, &saved, &policy).await?;
-                retry = Some(saved);
-            } else if saved.policy != policy {
-                bail!("Muse restrictions changed. Retry explicitly or use /fresh.");
-            } else if saved.complete && chat.is_none() {
-                ensure!(
-                    saved.model == req.options.model && saved.effort == req.options.effort,
-                    "Muse selection changed. Retry explicitly."
-                );
-                let previous = saved
-                    .prompt_sha256
-                    .as_deref()
-                    .context("Missing Muse prompt identity. Retry explicitly.")?;
-                if policy.write {
-                    saved.verify_snapshot()?;
-                }
-                let result = saved.result.context(
-                    "Missing durable Muse result. Inspect the workspace and retry explicitly.",
-                )?;
-                // Structured repairs and queue clarifications can share the attempt.
-                if previous == prompt_sha256 {
-                    if let Some(audit) = &result.actual.approval {
-                        req.execution.output.record_approval(audit);
-                    }
-                    return Ok(result);
-                }
-            } else {
-                ensure!(
-                    saved.complete || saved.pending.is_some(),
-                    "Muse delivery uncertain. Inspect the workspace and retry explicitly."
-                );
-                if saved.pending.is_some() {
-                    ensure!(
-                        saved.model == req.options.model && saved.effort == req.options.effort,
-                        "Pending Muse selection changed"
-                    );
-                    saved.verify_snapshot()?;
-                }
-                old = Some(saved);
-            }
-        }
-    }
+    let (old, mut retry) = match start {
+        SessionStart::Fresh => (None, None),
+        SessionStart::Resume(saved) => (Some(saved), None),
+        SessionStart::Retry(saved) => (None, Some(saved)),
+    };
     let start = if let Some(saved) = &old {
         let read = rpc
             .call("session/read", json!({"sessionId":saved.session}))
@@ -533,6 +474,7 @@ async fn run(
         }
         let params =
             json!({"sessionId":saved.session,"commandId":Uuid::now_v7(),"history":"snapshot"});
+        policy.recheck(req, chat.is_some())?;
         let resumed = rpc.call("session/resume", params).await?;
         if completed {
             ensure!(
@@ -589,7 +531,7 @@ async fn run(
         complete: false,
         result: None,
         attempt: req.execution.control.attempt,
-        prompt_sha256: Some(prompt_sha256),
+        prompt_sha256: Some(crate::trust_store::sha256_hex(prompt.as_bytes())),
         model: None,
         effort: None,
         forked_from: None,
@@ -636,15 +578,20 @@ async fn run(
         audit.effective = crate::harness_adapters::ApprovalPolicy::Auto;
         audit.provider_setting = "promptUnmatched".into();
         let reason = "Muse Native Auto could not be confirmed. Using conservative approval";
-        if chat.is_some() {
-            audit.add_reason(reason);
-        } else {
-            audit.reason = Some(reason.into());
-        }
+        audit.add_reason(reason);
     }
     req.execution.output.record_approval(&audit);
     if let Some(host) = chat.as_mut() {
         host.approval(audit.clone())?;
+    } else if policy.shell {
+        emit_workflow_event(
+            req,
+            TranscriptEvent::tool_output(
+                Some("approval".into()),
+                Some("muse".into()),
+                audit.notice_for_provider(true, "Muse"),
+            ),
+        );
     }
     if continuing {
         let history = turn_history(rpc, &state, &start).await?;
@@ -681,10 +628,7 @@ async fn run(
     }
     let mut opening = chat.is_some();
     loop {
-        ensure!(
-            resolve(req, chat.is_some())? == policy,
-            "Muse authorization changed"
-        );
+        policy.recheck(req, chat.is_some())?;
         if opening && let Some(host) = chat.as_mut() {
             host.verify_permissions()?;
             host.opened(id).await?;
@@ -742,7 +686,7 @@ async fn run(
                 } => {
                     use crate::acp::Delivery;
                     let host = chat.as_mut().context("Missing Muse chat")?;
-                    let authorized = || resolve(req, true).is_ok_and(|current| current == policy);
+                    let authorized = || policy.recheck(req, true).is_ok();
                     if !input.images.is_empty() || !authorized() {
                         host.delivery(input.id, Delivery::NotSent).await?;
                         continue;
@@ -1336,7 +1280,7 @@ async fn initialize(rpc: &mut Rpc) -> Result<()> {
                 "capabilities":{"userInputDialogs":true}
             }),
         )
-        .await?;
+        .await.context("Muse initialization failed. Check that muse serve supports the required --disable-sandbox flag.")?;
     validate_host(&init, "durable")?;
     rpc.initialized().await
 }
@@ -1363,17 +1307,11 @@ pub(crate) async fn fork(
         "Invalid Muse fork owner"
     );
     #[cfg(not(test))]
-    let mut cmd = muse_command(&resolve_muse()?);
+    let exe = resolve_muse()?;
     #[cfg(test)]
-    let fixture = crate::test_support::muse_fixture()?;
-    #[cfg(test)]
-    let mut cmd = muse_command(&fixture.1);
-    cmd.current_dir(root)
-        .args(["serve", "--disable-write", "--disable-shell"])
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null());
-    configure_async_process_group(&mut cmd, ProcessTermination::ProcessTree);
+    let (_fixture, exe) = crate::test_support::muse_fixture()?;
+    let mut cmd = serve_command(&exe, HostKind::Fork);
+    cmd.current_dir(root).stderr(Stdio::null());
     let mut child = cmd.spawn()?;
     let mut tree = AsyncProcessTree::attach(&child, "Muse fork", ProcessTermination::ProcessTree);
     let mut rpc = Connection::new(

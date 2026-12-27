@@ -39,6 +39,7 @@ fn muse_probe(args: &[String]) -> Result<()> {
         println!("{}", json!({"schemaVersion":1,"allowance":null}));
         return Ok(());
     }
+    assert_eq!(args.iter().filter(|a| *a == "--disable-sandbox").count(), 1);
     let execution = !args.iter().any(|a| a == "--no-session-log");
     if !execution {
         if let Some(path) = env::var_os("FORGRA_FIXTURE_MUSE_COUNT") {
@@ -52,6 +53,7 @@ fn muse_probe(args: &[String]) -> Result<()> {
             args,
             [
                 "serve",
+                "--disable-sandbox",
                 "--no-session-log",
                 "--disable-write",
                 "--disable-shell"
@@ -176,11 +178,19 @@ fn muse_probe(args: &[String]) -> Result<()> {
                 let prompt = params["input"][0]["text"].as_str().unwrap();
                 let schema = fixture_schema_title(prompt);
                 if schema.as_deref() == Some("ImplementationResult") {
-                    assert_eq!(args, ["serve"]);
+                    assert_eq!(args, ["serve", "--disable-sandbox"]);
                 } else if schema.as_deref() == Some("ReviewResultV3") {
-                    assert_eq!(args, ["serve", "--disable-write"]);
+                    assert_eq!(args, ["serve", "--disable-sandbox", "--disable-write"]);
                 } else {
-                    assert_eq!(args, ["serve", "--disable-write", "--disable-shell"]);
+                    assert_eq!(
+                        args,
+                        [
+                            "serve",
+                            "--disable-sandbox",
+                            "--disable-write",
+                            "--disable-shell"
+                        ]
+                    );
                 }
                 println!(
                     "{}",

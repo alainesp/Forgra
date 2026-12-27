@@ -138,11 +138,19 @@ mod tests {
         use crate::muse_trust::{Action, Scope, resolve, update};
         let (_dir, root) = crate::test_support::temp_git_repo();
         let mut r = request(HarnessKind::Muse);
+        r.cwd = root.clone();
         r.execution.workspace.catalog_root = Some(root.clone());
         r.options.approval_policy = Some(ApprovalPolicy::FullAccess);
         r.harness_role = Some(HarnessRole::ReviewLow);
         assert!(!resolve(&r, false).unwrap().shell);
         r.step_id = "review".into();
+        assert!(
+            resolve(&r, false)
+                .unwrap_err()
+                .to_string()
+                .contains("grant unsandboxed-shell")
+        );
+        update(&root, Action::Grant, Some(Scope::UnsandboxedShell)).unwrap();
         let review = resolve(&r, false).unwrap();
         assert!(review.shell && !review.write && !review.trusted);
         assert_eq!(review.mode, "promptUnmatched");
@@ -224,7 +232,10 @@ mod tests {
             std::fs::write(root.join(marker), "").unwrap();
         }
         let mut req = request(HarnessKind::Muse);
+        use crate::muse_trust::{Action, Scope, update};
+        update(&root, Action::Grant, Some(Scope::UnsandboxedShell)).unwrap();
         req.cwd = root.clone();
+        req.execution.workspace.catalog_root = Some(root.clone());
         req.step_id = "review".into();
         req.harness_role = Some(HarnessRole::WorkflowReview);
         req.timeout = Duration::from_secs(10);
@@ -303,6 +314,7 @@ mod tests {
         use crate::muse_trust::{Action, Scope, missing, update};
         let (_dir, root) = crate::test_support::temp_git_repo();
         let mut req = request(HarnessKind::Muse);
+        req.cwd = root.clone();
         req.execution.workspace.catalog_root = Some(root.clone());
         req.harness_role = Some(HarnessRole::WorkflowImplement);
         req.mode = StepMode::Mutating;
@@ -347,6 +359,7 @@ mod tests {
         use crate::muse_trust::{Action, Scope, missing, update};
         let (_dir, root) = crate::test_support::temp_git_repo();
         let mut req = request(HarnessKind::Muse);
+        req.cwd = root.clone();
         req.execution.workspace.catalog_root = Some(root.clone());
         req.harness_role = Some(HarnessRole::WorkflowImplement);
         req.mode = StepMode::Mutating;
@@ -386,6 +399,7 @@ mod tests {
         use crate::muse_trust::{Action, Scope, resolve, update};
         let (_dir, root) = crate::test_support::temp_git_repo();
         let mut req = request(HarnessKind::Muse);
+        req.cwd = root.clone();
         req.execution.workspace.catalog_root = Some(root.clone());
         req.harness_role = Some(HarnessRole::ImplementLow);
         req.mode = StepMode::Mutating;
@@ -410,48 +424,33 @@ mod tests {
         req.options.effort = Some("high".into());
         assert!(resolve(&req, false).is_err());
         req.options.effort = None;
+        let scope = Some(Scope::UnsandboxedShell);
+        assert!(resolve(&req, false).is_err());
+        update(&root, Action::Grant, scope).unwrap();
         let policy = resolve(&req, false).unwrap();
         assert_eq!(policy.mode, "allowAll");
-        assert!(!policy.trusted);
-        assert!(!policy.unsandboxed);
+        assert!(policy.unsandboxed && !policy.trusted);
         assert!(resolve(&req, true).is_err());
-        let scope = Some(Scope::WindowsUnsandboxedWorkflow);
-        if cfg!(windows) {
-            update(&root, Action::Grant, scope).unwrap();
-            let enabled = resolve(&req, false).unwrap();
-            assert!(enabled.unsandboxed && !enabled.trusted);
-            assert_eq!(
-                enabled.audit().sandbox,
-                crate::harness_adapters::CodexSandboxMode::DangerFullAccess
-            );
-            update(&root, Action::Grant, Some(Scope::ChatFullAccess)).unwrap();
-            assert!(!resolve(&req, true).unwrap().unsandboxed);
-            let mut restricted = req.clone();
-            restricted.mode = StepMode::ReadOnly;
-            assert!(!resolve(&restricted, false).unwrap().unsandboxed);
-            restricted = req.clone();
-            restricted.options.approval_policy = None;
-            assert!(!resolve(&restricted, false).unwrap().unsandboxed);
-            update(&root, Action::Revoke, scope).unwrap();
-            assert_eq!(resolve(&req, false).unwrap(), policy);
-            update(&root, Action::Grant, scope).unwrap();
-        } else {
-            assert!(update(&root, Action::Grant, scope).is_err());
-        }
+        update(&root, Action::Grant, Some(Scope::ChatFullAccess)).unwrap();
+        assert!(resolve(&req, true).unwrap().unsandboxed);
+        update(&root, Action::Revoke, scope).unwrap();
+        assert!(resolve(&req, true).is_err() && resolve(&req, false).is_err());
+        let mut restricted = req.clone();
+        restricted.mode = StepMode::ReadOnly;
+        let restricted = resolve(&restricted, false).unwrap();
+        assert!(restricted.unsandboxed && !restricted.shell && !restricted.write);
+        update(&root, Action::Grant, scope).unwrap();
+        assert_eq!(resolve(&req, false).unwrap(), policy);
         update(&root, Action::Revoke, Some(Scope::WorkflowFullAccess)).unwrap();
         assert!(resolve(&req, false).is_err());
         update(&root, Action::Grant, Some(Scope::WorkflowFullAccess)).unwrap();
-        assert!(!resolve(&req, false).unwrap().unsandboxed);
-        if cfg!(windows) {
-            update(&root, Action::Grant, scope).unwrap();
-        }
+        assert_eq!(resolve(&req, false).unwrap(), policy);
         configure("implement_low", "muse-spark-1.1");
-        assert!(update(&root, Action::Grant, scope).is_err());
         assert!(resolve(&req, false).is_err());
         req.options.model = Some("muse-spark-1.1".into());
         assert!(resolve(&req, false).is_err());
         update(&root, Action::Grant, Some(Scope::WorkflowFullAccess)).unwrap();
-        assert!(!resolve(&req, false).unwrap().unsandboxed);
+        assert_eq!(resolve(&req, false).unwrap(), policy);
         configure("implement_high", "muse-spark-1.1");
         req.harness_role = Some(HarnessRole::ImplementHigh);
         assert!(resolve(&req, false).is_err());

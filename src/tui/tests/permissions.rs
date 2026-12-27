@@ -751,6 +751,68 @@ fn interactive_permissions_corrections_keep_consent_across_refresh() -> anyhow::
 }
 
 #[test]
+fn interactive_permissions_muse_shell_tracks_the_managed_owner_and_revocation() -> anyhow::Result<()>
+{
+    use crate::muse_trust::{Action, Scope, update};
+    let (_tmp, owner) = temp_git_root();
+    let app = test_app(owner.clone());
+    let managed = GitRepo::require(&owner)?.acquire_pooled_worktree(Uuid::new_v4(), "implement")?;
+    update(&managed, Action::Grant, Some(Scope::UnsandboxedShell))?;
+    assert!(update(&owner, Action::Inspect, None)?.enabled(Scope::UnsandboxedShell));
+    let mut review = codex_launch_options("inspect");
+    review.preset = Review;
+    review.capture_permissions(&managed, Muse, &app.composer)?;
+    review.verify_permissions(&managed)?;
+    let request = review.muse_request(&managed, false, std::default::Default::default());
+    assert_eq!(
+        request.execution.workspace.catalog_root.as_ref(),
+        Some(&owner)
+    );
+    let policy = crate::muse_trust::resolve(&request, true)?;
+    assert!(policy.shell && !policy.write && !policy.trusted);
+    update(&owner, Action::Grant, Some(Scope::Chat))?;
+    let mut queued = codex_launch_options("queued");
+    queued.capture_permissions(&managed, Muse, &app.composer)?;
+    queued.verify_permissions(&managed)?;
+    update(&owner, Action::Revoke, Some(Scope::UnsandboxedShell))?;
+    assert!(review.verify_permissions(&managed).is_err());
+    assert!(queued.verify_permissions(&managed).is_err());
+    assert!(crate::muse_trust::resolve(&request, true).is_err());
+    Ok(())
+}
+
+#[tokio::test]
+async fn interactive_permissions_muse_cold_and_warm_typing_without_io() -> anyhow::Result<()> {
+    use crate::muse_trust::{Action, Scope, update};
+    let (_tmp, root) = temp_git_root();
+    update(&root, Action::Grant, Some(Scope::Chat))?;
+    let (mut app, tx, logs) = test_app_with_channels(root);
+    app.open_chat_draft(Muse, Default, 0);
+    let (worker, mut rx) = mpsc::unbounded_channel();
+    app.runtime_tx = Some(worker);
+    for label in ["Loading approvals", "shell grant required"] {
+        if label == "shell grant required" {
+            app.handle_tui_message(next_preview(&mut rx).await);
+        }
+        let _guard = super::super::guarded_fs::forbid_io();
+        for c in "abc".chars() {
+            app.handle_key(
+                KeyEvent::new(KeyCode::Char(c), KeyModifiers::NONE),
+                &tx,
+                &logs,
+            )?;
+            let header = composer_header_line_text(&mut app, 190, 30);
+            assert!(
+                header.contains(label) && !header.contains("local user"),
+                "{header}"
+            );
+        }
+    }
+    assert_eq!(app.composer.prompt, "abcabc");
+    Ok(())
+}
+
+#[test]
 fn interactive_permissions_muse_rechecks_only_the_matching_chat_grant() -> anyhow::Result<()> {
     use crate::muse_trust::{Action, Scope, update};
     let (_tmp, root) = temp_git_root();
@@ -802,6 +864,40 @@ fn interactive_permissions_muse_workspace_trust_requires_resubmission() -> anyho
         app.handle_key(enter(), &tx, &logs)?;
         assert_eq!(app.captured_chat_launches.unwrap().len(), 1);
     }
+    Ok(())
+}
+
+#[tokio::test]
+async fn interactive_permissions_muse_declining_git_review_stops_before_launch()
+-> anyhow::Result<()> {
+    use crate::muse_trust::{Action, Scope, update};
+    let (_tmp, root) = temp_git_root();
+    fs::write(root.join("tracked.txt"), "changed")?;
+    let script = super::chat::muse_consent_fixture(&root);
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    let (logs, _) = mpsc::unbounded_channel();
+    let mut app = test_app(root.clone());
+    app.open_chat_draft(Muse, Default, 0);
+    app.composer.set_prompt("/review".into());
+    app.handle_key(enter(), &tx, &logs)?;
+    app.handle_key(enter(), &tx, &logs)?;
+    let mut asked = false;
+    while app.focused_chat().unwrap().status.is_running() {
+        app.handle_tui_message_with_sender(receive_tui_message(&mut rx).await, &tx);
+        if app.pending_user_question_dialog().is_some() {
+            assert!(!asked);
+            asked = true;
+            let text = render_to_text(&mut app, 140, 40);
+            assert!(
+                text.contains("unsandboxed-shell") && text.contains("> 2. Cancel"),
+                "{text}"
+            );
+            app.handle_key(enter(), &tx, &logs)?;
+        }
+    }
+    assert!(asked);
+    assert!(!script.join("launches").exists());
+    assert!(!update(&root, Action::Inspect, None)?.enabled(Scope::UnsandboxedShell));
     Ok(())
 }
 
@@ -1069,6 +1165,7 @@ async fn check_interactive_requests(provider: InteractiveHarness) -> anyhow::Res
                 Muse => {
                     use crate::muse_trust::{Action, Scope, update};
                     super::chat::muse_consent_fixture(&root);
+                    update(&root, Action::Grant, Some(Scope::UnsandboxedShell))?;
                     update(
                         &root,
                         Action::Grant,
@@ -1221,6 +1318,13 @@ async fn check_interactive_requests(provider: InteractiveHarness) -> anyhow::Res
                     assert_eq!(audit.provider_setting, agent);
                 }
                 Muse => {
+                    let launches = fs::read_to_string(root.join(".git/muse-fixture/launches"))?;
+                    let expected_args = match mode {
+                        Default => "serve --disable-sandbox",
+                        Plan => "serve --disable-sandbox --disable-write --disable-shell",
+                        Review => "serve --disable-sandbox --disable-write",
+                    };
+                    assert_eq!(launches.trim(), expected_args);
                     let requests = fs::read_to_string(root.join(".git/muse-fixture/requests"))?;
                     assert!(
                         requests.lines().any(|l| l.contains("turn/start")
@@ -1790,11 +1894,10 @@ fn interactive_permissions_muse_implementation_needs_git_before_replacing_plan()
         assert_eq!(tab.session_id, session);
         assert_eq!(tab.proposal.as_ref().unwrap().text, "Plan body");
         init_git_repo(&root);
-        crate::muse_trust::update(
-            &root,
-            crate::muse_trust::Action::Grant,
-            Some(crate::muse_trust::Scope::Chat),
-        )?;
+        use crate::muse_trust::{Action, Scope, update};
+        for scope in [Scope::Chat, Scope::UnsandboxedShell] {
+            update(&root, Action::Grant, Some(scope))?;
+        }
         app.activate_tab_by_id(origin);
         app.handle_key(enter(), &tx, &logs)?;
         let launches = app.captured_chat_launches.unwrap();

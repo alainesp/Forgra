@@ -677,8 +677,10 @@ impl TuiApp {
                 use crate::muse_trust::Action;
                 match key.code {
                     KeyCode::Esc => return,
-                    KeyCode::Up | KeyCode::BackTab => selected = (selected + 3) % 4,
-                    KeyCode::Down | KeyCode::Tab => selected = (selected + 1) % 4,
+                    KeyCode::Up | KeyCode::BackTab => {
+                        selected = (selected + grants.len() - 1) % grants.len()
+                    }
+                    KeyCode::Down | KeyCode::Tab => selected = (selected + 1) % grants.len(),
                     KeyCode::Char('+') => return self.muse_grants(selected, Action::Grant),
                     KeyCode::Char('-') => return self.muse_grants(selected, Action::Revoke),
                     _ => {}

@@ -2984,6 +2984,7 @@ fn writable_chat_root(harness: InteractiveHarness) -> (TempDir, Utf8PathBuf) {
     } else if harness == InteractiveHarness::Muse {
         use crate::muse_trust::{Action, Scope, update};
         update(&root, Action::Grant, Some(Scope::Chat)).unwrap();
+        update(&root, Action::Grant, Some(Scope::UnsandboxedShell)).unwrap();
     }
     (temp, root)
 }

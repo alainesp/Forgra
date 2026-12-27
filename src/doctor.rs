@@ -257,7 +257,11 @@ fn muse_launcher(path: Option<std::path::PathBuf>) -> HarnessCapability {
         version: None,
         path: path.map(|p| p.display().to_string()),
         auth: "unknown".into(),
-        adapter: harness_adapter_detail(HarnessKind::Muse).unwrap().into(),
+        adapter: format!(
+            "{}. {}",
+            harness_adapter_detail(HarnessKind::Muse).unwrap(),
+            crate::muse_trust::SHELL_WARNING
+        ),
     }
 }
 
@@ -423,7 +427,9 @@ fn harness_adapter_detail(harness: HarnessKind) -> Option<&'static str> {
         HarnessKind::Claude => {
             Some("Claude Code (embedded ACP v1), restricted inspection, forgra trust claude")
         }
-        HarnessKind::Muse => Some("muse serve (MSP), run CLI Doctor for a live probe"),
+        HarnessKind::Muse => {
+            Some("muse serve --disable-sandbox (MSP), run CLI Doctor for a live probe")
+        }
         HarnessKind::OpenCode => Some(
             "opencode acp (ACP v1), OPENCODE_CONFIG_CONTENT read-only agent for read-only roles, repository trust with forgra trust opencode",
         ),
@@ -618,7 +624,7 @@ mod tests {
                 (
                     HarnessKind::Muse,
                     "muse",
-                    "muse serve (MSP), run CLI Doctor for a live probe"
+                    "muse serve --disable-sandbox (MSP), run CLI Doctor for a live probe"
                 ),
                 (
                     HarnessKind::Claude,
@@ -787,6 +793,8 @@ mod tests {
         assert_eq!(installed.path.as_deref(), Some("fake-muse"));
         assert!(installed.executable_available() && !installed.available);
         assert_eq!(installed.version, None);
+        assert!(installed.adapter.contains("--disable-sandbox"));
+        assert!(installed.adapter.contains(crate::muse_trust::SHELL_WARNING));
         assert_eq!(installed.readiness(), Readiness::Unknown);
         assert_eq!(muse_launcher(None).readiness(), Readiness::Unavailable);
     }
@@ -799,7 +807,7 @@ mod tests {
             available: false,
             version: Some("1.5.4".into()),
             auth: "unknown".into(),
-            adapter: "Muse sandbox unavailable".into(),
+            adapter: "Missing MSP sandboxAvailability".into(),
         };
         assert_eq!(capability.readiness(), Readiness::Unknown);
         let text = format_report(&DoctorReport {
@@ -809,7 +817,7 @@ mod tests {
             recent_crashes: vec![],
         });
         assert!(text.contains("check   muse"));
-        assert!(text.contains("sandbox unavailable"));
+        assert!(text.contains("Missing MSP sandboxAvailability"));
     }
 
     #[test]

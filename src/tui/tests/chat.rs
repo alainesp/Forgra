@@ -4314,7 +4314,10 @@ async fn check_muse_chat(fingerprint: &str) {
                 asked = true;
                 let text = render_to_text(&mut app, 130, 36);
                 assert!(
-                    text.contains("chat-full-access") && text.contains("> 2. Cancel"),
+                    text.contains("chat-full-access")
+                        && text.contains("unsandboxed-shell")
+                        && text.contains("local user")
+                        && text.contains("> 2. Cancel"),
                     "{text}"
                 );
                 assert!(!script.join("requests").exists());
@@ -4329,10 +4332,9 @@ async fn check_muse_chat(fingerprint: &str) {
                 && !grants.enabled(Scope::Workspace)
                 && !grants.enabled(Scope::WorkflowFullAccess)
         );
-        assert_eq!(
-            grants.enabled(Scope::ChatFullAccess),
-            action == KeyCode::Char('1')
-        );
+        for scope in [Scope::ChatFullAccess, Scope::UnsandboxedShell] {
+            assert_eq!(grants.enabled(scope), action == KeyCode::Char('1'));
+        }
         if action != KeyCode::Char('1') {
             assert_eq!(app.composer.prompt, "hello");
             assert!(!script.join("requests").exists());
@@ -4449,6 +4451,7 @@ async fn muse_consent_queued_follow_up_cancellation_recovers_remaining_inputs() 
     let (_temp, root) = temp_git_root();
     let script = muse_consent_fixture(&root);
     update(&root, Action::Grant, Some(Scope::Chat)).unwrap();
+    update(&root, Action::Grant, Some(Scope::UnsandboxedShell)).unwrap();
     let (tx, mut rx) = mpsc::unbounded_channel();
     let (logs, _) = mpsc::unbounded_channel();
     let mut app = test_app(root.clone());

@@ -78,6 +78,12 @@ fn requests(root: &Utf8Path, method: &str) -> Vec<Value> {
         .collect()
 }
 
+fn grant_shell(root: &Utf8Path) -> Result<()> {
+    use crate::muse_trust::{Action, Scope, update};
+    update(root, Action::Grant, Some(Scope::UnsandboxedShell))?;
+    Ok(())
+}
+
 fn writable(req: &mut HarnessRequest, role: HarnessRole) {
     req.harness_role = Some(role);
     req.mode = StepMode::Mutating;
@@ -85,8 +91,128 @@ fn writable(req: &mut HarnessRequest, role: HarnessRole) {
 }
 
 #[tokio::test]
+async fn muse_launch_arguments_follow_role_and_repository() -> Result<()> {
+    use crate::muse_trust::{Action, Scope, update};
+    use HarnessRole::*;
+    let (_dir, root) = crate::test_support::temp_git_repo();
+    let (_other, outside) = crate::test_support::temp_utf8_dir();
+    let restricted = "serve --disable-sandbox --disable-write --disable-shell";
+    let write_args = "serve --disable-sandbox";
+    for (dir, step, role, expected) in [
+        (&outside, "review", WorkflowReview, restricted),
+        (&root, "ask", WorkflowAsk, restricted),
+        (&root, "plan", WorkflowPlan, restricted),
+        (&root, "classification", Classification, restricted),
+        (&root, "diagnostic", WorkflowImplement, restricted),
+        (
+            &root,
+            "review",
+            ReviewHigh,
+            "serve --disable-sandbox --disable-write",
+        ),
+        (&root, "implement", WorkflowImplement, write_args),
+        (&root, "refactor", Refactor, write_args),
+        (
+            &root,
+            "queue_conflict_resolution",
+            ConflictResolution,
+            write_args,
+        ),
+    ] {
+        let mut req = request(dir, step);
+        req.execution.workspace.muse_recovery = None;
+        req.harness_role = Some(role);
+        if matches!(role, WorkflowImplement | Refactor | ConflictResolution) {
+            writable(&mut req, role);
+        }
+        req.execution.workspace.diagnostic = step == "diagnostic";
+        turn(dir, "ok");
+        let path = dir.join(".git/muse-fixture/launches");
+        if expected != restricted {
+            let before = fs::read(&path)?;
+            let error = execute(&req, step, false, None).await.err().unwrap();
+            assert!(error.to_string().contains("grant unsandboxed-shell"));
+            assert_eq!(fs::read(&path)?, before);
+            grant_shell(dir)?;
+        }
+        let result = execute(&req, step, false, None).await?;
+        let audit = result.actual.approval.unwrap();
+        assert!(audit.provider_sandbox.unwrap().contains("sandbox disabled"));
+        assert_eq!(audit.reason.is_some(), expected != restricted);
+        assert_eq!(
+            fs::read_to_string(path)?.lines().last(),
+            Some(expected),
+            "{step}"
+        );
+        if expected != restricted {
+            update(dir, Action::Revoke, Some(Scope::UnsandboxedShell))?;
+        }
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn muse_shell_rejects_grants_from_an_unrelated_repository() -> Result<()> {
+    let (_dir, root) = crate::test_support::temp_git_repo();
+    let (_other, target) = crate::test_support::temp_git_repo();
+    grant_shell(&target)?;
+    for role in [HarnessRole::WorkflowReview, HarnessRole::WorkflowImplement] {
+        let mut req = request(&root, "review");
+        req.harness_role = Some(role);
+        if role == HarnessRole::WorkflowImplement {
+            req.step_id = "implement".into();
+            writable(&mut req, role);
+        }
+        req.execution.workspace.catalog_root = Some(target.clone());
+        assert!(crate::muse_trust::missing(&req, false).is_err());
+        let error = execute(&req, "test", false, None).await.err().unwrap();
+        assert!(error.to_string().contains("repository changed"));
+    }
+    assert!(!root.join(".git/muse-fixture/launches").exists());
+    Ok(())
+}
+
+#[tokio::test]
+async fn muse_usage_probe_launches_restricted_ephemeral_host() -> Result<()> {
+    let (_dir, root) = crate::test_support::temp_git_repo();
+    let (_fixture, exe) = crate::test_support::muse_fixture()?;
+    let script = root.join(".git/muse-fixture");
+    fs::create_dir(&script)?;
+    let mut init = fixture::initialize(fixture::RELEASE_155, "ephemeral");
+    init["sandboxAvailability"] = json!("unavailable");
+    reply(&root, "initialize", init, &[]);
+    reply(&root, "usage/read", json!({}), &[]);
+    let mut stage = Stage::Startup;
+    restricted_probe(&exe, root.as_std_path(), &mut stage, usage_probe).await?;
+    assert_eq!(
+        fs::read_to_string(script.join("launches"))?.trim(),
+        "serve --disable-sandbox --no-session-log --disable-write --disable-shell"
+    );
+    assert_eq!(requests(&root, "usage/read").len(), 1);
+    assert!(requests(&root, "session/start").is_empty());
+    Ok(())
+}
+
+#[tokio::test]
+async fn muse_required_flag_rejection_fails_before_submission() -> Result<()> {
+    let (_dir, root) = crate::test_support::temp_git_repo();
+    let req = request(&root, "ask");
+    let script = root.join(".git/muse-fixture");
+    fs::write(script.join("reject-flag"), "")?;
+    let error = execute(&req, "ask", false, None).await.err().unwrap();
+    assert!(format!("{error:#}").contains("--disable-sandbox"));
+    assert_eq!(
+        fs::read_to_string(script.join("launches"))?.lines().count(),
+        1
+    );
+    assert!(!script.join("requests").exists());
+    Ok(())
+}
+
+#[tokio::test]
 async fn muse_same_attempt_repairs_and_clarifications_are_distinct() -> Result<()> {
     let (_dir, root) = crate::test_support::temp_git_repo();
+    grant_shell(&root)?;
     let mut req = request(&root, "queue_conflict_resolution");
     writable(&mut req, HarnessRole::ConflictResolution);
     let adapters = HarnessAdapterMap::real();
@@ -123,6 +249,7 @@ async fn muse_same_attempt_repairs_and_clarifications_are_distinct() -> Result<(
 #[tokio::test]
 async fn muse_resolver_and_parent_keep_separate_recovery_records() -> Result<()> {
     let (_dir, root) = crate::test_support::temp_git_repo();
+    grant_shell(&root)?;
     let (_owner, target) = crate::test_support::temp_utf8_dir();
     let task = TaskMetadata::new("test", target.clone(), None, TaskKind::Workflow, 1);
     let store = ArtifactStore::create(&target, &task)?;
@@ -154,6 +281,7 @@ async fn muse_resolver_and_parent_keep_separate_recovery_records() -> Result<()>
 #[tokio::test]
 async fn muse_completed_write_requires_unchanged_edits_index_and_head() -> Result<()> {
     let (_dir, root) = crate::test_support::temp_git_repo();
+    grant_shell(&root)?;
     let mut req = request(&root, "implement");
     writable(&mut req, HarnessRole::WorkflowImplement);
     turn(&root, "implemented");
@@ -163,7 +291,24 @@ async fn muse_completed_write_requires_unchanged_edits_index_and_head() -> Resul
     fs::write(&new_file, "new")?;
     let run = || execute(&req, "implement", false, None);
     run().await?;
-    assert_eq!(run().await?.text, "implemented");
+    let path = &req.execution.workspace.muse_recovery.as_ref().unwrap().path;
+    let mut saved = Recovery::load(path)?;
+    saved.policy.unsandboxed = false;
+    saved.result.as_mut().unwrap().actual.approval = Some(saved.policy.audit());
+    saved.save()?;
+    let original = fs::read(path)?;
+    use crate::muse_trust::{Action, Scope, update};
+    update(&root, Action::Revoke, Some(Scope::UnsandboxedShell))?;
+    assert!(run().await.is_err());
+    grant_shell(&root)?;
+    // Reuse is local even if a new host could not start.
+    fs::write(root.join(".git/muse-fixture/reject-flag"), "")?;
+    let replay = run().await?;
+    assert_eq!(replay.text, "implemented");
+    assert_eq!(replay.actual.approval, Some(saved.policy.audit()));
+    assert_eq!(fs::read(path)?, original);
+    assert!(requests(&root, "session/resume").is_empty());
+    assert!(execute(&req, "other prompt", false, None).await.is_err());
     fs::write(&new_file, "changed")?;
     assert!(run().await.is_err());
     fs::write(&new_file, "new")?;
@@ -177,6 +322,7 @@ async fn muse_completed_write_requires_unchanged_edits_index_and_head() -> Resul
     run_git_status_at(&root, ["commit", "--allow-empty", "-m", "advance"])?;
     assert!(run().await.is_err());
     assert_eq!(requests(&root, "turn/start").len(), 1);
+    assert_eq!(requests(&root, "initialize").len(), 1);
     Ok(())
 }
 
@@ -238,6 +384,9 @@ async fn muse_saved_markdown_plan_accepts_free_text_and_choices() -> Result<()> 
             assert!(Recovery::load(path)?.pending.unwrap().answer.is_none());
         }
         answer(notes)?;
+        let mut legacy = Recovery::load(path)?;
+        legacy.policy.unsandboxed = false;
+        legacy.save()?;
         reply(&root, "session/resume", completed(&root, "done", "t"), &[]);
         turn(&root, "<forgra_plan>Decided</forgra_plan>");
         assert_eq!(execute(&req, "Plan", true, None).await?.text, "Decided");
@@ -250,6 +399,7 @@ async fn muse_saved_markdown_plan_accepts_free_text_and_choices() -> Result<()> 
                 .contains(expected)
         );
         assert!(!fs::read_to_string(path)?.contains(expected));
+        assert!(Recovery::load(path)?.policy.unsandboxed);
     }
     Ok(())
 }
@@ -441,8 +591,36 @@ async fn muse_recovery_and_fork_validate_before_accessing_parent() -> Result<()>
     let fork = Recovery::load(&child)?;
     assert_eq!(fork.session, "child");
     assert_eq!(fork.owner, child);
+    let launches = fs::read_to_string(root.join(".git/muse-fixture/launches"))?;
+    assert_eq!(
+        launches.lines().last(),
+        Some("serve --disable-sandbox --disable-write --disable-shell")
+    );
     assert_eq!(requests(&root, "turn/start").len(), 1);
 
+    Ok(())
+}
+
+#[tokio::test]
+async fn muse_sandboxed_shell_chat_needs_handoff_even_with_matching_grants() -> Result<()> {
+    use crate::muse_trust::{Action, Scope, update};
+    let (_dir, root) = crate::test_support::temp_git_repo();
+    grant_shell(&root)?;
+    update(&root, Action::Grant, Some(Scope::Chat))?;
+    let mut req = request(&root, "chat");
+    writable(&mut req, HarnessRole::WorkflowImplement);
+    turn(&root, "reply");
+    let mut chat = TestChat(&root, vec![]);
+    execute(&req, "First", false, Some(&mut chat)).await?;
+    let path = &req.execution.workspace.muse_recovery.as_ref().unwrap().path;
+    assert!(!Recovery::needs_handoff(path, &req)?);
+    let mut legacy = Recovery::load(path)?;
+    legacy.policy.unsandboxed = false;
+    legacy.save()?;
+    assert!(Recovery::needs_handoff(path, &req)?);
+    assert!(execute(&req, "Next", false, Some(&mut chat)).await.is_err());
+    assert!(requests(&root, "session/resume").is_empty());
+    assert_eq!(requests(&root, "turn/start").len(), 1);
     Ok(())
 }
 
@@ -453,6 +631,11 @@ async fn muse_chat_checks_the_recorded_turn_and_cursor_before_continuing() -> Re
     let mut chat = TestChat(&root, vec![]);
     turn(&root, "reply");
     execute(&req, "First", false, Some(&mut chat)).await?;
+    let path = &req.execution.workspace.muse_recovery.as_ref().unwrap().path;
+    let mut legacy = Recovery::load(path)?;
+    legacy.policy.unsandboxed = false;
+    legacy.save()?;
+    assert!(!Recovery::needs_handoff(path, &req)?);
     reply(
         &root,
         "initialize",
@@ -521,6 +704,7 @@ async fn muse_chat_checks_the_recorded_turn_and_cursor_before_continuing() -> Re
 async fn muse_queue_replaces_a_permission_then_retries_the_waiting_conflict() -> Result<()> {
     use crate::queue::{QueueExecutor, QueueItemStatus, QueueStore, enqueue_git_command};
     let (_dir, root) = crate::test_support::temp_git_repo();
+    grant_shell(&root)?;
     let file = root.join("README.md");
     let branch = crate::git::run_git_at(&root, ["branch", "--show-current"])?;
     run_git_status_at(&root, ["checkout", "-b", "incoming"])?;
@@ -566,6 +750,10 @@ async fn muse_queue_replaces_a_permission_then_retries_the_waiting_conflict() ->
     };
     executor.drain().await?;
     let first = token()?;
+    assert_eq!(
+        fs::read_to_string(root.join(".git/muse-fixture/launches"))?.trim(),
+        "serve --disable-sandbox"
+    );
     assert!(store.confirm_item(id).is_err());
     store.answer_conflict_question(id, &json!({"museRequest":first,"index":1}).to_string())?;
     let saved = Recovery::load(&path)?;
@@ -616,6 +804,80 @@ async fn muse_queue_replaces_a_permission_then_retries_the_waiting_conflict() ->
 }
 
 #[tokio::test]
+async fn muse_revoked_shell_blocks_provider_answers_and_legacy_pending_turns() -> Result<()> {
+    use crate::harness_adapters::HarnessExecutionControl;
+    use crate::muse_trust::{Action, Scope, update};
+    let (_dir, root) = crate::test_support::temp_git_repo();
+    grant_shell(&root)?;
+    let mut req = request(&root, "implement");
+    writable(&mut req, HarnessRole::WorkflowImplement);
+    let approval = json!({"sessionId":"chat","turnId":"t","approvalId":"a","toolName":"read",
+        "currentRequirementId":{"approvalId":"a","sourceIndex":0},
+        "availableChoices":[{"scope":"once","choiceId":"once","decision":"approved","label":"Once"}]});
+    reply(
+        &root,
+        "turn/start",
+        json!({"commandId":"$command","turnId":"t",
+        "status":"accepted","startedNewTurn":true,"disposition":"started"}),
+        &[json!({"jsonrpc":"2.0","id":99,"method":"approval/request","params":approval})],
+    );
+    reply(
+        &root,
+        "approval/listPending",
+        json!({"approvals":[approval]}),
+        &[],
+    );
+    reply(&root, "turn/interrupt", json!({}), &[]);
+    let (events, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    let (answers, incoming) = std::sync::mpsc::channel();
+    req.execution.output.event_sender = Some(events);
+    req.execution.control.live_answer_receiver =
+        Some(HarnessExecutionControl::live_answer_receiver(incoming));
+    let revoke = async {
+        while let Some(event) = rx.recv().await {
+            if let HarnessStreamEvent::UserQuestion { batch, .. } = event {
+                let token = crate::acp::question_request_token(&batch.first.question).unwrap();
+                update(&root, Action::Revoke, Some(Scope::UnsandboxedShell)).unwrap();
+                answers
+                    .send(HarnessLiveAnswer {
+                        selected_index: 0,
+                        selected_indices: vec![],
+                        notes: None,
+                        answer: json!({"acpRequest":token, "index":1}),
+                    })
+                    .unwrap();
+                break;
+            }
+        }
+    };
+    let (result, ()) = tokio::time::timeout(Duration::from_secs(15), async {
+        tokio::join!(execute(&req, "edit", false, None), revoke)
+    })
+    .await?;
+    assert!(format!("{:#}", result.err().unwrap()).contains("unsandboxed-shell"));
+    assert!(requests(&root, "turn/interrupt").is_empty());
+    assert!(requests(&root, "approval/decide").is_empty());
+    let path = &req.execution.workspace.muse_recovery.as_ref().unwrap().path;
+    let mut saved = Recovery::load(path)?;
+    assert!(saved.pending.as_ref().unwrap().submitted.is_none());
+    saved.policy.unsandboxed = false;
+    saved.save()?;
+    let original = fs::read(path)?;
+    grant_shell(&root)?;
+    assert!(execute(&req, "edit", false, None).await.is_err());
+    let mut retry = req.clone();
+    let recovery = retry.execution.workspace.muse_recovery.as_mut().unwrap();
+    recovery.fresh = true;
+    let error = execute(&retry, "edit", false, None).await.err().unwrap();
+    assert!(error.to_string().contains("owning TUI"));
+    assert_eq!(requests(&root, "initialize").len(), 1);
+    assert_eq!(fs::read(path)?, original);
+    assert!(requests(&root, "session/resume").is_empty());
+    assert_eq!(requests(&root, "turn/start").len(), 1);
+    Ok(())
+}
+
+#[tokio::test]
 async fn muse_approval_rechecks_index_after_live_decision() -> Result<()> {
     let (_dir, root) = crate::test_support::temp_git_repo();
     let req = request(&root, "chat");
@@ -657,18 +919,17 @@ async fn muse_interrupted_workflow_requires_live_confirmation_for_a_fresh_sessio
     use crate::harness_adapters::{ApprovalPolicy, HarnessExecutionControl, HarnessQuestionKind};
     use crate::muse_trust::{Action, Scope, update};
     let (_dir, root) = crate::test_support::temp_git_repo();
-    let (_config_dir, config) = crate::test_support::temp_git_repo();
     crate::artifacts::write_json(
-        crate::harness_config::config_path(&config),
+        crate::harness_config::config_path(&root),
         &json!({
             "roles":{"implement_high":"main"},
             "harness_profiles":{"main":{"harness":"muse","approval_policy":"full_access"}}
         }),
     )?;
-    update(&config, Action::Grant, Some(Scope::WorkflowFullAccess))?;
+    update(&root, Action::Grant, Some(Scope::WorkflowFullAccess))?;
+    grant_shell(&root)?;
     let mut req = request(&root, "implement");
     writable(&mut req, HarnessRole::ImplementHigh);
-    req.execution.workspace.catalog_root = Some(config.clone());
     req.options.approval_policy = Some(ApprovalPolicy::FullAccess);
     let path = req
         .execution
@@ -698,17 +959,15 @@ async fn muse_interrupted_workflow_requires_live_confirmation_for_a_fresh_sessio
     legacy["session"] = json!("interrupted");
     write_json(&path, &legacy)?;
     let original = fs::read(&path)?;
-    if cfg!(windows) {
-        update(
-            &config,
-            Action::Grant,
-            Some(Scope::WindowsUnsandboxedWorkflow),
-        )?;
-    }
     fs::write(root.join("README.md"), "kept")?;
     turn(&root, "implemented");
     req.execution.control.attempt += 1;
     assert!(execute(&req, "retry", false, None).await.is_err());
+    let recovery = req.execution.workspace.muse_recovery.as_mut().unwrap();
+    recovery.fresh = true;
+    let err = execute(&req, "retry", false, None).await.err().unwrap();
+    assert!(err.to_string().contains("owning TUI"));
+    assert_eq!(requests(&root, "initialize").len(), 1);
     assert_eq!(fs::read(&path)?, original);
 
     let (events, mut rx) = tokio::sync::mpsc::unbounded_channel();
@@ -717,7 +976,9 @@ async fn muse_interrupted_workflow_requires_live_confirmation_for_a_fresh_sessio
     req.execution.control.live_answer_receiver =
         Some(HarnessExecutionControl::live_answer_receiver(incoming));
     req.execution.control.muse_consent = true;
-    for index in [1, 0] {
+    for (index, revoke) in [(1, false), (0, true), (0, false)] {
+        let recovery = req.execution.workspace.muse_recovery.as_mut().unwrap();
+        recovery.fresh = index == 1 || revoke;
         let respond = async {
             let Some(HarnessStreamEvent::UserQuestion { batch, .. }) =
                 tokio::time::timeout(Duration::from_secs(5), rx.recv())
@@ -731,11 +992,11 @@ async fn muse_interrupted_workflow_requires_live_confirmation_for_a_fresh_sessio
             assert_eq!(q.restored_indices, [1]);
             assert_eq!(q.options[0].label, "Retry in fresh session");
             assert_eq!(q.options[1].label, "Cancel");
-            assert_eq!(
-                q.question.contains("without Muse filesystem"),
-                cfg!(windows)
-            );
+            assert!(q.question.contains(crate::muse_trust::SHELL_WARNING));
             assert_eq!(requests(&root, "session/start").len(), 1);
+            if revoke {
+                update(&root, Action::Revoke, Some(Scope::UnsandboxedShell)).unwrap();
+            }
             let token = crate::acp::question_request_token(&q.question).unwrap();
             for id in ["stale", token] {
                 answers.send(HarnessLiveAnswer {
@@ -747,10 +1008,14 @@ async fn muse_interrupted_workflow_requires_live_confirmation_for_a_fresh_sessio
             }
         };
         let (result, ()) = tokio::join!(execute(&req, "retry", false, None), respond);
-        if index == 1 {
+        if index == 1 || revoke {
             assert!(result.is_err());
             assert_eq!(fs::read(&path)?, original);
             assert_eq!(requests(&root, "turn/start").len(), 1);
+            assert_eq!(requests(&root, "initialize").len(), 1);
+            if revoke {
+                grant_shell(&root)?;
+            }
         } else {
             assert_eq!(result?.text, "implemented");
         }
@@ -761,7 +1026,7 @@ async fn muse_interrupted_workflow_requires_live_confirmation_for_a_fresh_sessio
     assert_eq!(requests(&root, "turn/start").len(), 2);
     let state = Recovery::load(&path)?;
     assert!(state.complete && state.session == "chat");
-    assert_eq!(state.policy.unsandboxed, cfg!(windows));
+    assert!(state.policy.unsandboxed);
     assert_eq!(fs::read_to_string(root.join("README.md"))?, "kept");
     let history = fs::read_dir(path.parent().unwrap())?
         .map(|entry| entry.unwrap().path())
@@ -774,8 +1039,10 @@ async fn muse_interrupted_workflow_requires_live_confirmation_for_a_fresh_sessio
 #[tokio::test]
 async fn muse_consent_workflow_waits_before_msp_and_rejects_stale_answers() -> Result<()> {
     use crate::harness_adapters::{ApprovalPolicy, HarnessExecutionControl};
-    let (_dir, root) = crate::test_support::temp_git_repo();
     let (_config_dir, config) = crate::test_support::temp_git_repo();
+    let worktree = crate::git::GitRepo::require(&config)?
+        .acquire_pooled_worktree(Uuid::new_v4(), "implement_2")?;
+    let root = worktree.join("project");
     crate::artifacts::write_json(
         crate::harness_config::config_path(&config),
         &json!({
@@ -784,6 +1051,7 @@ async fn muse_consent_workflow_waits_before_msp_and_rejects_stale_answers() -> R
         }),
     )?;
     let mut req = request(&root, "implement_2");
+    req.execution.workspace.workspace_writable_root = Some(worktree);
     req.execution.workspace.catalog_root = Some(config.clone());
     writable(&mut req, HarnessRole::WorkflowImplement);
     req.options.approval_policy = Some(ApprovalPolicy::FullAccess);
@@ -806,6 +1074,9 @@ async fn muse_consent_workflow_waits_before_msp_and_rejects_stale_answers() -> R
                 panic!()
             };
             assert_eq!(step_id, "implement_2");
+            assert!(batch.first.question.contains("unsandboxed-shell"));
+            assert!(batch.first.question.contains("workflow-full-access"));
+            assert_eq!(batch.first.restored_indices, [1]);
             assert!(!root.join(".git/muse-fixture/requests").exists());
             assert!(!root.join(".git/muse-fixture/state.json").exists());
             let token = crate::acp::question_request_token(&batch.first.question).unwrap();
@@ -833,7 +1104,8 @@ async fn muse_consent_workflow_waits_before_msp_and_rejects_stale_answers() -> R
         requests(&root, "session/setApprovalMode")[0]["params"]["mode"],
         "allowAll"
     );
-    assert!(!crate::trust_store::trust_path(&root, HarnessKind::Muse)?.exists());
+    assert!(crate::trust_store::trust_path(&config, HarnessKind::Muse)?.exists());
+    assert!(!root.join(".git/info/forgra-muse-trust.json").exists());
     assert!(crate::muse_trust::missing(&req, false)?.is_none());
     Ok(())
 }

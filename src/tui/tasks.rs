@@ -2294,6 +2294,15 @@ impl TuiApp {
             inner.y += height;
             inner.height -= height;
         }
+        self.render_workflow_steering(
+            frame,
+            tab_id,
+            area,
+            &mut inner,
+            active_task_key,
+            entry,
+            run.map(|r| r.metadata.id),
+        );
         self.push_task_output_content_hit(inner, tab_id);
         let Some(entry) = entry else {
             if let Some(run) = run
@@ -3704,6 +3713,7 @@ impl TuiApp {
         let selected = index.min(count - 1);
         let current = state.selected_output.min(count - 1);
         if current != selected {
+            self.workflow_steering.dismiss(tab_id);
             if let Some(views) = self.task_artifact_views.get_mut(&tab_id) {
                 for view in views.values_mut() {
                     if view.folds.workflow && view.request.take().is_some() {
@@ -5392,7 +5402,7 @@ impl TuiApp {
                     hit.tab_id == tab_id
                         && matches!(hit.kind, MainContentHitKind::TaskOutputContent)
                         && hit.area.width == inner.width
-                        && hit.area.bottom() == inner.bottom()
+                        && hit.area.bottom() <= inner.bottom()
                 })
                 .map_or(inner, |hit| hit.area),
         )

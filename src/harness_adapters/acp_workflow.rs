@@ -628,6 +628,9 @@ fn fingerprint(dialog: &AcpDialog, request: &HarnessRequest) -> Option<String> {
 }
 
 impl Host for WorkflowHost<'_> {
+    fn steering_request(&self) -> Option<&HarnessRequest> {
+        Some(self.request)
+    }
     fn images(&self) -> Option<crate::tui::image_history::ImageStore> {
         self.request.execution.output.images.clone()
     }

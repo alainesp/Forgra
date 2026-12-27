@@ -1167,3 +1167,34 @@ async fn image_history_muse_fragment_and_correction_recover_only_the_final_revis
     }
     Ok(())
 }
+
+#[tokio::test]
+async fn workflow_steering_muse_uses_the_active_workflow_session() -> Result<()> {
+    let (_dir, root) = crate::test_support::temp_git_repo();
+    let mut req = request(&root, "implement");
+    writable(&mut req, HarnessRole::WorkflowImplement);
+    let (mut active, _events) = crate::workflow_steering::fixture(&mut req, Uuid::new_v4(), &root);
+    turn(&root, r#"{"ok":true}"#);
+    let script = root.join(".git/muse-fixture");
+    let start = fs::read_to_string(script.join("turn-start"))?;
+    let (ack, events) = start.split_once('\n').unwrap();
+    fs::write(script.join("turn-start"), ack)?;
+    let steer = json!({"jsonrpc":"2.0","id":"$id","result":{"commandId":"$command","turnId":"t","status":"accepted"}});
+    // The terminal event can precede the command acknowledgment.
+    fs::write(script.join("turn-steer"), format!("{events}\n{steer}"))?;
+    let adapters = HarnessAdapterMap::real();
+    let (result, receipt) = tokio::join!(adapters.execute(req), async {
+        active.changed().await.unwrap();
+        let endpoint = active.borrow().clone().unwrap();
+        assert!(!endpoint.images);
+        endpoint.text("adjust the tests")
+    });
+    assert!(result?.output.is_some());
+    assert_eq!(*receipt.status.borrow(), crate::acp::Delivery::Accepted);
+    let sent = requests(&root, "turn/steer");
+    assert_eq!(sent.len(), 1);
+    assert_eq!(sent[0]["params"]["expectedTurnId"], "t");
+    assert_eq!(sent[0]["params"]["input"][0]["text"], "adjust the tests");
+    assert_eq!(requests(&root, "turn/start").len(), 1);
+    Ok(())
+}

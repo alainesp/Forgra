@@ -465,3 +465,139 @@ async fn opencode_child_output_retry_and_unsupported_steer_are_isolated() {
     assert!(host.progress.notice.is_none());
     assert_eq!(*deliveries.lock().unwrap(), [(id, Delivery::Queued)]);
 }
+
+#[tokio::test]
+async fn workflow_steering_acp_capabilities_pauses_and_receipts() {
+    use crate::workflow_steering::{Original, fixture, test_request};
+    use crate::workflows::types::{HarnessKind, PngAttachment};
+    for (kind, supported) in [
+        (HarnessKind::Antigravity, true),
+        (HarnessKind::OpenCode, true),
+        (HarnessKind::OpenCode, false),
+    ] {
+        let (_temp, root) = crate::test_support::temp_utf8_dir();
+        let (mut client, mut server) = wires();
+        let open = kind == HarnessKind::OpenCode;
+        if open {
+            client.provider = Provider::OpenCode;
+        }
+        let (mut host, mut dialogs) = test_host();
+        let mut request = test_request(&root, kind);
+        let (mut active, _events) = fixture(&mut request, uuid::Uuid::new_v4(), &root);
+        host.workflow = Some(request);
+        let env = ProjectCommandEnvironment::default();
+        let opts = HarnessOptions::default();
+        let turn = Turn {
+            read_only: false,
+            ..test_turn(&root, &env, &opts)
+        };
+        let script = async {
+            let method = if open {
+                let init = server.read().await.unwrap();
+                server.send(json!({"id":init["id"],"result":{"protocolVersion":1,"agentCapabilities":{"loadSession":true,"promptCapabilities":{"image":true}},"_meta":{"steering":{"supported":supported}}}})).await.unwrap();
+                let new = server.read().await.unwrap();
+                opencode_open_reply(&mut server, &new).await;
+                "_session/steering"
+            } else {
+                boot_with_images(&mut server, "session/new", true).await;
+                "session/prompt"
+            };
+            let primary = server.read().await.unwrap();
+            if !supported {
+                assert!(active.borrow().is_none());
+                finish(&mut server, &primary, Value::Null).await;
+                return None;
+            }
+            if !open {
+                permission(&mut server, 100).await;
+                let (_, answer) = dialogs.recv().await.unwrap();
+                assert!(active.borrow().as_ref().unwrap().paused);
+                answer.send(json!({"choice":1})).unwrap();
+                assert_eq!(server.read().await.unwrap()["id"], 100);
+            }
+            let endpoint = active.borrow().clone().unwrap();
+            let first = endpoint.text("first");
+            let second = endpoint
+                .submit(std::sync::Arc::new(Original {
+                    text: String::new(),
+                    images: vec![PngAttachment {
+                        name: "photo.png".into(),
+                        width: 1,
+                        height: 1,
+                        size_bytes: 3,
+                        png_bytes: b"abc".to_vec(),
+                    }],
+                }))
+                .unwrap();
+            let missing = endpoint.text("missing");
+            let a = server.read().await.unwrap();
+            let b = server.read().await.unwrap();
+            let c = server.read().await.unwrap();
+            for input in [&a, &b, &c] {
+                assert_eq!(input["method"], method);
+                assert_eq!(input["params"]["sessionId"], "s");
+            }
+            assert_eq!(a["params"]["prompt"][0]["text"], "first");
+            assert_eq!(
+                b["params"]["prompt"],
+                json!([{"type":"image","mimeType":"image/png","data":"YWJj"}])
+            );
+            assert!(!std::fs::read_dir(&root).unwrap().any(|entry| {
+                entry
+                    .unwrap()
+                    .file_name()
+                    .to_string_lossy()
+                    .starts_with("steer-")
+            }));
+            update(&mut server,json!({"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"handoff"}})).await;
+            let result = if open {
+                json!({"outcome":"injected"})
+            } else {
+                json!({"stopReason":"end_turn"})
+            };
+            // Replies can race completion. Stop new input at the primary
+            // response while still correlating the two earlier submissions.
+            finish(&mut server, &primary, Value::Null).await;
+            drop(active.wait_for(Option::is_none).await.unwrap());
+            assert!(endpoint.submit(second.original.clone()).is_none());
+            server
+                .send(json!({"id":b["id"],"result":result}))
+                .await
+                .unwrap();
+            server
+                .send(json!({"id":a["id"],"error":{"code":-32601,"message":"unsupported"}}))
+                .await
+                .unwrap();
+            if !open {
+                // A provider exit after the handoff must only affect the missing receipt.
+                drop(server);
+            }
+            Some((first, second, missing))
+        };
+        let (result, receipts) = tokio::time::timeout(Duration::from_secs(8), async {
+            tokio::join!(
+                run_connected(&mut client, turn, &mut host, Duration::ZERO),
+                script
+            )
+        })
+        .await
+        .unwrap();
+        let output = result.unwrap();
+        assert!(active.borrow().is_none());
+        if let Some((first, second, missing)) = receipts {
+            assert_eq!(output.text, "handoff");
+            assert_eq!(*first.status.borrow(), Delivery::NotSent);
+            assert_eq!(*second.status.borrow(), Delivery::Accepted);
+            assert_eq!(*missing.status.borrow(), Delivery::Unconfirmed);
+            // Antigravity keeps the unanswered RPC with missing counters.
+            // OpenCode reports only the parent prompt for injected input.
+            assert_eq!(output.request_usage.len(), if open { 1 } else { 3 });
+            assert!(
+                output
+                    .request_usage
+                    .iter()
+                    .all(|usage| usage.turn_id == output.request_usage[0].turn_id)
+            );
+        }
+    }
+}

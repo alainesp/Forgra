@@ -138,6 +138,12 @@ Structured schemas are normalized once when a structured step or direct contract
 
 ### Execution transcripts
 
+[Steering in Artifacts](tui.md#steering-a-workflow-step) targets the current task, execution sequence, step, invocation and provider turn. The runner appends v3 `forgra/steer` events with the same item ID for submission and delivery. Transcript views and copies resolve the latest status at the initial position. Corrections leave the workflow graph, frozen prompt, output validation and handoff unchanged.
+
+Antigravity accepts overlapping ACP `session/prompt` requests for steering. Their usage belongs to the active invocation. OpenCode requires the advertised `_session/steering` extension. Only an injected outcome confirms delivery. A request for a new prompt leaves the correction available for manual recovery. Both providers receive images inline.
+
+When the model turn ends, Forgra stops accepting corrections for it. A brief wait lets the provider acknowledge submissions already in flight. Missing replies leave the correction **Unconfirmed** and preserve the completed handoff. No workflow correction starts a follow-up turn.
+
 Completed assistant Markdown can add v3 tool-output events with method `forgra/image`. Each event carries an opaque item ID. The exact execution owns an `images/manifest.json` and SHA-256-named originals under its execution directory. Images from retries stay with the attempt that produced them. Task cleanup removes this history.
 
 Forgra validates the original handoff before extracting inline images from model prose, then validates the transformed result again. A saved data URL becomes `forgra:image/<id>`. The runner groups receipts with their validated Markdown field so a transcript can replay separate images from the summary and validation summary. Paths, commands and other machine fields retain their original meaning. An unavailable image does not invalidate an otherwise successful answer.

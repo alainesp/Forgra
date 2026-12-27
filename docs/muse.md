@@ -37,6 +37,10 @@ In Settings → General, press `m`, select a scope and press `+` to grant or `-`
 
 CLI, automation, queue delivery and passive windows cannot approve a launch interactively. They stop at the first affected step with grant instructions. Resume or retry after reviewing permissions. Revocation blocks subsequent launches, submissions, corrections, queued replies and provider answers. It does not interrupt commands already running.
 
+## Workflow corrections
+
+[Steer in Artifacts](tui.md#steering-a-workflow-step) sends text to the active Muse turn with MSP `turn/steer`. Forgra rechecks the workflow authorization before dispatch and correlates the reply with the command and expected turn. Chat grants do not authorize workflow corrections. An uncertain correction is never replayed on resume or fresh-session retry.
+
 ## Interrupted work
 
 If a submitted writable workflow turn is interrupted without a pending question, inspect the retained worktree before choosing **Resume** in the owning TUI. **Retry in fresh session** sends the step prompt again with the retained edits in place. The previous turn may already have run commands. **Cancel** is selected by default and keeps the interrupted record. Plan subtasks use the same recovery path.

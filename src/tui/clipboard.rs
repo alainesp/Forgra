@@ -88,6 +88,27 @@ fn with_system_clipboard<T>(
     op(&mut clipboard)
 }
 
+pub(in crate::tui) fn copy_png(bytes: &[u8]) -> Result<()> {
+    let image = image::load_from_memory_with_format(bytes, image::ImageFormat::Png)?.into_rgba8();
+    let width = image.width() as usize;
+    let height = image.height() as usize;
+    #[cfg(not(test))]
+    with_system_clipboard(|clipboard| {
+        clipboard.set_image(arboard::ImageData {
+            width,
+            height,
+            bytes: std::borrow::Cow::Borrowed(image.as_raw()),
+        })
+    })?;
+    #[cfg(test)]
+    set_test_clipboard_image(Some(ClipboardImage {
+        width,
+        height,
+        bytes: image.into_raw(),
+    }));
+    Ok(())
+}
+
 #[cfg(not(test))]
 pub(in crate::tui) fn set_clipboard_text(text: &str) -> Result<()> {
     let result = with_system_clipboard(|clipboard| clipboard.set_text(text.to_owned()));
@@ -244,7 +265,7 @@ pub(in crate::tui) fn take_test_clipboard_text() -> Option<String> {
     TEST_CLIPBOARD.with(|clipboard| clipboard.borrow_mut().text.take())
 }
 
-#[cfg(all(test, feature = "tui-harness-tests"))]
+#[cfg(test)]
 pub(in crate::tui) fn set_test_clipboard_image(image: Option<ClipboardImage>) {
     TEST_CLIPBOARD.with(|clipboard| {
         let mut clipboard = clipboard.borrow_mut();

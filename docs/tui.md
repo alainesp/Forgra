@@ -549,7 +549,7 @@ Each Codex chat starts a dedicated process on its first turn and keeps it for fo
 
 ### Steering and recovering chat messages
 
-In a running Codex, Antigravity, OpenCode, or Muse chat, press **Enter** to correct the current turn. This works in Plan, Review and read-only Ask continuation chats. Idle chats submit normally. Workflow steps keep their existing behavior. When advertised, OpenCode corrections use the ACP `_session/steering` extension; Forgra records injected, queued, declined, and uncertain outcomes without automatically resending uncertain input. Without steering support, corrections queue after durable completion. Review corrections remain available for manual recovery.
+In a running Codex, Antigravity, OpenCode, or Muse chat, press **Enter** to correct the current turn. This works in Plan, Review and read-only Ask continuation chats. Idle chats submit normally. For workflow tasks, use [Steer in Artifacts](#steering-a-workflow-step). When advertised, OpenCode corrections use the ACP `_session/steering` extension; Forgra records injected, queued, declined, and uncertain outcomes without automatically resending uncertain input. Without steering support, corrections queue after durable completion. Review corrections remain available for manual recovery.
 
 | Shortcut | While a reply is running |
 | --- | --- |
@@ -685,6 +685,19 @@ For Implement and Review, the diagram compares provider, model and effort separa
 Selecting Muse as a step’s provider applies that target’s in-memory Muse defaults at the same time. Entering Muse, returning from another provider, or explicitly choosing Muse while a step uses automatic difficulty profiles switches it to Manual and saves `muse-ember-1.1` with `high` when the target catalog confirms both. If Ember is available without confirmed `high`, Forgra saves Ember with automatic effort; if Ember is unavailable it clears model and effort overrides so the step inherits its Muse role profile, or shows **Auto** when the role provides none. Unresolved Muse model and effort values show **Auto** in the diagram and difficulty profile comparison dialog while remaining editable. Reselecting the active Muse provider keeps existing manual model and effort choices, including inheritance. Discoveries refresh the picker without rewriting saved overrides.
 
 Muse model and effort pickers preserve intentional choices and inheritance. Selecting a different model saves it and clears the explicit effort override; reselecting the same explicit model keeps effort. Reselecting the model currently inherited from the Muse role keeps the model inherited and preserves both explicit and inherited effort provenance. Choosing **Automatic** for the model clears model and effort overrides when an explicit model is stored, restoring role inheritance; if the model is already inherited, it keeps any explicit effort. Choosing **Automatic** for effort clears only the effort override. **Use manual settings** restores existing saved manual model and effort choices instead of applying Muse defaults, while **Use profiles** keeps those inactive choices recoverable.
+
+### Steering a workflow step
+
+In the owning TUI, open **Artifacts** and select the running step’s `transcript.md`. Click **Steer** on the lower-right border or press **Shift+S**. Lowercase **s** keeps its usual action. The editor shares the chat composer’s wrapping, selection and paste controls. Scroll the transcript with the mouse wheel or Page Up and Page Down while editing.
+
+- Press **Enter** or click **Send** to correct this turn. **Shift+Enter** inserts a newline. You can send another correction while the model is working.
+- Use **Ctrl+V**, **Shift+Insert** or right-click in the editor to paste. If text is selected, right-click copies the selection. You can send up to five images of up to 20 MiB each as PNGs, with or without text, if the session and model accept images. Muse Code accepts text only. Backspace in an empty editor removes the last attachment.
+- A pending question or approval pauses sending and keeps your draft. **Esc**, **Cancel**, or selecting another artifact discards the draft. If **Turn ended** appears, press **Ctrl+C** to copy the draft or drag to select just the text you want to copy. Use **Ctrl+1** through **Ctrl+5** to copy individual images.
+- **Steering** means delivery is pending. A **↪** marker (`->` in ASCII mode) means the provider accepted the input. **Not sent** indicates a definite failure. **Unconfirmed** means it might already have arrived.
+
+For either failure, click **Recover** on the corresponding transcript or press **Ctrl+R**. Use Up or Down and Enter to restore a submission. Check for duplicate instructions before resending. Only the original active turn can receive it. Once that turn ends, recovery offers copying only. Closing and reopening a task tab keeps failed submissions available until the TUI exits. The saved transcript retains redacted text and attachment counts. Drafts and recovery originals do not survive restart.
+
+Workflow steering never queues a [chat follow-up](#steering-and-recovering-chat-messages) or changes a retry prompt. It is unavailable on saved transcripts, Tests, checkpoints, Classification, Explain and sessions without steering support.
 
 ### Live workflow approvals
 

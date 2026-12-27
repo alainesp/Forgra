@@ -88,19 +88,29 @@ pub(in crate::harness_adapters) fn codex_turn_input(
             "path": source.path.as_str()
         }));
     }
-    input.push(json!({
-        "type": "text",
-        "text": request.prompt,
-        "text_elements": []
-    }));
-    input.extend(request.image_attachments.iter().map(|attachment| {
+    append_user_input(
+        &mut input,
+        Some(&request.prompt),
+        &request.image_attachments,
+    );
+    Ok(input)
+}
+
+pub(super) fn append_user_input(
+    input: &mut Vec<Value>,
+    text: Option<&str>,
+    images: &[HarnessImageAttachment],
+) {
+    if let Some(text) = text {
+        input.push(json!({"type": "text", "text": text, "text_elements": []}));
+    }
+    input.extend(images.iter().map(|attachment| {
         json!({
             "type": "localImage",
             "path": attachment.path.as_str(),
             "detail": null
         })
     }));
-    Ok(input)
 }
 
 pub(super) fn prompt_for_codex_app_server_log(request: &HarnessRequest) -> Result<String> {

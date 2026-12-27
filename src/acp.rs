@@ -451,6 +451,17 @@ pub(crate) enum Delivery {
 }
 
 impl Delivery {
+    pub(crate) fn codex(turn: &str, result: Option<&Value>, error: Option<&Value>) -> Delivery {
+        if let Some(error) = error {
+            return Delivery::rejection(error);
+        }
+        if result.and_then(|v| v["turnId"].as_str()) == Some(turn) {
+            Self::Accepted
+        } else {
+            Self::Unconfirmed
+        }
+    }
+
     pub(crate) fn rejection(error: &Value) -> Self {
         let message = error["message"]
             .as_str()
@@ -488,6 +499,9 @@ pub(crate) fn opencode_writable_warning_event() -> TranscriptEvent {
 }
 
 pub(crate) trait Host {
+    fn steering_request(&self) -> Option<&crate::harness_adapters::HarnessRequest> {
+        None
+    }
     fn images(&self) -> Option<crate::tui::image_history::ImageStore> {
         None
     }
@@ -2206,10 +2220,13 @@ fn prompt_blocks(text: &str, images: &[HarnessImageAttachment]) -> Result<Vec<Va
     for image in images {
         let bytes = std::fs::read(&image.path)
             .with_context(|| format!("reading image attachment {}", image.path))?;
-        prompt
-            .push(json!({"type":"image","mimeType":image.mime_type,"data":STANDARD.encode(bytes)}));
+        prompt.push(image_block(&image.mime_type, &bytes));
     }
     Ok(prompt)
+}
+
+fn image_block(mime: &str, bytes: &[u8]) -> Value {
+    json!({"type":"image","mimeType":mime,"data":STANDARD.encode(bytes)})
 }
 
 fn current_prompt_update(update: &Value, outstanding: &BTreeMap<u64, PromptKind>) -> bool {
@@ -2314,6 +2331,23 @@ fn check_ask_consent(turn: &Turn<'_>, host: &impl Host) -> Result<bool> {
     )
     .context(crate::harness_adapters::approval::ApprovalStop)?;
     Ok(true)
+}
+
+fn steering_delivery(reply: &Value, open_code: bool) -> Delivery {
+    if reply["error"].is_object() {
+        return Delivery::rejection(&reply["error"]);
+    }
+    if open_code {
+        match reply["result"]["outcome"].as_str() {
+            Some("injected") => Delivery::Accepted,
+            Some("promptRequired") => Delivery::Queued,
+            _ => Delivery::Unconfirmed,
+        }
+    } else if reply["result"]["stopReason"] == "end_turn" {
+        Delivery::Accepted
+    } else {
+        Delivery::Unconfirmed
+    }
 }
 
 async fn run_prompt<W: tokio::io::AsyncWrite + Unpin, R: tokio::io::AsyncRead + Unpin>(
@@ -2423,9 +2457,27 @@ async fn run_prompt<W: tokio::io::AsyncWrite + Unpin, R: tokio::io::AsyncRead + 
             .model_label(turn.options.model.as_deref())
             .map(str::to_owned)
     };
+    // Only a primary (or recovery) prompt may publish a workflow endpoint.
+    // An overlapping steering prompt never becomes the next destination.
+    let supported = !open_code || client.steering;
+    let open_workflow =
+        |request: Option<&crate::harness_adapters::HarnessRequest>, session: &Session, id: u64| {
+            if !supported {
+                return None;
+            }
+            crate::workflow_steering::Turn::open(
+                request?,
+                &session.session_id,
+                &id.to_string(),
+                session.current_value("model"),
+                image_cap,
+            )
+        };
+    let mut primary = Some(id);
     let mut outstanding_prompts = BTreeMap::from([(id, PromptKind::Primary)]);
     let mut steers = BTreeMap::new();
-    let mut steering_requests = BTreeMap::new();
+    let mut workflow = open_workflow(host.steering_request(), &session, id);
+    let mut steering_deadline = None;
     let idle_timeout = if open_code {
         Some(Duration::from_secs(600))
     } else {
@@ -2439,9 +2491,15 @@ async fn run_prompt<W: tokio::io::AsyncWrite + Unpin, R: tokio::io::AsyncRead + 
     let mut settlement_deadline: Option<tokio::time::Instant> = None;
     let mut settlement_done = false;
     loop {
+        if primary.is_some()
+            && let Some(active) = workflow.as_mut()
+        {
+            active.update_model(session.current_value("model"));
+            active.pause(pending.is_some() || !dialogs.is_empty());
+        }
         // Once the last RPC completes, late submissions belong to the TUI queue.
         let finished = outstanding_prompts.is_empty()
-            && steering_requests.is_empty()
+            && steers.is_empty()
             && pending.is_none()
             && dialogs.is_empty();
         if finished {
@@ -2483,6 +2541,22 @@ async fn run_prompt<W: tokio::io::AsyncWrite + Unpin, R: tokio::io::AsyncRead + 
             let answer = host.question(&dialog)?;
             pending = Some((dialog, answer));
         }
+        // Do not time out an outstanding question or a separate recovery RPC
+        // while draining missing acknowledgments after completion.
+        let awaiting_receipts = workflow.is_some()
+            && primary.is_none()
+            && !steers.is_empty()
+            && pending.is_none()
+            && dialogs.is_empty()
+            && outstanding_prompts
+                .values()
+                .all(|kind| *kind == PromptKind::Steer);
+        if awaiting_receipts {
+            steering_deadline
+                .get_or_insert_with(|| crate::workflow_steering::receipt_deadline(deadline));
+        } else {
+            steering_deadline = None;
+        }
         let idle_deadline = retry_at.or_else(|| idle.deadline());
         let event = tokio::select! {
             biased;
@@ -2517,6 +2591,7 @@ async fn run_prompt<W: tokio::io::AsyncWrite + Unpin, R: tokio::io::AsyncRead + 
                 }
             },
             answer=async{pending.as_mut().expect("pending dialog").1.as_mut().await},if pending.is_some()=>TurnEvent::Answer(answer?),
+            _ = async { tokio::time::sleep_until(steering_deadline.unwrap()).await }, if steering_deadline.is_some() => TurnEvent::SteeringTimeout,
             input = async { turn.steer.as_mut().expect("steer channel").recv().await },
                 if !outstanding_prompts.is_empty() && turn.steer.is_some() && pending.is_none() && dialogs.is_empty() => {
                     let Some(input) = input else {
@@ -2546,7 +2621,7 @@ async fn run_prompt<W: tokio::io::AsyncWrite + Unpin, R: tokio::io::AsyncRead + 
                 }
                 continue;
             }
-            _=async { tokio::time::sleep_until(idle_deadline.unwrap()).await }, if !finished && idle_deadline.is_some() && pending.is_none() => {
+            _=async { tokio::time::sleep_until(idle_deadline.unwrap()).await }, if !finished && !awaiting_receipts && idle_deadline.is_some() && pending.is_none() => {
                 if result.approval.as_ref().is_some_and(|a| a.review_blocked) {
                     bail!(
                         "{} permission declined. Inspect the transcript before continuing",
@@ -2572,13 +2647,27 @@ async fn run_prompt<W: tokio::io::AsyncWrite + Unpin, R: tokio::io::AsyncRead + 
                 continue;
             }
             msg=client.read(), if !finished || settling => match msg {
-                Err(e) if finished && settling && e.downcast_ref::<std::io::Error>().is_some_and(|e| matches!(e.kind(), std::io::ErrorKind::UnexpectedEof | std::io::ErrorKind::BrokenPipe | std::io::ErrorKind::ConnectionReset)) => {
+                Err(e) if (awaiting_receipts || finished && settling) && e.downcast_ref::<std::io::Error>().is_some_and(|e| matches!(e.kind(), std::io::ErrorKind::UnexpectedEof | std::io::ErrorKind::BrokenPipe | std::io::ErrorKind::ConnectionReset)) => {
                     settlement_deadline = None;
                     settlement_done = true;
-                    continue;
+                    if awaiting_receipts {
+                        TurnEvent::SteeringTimeout
+                    } else {
+                        continue;
+                    }
                 }
                 result => TurnEvent::Message(result?),
             },
+            input = crate::workflow_steering::Turn::receive(&mut workflow),
+                if primary.is_some() && workflow.is_some() && pending.is_none() && dialogs.is_empty() => {
+                    let Some((id, input)) = input else {continue};
+                    let mut blocks = Vec::new();
+                    if !input.text.is_empty() {
+                        blocks.push(json!({"type":"text","text":input.text}));
+                    }
+                    blocks.extend(input.images.iter().map(|image| image_block("image/png", &image.png_bytes)));
+                    TurnEvent::Prompt(PromptKind::Steer, input.text.clone(), Some((id, blocks)))
+                },
         };
         match event {
             TurnEvent::Prompt(kind, input, steer) => {
@@ -2594,7 +2683,9 @@ async fn run_prompt<W: tokio::io::AsyncWrite + Unpin, R: tokio::io::AsyncRead + 
                 };
                 check_ask_consent(&turn, host)?;
                 invalidate_balance(&turn, host, &mut session)?;
-                if let Some(id) = submission {
+                if let Some(id) = submission
+                    && workflow.is_none()
+                {
                     if let Err(error) = client.recheck_authorization(&turn, host) {
                         host.delivery(id, Delivery::NotSent).await?;
                         return Err(error);
@@ -2604,9 +2695,18 @@ async fn run_prompt<W: tokio::io::AsyncWrite + Unpin, R: tokio::io::AsyncRead + 
                 // Saving dispatch can yield while trust changes. No ACP write has happened yet.
                 if let Err(error) = client.recheck_authorization(&turn, host) {
                     if let Some(id) = submission {
+                        if let Some(active) = workflow.as_mut() {
+                            active.finish(id, Delivery::NotSent);
+                            continue;
+                        }
                         host.delivery(id, Delivery::NotSent).await?;
                     }
                     return Err(error);
+                }
+                if let (Some(id), Some(active)) = (submission, workflow.as_mut())
+                    && !active.dispatch(id)
+                {
+                    continue;
                 }
                 if kind == PromptKind::Steer && provider == Provider::OpenCode {
                     let Some(submission) = submission else {
@@ -2614,7 +2714,7 @@ async fn run_prompt<W: tokio::io::AsyncWrite + Unpin, R: tokio::io::AsyncRead + 
                     };
                     let params = json!({"sessionId":session.session_id,"prompt":blocks});
                     let id = client.start("_session/steering", params).await?;
-                    steering_requests.insert(id, submission);
+                    steers.insert(id, submission);
                     continue;
                 }
                 let params = json!({"sessionId":session.session_id,"prompt":blocks});
@@ -2632,10 +2732,20 @@ async fn run_prompt<W: tokio::io::AsyncWrite + Unpin, R: tokio::io::AsyncRead + 
                 if kind == PromptKind::Primary {
                     host.prompt_sent().await?;
                 }
+                if kind != PromptKind::Steer {
+                    primary = Some(id);
+                    workflow = open_workflow(host.steering_request(), &session, id);
+                }
                 outstanding_prompts.insert(id, kind);
                 usage
                     .publish(&mut result, &turn, &mut session, host)
                     .await?;
+            }
+            TurnEvent::SteeringTimeout => {
+                workflow = None;
+                steering_deadline = None;
+                outstanding_prompts.retain(|_, kind| *kind != PromptKind::Steer);
+                steers.clear();
             }
             TurnEvent::Cancel => {
                 if retry_at.is_some() {
@@ -2643,7 +2753,7 @@ async fn run_prompt<W: tokio::io::AsyncWrite + Unpin, R: tokio::io::AsyncRead + 
                 }
                 client.cancel_session(&session).await;
                 let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
-                while (!outstanding_prompts.is_empty() || !steering_requests.is_empty())
+                while (!outstanding_prompts.is_empty() || !steers.is_empty())
                     && let Ok(Ok(message)) = tokio::time::timeout_at(deadline, client.read()).await
                 {
                     handle_compaction(
@@ -2660,13 +2770,17 @@ async fn run_prompt<W: tokio::io::AsyncWrite + Unpin, R: tokio::io::AsyncRead + 
                     if message.get("method").is_none()
                         && let Some(id) = message["id"].as_u64()
                     {
-                        if let Some(submission) = steering_requests.remove(&id) {
-                            let state = if message["error"].is_object() {
-                                Delivery::rejection(&message["error"])
-                            } else {
-                                Delivery::Unconfirmed
-                            };
-                            host.delivery(submission, state).await?;
+                        if let Some(submission) = steers.remove(&id) {
+                            if let Some(active) = workflow.as_mut() {
+                                active.finish(submission, steering_delivery(&message, open_code));
+                            } else if open_code {
+                                let state = if message["error"].is_object() {
+                                    Delivery::rejection(&message["error"])
+                                } else {
+                                    Delivery::Unconfirmed
+                                };
+                                host.delivery(submission, state).await?;
+                            }
                         }
                         outstanding_prompts.remove(&id);
                     }
@@ -2795,14 +2909,17 @@ async fn run_prompt<W: tokio::io::AsyncWrite + Unpin, R: tokio::io::AsyncRead + 
                 .await?;
                 usage.observe_message(&msg, &outstanding_prompts, &session);
                 let Some(method) = msg["method"].as_str() else {
-                    if let Some(reply_id) = msg["id"].as_u64()
-                        && let Some(submission) = steering_requests.remove(&reply_id)
+                    if open_code
+                        && let Some(reply_id) = msg["id"].as_u64()
+                        && let Some(submission) = steers.remove(&reply_id)
                     {
                         idle.ordinary_activity(host);
-                        if msg["error"].is_object() {
-                            let state = Delivery::rejection(&msg["error"]);
+                        let state = steering_delivery(&msg, true);
+                        if let Some(active) = workflow.as_mut() {
+                            active.finish(submission, state);
+                        } else {
                             host.delivery(submission, state).await?;
-                            if state == Delivery::Queued {
+                            if state == Delivery::Queued && msg["error"].is_object() {
                                 host.event(TranscriptEvent::tool_output(
                                     Some("acp/steer".into()),
                                     Some("Steer".into()),
@@ -2812,32 +2929,29 @@ async fn run_prompt<W: tokio::io::AsyncWrite + Unpin, R: tokio::io::AsyncRead + 
                                     ),
                                 ))?;
                             }
-                        } else {
-                            let state = match msg["result"]["outcome"].as_str() {
-                                Some("injected") => Delivery::Accepted,
-                                Some("promptRequired") => Delivery::Queued,
-                                _ => Delivery::Unconfirmed,
-                            };
-                            host.delivery(submission, state).await?;
                         }
                         continue;
                     }
                     if let Some(reply_id) = msg["id"].as_u64()
                         && let Some(kind) = outstanding_prompts.remove(&reply_id)
                     {
+                        if primary == Some(reply_id) {
+                            primary = None;
+                            if let Some(active) = workflow.as_mut() {
+                                active.close_input();
+                            }
+                        }
                         idle.prompt_done(reply_id, host);
                         if retry_at.take().is_some() {
                             host.progress(crate::agent_progress::Update::ProviderNotice(None));
                         }
-                        let state = if msg["error"].is_object() {
-                            Delivery::rejection(&msg["error"])
-                        } else if msg["result"]["stopReason"] == "end_turn" {
-                            Delivery::Accepted
-                        } else {
-                            Delivery::Unconfirmed
-                        };
+                        let state = steering_delivery(&msg, false);
                         if let Some(id) = steers.remove(&reply_id) {
-                            host.delivery(id, state).await?;
+                            if let Some(active) = workflow.as_mut() {
+                                active.finish(id, state);
+                            } else {
+                                host.delivery(id, state).await?;
+                            }
                         } else if kind == PromptKind::Primary {
                             host.primary_response(state).await?;
                         }
@@ -2846,7 +2960,7 @@ async fn run_prompt<W: tokio::io::AsyncWrite + Unpin, R: tokio::io::AsyncRead + 
                                 usage
                                     .publish(&mut result, &turn, &mut session, host)
                                     .await?;
-                                if state != Delivery::Queued {
+                                if workflow.is_some() || state != Delivery::Queued {
                                     continue;
                                 }
                                 host.event(TranscriptEvent::tool_output(
@@ -3163,6 +3277,7 @@ enum PromptKind {
 
 enum TurnEvent {
     Prompt(PromptKind, String, Option<(uuid::Uuid, Vec<Value>)>),
+    SteeringTimeout,
     Cancel,
     Answer(DialogAnswer),
     Message(Value),

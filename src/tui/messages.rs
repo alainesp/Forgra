@@ -8,6 +8,8 @@ pub(super) struct ChatHistoryResult {
 }
 
 pub(super) enum TuiMessage {
+    SteeringChanged,
+    SteeringPaste(Uuid, Result<composer::steering::Paste, String>),
     PlanSplit(UserQuestionKey, Result<(), String>),
     ChatTree(Box<chat_tree::Update>),
     CatalogPartial(
@@ -255,6 +257,8 @@ impl TuiMessage {
             Self::PlanSplit(..) => TuiMessageEffects::redraw_and_check_work_queues(),
             Self::Efforts(..)
             | Self::CatalogError(_)
+            | Self::SteeringChanged
+            | Self::SteeringPaste(..)
             | Self::ModelImage(_)
             | Self::CurrentImageChanged(_)
             | Self::LinkStatus(_)
@@ -438,6 +442,8 @@ impl TuiApp {
                     |reason| format!("Image unavailable: {reason}"),
                 ));
             }
+            TuiMessage::SteeringChanged => {}
+            TuiMessage::SteeringPaste(id, result) => self.apply_steering_paste(id, result),
             TuiMessage::ModelImage(publication) => self.images.publish(*publication),
             TuiMessage::LinkStatus(status) => self.status_message = Some(status),
             TuiMessage::LinkError(error) => self.error_message = Some(error),

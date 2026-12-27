@@ -545,6 +545,7 @@ fn window_bounds(bytes: &[u8], start: usize, first: bool, last: bool) -> Range<u
 pub(super) struct TranscriptIndex {
     samples: Vec<(u64, Vec<u8>)>,
     owners: Vec<usize>,
+    corrections: BTreeMap<usize, Option<usize>>,
     secret_answers: usize,
     redacted: BTreeSet<usize>,
     long_commands: BTreeMap<usize, usize>,
@@ -1011,6 +1012,12 @@ impl TranscriptIndex {
             },
         )?;
         self.owners = record_owners(&self.events);
+        self.corrections = steering_revisions(&self.events);
+        for (&i, replacement) in &self.corrections {
+            if replacement.is_none() {
+                self.owners[i] = usize::MAX;
+            }
+        }
         // Resolve revisions before pagination. Keep physical lengths for steering
         // offsets but exclude obsolete records from all page and copy ranges.
         let mut latest = std::collections::HashMap::new();
@@ -1118,7 +1125,9 @@ impl TranscriptIndex {
             } else if transcript_message(event) {
                 (start..end)
                     .filter(|&i| self.owners[i] == i)
-                    .map(|i| self.body_len(i))
+                    .map(|i| {
+                        self.body_len(self.corrections.get(&i).copied().flatten().unwrap_or(i))
+                    })
                     .sum()
             } else {
                 0
@@ -1713,9 +1722,10 @@ pub(in crate::tui) fn indexed_session_history(
         .any(|e| native_prompt_text(e).is_some());
     for (i, &owner) in full.owners.iter().enumerate() {
         if range.contains(&owner) && !omitted.contains(&owner) {
-            index.events.push(full.events[i].clone());
+            let source = full.corrections.get(&i).copied().flatten().unwrap_or(i);
+            index.events.push(full.events[source].clone());
             index.offsets.push(full.offsets[i]);
-            index.bodies.push(full.bodies[i].clone());
+            index.bodies.push(full.bodies[source].clone());
         }
     }
     let mut remaining = COPY_LIMIT;

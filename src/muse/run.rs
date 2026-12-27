@@ -447,6 +447,7 @@ async fn run(
     chat: &mut Option<&mut dyn Chat>,
     active: &mut Option<(String, String)>,
 ) -> Result<Outcome> {
+    let deadline = (!req.timeout.is_zero()).then(|| tokio::time::Instant::now() + req.timeout);
     initialize(rpc).await?;
     let ws = &req.execution.workspace;
     let recovery = ws.muse_recovery.as_ref();
@@ -671,12 +672,30 @@ async fn run(
         let mut items = Items::default();
         out.images.clear();
         out.streamed_reply = None;
+        let mut steering = crate::workflow_steering::Turn::open(req, id, &turn, None, false);
         loop {
+            if let Some(active) = steering.as_mut() {
+                active.pause(state.pending.is_some());
+            }
             let idle = req.execution.idle_recovery.policy;
             let event = tokio::select! {
                 event = rpc.event() => event?,
                 _ = tokio::time::sleep(idle.idle_timeout), if idle.enabled() => {
                     bail!("Muse stopped reporting activity. Inspect the retained workspace before retrying.")
+                }
+                input = crate::workflow_steering::Turn::receive(&mut steering), if steering.is_some() && state.pending.is_none() && rpc.events.is_empty() => {
+                    let Some((submission, input)) = input else {continue};
+                    let active = steering.as_mut().unwrap();
+                    if !input.images.is_empty() || !active.matches(id, &turn)
+                        || !resolve(req, false).is_ok_and(|current| current == policy)
+                    {
+                        active.finish(submission, crate::acp::Delivery::NotSent);
+                        continue;
+                    }
+                    if active.dispatch(submission) && !rpc.begin_steer(id, &turn, submission, &input.text).await? {
+                        active.finish(submission, crate::acp::Delivery::NotSent);
+                    }
+                    continue;
                 }
                 Some(input) = async {
                     match chat.as_mut().and_then(|h| h.steer()) {
@@ -711,6 +730,12 @@ async fn run(
                     continue;
                 }
             };
+            if let Some((submission, status)) = rpc.take_steer(&event, &turn) {
+                if let Some(active) = steering.as_mut() {
+                    active.finish(submission, status);
+                }
+                continue;
+            }
             let p = &event["params"];
             if let Some(s) = p.get("sessionId") {
                 ensure!(s == id, "Foreign Muse session event");
@@ -738,6 +763,9 @@ async fn run(
             }
             match method {
                 "approval/request" | "userInput/request" | "approval/updated" => {
+                    if let Some(active) = steering.as_mut() {
+                        active.pause(true);
+                    }
                     if let Some(q) = dialog(rpc, req, chat, &mut state, &event).await? {
                         out.question = Some(q);
                         *active = None;
@@ -793,6 +821,20 @@ async fn run(
                         .observe(method, p, &turn, &mut out, req, chat)?;
                 }
                 _ => {}
+            }
+        }
+        if let Some(mut steering) = steering {
+            steering.close_input();
+            let end = crate::workflow_steering::receipt_deadline(deadline);
+            while steering.has_pending() {
+                let Ok(Ok(message)) = tokio::time::timeout_at(end, rpc.event()).await else {
+                    break;
+                };
+                let Some((submission, status)) = rpc.take_steer(&message, &turn) else {
+                    rpc.events.push_front(message);
+                    break;
+                };
+                steering.finish(submission, status);
             }
         }
         out.text = match items.retained.take() {

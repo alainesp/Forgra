@@ -1472,6 +1472,12 @@ fn main() {
                     stdout.flush().unwrap();
                     continue;
                 }
+                "turn/steer" if line.contains("ack-after-completion")=>{
+                    stdout.write_all(b"{\"method\":\"turn/completed\",\"params\":{\"turn\":{\"id\":\"reply\",\"status\":\"completed\",\"items\":[{\"type\":\"agentMessage\",\"text\":\"Original handoff\"}]}}}\n").unwrap();
+                    write_response(&mut stdout,&id,"{\"turnId\":\"reply\"}");
+                    stdout.flush().unwrap();
+                    continue;
+                }
                 "turn/steer" if line.contains("complete-and-close")=>{
                     stdout.write_all(b"{\"method\":\"turn/completed\",\"params\":{\"turn\":{\"id\":\"reply\",\"status\":\"completed\"}}}\n").unwrap();
                     stdout.write_all(b"{\"method\":\"item/completed\",\"params\":{\"item\":{\"type\":\"agentMessage\",\"text\":\"Late reply\"}}}\n").unwrap();

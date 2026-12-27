@@ -4801,6 +4801,7 @@ impl TaskRunner {
                 options: harness_options.clone(),
                 execution: HarnessExecution::new(
                     HarnessExecutionControl {
+                        steering: None,
                         cancellation_token: control.cancellation_token.clone(),
                         attempt,
                         muse_consent: control.tui_owned
@@ -5825,6 +5826,8 @@ impl TaskRunner {
         let request_harness = request.harness;
         let worktree = request.execution.workspace.workspace_writable_root.clone();
         let invocation_index = begin_harness_invocation_audit(store, metadata, &step.id, &request)?;
+        request.execution.control.steering =
+            control.steering_for(store, metadata, &step.id, attempt, invocation_index);
         let _live_usage =
             register_live_acp_usage(control, metadata, &step.id, invocation_index, &mut request);
         let idle_recovery_notes = request.execution.idle_recovery_notes_handle();
@@ -6979,6 +6982,15 @@ impl TaskRunner {
         let worktree = request.execution.workspace.workspace_writable_root.clone();
         let invocation_index =
             begin_harness_invocation_audit(store, metadata, parent_step_id, &request)?;
+        if interactive {
+            request.execution.control.steering = control.steering_for(
+                store,
+                metadata,
+                transcript_step_id,
+                transcript_attempt,
+                invocation_index,
+            );
+        }
         if transcript_step_id != parent_step_id {
             let destination = metadata
                 .step_execution(transcript_step_id, transcript_attempt)
@@ -7778,6 +7790,26 @@ struct CheckpointDecision<'a> {
 }
 
 impl TaskControl {
+    fn steering_for(
+        &self,
+        store: &ArtifactStore,
+        metadata: &TaskMetadata,
+        step: &str,
+        attempt: u32,
+        invocation: u32,
+    ) -> Option<crate::workflow_steering::Invocation> {
+        if !self.tui_owned || step == "tests" {
+            return None;
+        }
+        Some(crate::workflow_steering::Invocation::new(
+            self.steering.clone()?,
+            metadata.id,
+            metadata.step_execution(step, attempt)?,
+            invocation,
+            store.root(),
+        ))
+    }
+
     fn decision<'a>(
         &self,
         workflow: &str,

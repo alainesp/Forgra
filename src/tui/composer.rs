@@ -7,6 +7,7 @@ mod difficulty;
 mod file_mentions;
 mod prompt;
 mod slash;
+pub(in crate::tui) mod steering;
 mod workflow_profiles;
 
 pub(super) use self::file_mentions::*;
@@ -370,14 +371,7 @@ impl Default for ComposerConfig {
     }
 }
 
-#[derive(Debug, Clone, PartialEq)]
-pub(super) struct ComposerImageAttachment {
-    pub(super) name: String,
-    pub(super) width: u32,
-    pub(super) height: u32,
-    pub(super) size_bytes: u64,
-    pub(super) png_bytes: Vec<u8>,
-}
+pub(super) use crate::workflows::types::PngAttachment as ComposerImageAttachment;
 
 #[derive(Debug, Clone)]
 pub(super) enum RecoveredCommand {
@@ -589,6 +583,50 @@ impl ComposerState {
 
     fn insert_text_at_cursor(&mut self, text: &str) {
         self.insert_text_at_cursor_with_collapsed_lines(text, None);
+    }
+
+    fn attach_png(&mut self, mut png: ComposerImageAttachment) -> Result<(), String> {
+        if self.image_attachments.len() >= COMPOSER_IMAGE_ATTACHMENT_LIMIT {
+            return Err(composer_image_attachment_limit_message());
+        }
+        if png.size_bytes > COMPOSER_IMAGE_ATTACHMENT_MAX_BYTES as u64
+            || png.png_bytes.len() > COMPOSER_IMAGE_ATTACHMENT_MAX_BYTES
+        {
+            return Err("image attachment PNG is over 20 MB".into());
+        }
+        png.name = format!("image-{}.png", self.image_attachments.len() + 1);
+        self.image_attachments.push(png);
+        self.slash_completion = None;
+        self.file_completion = None;
+        self.reset_caret_blink();
+        Ok(())
+    }
+
+    fn paste_text(&mut self, text: &str) -> bool {
+        // Windows may include paired Win32 Enter reports inside bracketed paste.
+        #[cfg(windows)]
+        let replaced;
+        #[cfg(windows)]
+        let text = {
+            const ENTER_PAIR: &str = "\x1b[13;28;13;1;0;1_\x1b[13;28;13;0;0;1_";
+            if text.contains(ENTER_PAIR) {
+                replaced = text.replace(ENTER_PAIR, "\r\n");
+                replaced.as_str()
+            } else {
+                text
+            }
+        };
+        let text = normalize_multiline_paste(text);
+        if text.is_empty() {
+            return false;
+        }
+        let line_count = normalized_physical_line_count(&text);
+        if line_count >= COLLAPSED_PASTE_MIN_LINES {
+            self.insert_collapsed_paste_at_cursor(&text, line_count);
+        } else {
+            self.insert_text_at_cursor(&text);
+        }
+        true
     }
 
     fn insert_collapsed_paste_at_cursor(&mut self, text: &str, line_count: usize) {
@@ -4805,16 +4843,6 @@ impl TuiApp {
             return;
         }
 
-        #[cfg(windows)]
-        {
-            // Windows can embed Win32 Enter press/release reports in bracketed paste.
-            const ENTER_PAIR: &str = "\x1b[13;28;13;1;0;1_\x1b[13;28;13;0;0;1_";
-            if text.contains(ENTER_PAIR) {
-                // CRLF keeps an adjacent bare CR or LF separate during normalization.
-                self.handle_composer_paste_text(&text.replace(ENTER_PAIR, "\r\n"));
-                return;
-            }
-        }
         self.handle_composer_paste_text(text);
     }
 
@@ -4879,18 +4907,10 @@ impl TuiApp {
             return;
         }
 
-        let text = normalize_multiline_paste(text);
-        if text.is_empty() {
+        if !self.composer.paste_text(text) {
             return;
         }
         self.clear_error_message();
-        let line_count = normalized_physical_line_count(&text);
-        if line_count >= COLLAPSED_PASTE_MIN_LINES {
-            self.composer
-                .insert_collapsed_paste_at_cursor(&text, line_count);
-        } else {
-            self.composer.insert_text_at_cursor(&text);
-        }
         self.refresh_slash_completion(false);
         self.refresh_file_completion(false);
         self.composer.reset_caret_blink();
@@ -4948,21 +4968,14 @@ impl TuiApp {
 
     pub(super) fn add_composer_png_attachment(
         &mut self,
-        mut png: ComposerImageAttachment,
+        png: ComposerImageAttachment,
     ) -> Result<()> {
-        if !self.ensure_composer_image_attachment_slot() {
-            return Ok(());
-        }
-        if png.size_bytes as usize > COMPOSER_IMAGE_ATTACHMENT_MAX_BYTES {
+        if !self.dashboard_composer_busy()
+            && let Err(message) = self.composer.attach_png(png)
+        {
             self.error_message_deadline = None;
-            self.error_message = Some("image attachment PNG is over 20 MB".to_owned());
-            return Ok(());
+            self.error_message = Some(message);
         }
-        png.name = format!("image-{}.png", self.composer.image_attachments.len() + 1);
-        self.composer.image_attachments.push(png);
-        self.composer.slash_completion = None;
-        self.composer.file_completion = None;
-        self.composer.reset_caret_blink();
         Ok(())
     }
 

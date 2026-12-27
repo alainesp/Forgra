@@ -6,6 +6,17 @@ use serde_json::Value;
 
 use super::graph::WorkflowGraph;
 
+/// In-memory input shared by composers and live turns. Only a prepared
+/// `HarnessImageAttachment` has a filesystem path or a persistent representation.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct PngAttachment {
+    pub name: String,
+    pub width: u32,
+    pub height: u32,
+    pub size_bytes: u64,
+    pub png_bytes: Vec<u8>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct HarnessImageAttachment {

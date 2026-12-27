@@ -937,6 +937,27 @@ pub(in crate::tui) fn resolved_questions(
         .collect()
 }
 
+// Resolve the latest status at the initial offset, before pagination or export.
+// An absent entry uses the original event. None hides a later receipt.
+pub(in crate::tui) fn steering_revisions(
+    events: &[TranscriptEvent],
+) -> BTreeMap<usize, Option<usize>> {
+    let mut first = BTreeMap::new();
+    let mut revisions = BTreeMap::new();
+    for (i, event) in events.iter().enumerate() {
+        if is_steering_event(event)
+            && let Some(id) = event.item_id()
+        {
+            let start = *first.entry(id).or_insert(i);
+            if start != i {
+                revisions.insert(start, Some(i));
+                revisions.insert(i, None);
+            }
+        }
+    }
+    revisions
+}
+
 fn render_blocks(
     events: &[TranscriptEvent],
     fold_state: &TranscriptFoldState,
@@ -981,7 +1002,8 @@ fn render_blocks(
     let mut messages = Vec::new();
     let mut documents = Vec::new();
     let mut has_running_commands = false;
-    // Export retains every raw event, including intermediate lifecycle records.
+    // Export retains raw tool lifecycle events. Steering receipts, however,
+    // update a single message in both export and interactive replay.
     let blocks = match offset {
         Some(offset) => conversation_blocks(events, offset),
         None => (0..events.len()).map(ConversationBlock::Message).collect(),
@@ -990,6 +1012,7 @@ fn render_blocks(
     let mut follows_comment = false;
     let resolved = resolved_questions(events);
     let last_prompt = events.iter().rposition(|e| native_prompt_text(e).is_some());
+    let corrections = steering_revisions(events);
     let mut blocks = blocks.into_iter();
     let mut agent_bytes = 0;
     let mut pending_images = Vec::new();
@@ -997,7 +1020,8 @@ fn render_blocks(
     let mut structured = BTreeMap::new();
     let replaced = replaced_summaries(raw, events, &mut structured);
     while let Some(block) = blocks.next() {
-        if matches!(&block, ConversationBlock::Message(i) if replaced.contains(i)) {
+        if matches!(&block, ConversationBlock::Message(i) if replaced.contains(i) || corrections.get(i) == Some(&None))
+        {
             continue;
         }
         let connected = std::mem::take(&mut follows_comment);
@@ -1219,7 +1243,7 @@ fn render_blocks(
                     joined = TranscriptEvent::agent(codex_session::question_text(method, params));
                     &joined
                 } else {
-                    &events[i]
+                    &events[corrections.get(&i).copied().flatten().unwrap_or(i)]
                 }
             }
             ConversationBlock::JoinedAgent(first, body) => {

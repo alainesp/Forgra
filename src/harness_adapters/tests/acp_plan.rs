@@ -548,6 +548,7 @@ async fn acp_plan_cancel_while_waiting_does_not_submit_or_restart() -> Result<()
     let cancel = CancellationToken::new();
     let live = LiveUsageStore::default();
     let control = TaskControl {
+        steering: None,
         live_acp_usage: Some(live.clone()),
         tui_owned: true,
         live_automation: None,

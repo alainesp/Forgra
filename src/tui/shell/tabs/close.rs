@@ -79,6 +79,7 @@ impl TuiApp {
         });
         let removed_tab_id = self.tabs.get(index).map(|tab| tab.id);
         if let Some(tab_id) = removed_tab_id {
+            self.workflow_steering.dismiss(tab_id);
             self.cleanup_removed_tab(tab_id, index);
         }
         self.tabs.remove(index);

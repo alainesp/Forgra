@@ -430,9 +430,115 @@ impl CodexTurnRuntime<'_> {
     }
 }
 
+struct CodexSteering {
+    turn: crate::workflow_steering::Turn,
+    submissions: BTreeMap<u64, uuid::Uuid>,
+}
+
+impl CodexSteering {
+    async fn dispatch_next(&mut self, runtime: &mut CodexTurnRuntime<'_>) {
+        let Some(correction) = self.turn.try_recv() else {
+            return;
+        };
+        let mut input = Vec::new();
+        let text = (!correction.prompt.is_empty()).then_some(correction.prompt.as_str());
+        super::params::append_user_input(&mut input, text, &correction.images);
+        if !self.turn.dispatch(correction.id) {
+            return;
+        }
+        match runtime
+            .client
+            .begin_turn_steer(runtime.thread_id, runtime.turn_id, input)
+            .await
+        {
+            Ok(id) => {
+                self.submissions.insert(id, correction.id);
+            }
+            Err(_) => self
+                .turn
+                .finish(correction.id, crate::acp::Delivery::Unconfirmed),
+        }
+    }
+
+    fn handle_reply(&mut self, message: &CodexAppServerMessage, turn_id: &str) -> bool {
+        if let CodexAppServerMessage::Response {
+            id, result, error, ..
+        } = message
+            && let Some(id) = id.as_u64().and_then(|id| self.submissions.remove(&id))
+        {
+            let status = crate::acp::Delivery::codex(turn_id, result.as_ref(), error.as_ref());
+            self.turn.finish(id, status);
+            return true;
+        }
+        false
+    }
+
+    async fn complete(mut self, runtime: &mut CodexTurnRuntime<'_>) {
+        self.turn.close_input();
+        if self.submissions.is_empty() {
+            return;
+        }
+        // Replies may already be buffered by a heartbeat. Only consume
+        // matching receipts here, leaving other buffered messages intact.
+        runtime
+            .pending_messages
+            .retain(|pending| !self.handle_reply(&pending.message, runtime.turn_id));
+        let end = crate::workflow_steering::receipt_deadline(runtime.deadline);
+        while !self.submissions.is_empty()
+            && !runtime
+                .request
+                .execution
+                .control
+                .cancellation_token
+                .is_cancelled()
+        {
+            let remaining = end.saturating_duration_since(tokio::time::Instant::now());
+            if remaining.is_zero() {
+                break;
+            }
+            // Never abandon an in-flight pooled read. Keep the completed
+            // handoff if the provider disconnects without confirming a steer.
+            let Ok(Some(message)) = runtime.client.read_message(remaining).await else {
+                break;
+            };
+            if let CodexAppServerMessage::Request { id, method, .. } = &message {
+                let _ = runtime.client.respond_unsupported(id, method).await;
+            } else {
+                self.handle_reply(&message, runtime.turn_id);
+            }
+        }
+    }
+}
+
 async fn wait_for_codex_turn(runtime: &mut CodexTurnRuntime<'_>) -> Result<CodexTurnOutcome> {
     let policy = runtime.request.execution.idle_recovery.policy;
+    let mut steering: Option<CodexSteering> = None;
     loop {
+        if steering
+            .as_ref()
+            .is_some_and(|s| !s.turn.matches(runtime.thread_id, runtime.turn_id))
+        {
+            steering = None;
+        }
+        if runtime.question_interrupt.is_none() && steering.is_none() {
+            steering = crate::workflow_steering::Turn::open(
+                runtime.request,
+                runtime.thread_id,
+                runtime.turn_id,
+                runtime.progress_model.0.as_deref(),
+                true,
+            )
+            .map(|turn| CodexSteering {
+                turn,
+                submissions: BTreeMap::new(),
+            });
+        }
+        if let Some(active) = steering.as_mut() {
+            active
+                .turn
+                .update_model(runtime.progress_model.0.as_deref());
+            active.turn.pause(runtime.question_interrupt.is_some());
+        }
         if runtime
             .request
             .execution
@@ -517,6 +623,12 @@ async fn wait_for_codex_turn(runtime: &mut CodexTurnRuntime<'_>) -> Result<Codex
                 }
                 continue;
             }
+            // Keep reading the same turn while independent steer RPCs are in flight.
+            if let Some(active) = steering.as_mut()
+                && runtime.question_interrupt.is_none()
+            {
+                active.dispatch_next(runtime).await;
+            }
             let incoming = runtime.client.read_message(read_timeout).await;
             match incoming {
                 Err(_) if runtime.question_interrupt.is_some() => {
@@ -551,9 +663,22 @@ async fn wait_for_codex_turn(runtime: &mut CodexTurnRuntime<'_>) -> Result<Codex
             }
             continue;
         }
+        if let Some(active) = steering.as_mut()
+            && active.handle_reply(&pending.message, runtime.turn_id)
+        {
+            continue;
+        }
+        if matches!(pending.message, CodexAppServerMessage::Request { .. })
+            && let Some(active) = steering.as_mut()
+        {
+            active.turn.pause(true);
+        }
         match handle_codex_turn_message(runtime, pending).await? {
             CodexTurnMessageOutcome::Continue => {}
             CodexTurnMessageOutcome::Completed(turn) => {
+                if let Some(active) = steering.take() {
+                    active.complete(runtime).await;
+                }
                 if let Some(batch) = runtime.take_questions() {
                     // Summary-only questions never pass through the interrupt path.
                     runtime.question_interrupt = None;

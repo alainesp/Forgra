@@ -119,6 +119,7 @@ fn wires() -> (Wire, Wire) {
 fn test_host() -> (TestHost, mpsc::UnboundedReceiver<(Value, ReplySender)>) {
     let (questions, rx) = mpsc::unbounded_channel();
     let host = TestHost {
+        workflow: None,
         ask: false,
         role_override: None,
         images: None,
@@ -175,6 +176,7 @@ fn test_turn<'a>(
 type ReplySender = oneshot::Sender<Value>;
 type DeliveryLog = std::sync::Arc<std::sync::Mutex<Vec<(uuid::Uuid, Delivery)>>>;
 struct TestHost {
+    workflow: Option<crate::harness_adapters::HarnessRequest>,
     ask: bool,
     role_override: Option<crate::workflows::types::HarnessRole>,
     images: Option<crate::tui::image_history::ImageStore>,
@@ -201,6 +203,9 @@ struct TestHost {
     questions: mpsc::UnboundedSender<(Value, ReplySender)>,
 }
 impl Host for TestHost {
+    fn steering_request(&self) -> Option<&crate::harness_adapters::HarnessRequest> {
+        self.workflow.as_ref()
+    }
     fn images(&self) -> Option<crate::tui::image_history::ImageStore> {
         self.images.clone()
     }

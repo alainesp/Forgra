@@ -57,6 +57,7 @@ pub(crate) mod test_support;
 mod trust_store;
 pub mod tui;
 pub(crate) mod user_questions;
+mod workflow_steering;
 pub mod workflows;
 
 pub async fn run() -> anyhow::Result<()> {

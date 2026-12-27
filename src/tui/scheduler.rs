@@ -1190,13 +1190,27 @@ impl TuiApp {
 
         let (event_tx, event_rx) = mpsc::unbounded_channel();
         let event_forwarder = self.spawn_task_event_forwarder(task_key, event_rx, app_tx);
+        let (steering, subscription) = tokio::sync::watch::channel(None);
+        // A provider can publish or pause a turn before streaming any output.
+        // Wake the UI, which always reads the latest capability for its task.
+        let mut changes = subscription.clone();
+        let redraw = app_tx.clone();
+        tokio::spawn(async move {
+            while changes.changed().await.is_ok() {
+                if redraw.send(TuiMessage::SteeringChanged).is_err() {
+                    break;
+                }
+            }
+        });
         let (live_answer_sender, live_answer_receiver) = mpsc::unbounded_channel();
         if let Some(active) = self.active_tasks.get_mut(&task_key) {
             active.cancellation_token = token.clone();
             active.reservation = None;
+            active.steering = Some(subscription);
             active.live_answer_sender = Some(live_answer_sender);
         }
         let control = TaskControl {
+            steering: Some(steering),
             live_automation: Some(self.live_automation.subscribe()),
             tui_owned: true,
             live_acp_usage: Some(self.live_acp_usage.clone()),
@@ -1228,6 +1242,7 @@ impl TuiApp {
             });
             let mut repair = control.clone();
             repair.event_sender = Some(sender);
+            repair.steering = None;
             (origin, run.metadata.target.clone(), repair)
         });
         #[cfg(all(test, feature = "tui-harness-tests"))]

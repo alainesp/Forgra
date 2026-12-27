@@ -8,6 +8,7 @@ pub(super) struct Connection<R, W> {
     reader: R,
     writer: W,
     next_id: u64,
+    steering: std::collections::BTreeMap<u64, uuid::Uuid>,
     frame: Vec<u8>,
     pub(super) events: std::collections::VecDeque<Value>,
     pub(super) execution: bool,
@@ -19,6 +20,7 @@ impl<R: AsyncBufRead + Unpin, W: AsyncWrite + Unpin> Connection<R, W> {
             reader,
             writer,
             next_id: 1,
+            steering: Default::default(),
             frame: vec![],
             events: Default::default(),
             execution: false,
@@ -31,8 +33,12 @@ impl<R: AsyncBufRead + Unpin, W: AsyncWrite + Unpin> Connection<R, W> {
     }
 
     pub(super) async fn send(&mut self, message: Value) -> Result<()> {
-        let mut bytes = serde_json::to_vec(&message)?;
+        let bytes = serde_json::to_vec(&message)?;
         ensure!(bytes.len() < MAX_FRAME, "MSP request too large");
+        self.write_frame(bytes).await
+    }
+
+    async fn write_frame(&mut self, mut bytes: Vec<u8>) -> Result<()> {
         bytes.push(b'\n');
         self.writer.write_all(&bytes).await?;
         self.writer.flush().await?;
@@ -82,12 +88,75 @@ impl<R: AsyncBufRead + Unpin, W: AsyncWrite + Unpin> Connection<R, W> {
         }
         Ok(msg)
     }
+    // Steers may complete out of order, including during a dialog RPC.
+    // Only outstanding correction IDs can enter the event stream as replies.
+    pub(super) async fn begin_steer(
+        &mut self,
+        session: &str,
+        turn: &str,
+        command: uuid::Uuid,
+        text: &str,
+    ) -> Result<bool> {
+        let id = self.next_id;
+        let bytes = serde_json::to_vec(&json!({
+            "jsonrpc":"2.0", "method":"turn/steer", "id":id,
+            "params":{"commandId":command, "sessionId":session, "expectedTurnId":turn,
+                "input":[{"type":"text","text":text}]}
+        }))?;
+        if bytes.len() >= MAX_FRAME {
+            return Ok(false);
+        }
+        self.next_id += 1;
+        self.write_frame(bytes).await?;
+        self.steering.insert(id, command);
+        Ok(true)
+    }
+
+    fn steering_reply(&self, msg: &Value) -> bool {
+        msg.get("method").is_none()
+            && msg["id"]
+                .as_u64()
+                .is_some_and(|id| self.steering.contains_key(&id))
+    }
+
+    pub(super) fn take_steer(
+        &mut self,
+        msg: &Value,
+        turn: &str,
+    ) -> Option<(uuid::Uuid, crate::acp::Delivery)> {
+        use crate::acp::Delivery;
+        if !self.steering_reply(msg) {
+            return None;
+        }
+        let command = self.steering.remove(&msg["id"].as_u64()?)?;
+        let ack = &msg["result"];
+        let status = if msg["error"].is_object() {
+            Delivery::rejection(&msg["error"])
+        } else if ack["commandId"] != json!(command)
+            || (!ack["turnId"].is_null() && ack["turnId"] != turn)
+        {
+            Delivery::Unconfirmed
+        } else {
+            match ack["status"].as_str() {
+                Some("accepted") if ack["turnId"] == turn && ack["startedNewTurn"] != true => {
+                    Delivery::Accepted
+                }
+                Some("rejected" | "declined") => Delivery::NotSent,
+                _ => Delivery::Unconfirmed,
+            }
+        };
+        Some((command, status))
+    }
+
     pub(super) async fn event(&mut self) -> Result<Value> {
         if let Some(v) = self.events.pop_front() {
             return Ok(v);
         }
         let v = self.read().await?;
-        ensure!(v["method"].is_string(), "unexpected MSP reply");
+        ensure!(
+            v["method"].is_string() || self.steering_reply(&v),
+            "unexpected MSP reply"
+        );
         Ok(v)
     }
     pub(super) async fn call(&mut self, method: &str, params: Value) -> Result<Value> {
@@ -111,7 +180,7 @@ impl<R: AsyncBufRead + Unpin, W: AsyncWrite + Unpin> Connection<R, W> {
         self.send(request).await?;
         for _ in 0..128 {
             let msg = self.read().await?;
-            if msg.get("method").is_some() {
+            if msg.get("method").is_some() || self.steering_reply(&msg) {
                 if self.execution {
                     ensure!(self.events.len() < 128, "MSP event buffer full");
                     self.events.push_back(msg);
@@ -167,6 +236,43 @@ mod tests {
             .await
             .is_err()
         );
+    }
+
+    #[tokio::test]
+    async fn workflow_steering_muse_routes_interleaved_replies_and_rejects_oversize() {
+        use crate::acp::Delivery;
+        let first = uuid::Uuid::new_v4();
+        let second = uuid::Uuid::new_v4();
+        let third = uuid::Uuid::new_v4();
+        let frames = [
+            json!({"jsonrpc":"2.0","id":2,"result":{"commandId":second,"status":"rejected"}}),
+            json!({"jsonrpc":"2.0","id":1,"result":{"commandId":first,"status":"accepted","turnId":"t"}}),
+            json!({"jsonrpc":"2.0","id":4,"result":{"ok":true}}),
+            json!({"jsonrpc":"2.0","id":3,"result":{"commandId":third,"status":"accepted","turnId":"other"}}),
+        ].map(|f| format!("{f}\n")).concat();
+        let mut rpc = Connection::new(BufReader::new(frames.as_bytes()), tokio::io::sink());
+        rpc.execution = true;
+        assert!(
+            !rpc.begin_steer("s", "t", first, &"x".repeat(MAX_FRAME))
+                .await
+                .unwrap()
+        );
+        for command in [first, second, third] {
+            assert!(rpc.begin_steer("s", "t", command, "text").await.unwrap());
+        }
+        assert_eq!(
+            rpc.call_without_params("usage/read").await.unwrap()["ok"],
+            true
+        );
+        for (id, state) in [
+            (second, Delivery::NotSent),
+            (first, Delivery::Accepted),
+            (third, Delivery::Unconfirmed),
+        ] {
+            let event = rpc.event().await.unwrap();
+            assert_eq!(rpc.take_steer(&event, "t"), Some((id, state)));
+            assert!(rpc.take_steer(&event, "t").is_none());
+        }
     }
 
     #[tokio::test]

@@ -9,14 +9,7 @@ pub(super) fn codex_delivery(
     result: Option<&Value>,
     error: Option<&Value>,
 ) -> Delivery {
-    if let Some(error) = error {
-        return Delivery::rejection(error);
-    }
-    if result.and_then(|v| v["turnId"].as_str()) == Some(turn) {
-        Accepted
-    } else {
-        Unconfirmed
-    }
+    Delivery::codex(turn, result, error)
 }
 
 impl CodexSessionTurnContext<'_> {

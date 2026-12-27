@@ -209,6 +209,7 @@ impl Default for HarnessIdleRecoveryPolicy {
 
 #[derive(Debug, Clone)]
 pub struct HarnessExecutionControl {
+    pub(crate) steering: Option<crate::workflow_steering::Invocation>,
     pub cancellation_token: CancellationToken,
     pub attempt: u32,
     pub muse_consent: bool,
@@ -220,6 +221,7 @@ impl HarnessExecutionControl {
         Self {
             cancellation_token,
             attempt,
+            steering: None,
             muse_consent: false,
             live_answer_receiver: None,
         }
@@ -233,6 +235,7 @@ impl HarnessExecutionControl {
         Self {
             cancellation_token,
             attempt,
+            steering: None,
             muse_consent: false,
             live_answer_receiver: Some(live_answer_receiver),
         }
@@ -250,6 +253,7 @@ impl Default for HarnessExecutionControl {
         Self {
             cancellation_token: CancellationToken::new(),
             attempt: 0,
+            steering: None,
             muse_consent: false,
             live_answer_receiver: None,
         }

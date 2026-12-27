@@ -659,6 +659,7 @@ pub(in crate::tui) enum QueueAction {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(in crate::tui) enum TaskOutputAction {
+    Steering(composer::steering::Action),
     Continue,
     OpenArtifactsFolder,
     CopySelectedArtifactFile,

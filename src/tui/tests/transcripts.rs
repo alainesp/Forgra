@@ -3525,3 +3525,355 @@ fn workflow_transcript_live_failed_refresh_retries_and_rejects_retired_result() 
     assert!(!render_to_text(&mut app, 130, 26).contains("retained body"));
     assert_eq!(app.active_tab_id(), Some(tab));
 }
+
+#[test]
+fn workflow_steering_inline_editor_is_disk_free_on_cold_and_warm_frames() {
+    use crate::tui::composer::steering::Action;
+    use crate::workflow_steering::{Turn, fixture, test_request};
+    let (_temp, root) = temp_root();
+    let mut app = test_app(root.clone());
+    app.set_side_panel_visible(false);
+    let (key, tab) = seed_active_task_tab(&mut app, "test");
+    let task = uuid::Uuid::new_v4();
+    let mut request = test_request(&root, HarnessKind::Codex);
+    let (rx, _events) = fixture(&mut request, task, &root);
+    let active = app.active_tasks.get_mut(&key).unwrap();
+    active.task_id = Some(task);
+    active.steering = Some(rx);
+    active.append_semantic_transcript_event(
+        "ask",
+        TranscriptEvent::agent(numbered_lines("line", 80)),
+    );
+    let mut turn = Turn::open(&request, "session", "turn", None, true).unwrap();
+    let (tx, _rx) = mpsc::unbounded_channel();
+    let (logs, _) = mpsc::unbounded_channel();
+    app.runtime_tx = Some(tx.clone());
+    app.focus_pane = FocusPane::Main;
+    app.set_task_output_focus(tab, TaskOutputFocus::Content);
+    app.composer.set_prompt("separate draft".into());
+    let press = |app: &mut TuiApp, key| {
+        app.handle_key(key, &tx, &logs).unwrap();
+    };
+    let plain = |code| KeyEvent::new(code, KeyModifiers::NONE);
+    let hit = |app: &TuiApp, action| {
+        app.layout
+            .task_output_action_hits
+            .iter()
+            .find(|h| h.action == TaskOutputAction::Steering(action))
+            .copied()
+            .unwrap()
+    };
+    let _guard = crate::tui::guarded_fs::forbid_io();
+    let buffer = render_to_buffer(&mut app, 126, 34);
+    let open = app
+        .layout
+        .task_output_action_hits
+        .iter()
+        .find(|h| matches!(h.action, TaskOutputAction::Steering(Action::Open(_))))
+        .unwrap()
+        .area;
+    assert_eq!(open.width, 5);
+    assert_eq!(buffer[(open.x, open.y)].symbol(), "S");
+    assert!(
+        buffer[(open.x, open.y)]
+            .modifier
+            .contains(Modifier::UNDERLINED)
+    );
+    assert!(
+        !buffer[(open.x + 1, open.y)]
+            .modifier
+            .contains(Modifier::UNDERLINED)
+    );
+    let content = app
+        .layout
+        .main_content_hits
+        .iter()
+        .find(|h| matches!(h.kind, MainContentHitKind::TaskOutputContent))
+        .unwrap()
+        .area;
+    assert_eq!(open.y, content.bottom());
+    assert_eq!(open.right() + 1, content.right());
+    app.handle_task_transcript_key(plain(KeyCode::Up));
+    render_to_buffer(&mut app, 126, 34);
+    let scroll = active_task_tab_scroll(&app);
+    app.handle_mouse_event(mouse(
+        MouseEventKind::Down(MouseButton::Left),
+        open.right() - 1,
+        open.y,
+    ));
+    render_to_buffer(&mut app, 126, 34);
+    let first = hit(&app, Action::Prompt).area;
+    assert_eq!(first.height, COMPOSER_PROMPT_ROWS);
+    press(&mut app, plain(KeyCode::Char('a')));
+    press(&mut app, shift_key(KeyCode::Enter));
+    app.handle_paste("second").unwrap();
+    press(&mut app, plain(KeyCode::Left));
+    press(&mut app, plain(KeyCode::Char('!')));
+    turn.pause(true);
+    let paused = render_to_text(&mut app, 126, 34);
+    assert!(paused.contains("secon!d"), "{paused}");
+    assert!(!hit(&app, Action::Send).enabled);
+    press(&mut app, plain(KeyCode::Enter));
+    assert!(turn.try_recv().is_none());
+    turn.pause(false);
+    render_to_buffer(&mut app, 126, 34);
+    let send = hit(&app, Action::Send).area;
+    app.handle_mouse_event(mouse(
+        MouseEventKind::Down(MouseButton::Left),
+        send.x,
+        send.y,
+    ));
+    let sent = turn.try_recv().unwrap();
+    assert_eq!(sent.prompt, "a\nsecon!d");
+    assert!(turn.dispatch(sent.id));
+    turn.finish(sent.id, crate::acp::Delivery::Accepted);
+    assert_eq!(active_task_tab_scroll(&app), scroll);
+    assert_eq!(active_task_tab_follow_tail(&app), Some(false));
+    press(&mut app, shift_key(KeyCode::Char('S')));
+    app.handle_paste(&"wrapped ".repeat(65)).unwrap();
+    render_to_buffer(&mut app, 126, 34);
+    assert!(hit(&app, Action::Prompt).area.height > first.height);
+    for (width, height) in [(44, 20), (18, 12), (110, 28)] {
+        let _ = render_to_buffer(&mut app, width, height);
+    }
+    drop(turn);
+    let ended = render_to_text(&mut app, 126, 34);
+    assert!(ended.contains("Turn ended"), "{ended}");
+    press(&mut app, ctrl_key('c'));
+    assert_eq!(take_test_clipboard_text().unwrap(), "wrapped ".repeat(65));
+    press(&mut app, plain(KeyCode::Esc));
+    assert!(!render_to_text(&mut app, 126, 34).contains("Turn ended"));
+    assert_eq!(app.composer.prompt, "separate draft");
+}
+
+#[test]
+fn workflow_steering_recovery_survives_detach_without_crossing_turns() {
+    use crate::workflow_steering::{Turn, fixture, test_request};
+    let (_temp, root) = temp_root();
+    let mut app = test_app(root.clone());
+    let (key, tab) = seed_active_task_tab(&mut app, "test");
+    let (run, store) = active_transcript_recent_task(&root, &[("ask", StepStatus::Running)]);
+    store.write_prompt("ask", "original prompt").unwrap();
+    write_test_execution_transcript(
+        &store,
+        "ask",
+        &encoded_transcript(&TranscriptEvent::agent("working")),
+    );
+    let mut req = test_request(&root, HarnessKind::Codex);
+    let (rx, _events) = fixture(&mut req, run.metadata.id, &root);
+    attach_active_task_tab_to_recent_task(&mut app, key, run);
+    app.active_tasks.get_mut(&key).unwrap().steering = Some(rx);
+    let mut turn = Turn::open(&req, "session", "first", None, true).unwrap();
+    app.focus_pane = FocusPane::Main;
+    let (tx, _) = mpsc::unbounded_channel();
+    let (logs, _) = mpsc::unbounded_channel();
+    let press = |app: &mut TuiApp, key| {
+        app.handle_key(key, &tx, &logs).unwrap();
+    };
+    let enter = KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE);
+    let screen = render_to_text(&mut app, 136, 35);
+    assert!(screen.contains("Steer"), "{screen}");
+    let state = app.task_output_state_for_tab(tab).unwrap();
+    let artifact = state
+        .entries
+        .iter()
+        .position(|entry| matches!(entry, TaskOutputEntry::File { .. }))
+        .unwrap();
+    press(&mut app, shift_key(KeyCode::Char('S')));
+    app.handle_paste("discard this").unwrap();
+    app.activate_task_output_index(tab, artifact);
+    assert!(!app.steering_editor_focused());
+    app.activate_task_output_index(tab, state.selected_output);
+    press(&mut app, shift_key(KeyCode::Char('S')));
+    app.handle_paste("unchanged").unwrap();
+    press(&mut app, enter);
+    let first = turn.try_recv().unwrap();
+    assert!(turn.dispatch(first.id));
+    turn.finish(first.id, crate::acp::Delivery::Unconfirmed);
+    app.close_tab_by_id(tab);
+    app.open_active_task_tab();
+    app.focus_pane = FocusPane::Main;
+    assert!(render_to_text(&mut app, 136, 35).contains("Recover"));
+    press(&mut app, ctrl_key('r'));
+    assert!(render_to_text(&mut app, 136, 35).contains("may already"));
+    press(&mut app, enter);
+    assert!(turn.try_recv().is_none());
+    press(&mut app, enter);
+    let retry = turn.try_recv().unwrap();
+    assert_ne!(first.id, retry.id);
+    assert_eq!(retry.prompt, "unchanged");
+    turn.finish(retry.id, crate::acp::Delivery::NotSent);
+    drop(turn);
+    let mut next = Turn::open(&req, "session", "next", None, true).unwrap();
+    press(&mut app, ctrl_key('r'));
+    press(&mut app, enter);
+    press(&mut app, enter);
+    assert!(next.try_recv().is_none());
+    assert!(render_to_text(&mut app, 136, 35).contains("Turn ended"));
+    press(&mut app, ctrl_key('c'));
+    assert_eq!(take_test_clipboard_text().unwrap(), "unchanged");
+}
+
+#[test]
+fn workflow_steering_indexed_replay_and_copy_update_the_original_row() {
+    let (_temp, root) = temp_root();
+    let path = root.join("transcript.md");
+    let marker = |name: &str, body: &str| {
+        TranscriptEvent::tool_output(Some("forgra/steer".into()), Some(name.into()), body)
+            .with_item_id(Some("id".into()))
+    };
+    let mut events = vec![marker("Steering", "Steering - change")];
+    events.extend((0..300).map(|i| TranscriptEvent::agent(format!("body {i}\n"))));
+    events.push(marker("AcceptedCorrection", "change\ntests [1 image(s)]"));
+    let mut log = String::new();
+    for event in &events {
+        log.push_str(&encoded_transcript(event));
+    }
+    fs::write(&path, log).unwrap();
+    let folds = TranscriptFoldState::default();
+    let source = indexed_history(&path, &folds, true, None).unwrap().unwrap();
+    let copy = copy_history(&source, &folds, InteractiveHarness::Codex, None).unwrap();
+    for text in [copy, fully_expanded_semantic_transcript_text(&events)] {
+        assert_eq!(text.matches("change").count(), 1, "{text}");
+        assert!(text.contains("↪ change\ntests [1 image(s)]"), "{text}");
+        assert!(text.find("change").unwrap() < text.find("body 0").unwrap());
+    }
+}
+
+#[test]
+fn workflow_steering_live_placeholder_tracks_the_exact_execution_after_turn_end() {
+    use crate::workflow_steering::{Turn, fixture, test_request};
+    let (_temp, root) = temp_root();
+    let mut app = test_app(root.clone());
+    let (key, tab) = seed_active_task_tab(&mut app, "test");
+    let task = uuid::Uuid::new_v4();
+    let mut request = test_request(&root, HarnessKind::Codex);
+    let (rx, _events) = fixture(&mut request, task, &root);
+    let active = app.active_tasks.get_mut(&key).unwrap();
+    active.task_id = Some(task);
+    active.steering = Some(rx);
+    let bind = |app: &mut TuiApp, path: &str| {
+        app.active_tasks
+            .get_mut(&key)
+            .unwrap()
+            .semantic_transcript
+            .bind("ask".into(), Some(root.join(path)), None);
+    };
+    let mut turn = Turn::open(&request, "s", "t", None, true).unwrap();
+    let (tx, _rx) = mpsc::unbounded_channel();
+    app.runtime_tx = Some(tx);
+    app.focus_pane = FocusPane::Main;
+    app.set_task_output_focus(tab, TaskOutputFocus::Content);
+    let _guard = crate::tui::guarded_fs::forbid_io();
+    let open = shift_key(KeyCode::Char('S'));
+    bind(&mut app, "02-ask/transcript.md");
+    assert!(!app.workflow_steering_key(open));
+    bind(&mut app, "01-ask/transcript.md");
+    assert!(app.workflow_steering_key(open));
+    app.handle_paste("keep this").unwrap();
+    assert!(app.workflow_steering_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE)));
+    let request = turn.try_recv().unwrap();
+    assert!(turn.dispatch(request.id));
+    drop(turn);
+    assert!(render_to_text(&mut app, 124, 32).contains("Recover"));
+    assert!(app.workflow_steering_key(ctrl_key('r')));
+    assert!(app.workflow_steering_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE)));
+    let screen = render_to_text(&mut app, 124, 32);
+    assert!(
+        screen.contains("Turn ended") && screen.contains("keep this"),
+        "{screen}"
+    );
+    let frame = render_to_buffer(&mut app, 124, 32);
+    let (x, y) = text_position(&frame, "keep this").unwrap();
+    app.handle_mouse_event(mouse(MouseEventKind::Down(MouseButton::Left), x, y));
+    app.handle_mouse_event(mouse(MouseEventKind::Drag(MouseButton::Left), x + 4, y));
+    app.handle_mouse_event(mouse(MouseEventKind::Up(MouseButton::Left), x + 4, y));
+    app.handle_mouse_event(mouse(MouseEventKind::Down(MouseButton::Right), x, y));
+    assert_eq!(take_test_clipboard_text().as_deref(), Some("keep"));
+    assert!(app.workflow_steering_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE)));
+    bind(&mut app, "02-ask/transcript.md");
+    assert!(!app.workflow_steering_key(ctrl_key('r')));
+}
+
+#[tokio::test]
+async fn workflow_steering_image_only_and_unsupported_paste_preserve_the_draft() {
+    use crate::workflow_steering::{Turn, fixture, test_request};
+    let (_temp, root) = temp_root();
+    let mut app = test_app(root.clone());
+    let (key, tab) = seed_active_task_tab(&mut app, "test");
+    let task = uuid::Uuid::new_v4();
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    let (logs, _) = mpsc::unbounded_channel();
+    app.runtime_tx = Some(tx.clone());
+    app.focus_pane = FocusPane::Main;
+    let press = |app: &mut TuiApp, key| {
+        app.handle_key(key, &tx, &logs).unwrap();
+    };
+    let plain = |code| KeyEvent::new(code, KeyModifiers::NONE);
+    for kind in [HarnessKind::Muse, HarnessKind::Codex] {
+        let mut request = test_request(&root, kind);
+        let (subscription, _events) = fixture(&mut request, task, &root);
+        let active = app.active_tasks.get_mut(&key).unwrap();
+        active.task_id = Some(task);
+        active.steering = Some(subscription);
+        let supported = kind == HarnessKind::Codex;
+        let mut turn = Turn::open(&request, "session", "turn", None, supported).unwrap();
+        let _guard = crate::tui::guarded_fs::forbid_io();
+        app.set_task_output_focus(tab, TaskOutputFocus::Content);
+        press(&mut app, shift_key(KeyCode::Char('S')));
+        set_test_clipboard_image(None);
+        set_clipboard_text("unrelated clipboard text").unwrap();
+        app.handle_paste("").unwrap();
+        let msg = receive_tui_message(&mut rx).await;
+        assert!(matches!(&msg, TuiMessage::SteeringPaste(_, Err(_))));
+        app.handle_tui_message(msg);
+        take_test_clipboard_text();
+        if !supported {
+            app.handle_paste("keep my text").unwrap();
+        }
+        set_test_clipboard_image(Some(tiny_clipboard_image()));
+        press(&mut app, ctrl_key('v'));
+        if !supported {
+            app.handle_paste(" while preparing").unwrap();
+            press(&mut app, plain(KeyCode::Enter));
+            assert!(turn.try_recv().is_none());
+        }
+        loop {
+            let msg = receive_tui_message(&mut rx).await;
+            let pasted = matches!(msg, TuiMessage::SteeringPaste(..));
+            app.handle_tui_message(msg);
+            if pasted {
+                break;
+            }
+        }
+        let text = render_to_text(&mut app, 120, 32);
+        if supported {
+            assert!(text.contains("image-1.png"), "{text}");
+        } else {
+            assert!(app.error_message.as_deref().unwrap().contains("text only"));
+            assert!(text.contains("text only"), "{text}");
+            assert!(text.contains("keep my text"));
+        }
+        press(&mut app, plain(KeyCode::Enter));
+        drop(_guard);
+        let correction = turn.try_recv().unwrap();
+        if supported {
+            assert!(correction.prompt.is_empty());
+            assert_eq!(correction.images.len(), 1);
+            let path = &correction.images[0].path;
+            assert!(path.exists());
+            set_test_clipboard_image(None);
+            copy_png(&fs::read(path).unwrap()).unwrap();
+            assert_eq!(
+                read_clipboard_image_content().unwrap(),
+                Some(ClipboardContent::Image(tiny_clipboard_image()))
+            );
+            assert!(turn.dispatch(correction.id));
+            drop(turn);
+            assert!(!path.exists());
+        } else {
+            assert_eq!(correction.prompt, "keep my text while preparing");
+            assert!(correction.images.is_empty());
+        }
+    }
+}

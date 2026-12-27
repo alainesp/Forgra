@@ -19,7 +19,7 @@ pub(in crate::tui) fn append_bounded_semantic_event(
     transcript_path: &str,
 ) {
     let prior = match &event {
-        TranscriptEvent::ToolOutput { method: Some(method), item_id: Some(id), .. } if method == "acp/tool" => {
+        TranscriptEvent::ToolOutput { method: Some(method), item_id: Some(id), .. } if method == "acp/tool" || method == "forgra/steer" => {
             events.iter_mut().rev().take_while(|previous| crate::tui::transcript::native_prompt_text(previous).is_none()).find(|previous| matches!(previous, TranscriptEvent::ToolOutput { method: Some(m), item_id: Some(i), .. } if m == method && i == id))
         }
         _ => None,

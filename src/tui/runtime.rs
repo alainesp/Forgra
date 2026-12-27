@@ -173,6 +173,7 @@ impl TuiApp {
                     .filter(|state| state.editing_notes)
                     .map(|state| state.notes.caret_epoch)
             })
+            .or_else(|| self.steering_caret())
     }
 
     fn pending_quit_deadline(&self) -> Option<Instant> {
@@ -291,7 +292,7 @@ impl ComposerPlainEnterPasteGuard {
         }
 
         if let Some(key) = composer_guard_plain_enter_key(&event)
-            && (app.composer.mode != ComposerMode::Interactive
+            && ((app.composer.mode != ComposerMode::Interactive && !app.steering_editor_focused())
                 || self.burst
                 || (self.first_key
                     && self.last_text_at.is_some_and(|last| {
@@ -354,10 +355,11 @@ pub(super) fn prepare_commit_completion(app: &TuiApp, converter: &mut WindowsVtI
 
 fn composer_prompt_has_input(app: &TuiApp) -> bool {
     app.pending_quit.is_none()
-        && app.focus_pane == FocusPane::Composer
-        && app.composer_visible()
-        && app.composer.focus == ComposerFocus::Prompt
-        && app.composer.popover.is_none()
+        && (app.steering_editor_focused()
+            || (app.focus_pane == FocusPane::Composer
+                && app.composer_visible()
+                && app.composer.focus == ComposerFocus::Prompt
+                && app.composer.popover.is_none()))
         && !app.modal_dialogs_visible()
         && app.onboarding.is_none()
         && app.command_palette.is_none()
@@ -760,17 +762,7 @@ fn terminal_event_is_transient_composer_prompt(app: &TuiApp, event: &Event) -> b
 }
 
 fn transient_composer_prompt_scope(app: &TuiApp) -> bool {
-    app.pending_quit.is_none()
-        && app.focus_pane == FocusPane::Composer
-        && !app.dashboard_composer_busy()
-        && app.composer_visible()
-        && app.composer.focus == ComposerFocus::Prompt
-        && app.composer.popover.is_none()
-        && !app.modal_dialogs_visible()
-        && app.onboarding.is_none()
-        && app.command_palette.is_none()
-        && app.subtask_details.is_none()
-        && app.dashboard_checklist_dialog.is_none()
+    composer_plain_enter_guard_scope(app)
 }
 
 fn transient_composer_prompt_key(app: &TuiApp, key: KeyEvent) -> bool {

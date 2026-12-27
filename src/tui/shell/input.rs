@@ -190,6 +190,9 @@ impl TuiApp {
         if self.handle_harness_limits_overlay_key(key, app_tx) {
             return Ok(false);
         }
+        if self.workflow_steering_key(key) {
+            return Ok(false);
+        }
         if self.handle_recovery_key(key) {
             return Ok(false);
         }
@@ -343,6 +346,9 @@ impl TuiApp {
             return Ok(());
         }
         if self.confirming_banked_reset() {
+            return Ok(());
+        }
+        if self.workflow_steering_paste(Some(text)) {
             return Ok(());
         }
         self.handle_focused_surface_paste(text);
@@ -1053,6 +1059,7 @@ impl TuiApp {
                 self.finish_dashboard_card_text_selection_drag();
                 self.finish_codex_session_transcript_selection_drag();
                 self.finish_composer_selection_drag();
+                self.workflow_steering.finish_drag();
                 self.mouse.dragging_tab_id = None;
                 self.mouse.resizing_side_panel = false;
                 self.mouse.resizing_git_history = false;
@@ -1110,6 +1117,15 @@ impl TuiApp {
             || self.non_footer_transient_overlay_open()
             || self.harness_limits_overlay.is_some()
         {
+            return true;
+        }
+        if let Some(hit) = self.task_output_action_hit_at(column, row)
+            && matches!(
+                hit.action,
+                TaskOutputAction::Steering(composer::steering::Action::Prompt)
+            )
+        {
+            self.steering_right_click(hit.tab_id);
             return true;
         }
         if self
@@ -1767,6 +1783,9 @@ impl TuiApp {
                 self.activate_tab_by_id(hit.tab_id);
                 if hit.enabled {
                     match hit.action {
+                        TaskOutputAction::Steering(action) => {
+                            self.steering_action(hit.tab_id, action, column, row)
+                        }
                         TaskOutputAction::Continue => self.continue_task_output(hit.tab_id),
                         TaskOutputAction::OpenArtifactsFolder => {
                             self.open_task_artifacts_folder(hit.tab_id)
@@ -1828,7 +1847,7 @@ impl TuiApp {
         if self.handle_codex_session_transcript_mouse_drag(column, row) {
             return;
         }
-        if self.handle_composer_mouse_drag(column, row) {
+        if self.steering_drag(column, row) || self.handle_composer_mouse_drag(column, row) {
             return;
         }
         if self.mouse.resizing_side_panel {

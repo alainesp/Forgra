@@ -944,7 +944,7 @@ async fn scheduler_startup_restore_keeps_newly_unblocked_waiting_task_ahead_of_l
 #[tokio::test]
 async fn onboarding_settings_restart_and_omitted_tests_preserve_project_preferences() {
     use crate::workflows::types::ReviewMinimum;
-    let (_temp, root) = temp_root();
+    let (_temp, root) = temp_git_root();
     let path = crate::harness_config::config_path(&root);
     fs::create_dir_all(path.parent().unwrap()).unwrap();
     fs::write(&path,r#"{"automation":{"max_active_tasks":123},"review":{"minimum_impact":"high","max_auto_reworks":2},"queue":{"tests":[["delivery"]]}}"#).unwrap();
@@ -1065,7 +1065,7 @@ fn onboarding_project_tests_render_explicit_harness_status() {
 
 #[tokio::test]
 async fn onboarding_project_tests_enter_applies_and_p_does_not() {
-    let (_temp, root) = temp_root();
+    let (_temp, root) = temp_git_root();
     let mut app = TuiApp::new(root.clone()).unwrap();
     let (app_tx, mut app_rx) = mpsc::unbounded_channel();
     let check = passing_onboarding_test_command(&root, "onboarding-enter-apply");
@@ -1111,7 +1111,7 @@ async fn onboarding_project_tests_enter_applies_and_p_does_not() {
 
 #[tokio::test]
 async fn onboarding_project_tests_enter_accepts_draft_without_applying() {
-    let (_temp, root) = temp_root();
+    let (_temp, root) = temp_git_root();
     let mut app = TuiApp::new(root.clone()).unwrap();
     let (app_tx, mut app_rx) = mpsc::unbounded_channel();
     let check = passing_onboarding_test_command(&root, "onboarding-enter-draft");

@@ -229,6 +229,8 @@ mod tests {
     async fn redraw_recovery_waits_for_onboarding_tests_to_save_before_idle_exit() {
         let (_dir, mut app) = test_app();
         let onboarding = app.onboarding.as_mut().unwrap();
+        // This fixture has no Git repository for a Full Access grant.
+        onboarding.automation = OnboardingAutomationChoice::SemiAuto;
         onboarding.harnesses[0].enabled = true;
         onboarding.harnesses[0].available = true;
         onboarding.primary_harness = Some(onboarding.harnesses[0].harness);

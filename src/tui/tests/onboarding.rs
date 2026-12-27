@@ -11,7 +11,7 @@ fn passive_onboarding_skip_apply_and_trust_persistence_are_blocked() {
     passive.start_onboarding_from_settings();
     {
         let onboarding = passive.onboarding.as_mut().unwrap();
-        onboarding.automation = OnboardingAutomationChoice::Auto;
+        assert_eq!(onboarding.automation, OnboardingAutomationChoice::Auto);
         onboarding.test_commands = vec![vec!["echo".to_owned(), "ok".to_owned()]];
     }
 
@@ -77,14 +77,20 @@ fn disabled_review_onboarding_gray_effort_and_help_without_io() {
     app.onboarding.as_mut().unwrap().setup_focus = OnboardingSetupFocus::Review;
     {
         let _guard = super::super::guarded_fs::forbid_io();
-        for _ in 0..2 {
-            let buffer = render_to_buffer(&mut app, 120, 40);
+        for mode in [IconMode::Ascii, IconMode::Unicode] {
+            app.icon_mode = mode;
+            let buffer = render_to_buffer(&mut app, 80, 24);
             let text = buffer_to_text(&buffer);
             assert!(text.contains("Disabled"), "{text}");
             assert!(text.contains("Tests proceed directly to Git."), "{text}");
             assert!(text.contains("Always higher"), "{text}");
+            let (name_x, name_y) = text_position(&buffer, "Review rework effort").unwrap();
+            assert!(buffer[(name_x, name_y)].modifier.contains(Modifier::BOLD));
+            assert_eq!(buffer[(name_x, name_y)].fg, app.palette.muted);
             let (value_x, value_y) = text_position(&buffer, "Always higher").unwrap();
+            assert_eq!(value_y, name_y + 1);
             assert_eq!(buffer[(value_x, value_y)].fg, app.palette.muted);
+            assert_eq!(buffer[(name_x, value_y)].fg, app.palette.muted);
             assert!(
                 !app.layout
                     .onboarding_actions
@@ -156,19 +162,8 @@ fn onboarding_subtasks_threshold_inherits_cycles_resets_and_focuses() {
             assert!(!text.contains("Minimum replan difficulty"), "{text}");
             assert!(text.contains("Minimum auto-subtask difficulty"), "{text}");
             assert!(text.contains("9+"), "{text}");
-            assert!(
-                text.contains("Automatically runs subtasks only on 9+ Auto Plans."),
-                "{text}"
-            );
-            assert!(
-                text.contains("Requires an existing Classification"),
-                "{text}"
-            );
-            assert!(
-                text.contains("score and at least two usable suggestions."),
-                "{text}"
-            );
-            assert!(text.contains("never triggers Classification"), "{text}");
+            assert!(text.contains("Split scored Auto Plans rated 9+."), "{text}");
+            assert!(!text.contains("Classification"), "{text}");
             assert!(
                 app.layout
                     .onboarding_actions
@@ -260,9 +255,10 @@ fn onboarding_subtasks_threshold_inherits_cycles_resets_and_focuses() {
         let _guard = super::super::guarded_fs::forbid_io();
         for _ in 0..2 {
             let text = render_to_text(&mut app, 52, 40);
-            assert!(text.contains("Subtasks"), "{text}");
-            assert!(text.contains("Medium"), "{text}");
-            assert!(text.contains("Classification"), "{text}");
+            assert!(
+                text.contains("Subtasks  Split scored Auto Plans rated 4+."),
+                "{text}"
+            );
         }
     }
 }
@@ -409,7 +405,10 @@ fn first_launch_onboarding_skip_writes_marker() {
     let (_temp, root) = temp_root();
     let mut app = TuiApp::new(root.clone()).unwrap();
 
-    assert!(app.onboarding.is_some());
+    assert_eq!(
+        app.onboarding.as_ref().unwrap().automation,
+        OnboardingAutomationChoice::Auto
+    );
 
     app.skip_onboarding();
 
@@ -418,6 +417,59 @@ fn first_launch_onboarding_skip_writes_marker() {
         serde_json::from_str(&fs::read_to_string(tui_config_path(&root)).unwrap()).unwrap();
     assert_eq!(value["onboarding"]["completed_version"], 1);
     assert_eq!(value["onboarding"]["skipped"], true);
+}
+
+#[test]
+fn onboarding_full_access_is_only_a_draft_on_open_and_skip() {
+    let (_temp, root) = temp_git_root();
+    let workflow = crate::workflows::PLAN_IMPLEMENT_REVIEW_WORKFLOW_ID;
+    write_tui_config(
+        &root,
+        &json!({
+            "git": {"remote_push_after_task_delivery": false},
+            "workflow_overrides": {workflow: {"plan": {"automation": "manual"}}}
+        })
+        .to_string(),
+    );
+    let mut app = TuiApp::new(root.clone()).unwrap();
+    let mut report = onboarding_doctor_report(HarnessKind::Codex, true);
+    for harness in [HarnessKind::OpenCode, HarnessKind::Muse] {
+        report
+            .harnesses
+            .extend(onboarding_doctor_report(harness, true).harnesses);
+    }
+    app.handle_tui_message(TuiMessage::DoctorFinished(report));
+    let trust = [HarnessKind::Codex, HarnessKind::OpenCode, HarnessKind::Muse]
+        .map(|harness| crate::trust_store::trust_path(&root, harness).unwrap());
+    let unchanged = |app: &TuiApp| {
+        let (config, warning) = load_tui_config(&root);
+        assert_eq!(warning, None);
+        assert_eq!(
+            config.workflow_overrides[workflow]["plan"].automation,
+            Some(StepAutomationMode::Manual)
+        );
+        assert_eq!(
+            app.live_automation.borrow()[workflow]["plan"],
+            StepAutomationMode::Manual
+        );
+        assert!(!config.git.remote_push_after_task_delivery);
+        assert!(!app.remote_push_after_task_delivery);
+        assert!(!crate::harness_config::config_path(&root).exists());
+        assert!(trust.iter().all(|path| !path.exists()));
+    };
+    for rerun in [false, true] {
+        if rerun {
+            app.start_onboarding_from_settings();
+        }
+        assert_eq!(
+            app.onboarding.as_ref().unwrap().automation,
+            OnboardingAutomationChoice::Auto
+        );
+        unchanged(&app);
+        app.skip_onboarding();
+        assert!(app.onboarding.is_none());
+        unchanged(&app);
+    }
 }
 
 #[test]
@@ -550,7 +602,7 @@ async fn onboarding_rerun_resets_harness_choices_and_skip_preserves_saved_config
     .unwrap();
     let wizard = app.onboarding.as_mut().unwrap();
     assert_eq!(wizard.primary_harness, Some(HarnessKind::Antigravity));
-    wizard.automation = OnboardingAutomationChoice::Auto;
+    assert_eq!(wizard.automation, OnboardingAutomationChoice::Auto);
     wizard.test_commands.clear();
     app.apply_onboarding_with_adapters(&app_tx, HarnessAdapterMap::new());
     receive_and_handle_onboarding_test_run_finished(&mut app, &mut app_rx).await;
@@ -562,6 +614,7 @@ async fn onboarding_rerun_resets_harness_choices_and_skip_preserves_saved_config
 
     app.start_onboarding_from_settings();
     let wizard = app.onboarding.as_ref().unwrap();
+    assert_eq!(wizard.automation, OnboardingAutomationChoice::Auto);
     assert_eq!(wizard.primary_harness, Some(HarnessKind::Codex));
     assert!(wizard.harnesses.iter().all(|choice| {
         choice.enabled
@@ -597,44 +650,241 @@ fn onboarding_setup_descriptions_follow_keys_without_io() {
     let (tx, _rx) = mpsc::unbounded_channel();
     let count = crate::runtime_config::default_for_cpus(crate::runtime_config::available_cpus());
     let noun = if count == 1 { "task" } else { "tasks" };
-    let automatic = format!(
-        "Up to {count} {noun} at once, based on half the available CPUs, rounded down (minimum 1)."
-    );
-    let fixed = format!("Up to {count} {noun} at once. This limit stays fixed.");
-    let adaptive =
-        "Raises effort when possible for 2+ High findings, 5+ High or Medium findings combined,";
+    let automatic = "Use half the CPUs, rounded down (min 1).";
+    let fixed = format!("Fixed limit of {count} active {noun}.");
     let _guard = super::super::guarded_fs::forbid_io();
     let mut check = |keys: &[KeyCode], expected: &str| {
         for &key in keys {
             app.handle_onboarding_key(KeyEvent::new(key, KeyModifiers::NONE), &tx)
                 .unwrap();
         }
-        let text = render_to_text(&mut app, 160, 40);
-        assert!(text.contains(&format!("    {expected}")), "{text}");
+        let text = render_to_text(&mut app, 80, 24);
+        assert!(text.contains(expected), "{text}");
     };
-    check(&[Char('4')], &automatic);
-    check(&[Left], "Up to");
+    check(&[Char('4')], automatic);
+    check(&[], &format!("{count} (auto)"));
+    check(&[Left], "Fixed limit");
     if count > 1 {
         check(&[Right], &fixed);
     } else {
         check(&[], &fixed);
     }
-    check(&[Char(' ')], &automatic);
-    check(
-        &[Tab, Char(' '), Left],
-        "All review findings block progress.",
-    );
-    check(&[Right, Right], "Only High findings block progress.");
-    check(&[Char(' ')], "Medium and High findings block progress.");
-    check(
-        &[Tab, Char(' '), Left],
-        "Uses the original implementation effort for every repair.",
-    );
-    check(
-        &[Right, Right],
-        "Raises effort by one supported level for every repair, up to the limit.",
-    );
-    check(&[Char(' ')], adaptive);
+    check(&[Char(' ')], automatic);
+    check(&[Tab, Left], "Block on any finding.");
+    check(&[Right, Right], "Block on High findings only.");
+    check(&[Right], "Tests proceed directly to Git.");
+    check(&[Char(' ')], "Block on Medium or High findings.");
+    check(&[Tab, Left], "Reuse the original Implement effort.");
+    check(&[Right, Right], "Raise effort one level per repair.");
+    check(&[Char(' ')], "Raise effort as findings warrant.");
+    check(&[Tab, Right], "Skip automatic subtasks.");
+    check(&[Right], "Split all scored Auto Plans.");
+    for threshold in ["4+", "7+", "9+"] {
+        check(
+            &[Right],
+            &format!("Split scored Auto Plans rated {threshold}."),
+        );
+    }
+    check(&[Tab, Right], "Run Refactor on plans rated 9+.");
+    check(&[Right], "Skip Refactor.");
+    check(&[Right], "Run Refactor on all plans.");
+    check(&[Right], "Run Refactor on plans rated 4+.");
+    check(&[Char(' ')], "Run Refactor on plans rated 7+.");
+}
+
+#[test]
+fn onboarding_tasks_layout_and_mouse_targets_without_io() {
+    use OnboardingSetupFocus::*;
+
+    let options = [
+        (
+            MaxActive,
+            "Max active tasks",
+            "Use half the CPUs, rounded down (min 1).",
+        ),
+        (
+            Review,
+            "Minimum review impact",
+            "Block on Medium or High findings.",
+        ),
+        (
+            Effort,
+            "Review rework effort",
+            "Raise effort as findings warrant.",
+        ),
+        (
+            Subtasks,
+            "Minimum auto-subtask difficulty",
+            "Split scored Auto Plans rated 9+.",
+        ),
+        (
+            Refactor,
+            "Minimum refactor difficulty",
+            "Run Refactor on plans rated 7+.",
+        ),
+    ];
+    for (mode, pointer, minus, left, right) in [
+        (IconMode::Ascii, ">", "[-]", "[<]", "[>]"),
+        (IconMode::Unicode, "›", "[−]", "[‹]", "[›]"),
+    ] {
+        let (_temp, root) = temp_root();
+        let mut app = TuiApp::new(root).unwrap();
+        app.icon_mode = mode;
+        app.handle_tui_message(TuiMessage::DoctorFinished(onboarding_harness_report(
+            true, false,
+        )));
+        app.onboarding
+            .as_mut()
+            .unwrap()
+            .set_step(OnboardingStep::Tasks);
+        let _guard = super::super::guarded_fs::forbid_io();
+        let check_targets = |app: &TuiApp, buffer: &Buffer| {
+            let body = onboarding_body_hit(app).body_area;
+            for (i, (focus, ..)) in options.into_iter().enumerate() {
+                let (prev, next) = if focus == MaxActive {
+                    (minus, "[+]")
+                } else {
+                    (left, right)
+                };
+                for (key, label) in [
+                    (KeyCode::Left, prev),
+                    (KeyCode::Right, next),
+                    (KeyCode::Char(' '), "[Reset]"),
+                ] {
+                    let action = OnboardingAction::Setting(focus, key);
+                    let (rect, _) = app
+                        .layout
+                        .onboarding_actions
+                        .iter()
+                        .find(|(_, a)| *a == action)
+                        .unwrap_or_else(|| panic!("missing {action:?} in {body:?}"));
+                    assert_eq!(rect.y, body.y + 3 * i as u16 + 1);
+                    assert_eq!(buffer_area_text(buffer, *rect), label);
+                }
+            }
+        };
+        for _ in 0..2 {
+            let buffer = render_to_buffer(&mut app, 80, 24);
+            check_targets(&app, &buffer);
+            let hit = onboarding_body_hit(&app);
+            assert_eq!(hit.max_scroll, 0);
+            let body = hit.body_area;
+            let row = |y| buffer_row_text(&buffer, y, body.x, body.width);
+            assert!(body.height >= 14);
+            for (i, (focus, name, description)) in options.into_iter().enumerate() {
+                let y = body.y + 3 * i as u16;
+                assert_eq!(row(y).trim_end(), format!("  {name:<33}{description}"));
+                let label = &buffer[(body.x + 2, y)];
+                assert!(label.modifier.contains(Modifier::BOLD));
+                assert_eq!(label.fg, app.palette.text);
+                assert_ne!(label.bg, app.palette.selection_bg);
+                let hint = &buffer[(body.x + 35, y)];
+                assert_eq!(hint.fg, app.palette.muted);
+                assert!(!hint.modifier.contains(Modifier::BOLD));
+                let selected = focus == MaxActive;
+                assert_eq!(row(y + 1).starts_with(pointer), selected);
+                assert_eq!(
+                    buffer[(body.right() - 1, y + 1)].bg == app.palette.selection_bg,
+                    selected
+                );
+                if i > 0 {
+                    assert!(row(y - 1).trim().is_empty());
+                }
+            }
+            assert!((body.y + 14..body.bottom()).all(|y| row(y).trim().is_empty()));
+        }
+
+        // Even the longest effort label must leave room for all three buttons.
+        app.onboarding.as_mut().unwrap().effort =
+            crate::harness_config::ReviewReworkEffort::AlwaysHigher;
+        for (width, first, impact, subtasks) in [
+            (
+                72,
+                "Max active tasks  Use half the CPUs, rounded down (min 1).",
+                "Minimum review impact  Block on Medium or High findings.",
+                "Minimum auto-subtask difficulty  Split scored Auto Plans rated 9+.",
+            ),
+            (
+                52,
+                "Tasks  Use half the CPUs, rounded down (min 1).",
+                "Impact  Block on Medium or High findings.",
+                "Subtasks  Split scored Auto Plans rated 9+.",
+            ),
+            (
+                46,
+                "Tasks",
+                "Impact  Block on Medium or High findings.",
+                "Subtasks",
+            ),
+            (35, "Tasks", "Impact", "Subtasks"),
+            (34, "Tasks", "Impact", "Subtasks"),
+            (33, "Tasks", "Impact", "Subtasks"),
+            (32, "Tasks", "Impact", "Subtasks"),
+            (30, "Tasks", "Impact", "Subtasks"),
+        ] {
+            let buffer = render_to_buffer(&mut app, width, 24);
+            let body = onboarding_body_hit(&app).body_area;
+            for (offset, expected) in [(0, first), (3, impact), (9, subtasks)] {
+                let row = buffer_row_text(&buffer, body.y + offset, body.x, body.width);
+                assert_eq!(row.trim(), expected, "width {width}");
+            }
+            let text = buffer_area_text(&buffer, body);
+            assert!(text.contains("Always higher"), "{text}");
+            assert_eq!(text.matches("[Reset]").count(), 5, "{text}");
+            check_targets(&app, &buffer);
+        }
+
+        // Below the minimum width, never show a fragment of an inactive button.
+        for (width, suffix) in [(29, right), (22, "Always higher")] {
+            let buffer = render_to_buffer(&mut app, width, 24);
+            let body = onboarding_body_hit(&app).body_area;
+            let row = buffer_row_text(&buffer, body.y + 7, body.x, body.width);
+            assert!(row.trim_end().ends_with(suffix), "{row}");
+        }
+    }
+}
+
+#[test]
+fn onboarding_tasks_scroll_whole_option_or_prioritize_controls_without_io() {
+    for mode in [IconMode::Ascii, IconMode::Unicode] {
+        let (_temp, root) = temp_root();
+        let mut app = TuiApp::new(root).unwrap();
+        app.icon_mode = mode;
+        app.handle_tui_message(TuiMessage::DoctorFinished(onboarding_harness_report(
+            true, false,
+        )));
+        app.onboarding
+            .as_mut()
+            .unwrap()
+            .set_step(OnboardingStep::Tasks);
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let _guard = super::super::guarded_fs::forbid_io();
+        for (key, name, value) in [
+            (KeyCode::BackTab, "Minimum refactor difficulty", "7+"),
+            (KeyCode::BackTab, "Minimum auto-subtask difficulty", "9+"),
+            (KeyCode::Tab, "Minimum refactor difficulty", "7+"),
+            (KeyCode::Tab, "Max active tasks", "(auto)"),
+        ] {
+            app.handle_onboarding_key(KeyEvent::new(key, KeyModifiers::NONE), &tx)
+                .unwrap();
+            for height in [6, 5, 5, 6] {
+                let buffer = render_to_buffer(&mut app, 80, height);
+                let body = onboarding_body_hit(&app).body_area;
+                assert_eq!(body.height, height - 4);
+                let text = buffer_area_text(&buffer, body);
+                assert_eq!(text.contains(name), body.height == 2, "{text}");
+                let controls = text.lines().last().unwrap();
+                assert!(
+                    controls.contains(value) && controls.contains("[Reset]"),
+                    "{text}"
+                );
+                assert_eq!(
+                    buffer[(body.x, body.bottom() - 1)].bg,
+                    app.palette.selection_bg
+                );
+            }
+        }
+    }
 }
 
 #[test]
@@ -652,11 +902,11 @@ fn onboarding_setup_reveals_focus_on_short_terminals_without_io() {
             (KeyCode::Tab, "Codex"),
             (KeyCode::Down, "Antigravity"),
             (KeyCode::Char('3'), "Balance"),
-            (KeyCode::Char('4'), "> Max active tasks"),
-            (KeyCode::Tab, "> Minimum review impact"),
-            (KeyCode::Tab, "> Review rework effort"),
-            (KeyCode::BackTab, "> Minimum review impact"),
-            (KeyCode::BackTab, "> Max active tasks"),
+            (KeyCode::Char('4'), "Max active tasks"),
+            (KeyCode::Tab, "Minimum review impact"),
+            (KeyCode::Tab, "Review rework effort"),
+            (KeyCode::BackTab, "Minimum review impact"),
+            (KeyCode::BackTab, "Max active tasks"),
             (KeyCode::Char('3'), "Balance"),
             (KeyCode::Char('1'), "Antigravity"),
             (KeyCode::Up, "Codex"),
@@ -700,7 +950,7 @@ fn onboarding_controls_scroll_reset_and_navigate_without_io() {
                 .unwrap();
         }
         assert!(app.onboarding.as_ref().unwrap().max_active.is_some());
-        assert!(render_to_text(&mut app, 72, 15).contains("> Max active tasks"));
+        assert!(render_to_text(&mut app, 72, 15).contains("> [-]"));
         for key in [
             KeyCode::Char(' '),
             KeyCode::Tab,
@@ -712,7 +962,7 @@ fn onboarding_controls_scroll_reset_and_navigate_without_io() {
             app.handle_onboarding_key(KeyEvent::new(key, KeyModifiers::NONE), &tx)
                 .unwrap();
         }
-        assert!(render_to_text(&mut app, 72, 15).contains("> Minimum review impact"));
+        assert!(render_to_text(&mut app, 72, 15).contains("> [<]  Low"));
         let wizard = app.onboarding.as_ref().unwrap();
         assert_eq!(wizard.max_active, None);
         assert_eq!(wizard.minimum, ReviewMinimum::Low);
@@ -760,9 +1010,10 @@ async fn onboarding_git_checks_ignore_stale_results_and_preserve_edits() {
         app.handle_onboarding_key(KeyEvent::new(KeyCode::Char(' '), KeyModifiers::NONE), &tx)
             .unwrap();
         let text = render_to_text(&mut app, 56, 18);
-        assert!(text.contains("Effort"), "{text}");
-        assert!(text.contains("    Raises effort"), "{text}");
-        assert!(text.contains("finding."), "{text}");
+        assert!(
+            text.contains("Effort  Raise effort as findings warrant."),
+            "{text}"
+        );
     }
     let mut result = detect_project_locally(&root);
     result.source = "harness".into();
@@ -782,9 +1033,23 @@ async fn onboarding_git_checks_ignore_stale_results_and_preserve_edits() {
     app.start_onboarding_git_check(&tx);
     app.finish_onboarding_git_check(app.onboarding_request_id, OnboardingGit::Unavailable);
     app.workspace_owner = None;
-    let wizard = app.onboarding.as_mut().unwrap();
-    wizard.step = OnboardingStep::Tests;
-    wizard.editing_command = Some("draft".into());
+    {
+        let _guard = super::super::guarded_fs::forbid_io();
+        use OnboardingStep::*;
+        for step in [Harnesses, Automation, Models, Tasks, Tests] {
+            app.onboarding.as_mut().unwrap().set_step(step);
+            let buffer = render_to_buffer(&mut app, 80, 24);
+            let hit = onboarding_body_hit(&app);
+            let body = buffer_area_text(&buffer, hit.body_area);
+            assert!(body.contains("Git is unavailable"), "{step:?}\n{body}");
+            assert!(body.contains("workspace ownership"), "{step:?}\n{body}");
+            if step == Tasks {
+                assert_eq!(hit.max_scroll, 0, "{body}");
+                assert_eq!(body.matches("[Reset]").count(), 5, "{body}");
+            }
+        }
+    }
+    app.onboarding.as_mut().unwrap().editing_command = Some("draft".into());
     let text = render_to_text(&mut app, 120, 36);
     assert!(
         text.contains("Git is unavailable")
@@ -2666,7 +2931,7 @@ async fn onboarding_apply_writes_roles_harnesses_tests_and_overrides_after_test_
 
 #[tokio::test]
 async fn onboarding_apply_leaves_installed_grill_me_unselected() {
-    let (_temp, root) = temp_root();
+    let (_temp, root) = temp_git_root();
     write_test_skill(&root, "grill-me");
     let mut app = TuiApp::new(root.clone()).unwrap();
     let (app_tx, mut app_rx) = mpsc::unbounded_channel();
@@ -2719,7 +2984,7 @@ async fn onboarding_opencode_defaults_model_efforts_and_records_trust_and_compos
                 .iter()
                 .any(|choice| choice.harness == HarnessKind::OpenCode && choice.enabled)
         );
-        onboarding.automation = OnboardingAutomationChoice::Auto;
+        assert_eq!(onboarding.automation, OnboardingAutomationChoice::Auto);
         onboarding.test_commands = vec![check];
     }
     {
@@ -2849,7 +3114,7 @@ async fn onboarding_opencode_skips_model_selection_and_uses_default_for_detectio
             OnboardingSetupFocus::MaxActive
         );
         let text = render_to_text(&mut app, 120, 40);
-        assert!(text.contains("> Max active tasks"), "{text}");
+        assert!(text.contains("> [-]"), "{text}");
     }
 
     let fake = Arc::new(FakeHarnessAdapter::with_actions([(
@@ -2894,7 +3159,7 @@ async fn onboarding_auto_codex_apply_trusts_profiles_and_refreshes_settings_appr
     )));
     {
         let onboarding = app.onboarding.as_mut().unwrap();
-        onboarding.automation = OnboardingAutomationChoice::Auto;
+        assert_eq!(onboarding.automation, OnboardingAutomationChoice::Auto);
         onboarding.test_commands = vec![check];
     }
 
@@ -2964,7 +3229,7 @@ async fn onboarding_auto_codex_rerun_clears_ignored_approval_in_settings() {
 
     app.start_onboarding_from_settings();
     let onboarding = app.onboarding.as_mut().unwrap();
-    onboarding.automation = OnboardingAutomationChoice::Auto;
+    assert_eq!(onboarding.automation, OnboardingAutomationChoice::Auto);
     onboarding.test_commands.clear();
     app.apply_onboarding_with_adapters(&app_tx, HarnessAdapterMap::new());
     receive_and_handle_onboarding_test_run_finished(&mut app, &mut app_rx).await;
@@ -2973,6 +3238,30 @@ async fn onboarding_auto_codex_rerun_clears_ignored_approval_in_settings() {
     let text = render_to_text(&mut app, 120, 44);
     assert!(!text.contains("(ignored)"), "{text}");
     assert!(text.contains("Full Access"), "{text}");
+}
+
+#[tokio::test]
+async fn onboarding_codex_without_git_rolls_back_full_access_and_allows_manual_retry() {
+    let (_temp, root) = temp_root();
+    let mut app = run_onboarding_tests_without_harness(&root, vec![]).await;
+    let wizard = app.onboarding.as_mut().unwrap();
+    assert_eq!(wizard.automation, OnboardingAutomationChoice::Auto);
+    let error = wizard.test_run_error.as_deref().unwrap();
+    assert!(error.contains("Codex trust update failed"), "{error}");
+    assert!(!crate::harness_config::config_path(&root).exists());
+    assert!(!tui_config_path(&root).exists());
+
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    wizard.detection_started = true;
+    for key in [KeyCode::Char('2'), KeyCode::Right, KeyCode::Char('5')] {
+        app.handle_onboarding_key(KeyEvent::new(key, KeyModifiers::NONE), &tx)
+            .unwrap();
+    }
+    app.apply_onboarding_with_adapters(&tx, HarnessAdapterMap::new());
+    receive_and_handle_onboarding_test_run_finished(&mut app, &mut rx).await;
+    assert!(app.onboarding.is_none(), "{:?}", app.error_message);
+    assert!(!app.remote_push_after_task_delivery);
+    assert!(load_tui_config(&root).0.onboarding.completed_v1());
 }
 
 #[tokio::test]
@@ -3017,7 +3306,7 @@ async fn onboarding_non_auto_or_non_codex_apply_does_not_create_codex_trust() {
 
 #[tokio::test]
 async fn onboarding_apply_persists_explicit_empty_tests() {
-    let (_temp, root) = temp_root();
+    let (_temp, root) = temp_git_root();
     let mut app = TuiApp::new(root.clone()).unwrap();
     let (app_tx, mut app_rx) = mpsc::unbounded_channel();
     app.handle_tui_message(TuiMessage::DoctorFinished(onboarding_doctor_report(
@@ -3211,11 +3500,26 @@ async fn onboarding_derives_remote_push_without_triage_settings() {
             HarnessKind::Codex,
             true,
         )));
-        {
-            let onboarding = app.onboarding.as_mut().unwrap();
-            onboarding.automation = automation;
-            onboarding.test_commands = vec![check];
+        let press = |app: &mut TuiApp, code| {
+            app.handle_onboarding_key(KeyEvent::new(code, KeyModifiers::NONE), &app_tx)
+                .unwrap();
+        };
+        press(&mut app, KeyCode::Char('2'));
+        assert_eq!(
+            app.onboarding.as_ref().unwrap().automation,
+            OnboardingAutomationChoice::Auto
+        );
+        match automation {
+            OnboardingAutomationChoice::Manual => press(&mut app, KeyCode::Right),
+            OnboardingAutomationChoice::SemiAuto => press(&mut app, KeyCode::Left),
+            OnboardingAutomationChoice::Auto => {}
         }
+        app.onboarding.as_mut().unwrap().detection_started = true;
+        for tab in ['3', '4', '5', '1', '2', '5'] {
+            press(&mut app, KeyCode::Char(tab));
+            assert_eq!(app.onboarding.as_ref().unwrap().automation, automation);
+        }
+        app.onboarding.as_mut().unwrap().test_commands = vec![check];
 
         app.apply_onboarding_with_adapters(&app_tx, HarnessAdapterMap::new());
         receive_and_handle_onboarding_test_run_finished(&mut app, &mut app_rx).await;
@@ -3254,7 +3558,7 @@ async fn onboarding_derives_remote_push_without_triage_settings() {
 
 #[tokio::test]
 async fn onboarding_missing_nextest_runs_and_saves_cargo_test_for_workflow_and_queue() {
-    let (_temp, root) = temp_root();
+    let (_temp, root) = temp_git_root();
     let cargo = onboarding_cargo_without_nextest(&root);
     let commands = vec![
         vec![cargo.clone(), "fmt".into(), "--check".into()],
@@ -3353,7 +3657,7 @@ async fn onboarding_missing_nextest_survives_a_later_check_launch_error() {
 
 #[tokio::test]
 async fn onboarding_failed_initial_tests_can_persist_harness_repaired_commands() {
-    let (_temp, root) = temp_root();
+    let (_temp, root) = temp_git_root();
     let mut app = TuiApp::new(root.clone()).unwrap();
     let (app_tx, mut app_rx) = mpsc::unbounded_channel();
     let initial = failing_onboarding_test_command(&root, "onboarding-initial-fail");
@@ -3841,129 +4145,91 @@ fn onboarding_overflowing_tests_show_range_and_keep_chrome_visible() {
     );
     assert_eq!(
         row_containing(&buffer, "Project   Unknown"),
-        Some(hit.body_area.y + 2)
+        Some(hit.body_area.y)
     );
     assert!(row_containing(&buffer, "[Backspace Back]").unwrap() >= hit.body_area.bottom());
     assert!(row_containing(&buffer, "5 Project Tests").unwrap() < hit.body_area.y);
 }
 
 #[test]
-fn onboarding_project_separates_final_warning_by_one_blank_row_without_io() {
-    let body_rows = |app: &mut TuiApp, width: u16, height: u16| -> Vec<String> {
-        let buffer = render_to_buffer(app, width, height);
-        let body = onboarding_body_hit(app).body_area;
-        (body.y..body.bottom())
-            .map(|y| {
-                buffer_row_text(&buffer, y, body.x, body.width)
-                    .trim_end()
-                    .to_owned()
-            })
-            .collect()
-    };
-    for (label, automation, opencode, width, warning_rows) in [
-        (
-            "no warnings",
-            OnboardingAutomationChoice::Manual,
-            false,
-            140,
-            0usize,
-        ),
-        (
-            "single warning",
-            OnboardingAutomationChoice::SemiAuto,
-            false,
-            140,
-            1,
-        ),
-        (
-            "multiple warnings",
-            OnboardingAutomationChoice::SemiAuto,
-            true,
-            140,
-            4,
-        ),
-        (
-            "wrapped warning",
-            OnboardingAutomationChoice::Auto,
-            false,
-            60,
-            2,
-        ),
+fn onboarding_notices_follow_tab_and_enabled_harnesses_without_io() {
+    use OnboardingAutomationChoice::{Auto, Manual, SemiAuto};
+    use OnboardingStep::*;
+
+    for (primary, opencode, muse) in [
+        (HarnessKind::OpenCode, true, false),
+        (HarnessKind::Muse, false, true),
+        (HarnessKind::Codex, true, true),
+        (HarnessKind::Codex, true, false),
+        (HarnessKind::Codex, false, true),
+        (HarnessKind::Codex, false, false),
     ] {
         let (_temp, root) = temp_root();
         let mut app = TuiApp::new(root).unwrap();
-        app.icon_mode = IconMode::Ascii;
-        {
-            let onboarding = app.onboarding.as_mut().unwrap();
-            onboarding.step = OnboardingStep::Tests;
-            onboarding.detection_started = true;
-            onboarding.primary_harness = None;
-            onboarding.automation = automation;
-            for choice in &mut onboarding.harnesses {
-                choice.available = false;
-                choice.enabled = false;
-            }
-            if opencode {
-                for harness in [HarnessKind::Antigravity, HarnessKind::OpenCode] {
-                    let choice = onboarding
-                        .harnesses
-                        .iter_mut()
-                        .find(|choice| choice.harness.real_kind() == harness.real_kind())
-                        .expect("harness choice");
-                    choice.available = true;
-                    choice.enabled = true;
-                }
-            }
+        app.model_catalog = onboarding_setup_test_catalog(HarnessKind::OpenCode);
+        let wizard = app.onboarding.as_mut().unwrap();
+        wizard.primary_harness = Some(primary);
+        wizard.detection_started = true;
+        wizard.detection_warning = Some("Local suggestions only.".into());
+        for choice in &mut wizard.harnesses {
+            choice.available = true;
+            choice.enabled = match choice.harness {
+                HarnessKind::OpenCode => opencode,
+                HarnessKind::Muse => muse,
+                _ => true,
+            };
         }
         let _guard = super::super::guarded_fs::forbid_io();
-        for _ in 0..2 {
-            let rows = body_rows(&mut app, width, 60);
-            let project = rows
-                .iter()
-                .position(|line| line.trim_start().starts_with("Project"))
-                .unwrap_or_else(|| panic!("{label}: missing Project in {rows:#?}"));
-            if warning_rows == 0 {
-                assert_eq!(project, 0, "{label}: {rows:#?}");
-            } else {
-                assert_eq!(
-                    project - 1,
-                    warning_rows,
-                    "{label}: expected {warning_rows} warning rows before the gap in {rows:#?}"
-                );
-                assert_eq!(
-                    rows[project - 1].trim(),
-                    "",
-                    "{label}: expected one blank row before Project in {rows:#?}"
-                );
-                assert_eq!(
-                    rows[..project]
-                        .iter()
-                        .filter(|line| line.trim().is_empty())
-                        .count(),
-                    1,
-                    "{label}: expected exactly one blank row before Project in {rows:#?}"
-                );
-                assert!(
-                    rows[..warning_rows]
-                        .iter()
-                        .all(|line| !line.trim().is_empty()),
-                    "{label}: warnings must stay together in {rows:#?}"
-                );
-                let warnings = rows[..warning_rows].join(" ");
-                if automation == OnboardingAutomationChoice::Auto {
-                    assert!(warnings.contains("Full Access"), "{label}: {rows:#?}");
-                } else {
-                    assert!(warnings.contains("Auto (Native)"), "{label}: {rows:#?}");
+        for (step, automation, standalone) in [
+            (Harnesses, Auto, false),
+            (Automation, Auto, false),
+            (Automation, Manual, false),
+            (Automation, SemiAuto, false),
+            (Models, SemiAuto, false),
+            (Tasks, Auto, false),
+            (Tests, Auto, false),
+            (Tests, SemiAuto, false),
+            (Tests, Auto, true),
+        ] {
+            let wizard = app.onboarding.as_mut().unwrap();
+            wizard.set_step(step);
+            wizard.automation = automation;
+            wizard.tests_only = standalone;
+            for _ in 0..2 {
+                let buffer = render_to_buffer(&mut app, 120, 90);
+                let text = buffer_area_text(&buffer, onboarding_body_hit(&app).body_area);
+                let semi = step == Automation && automation == SemiAuto;
+                for (notice, expected) in [
+                    ("OpenCode repository trust", step == Harnesses && opencode),
+                    ("Muse Contributor mode", step == Harnesses && muse),
+                    ("Workspace trust activates", step == Harnesses && muse),
+                    (
+                        "Full Access allows",
+                        step == Automation && automation == Auto,
+                    ),
+                    ("Auto (Native) lets", semi),
+                    ("Antigravity may edit", semi),
+                    ("OpenCode uses local permissions", semi && opencode),
+                    ("15 roles", step == Models),
+                    ("DeepSeek Flash requires Global", step == Models && opencode),
+                    (
+                        "is not advertised",
+                        step == Models && primary == HarnessKind::OpenCode,
+                    ),
+                    ("Local suggestions only.", step == Tests),
+                ] {
+                    assert_eq!(
+                        text.contains(notice),
+                        expected,
+                        "{notice} on {step:?}\n{text}"
+                    );
                 }
-                if opencode {
-                    assert!(
-                        warnings.contains("Antigravity may edit other repositories."),
-                        "{label}: {rows:#?}"
-                    );
-                    assert!(
-                        warnings.contains("OpenCode repository trust"),
-                        "{label}: {rows:#?}"
-                    );
+                if step == Tests {
+                    let mut lines = text.lines();
+                    if !standalone {
+                        assert!(lines.next().unwrap().starts_with("Primary "), "{text}");
+                    }
+                    assert!(lines.next().unwrap().starts_with("Project   "), "{text}");
                 }
             }
         }
@@ -4256,7 +4522,6 @@ fn onboarding_summary_and_tab_locks_without_io() {
     app.handle_tui_message(TuiMessage::DoctorFinished(report));
     let w = app.onboarding.as_mut().unwrap();
     w.primary_harness = Some(HarnessKind::Codex);
-    w.automation = OnboardingAutomationChoice::Auto;
     w.model_preset = crate::harness_config::ModelPreset::Balance;
     w.detection_started = true;
     let _guard = super::super::guarded_fs::forbid_io();
@@ -4266,15 +4531,12 @@ fn onboarding_summary_and_tab_locks_without_io() {
     };
     key(&mut app, KeyCode::Char('5'));
     let text = render_to_text(&mut app, 100, 30);
-    for label in [
-        "Primary Codex",
-        "Full Access",
-        "Balance",
-        "15 roles",
-        "OpenCode repository trust",
-        "without approval",
-    ] {
-        assert!(text.contains(label), "{text}");
+    assert!(
+        text.contains("Primary Codex  |  Full Access  |  Balance"),
+        "{text}"
+    );
+    for label in ["15 roles", "OpenCode repository trust", "without approval"] {
+        assert!(!text.contains(label), "{text}");
     }
     key(&mut app, KeyCode::Char('a'));
     for c in '1'..='5' {
@@ -4448,6 +4710,8 @@ async fn onboarding_setup_click_targets_and_disabled_controls() {
         OnboardingSetupFocus::MaxActive,
         OnboardingSetupFocus::Review,
         OnboardingSetupFocus::Effort,
+        OnboardingSetupFocus::Subtasks,
+        OnboardingSetupFocus::Refactor,
     ] {
         for key in [Right, Left, Char(' ')] {
             onboarding_click(&mut app, Setting(focus, key));

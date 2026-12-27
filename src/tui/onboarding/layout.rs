@@ -364,7 +364,6 @@ struct Body {
     ascii: bool,
     p: ThemePalette,
     rows: Vec<Row>,
-    has_warnings: bool,
     focus: Range<usize>,
     commands: Vec<Range<usize>>,
 }
@@ -413,7 +412,6 @@ impl Body {
         }
     }
     fn warning(&mut self, text: &str) {
-        self.has_warnings = true;
         self.wrap(0, text, Style::default().fg(self.p.warning))
     }
     fn permissions(&mut self, w: &OnboardingWizard) {
@@ -592,6 +590,15 @@ impl Body {
             }
             self.rows.push(row);
         }
+        if w.uses_opencode() {
+            self.warning(
+                "Saving grants OpenCode repository trust for project configuration and plugins.",
+            );
+        }
+        if w.enables(HarnessKind::Muse) {
+            self.warning("Muse Contributor mode can allow Meta to train on submitted content and responses. Forgra leaves your setting unchanged.");
+            self.warning("Workspace trust activates project instructions, skills and integrations. Manage independent Muse grants in Settings [m].");
+        }
     }
 
     fn models(&mut self, w: &OnboardingWizard, catalog: &crate::harness_catalog::HarnessCatalog) {
@@ -629,7 +636,7 @@ impl Body {
         if let Some(primary) = w.primary_harness {
             self.role_profiles(w.model_preset, primary);
             self.difficulty_profiles(w.model_preset, primary);
-            self.model_warning();
+            self.warning("Applying onboarding resets model and effort for 15 roles. Customized Explain settings stay unchanged.");
             for warning in
                 onboarding_catalog_warnings(catalog, primary, w.model_preset, w.uses_opencode())
             {
@@ -640,51 +647,50 @@ impl Body {
         }
     }
 
-    fn model_warning(&mut self) {
-        self.warning("Applying onboarding resets model and effort for 15 roles. Customized Explain settings stay unchanged.");
-    }
-
     fn tasks(&mut self, w: &OnboardingWizard) {
+        use crate::harness_config::RefactorMinimum;
+
         let p = self.p;
-        self.wrap(
-            0,
-            "Set how many tasks can run together and how review findings are handled.",
-            p.text_style(),
-        );
         let count = w.active_count();
-        let noun = if count == 1 { "task" } else { "tasks" };
-        let limit = if w.max_active.is_none() {
-            format!(
-                "Up to {count} {noun} at once, based on half the available CPUs, rounded down (minimum 1)."
+        let (limit, limit_description) = if w.max_active.is_none() {
+            (
+                format!("{count} (auto)"),
+                "Use half the CPUs, rounded down (min 1).".to_owned(),
             )
         } else {
-            format!("Up to {count} {noun} at once. This limit stays fixed.")
+            let noun = if count == 1 { "task" } else { "tasks" };
+            (
+                count.to_string(),
+                format!("Fixed limit of {count} active {noun}."),
+            )
         };
-        let subtask_description = format!(
-            "{} Requires an existing Classification score and at least two usable suggestions. This setting never triggers Classification itself.",
-            subtasks_minimum_hint(w.subtasks)
-        );
-        for (focus, label, short, value, description) in [
+        let subtask_description = match w.subtasks {
+            RefactorMinimum::Disabled => "Skip automatic subtasks.".to_owned(),
+            RefactorMinimum::Low => "Split all scored Auto Plans.".to_owned(),
+            minimum => format!("Split scored Auto Plans rated {}.", minimum.threshold()),
+        };
+        let refactor_description = match w.refactor {
+            RefactorMinimum::Disabled => "Skip Refactor.".to_owned(),
+            RefactorMinimum::Low => "Run Refactor on all plans.".to_owned(),
+            minimum => format!("Run Refactor on plans rated {}.", minimum.threshold()),
+        };
+        let options = [
             (
                 Focus::MaxActive,
                 "Max active tasks",
                 "Tasks",
-                if w.max_active.is_none() {
-                    format!("{count} (auto)")
-                } else {
-                    count.to_string()
-                },
                 limit.as_str(),
+                limit_description.as_str(),
             ),
             (
                 Focus::Review,
                 "Minimum review impact",
                 "Impact",
-                w.minimum.label().to_owned(),
+                w.minimum.label(),
                 match w.minimum {
-                    ReviewMinimum::Low => "All review findings block progress.",
-                    ReviewMinimum::Medium => "Medium and High findings block progress.",
-                    ReviewMinimum::High => "Only High findings block progress.",
+                    ReviewMinimum::Low => "Block on any finding.",
+                    ReviewMinimum::Medium => "Block on Medium or High findings.",
+                    ReviewMinimum::High => "Block on High findings only.",
                     ReviewMinimum::Disabled => "Tests proceed directly to Git.",
                 },
             ),
@@ -692,34 +698,43 @@ impl Body {
                 Focus::Effort,
                 "Review rework effort",
                 "Effort",
-                w.effort.label().to_owned(),
+                w.effort.label(),
                 match w.effort {
-                    ReviewReworkEffort::Same => {
-                        "Uses the original implementation effort for every repair."
-                    }
-                    ReviewReworkEffort::Adaptive => {
-                        "Raises effort when possible for 2+ High findings, 5+ High or Medium findings combined, or a repeated High finding."
-                    }
-                    ReviewReworkEffort::AlwaysHigher => {
-                        "Raises effort by one supported level for every repair, up to the limit."
-                    }
+                    ReviewReworkEffort::Same => "Reuse the original Implement effort.",
+                    ReviewReworkEffort::Adaptive => "Raise effort as findings warrant.",
+                    ReviewReworkEffort::AlwaysHigher => "Raise effort one level per repair.",
                 },
             ),
             (
                 Focus::Subtasks,
                 "Minimum auto-subtask difficulty",
                 "Subtasks",
-                w.subtasks.threshold().to_owned(),
+                w.subtasks.threshold(),
                 subtask_description.as_str(),
             ),
             (
                 Focus::Refactor,
                 "Minimum refactor difficulty",
                 "Refactor",
-                w.refactor.threshold().to_owned(),
-                "1+ runs for all plans. 4+ starts at 4, 7+ at 7 and 9+ at 9.",
+                w.refactor.threshold(),
+                refactor_description.as_str(),
             ),
-        ] {
+        ];
+        // Leave the two-column focus gutter and two spaces after the name.
+        let description_start = |name: &str| 2 + display_width(name) + 2;
+        let column = options
+            .iter()
+            .map(|(_, label, ..)| description_start(label))
+            .max()
+            .unwrap_or_default();
+        let aligned = options
+            .iter()
+            .all(|(.., description)| column + display_width(description) <= self.width);
+        for (index, (focus, label, short, value, description)) in options.into_iter().enumerate() {
+            if index > 0 {
+                self.rows.push(Row::default());
+            }
+            let start = self.rows.len();
             let disabled = focus == Focus::Effort && !w.review_effort_controls_enabled();
             let focused = focus == w.setup_focus && !disabled;
             let text_style = if disabled {
@@ -727,53 +742,70 @@ impl Body {
             } else {
                 p.text_style()
             };
-            let control_style = if disabled {
-                p.muted_style()
+            let description_width = display_width(description);
+            let full_start = description_start(label);
+            let (name, offset) = if aligned {
+                (label, column)
+            } else if full_start + description_width <= self.width {
+                (label, full_start)
             } else {
-                primary_dialog_button_style(p)
+                (short, description_start(short))
             };
-            let mut row = self.row(focused);
-            row.push(if self.width < 59 { short } else { label }, text_style);
-            if self.width < 43 {
-                self.rows.push(row);
-                row = self.row(focused);
-                row.pad(2)
-            } else {
-                row.pad(if self.width < 59 { 10 } else { 27 })
+            let mut heading = self.row(false);
+            heading.push(name, text_style.add_modifier(Modifier::BOLD));
+            if offset + description_width <= self.width {
+                heading.pad(offset);
+                heading.push(description, p.muted_style());
             }
-            let start = self.rows.len();
-            let (prev, next) = match (focus, self.ascii) {
-                (Focus::MaxActive, true) => ("[-]", "[+]"),
-                (Focus::MaxActive, false) => ("[−]", "[+]"),
-                (_, true) => ("[<]", "[>]"),
-                _ => ("[‹]", "[›]"),
-            };
-            let col = row.line.width();
-            row.control(
-                prev,
-                control_style,
-                (!disabled).then_some(Action::Setting(focus, KeyCode::Left)),
-            );
-            row.pad(col + 5);
-            row.push(value, text_style);
-            row.pad(col + 19);
-            row.control(
-                next,
-                control_style,
-                (!disabled).then_some(Action::Setting(focus, KeyCode::Right)),
-            );
-            row.pad(col + 24);
-            row.control(
-                "[Reset]",
-                text_style,
-                (!disabled).then_some(Action::Setting(focus, KeyCode::Char(' '))),
-            );
-            self.rows.push(row);
-            self.wrap(4, description, p.muted_style());
+            self.rows.push(heading);
+
+            self.rows
+                .push(self.task_controls(focus, value, focused, disabled));
             if focused {
                 self.focus = start..self.rows.len()
             }
         }
+    }
+
+    fn task_controls(&self, focus: Focus, value: &str, focused: bool, disabled: bool) -> Row {
+        let mut row = self.row(focused);
+        let (prev, next) = match (focus, self.ascii) {
+            (Focus::MaxActive, true) => ("[-]", "[+]"),
+            (Focus::MaxActive, false) => ("[−]", "[+]"),
+            (_, true) => ("[<]", "[>]"),
+            _ => ("[‹]", "[›]"),
+        };
+        let (text, button) = if disabled {
+            (self.p.muted_style(), self.p.muted_style())
+        } else {
+            (self.p.text_style(), primary_dialog_button_style(self.p))
+        };
+        let action = |key| (!disabled).then_some(Action::Setting(focus, key));
+
+        // Reserve space for complete mouse targets before padding the value.
+        let reset = "[Reset]";
+        let next_width = display_width(next);
+        let buttons_width = next_width + reset.len();
+        let preferred_next = row.line.width() + 19;
+        row.control(prev, button, action(KeyCode::Left));
+        let gap = if preferred_next + buttons_width + 2 <= self.width {
+            "  "
+        } else if row.line.width() + display_width(value) + buttons_width + 2 <= self.width {
+            " "
+        } else {
+            ""
+        };
+        row.push(gap, text);
+        row.push(value, text);
+        row.pad(preferred_next.min(self.width.saturating_sub(buttons_width + gap.len())));
+        if row.line.width() + next_width <= self.width {
+            row.control(next, button, action(KeyCode::Right));
+            if row.line.width() + gap.len() + reset.len() <= self.width {
+                row.push(gap, text);
+                row.control(reset, text, action(KeyCode::Char(' ')));
+            }
+        }
+        row
     }
 
     fn role_profiles(&mut self, preset: ModelPreset, primary: HarnessKind) {
@@ -1102,28 +1134,22 @@ impl Body {
 
     fn tests(&mut self, w: &OnboardingWizard, app: &TuiApp, commands: &[String]) {
         let p = self.p;
-        if !w.tests_only {
-            if let Some(primary) = w.primary_harness {
-                self.wrap(
-                    0,
-                    &format!(
-                        "Primary {}  |  {}  |  {:?}",
-                        primary.display_name(),
-                        w.automation.label(),
-                        w.model_preset
-                    ),
-                    primary_dialog_button_style(p),
-                );
-                self.model_warning();
-            }
-            self.permissions(w);
-            if w.enables(HarnessKind::Muse) {
-                self.warning("Muse Contributor mode can allow Meta to train on submitted content and responses. Forgra leaves your setting unchanged.");
-                self.warning("Workspace trust activates project instructions, skills and integrations. Manage independent Muse grants in Settings [m].");
-            }
-            if w.uses_opencode() {
-                self.warning("Saving grants OpenCode repository trust for project configuration and plugins.");
-            }
+        if !self.rows.is_empty() {
+            self.rows.push(Row::default());
+        }
+        if !w.tests_only
+            && let Some(primary) = w.primary_harness
+        {
+            self.wrap(
+                0,
+                &format!(
+                    "Primary {}  |  {}  |  {:?}",
+                    primary.display_name(),
+                    w.automation.label(),
+                    w.model_preset
+                ),
+                primary_dialog_button_style(p),
+            );
         }
         let d = &w.detection_result;
         let indent = if d.environment_setup.is_some() {
@@ -1143,9 +1169,6 @@ impl Body {
             .as_ref()
             .map(|s| s.display_label().to_string())
             .unwrap_or_default();
-        if self.has_warnings {
-            self.rows.push(Row::default());
-        }
         for (label, value) in [
             ("Project", &d.project_type_label),
             ("Defaults", &defaults),
@@ -1600,7 +1623,6 @@ impl TuiApp {
                 ascii,
                 p,
                 rows: vec![],
-                has_warnings: false,
                 focus: 0..0,
                 commands: vec![],
             };
@@ -1715,7 +1737,7 @@ impl TuiApp {
                 .and_then(|i| body.commands.get(i))
                 .unwrap_or(&body.focus);
             if !range.is_empty() {
-                let start = if w.editing_command.is_some() {
+                let start = if w.editing_command.is_some() || w.step == OnboardingStep::Tasks {
                     range.start.max(range.end.saturating_sub(visible))
                 } else {
                     range.start

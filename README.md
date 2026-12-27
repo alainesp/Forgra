@@ -70,10 +70,13 @@ In a writable Git checkout with at least one commit, run `forgra doctor --verbos
 > [!IMPORTANT]
 > In an existing workspace, starting `forgra` can resume tasks and **commit or push queued changes** without another prompt. Inspect pending deliveries first with `forgra queue list`. A second window in the same checkout opens in inspection mode.
 
-Run `forgra` to open the terminal UI (TUI). The [setup wizard](docs/tui.md#onboarding-and-validation) has five tabs: **Harnesses**, **Automation**, **Models**, **Tasks & Review**, and **Project Tests**. If you imported [global defaults](docs/tui.md#global-defaults), setup may open directly on **Project Tests**.
+Run `forgra` to open the terminal UI (TUI). The full [setup wizard](docs/tui.md#onboarding-and-validation) preselects **Full Access** on first launch and every rerun. Opening or skipping setup leaves permissions and saved automation unchanged. If you imported [global defaults](docs/tui.md#global-defaults), setup may open directly on standalone **Project Tests**.
 
-1. **Setup tabs** — Choose enabled harnesses and a primary agent, a [model preset](docs/tui.md#model-presets), task and review thresholds, and an automation level: **Manual**, **Semi-auto** (the initial choice), or **Full Access**. Semi-auto enables pushes after delivery to the current branch. Manual asks you to approve tool requests and turns those pushes off. Review the project's OpenCode configuration and plugins before applying setup with OpenCode enabled, since this grants repository trust. Applying setup does not grant Muse repository permission.
-2. **Project Tests** — Review the suggested formatting, lint, build, and test commands. Choose **Run tests & save** to verify them locally, with one repair attempt if needed. Forgra saves passing commands for new TUI workflows and delivery. Saving an empty list clears both sets of checks.
+1. **Harnesses** — Choose a primary agent and any secondary harnesses. Check the OpenCode repository trust and Muse privacy and workspace trust notices here. Saving with OpenCode enabled trusts project configuration and plugins. Muse grants remain separate.
+2. **Automation** — Review the permission warnings here. **Full Access** allows actions outside the workspace without approval. Saving it automates workflow steps, trusts applicable primary Codex or OpenCode profiles and enables pushes after delivery to the current branch. **Semi-auto** uses native approvals and keeps pushes on. **Manual** asks for approval and turns pushes off.
+3. **Models** — Choose a [model preset](docs/tui.md#model-presets) and review the fifteen-role reset notice and model availability warnings.
+4. **Tasks & Review** — Adjust five settings for concurrency, review, subtasks and refactoring. Each description sits beside its name with controls below. Narrow terminals shorten names and hide descriptions that still do not fit.
+5. **Project Tests** — Check the setup summary, detection messages and suggested commands. **Run tests & save** verifies commands locally, with one repair attempt if needed. An empty list shows **Save setup**. Both buttons apply the selected automation level without another confirmation. Forgra saves passing commands for new TUI workflows and delivery. Deliberately clearing the list clears both sets of checks.
 
 On the Dashboard, select `ask`, type “Where does this project handle command-line arguments?” and press `Enter`.
 
@@ -81,7 +84,7 @@ On the Dashboard, select `ask`, type “Where does this project handle command-l
 
 **`ask`** inspects committed code in one read-only step and saves the answer to `01-ask/output.md` in the task directory. Choose **Continue** for a read-only chat in the original checkout. Use `/plan` there to draft a change, then [send the proposal](docs/tui.md#reviewing-an-interactive-plan) to a new workflow task or a separate implementation chat.
 
-**`plan_implement_review`** stores seven steps. By default, you approve Plan, Implement, and Review. Plan automation also controls Replan. In Manual mode you approve the original Plan before an eligible Replan and then review the revision. You can automate individual checkpoints or the whole task.
+**`plan_implement_review`** stores seven steps. The built-in workflow asks you to approve Plan, Implement, and Review. Saving **Full Access** in onboarding automates those checkpoints for new TUI tasks. Plan automation also controls Replan. In Manual mode you approve the original Plan before an eligible Replan and then review the revision. You can automate individual checkpoints or the whole task.
 
 ```mermaid
 flowchart LR

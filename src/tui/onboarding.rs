@@ -93,8 +93,8 @@ impl OnboardingGit {
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub(super) enum OnboardingAutomationChoice {
     Manual,
-    #[default]
     SemiAuto,
+    #[default]
     Auto,
 }
 

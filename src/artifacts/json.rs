@@ -121,7 +121,7 @@ pub(crate) fn pre_removal_opencode_harness_id(value: &Value) -> Option<&str> {
         return Some(id);
     }
     for options in [&value["runtime_options"], value] {
-        for key in ["step_harness_overrides", "role_overrides"] {
+        for key in ["step_harness_overrides", "role_overrides", "repair_models"] {
             if let Some(profiles) = options[key].as_object()
                 && let Some(id) = profiles.values().find_map(legacy)
             {

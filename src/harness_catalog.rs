@@ -138,6 +138,11 @@ const FALLBACK_HARNESS_CATALOGS: &[FallbackHarnessCatalogEntryInfo] = &[
         efforts: &[],
         models: &[],
     },
+    FallbackHarnessCatalogEntryInfo {
+        harness: HarnessKind::Copilot,
+        efforts: &[],
+        models: &[],
+    },
 ];
 #[derive(Debug, Clone, Copy)]
 struct FallbackHarnessCatalogEntryInfo {
@@ -279,7 +284,10 @@ impl HarnessCatalog {
         _role: Option<HarnessRole>,
     ) -> Option<String> {
         let harness = harness.real_kind();
-        if matches!(harness, HarnessKind::Muse | HarnessKind::Claude) {
+        if matches!(
+            harness,
+            HarnessKind::Muse | HarnessKind::Claude | HarnessKind::Copilot
+        ) {
             return None;
         }
         let models = self.models_for_harness(harness);
@@ -800,6 +808,13 @@ async fn refresh_with_muse(
             if kind == HarnessKind::Claude && crate::commands::resolve_command("claude").is_err() {
                 return;
             }
+            // Copilot discovery opens a native session. Unit tests only use
+            // deterministic catalogs. The CLI fixtures install their own shim.
+            if kind == HarnessKind::Copilot
+                && (cfg!(test) || crate::commands::resolve_command("copilot").is_err())
+            {
+                return;
+            }
             let result = if kind == HarnessKind::OpenCode {
                 discover_opencode_catalog(&base, priority, unchanged, |entry| {
                     let _ = tx.send((kind, Ok((entry, vec![]))));
@@ -811,19 +826,18 @@ async fn refresh_with_muse(
             let _ = tx.send((kind, result));
         }
     };
-    let muse_tx = tx.clone();
-    let workers = (
-        discover(HarnessKind::Codex),
-        discover(HarnessKind::Antigravity),
-        discover(HarnessKind::OpenCode),
-        discover(HarnessKind::Claude),
-        async move {
-            if let Some(result) = muse.await {
-                let _ = muse_tx.send((HarnessKind::Muse, result.map(|entry| (entry, vec![]))));
-            }
-        },
-    );
-    drop(tx);
+    let codex = discover(HarnessKind::Codex);
+    let antigravity = discover(HarnessKind::Antigravity);
+    let opencode = discover(HarnessKind::OpenCode);
+    let claude = discover(HarnessKind::Claude);
+    let copilot = discover(HarnessKind::Copilot);
+    // Move the last sender into the Muse worker so the collector finishes
+    // when all provider probes have returned, including skipped probes.
+    let muse = async move {
+        if let Some(result) = muse.await {
+            let _ = tx.send((HarnessKind::Muse, result.map(|entry| (entry, vec![]))));
+        }
+    };
     let collect = async {
         let mut muse_failure = None;
         while let Some((kind, result)) = rx.recv().await {
@@ -943,9 +957,7 @@ async fn refresh_with_muse(
             report.warnings.push(format!("{error} {state}"));
         }
     };
-    tokio::join!(
-        workers.0, workers.1, workers.2, workers.3, workers.4, collect
-    );
+    tokio::join!(codex, antigravity, opencode, claude, copilot, muse, collect);
     report.fresh.sort();
     report
 }
@@ -1138,6 +1150,7 @@ async fn discover_harness_catalog(
             crate::claude::validate(&program, &Default::default()).await?;
             Ok((crate::acp::claude::discover(&program).await?, vec![]))
         }
+        HarnessKind::Copilot => Ok((crate::acp::copilot::discover(true).await?, vec![])),
         HarnessKind::Muse => Ok((crate::muse::catalog().await?, vec![])),
         HarnessKind::OpenCode => discover_opencode_catalog(base, vec![], None, |_| {}).await,
         _ => unreachable!("real_kind normalizes fake harness variants"),
@@ -1816,7 +1829,9 @@ mod tests {
                 HarnessKind::Codex,
                 HarnessKind::Antigravity,
                 HarnessKind::OpenCode,
-                HarnessKind::Muse
+                HarnessKind::Muse,
+                HarnessKind::Claude,
+                HarnessKind::Copilot,
             ]
         );
         assert_eq!(
@@ -2966,8 +2981,12 @@ gemini-pro-orchestrator-neon\tOrchestrator (Neon)",
         assert!(skipped.warnings[0].contains("harnesses.enabled[0]"));
         assert!(!tui_model_catalog_path(&root).exists());
         fs::write(settings, "{}").unwrap();
-        let refresh =
-            refresh_tui_model_catalog(root.clone(), HarnessCatalog::with_static_fallbacks()).await;
+        let refresh = tokio::time::timeout(
+            Duration::from_secs(30),
+            refresh_tui_model_catalog(root.clone(), HarnessCatalog::with_static_fallbacks()),
+        )
+        .await
+        .expect("catalog refresh must finish after all provider workers return");
 
         assert!(refresh.warnings.is_empty(), "{:?}", refresh.warnings);
         assert_eq!(

@@ -2652,6 +2652,11 @@ impl TuiApp {
         let mut detail = Vec::new();
         if view == LimitsView::Overview {
             detail.extend(self.codex_overview_rows(overlay.codex_read_due, now_epoch));
+            if self.show_copilot_limits() {
+                detail.push(HarnessLimitsDetailRow::Text(String::new()));
+                detail.push(HarnessLimitsDetailRow::Text("Copilot".into()));
+                detail.push(HarnessLimitsDetailRow::Text(self.copilot_limits.label()));
+            }
         } else if view == LimitsView::Codex {
             let entries = self
                 .harness_limits

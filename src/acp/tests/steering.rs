@@ -69,6 +69,7 @@ async fn steered_prompt_outlives_original_rpc_and_dialogs_remain_correlated() {
             commands: Value::Null,
             images: None,
             config: Value::Null,
+            copilot: None,
             writable_agent: None,
         },
     )
@@ -222,11 +223,29 @@ async fn steered_prompt_outlives_original_rpc_and_dialogs_remain_correlated() {
 
 #[tokio::test]
 async fn opencode_steering_uses_extension_and_preserves_delivery_states() {
+    check_native_steering(Provider::OpenCode).await;
+}
+
+#[tokio::test]
+async fn copilot_never_reprompts_on_rejected_or_uncertain_steering() {
+    check_native_steering(Provider::Copilot).await;
+}
+
+async fn check_native_steering(provider: Provider) {
     let (mut client, mut server) = wires();
-    client.provider = Provider::OpenCode;
+    client.provider = provider;
     let (_tmp, root) = crate::test_support::temp_utf8_dir();
     let (steer, rx) = mpsc::unbounded_channel();
     let (mut host, _qrx) = test_host();
+    host.provider = provider;
+    if provider == Provider::Copilot {
+        crate::git::run_git_at(&root, ["init", "-q"]).unwrap();
+        crate::copilot_trust::update(&root, false, false, false).unwrap();
+        client.writable_scope = Some(
+            crate::copilot_trust::authorize(&root, None, false, &HarnessOptions::default())
+                .unwrap(),
+        );
+    }
     let deliveries: DeliveryLog = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
     host.deliveries = Some(deliveries.clone());
     let env = ProjectCommandEnvironment::default();
@@ -242,39 +261,64 @@ async fn opencode_steering_uses_extension_and_preserves_delivery_states() {
     let script = async {
         let init = server.read().await.unwrap();
         assert_eq!(init["method"], "initialize");
-        server
-            .send(json!({
-                "id": init["id"],
-                "result": {
-                    "protocolVersion": 1,
-                    "agentCapabilities": {"loadSession": true},
-                    "_meta": {"steering": {"supported": true}}
-                }
-            }))
-            .await
-            .unwrap();
-        let new = server.read().await.unwrap();
-        assert_eq!(new["method"], "session/new");
-        let settings = json!({
-            "sessionId": "s",
-            "configOptions": [
-                {"id":"model","category":"model","currentValue":"opencode/deepseek-v4.1-flash-free","options":[
-                    {"value":"opencode/deepseek-v4.1-flash-free","name":"DeepSeek V4.1 Flash Free"}
-                ]},
-                {"id":"effort","category":"thought_level","currentValue":"default","options":[
-                    {"value":"default","name":"Default"},
-                    {"value":"high","name":"High"}
-                ]},
-                {"id":"mode","category":"mode","currentValue":"build","options":[
-                    {"value":"build","name":"Build"},
-                    {"value":"forgra-readonly","name":"Forgra Read-only"}
-                ]}
-            ]
-        });
-        server
-            .send(json!({"id": new["id"], "result": settings}))
-            .await
-            .unwrap();
+        if provider == Provider::Copilot {
+            server.send(json!({"id":init["id"],"result":{
+                "agentInfo":{"name":"Copilot","version":"1.0.129"},"protocolVersion":1,
+                "agentCapabilities":{"loadSession":true},
+                "_meta":{"steering":{"supported":true},"github.com/copilot":{"approveReadOnlyShellCommands":false}}
+            }})).await.unwrap();
+            let new = server.read().await.unwrap();
+            assert_eq!(new["method"], "session/new");
+            let mode = "https://agentclientprotocol.com/protocol/session-modes#agent";
+            let config = json!({"sessionId":"s","configOptions":[
+                {"id":"mode","currentValue":mode},{"id":"allow_all","currentValue":"off"},
+                {"id":"model","category":"model","currentValue":opts.model,"options":[{"value":opts.model,"name":"Model"}]}
+            ]});
+            server
+                .send(json!({"id":new["id"],"result":config}))
+                .await
+                .unwrap();
+            let set = server.read().await.unwrap();
+            assert_eq!(set["method"], "session/set_config_option");
+            server
+                .send(json!({"id":set["id"],"result":config}))
+                .await
+                .unwrap();
+        } else {
+            server
+                .send(json!({
+                    "id": init["id"],
+                    "result": {
+                        "protocolVersion": 1,
+                        "agentCapabilities": {"loadSession": true},
+                        "_meta": {"steering": {"supported": true}}
+                    }
+                }))
+                .await
+                .unwrap();
+            let new = server.read().await.unwrap();
+            assert_eq!(new["method"], "session/new");
+            let settings = json!({
+                "sessionId": "s",
+                "configOptions": [
+                    {"id":"model","category":"model","currentValue":"opencode/deepseek-v4.1-flash-free","options":[
+                        {"value":"opencode/deepseek-v4.1-flash-free","name":"DeepSeek V4.1 Flash Free"}
+                    ]},
+                    {"id":"effort","category":"thought_level","currentValue":"default","options":[
+                        {"value":"default","name":"Default"},
+                        {"value":"high","name":"High"}
+                    ]},
+                    {"id":"mode","category":"mode","currentValue":"build","options":[
+                        {"value":"build","name":"Build"},
+                        {"value":"forgra-readonly","name":"Forgra Read-only"}
+                    ]}
+                ]
+            });
+            server
+                .send(json!({"id": new["id"], "result": settings}))
+                .await
+                .unwrap();
+        }
         let primary = server.read().await.unwrap();
         assert_eq!(primary["method"], "session/prompt");
 
@@ -356,11 +400,13 @@ async fn opencode_steering_uses_extension_and_preserves_delivery_states() {
         statuses(uncertain_id),
         [Delivery::Dispatched, Delivery::Unconfirmed]
     );
-    assert!(host.events.iter().any(|event| {
-        event
-            .body()
-            .contains("Warning: OpenCode uses its configured primary agent")
-    }));
+    if provider == Provider::OpenCode {
+        assert!(host.events.iter().any(|event| {
+            event
+                .body()
+                .contains("Warning: OpenCode uses its configured primary agent")
+        }));
+    }
 }
 
 #[tokio::test]

@@ -18,6 +18,7 @@ fn provider(kind: HarnessKind) -> &'static str {
     match kind.real_kind() {
         HarnessKind::Antigravity => "AGY",
         HarnessKind::OpenCode => "OpenCode",
+        HarnessKind::Copilot => "Copilot",
         HarnessKind::Muse => "Muse",
         _ => "Codex",
     }

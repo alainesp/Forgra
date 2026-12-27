@@ -2981,6 +2981,8 @@ fn writable_chat_root(harness: InteractiveHarness) -> (TempDir, Utf8PathBuf) {
     } else if harness == InteractiveHarness::Claude {
         use crate::claude_trust::{Action, Scope, update};
         update(&root, Action::Grant, Some(Scope::Repository)).unwrap();
+    } else if harness == InteractiveHarness::Copilot {
+        crate::copilot_trust::update(&root, false, false, false).unwrap();
     } else if harness == InteractiveHarness::Muse {
         use crate::muse_trust::{Action, Scope, update};
         update(&root, Action::Grant, Some(Scope::Chat)).unwrap();

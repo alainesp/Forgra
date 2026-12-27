@@ -1,5 +1,6 @@
 //! Bidirectional ACP v1 connection owned by one Forgra turn.
 pub(crate) mod claude;
+pub(crate) mod copilot;
 mod dialog;
 mod idle;
 mod modes;
@@ -58,7 +59,10 @@ pub(crate) struct OpenCodeContext {
 #[serde(deny_unknown_fields)]
 pub(crate) struct Session {
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(deserialize_with = "deserialize_provider")]
     pub provider: Option<crate::workflows::types::HarnessKind>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub copilot: Option<copilot::Posture>,
     pub session_id: String,
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     pub completed_compaction_ids: BTreeSet<String>,
@@ -76,6 +80,16 @@ pub(crate) struct Session {
     /// Provider primary agent before switching to a read-only or explicit agent.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub writable_agent: Option<String>,
+}
+
+fn deserialize_provider<'de, D: serde::Deserializer<'de>>(
+    d: D,
+) -> Result<Option<crate::workflows::types::HarnessKind>, D::Error> {
+    let kind = Option::<crate::workflows::types::HarnessKind>::deserialize(d)?;
+    if kind.is_some_and(|k| !k.is_acp()) {
+        return Err(serde::de::Error::custom("Invalid ACP provider"));
+    }
+    Ok(kind)
 }
 
 const REQUEST_TOKEN_PREFIX: &str = "Request ";
@@ -135,6 +149,14 @@ fn choice_matches(choice: &Value, matches: impl Fn(&str) -> bool) -> bool {
 }
 
 impl Session {
+    pub(crate) fn ensure_settled(&self) -> Result<()> {
+        ensure!(
+            !self.copilot.as_ref().is_some_and(|state| state.pending),
+            "Copilot submission is uncertain. Inspect the transcript and retained work before using /fresh in chat or retry-step in a workflow"
+        );
+        Ok(())
+    }
+
     pub(crate) fn provider(&self) -> Provider {
         Provider::from_harness(
             self.provider
@@ -185,6 +207,7 @@ impl Session {
         let option = self.config_option(category)?;
         let entries = select_options(option)
             .into_iter()
+            .filter(|choice| self.provider() != Provider::Copilot || copilot::available(choice))
             .filter_map(|choice| {
                 let id = choice["value"].as_str()?;
                 Some((
@@ -254,7 +277,7 @@ impl Session {
 
     pub(crate) fn current_model_selection(&self) -> (Option<String>, Option<String>) {
         if self.provider() != Provider::Antigravity {
-            // OpenCode selections are persisted as the exact provider/model value.
+            // Preserve the exact model and effort identifiers advertised by the provider.
             let model = self.current_value("model").map(str::to_owned);
             let effort = self
                 .current_value("thought_level")
@@ -284,10 +307,12 @@ impl Session {
         for (label, id) in self.select_option_entries("model")? {
             match provider {
                 Provider::Antigravity => catalog.add_antigravity_choice(&id, &label),
-                Provider::OpenCode | Provider::Claude => catalog.models.push(HarnessModel {
-                    display: Some(label),
-                    ..HarnessModel::plain(id)
-                }),
+                Provider::OpenCode | Provider::Claude | Provider::Copilot => {
+                    catalog.models.push(HarnessModel {
+                        display: Some(label),
+                        ..HarnessModel::plain(id)
+                    })
+                }
             }
         }
         let (current, _) = self.current_model_selection();
@@ -302,7 +327,7 @@ impl Session {
                     .into_iter()
                     .filter_map(|(name, id)| match provider {
                         Provider::Antigravity => Some(effort_name(&id, &name).to_owned()),
-                        Provider::OpenCode | Provider::Claude => {
+                        Provider::OpenCode | Provider::Claude | Provider::Copilot => {
                             (!id.eq_ignore_ascii_case("default")).then_some(id)
                         }
                     })
@@ -322,6 +347,7 @@ impl Session {
                         .or_insert_with(|| label.clone());
                 }
             }
+            Provider::Copilot => {}
             Provider::OpenCode | Provider::Claude => {
                 catalog
                     .discovered_effort_models
@@ -404,6 +430,11 @@ impl Session {
     }
 
     pub(crate) fn available_commands(&self) -> Vec<(String, String)> {
+        // The limits worker negotiates /usage on its own connection. Copilot
+        // chat may only expose Forgra's local commands.
+        if self.provider() == Provider::Copilot {
+            return Vec::new();
+        }
         self.commands
             .as_array()
             .into_iter()
@@ -511,6 +542,9 @@ pub(crate) trait Host {
     fn inspection_only(&self) -> bool {
         false
     }
+    fn interactive(&self) -> bool {
+        false
+    }
     fn ask_checkout(&self) -> bool {
         false
     }
@@ -526,9 +560,7 @@ pub(crate) trait Host {
     fn provider_defaults(&self) -> bool {
         false
     }
-    fn provider(&self) -> Provider {
-        Provider::Antigravity
-    }
+    fn provider(&self) -> Provider;
     fn role(&self) -> Option<crate::workflows::types::HarnessRole> {
         None
     }
@@ -711,10 +743,10 @@ fn raw_context_snapshot(
 }
 
 impl SetupUpdates {
-    fn observe(&mut self, provider: Provider, method: &str, params: &Value) {
+    fn observe(&mut self, provider: Provider, method: &str, params: &Value) -> Result<()> {
         let update = &params["update"];
         if update["_meta"].get("opencode/child-session").is_some() {
-            return;
+            return Ok(());
         }
         if let Some(id) = completed_compaction_id(update) {
             self.completed_compaction_ids.insert(id.to_owned());
@@ -722,7 +754,7 @@ impl SetupUpdates {
                 self.context = None;
                 self.clear_context = true;
             }
-            return;
+            return Ok(());
         }
         match update["sessionUpdate"].as_str() {
             Some("available_commands_update") if update["availableCommands"].is_array() => {
@@ -738,7 +770,14 @@ impl SetupUpdates {
                 self.modes
                     .push(modes::ModeUpdate::current(&update["currentModeId"]));
             }
-            Some("config_option_update") if update["configOptions"].is_array() => {
+            Some("config_option_update")
+                if provider == Provider::Copilot || update["configOptions"].is_array() =>
+            {
+                if provider == Provider::Copilot
+                    && let Some(previous) = &self.config
+                {
+                    copilot::validate_setup_change(previous, &update["configOptions"])?;
+                }
                 self.modes
                     .extend(modes::ModeUpdate::from_options(&update["configOptions"]));
                 self.config = Some(update["configOptions"].clone());
@@ -756,6 +795,7 @@ impl SetupUpdates {
                 }
             }
         }
+        Ok(())
     }
 
     fn apply(self, session: &mut Session, reply: &Value) -> bool {
@@ -870,6 +910,13 @@ impl<W, R> Connection<W, R> {
                 self.writable_scope.as_deref() == Some(claude::scope(turn, host)?),
                 "Claude Code authorization changed. Retry submission."
             );
+        } else if self.provider == Provider::Copilot {
+            ensure!(
+                host.provider() == self.provider
+                    && copilot::authorize(turn, host)? == self.writable_scope,
+                "Copilot workspace or authorization changed. Retry submission"
+            );
+            host.verified_full_review()?;
         } else if let Some(expected) = &self.writable_scope {
             ensure!(
                 writable_opencode_scope(turn, host)?.1 == *expected,
@@ -904,6 +951,16 @@ impl Connection {
         }
         let mut root = host.trust_root();
         let mut writable_scope = None;
+        if provider == Provider::Copilot {
+            writable_scope = copilot::authorize(turn, host)?;
+            if !turn.read_only {
+                host.event(TranscriptEvent::tool_output(
+                    Some("approval".into()),
+                    Some("copilot".into()),
+                    crate::copilot_trust::WARNING,
+                ))?;
+            }
+        }
         if provider == Provider::OpenCode && !review && !turn.read_only {
             let (resolved, scope) = writable_opencode_scope(turn, host)?;
             root = Some(resolved);
@@ -915,14 +972,47 @@ impl Connection {
             root.as_deref(),
             review || writable_scope.is_some(),
         )?;
+        Self::spawn_spec(provider, spec, turn.cwd, turn.environment, writable_scope)
+    }
+
+    fn spawn_discovery(base: &Utf8Path, provider: Provider) -> Result<Self> {
+        let spec = match provider {
+            Provider::Copilot => copilot::discovery_spec()?,
+            Provider::OpenCode => {
+                let mut env = vec![("OPENCODE_DISABLE_AUTOUPDATE".into(), "true".into())];
+                if !crate::opencode_trust::repo_is_trusted(base) {
+                    env.push(("OPENCODE_DISABLE_PROJECT_CONFIG".into(), "true".into()));
+                }
+                provider::LaunchSpec {
+                    executable: crate::commands::resolve_command(provider.command_name())?,
+                    args: vec!["acp".into()],
+                    env,
+                }
+            }
+            Provider::Claude => bail!("Claude Code discovery requires a scoped worker"),
+            Provider::Antigravity => bail!("Antigravity discovery does not use ACP sessions"),
+        };
+        Self::spawn_spec(
+            provider,
+            spec,
+            base,
+            &ProjectCommandEnvironment::default(),
+            None,
+        )
+    }
+
+    fn spawn_spec(
+        provider: Provider,
+        spec: provider::LaunchSpec,
+        cwd: &Utf8Path,
+        environment: &ProjectCommandEnvironment,
+        writable_scope: Option<String>,
+    ) -> Result<Self> {
         let mut command =
-            crate::commands::background_harness_command(provider.harness_kind(), &spec.executable);
-        command.args(&spec.args);
-        turn.environment.apply_to_tokio_command(&mut command);
-        for (key, value) in &spec.env {
-            command.env(key, value);
-        }
-        command.current_dir(turn.cwd);
+            crate::commands::background_harness_command(provider.harness_kind(), spec.executable);
+        // Provider safeguards always take precedence over project settings.
+        environment.apply_to_tokio_command(&mut command);
+        command.args(spec.args).envs(spec.env).current_dir(cwd);
         Self::start_process(provider, command, writable_scope)
     }
 
@@ -944,6 +1034,7 @@ impl Connection {
             Provider::Antigravity => "Antigravity ACP",
             Provider::OpenCode => "OpenCode ACP",
             Provider::Claude => "Claude Code ACP",
+            Provider::Copilot => "Copilot ACP",
         };
         let tree = AsyncProcessTree::attach(&child, label, ProcessTermination::ProcessTree);
         let input = child.stdin.take().context("opening ACP stdin")?;
@@ -959,25 +1050,6 @@ impl Connection {
             embedded: false,
             setup: BTreeMap::new(),
         })
-    }
-
-    fn spawn_opencode_discovery(base: &Utf8Path) -> Result<Self> {
-        let provider = Provider::OpenCode;
-        let executable = crate::commands::resolve_command(provider.command_name())?;
-        let mut command =
-            crate::commands::background_harness_command(provider.harness_kind(), executable);
-        command
-            .args(["acp"])
-            .env("OPENCODE_DISABLE_AUTOUPDATE", "true")
-            .current_dir(base)
-            .kill_on_drop(true)
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null());
-        if !crate::opencode_trust::repo_is_trusted(base) {
-            command.env("OPENCODE_DISABLE_PROJECT_CONFIG", "true");
-        }
-        Self::start_process(provider, command, None)
     }
 }
 
@@ -1005,11 +1077,12 @@ struct OpenCodeEffortProbe {
     timed_out: bool,
 }
 
-fn opencode_effort_values(config: &Value) -> Vec<String> {
+fn advertised_effort_values(config: &Value, provider: Provider) -> Vec<String> {
     find_config_option(config, "thought_level")
         .map(select_options)
         .unwrap_or_default()
         .into_iter()
+        .filter(|choice| provider != Provider::Copilot || copilot::available(choice))
         .filter_map(|choice| choice["value"].as_str())
         .filter(|value| !value.eq_ignore_ascii_case("default"))
         .map(str::to_owned)
@@ -1122,9 +1195,10 @@ async fn collect_opencode_model_efforts<
                 continue;
             }
         };
-        collection
-            .efforts
-            .insert(model.clone(), opencode_effort_values(&config));
+        collection.efforts.insert(
+            model.clone(),
+            advertised_effort_values(&config, Provider::OpenCode),
+        );
     }
     Ok(collection)
 }
@@ -1261,7 +1335,7 @@ pub(crate) async fn discover_opencode_model_efforts_report(
     base: &Utf8Path,
     models: &[String],
 ) -> Result<OpenCodeEffortDiscovery> {
-    let mut client = Connection::spawn_opencode_discovery(base)?;
+    let mut client = Connection::spawn_discovery(base, Provider::OpenCode)?;
     let result = probe_opencode_model_efforts_outcome(&mut client, base, models).await;
     shutdown_discovery(&mut client).await;
     result.map(|probe| probe.discovery)
@@ -1272,7 +1346,7 @@ pub(crate) async fn discover_opencode_model_efforts(
     base: &Utf8Path,
     models: &[String],
 ) -> Result<BTreeMap<String, Vec<String>>> {
-    let mut client = Connection::spawn_opencode_discovery(base)?;
+    let mut client = Connection::spawn_discovery(base, Provider::OpenCode)?;
     let result = probe_opencode_model_efforts_outcome(&mut client, base, models).await;
     shutdown_discovery(&mut client).await;
     let probe = result?;
@@ -1367,7 +1441,7 @@ impl<W: tokio::io::AsyncWrite + Unpin, R: tokio::io::AsyncRead + Unpin> Connecti
                         self.provider,
                         method,
                         &msg["params"],
-                    );
+                    )?;
                 }
             }
         })
@@ -1531,14 +1605,18 @@ impl<W: tokio::io::AsyncWrite + Unpin, R: tokio::io::AsyncRead + Unpin> Connecti
         let init = self
             .call(
                 "initialize",
-                json!({
-                    "protocolVersion": 1,
-                    "clientInfo": {"name": "Forgra", "version": env!("CARGO_PKG_VERSION")},
-                    "clientCapabilities": {
-                        "elicitation": {"form": {}},
-                        "session": {"compaction": {}}
-                    }
-                }),
+                if provider == Provider::Copilot {
+                    copilot::init_params(host.interactive())
+                } else {
+                    json!({
+                        "protocolVersion": 1,
+                        "clientInfo": {"name": "Forgra", "version": env!("CARGO_PKG_VERSION")},
+                        "clientCapabilities": {
+                            "elicitation": {"form": {}},
+                            "session": {"compaction": {}}
+                        }
+                    })
+                },
             )
             .await?;
         ensure!(
@@ -1546,6 +1624,9 @@ impl<W: tokio::io::AsyncWrite + Unpin, R: tokio::io::AsyncRead + Unpin> Connecti
             "{} must support ACP v1",
             provider.command_name()
         );
+        if provider == Provider::Copilot {
+            copilot::handshake(&init)?;
+        }
         let caps = &init["agentCapabilities"];
         self.steering = provider != Provider::Claude
             && (init["_meta"]["steering"]["supported"] == true
@@ -1562,8 +1643,11 @@ impl<W: tokio::io::AsyncWrite + Unpin, R: tokio::io::AsyncRead + Unpin> Connecti
             .filter(|_| turn.resume)
             .map(read_json::<Session>)
             .transpose()?;
+        let mut posture = (provider == Provider::Copilot)
+            .then(|| copilot::posture(turn, self.writable_scope.clone()));
         let new_session = prior.is_none();
         let (id, config) = if let Some(prior) = &prior {
+            prior.ensure_settled()?;
             ensure!(
                 prior.provider() == provider,
                 "{} ACP session belongs to a {} provider; start a fresh session in the same workspace",
@@ -1583,10 +1667,18 @@ impl<W: tokio::io::AsyncWrite + Unpin, R: tokio::io::AsyncRead + Unpin> Connecti
                     false,
                 )?;
             }
+            if let (Some(next), Some(saved)) = (&mut posture, &prior.copilot) {
+                next.totals = saved.totals.clone();
+            }
+            ensure!(
+                prior.copilot == posture,
+                "Copilot authorization or permission posture changed. Start a fresh session"
+            );
             params["sessionId"] = json!(prior.session_id);
-            let method = if caps
-                .pointer("/sessionCapabilities/resume")
-                .is_some_and(Value::is_object)
+            let method = if provider != Provider::Copilot
+                && caps
+                    .pointer("/sessionCapabilities/resume")
+                    .is_some_and(Value::is_object)
             {
                 "session/resume"
             } else if caps["loadSession"] == true {
@@ -1631,6 +1723,9 @@ impl<W: tokio::io::AsyncWrite + Unpin, R: tokio::io::AsyncRead + Unpin> Connecti
         );
         let images = caps.pointer("/promptCapabilities/image") == Some(&Value::Bool(true));
         let mut opening = self.setup.remove(&id).unwrap_or_default();
+        if let Some(state) = &posture {
+            copilot::validate_setup(&config, &opening, state.full_access)?;
+        }
         let mut mode_updates = std::mem::take(&mut opening.modes);
         let mut session = Session {
             provider: Some(provider.harness_kind()),
@@ -1656,6 +1751,7 @@ impl<W: tokio::io::AsyncWrite + Unpin, R: tokio::io::AsyncRead + Unpin> Connecti
             } else {
                 Value::Null
             },
+            copilot: posture,
             writable_agent: prior.as_ref().and_then(|s| s.writable_agent.clone()),
         };
         let mut config_changed = opening.apply(&mut session, &config);
@@ -1666,14 +1762,22 @@ impl<W: tokio::io::AsyncWrite + Unpin, R: tokio::io::AsyncRead + Unpin> Connecti
         {
             config_changed = true;
         }
-        // Retain the recovery file immediately, but publish only the configured session.
-        if new_session && let Some(path) = turn.session_file {
+        // Copilot may still be showing an unconfirmed default selection. Keep the
+        // previous session intact if configuring a replacement fails.
+        if new_session
+            && provider != Provider::Copilot
+            && let Some(path) = turn.session_file
+        {
             if provider == Provider::Claude {
                 claude::receipt(path, &session, true)?;
             }
             write_json(path, &session)?;
         }
-        if provider == Provider::Antigravity {
+        if provider == Provider::Copilot {
+            self.configure_copilot(turn, &mut session, prior.as_ref())
+                .await?;
+            config_changed = true;
+        } else if provider == Provider::Antigravity {
             let saved_model = prior.as_ref().and_then(|s| s.current_value("model"));
             let saved_effort = prior
                 .as_ref()
@@ -1773,7 +1877,8 @@ impl<W: tokio::io::AsyncWrite + Unpin, R: tokio::io::AsyncRead + Unpin> Connecti
         }
         // ACP may advertise commands immediately after the resume response.
         if (host.is_compaction()
-            || (provider != Provider::Antigravity && turn.prompt.starts_with("/provider ")))
+            || (matches!(provider, Provider::OpenCode | Provider::Claude)
+                && turn.prompt.starts_with("/provider ")))
             && session.commands.is_null()
         {
             let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
@@ -1788,7 +1893,7 @@ impl<W: tokio::io::AsyncWrite + Unpin, R: tokio::io::AsyncRead + Unpin> Connecti
                     && message["params"]["sessionId"] == session.session_id
                 {
                     let mut updates = SetupUpdates::default();
-                    updates.observe(provider, "session/resume", &message["params"]);
+                    updates.observe(provider, "session/resume", &message["params"])?;
                     mode_updates.append(&mut updates.modes);
                     config_changed |= updates.apply(&mut session, &Value::Null);
                 }
@@ -1843,7 +1948,8 @@ impl<W: tokio::io::AsyncWrite + Unpin, R: tokio::io::AsyncRead + Unpin> Connecti
         } else {
             host.session(&session)?;
         }
-        Ok((session, images, approval))
+        let image_cap = session.images == Some(true);
+        Ok((session, image_cap, approval))
     }
 }
 
@@ -1872,6 +1978,13 @@ fn response(msg: &Value, method: &str, provider: Provider) -> Result<Value> {
             .as_str()
             .unwrap_or_default()
             .to_ascii_lowercase();
+        if provider == Provider::Copilot
+            && ["organization", "policy", "forbidden", "not authorized"]
+                .iter()
+                .any(|s| message.contains(s))
+        {
+            bail!("Copilot access restricted by organization or provider policy");
+        }
         if error["code"] == -32000 || message.contains("authentication required") {
             match provider {
                 Provider::Claude => {
@@ -1880,6 +1993,9 @@ fn response(msg: &Value, method: &str, provider: Provider) -> Result<Value> {
                 Provider::Antigravity => {
                     bail!("Antigravity authentication required. Sign in using agy acp --login");
                 }
+                Provider::Copilot => bail!(
+                    "Copilot authentication required. Run copilot login or configure a native model provider"
+                ),
                 Provider::OpenCode => {
                     bail!(
                         "OpenCode authentication required. Run `opencode auth login` in the terminal"
@@ -2333,11 +2449,11 @@ fn check_ask_consent(turn: &Turn<'_>, host: &impl Host) -> Result<bool> {
     Ok(true)
 }
 
-fn steering_delivery(reply: &Value, open_code: bool) -> Delivery {
+fn steering_delivery(reply: &Value, steering_rpc: bool) -> Delivery {
     if reply["error"].is_object() {
         return Delivery::rejection(&reply["error"]);
     }
-    if open_code {
+    if steering_rpc {
         match reply["result"]["outcome"].as_str() {
             Some("injected") => Delivery::Accepted,
             Some("promptRequired") => Delivery::Queued,
@@ -2378,7 +2494,10 @@ async fn run_prompt<W: tokio::io::AsyncWrite + Unpin, R: tokio::io::AsyncRead + 
     let explicit = turn
         .prompt
         .strip_prefix("/provider ")
-        .filter(|_| provider != Provider::Antigravity);
+        .filter(|_| matches!(provider, Provider::OpenCode | Provider::Claude));
+    if provider == Provider::Copilot {
+        copilot::check_input(turn.prompt)?;
+    }
     let mut prompt = prompt_blocks(turn.prompt, turn.images)?;
     if let Some(command) = explicit {
         let command = command.trim_start().trim_start_matches('/');
@@ -2409,11 +2528,20 @@ async fn run_prompt<W: tokio::io::AsyncWrite + Unpin, R: tokio::io::AsyncRead + 
         ))?;
     }
     host.before_prompt(&session).await?;
-    if let Err(error) = invalidate_balance(&turn, host, &mut session)
-        .and_then(|()| client.recheck_authorization(&turn, host))
-    {
+    let saved = if let Some(state) = &mut session.copilot {
+        state.pending = true;
+        session.last_session_usd = None;
+        save_session(&turn, host, &session)
+    } else {
+        invalidate_balance(&turn, host, &mut session)
+    };
+    if let Err(error) = saved.and_then(|()| client.recheck_authorization(&turn, host)) {
         // A queued correction may already have been marked dispatched by before_prompt.
         host.primary_response(Delivery::NotSent).await?;
+        if let Some(state) = &mut session.copilot {
+            state.pending = false;
+            save_session(&turn, host, &session)?;
+        }
         return Err(error);
     }
     let id = client
@@ -2459,7 +2587,8 @@ async fn run_prompt<W: tokio::io::AsyncWrite + Unpin, R: tokio::io::AsyncRead + 
     };
     // Only a primary (or recovery) prompt may publish a workflow endpoint.
     // An overlapping steering prompt never becomes the next destination.
-    let supported = !open_code || client.steering;
+    let steering_rpc = matches!(provider, Provider::OpenCode | Provider::Copilot);
+    let supported = !steering_rpc || client.steering;
     let open_workflow =
         |request: Option<&crate::harness_adapters::HarnessRequest>, session: &Session, id: u64| {
             if !supported {
@@ -2470,7 +2599,7 @@ async fn run_prompt<W: tokio::io::AsyncWrite + Unpin, R: tokio::io::AsyncRead + 
                 &session.session_id,
                 &id.to_string(),
                 session.current_value("model"),
-                image_cap,
+                image_cap && provider != Provider::Copilot,
             )
         };
     let mut primary = Some(id);
@@ -2562,15 +2691,13 @@ async fn run_prompt<W: tokio::io::AsyncWrite + Unpin, R: tokio::io::AsyncRead + 
             biased;
             _=token.cancelled()=>TurnEvent::Cancel,
             action = host.finish_prompt(&mut result.text), if finished && !settling => match action? {
-                PromptAction::Complete => {
+                action @ (PromptAction::Complete | PromptAction::Pause(_)) => {
                     usage.mark_completed();
                     usage.publish(&mut result, &turn, &mut session, host).await?;
-                    return Ok(result);
-                }
-                PromptAction::Pause(question) => {
-                    usage.mark_completed();
-                    usage.publish(&mut result, &turn, &mut session, host).await?;
-                    result.question = Some(question);
+                    if let PromptAction::Pause(question) = action {
+                        result.question = Some(question);
+                    }
+                    usage.settle_copilot(&turn, host, &mut session)?;
                     return Ok(result);
                 }
                 PromptAction::Continue(input, progress) => {
@@ -2598,7 +2725,14 @@ async fn run_prompt<W: tokio::io::AsyncWrite + Unpin, R: tokio::io::AsyncRead + 
                         turn.steer = None;
                         continue;
                     };
-                    if provider == Provider::Claude || (open_code && !client.steering) {
+                    if provider == Provider::Copilot && copilot::check_input(&input.prompt).is_err() {
+                        host.delivery(input.id, Delivery::NotSent).await?;
+                        continue;
+                    }
+                    if provider == Provider::Claude
+                        || (steering_rpc && !client.steering)
+                        || (provider == Provider::Copilot && !input.images.is_empty())
+                    {
                         host.delivery(input.id, Delivery::Queued).await?;
                         continue;
                     }
@@ -2628,7 +2762,7 @@ async fn run_prompt<W: tokio::io::AsyncWrite + Unpin, R: tokio::io::AsyncRead + 
                         provider.display_name()
                     );
                 }
-                if open_code {
+                if matches!(provider,Provider::OpenCode|Provider::Copilot) {
                     if let Some(at)=retry_at.take(){ idle.restart(at, host);host.progress(crate::agent_progress::Update::ProviderNotice(None)); continue; }
                     let Some(stall) = idle.warn_or_stall(host)? else { continue };
                     client.cancel_session(&session).await;
@@ -2661,6 +2795,12 @@ async fn run_prompt<W: tokio::io::AsyncWrite + Unpin, R: tokio::io::AsyncRead + 
             input = crate::workflow_steering::Turn::receive(&mut workflow),
                 if primary.is_some() && workflow.is_some() && pending.is_none() && dialogs.is_empty() => {
                     let Some((id, input)) = input else {continue};
+                    if provider == Provider::Copilot && copilot::check_input(&input.text).is_err() {
+                        if let Some(active) = workflow.as_mut() {
+                            active.finish(id, Delivery::NotSent);
+                        }
+                        continue;
+                    }
                     let mut blocks = Vec::new();
                     if !input.text.is_empty() {
                         blocks.push(json!({"type":"text","text":input.text}));
@@ -2708,7 +2848,7 @@ async fn run_prompt<W: tokio::io::AsyncWrite + Unpin, R: tokio::io::AsyncRead + 
                 {
                     continue;
                 }
-                if kind == PromptKind::Steer && provider == Provider::OpenCode {
+                if kind == PromptKind::Steer && steering_rpc {
                     let Some(submission) = submission else {
                         bail!("missing ACP steering submission")
                     };
@@ -2716,6 +2856,9 @@ async fn run_prompt<W: tokio::io::AsyncWrite + Unpin, R: tokio::io::AsyncRead + 
                     let id = client.start("_session/steering", params).await?;
                     steers.insert(id, submission);
                     continue;
+                }
+                if provider == Provider::Copilot {
+                    copilot::check_input(&input)?;
                 }
                 let params = json!({"sessionId":session.session_id,"prompt":blocks});
                 let id = client.start("session/prompt", params).await?;
@@ -2772,8 +2915,9 @@ async fn run_prompt<W: tokio::io::AsyncWrite + Unpin, R: tokio::io::AsyncRead + 
                     {
                         if let Some(submission) = steers.remove(&id) {
                             if let Some(active) = workflow.as_mut() {
-                                active.finish(submission, steering_delivery(&message, open_code));
-                            } else if open_code {
+                                active
+                                    .finish(submission, steering_delivery(&message, steering_rpc));
+                            } else if steering_rpc {
                                 let state = if message["error"].is_object() {
                                     Delivery::rejection(&message["error"])
                                 } else {
@@ -2804,6 +2948,12 @@ async fn run_prompt<W: tokio::io::AsyncWrite + Unpin, R: tokio::io::AsyncRead + 
                             .await?;
                     }
                     DialogAnswer::Pause(question) => {
+                        if provider == Provider::Copilot {
+                            usage
+                                .publish(&mut result, &turn, &mut session, host)
+                                .await?;
+                            usage.settle_copilot(&turn, host, &mut session)?;
+                        }
                         result.question = Some(question);
                         return Ok(result);
                     }
@@ -2909,7 +3059,7 @@ async fn run_prompt<W: tokio::io::AsyncWrite + Unpin, R: tokio::io::AsyncRead + 
                 .await?;
                 usage.observe_message(&msg, &outstanding_prompts, &session);
                 let Some(method) = msg["method"].as_str() else {
-                    if open_code
+                    if steering_rpc
                         && let Some(reply_id) = msg["id"].as_u64()
                         && let Some(submission) = steers.remove(&reply_id)
                     {
@@ -3034,7 +3184,7 @@ async fn run_prompt<W: tokio::io::AsyncWrite + Unpin, R: tokio::io::AsyncRead + 
                         turn.cwd,
                     ) {
                         Ok(Some(mut dialog)) => {
-                            if open_code {
+                            if matches!(provider, Provider::OpenCode | Provider::Copilot) {
                                 dialog.bind_form(
                                     turn.session_file,
                                     turn.cwd,
@@ -3050,7 +3200,20 @@ async fn run_prompt<W: tokio::io::AsyncWrite + Unpin, R: tokio::io::AsyncRead + 
                             {
                                 idle.question(&msg["id"], host);
                             }
-                            if let Some(value) = host.immediate_answer(&dialog)? {
+                            let answer = if provider == Provider::Copilot
+                                && turn.read_only
+                                && msg["method"] == "session/request_permission"
+                            {
+                                Some(
+                                    dialog
+                                        .automatic
+                                        .clone()
+                                        .context("Missing restricted Copilot permission denial")?,
+                                )
+                            } else {
+                                host.immediate_answer(&dialog)?
+                            };
+                            if let Some(value) = answer {
                                 client
                                     .reply_dialog(&dialog, value, &mut result, host)
                                     .await?;
@@ -3075,6 +3238,14 @@ async fn run_prompt<W: tokio::io::AsyncWrite + Unpin, R: tokio::io::AsyncRead + 
                     ) && !current
                     {
                         continue;
+                    }
+                    if provider == Provider::Copilot && u["sessionUpdate"] == "config_option_update"
+                    {
+                        copilot::validate_update(&session.config, &u["configOptions"])?;
+                        copilot::policy(
+                            &u["configOptions"],
+                            !turn.read_only && turn.options.full_access_requested(),
+                        )?;
                     }
                     if let Some(mode) = modes::reported_mode(u) {
                         ensure!(

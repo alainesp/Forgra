@@ -185,7 +185,7 @@ fn harness_limits_draft_survives_tab_switch_until_acp_reports_model() {
             completed_compaction_ids: Default::default(), last_session_usd: None, opencode_context: None,
             session_id: "s".into(), cwd: root,
             config: json!([{"category":"model","currentValue":"other","options":[{"value":"other","name":"Claude Opus 5.5"}]}]),
-            commands: json!([]), images: None, writable_agent: None,
+            commands: json!([]), images: None, copilot: None, writable_agent: None,
         }
     });
     assert_eq!(models_footer(&mut app, 100), ["Agy 3P loading"]);
@@ -285,6 +285,7 @@ fn antigravity_limits_follow_acp_session_model_while_followup_runs() {
             "options": [{"value":"provider-id", "name":"Orchestrator (Argon)"}]}]),
         commands: json!([]),
         images: None,
+        copilot: None,
         writable_agent: None,
     });
     let session_id = tab.session_id;

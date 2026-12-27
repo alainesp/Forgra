@@ -21,6 +21,7 @@ pub(crate) use commands::{
 };
 pub use repo::GitRepo;
 pub(crate) use repo::{discover_forgra_state_root, managed_owner_for_git_root};
+pub(crate) use review::ReviewComparison;
 #[cfg(all(test, feature = "tui-harness-tests"))]
 pub(crate) use status::parse_nul_terminated_paths;
 pub(crate) use status::{

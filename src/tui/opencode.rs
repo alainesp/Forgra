@@ -1675,6 +1675,7 @@ mod tests {
             config: Value::Null,
             commands: Value::Null,
             images: None,
+            copilot: None,
             writable_agent: None,
         };
         assert!(publish_fork(&root, &record, &session, "snapshot").is_err());

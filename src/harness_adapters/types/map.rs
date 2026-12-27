@@ -6,7 +6,7 @@ use async_trait::async_trait;
 
 use super::{HarnessRequest, HarnessResponse};
 use crate::harness_adapters::routing::{
-    AntigravityAdapter, ClaudeAdapter, CodexAdapter, MuseAdapter, OpenCodeAdapter,
+    AntigravityAdapter, ClaudeAdapter, CodexAdapter, CopilotAdapter, MuseAdapter, OpenCodeAdapter,
 };
 use crate::workflows::types::{HarnessKind, HarnessRole, PermissionPosture, StepMode};
 
@@ -32,6 +32,7 @@ impl HarnessAdapterMap {
         map.insert(HarnessKind::Antigravity, Arc::new(AntigravityAdapter));
         map.insert(HarnessKind::Claude, Arc::new(ClaudeAdapter));
         map.insert(HarnessKind::OpenCode, Arc::new(OpenCodeAdapter));
+        map.insert(HarnessKind::Copilot, Arc::new(CopilotAdapter));
         map
     }
 
@@ -488,6 +489,7 @@ mod tests {
             (HarnessKind::Codex, HarnessKind::FakeCodex),
             (HarnessKind::Muse, HarnessKind::FakeMuse),
             (HarnessKind::Antigravity, HarnessKind::FakeAntigravity),
+            (HarnessKind::Copilot, HarnessKind::FakeCopilot),
         ] {
             let mut map = HarnessAdapterMap::new();
             let (calls, adapter) = recording_adapter("real");

@@ -2,7 +2,7 @@ use super::super::permissions::Snapshot;
 use super::*;
 use ApprovalPolicy::{AskUser, Auto, FullAccess, ProviderAuto};
 use CodexSandboxMode::{DangerFullAccess, ReadOnly, WorkspaceWrite};
-use InteractiveHarness::{Antigravity, Codex, Muse, OpenCode};
+use InteractiveHarness::{Antigravity, Codex, Copilot, Muse, OpenCode};
 use InteractivePreset::{Default, Plan, Review};
 use uuid::Uuid;
 
@@ -38,13 +38,7 @@ fn assert_permission_change(app: &TuiApp, mode: InteractivePreset) {
 #[test]
 fn interactive_permissions_all_role_policies() -> anyhow::Result<()> {
     let mut cases = 0;
-    for provider in [
-        Codex,
-        Antigravity,
-        OpenCode,
-        Muse,
-        InteractiveHarness::Claude,
-    ] {
+    for provider in InteractiveHarness::all() {
         let (_temp, root) = temp_git_root();
         let app = test_app(root.clone());
         for policy in [
@@ -57,6 +51,9 @@ fn interactive_permissions_all_role_policies() -> anyhow::Result<()> {
             write_forgra_config(&root, &profile(provider, policy));
             let config = crate::runtime_config::load_validated_forgra_config(&root)?;
             match provider {
+                Copilot => {
+                    crate::copilot_trust::update(&root, false, policy == Some(FullAccess), false)?;
+                }
                 Codex if policy == Some(FullAccess) => {
                     crate::codex_trust::trust_codex_config(&root, &config)?;
                 }
@@ -82,7 +79,8 @@ fn interactive_permissions_all_role_policies() -> anyhow::Result<()> {
                 let requested = policy.unwrap_or(AskUser);
                 let effective = match (provider, mode, requested) {
                     (_, Plan | Review, ProviderAuto)
-                    | (Muse, Plan | Review, FullAccess)
+                    | (Copilot, Default, ProviderAuto)
+                    | (Muse | Copilot, Plan | Review, FullAccess)
                     | (InteractiveHarness::Claude, Plan, FullAccess) => Auto,
                     _ => requested,
                 };
@@ -114,7 +112,7 @@ fn interactive_permissions_all_role_policies() -> anyhow::Result<()> {
             }
         }
     }
-    assert_eq!(cases, 75);
+    assert_eq!(cases, 90);
     Ok(())
 }
 
@@ -1151,6 +1149,7 @@ async fn check_interactive_requests(provider: InteractiveHarness) -> anyhow::Res
                 InteractiveHarness::Claude => {
                     unreachable!("Claude uses the embedded adapter fixture")
                 }
+                InteractiveHarness::Copilot => unreachable!("covered by Copilot ACP fixture"),
                 Codex if requested == FullAccess => {
                     crate::codex_trust::trust_codex_config(&root, &cfg)?;
                 }
@@ -1264,6 +1263,7 @@ async fn check_interactive_requests(provider: InteractiveHarness) -> anyhow::Res
                 InteractiveHarness::Claude => {
                     unreachable!("Claude uses the embedded adapter fixture")
                 }
+                InteractiveHarness::Copilot => unreachable!("covered by Copilot ACP fixture"),
                 Codex => {
                     let requests = fs::read_to_string(root.join("requests.jsonl"))?;
                     let turn = requests
@@ -2072,10 +2072,17 @@ fn interactive_permissions_dashboard_shortcuts_show_each_mode_once() {
                 };
                 let _guard = super::super::guarded_fs::forbid_io();
                 let expected = format!("{} / {} / {policy}", provider.label(), mode.label());
+                let trusted_review =
+                    ready && provider == InteractiveHarness::Claude && mode == Review;
                 for width in [180, 72, 180] {
                     let header = composer_header_line_text(&mut app, width, 32);
                     let (preview, _) = header.split_once('[').expect("composer toggle");
-                    assert_eq!(preview.trim(), expected);
+                    let detail = if trusted_review && width == 180 {
+                        " · Requested Ask the User · Review shell commands can change files in the checkout"
+                    } else {
+                        ""
+                    };
+                    assert_eq!(preview.trim(), format!("{expected}{detail}"));
                 }
             }
         }

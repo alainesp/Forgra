@@ -33,7 +33,7 @@ impl ModeUpdate {
             .chain(Self::from_options(&reply["configOptions"]))
     }
 
-    fn confirms(&self, desired: &str, option_id: Option<&Value>) -> bool {
+    pub(super) fn confirms(&self, desired: &str, option_id: Option<&Value>) -> bool {
         self.value == desired
             && self
                 .option_id
@@ -69,6 +69,31 @@ impl<W: tokio::io::AsyncWrite + Unpin, R: tokio::io::AsyncRead + Unpin> Connecti
     ) -> Result<Resolution> {
         if self.provider == Provider::Claude {
             return self.configure_claude(turn, session, config).await;
+        }
+        if self.provider == Provider::Copilot {
+            let mut approval = turn.approval.clone();
+            if approval.effective == ApprovalPolicy::ProviderAuto {
+                approval.fallback("Copilot Native Auto is unavailable");
+            }
+            if turn.read_only {
+                approval.sandbox = crate::harness_adapters::CodexSandboxMode::ReadOnly;
+                if approval.effective == ApprovalPolicy::FullAccess {
+                    approval.fallback("Copilot read-only roles cannot use Full Access");
+                }
+            }
+            approval.provider_setting = session
+                .current_value("mode")
+                .context("Missing Copilot agent mode")?
+                .into();
+            approval.provider_sandbox = Some(
+                if turn.read_only {
+                    "restricted tools, child processes disabled"
+                } else {
+                    "Copilot CLI settings (unconfirmed)"
+                }
+                .into(),
+            );
+            return Ok(approval);
         }
         if self.provider == Provider::OpenCode {
             return self.configure_opencode_mode(turn, session).await;
@@ -312,7 +337,7 @@ impl<W: tokio::io::AsyncWrite + Unpin, R: tokio::io::AsyncRead + Unpin> Connecti
                 } else if message["method"] == "session/update"
                     && message["params"]["sessionId"] == session.session_id
                 {
-                    updates.observe(self.provider, method, &message["params"]);
+                    updates.observe(self.provider, method, &message["params"])?;
                     if !updates.modes.is_empty() {
                         evidence.append(&mut updates.modes);
                         break;

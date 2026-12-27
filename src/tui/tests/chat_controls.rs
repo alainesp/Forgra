@@ -234,6 +234,76 @@ fn chat_fold_oversized_group_positions_header_at_top_and_excludes_later_messages
 }
 
 #[test]
+fn copilot_cold_and_warm_repaint_and_typing_are_disk_free() {
+    let (_temp, root) = temp_root();
+    let (mut app, tx, logs) = test_app_with_channels(root);
+    app.open_chat_draft(InteractiveHarness::Copilot, InteractivePreset::Plan, 0);
+    for _ in 0..2 {
+        let _guard = super::super::guarded_fs::forbid_io();
+        assert!(render_to_text(&mut app, 130, 35).contains("Copilot"));
+        app.handle_key(
+            KeyEvent::new(KeyCode::Char('x'), KeyModifiers::NONE),
+            &tx,
+            &logs,
+        )
+        .unwrap();
+        assert!(render_to_text(&mut app, 104, 32).contains("Copilot"));
+    }
+    assert_eq!(app.composer.prompt, "xx");
+}
+
+#[test]
+fn copilot_chat_switches_model_without_carrying_effort_or_native_commands() {
+    let (_temp, root) = temp_root();
+    let mut app = test_app(root.clone());
+    let mut chat = codex_session_stub("Copilot");
+    chat.harness = InteractiveHarness::Copilot;
+    chat.acp_settings = Some(serde_json::from_value(serde_json::json!({
+        "provider":"copilot", "cwd":root, "session_id":"thread_stub",
+        "copilot":{"read_only":true, "full_access":false, "pending":false},
+        "config":[
+            {"id":"model","category":"model","currentValue":"old","options":[
+                {"value":"old"},{"value":"Custom.ID"},
+                {"value":"blocked","_meta":{"copilotEnablement":"disabled"}}
+            ]},
+            {"id":"thought_level","category":"thought_level","currentValue":"high","options":[{"value":"high"}]}
+        ],
+        "commands":[{"name":"usage"}]
+    })).unwrap());
+    chat.acp_edits.effort = Some("high".into());
+    app.push_tab(MainTabKind::CodexSession(Box::new(chat)));
+    app.composer.mode = ComposerMode::Interactive;
+    app.composer.interactive_harness = InteractiveHarness::Copilot;
+    app.composer.focus = ComposerFocus::Prompt;
+    app.focus_pane = FocusPane::Composer;
+    let entries = app.composer_model_entries();
+    assert!(entries.iter().any(|entry| entry.value == "Custom.ID"));
+    assert!(!entries.iter().any(|entry| entry.value == "blocked"));
+    app.composer.popover = Some(ComposerPopover::Model {
+        value: "Custom.ID".into(),
+        selected_preset: None,
+        open_effort_after_selection: true,
+    });
+    app.handle_composer_popover_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+    let edits = &app.focused_acp_session().unwrap().acp_edits;
+    assert_eq!(edits.model.as_deref(), Some("Custom.ID"));
+    assert!(edits.effort.is_none());
+    assert!(app.composer.popover.is_none());
+    for _ in 0..2 {
+        let _guard = super::super::guarded_fs::forbid_io();
+        app.composer.set_prompt("/".into());
+        let commands = app.composer_slash_command_matches();
+        assert!(commands.iter().any(|command| command.name == "/model"));
+        assert!(
+            !commands
+                .iter()
+                .any(|command| matches!(command.name.as_str(), "/effort" | "/usage"))
+        );
+        render_to_text(&mut app, 130, 35);
+    }
+}
+
+#[test]
 fn chat_effort_completion_and_drafts() {
     for harness in InteractiveHarness::all() {
         for preset in InteractivePreset::all() {
@@ -241,6 +311,16 @@ fn chat_effort_completion_and_drafts() {
             let (mut app, tx, logs) = test_app_with_channels(root);
             app.captured_chat_launches = Some(Vec::new());
             app.open_chat_draft(harness, preset, 0);
+            if harness == InteractiveHarness::Copilot {
+                let mut model = crate::harness_catalog::HarnessModel::plain("fixture");
+                model.efforts = vec!["low".into(), "high".into()];
+                app.model_catalog
+                    .harnesses
+                    .entry(HarnessKind::Copilot)
+                    .or_default()
+                    .models = vec![model];
+                app.composer.active_target_config_mut().model = Some("fixture".into());
+            }
             app.cached_skill_names = vec!["effort".into(), "example".into()];
             let before = app.composer.active_target_config();
             let key = |app: &mut TuiApp, code| {
@@ -797,10 +877,12 @@ fn copy_reply_header_and_click() {
             app.icon_mode = mode;
             for width in [120, 121] {
                 let buffer = render_to_buffer(&mut app, width, 30);
-                let (_, _, area) = app
-                    .layout
-                    .reply_hit
-                    .unwrap_or_else(|| panic!("{harness:?} {mode:?} {width}"));
+                let (_, _, area) = app.layout.reply_hit.unwrap_or_else(|| {
+                    panic!(
+                        "{harness:?} {mode:?} at {width} columns: {}",
+                        buffer_to_text(&buffer)
+                    )
+                });
                 let label = format!("{} Copy", tasks::copy_icon(mode));
                 assert_eq!(buffer_row_text(&buffer, area.y, area.x, area.width), label);
                 let focus = app.focus_pane;
@@ -1014,15 +1096,20 @@ fn chat_header_orders_fields_for_every_provider_and_mode() {
                 InteractiveHarness::Muse | InteractiveHarness::Claude => "Automatic",
                 InteractiveHarness::Antigravity => "Auto",
                 InteractiveHarness::OpenCode => "Default",
+                InteractiveHarness::Copilot => "Select model",
                 InteractiveHarness::Codex => "",
             };
             let model = super::super::model_label(config.model.as_deref().unwrap_or(unspecified));
-            let effort = config
-                .effort
-                .as_deref()
-                .filter(|effort| !is_default_acp_effort(harness.harness_kind(), effort))
-                .unwrap_or(unspecified)
-                .to_owned();
+            let effort = if harness == InteractiveHarness::Copilot {
+                String::new()
+            } else {
+                config
+                    .effort
+                    .as_deref()
+                    .filter(|effort| !is_default_acp_effort(harness.harness_kind(), effort))
+                    .unwrap_or(unspecified)
+                    .to_owned()
+            };
             let speed = (harness == InteractiveHarness::Codex).then(|| {
                 config
                     .codex_service_tier
@@ -1068,17 +1155,22 @@ fn chat_header_orders_fields_for_every_provider_and_mode() {
             let area = header_area(&app);
             let header = buffer_row_text(&buffer, area.y, area.x, area.width);
             assert_no_interactive_difficulty_labels(&header);
-            let pending = if preset == InteractivePreset::Default
-                && matches!(
-                    harness,
-                    InteractiveHarness::OpenCode
-                        | InteractiveHarness::Muse
-                        | InteractiveHarness::Claude
-                ) {
-                "Git trust required · "
-            } else {
-                ""
-            };
+            let pending =
+                if harness == InteractiveHarness::Muse && preset == InteractivePreset::Review {
+                    "shell grant required · "
+                } else if preset == InteractivePreset::Default
+                    && matches!(
+                        harness,
+                        InteractiveHarness::OpenCode
+                            | InteractiveHarness::Muse
+                            | InteractiveHarness::Claude
+                            | InteractiveHarness::Copilot
+                    )
+                {
+                    "Git trust required · "
+                } else {
+                    ""
+                };
             let label = format!("{mode}{pending}Ask the User");
             assert_eq!(
                 header.strip_suffix(&label).map(str::trim_end),
@@ -2051,6 +2143,7 @@ fn steering_survives_stop_and_picker_protects_draft() {
                         ]),
                         commands: Default::default(),
                         images: None,
+                        copilot: None,
                         writable_agent: None,
                         last_session_usd: None,
                         opencode_context: None,

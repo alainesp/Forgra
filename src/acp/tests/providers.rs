@@ -151,6 +151,7 @@ async fn opencode_resolves_display_model_and_resets_default_effort() {
         config: config("opencode/other", "high"),
         commands: Value::Null,
         images: Some(false),
+        copilot: None,
         writable_agent: None,
     };
     let script = async {
@@ -546,6 +547,7 @@ async fn failed_session_binding_or_missing_provider_session_never_sends_a_prompt
                     config: Value::Null,
                     commands: Value::Null,
                     images: None,
+                    copilot: None,
                     writable_agent: None,
                 },
             )
@@ -696,6 +698,7 @@ async fn antigravity_selects_only_advertised_defaults_before_the_first_prompt() 
                     commands: Value::Null,
                     config: json!([model(true), effort(true)]),
                     images: None,
+                    copilot: None,
                     writable_agent: None,
                 },
             )
@@ -848,6 +851,7 @@ async fn antigravity_open_sets_advertised_model_then_effort_and_default_mode() {
         config: config_options.clone(),
         commands: json!([{"name": "/compact", "description": "Compact context"}]),
         images: Some(true),
+        copilot: None,
         writable_agent: None,
     };
     assert_eq!(
@@ -951,6 +955,7 @@ fn antigravity_saved_neon_aliases_resolve_across_rollout_states() {
         cwd: ".".into(),
         images: None,
         commands: Value::Null,
+        copilot: None,
         writable_agent: None,
         config: json!([{"id": "model", "currentValue": "other", "options": options}]),
     };
@@ -1067,6 +1072,7 @@ fn antigravity_changes_model_treats_family_aliases_as_unchanged() {
         cwd: ".".into(),
         images: None,
         commands: Value::Null,
+        copilot: None,
         writable_agent: None,
         config: json!([{"id": "model", "currentValue": current, "options": [
             {"value": current, "name": label}
@@ -1108,6 +1114,7 @@ fn antigravity_saved_hydrogen_never_selects_helium() {
         cwd: ".".into(),
         images: None,
         commands: Value::Null,
+        copilot: None,
         writable_agent: None,
         config: json!([{"id": "model", "currentValue": "other", "options": options}]),
     };
@@ -1307,7 +1314,7 @@ fn opencode_concurrent_catalog_writers_preserve_confirmed_empty_variants() {
             scope.spawn(move||{
                 let mut config=json!([{"category":"model","currentValue":id,"options":[{"name":"One","value":"provider/one"},{"name":"Two","value":"provider/two"}]}]);
                 if id=="provider/two"{config.as_array_mut().unwrap().push(json!({"category":"thought_level","currentValue":"high","options":[{"value":"high","name":"High"}]}));}
-                let session=Session{provider:Some(Provider::OpenCode.harness_kind()),session_id:id.into(),completed_compaction_ids:Default::default(),last_session_usd:None, opencode_context: None,cwd:root.clone(),config,commands:Value::Null,images:None,writable_agent:None};
+                let session=Session{provider:Some(Provider::OpenCode.harness_kind()),session_id:id.into(),completed_compaction_ids:Default::default(),last_session_usd:None, opencode_context: None,cwd:root.clone(),config,commands:Value::Null,images:None,copilot: None, writable_agent: None};
                 barrier.wait();
                 crate::harness_catalog::persist_acp_session_catalog(root,&session).unwrap();
             });
@@ -1531,7 +1538,7 @@ async fn opencode_context_survives_resume_but_not_load_history_or_model_change()
             ]),
             commands: Value::Null,
             images: Some(false),
-            writable_agent: None,
+            copilot: None, writable_agent: None,
         },
     )
     .unwrap();

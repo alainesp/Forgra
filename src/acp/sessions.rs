@@ -2,7 +2,7 @@
 use super::*;
 
 pub(crate) async fn compatible(root: &Utf8Path) -> Result<bool> {
-    let mut c = Connection::spawn_opencode_discovery(root)?;
+    let mut c = Connection::spawn_discovery(root, Provider::OpenCode)?;
     let result = tokio::time::timeout(
         Duration::from_secs(5),
         c.call(
@@ -19,7 +19,7 @@ async fn connect(root: &Utf8Path) -> Result<(Connection, Value)> {
         crate::opencode_trust::repo_is_trusted(root),
         "Trust this OpenCode repository before forking"
     );
-    let mut c = Connection::spawn_opencode_discovery(root)?;
+    let mut c = Connection::spawn_discovery(root, Provider::OpenCode)?;
     let init = c
         .call(
             "initialize",
@@ -61,6 +61,7 @@ pub(crate) async fn fork(root: &Utf8Path, id: &str) -> Result<Session> {
         config: result["configOptions"].clone(),
         commands: Value::Null,
         images: caps["promptCapabilities"]["image"].as_bool(),
+        copilot: None,
         writable_agent: None,
     })
 }

@@ -55,6 +55,13 @@ impl Workspace {
         )
     }
 
+    fn copilot() -> Self {
+        Self::with_profile(
+            "copilot",
+            "pilot",
+            json!({"harness":"copilot","model":"custom/Exact.ID","effort":"high","approval_policy":"ask_user"}),
+        )
+    }
     fn opencode() -> Self {
         Self::opencode_with_profile(json!({
             "harness": "opencode",
@@ -99,6 +106,22 @@ impl Workspace {
         ] {
             config["roles"][role] = json!(profile_name);
         }
+        if harness_id == "copilot" {
+            for role in [
+                "implement_low",
+                "implement_medium",
+                "implement_high",
+                "implement_xhigh",
+                "review_low",
+                "review_medium",
+                "review_high",
+                "review_xhigh",
+                "classification",
+                "replan",
+            ] {
+                config["roles"][role] = json!(profile_name);
+            }
+        }
         fs::write(root.join(".forgra/config.json"), config.to_string()).unwrap();
         for args in [
             &["init", "-q"][..],
@@ -132,6 +155,7 @@ impl Workspace {
             .env("PATH", &self.paths)
             .env("LOCALAPPDATA", self._temp.path())
             .env("CLAUDE_CONFIG_DIR", self._temp.path().join("claude-home"))
+            .env("COPILOT_HOME", self._temp.path().join("home"))
             .env("FORGRA_FAKE_AGENT_RECORD", &self.records)
             .env("FORGRA_FAKE_AGENT_MODE", "integration")
             .env(
@@ -341,6 +365,13 @@ fn manual_plan_waits_before_replan() {
 #[test]
 fn opencode_plan_interview_pauses_for_form_and_resumes() {
     let ws = Workspace::opencode();
+    // The interview reopens its frozen selection. Classification is a separate
+    // request and must retain a valid profile when we change Plan below.
+    let path = ws.root.join(".forgra/config.json");
+    let mut config = read_json_file(&path);
+    config["harness_profiles"]["classifier"] = config["harness_profiles"]["ocode"].clone();
+    config["roles"]["classification"] = json!("classifier");
+    fs::write(path, config.to_string()).unwrap();
     let first = ws.run_json(&[
         "task",
         "run",
@@ -1311,5 +1342,257 @@ fn workflow_delivers_only_through_the_local_queue(ws: &Workspace, env: &[(&str, 
             .unwrap()
             .trim(),
         "2"
+    );
+}
+
+#[test]
+fn copilot_ask_uses_restricted_argv_and_exact_selection() {
+    let ws = Workspace::copilot();
+    let answer = ws.run_json(&["ask", "Explain the repository", "--json"]);
+    assert_eq!(answer["answer"], "Copilot ACP response", "{answer}");
+    let dir = Path::new(answer["task_dir"].as_str().unwrap());
+    let meta = task_metadata(dir);
+    assert_eq!(meta["acp_backed"], true);
+    let usage = &meta["steps"][0]["request_usage"][0];
+    assert_eq!(usage["provider"], "copilot");
+    assert_eq!(usage["model_id"], "custom/Exact.ID");
+    assert_eq!(usage["input_tokens"], 10);
+    assert_eq!(usage["context_used_tokens"], 420);
+    assert_eq!(usage["copilot_premium_requests"], 1);
+    let s = saved_acp_session(dir);
+    assert_eq!(s["provider"], "copilot");
+    assert_eq!(s["copilot"]["read_only"], true);
+    assert_eq!(s["config"][3]["currentValue"], "high");
+    assert!(
+        fs::read_to_string(ws.records)
+            .unwrap()
+            .contains("--available-tools")
+    );
+}
+
+#[test]
+fn copilot_rejects_incompatible_or_unconfirmed_sessions_before_submission() {
+    for scenario in [
+        "old",
+        "unsafe",
+        "missing",
+        "ignored",
+        "unavailable",
+        "conflicting-mode",
+        "conflicting-policy",
+        "conflicting-model",
+        "duplicate",
+        "disabled",
+    ] {
+        let ws = Workspace::copilot();
+        if scenario == "unavailable" {
+            ws.rewrite_profile(json!({"harness":"copilot","model":"missing"}));
+        }
+        let out = ws
+            .command(
+                &["ask", "Explain", "--json"],
+                &[("FORGRA_FAKE_COPILOT", scenario)],
+            )
+            .output()
+            .unwrap();
+        assert!(
+            !out.status.success()
+                || !String::from_utf8_lossy(&out.stdout).contains("Copilot ACP response")
+        );
+        let record = fs::read_to_string(ws.records).unwrap();
+        assert!(!record.contains("acp-prompt"), "{scenario} {record}");
+    }
+}
+
+#[test]
+fn copilot_read_only_rejects_edits_even_under_full_access() {
+    let ws = Workspace::copilot();
+    ws.rewrite_profile(
+        json!({"harness":"copilot","model":"custom/Exact.ID","approval_policy":"full_access"}),
+    );
+    let answer = ws.run_with_env(
+        &["ask", "Explain", "--json"],
+        &[("FORGRA_FAKE_COPILOT", "deny")],
+    );
+    assert_eq!(answer["answer"], "Denied", "{answer}");
+}
+
+#[test]
+fn copilot_workflow_isolates_writes_and_supplies_shell_free_review() {
+    let ws = Workspace::copilot();
+    ws.run_json(&["trust", "copilot", "--json"]);
+    let paused = pause_implementation(&ws);
+    let id = paused["task_id"].as_str().unwrap();
+    assert_eq!(paused["pending_step_id"], "implement", "{paused}");
+    let mut result = ws.run_json(&["task", "answer", id, "implement", "--accept", "--json"]);
+    if result["pending_step_id"] == "tests" {
+        result = ws.run_json(&["task", "answer", id, "tests", "--accept", "--json"]);
+    }
+    assert_eq!(result["pending_step_id"], "review", "{result}");
+    let record = fs::read_to_string(&ws.records).unwrap();
+    assert!(
+        record.contains("Complete Git comparison") && record.contains("fixture-implementation.txt"),
+        "{record}"
+    );
+    assert!(!ws.root.join("fixture-implementation.txt").exists());
+}
+
+#[test]
+fn copilot_uncertain_submission_is_not_automatically_repeated() {
+    let ws = Workspace::copilot();
+    let _ = ws
+        .command(
+            &["ask", "Explain", "--json"],
+            &[("FORGRA_FAKE_COPILOT", "interrupt")],
+        )
+        .output()
+        .unwrap();
+    let tasks = ws.root.join(".forgra/tasks");
+    let dir = fs::read_dir(tasks).unwrap().next().unwrap().unwrap().path();
+    let session = saved_acp_session(&dir);
+    assert_eq!(session["copilot"]["pending"], true);
+    let task = task_metadata(&dir);
+    let id = task["task_id"].as_str().unwrap();
+    let _ = ws
+        .command(&["task", "resume", id, "--json"], &[])
+        .output()
+        .unwrap();
+    let record = fs::read_to_string(ws.records).unwrap();
+    assert_eq!(record.matches("acp-prompt").count(), 1, "{record}");
+}
+
+#[test]
+fn copilot_doctor_uses_session_discovery_without_a_prompt() {
+    let ws = Workspace::copilot();
+    support::install(
+        &ws._temp.path().join("bin"),
+        &["codex", "agy", "opencode", "muse"],
+    );
+    let report = ws.command(&["doctor", "--json"], &[]).output().unwrap();
+    let output = String::from_utf8(report.stdout).unwrap();
+    assert!(output.contains("ACP v1 session ready"), "{output}");
+    let record = fs::read_to_string(ws.records).unwrap();
+    assert!(!record.contains("acp-prompt"));
+}
+
+fn answer_copilot_plan(ws: &Workspace) -> Value {
+    let first = ws.run_json(&[
+        "task",
+        "run",
+        "plan_implement_review",
+        "--target",
+        ".",
+        "--user-prompt",
+        "FORGRA_COPILOT_PLAN_QUESTION",
+        "--json",
+    ]);
+    let id = first["task_id"].as_str().unwrap();
+    let dir = Path::new(first["task_dir"].as_str().unwrap());
+    let step = &task_metadata(dir)["steps"][0];
+    let pending = read_json_file(&dir.join(step["pending_question"].as_str().unwrap()));
+    assert!(pending["question"].as_str().unwrap().contains("Which file"));
+    assert_eq!(saved_acp_session(dir)["copilot"]["pending"], false);
+    ws.run_json(&[
+        "task",
+        "answer",
+        id,
+        "plan",
+        "--answer-json",
+        r#"{"file":"README.md"}"#,
+        "--json",
+    ]);
+    first
+}
+
+#[test]
+fn copilot_unsafe_load_cannot_submit_the_saved_answer() {
+    let ws = Workspace::copilot();
+    let first = answer_copilot_plan(&ws);
+    let id = first["task_id"].as_str().unwrap();
+    ws.command(
+        &["task", "resume", id, "--json"],
+        &[("FORGRA_FAKE_COPILOT", "unsafe-load")],
+    )
+    .output()
+    .unwrap();
+    let record = fs::read_to_string(&ws.records).unwrap();
+    assert_eq!(record.matches("acp-prompt").count(), 1, "{record}");
+    let result = ws.run_json(&["task", "resume", id, "--json"]);
+    assert_eq!(result["pending_step_id"], "plan", "{result}");
+}
+
+#[test]
+fn copilot_interrupted_resume_cannot_reuse_an_old_question() {
+    let ws = Workspace::copilot();
+    let first = answer_copilot_plan(&ws);
+    let args = [
+        "task",
+        "resume",
+        first["task_id"].as_str().unwrap(),
+        "--json",
+    ];
+    ws.command(&args, &[("FORGRA_FAKE_COPILOT", "interrupt")])
+        .output()
+        .unwrap();
+    let dir = Path::new(first["task_dir"].as_str().unwrap());
+    assert_eq!(saved_acp_session(dir)["copilot"]["pending"], true);
+    ws.command(&args, &[]).output().unwrap();
+    let record = fs::read_to_string(&ws.records).unwrap();
+    assert_eq!(record.matches("acp-prompt").count(), 2, "{record}");
+}
+
+#[test]
+fn copilot_plan_restores_matching_form_without_replaying_history() {
+    let ws = Workspace::copilot();
+    let first = answer_copilot_plan(&ws);
+    let id = first["task_id"].as_str().unwrap();
+    let dir = Path::new(first["task_dir"].as_str().unwrap());
+    let result = ws.run_json(&["task", "resume", id, "--json"]);
+    assert_eq!(result["pending_step_id"], "plan", "{result}");
+    let meta = task_metadata(dir);
+    let plan = &meta["steps"][0];
+    assert_eq!(
+        fs::read_to_string(dir.join(plan["artifact"].as_str().unwrap()))
+            .unwrap()
+            .trim(),
+        "Plan for README.md"
+    );
+    assert!(
+        !fs::read_to_string(dir.join("01-plan/transcript.md"))
+            .unwrap()
+            .contains("REPLAY")
+    );
+}
+
+#[test]
+fn copilot_mixed_workflow_keeps_other_provider_for_review() {
+    let ws = Workspace::copilot();
+    support::install(&ws._temp.path().join("bin"), &["agy"]);
+    let path = ws.root.join(".forgra/config.json");
+    let mut config = read_json_file(&path);
+    config["harnesses"]["enabled"] = json!(["copilot", "antigravity"]);
+    config["harness_profiles"]["other"] =
+        json!({"harness":"antigravity","model":"Gemini 3.5 Flash","approval_policy":"ask_user"});
+    for role in [
+        "review",
+        "review_low",
+        "review_medium",
+        "review_high",
+        "review_xhigh",
+    ] {
+        config["roles"][role] = json!("other");
+    }
+    fs::write(path, config.to_string()).unwrap();
+    ws.run_json(&["trust", "copilot", "--json"]);
+    let paused = pause_implementation(&ws);
+    let id = paused["task_id"].as_str().unwrap();
+    let result = ws.run_json(&["task", "answer", id, "implement", "--accept", "--json"]);
+    let meta = task_metadata(Path::new(paused["task_dir"].as_str().unwrap()));
+    assert_eq!(result["pending_step_id"], "review", "{result}");
+    let steps = meta["steps"].as_array().unwrap();
+    assert_eq!(steps[0]["harness"], "copilot");
+    assert_eq!(
+        steps.iter().find(|s| s["id"] == "review").unwrap()["harness"],
+        "antigravity"
     );
 }

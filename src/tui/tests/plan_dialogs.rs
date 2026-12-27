@@ -1118,7 +1118,7 @@ fn interactive_proposal_dialog_and_dispatch() {
                 key(&mut app, KeyCode::Enter);
             }
             let clear = clear || harness == InteractiveHarness::Muse;
-            let prompt = if clear {
+            let prompt = if clear || harness == InteractiveHarness::Copilot {
                 format!("Implement the following plan\n\n{plan}")
             } else {
                 "Implement the plan you just proposed.".to_owned()
@@ -1452,11 +1452,17 @@ async fn interactive_proposal_send_preserves_history_at_capacity() {
         if harness == InteractiveHarness::OpenCode {
             crate::opencode_trust::trust_opencode_repository_only(&root).unwrap();
         }
+        if harness == InteractiveHarness::Copilot {
+            crate::copilot_trust::update(&root, false, false, false).unwrap();
+        }
         let mut app = test_app(root.clone());
         app.max_active_tasks = 0;
         let (tx, mut rx) = mpsc::unbounded_channel();
         let (logs, _) = mpsc::unbounded_channel();
         app.open_chat_draft(harness, InteractivePreset::Plan, 0);
+        if harness == InteractiveHarness::Copilot {
+            app.composer.active_target_config_mut().model = Some("fixture".to_owned());
+        }
         let prompts = if harness == InteractiveHarness::OpenCode {
             vec!["propose a plan"]
         } else {
@@ -1631,10 +1637,16 @@ async fn interactive_proposal_provider_round_trip() {
         for clear in [false, true] {
             let (_tmp, root) = temp_git_root();
             fs::write(root.join("proposal-test"), "").unwrap();
+            if harness == InteractiveHarness::Copilot {
+                crate::copilot_trust::update(&root, false, false, false).unwrap();
+            }
             let mut app = test_app(root.clone());
             let (tx, mut rx) = mpsc::unbounded_channel();
             let (logs, _) = mpsc::unbounded_channel();
             app.open_chat_draft(harness, InteractivePreset::Plan, 0);
+            if harness == InteractiveHarness::Copilot {
+                app.composer.active_target_config_mut().model = Some("fixture".to_owned());
+            }
             let key = |app: &mut TuiApp, code| {
                 app.handle_key(KeyEvent::new(code, KeyModifiers::NONE), &tx, &logs)
                     .unwrap()
@@ -1709,9 +1721,16 @@ async fn interactive_proposal_provider_round_trip() {
             } else {
                 "session/new"
             };
-            assert_eq!(requests.matches(start).count(), if clear { 2 } else { 1 });
+            assert_eq!(
+                requests.matches(start).count(),
+                if clear || harness == InteractiveHarness::Copilot {
+                    2
+                } else {
+                    1
+                }
+            );
             let implementation = &turns[2]["params"];
-            let expected = if clear {
+            let expected = if clear || harness == InteractiveHarness::Copilot {
                 "Implement the following plan\n\nShip it"
             } else {
                 "Implement the plan you just proposed."
@@ -1736,6 +1755,13 @@ async fn interactive_proposal_provider_round_trip() {
                         .unwrap()
                         .contains(expected)
                 );
+            } else if harness == InteractiveHarness::Copilot {
+                let prompt = implementation["prompt"][0]["text"].as_str().unwrap();
+                assert!(
+                    prompt.contains("Ship it") && prompt.contains(expected),
+                    "{prompt}"
+                );
+                assert!(requests.contains("session/load"));
             } else {
                 assert!(
                     requests
@@ -1884,7 +1910,12 @@ fn plan_implementation_markers_persist_for_foreground_and_background_and_restart
                     );
                     continue;
                 }
-                assert_eq!(launches[0].prompt, "Implement the plan you just proposed.");
+                let expected = if harness == InteractiveHarness::Copilot {
+                    "Implement the following plan\n\nPlan body"
+                } else {
+                    "Implement the plan you just proposed."
+                };
+                assert_eq!(launches[0].prompt, expected);
                 let record = app
                     .interactive_sessions
                     .iter()

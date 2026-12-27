@@ -180,7 +180,7 @@ impl AcpDialog {
         let label = provider.display_name();
         let (question, automatic) = match msg["method"].as_str() {
             Some("session/request_permission") => {
-                if (provider == Provider::Claude
+                if (matches!(provider, Provider::Claude | Provider::Copilot)
                     || (provider == Provider::OpenCode
                         && read_only
                         && p["toolCall"]["kind"] == "execute"))
@@ -190,6 +190,9 @@ impl AcpDialog {
                     choices.retain(|v| {
                         matches!(v["kind"].as_str(), Some("allow_once" | "reject_once"))
                     });
+                }
+                if provider == Provider::Copilot {
+                    super::copilot::normalize_permission(&mut p["toolCall"]);
                 }
                 let choices = p["options"].as_array().map_or(&[][..], Vec::as_slice);
                 let tool = &p["toolCall"];
@@ -988,6 +991,9 @@ fn permission_response(
         if policy == ApprovalPolicy::FullAccess {
             return Some(select("allow_once").unwrap_or_else(decline));
         }
+    }
+    if provider == Provider::Copilot && read_only {
+        return Some(decline());
     }
     if provider == Provider::OpenCode && read_only {
         if policy == ApprovalPolicy::FullAccess {

@@ -108,11 +108,13 @@ impl TuiLaunchManifest {
     }
 
     fn refresh_acp_backed(&mut self) {
-        self.acp_backed = self.workflow_options().is_some_and(|options| {
-            options.uses_harness_kind(crate::workflows::types::HarnessKind::OpenCode)
-        });
+        self.acp_backed = self
+            .workflow_options()
+            .is_some_and(TaskOptions::requires_acp_marker);
         self.claude_acp_backed = self.workflow_options().is_some_and(|options| {
-            options.uses_harness_kind(crate::workflows::types::HarnessKind::Claude)
+            options.uses_provider(|kind| {
+                kind.real_kind() == crate::workflows::types::HarnessKind::Claude
+            })
         });
     }
 

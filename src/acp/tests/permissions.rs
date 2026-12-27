@@ -216,6 +216,7 @@ async fn opencode_read_only_mode_restores_the_writable_primary_agent() {
         config: config("custom-primary"),
         commands: Value::Null,
         images: Some(false),
+        copilot: None,
         writable_agent: None,
     };
     let read_only_turn = Turn {

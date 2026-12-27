@@ -153,6 +153,7 @@ fn acp_slash_completion_includes_fresh_prioritizes_builtins_and_reopen_surfaces_
             {"name": "exit", "description": "Provider exit"}
         ]),
         images: Some(true),
+        copilot: None,
         writable_agent: None,
     });
     let _tab_id = app.push_tab(MainTabKind::CodexSession(Box::new(tab)));
@@ -1815,6 +1816,7 @@ fn chat_draft_first_send_and_queued_followup() {
                         config: serde_json::Value::Null,
                         commands: json!([{"name": "example", "description": "Provider command"}]),
                         images: Some(true),
+                        copilot: None,
                         writable_agent: None,
                     });
                 "/example"
@@ -2642,7 +2644,9 @@ fn standalone_chat_options_use_launch_project_config_and_trust() {
                 crate::opencode_trust::trust_opencode_config(&owner, &owner_settings).unwrap();
                 crate::opencode_trust::trust_opencode_repository_only(&target).unwrap();
             }
-            Antigravity | Muse | InteractiveHarness::Claude => unreachable!(),
+            Antigravity | Muse | InteractiveHarness::Claude | InteractiveHarness::Copilot => {
+                unreachable!()
+            }
         }
         let (mut app, tx, logs) = test_app_with_channels(owner);
         app.target_input = target.to_string();

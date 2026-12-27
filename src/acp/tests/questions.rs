@@ -486,6 +486,7 @@ fn antigravity_combined_acp_choices_resolve_to_the_advertised_variant() {
         cwd: ".".into(),
         images: None,
         commands: Value::Null,
+        copilot: None,
         writable_agent: None,
         config: json!([{"id":"model","currentValue":"opaque-high","options":[
             {"value":"opaque-high","name":"Gemini 4 Neon (High)"},
@@ -533,40 +534,35 @@ async fn whole_form_constraint_returns_to_offending_property_with_previous_answe
     let dialog = form_dialog(&json!({
         "type": "object",
         "properties": {
-            "note": {"type": "string"},
-            "mode": {"type": "string"}
+            "mode": {"type": "string"},
+            "note": {"type": "string"}
         },
         "allOf": [{
             "properties": {"mode": {"const": "valid"}},
             "required": ["mode"]
         }]
     }));
-    let step = std::sync::atomic::AtomicUsize::new(0);
+    let mut steps = [
+        ("mode", "invalid", false),
+        ("note", "kept", false),
+        ("mode", "valid", true),
+    ]
+    .into_iter();
     let result = dialog
         .interact(|q| {
-            let n = step.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-            async move {
-                match n {
-                    0 => Ok(live_answer(0, "kept")),
-                    1 => Ok(live_answer(0, "invalid")),
-                    2 => {
-                        assert!(q.explain.as_ref().unwrap().retry);
-                        assert!(
-                            q.question.contains("Form validation failed"),
-                            "{}",
-                            q.question
-                        );
-                        Ok(live_answer(0, "valid"))
-                    }
-                    _ => panic!("unexpected prompt"),
-                }
-            }
+            let (field, answer, retry) = steps.next().expect("unexpected prompt");
+            let identity = q.explain.as_ref().unwrap();
+            assert_eq!(identity.decision.as_deref(), Some(field));
+            assert_eq!(identity.retry, retry);
+            assert_eq!(q.question.contains("Form validation failed"), retry);
+            std::future::ready(Ok(live_answer(0, answer)))
         })
         .await
         .unwrap();
+    assert!(steps.next().is_none());
     assert!(matches!(
         result,
-        DialogAnswer::Reply(v) if v == json!({"action":"accept","content":{"mode":"valid","note":"invalid"}})
+        DialogAnswer::Reply(v) if v == json!({"action":"accept","content":{"mode":"valid","note":"kept"}})
     ));
 }
 

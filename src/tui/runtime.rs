@@ -1430,6 +1430,7 @@ async fn run_loop(
             if app.service_muse_limits(&app_tx, now) {
                 redraw.request(RedrawRequest::StateRefresh);
             }
+            app.copilot_limits.service(&app_tx, &probe_shutdown);
             if app.service_opencode_limits(&app_tx, now, &probe_shutdown) {
                 redraw.request(RedrawRequest::StateRefresh);
             }

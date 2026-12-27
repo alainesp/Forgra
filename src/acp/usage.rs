@@ -20,6 +20,7 @@ pub(super) fn session_usd(update: &Value) -> Option<f64> {
 
 #[derive(Default)]
 struct PromptUsage {
+    copilot: super::copilot::PromptEvidence,
     input_tokens: u64,
     output_tokens: u64,
     thought_tokens: u64,
@@ -205,6 +206,7 @@ fn reconcile_counter(total: &mut u64, reported: &Value, regressed: &mut bool) ->
 pub(super) struct TurnUsage {
     claude_context: Option<(u64, Option<u64>)>,
     claude_thinking: Option<u64>,
+    copilot: super::copilot::Accounting,
     compactions: u64,
     live: LiveTracker,
     turn_id: String,
@@ -329,6 +331,7 @@ impl TurnUsage {
         Self {
             claude_context: None,
             claude_thinking: None,
+            copilot: Default::default(),
             compactions: 0,
             live: LiveTracker {
                 handle: live.unwrap_or_default(),
@@ -587,17 +590,17 @@ impl TurnUsage {
         let usage = self.live.handle.lock();
         usage
             .prompts
-            .values()
-            .flat_map(|segments| {
+            .iter()
+            .flat_map(|(id, segments)| {
                 let reported = segments.iter().any(has_counters);
                 segments.iter().enumerate().filter_map(move |(i, s)| {
                     (session.provider() == Provider::OpenCode
                         || has_counters(s)
                         || (!reported && i == 0))
-                        .then_some(s)
+                        .then_some((id, s))
                 })
             })
-            .map(|segment| {
+            .map(|(id, segment)| {
                 let mut reasons = vec!["request_boundaries_unknown".into()];
                 if segment.input_tokens.is_none() {
                     reasons.push("input_tokens_missing".into());
@@ -615,7 +618,7 @@ impl TurnUsage {
                         .into(),
                     );
                 }
-                RequestUsageRecord {
+                let mut record = RequestUsageRecord {
                     thread_id: Some(session.session_id.clone()),
                     turn_id: Some(self.turn_id.clone()),
                     provider: Some(session.provider().harness_kind().harness_id().to_owned()),
@@ -630,7 +633,11 @@ impl TurnUsage {
                     cache_write_input_tokens: segment.cache_write_input_tokens,
                     incomplete_reasons: reasons,
                     ..Default::default()
+                };
+                if session.provider() == Provider::Copilot {
+                    self.prompts[id].copilot.annotate(session, &mut record);
                 }
+                record
             })
             .collect()
     }
@@ -642,6 +649,7 @@ impl TurnUsage {
         session: &Session,
     ) {
         let sole_prompt = !self.accounting.overlapping_prompts && outstanding.len() == 1;
+        let copilot = session.provider() == Provider::Copilot;
         if message.get("method").is_none() {
             if let Some(id) = message["id"]
                 .as_u64()
@@ -649,6 +657,12 @@ impl TurnUsage {
             {
                 if message.get("error").is_some() && matches!(outstanding[&id], PromptKind::Steer) {
                     self.discard_declined(id);
+                } else if copilot {
+                    let delta = self.copilot.delta(&message["result"]["usage"]);
+                    if let Some(prompt) = self.prompts.get_mut(&id) {
+                        prompt.copilot.reasoning_tokens = delta["reasoningTokens"].as_u64();
+                    }
+                    self.observe_tokens(id, &delta, session, sole_prompt);
                 } else {
                     self.observe_tokens(id, &message["result"]["usage"], session, sole_prompt);
                 }
@@ -656,6 +670,24 @@ impl TurnUsage {
             return;
         }
         let update = &message["params"]["update"];
+        if copilot {
+            // Copilot has only one active prompt. Only its final response has
+            // token counters. Context and dollar snapshots can arrive earlier.
+            let params = &message["params"];
+            if params["sessionId"] != session.session_id
+                || !super::current_prompt_update(params, outstanding)
+                || !super::current_prompt_update(update, outstanding)
+            {
+                return;
+            }
+            if let Some(prompt) = outstanding
+                .keys()
+                .next()
+                .and_then(|id| self.prompts.get_mut(id))
+            {
+                self.copilot.observe(message, &mut prompt.copilot);
+            }
+        }
         if message["method"] != "session/update"
             || message["params"]["sessionId"] != session.session_id
             || update["sessionUpdate"] != "usage_update"
@@ -669,7 +701,7 @@ impl TurnUsage {
             None if sole_prompt => outstanding.keys().next().copied(),
             None => None,
         };
-        if let Some(id) = prompt {
+        if !copilot && let Some(id) = prompt {
             if session.provider() == Provider::Claude {
                 self.claude_context = super::usage_context_values(update).or(self.claude_context);
                 self.claude_thinking = update
@@ -738,6 +770,22 @@ impl TurnUsage {
         self.compactions = self.compactions.saturating_add(1);
     }
 
+    // A durable pause, like a completed reply, accounts for this submission.
+    // Keep the checkpoint and the permission to resume in the same write.
+    pub(super) fn settle_copilot(
+        &self,
+        turn: &Turn<'_>,
+        host: &mut impl Host,
+        session: &mut Session,
+    ) -> Result<()> {
+        if let Some(state) = &mut session.copilot {
+            state.pending = false;
+            self.copilot.commit(session);
+            save_session(turn, host, session)?;
+        }
+        Ok(())
+    }
+
     pub(super) async fn publish(
         &self,
         result: &mut Outcome,
@@ -757,6 +805,8 @@ impl TurnUsage {
                 }
                 first.reasoning_tokens = self.claude_thinking;
                 first.effective_effort = session.current_value("thought_level").map(str::to_owned);
+            } else if session.provider() == Provider::Copilot {
+                self.copilot.annotate_charges(session, first);
             }
             first.reported_turn_usd = exact_usd.clone();
             first.reported_turn_usd_partial = partial_usd.clone();
@@ -815,6 +865,52 @@ impl TurnUsage {
 #[cfg(test)]
 mod accounting_tests {
     use super::*;
+
+    #[test]
+    fn copilot_sequential_prompts_keep_their_own_model_context_and_reasoning() {
+        use serde_json::json;
+
+        let session: Session = serde_json::from_value(json!({
+            "session_id":"s", "cwd":".", "provider":"copilot",
+            "config":[{"id":"model","currentValue":"auto"}],
+            "copilot":{"read_only":true,"full_access":false,"pending":true}
+        }))
+        .unwrap();
+        let mut usage = TurnUsage::new(&session, None);
+        for id in [1, 2] {
+            usage.start_prompt(id, &session, None, false, "prompt");
+            let outstanding = BTreeMap::from([(id, PromptKind::Primary)]);
+            for message in [
+                json!({"method":"github.com/copilot/sessionEvent","params":{
+                    "sessionId":"s","type":"assistant.usage",
+                    "data":{"model":"gpt-5.4-mini","isByok":id == 2}
+                }}),
+                json!({"method":"session/update","params":{"sessionId":"s","update":{
+                    "sessionUpdate":"usage_update","used":id*42,"size":1000,
+                    "cost":{"currency":"USD","amount":1},"usage":{"inputTokens":999}
+                }}}),
+                json!({"method":"session/update","params":{"sessionId":"s","promptId":0,"update":{
+                    "sessionUpdate":"usage_update","used":999
+                }}}),
+                json!({"id":id,"result":{"usage":{"inputTokens":id*10,"outputTokens":id*5,"reasoningTokens":id*3}}}),
+            ] {
+                usage.observe_message(&message, &outstanding, &session);
+            }
+        }
+        let records = usage.records(&session);
+        assert_eq!(records.len(), 2);
+        for (i, record) in records.iter().enumerate() {
+            assert_eq!(record.context_used_tokens, Some(42 * (i as u64 + 1)));
+            assert_eq!(record.input_tokens, 10);
+            assert_eq!(record.output_tokens, 5);
+            assert_eq!(record.reasoning_tokens, Some(3));
+        }
+        assert_eq!(records[0].model_id.as_deref(), Some("gpt-5.4-mini"));
+        assert_eq!(
+            records[1].copilot_provenance.as_deref(),
+            Some("acp/session")
+        );
+    }
 
     #[test]
     fn opencode_reconciles_thoughts_and_visible_output_independently() {

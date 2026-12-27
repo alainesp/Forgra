@@ -30,6 +30,9 @@ enum Authorization {
         repository: bool,
         full: bool,
     },
+    CopilotChat {
+        granted: bool,
+    },
     OpenCodeChat(ChatAuthorization),
     OpenCodeReadOnly {
         repository: bool,
@@ -189,6 +192,18 @@ impl Snapshot {
                     scope,
                 }
             }
+            (Provider::Copilot, Mode::Default) => Authorization::CopilotChat {
+                granted: crate::copilot_trust::authorize(
+                    cwd,
+                    None,
+                    true,
+                    &HarnessOptions {
+                        approval_policy: Some(snapshot.requested),
+                        ..Default::default()
+                    },
+                )
+                .is_ok(),
+            },
             (Provider::OpenCode, Mode::Default) => {
                 let scope =
                     opencode::ChatScope::from_verified(cwd, root, common, role, agent, config)?;
@@ -401,6 +416,17 @@ impl Snapshot {
             };
             if self.mode != Mode::Default && policy == Policy::FullAccess {
                 result.fallback("Muse Full Access is unavailable in Plan and Review");
+            }
+        }
+        if self.provider == Provider::Copilot {
+            if self.mode != Mode::Default {
+                result.sandbox = Sandbox::ReadOnly;
+                if policy == Policy::FullAccess {
+                    result.fallback("Copilot Plan and Review are always restricted");
+                }
+            }
+            if policy == Policy::ProviderAuto {
+                result.fallback("Copilot Native Auto is unavailable");
             }
         }
         if self.provider == Provider::OpenCode && self.mode == Mode::Plan {

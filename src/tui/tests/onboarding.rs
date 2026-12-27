@@ -618,8 +618,13 @@ async fn onboarding_rerun_resets_harness_choices_and_skip_preserves_saved_config
     assert_eq!(wizard.primary_harness, Some(HarnessKind::Codex));
     assert!(wizard.harnesses.iter().all(|choice| {
         choice.enabled
-            || (matches!(choice.harness, HarnessKind::OpenCode | HarnessKind::Muse)
-                && !choice.available)
+            || (matches!(
+                choice.harness,
+                HarnessKind::OpenCode
+                    | HarnessKind::Muse
+                    | HarnessKind::Claude
+                    | HarnessKind::Copilot
+            ) && !choice.available)
     }));
     app.onboarding.as_mut().unwrap().primary_harness = Some(HarnessKind::Antigravity);
     app.onboarding.as_mut().unwrap().automation = OnboardingAutomationChoice::Manual;
@@ -1123,8 +1128,10 @@ fn onboarding_setup_page_renders_versions_and_states() {
     let antigravity_row = buffer_row_text(&buffer, last, body.x, body.width);
     assert!(opencode_row.contains("OpenCode"), "{opencode_row}");
     assert!(opencode_row.contains("Missing"), "{opencode_row}");
+    assert!(buffer_row_text(&buffer, last + 3, body.x, body.width).contains("Claude Code"));
+    assert!(buffer_row_text(&buffer, last + 4, body.x, body.width).contains("Copilot"));
     assert!(
-        buffer_row_text(&buffer, last + 3, body.x, body.width)
+        buffer_row_text(&buffer, last + 5, body.x, body.width)
             .trim()
             .is_empty()
     );
@@ -3055,7 +3062,7 @@ async fn onboarding_opencode_defaults_model_efforts_and_records_trust_and_compos
             .targets
             .entry(InteractiveHarness::OpenCode)
             .or_default();
-        target.select_opencode_model(Some("acme/custom".into()));
+        target.select_model_and_reset_effort(Some("acme/custom".into()));
         target.effort = Some("deep".into());
         app.start_onboarding_from_settings();
         let wizard = app.onboarding.as_mut().unwrap();

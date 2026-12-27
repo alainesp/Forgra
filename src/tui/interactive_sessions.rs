@@ -1089,6 +1089,15 @@ pub(super) fn read_chat_record(path: &Utf8Path) -> Result<InteractiveSessionReco
             ))
             .into());
         }
+        let copilot = record.harness == InteractiveHarness::Copilot;
+        if (saved.provider().harness_kind() == HarnessKind::Copilot) != copilot
+            || copilot != saved.copilot.is_some()
+        {
+            return Err(crate::artifacts::UnsupportedRecord(format!(
+                "{path}: inconsistent ACP provider or posture"
+            ))
+            .into());
+        }
     }
     Ok(record)
 }

@@ -1100,7 +1100,7 @@ pub(super) fn workflow_prompt(request: &HarnessRequest, prompt: String) -> Resul
         ),
         _ => prompt,
     };
-    let prompt = if request.output_format == StepArtifactFormat::Json {
+    let mut prompt = if request.output_format == StepArtifactFormat::Json {
         if request.step_id == PLAN_DIFFICULTY_INVOCATION {
             prompt_with_plan_difficulty_contract(&prompt, &request.output_schema)
         } else {
@@ -1109,6 +1109,11 @@ pub(super) fn workflow_prompt(request: &HarnessRequest, prompt: String) -> Resul
     } else {
         prompt
     };
+    if request.harness.real_kind() == HarnessKind::Copilot
+        && request.harness_role.is_some_and(HarnessRole::is_review)
+    {
+        crate::git::ReviewComparison::Worktree.append_to(&request.cwd, &mut prompt)?;
+    }
     Ok((prompt, markdown_plan))
 }
 
@@ -1161,6 +1166,23 @@ pub(super) async fn execute(request: HarnessRequest) -> Result<HarnessResponse> 
             request.step_id,
             request.harness.display_name()
         );
+    }
+    if recovery.is_some_and(|r| !r.fresh)
+        && let Some(path) = &session_file
+        && path.try_exists()?
+    {
+        let session: Session = read_json(path)?;
+        // An old question can still be unconsumed after a resumed prompt was
+        // sent. Only the submission record can distinguish that interruption.
+        session.ensure_settled()?;
+        if request.harness.real_kind() == HarnessKind::Copilot
+            && let Some(pause) = &prior
+        {
+            anyhow::ensure!(
+                pause.session == session.session_id && pause.workspace == session.cwd,
+                "Copilot question belongs to a different session. Inspect the retained worktree and use retry-step"
+            );
+        }
     }
     let resume = prior.is_some();
     let mut prompt = if request.harness == HarnessKind::Claude
@@ -1273,6 +1295,10 @@ pub(super) async fn execute(request: HarnessRequest) -> Result<HarnessResponse> 
             environment: &request.execution.workspace.project_environment,
             options: &options,
             read_only: request.permission == PermissionPosture::ReadOnly
+                || (request.harness.real_kind() == HarnessKind::Copilot
+                    && request
+                        .harness_role
+                        .is_some_and(crate::copilot_trust::restricted))
                 || approval.sandbox == CodexSandboxMode::ReadOnly,
             approval,
             plan: markdown_plan,
@@ -1412,6 +1438,7 @@ mod tests {
             config: Value::Null,
             commands: Value::Null,
             images: None,
+            copilot: None,
             writable_agent: None,
         };
         let mut observe = |config| {
@@ -1460,6 +1487,7 @@ mod tests {
             config: Value::Null,
             commands: Value::Null,
             images: None,
+            copilot: None,
             writable_agent: None,
         };
         let mut observe = |config| {
@@ -1771,6 +1799,7 @@ mod tests {
             config: Value::Null,
             commands: Value::Null,
             images: None,
+            copilot: None,
             writable_agent: None,
         };
         let read = |path, options: &HarnessOptions| {
@@ -1991,6 +2020,7 @@ mod tests {
             config: Value::Null,
             commands: Value::Null,
             images: None,
+            copilot: None,
             writable_agent: None,
         };
         let dialog = AcpDialog::new_for(
@@ -2056,6 +2086,7 @@ mod tests {
             config: Value::Null,
             commands: Value::Null,
             images: None,
+            copilot: None,
             writable_agent: None,
         };
         let dialog = AcpDialog::new_for(
@@ -2164,6 +2195,7 @@ mod tests {
                 config: Value::Null,
                 commands: Value::Null,
                 images: None,
+                copilot: None,
                 writable_agent: None,
             }),
             prior: Some(Arc::new(Mutex::new(prior))),

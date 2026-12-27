@@ -32,6 +32,16 @@ impl HarnessAdapter for OpenCodeAdapter {
 }
 
 #[derive(Debug, Clone, Copy)]
+pub struct CopilotAdapter;
+
+#[async_trait]
+impl HarnessAdapter for CopilotAdapter {
+    async fn execute(&self, request: HarnessRequest) -> Result<HarnessResponse> {
+        acp_workflow::execute(request).await
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
 pub struct MuseAdapter;
 
 #[async_trait]

@@ -713,9 +713,15 @@ async fn ask_plan_handoffs_preserve_origin_and_open_only_one_destination() {
             let mut metadata = store.read_metadata().unwrap();
             metadata.steps[0].harness = Some(harness.harness_kind());
             store.replace_metadata(&metadata).unwrap();
+            if harness == InteractiveHarness::Copilot {
+                crate::copilot_trust::update(&root, false, false, false).unwrap();
+            }
             let mut app = test_app(root.clone());
             app.max_active_tasks = 0;
             app.continue_ask(id);
+            if harness == InteractiveHarness::Copilot {
+                app.composer.active_target_config_mut().model = Some("fixture".to_owned());
+            }
             let chat = app.active_pane_tab_id().unwrap();
             let key = app.focused_ask().unwrap();
             let (tx, mut rx) = mpsc::unbounded_channel();

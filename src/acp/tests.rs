@@ -111,7 +111,7 @@ fn wire(stream: DuplexStream) -> Wire {
     }
 }
 
-fn wires() -> (Wire, Wire) {
+pub(super) fn wires() -> (Wire, Wire) {
     let (a, b) = tokio::io::duplex(16384);
     (wire(a), wire(b))
 }
@@ -120,6 +120,7 @@ fn test_host() -> (TestHost, mpsc::UnboundedReceiver<(Value, ReplySender)>) {
     let (questions, rx) = mpsc::unbounded_channel();
     let host = TestHost {
         workflow: None,
+        provider: Provider::Antigravity,
         ask: false,
         role_override: None,
         images: None,
@@ -177,6 +178,7 @@ type ReplySender = oneshot::Sender<Value>;
 type DeliveryLog = std::sync::Arc<std::sync::Mutex<Vec<(uuid::Uuid, Delivery)>>>;
 struct TestHost {
     workflow: Option<crate::harness_adapters::HarnessRequest>,
+    provider: Provider,
     ask: bool,
     role_override: Option<crate::workflows::types::HarnessRole>,
     images: Option<crate::tui::image_history::ImageStore>,
@@ -205,6 +207,9 @@ struct TestHost {
 impl Host for TestHost {
     fn steering_request(&self) -> Option<&crate::harness_adapters::HarnessRequest> {
         self.workflow.as_ref()
+    }
+    fn provider(&self) -> Provider {
+        self.provider
     }
     fn images(&self) -> Option<crate::tui::image_history::ImageStore> {
         self.images.clone()
@@ -455,6 +460,7 @@ async fn assert_resumed_session_charge(saved: Option<f64>, fresh: Option<f64>) {
             completed_compaction_ids: Default::default(),
             last_session_usd: saved,
             opencode_context: None,
+            copilot: None,
             writable_agent: None,
         },
     )

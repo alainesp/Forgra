@@ -17,6 +17,7 @@ pub(crate) mod command_display;
 pub(crate) mod commands;
 pub(crate) mod conflict_resolution_prompt;
 pub mod connectors;
+mod copilot_trust;
 pub mod crash;
 mod diagnostic;
 pub(crate) mod doctor;

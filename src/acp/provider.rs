@@ -31,6 +31,7 @@ pub(crate) enum Provider {
     Antigravity,
     OpenCode,
     Claude,
+    Copilot,
 }
 
 impl Provider {
@@ -38,7 +39,9 @@ impl Provider {
         match harness.real_kind() {
             HarnessKind::OpenCode => Self::OpenCode,
             HarnessKind::Claude => Self::Claude,
-            _ => Self::Antigravity,
+            HarnessKind::Copilot => Self::Copilot,
+            HarnessKind::Antigravity => Self::Antigravity,
+            other => panic!("{} is not an ACP provider", other.display_name()),
         }
     }
 
@@ -47,6 +50,7 @@ impl Provider {
             Self::Antigravity => HarnessKind::Antigravity,
             Self::OpenCode => HarnessKind::OpenCode,
             Self::Claude => HarnessKind::Claude,
+            Self::Copilot => HarnessKind::Copilot,
         }
     }
 
@@ -61,7 +65,7 @@ impl Provider {
 
 pub(crate) struct LaunchSpec {
     pub executable: PathBuf,
-    pub args: Vec<&'static str>,
+    pub args: Vec<String>,
     pub env: Vec<(String, String)>,
 }
 
@@ -112,6 +116,7 @@ pub(crate) fn launch_spec(
             turn.options.full_access_requested(),
             turn.read_only || turn.approval.requested == ApprovalPolicy::ProviderAuto,
         ),
+        Provider::Copilot => return super::copilot::launch(turn),
         Provider::OpenCode => {
             let trust = trust_root.map(launch_trust_for_repo).unwrap_or_default();
             env.push(("OPENCODE_DISABLE_AUTOUPDATE".to_owned(), "true".to_owned()));
@@ -143,7 +148,7 @@ pub(crate) fn launch_spec(
     };
     Ok(LaunchSpec {
         executable: crate::commands::resolve_command(provider.command_name())?,
-        args,
+        args: args.into_iter().map(str::to_owned).collect(),
         env,
     })
 }

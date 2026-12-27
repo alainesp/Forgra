@@ -51,7 +51,7 @@ pub(crate) use self::codex_questions::{
 };
 pub use self::fake::{FakeAction, FakeEffect, FakeHarnessAdapter, FakeHarnessCall};
 pub use self::routing::{
-    AntigravityAdapter, ClaudeAdapter, CodexAdapter, MuseAdapter, OpenCodeAdapter,
+    AntigravityAdapter, ClaudeAdapter, CodexAdapter, CopilotAdapter, MuseAdapter, OpenCodeAdapter,
 };
 pub(crate) use self::stream_display::{
     CodexJsonlDisplayFormatter, normalize_codex_jsonl_display_text,

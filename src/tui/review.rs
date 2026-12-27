@@ -211,8 +211,17 @@ impl ReviewTarget {
     }
 
     // Runs on the turn worker after the preceding turn is durable.
-    pub(super) fn prepare(&self, dir: &Utf8Path, prompt: &mut String) -> Result<bool> {
+    pub(super) fn prepare(
+        &self,
+        dir: &Utf8Path,
+        prompt: &mut String,
+        harness: InteractiveHarness,
+    ) -> Result<bool> {
+        use crate::git::ReviewComparison;
         if self == &Self::Custom {
+            if harness == InteractiveHarness::Copilot {
+                ReviewComparison::Worktree.append_to(dir, prompt)?;
+            }
             return Ok(true);
         }
         let root = git(dir, &["rev-parse", "--show-toplevel"])?;
@@ -220,12 +229,15 @@ impl ReviewTarget {
         let dirty = || -> Result<bool> {
             Ok(!git(dir, &["status", "--porcelain", "--untracked-files=all"])?.is_empty())
         };
-        let instruction = match self {
+        let (instruction, comparison) = match self {
             Self::Current => {
                 if !dirty()? {
                     return Ok(false);
                 }
-                "Inspect all staged and unstaged changes and all non-ignored untracked files in the repository.".to_owned()
+                (
+                    "Inspect all staged and unstaged changes and all non-ignored untracked files in the repository.".to_owned(),
+                    ReviewComparison::Worktree,
+                )
             }
             Self::Base(name) => {
                 anyhow::ensure!(
@@ -243,9 +255,10 @@ impl ReviewTarget {
                 if committed.is_empty() && !dirty()? {
                     return Ok(false);
                 }
-                format!(
+                let instruction = format!(
                     "Inspect committed changes from merge base {base} to HEAD, plus all staged and unstaged changes and non-ignored untracked files in the repository."
-                )
+                );
+                (instruction, ReviewComparison::FromBase(base))
             }
             Self::Commit(id) => {
                 anyhow::ensure!(
@@ -282,14 +295,18 @@ impl ReviewTarget {
                 if changes.is_empty() {
                     return Ok(false);
                 }
-                format!(
+                let instruction = format!(
                     "Inspect only changes introduced by commit {sha} relative to its first parent (empty tree for a root commit). Exclude all local and later changes."
-                )
+                );
+                (instruction, ReviewComparison::Commit(sha))
             }
             Self::Custom => unreachable!(),
         };
         prompt.push_str("\n\nReview target: ");
         prompt.push_str(&instruction);
+        if harness == InteractiveHarness::Copilot {
+            comparison.append_to(dir, prompt)?;
+        }
         Ok(true)
     }
 }
@@ -729,8 +746,14 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let dir = Utf8Path::from_path(tmp.path()).unwrap();
         let mut prompt = String::new();
-        ReviewTarget::Custom.prepare(dir, &mut prompt).unwrap();
-        assert!(ReviewTarget::Current.prepare(dir, &mut prompt).is_err());
+        ReviewTarget::Custom
+            .prepare(dir, &mut prompt, InteractiveHarness::Codex)
+            .unwrap();
+        assert!(
+            ReviewTarget::Current
+                .prepare(dir, &mut prompt, InteractiveHarness::Codex)
+                .is_err()
+        );
         git(dir, &["init", "-b", "main"]).unwrap();
         fs::write(dir.join("file"), "base").unwrap();
         git(dir, &["add", "file"]).unwrap();
@@ -768,29 +791,51 @@ mod tests {
         assert_eq!(rows.len(), 2);
         assert!(rows[1].2);
         for target in [&ReviewTarget::Current, &rows[1].1] {
-            assert!(!target.prepare(dir, &mut prompt).unwrap());
+            assert!(
+                !target
+                    .prepare(dir, &mut prompt, InteractiveHarness::Codex)
+                    .unwrap()
+            );
         }
         fs::write(dir.join("new"), "untracked").unwrap();
         for target in [&ReviewTarget::Current, &rows[1].1] {
             prompt = "Override without a placeholder".into();
-            assert!(target.prepare(dir, &mut prompt).unwrap());
+            assert!(
+                target
+                    .prepare(dir, &mut prompt, InteractiveHarness::Codex)
+                    .unwrap()
+            );
             assert!(prompt.contains("untracked files"));
         }
         git(dir, &["add", "new"]).unwrap();
         fs::write(dir.join("file"), "changed").unwrap();
-        ReviewTarget::Current.prepare(dir, &mut prompt).unwrap();
+        ReviewTarget::Current
+            .prepare(dir, &mut prompt, InteractiveHarness::Codex)
+            .unwrap();
         commit("second");
-        rows[1].1.prepare(dir, &mut prompt).unwrap();
+        rows[1]
+            .1
+            .prepare(dir, &mut prompt, InteractiveHarness::Codex)
+            .unwrap();
         let commits = load_rows(dir, Page::Commit).unwrap();
         assert_eq!(commits.len(), 2);
         assert!(commits[0].0.contains("second"));
-        for row in commits {
-            row.1.prepare(dir, &mut prompt).unwrap();
+        for row in &commits {
+            row.1
+                .prepare(dir, &mut prompt, InteractiveHarness::Codex)
+                .unwrap();
         }
+        let mut comparison = String::new();
+        commits[1]
+            .1
+            .prepare(dir, &mut comparison, InteractiveHarness::Copilot)
+            .unwrap();
+        assert!(comparison.contains("+base"));
+        assert!(!comparison.contains("+untracked"));
         for id in ["HEAD", "deadbeef"] {
             assert!(
                 ReviewTarget::Commit(id.into())
-                    .prepare(dir, &mut prompt)
+                    .prepare(dir, &mut prompt, InteractiveHarness::Codex)
                     .is_err()
             );
         }

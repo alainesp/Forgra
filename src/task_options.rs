@@ -487,18 +487,22 @@ impl TaskOptions {
             .get(crate::artifacts::configuration_id(step_id))
     }
 
-    pub(crate) fn uses_harness_kind(&self, kind: HarnessKind) -> bool {
-        let kind = kind.real_kind();
-        self.repair_models.values().any(|m| m.harness == kind)
-            || self.step_harness_overrides.values().any(|override_| {
-                override_
-                    .harness
-                    .is_some_and(|harness| harness.real_kind() == kind)
-            })
+    pub(crate) fn requires_acp_marker(&self) -> bool {
+        self.uses_provider(HarnessKind::requires_acp_marker)
+    }
+
+    pub(crate) fn uses_provider(&self, matches_provider: fn(HarnessKind) -> bool) -> bool {
+        self.repair_models
+            .values()
+            .any(|m| matches_provider(m.harness))
+            || self
+                .step_harness_overrides
+                .values()
+                .any(|override_| override_.harness.is_some_and(matches_provider))
             || self
                 .role_overrides
                 .values()
-                .any(|profile| profile.harness.real_kind() == kind)
+                .any(|profile| matches_provider(profile.harness))
     }
 
     pub fn run_test_commands_for_step(&self, step_id: &str) -> Option<&[Vec<String>]> {
@@ -651,6 +655,26 @@ mod tests {
         assert!(!backlog.diagram_owned(workflow, "implement"));
         assert!(!backlog.diagram_owned(workflow, "review"));
         assert!(backlog.diagram_owned(workflow, "git"));
+    }
+
+    #[test]
+    fn copilot_and_opencode_repair_models_require_acp_marker() {
+        let mut options = TaskOptions::default();
+        for (harness, required) in [
+            (HarnessKind::Antigravity, false),
+            (HarnessKind::OpenCode, true),
+            (HarnessKind::Copilot, true),
+            (HarnessKind::FakeCopilot, true),
+        ] {
+            options.repair_models.insert(
+                "implement".into(),
+                RepairModel {
+                    harness,
+                    model: "example".into(),
+                },
+            );
+            assert_eq!(options.requires_acp_marker(), required);
+        }
     }
 
     #[test]

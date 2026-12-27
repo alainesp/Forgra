@@ -1785,12 +1785,23 @@ mod tests {
             save_interactive_session(&root, &record)?;
             let acp = interactive_session_dir(&root, record.id).join("acp.json");
             if harness.is_acp() {
-                write_json(
-                    &acp,
-                    &serde_json::json!({
-                        "session_id": "native", "provider": harness.harness_kind(), "cwd": root
-                    }),
-                )?;
+                let mut session = serde_json::json!({
+                    "session_id": "native", "provider": harness.harness_kind(), "cwd": root
+                });
+                if harness == InteractiveHarness::Copilot {
+                    write_json(&acp, &session)?;
+                    let metadata = interactive_session_metadata_path(&root, record.id);
+                    let error = read_interactive_session(&metadata).unwrap_err();
+                    assert!(
+                        error
+                            .to_string()
+                            .contains("inconsistent ACP provider or posture")
+                    );
+                    session["copilot"] = serde_json::json!({
+                        "read_only": true, "full_access": false, "pending": false
+                    });
+                }
+                write_json(&acp, &session)?;
             }
             let mut request = draft(root.clone());
             request.id = record.id;

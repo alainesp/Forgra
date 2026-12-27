@@ -763,6 +763,7 @@ fn antigravity_model_chat(root: Utf8PathBuf) -> CodexSessionTab {
         ]),
         commands: Default::default(),
         images: None,
+        copilot: None,
         writable_agent: None,
     });
     chat

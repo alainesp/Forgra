@@ -1248,7 +1248,11 @@ impl TuiApp {
             composer.interactive_preset = InteractivePreset::Default;
             composer.implementation_target = Some((harness, target.clone()));
             *composer.active_target_config_mut() = target;
-            let prompt = "Implement the plan you just proposed.".to_owned();
+            let prompt = if harness == InteractiveHarness::Copilot {
+                format!("Implement the following plan\n\n{}", snapshot.text)
+            } else {
+                "Implement the plan you just proposed.".to_owned()
+            };
             composer.set_prompt(prompt.clone());
             let options = match self.build_plan_implementation_options(
                 plan,
@@ -1264,8 +1268,10 @@ impl TuiApp {
                     return Ok(());
                 }
             };
-            if harness == InteractiveHarness::Antigravity
-                && let Some(tab) = self.codex_session_tab_mut_by_id(origin.tab_id)
+            if matches!(
+                harness,
+                InteractiveHarness::Antigravity | InteractiveHarness::Copilot
+            ) && let Some(tab) = self.codex_session_tab_mut_by_id(origin.tab_id)
             {
                 tab.acp_edits = composer.active_target_config().harness_options();
             }

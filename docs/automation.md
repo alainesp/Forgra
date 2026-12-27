@@ -162,6 +162,12 @@ Use `automation status`, task metadata, queue state, and connector state togethe
 
 An unrelated delivery owner leaves new fires eligible. Before preparing a fire, Forgra checks that it can read the checkout ownership snapshot. Recovery checks prepared tasks against saved direct prerequisites and any diagnostic origin. The runner rechecks [admission](worktrees.md#checkout-delivery-coordination) under lock. Deferred launches retain their manifests and fire reservations while the operator drains the queue. Eligibility is checked again on the next cycle or `--once` invocation.
 
+## Copilot automation
+
+Configure an exact model ID and grant [Copilot repository trust](cli.md#copilot-startup-and-authorization) before unattended writes. The CLI sandbox may be disabled. Existing valid grants allow launch without another sandbox prompt. Full Access requires matching workflow authorization. Chat grants and queue confirmations cannot satisfy it. Native Auto is unavailable. Conservative Auto can still stop for a decision.
+
+Resolve login and policy failures through the native CLI. Inspect pending submissions in the retained worktree and use explicit recovery before resuming automation. See [compatibility and recovery](copilot.md).
+
 ## OpenCode unattended recovery
 
 Authorize the repository and each Full Access profile, role mapping and explicit primary agent before scheduling a writable run. Workers cannot grant trust. A stalled OpenCode turn retains its worktree for manual recovery. Inspect the task before resuming or retrying. Provider retry waits can occupy a worker indefinitely. Configure a step deadline when a bounded run is required.

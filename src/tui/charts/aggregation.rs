@@ -177,6 +177,7 @@ pub(super) fn usage_contribution(
             }
         });
     StepContribution {
+        copilot: result.as_ref().map(|r| r.copilot).unwrap_or_default(),
         known_cost_usd,
         cost_incomplete: result
             .as_ref()
@@ -270,6 +271,7 @@ pub(super) fn step_time(
 
 impl ChartsTotals {
     pub(super) fn add(&mut self, c: StepContribution) {
+        self.copilot.add(c.copilot);
         self.known_cost_usd += c.known_cost_usd.unwrap_or_default();
         self.priced |= c.known_cost_usd.is_some();
         self.cost_partial |= c.cost_partial;

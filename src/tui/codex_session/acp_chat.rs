@@ -78,6 +78,9 @@ impl Host for ChatHost<'_> {
             ))
             .context("chat approval receiver closed")
     }
+    fn interactive(&self) -> bool {
+        true
+    }
     fn provider(&self) -> crate::acp::provider::Provider {
         crate::acp::provider::Provider::from_harness(self.context.harness.harness_kind())
     }
@@ -319,6 +322,9 @@ pub(super) async fn run_acp_chat(
     };
     let mut options = launch.options.clone();
     let (approval, read_only) = launch.options.turn_approval(launch.ask.is_some());
+    let read_only = read_only
+        || (launch.harness == InteractiveHarness::Copilot
+            && launch.options.preset.read_only_intent());
     let build_turn = |resume, steer| acp::Turn {
         approval: approval.clone(),
         cwd: &launch.cwd,
@@ -334,7 +340,7 @@ pub(super) async fn run_acp_chat(
         steer,
     };
     let mut prepared = None;
-    let resume = if let Some(key) = launch.ask {
+    let mut resume = if let Some(key) = launch.ask {
         let can_resume = !launch.fresh_ask && key.acp_resume(&launch.state_dir, &launch.cwd)?;
         if can_resume {
             prepared = tokio::select! {
@@ -392,12 +398,58 @@ pub(super) async fn run_acp_chat(
             &options.prompt,
         )
     };
+    if launch.harness == InteractiveHarness::Copilot && launch.ask.is_none() && resume {
+        let previous = read_json::<Session>(&path)?;
+        anyhow::ensure!(
+            previous.provider == Some(HarnessKind::Copilot) && previous.cwd == launch.cwd,
+            "Cannot reopen an unrelated Copilot session. Use /fresh"
+        );
+        let state = previous
+            .copilot
+            .as_ref()
+            .context("Copilot permission state missing. Use /fresh")?;
+        previous.ensure_settled()?;
+        if state.read_only != read_only {
+            if options.harness_options.model.is_none() {
+                let (model, effort) = previous.current_model_selection();
+                options.harness_options.model = model;
+                options.harness_options.effort = options.harness_options.effort.or(effort);
+            }
+            let record = read_interactive_session(&interactive_session_metadata_path(
+                &launch.state_dir,
+                launch.identity.session_id,
+            ))?;
+            let log = launch.state_dir.join(
+                record
+                    .transcript_path
+                    .as_ref()
+                    .context("Missing transcript")?,
+            );
+            let expected = forgra_root(&launch.state_dir).join(CODEX_SESSION_LOG_DIR);
+            anyhow::ensure!(
+                log.parent() == Some(expected.as_path())
+                    && std::fs::symlink_metadata(&log)?.is_file(),
+                "Invalid chat transcript path"
+            );
+            let events = TuiApp::read_chat_events(&record, &log)?;
+            let history = chat_tree::handoff(&record, &events);
+            let notice = "Copilot permissions changed. Starting a fresh session with up to 64 KiB of completed exchanges. Older or unfinished history may be omitted.";
+            host.event(crate::artifacts::TranscriptEvent::tool_output(
+                Some("copilot/session".into()),
+                Some("copilot".into()),
+                notice,
+            ))?;
+            prompt = format!("{notice}\n{history}\n\nCurrent request:\n{prompt}");
+            resume = false;
+        }
+    }
     if proposing {
         prompt.push_str("\n\nEnclose the complete final proposed plan in <proposed_plan>...</proposed_plan>. Never use these tags for questions, progress updates or ordinary replies.");
     }
     let turn = acp::Turn {
         prompt: &prompt,
         images: &options.image_attachments,
+        options: &options.harness_options,
         ..build_turn(resume, launch.steer.take())
     };
     let result = if prepared.is_some() {

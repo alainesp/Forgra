@@ -119,6 +119,12 @@ impl Snapshot {
             }
             Authorization::MuseChat { granted: false, .. } => Some("chat grant required"),
             Authorization::MuseChat { shell: false, .. } => Some("shell grant required"),
+            Authorization::CopilotChat { granted: false }
+                if self.requested == Policy::FullAccess =>
+            {
+                Some("chat-full-access grant required")
+            }
+            Authorization::CopilotChat { granted: false } => Some("repository trust required"),
             Authorization::OpenCodeChat(scope) if !scope.repository => {
                 Some("repository trust required")
             }
@@ -130,7 +136,7 @@ impl Snapshot {
                     && self.mode == Mode::Default
                     && matches!(
                         self.provider,
-                        Provider::Muse | Provider::OpenCode | Provider::Claude
+                        Provider::Muse | Provider::OpenCode | Provider::Claude | Provider::Copilot
                     ) =>
             {
                 Some("Git trust required")
@@ -158,6 +164,8 @@ impl Snapshot {
             } else {
                 "no matching Codex trust"
             }
+        } else if self.provider == Provider::Copilot && self.requested == Policy::ProviderAuto {
+            "Native Auto unavailable for Copilot"
         } else if self.requested == Policy::ProviderAuto {
             if approval.effective == Policy::ProviderAuto {
                 "dangerous sandbox ignored"

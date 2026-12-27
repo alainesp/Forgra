@@ -167,6 +167,7 @@ pub(super) enum TuiRefreshMessage {
     HarnessLimits(u64, HarnessLimitsRefresh),
     ClaudeLimits(u64, Option<Vec<acp_adapter::usage::UsageLimit>>),
     MuseLimits(u64, crate::muse::usage::UsageOutcome),
+    CopilotLimits(u64, Option<String>),
     OpenCodeLimits(u64, Result<crate::opencode_limits::LimitsOutcome, String>),
     AntigravityLimits(Result<crate::antigravity_limits::Snapshot, String>),
     BankedResetOutcome {
@@ -1116,6 +1117,9 @@ impl TuiApp {
             }
             TuiRefreshMessage::MuseLimits(generation, result) => {
                 self.muse_limits.finish(generation, result)
+            }
+            TuiRefreshMessage::CopilotLimits(generation, result) => {
+                self.copilot_limits.finish(generation, result)
             }
             TuiRefreshMessage::OpenCodeLimits(generation, result) => {
                 let at = OffsetDateTime::now_utc().unix_timestamp();

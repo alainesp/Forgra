@@ -713,6 +713,7 @@ fn antigravity_chat_previews_role_overrides_and_resumes_with_the_session_selecti
         cwd: root,
         commands: serde_json::Value::Null,
         images: None,
+        copilot: None,
         writable_agent: None,
         config: json!([
             {"id":"model","currentValue":"other","options":[{"value":"other","name":"Another model"},{"value":"gemini-4-argon","name":"Gemini 4 Argon"}]},

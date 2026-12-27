@@ -19,6 +19,7 @@ enum Provider {
     Google,
     Antigravity,
     OpenCode,
+    Copilot,
     Unknown,
 }
 
@@ -106,8 +107,50 @@ impl TokenRates {
     }
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub(in crate::tui) struct CopilotCharges {
+    nano_aiu: Option<u64>,
+    premium: Option<f64>,
+    usd: Option<f64>,
+    estimate: Option<f64>,
+}
+
+impl CopilotCharges {
+    pub(in crate::tui) fn add(&mut self, other: Self) {
+        if let Some(n) = other.nano_aiu {
+            self.nano_aiu = Some(self.nano_aiu.unwrap_or_default().saturating_add(n));
+        }
+        for (a, b) in [
+            (&mut self.premium, other.premium),
+            (&mut self.usd, other.usd),
+            (&mut self.estimate, other.estimate),
+        ] {
+            if let Some(n) = b {
+                *a.get_or_insert(0.) += n;
+            }
+        }
+    }
+    pub(in crate::tui) fn text(self) -> Option<String> {
+        let mut parts = Vec::new();
+        if let Some(v) = self.usd {
+            parts.push(format!("charged ${v:.4}"));
+        }
+        if let Some(v) = self.nano_aiu {
+            parts.push(format!("{} AI credits", v as f64 / 1e9));
+        }
+        if let Some(v) = self.premium {
+            parts.push(format!("{v} premium requests"));
+        }
+        if let Some(v) = self.estimate {
+            parts.push(format!("API estimate ${v:.4}"));
+        }
+        (!parts.is_empty()).then(|| parts.join(" · "))
+    }
+}
+
 #[derive(Debug, Clone, Default, PartialEq)]
 pub(in crate::tui) struct UsageCostResult {
+    pub(in crate::tui) copilot: CopilotCharges,
     pub(in crate::tui) amount_usd: f64,
     pub(in crate::tui) incomplete_reasons: Vec<String>,
     pub(in crate::tui) unpriced_usage: StepUsageMetrics,
@@ -132,6 +175,7 @@ impl UsageCostResult {
     }
 
     fn merge(&mut self, other: Self) {
+        self.copilot.add(other.copilot);
         self.amount_usd += other.amount_usd;
         self.reported_usd_partial |= other.reported_usd_partial;
         self.text_estimated |= other.text_estimated;
@@ -179,12 +223,23 @@ impl UsageCostResult {
     }
 
     pub(in crate::tui) fn text(&self) -> Option<String> {
-        Some(format_cost(
-            self.amount()?,
+        let charges = self.copilot.text();
+        let Some(amount) = self.amount() else {
+            return charges;
+        };
+        let total = format_cost(
+            amount,
             self.text_estimated,
             self.is_incomplete() || self.catalog_estimated,
             self.is_partial(),
-        ))
+        );
+        match charges {
+            Some(charges) if Some(amount) == self.copilot.usd.or(self.copilot.estimate) => {
+                Some(charges)
+            }
+            Some(charges) => Some(format!("{total} · Copilot {charges}")),
+            None => Some(total),
+        }
     }
 }
 
@@ -612,7 +667,7 @@ fn live_tokens(reported: Option<u64>, chars: u64, covered: &mut bool) -> u64 {
     }
 }
 
-/// Price a single running ACP invocation. Both ACP providers use the shared
+/// Price a single running ACP invocation. ACP providers use the shared
 /// per-segment model, but OpenCode prices only exact confirmed provider-qualified
 /// catalog IDs and prefers authoritative provider USD for the turn.
 pub(in crate::tui) fn estimate_live_acp_cost(
@@ -620,11 +675,8 @@ pub(in crate::tui) fn estimate_live_acp_cost(
     period: PricingPeriod,
 ) -> UsageCostResult {
     let open_code = snapshot.provider == crate::acp::provider::Provider::OpenCode;
-    let provider = if open_code {
-        Provider::OpenCode
-    } else {
-        Provider::Antigravity
-    };
+    let provider =
+        provider_from_harness(snapshot.provider.harness_kind()).unwrap_or(Provider::Unknown);
     let reported = snapshot.reported_usd.filter(|usd| {
         usd.is_finite() && (*usd > 0.0 || (*usd == 0.0 && snapshot.reported_usd_final))
     });
@@ -1018,12 +1070,14 @@ fn provider_from_harness(harness: HarnessKind) -> Option<Provider> {
     match harness.real_kind() {
         HarnessKind::Codex => Some(Provider::OpenAi),
         HarnessKind::Antigravity => Some(Provider::Antigravity),
+        HarnessKind::Copilot => Some(Provider::Copilot),
         HarnessKind::OpenCode => Some(Provider::OpenCode),
         HarnessKind::Claude => Some(Provider::Anthropic),
         HarnessKind::Muse => Some(Provider::Muse),
         HarnessKind::FakeCodex
         | HarnessKind::FakeAntigravity
         | HarnessKind::FakeOpenCode
+        | HarnessKind::FakeCopilot
         | HarnessKind::FakeMuse => None,
     }
 }
@@ -1037,6 +1091,7 @@ fn provider_from_id(provider: &str) -> Option<Provider> {
         "openai" | "codex" => Some(Provider::OpenAi),
         "anthropic" | "claude" => Some(Provider::Anthropic),
         "antigravity" | "agy" => Some(Provider::Antigravity),
+        "copilot" => Some(Provider::Copilot),
         "opencode" | "opencode-go" | "opencode-go/" => Some(Provider::OpenCode),
         _ => None,
     }
@@ -1267,16 +1322,42 @@ fn estimate_cost_result(
                     period,
                 ));
             }
+            let copilot = turn.iter().all(|r| {
+                r.provider
+                    .as_deref()
+                    .map_or(provider == Provider::Copilot, |p| p == "copilot")
+            });
+            let estimate = subtotal.amount();
             let native_muse = !open_code
                 && turn
                     .iter()
                     .all(|r| r.provider.as_deref() == Some(muse::BACKEND));
-            if native_muse || open_code || subtotal.amount().is_none() || subtotal.is_partial() {
+            if copilot
+                || native_muse
+                || open_code
+                || subtotal.amount().is_none()
+                || subtotal.is_partial()
+            {
                 subtotal = reconcile_turn_cost(
                     subtotal,
                     reported_turn_cost(turn),
                     native_muse || (open_code && turn.iter().any(has_go_usage)),
                 );
+            }
+            if copilot {
+                // Session charges are recorded once, on the first request of the turn.
+                let first = &turn[0];
+                subtotal.copilot = CopilotCharges {
+                    nano_aiu: first.copilot_nano_aiu,
+                    premium: first
+                        .copilot_premium_requests
+                        .as_ref()
+                        .and_then(serde_json::Number::as_f64),
+                    usd: subtotal
+                        .spend_usd
+                        .filter(|_| !subtotal.reported_usd_partial),
+                    estimate,
+                };
             }
             let unknown_turn = subtotal.amount().is_none();
             if unknown_turn {
@@ -1475,7 +1556,10 @@ fn estimate_request_cost(
             .or_else(|| same_provider.then_some(fallback_model).flatten())
     };
     let agy = provider == Provider::Antigravity;
-    if matches!(provider, Provider::Antigravity | Provider::OpenCode) {
+    if matches!(
+        provider,
+        Provider::Antigravity | Provider::OpenCode | Provider::Copilot
+    ) {
         result.missing_token_counts = request
             .incomplete_reasons
             .iter()
@@ -1488,7 +1572,16 @@ fn estimate_request_cost(
         .service_tier
         .as_deref()
         .or_else(|| same_provider.then_some(fallback_service_tier).flatten());
-    let rates = if provider == Provider::Muse {
+    let rates = if provider == Provider::Copilot {
+        result.catalog_estimated = true;
+        request
+            .model_id
+            .as_deref()
+            .filter(|_| request.copilot_provenance.as_deref() == Some("acp/assistant.usage"))
+            .filter(|id| openai::contains(id))
+            .and_then(|id| openai::rates_for_request(id, None, request_input, period, &mut result))
+            .map(|rates| (Provider::OpenAi, rates))
+    } else if provider == Provider::Muse {
         muse::rates(request, request_input, tier).map(|rates| (provider, rates))
     } else if provider == Provider::OpenAi {
         observed_model
@@ -1648,7 +1741,7 @@ fn estimate_request_cost(
         + cache_write_cost.unwrap_or_default()
         + per_million_cost(request.output_tokens, rates.output_per_million);
     result.priced_requests = 1;
-    if open_code || provider == Provider::Muse {
+    if open_code || matches!(provider, Provider::Muse | Provider::Copilot) {
         result.catalog_estimated = true;
     } else {
         result.spend_usd = Some(result.amount_usd);
@@ -1748,6 +1841,54 @@ mod tests {
     use crate::workflows::types::{HarnessRole, StepMode};
     use camino::Utf8PathBuf;
     use time::OffsetDateTime;
+
+    #[test]
+    fn copilot_separates_reported_charges_and_only_estimates_exact_vendor_ids() {
+        let mut record = RequestUsageRecord {
+            provider: Some("copilot".into()),
+            model_id: Some("gpt-5.4-mini".into()),
+            input_tokens: 1000,
+            output_tokens: 100,
+            cache_write_input_tokens: Some(0),
+            reported_turn_usd: Some(1.into()),
+            copilot_nano_aiu: Some(250_000_000),
+            copilot_premium_requests: Some(2.into()),
+            ..Default::default()
+        };
+        let price = |request: &RequestUsageRecord| {
+            estimate_cost_result(
+                request.usage(),
+                std::slice::from_ref(request),
+                Provider::Copilot,
+                None,
+                None,
+                PricingPeriod::Verified,
+            )
+            .unwrap()
+        };
+        let cost = price(&record);
+        assert_eq!(cost.spend_amount(), Some(1.0));
+        assert_eq!(cost.copilot.estimate, None);
+        assert_eq!(
+            cost.text().unwrap(),
+            "charged $1.0000 · 0.25 AI credits · 2 premium requests"
+        );
+        record.copilot_provenance = Some("acp/assistant.usage".into());
+        let cost = price(&record);
+        assert!(cost.copilot.estimate.is_some_and(|value| value > 0.0));
+        assert_eq!(cost.amount(), Some(1.0));
+        record.reported_turn_usd = None;
+        for id in [
+            "custom/gpt-5.4-mini",
+            "gpt-5.4-mini-2099-01-02",
+            "GPT-5.4-mini",
+        ] {
+            record.model_id = Some(id.into());
+            let cost = price(&record);
+            assert_eq!(cost.amount(), None, "{id}");
+            assert_eq!(cost.text().unwrap(), "0.25 AI credits · 2 premium requests");
+        }
+    }
 
     fn step(
         harness: Option<HarnessKind>,

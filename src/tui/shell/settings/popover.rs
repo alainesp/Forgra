@@ -333,10 +333,13 @@ impl TuiApp {
                     area,
                     ListPopoverRender {
                         title: "Approval",
-                        entries: &settings_approval_entries()
-                            .iter()
-                            .map(|policy| policy.display_label().to_owned())
-                            .collect::<Vec<_>>(),
+                        entries: &provider_approval_entries(
+                            self.effective_role_profile(self.selected_settings_role())
+                                .harness,
+                        )
+                        .iter()
+                        .map(|policy| policy.display_label().to_owned())
+                        .collect::<Vec<_>>(),
                         selected: *selected,
                         hit_kind: PopoverHitKind::SettingsApprovalEntry,
                         hint: None,
@@ -565,6 +568,9 @@ impl TuiApp {
             SettingsColumn::Effort => {
                 let value = effort_picker_value(profile.harness, profile.effort.as_deref());
                 let entries = self.settings_effort_entries(role);
+                if profile.harness == HarnessKind::Copilot && entries.is_empty() {
+                    return;
+                }
                 let selected_entry = matching_picker_entry(&value, &entries);
                 Some(SettingsPopover::Effort {
                     value,
@@ -585,12 +591,15 @@ impl TuiApp {
             }
             SettingsColumn::Approval if role.read_only_role() => None,
             SettingsColumn::Approval => {
-                let selected = settings_approval_entries()
-                    .iter()
-                    .position(|policy| {
-                        *policy == profile.approval_policy.unwrap_or(ApprovalPolicy::AskUser)
-                    })
-                    .unwrap_or(0);
+                let selected = provider_approval_entries(
+                    self.effective_role_profile(self.selected_settings_role())
+                        .harness,
+                )
+                .iter()
+                .position(|policy| {
+                    *policy == profile.approval_policy.unwrap_or(ApprovalPolicy::AskUser)
+                })
+                .unwrap_or(0);
                 Some(SettingsPopover::Approval { selected })
             }
         };

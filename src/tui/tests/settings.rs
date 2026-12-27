@@ -5218,7 +5218,7 @@ fn review_inherits_negotiated_antigravity_settings() {
                 cwd: root,
                 images: None,
                 commands: serde_json::Value::Null,
-                writable_agent: None,
+                copilot: None, writable_agent: None,
                 last_session_usd: None, opencode_context: None,
                 completed_compaction_ids: Default::default(),
                 config: json!([

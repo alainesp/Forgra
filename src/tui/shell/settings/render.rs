@@ -298,10 +298,13 @@ impl TuiApp {
                     HarnessKind::OpenCode => "Default",
                     _ => "",
                 };
-                let model = profile
-                    .model
-                    .clone()
-                    .unwrap_or_else(|| unspecified.to_owned());
+                let model = profile.model.clone().unwrap_or_else(|| {
+                    if profile.harness == HarnessKind::Copilot {
+                        "Select model".into()
+                    } else {
+                        unspecified.to_owned()
+                    }
+                });
                 (info, profile, unspecified, model)
             })
             .collect::<Vec<_>>();

@@ -437,6 +437,14 @@ An active thread gets one extra interval from the original deadline. If still ac
 
 New output, tool transitions, changed plans, diffs, patches or child statuses, and new questions or approvals restore the allowance. Repeated snapshots, usage, diagnostics and HTTP 429 retries do not. Continuous output can keep a turn running until an explicit step deadline. Human input pauses the timers. Invocation history keeps every recovery. The extra wait appears only in stderr. These rules apply only to workflows.
 
+## Copilot workflow execution
+
+[Copilot](copilot.md) shares the ACP interview, question, artifact and validation paths. Ask, Explain, Plan, Classification, Replan and Review run restricted. Implement, Refactor, Git and conflict work use the applicable workflow posture. Tests remain a separate tool step. A restricted step never inherits Full Access.
+
+Review gets a text comparison from an isolated Git index, including eligible untracked paths. Forgra shows staged and unstaged changes separately so a later reversal cannot hide an earlier change. A branch review also shows committed changes from the merge base to HEAD separately. External diff and text conversion helpers are disabled. The combined input must fit within 256 KiB. Split oversized changes or choose another reviewer for binary, submodule or incomplete comparisons.
+
+On a question, answer the saved request through Forgra. When submission is uncertain, inspect the transcript and retained worktree before explicitly retrying the step. Resume cannot safely infer whether a pending prompt ran. A new attempt may repeat prior work.
+
 ## OpenCode selection and stalled turns
 
 Writable steps use `opencode_agent` from the mapped profile when configured. Read-only steps always require the validated `forgra-readonly` agent. The session must confirm the agent before Forgra checks the provider-qualified model and its effort options. Switching models clears inherited effort. An explicit effort must be available on the destination model.

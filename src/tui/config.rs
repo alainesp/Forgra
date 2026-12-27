@@ -1081,6 +1081,7 @@ fn interactive_harness_from_id(harness: InteractiveHarnessId) -> InteractiveHarn
         InteractiveHarnessId::Antigravity => InteractiveHarness::Antigravity,
         InteractiveHarnessId::OpenCode => InteractiveHarness::OpenCode,
         InteractiveHarnessId::Claude => InteractiveHarness::Claude,
+        InteractiveHarnessId::Copilot => InteractiveHarness::Copilot,
         InteractiveHarnessId::Muse => InteractiveHarness::Muse,
     }
 }

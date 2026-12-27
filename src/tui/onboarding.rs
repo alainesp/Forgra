@@ -2066,7 +2066,11 @@ impl TuiApp {
             return (enabled.is_empty() || enabled.contains(&profile.harness)).then_some(profile);
         }
         let primary_harness = wizard.primary_harness?;
-        let pair = onboarding_selection(primary_harness, wizard.model_preset, role);
+        let pair = if primary_harness == HarnessKind::Copilot {
+            crate::harness_config::copilot_selection(&self.model_catalog, wizard.model_preset, role)
+        } else {
+            onboarding_selection(primary_harness, wizard.model_preset, role)
+        };
         Some(HarnessProfile {
             opencode_agent: None,
             harness: primary_harness,

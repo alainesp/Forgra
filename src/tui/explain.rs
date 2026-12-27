@@ -1225,6 +1225,9 @@ mod tests {
                     match harness {
                         HarnessKind::Codex => "gpt-6.3-astra",
                         HarnessKind::OpenCode => "opencode-go/deepseek-v4.1-flash",
+                        HarnessKind::Copilot => "gpt-5.4",
+                        HarnessKind::Muse => "muse-ember-1.0",
+                        HarnessKind::Claude => "claude-sonnet-4-6",
                         _ => "gemini-3.1-pro-high",
                     }
                     .into(),
@@ -1339,7 +1342,12 @@ mod tests {
                     panic!("expected successful explanation");
                 };
                 assert!(text.starts_with("Storage"));
-                if attempt != 4 && harness != HarnessKind::OpenCode {
+                // The fake reports aggregate tokens and no confirmed model identity.
+                let needs_evidence = matches!(
+                    harness,
+                    HarnessKind::OpenCode | HarnessKind::Muse | HarnessKind::Copilot
+                );
+                if attempt != 4 && !needs_evidence {
                     let expected = task_cost::explanation_cost(
                         &records[before],
                         task_cost::PricingPeriod::current(),
@@ -1352,7 +1360,7 @@ mod tests {
                         assert!(cost.contains("<$0.01"), "{cost}");
                     }
                 } else {
-                    assert_eq!(cost, "$--");
+                    assert_eq!(cost, "$--", "{harness:?} attempt {attempt}");
                 }
             }
             occupied.cancel();

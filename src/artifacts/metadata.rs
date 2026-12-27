@@ -229,6 +229,12 @@ macro_rules! request_usage_record {
 
 request_usage_record! {
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    copilot_nano_aiu: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    copilot_premium_requests: Option<serde_json::Number>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    copilot_provenance: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     effective_effort: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     reasoning_tokens: Option<u64>,
@@ -1388,9 +1394,10 @@ impl TaskMetadata {
         self.updated_at = OffsetDateTime::now_utc();
     }
 
-    fn uses_provider(&self, provider: crate::workflows::types::HarnessKind) -> bool {
-        let matches_provider =
-            |harness: crate::workflows::types::HarnessKind| harness.real_kind() == provider;
+    fn uses_provider(
+        &self,
+        matches_provider: fn(crate::workflows::types::HarnessKind) -> bool,
+    ) -> bool {
         self.steps.iter().any(|step| {
             step.harness.is_some_and(matches_provider)
                 || step
@@ -1422,12 +1429,14 @@ impl TaskMetadata {
         }) || self
             .runtime_options
             .as_ref()
-            .is_some_and(|options| options.uses_harness_kind(provider))
+            .is_some_and(|options| options.uses_provider(matches_provider))
     }
 
     pub(crate) fn sync_acp_backed_marker(&mut self) {
-        self.acp_backed |= self.uses_provider(crate::workflows::types::HarnessKind::OpenCode);
-        self.claude_acp_backed |= self.uses_provider(crate::workflows::types::HarnessKind::Claude);
+        use crate::workflows::types::HarnessKind;
+        self.acp_backed |= self.uses_provider(HarnessKind::requires_acp_marker);
+        self.claude_acp_backed |=
+            self.uses_provider(|kind| kind.real_kind() == HarnessKind::Claude);
     }
 
     pub fn tracker_source(&self) -> Option<crate::connectors::TrackerItemSource> {

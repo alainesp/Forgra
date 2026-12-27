@@ -19,6 +19,88 @@ pub(super) const HARNESS_LIMITS_REFRESH_INTERVAL: Duration = Duration::from_secs
 pub(super) const MUSE_LIMITS_REFRESH_INTERVAL: Duration = Duration::from_secs(120);
 pub(super) const OWNER_LIMITS_UNAVAILABLE: &str =
     "Limits unavailable. Quota reads run in the TUI that owns this workspace.";
+#[derive(Default)]
+pub(super) struct CopilotLimits {
+    generation: u64,
+    due: bool,
+    pending: bool,
+    stale: bool,
+    sample: Option<(Instant, String)>,
+}
+impl CopilotLimits {
+    pub(super) fn open(&mut self) {
+        if !self.pending {
+            self.due = true;
+        }
+    }
+    pub(super) fn service(
+        &mut self,
+        tx: &mpsc::UnboundedSender<TuiMessage>,
+        shutdown: &tokio_util::sync::CancellationToken,
+    ) {
+        if !std::mem::take(&mut self.due) {
+            return;
+        }
+        self.generation += 1;
+        self.pending = true;
+        let generation = self.generation;
+        let tx = tx.clone();
+        let shutdown = shutdown.clone();
+        tokio::spawn(async move {
+            let result = tokio::select! {_=shutdown.cancelled()=>return, result=crate::acp::copilot::limits()=>result};
+            let _ = tx.send(TuiMessage::Refresh(TuiRefreshMessage::CopilotLimits(
+                generation, result,
+            )));
+        });
+    }
+    pub(super) fn finish(&mut self, generation: u64, result: Option<String>) {
+        if self.pending && generation == self.generation {
+            self.pending = false;
+            self.stale = result.is_none();
+            if let Some(value) = result {
+                self.sample = Some((Instant::now(), value));
+            }
+        }
+    }
+    pub(super) fn label(&self) -> String {
+        let refresh = self.pending || self.due;
+        match &self.sample {
+            Some((at, text)) => format!(
+                "{text} · {}{}",
+                relative_elapsed_text(at.elapsed()),
+                if refresh {
+                    " · refreshing"
+                } else if self.stale {
+                    " · stale"
+                } else {
+                    ""
+                }
+            ),
+            None if refresh => "Refreshing account limits".into(),
+            None => "Account limits unavailable".into(),
+        }
+    }
+}
+impl TuiApp {
+    pub(super) fn show_copilot_limits(&self) -> bool {
+        self.composer.interactive_harness == InteractiveHarness::Copilot
+            || self
+                .forgra_config
+                .harnesses
+                .enabled
+                .contains(&HarnessKind::Copilot)
+            || self
+                .forgra_config
+                .harness_profiles
+                .values()
+                .any(|p| p.harness == HarnessKind::Copilot)
+            || self
+                .model_catalog
+                .harnesses
+                .get(&HarnessKind::Copilot)
+                .is_some_and(|c| !c.models.is_empty())
+    }
+}
 const LIMIT_STATIC_WARNING_PERCENT: f64 = 70.0;
 const LIMIT_STATIC_ERROR_PERCENT: f64 = 90.0;
 const LIMIT_PACE_WARNING_FLOOR_PERCENT: f64 = 10.0;
@@ -248,12 +330,14 @@ async fn refresh_harness_limits_with_snapshot(
                 None => read_codex_limit_status(|| collect_codex_limits(&base)).await,
             },
             HarnessKind::Antigravity
+            | HarnessKind::Copilot
             | HarnessKind::OpenCode
             | HarnessKind::Muse
             | HarnessKind::Claude => continue,
             HarnessKind::FakeCodex
             | HarnessKind::FakeAntigravity
             | HarnessKind::FakeOpenCode
+            | HarnessKind::FakeCopilot
             | HarnessKind::FakeMuse => {
                 unreachable!("real_kind normalizes fake harness variants")
             }

@@ -168,7 +168,10 @@ impl HarnessProfile {
             let model = normalized_optional_value(Some(selection));
             if matches!(
                 self.harness.real_kind(),
-                HarnessKind::OpenCode | HarnessKind::Muse | HarnessKind::Claude
+                HarnessKind::OpenCode
+                    | HarnessKind::Muse
+                    | HarnessKind::Claude
+                    | HarnessKind::Copilot
             ) && self.model != model
             {
                 self.effort = None;
@@ -1093,6 +1096,51 @@ fn normalized_preset_role(role: HarnessRole) -> Option<HarnessRole> {
     }
 }
 
+fn preset_category(role: HarnessRole) -> usize {
+    use HarnessRole::*;
+    match role {
+        Git | ImplementLow | ReviewLow => 0,
+        WorkflowAsk | ImplementMedium | ReviewMedium => 1,
+        ImplementHigh | ReviewHigh => 2,
+        ConflictResolution | WorkflowPlan | Classification | Replan | Refactor | ImplementXHigh
+        | ReviewXHigh => 3,
+        Explain | WorkflowImplement | WorkflowReview | Fast => unreachable!("normalized role"),
+    }
+}
+
+pub(crate) fn copilot_selection(
+    catalog: &HarnessCatalog,
+    preset: ModelPreset,
+    role: HarnessRole,
+) -> Option<(&'static str, &'static str)> {
+    use crate::harness_catalog::{CODEX_FALLBACK_MODEL, CODEX_LUNA_FALLBACK_MODEL};
+    let category = preset_category(normalized_preset_role(role)?);
+    let (efficient, effort) = match preset {
+        ModelPreset::Quality => (false, ["medium", "medium", "high", "high"][category]),
+        ModelPreset::Balance => (category == 0, ["low", "low", "medium", "high"][category]),
+        ModelPreset::Cheap => (category < 3, ["low", "low", "high", "low"][category]),
+    };
+    let models = catalog.models_for_harness(HarnessKind::Copilot);
+    for (flagship, small) in [
+        (CODEX_FALLBACK_MODEL, CODEX_LUNA_FALLBACK_MODEL),
+        ("gpt-5.4", "gpt-5.4-mini"),
+    ] {
+        if [flagship, small]
+            .iter()
+            .all(|id| models.iter().any(|m| m.value == *id))
+        {
+            let selected = if efficient { small } else { flagship };
+            if models
+                .iter()
+                .any(|m| m.value == selected && m.efforts.iter().any(|e| e == effort))
+            {
+                return Some((selected, effort));
+            }
+        }
+    }
+    None
+}
+
 /// Shared preset lookup for all managed role and standalone chat defaults.
 /// Retired or absent roles remain outside the matrix.
 pub(crate) fn preset_selection(
@@ -1104,22 +1152,14 @@ pub(crate) fn preset_selection(
         ANTIGRAVITY_DEFAULT_MODEL as NEON, CODEX_FALLBACK_MODEL as ASTRA,
         CODEX_LUNA_FALLBACK_MODEL as LUNA,
     };
-    use HarnessRole::*;
     use ModelPreset::*;
     const HYDROGEN: &str = "Gemini Hydrogen";
     const HELIUM: &str = "Gemini Helium";
 
     let role = normalized_preset_role(role?)?;
-    let category = match role {
-        Git | ImplementLow | ReviewLow => 0,
-        WorkflowAsk | ImplementMedium | ReviewMedium => 1,
-        ImplementHigh | ReviewHigh => 2,
-        ConflictResolution | WorkflowPlan | Classification | Replan | Refactor | ImplementXHigh
-        | ReviewXHigh => 3,
-        Explain | WorkflowImplement | WorkflowReview | Fast => unreachable!("normalized role"),
-    };
+    let category = preset_category(role);
     let choices = match (harness.real_kind(), preset) {
-        (HarnessKind::Muse | HarnessKind::Claude, _) => return None,
+        (HarnessKind::Muse | HarnessKind::Claude | HarnessKind::Copilot, _) => return None,
         (HarnessKind::Codex, Quality) => [
             (ASTRA, "medium"),
             (ASTRA, "medium"),
@@ -1304,6 +1344,8 @@ pub(crate) fn apply_onboarding_config(
     persist_expanded_roles(&mut root, &config)?;
     let mut assigned_profile_names = BTreeSet::new();
     let mut plan_profile = None;
+    let copilot_catalog = (primary_harness == HarnessKind::Copilot)
+        .then(|| crate::harness_catalog::load_tui_model_catalog(base).0);
     let mut role_writes = Vec::with_capacity(HARNESS_ROLE_INFOS.len());
     for info in onboarding_roles() {
         let source_profile_name = profile_name_for_role_or_default(&config, info.role);
@@ -1319,7 +1361,10 @@ pub(crate) fn apply_onboarding_config(
             source_profile_name.clone()
         };
         let mut profile = profile_for_role_or_default(&config, info.role);
-        let pair = onboarding_selection(primary_harness, preset, info.role);
+        let pair = match &copilot_catalog {
+            Some(c) => copilot_selection(c, preset, info.role),
+            None => onboarding_selection(primary_harness, preset, info.role),
+        };
         profile.harness = primary_harness;
         profile.model = pair.map(|(m, _)| m.into());
         profile.effort = pair.map(|(_, e)| e.into());
@@ -1669,7 +1714,11 @@ pub(crate) fn effective_profile_from_base_with_preset(
         profile.codex_service_tier = None;
     }
     let harness_kind = profile.harness.real_kind();
-    let pair = preset_selection(harness_kind, preset, role);
+    let pair = if harness_kind == HarnessKind::Copilot {
+        role.and_then(|r| copilot_selection(catalog, preset, r))
+    } else {
+        preset_selection(harness_kind, preset, role)
+    };
     let model_absent = profile.model.is_none();
     let effort_absent = profile.effort.is_none();
     let explicit_model = normalized_optional_value(profile.model.as_deref());
@@ -2723,6 +2772,68 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn copilot_presets_require_a_discovered_ranked_pair_and_preserve_explicit_choices() {
+        use HarnessRole::*;
+        use ModelPreset::*;
+        let mut catalog = HarnessCatalog::default();
+        let kind = HarnessKind::Copilot;
+        let model = |id: &str| crate::harness_catalog::HarnessModel {
+            efforts: vec!["low".into(), "medium".into(), "high".into()],
+            ..crate::harness_catalog::HarnessModel::plain(id)
+        };
+        catalog.harnesses.entry(kind).or_default().models = vec![model("custom")];
+        assert!(copilot_selection(&catalog, Cheap, Git).is_none());
+        catalog
+            .harnesses
+            .entry(kind)
+            .or_default()
+            .models
+            .extend([model("gpt-5.4"), model("gpt-5.4-mini")]);
+        for (preset, expected) in [
+            (
+                Quality,
+                [
+                    ("gpt-5.4", "medium"),
+                    ("gpt-5.4", "medium"),
+                    ("gpt-5.4", "high"),
+                    ("gpt-5.4", "high"),
+                ],
+            ),
+            (
+                Balance,
+                [
+                    ("gpt-5.4-mini", "low"),
+                    ("gpt-5.4", "low"),
+                    ("gpt-5.4", "medium"),
+                    ("gpt-5.4", "high"),
+                ],
+            ),
+            (
+                Cheap,
+                [
+                    ("gpt-5.4-mini", "low"),
+                    ("gpt-5.4-mini", "low"),
+                    ("gpt-5.4-mini", "high"),
+                    ("gpt-5.4", "low"),
+                ],
+            ),
+        ] {
+            assert_eq!(
+                [Git, WorkflowAsk, ImplementHigh, WorkflowPlan]
+                    .map(|r| copilot_selection(&catalog, preset, r).unwrap()),
+                expected
+            );
+        }
+        let mut p = default_profile_for_role(Git);
+        p.harness = kind;
+        p.model = Some("unlisted".into());
+        p.effort = Some("exact".into());
+        let saved = effective_profile_from_base(&catalog, Some(Git), p);
+        assert_eq!(saved.model.as_deref(), Some("unlisted"));
+        assert_eq!(saved.effort.as_deref(), Some("exact"));
     }
 
     #[test]

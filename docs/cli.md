@@ -231,6 +231,21 @@ Each Full Access scope additionally requires repository trust to take effect. Gr
 
 In a disposable Git repository with one committed README, run Doctor and select Claude Code in onboarding. Ask for a summary of the README, close and reopen the chat, then ask a follow-up. Verify restricted Review before granting repository trust. Grant only `repository`, run a small Plan through Git with Ask User and a configured test command, then inspect the queue, patch and `git status --short`. Check the chat history and Harness Limits. Revoke the grant and confirm a new Default chat cannot submit. Use a disposable remote if exercising publication.
 
+## Copilot startup and authorization
+
+Install GitHub Copilot CLI 1.0.129 or a compatible later stable version on PATH. Run `copilot login` outside Forgra or configure a native model provider. Run `forgra doctor --json` to distinguish executable discovery, ACP readiness, model availability and repository trust. The GitHub connector is independent.
+
+Set a role's harness to `copilot` and select an advertised model. See [Copilot configuration and restrictions](copilot.md). A restricted Ask needs no grant. Before granting write access, review the project's executable configuration and the CLI sandbox. Shell commands may run unsandboxed.
+
+| Command in the target repository | Local effect |
+| --- | --- |
+| `forgra trust copilot` | Allow ordinary writable sessions |
+| `forgra trust copilot --workflow-full-access` | Authorize the current mapped writable Full Access profiles |
+| `forgra trust copilot --chat-full-access` | Authorize Full Access for chat separately |
+| `forgra trust copilot --revoke` | Remove repository and Full Access grants |
+
+The Full Access commands also establish repository trust. Add `--revoke` to either scoped command to withdraw only that scope. Use `--target` for another checkout and `--json` for a machine-readable report.
+
 ## OpenCode diagnostics and profiles
 
 Run `forgra doctor --json` to inspect executable availability, version, ACP command availability, repository trust, Full Access and cached discovery. A model list does not prove access to a provider. Sign in externally with `opencode auth login`. Forgra never requests login credentials.

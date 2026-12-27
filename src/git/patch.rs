@@ -126,6 +126,15 @@ impl GitRepo {
     }
 
     pub(crate) fn diff_binary_without_index_mutation(worktree: &Utf8Path) -> Result<String> {
+        Self::with_isolated_index(worktree, |index| {
+            run_git_at_with_index(worktree, ["diff", "--binary", "HEAD", "--"], index)
+        })
+    }
+
+    pub(super) fn with_isolated_index<T>(
+        worktree: &Utf8Path,
+        read: impl FnOnce(&Utf8Path) -> Result<T>,
+    ) -> Result<T> {
         let mut temp_dir_builder = tempfile::Builder::new();
         temp_dir_builder.prefix("forgra-git-index-");
         let temp_dir = if let Some(parent) = worktree.parent() {
@@ -139,7 +148,7 @@ impl GitRepo {
         fs::copy(&index, &temp_index)
             .with_context(|| format!("copying git index {index} to temporary index"))?;
         mark_untracked_intent_to_add_with_index(worktree, &temp_index)?;
-        run_git_at_with_index(worktree, ["diff", "--binary", "HEAD", "--"], &temp_index)
+        read(&temp_index)
     }
 
     pub(crate) fn changed_files(worktree: &Utf8Path) -> Result<Vec<String>> {
@@ -846,7 +855,7 @@ fn mark_untracked_intent_to_add_with_index(
         return Ok(());
     }
 
-    let mut args = vec!["add", "-N", "--"];
+    let mut args = vec!["--literal-pathspecs", "add", "-N", "--"];
     args.extend(untracked.iter().map(String::as_str));
     checked_git_output_with_index(worktree, &args, index_path).map(|_| ())
 }

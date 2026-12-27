@@ -2229,7 +2229,7 @@ fn begin_harness_invocation_audit(
         metadata.claude_acp_backed = true;
         store.write_runtime_metadata_preserving_user_fields(metadata)?;
     }
-    metadata.acp_backed |= request.harness.real_kind() == HarnessKind::OpenCode;
+    metadata.acp_backed |= request.harness.requires_acp_marker();
     let mut invocations = store.read_harness_invocations(parent_step_id)?;
     let invocation_index = invocations
         .last()

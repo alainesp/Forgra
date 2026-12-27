@@ -325,7 +325,7 @@ pub(super) struct ComposerTargetConfig {
 }
 
 impl ComposerTargetConfig {
-    pub(super) fn select_opencode_model(&mut self, model: Option<String>) -> bool {
+    pub(super) fn select_model_and_reset_effort(&mut self, model: Option<String>) -> bool {
         if self.model == model {
             return false;
         }
@@ -2095,6 +2095,7 @@ impl TuiApp {
                     InteractiveHarness::Muse | InteractiveHarness::Claude => "Automatic",
                     InteractiveHarness::Antigravity => "Auto",
                     InteractiveHarness::OpenCode => "Default",
+                    InteractiveHarness::Copilot => "Select model",
                     InteractiveHarness::Codex => "",
                 };
                 self.push_composer_control(
@@ -2112,19 +2113,27 @@ impl TuiApp {
                     ComposerChip::Model,
                     model_label(target_config.model.as_deref().unwrap_or(unspecified)),
                 );
-                self.push_composer_header_separator(&mut spans, &mut x);
-                self.push_composer_control(
-                    &mut spans,
-                    &mut x,
-                    y,
-                    ComposerChip::Effort,
-                    target_config
-                        .effort
-                        .as_deref()
-                        .filter(|effort| !is_default_acp_effort(provider.harness_kind(), effort))
-                        .unwrap_or(unspecified)
-                        .to_owned(),
-                );
+                if self.chat_effort_available() {
+                    self.push_composer_header_separator(&mut spans, &mut x);
+                    self.push_composer_control(
+                        &mut spans,
+                        &mut x,
+                        y,
+                        ComposerChip::Effort,
+                        target_config
+                            .effort
+                            .as_deref()
+                            .filter(|effort| {
+                                !is_default_acp_effort(provider.harness_kind(), effort)
+                            })
+                            .unwrap_or(if provider == InteractiveHarness::Copilot {
+                                "Default"
+                            } else {
+                                unspecified
+                            })
+                            .to_owned(),
+                    );
+                }
                 if provider == InteractiveHarness::Codex {
                     self.push_composer_header_separator(&mut spans, &mut x);
                     self.push_composer_control(
@@ -2249,15 +2258,24 @@ impl TuiApp {
                 InteractiveHarness::Muse | InteractiveHarness::Claude => "Automatic",
                 InteractiveHarness::Antigravity => "Auto",
                 InteractiveHarness::OpenCode => "Default",
+                InteractiveHarness::Copilot => "Select model",
                 InteractiveHarness::Codex => "",
             };
             let model = model_label(target_config.model.as_deref().unwrap_or(unspecified));
-            let effort = target_config
-                .effort
-                .as_deref()
-                .filter(|effort| !is_default_acp_effort(harness.harness_kind(), effort))
-                .unwrap_or(unspecified)
-                .to_owned();
+            let effort = if !self.chat_effort_available() {
+                String::new()
+            } else {
+                target_config
+                    .effort
+                    .as_deref()
+                    .filter(|effort| !is_default_acp_effort(harness.harness_kind(), effort))
+                    .unwrap_or(if harness == InteractiveHarness::Copilot {
+                        "Default"
+                    } else {
+                        unspecified
+                    })
+                    .to_owned()
+            };
             let speed = if harness == InteractiveHarness::Codex {
                 target_config
                     .codex_service_tier
@@ -3590,7 +3608,8 @@ impl TuiApp {
                 );
             }
             ComposerPopover::WorkflowApproval { step_id, selected } => {
-                let entries = settings_approval_entries()
+                let entries = self
+                    .workflow_approval_entries(step_id)
                     .iter()
                     .map(|policy| policy.display_label().to_owned())
                     .collect::<Vec<_>>();
@@ -5589,6 +5608,9 @@ impl TuiApp {
                 if picker == ChatPicker::Approval && !self.chat_approval_available() {
                     continue;
                 }
+                if picker == ChatPicker::Effort && !self.chat_effort_available() {
+                    continue;
+                }
                 if name.starts_with(prefix) {
                     matches.retain(|command| command.name != name);
                     matches.push(SlashCommandMetadata {
@@ -5738,10 +5760,26 @@ impl TuiApp {
                 .is_some_and(|tab| tab.ask.is_none() && (tab.is_draft || !tab.status.is_running()))
     }
 
+    fn chat_effort_available(&self) -> bool {
+        self.composer.interactive_harness != InteractiveHarness::Copilot
+            || !self.composer_effort_entries().is_empty()
+    }
+
+    fn workflow_approval_entries(&self, step_id: &str) -> &'static [ApprovalPolicy] {
+        let Some(step) = self.composer_workflow_step(step_id) else {
+            return settings_approval_entries();
+        };
+        provider_approval_entries(
+            self.workflow_preview_profiles(&self.composer.workflow_id)
+                .picker_profile(&step)
+                .harness,
+        )
+    }
+
     fn chat_approval_entries(&self) -> Vec<(&'static str, ChatApprovalAction)> {
         let mut entries = vec![("Use profile", ChatApprovalAction::Select(None))];
         entries.extend(
-            settings_approval_entries()
+            provider_approval_entries(self.composer.interactive_harness.harness_kind())
                 .iter()
                 .map(|p| (p.display_label(), ChatApprovalAction::Select(Some(*p)))),
         );
@@ -5775,7 +5813,9 @@ impl TuiApp {
     }
 
     fn open_chat_picker(&mut self, picker: ChatPicker) {
-        if picker == ChatPicker::Approval && !self.chat_approval_available() {
+        if (picker == ChatPicker::Approval && !self.chat_approval_available())
+            || (picker == ChatPicker::Effort && !self.chat_effort_available())
+        {
             return;
         }
         let end = self.composer.selector_end();
@@ -5802,10 +5842,12 @@ impl TuiApp {
 
     fn effort_popover(&self, after_model: bool) -> Option<ComposerPopover> {
         let entries = self.composer_effort_entries();
-        if after_model && entries.iter().all(|entry| entry.value.is_empty()) {
+        let harness = self.composer.interactive_harness;
+        if (after_model || harness == InteractiveHarness::Copilot)
+            && entries.iter().all(|entry| entry.value.is_empty())
+        {
             return None;
         }
-        let harness = self.composer.interactive_harness;
         let config = self.composer_picker_config(harness, self.composer.interactive_preset);
         let value = effort_picker_value(harness.harness_kind(), config.effort.as_deref());
         let mut selected_entry = matching_picker_entry(&value, &entries);
@@ -6048,7 +6090,8 @@ impl TuiApp {
                 true
             }
             ComposerWorkflowTitleMenuAction::EditApproval(approval) => {
-                let selected = settings_approval_entries()
+                let selected = self
+                    .workflow_approval_entries(&step.id)
                     .iter()
                     .position(|policy| *policy == approval)
                     .unwrap_or(0);
@@ -6326,7 +6369,11 @@ impl TuiApp {
         if !self.can_commit_workflow_field(step_id) {
             return false;
         }
-        if let Some(policy) = settings_approval_entries().get(selected).copied() {
+        if let Some(policy) = self
+            .workflow_approval_entries(step_id)
+            .get(selected)
+            .copied()
+        {
             let workflow_id = self.composer.workflow_id.clone();
             self.update_workflow_node_override(&workflow_id, step_id, |override_config| {
                 override_config.approval_policy = Some(policy);
@@ -6710,15 +6757,20 @@ impl TuiApp {
                         }
                         let target = self.composer.active_target_config_mut();
                         (target.model, target.effort) = selected;
-                    } else if active_harness == InteractiveHarness::OpenCode {
+                    } else if matches!(
+                        active_harness,
+                        InteractiveHarness::OpenCode | InteractiveHarness::Copilot
+                    ) {
                         let model = normalized_optional_value(Some(&model));
-                        if let Some(id) = &model {
+                        if active_harness == InteractiveHarness::OpenCode
+                            && let Some(id) = &model
+                        {
                             self.probe_opencode_model(id);
                         }
                         let changed_model = self
                             .composer
                             .active_target_config_mut()
-                            .select_opencode_model(model.clone());
+                            .select_model_and_reset_effort(model.clone());
                         if let Some(tab) = self.focused_acp_session_mut() {
                             tab.acp_edits.model = model;
                             if changed_model {
@@ -7085,7 +7137,7 @@ impl TuiApp {
                 step_id,
                 mut selected,
             } => {
-                let entries = settings_approval_entries();
+                let entries = self.workflow_approval_entries(&step_id);
                 match key.code {
                     KeyCode::Esc => {}
                     KeyCode::Down | KeyCode::Tab => {
@@ -10271,6 +10323,7 @@ impl TuiApp {
         if harness.is_acp()
             && self
                 .focused_acp_settings()
+                .filter(|s| harness.real_kind() != HarnessKind::Copilot || !s.changes_model(model))
                 .and_then(|session| session.images)
                 == Some(false)
         {

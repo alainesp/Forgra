@@ -952,7 +952,7 @@ fn initial_settings(
     if let Some(s) = summary {
         options.model = if matches!(
             harness,
-            InteractiveHarness::OpenCode | InteractiveHarness::Claude
+            InteractiveHarness::OpenCode | InteractiveHarness::Claude | InteractiveHarness::Copilot
         ) {
             // OpenCode requires exact provider/model identifiers. Prefer the
             // saved request when an older record stored a display label as the
@@ -1192,6 +1192,7 @@ impl TuiApp {
             HarnessKind::Antigravity => InteractiveHarness::Antigravity,
             HarnessKind::OpenCode => InteractiveHarness::OpenCode,
             HarnessKind::Claude => InteractiveHarness::Claude,
+            HarnessKind::Copilot => InteractiveHarness::Copilot,
             HarnessKind::Muse => InteractiveHarness::Muse,
             _ => InteractiveHarness::Codex,
         };
@@ -1477,6 +1478,12 @@ impl AskKey {
 
     pub fn acp_resume(self, base: &Utf8Path, cwd: &Utf8Path) -> Result<bool> {
         let record = self.load(base)?.context("Missing Ask session")?;
+        let path = self.dir(base).join("acp.json");
+        // Check even before the first thread ID is committed. A failed write
+        // after dispatch must not turn into an automatic saved-context retry.
+        if record.harness == InteractiveHarness::Copilot && path.try_exists()? {
+            read_json::<crate::acp::Session>(&path)?.ensure_settled()?;
+        }
         let Some(session) = self.resume_session(base, cwd, &record)? else {
             anyhow::ensure!(
                 record.harness != InteractiveHarness::Claude
@@ -1488,7 +1495,7 @@ impl AskKey {
             );
             return Ok(false);
         };
-        let path = self.dir(base).join("acp.json");
+        session.ensure_settled()?;
         let ask = record.ask.context("Missing Ask link")?;
         if ask.thread_id.is_none() || !path.try_exists()? {
             if record.harness == InteractiveHarness::Claude {

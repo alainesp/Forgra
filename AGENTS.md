@@ -1,6 +1,6 @@
 # Forgra Maintainer Guide
 
-Forgra is a Rust CLI and terminal workspace for source-first, typed, resumable workflows across Codex, Antigravity, OpenCode, Muse Code, and Claude Code. This file is the repository entrypoint; topic guides own detailed behavior.
+Forgra is a Rust CLI and terminal workspace for source-first, typed, resumable workflows across Codex, Antigravity, OpenCode, Copilot, Muse Code, and Claude Code. This file is the repository entrypoint; topic guides own detailed behavior.
 
 ## Architecture
 
@@ -26,6 +26,7 @@ Use the canonical guide for detail:
 | GitHub, Linear, Jira, tracker state, and GitHub publication | [Connectors](docs/connectors.md) |
 | Non-interactive triggers, state, locks, and queue draining | [Automation](docs/automation.md) |
 | Codex app-server maintenance | [Codex workflow harness](docs/codex-workflow-harness.md) |
+| Copilot ACP, launch checks and qualification | [Copilot compatibility](docs/copilot.md) |
 | Muse Code MSP, trust, and recovery | [Muse Code compatibility](docs/muse.md) |
 | Behavior-aware simplification | [Simplification](docs/simplify.md) |
 | Windows TUI performance investigation | [Profiling](docs/profiling.md) |
@@ -61,8 +62,9 @@ Use these entrypoints to find the owner of a change.
 | Agent progress | `src/agent_progress.rs`, `src/tui/shell/progress.rs`, `src/tui/dashboard.rs` |
 | Per-request Codex usage | `src/harness_adapters/codex_app/usage.rs` captures usage. `src/artifacts/metadata.rs` defines the durable request record. |
 | Claude Code | `src/claude.rs` hosts the embedded worker, permission helper and CLI checks. `src/acp/claude.rs` owns scopes, origin and model confirmation. `src/claude_trust.rs` owns local grants. See [Claude Code](docs/cli.md#claude-code). |
-| ACP (Antigravity, OpenCode and Claude Code) | `src/acp.rs` owns the shared connection. `src/acp/provider.rs` owns provider launch specs, OpenCode read-only config/validation, and trust gating; `src/opencode_trust.rs` owns repository and Full Access trust records. `src/acp/dialog.rs` handles provider requests, `src/harness_adapters/acp_workflow.rs` handles workflow recovery, `src/harness_adapters/acp_workflow/plan.rs` owns Plan interviews, and `src/tui/codex_session/acp_chat.rs` runs native chats. |
+| ACP (Antigravity, OpenCode, Claude Code and Copilot) | `src/acp.rs` owns the shared connection. `src/acp/provider.rs` owns provider launch specs, OpenCode read-only config/validation, and trust gating; `src/opencode_trust.rs` owns repository and Full Access trust records. `src/acp/dialog.rs` handles provider requests, `src/harness_adapters/acp_workflow.rs` handles workflow recovery, `src/harness_adapters/acp_workflow/plan.rs` owns Plan interviews, and `src/tui/codex_session/acp_chat.rs` runs native chats. |
 | Harness routing and shared adapter helpers | `src/harness_adapters/routing.rs`, `src/harness_adapters/common.rs` |
+| Copilot | `src/acp/copilot.rs` owns restricted startup, discovery, configuration and accounting. `src/copilot_trust.rs` owns grants. Workflows and chat use the shared ACP driver. |
 | Muse Code diagnostics | `src/muse.rs` owns the native MSP discovery probe. See [baseline and limitations](docs/muse.md) before changing the accepted contract. |
 | Muse trust and workflow adapter | `src/muse_trust.rs` owns independent repository grants and fingerprint matching. `src/harness_adapters/muse_workflow.rs` adapts workflow steps; `src/muse/` owns transport, dialogs, runs, recovery, and usage. |
 | Muse interactive chats | `src/tui/codex_session/muse_chat.rs` launches native chats and Ask continuations. |
@@ -91,6 +93,7 @@ For `plan_implement_review`, keep the stored graph frozen. Use the runtime graph
 - Keep pre-removal OpenCode records (tasks or launch manifests without `acp_backed`, interactive chats without the `acp` marker) untouched and excluded as unsupported; require `claude_acp_backed` for Claude tasks and launch manifests and `acp` for Claude chats. Reject retired records recursively without rewriting them.
 - Keep Claude inspection restricted with explicit tool selection. Only trusted writable runs load project customization. Trusted Review adds Bash and can change files. Require independent Full Access grants for mapped workflow profiles, Default chat and Review chat. Keep questions interactive. Verify the Forgra session origin and current authorization before resuming. Test through the embedded adapter and fake Claude CLI.
 - Do not add dangerous harness permission bypasses by default. Require explicit [repository trust](docs/cli.md#trust-and-connectors) for dangerous Codex profiles and custom Jira origins. Never transfer grants through global defaults. OpenCode writable runs require repository trust; Full Access requires separate explicit profile trust; read-only OpenCode runs must validate the managed `forgra-readonly` agent and capture incomplete permission or trust failures before submission.
+- Keep Copilot preview checks on new and loaded ACP sessions. Require repository trust for writes and a matching workflow or chat grant for Full Access. Never let a grant override restricted roles. Review receives a complete bounded text diff. Keep native credentials out of Forgra and use the fake CLI for tests.
 - Build every native Muse MSP host with `--disable-sandbox` exactly once on Windows, Linux and macOS. No fallback or toggle. Shell commands run as the local user with access outside the worktree and to the network. Require Git-local `unsandboxed-shell` for every shell-enabled launch and submission, including Review inside Git. Review always disables direct writes. Outside Git it also disables shell. Ask, Plan, Classification, restricted diagnostics, probes and forks disable both. Keep workspace, workflow Full Access, chat and chat Full Access grants independent. Never convert legacy Windows grants. Only the owning TUI can approve a launch, with all missing grants shown together and Cancel selected. Generic queue confirmation never authorizes a Muse permission.
 - When only sandbox posture differs, allow shell-disabled continuation and verified completed workflow result reuse with the original audit. Never resume a sandboxed shell-enabled session. Hand off completed chat context to a fresh session.
 - Recover interrupted writable Muse workflow steps only through the owning TUI. Fresh-session retry needs explicit confirmation, retains edits, archives the prior record, and rechecks workspace, invocation, selection, and authorization; only the sandbox setting may differ. Never replay the old session or resend uncertain input automatically.

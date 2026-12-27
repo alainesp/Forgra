@@ -13,6 +13,7 @@ pub enum HarnessKind {
     Antigravity,
     #[serde(rename = "opencode")]
     OpenCode,
+    Copilot,
     Muse,
     Claude,
     FakeCodex,
@@ -20,6 +21,7 @@ pub enum HarnessKind {
     FakeAntigravity,
     #[serde(rename = "fake_opencode")]
     FakeOpenCode,
+    FakeCopilot,
     FakeMuse,
 }
 
@@ -30,6 +32,7 @@ impl HarnessKind {
         Self::OpenCode,
         Self::Muse,
         Self::Claude,
+        Self::Copilot,
     ];
 
     pub fn from_harness_id(id: &str) -> Option<Self> {
@@ -37,6 +40,7 @@ impl HarnessKind {
             "codex" => Some(Self::Codex),
             "antigravity" | "agy" => Some(Self::Antigravity),
             "opencode" => Some(Self::OpenCode),
+            "copilot" => Some(Self::Copilot),
             "muse" => Some(Self::Muse),
             "claude" => Some(Self::Claude),
             _ => None,
@@ -49,10 +53,12 @@ impl HarnessKind {
             Self::Codex => "codex",
             Self::Antigravity => "antigravity",
             Self::OpenCode => "opencode",
+            Self::Copilot => "copilot",
             Self::Muse => "muse",
             Self::FakeCodex => "fake-codex",
             Self::FakeAntigravity => "fake-antigravity",
             Self::FakeOpenCode => "fake-opencode",
+            Self::FakeCopilot => "fake-copilot",
             Self::FakeMuse => "fake-muse",
         }
     }
@@ -63,6 +69,7 @@ impl HarnessKind {
             Self::Codex | Self::FakeCodex => "codex",
             Self::Antigravity | Self::FakeAntigravity => "agy",
             Self::OpenCode | Self::FakeOpenCode => "opencode",
+            Self::Copilot | Self::FakeCopilot => "copilot",
             Self::Muse | Self::FakeMuse => "muse",
         }
     }
@@ -72,11 +79,13 @@ impl HarnessKind {
             Self::Codex => "Codex",
             Self::Antigravity => "Antigravity",
             Self::OpenCode => "OpenCode",
+            Self::Copilot => "Copilot",
             Self::Muse => "Muse Code",
             Self::Claude => "Claude Code",
             Self::FakeCodex => "fake-codex",
             Self::FakeAntigravity => "fake-antigravity",
             Self::FakeOpenCode => "fake-opencode",
+            Self::FakeCopilot => "fake-copilot",
             Self::FakeMuse => "fake-muse",
         }
     }
@@ -87,6 +96,7 @@ impl HarnessKind {
             Self::Codex | Self::FakeCodex => Self::Codex,
             Self::Antigravity | Self::FakeAntigravity => Self::Antigravity,
             Self::OpenCode | Self::FakeOpenCode => Self::OpenCode,
+            Self::Copilot | Self::FakeCopilot => Self::Copilot,
             Self::Muse | Self::FakeMuse => Self::Muse,
         }
     }
@@ -98,8 +108,12 @@ impl HarnessKind {
     pub fn is_acp(self) -> bool {
         matches!(
             self.real_kind(),
-            Self::Antigravity | Self::OpenCode | Self::Claude
+            Self::Antigravity | Self::OpenCode | Self::Claude | Self::Copilot
         )
+    }
+
+    pub(crate) fn requires_acp_marker(self) -> bool {
+        matches!(self.real_kind(), Self::OpenCode | Self::Copilot)
     }
 }
 
@@ -139,6 +153,17 @@ pub enum HarnessRole {
 }
 
 impl HarnessRole {
+    pub(crate) fn is_review(self) -> bool {
+        matches!(
+            self,
+            Self::WorkflowReview
+                | Self::ReviewLow
+                | Self::ReviewMedium
+                | Self::ReviewHigh
+                | Self::ReviewXHigh
+        )
+    }
+
     pub(crate) fn read_only_role(self) -> bool {
         matches!(self, Self::Explain | Self::Classification)
     }
@@ -327,7 +352,14 @@ mod tests {
                 .iter()
                 .map(|harness| harness.harness_id())
                 .collect::<Vec<_>>(),
-            ["codex", "antigravity", "opencode", "muse", "claude"]
+            [
+                "codex",
+                "antigravity",
+                "opencode",
+                "muse",
+                "claude",
+                "copilot"
+            ]
         );
 
         for (kind, harness_id, command_name, display_name) in [
@@ -339,6 +371,7 @@ mod tests {
                 "Antigravity",
             ),
             (HarnessKind::OpenCode, "opencode", "opencode", "OpenCode"),
+            (HarnessKind::Copilot, "copilot", "copilot", "Copilot"),
             (HarnessKind::Muse, "muse", "muse", "Muse Code"),
             (HarnessKind::Claude, "claude", "claude", "Claude Code"),
         ] {
@@ -409,6 +442,14 @@ mod tests {
                 "fake-muse",
                 HarnessKind::Muse,
                 "fake_muse",
+            ),
+            (
+                HarnessKind::FakeCopilot,
+                "fake-copilot",
+                "copilot",
+                "fake-copilot",
+                HarnessKind::Copilot,
+                "fake_copilot",
             ),
             (
                 HarnessKind::FakeOpenCode,

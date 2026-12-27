@@ -1205,6 +1205,8 @@ fn review_checklist_wraps_opencode_trust_instructions() {
     render_to_text(&mut app, 80, 24);
     for code in [
         KeyCode::Char('p'),
+        KeyCode::Up, // Copilot
+        KeyCode::Up, // Claude Code
         KeyCode::Up, // Muse
         KeyCode::Up, // OpenCode
         KeyCode::Enter,
@@ -2906,7 +2908,13 @@ fn chat_header_right_aligns_modes_access_policies_and_review_for_all_providers()
             let buffer = render_to_buffer(&mut app, 200, 30);
             let area = app.layout.composer.unwrap();
             let header = buffer_row_text(&buffer, area.y, area.x, area.width);
-            let label = policy.display_label();
+            let label = if harness == InteractiveHarness::Copilot
+                && policy == ApprovalPolicy::ProviderAuto
+            {
+                ApprovalPolicy::Auto.display_label()
+            } else {
+                policy.display_label()
+            };
             assert!(
                 header.trim_end().ends_with(label),
                 "{harness:?} {policy:?}: {header}"
@@ -3872,10 +3880,16 @@ async fn review_provider_replay_and_default_permissions() {
         let (_tmp, root) = temp_git_root();
         fs::write(root.join("tracked.txt"), "changed").unwrap();
         fs::write(root.join("review-test"), "").unwrap();
+        if harness == InteractiveHarness::Copilot {
+            crate::copilot_trust::update(&root, false, false, false).unwrap();
+        }
         let mut app = test_app(root.clone());
         let (tx, mut rx) = mpsc::unbounded_channel();
         let (logs, _) = mpsc::unbounded_channel();
         app.open_chat_draft(harness, InteractivePreset::Plan, 0);
+        if harness == InteractiveHarness::Copilot {
+            app.composer.active_target_config_mut().model = Some("fixture".to_owned());
+        }
         let enter = KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE);
         for input in ["/review", "Fix findings 1 and 2", "/review", "/fresh"] {
             if input.starts_with("Fix") {
@@ -4004,7 +4018,8 @@ fn native_approval_chat_picker_cold_and_warm_render_is_disk_free() {
             for _ in 0..2 {
                 let text = render_to_text(&mut app, 120, 30);
                 assert!(
-                    text.contains("Auto (Native)") && text.contains("Use profile"),
+                    (text.contains("Auto (Native)") == (harness != InteractiveHarness::Copilot))
+                        && text.contains("Use profile"),
                     "{text}"
                 );
             }
@@ -4015,13 +4030,28 @@ fn native_approval_chat_picker_cold_and_warm_render_is_disk_free() {
             open
         );
         // With no explicit selection every provider starts on Use profile.
-        for _ in 0..3 {
+        for _ in 0..if harness == InteractiveHarness::Copilot {
+            2
+        } else {
+            3
+        } {
             app.handle_composer_popover_key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE));
         }
         app.handle_composer_popover_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
         for provider in InteractiveHarness::all() {
             let opts = app.interactive_harness_options(provider, InteractivePreset::Default);
-            assert_eq!(opts.approval_policy, Some(ApprovalPolicy::ProviderAuto));
+            assert_eq!(
+                opts.approval_policy,
+                Some(
+                    if provider == InteractiveHarness::Copilot
+                        || harness == InteractiveHarness::Copilot
+                    {
+                        ApprovalPolicy::Auto
+                    } else {
+                        ApprovalPolicy::ProviderAuto
+                    }
+                )
+            );
         }
     }
 }

@@ -204,8 +204,11 @@ fn difficulty_role_headers() -> [String; 2] {
 }
 
 fn preview_cell(primary: HarnessKind, preset: ModelPreset, role: HarnessRole) -> ProfileCell {
-    let (model, effort) =
-        onboarding_selection(primary, preset, role).unwrap_or(("Automatic", "Automatic"));
+    let (model, effort) = if primary == HarnessKind::Copilot {
+        ("From catalog", "If supported")
+    } else {
+        onboarding_selection(primary, preset, role).unwrap_or(("Automatic", "Automatic"))
+    };
     ProfileCell {
         model: model_label(model.strip_prefix("opencode-go/").unwrap_or(model)),
         effort: effort.to_owned(),
@@ -1323,6 +1326,13 @@ fn onboarding_catalog_warnings(
         !(entry.models == static_entry.models
             && entry.antigravity_model_labels == static_entry.antigravity_model_labels)
     });
+    if harness == HarnessKind::Copilot
+        && crate::harness_config::onboarding_roles().any(|info| {
+            crate::harness_config::copilot_selection(catalog, preset, info.role).is_none()
+        })
+    {
+        warnings.insert("Copilot needs a ranked model pair with supported efforts. Select missing models in Settings before running tasks.".to_owned());
+    }
     if usable {
         let entry = raw.expect("usable catalog has an entry");
         let mut seen = BTreeSet::new();

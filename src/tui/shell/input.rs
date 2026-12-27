@@ -436,6 +436,7 @@ impl TuiApp {
             InteractiveHarness::Codex,
             InteractiveHarness::Antigravity,
             InteractiveHarness::OpenCode,
+            InteractiveHarness::Copilot,
         ] {
             let live = self.tabs.iter().any(|tab| {
                 matches!(
@@ -1527,6 +1528,9 @@ impl TuiApp {
         if self.opencode_limits.shows_in(view) {
             self.opencode_limits
                 .on_open(OffsetDateTime::now_utc().unix_timestamp());
+        }
+        if view == LimitsView::Overview && self.owns_workspace() && self.show_copilot_limits() {
+            self.copilot_limits.open();
         }
         self.harness_limits_overlay = Some(HarnessLimitsOverlay {
             codex_read_due: view == LimitsView::Overview

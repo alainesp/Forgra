@@ -14,6 +14,11 @@ pub(super) fn run(mode: &str, harness: &str, args: &[String], record: &Path) -> 
     match (mode, harness, args.first().map(String::as_str)) {
         ("identity", "muse", _) | ("integration", "muse", _) => muse_probe(args),
         ("integration", "claude", _) => claude::run(args, record),
+        ("integration", "copilot", Some("--version")) => {
+            println!("GitHub Copilot CLI 1.0.129.");
+            Ok(())
+        }
+        ("integration", "copilot", Some("--acp")) => run_fake_copilot(record, args),
         ("integration", "agy", Some("acp")) => run_fake_acp(record),
         ("integration", "opencode", Some("acp")) => run_fake_opencode_acp(record),
         ("identity", "codex", Some("--version")) if args.len() == 1 => {
@@ -1026,4 +1031,173 @@ Return exactly one JSON object with no Markdown fences or surrounding prose. Inc
             json!({"harness":"agy","cwd":"work","args":["acp","--flag"],"stdin":"prompt\ntext"})
         );
     }
+}
+
+fn run_fake_copilot(record: &Path, args: &[String]) -> Result<()> {
+    assert_eq!(args[1], "--stdio");
+    if args.iter().any(|a| a == "--available-tools") {
+        assert_eq!(env::var("COPILOT_ALLOW_PROCESS_SPAWN")?, "false");
+        assert_eq!(env::var("COPILOT_PLUGIN_DIR_ONLY")?, "true");
+        assert!(args.iter().any(|a| a == "--disable-builtin-mcps"));
+        assert!(!args.iter().any(|a| a == "--allow-all"));
+    }
+    let scenario = env::var("FORGRA_FAKE_COPILOT").unwrap_or_default();
+    let session = "fixture-copilot";
+    let mode = "https://agentclientprotocol.com/protocol/session-modes#agent";
+    let full = if args.iter().any(|a| a == "--allow-all") || scenario == "unsafe" {
+        "on"
+    } else {
+        "off"
+    };
+    let mut model = json!("auto");
+    let mut effort = json!("medium");
+    let mut count = 0;
+    let mut waiting = None;
+    let update = |data: Value| {
+        println!(
+            "{}",
+            json!({"jsonrpc":"2.0","method":"session/update","params":{"sessionId":session,"update":data}})
+        )
+    };
+    for line in std::io::stdin().lock().lines() {
+        let m: Value = serde_json::from_str(&line?)?;
+        let mut id = m["id"].clone();
+        let p = &m["params"];
+        let result = match m["method"].as_str() {
+            Some("initialize") => {
+                assert_eq!(p["clientCapabilities"]["elicitation"]["form"], json!({}));
+                json!({"protocolVersion":1,"agentInfo":{"name":"Copilot","version":if scenario=="old"{"1.0.128"}else{"1.0.129"}},"_meta":{"steering":{"supported":true},"github.com/copilot":{"approveReadOnlyShellCommands":false}},"agentCapabilities":{"loadSession":true,"sessionCapabilities":{"close":{}},"promptCapabilities":{"image":true,"embeddedContext":true}}})
+            }
+            Some(method @ ("session/new" | "session/load" | "session/set_config_option")) => {
+                if method == "session/load" {
+                    update(
+                        json!({"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"REPLAY"}}),
+                    );
+                    update(json!({"sessionUpdate":"usage_update","usage":{"inputTokens":800}}));
+                }
+                if method == "session/new" {
+                    update(
+                        json!({"sessionUpdate":"available_commands_update","availableCommands":[{"name":"usage"}]}),
+                    );
+                }
+                if p["configId"] == "model" && scenario != "ignored" {
+                    model = p["value"].clone();
+                }
+                if p["configId"] == "reasoning_effort" {
+                    effort = p["value"].clone();
+                }
+                let mut options = json!([
+                    {"id":"mode","category":"mode","currentValue":mode,"options":[{"value":mode,"name":"Agent"}]},
+                    {"id":"model","category":"model","currentValue":model,"options":[{"value":"auto","name":"Auto"},{"value":"custom/Exact.ID","name":"Custom"}]},
+                    {"id":"allow_all","category":"permissions","currentValue":full}]);
+                if model != "auto" {
+                    options.as_array_mut().unwrap().push(json!({"id":"reasoning_effort","category":"thought_level","currentValue":effort,"options":[{"name":"Low","value":"low"},{"name":"High","value":"high"}]}));
+                }
+                if scenario == "missing" {
+                    options.as_array_mut().unwrap().remove(2);
+                }
+                if method == "session/new" && scenario == "conflicting-mode" {
+                    update(json!({"sessionUpdate":"current_mode_update","currentModeId":"auto"}));
+                }
+                if method == "session/load" && scenario == "unsafe-load" {
+                    options[2]["currentValue"] = json!("on");
+                }
+                if method == "session/set_config_option" && scenario == "conflicting-policy" {
+                    let mut changed = options.clone();
+                    changed[2]["currentValue"] = json!("on");
+                    update(json!({"sessionUpdate":"config_option_update","configOptions":changed}));
+                    update(json!({"sessionUpdate":"config_option_update","configOptions":options}));
+                }
+                if method == "session/set_config_option" && scenario == "conflicting-model" {
+                    let mut changed = options.clone();
+                    changed[1]["currentValue"] = json!("auto");
+                    update(json!({"sessionUpdate":"config_option_update","configOptions":changed}));
+                }
+                if scenario == "duplicate" {
+                    options
+                        .as_array_mut()
+                        .unwrap()
+                        .push(json!({"id":"allow_all","currentValue":"on"}));
+                }
+                if scenario == "disabled" && model != "auto" {
+                    options[1]["options"][1]["_meta"] = json!({"copilotEnablement":"disabled"});
+                }
+                json!({"sessionId":session,"configOptions":options})
+            }
+            Some("session/prompt") => {
+                let prompt = p["prompt"][0]["text"].as_str().unwrap();
+                super::record_invocation(
+                    &mut fs::OpenOptions::new().append(true).open(record)?,
+                    "copilot",
+                    &env::current_dir()?.display().to_string(),
+                    r#""acp-prompt""#,
+                    Some(prompt),
+                );
+                if scenario == "interrupt" {
+                    return Ok(());
+                }
+                if prompt.contains("FORGRA_COPILOT_PLAN_QUESTION")
+                    && fixture_schema_title(prompt).is_none()
+                {
+                    waiting = Some(id);
+                    println!(
+                        "{}",
+                        json!({"jsonrpc":"2.0","method":"elicitation/create","id":"interview","params":{"sessionId":session,"mode":"form","message":"Which file should the plan cover?","requestedSchema":{"type":"object","properties":{"file":{"type":"string"}},"required":["file"]}}})
+                    );
+                    std::io::stdout().flush()?;
+                    continue;
+                }
+                if scenario == "deny" {
+                    waiting = Some(id);
+                    println!(
+                        "{}",
+                        json!({"jsonrpc":"2.0","method":"session/request_permission","id":"write","params":{"sessionId":session,"toolCall":{"toolCallId":"t","kind":"edit","title":"Write"},"options":[{"kind":"allow_once","name":"Allow","optionId":"allow"},{"kind":"reject_once","name":"Deny","optionId":"deny"}]}})
+                    );
+                    std::io::stdout().flush()?;
+                    continue;
+                }
+                let schema = fixture_schema_title(prompt);
+                let text = if prompt == "/usage" {
+                    "Session Usage\n\nRequests: 0 Premium (0s)\nTokens: input 10, output 4, cached 0".into()
+                } else {
+                    opencode_response_text(prompt, schema.as_deref())?
+                        .replace("OpenCode", "Copilot")
+                };
+                update(
+                    json!({"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":text}}),
+                );
+                update(json!({"sessionUpdate":"usage_update","used":420,"size":1000}));
+                println!(
+                    "{}",
+                    json!({"jsonrpc":"2.0","method":"github.com/copilot/sessionEvent","params":{"sessionId":session,"type":"session.usage_checkpoint","data":{"totalNanoAiu":250000000,"totalPremiumRequests":1}}})
+                );
+                count += 1;
+                json!({"stopReason":"end_turn","usage":{"inputTokens":10*count,"outputTokens":4*count,"cachedReadTokens":2*count,"cachedWriteTokens":count}})
+            }
+            None if id == "interview" => {
+                id = waiting.take().unwrap();
+                assert_eq!(m["result"]["action"], "accept");
+                assert_eq!(m["result"]["content"]["file"], "README.md");
+                update(
+                    json!({"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"<forgra_plan>Plan for README.md</forgra_plan>"}}),
+                );
+                json!({"stopReason":"end_turn","usage":{"inputTokens":10,"outputTokens":4}})
+            }
+            None if id == "write" => {
+                assert_eq!(m["result"]["outcome"]["optionId"], "deny");
+                id = waiting.take().unwrap();
+                update(
+                    json!({"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"Denied"}}),
+                );
+                json!({"stopReason":"end_turn"})
+            }
+            Some("session/close") => json!({}),
+            Some("_session/steering") => json!({"outcome":"promptRequired"}),
+            Some("session/cancel") => break,
+            _ => bail!("Unexpected Copilot message"),
+        };
+        println!("{}", json!({"jsonrpc":"2.0","id":id,"result":result}));
+        std::io::stdout().flush()?;
+    }
+    Ok(())
 }

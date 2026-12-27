@@ -86,6 +86,18 @@ pub(in crate::tui) fn settings_harness_entries() -> &'static [HarnessKind] {
     HarnessKind::REAL_HARNESSES
 }
 
+pub(in crate::tui) fn provider_approval_entries(harness: HarnessKind) -> &'static [ApprovalPolicy] {
+    if harness.real_kind() == HarnessKind::Copilot {
+        &[
+            ApprovalPolicy::AskUser,
+            ApprovalPolicy::Auto,
+            ApprovalPolicy::FullAccess,
+        ]
+    } else {
+        settings_approval_entries()
+    }
+}
+
 pub(in crate::tui) fn settings_approval_entries() -> &'static [ApprovalPolicy] {
     &SETTINGS_APPROVAL_ENTRIES
 }

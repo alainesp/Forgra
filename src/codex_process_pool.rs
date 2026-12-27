@@ -1268,8 +1268,9 @@ fn main() {
     let proposal_test = ask && std::path::Path::new("proposal-test").exists();
     let approval_test = ask && std::path::Path::new("approval-test").exists();
     let full_review = review_test && std::path::Path::new("full-review").exists();
+    let copilot=ask && args.starts_with(&["--acp".into(),"--stdio".into()]);
     let acp = ask && (((full_review || approval_test) && args==["acp","--dangerously-skip-permissions"]) || args==["acp","--sandbox"] || ((review_test || proposal_test || approval_test || std::path::Path::new("image-output").exists()) && args==["acp"]));
-    if !acp && (args.len() != 2 || args[0] != "app-server" || args[1] != "--stdio") {
+    if !acp && !copilot && (args.len() != 2 || args[0] != "app-server" || args[1] != "--stdio") {
         std::process::exit(2);
     }
     let mode = env::var("FORGRA_CODEX_PROCESS_POOL_MODE").unwrap_or_else(|_| "default".to_owned());
@@ -1387,6 +1388,8 @@ fn main() {
                 }
             }
             let reply=match method.as_str() {
+                "initialize" if copilot=>"{\"agentInfo\": {\"name\": \"Copilot\", \"version\": \"1.0.129\"}, \"protocolVersion\": 1, \"agentCapabilities\": {\"loadSession\": true, \"promptCapabilities\": {\"image\": true}}, \"_meta\": {\"github.com/copilot\": {\"approveReadOnlyShellCommands\": false}}}",
+                "session/new"|"session/load"|"session/set_config_option" if copilot=>"{\"sessionId\": \"saved\", \"configOptions\": [{\"id\": \"mode\", \"currentValue\": \"https://agentclientprotocol.com/protocol/session-modes#agent\"}, {\"id\": \"model\", \"currentValue\": \"fixture\", \"options\": [{\"value\": \"fixture\", \"name\": \"Fixture\", \"_meta\": {\"supportsVision\": true}}]}, {\"id\": \"allow_all\", \"currentValue\": \"off\"}]}",
                 "initialize" if args[0]=="acp"=>"{\"protocolVersion\":1,\"agentCapabilities\":{\"sessionCapabilities\":{\"resume\":{}}}}",
                 "thread/start"|"thread/resume" if std::path::Path::new("native-policy").exists()=>{
                     let mode=std::fs::read_to_string("native-policy").unwrap();
@@ -1537,8 +1540,8 @@ fn main() {
                     stdout.write_all(b"{\"method\":\"thread/tokenUsage/updated\",\"params\":{\"threadId\":\"saved\",\"tokenUsage\":{\"total\":{\"inputTokens\":120,\"outputTokens\":8,\"cachedInputTokens\":0}}}}\n").unwrap();
                     "{}"
                 }
-                "session/prompt" if proposal_test && line.contains("probe-plan")=>{
-                    assert_eq!(args, ["acp","--sandbox"]);
+                "session/prompt" if proposal_test && line.contains("probe-plan") && (!copilot || args.iter().any(|a|a=="--available-tools"))=>{
+                    if copilot {assert!(args.iter().any(|a|a=="--available-tools"));}else{assert_eq!(args, ["acp","--sandbox"]);}
                     assert!(line.contains("<proposed_plan>"));
                     if line.contains("probe-plan-question") {
                         stdout.write_all(b"{\"method\":\"session/update\",\"params\":{\"sessionId\":\"saved\",\"update\":{\"sessionUpdate\":\"agent_message_chunk\",\"content\":{\"type\":\"text\",\"text\":\"Which option?\"}}}}\n").unwrap();
@@ -1558,7 +1561,7 @@ fn main() {
                     continue;
                 }
                 "session/prompt" if review_test && line.contains("Inspect all staged")=>{
-                    assert_eq!(args, ["acp","--sandbox"]);
+                    if copilot {assert!(args.iter().any(|a|a=="--available-tools"));}else{assert_eq!(args, ["acp","--sandbox"]);}
                     stdout.write_all(b"{\"method\":\"session/update\",\"params\":{\"sessionId\":\"saved\",\"update\":{\"sessionUpdate\":\"agent_message_chunk\",\"content\":{\"type\":\"text\",\"text\":\"1. First finding\\n2. Second finding\"}}}}\n").unwrap();
                     "{\"stopReason\":\"end_turn\"}"
                 }
@@ -1568,7 +1571,7 @@ fn main() {
                 }
                 "session/prompt"=>{
                     if approval_test { std::fs::write("approval-args",args.join(" ")).unwrap(); }
-                    if review_test || proposal_test { assert_eq!(args, ["acp"]); }
+                    if !copilot && (review_test || proposal_test) { assert_eq!(args, ["acp"]); }
                     if let Ok(status) = std::fs::read_to_string("compact-status") {
                         writeln!(stdout,"{{\"method\":\"session/update\",\"params\":{{\"sessionId\":\"saved\",\"update\":{{\"sessionUpdate\":\"compaction_update\",\"status\":{},\"compactionId\":\"maintenance\"}}}}}}",json_string(&status)).unwrap();
                     }
@@ -1892,6 +1895,12 @@ fn json_id(line: &str) -> Option<String> {
                     temp.path().join(format!("agy{}", env::consts::EXE_SUFFIX)),
                 )
                 .unwrap();
+                fs::copy(
+                    &executable,
+                    temp.path()
+                        .join(format!("copilot{}", env::consts::EXE_SUFFIX)),
+                )
+                .unwrap();
             }
             let record_path = temp.path().join("processes.txt");
             let env_guard = PathEnvGuard::prepend(temp.path(), &record_path, mode);
@@ -1950,6 +1959,7 @@ fn json_id(line: &str) -> Option<String> {
                 #[cfg(windows)]
                 ("PATHEXT", env::var_os("PATHEXT")),
                 ("PATH", original_path),
+                ("COPILOT_HOME", env::var_os("COPILOT_HOME")),
                 (
                     "FORGRA_CODEX_PROCESS_POOL_RECORD",
                     env::var_os("FORGRA_CODEX_PROCESS_POOL_RECORD"),
@@ -1964,6 +1974,7 @@ fn json_id(line: &str) -> Option<String> {
             // this guard restores the original values before releasing it.
             unsafe {
                 env::set_var("PATH", joined_path);
+                env::set_var("COPILOT_HOME", path.join("copilot-home"));
                 env::set_var("FORGRA_CODEX_PROCESS_POOL_RECORD", record_path);
                 env::set_var("FORGRA_CODEX_PROCESS_POOL_MODE", mode);
             }

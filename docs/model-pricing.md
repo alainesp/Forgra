@@ -40,6 +40,12 @@ Subscription consumption is distinct from the API-equivalent cost tables on this
 
 Maintenance procedure: before revising static assignments, compare contemporaneous coding benchmark results for every candidate, weekly and then five-hour subscription consumption, provider access, advertised effort availability in provider catalogs, and base OpenCode Go allowances. Re-fetch the [leaderboard](https://aicodingdaily.com/leaderboard), [usage comparison](https://aicodingdaily.com/subscription-usage), provider guidance, model feeds and Go allowance pages; record the review date and any evidence gaps. Update the canonical matrix, central selection code, regression tests, onboarding warnings and dated rationale together. Preserve stored identifiers, effort capitalization and historical explicit selections. Do not infer subscription consumption from API-equivalent rates, and do not treat static fallback entries or unprobed models as proof of provider access.
 
+## Copilot
+
+[Copilot ACP](copilot.md) reports session usage independently of subscription limits. Forgra keeps reported USD, AI credits, premium requests and estimated API equivalents separate. Credits use the difference between confirmed cumulative nano-AIU readings divided by one billion. Missing counters remain unknown. Replayed session history contributes no new usage.
+
+Only confirmed model identities with reviewed vendor rates are eligible for API estimates. A display name, Auto, mixed routing or a user-configured endpoint cannot establish that identity. No price or account quota is derived from the model multiplier. The Windows loopback qualification produced no billable evidence. Account windows and nonzero billing remain unqualified against GitHub.
+
 ## OpenCode
 
 Forgra displays Go allowances and Console spend budgets that OpenCode itself reports through its native usage-limits API (see [Provider quotas](tui.md#provider-quotas)); it does not infer quotas from model names, read upstream credentials, or guess missing limits. These limits are optional, depend on OpenCode's native service and installed version, and can be unavailable or signed out. OpenCode reports token usage at prompt boundaries, while the live display counts observed text with the shared ACP character estimator until token counters cover it.

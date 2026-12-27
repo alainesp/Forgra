@@ -168,6 +168,20 @@ enum TrustCommand {
         #[arg(long)]
         json: bool,
     },
+    /// Trust Copilot project configuration. Shell commands may run unsandboxed.
+    Copilot {
+        #[arg(long)]
+        target: Option<Utf8PathBuf>,
+        #[arg(long)]
+        workflow_full_access: bool,
+        #[arg(long)]
+        chat_full_access: bool,
+        /// Revoke selected Full Access grants, or all Copilot trust if no scope is given.
+        #[arg(long)]
+        revoke: bool,
+        #[arg(long)]
+        json: bool,
+    },
     /// Workspace trust enables project instructions, skills and integrations.
     Muse {
         #[arg(value_enum, default_value = "inspect")]
@@ -921,6 +935,25 @@ fn run_trust_command(command: TrustCommand) -> Result<()> {
         } => {
             let target = target.unwrap_or(current_utf8_dir()?);
             let report = crate::claude_trust::update(&target, action, scope)?;
+            let text = serde_json::to_string_pretty(&report)?;
+            print_value_or_text(json, &report, || text)
+        }
+        TrustCommand::Copilot {
+            target,
+            workflow_full_access,
+            chat_full_access,
+            revoke,
+            json,
+        } => {
+            if !revoke {
+                eprintln!("{}", crate::copilot_trust::WARNING);
+            }
+            let report = crate::copilot_trust::update(
+                &target.unwrap_or(current_utf8_dir()?),
+                workflow_full_access,
+                chat_full_access,
+                revoke,
+            )?;
             let text = serde_json::to_string_pretty(&report)?;
             print_value_or_text(json, &report, || text)
         }

@@ -95,6 +95,7 @@ pub(crate) async fn discover(program: &Path) -> Result<HarnessCatalogEntry> {
             .context("missing Claude Code session")?;
         let mut session = Session {
             provider: Some(HarnessKind::Claude),
+            copilot: None,
             session_id: id.into(),
             cwd: dir.to_owned(),
             last_session_usd: None,

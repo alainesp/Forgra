@@ -494,6 +494,7 @@ impl ChartLocStats {
 
 #[derive(Debug, Clone, Default)]
 pub(super) struct ChartsTotals {
+    copilot: super::task_cost::CopilotCharges,
     priced: bool,
     pub(super) known_cost_usd: f64,
     pub(super) cost_incomplete: bool,
@@ -577,6 +578,7 @@ struct AskContribution {
 
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
 struct StepContribution {
+    copilot: super::task_cost::CopilotCharges,
     known_cost_usd: Option<f64>,
     cost_incomplete: bool,
     text_estimated: bool,

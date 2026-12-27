@@ -62,6 +62,7 @@ impl QuotaModel {
 
     pub(in crate::tui) fn new(harness: HarnessKind, model: Option<String>) -> Option<Self> {
         match harness.real_kind() {
+            HarnessKind::Copilot => None,
             HarnessKind::Muse => Some(Self::Muse),
             HarnessKind::Claude => Some(Self::Claude),
             HarnessKind::Codex => Some(Self::Codex),
@@ -70,6 +71,7 @@ impl QuotaModel {
             HarnessKind::FakeCodex
             | HarnessKind::FakeAntigravity
             | HarnessKind::FakeOpenCode
+            | HarnessKind::FakeCopilot
             | HarnessKind::FakeMuse => {
                 unreachable!("real_kind normalizes fake harness variants")
             }
@@ -269,6 +271,7 @@ impl TuiApp {
         if self.composer.mode == ComposerMode::Interactive {
             match self.composer.interactive_harness {
                 InteractiveHarness::Claude => return vec![QuotaModel::Claude],
+                InteractiveHarness::Copilot => return vec![],
                 InteractiveHarness::Muse => return vec![QuotaModel::Muse],
                 InteractiveHarness::Codex => return vec![QuotaModel::Codex],
                 InteractiveHarness::OpenCode => {

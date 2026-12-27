@@ -3913,7 +3913,7 @@ pub(super) async fn run_codex_session_turn(
     }
     launch.options.verify_permissions(&launch.cwd)?;
     if let Some(target) = &launch.options.review
-        && !target.prepare(&launch.cwd, &mut launch.options.prompt)?
+        && !target.prepare(&launch.cwd, &mut launch.options.prompt, launch.harness)?
     {
         return Ok(CodexSessionEvent::EmptyReview);
     }

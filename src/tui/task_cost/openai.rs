@@ -135,6 +135,10 @@ static BY_ID: LazyLock<HashMap<&str, &Model>> = LazyLock::new(|| {
         .collect()
 });
 
+pub(super) fn contains(id: &str) -> bool {
+    BY_ID.contains_key(id)
+}
+
 fn dated_family(id: &str) -> Option<&str> {
     let (family, suffix) = id.split_at_checked(id.len().checked_sub(11)?)?;
     let date = suffix.strip_prefix('-')?;

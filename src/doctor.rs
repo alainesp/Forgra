@@ -49,8 +49,10 @@ pub(crate) enum Readiness {
 impl HarnessCapability {
     pub(crate) fn executable_available(&self) -> bool {
         self.available
-            || (matches!(self.name.as_str(), "antigravity" | "muse" | "claude")
-                && self.path.is_some())
+            || (matches!(
+                self.name.as_str(),
+                "antigravity" | "muse" | "claude" | "copilot"
+            ) && self.path.is_some())
     }
 
     pub(crate) fn readiness(&self) -> Readiness {
@@ -67,6 +69,7 @@ impl HarnessCapability {
         } else if self.auth.contains("signed in")
             || self.auth.contains("not required")
             || self.auth.contains("ACP v1 confirmed")
+            || self.auth.contains("ACP v1 session ready")
         {
             Readiness::Ready
         } else {
@@ -277,6 +280,35 @@ fn check_harness(harness: HarnessKind, options: DoctorOptions) -> HarnessCapabil
         return crate::claude::diagnose();
     }
     let status = command_status(harness.command_name(), VERSION_ARGS);
+    if harness == HarnessKind::Copilot {
+        let trusted = current_utf8_dir().is_ok_and(|cwd| crate::copilot_trust::trusted(&cwd));
+        let probe = if status.version.is_some() {
+            std::thread::spawn(|| -> anyhow::Result<_> {
+                tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()?
+                    .block_on(crate::acp::copilot::discover(false))
+            })
+            .join()
+            .unwrap_or_else(|_| Err(anyhow::anyhow!("Copilot probe interrupted")))
+        } else {
+            Err(anyhow::anyhow!("Copilot executable or version unavailable"))
+        };
+        return HarnessCapability {
+            name: name.into(),
+            available: probe.is_ok(),
+            path: status.path,
+            version: status.version,
+            auth: match probe {
+                Ok(entry) => format!("ACP v1 session ready, {} model choices", entry.models.len()),
+                Err(error) => crate::log_redaction::redact_secrets(&format!("{error:#}")),
+            },
+            adapter: format!(
+                "{} · repository trusted {trusted} · writable shell sandbox unconfirmed",
+                harness_adapter_detail(harness).unwrap()
+            ),
+        };
+    }
     let acp_available = status.version.is_some()
         && command_status(harness.command_name(), &["acp", "--help"])
             .version
@@ -427,6 +459,7 @@ fn harness_adapter_detail(harness: HarnessKind) -> Option<&'static str> {
         HarnessKind::Claude => {
             Some("Claude Code (embedded ACP v1), restricted inspection, forgra trust claude")
         }
+        HarnessKind::Copilot => Some("copilot --acp --stdio (ACP v1, minimum 1.0.129)"),
         HarnessKind::Muse => {
             Some("muse serve --disable-sandbox (MSP), run CLI Doctor for a live probe")
         }
@@ -436,6 +469,7 @@ fn harness_adapter_detail(harness: HarnessKind) -> Option<&'static str> {
         HarnessKind::FakeCodex
         | HarnessKind::FakeAntigravity
         | HarnessKind::FakeOpenCode
+        | HarnessKind::FakeCopilot
         | HarnessKind::FakeMuse => None,
     }
 }
@@ -630,6 +664,11 @@ mod tests {
                     HarnessKind::Claude,
                     "claude",
                     "Claude Code (embedded ACP v1), restricted inspection, forgra trust claude"
+                ),
+                (
+                    HarnessKind::Copilot,
+                    "copilot",
+                    "copilot --acp --stdio (ACP v1, minimum 1.0.129)"
                 ),
             ]
         );

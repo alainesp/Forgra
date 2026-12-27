@@ -654,6 +654,9 @@ impl Page {
         }
         add("All matching steps".into(), self.accent());
         add(token_mix(&data.totals), Style::default());
+        if let Some(charges) = data.totals.copilot.text() {
+            add(format!("Copilot · {charges}"), Style::default());
+        }
         add(
             format!(
                 "Unpriced tokens {}",

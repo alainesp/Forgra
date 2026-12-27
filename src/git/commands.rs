@@ -163,7 +163,7 @@ where
     ensure_output_success(run_git_command(command, &args)?)
 }
 
-fn git_env_path(path: &Utf8Path) -> std::borrow::Cow<'_, str> {
+pub(super) fn git_env_path(path: &Utf8Path) -> std::borrow::Cow<'_, str> {
     let raw = path.as_str();
     #[cfg(windows)]
     if let Some(stripped) = raw.strip_prefix(r"\\?\UNC\") {

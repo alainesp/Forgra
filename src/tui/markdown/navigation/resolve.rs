@@ -176,14 +176,7 @@ pub(in crate::tui) enum ImageScope<'a> {
     Ask(AskKey, Utf8PathBuf),
 }
 
-// Automatic reads use the same lease checks as navigation, but never follow
-// redirects or grant access to privileged task artifacts.
-pub(in crate::tui) fn read_image(
-    base: &Utf8Path,
-    owner: ImageScope<'_>,
-    dest: &str,
-) -> Result<(Utf8PathBuf, Vec<u8>)> {
-    use crate::tui::image_history::source::{direct, read};
+pub(in crate::tui) fn image_path(dest: &str) -> Result<Utf8PathBuf> {
     let raw = dest.split('#').next().unwrap_or("");
     let decoded = decoded_local_path(raw)?;
     let drive = decoded.as_bytes().get(1) == Some(&b':');
@@ -191,7 +184,75 @@ pub(in crate::tui) fn read_image(
         !decoded.is_empty() && !decoded[if drive { 2 } else { 0 }..].contains(':'),
         "Remote or unsafe image path"
     );
-    let path = Utf8Path::new(&decoded);
+    ensure!(
+        !Utf8Path::new(&decoded).is_absolute()
+            || Utf8Path::new(raw).is_absolute()
+            || raw
+                .get(..8)
+                .is_some_and(|s| s.eq_ignore_ascii_case("file:///")),
+        "Encoded image root"
+    );
+    Ok(decoded.into())
+}
+
+fn external_image(path: &Utf8Path) -> Result<Vec<u8>> {
+    use crate::tui::image_history::source::{direct, read};
+    ordinary(path)?;
+    ensure!(
+        !path
+            .iter()
+            .any(|part| part.eq_ignore_ascii_case("generated_images")),
+        "Generated images require verified history"
+    );
+    let root = path.ancestors().last().context("Missing image root")?;
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::Storage::FileSystem::GetDriveTypeW;
+        use windows_sys::Win32::System::WindowsProgramming::DRIVE_REMOTE;
+        let drive: Vec<_> = root
+            .as_str()
+            .replace('/', "\\")
+            .encode_utf16()
+            .chain([0])
+            .collect();
+        // SAFETY: the drive root is NUL terminated and live for the call.
+        ensure!(
+            unsafe { GetDriveTypeW(drive.as_ptr()) } != DRIVE_REMOTE,
+            "Remote image drive"
+        );
+    }
+    direct(root, path)?;
+    check_worktrees(root, path)?;
+    read(root, path)
+}
+
+fn check_worktrees(root: &Utf8Path, path: &Utf8Path) -> Result<()> {
+    // A linked Git worktree can live outside Forgra's own pool. Never
+    // borrow another checkout's lease via the absolute-path exception.
+    for dir in path.ancestors().skip(1).take_while(|dir| *dir != root) {
+        match dir.join(".git").symlink_metadata() {
+            Ok(meta) => ensure!(
+                meta.is_dir() && !crate::path_containment::redirected(&meta),
+                "Unauthorized worktree"
+            ),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e.into()),
+        }
+    }
+    Ok(())
+}
+
+// Automatic reads use the same lease checks as navigation, but never follow
+// redirects or grant access to privileged task artifacts.
+pub(in crate::tui) fn read_image(
+    base: &Utf8Path,
+    owner: ImageScope<'_>,
+    dest: &str,
+    current: bool,
+) -> Result<(Utf8PathBuf, Vec<u8>)> {
+    use crate::tui::image_history::source::{direct, read};
+    let decoded = image_path(dest)?;
+    let path = decoded.as_path();
     let mut initial = Scope {
         workspace: base.to_owned(),
         checkout: base.to_owned(),
@@ -271,6 +332,14 @@ pub(in crate::tui) fn read_image(
     } else {
         None
     };
+    // Only display-time current files may cross the workspace boundary.
+    // Capture and digest recovery keep their original authorization.
+    if current && path.is_absolute() && !path.starts_with(base) {
+        ensure!(image_history::supported(path), "Unsupported image format");
+        let bytes = external_image(path)?;
+        scope.verify()?;
+        return Ok((decoded, bytes));
+    }
     // Explicit workspace outputs have their own root even when the owner
     // runs in a subdirectory or a leased checkout. Never grant task access.
     let path = path.strip_prefix(".").unwrap_or(path);
@@ -292,6 +361,9 @@ pub(in crate::tui) fn read_image(
         ordinary(requested.strip_prefix(root)?)?;
     }
     direct(root, &requested)?;
+    // A nested checkout is outside this lease for captures and digest
+    // recovery too. The authorized root itself may have a Git worktree file.
+    check_worktrees(root, &requested)?;
     let target_scope = if workspace_output {
         Scope {
             root: base.to_owned(),

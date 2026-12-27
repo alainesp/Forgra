@@ -394,13 +394,17 @@ impl CompletionResult {
                         if index > 0 {
                             text.push_line(Line::default());
                         }
-                        if row.issue.contains("![") {
+                        if crate::tui::image_history::has_image(row.issue) {
                             let prefix = Line::styled(
                                 format!("[{}] ", row.impact.label()),
                                 review_severity_color(row.impact, palette),
                             );
-                            let mut doc =
-                                review_issue_preview(row.issue.trim(), prefix, width, palette);
+                            let mut doc = prefixed_assistant_preview(
+                                row.issue.trim(),
+                                prefix,
+                                width,
+                                palette,
+                            );
                             let line = text.lines.len();
                             text.lines.append(&mut doc.text.lines);
                             documents.push((line, doc));
@@ -424,7 +428,11 @@ impl CompletionResult {
                 }
             }
             Self::Git(message) => commit_message_body_text(message),
-            Self::Json(text) if text.contains("![") => {
+            Self::Json(text)
+                if text
+                    .lines()
+                    .any(|line| crate::tui::image_history::json_image_field(line).is_some()) =>
+            {
                 let mut lines = vec![];
                 let mut documents = vec![];
                 for line in text.lines() {

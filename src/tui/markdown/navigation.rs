@@ -247,6 +247,13 @@ impl TuiApp {
     }
 
     pub(in crate::tui) fn activate_document_link(&mut self, x: u16, y: u16) -> bool {
+        #[cfg(all(test, feature = "tui-harness-tests"))]
+        if let Some(tx) = self.images.test_viewer.clone() {
+            return self.activate_document_link_with(x, y, move |request| {
+                tx.send(request.clone())?;
+                Ok(())
+            });
+        }
         self.activate_document_link_with(x, y, launch::system)
     }
 
@@ -262,6 +269,9 @@ impl TuiApp {
             use model_images::Action as ImageAction;
             match action {
                 ImageAction::Open(source, expected) => {
+                    if source.current_file() {
+                        self.images.retry_failed_preview(&source);
+                    }
                     let tx = self.runtime_tx.clone();
                     let started = std::thread::Builder::new()
                         .name("forgra-image-viewer".into())
@@ -289,7 +299,9 @@ impl TuiApp {
                         self.error_message = Some(format!("Cannot open image: {error}"));
                     }
                 }
-                ImageAction::Notice(reason) => self.status_message = Some(reason),
+                ImageAction::Notice(reason) => {
+                    self.status_message = Some(format!("Image unavailable: {reason}"));
+                }
                 ImageAction::Navigate(dest, anchor_row) => {
                     let task = match &scope {
                         ImageScope::Session(_, ask) => ask.map(|key| (key.task, "ask".to_owned())),

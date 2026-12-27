@@ -152,6 +152,21 @@ impl Catalog {
         self.legacy = Some(store);
         Ok(())
     }
+
+    // A download link can select a saved generation only when the provider
+    // verified that destination for this exact turn or execution.
+    pub(in crate::tui) fn generation(
+        &self,
+        source: &OriginalRef,
+        path: &Utf8Path,
+    ) -> Option<&Metadata> {
+        self.entries.iter().rev().find(|entry| {
+            entry.direct
+                && entry.owner() == &source.owner
+                && entry.generation_path.as_deref() == Some(path)
+        })
+    }
+
     pub(in crate::tui) fn legacy(
         &self,
         path: &str,
@@ -171,10 +186,7 @@ impl Catalog {
                 .or_else(|| self.turns.last().filter(|_| generation.is_none()))?
                 .1
         };
-        Some(OriginalRef {
-            store: store.clone(),
-            source: Reference::Current(path.to_owned()),
-        })
+        Some(OriginalRef::new(store, Reference::Current(path.to_owned())))
     }
 }
 
@@ -184,26 +196,13 @@ enum Reference {
     Saved(Uuid, usize, Option<String>),
 }
 
-#[derive(Debug, Clone)]
+// Preview keys need the immutable read identity only. The store's shared
+// completion receipt belongs to writers and must not travel with cache keys.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub(in crate::tui) struct OriginalRef {
-    store: ImageStore,
+    base: Utf8PathBuf,
+    owner: Owner,
     source: Reference,
-}
-
-impl PartialEq for OriginalRef {
-    fn eq(&self, other: &Self) -> bool {
-        self.store.owner == other.store.owner
-            && self.store.base == other.store.base
-            && self.source == other.source
-    }
-}
-impl Eq for OriginalRef {}
-impl std::hash::Hash for OriginalRef {
-    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-        self.store.owner.hash(state);
-        self.store.base.hash(state);
-        self.source.hash(state);
-    }
 }
 
 impl Metadata {
@@ -211,10 +210,10 @@ impl Metadata {
         &self.store.owner
     }
     pub(in crate::tui) fn original_ref(&self) -> OriginalRef {
-        OriginalRef {
-            store: self.store.clone(),
-            source: Reference::Saved(self.id, self.revision, self.digest.clone()),
-        }
+        OriginalRef::new(
+            &self.store,
+            Reference::Saved(self.id, self.revision, self.digest.clone()),
+        )
     }
     pub(in crate::tui) fn ask_answer(&self) -> bool {
         matches!(&self.store.owner, Owner::Execution{step,..} if step=="ask")
@@ -222,6 +221,22 @@ impl Metadata {
 }
 
 impl OriginalRef {
+    fn new(store: &ImageStore, source: Reference) -> Self {
+        Self {
+            base: store.base.clone(),
+            owner: store.owner.clone(),
+            source,
+        }
+    }
+
+    pub(in crate::tui) fn external(&self, path: &Utf8Path) -> bool {
+        path.is_absolute()
+            && !path.starts_with(&self.base)
+            && !path
+                .iter()
+                .any(|part| part.eq_ignore_ascii_case("generated_images"))
+    }
+
     pub(in crate::tui) fn current_file(&self) -> bool {
         matches!(self.source, Reference::Current(_))
     }
@@ -229,7 +244,11 @@ impl OriginalRef {
     fn read(&self) -> Result<Resolved> {
         #[cfg(all(test, feature = "tui-harness-tests"))]
         crate::tui::guarded_fs::check();
-        let store = &self.store;
+        let store = ImageStore {
+            base: self.base.clone(),
+            owner: self.owner.clone(),
+            last: Default::default(),
+        };
         match &self.source {
             Reference::Current(path) => store.current_file(path),
             Reference::Saved(id, revision, digest) => {
@@ -255,6 +274,9 @@ impl OriginalRef {
     pub(in crate::tui) fn decode(&self) -> Result<(image::DynamicImage, String, Provenance)> {
         let resolved = self.read()?;
         let (meta, frame) = codec::decode(&resolved.bytes)?;
+        if self.current_file() {
+            check_extension(&resolved.path, &meta)?;
+        }
         Ok((
             frame.context("Too large to preview")?,
             meta.digest,
@@ -271,11 +293,20 @@ impl OriginalRef {
             return Ok(None);
         }
         let meta = codec::inspect(&bytes)?;
-        let ext = path.extension().unwrap_or_default().to_ascii_lowercase();
+        check_extension(&path, &meta)?;
         ensure!(
-            ext == meta.extension || (ext == "jpeg" && meta.extension == "jpg"),
-            "Invalid image extension"
+            !self.current_file() || meta.preview,
+            "Image exceeds decoding limits"
         );
         Ok(Some(path))
     }
+}
+
+fn check_extension(path: &Utf8Path, meta: &Original) -> Result<()> {
+    let ext = path.extension().unwrap_or_default().to_ascii_lowercase();
+    ensure!(
+        ext == meta.extension || (ext == "jpeg" && meta.extension == "jpg"),
+        "Image content does not match file extension"
+    );
+    Ok(())
 }

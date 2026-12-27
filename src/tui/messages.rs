@@ -433,7 +433,7 @@ impl TuiApp {
             TuiMessage::CurrentImageChanged(error) => {
                 self.images.invalidate();
                 self.status_message = Some(error.map_or_else(
-                    || "Image changed. Refreshing preview. Ctrl+click again to open.".into(),
+                    || "Image changed. Refreshing preview. Click again to open.".into(),
                     |reason| format!("Image unavailable: {reason}"),
                 ));
             }

@@ -23,18 +23,12 @@ impl LinkCapture {
                 id,
                 ..
             }) => {
-                let raw = match link_type {
-                    LinkType::Inline => markup.rsplit_once("]("),
-                    LinkType::Reference | LinkType::Collapsed | LinkType::Shortcut => {
-                        definition(id).and_then(|s| s.split_once("]:"))
-                    }
-                    _ => None,
-                };
                 *active = Some(Self {
-                    destination: raw
-                        .and_then(|(_, tail)| windows_destination(tail, dest_url))
-                        .unwrap_or(dest_url)
-                        .to_owned(),
+                    destination: windows_destination(markup, *link_type, dest_url, || {
+                        definition(id)
+                    })
+                    .unwrap_or(dest_url)
+                    .to_owned(),
                     label: String::new(),
                 });
             }
@@ -56,7 +50,19 @@ impl LinkCapture {
 
 // Markdown consumes backslashes before punctuation. Match the parsed destination
 // against its source so titles and closing delimiters stay outside the path.
-fn windows_destination<'a>(tail: &'a str, parsed: &str) -> Option<&'a str> {
+pub(in crate::tui) fn windows_destination<'a>(
+    markup: &'a str,
+    link_type: LinkType,
+    parsed: &str,
+    definition: impl FnOnce() -> Option<&'a str>,
+) -> Option<&'a str> {
+    let (_, tail) = match link_type {
+        LinkType::Inline => markup.rsplit_once("](")?,
+        LinkType::Reference | LinkType::Collapsed | LinkType::Shortcut => {
+            definition()?.split_once("]:")?
+        }
+        _ => return None,
+    };
     let raw = tail.trim_start().trim_start_matches('<');
     if !raw.contains('\\') || parsed.contains('/') {
         return None;

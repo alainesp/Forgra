@@ -537,6 +537,7 @@ impl SelectableTextBody {
         // Markdown documents intact for link navigation and selection reflow.
         let mut parts = Vec::new();
         let mut shift = 0;
+        let single_row = start.row == end.row;
         for (at, label, height, id) in self.images.additions() {
             let row = at + shift;
             let count = height + usize::from(label.is_some());
@@ -547,8 +548,12 @@ impl SelectableTextBody {
             if row + count <= start.row {
                 continue;
             }
-            // A blank run inside Markdown is already skipped by copy_fragment.
-            if (label.is_none() || (all && matches!(id, model_images::LabelId::Embedded(_))))
+            // Allow selecting a label itself, but keep synthetic labels out of
+            // Markdown ranges. copy_fragment already skips their empty runs.
+            let label = label.filter(|_| {
+                !matches!(id, model_images::LabelId::Embedded(_)) || (single_row && !all)
+            });
+            if label.is_none()
                 && self
                     .documents
                     .iter()

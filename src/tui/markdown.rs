@@ -9,7 +9,9 @@ pub(super) mod navigation;
 pub(super) use layout::*;
 mod mermaid;
 mod reference;
+pub(super) use reference::windows_destination;
 mod renderer;
+pub(super) use renderer::{bare_urls, markdown_options};
 mod table;
 
 #[cfg(test)]

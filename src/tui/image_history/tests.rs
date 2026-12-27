@@ -70,6 +70,13 @@ fn redirected_sources_and_manifest_directories_are_rejected() {
     };
     link(&store.base.join("redirect"));
     assert!(store.legacy("redirect/image".into()).is_err());
+    let outside = tempfile::tempdir().unwrap();
+    let redirected = Utf8Path::from_path(outside.path())
+        .unwrap()
+        .join("redirect");
+    link(&redirected);
+    fs::write(real.join("image.png"), sample(ImageFormat::Png)).unwrap();
+    assert!(store.legacy(redirected.join("image.png").into()).is_err());
     let dir = store.directory().unwrap();
     fs::create_dir_all(dir.parent().unwrap()).unwrap();
     link(&dir);
@@ -1332,4 +1339,87 @@ fn summary_restores_provider_order_and_empty_correction_retires_markdown() {
     assert_eq!(store.metadata(ids.clone()).unwrap().len(), 2);
     let copied = store.clipboard("reply".into(), ids).unwrap();
     assert!(copied.find(".png)").unwrap() < copied.find(".gif)").unwrap());
+}
+
+#[test]
+fn nested_linked_worktree_is_not_a_source_for_links_or_embeds() {
+    let (_temp, store) = session();
+    let nested = store.base.join("nested");
+    fs::create_dir(&nested).unwrap();
+    fs::write(nested.join(".git"), "gitdir: elsewhere").unwrap();
+    let photo = nested.join("photo.png");
+    fs::write(&photo, sample(ImageFormat::Png)).unwrap();
+    for path in ["nested/photo.png", photo.as_str()] {
+        assert!(store.legacy(path.to_owned()).is_err());
+    }
+    let capture = store.markdown("reply".into(), "![private](nested/photo.png)");
+    assert!(store.resolve(capture.current[0]).is_err());
+}
+
+#[test]
+fn current_external_images_require_local_regular_files_and_matching_formats() {
+    let (_temp, store) = session();
+    let root = tempfile::tempdir().unwrap();
+    let root = Utf8Path::from_path(root.path()).unwrap();
+    let record = store.session().unwrap();
+    let catalog = display::Scope::Session(record.id, None)
+        .load(&store.base)
+        .unwrap();
+    let source = |dest: &str| catalog.legacy(dest, Some(7), false).unwrap();
+    for (ext, format) in [
+        ("PNG", ImageFormat::Png),
+        ("jpeg", ImageFormat::Jpeg),
+        ("jpg", ImageFormat::Jpeg),
+        ("gif", ImageFormat::Gif),
+        ("webp", ImageFormat::WebP),
+        ("bmp", ImageFormat::Bmp),
+    ] {
+        let path = root.join(format!("a test.{ext}"));
+        fs::write(&path, sample(format)).unwrap();
+        for dest in [
+            path.as_str().replace(' ', "%20"),
+            url::Url::from_file_path(&path).unwrap().into(),
+        ] {
+            let image = source(&dest);
+            let (_, digest, _) = image.decode().unwrap();
+            assert_eq!(image.viewer_path(Some(&digest)).unwrap().unwrap(), path);
+        }
+    }
+    let png = sample(ImageFormat::Png);
+    for name in [
+        ".git/private.png",
+        "sub/.forgra/tasks/file.png",
+        "generated_images/no.png",
+        "plain.svg",
+        "linked/unauthorized.png",
+    ] {
+        let path = root.join(name);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        if name.starts_with("linked") {
+            fs::write(root.join("linked/.git"), "gitdir: other").unwrap();
+        }
+        fs::write(&path, &png).unwrap();
+        assert!(source(path.as_str()).decode().is_err(), "{name}");
+        assert!(source(path.as_str()).viewer_path(None).is_err(), "{name}");
+    }
+    let path = root.join("bad.jpg");
+    for bytes in [png.as_slice(), b"corrupt"] {
+        fs::write(&path, bytes).unwrap();
+        assert!(source(path.as_str()).decode().is_err());
+        assert!(source(path.as_str()).viewer_path(None).is_err());
+    }
+    let alias = root.join("alias.png");
+    fs::hard_link(root.join("a test.PNG"), &alias).unwrap();
+    assert!(source(alias.as_str()).decode().is_err());
+    for dest in [
+        "file://server/share/x.png",
+        "file:////server/share/x.png",
+        r"\\server\share\x.png",
+        "https://host/a.png",
+        "C:relative.png",
+        "%2e%2e/escape.png",
+        "a%00.png",
+    ] {
+        assert!(source(dest).viewer_path(None).is_err(), "{dest}");
+    }
 }

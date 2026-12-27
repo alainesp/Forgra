@@ -12,6 +12,7 @@ pub(crate) struct Metadata {
     pub revision: usize,
     pub digest: Option<String>,
     pub source: String,
+    pub(super) generation_path: Option<Utf8PathBuf>,
     pub destination_hash: Option<String>,
     pub direct: bool,
     pub placement: std::ops::Range<usize>,
@@ -145,6 +146,12 @@ impl ImageStore {
                     inherited: matches!(e.source, Source::Copy { .. }),
                     digest: e.digest().map(str::to_owned),
                     source: e.source_label().into(),
+                    generation_path: match &e.source {
+                        Source::CompletedGeneration { path, .. } if dimensions.is_some() => {
+                            Some(path.clone())
+                        }
+                        _ => None,
+                    },
                     destination_hash: e
                         .token
                         .as_deref()

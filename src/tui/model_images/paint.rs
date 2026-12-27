@@ -6,23 +6,32 @@ use std::sync::atomic::{AtomicU32, Ordering};
 #[derive(Default)]
 pub(super) struct Graphics {
     dialog: Option<Projection>,
-    candidates: Vec<Candidate>,
     last: Vec<(Rect, Preview, Option<u32>)>,
-    hits: Vec<(Rect, Scope, Action, bool)>,
+    hits: Vec<Hit>,
     pub(super) cleanup: String,
 }
 
-struct Candidate {
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(in crate::tui) struct Press {
     rect: Rect,
-    key: Preview,
-    image: Arc<Prepared>,
+    area: Rect,
+    top: usize,
+    index: Index,
+    format: Format,
+    id: LabelId,
+    action: Action,
+    dialog: bool,
+}
+
+struct Hit {
+    target: Press,
     cells: Vec<Cell>,
+    native: Option<(Preview, Arc<Prepared>)>,
 }
 
 impl Graphics {
     pub(super) fn begin(&mut self) {
         self.hits.clear();
-        self.candidates.clear();
     }
 }
 
@@ -36,12 +45,15 @@ fn delete_kitty(cleanup: &mut String, id: u32) {
 
 impl Images {
     pub fn hit(&self, x: u16, y: u16, modal: bool) -> Option<(Scope, Action)> {
-        self.graphics
-            .hits
-            .iter()
-            .rev()
-            .find(|(rect, _, _, dialog)| modal == *dialog && rect.contains((x, y).into()))
-            .map(|(_, s, a, _)| (s.clone(), a.clone()))
+        let hit = self.press(x, y, modal)?;
+        Some((hit.index.scope.clone(), hit.action.clone()))
+    }
+
+    pub fn press(&self, x: u16, y: u16, modal: bool) -> Option<&Press> {
+        self.graphics.hits.iter().rev().find_map(|item| {
+            let hit = &item.target;
+            (modal == hit.dialog && hit.rect.contains((x, y).into())).then_some(hit)
+        })
     }
     pub fn paint(
         &mut self,
@@ -51,7 +63,7 @@ impl Images {
         layout: &Projection,
         dialog: bool,
     ) {
-        let Some((index, _, _)) = &layout.stamp else {
+        let Some((index, _, format)) = &layout.stamp else {
             return;
         };
         if dialog {
@@ -63,34 +75,61 @@ impl Images {
         let mut prefetch = vec![];
         for p in &layout.placements {
             let mut row = p.at + shift;
-            let mut hit = |rect| {
+            let mut hit = |frame: &mut Frame<'_>, rect: Rect, native| {
+                if rect.is_empty() || frame.area().intersection(rect) != rect {
+                    return;
+                }
                 let mut action = p.action.clone();
                 if let Action::Navigate(_, Some(anchor)) = &mut action {
                     *anchor = layout.map(*anchor);
                 }
-                self.graphics
-                    .hits
-                    .push((rect, index.scope.clone(), action, dialog))
+                let hit = Press {
+                    rect,
+                    area,
+                    top,
+                    index: index.clone(),
+                    format: *format,
+                    id: p.id,
+                    action,
+                    dialog,
+                };
+                let buffer = frame.buffer_mut();
+                let cells = coordinates(rect).map(|pos| buffer[pos].clone()).collect();
+                self.graphics.hits.push(Hit {
+                    target: hit,
+                    cells,
+                    native,
+                })
             };
+            let mut visible_link = false;
             for (line, cols) in &p.labels {
                 let line = layout.map(*line);
                 if (top..bottom).contains(&line) && cols.end <= area.width as usize {
-                    hit(Rect::new(
-                        area.x + cols.start as u16,
-                        area.y + (line - top) as u16,
-                        cols.len() as u16,
-                        1,
-                    ));
+                    visible_link = true;
+                    hit(
+                        frame,
+                        Rect::new(
+                            area.x + cols.start as u16,
+                            area.y + (line - top) as u16,
+                            cols.len() as u16,
+                            1,
+                        ),
+                        None,
+                    );
                 }
             }
             if let Some(label) = &p.label {
                 if (top..bottom).contains(&row) {
-                    hit(Rect::new(
-                        area.x,
-                        area.y + (row - top) as u16,
-                        Line::raw(label.as_str()).width() as u16,
-                        1,
-                    ));
+                    hit(
+                        frame,
+                        Rect::new(
+                            area.x,
+                            area.y + (row - top) as u16,
+                            Line::raw(label.as_str()).width() as u16,
+                            1,
+                        ),
+                        None,
+                    );
                 }
                 row += 1;
                 shift += 1;
@@ -112,7 +151,9 @@ impl Images {
                 }
                 continue;
             }
-            if height == 0 && (row > bottom || row < top || !key.source.current_file()) {
+            if height == 0
+                && (!key.source.current_file() || (!visible_link && (row > bottom || row < top)))
+            {
                 continue;
             }
             let Some(image) = self.cache.get(key) else {
@@ -131,7 +172,6 @@ impl Images {
             if rect.is_empty() || frame.area().intersection(rect) != rect {
                 continue;
             }
-            hit(rect);
             let buffer = frame.buffer_mut();
             for (x, y) in coordinates(rect) {
                 let offset = (start - row + usize::from(y - rect.y)) * usize::from(p.size.width)
@@ -143,18 +183,11 @@ impl Images {
                         .set_bg(Color::Rgb(br, bg, bb));
                 }
             }
-            if height == usize::from(rect.height)
+            let native = (height == usize::from(rect.height)
                 && p.size.width == rect.width
-                && image.native.is_some()
-            {
-                let cells = coordinates(rect).map(|pos| buffer[pos].clone()).collect();
-                self.graphics.candidates.push(Candidate {
-                    rect,
-                    cells,
-                    image,
-                    key: key.clone(),
-                });
-            }
+                && image.native.is_some())
+            .then(|| (key.clone(), image));
+            hit(frame, rect, native);
         }
         for key in prefetch {
             self.queue.request(Job::Preview(key), false)
@@ -166,20 +199,18 @@ impl Images {
     pub fn finish(&mut self, frame: &mut Frame<'_>) {
         let g = &mut self.graphics;
         let buffer = frame.buffer_mut();
+        // Discard covered targets before native graphics replace their cells.
+        g.hits.retain_mut(|hit| {
+            coordinates(hit.target.rect)
+                .zip(std::mem::take(&mut hit.cells))
+                .all(|(pos, cell)| buffer[pos] == cell)
+        });
         let mut current = vec![];
-        for candidate in g.candidates.drain(..) {
-            let Candidate {
-                rect,
-                key,
-                cells,
-                image,
-            } = candidate;
-            if coordinates(rect)
-                .zip(cells)
-                .any(|(pos, c)| buffer[pos] != c)
-            {
+        for hit in &mut g.hits {
+            let Some((key, image)) = hit.native.take() else {
                 continue;
-            }
+            };
+            let rect = hit.target.rect;
             let Some(native) = &image.native else {
                 continue;
             };

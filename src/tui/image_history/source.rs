@@ -112,11 +112,20 @@ pub(in crate::tui) fn read(base: &Utf8Path, path: &Utf8Path) -> Result<Vec<u8>> 
     Ok(bytes)
 }
 
+#[derive(Clone, Copy, PartialEq)]
+pub(super) enum Access {
+    Capture,
+    Fallback,
+    Current,
+}
+
 impl ImageStore {
     pub(super) fn local(&self, dest: &str) -> Result<Vec<u8>> {
-        self.local_file(dest, false).map(|(_, bytes)| bytes)
+        self.local_file(dest, Access::Capture)
+            .map(|(_, bytes)| bytes)
     }
-    pub(super) fn local_file(&self, dest: &str, legacy: bool) -> Result<(Utf8PathBuf, Vec<u8>)> {
+    pub(super) fn local_file(&self, dest: &str, access: Access) -> Result<(Utf8PathBuf, Vec<u8>)> {
+        let legacy = access != Access::Capture;
         if !legacy || matches!(self.owner, Owner::Execution { .. }) {
             self.directory()?;
         }
@@ -135,7 +144,7 @@ impl ImageStore {
             }
             Owner::Inherited { .. } => bail!("No current source for fork history"),
         };
-        resolve::read_image(&self.base, owner, dest)
+        resolve::read_image(&self.base, owner, dest, access == Access::Current)
     }
 }
 

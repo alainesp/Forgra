@@ -21,6 +21,9 @@ impl TuiApp {
         app_tx: &mpsc::UnboundedSender<TuiMessage>,
         log_tx: &mpsc::UnboundedSender<TaskEvent>,
     ) -> Result<bool> {
+        if key.kind == KeyEventKind::Press {
+            self.mouse.image_press = None;
+        }
         if self.tree.open {
             if key.kind == KeyEventKind::Press {
                 self.tree_key(key.code);
@@ -809,12 +812,44 @@ impl TuiApp {
         let _ = self.handle_mouse_event_with_channels(mouse, &app_tx, &log_tx);
     }
 
+    pub(super) fn image_press_valid(&self, press: &ImagePress) -> bool {
+        let (x, y) = press.position;
+        press.tab == self.active_tab_id()
+            && press.modal == self.current_visible_modal_dialog()
+            && self.document_link_visible(x, y)
+            && self.images.press(x, y, press.modal.is_some()) == Some(&press.target)
+    }
+
+    fn document_link_visible(&self, x: u16, y: u16) -> bool {
+        !self.non_footer_transient_overlay_open()
+            && self.harness_limits_overlay.is_none()
+            && !self.tree.open
+            && self.pending_quit.is_none()
+            && self.onboarding.is_none()
+            && self.recovery_picker.is_none()
+            && !self.notifications.details_open()
+            && self.opencode_view.is_none()
+            && !self.review_effort_picker_open()
+            && !self
+                .layout
+                .new_output_hits
+                .iter()
+                .any(|(area, _, _)| point_in_rect(x, y, *area))
+            && !self
+                .layout
+                .composer_dialog_notice_hit
+                .is_some_and(|area| point_in_rect(x, y, area))
+    }
+
     pub(in crate::tui) fn handle_mouse_event_with_channels(
         &mut self,
         mouse: MouseEvent,
         app_tx: &mpsc::UnboundedSender<TuiMessage>,
         log_tx: &mpsc::UnboundedSender<TaskEvent>,
     ) -> Result<bool> {
+        // Only the next matching release can complete a click. A drag,
+        // scroll or release consumed by an overlay also clears the press.
+        let image_press = self.mouse.image_press.take();
         if self.pending_quit.is_some() {
             return Ok(false);
         }
@@ -986,9 +1021,36 @@ impl TuiApp {
             MouseEventKind::Down(MouseButton::Left) => {
                 self.mouse.file_press = None;
                 self.clear_error_message();
+                let modal = self.current_visible_modal_dialog();
+                if let Some(hit) = self.images.press(mouse.column, mouse.row, modal.is_some())
+                    && self.document_link_visible(mouse.column, mouse.row)
+                    && mouse.modifiers.is_empty()
+                {
+                    self.mouse.image_press = Some(ImagePress {
+                        position: (mouse.column, mouse.row),
+                        tab: self.active_tab_id(),
+                        modal,
+                        target: hit.clone(),
+                    });
+                }
                 self.handle_mouse_down(mouse, app_tx, log_tx)
             }
             MouseEventKind::Up(MouseButton::Left) => {
+                if let Some(press) = image_press
+                    && mouse.modifiers.is_empty()
+                    && press.position == (mouse.column, mouse.row)
+                    && self.image_press_valid(&press)
+                    && !self
+                        .dialog_body_selection
+                        .as_ref()
+                        .is_some_and(|s| s.dragging && s.has_selection())
+                    && !self
+                        .codex_session_transcript_selection
+                        .as_ref()
+                        .is_some_and(|s| s.dragging && s.has_selection())
+                {
+                    self.activate_document_link(mouse.column, mouse.row);
+                }
                 let was_resizing =
                     self.mouse.resizing_side_panel || self.mouse.resizing_git_history;
                 self.handle_pending_dashboard_card_click(mouse.column, mouse.row, app_tx, log_tx)?;
@@ -1165,8 +1227,7 @@ impl TuiApp {
             return Ok(false);
         }
         if mouse.modifiers.contains(KeyModifiers::CONTROL)
-            && !self.non_footer_transient_overlay_open()
-            && self.harness_limits_overlay.is_none()
+            && self.document_link_visible(column, row)
             && self.activate_document_link(column, row)
         {
             return Ok(false);
@@ -1283,7 +1344,8 @@ impl TuiApp {
         if self.model_picker_hint_click_at(column, row) {
             return Ok(Some(false));
         }
-        let ctrl = mouse.modifiers.contains(KeyModifiers::CONTROL);
+        let ctrl = mouse.modifiers.contains(KeyModifiers::CONTROL)
+            && self.document_link_visible(column, row);
         match visible_modal_dialog {
             VisibleModalDialog::ProtectedUserQuestion | VisibleModalDialog::UserQuestion => {
                 self.clear_transient_overlays();

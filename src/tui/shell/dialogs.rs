@@ -2311,22 +2311,21 @@ impl FeatureSuggestionRenderBlock {
     }
 }
 
-fn detail_lines(fields: Vec<String>, width: usize) -> (Vec<String>, model_images::Slots) {
+fn detail_lines(fields: Vec<(String, String)>, width: usize) -> (Vec<String>, model_images::Slots) {
     let mut lines = vec![];
     let mut slots = model_images::Slots::default();
-    for field in fields {
-        if !field.contains("![") {
-            lines.extend(dialog_wrap_plain_lines(&field, width));
+    for (prefix, field) in fields {
+        if !image_history::has_image(&field) {
+            lines.extend(dialog_wrap_plain_lines(&(prefix + &field), width));
             continue;
         }
-        let doc = assistant_preview(
-            &field,
-            ThemePalette::default(),
-            MarkdownPreviewOptions {
-                max_width: Some(width),
-                ..Default::default()
-            },
-        );
+        // A display prefix must not turn a leading code fence into prose.
+        let mut prefix = Line::raw(prefix);
+        if prefix.width() >= width {
+            lines.extend(dialog_wrap_plain_lines(&prefix.to_string(), width));
+            prefix = Line::default();
+        }
+        let doc = prefixed_assistant_preview(&field, prefix, width as u16, ThemePalette::default());
         let start = lines.len();
         lines.extend(doc.text.lines.iter().map(ToString::to_string));
         slots.collect(&[(start, doc)]);
@@ -2381,7 +2380,7 @@ fn feature_suggestion_render_blocks(
         .map(|(index, item)| {
             let title = feature_suggestion_title_text(index, &item.suggestion);
             let reason_lines = if index == dialog.selected {
-                std::iter::once(format!("Rationale: {}", item.suggestion.rationale))
+                std::iter::once(("Rationale: ".into(), item.suggestion.rationale.clone()))
                     .chain(item.suggestion.evidence.iter().enumerate().map(
                         |(evidence_index, evidence)| {
                             let source = evidence
@@ -2389,12 +2388,9 @@ fn feature_suggestion_render_blocks(
                                 .as_deref()
                                 .map(|url| format!(" - {url}"))
                                 .unwrap_or_default();
-                            format!(
-                                "Evidence {} [{}]: {}{}",
-                                evidence_index + 1,
-                                evidence.kind,
-                                evidence.summary,
-                                source
+                            (
+                                format!("Evidence {} [{}]: ", evidence_index + 1, evidence.kind),
+                                format!("{}{source}", evidence.summary),
                             )
                         },
                     ))
@@ -2676,17 +2672,20 @@ fn audit_finding_render_blocks(
         let title = audit_finding_title_text(finding);
         let mut details = Vec::new();
         if index == dialog.selected {
-            details.push(format!("Summary: {}", dialog.summary));
+            details.push(("Summary: ".into(), dialog.summary.clone()));
             details.extend([
-                format!(
-                    "{} / {} / confidence {}",
-                    finding.module, finding.category, finding.confidence
+                (
+                    String::new(),
+                    format!(
+                        "{} / {} / confidence {}",
+                        finding.module, finding.category, finding.confidence
+                    ),
                 ),
-                format!("Location: {}", finding.location),
-                format!("Evidence: {}", finding.evidence),
-                format!("Impact: {}", finding.impact),
-                format!("Recommendation: {}", finding.recommendation),
-                format!("Fix prompt: {}", finding.fix_prompt),
+                ("Location: ".into(), finding.location.to_string()),
+                ("Evidence: ".into(), finding.evidence.clone()),
+                ("Impact: ".into(), finding.impact.clone()),
+                ("Recommendation: ".into(), finding.recommendation.clone()),
+                ("Fix prompt: ".into(), finding.fix_prompt.clone()),
             ]);
         }
         let (detail_lines, slots) = detail_lines(details, detail_width);
@@ -2712,14 +2711,17 @@ fn audit_finding_render_blocks(
             let mut details = Vec::new();
             if index == dialog.selected {
                 details.extend([
-                    format!(
-                        "{} / {} / confidence {}",
-                        gap.module, gap.category, gap.confidence
+                    (
+                        String::new(),
+                        format!(
+                            "{} / {} / confidence {}",
+                            gap.module, gap.category, gap.confidence
+                        ),
                     ),
-                    format!("Observed signal: {}", gap.observed_signal),
-                    format!("Missing evidence: {}", gap.missing_evidence),
-                    format!("Potential impact: {}", gap.potential_impact),
-                    format!("Investigation: {}", gap.investigation),
+                    ("Observed signal: ".into(), gap.observed_signal.clone()),
+                    ("Missing evidence: ".into(), gap.missing_evidence.clone()),
+                    ("Potential impact: ".into(), gap.potential_impact.clone()),
+                    ("Investigation: ".into(), gap.investigation.clone()),
                 ]);
             }
             let (detail_lines, slots) = detail_lines(details, detail_width);
@@ -3739,6 +3741,45 @@ mod tests {
             &mut scroll,
         );
         assert_eq!(scroll, 5);
+    }
+
+    #[test]
+    fn model_images_detail_fields_keep_leading_code_fences() {
+        let mut dialog = FeatureSuggestionsDialog {
+            task_id: Uuid::nil(),
+            features: vec![FeatureSuggestionDialogItem {
+                suggestion: FeatureSuggestion {
+                    title: "Example".into(),
+                    rationale: "```md\n[example](plot.png)\n```".into(),
+                    score: 80,
+                    evidence: vec![],
+                },
+                added: false,
+            }],
+            filter: FeatureSuggestionFilter::All,
+            selected: 0,
+            scroll: 0,
+        };
+        let block = feature_suggestion_render_blocks(&dialog, 60).remove(0);
+        assert!(block.slots.empty());
+        assert!(
+            block
+                .reason_lines
+                .join("\n")
+                .contains("[example](plot.png)")
+        );
+        dialog.features[0]
+            .suggestion
+            .rationale
+            .push_str("\n\n[real](actual.png)");
+        let block = feature_suggestion_render_blocks(&dialog, 60).remove(0);
+        assert!(!block.slots.empty());
+        assert!(
+            block
+                .reason_lines
+                .join("\n")
+                .contains("[example](plot.png)")
+        );
     }
 
     #[test]
@@ -8288,15 +8329,15 @@ fn review_severity_color(impact: ReviewImpact, palette: ThemePalette) -> Color {
     }
 }
 
-fn review_issue_preview(
-    issue: &str,
+fn prefixed_assistant_preview(
+    field: &str,
     prefix: Line<'static>,
     width: u16,
     palette: ThemePalette,
 ) -> MarkdownPreviewText {
     let indent = prefix.width();
     let mut preview = assistant_preview(
-        issue,
+        field,
         palette,
         MarkdownPreviewOptions {
             max_width: Some(usize::from(width).saturating_sub(indent).max(1)),
@@ -8354,8 +8395,8 @@ fn review_dialog_body(
             ),
         ]);
         let indent = first.width();
-        let rows = if row.issue.contains("![") {
-            let mut doc = review_issue_preview(row.issue.trim(), first, body_width, palette);
+        let rows = if image_history::has_image(row.issue) {
+            let mut doc = prefixed_assistant_preview(row.issue.trim(), first, body_width, palette);
             let lines = std::mem::take(&mut doc.text.lines);
             documents.push((builder.line_count(), doc));
             builder.push_block(lines, Some(indent))
@@ -8861,7 +8902,7 @@ impl TuiApp {
             .filter(|(active_target, ..)| active_target == target)
     }
 
-    fn review_effort_picker_open(&self) -> bool {
+    pub(super) fn review_effort_picker_open(&self) -> bool {
         let Some(question) = self.pending_user_question_dialog() else {
             return false;
         };

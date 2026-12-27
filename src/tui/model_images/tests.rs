@@ -175,7 +175,7 @@ fn only_assistant_messages_supply_markdown_image_slots() {
         TranscriptEvent::tool_output(Some("harness/stdout".into()), None, &stdout),
         TranscriptEvent::tool_output(Some("workflow/stdout".into()), None, &stdout),
         TranscriptEvent::tool_output(Some("read_file".into()), None, markdown),
-        TranscriptEvent::agent(format!("\x60{markdown}\x60\n\n[plot](plot.png)")),
+        TranscriptEvent::agent(format!("\x60{markdown}\x60\n\n```\n[plot](plot.png)\n```")),
     ];
     let render = |events: &[TranscriptEvent]| {
         render_semantic_transcript_with_options(
@@ -212,7 +212,10 @@ fn image_history_structured_replies_render_each_captured_field_once() {
     let mut value = serde_json::json!({
         "summary": format!("Completed {}", input(sample(ImageFormat::Png))),
         "validation_summary": "Checked ![local](validation.png)",
-        "blockers": [{"issue": format!("Finding {}", input(sample(ImageFormat::Gif)))}],
+        "blockers": [
+            {"issue": format!("Finding {}", input(sample(ImageFormat::Gif)))},
+            {"issue": "Another [example](second.png)"}
+        ],
         "changed_files": ["![ignored](ignored.png)"]
     });
     let raw = crate::log_redaction::redact_transcript_text(&value.to_string());
@@ -244,7 +247,7 @@ fn image_history_structured_replies_render_each_captured_field_once() {
             },
         );
         let text = rendered.text.to_string();
-        for label in ["Completed", "Checked", "Finding"] {
+        for label in ["Completed", "Checked", "Finding", "Another", "second.png"] {
             assert_eq!(text.matches(label).count(), 1, "{text}");
         }
         assert!(!text.contains("ignored.png"));
@@ -260,7 +263,7 @@ fn image_history_structured_replies_render_each_captured_field_once() {
             Rect::new(0, 0, 50, 30),
             rendered.text.lines.len(),
         );
-        assert_eq!(layout.placements.len(), 3, "{text}");
+        assert_eq!(layout.placements.len(), 4, "{text}");
         assert!(layout.placements.iter().all(|p| p.key.is_some()), "{text}");
     }
 }
@@ -373,8 +376,16 @@ fn result_download_links_and_direct_generations() {
         .insert(slots.index(scope.clone()), Ok(catalog.clone()));
     let rect = Rect::new(0, 0, 30, 20);
     let result = images.project(&slots, scope.clone(), rect, 5);
-    assert_eq!(result.placements.len(), 2);
-    for (i, p) in result.placements.iter().enumerate() {
+    assert_eq!(result.placements.len(), 3);
+    assert!(
+        result.placements[0]
+            .key
+            .as_ref()
+            .unwrap()
+            .source
+            .current_file()
+    );
+    for (i, p) in result.placements[1..].iter().enumerate() {
         assert_eq!(p.at, 5);
         assert_eq!(
             p.key.as_ref().unwrap().source,
@@ -393,7 +404,7 @@ fn result_download_links_and_direct_generations() {
             .iter()
             .map(|p| p.at)
             .collect::<Vec<_>>(),
-        [0, 1]
+        [0, 1, 1]
     );
 }
 
@@ -472,6 +483,7 @@ fn native_overlay_clipping_restore_and_cleanup() {
                         f.render_widget(Clear, Rect::new(1, 2, 2, 2))
                     }
                     images.finish(f);
+                    assert_eq!(images.hit(1, 2, false).is_none(), covered);
                     let first = f.buffer_mut()[(0, 1)].symbol();
                     if top > 0 || covered {
                         assert_eq!(first, "▀")
@@ -904,7 +916,9 @@ fn historical_and_saved_replies_with_the_same_path_stay_independent() {
     let saved = store.markdown("new".into(), markdown);
     let catalog = Arc::new(scope.load(root).unwrap());
     let original = catalog.entries[0].original_ref();
-    fs::write(path, sample(ImageFormat::Bmp)).unwrap();
+    let mut changed = sample(ImageFormat::Png);
+    changed.push(0);
+    fs::write(path, changed).unwrap();
     let mut events = vec![TranscriptEvent::agent(markdown)];
     for same_page in [false, true] {
         if same_page {
@@ -1174,4 +1188,326 @@ fn reference_image_selection_keeps_definition_and_paragraph_breaks() {
             .as_deref(),
         Some(source)
     );
+}
+
+#[test]
+fn partial_selection_across_image_links_copies_only_markdown() {
+    let (_dir, base, scope, _) = setup();
+    let bullets = "- [one](one.png)\n- [two](two.png)";
+    let mut body = SelectableTextBody::from_markdown_preview(
+        doc(&format!("Before\n\n{bullets}\n\nAfter")),
+        30,
+    );
+    let mut slots = Slots::default();
+    slots.collect(&body.documents);
+    let mut images = Images::new(ModelImages::Labels);
+    images.catalogs.insert(
+        slots.index(scope.clone()),
+        Ok(Arc::new(scope.load(&base).unwrap())),
+    );
+    let layout = images.project(&slots, scope, Rect::new(0, 0, 30, 20), body.row_count());
+    body.insert_images(layout, 30);
+    let row = |s: &str| body.rows.iter().position(|r| r.text.contains(s)).unwrap();
+    let anchor = SelectableTextPosition {
+        row: row("one"),
+        column: 0,
+    };
+    let focus = SelectableTextPosition {
+        row: row("two"),
+        column: body.rows[row("two")].display_width,
+    };
+    assert!(anchor.row < row("[current file]") && row("[current file]") < focus.row);
+    assert_eq!(
+        body.selected_text(SelectableTextRange { anchor, focus })
+            .as_deref(),
+        Some(bullets)
+    );
+}
+
+#[test]
+fn saved_embed_and_download_share_digest_until_current_file_changes() {
+    let (temp, store) = image_history::tests::session();
+    let root = Utf8Path::from_path(temp.path()).unwrap();
+    let record = load_interactive_sessions(root).unwrap().remove(0);
+    let scope = Scope::Session(record.id, None);
+    let path = root.join("plot.png");
+    let mut bytes = sample(ImageFormat::Png);
+    fs::write(&path, &bytes).unwrap();
+    let text = "![saved](plot.png) [download](plot.png)";
+    let saved = store.markdown("reply".into(), text);
+    let mut slots = Slots::default();
+    slots.collect_message(&[(0, doc(text))], Some("reply"), Some(7), 2);
+    slots.receipts.push((2, saved.current[0]));
+    let mut images = Images::new(ModelImages::Blocks);
+    images.catalogs.insert(
+        slots.index(scope.clone()),
+        Ok(Arc::new(scope.load(root).unwrap())),
+    );
+    let area = Rect::new(0, 0, 30, 25);
+    let layout = images.project(&slots, scope.clone(), area, 2);
+    assert_eq!(layout.additions().count(), 1);
+    let original = &layout.placements[0].key.as_ref().unwrap().source;
+    assert!(!original.current_file());
+    let Action::Open(current, Some(expected)) = &layout.placements[1].action else {
+        panic!("The download must verify the saved preview digest")
+    };
+    let key = layout.placements[1].key.clone().unwrap();
+    images
+        .cache
+        .insert(key.clone(), Prepared::new(current, key.format).unwrap());
+    assert_eq!(
+        images
+            .project(&slots, scope.clone(), area, 2)
+            .additions()
+            .count(),
+        1
+    );
+    assert_eq!(
+        current.viewer_path(Some(expected)).unwrap(),
+        Some(path.clone())
+    );
+    bytes.push(1);
+    fs::write(&path, bytes).unwrap();
+    assert!(current.viewer_path(Some(expected)).unwrap().is_none());
+    images
+        .cache
+        .insert(key.clone(), Prepared::new(current, key.format).unwrap());
+    let refreshed = images.project(&slots, scope, area, 2);
+    assert_eq!(refreshed.additions().count(), 2);
+    assert_eq!(
+        &refreshed.placements[0].key.as_ref().unwrap().source,
+        original
+    );
+    let Action::Open(current, Some(new)) = &refreshed.placements[1].action else {
+        panic!("The download must verify the refreshed preview")
+    };
+    assert_ne!(new, expected);
+    assert_eq!(current.viewer_path(Some(new)).unwrap(), Some(path));
+}
+
+#[cfg(windows)]
+#[test]
+fn windows_embed_preserves_separator_before_punctuation() {
+    let (temp, store) = image_history::tests::session();
+    let root = Utf8Path::from_path(temp.path()).unwrap();
+    let record = load_interactive_sessions(root).unwrap().remove(0);
+    let scope = Scope::Session(record.id, None);
+    let folder = root.join("screens");
+    fs::create_dir(&folder).unwrap();
+    let path = folder.join("_plot.png");
+    fs::write(&path, sample(ImageFormat::Png)).unwrap();
+    let catalog = Arc::new(scope.load(root).unwrap());
+    for text in [
+        format!("![plot](<{path}> \"title\")"),
+        format!("![plot][id]\n\n[id]: <{path}>"),
+    ] {
+        let mut slots = Slots::default();
+        slots.collect_message(&[(0, doc(&text))], Some("reply"), Some(7), 1);
+        let mut images = Images::new(ModelImages::Blocks);
+        images
+            .catalogs
+            .insert(slots.index(scope.clone()), Ok(catalog.clone()));
+        let layout = images.project(&slots, scope.clone(), Rect::new(0, 0, 30, 20), 1);
+        let source = &layout.placements[0].key.as_ref().unwrap().source;
+        assert_eq!(source.viewer_path(None).unwrap().as_ref(), Some(&path));
+        let capture = store.markdown("reply".into(), &text);
+        assert!(store.resolve(capture.current[0]).is_ok());
+    }
+}
+
+#[test]
+fn local_image_links_match_saved_embeds_and_verified_generations() {
+    let (temp, store) = image_history::tests::session();
+    let root = Utf8Path::from_path(temp.path()).unwrap();
+    let record = load_interactive_sessions(root).unwrap().remove(0);
+    let scope = Scope::Session(record.id, None);
+    let home = tempfile::tempdir().unwrap();
+    let home = Utf8Path::from_path(home.path()).unwrap();
+    let picture = home.join("test screenshot.png");
+    fs::write(&picture, sample(ImageFormat::Png)).unwrap();
+    let url = url::Url::from_file_path(&picture).unwrap();
+    let thread = Uuid::new_v4();
+    let dir = home.join("generated_images").join(thread.to_string());
+    fs::create_dir_all(&dir).unwrap();
+    let generated = dir.join("generated.png");
+    fs::write(&generated, sample(ImageFormat::Png)).unwrap();
+    let mut provider = image_history::DirectImages::default();
+    provider.bind(&thread.to_string(), "t", Some(home.to_owned()));
+    let event = provider
+        .codex_item(
+            &store,
+            &serde_json::json!({"threadId":thread,"turn":{"id":"t"}}),
+            &serde_json::json!({"type":"imageGeneration","status":"completed",
+            "id":"a","savedPath":generated,"fileId":"f"}),
+            true,
+        )
+        .unwrap();
+    let generated_url = url::Url::from_file_path(&generated).unwrap();
+    let text = format!(
+        "See [preview][s] here and now.\n\n[![plot]({url})](report.md)\n\n[download]({generated_url})\n\n[s]: {}",
+        picture.as_str().replace('\\', "/").replace(' ', "%20")
+    );
+    let capture = store.markdown("reply".into(), &text);
+    assert!(store.resolve(capture.current[0]).is_err());
+    fs::remove_file(generated).unwrap();
+    let mut slots = Slots::default();
+    slots.collect_message(&[(0, doc(&text))], Some("reply"), Some(7), 8);
+    slots.receipts.push((8, capture.current[0]));
+    slots
+        .receipts
+        .push((8, image_history::reference(&event).unwrap()));
+    let mut images = Images::new(ModelImages::Blocks);
+    images.catalogs.insert(
+        slots.index(scope.clone()),
+        Ok(Arc::new(scope.load(root).unwrap())),
+    );
+    let area = Rect::new(0, 0, 30, 25);
+    let layout = images.project(&slots, scope.clone(), area, 8);
+    assert_eq!(layout.placements.len(), 3);
+    let [link, embed, download] = &layout.placements[..] else {
+        panic!()
+    };
+    assert!(link.key.is_none() && link.label.is_none());
+    assert!(matches!(&embed.action,Action::Navigate(dest,None) if dest == "report.md"));
+    let key = embed.key.as_ref().unwrap();
+    assert!(key.source.current_file());
+    assert_eq!(key.source.viewer_path(None).unwrap().unwrap(), picture);
+    let saved = &download.key.as_ref().unwrap().source;
+    assert!(!saved.current_file());
+    assert!(saved.viewer_path(None).unwrap().unwrap().starts_with(root));
+
+    let prepared = Prepared::new(&key.source, key.format).unwrap();
+    let digest = prepared.digest.clone();
+    images.cache.insert(key.clone(), prepared);
+    let layout = images.project(&slots, scope, area, 8);
+    let Action::Open(source, Some(expected)) = &layout.placements[0].action else {
+        panic!("The ordinary link must revalidate the visible image");
+    };
+    assert_eq!(expected, &digest);
+    let mut changed = sample(ImageFormat::Png);
+    changed.push(1);
+    fs::write(&picture, changed).unwrap();
+    assert!(source.viewer_path(Some(expected)).unwrap().is_none());
+
+    // The full result may contain only a download link even if a previous
+    // commentary message embedded the same generated image.
+    store.markdown("comment".into(), &format!("![generated]({generated_url})"));
+    let scope = Scope::Session(record.id, None);
+    let mut result = Slots::default();
+    result.result = true;
+    result.collect(&[(0, doc(&format!("[download]({generated_url})")))]);
+    images.catalogs.insert(
+        result.index(scope.clone()),
+        Ok(Arc::new(scope.load(root).unwrap())),
+    );
+    let layout = images.project(&result, scope, area, 1);
+    assert_eq!(layout.placements.len(), 1);
+    assert_eq!(&layout.placements[0].key.as_ref().unwrap().source, saved);
+}
+
+#[test]
+fn linked_image_uses_checked_full_size_destination() {
+    let (temp, _) = image_history::tests::session();
+    let root = Utf8Path::from_path(temp.path()).unwrap();
+    let record = load_interactive_sessions(root).unwrap().remove(0);
+    let scope = Scope::Session(record.id, None);
+    let external = tempfile::tempdir().unwrap();
+    let dir = Utf8Path::from_path(external.path()).unwrap();
+    let thumb = dir.join("thumb.png");
+    let full = dir.join("full.png");
+    fs::write(&thumb, sample(ImageFormat::Png)).unwrap();
+    fs::write(&full, sample(ImageFormat::Png)).unwrap();
+    let source = format!(
+        "[Open ![thumbnail]({}) full size]({})",
+        url::Url::from_file_path(&thumb).unwrap(),
+        url::Url::from_file_path(&full).unwrap()
+    );
+    let mut slots = Slots::default();
+    let doc = doc(&source);
+    slots.collect(&[(0, doc.clone())]);
+    let mut images = Images::new(ModelImages::Blocks);
+    images.catalogs.insert(
+        slots.index(scope.clone()),
+        Ok(Arc::new(scope.load(root).unwrap())),
+    );
+    let layout = images.project(&slots, scope, Rect::new(0, 0, 30, 25), 1);
+    let [placement] = &layout.placements[..] else {
+        panic!("Expected one thumbnail")
+    };
+    let preview = &placement.key.as_ref().unwrap().source;
+    assert_eq!(preview.viewer_path(None).unwrap(), Some(thumb));
+    let Action::Open(destination, None) = &placement.action else {
+        panic!("Expected a checked image")
+    };
+    assert_eq!(destination.viewer_path(None).unwrap(), Some(full.clone()));
+    for (row, runs) in doc.layout.iter().enumerate() {
+        let mut x = 0;
+        for run in runs {
+            if run.link.is_some() && run.width() > 0 {
+                assert!(
+                    placement
+                        .labels
+                        .iter()
+                        .any(|(r, cols)| *r == row && cols.contains(&x)),
+                    "Missing action on {:?}",
+                    run.span.content
+                );
+            }
+            x += run.width();
+        }
+    }
+    fs::write(&full, b"invalid").unwrap();
+    assert!(destination.viewer_path(None).is_err());
+}
+
+#[test]
+fn local_image_links_structured_and_wrapped_paragraphs() {
+    use crate::artifacts::TranscriptEvent;
+    let value = serde_json::json!({
+        "summary": "See [first](a.png) followed by the rest of the paragraph.",
+        "validation_summary": "Also [second][ref]\n\n[ref]: two%20words.jpeg",
+        "details": [
+            {"issue":"Look at <file:///tmp/example.gif>"},
+            {"issue":"Look at “file:///tmp/picture(1).png”!"}
+        ],
+        "changed_files": ["[ignore](bad.png)"],
+        "description":"\x60[ignore](bad.png)\x60"
+    });
+    let view = render_semantic_transcript_with_options(
+        &[TranscriptEvent::agent(value.to_string())],
+        &Default::default(),
+        ThemePalette::default(),
+        SemanticTranscriptRenderOptions {
+            agent_markdown: Some(MarkdownPreviewOptions {
+                max_width: Some(22),
+                ..Default::default()
+            }),
+            ..Default::default()
+        },
+    );
+    let mut images = Images::new(ModelImages::Blocks);
+    let layout = images.project(
+        &view.positions.images,
+        Scope::Session(Uuid::nil(), None),
+        Rect::new(0, 0, 22, 12),
+        view.text.lines.len(),
+    );
+    assert_eq!(layout.placements.len(), 4, "{}", view.text);
+    assert!(
+        view.text.lines[layout.placements[0].at - 1]
+            .to_string()
+            .contains("paragraph.")
+    );
+    assert!(
+        layout
+            .placements
+            .iter()
+            .flat_map(|p| &p.labels)
+            .any(|(row, _)| view.text.lines[*row].to_string().contains("words")),
+        "{}",
+        view.text
+    );
+    let mut bare = Slots::default();
+    bare.collect(&[(0, doc("See file:///tmp/bare%20name.bmp here."))]);
+    assert!(!bare.empty());
 }

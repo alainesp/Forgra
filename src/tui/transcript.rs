@@ -994,7 +994,8 @@ fn render_blocks(
     let mut agent_bytes = 0;
     let mut pending_images = Vec::new();
     let mut prompt = options.preceding_prompt;
-    let replaced = replaced_summaries(raw, events);
+    let mut structured = BTreeMap::new();
+    let replaced = replaced_summaries(raw, events, &mut structured);
     while let Some(block) = blocks.next() {
         if matches!(&block, ConversationBlock::Message(i) if replaced.contains(i)) {
             continue;
@@ -1003,7 +1004,7 @@ fn render_blocks(
         let joined;
         let message_offset;
         let mut image_message = None;
-        let mut json_receipts = false;
+        let mut captured_fields = None;
         if !matches!(block, ConversationBlock::JoinedAgent(..))
             && !matches!(&block, ConversationBlock::Message(i)
             if matches!(events[*i], TranscriptEvent::Agent { .. })
@@ -1073,10 +1074,9 @@ fn render_blocks(
                 if native_prompt_text(&events[i]).is_some() {
                     prompt = events[i].item_id();
                 }
+                captured_fields = structured.get(&i);
                 if crate::codex_semantic::assistant_marker(&raw[i]) {
                     image_message = raw[i].item_id().map(str::to_owned);
-                } else if matches!(raw[i], TranscriptEvent::Agent { .. }) {
-                    json_receipts = raw.get(i + 1).and_then(image_history::reference).is_some();
                 } else if matches!(&raw[i], TranscriptEvent::ToolOutput { method: Some(method), .. } if method == codex_session::PLAN_STREAM)
                 {
                     image_message = raw[i].item_id().map(|turn| format!("plan-{turn}"));
@@ -1336,7 +1336,7 @@ fn render_blocks(
                         Style::default().fg(palette.text),
                         palette,
                         options,
-                        json_receipts,
+                        captured_fields,
                     );
                     lines.len()
                 };
@@ -1895,10 +1895,23 @@ fn push_human_body_lines(lines: &mut Vec<Line<'static>>, body: &str, style: Styl
     }
 }
 
-// Validated workflow fields follow the provider's original JSON. The named
-// summary owns the saved image and the extracted destinations. Suppress only
-// the corresponding structured preview, preserving the raw transcript.
-fn replaced_summaries(raw: &[TranscriptEvent], events: &[TranscriptEvent]) -> BTreeSet<usize> {
+// Multiple findings can have the same key. A named capture replaces only its
+// own field, including when inline image data was replaced by a receipt.
+type CapturedFields<'a> = BTreeSet<(&'a str, &'a str)>;
+
+fn captured_field(fields: &CapturedFields<'_>, name: &str, original: &str) -> bool {
+    fields.contains(&(name, original))
+        || (original.contains("![")
+            && fields
+                .iter()
+                .any(|&(key, body)| key == name && body.contains("forgra:image/")))
+}
+
+fn replaced_summaries<'a>(
+    raw: &'a [TranscriptEvent],
+    events: &[TranscriptEvent],
+    captured: &mut BTreeMap<usize, CapturedFields<'a>>,
+) -> BTreeSet<usize> {
     let mut replaced = BTreeSet::new();
     let mut candidate: Option<usize> = None;
     for (i, event) in raw.iter().enumerate() {
@@ -1908,15 +1921,17 @@ fn replaced_summaries(raw: &[TranscriptEvent], events: &[TranscriptEvent]) -> BT
             && crate::codex_semantic::assistant_marker(event)
             && name != "async"
         {
-            if name == "summary"
-                && let Some(index) = candidate
-                && let Ok(value) = serde_json::from_str::<serde_json::Value>(events[index].body())
-                && let Some(original) = value["summary"].as_str()
-                && (original == event.body()
-                    || (original.contains("![") && event.body().contains("forgra:image/")))
-            {
-                replaced.insert(index);
-                candidate = None;
+            if let Some(index) = candidate {
+                let fields = captured.entry(index).or_default();
+                fields.insert((name, event.body()));
+                if name == "summary"
+                    && let Ok(value) =
+                        serde_json::from_str::<serde_json::Value>(events[index].body())
+                    && let Some(original) = value["summary"].as_str()
+                    && captured_field(fields, name, original)
+                {
+                    replaced.insert(index);
+                }
             }
         } else if matches!(events[i], TranscriptEvent::Agent { .. })
             || matches!(event, TranscriptEvent::ToolOutput { method: Some(m), .. }
@@ -1925,7 +1940,48 @@ fn replaced_summaries(raw: &[TranscriptEvent], events: &[TranscriptEvent]) -> BT
             candidate = Some(i);
         }
     }
+    // An uncaptured link-only field still belongs to the original JSON.
+    replaced.retain(|index| {
+        !matches!(events[*index], TranscriptEvent::Agent { .. })
+            || image_fields(events[*index].body(), captured.get(index)).is_none()
+    });
     replaced
+}
+
+enum JsonLine {
+    Literal(String),
+    Prose(String),
+}
+
+fn image_fields(body: &str, captured: Option<&CapturedFields<'_>>) -> Option<Vec<JsonLine>> {
+    if !body.trim_start().starts_with('{') || !body.contains(['[', '/']) {
+        return None;
+    }
+    let mut value = serde_json::from_str::<serde_json::Value>(body).ok()?;
+    let mut fields = Vec::new();
+    let summary = value["summary"].is_string();
+    if summary {
+        let text = value["summary"].take();
+        let text = text.as_str()?;
+        if !captured.is_some_and(|fields| captured_field(fields, "summary", text)) {
+            fields.push(JsonLine::Prose(text.trim().to_owned()));
+        }
+    }
+    let pretty = serde_json::to_string_pretty(&value).ok()?;
+    let mut found = false;
+    for line in pretty.lines() {
+        if let Some((label, field)) = image_history::json_image_field(line) {
+            let key = label.trim().trim_matches('"');
+            if !captured.is_some_and(|fields| captured_field(fields, key, &field)) {
+                fields.push(JsonLine::Literal(format!("{label}:")));
+                fields.push(JsonLine::Prose(field));
+                found = true;
+            }
+        } else if !summary {
+            fields.push(JsonLine::Literal(line.to_owned()));
+        }
+    }
+    found.then_some(fields)
 }
 
 fn push_human_body_lines_with_options(
@@ -1935,44 +1991,21 @@ fn push_human_body_lines_with_options(
     style: Style,
     palette: ThemePalette,
     options: SemanticTranscriptRenderOptions,
-    json_receipts: bool,
+    captured: Option<&CapturedFields<'_>>,
 ) {
-    // Muse checkpoints retain one validated JSON message and its receipts.
-    // Project each image-bearing field into its own Markdown document while
-    // keeping them together for collect_message, including on restored runs.
-    if json_receipts
-        && body.contains("![")
-        && let Ok(mut value) = serde_json::from_str::<serde_json::Value>(body)
-        && value.is_object()
-    {
-        let summary = value["summary"]
-            .is_string()
-            .then(|| value["summary"].take());
-        if let Some(summary) = summary.as_ref().and_then(serde_json::Value::as_str) {
-            push_agent_body_lines_with_options(
-                documents,
-                lines,
-                summary.trim(),
-                style,
-                palette,
-                options,
-            );
-        }
-        let pretty = serde_json::to_string_pretty(&value).unwrap_or_default();
-        for line in pretty.lines() {
-            if let Some((label, field)) = image_history::json_image_field(line) {
-                lines.push(Line::styled(format!("{label}:"), style));
-                push_agent_body_lines_with_options(
-                    documents, lines, &field, style, palette, options,
-                );
-            } else if summary.is_none() {
-                lines.push(Line::styled(line.to_owned(), style));
-            }
-        }
-        return;
-    }
     if options.agent_markdown.is_none() && !options.copy_markdown {
         push_human_body_lines(lines, body, style);
+        return;
+    }
+    if let Some(fields) = image_fields(body, captured) {
+        for line in fields {
+            match line {
+                JsonLine::Prose(field) => push_agent_body_lines_with_options(
+                    documents, lines, &field, style, palette, options,
+                ),
+                JsonLine::Literal(text) => lines.push(Line::styled(text, style)),
+            }
+        }
         return;
     }
     match structured_transcript_body(body) {

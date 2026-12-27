@@ -233,7 +233,20 @@ impl ImageStore {
                     link = Some(redact_transcript_text(&dest_url))
                 }
                 Event::End(TagEnd::Link) => link = None,
-                Event::Start(Tag::Image { dest_url, id, .. }) => {
+                Event::Start(Tag::Image {
+                    dest_url,
+                    link_type,
+                    id,
+                    ..
+                }) => {
+                    let dest_url = crate::tui::markdown::windows_destination(
+                        &text[span.clone()],
+                        link_type,
+                        &dest_url,
+                        || Some(&text[parser.reference_definitions().get(&id)?.span.clone()]),
+                    )
+                    .map(Into::into)
+                    .unwrap_or(dest_url);
                     let inline = dest_url
                         .get(..5)
                         .is_some_and(|s| s.eq_ignore_ascii_case("data:"));
@@ -567,17 +580,78 @@ fn prose_key(key: &str) -> bool {
     )
 }
 
+pub(in crate::tui) fn supported(path: &Utf8Path) -> bool {
+    path.extension().is_some_and(|ext| {
+        matches!(
+            ext.to_ascii_lowercase().as_str(),
+            "png" | "jpg" | "jpeg" | "webp" | "gif" | "bmp"
+        )
+    })
+}
+
+pub(in crate::tui) fn image_link(dest: &str) -> bool {
+    if let Some((scheme, _)) = dest.split_once(':')
+        && scheme.len() > 1
+        && !scheme.eq_ignore_ascii_case("file")
+    {
+        return false;
+    }
+    let raw = dest.split('#').next().unwrap_or_default();
+    let decoded = percent_encoding::percent_decode_str(raw).decode_utf8_lossy();
+    let path = Utf8Path::new(decoded.as_ref());
+    supported(path)
+        || (path.is_absolute()
+            || raw
+                .get(..5)
+                .is_some_and(|s| s.eq_ignore_ascii_case("file:")))
+            && path.extension().is_some_and(|ext| {
+                matches!(
+                    ext.to_ascii_lowercase().as_str(),
+                    "svg" | "avif" | "heic" | "heif" | "tif" | "tiff" | "ico"
+                )
+            })
+}
+
+// Structured views otherwise render plain fields. Keep code, paths and
+// non-image links on their normal rendering path.
+pub(in crate::tui) fn has_image(text: &str) -> bool {
+    use crate::tui::markdown::{bare_urls, markdown_options};
+
+    if !text.contains(['[', ':']) {
+        return false;
+    }
+    let mut skip_text = false;
+    Parser::new_ext(text, markdown_options()).any(|event| match event {
+        Event::Start(Tag::Image { .. }) => true,
+        Event::Start(Tag::Link { dest_url, .. }) => {
+            skip_text = true;
+            image_link(&dest_url)
+        }
+        Event::Start(Tag::CodeBlock(_)) => {
+            skip_text = true;
+            false
+        }
+        Event::End(TagEnd::CodeBlock | TagEnd::Link) => {
+            skip_text = false;
+            false
+        }
+        Event::Text(t) if !skip_text && t.contains(":///") => {
+            bare_urls(&t).any(|(_, url)| image_link(url))
+        }
+        _ => false,
+    })
+}
+
 // Pretty JSON has one string field per line. Decode only captured prose,
 // keeping code examples and machine inputs in their original JSON form.
 pub(in crate::tui) fn json_image_field(line: &str) -> Option<(&str, String)> {
     let (label, value) = line.split_once(": ")?;
     let key = label.trim_start().strip_prefix('"')?.strip_suffix('"')?;
-    if !prose_key(key) || !value.contains("![") {
+    if !prose_key(key) || !value.contains(['[', ':']) {
         return None;
     }
     let text: String = serde_json::from_str(value.strip_suffix(',').unwrap_or(value)).ok()?;
-    placements(&text).next()?;
-    Some((label, text))
+    has_image(&text).then_some((label, text))
 }
 
 fn destination_hash(token: &str) -> &str {

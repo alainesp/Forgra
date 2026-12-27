@@ -211,6 +211,11 @@ impl TuiApp {
         self.images
             .start_pending(&self.state_dir, self.runtime_tx.as_ref());
         self.images.finish(frame);
+        if let Some(press) = &self.mouse.image_press
+            && !self.image_press_valid(press)
+        {
+            self.mouse.image_press = None;
+        }
     }
 
     fn render_content(&mut self, frame: &mut Frame<'_>) {

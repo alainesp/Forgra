@@ -1072,8 +1072,17 @@ pub(in crate::tui) struct UiLayout {
     pub(in crate::tui) codex_session_transcript_body_hits: Vec<CodexSessionTranscriptBodyHit>,
 }
 
+#[derive(Debug, Clone)]
+pub(in crate::tui) struct ImagePress {
+    pub position: (u16, u16),
+    pub tab: Option<u64>,
+    pub modal: Option<VisibleModalDialog>,
+    pub target: model_images::Press,
+}
+
 #[derive(Debug, Clone, Default)]
 pub(in crate::tui) struct MouseState {
+    pub(in crate::tui) image_press: Option<ImagePress>,
     pub(in crate::tui) file_press: Option<SavedDiff>,
     pub(in crate::tui) dragging_tab_id: Option<u64>,
     pub(in crate::tui) resizing_side_panel: bool,

@@ -27,6 +27,7 @@ struct Embedded {
     generation: Option<u64>,
     receipt_row: usize,
     dest: String,
+    ordinary: bool,
     destination_hash: String,
     link: Option<String>,
     anchor: Option<usize>,
@@ -94,79 +95,164 @@ impl Slots {
         generation: Option<u64>,
         receipt_row: usize,
     ) {
+        let mut budget = image_history::MARKUP_BUDGET;
         for (base, doc) in documents {
-            if !doc.source_lines.iter().any(|l| l.contains("![")) {
+            // Use the renderer's link spans. They include bare file URLs,
+            // reference definitions, Windows escaping and wrapped hints.
+            let mut links = BTreeMap::new();
+            for run in doc.layout.iter().flatten() {
+                if let Some(link) = &run.link {
+                    links.entry(link.range.start).or_insert(link);
+                }
+            }
+            if !doc.source_lines.iter().any(|l| l.contains("!["))
+                && !links
+                    .values()
+                    .any(|l| image_history::image_link(&l.destination))
+            {
                 continue;
             }
             let source = doc.source_lines.join("\n");
-            let mut paragraph = None;
-            let mut enclosing: Option<String> = None;
-            let mut budget = image_history::MARKUP_BUDGET;
-            for (event, span) in
-                Parser::new_ext(&source, pulldown_cmark::Options::ENABLE_TABLES).into_offset_iter()
-            {
+            let mut blocks = Vec::new();
+            let mut enclosing = None;
+            let mut candidates = Vec::new();
+            let mut parser =
+                Parser::new_ext(&source, markdown::markdown_options()).into_offset_iter();
+            while let Some((event, span)) = parser.next() {
                 match event {
                     Event::Start(
                         Tag::Paragraph | Tag::Heading { .. } | Tag::Item | Tag::TableCell,
-                    ) => paragraph = Some(span),
+                    ) => blocks.push(span),
                     Event::Start(Tag::Link { dest_url, .. }) => {
-                        enclosing = Some(dest_url.into_string())
+                        enclosing = Some((span.start, dest_url));
                     }
                     Event::End(TagEnd::Link) => enclosing = None,
-                    Event::Start(Tag::Image { dest_url, .. }) => {
+                    Event::Start(Tag::Image {
+                        dest_url,
+                        link_type,
+                        id,
+                        ..
+                    }) => {
+                        let dest_url = markdown::windows_destination(
+                            &source[span.clone()],
+                            link_type,
+                            &dest_url,
+                            || Some(&source[parser.reference_definitions().get(&id)?.span.clone()]),
+                        )
+                        .map(Into::into)
+                        .unwrap_or(dest_url);
                         let cost = enclosing
                             .as_ref()
-                            .map_or(0, String::len)
+                            .map_or(0, |(_, url)| url.len())
                             .saturating_add(dest_url.len());
-                        if cost > budget || self.embedded.len() >= image_history::MAX_REFERENCES {
+                        if cost > budget
+                            || self.embedded.len() + candidates.len()
+                                >= image_history::MAX_REFERENCES
+                        {
                             break;
                         }
                         budget -= cost;
-                        let block = paragraph
-                            .clone()
-                            .filter(|r| r.contains(&span.start))
-                            .unwrap_or(span.clone());
-                        let mut labels = vec![];
-                        let mut after = *base;
-                        for (i, row) in doc.layout.iter().enumerate() {
-                            let mut x = 0;
-                            for run in row {
-                                let end = x + run.width();
-                                if let Some(range) = &run.source {
-                                    if range.start < block.end && range.end > block.start {
-                                        after = *base + i + 1
-                                    }
-                                    if range.start < span.end && range.end > span.start && x < end {
-                                        labels.push((*base + i, x..end));
-                                    }
-                                }
-                                x = end;
-                            }
-                        }
-                        if !labels.is_empty() {
-                            // Streaming text after a completed block must not invalidate its history.
-                            let mut revision = DefaultHasher::new();
-                            self.revision.hash(&mut revision);
-                            source[span.clone()].hash(&mut revision);
-                            self.revision = revision.finish();
-                            self.embedded.push(Embedded {
-                                message: message.map(str::to_owned),
-                                generation,
-                                receipt_row,
-                                destination_hash: crate::trust_store::sha256_hex(
-                                    dest_url.as_bytes(),
-                                ),
-                                dest: dest_url.into_string(),
-                                link: enclosing.clone(),
-                                anchor: enclosing.as_deref().and_then(|d| doc.anchor_row(*base, d)),
-                                span,
-                                block,
-                                after,
-                                labels,
-                            });
-                        }
+                        let link = enclosing.as_ref().map(|(start, url)| {
+                            // An image inside a link owns the placement. Keep
+                            // the enclosing destination as its action.
+                            links
+                                .remove(start)
+                                .map_or_else(|| url.to_string(), |l| l.destination.clone())
+                        });
+                        candidates.push((span, dest_url.into_string(), link, false));
                     }
                     _ => {}
+                }
+            }
+            for link in links.into_values() {
+                if !image_history::image_link(&link.destination) {
+                    continue;
+                }
+                let cost = link.destination.len();
+                if cost > budget
+                    || self.embedded.len() + candidates.len() >= image_history::MAX_REFERENCES
+                {
+                    break;
+                }
+                budget -= cost;
+                candidates.push((link.range.clone(), link.destination.clone(), None, true));
+            }
+            // Walk the wrapped runs once, even for a long list of pictures.
+            // Nested items and paragraphs use the innermost containing block.
+            candidates.sort_by_key(|(span, ..)| span.start);
+            let block_for = |offset: usize| {
+                blocks[..blocks.partition_point(|b| b.start <= offset)]
+                    .iter()
+                    .rev()
+                    .find(|b| b.contains(&offset))
+            };
+            let mut ends = HashMap::new();
+            let mut targets: Vec<Vec<(usize, Range<usize>)>> = vec![Vec::new(); candidates.len()];
+            for (i, row) in doc.layout.iter().enumerate() {
+                let mut x = 0;
+                for run in row {
+                    let end = x + run.width();
+                    let linked = run.link.as_ref().map(|l| &l.range);
+                    if let Some(range) = run.source.as_ref().or(linked) {
+                        if let Some(block) = block_for(range.start) {
+                            ends.insert(block.start, *base + i + 1);
+                        }
+                        let next =
+                            candidates.partition_point(|(span, ..)| span.start <= range.start);
+                        // Text before or after a linked thumbnail belongs to
+                        // the same action. Check both neighboring spans.
+                        let target = (next.saturating_sub(1)..=next).find(|&index| {
+                            let Some((span, _, link, ordinary)) = candidates.get(index) else {
+                                return false;
+                            };
+                            if *ordinary {
+                                linked == Some(span)
+                            } else {
+                                span.contains(&range.start)
+                                    || (link.is_some()
+                                        && linked.is_some_and(|r| r.contains(&span.start)))
+                            }
+                        });
+                        if let Some(index) = target.filter(|_| x < end) {
+                            let labels = &mut targets[index];
+                            if let Some((line, cols)) = labels.last_mut()
+                                && *line == *base + i
+                                && cols.end == x
+                            {
+                                cols.end = end;
+                            } else {
+                                labels.push((*base + i, x..end));
+                            }
+                        }
+                    }
+                    x = end;
+                }
+            }
+            for ((span, dest, link, ordinary), labels) in candidates.into_iter().zip(targets) {
+                let block = block_for(span.start).unwrap_or(&span).clone();
+                let after = ends
+                    .get(&block.start)
+                    .copied()
+                    .unwrap_or_else(|| labels.last().map_or(*base, |(row, _)| row + 1));
+                if !labels.is_empty() {
+                    let mut revision = DefaultHasher::new();
+                    self.revision.hash(&mut revision);
+                    source[span.clone()].hash(&mut revision);
+                    self.revision = revision.finish();
+                    self.embedded.push(Embedded {
+                        message: message.map(str::to_owned),
+                        generation,
+                        receipt_row,
+                        destination_hash: crate::trust_store::sha256_hex(dest.as_bytes()),
+                        dest,
+                        ordinary,
+                        anchor: link.as_deref().and_then(|d| doc.anchor_row(*base, d)),
+                        link,
+                        span,
+                        block,
+                        after,
+                        labels,
+                    });
                 }
             }
         }
@@ -195,8 +281,12 @@ impl Slots {
         }
         for item in &self.embedded {
             item.dest.hash(&mut hash);
+            item.generation.hash(&mut hash);
+            item.message.hash(&mut hash);
             item.span.hash(&mut hash);
-            item.block.hash(&mut hash);
+            if !item.ordinary {
+                item.block.hash(&mut hash);
+            }
             item.link.hash(&mut hash);
         }
         Index {
@@ -206,7 +296,7 @@ impl Slots {
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(in crate::tui) enum Action {
     Navigate(String, Option<usize>),
     Open(OriginalRef, Option<String>),
@@ -221,7 +311,7 @@ pub(in crate::tui) enum LabelId {
 
 #[derive(Clone, Debug)]
 pub(super) struct Placement {
-    id: LabelId,
+    pub(super) id: LabelId,
     pub(super) at: usize,
     pub(super) labels: Vec<(usize, Range<usize>)>,
     pub(super) label: Option<String>,
@@ -371,20 +461,50 @@ impl Images {
                 rows + usize::from(m.direct || !m.available || !m.preview)
             })
             .sum();
-        // A one-line paragraph needs at least three body rows for even
-        // one graphics row to fit under the 40% height limit.
-        if format.mode != ModelImages::Labels
-            && (extra == 1
-                || (extra == 0
-                    && body.row_count() < 3
-                    && body
-                        .documents
-                        .iter()
-                        .any(|(_, doc)| doc.source_lines.iter().any(|line| line.contains("![")))))
-        {
-            2
+        // The first decode may have used a tiny popup. Fit the original
+        // dimensions to the available area before choosing the next height.
+        let mut slots = Slots::default();
+        slots.collect(&body.documents);
+        let catalog = self
+            .catalogs
+            .get(&slots.index(scope))
+            .and_then(|c| c.as_ref().ok());
+        let mut rows = extra;
+        let mut current = HashMap::new();
+        for item in &slots.embedded {
+            if item.dest.starts_with("forgra:image/") {
+                continue;
+            }
+            // Captured embeds already contribute their label or saved size.
+            let label = usize::from(item.ordinary || extra == 0);
+            rows += label;
+            if format.mode != ModelImages::Labels {
+                if let Some(source) =
+                    catalog.and_then(|c| c.legacy(&item.dest, item.generation, false))
+                {
+                    current.entry(source).or_insert((0, label));
+                } else {
+                    rows += label;
+                }
+            }
+        }
+        if !current.is_empty() {
+            // A source may have several cached sizes after a resize.
+            for (key, (age, image)) in &self.cache.items {
+                if let Some((latest, height)) = current.get_mut(&key.source)
+                    && *age > *latest
+                    && let Some(fit) = format.fit(image.dimensions)
+                {
+                    *latest = *age;
+                    *height = usize::from(fit.size.height);
+                }
+            }
+            rows += current.values().map(|(_, height)| height).sum::<usize>();
+        }
+        if rows > 0 && format.mode != ModelImages::Labels {
+            rows.max(2)
         } else {
-            extra
+            rows
         }
     }
 
@@ -431,7 +551,16 @@ impl Images {
         let mut mentioned = HashSet::new();
         let mut receipts: HashMap<_, _> =
             slots.receipts.iter().map(|&(row, id)| (id, row)).collect();
-        for (ordinal, item) in slots.embedded.iter().enumerate() {
+        // Equivalent spellings (a path, a file URL, a reference definition)
+        // must share the displayed preview's digest on activation. Prefer an
+        // explicit embed, but never merge different replies or turns.
+        let mut previews = HashMap::new();
+        let mut saved_previews = HashMap::new();
+        let mut downloads = HashSet::new();
+        let items = slots.embedded.iter().enumerate();
+        let embeds = items.clone().filter(|(_, item)| !item.ordinary);
+        let links = items.filter(|(_, item)| item.ordinary);
+        for (ordinal, item) in embeds.chain(links) {
             let explicit = item
                 .dest
                 .strip_prefix("forgra:image/")
@@ -452,7 +581,29 @@ impl Images {
                             .map_or(*row == item.receipt_row, |key| key == &m.message)
                     })
             };
+            let path = markdown::navigation::resolve::image_path(&item.dest).ok();
+            let preview = path.as_ref().map_or(ordinal, |path| {
+                let row = (!slots.result).then_some(item.receipt_row);
+                *previews
+                    .entry((item.generation, row, path.clone()))
+                    .or_insert(ordinal)
+            });
+            let path = path.as_deref();
+            let dest = &slots.embedded[preview].dest;
+            let current = catalog.and_then(|c| c.legacy(dest, item.generation, answer));
+            let external = current
+                .as_ref()
+                .is_some_and(|source| path.is_some_and(|p| source.external(p)));
+            let unsupported = path.is_some_and(|p| !image_history::supported(p));
+            if item.ordinary && unsupported && current.is_some() && !external {
+                // Unsupported formats inside the workspace retain ordinary
+                // Ctrl+click navigation and never acquire a plain-click target.
+                continue;
+            }
             let entry = catalog.and_then(|c| {
+                if item.ordinary {
+                    return c.generation(current.as_ref()?, path?);
+                }
                 c.entries
                     .iter()
                     .enumerate()
@@ -491,17 +642,30 @@ impl Images {
                     .map(|(_, m)| m)
             });
             let mut label = None;
-            let mut duplicate = false;
+            let mut duplicate = item.ordinary && preview != ordinal;
             let mut original = None;
+            let mut saved_digest = None;
             let mut dimensions = None;
             let mut failure = None;
             if let Some(url) = &remote {
                 label = Some(format!("[remote: {}]", url.host_str().unwrap_or_default()));
-            } else if let Some(m) = entry {
+            } else if let Some(m) =
+                entry.filter(|m| m.available || !external || m.inherited || explicit.is_some())
+            {
                 used.insert(m.id);
                 if let Some(digest) = m.digest.as_deref() {
-                    mentioned.insert((m.owner(), digest));
-                    duplicate = (!slots.result && !m.preferred && !m.direct)
+                    if !item.ordinary
+                        && m.preview
+                        && !slots.compact
+                        && format.mode != ModelImages::Labels
+                    {
+                        saved_previews.insert(ordinal, digest);
+                    }
+                    // A full result can omit a preferred embed from earlier
+                    // commentary. Deduplicate against what it actually shows.
+                    let first = mentioned.insert((m.owner(), digest));
+                    duplicate |= (item.ordinary && !first)
+                        || (!slots.result && !m.preferred && (item.ordinary || !m.direct))
                         || !seen.insert((m.owner(), digest, item.link.as_deref()));
                 }
                 original = Some(m.original_ref());
@@ -518,25 +682,24 @@ impl Images {
                 failure = Some(error.clone());
             } else if let Some(c) = catalog
                 && explicit.is_none()
-                && !c.entries.iter().any(owns)
-                && !live
+                && (item.ordinary || external || (!live && !c.entries.iter().any(owns)))
             {
-                let extension =
-                    Utf8Path::new(item.dest.split('#').next().unwrap_or_default()).extension();
-                if extension.is_some_and(|ext| {
-                    !matches!(
-                        ext.to_ascii_lowercase().as_str(),
-                        "jpg" | "jpeg" | "png" | "webp" | "gif" | "bmp"
-                    )
-                }) {
+                if unsupported {
                     failure = Some("Unsupported image format".into());
-                } else {
-                    original = c.legacy(&item.dest, item.generation, answer);
-                    if original.is_some() {
-                        label = Some("[current file]".into());
-                    } else {
-                        failure = Some("No matching image history".into());
+                } else if let Some(source) = current {
+                    original = Some(source);
+                    label = Some("[current file]".into());
+                    if item.ordinary
+                        && let Some(&digest) = saved_previews.get(&preview)
+                    {
+                        // Keep one current-file check even when the saved
+                        // embed supplies the only visible preview.
+                        saved_digest = Some(digest);
+                        duplicate = !downloads.insert(preview);
+                        label = None;
                     }
+                } else {
+                    failure = Some("No matching image history".into());
                 }
             } else if result.is_some() && !live {
                 failure = Some("No matching image history".into());
@@ -546,6 +709,7 @@ impl Images {
                 item.after,
                 LabelId::Embedded(ordinal),
                 original,
+                saved_digest,
                 dimensions,
                 label,
                 failure,
@@ -553,14 +717,31 @@ impl Images {
             );
             p.labels.clone_from(&item.labels);
             if let Some(link) = &item.link {
-                p.action = Action::Navigate(link.clone(), item.anchor);
-            } else if remote.is_some()
-                || (explicit.is_none()
-                    && matches!(&p.action, Action::Notice(reason) if reason == "Unsupported image format"))
-            {
+                // The enclosing destination wins. A thumbnail can link to a
+                // full-size local image outside ordinary file navigation.
+                if let Ok(target) = markdown::navigation::resolve::image_path(link)
+                    && image_history::supported(&target)
+                {
+                    if path != Some(target.as_path()) {
+                        p.action = if let Some(c) = catalog
+                            && c.failure.is_none()
+                            && let Some(source) = c.legacy(link, item.generation, answer)
+                        {
+                            let original = c
+                                .generation(&source, &target)
+                                .map_or(source, image_history::Metadata::original_ref);
+                            Action::Open(original, None)
+                        } else {
+                            Action::Notice("Missing image history".into())
+                        };
+                    }
+                } else {
+                    p.action = Action::Navigate(link.clone(), item.anchor);
+                }
+            } else if remote.is_some() || (!external && unsupported && entry.is_none()) {
                 p.action = Action::Navigate(item.dest.clone(), None);
             }
-            if slots.compact {
+            if slots.compact || (item.ordinary && duplicate) {
                 p.label = None
             }
             layout.placements.push(p);
@@ -612,6 +793,7 @@ impl Images {
                     at,
                     LabelId::Receipt(m.id),
                     Some(m.original_ref()),
+                    None,
                     m.dimensions,
                     Some(label),
                     m.failure.clone(),
@@ -636,6 +818,7 @@ impl Images {
                         LabelId::Receipt(id),
                         None,
                         None,
+                        None,
                         Some("[image]".into()),
                         error
                             .cloned()
@@ -645,7 +828,14 @@ impl Images {
                 );
             }
         }
-        layout.placements.sort_by_key(|p| p.at);
+        // Restore source order for links and embeds sharing a paragraph.
+        layout.placements.sort_by_key(|p| {
+            let order = match p.id {
+                LabelId::Embedded(i) => i,
+                LabelId::Receipt(_) => usize::MAX,
+            };
+            (p.at, order)
+        });
         layout
     }
 
@@ -656,6 +846,7 @@ impl Images {
         at: usize,
         id: LabelId,
         original: Option<OriginalRef>,
+        saved_digest: Option<&str>,
         mut dimensions: Option<(u32, u32)>,
         mut label: Option<String>,
         mut failure: Option<String>,
@@ -663,13 +854,15 @@ impl Images {
     ) -> Placement {
         let key = original
             .clone()
-            .filter(|_| !compact && format.mode != ModelImages::Labels && failure.is_none())
+            .filter(|_| format.mode != ModelImages::Labels && failure.is_none())
             .map(|source| Preview { source, format });
-        let mut expected = None;
+        let mut expected = saved_digest.map(str::to_owned);
         if let Some(k) = &key {
             if let Some((_, prepared)) = self.cache.items.get(k) {
                 dimensions = Some(prepared.dimensions);
-                if prepared.current_file {
+                if saved_digest == Some(&prepared.digest) {
+                    dimensions = None;
+                } else if prepared.current_file {
                     label = Some("[current file]".into());
                     expected = Some(prepared.digest.clone())
                 }
@@ -683,7 +876,12 @@ impl Images {
         }
         let action = if let Some(reason) = failure {
             label = Some(format!("[image unavailable: {reason}]"));
-            Action::Notice(reason)
+            // A current file can be restored while the view stays open.
+            // The viewer worker rechecks it on an explicit click.
+            match original {
+                Some(source) if source.current_file() => Action::Open(source, expected),
+                _ => Action::Notice(reason),
+            }
         } else if let Some(source) = original {
             if source.current_file()
                 && format.mode != ModelImages::Labels
@@ -697,6 +895,7 @@ impl Images {
         } else {
             Action::Notice("Image history is loading".into())
         };
+        let key = key.filter(|_| !compact);
         let size = key
             .as_ref()
             .and(dimensions)

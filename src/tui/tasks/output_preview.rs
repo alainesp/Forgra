@@ -107,6 +107,7 @@ impl TaskArtifactView {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(in crate::tui) struct TaskArtifactPreviewCacheKey {
+    pub(super) workflow_output: bool,
     pub(super) direct_offsets: BTreeMap<Uuid, usize>,
     pub(in crate::tui) path: Utf8PathBuf,
     pub(in crate::tui) file: FileSignature,
@@ -363,25 +364,56 @@ pub(in crate::tui::tasks) fn renderable_artifact_text(
                         markdown_preview_text_with_source_map(&lines, palette, markdown_options);
                     let text = std::mem::take(&mut doc.text);
                     let docs = [(0, doc)];
-                    if matches!(
-                        path.file_name(),
-                        Some("output.md" | "plan.md" | "replan.md")
-                    ) {
+                    if key.workflow_output
+                        && matches!(
+                            path.file_name(),
+                            Some("output.md" | "plan.md" | "replan.md")
+                        )
+                    {
                         slots.result = true;
                         slots.collect(&docs);
                     }
                     links = document_links(&docs);
                     text
                 } else {
-                    let rendered = if path.extension() == Some("json") {
+                    let pretty = if path.extension() == Some("json") {
                         serde_json::from_str::<serde_json::Value>(&source_text)
                             .and_then(|value| serde_json::to_string_pretty(&value))
-                            .unwrap_or(source_text)
+                            .ok()
                     } else {
-                        source_text
+                        None
                     };
+                    // Never interpret a truncated tail or a malformed artifact
+                    // as model prose just because one line resembles a field.
+                    let workflow_json = key.workflow_output
+                        && path.file_name() == Some("output.json")
+                        && pretty.is_some()
+                        && tail_banner.is_none();
+                    let rendered = pretty.unwrap_or(source_text);
                     let lines = rendered.lines().map(str::to_owned).collect::<Vec<_>>();
-                    highlighted_file_text_without_line_numbers(path, &lines, palette)
+                    let mut text =
+                        highlighted_file_text_without_line_numbers(path, &lines, palette);
+                    if workflow_json {
+                        let mut docs = Vec::new();
+                        let highlighted = std::mem::take(&mut text.lines);
+                        for (line, original) in lines.iter().zip(highlighted) {
+                            if let Some((label, field)) = image_history::json_image_field(line) {
+                                let mut doc = assistant_preview(&field, palette, markdown_options);
+                                text.lines.push(Line::raw(format!("{label}:")));
+                                let start = text.lines.len();
+                                text.lines.append(&mut doc.text.lines);
+                                docs.push((start, doc));
+                            } else {
+                                text.lines.push(original);
+                            }
+                        }
+                        if !docs.is_empty() {
+                            slots.result = true;
+                            slots.collect(&docs);
+                            links = document_links(&docs);
+                        }
+                    }
+                    text
                 };
                 let mut result = plain(text);
                 result.positions.images = slots;

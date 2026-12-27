@@ -26,7 +26,7 @@ mod provider;
 mod reply;
 pub(crate) use provider::DirectImages;
 mod markdown;
-pub(super) use markdown::json_image_field;
+pub(super) use markdown::{has_image, image_link, json_image_field, supported};
 pub(in crate::tui) mod source;
 #[cfg(test)]
 pub(crate) mod tests;
@@ -525,7 +525,7 @@ impl ImageStore {
             });
         }
         let (path, bytes) = match &entry.source {
-            Source::Local(path) => self.local_file(path, true)?,
+            Source::Local(path) => self.local_file(path, source::Access::Fallback)?,
             // A persisted completion is descriptive only. The initialized
             // provider and its live thread binding are gone on replay.
             _ => bail!("Saved image missing or corrupt"),
@@ -542,7 +542,7 @@ impl ImageStore {
     }
 
     fn current_file(&self, dest: &str) -> Result<Resolved> {
-        let (path, bytes) = self.local_file(dest, true)?;
+        let (path, bytes) = self.local_file(dest, source::Access::Current)?;
         Ok(Resolved {
             path,
             bytes,

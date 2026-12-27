@@ -11,6 +11,7 @@ mod prepare;
 mod tests;
 pub(super) use layout::{Action, LabelId, Layout as Projection, Slots};
 use paint::Graphics;
+pub(super) use paint::Press;
 pub(super) use prepare::Protocol;
 use prepare::{Format, Prepared};
 
@@ -179,6 +180,8 @@ pub(super) struct Images {
     history_revision: u64,
     graphics: Graphics,
     pub dialog: Option<Projection>,
+    #[cfg(all(test, feature = "tui-harness-tests"))]
+    pub test_viewer: Option<std::sync::mpsc::Sender<markdown::navigation::Request>>,
 }
 
 impl Default for Images {
@@ -202,6 +205,8 @@ impl Images {
             history_revision: image_history::revision(),
             graphics: Default::default(),
             dialog: None,
+            #[cfg(all(test, feature = "tui-harness-tests"))]
+            test_viewer: None,
         }
     }
     fn format(&self, area: Rect) -> Format {
@@ -272,9 +277,17 @@ impl Images {
         }
         self.epoch += 1;
     }
+    pub fn retry_failed_preview(&mut self, source: &OriginalRef) {
+        let before = self.failures.len();
+        self.failures.retain(|key, _| &key.source != source);
+        if self.failures.len() != before {
+            self.epoch += 1;
+        }
+    }
     pub fn invalidate(&mut self) {
         self.epoch += 1;
         self.queue.generation += 1;
+        self.graphics.begin();
         self.queue.pending.clear();
         self.queue.wanted.clear();
         self.catalogs.clear();

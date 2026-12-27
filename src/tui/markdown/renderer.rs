@@ -552,36 +552,15 @@ impl MarkdownRenderer {
             }
         };
         let mut pos = 0;
-        for m in URL.find_iter(text) {
-            let punctuation = ['.', ',', ';', '!', '?', '"', '\'', '”', '’'];
-            let mut url = m.as_str().trim_end_matches(punctuation);
-            let mut balance = 0isize;
-            let mut brackets = 0isize;
-            for b in url.bytes() {
-                match b {
-                    b'(' => balance += 1,
-                    b')' => balance -= 1,
-                    b'[' => brackets += 1,
-                    b']' => brackets -= 1,
-                    _ => {}
-                }
-            }
-            loop {
-                match url.as_bytes().last() {
-                    Some(b')') if balance < 0 => balance += 1,
-                    Some(b']') if brackets < 0 => brackets += 1,
-                    _ => break,
-                }
-                url = url[..url.len() - 1].trim_end_matches(punctuation);
-            }
-            append(self, pos, m.start());
-            pos = m.start() + url.len();
+        for (start, url) in bare_urls(text) {
+            append(self, pos, start);
+            pos = start + url.len();
             self.link = Some(SharedLink::new(MarkdownLink {
-                range: offset(m.start())..offset(pos),
+                range: offset(start)..offset(pos),
                 destination: url.to_owned(),
                 definition: None,
             }));
-            append(self, m.start(), pos);
+            append(self, start, pos);
             self.link = None;
         }
         append(self, pos, text.len());
@@ -1001,7 +980,34 @@ static URL: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
     regex::Regex::new(r"(?i)\b(?:https?://|file:///)[^\s<>]+").unwrap()
 });
 
-fn markdown_options() -> Options {
+pub(in crate::tui) fn bare_urls(text: &str) -> impl Iterator<Item = (usize, &str)> {
+    URL.find_iter(text).map(|m| {
+        let punctuation = ['.', ',', ';', '!', '?', '"', '\'', '”', '’'];
+        let mut url = m.as_str().trim_end_matches(punctuation);
+        let mut balance = 0isize;
+        let mut brackets = 0isize;
+        for b in url.bytes() {
+            match b {
+                b'(' => balance += 1,
+                b')' => balance -= 1,
+                b'[' => brackets += 1,
+                b']' => brackets -= 1,
+                _ => {}
+            }
+        }
+        loop {
+            match url.as_bytes().last() {
+                Some(b')') if balance < 0 => balance += 1,
+                Some(b']') if brackets < 0 => brackets += 1,
+                _ => break,
+            }
+            url = url[..url.len() - 1].trim_end_matches(punctuation);
+        }
+        (m.start(), url)
+    })
+}
+
+pub(in crate::tui) fn markdown_options() -> Options {
     Options::ENABLE_TABLES
         | Options::ENABLE_TASKLISTS
         | Options::ENABLE_STRIKETHROUGH

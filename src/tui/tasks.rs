@@ -1513,6 +1513,7 @@ impl TuiApp {
             None
         };
         let key = TaskArtifactPreviewCacheKey {
+            workflow_output: matches!(scope, Some(Scope::Artifact(_))),
             direct_offsets: scope
                 .as_ref()
                 .map(|s| self.images.direct_offsets(s))

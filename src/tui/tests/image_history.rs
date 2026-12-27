@@ -750,7 +750,7 @@ async fn model_images_deleted_current_file_invalidates_prepared_preview() {
     expect_model_image(&mut app, &tx, &mut rx).await;
     let buf = render_to_buffer(&mut app, 120, 46);
     let (x, y) = text_position(&buf, "▀").unwrap();
-    fs::remove_file(path).unwrap();
+    fs::remove_file(&path).unwrap();
     assert!(app.activate_document_link_with(x, y, |_| panic!("deleted image opened")));
     loop {
         let msg = receive_tui_message(&mut rx).await;
@@ -760,6 +760,364 @@ async fn model_images_deleted_current_file_invalidates_prepared_preview() {
             break;
         }
     }
+    let buffer = loop {
+        let buffer = {
+            let _guard = crate::tui::guarded_fs::forbid_io();
+            render_to_buffer(&mut app, 120, 46)
+        };
+        assert!(text_position(&buffer, "▀").is_none());
+        if text_position(&buffer, "[image unavailable:").is_some() {
+            break buffer;
+        }
+        let msg = receive_tui_message(&mut rx).await;
+        app.handle_tui_message_with_sender(msg, &tx);
+    };
+    fs::write(&path, fixture()).unwrap();
+    let (viewer, requests) = std::sync::mpsc::channel();
+    app.images.test_viewer = Some(viewer);
+    click_image(&mut app, text_position(&buffer, "chart").unwrap(), false);
+    assert_eq!(
+        requests.recv_timeout(Duration::from_secs(3)).unwrap(),
+        crate::tui::markdown::navigation::Request::Registered(path)
+    );
+    expect_model_image(&mut app, &tx, &mut rx).await;
+}
+
+fn click_image(app: &mut TuiApp, (x, y): (u16, u16), ctrl: bool) {
+    let mut press = mouse(MouseEventKind::Down(MouseButton::Left), x, y);
+    if ctrl {
+        press.modifiers = KeyModifiers::CONTROL;
+    }
+    app.handle_mouse_event(press);
+    app.handle_mouse_event(mouse(MouseEventKind::Up(MouseButton::Left), x, y));
+}
+
+#[tokio::test]
+async fn model_images_screenshot_links_live_and_saved() {
+    use crate::tui::config::{IconMode, ModelImages};
+    use crate::tui::markdown::navigation::Request;
+    let (owner, _) = crate::tui::image_history::tests::session();
+    let root = Utf8Path::from_path(owner.path()).unwrap().to_owned();
+    let record = load_interactive_sessions(&root).unwrap().remove(0);
+    let (_pictures, folder) = temp_root();
+    let first = folder.join("Forgra-interactive-open.png");
+    let second = folder.join("Forgra-interactive-session.png");
+    for path in [&first, &second] {
+        fs::write(path, fixture()).unwrap();
+    }
+    let markdown = format!(
+        "Saved two PNGs in your Pictures folder.\n\n- [Newly opened interactive session]({})\n- [Active interactive session]({})",
+        first.as_str().replace('\\', "/"),
+        second.as_str().replace('\\', "/")
+    );
+    let events: Vec<_> = markdown
+        .as_bytes()
+        .chunks(11)
+        .map(|chunk| {
+            TranscriptEvent::tool_output(
+                Some(crate::codex_semantic::ASSISTANT_MESSAGE.into()),
+                None,
+                std::str::from_utf8(chunk).unwrap(),
+            )
+            .with_item_id(Some("reply".into()))
+            .with_status(Some("0".into()))
+        })
+        .collect();
+    let transcript = root.join("reply.md");
+    let raw = events.iter().map(encoded_transcript).collect::<String>();
+    fs::write(&transcript, &raw).unwrap();
+    for (mode, replay, width) in [
+        (ModelImages::Auto, false, 120),
+        (ModelImages::Blocks, true, 64),
+        (ModelImages::Labels, true, 120),
+    ] {
+        let mut app = test_app(root.clone());
+        clear_startup_tab(&mut app);
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let (logs, _) = mpsc::unbounded_channel();
+        app.runtime_tx = Some(tx.clone());
+        let (viewer, requests) = std::sync::mpsc::channel();
+        app.images.test_viewer = Some(viewer);
+        app.icon_mode = IconMode::Unicode;
+        app.images.mode = mode;
+        let mut session = codex_session_stub("Screenshots");
+        session.session_id = record.id;
+        session.cwd = root.clone();
+        session.state_dir = root.clone();
+        session.markdown_log_path = transcript.clone();
+        session.semantic_transcript_version = 1;
+        if replay {
+            session.status = CodexSessionStatus::Idle;
+            session.active_turn_generation = None;
+            session.history = Some((
+                raw.len() as u64,
+                crate::tui::tasks::indexed_history(&transcript, &Default::default(), false, None)
+                    .unwrap()
+                    .unwrap(),
+            ));
+        } else {
+            for event in events.iter().cloned() {
+                crate::tui::codex_session::append_codex_session_semantic_event(&mut session, event);
+            }
+        }
+        let tab = app.push_tab(MainTabKind::CodexSession(Box::new(session)));
+        app.activate_tab_by_id(tab);
+        app.focus_pane = FocusPane::Composer;
+        let draw = |app: &mut TuiApp, width| {
+            let _guard = crate::tui::guarded_fs::forbid_io();
+            app.handle_key(
+                KeyEvent::new(KeyCode::Char('t'), KeyModifiers::NONE),
+                &tx,
+                &logs,
+            )
+            .unwrap();
+            app.handle_composer_paste_text("yping");
+            let buf = render_to_buffer(app, width, 46);
+            app.composer.clear_prompt();
+            buf
+        };
+        let mut buf = draw(&mut app, width);
+        let expected = if mode == ModelImages::Labels { 0 } else { 2 };
+        for _ in 0..6 {
+            let text = buffer_to_text(&buf);
+            if text.matches('▀').count() == expected && text.matches("[current file]").count() == 2
+            {
+                break;
+            }
+            let msg = tokio::time::timeout(Duration::from_secs(5), rx.recv())
+                .await
+                .unwrap_or_else(|_| panic!("Missing previews {mode:?}\n{text}"))
+                .unwrap();
+            app.handle_tui_message_with_sender(msg, &tx);
+            buf = draw(&mut app, width);
+        }
+        let buf = draw(&mut app, width);
+        let text = buffer_to_text(&buf);
+        let pos = |s| text_position(&buf, s).unwrap_or_else(|| panic!("{s} missing in {text}"));
+        let a = pos("Newly");
+        let b = pos("Active");
+        let label = pos("[current file]");
+        assert!(a.1 < label.1 && label.1 < b.1, "{text}");
+        assert_eq!(text.matches('▀').count(), expected, "{text}");
+        let body = &codex_session_tab_ref(&app, tab)
+            .render_cache
+            .as_ref()
+            .unwrap()
+            .body;
+        let (anchor, focus) = body.select_all_positions().unwrap();
+        assert_eq!(
+            body.selected_text(crate::tui::selectable_text::SelectableTextRange { anchor, focus })
+                .as_deref(),
+            Some(markdown.as_str())
+        );
+        let opened = |file: &Utf8Path| {
+            assert_eq!(
+                requests.recv_timeout(Duration::from_secs(5)).unwrap(),
+                Request::Registered(file.to_owned())
+            )
+        };
+        let down = mouse(MouseEventKind::Down(MouseButton::Left), a.0, a.1);
+        let up = mouse(MouseEventKind::Up(MouseButton::Left), a.0, a.1);
+        app.handle_mouse_event(down);
+        assert!(requests.try_recv().is_err());
+        render_to_buffer(&mut app, width, 46);
+        app.handle_mouse_event(up);
+        opened(&first);
+        click_image(&mut app, b, true);
+        opened(&second);
+        click_image(&mut app, label, false);
+        opened(&first);
+        if expected > 0 {
+            let preview = pos("▀");
+            assert!(preview.1 < b.1);
+            click_image(&mut app, preview, true);
+            opened(&first);
+            let last = text
+                .lines()
+                .enumerate()
+                .filter_map(|(i, line)| line.contains('▀').then_some(i))
+                .last()
+                .unwrap() as u16;
+            assert!(last > b.1);
+            click_image(&mut app, (preview.0, last), false);
+            opened(&second);
+        }
+        if width == 120 {
+            click_image(&mut app, pos("Forgra-interactive-session.png"), false);
+            opened(&second);
+        }
+        app.handle_mouse_event(down);
+        app.tree.open = true;
+        app.handle_mouse_event(up);
+        click_image(&mut app, a, true);
+        app.tree.open = false;
+        app.handle_mouse_event(up);
+        app.handle_mouse_event(down);
+        app.handle_mouse_event(mouse(MouseEventKind::ScrollUp, a.0, a.1));
+        app.handle_mouse_event(up);
+        assert!(requests.recv_timeout(Duration::from_millis(100)).is_err());
+        app.handle_mouse_event(down);
+        app.handle_mouse_event(mouse(MouseEventKind::Drag(MouseButton::Left), b.0, b.1));
+        app.handle_mouse_event(up);
+        assert!(
+            app.codex_session_transcript_selection
+                .as_ref()
+                .unwrap()
+                .has_selection()
+        );
+        app.handle_mouse_event(down);
+        render_to_buffer(&mut app, width - 8, 46);
+        app.handle_mouse_event(up);
+        assert!(requests.recv_timeout(Duration::from_millis(100)).is_err());
+        assert_eq!(fs::read_to_string(&transcript).unwrap(), raw);
+    }
+}
+
+#[tokio::test]
+async fn model_images_external_ask_change_requires_second_click() {
+    use crate::tui::markdown::navigation::Request;
+    let (_temp, root) = temp_git_root();
+    let (_other, dir) = temp_root();
+    let path = dir.join("external photo.png");
+    image::DynamicImage::new_rgb8(960, 720).save(&path).unwrap();
+    let answer = format!(
+        "See [photo]({}) here.",
+        url::Url::from_file_path(&path).unwrap()
+    );
+    let (task, dir) = write_completed_ask_task(&root, "ask", "Original", &answer);
+    let mut app = test_app(root);
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    let (viewer, requests) = std::sync::mpsc::channel();
+    app.images.test_viewer = Some(viewer);
+    let key = seed_active_task_for_finished_task(&mut app, task, dir.clone());
+    finish_task_ok(&mut app, key, task, dir, TaskStatus::Completed);
+    show_dashboard_for_modal(&mut app);
+    expect_model_image(&mut app, &tx, &mut rx).await;
+    let buffer = render_to_buffer(&mut app, 120, 46);
+    let preview = text_position(&buffer, "▀").unwrap();
+    let text = buffer_to_text(&buffer);
+    assert!(
+        text.lines().filter(|line| line.contains('▀')).count() >= 6,
+        "{text}"
+    );
+    let mut replacement = fixture();
+    replacement.push(0);
+    fs::write(&path, replacement).unwrap();
+    click_image(&mut app, preview, false);
+    loop {
+        let msg = receive_tui_message(&mut rx).await;
+        let changed = matches!(msg, TuiMessage::CurrentImageChanged(None));
+        app.handle_tui_message_with_sender(msg, &tx);
+        if changed {
+            break;
+        }
+    }
+    assert!(requests.try_recv().is_err());
+    assert!(app.status_message.as_ref().unwrap().contains("Click again"));
+    expect_model_image(&mut app, &tx, &mut rx).await;
+    let buffer = render_to_buffer(&mut app, 120, 46);
+    click_image(&mut app, text_position(&buffer, "photo").unwrap(), true);
+    assert_eq!(
+        requests.recv_timeout(Duration::from_secs(5)).unwrap(),
+        Request::Registered(path)
+    );
+}
+
+#[tokio::test]
+async fn model_images_workflow_artifact_only_reads_complete_prose() {
+    let (_temp, root) = temp_git_root();
+    let (_pictures, dir) = temp_root();
+    let path = dir.join("workflow.png");
+    fs::write(&path, fixture()).unwrap();
+    let url = url::Url::from_file_path(&path).unwrap();
+    let output = json!({
+        "summary": format!("See [picture]({url}) in the report."),
+        "changed_files": [format!("[file]({url})")],
+        "validation_summary": "Example: `[literal](example.png)`"
+    });
+    let text = serde_json::to_string_pretty(&output).unwrap();
+    let (run, artifact) = single_artifact_recent_task(&root, "implement", "output.json", &text);
+    let task = run.metadata.id;
+    let mut app = test_app(root);
+    app.recent_tasks = vec![run];
+    app.open_task_tab(task);
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    let (viewer, requests) = std::sync::mpsc::channel();
+    app.images.test_viewer = Some(viewer);
     let _guard = crate::tui::guarded_fs::forbid_io();
-    assert!(text_position(&render_to_buffer(&mut app, 120, 46), "▀").is_none());
+    expect_model_image(&mut app, &tx, &mut rx).await;
+    let buf = render_to_buffer(&mut app, 120, 46);
+    let rendered = buffer_to_text(&buf);
+    assert_eq!(rendered.matches("[current file]").count(), 1, "{rendered}");
+    assert!(rendered.contains("[literal]"), "{rendered}");
+    let position = text_position(&buf, "picture").unwrap();
+    assert!(position.1 < text_position(&buf, "▀").unwrap().1);
+    click_image(&mut app, position, false);
+    assert_eq!(
+        requests.recv_timeout(Duration::from_secs(5)).unwrap(),
+        crate::tui::markdown::navigation::Request::Registered(path)
+    );
+    drop(_guard);
+    assert_eq!(fs::read_to_string(artifact).unwrap(), text);
+}
+
+#[test]
+fn model_images_truncated_output_is_plain_text() {
+    let (_temp, root) = temp_root();
+    let (run, _) = single_artifact_recent_task(
+        &root,
+        "implement",
+        "output.json",
+        "{\n  \"summary\": \"See [picture](chart.png)\",\n",
+    );
+    let task = run.metadata.id;
+    let mut app = test_app(root);
+    app.recent_tasks = vec![run];
+    app.open_task_tab(task);
+    let rendered = render_to_text(&mut app, 130, 40);
+    assert!(rendered.contains("[picture](chart.png)"), "{rendered}");
+}
+
+#[tokio::test]
+async fn model_images_workflow_prose_links_show_and_report_viewer_errors() {
+    let (_temp, root) = temp_git_root();
+    let (_pictures, dir) = temp_root();
+    let path = dir.join("workflow.png");
+    fs::write(&path, fixture()).unwrap();
+    let url = url::Url::from_file_path(&path).unwrap();
+    let step = crate::workflows::AUDIT_CODEBASE_PROMPT_STEP_ID;
+    let body = json!({
+        "improved_prompt":format!("Check [result]({url}) before continuing."),
+        "rationale": "This is \x60[code](ignored.png)\x60"
+    });
+    let (run, _) = single_artifact_recent_task(&root, step, "output.json", &body.to_string());
+    let mut app = test_app(root);
+    app.show_step_preview(CompletionResultDialog::for_step(
+        &run,
+        step,
+        Some(&run.metadata.step_executions[0]),
+        None,
+    ));
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    expect_model_image(&mut app, &tx, &mut rx).await;
+    let buffer = render_to_buffer(&mut app, 120, 46);
+    let (x, y) = text_position(&buffer, "workflow.png").unwrap();
+    assert!(y < text_position(&buffer, "▀").unwrap().1);
+    assert_eq!(buffer_to_text(&buffer).matches("[current file]").count(), 1);
+    assert!(app.activate_document_link_with(x, y, move |request| {
+        assert_eq!(
+            request,
+            &crate::tui::markdown::navigation::Request::Registered(path.clone())
+        );
+        anyhow::bail!("No viewer")
+    }));
+    loop {
+        let msg = receive_tui_message(&mut rx).await;
+        let error = matches!(msg, TuiMessage::LinkError(_));
+        app.handle_tui_message_with_sender(msg, &tx);
+        if error {
+            break;
+        }
+    }
+    assert!(app.error_message.unwrap().contains("No viewer"));
 }

@@ -53,14 +53,24 @@ impl CopilotLimits {
             )));
         });
     }
-    pub(super) fn finish(&mut self, generation: u64, result: Option<String>) {
+    pub(super) fn finish(&mut self, generation: u64, result: Option<String>) -> bool {
         if self.pending && generation == self.generation {
             self.pending = false;
             self.stale = result.is_none();
             if let Some(value) = result {
                 self.sample = Some((Instant::now(), value));
             }
+            return true;
         }
+        false
+    }
+
+    #[cfg(all(test, feature = "tui-harness-tests"))]
+    pub(super) fn begin_for_test(&mut self) -> u64 {
+        self.generation += 1;
+        self.pending = true;
+        self.due = false;
+        self.generation
     }
     pub(super) fn label(&self) -> String {
         let refresh = self.pending || self.due;
@@ -1249,9 +1259,9 @@ impl MuseLimits {
         });
         true
     }
-    pub(super) fn finish(&mut self, generation: u64, result: UsageOutcome) {
+    pub(super) fn finish(&mut self, generation: u64, result: UsageOutcome) -> bool {
         if self.generation != generation || !self.pending {
-            return;
+            return false;
         }
         self.pending = false;
         self.next = Some(Instant::now() + MUSE_LIMITS_REFRESH_INTERVAL);
@@ -1263,6 +1273,7 @@ impl MuseLimits {
             UsageOutcome::NoUsage => MuseLimitsOutcome::NoUsage,
             UsageOutcome::Unavailable => MuseLimitsOutcome::Unavailable,
         };
+        true
     }
     fn is_stale(&self, now_ms: i64) -> bool {
         self.outcome != MuseLimitsOutcome::Reading
@@ -1371,6 +1382,12 @@ impl MuseLimits {
     }
     pub(in crate::tui) fn has_snapshot(&self) -> bool {
         self.snapshot.is_some()
+    }
+    pub(in crate::tui) fn begin_for_test(&mut self) -> u64 {
+        self.pending = true;
+        self.next = None;
+        self.generation = self.generation.wrapping_add(1);
+        self.generation
     }
     pub(in crate::tui) fn set_state_for_test(
         &mut self,

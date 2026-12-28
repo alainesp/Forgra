@@ -47,9 +47,13 @@ impl ClaudeLimits {
         true
     }
 
-    pub(in crate::tui) fn finish(&mut self, generation: u64, result: Option<Vec<UsageLimit>>) {
+    pub(in crate::tui) fn finish(
+        &mut self,
+        generation: u64,
+        result: Option<Vec<UsageLimit>>,
+    ) -> bool {
         if !self.pending || generation != self.generation {
-            return;
+            return false;
         }
         self.pending = false;
         self.next = Some(Instant::now() + HARNESS_LIMITS_REFRESH_INTERVAL);
@@ -57,6 +61,15 @@ impl ClaudeLimits {
         if let Some(windows) = result {
             self.sample = Some((current_epoch_secs(), windows));
         }
+        true
+    }
+
+    #[cfg(all(test, feature = "tui-harness-tests"))]
+    pub(in crate::tui) fn begin_for_test(&mut self) -> u64 {
+        self.pending = true;
+        self.next = None;
+        self.generation = self.generation.wrapping_add(1);
+        self.generation
     }
 
     fn windows(&self, now: i64) -> impl Iterator<Item = (&str, WindowValue, Option<i64>)> {

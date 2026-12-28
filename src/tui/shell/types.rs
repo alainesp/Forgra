@@ -164,7 +164,6 @@ pub(in crate::tui) enum WarningSource {
     WorkspaceOwner,
     ModelCatalog,
     HarnessLimits,
-    CodexLimits,
     TaskRecovery,
     Projection,
     Project,
@@ -173,12 +172,14 @@ pub(in crate::tui) enum WarningSource {
     InteractiveSession,
     Crash,
     Worktree,
+    ProviderHealth,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(in crate::tui) struct WarningIdentity {
     pub(in crate::tui) source: WarningSource,
     pub(in crate::tui) message: String,
+    pub(in crate::tui) provider_check: Option<ProviderCheckKey>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

@@ -1062,7 +1062,10 @@ fn harness_limits_empty_selection_hides_both_zones_and_only_provider_warnings() 
     let footer = text.lines().last().unwrap();
     assert_eq!(footer.matches("Codex unavailable").count(), 2);
     assert_eq!(app.layout.footer_field_hits.len(), 2);
-    assert!(app.footer_message().unwrap().0.contains("provider failed"));
+    // The Codex usage failure never succeeded in this session, so the footer
+    // stays quiet about it and shows the local configuration warning. The
+    // detailed error remains in `codex_limits_warning` above.
+    assert_eq!(app.footer_message().unwrap().0, "configuration warning");
 }
 
 #[test]

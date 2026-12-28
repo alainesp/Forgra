@@ -8229,6 +8229,8 @@ fn workflow_composer_muse_catalog_refresh_updates_pickers_without_rewriting_over
             catalog: refreshed.clone(),
             fresh: vec![HarnessKind::Muse],
             warnings: vec![],
+            outcomes: Vec::new(),
+            local_warnings: Vec::new(),
         },
     )));
 

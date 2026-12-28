@@ -14,6 +14,12 @@ struct Reading {
     remaining: f64,
     reset: Option<i64>,
 }
+
+impl Reading {
+    fn valid(&self) -> bool {
+        (0.0..=100.0).contains(&self.remaining) && self.reset.is_none_or(|reset| reset > self.at)
+    }
+}
 #[derive(Clone, Serialize, Deserialize)]
 struct Refill {
     window: String,
@@ -45,6 +51,12 @@ pub(super) struct State {
     pending: Vec<Notice>,
 }
 
+#[derive(Clone)]
+pub(super) struct AvailabilityNotice {
+    pub(super) key: ProviderCheckKey,
+    pub(super) event: AvailabilityEvent,
+}
+
 #[derive(Default)]
 pub(super) struct Notifications {
     state: State,
@@ -58,6 +70,9 @@ pub(super) struct Notifications {
     details: Option<usize>,
     hits: Option<(Rect, Rect)>,
     details_back: Option<Rect>,
+    availability_pending: Vec<AvailabilityNotice>,
+    availability_current: Option<AvailabilityNotice>,
+    availability_showing: bool,
 }
 
 fn identities(catalog: &HarnessCatalog, kind: HarnessKind) -> Models {
@@ -133,20 +148,15 @@ impl State {
         let limits = self.limits.entry(provider).or_default();
         let mut changes = Vec::new();
         for (window, remaining, reset) in values {
-            if !(0.0..=100.0).contains(&remaining)
-                || reset.is_some_and(|t| t <= at)
-                || limits.get(&window).is_some_and(|r| r.at > at)
-            {
+            let reading = Reading {
+                at,
+                remaining,
+                reset,
+            };
+            if !reading.valid() || limits.get(&window).is_some_and(|r| r.at > at) {
                 continue;
             }
-            if let Some(old) = limits.insert(
-                window.clone(),
-                Reading {
-                    at,
-                    remaining,
-                    reset,
-                },
-            ) && let Some(expected) = old.reset
+            if let Some(old) = limits.insert(window.clone(), reading) && let Some(expected) = old.reset
                 && expected > at.saturating_add(300)
                 && remaining >= 95.0
                 // Fraction-to-percent conversion can lose a unit in the last place.
@@ -168,6 +178,14 @@ impl State {
                 change: Change::Quota(changes),
             });
         }
+    }
+
+    pub(super) fn saved_usage_providers(&self) -> BTreeSet<HarnessKind> {
+        self.limits
+            .iter()
+            .filter(|(_, windows)| windows.values().any(Reading::valid))
+            .map(|(&provider, _)| provider.real_kind())
+            .collect()
     }
 }
 
@@ -200,6 +218,10 @@ impl Notifications {
         this
     }
 
+    pub(super) fn saved_usage_providers(&self) -> BTreeSet<HarnessKind> {
+        self.state.saved_usage_providers()
+    }
+
     pub(super) fn opencode_ids(&self) -> Option<Models> {
         self.state.models.get(&HarnessKind::OpenCode).cloned()
     }
@@ -217,8 +239,56 @@ impl Notifications {
                 .saturating_sub(now.saturating_duration_since(start));
             if self.remaining.is_zero() {
                 self.current = None;
+                self.availability_current = None;
+                self.availability_showing = false;
             }
         }
+    }
+
+    pub(super) fn enqueue_availability(&mut self, key: ProviderCheckKey, event: AvailabilityEvent) {
+        if let Some(current) = &mut self.availability_current
+            && self.availability_showing
+            && current.key == key
+        {
+            current.event = event;
+            return;
+        }
+        if let Some(pending) = self
+            .availability_pending
+            .iter_mut()
+            .find(|notice| notice.key == key)
+        {
+            pending.event = event;
+            return;
+        }
+        self.availability_pending
+            .push(AvailabilityNotice { key, event });
+    }
+
+    pub(super) fn withdraw_availability(&mut self, key: ProviderCheckKey) {
+        self.availability_pending.retain(|notice| notice.key != key);
+        if self
+            .availability_current
+            .as_ref()
+            .is_some_and(|notice| notice.key == key)
+        {
+            self.availability_current = None;
+            if self.availability_showing {
+                self.availability_showing = false;
+                self.since = None;
+                self.hits = None;
+                self.remaining = Duration::ZERO;
+            }
+        }
+    }
+
+    #[cfg(all(test, feature = "tui-harness-tests"))]
+    pub(super) fn has_availability_notice(&self, key: ProviderCheckKey) -> bool {
+        self.availability_pending.iter().any(|n| n.key == key)
+            || self
+                .availability_current
+                .as_ref()
+                .is_some_and(|n| n.key == key)
     }
 
     fn present(&mut self, now: Instant) -> bool {
@@ -237,9 +307,38 @@ impl Notifications {
         true
     }
 
+    fn present_availability(&mut self, now: Instant) -> bool {
+        self.since = Some(now);
+        if self.availability_current.is_some() {
+            self.availability_showing = true;
+            return false;
+        }
+        let Some(notice) = self.availability_pending.first().cloned() else {
+            return false;
+        };
+        self.availability_pending.remove(0);
+        self.availability_current = Some(notice);
+        self.availability_showing = true;
+        self.remaining = DISPLAY;
+        true
+    }
+
     pub(super) fn action(&mut self, code: KeyCode) -> bool {
         if self.hits.is_none() {
             return false;
+        }
+        if self.availability_showing {
+            return match code {
+                KeyCode::Char('x') => {
+                    self.availability_current = None;
+                    self.availability_showing = false;
+                    self.hits = None;
+                    self.details_back = None;
+                    self.since = None;
+                    true
+                }
+                _ => false,
+            };
         }
         match code {
             KeyCode::Char('n') => {
@@ -551,11 +650,31 @@ impl TuiApp {
         {
             return area;
         }
-        if self.notifications.current.is_none() && self.notifications.state.pending.is_empty() {
+        if self.notifications.current.is_none()
+            && self.notifications.state.pending.is_empty()
+            && self.notifications.availability_current.is_none()
+            && self.notifications.availability_pending.is_empty()
+        {
             return area;
         }
-        if self.notifications.present(Instant::now()) {
-            self.save_notices();
+        if self.notifications.availability_showing
+            && self.notifications.availability_current.is_some()
+        {
+            self.notifications.present_availability(Instant::now());
+        } else if self.notifications.current.is_some()
+            || !self.notifications.state.pending.is_empty()
+        {
+            self.notifications.availability_showing = false;
+            if self.notifications.present(Instant::now()) {
+                self.save_notices();
+            }
+        } else if self.notifications.availability_current.is_some()
+            || !self.notifications.availability_pending.is_empty()
+        {
+            self.notifications.present_availability(Instant::now());
+        }
+        if self.notifications.availability_showing {
+            return self.render_availability_notice(frame, area);
         }
         let n = &mut self.notifications;
         let notice = n.current.as_ref().unwrap();
@@ -611,6 +730,66 @@ impl TuiApp {
         frame.render_widget(Paragraph::new(left), details);
         frame.render_widget(Paragraph::new(right), close);
         n.hits = Some((details, close));
+        Rect {
+            y: area.y + height,
+            height: area.height - height,
+            ..area
+        }
+    }
+
+    fn render_availability_notice(&mut self, frame: &mut Frame<'_>, area: Rect) -> Rect {
+        let n = &mut self.notifications;
+        let Some(notice) = n.availability_current.clone() else {
+            return area;
+        };
+        let width = usize::from(area.width);
+        let mut title = notice.key.notice_title(notice.event);
+        for shortened in [
+            format!(
+                "Notice - {} {}",
+                notice.key.provider.display_name(),
+                match notice.key.kind {
+                    ProviderCheckKind::ModelDiscovery => "models",
+                    ProviderCheckKind::Usage => "usage",
+                }
+            ),
+            "Notice".to_owned(),
+        ] {
+            if display_width(&title) + 2 > width {
+                title = shortened;
+            } else {
+                break;
+            }
+        }
+        if display_width(&title) + 2 > width {
+            title = truncate_display_width(&title, width.saturating_sub(2));
+        }
+        let waiting = n.availability_pending.len() + n.state.pending.len();
+        if waiting > 0 {
+            let suffix = format!(" - {waiting} waiting");
+            if display_width(&title) + display_width(&suffix) + 2 <= width {
+                title.push_str(&suffix);
+            }
+        }
+        let lines = vec![Line::styled(
+            notice.key.notice_line(notice.event),
+            Style::default().fg(self.palette.success),
+        )];
+        let height = 2 + lines.len() as u16;
+        let banner = Rect { height, ..area };
+        frame.render_widget(
+            Paragraph::new(lines).block(panel_block(title, self.palette)),
+            banner,
+        );
+        let right = if area.width >= 24 { "[x Close]" } else { "[x]" };
+        let close = Rect::new(
+            area.right() - 1 - right.len() as u16,
+            banner.bottom() - 1,
+            right.len() as u16,
+            1,
+        );
+        frame.render_widget(Paragraph::new(right), close);
+        n.hits = Some((Rect::new(0, 0, 0, 0), close));
         Rect {
             y: area.y + height,
             height: area.height - height,

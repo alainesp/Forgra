@@ -15,8 +15,9 @@ enum PanelWarningKind {
 
 struct PanelWarning<'a> {
     source: WarningSource,
-    message: &'a str,
+    message: std::borrow::Cow<'a, str>,
     kind: PanelWarningKind,
+    provider_check: Option<ProviderCheckKey>,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -39,7 +40,8 @@ impl PanelWarning<'_> {
     fn identity(&self) -> WarningIdentity {
         WarningIdentity {
             source: self.source,
-            message: self.message.to_owned(),
+            message: self.message.clone().into_owned(),
+            provider_check: self.provider_check,
         }
     }
 }
@@ -51,9 +53,25 @@ fn panel_warning<'a>(
 ) -> Option<PanelWarning<'a>> {
     message.map(|message| PanelWarning {
         source,
-        message,
+        message: std::borrow::Cow::Borrowed(message),
         kind,
+        provider_check: None,
     })
+}
+
+fn provider_check_warning(key: ProviderCheckKey, message: String) -> PanelWarning<'static> {
+    PanelWarning {
+        source: WarningSource::ProviderHealth,
+        message: std::borrow::Cow::Owned(message),
+        kind: PanelWarningKind::Plain,
+        provider_check: Some(key),
+    }
+}
+
+fn push_panel_warning<'a>(warnings: &mut Vec<PanelWarning<'a>>, warning: Option<PanelWarning<'a>>) {
+    if let Some(warning) = warning {
+        warnings.push(warning);
+    }
 }
 
 fn queue_warning_parts(warning: &str) -> (&str, String, &str) {
@@ -1757,10 +1775,12 @@ impl TuiApp {
             for (row, warning) in warnings.into_iter().enumerate() {
                 let identity = warning.identity();
                 match warning.kind {
-                    PanelWarningKind::Plain => lines.push(Line::from(warning.message)),
+                    PanelWarningKind::Plain => {
+                        lines.push(Line::from(warning.message.clone().into_owned()))
+                    }
                     PanelWarningKind::Queue => {
-                        let (prefix, button, rest) = queue_warning_parts(warning.message);
-                        let prefix = Span::raw(prefix);
+                        let (prefix, button, rest) = queue_warning_parts(warning.message.as_ref());
+                        let prefix = Span::raw(prefix.to_owned());
                         let button =
                             Span::raw(button).style(Style::default().fg(self.palette.accent));
                         let offset = prefix.width();
@@ -1779,7 +1799,7 @@ impl TuiApp {
                                 kind: MainContentHitKind::WarningOpenQueue,
                             });
                         }
-                        lines.push(Line::from(vec![prefix, button, Span::raw(rest)]));
+                        lines.push(Line::from(vec![prefix, button, Span::raw(rest.to_owned())]));
                     }
                     PanelWarningKind::Crash => {
                         let prefix = Span::raw(format!("{} ", warning.message));
@@ -2342,74 +2362,149 @@ impl TuiApp {
         } else {
             Crash
         };
-        [
+        let (model_health, usage_health): (Vec<_>, Vec<_>) = self
+            .provider_health
+            .visible_checks()
+            .into_iter()
+            .map(|(key, detail)| {
+                (
+                    key.kind,
+                    provider_check_warning(key, key.warning_message(detail.as_deref())),
+                )
+            })
+            .fold(
+                (Vec::new(), Vec::new()),
+                |(mut model, mut usage), (kind, warning)| {
+                    match kind {
+                        ProviderCheckKind::ModelDiscovery => model.push(warning),
+                        ProviderCheckKind::Usage => usage.push(warning),
+                    }
+                    (model, usage)
+                },
+            );
+        let mut warnings = Vec::new();
+        push_panel_warning(
+            &mut warnings,
             (view == MainView::Dashboard)
                 .then(|| panel_warning(Source::Queue, self.queue_warning.as_deref(), queue_kind))
                 .flatten(),
+        );
+        push_panel_warning(
+            &mut warnings,
             panel_warning(Source::Git, self.git_warning.as_deref(), Plain),
+        );
+        push_panel_warning(
+            &mut warnings,
             panel_warning(Source::Config, self.config_warning.as_deref(), Plain),
+        );
+        push_panel_warning(
+            &mut warnings,
             panel_warning(Source::UiState, self.ui_state_warning.as_deref(), Plain),
+        );
+        push_panel_warning(
+            &mut warnings,
             panel_warning(
                 Source::Notifications,
                 self.notifications.warning.as_deref(),
                 Plain,
             ),
+        );
+        push_panel_warning(
+            &mut warnings,
             panel_warning(
                 Source::WorkspaceOwner,
                 self.workspace_owner_warning.as_deref(),
                 Plain,
             ),
+        );
+        push_panel_warning(
+            &mut warnings,
             panel_warning(
-                Source::ModelCatalog,
-                self.model_catalog_warning.as_deref(),
+                Source::ProviderHealth,
+                self.provider_health.warning.as_deref(),
                 Plain,
             ),
+        );
+        push_panel_warning(
+            &mut warnings,
+            panel_warning(
+                Source::ModelCatalog,
+                self.model_catalog_local_warning.as_deref(),
+                Plain,
+            ),
+        );
+        warnings.extend(model_health);
+        push_panel_warning(
+            &mut warnings,
             panel_warning(
                 Source::HarnessLimits,
                 self.harness_limits_warning.as_deref(),
                 Plain,
             ),
-            panel_warning(
-                Source::CodexLimits,
-                self.codex_limits_warning.as_deref(),
-                Plain,
-            ),
+        );
+        warnings.extend(usage_health);
+        push_panel_warning(
+            &mut warnings,
             panel_warning(
                 Source::TaskRecovery,
                 self.task_recovery_warning.as_deref(),
                 Plain,
             ),
+        );
+        push_panel_warning(
+            &mut warnings,
             panel_warning(
                 Source::Projection,
                 self.projection_warning.as_deref(),
                 Plain,
             ),
+        );
+        push_panel_warning(
+            &mut warnings,
             panel_warning(Source::Project, self.project_warning.as_deref(), Plain),
+        );
+        push_panel_warning(
+            &mut warnings,
             panel_warning(
                 Source::ProjectRegistry,
                 self.project_registry_warning.as_deref(),
                 Plain,
             ),
+        );
+        push_panel_warning(
+            &mut warnings,
             (view != MainView::Dashboard)
                 .then(|| panel_warning(Source::Queue, self.queue_warning.as_deref(), Plain))
                 .flatten(),
+        );
+        push_panel_warning(
+            &mut warnings,
             panel_warning(Source::Backlog, self.backlog_warning.as_deref(), Plain),
+        );
+        push_panel_warning(
+            &mut warnings,
             panel_warning(
                 Source::InteractiveSession,
                 self.interactive_session_warning.as_deref(),
                 Plain,
             ),
+        );
+        push_panel_warning(
+            &mut warnings,
             panel_warning(Source::Crash, self.crash_warning.as_deref(), crash_kind),
+        );
+        push_panel_warning(
+            &mut warnings,
             panel_warning(Source::Worktree, self.worktree_warning.as_deref(), Plain),
-        ]
-        .into_iter()
-        .flatten()
-        .filter(|warning| {
-            self.dismissed_warnings
-                .get(&warning.source)
-                .is_none_or(|dismissed| dismissed != warning.message)
-        })
-        .collect()
+        );
+        warnings.retain(|warning| {
+            warning.provider_check.is_some()
+                || self
+                    .dismissed_warnings
+                    .get(&warning.source)
+                    .is_none_or(|dismissed| dismissed != warning.message.as_ref())
+        });
+        warnings
     }
 
     fn footer_rendered_fields(
@@ -2981,12 +3076,12 @@ impl TuiApp {
             self.workspace_owner_warning
                 .as_ref()
                 .map(|text| (text, FooterTone::Warning)),
-            self.model_catalog_warning
+            self.model_catalog_local_warning
                 .as_ref()
                 .map(|text| (text, FooterTone::Warning)),
-            self.codex_limits_warning
+            self.provider_health
+                .first_visible_message()
                 .as_ref()
-                .filter(|_| self.limit_relevance.codex)
                 .map(|text| (text, FooterTone::Warning)),
             self.harness_limits_warning
                 .as_ref()

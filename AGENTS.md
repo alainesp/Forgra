@@ -73,6 +73,7 @@ Use these entrypoints to find the owner of a change.
 | Repaint and input checks | `src/tui/shell/render.rs`, `src/tui/shell/input.rs`, `src/tui/guarded_fs.rs`, `src/tui/tests.rs` |
 | Task output and transcript previews | `src/tui/tasks.rs`, `src/tui/tasks/output_entries.rs`, `src/tui/tasks/output_preview.rs`, `src/tui/tasks/transcript_reader.rs`, `src/tui/tasks/transcript_replay.rs` |
 | TUI state and surfaces | `src/tui/config.rs`, `src/tui/state.rs`, `src/tui/workspace_state.rs`, `src/tui/composer.rs`, `src/tui/panes.rs`, `src/tui/tabs.rs` |
+| Provider check health | `src/tui/provider_health.rs` owns per-provider model-discovery and usage availability history, evidence seeding, warning projection, and notice transitions; catalog and usage owners emit structured outcomes. |
 | Usage and pricing | `src/acp/live_usage.rs`, `src/acp/usage.rs`, `src/tui/task_cost.rs`, `src/tui/task_cost/`, including `src/tui/task_cost/opencode.rs`. See [live estimates](docs/tui.md#api-equivalent-cost-estimates). |
 | Model labels and quotas | `src/tui/model_labels.rs`, `src/rate_limits.rs`, `src/antigravity_limits.rs`, `src/opencode_limits.rs`, `src/tui/harness_limits/opencode.rs`, `src/tui/harness_limits.rs`, `src/tui/harness_limits/antigravity.rs`, `src/tui/limit_forecast.rs`, `src/tui/usage_limit_estimates.rs` |
 | Terminal input and redraw | `src/tui/terminal.rs`, `src/tui/shell/input.rs`, `src/tui/clipboard.rs`, `src/tui/runtime/redraw_recovery.rs` |

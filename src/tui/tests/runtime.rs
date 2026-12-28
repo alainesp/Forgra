@@ -267,6 +267,8 @@ fn speed_pickers_inherit_clear_and_downgrade_only_on_model_edits() {
             fresh: vec![HarnessKind::Codex],
             catalog,
             warnings: Vec::new(),
+            outcomes: Vec::new(),
+            local_warnings: Vec::new(),
         })),
         &tx,
     );
@@ -3565,6 +3567,8 @@ async fn muse_enable_uses_latest_list_and_shares_catalog_refresh() {
                 fresh: vec![],
                 muse: Some((2, MuseDiscovery::Failed)),
                 warnings: vec!["fixture".into()],
+                outcomes: Vec::new(),
+                local_warnings: Vec::new(),
             },
         )));
         assert_eq!(

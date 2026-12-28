@@ -602,11 +602,43 @@ pub(crate) enum MuseDiscovery {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ModelDiscoveryStatus {
+    Success,
+    Failure(String),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ModelDiscoveryOutcome {
+    pub harness: HarnessKind,
+    pub status: ModelDiscoveryStatus,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CatalogRefresh {
     pub(crate) muse: Option<(u64, MuseDiscovery)>,
     pub fresh: Vec<HarnessKind>,
     pub catalog: HarnessCatalog,
     pub warnings: Vec<String>,
+    /// Structured per-provider discovery results for the whole-list pass.
+    /// Local problems (cache lock/save, launch settings, partial effort
+    /// discovery) never appear here as failures.
+    pub outcomes: Vec<ModelDiscoveryOutcome>,
+    /// Diagnostics that are not provider discovery failures. These keep
+    /// their ordinary warning behavior in the TUI.
+    pub local_warnings: Vec<String>,
+}
+
+fn record_discovery_outcome(
+    outcomes: &mut Vec<ModelDiscoveryOutcome>,
+    harness: HarnessKind,
+    status: ModelDiscoveryStatus,
+) {
+    let harness = harness.real_kind();
+    if let Some(existing) = outcomes.iter_mut().find(|o| o.harness == harness) {
+        existing.status = status;
+    } else {
+        outcomes.push(ModelDiscoveryOutcome { harness, status });
+    }
 }
 
 pub fn load_tui_model_catalog(base: &Utf8Path) -> (HarnessCatalog, Option<String>) {
@@ -784,11 +816,14 @@ async fn refresh_with_muse(
     muse: impl Future<Output = Option<Result<HarnessCatalogEntry>>>,
 ) -> CatalogRefresh {
     if let Err(error) = crate::runtime_config::check_launch_harness_settings(&base) {
+        let warning = error.to_string();
         return CatalogRefresh {
             muse: Some((generation(), MuseDiscovery::Failed)),
             fresh: vec![],
             catalog: cached,
-            warnings: vec![error.to_string()],
+            warnings: vec![warning.clone()],
+            outcomes: vec![],
+            local_warnings: vec![warning],
         };
     }
     let started = generation();
@@ -797,6 +832,8 @@ async fn refresh_with_muse(
         fresh: vec![],
         catalog: cached,
         warnings: vec![],
+        outcomes: vec![],
+        local_warnings: vec![],
     };
     let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
     let discover = |kind| {
@@ -806,24 +843,39 @@ async fn refresh_with_muse(
         let unchanged = unchanged.as_ref();
         async move {
             if kind == HarnessKind::Claude && crate::commands::resolve_command("claude").is_err() {
+                // A missing command is a failed check, but its detailed
+                // diagnostic stays in Doctor rather than the warning list.
+                let _ = tx.send((
+                    kind,
+                    Err(anyhow::anyhow!("claude command not found")),
+                    false,
+                ));
                 return;
             }
             // Copilot discovery opens a native session. Unit tests only use
             // deterministic catalogs. The CLI fixtures install their own shim.
-            if kind == HarnessKind::Copilot
-                && (cfg!(test) || crate::commands::resolve_command("copilot").is_err())
-            {
-                return;
+            if kind == HarnessKind::Copilot {
+                if crate::commands::resolve_command("copilot").is_err() {
+                    let _ = tx.send((
+                        kind,
+                        Err(anyhow::anyhow!("copilot command not found")),
+                        false,
+                    ));
+                    return;
+                }
+                if cfg!(test) {
+                    return;
+                }
             }
             let result = if kind == HarnessKind::OpenCode {
                 discover_opencode_catalog(&base, priority, unchanged, |entry| {
-                    let _ = tx.send((kind, Ok((entry, vec![]))));
+                    let _ = tx.send((kind, Ok((entry, vec![])), true));
                 })
                 .await
             } else {
                 discover_harness_catalog(&base, kind).await
             };
-            let _ = tx.send((kind, result));
+            let _ = tx.send((kind, result, true));
         }
     };
     let codex = discover(HarnessKind::Codex);
@@ -835,15 +887,17 @@ async fn refresh_with_muse(
     // when all provider probes have returned, including skipped probes.
     let muse = async move {
         if let Some(result) = muse.await {
-            let _ = tx.send((HarnessKind::Muse, result.map(|entry| (entry, vec![]))));
+            let _ = tx.send((HarnessKind::Muse, result.map(|entry| (entry, vec![])), true));
         }
     };
     let collect = async {
-        let mut muse_failure = None;
-        while let Some((kind, result)) = rx.recv().await {
+        let mut muse_failure: Option<String> = None;
+        while let Some((kind, result, reportable)) = rx.recv().await {
             if kind == HarnessKind::Muse {
                 report.muse = Some((started, MuseDiscovery::Failed));
             }
+            let mut outcome_status: Option<ModelDiscoveryStatus> = None;
+            let outcome_slot = &mut outcome_status;
             let result = result.and_then(|(mut entry, warnings)| {
                 if kind == HarnessKind::Muse {
                     if entry.models.is_empty() {
@@ -854,14 +908,17 @@ async fn refresh_with_muse(
                 } else {
                     anyhow::ensure!(!entry.models.is_empty(), "empty model list");
                 }
+                report.local_warnings.extend(warnings.iter().cloned());
                 report.warnings.extend(warnings);
                 let _lock = match catalog_lock(&base) {
                     Ok(lock) => lock,
                     Err(error) => {
                         let warning = format!("TUI model catalog cache lock failed: {error:#}");
                         if !report.warnings.contains(&warning) {
-                            report.warnings.push(warning);
+                            report.warnings.push(warning.clone());
+                            report.local_warnings.push(warning);
                         }
+                        *outcome_slot = Some(ModelDiscoveryStatus::Success);
                         return Ok(());
                     }
                 };
@@ -903,13 +960,18 @@ async fn refresh_with_muse(
                 } else {
                     let (catalog, warnings) =
                         merge_catalog_results(current.clone(), [(kind, Ok(entry))]);
+                    report.local_warnings.extend(warnings.iter().cloned());
                     report.warnings.extend(warnings);
                     catalog
                 };
                 if let Err(error) = save_tui_model_catalog(&base, &catalog) {
                     let warning = format!("TUI model catalog cache save failed: {error:#}");
                     if !report.warnings.contains(&warning) {
-                        report.warnings.push(warning);
+                        report.warnings.push(warning.clone());
+                        report.local_warnings.push(warning);
+                    }
+                    if !stale {
+                        *outcome_slot = Some(ModelDiscoveryStatus::Success);
                     }
                     return Ok(());
                 }
@@ -917,24 +979,33 @@ async fn refresh_with_muse(
                 if kind == HarnessKind::Muse {
                     report.muse = Some((started, MuseDiscovery::Fresh));
                 }
-                if !stale && !report.fresh.contains(&kind) {
-                    report.fresh.push(kind);
+                if !stale {
+                    *outcome_slot = Some(ModelDiscoveryStatus::Success);
+                    if !report.fresh.contains(&kind) {
+                        report.fresh.push(kind);
+                    }
                 }
                 Ok(())
             });
+            let mut failure_detail: Option<String> = None;
             if let Err(error) = result {
+                let detail = crate::log_redaction::redact_secrets(&format!("{error:#}"));
                 if kind == HarnessKind::Muse {
                     // Other workers may still reconcile a newer durable Muse catalog.
                     if crate::muse::empty_catalog_error(&error) {
                         report.muse = Some((started, MuseDiscovery::Empty));
                     }
-                    muse_failure = Some(error);
+                    muse_failure = Some(format!("{error}"));
+                    failure_detail = Some(detail);
                 } else {
-                    report.warnings.push(format!(
-                        "{} model discovery failed. Retaining previous choices. {}",
-                        kind.display_name(),
-                        crate::log_redaction::redact_secrets(&format!("{error:#}"))
-                    ));
+                    if reportable {
+                        report.warnings.push(format!(
+                            "{} model discovery failed. Retaining previous choices. {}",
+                            kind.display_name(),
+                            detail
+                        ));
+                    }
+                    failure_detail = Some(detail.clone());
                 }
             }
             if let Some(stamp) = report
@@ -945,6 +1016,23 @@ async fn refresh_with_muse(
                 && stamp > started
             {
                 report.muse = Some((stamp, MuseDiscovery::Fresh));
+            }
+            let superseded = report
+                .catalog
+                .harnesses
+                .get(&kind)
+                .and_then(|entry| entry.generation)
+                .is_some_and(|stamp| stamp > started);
+            if !superseded {
+                if let Some(status) = outcome_status.take() {
+                    record_discovery_outcome(&mut report.outcomes, kind, status);
+                } else if let Some(detail) = failure_detail {
+                    record_discovery_outcome(
+                        &mut report.outcomes,
+                        kind,
+                        ModelDiscoveryStatus::Failure(detail),
+                    );
+                }
             }
             publish(&report);
         }
@@ -958,6 +1046,19 @@ async fn refresh_with_muse(
         }
     };
     tokio::join!(codex, antigravity, opencode, claude, copilot, muse, collect);
+    // A concurrent worker may have published a newer durable discovery after
+    // an outcome was queued. Drop outcomes for providers that are now
+    // superseded by that newer catalog generation.
+    let superseded: BTreeSet<HarnessKind> = report
+        .catalog
+        .harnesses
+        .iter()
+        .filter(|(_, entry)| entry.generation.is_some_and(|stamp| stamp > started))
+        .map(|(&kind, _)| kind.real_kind())
+        .collect();
+    report
+        .outcomes
+        .retain(|outcome| !superseded.contains(&outcome.harness.real_kind()));
     report.fresh.sort();
     report
 }
@@ -3001,6 +3102,20 @@ gemini-pro-orchestrator-neon\tOrchestrator (Neon)",
             refresh.catalog.models_for_harness(HarnessKind::OpenCode)[0].value,
             "opencode/shim-model"
         );
+        for kind in [
+            HarnessKind::Codex,
+            HarnessKind::Antigravity,
+            HarnessKind::OpenCode,
+        ] {
+            assert!(
+                refresh.outcomes.iter().any(|outcome| {
+                    outcome.harness == kind && outcome.status == ModelDiscoveryStatus::Success
+                }),
+                "{kind:?}: {:?}",
+                refresh.outcomes
+            );
+        }
+        assert!(refresh.local_warnings.is_empty());
         assert!(tui_model_catalog_path(&root).is_file());
 
         let error = run_catalog_command(HarnessKind::Antigravity, &["bad"])
@@ -3118,6 +3233,7 @@ gemini-pro-orchestrator-neon\tOrchestrator (Neon)",
         assert_eq!(stale.catalog.harness(muse).models, saved.models);
         let newer = stale.catalog.harness(muse).generation.unwrap();
         assert_eq!(stale.muse, Some((newer, MuseDiscovery::Fresh)));
+        assert!(!stale.outcomes.iter().any(|outcome| outcome.harness == muse));
 
         // A late failure must not replace a newer durable success, even
         // when Muse is the last worker to finish.
@@ -3134,6 +3250,7 @@ gemini-pro-orchestrator-neon\tOrchestrator (Neon)",
         )
         .await;
         assert_eq!(late.muse, Some((u64::MAX, MuseDiscovery::Fresh)));
+        assert!(!late.outcomes.iter().any(|outcome| outcome.harness == muse));
 
         let path = tui_model_catalog_path(&root);
         let durable = fs::read(&path).unwrap();
@@ -3270,6 +3387,94 @@ gemini-pro-orchestrator-neon\tOrchestrator (Neon)",
             refresh.catalog.models_for_harness(HarnessKind::Codex)[0].value,
             "cached"
         );
+        for kind in [
+            HarnessKind::Codex,
+            HarnessKind::Antigravity,
+            HarnessKind::OpenCode,
+        ] {
+            assert!(
+                refresh.outcomes.iter().any(|outcome| {
+                    outcome.harness == kind
+                        && matches!(outcome.status, ModelDiscoveryStatus::Failure(_))
+                }),
+                "{kind:?}: {:?}",
+                refresh.outcomes
+            );
+        }
+        assert!(refresh.local_warnings.is_empty());
+    }
+
+    #[tokio::test]
+    async fn refresh_skips_outcomes_superseded_by_newer_durable_discovery() {
+        let (_temp, root) = temp_utf8_dir();
+        let shim_dir = root.join("bin").into_std_path_buf();
+        fs::create_dir_all(&shim_dir).unwrap();
+        for name in ["codex", "agy", "opencode"] {
+            write_catalog_shim(&shim_dir, name, true);
+        }
+        let _env = PathEnvGuard::prepend(&shim_dir);
+        let mut durable = HarnessCatalog::with_static_fallbacks();
+
+        let codex = durable.harnesses.entry(HarnessKind::Codex).or_default();
+        codex.models = vec![HarnessModel::plain("durable-codex")];
+        codex.generation = Some(u64::MAX);
+        save_tui_model_catalog(&root, &durable).unwrap();
+
+        let refresh =
+            refresh_tui_model_catalog(root, HarnessCatalog::with_static_fallbacks()).await;
+
+        assert!(
+            !refresh
+                .outcomes
+                .iter()
+                .any(|outcome| outcome.harness == HarnessKind::Codex),
+            "{:?}",
+            refresh.outcomes
+        );
+        assert_eq!(
+            refresh.catalog.harness(HarnessKind::Codex).models[0].value,
+            "durable-codex"
+        );
+        assert_eq!(
+            refresh.catalog.harness(HarnessKind::Codex).generation,
+            Some(u64::MAX)
+        );
+    }
+
+    #[tokio::test]
+    async fn refresh_reports_missing_commands_as_discovery_failures() {
+        let (_temp, root) = temp_utf8_dir();
+        let empty_bin = root.join("empty-bin");
+        fs::create_dir_all(&empty_bin).unwrap();
+        let _env = PathEnvGuard::replace(empty_bin.as_std_path());
+
+        let refresh = tokio::time::timeout(
+            Duration::from_secs(10),
+            refresh_tui_model_catalog(root, HarnessCatalog::with_static_fallbacks()),
+        )
+        .await
+        .expect("missing commands must not hang discovery");
+
+        for kind in [
+            HarnessKind::Codex,
+            HarnessKind::Antigravity,
+            HarnessKind::OpenCode,
+            HarnessKind::Claude,
+            HarnessKind::Copilot,
+        ] {
+            assert!(
+                refresh.outcomes.iter().any(|outcome| {
+                    outcome.harness == kind
+                        && matches!(
+                            &outcome.status,
+                            ModelDiscoveryStatus::Failure(detail) if !detail.is_empty()
+                        )
+                }),
+                "{kind:?}: {:?}",
+                refresh.outcomes
+            );
+        }
+        assert!(refresh.local_warnings.is_empty());
     }
 
     #[tokio::test]
@@ -3364,8 +3569,22 @@ gemini-pro-orchestrator-neon\tOrchestrator (Neon)",
             warning.contains("injected catalog persist failure"),
             "{warning}"
         );
+        assert_eq!(refresh.local_warnings, refresh.warnings);
         assert!(refresh.fresh.is_empty());
         assert_eq!(refresh.catalog, HarnessCatalog::with_static_fallbacks());
+        for kind in [
+            HarnessKind::Codex,
+            HarnessKind::Antigravity,
+            HarnessKind::OpenCode,
+        ] {
+            assert!(
+                refresh.outcomes.iter().any(|outcome| {
+                    outcome.harness == kind && outcome.status == ModelDiscoveryStatus::Success
+                }),
+                "{kind:?}: {:?}",
+                refresh.outcomes
+            );
+        }
     }
 
     #[cfg(windows)]
@@ -3592,16 +3811,32 @@ gemini-pro-orchestrator-neon\tOrchestrator (Neon)",
                 paths.extend(env::split_paths(original_path));
             }
             let joined_path = env::join_paths(paths).expect("join PATH entries");
-            let mut originals = vec![("PATH", original_path)];
-            originals.push((
-                "FORGRA_CATALOG_TEST_ABSENT_ENV",
-                env::var_os("FORGRA_CATALOG_TEST_ABSENT_ENV"),
-            ));
+            Self::set_path(lock, original_path, joined_path)
+        }
 
+        fn replace(path: &Path) -> Self {
+            let lock = ENV_LOCK
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let original_path = env::var_os("PATH");
+            let joined_path = env::join_paths([path]).expect("join PATH entries");
+            Self::set_path(lock, original_path, joined_path)
+        }
+
+        fn set_path(
+            lock: MutexGuard<'static, ()>,
+            original_path: Option<OsString>,
+            joined_path: OsString,
+        ) -> Self {
+            let mut originals = vec![
+                ("PATH", original_path),
+                (
+                    "FORGRA_CATALOG_TEST_ABSENT_ENV",
+                    env::var_os("FORGRA_CATALOG_TEST_ABSENT_ENV"),
+                ),
+            ];
             #[cfg(windows)]
-            {
-                originals.push(("PATHEXT", env::var_os("PATHEXT")));
-            }
+            originals.push(("PATHEXT", env::var_os("PATHEXT")));
 
             // SAFETY: the test guard serializes and restores environment mutation.
             unsafe {

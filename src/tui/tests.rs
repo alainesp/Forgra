@@ -40,6 +40,7 @@ mod permissions;
 mod plan_dialogs;
 mod previews;
 mod project_picker;
+mod provider_health;
 mod question_dialogs;
 mod queue_order;
 mod rendering;
@@ -172,6 +173,7 @@ use super::owner::*;
 use super::panes::*;
 use super::process::*;
 use super::projections::*;
+use super::provider_health::*;
 use super::pty_tab::*;
 use super::runtime::{
     COMPOSER_PASTE_ENTER_GUARD, ComposerPlainEnterPasteGuard, handle_terminal_event,
@@ -537,6 +539,8 @@ fn clear_panel_warnings(app: &mut TuiApp) {
     app.notifications.warning = None;
     app.workspace_owner_warning = None;
     app.model_catalog_warning = None;
+    app.model_catalog_local_warning = None;
+    app.provider_health.warning = None;
     app.harness_limits_warning = None;
     app.codex_limits_warning = None;
     app.task_recovery_warning = None;

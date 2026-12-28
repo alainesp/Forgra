@@ -1229,6 +1229,7 @@ async fn run_loop(
     app.start_onboarding_git_check(&app_tx);
     if app.owns_workspace() {
         app.writer = Some(WorkspaceWriter::start(app.state_dir.clone()));
+        app.save_provider_health();
     }
     app.start_projection_hydration(&app_tx);
     app.start_project_refresh_worker_if_needed(&app_tx, Instant::now());

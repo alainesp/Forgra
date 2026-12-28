@@ -441,12 +441,14 @@ struct PendingWrites {
     notifications: Option<notifications::State>,
     layout: Option<TuiState>,
     limits: Option<UsageLimitEstimateSnapshot>,
+    provider_health: Option<ProviderHealthDocument>,
 }
 
 enum WriteAck {
     Notifications(Result<(), String>),
     Layout(Result<Box<TuiState>, String>),
     Limits(Result<(), String>),
+    ProviderHealth(Result<(), String>),
 }
 
 pub(super) struct WorkspaceWriter {
@@ -484,6 +486,11 @@ impl WorkspaceWriter {
                         });
                     let _ = tx.send(WriteAck::Limits(result));
                 }
+                if let Some(health) = batch.provider_health {
+                    let result = write_json(provider_health::path(&base), &health)
+                        .map_err(|e| format!("Provider health save failed: {e:#}"));
+                    let _ = tx.send(WriteAck::ProviderHealth(result));
+                }
             }
         });
         Self {
@@ -508,6 +515,11 @@ impl WorkspaceWriter {
 
     pub(super) fn notifications(&self, state: notifications::State) {
         self.pending.lock().unwrap().notifications = Some(state);
+        let _ = self.wake.as_ref().unwrap().try_send(());
+    }
+
+    pub(super) fn provider_health(&self, document: ProviderHealthDocument) {
+        self.pending.lock().unwrap().provider_health = Some(document);
         let _ = self.wake.as_ref().unwrap().try_send(());
     }
 
@@ -553,6 +565,9 @@ impl TuiApp {
                 }
                 WriteAck::Limits(Err(error)) => self.harness_limits_warning = Some(error),
                 WriteAck::Limits(Ok(())) => {}
+                WriteAck::ProviderHealth(result) => {
+                    self.provider_health.warning = result.err();
+                }
             }
         }
         self.reconcile_dismissed_warnings();

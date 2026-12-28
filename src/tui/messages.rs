@@ -398,8 +398,12 @@ impl TuiApp {
                 self.model_probes.remove(&model);
                 match *result {
                     Err(e) => {
+                        // Selected-model effort probes are local diagnostics,
+                        // not whole-list discovery checks.
                         self.model_catalog_warning =
-                            Some(format!("OpenCode discovery failed: {e:#}"))
+                            Some(format!("OpenCode discovery failed: {e:#}"));
+                        self.model_catalog_local_warning =
+                            Some(format!("OpenCode discovery failed: {e:#}"));
                     }
                     Ok(entry) => {
                         let current = self
@@ -448,7 +452,10 @@ impl TuiApp {
             TuiMessage::ModelImage(publication) => self.images.publish(*publication),
             TuiMessage::LinkStatus(status) => self.status_message = Some(status),
             TuiMessage::LinkError(error) => self.error_message = Some(error),
-            TuiMessage::CatalogError(error) => self.model_catalog_warning = Some(error),
+            TuiMessage::CatalogError(error) => {
+                self.model_catalog_local_warning = Some(error.clone());
+                self.model_catalog_warning = Some(error);
+            }
             TuiMessage::ChatTree(result) => self.tree_update(*result),
             TuiMessage::CatalogPartial(catalog, fresh, muse) => {
                 self.publish_catalog(catalog, fresh, muse);
@@ -1101,29 +1108,122 @@ impl TuiApp {
     fn handle_refresh_message(&mut self, message: TuiRefreshMessage) {
         match message {
             TuiRefreshMessage::ModelCatalog(refresh) => {
-                self.publish_catalog(refresh.catalog, refresh.fresh, refresh.muse);
+                let previous_generations: BTreeMap<HarnessKind, u64> = self
+                    .model_catalog
+                    .harnesses
+                    .iter()
+                    .filter_map(|(&kind, entry)| entry.generation.map(|g| (kind, g)))
+                    .collect();
+                let incoming_generations: BTreeMap<HarnessKind, u64> = refresh
+                    .catalog
+                    .harnesses
+                    .iter()
+                    .filter_map(|(&kind, entry)| entry.generation.map(|g| (kind, g)))
+                    .collect();
+                self.publish_catalog(refresh.catalog.clone(), refresh.fresh.clone(), refresh.muse);
+                let muse_accepted = refresh.muse.is_none() || self.muse_discovery == refresh.muse;
+                for outcome in &refresh.outcomes {
+                    let provider = outcome.harness.real_kind();
+                    if provider == HarnessKind::Muse && !muse_accepted {
+                        continue;
+                    }
+                    let previous = previous_generations
+                        .get(&provider)
+                        .copied()
+                        .unwrap_or_default();
+                    let incoming = incoming_generations
+                        .get(&provider)
+                        .copied()
+                        .unwrap_or_default();
+                    if incoming < previous
+                        || (matches!(
+                            &outcome.status,
+                            crate::harness_catalog::ModelDiscoveryStatus::Failure(_)
+                        ) && incoming != previous)
+                    {
+                        continue;
+                    }
+                    let check = match &outcome.status {
+                        crate::harness_catalog::ModelDiscoveryStatus::Success => {
+                            CheckOutcome::Success
+                        }
+                        crate::harness_catalog::ModelDiscoveryStatus::Failure(detail) => {
+                            CheckOutcome::failure(detail.as_str())
+                        }
+                    };
+                    self.record_provider_check(provider, ProviderCheckKind::ModelDiscovery, check);
+                }
                 self.model_catalog_pending = false;
                 self.model_catalog_warning = if refresh.warnings.is_empty() {
                     None
                 } else {
                     Some(refresh.warnings.join("; "))
                 };
+                self.model_catalog_local_warning = if refresh.local_warnings.is_empty() {
+                    None
+                } else {
+                    Some(refresh.local_warnings.join("; "))
+                };
                 if self.model_catalog_warning.is_none() {
                     self.status_message = Some("model catalog refreshed".to_owned());
                 }
             }
             TuiRefreshMessage::ClaudeLimits(generation, result) => {
-                self.claude_limits.finish(generation, result)
+                let succeeded = result.is_some();
+                if self.claude_limits.finish(generation, result) {
+                    self.record_provider_check(
+                        HarnessKind::Claude,
+                        ProviderCheckKind::Usage,
+                        if succeeded {
+                            CheckOutcome::Success
+                        } else {
+                            CheckOutcome::failure("Claude usage read failed")
+                        },
+                    );
+                }
             }
             TuiRefreshMessage::MuseLimits(generation, result) => {
-                self.muse_limits.finish(generation, result)
+                let outcome = match &result {
+                    crate::muse::usage::UsageOutcome::Reading(_)
+                    | crate::muse::usage::UsageOutcome::NoUsage => CheckOutcome::Success,
+                    crate::muse::usage::UsageOutcome::Unavailable => {
+                        CheckOutcome::failure("Muse usage read failed")
+                    }
+                };
+                if self.muse_limits.finish(generation, result) {
+                    self.record_provider_check(
+                        HarnessKind::Muse,
+                        ProviderCheckKind::Usage,
+                        outcome,
+                    );
+                }
             }
             TuiRefreshMessage::CopilotLimits(generation, result) => {
-                self.copilot_limits.finish(generation, result)
+                let succeeded = result.is_some();
+                if self.copilot_limits.finish(generation, result) {
+                    self.record_provider_check(
+                        HarnessKind::Copilot,
+                        ProviderCheckKind::Usage,
+                        if succeeded {
+                            CheckOutcome::Success
+                        } else {
+                            CheckOutcome::failure("Copilot usage read failed")
+                        },
+                    );
+                }
             }
             TuiRefreshMessage::OpenCodeLimits(generation, result) => {
                 let at = OffsetDateTime::now_utc().unix_timestamp();
-                if self.opencode_limits.accepts_notice(generation)
+                let accepted = self.opencode_limits.accepts_notice(generation);
+                let usage_outcome = match &result {
+                    Ok(crate::opencode_limits::LimitsOutcome::Limits(_))
+                    | Ok(crate::opencode_limits::LimitsOutcome::NoLimits) => CheckOutcome::Success,
+                    Ok(crate::opencode_limits::LimitsOutcome::Unsupported) => {
+                        CheckOutcome::NoObservation
+                    }
+                    Err(error) => CheckOutcome::failure(error.as_str()),
+                };
+                if accepted
                     && let Ok(crate::opencode_limits::LimitsOutcome::Limits(snapshot)) = &result
                 {
                     self.observe_workspace(snapshot.workspace_digest);
@@ -1145,7 +1245,7 @@ impl TuiApp {
                         }),
                     );
                 }
-                if self.opencode_limits.accepts_notice(generation)
+                if accepted
                     && matches!(
                         result.as_ref().map_err(String::as_str),
                         Ok(crate::opencode_limits::LimitsOutcome::NoLimits)
@@ -1160,6 +1260,13 @@ impl TuiApp {
                     Instant::now(),
                     OffsetDateTime::now_utc().unix_timestamp(),
                 );
+                if accepted {
+                    self.record_provider_check(
+                        HarnessKind::OpenCode,
+                        ProviderCheckKind::Usage,
+                        usage_outcome,
+                    );
+                }
             }
             TuiRefreshMessage::AntigravityLimits(result) => {
                 let at = OffsetDateTime::now_utc().unix_timestamp();
@@ -1181,7 +1288,16 @@ impl TuiApp {
                 {
                     self.forget_quota(HarnessKind::Antigravity);
                 }
+                let usage_outcome = match &result {
+                    Ok(_) => CheckOutcome::Success,
+                    Err(error) => CheckOutcome::failure(error.as_str()),
+                };
                 self.agy_limits.finish(result, at);
+                self.record_provider_check(
+                    HarnessKind::Antigravity,
+                    ProviderCheckKind::Usage,
+                    usage_outcome,
+                );
                 self.sync_provider_readiness();
             }
             TuiRefreshMessage::BankedResetOutcome { message, applied } => {
@@ -1208,6 +1324,25 @@ impl TuiApp {
                 }
                 self.codex_limits_warning = harness_limit_error_summary(&entries);
                 self.retain_failed_codex_sample(&mut entries);
+                let codex_outcome = entries
+                    .iter()
+                    .find(|entry| entry.harness.real_kind() == HarnessKind::Codex)
+                    .map(|entry| match &entry.status {
+                        HarnessLimitStatus::CodexUsage(..) => CheckOutcome::Success,
+                        HarnessLimitStatus::Stale(_, _, message) => {
+                            CheckOutcome::failure(message.as_str())
+                        }
+                        HarnessLimitStatus::Error { message } => {
+                            CheckOutcome::failure(message.as_str())
+                        }
+                    });
+                if let Some(outcome) = codex_outcome {
+                    self.record_provider_check(
+                        HarnessKind::Codex,
+                        ProviderCheckKind::Usage,
+                        outcome,
+                    );
+                }
                 for entry in &entries {
                     if let HarnessLimitStatus::CodexUsage(details, at) = &entry.status
                         && let Some(w) = details.codex_weekly_window()

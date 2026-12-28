@@ -46,6 +46,8 @@ pub struct TuiApp {
     pub(super) workspace_owner: Option<TuiOwnerLock>,
     pub(super) fresh_catalogs: Vec<HarnessKind>,
     pub(super) model_catalog_warning: Option<String>,
+    pub(super) model_catalog_local_warning: Option<String>,
+    pub(super) provider_health: ProviderHealth,
     pub(super) task_recovery_warning: Option<String>,
     pub(super) projection_warning: Option<String>,
     pub(super) project_warning: Option<String>,
@@ -517,6 +519,20 @@ impl TuiApp {
 
         let notifications =
             notifications::Notifications::load(&state_dir, &model_catalog, owns_workspace);
+        let mut saved_usage_providers = notifications.saved_usage_providers();
+        if usage_limit_estimate_snapshot
+            .as_ref()
+            .is_some_and(|snapshot| snapshot.has_valid_saved_reading())
+        {
+            saved_usage_providers.insert(HarnessKind::Codex);
+        }
+        let provider_health = ProviderHealth::load(
+            &state_dir,
+            &model_catalog,
+            &saved_usage_providers,
+            owns_workspace,
+        );
+        let model_catalog_local_warning = model_catalog_warning.clone();
         let mut app = Self {
             workflows,
             recent_tasks,
@@ -561,6 +577,8 @@ impl TuiApp {
             workspace_owner,
             fresh_catalogs: vec![],
             model_catalog_warning,
+            model_catalog_local_warning,
+            provider_health,
             task_recovery_warning,
             projection_warning: None,
             project_warning,
@@ -853,9 +871,9 @@ impl TuiApp {
             WarningSource::UiState => self.ui_state_warning.as_deref(),
             WarningSource::Notifications => self.notifications.warning.as_deref(),
             WarningSource::WorkspaceOwner => self.workspace_owner_warning.as_deref(),
-            WarningSource::ModelCatalog => self.model_catalog_warning.as_deref(),
+            WarningSource::ModelCatalog => self.model_catalog_local_warning.as_deref(),
+            WarningSource::ProviderHealth => self.provider_health.warning.as_deref(),
             WarningSource::HarnessLimits => self.harness_limits_warning.as_deref(),
-            WarningSource::CodexLimits => self.codex_limits_warning.as_deref(),
             WarningSource::TaskRecovery => self.task_recovery_warning.as_deref(),
             WarningSource::Projection => self.projection_warning.as_deref(),
             WarningSource::Project => self.project_warning.as_deref(),
@@ -882,6 +900,12 @@ impl TuiApp {
 
     pub(in crate::tui) fn dismiss_warnings(&mut self, warnings: &[WarningIdentity]) {
         for warning in warnings {
+            if let Some(key) = warning.provider_check {
+                if self.provider_health.is_visible(key) {
+                    self.dismiss_provider_check(key);
+                }
+                continue;
+            }
             if self.warning_source_message(warning.source) == Some(warning.message.as_str()) {
                 self.dismissed_warnings
                     .insert(warning.source, warning.message.clone());

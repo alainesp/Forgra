@@ -3804,6 +3804,7 @@ fn warnings_panel_background_refreshes_changes_clears_and_fresh_sessions() {
     let mut app = test_app(root.clone());
     clear_panel_warnings(&mut app);
     app.model_catalog_warning = Some("Catalog old".to_owned());
+    app.model_catalog_local_warning = Some("Catalog old".to_owned());
     render_to_text(&mut app, 120, 28);
     let close = main_hit(&app, |kind| {
         matches!(kind, MainContentHitKind::WarningClose)
@@ -3823,6 +3824,8 @@ fn warnings_panel_background_refreshes_changes_clears_and_fresh_sessions() {
                 muse: None,
                 fresh: Vec::new(),
                 catalog,
+                local_warnings: warnings.clone(),
+                outcomes: Vec::new(),
                 warnings,
             },
         )));
@@ -3875,6 +3878,7 @@ fn warnings_panel_background_refreshes_changes_clears_and_fresh_sessions() {
     let mut fresh = test_app(root);
     clear_panel_warnings(&mut fresh);
     fresh.model_catalog_warning = Some("Catalog old".to_owned());
+    fresh.model_catalog_local_warning = Some("Catalog old".to_owned());
     let text = render_to_text(&mut fresh, 120, 28);
     assert!(text.contains("Warnings"), "{text}");
     assert!(text.contains("Catalog old"), "{text}");

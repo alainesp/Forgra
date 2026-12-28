@@ -162,6 +162,7 @@ fn footer_message_uses_priority_order() {
     );
 
     app.model_catalog_warning = Some("model warning".to_owned());
+    app.model_catalog_local_warning = Some("model warning".to_owned());
     assert_eq!(
         app.footer_message().unwrap(),
         ("model warning".to_owned(), FooterTone::Warning)
@@ -457,6 +458,8 @@ fn muse_doctor_catalog_publication_and_resize_without_io() {
                 catalog: stale,
                 fresh: vec![muse],
                 warnings: vec!["Muse returned no models.".into()],
+                outcomes: Vec::new(),
+                local_warnings: Vec::new(),
             },
         )));
         assert!(!app.notifications.accepted.contains(&muse));
@@ -476,6 +479,8 @@ fn muse_doctor_catalog_publication_and_resize_without_io() {
                 catalog,
                 fresh: vec![muse],
                 warnings: vec![],
+                outcomes: Vec::new(),
+                local_warnings: Vec::new(),
             },
         )));
         assert!(!app.model_catalog_pending && app.model_catalog_warning.is_none());
@@ -503,6 +508,8 @@ fn muse_warning_does_not_mark_opencode_discovery_failed() {
             catalog: app.model_catalog.clone(),
             fresh: vec![kind],
             warnings: vec!["Muse returned no models. Showing cached models.".into()],
+            outcomes: Vec::new(),
+            local_warnings: Vec::new(),
         },
     )));
     app.pick_agent();

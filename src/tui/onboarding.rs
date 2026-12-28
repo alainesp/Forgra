@@ -3265,6 +3265,51 @@ mod tests {
     }
 
     #[test]
+    fn onboarding_trust_profiles_skip_explain_and_classification() {
+        let (_temp, root) = temp_utf8_dir();
+        let path = crate::harness_config::config_path(&root);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(
+            &path,
+            r#"{"harness_profiles":{"explain_custom":{"harness":"codex"},"plan_custom":{"harness":"codex"}},"roles":{"explain":"explain_custom","plan":"plan_custom"}}"#,
+        )
+        .unwrap();
+        crate::harness_config::apply_onboarding_config(
+            &root,
+            &[HarnessKind::Codex],
+            HarnessKind::Codex,
+            ModelPreset::Balance,
+            ApprovalPolicy::FullAccess,
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+        let config = crate::harness_config::load_validated_forgra_config(&root).unwrap();
+        let explain_name =
+            crate::harness_config::profile_name_for_role_or_default(&config, HarnessRole::Explain);
+        let classification_name = crate::harness_config::profile_name_for_role_or_default(
+            &config,
+            HarnessRole::Classification,
+        );
+        let mut seen = std::collections::BTreeSet::new();
+        trust_onboarding_profiles(&config, |name| {
+            seen.insert(name.to_owned());
+            Ok(true)
+        })
+        .unwrap();
+        assert!(!seen.contains(&explain_name), "{seen:?}");
+        assert!(!seen.contains(&classification_name), "{seen:?}");
+        assert_eq!(seen.len(), 14, "{seen:?}");
+        for info in
+            crate::harness_config::onboarding_roles().filter(|info| !info.role.read_only_role())
+        {
+            let name = crate::harness_config::profile_name_for_role_or_default(&config, info.role);
+            assert!(seen.contains(&name), "{} {name} {seen:?}", info.id);
+        }
+    }
+
+    #[test]
     fn onboarding_git_availability_precedes_repository_and_only_filters_suggestions() {
         assert_eq!(
             OnboardingGit::from_checks(false, || panic!("unexpected discovery")),

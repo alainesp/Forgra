@@ -146,10 +146,11 @@ impl Row {
 const PROFILE_INDENT: usize = 2;
 const PROFILE_GAP: usize = 2;
 const ROLE_PROFILE_HEADERS: [&str; 2] = ["Role", "Model / Effort"];
-const ROLE_PROFILE_ROLES: [(HarnessRole, &str); 7] = [
+const ROLE_PROFILE_ROLES: [(HarnessRole, &str); 8] = [
     (HarnessRole::Git, "Git"),
     (HarnessRole::ConflictResolution, "Conflict resolution"),
     (HarnessRole::WorkflowAsk, "Ask"),
+    (HarnessRole::Explain, "Explain"),
     (HarnessRole::WorkflowPlan, "Plan"),
     (HarnessRole::Classification, "Classification"),
     (HarnessRole::Replan, "Replan"),
@@ -639,7 +640,7 @@ impl Body {
         if let Some(primary) = w.primary_harness {
             self.role_profiles(w.model_preset, primary);
             self.difficulty_profiles(w.model_preset, primary);
-            self.warning("Applying onboarding resets model and effort for 15 roles. Customized Explain settings stay unchanged.");
+            self.warning("Applying onboarding resets model and effort for 16 roles.");
             for warning in
                 onboarding_catalog_warnings(catalog, primary, w.model_preset, w.uses_opencode())
             {

@@ -1279,9 +1279,7 @@ pub(crate) fn save_project_tests(
 }
 
 pub(crate) fn onboarding_roles() -> impl Iterator<Item = HarnessRoleInfo> {
-    HARNESS_ROLE_INFOS
-        .into_iter()
-        .filter(|info| info.role != HarnessRole::Explain)
+    HARNESS_ROLE_INFOS.into_iter()
 }
 
 pub(crate) struct OnboardingThresholds {
@@ -1349,9 +1347,7 @@ pub(crate) fn apply_onboarding_config(
     let mut role_writes = Vec::with_capacity(HARNESS_ROLE_INFOS.len());
     for info in onboarding_roles() {
         let source_profile_name = profile_name_for_role_or_default(&config, info.role);
-        let profile_name = if config.roles.get(&HarnessRole::Explain) == Some(&source_profile_name)
-            || assigned_profile_names.contains(&source_profile_name)
-        {
+        let profile_name = if assigned_profile_names.contains(&source_profile_name) {
             allocated_onboarding_profile_name(
                 &config.harness_profiles,
                 &assigned_profile_names,
@@ -1370,22 +1366,20 @@ pub(crate) fn apply_onboarding_config(
         profile.effort = pair.map(|(_, e)| e.into());
         profile.approval_policy = Some(approval_policy);
         normalize_harness_profile_fields(&mut profile);
-        if info.role == HarnessRole::WorkflowPlan {
+        if info.role == HarnessRole::Explain {
+            profile.codex_service_tier = None;
+            clear_read_only_permissions(&mut profile);
+        } else if info.role == HarnessRole::WorkflowPlan {
             plan_profile = Some(profile.clone());
         } else if info.role == HarnessRole::Classification {
             profile = plan_profile.take().expect("Plan precedes Classification");
             clear_read_only_permissions(&mut profile);
-            remove_config_object_field(&mut root, "remembered_opencode", "classification")?;
         }
         assigned_profile_names.insert(profile_name.clone());
         role_writes.push((info.role, profile_name, profile));
     }
-    if primary_harness == HarnessKind::OpenCode
-        && let Some(remembered) = root
-            .get_mut("remembered_opencode")
-            .and_then(serde_json::Value::as_object_mut)
-    {
-        remembered.retain(|role, _| role == "explain");
+    for info in onboarding_roles() {
+        remove_config_object_field(&mut root, "remembered_opencode", role_id(info.role))?;
     }
     for (role, profile_name, profile) in role_writes {
         write_role_profile_to_root(&mut root, role, &profile_name, &profile)?;
@@ -2582,16 +2576,16 @@ mod tests {
         let flash_high = ("opencode-go/deepseek-v4.1-flash", "high");
         let flash_max = ("opencode-go/deepseek-v4.1-flash", "max");
         let roles: Vec<HarnessRole> = onboarding_roles().map(|info| info.role).collect();
-        assert_eq!(roles.len(), 15);
+        assert_eq!(roles.len(), 16);
         let roles: Vec<_> = roles.into_iter().filter(|r| *r != Classification).collect();
-        assert!(roles.contains(&Replan) && roles.contains(&Refactor));
+        assert!(roles.contains(&Explain) && roles.contains(&Replan) && roles.contains(&Refactor));
         let cases = [
             (
                 HarnessKind::Codex,
                 Quality,
                 [
-                    astra, astra_high, astra, astra_high, astra_high, astra_high, astra_high,
-                    astra_high, astra, astra, astra_high, astra_high, astra, astra,
+                    astra, astra_high, astra, astra, astra_high, astra_high, astra_high,
+                    astra_high, astra_high, astra, astra, astra_high, astra_high, astra, astra,
                 ],
             ),
             (
@@ -2600,6 +2594,7 @@ mod tests {
                 [
                     astra_low,
                     astra_high,
+                    astra_low,
                     astra_low,
                     astra_high,
                     astra_high,
@@ -2618,8 +2613,9 @@ mod tests {
                 HarnessKind::Codex,
                 Cheap,
                 [
-                    luna_high, astra_low, luna_high, astra_low, astra_low, astra_low, astra_low,
-                    astra_low, luna_high, luna_high, astra_low, astra_low, luna_high, luna_high,
+                    luna_high, astra_low, luna_high, luna_high, astra_low, astra_low, astra_low,
+                    astra_low, astra_low, luna_high, luna_high, astra_low, astra_low, luna_high,
+                    luna_high,
                 ],
             ),
             (
@@ -2629,6 +2625,7 @@ mod tests {
                     helium_high,
                     neon_xhigh,
                     hydrogen_high,
+                    hydrogen_high,
                     neon_xhigh,
                     neon_xhigh,
                     neon_xhigh,
@@ -2648,6 +2645,7 @@ mod tests {
                 [
                     helium_medium,
                     neon_xhigh,
+                    helium_high,
                     helium_high,
                     neon_xhigh,
                     neon_xhigh,
@@ -2669,6 +2667,7 @@ mod tests {
                     helium_low,
                     hydrogen_high,
                     helium_medium,
+                    helium_medium,
                     hydrogen_high,
                     hydrogen_high,
                     hydrogen_high,
@@ -2682,23 +2681,23 @@ mod tests {
                     helium_low,
                 ],
             ),
-            (HarnessKind::OpenCode, Quality, [flash_max; 14]),
+            (HarnessKind::OpenCode, Quality, [flash_max; 15]),
             (
                 HarnessKind::OpenCode,
                 Balance,
                 [
-                    flash_high, flash_max, flash_high, flash_max, flash_max, flash_max, flash_max,
-                    flash_high, flash_high, flash_high, flash_max, flash_high, flash_high,
-                    flash_high,
+                    flash_high, flash_max, flash_high, flash_high, flash_max, flash_max, flash_max,
+                    flash_max, flash_high, flash_high, flash_high, flash_max, flash_high,
+                    flash_high, flash_high,
                 ],
             ),
             (
                 HarnessKind::OpenCode,
                 Cheap,
                 [
-                    flash_low, flash_high, flash_low, flash_high, flash_high, flash_high,
-                    flash_high, flash_high, flash_low, flash_low, flash_high, flash_high,
-                    flash_low, flash_low,
+                    flash_low, flash_high, flash_low, flash_low, flash_high, flash_high,
+                    flash_high, flash_high, flash_high, flash_low, flash_low, flash_high,
+                    flash_high, flash_low, flash_low,
                 ],
             ),
         ];
@@ -2708,7 +2707,7 @@ mod tests {
                 .iter()
                 .map(|(_, _, expected)| expected.len())
                 .sum::<usize>(),
-            126
+            135
         );
         let (_temp, root) = temp_utf8_dir();
         for (harness, preset, expected) in cases {
@@ -2878,6 +2877,12 @@ mod tests {
                 "{}",
                 info.id
             );
+            if info.role == HarnessRole::Explain {
+                assert!(profile.opencode_agent.is_none(), "Explain custom agent");
+            }
+            if info.role.read_only_role() {
+                assert!(profile.opencode_agent.is_none(), "{}", info.id);
+            }
         }
         assert_eq!(
             preset_selection(
@@ -2995,7 +3000,11 @@ mod tests {
                 "{}",
                 info.id
             );
+            if info.role == HarnessRole::Explain {
+                assert!(profile.opencode_agent.is_none(), "Explain custom agent");
+            }
         }
+        assert_eq!(all_profile_names.len(), 16);
     }
 
     #[test]
@@ -3283,7 +3292,7 @@ mod tests {
     }
 
     #[test]
-    fn explain_inherits_and_splits_shared_profiles_across_onboarding() {
+    fn explain_inherits_ask_by_default_and_follow_ask_removes_mapping() {
         let (_temp, root) = temp_utf8_dir();
         let catalog = HarnessCatalog::with_static_fallbacks();
         let resolve = || {
@@ -3304,33 +3313,6 @@ mod tests {
         let inherited = resolve();
         assert_eq!(inherited.model.as_deref(), Some("example/model"));
         assert!(inherited.opencode_agent.is_none() && inherited.approval_policy.is_none());
-        let path = config_path(&root);
-        let mut doc: serde_json::Value =
-            serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
-        doc["roles"]["explain"] = doc["roles"]["ask"].clone();
-        for primary in [
-            HarnessKind::Codex,
-            HarnessKind::Antigravity,
-            HarnessKind::OpenCode,
-        ] {
-            write_config_root(&path, &doc).unwrap();
-            update_onboarding_forgra_config(
-                &root,
-                &[primary],
-                primary,
-                ApprovalPolicy::Auto,
-                &[],
-                None,
-            )
-            .unwrap();
-            assert_eq!(resolve(), inherited);
-            let config = load_validated_forgra_config(&root).unwrap();
-            assert_ne!(
-                config.roles[&HarnessRole::Explain],
-                config.roles[&HarnessRole::WorkflowAsk]
-            );
-        }
-        write_config_root(&path, &doc).unwrap();
         update_role_profile(&root, HarnessRole::Explain, |p| {
             p.effort = Some("low".into())
         })
@@ -3338,6 +3320,334 @@ mod tests {
         assert_eq!(resolve().effort.as_deref(), Some("low"));
         follow_ask(&root).unwrap();
         assert_eq!(resolve(), inherited);
+        let config = load_validated_forgra_config(&root).unwrap();
+        assert!(!config.roles.contains_key(&HarnessRole::Explain));
+    }
+
+    #[test]
+    fn onboarding_explain_resets_customized_profile_and_splits_shared_profiles() {
+        use HarnessRole::*;
+        let catalog = HarnessCatalog::with_static_fallbacks();
+        for &harness in HarnessKind::REAL_HARNESSES {
+            for preset in ModelPreset::ALL {
+                assert_eq!(
+                    onboarding_selection(harness, preset, Explain),
+                    onboarding_selection(harness, preset, WorkflowAsk),
+                    "{harness:?} {preset:?}"
+                );
+                assert_eq!(
+                    copilot_selection(&catalog, preset, Explain),
+                    copilot_selection(&catalog, preset, WorkflowAsk),
+                    "{harness:?} {preset:?}"
+                );
+            }
+        }
+        for primary in [
+            HarnessKind::Codex,
+            HarnessKind::Antigravity,
+            HarnessKind::OpenCode,
+        ] {
+            let (_temp, root) = temp_utf8_dir();
+            let path = config_path(&root);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            let (explain_profile, plan_profile) = if primary == HarnessKind::OpenCode {
+                (
+                    json!({"harness":"opencode","model":"custom/explain","effort":"low","opencode_agent":"custom-explain-agent","approval_policy":"full_access"}),
+                    json!({"harness":"opencode","model":"custom/plan","effort":"low","opencode_agent":"planner","approval_policy":"auto"}),
+                )
+            } else {
+                (
+                    json!({"harness":"codex","model":"custom/explain","effort":"low","codex_service_tier":"fast","codex_sandbox":"workspace_write","approval_policy":"full_access"}),
+                    json!({"harness":"codex","model":"custom/plan","effort":"low","codex_service_tier":"fast","codex_sandbox":"workspace_write","approval_policy":"auto"}),
+                )
+            };
+            fs::write(
+                &path,
+                serde_json::to_string_pretty(&json!({
+                    "harness_profiles": {"explain_custom": explain_profile, "plan_custom": plan_profile},
+                    "roles": {"explain": "explain_custom", "plan": "plan_custom"}
+                }))
+                .unwrap(),
+            )
+            .unwrap();
+            apply_onboarding_config(
+                &root,
+                &[primary],
+                primary,
+                ModelPreset::Balance,
+                ApprovalPolicy::FullAccess,
+                None,
+                None,
+                None,
+            )
+            .unwrap();
+            let config = load_validated_forgra_config(&root).unwrap();
+            assert_eq!(
+                config.roles.get(&Explain),
+                Some(&"explain_custom".to_owned()),
+                "{primary:?}"
+            );
+            let explain = profile_for_role(&config, Explain).unwrap();
+            let (model, effort) =
+                onboarding_selection(primary, ModelPreset::Balance, Explain).unwrap();
+            let (ask_model, ask_effort) =
+                onboarding_selection(primary, ModelPreset::Balance, WorkflowAsk).unwrap();
+            assert_eq!(explain.harness, primary, "{primary:?}");
+            assert_eq!(explain.model.as_deref(), Some(model));
+            assert_eq!(explain.effort.as_deref(), Some(effort));
+            assert_eq!(model, ask_model);
+            assert_eq!(effort, ask_effort);
+            assert!(explain.codex_service_tier.is_none(), "{primary:?}");
+            assert!(explain.codex_sandbox.is_none(), "{primary:?}");
+            assert!(explain.approval_policy.is_none(), "{primary:?}");
+            assert!(explain.opencode_agent.is_none(), "{primary:?}");
+            assert!(Explain.read_only_role());
+            let saved: serde_json::Value =
+                serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
+            let explain_json = &saved["harness_profiles"][&config.roles[&Explain]];
+            for field in [
+                "codex_service_tier",
+                "codex_sandbox",
+                "approval_policy",
+                "opencode_agent",
+            ] {
+                assert!(
+                    explain_json.get(field).is_none_or(|value| value.is_null()),
+                    "{field} {primary:?}: {explain_json}"
+                );
+            }
+            let plan = profile_for_role(&config, WorkflowPlan).unwrap();
+            let classification = profile_for_role(&config, Classification).unwrap();
+            assert_eq!(classification.harness, plan.harness, "{primary:?}");
+            assert_eq!(classification.model, plan.model, "{primary:?}");
+            assert_eq!(classification.effort, plan.effort, "{primary:?}");
+            assert!(classification.approval_policy.is_none());
+            assert!(classification.opencode_agent.is_none());
+            assert!(classification.codex_sandbox.is_none());
+            let names: BTreeSet<_> = onboarding_roles()
+                .map(|info| config.roles[&info.role].clone())
+                .collect();
+            assert_eq!(names.len(), 16, "{primary:?}");
+            follow_ask(&root).unwrap();
+            let after = load_validated_forgra_config(&root).unwrap();
+            assert!(!after.roles.contains_key(&Explain), "{primary:?}");
+            let ask_effective = effective_profile_for_role(&after, &catalog, WorkflowAsk);
+            let explain_effective = effective_profile_for_role(&after, &catalog, Explain);
+            assert_eq!(
+                explain_effective.harness, ask_effective.harness,
+                "{primary:?}"
+            );
+            assert_eq!(explain_effective.model, ask_effective.model, "{primary:?}");
+            assert_eq!(
+                explain_effective.effort, ask_effective.effort,
+                "{primary:?}"
+            );
+            assert!(explain_effective.approval_policy.is_none(), "{primary:?}");
+        }
+        // Shared with a role processed before Explain (Ask) and with a role
+        // processed after Explain (Plan): each role is reset under its own
+        // profile name and neither write overwrites the other profile.
+        for (other, other_id) in [(WorkflowAsk, "ask"), (WorkflowPlan, "plan")] {
+            let (_temp, root) = temp_utf8_dir();
+            let path = config_path(&root);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(
+                &path,
+                serde_json::to_string_pretty(&json!({
+                    "harness_profiles": {
+                        "shared": {"harness":"codex","model":"custom/shared","effort":"low","codex_service_tier":"fast","codex_sandbox":"workspace_write","approval_policy":"full_access"}
+                    },
+                    "roles": {"explain": "shared", other_id: "shared"}
+                }))
+                .unwrap(),
+            )
+            .unwrap();
+            apply_onboarding_config(
+                &root,
+                &[HarnessKind::Codex],
+                HarnessKind::Codex,
+                ModelPreset::Balance,
+                ApprovalPolicy::FullAccess,
+                None,
+                None,
+                None,
+            )
+            .unwrap();
+            let config = load_validated_forgra_config(&root).unwrap();
+            let explain_name = config.roles[&Explain].clone();
+            let other_name = config.roles[&other].clone();
+            assert_ne!(explain_name, other_name, "{other:?}");
+            let explain = profile_for_role(&config, Explain).unwrap();
+            let (model, effort) =
+                onboarding_selection(HarnessKind::Codex, ModelPreset::Balance, Explain).unwrap();
+            assert_eq!(explain.harness, HarnessKind::Codex);
+            assert_eq!(explain.model.as_deref(), Some(model), "{other:?}");
+            assert_eq!(explain.effort.as_deref(), Some(effort), "{other:?}");
+            assert!(explain.codex_service_tier.is_none(), "{other:?}");
+            assert!(explain.codex_sandbox.is_none(), "{other:?}");
+            assert!(explain.approval_policy.is_none(), "{other:?}");
+            assert!(explain.opencode_agent.is_none(), "{other:?}");
+            let other_profile = profile_for_role(&config, other).unwrap();
+            let (other_model, other_effort) =
+                onboarding_selection(HarnessKind::Codex, ModelPreset::Balance, other).unwrap();
+            assert_eq!(
+                other_profile.model.as_deref(),
+                Some(other_model),
+                "{other:?}"
+            );
+            assert_eq!(
+                other_profile.effort.as_deref(),
+                Some(other_effort),
+                "{other:?}"
+            );
+            assert_eq!(
+                other_profile.approval_policy,
+                Some(ApprovalPolicy::FullAccess),
+                "{other:?}"
+            );
+            // The other writable role keeps Speed from the shared profile;
+            // Explain alone had it cleared, and its profile was not overwritten.
+            assert!(other_profile.codex_service_tier.is_some(), "{other:?}");
+            let saved: serde_json::Value =
+                serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
+            assert_eq!(
+                saved["harness_profiles"][&explain_name]["codex_service_tier"],
+                serde_json::Value::Null,
+                "{other:?} {saved}"
+            );
+            assert_eq!(
+                saved["harness_profiles"][&other_name]["approval_policy"],
+                json!("full_access"),
+                "{other:?} {saved}"
+            );
+            let names: BTreeSet<_> = onboarding_roles()
+                .map(|info| config.roles[&info.role].clone())
+                .collect();
+            assert_eq!(names.len(), 16, "{other:?}");
+            let classification = profile_for_role(&config, Classification).unwrap();
+            let plan = profile_for_role(&config, WorkflowPlan).unwrap();
+            assert_eq!(classification.model, plan.model, "{other:?}");
+            assert!(classification.approval_policy.is_none(), "{other:?}");
+        }
+        // Unmapped Explain allocates a fresh name past unrelated collisions
+        // and is written explicitly by Apply.
+        {
+            let (_temp, root) = temp_utf8_dir();
+            let path = config_path(&root);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            let unrelated = json!({"harness":"codex","model":"keep/model","effort":"high"});
+            fs::write(
+                &path,
+                serde_json::to_string_pretty(&json!({
+                    "harness_profiles": {
+                        "explain": unrelated.clone(),
+                        "explain_1": unrelated.clone(),
+                        "ask_custom": {"harness":"codex","model":"custom/ask","effort":"low","codex_service_tier":"fast"}
+                    },
+                    "roles": {"ask": "ask_custom"}
+                }))
+                .unwrap(),
+            )
+            .unwrap();
+            apply_onboarding_config(
+                &root,
+                &[HarnessKind::Codex],
+                HarnessKind::Codex,
+                ModelPreset::Balance,
+                ApprovalPolicy::Auto,
+                None,
+                None,
+                None,
+            )
+            .unwrap();
+            let config = load_validated_forgra_config(&root).unwrap();
+            assert_eq!(config.roles[&Explain], "explain_2");
+            let saved: serde_json::Value =
+                serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
+            assert_eq!(saved["roles"]["explain"], "explain_2");
+            assert_eq!(saved["harness_profiles"]["explain"], unrelated);
+            assert_eq!(saved["harness_profiles"]["explain_1"], unrelated);
+            let explain = profile_for_role(&config, Explain).unwrap();
+            let (model, effort) =
+                onboarding_selection(HarnessKind::Codex, ModelPreset::Balance, Explain).unwrap();
+            assert_eq!(explain.model.as_deref(), Some(model));
+            assert_eq!(explain.effort.as_deref(), Some(effort));
+            assert!(explain.codex_service_tier.is_none());
+            assert!(explain.approval_policy.is_none());
+            let names: BTreeSet<_> = onboarding_roles()
+                .map(|info| config.roles[&info.role].clone())
+                .collect();
+            assert_eq!(names.len(), 16);
+        }
+    }
+
+    #[test]
+    fn onboarding_clears_remembered_opencode_for_all_onboarding_roles() {
+        for primary in [
+            HarnessKind::Codex,
+            HarnessKind::Antigravity,
+            HarnessKind::OpenCode,
+        ] {
+            for legacy in [false, true] {
+                let (_temp, root) = temp_utf8_dir();
+                let path = config_path(&root);
+                fs::create_dir_all(path.parent().unwrap()).unwrap();
+                let mut remembered = serde_json::Map::new();
+                for info in onboarding_roles() {
+                    remembered.insert(
+                        info.id.to_owned(),
+                        json!({"model": format!("old/{}", info.id), "effort": "low"}),
+                    );
+                }
+                if legacy {
+                    remembered.insert(
+                        "implement".to_owned(),
+                        json!({"model": "legacy/implement", "effort": "high"}),
+                    );
+                }
+                fs::write(
+                    &path,
+                    serde_json::to_string_pretty(&json!({"remembered_opencode": remembered}))
+                        .unwrap(),
+                )
+                .unwrap();
+                apply_onboarding_config(
+                    &root,
+                    &[primary],
+                    primary,
+                    ModelPreset::Balance,
+                    ApprovalPolicy::Auto,
+                    None,
+                    None,
+                    None,
+                )
+                .unwrap();
+                let saved: serde_json::Value =
+                    serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
+                if legacy {
+                    let remaining = saved["remembered_opencode"].as_object().unwrap();
+                    assert_eq!(remaining.len(), 1, "{primary:?} {saved}");
+                    assert_eq!(
+                        remaining["implement"],
+                        json!({"model": "legacy/implement", "effort": "high"}),
+                        "{primary:?} {saved}"
+                    );
+                } else {
+                    assert!(
+                        saved.get("remembered_opencode").is_none(),
+                        "{primary:?} {saved}"
+                    );
+                }
+                let config = load_validated_forgra_config(&root).unwrap();
+                for info in onboarding_roles() {
+                    assert!(
+                        !config.remembered_opencode.contains_key(&info.role),
+                        "{} {primary:?}",
+                        info.id
+                    );
+                }
+            }
+        }
     }
 
     #[test]

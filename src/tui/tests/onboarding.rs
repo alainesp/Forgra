@@ -516,13 +516,17 @@ fn onboarding_warning_tracks_primary_without_io() {
     ] {
         app.onboarding.as_mut().unwrap().primary_harness = Some(primary);
         for _ in 0..2 {
-            let text = render_to_text(&mut app, 52, 48);
+            let text = render_to_text(&mut app, 52, 60);
             assert!(text.contains("Applying onboarding"), "{text}");
-            assert!(text.contains("15 roles."), "{text}");
+            assert!(text.contains("16 roles."), "{text}");
+            assert!(
+                !text.contains("Customized Explain settings stay unchanged"),
+                "{text}"
+            );
             assert!(
                 !text
                     .lines()
-                    .any(|line| line.contains("Applying onboarding") && line.contains("15 roles."))
+                    .any(|line| line.contains("Applying onboarding") && line.contains("16 roles."))
             );
         }
     }
@@ -550,6 +554,7 @@ async fn onboarding_antigravity_apply_saves_exact_roles_with_incomplete_catalog(
         (HarnessRole::Git, "Gemini Helium", "Medium"),
         (HarnessRole::ConflictResolution, "Gemini Neon", "XHigh"),
         (HarnessRole::WorkflowAsk, "Gemini Helium", "High"),
+        (HarnessRole::Explain, "Gemini Helium", "High"),
         (HarnessRole::WorkflowPlan, "Gemini Neon", "XHigh"),
         (HarnessRole::Classification, "Gemini Neon", "XHigh"),
         (HarnessRole::Replan, "Gemini Neon", "XHigh"),
@@ -568,6 +573,11 @@ async fn onboarding_antigravity_apply_saves_exact_roles_with_incomplete_catalog(
         assert_eq!(profile.model.as_deref(), Some(model));
         assert_eq!(profile.effort.as_deref(), Some(effort));
     }
+    let explain = crate::harness_config::profile_for_role(&config, HarnessRole::Explain).unwrap();
+    assert!(explain.approval_policy.is_none());
+    assert!(explain.opencode_agent.is_none());
+    assert!(explain.codex_service_tier.is_none());
+    assert!(explain.codex_sandbox.is_none());
 }
 
 #[test]
@@ -1515,6 +1525,7 @@ fn onboarding_role_profiles_render_aligned_read_only_table_without_io() {
                 "  Git                  Astra 6.3 / medium",
                 "  Conflict resolution  Astra 6.3 / high",
                 "  Ask                  Astra 6.3 / medium",
+                "  Explain              Astra 6.3 / medium",
                 "  Plan                 Astra 6.3 / high",
             ],
         ),
@@ -1526,6 +1537,7 @@ fn onboarding_role_profiles_render_aligned_read_only_table_without_io() {
                 "  Git                  Astra 6.3 / low",
                 "  Conflict resolution  Astra 6.3 / high",
                 "  Ask                  Astra 6.3 / low",
+                "  Explain              Astra 6.3 / low",
                 "  Plan                 Astra 6.3 / high",
             ],
         ),
@@ -1537,6 +1549,7 @@ fn onboarding_role_profiles_render_aligned_read_only_table_without_io() {
                 "  Git                  Luna 6    / high",
                 "  Conflict resolution  Astra 6.3 / low",
                 "  Ask                  Luna 6    / high",
+                "  Explain              Luna 6    / high",
                 "  Plan                 Astra 6.3 / low",
             ],
         ),
@@ -1548,6 +1561,7 @@ fn onboarding_role_profiles_render_aligned_read_only_table_without_io() {
                 "  Git                  Helium   / High",
                 "  Conflict resolution  Neon     / XHigh",
                 "  Ask                  Hydrogen / High",
+                "  Explain              Hydrogen / High",
                 "  Plan                 Neon     / XHigh",
             ],
         ),
@@ -1559,6 +1573,7 @@ fn onboarding_role_profiles_render_aligned_read_only_table_without_io() {
                 "  Git                  Helium / Medium",
                 "  Conflict resolution  Neon   / XHigh",
                 "  Ask                  Helium / High",
+                "  Explain              Helium / High",
                 "  Plan                 Neon   / XHigh",
             ],
         ),
@@ -1570,6 +1585,7 @@ fn onboarding_role_profiles_render_aligned_read_only_table_without_io() {
                 "  Git                  Helium   / Low",
                 "  Conflict resolution  Hydrogen / High",
                 "  Ask                  Helium   / Medium",
+                "  Explain              Helium   / Medium",
                 "  Plan                 Hydrogen / High",
             ],
         ),
@@ -1581,6 +1597,7 @@ fn onboarding_role_profiles_render_aligned_read_only_table_without_io() {
                 "  Git                  deepseek-v4.1-flash / max",
                 "  Conflict resolution  deepseek-v4.1-flash / max",
                 "  Ask                  deepseek-v4.1-flash / max",
+                "  Explain              deepseek-v4.1-flash / max",
                 "  Plan                 deepseek-v4.1-flash / max",
             ],
         ),
@@ -1592,6 +1609,7 @@ fn onboarding_role_profiles_render_aligned_read_only_table_without_io() {
                 "  Git                  deepseek-v4.1-flash / high",
                 "  Conflict resolution  deepseek-v4.1-flash / max",
                 "  Ask                  deepseek-v4.1-flash / high",
+                "  Explain              deepseek-v4.1-flash / high",
                 "  Plan                 deepseek-v4.1-flash / max",
             ],
         ),
@@ -1603,6 +1621,7 @@ fn onboarding_role_profiles_render_aligned_read_only_table_without_io() {
                 "  Git                  deepseek-v4.1-flash / low",
                 "  Conflict resolution  deepseek-v4.1-flash / high",
                 "  Ask                  deepseek-v4.1-flash / low",
+                "  Explain              deepseek-v4.1-flash / low",
                 "  Plan                 deepseek-v4.1-flash / high",
             ],
         ),
@@ -1618,7 +1637,7 @@ fn onboarding_role_profiles_render_aligned_read_only_table_without_io() {
             .iter()
             .position(|line| line.trim() == "Role profiles")
             .unwrap_or_else(|| panic!("{lines:#?}"));
-        assert_eq!(&lines[heading + 1..heading + 6], &expected, "{lines:#?}");
+        assert_eq!(&lines[heading + 1..heading + 7], &expected, "{lines:#?}");
         assert_eq!(onboarding_popup_width(&app), 100, "{primary:?} {preset:?}");
         let body = onboarding_body_hit(&app).body_area;
         let table_top = body.y + heading as u16 + 1;
@@ -1631,6 +1650,30 @@ fn onboarding_role_profiles_render_aligned_read_only_table_without_io() {
             "role table must stay read-only"
         );
     }
+}
+
+#[test]
+fn onboarding_explain_preview_matches_ask_without_duplicate_warnings_without_io() {
+    let (_temp, root) = temp_root();
+    let mut app = TuiApp::new(root).unwrap();
+    app.model_catalog = onboarding_setup_test_catalog(HarnessKind::OpenCode);
+    app.handle_tui_message(TuiMessage::DoctorFinished(onboarding_doctor_report(
+        HarnessKind::OpenCode,
+        true,
+    )));
+    let _guard = super::super::guarded_fs::forbid_io();
+    let lines = onboarding_setup_body_lines(&mut app, 140, 160);
+    let cell = |label: &str| {
+        lines
+            .iter()
+            .find_map(|line| line.trim_start().strip_prefix(label))
+            .map(|rest| rest.trim().to_owned())
+            .unwrap_or_else(|| panic!("missing {label} in {lines:#?}"))
+    };
+    assert_eq!(cell("Explain"), cell("Ask"));
+    let text = lines.join(" ");
+    let collapsed = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    assert_eq!(collapsed.matches("is not advertised").count(), 1, "{text}");
 }
 
 #[test]
@@ -1653,6 +1696,7 @@ fn onboarding_role_profiles_adapt_responsive_layouts_in_order_without_io() {
             "  Git                  deepseek-v4.1-flash / high",
             "  Conflict resolution  deepseek-v4.1-flash / max",
             "  Ask                  deepseek-v4.1-flash / high",
+            "  Explain              deepseek-v4.1-flash / high",
             "  Plan                 deepseek-v4.1-flash / max",
             "  Classification       deepseek-v4.1-flash / max",
             "  Replan               deepseek-v4.1-flash / max",
@@ -1673,6 +1717,8 @@ fn onboarding_role_profiles_adapt_responsive_layouts_in_order_without_io() {
             "  Conflict resolution  deepseek-v4.1-flash",
             "                       max",
             "  Ask                  deepseek-v4.1-flash",
+            "                       high",
+            "  Explain              deepseek-v4.1-flash",
             "                       high",
             "  Plan                 deepseek-v4.1-flash",
             "                       max",
@@ -1696,6 +1742,7 @@ fn onboarding_role_profiles_adapt_responsive_layouts_in_order_without_io() {
             "  Git                  deepseek-v4.1-flash / high",
             "  Conflict resolution  deepseek-v4.1-flash / max",
             "  Ask                  deepseek-v4.1-flash / high",
+            "  Explain              deepseek-v4.1-flash / high",
             "  Plan                 deepseek-v4.1-flash / max",
             "  Classification       deepseek-v4.1-flash / max",
             "  Replan               deepseek-v4.1-flash / max",
@@ -1717,6 +1764,8 @@ fn onboarding_role_profiles_adapt_responsive_layouts_in_order_without_io() {
             "  Conflict        deepseek-v4.1-flash",
             "  resolution      max",
             "  Ask             deepseek-v4.1-flash",
+            "                  high",
+            "  Explain         deepseek-v4.1-flash",
             "                  high",
             "  Plan            deepseek-v4.1-flash",
             "                  max",
@@ -1752,6 +1801,9 @@ fn onboarding_role_profiles_adapt_responsive_layouts_in_order_without_io() {
             "  resolution      flash",
             "                  max",
             "  Ask             deepseek-v4.1-",
+            "                  flash",
+            "                  high",
+            "  Explain         deepseek-v4.1-",
             "                  flash",
             "                  high",
             "  Plan            deepseek-v4.1-",
@@ -1791,6 +1843,9 @@ fn onboarding_role_profiles_adapt_responsive_layouts_in_order_without_io() {
             "    deepseek-v4.1-flash",
             "    max",
             "  Ask",
+            "    deepseek-v4.1-flash",
+            "    high",
+            "  Explain",
             "    deepseek-v4.1-flash",
             "    high",
             "  Plan",
@@ -1842,6 +1897,10 @@ fn onboarding_role_profiles_resize_scroll_follow_and_hide_without_io() {
         changed.contains("  Ask                  deepseek-v4.1-flash / high"),
         "{changed}"
     );
+    assert!(
+        changed.contains("  Explain              deepseek-v4.1-flash / high"),
+        "{changed}"
+    );
 
     {
         let wizard = app.onboarding.as_mut().unwrap();
@@ -1855,6 +1914,10 @@ fn onboarding_role_profiles_resize_scroll_follow_and_hide_without_io() {
     );
     assert!(
         antigravity.contains("  Ask                  Hydrogen / High"),
+        "{antigravity}"
+    );
+    assert!(
+        antigravity.contains("  Explain              Hydrogen / High"),
         "{antigravity}"
     );
 
@@ -2937,6 +3000,53 @@ async fn onboarding_apply_writes_roles_harnesses_tests_and_overrides_after_test_
 }
 
 #[tokio::test]
+async fn onboarding_apply_follow_ask_in_settings_removes_explain_and_restores_ask_inheritance() {
+    let (_temp, root) = temp_root();
+    init_git_repo(&root);
+    let mut app = TuiApp::new(root.clone()).unwrap();
+    let (app_tx, mut app_rx) = mpsc::unbounded_channel();
+    let check = passing_onboarding_test_command(&root, "onboarding-follow-ask");
+    app.handle_tui_message(TuiMessage::DoctorFinished(onboarding_doctor_report(
+        HarnessKind::Codex,
+        true,
+    )));
+    app.onboarding.as_mut().unwrap().test_commands = vec![check];
+    app.apply_onboarding_with_adapters(&app_tx, HarnessAdapterMap::new());
+    receive_and_handle_onboarding_test_run_finished(&mut app, &mut app_rx).await;
+    assert!(app.onboarding.is_none(), "{:?}", app.error_message);
+    let applied = crate::harness_config::load_validated_forgra_config(&root).unwrap();
+    assert!(applied.roles.contains_key(&HarnessRole::Explain));
+    assert_ne!(
+        applied.roles[&HarnessRole::WorkflowAsk],
+        applied.roles[&HarnessRole::Explain]
+    );
+
+    app.open_core_tab(MainView::Settings);
+    let explain_row = settings_roles()
+        .iter()
+        .position(|info| info.role == HarnessRole::Explain)
+        .unwrap();
+    app.settings.selection = SettingsSelection::Role(explain_row);
+    app.settings.selected_column = SettingsColumn::Harness;
+    let selected = app
+        .settings_harness_choices(HarnessRole::Explain)
+        .iter()
+        .position(|choice| *choice == HarnessChoice::FollowAsk)
+        .unwrap();
+    app.settings.popover = Some(SettingsPopover::Harness { selected });
+    app.handle_settings_popover_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+    assert_eq!(app.error_message, None);
+    let saved = crate::harness_config::load_validated_forgra_config(&root).unwrap();
+    assert!(!saved.roles.contains_key(&HarnessRole::Explain));
+    let ask = app.effective_role_profile(HarnessRole::WorkflowAsk);
+    let explain = app.effective_role_profile(HarnessRole::Explain);
+    assert_eq!(explain.harness, ask.harness);
+    assert_eq!(explain.model, ask.model);
+    assert_eq!(explain.effort, ask.effort);
+    assert!(explain.approval_policy.is_none());
+}
+
+#[tokio::test]
 async fn onboarding_apply_leaves_installed_grill_me_unselected() {
     let (_temp, root) = temp_git_root();
     write_test_skill(&root, "grill-me");
@@ -3029,6 +3139,20 @@ async fn onboarding_opencode_defaults_model_efforts_and_records_trust_and_compos
         crate::harness_config::profile_name_for_role_or_default(&config, HarnessRole::WorkflowPlan);
     assert!(
         trust["full_access_profiles"][plan_profile].is_string(),
+        "{trust}"
+    );
+    let explain_profile = crate::harness_config::profile_for_role(&config, HarnessRole::Explain)
+        .unwrap()
+        .clone();
+    assert!(explain_profile.opencode_agent.is_none());
+    assert!(explain_profile.approval_policy.is_none());
+    assert!(explain_profile.codex_service_tier.is_none());
+    let explain_name =
+        crate::harness_config::profile_name_for_role_or_default(&config, HarnessRole::Explain);
+    assert!(
+        trust["full_access_profiles"]
+            .get(&explain_name)
+            .is_none_or(|value| value.is_null()),
         "{trust}"
     );
     assert_eq!(
@@ -3211,6 +3335,18 @@ async fn onboarding_auto_codex_apply_trusts_profiles_and_refreshes_settings_appr
             info.id
         );
     }
+    let explain = crate::harness_config::profile_for_role(&config, HarnessRole::Explain).unwrap();
+    assert!(explain.approval_policy.is_none());
+    assert!(explain.opencode_agent.is_none());
+    assert!(explain.codex_service_tier.is_none());
+    assert!(explain.codex_sandbox.is_none());
+    assert!(config.roles.contains_key(&HarnessRole::Explain), "{trust}");
+    assert!(
+        trust["profiles"]
+            .get("explain")
+            .is_none_or(|value| value.is_null()),
+        "{trust}"
+    );
 }
 
 #[tokio::test]
@@ -4008,7 +4144,7 @@ async fn onboarding_tests_only_shows_enter_footer_and_applies() {
     assert!(text.contains("Project Tests"), "{text}");
     assert!(!text.contains("1 Harnesses"), "{text}");
     assert!(
-        !text.contains("Primary Codex") && !text.contains("15 roles"),
+        !text.contains("Primary Codex") && !text.contains("16 roles"),
         "{text}"
     );
     assert!(text.contains("[Enter Run tests & save]"), "{text}");
@@ -4217,7 +4353,7 @@ fn onboarding_notices_follow_tab_and_enabled_harnesses_without_io() {
                     ("Auto (Native) lets", semi),
                     ("Antigravity may edit", semi),
                     ("OpenCode uses local permissions", semi && opencode),
-                    ("15 roles", step == Models),
+                    ("16 roles", step == Models),
                     ("DeepSeek Flash requires Global", step == Models && opencode),
                     (
                         "is not advertised",
@@ -4542,7 +4678,7 @@ fn onboarding_summary_and_tab_locks_without_io() {
         text.contains("Primary Codex  |  Full Access  |  Balance"),
         "{text}"
     );
-    for label in ["15 roles", "OpenCode repository trust", "without approval"] {
+    for label in ["16 roles", "OpenCode repository trust", "without approval"] {
         assert!(!text.contains(label), "{text}");
     }
     key(&mut app, KeyCode::Char('a'));
@@ -4680,6 +4816,7 @@ async fn onboarding_setup_click_targets_and_disabled_controls() {
         "  Git                  Astra 6.3 / low",
         "  Conflict resolution  Astra 6.3 / high",
         "  Ask                  Astra 6.3 / low",
+        "  Explain              Astra 6.3 / low",
         "  Plan                 Astra 6.3 / high",
     ] {
         assert!(preview.contains(row), "{preview}");

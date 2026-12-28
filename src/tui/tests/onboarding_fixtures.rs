@@ -224,6 +224,7 @@ pub(super) async fn assert_onboarding_ai_requests(
         ("Git", Git),
         ("Conflict resolution", ConflictResolution),
         ("Ask", WorkflowAsk),
+        ("Explain", Explain),
         ("Plan", WorkflowPlan),
         ("Classification", Classification),
         ("Replan", Replan),

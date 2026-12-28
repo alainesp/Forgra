@@ -705,6 +705,7 @@ pub(in crate::tui) struct ApprovalBodyHit {
     pub(in crate::tui) wrapped_row_count: usize,
     pub(in crate::tui) max_scroll: usize,
     pub(in crate::tui) review_checkbox_rows: Vec<usize>,
+    pub(in crate::tui) conflict_links: Vec<ConflictLink>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -828,7 +829,10 @@ pub(in crate::tui) struct UserQuestionDialog {
 impl UserQuestionDialog {
     pub(in crate::tui) fn conflict_review(&self) -> Option<DisplayedConflictReview> {
         match &self.checkpoint_body {
-            Some(CheckpointBody::ConflictScope(_, displayed)) => Some(*displayed),
+            Some(CheckpointBody::ConflictScope(body, review)) => Some(DisplayedConflictReview {
+                review: *review,
+                verified: body.is_ok(),
+            }),
             _ => None,
         }
     }
@@ -852,7 +856,10 @@ pub(in crate::tui) enum CheckpointBody {
         execution: Option<u32>,
         document: Option<PlanDocument>,
     },
-    ConflictScope(String, DisplayedConflictReview),
+    ConflictScope(
+        Result<Arc<ConflictPresentation>, String>,
+        crate::artifacts::ConflictReview,
+    ),
     Markdown(String),
     Text(String),
     Implementation(ImplementationResult, ImplementationPresentation),
@@ -862,7 +869,7 @@ pub(in crate::tui) enum CheckpointBody {
     },
     CommitMessage(crate::workflows::types::CommitMessage),
     Review(crate::task_runner::ReviewCheckpoint),
-    GitConflictResolution(GitConflictResolutionCheckpoint),
+    GitConflictResolution(Arc<ConflictPresentation>),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1081,10 +1088,21 @@ pub(in crate::tui) struct ImagePress {
     pub target: model_images::Press,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(in crate::tui) enum DialogFilePress {
+    Implement(SavedDiff),
+    Conflict {
+        key: UserQuestionKey,
+        review: DisplayedConflictReview,
+        position: SelectableTextPosition,
+        destination: usize,
+    },
+}
+
 #[derive(Debug, Clone, Default)]
 pub(in crate::tui) struct MouseState {
     pub(in crate::tui) image_press: Option<ImagePress>,
-    pub(in crate::tui) file_press: Option<SavedDiff>,
+    pub(in crate::tui) file_press: Option<DialogFilePress>,
     pub(in crate::tui) dragging_tab_id: Option<u64>,
     pub(in crate::tui) resizing_side_panel: bool,
     pub(in crate::tui) resizing_git_history: bool,

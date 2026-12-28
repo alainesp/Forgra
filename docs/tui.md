@@ -903,9 +903,21 @@ Dashboard totals, execution details, Charts and usage-limit forecasts include th
 
 Requests time out after two minutes. Use **Retry** to try again or **Retry with provider defaults** when the selected model or effort is unavailable. The latter uses the Explain provider without requesting a model or effort for that attempt. Edit `tui.question.explain` under **Settings → Prompts** and keep `{{question_context}}` in the template.
 
+### Conflict Resolution
+
+At a manual Git checkpoint, **Conflict Resolution** shows the resolver’s Markdown summary, **Git changes (N)** with saved line counts, then the originally conflicted paths in amber. Git status codes retain their colors and filenames appear as literal text. Choose **Continue** to resume or **Stop** to block the workflow.
+
+Both conflict dialogs show deleted lines in red (`-`), added lines in green (`+`) and modified lines in amber (`~`). Section totals include zeros. File rows omit zeros and move counts together below long paths. A `partial` total covers only measured files. Missing rows show `line stats unavailable`. When no files can be measured, the notice appears once in the heading.
+
+Use Up, Down, Page Up, Page Down, Home, End or the mouse wheel to scroll. Resizing keeps your place. Drag to select text and right-click to copy, or use Ctrl+A then Ctrl+C to copy the whole review, including the Markdown source of the summary. Left and Right move between buttons. Enter activates the selected button.
+
 ### Review Extra Changes
 
-If a workflow resolver needs additional files, the dialog shows the resolution summary, original conflicts, Git status and a scrollable unified diff of the extra changes. **Approve** accepts the entire proposal and continues the interrupted step. At a manual Git checkpoint this also confirms the resolution. **Retry** accepts optional feedback and starts from the original patch. A second scope violation blocks the task and saves the work. **Stop** preserves the proposal for reopening from the dashboard. Esc hides the dialog without deciding.
+When a resolver edits additional files, **Review Extra Changes** shows the Markdown summary, **Extra changes (N)**, original conflicts, Git status and the full unified diff. Counts come from the verified saved diff. Within each group of edits, a deletion paired with an addition counts as one modification. Surplus lines count as additions or deletions.
+
+Click an underlined extra filename or its counts to jump to its diff. Click the underlined `diff --git` header to return to the file row. If a file cannot be matched uniquely, the full diff remains readable without a jump for that file. Green and red backgrounds mark added and deleted lines.
+
+**Approve** accepts the entire proposal and continues the interrupted step. At a manual Git checkpoint this also confirms the resolution. A proposal that fails verification cannot be approved. **Retry** accepts optional feedback and starts from the original patch. A second scope violation blocks the task and saves the work. **Stop** preserves the proposal for reopening from the dashboard. Esc hides the dialog without deciding.
 
 ### Workflow previews and execution history
 

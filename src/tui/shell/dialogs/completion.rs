@@ -433,31 +433,17 @@ impl CompletionResult {
                     .lines()
                     .any(|line| crate::tui::image_history::json_image_field(line).is_some()) =>
             {
-                let mut lines = vec![];
-                let mut documents = vec![];
+                let mut body = CheckpointBuilder::empty(width, palette, icon_mode);
                 for line in text.lines() {
                     if let Some((label, field)) = crate::tui::image_history::json_image_field(line)
                     {
-                        lines.push(Line::raw(format!("{label}:")));
-                        push_implementation_markdown_field(
-                            &mut lines,
-                            &mut documents,
-                            &field,
-                            "",
-                            width,
-                            palette,
-                            icon_mode,
-                        );
+                        body.push(Line::raw(format!("{label}:")));
+                        body.field(&field, "");
                     } else {
-                        lines.push(Line::raw(line.to_owned()));
+                        body.push(Line::raw(line.to_owned()));
                     }
                 }
-                let mut body =
-                    SelectableDialogBody::from_exact_text(Text::from(lines), usize::from(width));
-                for (line, doc) in documents {
-                    body.attach_markdown(line, doc);
-                }
-                return body;
+                return body.finish_exact();
             }
             Self::Json(text) | Self::Unavailable(text) => Text::from(text.clone()),
         };

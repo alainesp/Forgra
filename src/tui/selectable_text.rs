@@ -113,6 +113,61 @@ impl ExactTextBuilder {
         start..self.rows.len()
     }
 
+    /// Keep a label and its aligned suffix on one logical source line even
+    /// when the suffix needs its own display row. Padding is display-only.
+    pub(in crate::tui) fn push_aligned(
+        &mut self,
+        mut label: Line<'static>,
+        suffix: Line<'static>,
+        column: usize,
+    ) -> Range<usize> {
+        if suffix.spans.is_empty() {
+            return self.push_block([label], None);
+        }
+        let start = self.rows.len();
+        let line = self.line_count();
+        let text = line_plain_text(&label);
+        let len = text.chars().count();
+        self.source_lines
+            .push(format!("{text}  {}", line_plain_text(&suffix)));
+        let label_width = label.width();
+        if label_width <= column && column + 2 + suffix.width() <= self.width {
+            let padding = column - label_width;
+            label.spans.push(Span::raw(" ".repeat(padding + 2)));
+            label.spans.extend(suffix.spans);
+            let mut rows = wrap_line_with_source(label, self.width, None, |a, b| {
+                SelectableTextRowSource::Exact {
+                    line,
+                    start_column: a,
+                    end_column: b.saturating_sub(padding),
+                }
+            });
+            rows[0].label_padding = Some((len, padding));
+            self.rows.extend(rows);
+        } else {
+            self.rows
+                .extend(wrap_line_with_source(label, self.width, None, |a, b| {
+                    SelectableTextRowSource::Exact {
+                        line,
+                        start_column: a,
+                        end_column: b,
+                    }
+                }));
+            let indent = self.width.saturating_sub(suffix.width()).min(2);
+            self.rows.extend(wrap_line_with_source(
+                suffix,
+                self.width,
+                Some((indent, indent)),
+                |a, b| SelectableTextRowSource::Exact {
+                    line,
+                    start_column: len + 2 + a,
+                    end_column: len + 2 + b,
+                },
+            ));
+        }
+        start..self.rows.len()
+    }
+
     pub(in crate::tui) fn push_exchange(
         &mut self,
         lines: impl IntoIterator<Item = Line<'static>>,

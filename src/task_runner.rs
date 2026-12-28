@@ -106,7 +106,8 @@ use crate::workflows::types::{
 };
 use conflict_scope::{Continuation, Phase};
 pub(crate) use conflict_scope::{
-    conflict_review_text, pending_conflict_checkpoint, prepare_conflict_review_only,
+    VerifiedConflictReview, conflict_display_text, conflict_review_text,
+    pending_conflict_checkpoint, prepare_conflict_review_only, verified_conflict_review,
 };
 
 const USER_ABORT_ERROR: &str = "aborted by user";

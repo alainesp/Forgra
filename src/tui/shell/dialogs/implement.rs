@@ -78,25 +78,11 @@ impl TuiApp {
         }
     }
 
-    pub(in crate::tui) fn release_implement_file(&mut self, column: u16, row: u16) {
-        let Some(file) = self.mouse.file_press.take() else {
-            return;
-        };
-        let Some((target, body, area, scroll, _)) = self.active_dialog_body_model() else {
-            return;
-        };
-        if !self
-            .dialog_body_selection
-            .as_ref()
-            .is_some_and(|s| s.dragging && s.target == target && !s.has_selection())
-            || body
-                .position_at(area, scroll, column, row)
-                .and_then(|p| self.implement_file_at(&body, p.row))
-                .as_ref()
-                != Some(&file)
-        {
-            return;
-        }
+    pub(super) fn open_implement_file(
+        &mut self,
+        file: SavedDiff,
+        target: DialogBodySelectionTarget,
+    ) {
         let Some(tab) = self.active_tab_id() else {
             return;
         };

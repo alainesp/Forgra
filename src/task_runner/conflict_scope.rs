@@ -105,13 +105,37 @@ fn load(root: &Utf8Path, metadata: &TaskMetadata, step: &str) -> Result<(Proposa
     Ok((proposal, dir))
 }
 
+/// Only expose the reviewable fields after the proposal and execution checks.
+pub(crate) struct VerifiedConflictReview {
+    pub summary: String,
+    pub conflicts: Vec<String>,
+    pub paths: Vec<String>,
+    pub status: String,
+    pub diff: String,
+}
+
+pub(crate) fn verified_conflict_review(
+    root: &Utf8Path,
+    metadata: &TaskMetadata,
+    step: &str,
+) -> Result<VerifiedConflictReview> {
+    let (p, _) = load(root, metadata, step)?;
+    Ok(VerifiedConflictReview {
+        summary: p.summary,
+        conflicts: p.conflicts,
+        paths: p.paths,
+        status: p.status,
+        diff: p.diff,
+    })
+}
+
 pub(crate) fn conflict_review_text(
     root: &Utf8Path,
     metadata: &TaskMetadata,
     step: &str,
 ) -> Result<String> {
-    let (p, _) = load(root, metadata, step)?;
-    let text = format!(
+    let p = verified_conflict_review(root, metadata, step)?;
+    Ok(conflict_display_text(&format!(
         "{}\n\nOriginal conflicts\n{}\n\nGit status\n{}\n\nExtra changes ({})\n{}\n\n{}",
         p.summary,
         p.conflicts.join("\n"),
@@ -119,7 +143,10 @@ pub(crate) fn conflict_review_text(
         p.paths.len(),
         p.paths.join("\n"),
         p.diff
-    );
+    )))
+}
+
+pub(crate) fn conflict_display_text(text: &str) -> String {
     let mut display = String::with_capacity(text.len());
     for c in text.chars() {
         if c.is_control() && !matches!(c, '\n' | '\t') {
@@ -128,7 +155,7 @@ pub(crate) fn conflict_review_text(
             display.push(c);
         }
     }
-    Ok(display)
+    display
 }
 
 pub(super) fn decide(

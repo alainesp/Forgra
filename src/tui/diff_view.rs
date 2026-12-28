@@ -1,7 +1,9 @@
 use super::git_panel::git_command::{run_tui_git_bytes_at, run_tui_git_raw_at};
 use super::*;
+mod conflict;
 mod saved;
 mod tracked;
+pub(super) use conflict::{ConflictDiff, ConflictDiffKind};
 use std::sync::{Arc, OnceLock};
 
 use crate::path_containment::{ContainmentRoots, normalize_untrusted_relative_path};

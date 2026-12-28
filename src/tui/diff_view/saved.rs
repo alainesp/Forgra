@@ -57,7 +57,7 @@ fn snapshot(base: &Utf8Path, t: &SavedDiff, info: &mut SnapshotInfo) -> Result<G
     Ok(content)
 }
 
-fn decode(s: &str) -> String {
+pub(super) fn decode(s: &str) -> String {
     if s.starts_with('"') {
         crate::git::decode_git_c_style_quoted_path(s)
     } else {
@@ -65,15 +65,15 @@ fn decode(s: &str) -> String {
     }
 }
 
-struct Section<'a> {
-    old: String,
-    new: String,
-    source: String,
-    destination: String,
-    body: &'a str,
+pub(super) struct Section<'a> {
+    pub(super) old: String,
+    pub(super) new: String,
+    pub(super) source: String,
+    pub(super) destination: String,
+    pub(super) body: &'a str,
 }
 
-fn parse_section<'a>(header: &str, body: &'a str) -> Result<Section<'a>> {
+pub(super) fn parse_section<'a>(header: &str, body: &'a str) -> Result<Section<'a>> {
     // Git leaves spaces unquoted. The two encoded names have equal lengths
     // unless renamed, in which case the extended headers give their lengths.
     let mut headers = body
@@ -109,8 +109,8 @@ fn parse_section<'a>(header: &str, body: &'a str) -> Result<Section<'a>> {
             .context("invalid patch prefixes")?
     };
     Ok(Section {
-        old: normalized_git_object_path(old)?,
-        new: normalized_git_object_path(new)?,
+        old: old.to_owned(),
+        new: new.to_owned(),
         source,
         destination,
         body,
@@ -125,7 +125,9 @@ fn file_section<'a>(patch: &'a str, path: &str) -> Result<Section<'a>> {
     loop {
         let (header, rest) = remaining.split_once('\n').context("missing patch body")?;
         let next = rest.find("\ndiff --git ").map(|i| i + 1);
-        let section = parse_section(header, &rest[..next.unwrap_or(rest.len())])?;
+        let mut section = parse_section(header, &rest[..next.unwrap_or(rest.len())])?;
+        section.old = normalized_git_object_path(&section.old)?;
+        section.new = normalized_git_object_path(&section.new)?;
         if path == section.old || path == section.new {
             ensure!(found.is_none(), "ambiguous patch path");
             found = Some(section);
@@ -384,6 +386,15 @@ fn range(value: &str) -> Result<(usize, usize)> {
     ))
 }
 
+pub(super) fn hunk_ranges(header: &str) -> Result<[(usize, usize); 2]> {
+    let ranges = header
+        .strip_prefix("@@ -")
+        .and_then(|s| s.split_once(" @@"))
+        .and_then(|(s, _)| s.split_once(" +"))
+        .context("invalid hunk header")?;
+    Ok([range(ranges.0)?, range(ranges.1)?])
+}
+
 fn validate_binary(repo: &Utf8Path, body: &str, before: &str, after: &str) -> Result<()> {
     let (_, payload) = body
         .split_once("GIT binary patch\n")
@@ -497,13 +508,7 @@ fn parse_hunks(
     let mut hunks = Vec::new();
     let mut end = [0, 0];
     while let Some(header) = lines.next() {
-        let ranges = header
-            .strip_prefix("@@ -")
-            .and_then(|s| s.split_once(" @@"))
-            .and_then(|(s, _)| s.split_once(" +"))
-            .context("invalid hunk header")?;
-        let (x, n) = range(ranges.0)?;
-        let (y, m) = range(ranges.1)?;
+        let [(x, n), (y, m)] = hunk_ranges(header)?;
         ensure!(
             x >= end[0] && y >= end[1] && x - end[0] == y - end[1],
             "inconsistent hunk positions"

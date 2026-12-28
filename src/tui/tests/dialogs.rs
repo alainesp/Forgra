@@ -504,7 +504,7 @@ fn conflict_resolution_dialog_renders_body_and_only_continue_block_buttons() {
     assert!(text.contains("Git changes (1)"));
     assert!(text.contains("M  README.md"));
     assert!(!text.contains("Current git status --porcelain=v1"));
-    assert!(!text.contains("line stats unavailable"));
+    assert!(text.contains("Git changes (1)  line stats unavailable"));
     assert!(text.contains("[ Continue ]"));
     assert!(text.contains("[ Stop ]"));
     assert!(!text.contains("[ Retry ]"));
@@ -556,8 +556,8 @@ fn conflict_resolution_dialog_renders_styled_status_rows_and_line_stats() {
     write_json(
         &artifact_path,
         &json!({
-            "summary": "resolved README",
-            "originally_conflicted_paths": ["README.md"],
+            "summary": "## Outcome\n\n- **resolved** README with `code` and [details](#outcome)",
+            "originally_conflicted_paths": ["**original**.md"],
             "status_porcelain": "M  README.md\nR  old.rs -> new.rs\n?? missing.rs\n",
             "file_line_stats": [
                 {"path": "README.md", "deleted": 2, "added": 0, "modified": 3},
@@ -567,16 +567,18 @@ fn conflict_resolution_dialog_renders_styled_status_rows_and_line_stats() {
     )
     .unwrap();
 
-    let mut app = test_app(root);
+    let (mut app, tx, logs) = test_app_with_channels(root);
     app.selected_task_card = Some(TaskCardSelection::Recent(run.metadata.id));
+    let _guard = crate::tui::guarded_fs::forbid_io();
     let buffer = render_to_buffer(&mut app, 110, 32);
     let text = buffer_to_text(&buffer);
     for label in [
         "Conflict Resolution",
         "Summary",
-        "resolved README",
+        "Outcome",
+        "resolved README with code and details",
         "Originally conflicted paths (1)",
-        "Git changes (3)",
+        "Git changes (3)  -2  +1  ~3  partial",
         "M  README.md",
         "R  old.rs -> new.rs",
         "?? missing.rs",
@@ -589,6 +591,15 @@ fn conflict_resolution_dialog_renders_styled_status_rows_and_line_stats() {
     }
     assert!(!text.contains("+0"));
     assert!(!text.contains("~0"));
+    assert!(text.find("Git changes (3)") < text.find("Originally conflicted paths"));
+    assert!(!text.contains("## Outcome"));
+    assert!(
+        buffer[text_position(&buffer, "resolved README").unwrap()]
+            .modifier
+            .contains(Modifier::BOLD)
+    );
+    let original = text_position(&buffer, "**original**.md").unwrap();
+    assert_eq!(buffer[original].fg, app.palette.warning);
 
     let palette = app.palette;
     let heading_row = row_containing(&buffer, "Git changes (3)").expect("git heading row");
@@ -617,6 +628,20 @@ fn conflict_resolution_dialog_renders_styled_status_rows_and_line_stats() {
     assert_eq!(buffer[untracked].fg, palette.accent);
     let unavailable = text_position_in_row(&buffer, "line stats unavailable", missing_row).unwrap();
     assert_eq!(buffer[unavailable].fg, palette.muted);
+
+    app.handle_key(ctrl_key('a'), &tx, &logs).unwrap();
+    for width in [44, 110] {
+        render_to_buffer(&mut app, width, 32);
+        app.handle_key(ctrl_key('c'), &tx, &logs).unwrap();
+        let copy = take_test_clipboard_text().unwrap();
+        assert!(
+            copy.contains(
+                "## Outcome\n\n- **resolved** README with `code` and [details](#outcome)"
+            ),
+            "{copy}"
+        );
+        assert!(copy.contains("R  old.rs -> new.rs"));
+    }
 }
 
 #[test]

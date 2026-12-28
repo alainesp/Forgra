@@ -233,14 +233,17 @@ fn checkpoint_approval_dialogs_hide_footer_prompts() {
     }
 }
 
-#[test]
-fn conflict_scope_dialog_offers_explicit_approval_retry_and_stop() {
+fn seed_conflict_scope(
+    root: &Utf8Path,
+    summary: &str,
+    paths: &[&str],
+    diff: &str,
+) -> (uuid::Uuid, Utf8PathBuf, crate::artifacts::ConflictReview) {
     use crate::artifacts::{ConflictReview, ConflictReviewDecision};
     use sha2::{Digest, Sha256};
 
-    let (_temp, root) = temp_root();
     let run = waiting_question_task_with_id(
-        &root,
+        root,
         None,
         "checkpoint",
         "git",
@@ -248,7 +251,7 @@ fn conflict_scope_dialog_offers_explicit_approval_retry_and_stop() {
         UserQuestionPresentation::ConflictScopeApproval { step: "git".into() },
         OffsetDateTime::UNIX_EPOCH + time::Duration::days(1),
     );
-    let store = ArtifactStore::open(&root, run.metadata.id).unwrap();
+    let store = ArtifactStore::open(root, run.metadata.id).unwrap();
     let mut metadata = store.read_metadata().unwrap();
     let parent = metadata.latest_step_execution("git").unwrap().sequence;
     let now = OffsetDateTime::now_utc();
@@ -274,8 +277,8 @@ fn conflict_scope_dialog_offers_explicit_approval_retry_and_stop() {
             "task": metadata.id, "step": "git", "parent_execution": parent,
             "execution": execution, "phase": "git", "head": "abc",
             "original_sha256": hash, "resolution_sha256": hash, "conflicts": ["README.md"],
-            "paths": ["extra.txt"], "summary": "Resolved README", "status": "M extra.txt",
-            "diff": "+extra text"
+            "paths": paths, "summary": summary, "status": " M **literal**.txt",
+            "diff": diff
         }),
     )
     .unwrap();
@@ -292,14 +295,24 @@ fn conflict_scope_dialog_offers_explicit_approval_retry_and_stop() {
         .retry_state
         .conflict_review = Some(review);
     store.replace_metadata(&metadata).unwrap();
-    let mut app = test_app(root);
-    app.selected_task_card = Some(TaskCardSelection::Recent(run.metadata.id));
+    (metadata.id, path, review)
+}
+
+#[test]
+fn conflict_scope_dialog_offers_explicit_approval_retry_and_stop() {
+    let (_temp, root) = temp_root();
+    let (id, path, review) =
+        seed_conflict_scope(&root, "Resolved README", &["extra.txt"], "+extra text");
+    let store = ArtifactStore::open(&root, id).unwrap();
+    let (mut app, tx, logs) = test_app_with_channels(root);
+    app.selected_task_card = Some(TaskCardSelection::Recent(id));
     let text = render_to_text(&mut app, 110, 32);
     let displayed = app.layout.displayed_conflict_review.unwrap();
     assert_eq!(displayed.review, review);
     assert!(displayed.verified);
     for label in [
         "Review Extra Changes",
+        "Extra changes (1)  line stats unavailable",
         "+extra text",
         "[ Approve ]",
         "[ Retry ]",
@@ -307,10 +320,27 @@ fn conflict_scope_dialog_offers_explicit_approval_retry_and_stop() {
     ] {
         assert!(text.contains(label), "{text}");
     }
+    assert_eq!(text.matches("line stats unavailable").count(), 1);
     fs::write(path, "damaged").unwrap();
     // Painting keeps the last verified snapshot until a new projection arrives.
     let _ = render_to_text(&mut app, 110, 32);
     assert!(app.layout.displayed_conflict_review.unwrap().verified);
+    app.handle_key(
+        KeyEvent::new(KeyCode::Char('a'), KeyModifiers::NONE),
+        &tx,
+        &logs,
+    )
+    .unwrap();
+    assert_eq!(
+        store
+            .read_metadata()
+            .unwrap()
+            .step("git")
+            .unwrap()
+            .retry_state
+            .conflict_review,
+        Some(review)
+    );
     app.refresh_tasks();
     let text = render_to_text(&mut app, 110, 32);
     assert!(!app.layout.displayed_conflict_review.unwrap().verified);
@@ -318,6 +348,253 @@ fn conflict_scope_dialog_offers_explicit_approval_retry_and_stop() {
         text.contains("[ Retry ]") && !text.contains("[ Approve ]"),
         "{text}"
     );
+    for key in [KeyCode::Char('r'), KeyCode::Esc] {
+        app.handle_key(KeyEvent::new(key, KeyModifiers::NONE), &tx, &logs)
+            .unwrap();
+        assert_eq!(
+            app.plan_approval_feedback.is_some(),
+            key == KeyCode::Char('r')
+        );
+    }
+    assert!(app.pending_user_question_dialog().is_none());
+    assert_eq!(
+        store.read_metadata().unwrap().status,
+        TaskStatus::WaitingForUser
+    );
+}
+
+#[test]
+fn conflict_scope_dialog_renders_markdown_and_literal_diff_without_io() {
+    let (_temp, root) = temp_root();
+    let summary = "## Repairs\n\n- **Updated** `module` and [link](#repairs)";
+    let diff = "\
+diff --git a/**name**.rs b/**name**.rs
+--- a/**name**.rs
++++ b/**name**.rs
+@@ -1,2 +1,3 @@
+ context
+-old
++**literal**
++addition
+";
+    let (id, ..) = seed_conflict_scope(&root, summary, &["**name**.rs", "unknown"], diff);
+    let (mut app, tx, logs) = test_app_with_channels(root);
+    app.selected_task_card = Some(TaskCardSelection::Recent(id));
+    let _guard = crate::tui::guarded_fs::forbid_io();
+    for palette in [ThemePalette::dark(), ThemePalette::light()] {
+        app.palette = palette;
+        let buffer = render_to_buffer(&mut app, 110, 42);
+        let text = buffer_to_text(&buffer);
+        let at = |s| text_position(&buffer, s).unwrap_or_else(|| panic!("missing {s} in {text}"));
+        let headings = [
+            "Summary",
+            "Extra changes (2)  -0  +1  ~1  partial",
+            "Original conflicts (1)",
+            "Git status",
+            "Full unified diff",
+        ];
+        assert!(headings.windows(2).all(|p| at(p[0]).1 < at(p[1]).1));
+        for heading in headings {
+            assert_eq!(buffer[at(heading)].fg, palette.accent);
+            assert!(buffer[at(heading)].modifier.contains(Modifier::BOLD));
+        }
+        assert!(
+            buffer[at("Updated module and link")]
+                .modifier
+                .contains(Modifier::BOLD)
+        );
+        assert!(!text.contains("## Repairs"));
+        assert!(text.contains("line stats unavailable"));
+        assert_eq!(buffer[at("**name**.rs")].fg, palette.accent);
+        assert_eq!(buffer[at("README.md")].fg, palette.warning);
+        assert_eq!(buffer[at("M **literal**.txt")].fg, palette.warning);
+        assert_eq!(buffer[at("**literal**.txt")].fg, palette.text);
+        for label in ["**name**.rs", "diff --git"] {
+            assert!(buffer[at(label)].modifier.contains(Modifier::UNDERLINED));
+        }
+        assert!(
+            !buffer[at("unknown")]
+                .modifier
+                .contains(Modifier::UNDERLINED)
+        );
+        assert_eq!(buffer[at("@@ -1")].fg, palette.warning);
+        assert_eq!(buffer[at("--- a/")].fg, palette.accent);
+        for (line, kind, side) in [
+            ("-old", DiffRowKind::Deleted, DiffSide::Left),
+            ("+**literal**", DiffRowKind::Added, DiffSide::Right),
+        ] {
+            let expected = diff_row_background(kind, side, palette).unwrap();
+            assert_eq!(buffer[at(line)].bg, expected);
+            assert_ne!(buffer[at(" context")].bg, expected);
+        }
+    }
+    app.handle_key(ctrl_key('a'), &tx, &logs).unwrap();
+    render_to_buffer(&mut app, 48, 24);
+    let area = app.layout.approval_body_hit.as_ref().unwrap().text_area;
+    app.handle_mouse_event(mouse(
+        MouseEventKind::Down(MouseButton::Right),
+        area.x,
+        area.y,
+    ));
+    let copied = take_test_clipboard_text().unwrap();
+    assert!(copied.contains(summary), "{copied}");
+    assert!(copied.contains(diff.trim_end()), "{copied}");
+}
+
+fn click_conflict_row(app: &mut TuiApp, (x, y): (u16, u16)) {
+    for kind in [
+        MouseEventKind::Down(MouseButton::Left),
+        MouseEventKind::Up(MouseButton::Left),
+    ] {
+        app.handle_mouse_event(mouse(kind, x, y));
+    }
+}
+
+#[test]
+fn conflict_scope_dialog_navigates_wrapped_rows_preserves_drag_and_reflows_without_io() {
+    let (_temp, root) = temp_root();
+    let path = "components/first-directory/second-directory/third-directory/wrapped-file.rs";
+    let diff = format!(
+        "diff --git a/{path} b/{path}\n--- a/{path}\n+++ b/{path}\n@@ -1,31 +1,32 @@\n-old\n+new\n+extra\n{}",
+        (0..30)
+            .map(|n| format!(" context {n}\n"))
+            .collect::<String>()
+    );
+    let (id, ..) = seed_conflict_scope(
+        &root,
+        "## Resolved\n\nA long summary that wraps in the narrow view.",
+        &[path],
+        &diff,
+    );
+    let (mut app, tx, logs) = test_app_with_channels(root);
+    app.selected_task_card = Some(TaskCardSelection::Recent(id));
+    let _guard = crate::tui::guarded_fs::forbid_io();
+    let buffer = render_to_buffer(&mut app, 54, 42);
+    let area = app.layout.approval_body_hit.as_ref().unwrap().text_area;
+    let (x, y) = text_position_in_area(&buffer, area, "wrapped-file.rs")
+        .unwrap_or_else(|| panic!("{}", buffer_to_text(&buffer)));
+    let counts = text_position_in_row(&buffer, "+1  ~1", y + 1)
+        .unwrap_or_else(|| panic!("{}", buffer_to_text(&buffer)));
+    assert!(counts.0 > area.x);
+    assert!(text_position(&buffer, "components/").unwrap().1 < y);
+    app.handle_mouse_event(mouse(MouseEventKind::Down(MouseButton::Left), x, y));
+    app.handle_mouse_event(mouse(MouseEventKind::Drag(MouseButton::Left), x + 6, y));
+    app.handle_mouse_event(mouse(MouseEventKind::Up(MouseButton::Left), x + 6, y));
+    assert_eq!(
+        app.user_question_state
+            .as_ref()
+            .unwrap()
+            .approval_body_scroll,
+        0
+    );
+    app.handle_mouse_event(mouse(MouseEventKind::Down(MouseButton::Right), x, y));
+    assert_eq!(take_test_clipboard_text().as_deref(), Some("wrapped"));
+
+    click_conflict_row(&mut app, (x, y));
+    for width in [54, 110, 54] {
+        let buffer = render_to_buffer(&mut app, width, 42);
+        let hit = app.layout.approval_body_hit.as_ref().unwrap();
+        assert_eq!(
+            text_position(&buffer, "diff --git").unwrap().1,
+            hit.text_area.y
+        );
+    }
+    let buffer = render_to_buffer(&mut app, 54, 42);
+    let header = text_position(&buffer, "wrapped-file.rs").unwrap();
+    assert!(header.1 > area.y);
+    click_conflict_row(&mut app, header);
+    let buffer = render_to_buffer(&mut app, 54, 42);
+    assert_eq!(text_position(&buffer, "components/").unwrap().1, area.y);
+    let file_y = text_position(&buffer, "wrapped-file.rs").unwrap().1;
+    let counts = text_position_in_row(&buffer, "~1", file_y + 1).unwrap();
+    click_conflict_row(&mut app, counts);
+    let buffer = render_to_buffer(&mut app, 54, 42);
+    assert_eq!(text_position(&buffer, "diff --git").unwrap().1, area.y);
+    for key in [KeyCode::End, KeyCode::Home] {
+        app.handle_key(KeyEvent::new(key, KeyModifiers::NONE), &tx, &logs)
+            .unwrap();
+        let text = render_to_text(&mut app, 54, 42);
+        assert!(
+            text.contains(if key == KeyCode::End {
+                "context 29"
+            } else {
+                "Summary"
+            }),
+            "{text}"
+        );
+    }
+}
+
+#[test]
+fn conflict_scope_dialog_rejects_stale_clicks_and_damaged_proposals() {
+    use sha2::{Digest, Sha256};
+
+    let (_temp, root) = temp_root();
+    let patch = format!(
+        "diff --git a/file b/file\n@@ -0,0 +1,30 @@\n{}",
+        "+new\n".repeat(30)
+    );
+    let (id, path, mut review) = seed_conflict_scope(&root, "Important", &["file"], &patch);
+    let store = ArtifactStore::open(&root, id).unwrap();
+    let mut app = test_app(root);
+    app.selected_task_card = Some(TaskCardSelection::Recent(id));
+    let buffer = render_to_buffer(&mut app, 100, 24);
+    let (x, y) = text_position(&buffer, "+30")
+        .map(|(_, y)| {
+            let row = y + 1;
+            text_position_in_row(&buffer, "file", row).unwrap()
+        })
+        .unwrap();
+    app.handle_mouse_event(mouse(MouseEventKind::Down(MouseButton::Left), x, y));
+    assert!(app.mouse.file_press.is_some());
+    let mut proposal: serde_json::Value = read_json(&path).unwrap();
+    proposal["summary"] = json!("Different");
+    write_json(&path, &proposal).unwrap();
+    review.digest = Sha256::digest(fs::read(&path).unwrap()).into();
+    let mut metadata = store.read_metadata().unwrap();
+    metadata
+        .step_mut("git")
+        .unwrap()
+        .retry_state
+        .conflict_review = Some(review);
+    store.replace_metadata(&metadata).unwrap();
+    app.refresh_tasks();
+    let text = render_to_text(&mut app, 100, 24);
+    assert!(text.contains("Different"), "{text}");
+    app.handle_mouse_event(mouse(MouseEventKind::Up(MouseButton::Left), x, y));
+    assert_eq!(
+        app.user_question_state
+            .as_ref()
+            .unwrap()
+            .approval_body_scroll,
+        0
+    );
+
+    app.handle_mouse_event(mouse(MouseEventKind::Down(MouseButton::Left), x, y));
+    fs::write(&path, "damaged").unwrap();
+    app.refresh_tasks();
+    app.handle_mouse_event(mouse(MouseEventKind::Up(MouseButton::Left), x, y));
+    assert_eq!(
+        app.user_question_state
+            .as_ref()
+            .unwrap()
+            .approval_body_scroll,
+        0
+    );
+    let text = render_to_text(&mut app, 100, 24);
+    assert!(
+        text.contains("Unable to verify") && !text.contains("[ Approve ]"),
+        "{text}"
+    );
+    assert!(
+        app.layout
+            .approval_body_hit
+            .as_ref()
+            .unwrap()
+            .conflict_links
+            .is_empty()
+    );
+    assert!(text.contains("[ Retry ]") && text.contains("[ Stop ]"));
 }
 
 #[test]

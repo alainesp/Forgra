@@ -15,10 +15,14 @@ use ratatui::buffer::{Buffer, CellWidth};
 use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
+mod checkpoint;
 mod completion;
+mod conflict;
 mod plan;
 mod subtask_details;
 mod subtasks;
+use checkpoint::{CheckpointBuilder, LineStats, checkpoint_subsection_heading};
+pub(in crate::tui) use conflict::{ConflictLink, ConflictPresentation};
 pub(in crate::tui) use plan::{PlanDocument, PlanReading};
 pub(in crate::tui) use subtask_details::SubtaskDetailsDialog;
 pub(in crate::tui) use subtasks::SubtasksDialog;
@@ -690,14 +694,6 @@ fn numbered_marker_width(chars: &[DialogWrapChar], index: usize) -> Option<usize
     }
     end = skip_dialog_whitespace(chars, end);
     Some(chars[index..end].iter().map(|item| item.width).sum())
-}
-
-#[cfg(test)]
-fn line_plain_text(line: &Line<'_>) -> String {
-    line.spans
-        .iter()
-        .map(|span| span.content.as_ref())
-        .collect::<String>()
 }
 
 fn byte_index_for_char_column(text: &str, column: usize) -> usize {
@@ -4709,14 +4705,10 @@ mod tests {
         }
     }
 
-    fn conflict_line<'a>(text: &'a Text<'static>, expected: &str) -> &'a Line<'static> {
-        text.lines
-            .iter()
-            .find(|line| line_plain_text(line) == expected)
-            .unwrap_or_else(|| {
-                let lines = text.lines.iter().map(line_plain_text).collect::<Vec<_>>();
-                panic!("missing line {expected:?}; lines: {lines:?}")
-            })
+    fn conflict_rows(result: GitConflictResolutionCheckpoint) -> SelectableDialogBody {
+        ConflictPresentation::git(result)
+            .body(100, ThemePalette::default(), IconMode::Unicode)
+            .0
     }
 
     #[test]
@@ -4746,7 +4738,7 @@ mod tests {
         .join("\n");
         let result = conflict_checkpoint_with_stats(&status, None);
 
-        let text = git_conflict_resolution_checkpoint_body_text(&result, palette);
+        let body = conflict_rows(result);
         let style = |fg: Color| Style::default().fg(fg);
         let conflict_style = style(palette.error).add_modifier(Modifier::BOLD);
         let mut expected = vec![
@@ -4805,22 +4797,18 @@ mod tests {
         expected.push(("M malformed.rs", None));
 
         for (line_text, expected_styles) in expected {
-            let line = conflict_line(&text, line_text);
-            match expected_styles {
-                Some((index_style, worktree_style)) => {
-                    assert_eq!(line.spans[0].style, index_style, "{line_text}");
-                    assert_eq!(line.spans[1].style, worktree_style, "{line_text}");
-                    let path = line_text[3..].to_owned();
-                    assert_eq!(line.spans[2].content, " ");
-                    assert_eq!(line.spans[3].content, path);
-                    assert_eq!(line.spans[3].style, palette.text_style(), "{line_text}");
-                }
-                None => {
-                    assert_eq!(line.spans.len(), 1, "{line_text}");
-                    assert_eq!(line.spans[0].content, line_text);
-                    assert_eq!(line.spans[0].style, palette.text_style(), "{line_text}");
-                }
+            let line = body.rows.iter().find(|row| row.text == line_text).unwrap();
+            let styles = line
+                .spans
+                .iter()
+                .flat_map(|span| std::iter::repeat_n(span.style, span.content.chars().count()))
+                .collect::<Vec<_>>();
+            let mut expected = vec![palette.text_style(); line_text.chars().count()];
+            if let Some((index, worktree)) = expected_styles {
+                expected[0] = index;
+                expected[1] = worktree;
             }
+            assert_eq!(styles, expected, "{line_text}");
         }
     }
 
@@ -4861,148 +4849,61 @@ mod tests {
             },
         ];
         let status = rows.join("\n");
-        let result = conflict_checkpoint_with_stats(&status, Some(stats.clone()));
-
-        let text = git_conflict_resolution_checkpoint_body_text(&result, palette);
-        let heading = conflict_line(&text, "Git changes (5)");
-        assert_eq!(
-            heading.spans[0].style,
-            Style::default()
-                .fg(palette.accent)
-                .add_modifier(Modifier::BOLD)
-        );
-
-        let max_width = rows
-            .iter()
-            .map(|row| UnicodeWidthStr::width(*row))
-            .max()
-            .unwrap();
-        for row in rows {
-            let line = conflict_line_for_prefix(&text, row);
-            let path_text = if row.starts_with("R  ") {
-                "\"old name.rs\" -> \"new name.rs\""
-            } else {
-                &row[3..]
-            };
-            assert_eq!(line.spans[3].content, path_text);
-            assert_eq!(line.spans[3].style, palette.text_style());
-            let expected_gap = max_width
-                .saturating_sub(UnicodeWidthStr::width(row))
-                .saturating_add(2);
-            assert_eq!(line.spans[4].content, " ".repeat(expected_gap), "{row}");
-            assert_eq!(line.spans[4].style, Style::default());
-        }
-
-        let stats_text = |line: &Line<'static>| {
-            line.spans[5..]
+        let body = conflict_rows(conflict_checkpoint_with_stats(&status, Some(stats)));
+        let row = |prefix: &str| {
+            body.rows
                 .iter()
-                .map(|span| span.content.as_ref())
-                .collect::<String>()
+                .find(|r| r.text.starts_with(prefix))
+                .unwrap()
         };
+        let heading = row("Git changes (5)");
+        assert_eq!(heading.text, "Git changes (5)  -11  +5  ~5  partial");
+        assert_eq!(heading.spans[0].style.fg, Some(palette.accent));
+        assert!(heading.spans[0].style.add_modifier.contains(Modifier::BOLD));
 
-        let short = conflict_line_for_prefix(&text, " M short.rs");
-        assert_eq!(
-            stats_text(short),
-            format!("{:<3}  {:<2}  {:<2}", "-1", "", "")
-        );
-        let deleted = short
-            .spans
-            .iter()
-            .find(|span| span.content == "-1")
-            .expect("deleted badge");
-        assert_eq!(deleted.style, Style::default().fg(palette.error));
-        assert!(short.spans.iter().all(|span| span.content != "+0"));
-        assert!(short.spans.iter().all(|span| span.content != "~0"));
-
-        let unicode = conflict_line_for_prefix(&text, "?? unicode/文件.rs");
-        assert_eq!(
-            stats_text(unicode),
-            format!("{:<3}  {:<2}  {:<2}", "", "+2", "")
-        );
-        let added = unicode
-            .spans
-            .iter()
-            .find(|span| span.content == "+2")
-            .expect("added badge");
-        assert_eq!(added.style, Style::default().fg(palette.success));
-
-        let renamed = conflict_line_for_prefix(&text, "R  \"old name.rs\"");
-        assert_eq!(
-            stats_text(renamed),
-            format!("{:<3}  {:<2}  {:<2}", "-10", "+3", "~5")
-        );
-        let deleted = renamed
-            .spans
-            .iter()
-            .find(|span| span.content == "-10")
-            .expect("deleted badge");
-        assert_eq!(deleted.style, Style::default().fg(palette.error));
-        let added = renamed
-            .spans
-            .iter()
-            .find(|span| span.content == "+3")
-            .expect("added badge");
-        assert_eq!(added.style, Style::default().fg(palette.success));
-        let modified = renamed
-            .spans
-            .iter()
-            .find(|span| span.content == "~5")
-            .expect("modified badge");
-        assert_eq!(modified.style, Style::default().fg(palette.warning));
-
-        let quoted = conflict_line_for_prefix(&text, r#"?? "caf\303\251.rs""#);
-        assert!(
-            quoted
+        let column = rows.iter().map(|row| row.width()).max().unwrap() + 2;
+        for (name, counts) in
+            rows.into_iter()
+                .zip(["-1", "     +2", "-10  +3  ~5", "", "line stats unavailable"])
+        {
+            let actual = row(name);
+            let padding = " ".repeat(column - name.width());
+            assert_eq!(actual.text, format!("{name}{padding}{counts}").trim_end());
+        }
+        for (label, color) in [
+            ("-10", palette.error),
+            ("+3", palette.success),
+            ("~5", palette.warning),
+        ] {
+            let badge = row("R  ")
                 .spans
                 .iter()
-                .all(|span| span.content != "line stats unavailable")
-        );
-        assert_eq!(
-            stats_text(quoted),
-            format!("{:<3}  {:<2}  {:<2}", "", "", "")
-        );
-
-        let missing = conflict_line_for_prefix(&text, " M missing.rs");
-        let unavailable = missing
-            .spans
-            .iter()
-            .find(|span| span.content == "line stats unavailable")
-            .expect("unavailable placeholder");
-        assert_eq!(unavailable.style, palette.muted_style());
-    }
-
-    fn conflict_line_for_prefix<'a>(text: &'a Text<'static>, prefix: &str) -> &'a Line<'static> {
-        text.lines
-            .iter()
-            .find(|line| line_plain_text(line).starts_with(prefix))
-            .unwrap_or_else(|| panic!("missing line starting with {prefix:?}"))
+                .find(|s| s.content == label)
+                .unwrap();
+            assert_eq!(badge.style, Style::default().fg(color));
+        }
+        let missing = row(" M missing.rs").spans.last().unwrap();
+        assert_eq!(missing.style, palette.muted_style());
     }
 
     #[test]
-    fn conflict_checkpoint_without_stats_omits_stats_area() {
-        let palette = ThemePalette::default();
-        let result = conflict_checkpoint_with_stats("M  README.md", None);
-        let text = git_conflict_resolution_checkpoint_body_text(&result, palette);
-        let row = conflict_line(&text, "M  README.md");
-        assert_eq!(line_plain_text(row), "M  README.md");
-        assert!(!line_plain_text(row).contains("line stats unavailable"));
-    }
-
-    #[test]
-    fn conflict_checkpoint_stats_with_no_entries_omit_columns_and_show_unavailable() {
-        let palette = ThemePalette::default();
-        let result = conflict_checkpoint_with_stats("M  README.md", Some(Vec::new()));
-        let text = git_conflict_resolution_checkpoint_body_text(&result, palette);
-        let row = conflict_line_for_prefix(&text, "M  README.md");
-        let unavailable = row
-            .spans
-            .iter()
-            .find(|span| span.content == "line stats unavailable")
-            .expect("unavailable placeholder");
-        assert_eq!(unavailable.style, palette.muted_style());
-        assert!(row.spans.iter().all(|span| !span.content.starts_with('-')));
-        assert!(row.spans.iter().all(|span| !span.content.starts_with('+')));
-        assert!(row.spans.iter().all(|span| !span.content.starts_with('~')));
+    fn conflict_checkpoint_unavailable_only_once_and_clean_totals_include_zeros() {
+        for stats in [None, Some(Vec::new())] {
+            let body = conflict_rows(conflict_checkpoint_with_stats("M  README.md", stats));
+            let rows = body_rows(&body);
+            assert!(rows.iter().any(|r| r == "M  README.md"));
+            assert!(
+                rows.iter()
+                    .any(|r| r == "Git changes (1)  line stats unavailable")
+            );
+            assert_eq!(rows.join("\n").matches("line stats unavailable").count(), 1);
+        }
+        let clean = conflict_rows(conflict_checkpoint_with_stats("", Some(Vec::new())));
+        assert!(
+            body_rows(&clean)
+                .join("\n")
+                .contains("Git changes (0)  -0  +0  ~0\nClean")
+        );
     }
 }
 
@@ -5329,6 +5230,7 @@ pub(in crate::tui) fn render_user_question_dialog(
         scroll,
         max_scroll,
         review_checkbox_rows: Vec::new(),
+        conflict_links: Vec::new(),
     });
     if approval_body.is_some() {
         frame.render_widget(
@@ -6920,7 +6822,7 @@ pub(in crate::tui) fn render_approval_dialog(
         let content_width = inner_width
             .saturating_sub(APPROVAL_DIALOG_CONTENT_HORIZONTAL_MARGIN.saturating_mul(2))
             .max(1);
-        let (body, review_checkbox_rows) = approval_dialog_body(
+        let (body, review_checkbox_rows, conflict_links) = approval_dialog_body(
             question,
             content_width,
             palette,
@@ -6984,7 +6886,7 @@ pub(in crate::tui) fn render_approval_dialog(
             title: 0,
             model: (
                 body,
-                review_checkbox_rows,
+                (review_checkbox_rows, conflict_links),
                 button_rows,
                 footer_height,
                 errors,
@@ -7035,7 +6937,8 @@ pub(in crate::tui) fn render_approval_dialog(
             layout = centered;
         }
     }
-    let (popup, (body, review_checkbox_rows, button_rows, footer_height, errors)) = layout;
+    let (popup, (body, (review_checkbox_rows, conflict_links), button_rows, footer_height, errors)) =
+        layout;
     let wrapped_body_row_count = body.row_count();
     render_dialog_backdrop(frame, area, popup, palette, icon_mode, anchor.as_ref());
     frame.render_widget(Clear, popup);
@@ -7288,6 +7191,7 @@ pub(in crate::tui) fn render_approval_dialog(
         wrapped_row_count: body_layout.wrapped_body_row_count,
         max_scroll: body_layout.max_scroll,
         review_checkbox_rows,
+        conflict_links,
     });
 
     let draft = state.as_deref().and_then(|s| s.review.as_ref());
@@ -7781,7 +7685,7 @@ fn approval_dialog_body(
     palette: ThemePalette,
     icon_mode: IconMode,
     state: Option<&UserQuestionUiState>,
-) -> (SelectableDialogBody, Vec<usize>) {
+) -> (SelectableDialogBody, Vec<usize>, Vec<ConflictLink>) {
     let body = match question.checkpoint_body.as_ref() {
         Some(CheckpointBody::Plan {
             document: Some(plan),
@@ -7803,20 +7707,22 @@ fn approval_dialog_body(
             completion::commit_message_body_text(message),
             body_width as usize,
         ),
-        Some(CheckpointBody::GitConflictResolution(result)) => {
-            SelectableDialogBody::from_exact_text(
-                git_conflict_resolution_checkpoint_body_text(result, palette),
-                body_width as usize,
-            )
+        Some(
+            CheckpointBody::GitConflictResolution(result)
+            | CheckpointBody::ConflictScope(Ok(result), _),
+        ) => {
+            let (body, links) = result.body(body_width, palette, icon_mode);
+            return (body, Vec::new(), links);
         }
         Some(CheckpointBody::Review(review)) => {
             let draft = state.and_then(|state| state.review.as_ref());
-            return review_dialog_body(review, body_width, palette, draft);
+            let (body, rows) = review_dialog_body(review, body_width, palette, draft);
+            return (body, rows, Vec::new());
         }
         Some(
             CheckpointBody::Markdown(body)
             | CheckpointBody::Text(body)
-            | CheckpointBody::ConflictScope(body, _),
+            | CheckpointBody::ConflictScope(Err(body), _),
         ) => {
             if matches!(
                 question.presentation,
@@ -7837,168 +7743,7 @@ fn approval_dialog_body(
             )
         }
     };
-    (body, Vec::new())
-}
-
-fn git_conflict_resolution_checkpoint_body_text(
-    result: &GitConflictResolutionCheckpoint,
-    palette: ThemePalette,
-) -> Text<'static> {
-    let mut lines = Vec::new();
-    lines.push(checkpoint_subsection_heading("Summary", palette));
-    let summary = result.summary.trim();
-    if summary.is_empty() {
-        lines.push(Line::from(Span::styled(
-            "No summary reported.",
-            palette.muted_style(),
-        )));
-    } else {
-        for line in summary.lines() {
-            if line.is_empty() {
-                lines.push(Line::from(""));
-            } else {
-                lines.push(Line::from(Span::styled(
-                    line.to_owned(),
-                    palette.text_style(),
-                )));
-            }
-        }
-    }
-    lines.push(Line::from(""));
-    lines.push(checkpoint_subsection_heading(
-        format!(
-            "Originally conflicted paths ({})",
-            result.originally_conflicted_paths.len()
-        ),
-        palette,
-    ));
-    if result.originally_conflicted_paths.is_empty() {
-        lines.push(Line::from(Span::styled("None", palette.muted_style())));
-    } else {
-        for path in &result.originally_conflicted_paths {
-            lines.push(Line::from(Span::styled(path.clone(), palette.text_style())));
-        }
-    }
-    lines.push(Line::from(""));
-    let status_rows = result
-        .status_porcelain
-        .lines()
-        .filter(|line| !line.trim().is_empty())
-        .map(crate::git::parse_git_conflict_status_row)
-        .collect::<Vec<_>>();
-    lines.push(checkpoint_subsection_heading(
-        format!("Git changes ({})", status_rows.len()),
-        palette,
-    ));
-    if status_rows.is_empty() {
-        lines.push(Line::from(Span::styled("Clean", palette.muted_style())));
-    } else {
-        let (deleted_slot_width, added_slot_width, modified_slot_width) = result
-            .file_line_stats
-            .as_deref()
-            .map(line_stat_slot_widths)
-            .unwrap_or_default();
-        let stats_by_path = result.file_line_stats.as_ref().map(|stats| {
-            stats
-                .iter()
-                .map(|stats| (stats.path.as_str(), stats))
-                .collect::<BTreeMap<_, _>>()
-        });
-        let row_column_width = status_rows
-            .iter()
-            .map(|row| UnicodeWidthStr::width(row.line))
-            .max()
-            .unwrap_or_default();
-        for row in &status_rows {
-            let row_width = UnicodeWidthStr::width(row.line);
-            let mut spans = match row.status {
-                Some((index, worktree)) => {
-                    let (index_style, worktree_style) =
-                        git_conflict_status_styles(index, worktree, palette);
-                    vec![
-                        Span::styled(index.to_string(), index_style),
-                        Span::styled(worktree.to_string(), worktree_style),
-                        Span::styled(" ", palette.text_style()),
-                        Span::styled(row.remainder.to_owned(), palette.text_style()),
-                    ]
-                }
-                None => vec![Span::styled(row.line.to_owned(), palette.text_style())],
-            };
-            if result.file_line_stats.is_some() {
-                spans.push(Span::raw(" ".repeat(
-                    row_column_width.saturating_sub(row_width).saturating_add(2),
-                )));
-                match stats_by_path.as_ref().and_then(|stats| {
-                    row.destination_path
-                        .as_deref()
-                        .and_then(|path| stats.get(path).copied())
-                }) {
-                    Some(stats) => append_line_stat_slots(
-                        &mut spans,
-                        stats,
-                        deleted_slot_width,
-                        added_slot_width,
-                        modified_slot_width,
-                        palette,
-                    ),
-                    None => spans.push(Span::styled(
-                        "line stats unavailable",
-                        palette.muted_style(),
-                    )),
-                }
-            }
-            lines.push(Line::from(spans));
-        }
-    }
-
-    Text::from(lines)
-}
-
-fn git_conflict_status_styles(
-    index: char,
-    worktree: char,
-    palette: ThemePalette,
-) -> (Style, Style) {
-    if matches!(
-        (index, worktree),
-        ('U', 'U') | ('A', 'A') | ('D', 'D') | ('A', 'U') | ('U', 'A') | ('D', 'U') | ('U', 'D')
-    ) {
-        let conflict = Style::default()
-            .fg(palette.error)
-            .add_modifier(Modifier::BOLD);
-        return (conflict, conflict);
-    }
-    if (index, worktree) == ('?', '?') {
-        let untracked = Style::default().fg(palette.accent);
-        return (untracked, untracked);
-    }
-    if (index, worktree) == ('!', '!') {
-        let ignored = palette.muted_style();
-        return (ignored, ignored);
-    }
-    let index_style = match index {
-        'A' | 'M' => Style::default().fg(palette.success),
-        'D' => Style::default().fg(palette.error),
-        'R' | 'C' => Style::default().fg(palette.renamed),
-        _ => palette.text_style(),
-    };
-    let worktree_style = match worktree {
-        'A' => Style::default().fg(palette.success),
-        'M' => Style::default().fg(palette.warning),
-        'D' => Style::default().fg(palette.error),
-        'R' | 'C' => Style::default().fg(palette.renamed),
-        _ => palette.text_style(),
-    };
-    (index_style, worktree_style)
-}
-
-fn checkpoint_subsection_heading(text: impl Into<String>, palette: ThemePalette) -> Line<'static> {
-    Line::from(Span::styled(
-        text.into(),
-        Style::default()
-            .fg(palette.accent)
-            .add_modifier(Modifier::BOLD),
-    ))
+    (body, Vec::new(), Vec::new())
 }
 
 fn implementation_checkpoint_body(
@@ -8008,318 +7753,68 @@ fn implementation_checkpoint_body(
     palette: ThemePalette,
     icon_mode: IconMode,
 ) -> SelectableDialogBody {
-    let presentation = *presentation.borrow();
-    let mut lines = Vec::new();
-    let mut documents = Vec::new();
-    lines.push(checkpoint_subsection_heading("Summary", palette));
-    push_implementation_markdown_field(
-        &mut lines,
-        &mut documents,
-        &result.summary,
-        "No summary reported.",
-        width,
-        palette,
-        icon_mode,
-    );
-    lines.push(Line::from(""));
-    lines.push(checkpoint_subsection_heading("Validation summary", palette));
-    push_implementation_markdown_field(
-        &mut lines,
-        &mut documents,
+    let mut body = CheckpointBuilder::new(&result.summary, width, palette, icon_mode);
+    body.markdown(
+        "Validation summary",
         &result.validation_summary,
         "No validation summary reported.",
-        width,
-        palette,
-        icon_mode,
     );
-    lines.push(Line::from(""));
-
-    let stats_by_path = result.file_line_stats.as_ref().map(|stats| {
+    let files = &result.changed_files;
+    let by_path = result.file_line_stats.as_ref().map(|stats| {
         stats
             .iter()
             .map(|stats| (stats.path.as_str(), stats))
             .collect::<BTreeMap<_, _>>()
     });
-    match presentation {
+    let stats = by_path.as_ref().map_or_else(LineStats::default, |stats| {
+        let mut seen = BTreeSet::new();
+        LineStats::measure(
+            files
+                .iter()
+                .filter(|file| seen.insert(file.as_str()))
+                .map(|file| stats.get(file.as_str()).copied()),
+        )
+    });
+    let title = format!("Changed files ({})", files.len());
+    body.push(match presentation.borrow() {
         ImplementationPresentation::Cumulative => {
-            lines.push(checkpoint_subsection_heading(
-                format!(
-                    "Changed files ({}) · cumulative",
-                    result.changed_files.len()
-                ),
-                palette,
-            ));
+            checkpoint_subsection_heading(format!("{title} · cumulative"), palette)
         }
         ImplementationPresentation::Refactor(baseline) => {
-            lines.push(refactor_changed_files_heading(
-                &result.changed_files,
-                stats_by_path.as_ref(),
-                baseline,
-                palette,
-            ));
+            let comparison = match baseline {
+                ImplementationBaseline::Implement => "vs Implement".to_owned(),
+                ImplementationBaseline::Rework(number) => format!("vs Rework #{number}"),
+                ImplementationBaseline::Unknown => "vs accepted implementation".to_owned(),
+            };
+            stats.heading(format!("{title} · {comparison}"), palette)
         }
-    }
-    if result.changed_files.is_empty() {
-        lines.push(Line::from(Span::styled(
+    });
+    if files.is_empty() {
+        body.push(Line::from(Span::styled(
             "No changed files reported.",
             palette.muted_style(),
         )));
-    } else {
-        let filename_column_width = result
-            .changed_files
-            .iter()
-            .map(|file| UnicodeWidthStr::width(file.as_str()))
-            .max()
-            .unwrap_or_default();
-        let (deleted_slot_width, added_slot_width, modified_slot_width) = result
-            .file_line_stats
-            .as_deref()
-            .map(line_stat_slot_widths)
-            .unwrap_or_default();
-        for file in &result.changed_files {
-            let filename_width = UnicodeWidthStr::width(file.as_str());
-            let mut row = vec![
-                Span::styled("- ", palette.muted_style()),
-                Span::styled(
-                    file.clone(),
-                    palette.text_style().add_modifier(Modifier::UNDERLINED),
-                ),
-                Span::raw(
-                    " ".repeat(
-                        filename_column_width
-                            .saturating_sub(filename_width)
-                            .saturating_add(2),
-                    ),
-                ),
-            ];
-            match stats_by_path
-                .as_ref()
-                .and_then(|stats| stats.get(file.as_str()))
-            {
-                Some(stats) => append_line_stat_slots(
-                    &mut row,
-                    stats,
-                    deleted_slot_width,
-                    added_slot_width,
-                    modified_slot_width,
-                    palette,
-                ),
-                None if stats_by_path.is_some() => {
-                    row.push(Span::styled(
-                        "line stats unavailable",
-                        palette.muted_style(),
-                    ));
-                }
-                None => {}
-            }
-            lines.push(Line::from(row));
-        }
     }
-
-    let mut builder = ExactTextBuilder::new(usize::from(width));
-    builder.push_block(lines, None);
-    let mut body = builder.finish();
-    for (line, preview) in documents {
-        body.attach_markdown(line, preview);
-    }
-    let markdown_rows = body
-        .documents
+    let longest = files
         .iter()
-        .map(|(base, preview)| {
-            (
-                *base,
-                preview.layout.len(),
-                preview.line_source_spans.clone(),
-            )
-        })
-        .collect::<Vec<_>>();
-    for (base, row_count, spans) in markdown_rows {
-        for (offset, span) in spans.into_iter().take(row_count).enumerate() {
-            if let Some(row) = body.rows.get_mut(base + offset) {
-                row.source = SelectableTextRowSource::Markdown(span);
-            }
-        }
+        .map(|f| f.width() + 2)
+        .max()
+        .unwrap_or_default();
+    let column = stats.column(width, longest);
+    for file in files {
+        let label = Line::from(vec![
+            Span::styled("- ", palette.muted_style()),
+            Span::styled(
+                file.clone(),
+                palette.text_style().add_modifier(Modifier::UNDERLINED),
+            ),
+        ]);
+        let slots = by_path.as_ref().map_or_else(Line::default, |rows| {
+            stats.slots(rows.get(file.as_str()).copied(), palette)
+        });
+        body.text.push_aligned(label, slots, column);
     }
-    body
-}
-
-fn refactor_changed_files_heading(
-    files: &[String],
-    stats: Option<&BTreeMap<&str, &ImplementationFileLineStats>>,
-    baseline: ImplementationBaseline,
-    palette: ThemePalette,
-) -> Line<'static> {
-    let comparison = match baseline {
-        ImplementationBaseline::Implement => "vs Implement".to_owned(),
-        ImplementationBaseline::Rework(number) => format!("vs Rework #{number}"),
-        ImplementationBaseline::Unknown => "vs accepted implementation".to_owned(),
-    };
-    let mut spans = vec![Span::styled(
-        format!("Changed files ({}) · {comparison}", files.len()),
-        Style::default()
-            .fg(palette.accent)
-            .add_modifier(Modifier::BOLD),
-    )];
-    let mut seen = BTreeSet::new();
-    let (mut deleted, mut added, mut modified) = (0_u64, 0_u64, 0_u64);
-    let mut matched = 0;
-    if let Some(stats) = stats {
-        for path in files {
-            if seen.insert(path.as_str())
-                && let Some(file) = stats.get(path.as_str())
-            {
-                matched += 1;
-                deleted += u64::from(file.deleted);
-                added += u64::from(file.added);
-                modified += u64::from(file.modified);
-            }
-        }
-    }
-    if stats.is_none() || (matched == 0 && !files.is_empty()) {
-        spans.push(Span::styled(
-            "  line stats unavailable",
-            palette.muted_style(),
-        ));
-    } else {
-        append_refactor_heading_totals(&mut spans, (deleted, added, modified), palette);
-        if matched < seen.len() {
-            spans.push(Span::styled("  partial", palette.muted_style()));
-        }
-    }
-    Line::from(spans)
-}
-
-fn append_refactor_heading_totals(
-    spans: &mut Vec<Span<'static>>,
-    (deleted, added, modified): (u64, u64, u64),
-    palette: ThemePalette,
-) {
-    spans.push(Span::raw("  "));
-    spans.push(line_stat_badge(format!("-{deleted}"), palette.error));
-    spans.push(Span::raw("  "));
-    spans.push(line_stat_badge(format!("+{added}"), palette.success));
-    spans.push(Span::raw("  "));
-    spans.push(line_stat_badge(format!("~{modified}"), palette.warning));
-}
-
-fn push_implementation_markdown_field(
-    lines: &mut Vec<Line<'static>>,
-    documents: &mut Vec<(usize, crate::tui::markdown::MarkdownPreviewText)>,
-    source: &str,
-    fallback: &'static str,
-    width: u16,
-    palette: ThemePalette,
-    icon_mode: IconMode,
-) {
-    if source.trim().is_empty() {
-        lines.push(Line::from(Span::styled(fallback, palette.muted_style())));
-        return;
-    }
-    let mut preview = trim_markdown_preview_edge_blanks(completion_markdown_preview(
-        source, width, palette, icon_mode,
-    ));
-    if preview.layout.is_empty() {
-        lines.push(Line::from(Span::styled(fallback, palette.muted_style())));
-        return;
-    }
-    let line = lines.len();
-    lines.extend(std::mem::take(&mut preview.text.lines));
-    preview.text = Text::default();
-    documents.push((line, preview));
-}
-
-fn trim_markdown_preview_edge_blanks(
-    mut preview: crate::tui::markdown::MarkdownPreviewText,
-) -> crate::tui::markdown::MarkdownPreviewText {
-    let blank = |line: &Line<'static>| {
-        line.spans
-            .iter()
-            .all(|span| span.content.as_ref().trim().is_empty())
-    };
-    let Some(start) = preview.text.lines.iter().position(|line| !blank(line)) else {
-        preview.text = Text::default();
-        preview.layout.clear();
-        preview.line_source_spans.clear();
-        return preview;
-    };
-    let end = preview
-        .text
-        .lines
-        .iter()
-        .rposition(|line| !blank(line))
-        .unwrap_or(start);
-    if start > 0 || end + 1 < preview.text.lines.len() {
-        preview.text.lines = preview.text.lines.drain(start..=end).collect();
-        preview.layout = preview.layout.drain(start..=end).collect();
-        preview.line_source_spans = preview.line_source_spans.drain(start..=end).collect();
-    }
-    preview
-}
-
-fn line_stat_slot_widths(stats: &[ImplementationFileLineStats]) -> (usize, usize, usize) {
-    stats
-        .iter()
-        .fold((0, 0, 0), |(deleted, added, modified), stats| {
-            (
-                deleted.max(UnicodeWidthStr::width(
-                    format!("-{}", stats.deleted).as_str(),
-                )),
-                added.max(UnicodeWidthStr::width(format!("+{}", stats.added).as_str())),
-                modified.max(UnicodeWidthStr::width(
-                    format!("~{}", stats.modified).as_str(),
-                )),
-            )
-        })
-}
-
-fn append_line_stat_slots(
-    row: &mut Vec<Span<'static>>,
-    stats: &ImplementationFileLineStats,
-    deleted_slot_width: usize,
-    added_slot_width: usize,
-    modified_slot_width: usize,
-    palette: ThemePalette,
-) {
-    line_stat_slot(row, stats.deleted, '-', deleted_slot_width, palette.error);
-    if added_slot_width > 0 || modified_slot_width > 0 {
-        row.push(Span::raw("  "));
-    }
-    line_stat_slot(row, stats.added, '+', added_slot_width, palette.success);
-    if modified_slot_width > 0 {
-        row.push(Span::raw("  "));
-    }
-    line_stat_slot(
-        row,
-        stats.modified,
-        '~',
-        modified_slot_width,
-        palette.warning,
-    );
-}
-
-fn line_stat_slot(
-    row: &mut Vec<Span<'static>>,
-    count: u32,
-    prefix: char,
-    width: usize,
-    foreground: Color,
-) {
-    if width == 0 {
-        return;
-    }
-    if count == 0 {
-        row.push(Span::raw(" ".repeat(width)));
-        return;
-    }
-
-    let label = format!("{prefix}{count}");
-    let label_width = UnicodeWidthStr::width(label.as_str());
-    row.push(line_stat_badge(label, foreground));
-    row.push(Span::raw(" ".repeat(width.saturating_sub(label_width))));
-}
-
-fn line_stat_badge(text: String, foreground: Color) -> Span<'static> {
-    Span::styled(text, Style::default().fg(foreground))
+    body.finish()
 }
 
 fn review_severity_color(impact: ReviewImpact, palette: ThemePalette) -> Color {
@@ -9027,7 +8522,7 @@ impl TuiApp {
         let Some(position) = body.position_at(text_area, scroll, column, row) else {
             return false;
         };
-        self.mouse.file_press = self.implement_file_at(&body, position.row);
+        self.mouse.file_press = self.dialog_file_at(&body, position);
         self.dialog_body_selection = Some(DialogBodySelectionState {
             target,
             anchor: position,
@@ -9038,6 +8533,46 @@ impl TuiApp {
             row_count,
         });
         true
+    }
+
+    fn dialog_file_at(
+        &self,
+        body: &SelectableDialogBody,
+        position: SelectableTextPosition,
+    ) -> Option<DialogFilePress> {
+        if self.layout.displayed_conflict_review.is_some() {
+            return self.conflict_file_at(body, position);
+        }
+        self.implement_file_at(body, position.row)
+            .map(DialogFilePress::Implement)
+    }
+
+    pub(in crate::tui) fn release_dialog_file(&mut self, column: u16, row: u16) {
+        let Some(press) = self.mouse.file_press.take() else {
+            return;
+        };
+        let Some((target, body, area, scroll, _)) = self.active_dialog_body_model() else {
+            return;
+        };
+        if !self
+            .dialog_body_selection
+            .as_ref()
+            .is_some_and(|s| s.dragging && s.target == target && !s.has_selection())
+            || body
+                .position_at(area, scroll, column, row)
+                .and_then(|p| self.dialog_file_at(&body, p))
+                .as_ref()
+                != Some(&press)
+        {
+            return;
+        }
+        match press {
+            DialogFilePress::Implement(file) => self.open_implement_file(file, target),
+            DialogFilePress::Conflict { destination, .. } => {
+                self.clear_dialog_body_selection_target(&target);
+                self.scroll_to_dialog_heading(destination);
+            }
+        }
     }
 
     pub(in crate::tui) fn handle_dialog_body_selection_mouse_drag(
@@ -9206,7 +8741,7 @@ impl TuiApp {
                         ));
                     }
                     let hit = self.layout.approval_body_hit.as_ref()?;
-                    let (mut body, _) = approval_dialog_body(
+                    let (mut body, ..) = approval_dialog_body(
                         &question,
                         hit.text_area.width,
                         self.palette,
@@ -12104,18 +11639,20 @@ impl TuiApp {
                 Some(CheckpointBody::Text(body))
             }
             UserQuestionPresentation::ConflictScopeApproval { step } => {
-                let result =
-                    crate::task_runner::conflict_review_text(&run.task_dir, &run.metadata, step);
-                let verified = result.is_ok();
-                let text = result.unwrap_or_else(|error| {
-                    format!("Unable to verify the saved proposal. {error:#}")
-                });
+                let result = crate::task_runner::verified_conflict_review(
+                    &run.task_dir,
+                    &run.metadata,
+                    step,
+                )
+                .map(|review| Arc::new(ConflictPresentation::extra(review)))
+                .map_err(|error| format!("Unable to verify the saved proposal. {error:#}"));
                 Some(match run.metadata.step(step)?.retry_state.conflict_review {
-                    Some(review) => CheckpointBody::ConflictScope(
-                        text,
-                        DisplayedConflictReview { review, verified },
-                    ),
-                    None => CheckpointBody::Text(text),
+                    Some(review) => CheckpointBody::ConflictScope(result, review),
+                    // Verification requires the saved review, so keep the
+                    // explanation visible instead of hiding the question.
+                    None => CheckpointBody::Text(result.err().unwrap_or_else(|| {
+                        "Unable to verify the saved proposal. missing conflict review".to_owned()
+                    })),
                 })
             }
             UserQuestionPresentation::GitConflictResolution { step } => {
@@ -12130,7 +11667,9 @@ impl TuiApp {
                     .map(|artifact| run.task_dir.join(&artifact.path))
                     .unwrap_or_else(|| run.task_dir.join("missing-conflict-resolution-result"));
                 match read_json::<GitConflictResolutionCheckpoint>(artifact_path) {
-                    Ok(result) => Some(CheckpointBody::GitConflictResolution(result)),
+                    Ok(result) => Some(CheckpointBody::GitConflictResolution(Arc::new(
+                        ConflictPresentation::git(result),
+                    ))),
                     Err(_) => Some(CheckpointBody::Text(
                         "Conflict resolution artifact could not be parsed.".to_owned(),
                     )),

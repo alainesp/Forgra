@@ -1054,7 +1054,7 @@ impl TuiApp {
                 let was_resizing =
                     self.mouse.resizing_side_panel || self.mouse.resizing_git_history;
                 self.handle_pending_dashboard_card_click(mouse.column, mouse.row, app_tx, log_tx)?;
-                self.release_implement_file(mouse.column, mouse.row);
+                self.release_dialog_file(mouse.column, mouse.row);
                 self.finish_dialog_body_selection_drag();
                 self.release_plan_control(mouse.column, mouse.row);
                 self.finish_dashboard_card_text_selection_drag();

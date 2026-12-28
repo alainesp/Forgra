@@ -216,12 +216,9 @@ mod tests {
             assert_eq!(audit.effective, ApprovalPolicy::FullAccess);
             assert_eq!(audit.provider_setting, "allowAll");
             assert_eq!(audit.sandbox, CodexSandboxMode::ReadOnly);
-            assert!(
-                audit
-                    .reason
-                    .as_deref()
-                    .unwrap()
-                    .contains(crate::muse_trust::SHELL_WARNING)
+            assert_eq!(
+                audit.reason.as_deref(),
+                Some(crate::muse_trust::SHELL_WARNING)
             );
             // Workflow Plan and Review keep their existing restrictions.
             let mut workflow = req.clone();
@@ -250,6 +247,18 @@ mod tests {
             assert!(!policy.shell && !policy.write);
             assert_eq!(policy.mode, "promptUnmatched");
             assert!(missing(&plan_auto, true).unwrap().is_none());
+            // Review with Auto requires only the shell grant.
+            let mut review_auto = req.clone();
+            review_auto.harness_role = Some(HarnessRole::WorkflowReview);
+            review_auto.options.approval_policy = Some(ApprovalPolicy::Auto);
+            let err = resolve(&review_auto, true).unwrap_err().to_string();
+            assert!(err.contains("grant unsandboxed-shell"), "{err}");
+            assert!(!err.contains("grant chat"), "{err}");
+            update(&root, Action::Grant, Some(Scope::UnsandboxedShell)).unwrap();
+            let policy = resolve(&review_auto, true).unwrap();
+            assert!(policy.shell && !policy.write);
+            assert_eq!(policy.mode, "promptUnmatched");
+            assert_eq!(policy.audit().effective, ApprovalPolicy::Auto);
         }
         // Outside Git, Full Access is retained with the shell unavailable.
         let (_dir, outside) = crate::test_support::temp_utf8_dir();
@@ -265,7 +274,9 @@ mod tests {
             assert_eq!(policy.mode, "allowAll");
             let audit = policy.audit();
             assert_eq!(audit.effective, ApprovalPolicy::FullAccess);
+            assert_eq!(audit.provider_setting, "allowAll");
             assert_eq!(audit.sandbox, CodexSandboxMode::ReadOnly);
+            assert_eq!(audit.reason, None);
             assert!(missing(&req, true).unwrap().is_none());
         }
     }

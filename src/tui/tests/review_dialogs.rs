@@ -4204,10 +4204,15 @@ async fn review_provider_replay_and_default_permissions() {
                     let text = render_to_text(&mut app, 120, 35);
                     assert!(text.contains("Grant permission"));
                     if !input.starts_with("Fix") {
-                        assert_eq!(input, "/review");
-                        assert!(
-                            text.contains("unsandboxed-shell") && !text.contains("Writable chat")
-                        );
+                        assert!(!text.contains("Writable chat"), "{text}");
+                        // The default Review requests shell access. /fresh
+                        // replays Full Access Review, which also needs the
+                        // Full Access chat grant.
+                        match input {
+                            "/review" => assert!(text.contains("unsandboxed-shell"), "{text}"),
+                            "/fresh" => assert!(text.contains("chat-full-access"), "{text}"),
+                            other => panic!("unexpected Muse consent for {other}: {text}"),
+                        }
                     }
                     app.handle_key(
                         KeyEvent::new(KeyCode::Char('1'), KeyModifiers::NONE),
@@ -4236,13 +4241,13 @@ async fn review_provider_replay_and_default_permissions() {
                 .unwrap();
             let approval = replay.turns[0].approval.as_ref().unwrap();
             assert_eq!(approval.requested, ApprovalPolicy::FullAccess);
-            assert_eq!(approval.effective, ApprovalPolicy::Auto);
-            assert_eq!(approval.provider_setting, "promptUnmatched");
+            assert_eq!(approval.effective, ApprovalPolicy::FullAccess);
+            assert_eq!(approval.provider_setting, "allowAll");
             assert_eq!(approval.sandbox, CodexSandboxMode::ReadOnly);
             let sandbox = approval.provider_sandbox.as_deref().unwrap();
             assert!(sandbox.contains("writes false, shell true"));
             let reason = approval.reason.as_deref().unwrap();
-            assert!(reason.contains("Full Access") && reason.contains("commands"));
+            assert!(reason.contains(crate::muse_trust::SHELL_WARNING));
         }
         if harness == InteractiveHarness::Antigravity {
             let replay = &app.interactive_sessions[2].turns[0];

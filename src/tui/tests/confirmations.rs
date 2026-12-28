@@ -1333,3 +1333,214 @@ fn failed_git_dialog_never_offers_continue() {
         TaskStatus::WaitingForUser
     );
 }
+
+#[test]
+fn failed_plan_dialog_never_offers_continue() {
+    let (_temp, root) = temp_root();
+    let run = waiting_question_task_with_id(
+        &root,
+        None,
+        "plan_failure",
+        "plan",
+        "Step 'plan' failed. Continue to skip this step, retry it, or stop the workflow.",
+        UserQuestionPresentation::Failure {
+            step: "plan".into(),
+        },
+        OffsetDateTime::UNIX_EPOCH + time::Duration::days(1),
+    );
+    let question_path = pending_question_path(&run, "plan");
+    let stored_before = fs::read(&question_path).unwrap();
+    let store = ArtifactStore::find_from(&root, run.metadata.id).unwrap();
+    let (mut app, tx, logs) = test_app_with_channels(root.clone());
+    app.max_active_tasks = 0;
+    app.selected_task_card = Some(TaskCardSelection::Recent(run.metadata.id));
+    {
+        let _guard = super::super::guarded_fs::forbid_io();
+        for width in [100, 62, 100] {
+            let text = render_to_text(&mut app, width, 30);
+            assert!(!text.contains("Continue to skip"), "{text}");
+            assert!(!text.contains("[ Continue ]"), "{text}");
+            assert!(text.contains("[ Retry ]"), "{text}");
+            assert!(text.contains("[ Stop ]"), "{text}");
+            assert_eq!(
+                app.layout
+                    .approval_button_hits
+                    .iter()
+                    .map(|h| h.button)
+                    .collect::<Vec<_>>(),
+                [ApprovalButton::Retry, ApprovalButton::Block]
+            );
+        }
+        let dialog = app.pending_user_question_dialog().unwrap();
+        assert!(dialog.failed_plan);
+        assert!(!dialog.failed_git);
+        assert_eq!(
+            dialog.question,
+            "Step 'plan' failed. Retry it or stop the workflow."
+        );
+        assert!(
+            dialog
+                .checkpoint_body
+                .as_ref()
+                .is_some_and(|body| matches!(body, CheckpointBody::Text(text) if text.contains("Retry it or stop the workflow") && !text.contains("Continue to skip")))
+        );
+        for key in [
+            KeyCode::Char('c'),
+            KeyCode::Char('C'),
+            KeyCode::Char('a'),
+            KeyCode::Char('A'),
+            KeyCode::Right,
+            KeyCode::Left,
+        ] {
+            app.handle_key(KeyEvent::new(key, KeyModifiers::NONE), &tx, &logs)
+                .unwrap();
+        }
+    }
+    assert_eq!(fs::read(&question_path).unwrap(), stored_before);
+    assert_eq!(
+        store.read_metadata().unwrap().status,
+        TaskStatus::WaitingForUser
+    );
+    app.handle_key(
+        KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
+        &tx,
+        &logs,
+    )
+    .unwrap();
+    {
+        let _guard = super::super::guarded_fs::forbid_io();
+        for ch in "retry feedback".chars() {
+            app.handle_key(
+                KeyEvent::new(KeyCode::Char(ch), KeyModifiers::NONE),
+                &tx,
+                &logs,
+            )
+            .unwrap();
+        }
+        assert!(render_to_text(&mut app, 100, 30).contains("retry feedback"));
+    }
+    assert_eq!(
+        store.read_metadata().unwrap().status,
+        TaskStatus::WaitingForUser
+    );
+}
+
+#[test]
+fn failed_replan_dialog_still_offers_use_original_plan() {
+    let (_temp, root) = temp_root();
+    let run = waiting_question_task_with_id(
+        &root,
+        None,
+        "replan_failure",
+        "replan",
+        "Replan failed. Retry, Use original plan, or Stop.",
+        UserQuestionPresentation::Failure {
+            step: "replan".into(),
+        },
+        OffsetDateTime::UNIX_EPOCH + time::Duration::days(1),
+    );
+    let (mut app, _tx, _logs) = test_app_with_channels(root);
+    app.max_active_tasks = 0;
+    app.selected_task_card = Some(TaskCardSelection::Recent(run.metadata.id));
+    let text = render_to_text(&mut app, 100, 30);
+    assert!(text.contains("[ Use original plan ]"), "{text}");
+    assert!(text.contains("[ Retry ]"), "{text}");
+    assert!(text.contains("[ Stop ]"), "{text}");
+    let dialog = app.pending_user_question_dialog().unwrap();
+    assert!(!dialog.failed_plan);
+    assert!(!dialog.failed_git);
+}
+
+#[test]
+fn generic_failed_step_dialog_still_offers_continue() {
+    let (_temp, root) = temp_root();
+    let run = waiting_question_task_with_id(
+        &root,
+        None,
+        "failure",
+        "gate",
+        "Step 'gate' failed. Continue to skip this step, retry it, or stop the workflow.",
+        UserQuestionPresentation::Failure {
+            step: "gate".into(),
+        },
+        OffsetDateTime::UNIX_EPOCH + time::Duration::days(1),
+    );
+    let (mut app, _tx, _logs) = test_app_with_channels(root);
+    app.max_active_tasks = 0;
+    app.selected_task_card = Some(TaskCardSelection::Recent(run.metadata.id));
+    let text = render_to_text(&mut app, 100, 30);
+    assert!(text.contains("[ Continue ]"), "{text}");
+    let dialog = app.pending_user_question_dialog().unwrap();
+    assert!(!dialog.failed_plan);
+    assert!(!dialog.failed_git);
+}
+
+#[test]
+fn restored_blocked_failed_plan_shows_retry_blocked_wording_without_continue() {
+    let (_temp, root) = temp_root();
+    let run = waiting_question_task_with_id(
+        &root,
+        None,
+        "plan_failure",
+        "plan",
+        "Step 'plan' failed. Continue to skip this step, retry it, or stop the workflow.",
+        UserQuestionPresentation::Failure {
+            step: "plan".into(),
+        },
+        OffsetDateTime::UNIX_EPOCH + time::Duration::days(1),
+    );
+    let store = ArtifactStore::find_from(&root, run.metadata.id).unwrap();
+    let mut metadata = store.read_metadata().unwrap();
+    metadata.status = TaskStatus::Blocked;
+    metadata.worktree_recovery_error = Some("Saved checkout is locked".into());
+    metadata
+        .update_step("plan", |step| {
+            step.status = crate::artifacts::StepStatus::Failed;
+            step.error = Some("plan exploded".into());
+        })
+        .unwrap();
+    store.replace_metadata(&metadata).unwrap();
+    store.remove_question("plan").unwrap();
+    let run = RecentTask {
+        task_dir: store.root().to_path_buf(),
+        metadata: store.read_metadata().unwrap(),
+    };
+    let dialog = TuiApp::prepare_question_dialog(
+        &run,
+        "plan",
+        Some(
+            &crate::task_runner::ActionableBlockedTaskRecovery::Checkpoint {
+                step_id: "plan".into(),
+                presentation: UserQuestionPresentation::Failure {
+                    step: "plan".into(),
+                },
+            },
+        ),
+    )
+    .unwrap();
+    assert!(dialog.failed_plan);
+    assert_eq!(
+        dialog.question,
+        "Step failed: plan exploded\nRetry it or keep the task blocked.\nWorktree recovery failed: Saved checkout is locked"
+    );
+
+    let (mut app, app_tx, log_tx) = test_app_with_channels(root);
+    app.max_active_tasks = 0;
+    app.recent_tasks = vec![run.clone()];
+    let selection = TaskCardSelection::Recent(run.metadata.id);
+    app.selected_task_card = Some(selection);
+    click_dashboard_resume(&mut app, selection, &app_tx, &log_tx);
+    let text = render_to_text(&mut app, 120, 34);
+    assert!(text.contains("Retry it or keep the task blocked"), "{text}");
+    assert!(text.contains("Worktree recovery failed:"), "{text}");
+    assert!(text.contains("Saved checkout"), "{text}");
+    assert!(!text.contains("[ Continue ]"), "{text}");
+    assert_eq!(
+        app.layout
+            .approval_button_hits
+            .iter()
+            .map(|h| h.button)
+            .collect::<Vec<_>>(),
+        [ApprovalButton::Retry, ApprovalButton::Block]
+    );
+}

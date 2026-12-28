@@ -2651,6 +2651,7 @@ fn text_only_dialog(
 ) -> UserQuestionDialog {
     UserQuestionDialog {
         failed_git: false,
+        failed_plan: false,
         finish_without_patch: false,
         explain: None,
         key: UserQuestionKey::question(uuid::Uuid::nil(), "ask"),

@@ -3231,6 +3231,7 @@ impl TuiApp {
             };
         Some(UserQuestionDialog {
             failed_git: false,
+            failed_plan: false,
             finish_without_patch: false,
             explain,
             key,

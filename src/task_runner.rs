@@ -8251,6 +8251,8 @@ fn queue_failure_checkpoint(
         }
     ) {
         git_failure_question(store.root(), metadata, &step.id)
+    } else if step_is_workflow_plan_checkpoint(step) {
+        format!("Step '{}' failed. Retry it or stop the workflow.", step.id)
     } else if step.id == "replan" {
         "Replan failed. Retry, Use original plan, or Stop.".to_owned()
     } else if step.harness_role == Some(HarnessRole::Refactor) {
@@ -9431,6 +9433,17 @@ pub(crate) fn is_git_tool_step(graph: &WorkflowGraph, step_id: &str) -> bool {
             }
         )
     })
+}
+
+fn step_is_workflow_plan_checkpoint(step: &Step) -> bool {
+    step.harness_role == Some(HarnessRole::WorkflowPlan)
+        && step.checkpoint_kind() == Some(StepCheckpointKind::WorkflowPlan)
+}
+
+pub(crate) fn is_workflow_plan_checkpoint_step(graph: &WorkflowGraph, step_id: &str) -> bool {
+    graph
+        .step(step_id)
+        .is_some_and(step_is_workflow_plan_checkpoint)
 }
 
 fn git_step_original_patch_path(store: &ArtifactStore, step: &Step) -> Utf8PathBuf {
@@ -12362,6 +12375,12 @@ pub(crate) fn accept_with_models(
     {
         bail!(
             "Git failed. Retry the step with --reject or stop with --dismiss. Git cannot be skipped."
+        );
+    }
+    if matches!(&approval, WaitingCheckpointStep::Failure { step } if is_workflow_plan_checkpoint_step(&graph, &step.id))
+    {
+        bail!(
+            "Plan failed. Retry the step with --reject or stop with --dismiss. A failed Plan cannot be skipped."
         );
     }
     let planning = matches!(approval, WaitingCheckpointStep::Plan { .. })

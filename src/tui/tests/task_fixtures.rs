@@ -982,6 +982,30 @@ pub(in crate::tui) fn waiting_question_task_with_id(
             .unwrap();
             git.prompt_catalog_id = "workflow.plan_implement_review.git".into();
             git
+        } else if workflow_id == "plan_failure" {
+            Step::harness_markdown(
+                step.clone(),
+                HarnessKind::FakeCodex,
+                "plan",
+                vec![source_step_id],
+                StepMode::ReadOnly,
+                Duration::from_secs(1),
+                PermissionPosture::ReadOnly,
+            )
+            .unwrap()
+            .with_harness_role(crate::workflows::types::HarnessRole::WorkflowPlan)
+        } else if workflow_id == "replan_failure" {
+            Step::harness_markdown(
+                step.clone(),
+                HarnessKind::FakeCodex,
+                "replan",
+                vec![source_step_id],
+                StepMode::ReadOnly,
+                Duration::from_secs(1),
+                PermissionPosture::ReadOnly,
+            )
+            .unwrap()
+            .with_harness_role(crate::workflows::types::HarnessRole::Replan)
         } else {
             Step::tool::<GateResult>(
                 step.clone(),

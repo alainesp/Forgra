@@ -252,6 +252,208 @@ fn ordinary_blocked_failure_keeps_checkpoint_behavior_and_is_not_reset() {
     );
 }
 
+fn failed_waiting_checkpoint_task(
+    target: &Utf8Path,
+    step: &Step,
+    workflow_id: &str,
+) -> ArtifactStore {
+    let graph = WorkflowGraph::new(vec![step.clone()]).unwrap();
+    let mut metadata = TaskMetadata::new(
+        workflow_id,
+        target.to_path_buf(),
+        None,
+        TaskKind::Workflow,
+        1,
+    );
+    metadata.set_test_graph(graph);
+    let mut step_meta = StepTaskMetadata::pending(step);
+    step_meta.attempts = 1;
+    metadata.steps = vec![step_meta];
+    let store = ArtifactStore::create(target, &metadata).unwrap();
+    let mut metadata = store.read_metadata().unwrap();
+    queue_failure_checkpoint(&store, &mut metadata, step, "planning exploded").unwrap();
+    store
+}
+
+#[test]
+fn failed_plan_checkpoint_refuses_accept_without_mutation() {
+    let (_temp, target) = temp_git_repo();
+    let plan = markdown_plan_step("plan", HarnessKind::FakeCodex, Vec::new()).unwrap();
+    let store = failed_waiting_checkpoint_task(&target, &plan, "failed_plan");
+    let task_id = store.task_id();
+    let before = store.read_metadata().unwrap();
+    let question_before = fs::read(store.question_path("plan")).unwrap();
+
+    let error = accept_plan_approval(&target, task_id, "plan").unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("A failed Plan cannot be skipped"),
+        "{error:#}"
+    );
+
+    let after = store.read_metadata().unwrap();
+    assert_eq!(after.status, before.status);
+    assert_eq!(
+        after.step("plan").unwrap().status,
+        StepStatus::WaitingForUser
+    );
+    assert_eq!(
+        after.step("plan").unwrap().pending_question,
+        before.step("plan").unwrap().pending_question
+    );
+    assert_eq!(after.step("plan").unwrap().attempts, 1);
+    assert_eq!(
+        fs::read(store.question_path("plan")).unwrap(),
+        question_before
+    );
+    assert!(store.failure_retries_for_step("plan").unwrap().is_empty());
+}
+
+#[test]
+fn failed_plan_checkpoint_retry_resets_and_dismiss_blocks() {
+    let (_temp, target) = temp_git_repo();
+    let plan = markdown_plan_step("plan", HarnessKind::FakeCodex, Vec::new()).unwrap();
+    let store = failed_waiting_checkpoint_task(&target, &plan, "failed_plan_retry");
+    let task_id = store.task_id();
+
+    reject_plan_approval(&target, task_id, "plan", "try again").unwrap();
+    let metadata = store.read_metadata().unwrap();
+    assert_eq!(metadata.step("plan").unwrap().status, StepStatus::Pending);
+    let retries = store.failure_retries_for_step("plan").unwrap();
+    assert_eq!(retries.len(), 1);
+    assert_eq!(retries[0].feedback, "try again");
+
+    let (_temp, target) = temp_git_repo();
+    let plan = markdown_plan_step("plan", HarnessKind::FakeCodex, Vec::new()).unwrap();
+    let store = failed_waiting_checkpoint_task(&target, &plan, "failed_plan_dismiss");
+    let task_id = store.task_id();
+    let outcome = dismiss_plan_approval(&target, task_id, "plan").unwrap();
+    assert_eq!(outcome.status, TaskStatus::Blocked);
+    assert_eq!(
+        store.read_metadata().unwrap().step("plan").unwrap().status,
+        StepStatus::Blocked
+    );
+}
+
+#[test]
+fn generic_failed_steps_still_accept_and_skip_including_id_plan() {
+    let (_temp, target) = temp_git_repo();
+    let gate = read_only_step::<GateResult>("gate", HarnessKind::FakeCodex, Vec::new()).unwrap();
+    let store = failed_waiting_checkpoint_task(&target, &gate, "failed_generic");
+    accept_plan_approval(&target, store.task_id(), "gate").unwrap();
+    assert_eq!(
+        store.read_metadata().unwrap().step("gate").unwrap().status,
+        StepStatus::Skipped
+    );
+
+    let (_temp, target) = temp_git_repo();
+    let generic_plan =
+        read_only_step::<GateResult>("plan", HarnessKind::FakeCodex, Vec::new()).unwrap();
+    let store = failed_waiting_checkpoint_task(&target, &generic_plan, "failed_generic_plan");
+    accept_plan_approval(&target, store.task_id(), "plan").unwrap();
+    assert_eq!(
+        store.read_metadata().unwrap().step("plan").unwrap().status,
+        StepStatus::Skipped
+    );
+}
+
+#[test]
+fn queued_failure_questions_use_retry_stop_only_for_workflow_plan() {
+    let (_temp, target) = temp_git_repo();
+    let plan = markdown_plan_step("plan", HarnessKind::FakeCodex, Vec::new()).unwrap();
+    let store = failed_waiting_checkpoint_task(&target, &plan, "queued_plan_failure");
+    let queued: QueuedUserQuestion = read_json(store.question_path("plan")).unwrap();
+    assert_eq!(
+        queued.question,
+        "Step 'plan' failed. Retry it or stop the workflow."
+    );
+
+    let (_temp, target) = temp_git_repo();
+    let replan = Step::harness_markdown(
+        "replan",
+        HarnessKind::FakeCodex,
+        "replan",
+        Vec::new(),
+        StepMode::ReadOnly,
+        TEST_STEP_TIMEOUT,
+        PermissionPosture::ReadOnly,
+    )
+    .unwrap()
+    .with_harness_role(HarnessRole::Replan);
+    let store = failed_waiting_checkpoint_task(&target, &replan, "queued_replan_failure");
+    let queued: QueuedUserQuestion = read_json(store.question_path("replan")).unwrap();
+    assert_eq!(
+        queued.question,
+        "Replan failed. Retry, Use original plan, or Stop."
+    );
+
+    let (_temp, target) = temp_git_repo();
+    let gate = read_only_step::<GateResult>("gate", HarnessKind::FakeCodex, Vec::new()).unwrap();
+    let store = failed_waiting_checkpoint_task(&target, &gate, "queued_generic_failure");
+    let queued: QueuedUserQuestion = read_json(store.question_path("gate")).unwrap();
+    assert_eq!(
+        queued.question,
+        "Step 'gate' failed. Continue to skip this step, retry it, or stop the workflow."
+    );
+}
+
+#[test]
+fn failed_replan_still_accepts_original_plan_fallback() {
+    let (_temp, target) = temp_git_repo();
+    let plan = markdown_plan_step("plan", HarnessKind::FakeCodex, Vec::new())
+        .unwrap()
+        .with_automation(StepAutomationMode::Automatic);
+    let replan = Step::harness_markdown(
+        "replan",
+        HarnessKind::FakeCodex,
+        "replan",
+        vec!["plan".to_owned()],
+        StepMode::ReadOnly,
+        TEST_STEP_TIMEOUT,
+        PermissionPosture::ReadOnly,
+    )
+    .unwrap()
+    .with_harness_role(HarnessRole::Replan)
+    .with_automation(StepAutomationMode::Automatic);
+    let graph = WorkflowGraph::new(vec![plan.clone(), replan.clone()]).unwrap();
+    let mut metadata = TaskMetadata::new(
+        "failed_replan_fallback",
+        target.clone(),
+        None,
+        TaskKind::Workflow,
+        1,
+    );
+    metadata.set_test_graph(graph);
+    let mut plan_meta = StepTaskMetadata::pending(&plan);
+    plan_meta.attempts = 1;
+    let mut replan_meta = StepTaskMetadata::pending(&replan);
+    replan_meta.attempts = 1;
+    metadata.steps = vec![plan_meta, replan_meta];
+    let store = ArtifactStore::create(&target, &metadata).unwrap();
+    store
+        .write_markdown_artifact("plan", "## Plan\n- original")
+        .unwrap();
+    let mut metadata = store.read_metadata().unwrap();
+    let original = metadata.latest_step_execution("plan").unwrap().sequence;
+    metadata
+        .update_step("plan", |step| {
+            step.status = StepStatus::Completed;
+        })
+        .unwrap();
+    metadata
+        .step_mut("replan")
+        .unwrap()
+        .retry_state
+        .original_plan = Some(original);
+    queue_failure_checkpoint(&store, &mut metadata, &replan, "replan offline").unwrap();
+
+    accept_plan_approval(&target, store.task_id(), "replan").unwrap();
+    let metadata = store.read_metadata().unwrap();
+    assert_eq!(metadata.step("replan").unwrap().status, StepStatus::Skipped);
+    assert_eq!(metadata.step("plan").unwrap().status, StepStatus::Completed);
+}
+
 #[test]
 fn blocked_checkpoint_acceptance_reopens_all_actionable_checkpoint_types() {
     let (_temp, target) = temp_git_repo();

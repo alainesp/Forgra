@@ -3664,6 +3664,7 @@ mod tests {
     fn adaptive_question_recalculates_height_and_accounts_for_label_clipping() {
         let mut question = UserQuestionDialog {
             failed_git: false,
+            failed_plan: false,
             finish_without_patch: false,
             explain: None,
             key: UserQuestionKey::Workflow {
@@ -6167,6 +6168,7 @@ fn live_user_question_dialog_for(app: &TuiApp, task_key: TaskKey) -> Option<User
     }
     Some(UserQuestionDialog {
         failed_git: false,
+        failed_plan: false,
         finish_without_patch: false,
         explain: question.explain.clone(),
         key: UserQuestionKey::question(task_id, question.step_id.clone()),
@@ -6274,6 +6276,9 @@ fn blocked_checkpoint_question(
                 .to_owned()
         }
         UserQuestionPresentation::Failure { .. } if run.metadata.runtime_graph().is_some_and(|g| crate::task_runner::is_git_tool_step(&g, step_id)) => crate::task_runner::GIT_FAILURE_ACTION.into(),
+        UserQuestionPresentation::Failure { .. } if run.metadata.runtime_graph().is_some_and(|g| crate::task_runner::is_workflow_plan_checkpoint_step(&g, step_id)) => format!(
+            "Step failed: {block_reason}\nRetry it or keep the task blocked."
+        ),
         UserQuestionPresentation::Failure { .. } => format!(
             "Step failed: {block_reason}\nContinue to skip it, retry it, or keep the task blocked."
         ),
@@ -8176,7 +8181,11 @@ fn approval_dialog_buttons_for_question(
             ApprovalButton::Block,
         ]);
     }
-    if question.failed_git || unreadable_review || tests_retry_required(question) {
+    if question.failed_git
+        || question.failed_plan
+        || unreadable_review
+        || tests_retry_required(question)
+    {
         return Some(&[ApprovalButton::Retry, ApprovalButton::Block]);
     }
     match (
@@ -8191,7 +8200,7 @@ fn approval_dialog_buttons_for_question(
 }
 
 fn approval_dialog_default_button(question: &UserQuestionDialog) -> ApprovalButton {
-    if question.failed_git {
+    if question.failed_git || question.failed_plan {
         return ApprovalButton::Retry;
     }
     if matches!(
@@ -11254,6 +11263,7 @@ impl TuiApp {
             let pending = session.pending_question.as_ref()?;
             Some(UserQuestionDialog {
                 failed_git: false,
+                failed_plan: false,
                 finish_without_patch: false,
                 explain: pending.explain.clone(),
                 key: UserQuestionKey::codex_session(tab.id, turn_generation),
@@ -11537,9 +11547,16 @@ impl TuiApp {
                 .metadata
                 .runtime_graph()
                 .is_some_and(|g| crate::task_runner::is_git_tool_step(&g, step_id));
+        let failed_plan = matches!(presentation, UserQuestionPresentation::Failure { .. })
+            && run
+                .metadata
+                .runtime_graph()
+                .is_some_and(|g| crate::task_runner::is_workflow_plan_checkpoint_step(&g, step_id));
         if failed_git {
             question =
                 crate::task_runner::git_failure_question(&run.task_dir, &run.metadata, step_id);
+        } else if failed_plan && value.is_some() {
+            question = format!("Step '{step_id}' failed. Retry it or stop the workflow.");
         }
         let restored_indices = value
             .as_ref()
@@ -11679,6 +11696,7 @@ impl TuiApp {
         };
         Some(UserQuestionDialog {
             failed_git,
+            failed_plan,
             finish_without_patch,
             explain: value
                 .as_ref()
@@ -13019,6 +13037,7 @@ impl TuiApp {
             current.key == displayed.key
                 && current.question_path == displayed.question_path
                 && current.failed_git == displayed.failed_git
+                && current.failed_plan == displayed.failed_plan
                 && current.question == displayed.question
                 && current.explain == displayed.explain
                 && current.question_kind == displayed.question_kind

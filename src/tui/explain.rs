@@ -1119,6 +1119,7 @@ mod tests {
         crate::acp::tag_question_request(&mut question);
         UserQuestionDialog {
             failed_git: false,
+            failed_plan: false,
             finish_without_patch: false,
             explain: Some(ExplainIdentity::new(true)),
             key: UserQuestionKey::codex_session(1, 1),

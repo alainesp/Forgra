@@ -489,6 +489,18 @@ fn saved_turn_id(state: &State) -> Option<String> {
         .or_else(|| state.pending.as_ref().map(|p| p.identity.clone()))
 }
 
+/// Message items carry reply or prompt text that continuation must verify
+/// exactly. Tool and notice items carry display output only (Muse keeps the
+/// full output behind `outputRef`), so their truncation or late lifecycle
+/// updates never change what the user saw as the saved reply.
+fn is_message_item(item: &Value) -> bool {
+    matches!(item["kind"].as_str(), Some("agentMessage" | "userMessage"))
+}
+
+fn truncated_message(item: &Value) -> bool {
+    is_message_item(item) && item["truncated"] == true
+}
+
 type ItemTexts = Vec<(String, u64, String)>;
 type TurnItems = Vec<(String, ItemTexts)>;
 
@@ -563,7 +575,7 @@ fn verify_saved_turn(
     ensure!(
         !items
             .iter()
-            .any(|i| i["turnId"] == turn && i["truncated"] == true),
+            .any(|i| i["turnId"] == turn && truncated_message(i)),
         "{}",
         conflict("Muse saved reply is incomplete")
     );
@@ -595,15 +607,19 @@ fn verify_saved_turn(
 }
 
 fn background_turns(items: &[Value], saved_turn: &str) -> Result<TurnItems> {
+    // Anchor on the saved turn's last message, not its last item: a
+    // backgrounded tool can receive late lifecycle events after the reply,
+    // and those must not hide background replies ordered before them.
     let saved_index = items
         .iter()
-        .rposition(|i| i["turnId"] == saved_turn)
+        .rposition(|i| i["turnId"] == saved_turn && is_message_item(i))
+        .or_else(|| items.iter().rposition(|i| i["turnId"] == saved_turn))
         .ok_or_else(|| conflict("Muse saved turn is missing"))?;
     let mut order: Vec<String> = Vec::new();
     let mut by_turn: TurnItems = Vec::new();
     for item in &items[saved_index + 1..] {
         ensure!(
-            item["truncated"] != true,
+            !truncated_message(item),
             "{}",
             conflict("Muse background history is incomplete")
         );
@@ -614,6 +630,10 @@ fn background_turns(items: &[Value], saved_turn: &str) -> Result<TurnItems> {
         let kind = item["kind"].as_str().unwrap_or_default();
         if kind == "userMessage" {
             return Err(conflict("Muse has a new user message"));
+        }
+        if turn == saved_turn {
+            // Late lifecycle of a tool the saved turn backgrounded.
+            continue;
         }
         if kind != "agentMessage"
             || item["messagePhase"] != "finalAnswer"
@@ -766,7 +786,12 @@ fn classify_delta(
                     return Err(conflict("Muse has a new user message"));
                 }
                 if saved_turn.as_deref() == Some(turn) {
-                    return Err(conflict("Muse saved turn was changed"));
+                    if is_message_item(item) {
+                        return Err(conflict("Muse saved turn was changed"));
+                    }
+                    // A command the saved turn backgrounded can finish or be
+                    // cancelled after the turn completed (e.g. at host exit).
+                    continue;
                 }
                 seen_turns.insert(turn.to_owned());
                 if kind != "agentMessage"
@@ -1872,7 +1897,7 @@ async fn turn_history(rpc: &mut Rpc, state: &State, start: &Value) -> Result<Vec
             if item["turnId"] != turn {
                 continue;
             }
-            ensure!(item["truncated"] != true, "Truncated Muse history item");
+            ensure!(!truncated_message(item), "Truncated Muse history item");
             let method = if item["status"] == "completed" {
                 "item/completed"
             } else {
@@ -1925,7 +1950,7 @@ async fn page_history(rpc: &mut Rpc, id: &str, after: &str, next: &str) -> Resul
             }
             ensure!(
                 p["sessionId"] == id
-                    && p["item"]["truncated"] != true
+                    && !truncated_message(&p["item"])
                     && event["method"] != "view/gap",
                 "Foreign or truncated Muse history"
             );

@@ -785,6 +785,53 @@ impl Chat for RecordingChat {
     }
 }
 
+struct PendingChat {
+    answers: bool,
+}
+
+#[async_trait::async_trait]
+impl Chat for PendingChat {
+    fn stream(&mut self, _: HarnessStreamEvent) -> Result<()> {
+        Ok(())
+    }
+    fn approval(&mut self, _: approval::Resolution) -> Result<()> {
+        Ok(())
+    }
+    fn verify_permissions(&self) -> Result<()> {
+        Ok(())
+    }
+    async fn opened(&mut self, _: &str) -> Result<()> {
+        Ok(())
+    }
+    async fn sent(&mut self) -> Result<()> {
+        Ok(())
+    }
+    async fn question(&mut self, q: HarnessUserQuestion) -> Result<HarnessLiveAnswer> {
+        if !self.answers {
+            anyhow::bail!("simulated unanswered question");
+        }
+        let token = crate::acp::question_request_token(&q.question).unwrap();
+        Ok(HarnessLiveAnswer {
+            selected_index: 0,
+            selected_indices: vec![],
+            notes: None,
+            answer: json!({"acpRequest":token,"index":1}),
+        })
+    }
+    async fn delivery(&mut self, _: Uuid, _: crate::acp::Delivery) -> Result<()> {
+        Ok(())
+    }
+    fn steer(&mut self) -> Option<&mut tokio::sync::mpsc::UnboundedReceiver<crate::acp::Steer>> {
+        None
+    }
+}
+
+fn tool_item(turn: &str, status: &str, truncated: bool) -> Value {
+    json!({"itemId":"tool","kind":"toolCall","tool":"powershell","turnId":turn,
+        "revision":3,"status":status,"truncated":truncated,
+        "visibleOutput":"partial output","outputRef":"muse-output://tool"})
+}
+
 fn agent_item(turn: &str, id: &str, text: &str, status: &str) -> Value {
     json!({"itemId":id,"kind":"agentMessage","turnId":turn,"revision":2,
         "status":status,"text":text,"messagePhase":"finalAnswer"})
@@ -915,6 +962,399 @@ async fn muse_benign_background_tail_advances_watermark() -> Result<()> {
     let saved = Recovery::load(&path)?;
     assert_eq!(saved.turn.as_deref(), Some("t2"));
     assert_eq!(saved.cursor, "done2");
+    Ok(())
+}
+
+#[tokio::test]
+async fn muse_saved_turn_tool_tail_after_completion_continues() -> Result<()> {
+    let (_dir, root) = crate::test_support::temp_git_repo();
+    let req = request(&root, "chat");
+    let path = first_chat_turn(&root, &req).await?;
+    reply(&root, "session/read", completed(&root, "done", "t"), &[]);
+    reply(
+        &root,
+        "session/resume",
+        resume_view(
+            &root,
+            "350",
+            vec![
+                agent_item("t", "agent", "reply one", "completed"),
+                tool_item("t", "cancelled", true),
+                json!({"itemId":"notice","kind":"overdueNotice","turnId":"01a2bb3d-361e",
+                    "revision":1,"status":"completed"}),
+            ],
+            json!({"turnId":"01a2bb3d-361e","terminal":"cancelled"}),
+            "idle",
+            json!(null),
+        ),
+        &[],
+    );
+    let bg = "01a2bb3d-361e";
+    let mut updated = tool_item("t", "cancelled", true);
+    updated["revision"] = json!(2);
+    page_reply(
+        &root,
+        vec![
+            delta_ev(
+                "session/branchChanged",
+                json!({"sessionId":"chat","viewCursor":"341"}),
+            ),
+            delta_ev(
+                "turn/started",
+                json!({"sessionId":"chat","turnId":bg,"viewCursor":"342"}),
+            ),
+            delta_ev(
+                "item/completed",
+                json!({"sessionId":"chat","viewCursor":"343","item":{"itemId":"notice",
+                    "kind":"overdueNotice","turnId":bg,"revision":1,"status":"completed"}}),
+            ),
+            delta_ev(
+                "turn/modelAttemptStarted",
+                json!({"sessionId":"chat","turnId":bg,"viewCursor":"344"}),
+            ),
+            delta_ev(
+                "turn/completed",
+                json!({"sessionId":"chat","turnId":bg,"terminal":"cancelled","viewCursor":"345"}),
+            ),
+            delta_ev(
+                "item/updated",
+                json!({"sessionId":"chat","viewCursor":"346","item":updated}),
+            ),
+            delta_ev(
+                "item/updated",
+                json!({"sessionId":"chat","viewCursor":"347","item":tool_item("t","cancelled",true)}),
+            ),
+            delta_ev(
+                "item/completed",
+                json!({"sessionId":"chat","viewCursor":"348","item":tool_item("t","cancelled",true)}),
+            ),
+            delta_ev(
+                "session/branchChanged",
+                json!({"sessionId":"chat","viewCursor":"349"}),
+            ),
+            delta_ev(
+                "session/branchChanged",
+                json!({"sessionId":"chat","viewCursor":"350"}),
+            ),
+        ],
+        "350",
+    );
+    second_turn(&root, "reply two");
+    let mut chat = RecordingChat::new();
+    let out = execute(&req, "Next", false, Some(&mut chat)).await?;
+    assert_eq!(out.text, "reply two");
+    assert!(chat.messages.is_empty(), "{:?}", chat.log);
+    assert_eq!(chat.log, ["opened", "prompt_ready", "sent"]);
+    assert_eq!(requests(&root, "turn/start").len(), 2);
+    let saved = Recovery::load(&path)?;
+    assert_eq!(saved.turn.as_deref(), Some("t2"));
+    assert_eq!(saved.cursor, "done2");
+    Ok(())
+}
+
+#[tokio::test]
+async fn muse_saved_tool_tail_after_background_reply_still_imports_catch_up() -> Result<()> {
+    let (_dir, root) = crate::test_support::temp_git_repo();
+    let req = request(&root, "chat");
+    let path = first_chat_turn(&root, &req).await?;
+    reply(&root, "session/read", completed(&root, "done", "t"), &[]);
+    reply(
+        &root,
+        "session/resume",
+        resume_view(
+            &root,
+            "350",
+            vec![
+                agent_item("t", "agent", "reply one", "completed"),
+                agent_item("bg", "bgItem", "Background hello", "completed"),
+                tool_item("t", "cancelled", true),
+            ],
+            json!({"turnId":"bg","terminal":"completed"}),
+            "idle",
+            json!(null),
+        ),
+        &[],
+    );
+    page_reply(
+        &root,
+        vec![
+            delta_ev(
+                "session/branchChanged",
+                json!({"sessionId":"chat","viewCursor":"341"}),
+            ),
+            delta_ev(
+                "turn/started",
+                json!({"sessionId":"chat","turnId":"bg","viewCursor":"342"}),
+            ),
+            delta_ev(
+                "item/completed",
+                json!({"sessionId":"chat","viewCursor":"343",
+                    "item":agent_item("bg","bgItem","Background hello","completed")}),
+            ),
+            delta_ev(
+                "turn/completed",
+                json!({"sessionId":"chat","turnId":"bg","terminal":"completed","viewCursor":"344"}),
+            ),
+            delta_ev(
+                "item/updated",
+                json!({"sessionId":"chat","viewCursor":"345","item":tool_item("t","cancelled",true)}),
+            ),
+            delta_ev(
+                "item/completed",
+                json!({"sessionId":"chat","viewCursor":"346","item":tool_item("t","cancelled",true)}),
+            ),
+            delta_ev(
+                "session/branchChanged",
+                json!({"sessionId":"chat","viewCursor":"350"}),
+            ),
+        ],
+        "350",
+    );
+    second_turn(&root, "reply two");
+    let mut chat = RecordingChat::new();
+    let out = execute(&req, "Next", false, Some(&mut chat)).await?;
+    assert_eq!(out.text, "reply two");
+    assert_eq!(chat.log, ["catch_up", "opened", "prompt_ready", "sent"]);
+    assert_eq!(chat.messages.len(), 1);
+    assert!(
+        chat.messages[0][0].body().contains("Background hello"),
+        "{}",
+        chat.messages[0][0].body()
+    );
+    assert_eq!(requests(&root, "turn/start").len(), 2);
+    let saved = Recovery::load(&path)?;
+    assert_eq!(saved.turn.as_deref(), Some("t2"));
+    assert_eq!(saved.cursor, "done2");
+    Ok(())
+}
+
+#[tokio::test]
+async fn muse_truncated_or_changed_saved_message_is_still_a_conflict() -> Result<()> {
+    let (_dir, root) = crate::test_support::temp_git_repo();
+    let req = request(&root, "chat");
+    let path = first_chat_turn(&root, &req).await?;
+    reply(&root, "session/read", completed(&root, "done", "t"), &[]);
+
+    // (a) The saved agentMessage itself is truncated.
+    let mut truncated = agent_item("t", "agent", "reply one", "completed");
+    truncated["truncated"] = json!(true);
+    reply(
+        &root,
+        "session/resume",
+        resume_view(
+            &root,
+            "341",
+            vec![truncated],
+            json!({"turnId":"t","terminal":"completed"}),
+            "idle",
+            json!(null),
+        ),
+        &[],
+    );
+    let mut chat = RecordingChat::new();
+    let error = execute(&req, "Next", false, Some(&mut chat))
+        .await
+        .err()
+        .unwrap();
+    assert!(
+        format!("{error:#}").contains("saved reply is incomplete"),
+        "{error:#}"
+    );
+    assert!(format!("{error:#}").contains("/fresh"), "{error:#}");
+    assert!(
+        !chat.log.iter().any(|e| e == "prompt_ready"),
+        "{:?}",
+        chat.log
+    );
+    assert_eq!(requests(&root, "turn/start").len(), 1);
+    assert_eq!(Recovery::load(&path)?.cursor, "done");
+
+    // (b) A delta rewrites the saved turn's agentMessage.
+    reply(
+        &root,
+        "session/resume",
+        resume_view(
+            &root,
+            "341",
+            vec![agent_item("t", "agent", "reply one", "completed")],
+            json!({"turnId":"t","terminal":"completed"}),
+            "idle",
+            json!(null),
+        ),
+        &[],
+    );
+    page_reply(
+        &root,
+        vec![delta_ev(
+            "item/updated",
+            json!({"sessionId":"chat","viewCursor":"341",
+                "item":agent_item("t","agent","rewritten","completed")}),
+        )],
+        "341",
+    );
+    let mut chat = RecordingChat::new();
+    let error = execute(&req, "Next", false, Some(&mut chat))
+        .await
+        .err()
+        .unwrap();
+    assert!(
+        format!("{error:#}").contains("saved turn was changed"),
+        "{error:#}"
+    );
+    assert!(
+        !chat.log.iter().any(|e| e == "prompt_ready"),
+        "{:?}",
+        chat.log
+    );
+    assert_eq!(requests(&root, "turn/start").len(), 1);
+    assert_eq!(Recovery::load(&path)?.cursor, "done");
+
+    // (c) A background agentMessage is truncated in the paged delta.
+    reply(
+        &root,
+        "session/resume",
+        resume_view(
+            &root,
+            "341",
+            vec![agent_item("t", "agent", "reply one", "completed")],
+            json!({"turnId":"t","terminal":"completed"}),
+            "idle",
+            json!(null),
+        ),
+        &[],
+    );
+    let mut bg_truncated = agent_item("bg", "bgItem", "Background hello", "completed");
+    bg_truncated["truncated"] = json!(true);
+    page_reply(
+        &root,
+        vec![delta_ev(
+            "item/completed",
+            json!({"sessionId":"chat","viewCursor":"341","item":bg_truncated}),
+        )],
+        "341",
+    );
+    let mut chat = RecordingChat::new();
+    let error = execute(&req, "Next", false, Some(&mut chat))
+        .await
+        .err()
+        .unwrap();
+    assert!(
+        format!("{error:#}").contains("Muse history is unavailable"),
+        "{error:#}"
+    );
+    assert!(format!("{error:#}").contains("/fresh"), "{error:#}");
+    assert!(
+        !chat.log.iter().any(|e| e == "prompt_ready"),
+        "{:?}",
+        chat.log
+    );
+    assert_eq!(requests(&root, "turn/start").len(), 1);
+    assert_eq!(Recovery::load(&path)?.cursor, "done");
+    Ok(())
+}
+
+#[tokio::test]
+async fn muse_pending_turn_recovers_with_truncated_tool_output() -> Result<()> {
+    let (_dir, root) = crate::test_support::temp_git_repo();
+    let req = request(&root, "chat");
+    let path = req
+        .execution
+        .workspace
+        .muse_recovery
+        .as_ref()
+        .unwrap()
+        .path
+        .clone();
+    let approval = json!({"sessionId":"chat","turnId":"t","approvalId":"a","toolName":"read",
+        "currentRequirementId":{"approvalId":"a","sourceIndex":0},
+        "availableChoices":[{"scope":"once","choiceId":"once","decision":"approved","label":"Once"}]});
+    reply(
+        &root,
+        "turn/start",
+        json!({"commandId":"$command","turnId":"t","status":"accepted",
+            "startedNewTurn":true,"disposition":"started"}),
+        &[json!({"jsonrpc":"2.0","id":99,"method":"approval/request","params":approval})],
+    );
+    reply(&root, "turn/interrupt", json!({}), &[]);
+    let mut unanswered = PendingChat { answers: false };
+    assert!(
+        execute(&req, "First", false, Some(&mut unanswered))
+            .await
+            .is_err()
+    );
+    let saved = Recovery::load(&path)?;
+    assert!(saved.pending.is_some());
+    assert_eq!(saved.turn.as_deref(), Some("t"));
+
+    let resume_with = |agent_truncated: bool| {
+        let mut agent = agent_item("t", "agent", "recovered reply", "completed");
+        agent["truncated"] = json!(agent_truncated);
+        let mut view = resume_view(
+            &root,
+            "350",
+            vec![tool_item("t", "completed", true), agent],
+            json!({"turnId":"prev","terminal":"completed"}),
+            "running",
+            json!("t"),
+        );
+        view["pendingRequests"] = json!([{"kind":"approval","approvalId":"a"}]);
+        view
+    };
+    let setup = |agent_truncated: bool| {
+        reply(&root, "session/read", completed(&root, "done", "t"), &[]);
+        reply(&root, "session/resume", resume_with(agent_truncated), &[]);
+        let mut page_agent = agent_item("t", "agent", "recovered reply", "completed");
+        page_agent["truncated"] = json!(agent_truncated);
+        page_reply(
+            &root,
+            vec![
+                delta_ev(
+                    "item/completed",
+                    json!({"sessionId":"chat","viewCursor":"349",
+                        "item":tool_item("t","completed",true)}),
+                ),
+                delta_ev(
+                    "item/completed",
+                    json!({"sessionId":"chat","viewCursor":"350","item":page_agent}),
+                ),
+            ],
+            "350",
+        );
+        reply(
+            &root,
+            "approval/listPending",
+            json!({"approvals":[approval.clone()]}),
+            &[],
+        );
+        reply(
+            &root,
+            "approval/decide",
+            json!({"commandId":"$command","status":"accepted","approvalId":"a"}),
+            &[
+                json!({"jsonrpc":"2.0","method":"turn/completed","params":{"sessionId":"chat",
+                "turnId":"t","terminal":"completed","viewCursor":"351"}}),
+            ],
+        );
+    };
+
+    // A truncated agentMessage for the pending turn still fails.
+    setup(true);
+    let mut chat = PendingChat { answers: true };
+    let error = execute(&req, "First", false, Some(&mut chat))
+        .await
+        .err()
+        .unwrap();
+    assert!(
+        format!("{error:#}").contains("Truncated Muse history item"),
+        "{error:#}"
+    );
+    assert!(requests(&root, "approval/decide").is_empty());
+
+    // Truncated tool output alone recovers through the answered approval.
+    setup(false);
+    let out = execute(&req, "First", false, Some(&mut chat)).await?;
+    assert_eq!(out.text, "recovered reply");
+    assert_eq!(requests(&root, "approval/decide").len(), 1);
     Ok(())
 }
 

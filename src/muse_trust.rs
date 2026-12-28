@@ -303,13 +303,11 @@ impl Policy {
                 self.trusted
             )),
             review_blocked: false,
-            reason: self.shell.then(|| {
-                if self.unsandboxed {
-                    format!("{SHELL_WARNING} Locally permitted commands may change files without a dialog")
-                } else {
-                    "Muse may run locally permitted commands that change files without a dialog".into()
-                }
-            }),
+            reason: if self.shell && self.unsandboxed {
+                Some(SHELL_WARNING.into())
+            } else {
+                None
+            },
         }
     }
 }
@@ -601,4 +599,34 @@ fn inspect(req: &HarnessRequest, chat: bool, consent: bool) -> Result<(Policy, O
             profiles: covered,
         }),
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn policy(shell: bool, unsandboxed: bool) -> Policy {
+        Policy {
+            write: false,
+            shell,
+            trusted: false,
+            unsandboxed,
+            mode: "onRequest".into(),
+            requested: None,
+        }
+    }
+
+    #[test]
+    fn audit_reason_only_for_unsandboxed_shell() {
+        let reason = policy(true, true).audit().reason;
+        assert_eq!(reason.as_deref(), Some(SHELL_WARNING));
+        let reason = reason.unwrap();
+        assert!(!reason.contains("Locally permitted commands may change files without a dialog"));
+        assert!(!reason.contains(
+            "Muse may run locally permitted commands that change files without a dialog"
+        ));
+        assert_eq!(policy(true, false).audit().reason, None);
+        assert_eq!(policy(false, true).audit().reason, None);
+        assert_eq!(policy(false, false).audit().reason, None);
+    }
 }

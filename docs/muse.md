@@ -10,7 +10,7 @@ Muse onboarding presets and new Settings assignments use Automatic model and eff
 
 On Windows, Linux and macOS, Forgra starts every native `muse serve` host with `--disable-sandbox`. There is no sandbox toggle or fallback. If the launcher rejects this flag, install a compatible Muse release before retrying. The flag leaves the approval mode, enabled tools and workspace trust unchanged.
 
-**Shell commands run as the local user. They can access files beyond the worktree and use the network.** Locally permitted commands can change files without a dialog. A workflow still runs in its isolated task worktree and goes through patch capture and queue delivery. A standalone chat runs in its selected directory.
+**Shell commands run as the local user. They can access files beyond the worktree and use the network.** A workflow still runs in its isolated task worktree and goes through patch capture and queue delivery. A standalone chat runs in its selected directory.
 
 | Operation | Shell | Direct writes | Required repository permissions |
 | --- | --- | --- | --- |

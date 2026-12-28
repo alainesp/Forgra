@@ -313,15 +313,7 @@ impl TuiApp {
                 {
                     self.start_model_catalog_refresh(_app_tx);
                     self.refresh_provider_account(_app_tx, &CancellationToken::new());
-                    if !self.doctor_pending {
-                        self.doctor_pending = true;
-                        let tx = _app_tx.clone();
-                        tokio::spawn(async move {
-                            if let Ok(report) = tokio::task::spawn_blocking(run_doctor).await {
-                                let _ = tx.send(TuiMessage::DoctorFinished(report));
-                            }
-                        });
-                    }
+                    self.start_full_doctor(_app_tx);
                 }
             }
             PaletteEntryKind::HarnessLimits => {

@@ -862,10 +862,7 @@ impl TuiApp {
     pub(super) fn check_opencode(&mut self, tx: &Tx) {
         self.invalidate_opencode_limits();
         self.start_model_catalog_refresh(tx);
-        let tx = tx.clone();
-        tokio::task::spawn_blocking(move || {
-            let _ = tx.send(TuiMessage::DoctorFinished(run_doctor()));
-        });
+        self.start_full_doctor(tx);
     }
     pub(super) fn pick_agent(&mut self) {
         let mut ids = self

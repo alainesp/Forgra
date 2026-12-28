@@ -510,12 +510,12 @@ pub(crate) async fn catalog() -> Result<HarnessCatalogEntry> {
     .await
 }
 
-pub(crate) async fn diagnose() -> HarnessCapability {
+pub(crate) async fn diagnose(detected: HarnessCapability) -> HarnessCapability {
     let mut report = HarnessCapability {
         name: "muse".into(),
-        path: None,
+        path: detected.path,
         available: false,
-        version: None,
+        version: detected.version,
         auth: "unknown".into(),
         adapter: "Muse Code launcher unavailable".into(),
     };
@@ -533,6 +533,8 @@ pub(crate) async fn diagnose() -> HarnessCapability {
     let started = tokio::time::Instant::now();
     let Ok(exe) = resolve_muse() else {
         log_failure(1, Stage::Launcher, started, Failure::Launcher, false);
+        report.path = None;
+        report.version = None;
         report.adapter.push_str(&format!(". {posture}"));
         return report;
     };
@@ -543,7 +545,6 @@ pub(crate) async fn diagnose() -> HarnessCapability {
         return report;
     };
     let root = dir.path();
-    report.version = usage::version(&exe, root).await;
     let mut stage = Stage::Startup;
     let started = tokio::time::Instant::now();
     match probe(&exe, root, &mut stage).await {

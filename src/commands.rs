@@ -48,13 +48,31 @@ fn resolve_muse_with(
     resolved
 }
 
+const MUSE_CHILD_ENV: [(&str, &str); 2] = [("MUSE_NO_AUTO_UPDATE", "1"), ("MUSE_LOGIN", "0")];
+
 pub(crate) fn muse_command(executable: &std::path::Path) -> Command {
     let mut command = Command::new(executable);
     configure_background_command(&mut command);
+    command.kill_on_drop(true);
+    for (name, value) in MUSE_CHILD_ENV {
+        command.env(name, value);
+    }
     command
-        .kill_on_drop(true)
-        .env("MUSE_NO_AUTO_UPDATE", "1")
-        .env("MUSE_LOGIN", "0");
+}
+
+/// Blocking twin of [`muse_command`] so Doctor probes share its noninteractive
+/// environment and windowless console instead of drifting from it.
+pub(crate) fn muse_std_command(executable: &std::path::Path) -> std::process::Command {
+    let mut command = std::process::Command::new(executable);
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+
+        command.creation_flags(windows_sys::Win32::System::Threading::CREATE_NO_WINDOW);
+    }
+    for (name, value) in MUSE_CHILD_ENV {
+        command.env(name, value);
+    }
     command
 }
 

@@ -253,11 +253,32 @@ fn check_tool(spec: &CommandSpec<'_>) -> ToolCheck {
     }
 }
 
-fn muse_launcher(path: Option<std::path::PathBuf>) -> HarnessCapability {
+const MUSE_VERSION_MAX_CHARS: usize = 80;
+
+/// Shared Muse capability for CLI Doctor, the TUI Doctor report and onboarding.
+///
+/// Detection only confirms that the launcher resolved and `muse --version`
+/// succeeded. `available` and the unknown authentication state stay as they
+/// were: no MSP session, sign-in, trust or turn readiness is claimed.
+pub(crate) fn check_muse_harness() -> HarnessCapability {
+    check_muse_harness_for_path(crate::commands::resolve_muse().ok(), DOCTOR_PROBE_TIMEOUT)
+}
+
+fn check_muse_harness_for_path(
+    path: Option<std::path::PathBuf>,
+    timeout: Duration,
+) -> HarnessCapability {
+    let version = path
+        .as_deref()
+        .and_then(|executable| muse_version_probe(executable, timeout));
+    muse_capability(path, version)
+}
+
+fn muse_capability(path: Option<std::path::PathBuf>, version: Option<String>) -> HarnessCapability {
     HarnessCapability {
         name: HarnessKind::Muse.harness_id().into(),
         available: false,
-        version: None,
+        version,
         path: path.map(|p| p.display().to_string()),
         auth: "unknown".into(),
         adapter: format!(
@@ -268,13 +289,57 @@ fn muse_launcher(path: Option<std::path::PathBuf>) -> HarnessCapability {
     }
 }
 
+fn muse_version_probe(executable: &Path, timeout: Duration) -> Option<String> {
+    // A temporary directory keeps the probe out of the repository whether it
+    // runs in the CLI or on a background TUI thread.
+    let neutral_dir = tempfile::tempdir().ok();
+    let mut command = crate::commands::muse_std_command(executable);
+    command.arg("--version");
+    match &neutral_dir {
+        Some(dir) => {
+            command.current_dir(dir.path());
+        }
+        None => {
+            command.current_dir(std::env::temp_dir());
+        }
+    }
+    let label = format!("{} --version", executable.display());
+    let output = run_blocking_command(
+        command,
+        label,
+        ProcessOptions {
+            deadline: Instant::now() + timeout,
+            timeout,
+            termination: ProcessTermination::ProcessTree,
+        },
+    )
+    .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    normalize_version_line(&output.stdout).or_else(|| normalize_version_line(&output.stderr))
+}
+
+fn normalize_version_line(bytes: &[u8]) -> Option<String> {
+    let text = String::from_utf8_lossy(bytes);
+    let line = text.lines().map(str::trim).find(|line| !line.is_empty())?;
+    let cleaned: String = line
+        .chars()
+        .map(|ch| if ch.is_control() { ' ' } else { ch })
+        .collect();
+    let redacted = crate::log_redaction::redact_secrets(cleaned.trim());
+    let bounded: String = redacted.chars().take(MUSE_VERSION_MAX_CHARS).collect();
+    let bounded = bounded.trim_end().to_owned();
+    (!bounded.is_empty()).then_some(bounded)
+}
+
 fn check_harness(harness: HarnessKind, options: DoctorOptions) -> HarnessCapability {
     if harness == HarnessKind::Codex {
         return check_codex_harness(options);
     }
     let name = harness.harness_id();
     if harness == HarnessKind::Muse {
-        return muse_launcher(crate::commands::resolve_muse().ok());
+        return check_muse_harness();
     }
     if harness == HarnessKind::Claude {
         return crate::claude::diagnose();
@@ -828,14 +893,149 @@ mod tests {
 
     #[test]
     fn muse_launcher_detection_never_verifies_access() {
-        let installed = muse_launcher(Some("fake-muse".into()));
+        let installed = muse_capability(Some("fake-muse".into()), Some("Muse Code 1.0".into()));
         assert_eq!(installed.path.as_deref(), Some("fake-muse"));
         assert!(installed.executable_available() && !installed.available);
-        assert_eq!(installed.version, None);
+        assert_eq!(installed.version.as_deref(), Some("Muse Code 1.0"));
+        assert_eq!(installed.auth, "unknown");
         assert!(installed.adapter.contains("--disable-sandbox"));
         assert!(installed.adapter.contains(crate::muse_trust::SHELL_WARNING));
         assert_eq!(installed.readiness(), Readiness::Unknown);
-        assert_eq!(muse_launcher(None).readiness(), Readiness::Unavailable);
+        assert_eq!(
+            muse_capability(None, None).readiness(),
+            Readiness::Unavailable
+        );
+        assert!(!muse_capability(None, None).executable_available());
+    }
+
+    #[test]
+    fn muse_doctor_probe_exposes_version_without_claiming_readiness() {
+        let temp = tempdir().unwrap();
+        let script = write_muse_script(temp.path(), MuseScriptMode::Success);
+        let capability = check_muse_harness_for_path(Some(script.clone()), DOCTOR_PROBE_TIMEOUT);
+
+        assert_eq!(
+            capability.path.as_deref(),
+            Some(script.display().to_string().as_str())
+        );
+        assert_eq!(capability.version.as_deref(), Some("Muse Code 9.9.9-test"));
+        assert!(!capability.available);
+        assert_eq!(capability.auth, "unknown");
+        assert!(capability.executable_available());
+        assert_eq!(capability.readiness(), Readiness::Unknown);
+    }
+
+    #[test]
+    fn muse_doctor_probe_failures_retain_launcher_without_version() {
+        let temp = tempdir().unwrap();
+        for mode in [MuseScriptMode::Empty, MuseScriptMode::Failure] {
+            let script = write_muse_script(temp.path(), mode);
+            let capability =
+                check_muse_harness_for_path(Some(script.clone()), DOCTOR_PROBE_TIMEOUT);
+            assert_eq!(
+                capability.path.as_deref(),
+                Some(script.display().to_string().as_str())
+            );
+            assert_eq!(capability.version, None);
+            assert!(!capability.available);
+            assert!(capability.executable_available());
+        }
+
+        let missing = temp.path().join("missing-muse.cmd");
+        let capability = check_muse_harness_for_path(Some(missing.clone()), Duration::from_secs(1));
+        assert_eq!(
+            capability.path.as_deref(),
+            Some(missing.display().to_string().as_str())
+        );
+        assert_eq!(capability.version, None);
+        assert!(capability.executable_available());
+    }
+
+    #[test]
+    fn muse_doctor_probe_timeout_terminates_process_tree() {
+        let temp = tempdir().unwrap();
+        let script = write_muse_script(temp.path(), MuseScriptMode::Hanging);
+        let timeout = Duration::from_secs(2);
+        let started = Instant::now();
+
+        let capability = check_muse_harness_for_path(Some(script), timeout);
+        assert_eq!(capability.version, None);
+        assert!(capability.path.is_some());
+        let elapsed = started.elapsed();
+        assert!(
+            elapsed < timeout + Duration::from_secs(3),
+            "probe took {elapsed:?}"
+        );
+        let lock = fs::File::open(temp.path().join("descendant.lock"))
+            .expect("muse-probe descendant did not start");
+        lock.try_lock()
+            .expect("muse-probe descendant survived the timeout");
+        assert_eq!(std::io::read_to_string(lock).unwrap(), "ready");
+    }
+
+    #[test]
+    fn muse_doctor_probe_uses_noninteractive_env_outside_repository() {
+        let temp = tempdir().unwrap();
+        let script = write_muse_record_script(temp.path());
+        let repo = std::env::current_dir().unwrap();
+        let capability = check_muse_harness_for_path(Some(script), DOCTOR_PROBE_TIMEOUT);
+
+        assert_eq!(capability.version.as_deref(), Some("Muse Code 9.9.9-test"));
+        let record = fs::read_to_string(temp.path().join("probe-record.txt")).unwrap();
+        assert!(record.contains("args:--version"), "{record}");
+        assert!(record.contains("no_auto=1"), "{record}");
+        assert!(record.contains("login=0"), "{record}");
+        let cwd = record
+            .lines()
+            .find_map(|line| line.strip_prefix("cwd:"))
+            .expect("probe did not record its working directory");
+        assert_ne!(cwd, repo.display().to_string());
+    }
+
+    #[test]
+    fn muse_doctor_probe_is_not_started_without_a_launcher() {
+        let capability = check_muse_harness_for_path(None, Duration::from_millis(1));
+        assert_eq!(capability.path, None);
+        assert_eq!(capability.version, None);
+        assert!(!capability.executable_available());
+        assert_eq!(capability.readiness(), Readiness::Unavailable);
+    }
+
+    #[test]
+    fn muse_version_line_is_one_safe_bounded_line() {
+        assert_eq!(
+            normalize_version_line(b"\r\nMuse\tCode\x1b[31m 1.0\r\nsecond line\n").as_deref(),
+            Some("Muse Code [31m 1.0")
+        );
+        assert_eq!(normalize_version_line(b" \r\n\t\n"), None);
+        let bounded = normalize_version_line("x".repeat(200).as_bytes()).unwrap();
+        assert_eq!(bounded.chars().count(), MUSE_VERSION_MAX_CHARS);
+    }
+
+    #[test]
+    fn muse_doctor_text_and_json_share_the_probe_capability() {
+        let temp = tempdir().unwrap();
+        let script = write_muse_script(temp.path(), MuseScriptMode::Success);
+        let capability = check_muse_harness_for_path(Some(script), DOCTOR_PROBE_TIMEOUT);
+        let report = DoctorReport {
+            tools: vec![],
+            harnesses: vec![capability],
+            config_trust_warnings: vec![],
+            recent_crashes: vec![],
+        };
+
+        let text = format_report(&report);
+        assert!(text.contains("check"), "{text}");
+        assert!(text.contains("muse"), "{text}");
+        assert!(text.contains("Muse Code 9.9.9-test"), "{text}");
+
+        let json = serde_json::to_string(&report).unwrap();
+        assert!(json.contains(r#""name":"muse""#), "{json}");
+        assert!(json.contains(r#""available":false"#), "{json}");
+        assert!(
+            json.contains(r#""version":"Muse Code 9.9.9-test""#),
+            "{json}"
+        );
     }
 
     #[test]
@@ -1068,6 +1268,86 @@ mod tests {
         Empty,
         Failure,
         Hanging,
+    }
+
+    enum MuseScriptMode {
+        Success,
+        Empty,
+        Failure,
+        Hanging,
+    }
+
+    #[cfg(windows)]
+    fn write_muse_script(dir: &Path, mode: MuseScriptMode) -> PathBuf {
+        let path = dir.join("muse.cmd");
+        let body = match mode {
+            MuseScriptMode::Success => "@echo off\r\necho Muse Code 9.9.9-test\r\n".to_owned(),
+            MuseScriptMode::Empty => "@echo off\r\nexit /b 0\r\n".to_owned(),
+            MuseScriptMode::Failure => "@echo off\r\necho failed 1>&2\r\nexit /b 7\r\n".to_owned(),
+            MuseScriptMode::Hanging => format!(
+                "@echo off\r\nset \"FORGRA_TEST_VERSION_PROBE_LOCK=%~dp0descendant.lock\"\r\n\"{}\" --ignored --exact doctor::tests::version_probe_descendant\r\n",
+                std::env::current_exe().unwrap().display()
+            ),
+        };
+        fs::write(&path, body).unwrap();
+        path
+    }
+
+    #[cfg(windows)]
+    fn write_muse_record_script(dir: &Path) -> PathBuf {
+        let path = dir.join("muse.cmd");
+        let body = concat!(
+            "@echo off\r\n",
+            "echo args:%*>\"%~dp0probe-record.txt\"\r\n",
+            "echo no_auto=%MUSE_NO_AUTO_UPDATE% >>\"%~dp0probe-record.txt\"\r\n",
+            "echo login=%MUSE_LOGIN% >>\"%~dp0probe-record.txt\"\r\n",
+            "echo cwd:%CD% >>\"%~dp0probe-record.txt\"\r\n",
+            "echo Muse Code 9.9.9-test\r\n",
+        );
+        fs::write(&path, body).unwrap();
+        path
+    }
+
+    #[cfg(unix)]
+    fn write_muse_script(dir: &Path, mode: MuseScriptMode) -> PathBuf {
+        use std::os::unix::fs::PermissionsExt;
+
+        let path = dir.join("muse");
+        let body = match mode {
+            MuseScriptMode::Success => {
+                "#!/bin/sh\nprintf '%s\\n' 'Muse Code 9.9.9-test'\n".to_owned()
+            }
+            MuseScriptMode::Empty => "#!/bin/sh\nexit 0\n".to_owned(),
+            MuseScriptMode::Failure => "#!/bin/sh\necho failed >&2\nexit 7\n".to_owned(),
+            MuseScriptMode::Hanging => format!(
+                "#!/bin/sh\nexport FORGRA_TEST_VERSION_PROBE_LOCK=\"$(dirname \"$0\")/descendant.lock\"\n'{}' --ignored --exact doctor::tests::version_probe_descendant\nexit $?\n",
+                std::env::current_exe().unwrap().display()
+            ),
+        };
+        fs::write(&path, body).unwrap();
+        let mut permissions = fs::metadata(&path).unwrap().permissions();
+        permissions.set_mode(0o755);
+        fs::set_permissions(&path, permissions).unwrap();
+        path
+    }
+
+    #[cfg(unix)]
+    fn write_muse_record_script(dir: &Path) -> PathBuf {
+        use std::os::unix::fs::PermissionsExt;
+
+        let path = dir.join("muse");
+        let body = concat!(
+            "#!/bin/sh\n",
+            "{ echo \"args:$*\"; echo \"no_auto=$MUSE_NO_AUTO_UPDATE\"; ",
+            "echo \"login=$MUSE_LOGIN\"; echo \"cwd:$PWD\"; } ",
+            "> \"$(dirname \"$0\")/probe-record.txt\"\n",
+            "printf '%s\\n' 'Muse Code 9.9.9-test'\n",
+        );
+        fs::write(&path, body).unwrap();
+        let mut permissions = fs::metadata(&path).unwrap().permissions();
+        permissions.set_mode(0o755);
+        fs::set_permissions(&path, permissions).unwrap();
+        path
     }
 
     struct CurrentDirGuard {

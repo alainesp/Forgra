@@ -1215,14 +1215,7 @@ async fn run_loop(
     let mut next_harness_limits_refresh = Instant::now() + HARNESS_LIMITS_REFRESH_INTERVAL;
     let mut connector_sync_schedule = ConnectorSyncSchedule::new(app, Instant::now());
 
-    {
-        let tx = app_tx.clone();
-        tokio::spawn(async move {
-            if let Ok(report) = tokio::task::spawn_blocking(run_doctor).await {
-                let _ = tx.send(TuiMessage::DoctorFinished(report));
-            }
-        });
-    }
+    app.start_full_doctor(&app_tx);
     app.runtime_tx = Some(app_tx.clone());
     app.start_restored_histories();
     app.start_project_registration(&app_tx);

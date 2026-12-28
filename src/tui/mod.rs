@@ -53,7 +53,7 @@ mod deps {
     pub(super) use crate::command_display::{
         normalize_codex_shell_wrapper_lines, normalize_shell_command_display,
     };
-    pub(super) use crate::doctor::{DoctorReport, run_doctor};
+    pub(super) use crate::doctor::{DoctorReport, HarnessCapability, run_doctor};
     pub(super) use crate::git::{GitRepo, WorktreePruneReport, discover_forgra_state_root};
     pub(super) use crate::github::{
         GitHubBacklogSource, GitHubPrMode, GitHubRepo, GitHubSettings, save_github_settings,

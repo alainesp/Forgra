@@ -29,20 +29,6 @@ async fn output(exe: &Path, root: &Path, args: &[&str]) -> Option<Vec<u8>> {
     (result.status.success() && result.stdout.len() <= 65536).then_some(result.stdout)
 }
 
-pub(super) async fn version(exe: &Path, root: &Path) -> Option<String> {
-    let bytes = output(exe, root, &["--version"]).await?;
-    let version = std::str::from_utf8(&bytes)
-        .ok()?
-        .trim()
-        .strip_prefix("Muse Code ")?;
-    (version.len() < 80
-        && version.starts_with(|c: char| c.is_ascii_digit())
-        && version
-            .chars()
-            .all(|c| c.is_ascii_digit() || ". ()-R".contains(c)))
-    .then(|| version.to_owned())
-}
-
 #[derive(Deserialize, Debug)]
 #[serde(rename_all = "camelCase")]
 struct Usage {

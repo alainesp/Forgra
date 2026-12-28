@@ -5,7 +5,7 @@ use crate::antigravity_limits::{Bucket, Model, Snapshot};
 pub(in crate::tui) struct AntigravityLimits {
     pub(super) models: Vec<Option<String>>,
     sample: Option<QuotaSample>,
-    pending: bool,
+    pub(in crate::tui) pending: bool,
     next_refresh: Option<Instant>,
     error: Option<String>,
 }

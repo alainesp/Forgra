@@ -555,7 +555,25 @@ impl Body {
                 self.focus = self.rows.len()..self.rows.len() + 1
             }
             use crate::doctor::Readiness;
-            let (state, color) = if !h.available {
+            let (state, color) = if h.harness == HarnessKind::Muse
+                && (app.muse_recheck_pending || app.muse_recheck_queued)
+            {
+                // A targeted recheck is running: keep the previous selection
+                // and enabled state, only the status reports the check.
+                ("Detecting", p.muted_style())
+            } else if h.harness == HarnessKind::Muse
+                && let Some(detection) = h.muse_detection
+            {
+                match detection {
+                    OnboardingMuseDetection::Detected => {
+                        ("Detected", Style::default().fg(p.success))
+                    }
+                    OnboardingMuseDetection::CheckDoctor => {
+                        ("Check Doctor", Style::default().fg(p.warning))
+                    }
+                    OnboardingMuseDetection::Missing => ("Missing", Style::default().fg(p.error)),
+                }
+            } else if !h.available {
                 if h.version == "detecting" {
                     ("Detecting", p.muted_style())
                 } else {

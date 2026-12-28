@@ -406,6 +406,7 @@ fn doctor_outputs_text_and_json_reports() {
         .success()
         .stdout(predicate::str::contains("Tools"))
         .stdout(predicate::str::contains("Harnesses"))
+        .stdout(predicate::str::contains("Muse Code 1.5.4 (1.5.4-R11531.1)"))
         .stdout(predicate::str::contains("signed in (ChatGPT)"))
         .stdout(predicate::str::contains(FAKE_CODEX_EMAIL).not())
         .stdout(predicate::str::contains(FAKE_CODEX_PLAN).not());
@@ -435,6 +436,10 @@ fn doctor_outputs_text_and_json_reports() {
         .find(|row| row["name"] == "muse")
         .unwrap();
     assert_eq!(muse["available"], false, "{muse}");
+    assert_eq!(
+        muse["version"].as_str(),
+        Some("Muse Code 1.5.4 (1.5.4-R11531.1)")
+    );
     assert!(muse["auth"].as_str().unwrap().contains("unknown"));
     assert!(
         muse["adapter"]

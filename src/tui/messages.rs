@@ -49,6 +49,10 @@ pub(super) enum TuiMessage {
     PermissionPreview(Box<permissions::PreviewResult>),
     ReviewRows(Uuid, Result<Vec<ReviewRow>, String>),
     DoctorFinished(DoctorReport),
+    MuseRecheckFinished {
+        id: u64,
+        capability: HarnessCapability,
+    },
     Task(TuiTaskMessage),
     QueueFinished {
         result: Result<QueueDrainReport, String>,
@@ -281,6 +285,7 @@ impl TuiMessage {
                 TuiProjectionMessage::Queue { .. } | TuiProjectionMessage::TaskDashboard { .. },
             ) => TuiMessageEffects::redraw_and_check_work_queues(),
             Self::DoctorFinished(_)
+            | Self::MuseRecheckFinished { .. }
             | Self::Refresh(_)
             | Self::Projection(_)
             | Self::Project(_)
@@ -462,9 +467,17 @@ impl TuiApp {
             }
             TuiMessage::DoctorFinished(report) => {
                 self.doctor_pending = false;
+                self.diagnostic_id = self.diagnostic_id.saturating_add(1);
+                self.diagnostic_applied_id = self.diagnostic_id;
                 self.finish_codex_auth(&report);
                 self.doctor_report = Some(report);
                 self.sync_provider_readiness();
+                if let Some(tx) = app_tx {
+                    self.start_next_diagnostic(tx);
+                }
+            }
+            TuiMessage::MuseRecheckFinished { id, capability } => {
+                self.finish_muse_recheck(id, capability, app_tx);
             }
             TuiMessage::Task(message) => self.handle_task_message(message, app_tx),
             TuiMessage::QueueFinished { result } => {

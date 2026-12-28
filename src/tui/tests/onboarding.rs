@@ -5271,7 +5271,7 @@ fn muse_onboarding_prefers_ready_and_preserves_manual_primary_without_io() {
     let text = render(&mut app, 130);
     assert!(
         text.lines()
-            .any(|line| line.contains("Muse") && line.contains("Unknown")),
+            .any(|line| line.contains("Muse") && line.contains("Check Doctor")),
         "{text}"
     );
     let mut ready = onboarding_doctor_report(HarnessKind::Codex, true);
@@ -5292,6 +5292,430 @@ fn muse_onboarding_prefers_ready_and_preserves_manual_primary_without_io() {
     app.handle_tui_message(TuiMessage::DoctorFinished(report));
     assert_eq!(app.onboarding.as_ref().unwrap().primary_harness, Some(muse));
     render(&mut app, 120);
+}
+
+fn muse_detection_capability(path: Option<&str>, version: Option<&str>) -> HarnessCapability {
+    HarnessCapability {
+        name: "muse".to_owned(),
+        path: path.map(ToOwned::to_owned),
+        available: false,
+        version: version.map(ToOwned::to_owned),
+        auth: "unknown".to_owned(),
+        adapter: "test adapter".to_owned(),
+    }
+}
+
+fn muse_detection_report(capability: HarnessCapability) -> DoctorReport {
+    DoctorReport {
+        tools: Vec::new(),
+        harnesses: vec![capability],
+        config_trust_warnings: Vec::new(),
+        recent_crashes: Vec::new(),
+    }
+}
+
+fn muse_choice(app: &TuiApp) -> &OnboardingHarnessChoice {
+    app.onboarding
+        .as_ref()
+        .unwrap()
+        .harnesses
+        .iter()
+        .find(|choice| choice.harness == HarnessKind::Muse)
+        .unwrap()
+}
+
+fn reenter_onboarding_harnesses_tab(app: &mut TuiApp, tx: &mpsc::UnboundedSender<TuiMessage>) {
+    app.onboarding
+        .as_mut()
+        .unwrap()
+        .set_step(OnboardingStep::Automation);
+    app.handle_onboarding_key(KeyEvent::new(KeyCode::Char('1'), KeyModifiers::NONE), tx)
+        .unwrap();
+    assert_eq!(
+        app.onboarding.as_ref().unwrap().step,
+        OnboardingStep::Harnesses
+    );
+}
+
+#[test]
+fn muse_harness_tab_shows_missing_detected_and_check_doctor_states() {
+    let muse = HarnessKind::Muse;
+    for (path, version, detection, label, selectable) in [
+        (
+            None,
+            None,
+            OnboardingMuseDetection::Missing,
+            "Missing",
+            false,
+        ),
+        (
+            Some("fake-muse"),
+            Some("Muse Code 9.9.9-test"),
+            OnboardingMuseDetection::Detected,
+            "Detected",
+            true,
+        ),
+        (
+            Some("fake-muse"),
+            None,
+            OnboardingMuseDetection::CheckDoctor,
+            "Check Doctor",
+            true,
+        ),
+    ] {
+        let (_temp, root) = temp_root();
+        let mut app = TuiApp::new(root).unwrap();
+        let mut codex = onboarding_doctor_report(HarnessKind::Codex, true).harnesses;
+        codex[0].auth = "signed in".to_owned();
+        let mut report = muse_detection_report(muse_detection_capability(path, version));
+        report.harnesses.append(&mut codex);
+        app.handle_tui_message(TuiMessage::DoctorFinished(report));
+
+        let choice = muse_choice(&app);
+        assert_eq!(choice.muse_detection, Some(detection), "{label}");
+        assert_eq!(choice.available, selectable, "{label}");
+        assert_eq!(choice.enabled, selectable, "{label}");
+        let wizard = app.onboarding.as_ref().unwrap();
+        assert_eq!(
+            wizard.primary_harness,
+            Some(HarnessKind::Codex),
+            "ready Codex still wins automatic primary for {label}"
+        );
+
+        let text = {
+            let _guard = super::super::guarded_fs::forbid_io();
+            render_to_text(&mut app, 130, 35)
+        };
+        let muse_row = text
+            .lines()
+            .find(|line| line.contains("Muse") && line.contains(label))
+            .unwrap_or_else(|| panic!("{label}:\n{text}"));
+        if detection == OnboardingMuseDetection::Detected {
+            assert!(muse_row.contains("9.9.9"), "{muse_row}");
+        } else {
+            assert!(muse_row.contains('-'), "{muse_row}");
+            assert!(!muse_row.contains("9.9.9"), "{muse_row}");
+        }
+        assert!(
+            text.lines()
+                .any(|line| line.contains("Codex") && line.contains("Ready")),
+            "{label} Codex row changed:\n{text}"
+        );
+    }
+
+    // Each state follows the existing automatic primary-selection policy,
+    // including the selectable Muse with a failed version check.
+    for (path, version, expected_primary) in [
+        (None, None, None),
+        (Some("fake-muse"), Some("Muse Code 9.9.9-test"), Some(muse)),
+        (Some("fake-muse"), None, Some(muse)),
+    ] {
+        let (_temp, root) = temp_root();
+        let mut app = TuiApp::new(root).unwrap();
+        app.handle_tui_message(TuiMessage::DoctorFinished(muse_detection_report(
+            muse_detection_capability(path, version),
+        )));
+        assert_eq!(
+            app.onboarding.as_ref().unwrap().primary_harness,
+            expected_primary
+        );
+        assert_eq!(muse_choice(&app).enabled, expected_primary.is_some());
+    }
+}
+
+#[test]
+fn muse_recheck_updates_label_and_version_without_clearing_manual_primary() {
+    let muse = HarnessKind::Muse;
+    let (_temp, root) = temp_root();
+    let mut app = TuiApp::new(root).unwrap();
+    let (tx, _rx) = mpsc::unbounded_channel();
+    let mut codex = onboarding_doctor_report(HarnessKind::Codex, true).harnesses;
+    codex[0].auth = "signed in".to_owned();
+    let mut report = muse_detection_report(muse_detection_capability(Some("fake-muse"), None));
+    report.harnesses.extend(codex);
+    app.handle_tui_message(TuiMessage::DoctorFinished(report));
+    assert_eq!(
+        muse_choice(&app).muse_detection,
+        Some(OnboardingMuseDetection::CheckDoctor)
+    );
+
+    let muse_index = app
+        .onboarding
+        .as_ref()
+        .unwrap()
+        .harnesses
+        .iter()
+        .position(|choice| choice.harness == muse)
+        .unwrap();
+    {
+        let _guard = super::super::guarded_fs::forbid_io();
+        let wizard = app.onboarding.as_mut().unwrap();
+        wizard.setup_focus = OnboardingSetupFocus::Harnesses;
+        wizard.selected_harness = muse_index;
+        app.handle_onboarding_key(KeyEvent::new(KeyCode::Char('p'), KeyModifiers::NONE), &tx)
+            .unwrap();
+    }
+    assert_eq!(app.onboarding.as_ref().unwrap().primary_harness, Some(muse));
+
+    // Re-entering the tab starts the recheck without touching selection.
+    // Typing and repainting while it runs must stay entirely in memory.
+    {
+        let _guard = super::super::guarded_fs::forbid_io();
+        reenter_onboarding_harnesses_tab(&mut app, &tx);
+        assert!(app.muse_recheck_pending);
+        assert_eq!(app.onboarding.as_ref().unwrap().primary_harness, Some(muse));
+        assert!(muse_choice(&app).enabled);
+        let text = render_to_text(&mut app, 130, 35);
+        assert!(
+            text.lines()
+                .any(|line| line.contains("Muse") && line.contains("Detecting")),
+            "{text}"
+        );
+        app.handle_onboarding_key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE), &tx)
+            .unwrap();
+        app.handle_onboarding_key(KeyEvent::new(KeyCode::Up, KeyModifiers::NONE), &tx)
+            .unwrap();
+        assert_eq!(
+            app.onboarding.as_ref().unwrap().selected_harness,
+            muse_index
+        );
+        let text = render_to_text(&mut app, 130, 35);
+        assert!(
+            text.lines()
+                .any(|line| line.contains("Muse") && line.contains("Detecting")),
+            "{text}"
+        );
+    }
+
+    // An unrelated in-flight Antigravity quota refresh must not suppress it.
+    app.agy_limits.pending = true;
+    let id = app.muse_recheck_id;
+    app.handle_tui_message(TuiMessage::MuseRecheckFinished {
+        id,
+        capability: muse_detection_capability(Some("fake-muse"), Some("Muse Code 9.9.9-test")),
+    });
+    app.agy_limits.pending = false;
+    assert!(!app.muse_recheck_pending);
+    assert_eq!(
+        muse_choice(&app).muse_detection,
+        Some(OnboardingMuseDetection::Detected)
+    );
+    assert_eq!(app.onboarding.as_ref().unwrap().primary_harness, Some(muse));
+    assert!(muse_choice(&app).enabled);
+    let text = {
+        let _guard = super::super::guarded_fs::forbid_io();
+        render_to_text(&mut app, 130, 35)
+    };
+    assert!(
+        text.lines().any(|line| line.contains("Muse")
+            && line.contains("Detected")
+            && line.contains("9.9.9")),
+        "{text}"
+    );
+    assert!(
+        text.lines()
+            .any(|line| line.contains("Codex") && line.contains("Ready")),
+        "{text}"
+    );
+    let report = app.doctor_report.as_ref().unwrap();
+    let codex = report.harnesses.iter().find(|h| h.name == "codex").unwrap();
+    assert_eq!(codex.auth, "signed in");
+    assert_eq!(codex.version.as_deref(), Some("codex 1.0"));
+}
+
+#[test]
+fn muse_recheck_triggers_only_for_missing_or_check_doctor_without_duplicates() {
+    let (_temp, root) = temp_root();
+    let mut app = TuiApp::new(root).unwrap();
+    let (tx, _rx) = mpsc::unbounded_channel();
+
+    // No Doctor report yet: still detecting, so no recheck starts.
+    reenter_onboarding_harnesses_tab(&mut app, &tx);
+    assert!(!app.muse_recheck_pending);
+    assert!(!app.muse_recheck_queued);
+
+    app.handle_tui_message(TuiMessage::DoctorFinished(muse_detection_report(
+        muse_detection_capability(None, None),
+    )));
+    assert_eq!(
+        muse_choice(&app).muse_detection,
+        Some(OnboardingMuseDetection::Missing)
+    );
+    reenter_onboarding_harnesses_tab(&mut app, &tx);
+    assert!(app.muse_recheck_pending);
+    let first_id = app.muse_recheck_id;
+    assert!(first_id > 0);
+
+    // Re-entry while in flight reuses the same check.
+    reenter_onboarding_harnesses_tab(&mut app, &tx);
+    assert!(app.muse_recheck_pending);
+    assert_eq!(app.muse_recheck_id, first_id);
+
+    // A failed recheck does not retry on its own...
+    app.handle_tui_message(TuiMessage::MuseRecheckFinished {
+        id: first_id,
+        capability: muse_detection_capability(None, None),
+    });
+    assert!(!app.muse_recheck_pending);
+    assert!(!app.muse_recheck_queued);
+    assert_eq!(
+        muse_choice(&app).muse_detection,
+        Some(OnboardingMuseDetection::Missing)
+    );
+
+    // ...but another explicit entry into the tab does.
+    reenter_onboarding_harnesses_tab(&mut app, &tx);
+    assert!(app.muse_recheck_pending);
+    assert!(app.muse_recheck_id > first_id);
+}
+
+#[test]
+fn muse_recheck_never_starts_when_detected() {
+    let (_temp, root) = temp_root();
+    let mut app = TuiApp::new(root).unwrap();
+    let (tx, _rx) = mpsc::unbounded_channel();
+    app.handle_tui_message(TuiMessage::DoctorFinished(muse_detection_report(
+        muse_detection_capability(Some("fake-muse"), Some("Muse Code 9.9.9-test")),
+    )));
+    reenter_onboarding_harnesses_tab(&mut app, &tx);
+    assert!(!app.muse_recheck_pending);
+    assert!(!app.muse_recheck_queued);
+    assert_eq!(app.muse_recheck_id, 0);
+}
+
+#[test]
+fn muse_recheck_waits_for_doctor_and_stale_result_cannot_overwrite_success() {
+    let (_temp, root) = temp_root();
+    let mut app = TuiApp::new(root).unwrap();
+    let (tx, _rx) = mpsc::unbounded_channel();
+    app.handle_tui_message(TuiMessage::DoctorFinished(muse_detection_report(
+        muse_detection_capability(Some("fake-muse"), None),
+    )));
+
+    app.start_full_doctor(&tx);
+    assert!(app.doctor_pending);
+    reenter_onboarding_harnesses_tab(&mut app, &tx);
+    assert!(!app.muse_recheck_pending);
+    assert!(app.muse_recheck_queued);
+
+    // The full Doctor finishing starts the queued recheck.
+    app.handle_tui_message_with_sender(
+        TuiMessage::DoctorFinished(muse_detection_report(muse_detection_capability(
+            Some("fake-muse"),
+            None,
+        ))),
+        &tx,
+    );
+    assert!(!app.doctor_pending);
+    assert!(!app.muse_recheck_queued);
+    assert!(app.muse_recheck_pending);
+    let id = app.muse_recheck_id;
+
+    // A newer full Doctor result lands first...
+    app.handle_tui_message(TuiMessage::DoctorFinished(muse_detection_report(
+        muse_detection_capability(Some("fake-muse"), Some("Muse Code 9.9.9-test")),
+    )));
+    assert_eq!(
+        muse_choice(&app).muse_detection,
+        Some(OnboardingMuseDetection::Detected)
+    );
+
+    // ...so the older recheck failure cannot overwrite it.
+    app.handle_tui_message(TuiMessage::MuseRecheckFinished {
+        id,
+        capability: muse_detection_capability(Some("fake-muse"), None),
+    });
+    assert!(!app.muse_recheck_pending);
+    assert_eq!(
+        muse_choice(&app).muse_detection,
+        Some(OnboardingMuseDetection::Detected)
+    );
+    assert_eq!(muse_choice(&app).version, "Muse Code 9.9.9-test");
+}
+
+#[test]
+fn muse_recheck_blocks_full_doctor_until_it_finishes() {
+    let (_temp, root) = temp_root();
+    let mut app = TuiApp::new(root).unwrap();
+    let (tx, _rx) = mpsc::unbounded_channel();
+    app.handle_tui_message(TuiMessage::DoctorFinished(muse_detection_report(
+        muse_detection_capability(None, None),
+    )));
+    reenter_onboarding_harnesses_tab(&mut app, &tx);
+    assert!(app.muse_recheck_pending);
+    let id = app.muse_recheck_id;
+
+    app.start_full_doctor(&tx);
+    assert!(app.doctor_queued);
+    assert!(!app.doctor_pending);
+
+    app.handle_tui_message_with_sender(
+        TuiMessage::MuseRecheckFinished {
+            id,
+            capability: muse_detection_capability(Some("fake-muse"), Some("Muse Code 9.9.9-test")),
+        },
+        &tx,
+    );
+    assert!(!app.muse_recheck_pending);
+    assert!(!app.doctor_queued);
+    assert!(app.doctor_pending);
+    assert_eq!(
+        muse_choice(&app).muse_detection,
+        Some(OnboardingMuseDetection::Detected)
+    );
+
+    app.handle_tui_message(TuiMessage::DoctorFinished(muse_detection_report(
+        muse_detection_capability(Some("fake-muse"), None),
+    )));
+    assert!(!app.doctor_pending);
+    assert_eq!(
+        muse_choice(&app).muse_detection,
+        Some(OnboardingMuseDetection::CheckDoctor)
+    );
+}
+
+#[test]
+fn muse_recheck_updates_shared_report_after_onboarding_closes_and_reopen_reuses_it() {
+    let (_temp, root) = temp_root();
+    let mut app = TuiApp::new(root).unwrap();
+    let (tx, _rx) = mpsc::unbounded_channel();
+    app.handle_tui_message(TuiMessage::DoctorFinished(muse_detection_report(
+        muse_detection_capability(None, None),
+    )));
+    reenter_onboarding_harnesses_tab(&mut app, &tx);
+    assert!(app.muse_recheck_pending);
+    let id = app.muse_recheck_id;
+
+    // Closing onboarding drops the instance but not the in-flight check;
+    // reopening reuses it instead of starting another.
+    app.onboarding = None;
+    app.start_onboarding_from_settings();
+    assert!(app.onboarding.is_some());
+    app.request_muse_recheck(&tx);
+    assert!(app.muse_recheck_pending);
+    assert_eq!(app.muse_recheck_id, id);
+
+    app.onboarding = None;
+    app.handle_tui_message(TuiMessage::MuseRecheckFinished {
+        id,
+        capability: muse_detection_capability(Some("fake-muse"), Some("Muse Code 9.9.9-test")),
+    });
+    let report = app.doctor_report.as_ref().unwrap();
+    let capability = report.harnesses.iter().find(|h| h.name == "muse").unwrap();
+    assert_eq!(capability.version.as_deref(), Some("Muse Code 9.9.9-test"));
+    assert_eq!(capability.path.as_deref(), Some("fake-muse"));
+    assert!(app.onboarding.is_none());
+}
+
+#[test]
+fn muse_recheck_does_not_publish_partial_report_without_shared_doctor() {
+    let (_temp, root) = temp_root();
+    let mut app = TuiApp::new(root).unwrap();
+    app.handle_tui_message(TuiMessage::MuseRecheckFinished {
+        id: 1,
+        capability: muse_detection_capability(Some("fake-muse"), Some("Muse Code 9.9.9-test")),
+    });
+    assert!(app.doctor_report.is_none());
 }
 
 #[test]

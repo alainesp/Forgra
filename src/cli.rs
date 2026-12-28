@@ -554,7 +554,8 @@ where
                 verbose_identity: args.verbose,
             });
             if let Some(entry) = report.harnesses.iter_mut().find(|h| h.name == "muse") {
-                *entry = crate::muse::diagnose().await;
+                let detected = entry.clone();
+                *entry = crate::muse::diagnose(detected).await;
             }
             print_value_or_text(args.json, &report, || format_report(&report))
         }

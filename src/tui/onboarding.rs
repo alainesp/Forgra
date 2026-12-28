@@ -159,6 +159,39 @@ pub(super) struct OnboardingHarnessChoice {
     pub(super) available: bool,
     pub(super) enabled: bool,
     pub(super) version: String,
+    pub(super) muse_detection: Option<OnboardingMuseDetection>,
+}
+
+/// Muse detection is separate from general readiness: a resolved launcher
+/// plus a confirmed version is `Detected`, a resolved launcher without one
+/// needs a Doctor check, and no launcher is `Missing`. `None` on the choice
+/// means Doctor has not reported yet.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum OnboardingMuseDetection {
+    Missing,
+    Detected,
+    CheckDoctor,
+}
+
+impl OnboardingMuseDetection {
+    fn from_capability(capability: &HarnessCapability) -> Self {
+        match capability.path.as_deref() {
+            None => Self::Missing,
+            Some(_)
+                if capability
+                    .version
+                    .as_deref()
+                    .is_some_and(|version| !version.trim().is_empty()) =>
+            {
+                Self::Detected
+            }
+            Some(_) => Self::CheckDoctor,
+        }
+    }
+
+    fn needs_recheck(self) -> bool {
+        matches!(self, Self::Missing | Self::CheckDoctor)
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -342,6 +375,7 @@ impl OnboardingWizard {
                     available: false,
                     enabled: false,
                     version: "detecting".to_owned(),
+                    muse_detection: None,
                 })
                 .collect(),
             selected_harness: 0,
@@ -416,10 +450,17 @@ impl OnboardingWizard {
                     choice.enabled = available;
                 }
                 choice.version = capability.version.clone().unwrap_or_else(|| "-".to_owned());
+                if choice.harness == HarnessKind::Muse {
+                    choice.muse_detection =
+                        Some(OnboardingMuseDetection::from_capability(capability));
+                }
             } else {
                 choice.available = false;
                 choice.enabled = false;
                 choice.version = "-".to_owned();
+                if choice.harness == HarnessKind::Muse {
+                    choice.muse_detection = Some(OnboardingMuseDetection::Missing);
+                }
             }
         }
 
@@ -1031,6 +1072,137 @@ impl TuiApp {
         }
     }
 
+    fn muse_detection_state(&self) -> Option<OnboardingMuseDetection> {
+        let report = self.doctor_report.as_ref()?;
+        Some(
+            report
+                .harnesses
+                .iter()
+                .find(|h| h.name == HarnessKind::Muse.harness_id())
+                .map(OnboardingMuseDetection::from_capability)
+                .unwrap_or(OnboardingMuseDetection::Missing),
+        )
+    }
+
+    fn muse_needs_recheck(&self) -> bool {
+        self.muse_detection_state()
+            .is_some_and(OnboardingMuseDetection::needs_recheck)
+    }
+
+    /// Start a targeted Muse recheck when the Harness tab becomes active and
+    /// Doctor last reported Muse as `Missing` or `Check Doctor`. An active
+    /// check is reused, never duplicated; while a full Doctor run is in
+    /// flight the recheck waits in the single queue slot.
+    pub(super) fn request_muse_recheck(&mut self, tx: &mpsc::UnboundedSender<TuiMessage>) {
+        let Some(wizard) = &self.onboarding else {
+            return;
+        };
+        if wizard.tests_only || wizard.step != OnboardingStep::Harnesses {
+            return;
+        }
+        if self.muse_recheck_pending {
+            return;
+        }
+        if !self.muse_needs_recheck() {
+            self.muse_recheck_queued = false;
+            return;
+        }
+        if self.doctor_pending || self.doctor_queued {
+            self.muse_recheck_queued = true;
+            return;
+        }
+        self.spawn_muse_recheck(tx);
+    }
+
+    fn spawn_muse_recheck(&mut self, tx: &mpsc::UnboundedSender<TuiMessage>) {
+        self.muse_recheck_queued = false;
+        self.muse_recheck_pending = true;
+        self.diagnostic_id = self.diagnostic_id.saturating_add(1);
+        self.muse_recheck_id = self.diagnostic_id;
+        let id = self.muse_recheck_id;
+        if tokio::runtime::Handle::try_current().is_err() {
+            return;
+        }
+        let tx = tx.clone();
+        tokio::task::spawn_blocking(move || {
+            let capability = crate::doctor::check_muse_harness();
+            let _ = tx.send(TuiMessage::MuseRecheckFinished { id, capability });
+        });
+    }
+
+    pub(super) fn finish_muse_recheck(
+        &mut self,
+        id: u64,
+        capability: HarnessCapability,
+        tx: Option<&mpsc::UnboundedSender<TuiMessage>>,
+    ) {
+        let current = id != 0 && id == self.muse_recheck_id;
+        if current {
+            self.muse_recheck_pending = false;
+        }
+        let stale = !current || id <= self.diagnostic_applied_id;
+        if !stale {
+            self.diagnostic_applied_id = id;
+            if let Some(report) = &mut self.doctor_report {
+                if let Some(entry) = report
+                    .harnesses
+                    .iter_mut()
+                    .find(|h| h.name == HarnessKind::Muse.harness_id())
+                {
+                    *entry = capability;
+                } else {
+                    report.harnesses.push(capability);
+                }
+                // Publish straight from the shared report so an in-flight
+                // Antigravity quota refresh cannot delay or suppress this result.
+                self.sync_onboarding_harnesses_from_doctor();
+            }
+        }
+        if let Some(tx) = tx {
+            self.start_next_diagnostic(tx);
+        }
+    }
+
+    /// Queue-aware entry point for full Doctor runs: never overlaps a Muse
+    /// recheck or another Doctor run.
+    pub(super) fn start_full_doctor(&mut self, tx: &mpsc::UnboundedSender<TuiMessage>) {
+        if self.doctor_pending || self.muse_recheck_pending || self.muse_recheck_queued {
+            self.doctor_queued = true;
+            return;
+        }
+        self.spawn_full_doctor(tx);
+    }
+
+    fn spawn_full_doctor(&mut self, tx: &mpsc::UnboundedSender<TuiMessage>) {
+        self.doctor_queued = false;
+        self.doctor_pending = true;
+        if tokio::runtime::Handle::try_current().is_err() {
+            return;
+        }
+        let tx = tx.clone();
+        tokio::spawn(async move {
+            if let Ok(report) = tokio::task::spawn_blocking(run_doctor).await {
+                let _ = tx.send(TuiMessage::DoctorFinished(report));
+            }
+        });
+    }
+
+    pub(super) fn start_next_diagnostic(&mut self, tx: &mpsc::UnboundedSender<TuiMessage>) {
+        if self.doctor_pending || self.muse_recheck_pending {
+            return;
+        }
+        if self.muse_recheck_queued {
+            if self.muse_needs_recheck() {
+                self.spawn_muse_recheck(tx);
+                return;
+            }
+            self.muse_recheck_queued = false;
+        }
+        if self.doctor_queued {
+            self.spawn_full_doctor(tx);
+        }
+    }
+
     pub(super) fn start_onboarding_git_check(&mut self, tx: &mpsc::UnboundedSender<TuiMessage>) {
         if self.onboarding.is_none() {
             return;
@@ -1093,6 +1265,7 @@ impl TuiApp {
         {
             self.start_onboarding_git_check(&tx);
             self.refresh_provider_account(&tx, &CancellationToken::new());
+            self.request_muse_recheck(&tx);
         }
         self.status_message = Some("onboarding opened".to_owned());
     }
@@ -1119,6 +1292,9 @@ impl TuiApp {
             self.start_onboarding_detection_if_needed(tx);
         } else if leaving_tests {
             self.sync_onboarding_harnesses_from_doctor();
+        }
+        if step == OnboardingStep::Harnesses {
+            self.request_muse_recheck(tx);
         }
     }
 

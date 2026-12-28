@@ -113,12 +113,16 @@ impl Snapshot {
             }
             Authorization::Review { grant: None, .. } => Some("Trust required"),
             Authorization::MuseChat { granted: false, .. }
-                if self.requested == Policy::FullAccess =>
+                if self.muse_chat_required() && self.requested == Policy::FullAccess =>
             {
                 Some("chat-full-access grant required")
             }
-            Authorization::MuseChat { granted: false, .. } => Some("chat grant required"),
-            Authorization::MuseChat { shell: false, .. } => Some("shell grant required"),
+            Authorization::MuseChat { granted: false, .. } if self.muse_chat_required() => {
+                Some("chat grant required")
+            }
+            Authorization::MuseChat { shell: false, .. } if self.muse_shell_required() => {
+                Some("shell grant required")
+            }
             Authorization::CopilotChat { granted: false }
                 if self.requested == Policy::FullAccess =>
             {
@@ -154,8 +158,6 @@ impl Snapshot {
             && matches!(self.provider, Provider::Codex | Provider::OpenCode)
         {
             "outside Git"
-        } else if self.provider == Provider::Muse && self.requested == Policy::FullAccess {
-            "Muse limits this mode"
         } else if let Some(required) = self.required_profile()
             && !matches!(self.authorization, Authorization::Profile { .. })
         {

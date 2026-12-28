@@ -80,7 +80,7 @@ fn interactive_permissions_all_role_policies() -> anyhow::Result<()> {
                 let effective = match (provider, mode, requested) {
                     (_, Plan | Review, ProviderAuto)
                     | (Copilot, Default, ProviderAuto)
-                    | (Muse | Copilot, Plan | Review, FullAccess)
+                    | (Copilot, Plan | Review, FullAccess)
                     | (InteractiveHarness::Claude, Plan, FullAccess) => Auto,
                     _ => requested,
                 };
@@ -833,6 +833,108 @@ fn interactive_permissions_muse_rechecks_only_the_matching_chat_grant() -> anyho
 }
 
 #[test]
+fn interactive_permissions_muse_plan_review_full_access_grants() -> anyhow::Result<()> {
+    use crate::muse_trust::{Action, Scope, update};
+    for mode in [Plan, Review] {
+        let (_tmp, root) = temp_git_root();
+        write_forgra_config(&root, &profile(Muse, Some(FullAccess)));
+        let mut app = test_app(root.clone());
+        let snapshot = Snapshot::load(&root, Muse, mode, &app.composer)?;
+        let resolved = snapshot.resolve();
+        assert_eq!(
+            (resolved.requested, resolved.effective, resolved.sandbox),
+            (FullAccess, FullAccess, ReadOnly),
+            "{mode:?}"
+        );
+        assert!(resolved.reason.is_none(), "{mode:?} {:?}", resolved.reason);
+        assert!(snapshot.muse_shell_required());
+        assert!(snapshot.muse_chat_required());
+        // Missing grants reach the consent flow: the preview stays pending
+        // while verification of the not-yet-granted turn still passes.
+        if mode == Plan {
+            app.open_chat_draft(Muse, mode, 0);
+            app.seed_permission_preview(Muse, mode);
+            let header = composer_header_line_text(&mut app, 220, 32);
+            assert!(
+                header.contains("chat-full-access grant required"),
+                "{mode:?} {header}"
+            );
+            assert!(header.contains("Full Access"), "{mode:?} {header}");
+            assert!(!header.contains("Muse limits this mode"), "{header}");
+        }
+        let mut launch = codex_launch_options("inspect");
+        launch.preset = mode;
+        launch.capture_permissions(&root, Muse, &app.composer)?;
+        launch.verify_permissions(&root)?;
+        // The plain chat grant cannot stand in for Full Access after consent.
+        update(&root, Action::Grant, Some(Scope::Chat))?;
+        update(&root, Action::Grant, Some(Scope::UnsandboxedShell))?;
+        let mut wrong = codex_launch_options("inspect");
+        wrong.preset = mode;
+        wrong.capture_permissions(&root, Muse, &app.composer)?;
+        wrong.permissions.as_mut().unwrap().confirm_muse_chat();
+        assert!(wrong.verify_permissions(&root).is_err(), "{mode:?}");
+        // Both required grants verify; revoking either one fails verification.
+        update(&root, Action::Grant, Some(Scope::ChatFullAccess))?;
+        let mut granted = codex_launch_options("inspect");
+        granted.preset = mode;
+        granted.capture_permissions(&root, Muse, &app.composer)?;
+        granted.verify_permissions(&root)?;
+        update(&root, Action::Revoke, Some(Scope::ChatFullAccess))?;
+        assert!(granted.verify_permissions(&root).is_err(), "{mode:?}");
+        update(&root, Action::Grant, Some(Scope::ChatFullAccess))?;
+        update(&root, Action::Revoke, Some(Scope::UnsandboxedShell))?;
+        assert!(granted.verify_permissions(&root).is_err(), "{mode:?}");
+        // Toggling the unused plain chat grant leaves permissions unchanged;
+        // toggling a required grant changes them.
+        update(&root, Action::Grant, Some(Scope::UnsandboxedShell))?;
+        let before = Snapshot::load(&root, Muse, mode, &app.composer)?;
+        update(&root, Action::Revoke, Some(Scope::Chat))?;
+        assert!(
+            before.same_permissions(&Snapshot::load(&root, Muse, mode, &app.composer)?),
+            "{mode:?}"
+        );
+        update(&root, Action::Revoke, Some(Scope::ChatFullAccess))?;
+        assert!(
+            !before.same_permissions(&Snapshot::load(&root, Muse, mode, &app.composer)?),
+            "{mode:?}"
+        );
+    }
+    // Plan with Auto needs no repository grants and shows no bogus pending text.
+    let (_tmp, root) = temp_git_root();
+    write_forgra_config(&root, &profile(Muse, Some(Auto)));
+    let mut app = test_app(root.clone());
+    let snapshot = Snapshot::load(&root, Muse, Plan, &app.composer)?;
+    assert_eq!(snapshot.resolve().effective, Auto);
+    assert!(!snapshot.muse_shell_required() && !snapshot.muse_chat_required());
+    app.open_chat_draft(Muse, Plan, 0);
+    app.seed_permission_preview(Muse, Plan);
+    let header = composer_header_line_text(&mut app, 220, 32);
+    assert!(header.contains("Auto"), "{header}");
+    assert!(!header.contains("grant required"), "{header}");
+    let before = Snapshot::load(&root, Muse, Plan, &app.composer)?;
+    update(&root, Action::Grant, Some(Scope::UnsandboxedShell))?;
+    update(&root, Action::Grant, Some(Scope::ChatFullAccess))?;
+    assert!(before.same_permissions(&Snapshot::load(&root, Muse, Plan, &app.composer)?));
+    // Outside Git, Plan and Review Full Access keep Full Access with no grants.
+    let (_tmp, outside) = temp_root();
+    write_forgra_config(&outside, &profile(Muse, Some(FullAccess)));
+    let app = test_app(outside.clone());
+    for mode in [Plan, Review] {
+        let snapshot = Snapshot::load(&outside, Muse, mode, &app.composer)?;
+        let resolved = snapshot.resolve();
+        assert_eq!(
+            (resolved.effective, resolved.sandbox),
+            (FullAccess, ReadOnly),
+            "{mode:?}"
+        );
+        assert!(resolved.reason.is_none(), "{mode:?} {:?}", resolved.reason);
+        assert!(!snapshot.muse_shell_required() && !snapshot.muse_chat_required());
+    }
+    Ok(())
+}
+
+#[test]
 fn interactive_permissions_muse_workspace_trust_requires_resubmission() -> anyhow::Result<()> {
     use crate::muse_trust::{Action, Scope, update};
     for change in [Action::Grant, Action::Revoke] {
@@ -1142,7 +1244,7 @@ async fn check_interactive_requests(provider: InteractiveHarness) -> anyhow::Res
             let cfg = crate::runtime_config::load_validated_forgra_config(&root)?;
             let requested = policy.unwrap_or(AskUser);
             let expected = match (provider, mode, requested) {
-                (_, Plan | Review, ProviderAuto) | (Muse, Plan | Review, FullAccess) => Auto,
+                (_, Plan | Review, ProviderAuto) => Auto,
                 _ => requested,
             };
             match provider {
@@ -1213,11 +1315,7 @@ async fn check_interactive_requests(provider: InteractiveHarness) -> anyhow::Res
                 assert_eq!(header.matches(mode.label()).count(), 1, "{header}");
             }
             if requested != expected {
-                let why = if requested == FullAccess {
-                    "Muse limits this mode"
-                } else {
-                    "needs writable Default chat"
-                };
+                let why = "needs writable Default chat";
                 let detail = format!("Requested {} · {why}", requested.display_label());
                 assert!(header.contains(&detail), "{header}");
             }
@@ -1321,6 +1419,7 @@ async fn check_interactive_requests(provider: InteractiveHarness) -> anyhow::Res
                     let launches = fs::read_to_string(root.join(".git/muse-fixture/launches"))?;
                     let expected_args = match mode {
                         Default => "serve --disable-sandbox",
+                        Plan if expected == FullAccess => "serve --disable-sandbox --disable-write",
                         Plan => "serve --disable-sandbox --disable-write --disable-shell",
                         Review => "serve --disable-sandbox --disable-write",
                     };

@@ -16,9 +16,12 @@ On Windows, Linux and macOS, Forgra starts every native `muse serve` host with `
 | --- | --- | --- | --- |
 | Implementation, refactoring, conflict resolution | Enabled | Enabled | `unsandboxed-shell` and, for Full Access, `workflow-full-access` |
 | Writable chat | Enabled | Enabled | `unsandboxed-shell` and either `chat` or `chat-full-access` for the selected mode |
-| Review inside Git | Enabled | Disabled | `unsandboxed-shell` |
-| Review outside Git | Disabled | Disabled | None |
-| Ask, Plan, Classification and restricted diagnostics | Disabled | Disabled | None |
+| Interactive Plan or Review with Full Access, inside Git | Enabled | Disabled | `unsandboxed-shell` and `chat-full-access` |
+| Interactive Review with Ask the User or Auto, inside Git | Enabled | Disabled | `unsandboxed-shell` |
+| Interactive Plan with Ask the User or Auto | Disabled | Disabled | None |
+| Interactive Plan or Review with Full Access, outside Git | Disabled | Disabled | None |
+| Workflow Review inside Git | Enabled | Disabled | `unsandboxed-shell` |
+| Workflow Plan, Ask, Classification and restricted diagnostics | Disabled | Disabled | None |
 | Discovery, usage probes and forks | Disabled | Disabled | None |
 
 Inspect or change one grant in the repository with these commands. Add `--target PATH` to select another repository.
@@ -31,7 +34,7 @@ forgra trust muse revoke unsandboxed-shell
 
 Grants live in Git's local `info/forgra-muse-trust.json`. A verified Forgra worktree uses the owner's permissions. The shell grant defaults to off and lasts until explicitly revoked. The retired `windows-unsandboxed-workflow` grant gives no authorization. The next trust update removes that field and preserves the other grants. Run the new grant command only if you accept the exposure for all shell-enabled Muse roles in this repository.
 
-The optional `workspace` grant enables project instructions, skills and integrations on writable runs. It is independent of shell access. The `workflow-full-access` grant covers current Full Access profiles and role mappings. Repeat that grant after changing them. An override must match the configured profile. Native tool decisions apply once and never grant repository access.
+The optional `workspace` grant enables project instructions, skills and integrations on writable runs. It is independent of shell access. The `workflow-full-access` grant covers current Full Access profiles and role mappings. Repeat that grant after changing them. An override must match the configured profile. Native tool decisions apply once and never grant repository access. Interactive Plan and Review chats never use the workflow grant: with Full Access inside Git they keep direct writes disabled, run the shell under the `allowAll` approval mode, and require `chat-full-access` with `unsandboxed-shell`; outside Git the shell is disabled, the approval mode stays `allowAll`, and no grants are required.
 
 In Settings → General, press `m`, select a scope and press `+` to grant or `-` to revoke. At first use the owning TUI lists all missing permissions together. **Cancel** is selected initially. **Grant permission** verifies the repository and configuration again, saves the displayed permissions together and continues the waiting launch once. Invalid configuration or unreadable trust records block authorization. Cancel or Esc leaves a message unsent or stops the step with recoverable work retained. Declining Git Review stops it. Accepting a plan for implementation opens a separately authorized writable session.
 

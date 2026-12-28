@@ -276,7 +276,10 @@ impl Policy {
         } else {
             ApprovalPolicy::Auto
         });
-        let effective = if self.write || requested == ApprovalPolicy::AskUser {
+        let effective = if self.write
+            || requested == ApprovalPolicy::AskUser
+            || (self.mode == "allowAll" && requested == ApprovalPolicy::FullAccess)
+        {
             requested
         } else {
             ApprovalPolicy::Auto
@@ -337,9 +340,8 @@ impl Consent {
         if self.policy.write {
             question.push_str("\nMuse can write files and run shell commands.");
         } else {
-            question.push_str(
-                "\nReview disables direct writes. Shell commands can still change files.",
-            );
+            question
+                .push_str("\nDirect writes are disabled. Shell commands can still change files.");
         }
         if self.policy.mode == "allowAll" {
             question.push_str("\nFull Access allows tools without further approval.");
@@ -489,19 +491,30 @@ fn inspect(req: &HarnessRequest, chat: bool, consent: bool) -> Result<(Policy, O
             )
         );
     let requested = req.options.approval_policy;
+    // Interactive Plan and Review keep direct writes disabled, but a
+    // Full Access request enables the shell-only posture inside Git.
+    let interactive_full = chat
+        && !write
+        && matches!(req.harness_role, Some(WorkflowPlan | WorkflowReview))
+        && requested == Some(ApprovalPolicy::FullAccess)
+        && !ws.explanation
+        && !ws.diagnostic;
     let mut policy = Policy {
         write,
-        shell: write || review,
+        shell: write || review || interactive_full,
         trusted: false,
         unsandboxed: true,
         mode: "promptUnmatched".into(),
         requested,
     };
+    if interactive_full {
+        policy.mode = "allowAll".into();
+    }
     if !policy.shell {
         return Ok((policy, None));
     }
     let Some((root, common_dir)) = shell_location(&req.cwd, ws.catalog_root.as_deref())? else {
-        ensure!(review, "Muse shell requires a Git repository");
+        ensure!(!write, "Muse shell requires a Git repository");
         policy.shell = false;
         return Ok((policy, None));
     };
@@ -549,6 +562,10 @@ fn inspect(req: &HarnessRequest, chat: bool, consent: bool) -> Result<(Policy, O
         let scope = chat_scope(full);
         if !grants.enabled(scope) {
             scopes.push(scope);
+        }
+    } else if interactive_full {
+        if !grants.enabled(Scope::ChatFullAccess) {
+            scopes.push(Scope::ChatFullAccess);
         }
     } else if full {
         let cfg = config.as_deref().context("Missing Muse configuration")?;

@@ -148,6 +148,22 @@ impl Snapshot {
                     Authorization::Review { scope: a, grant: x },
                     Authorization::Review { scope: b, grant: y },
                 ) => x == y && a.profile == b.profile,
+                (
+                    Authorization::MuseChat {
+                        shell: a_shell,
+                        granted: a_granted,
+                        workspace: a_workspace,
+                    },
+                    Authorization::MuseChat {
+                        shell: b_shell,
+                        granted: b_granted,
+                        workspace: b_workspace,
+                    },
+                ) => {
+                    (!self.muse_shell_required() || a_shell == b_shell)
+                        && (!self.muse_chat_required() || a_granted == b_granted)
+                        && (self.mode != Mode::Default || a_workspace == b_workspace)
+                }
                 // Codex fingerprints only cover privileged settings and role mappings.
                 // A different grant cannot stand in for the one already displayed.
                 (x, y) => x == y,
@@ -215,12 +231,11 @@ impl Snapshot {
             (Provider::Claude, Mode::Default | Mode::Review) => {
                 Self::claude_authorization(root, mode)?
             }
-            (Provider::Muse, Mode::Default | Mode::Review) => {
+            (Provider::Muse, Mode::Default | Mode::Plan | Mode::Review) => {
                 let grants = MuseGrants::for_verified_root(root)?;
                 Authorization::MuseChat {
                     shell: grants.enabled(MuseScope::UnsandboxedShell),
-                    granted: mode == Mode::Review
-                        || grants.chat_enabled(snapshot.requested == Policy::FullAccess),
+                    granted: grants.chat_enabled(snapshot.requested == Policy::FullAccess),
                     workspace: mode == Mode::Default && grants.enabled(MuseScope::Workspace),
                 }
             }
@@ -414,9 +429,6 @@ impl Snapshot {
             } else {
                 Sandbox::ReadOnly
             };
-            if self.mode != Mode::Default && policy == Policy::FullAccess {
-                result.fallback("Muse Full Access is unavailable in Plan and Review");
-            }
         }
         if self.provider == Provider::Copilot {
             if self.mode != Mode::Default {
@@ -509,6 +521,26 @@ impl Snapshot {
         }
     }
 
+    // Inside Git, Default and Review always run the shell, while Plan
+    // enables it only for Full Access. Outside Git no mode needs grants.
+    pub(super) fn muse_shell_required(&self) -> bool {
+        self.provider == Provider::Muse
+            && self.common_dir.is_some()
+            && match self.mode {
+                Mode::Default | Mode::Review => true,
+                Mode::Plan => self.requested == Policy::FullAccess,
+            }
+    }
+
+    pub(super) fn muse_chat_required(&self) -> bool {
+        self.provider == Provider::Muse
+            && self.common_dir.is_some()
+            && match self.mode {
+                Mode::Default => true,
+                Mode::Plan | Mode::Review => self.requested == Policy::FullAccess,
+            }
+    }
+
     // Only consent needs to reconcile inherited policy again. Authorized
     // queued turns keep the permissions frozen at submission.
     pub(super) fn verify_muse_consent(&self) -> Result<()> {
@@ -568,15 +600,19 @@ impl Snapshot {
                 workspace,
             } => {
                 let grants = MuseGrants::for_verified_root(&root)?;
-                ensure!(
-                    !shell || grants.enabled(MuseScope::UnsandboxedShell),
-                    "Muse shell authorization changed. Review unsandboxed-shell before submitting again."
-                );
+                if self.muse_shell_required() {
+                    ensure!(
+                        !shell || grants.enabled(MuseScope::UnsandboxedShell),
+                        "Muse shell authorization changed. Review unsandboxed-shell before submitting again."
+                    );
+                }
                 if self.mode == Mode::Default {
                     ensure!(
                         grants.enabled(MuseScope::Workspace) == *workspace,
                         "Muse workspace trust changed. Retry submission."
                     );
+                }
+                if self.muse_chat_required() {
                     ensure!(
                         !granted || grants.chat_enabled(self.requested == Policy::FullAccess),
                         "Muse chat authorization changed. Retry submission."

@@ -4308,10 +4308,9 @@ fn workflow_agent_progress_dialog_opens_from_mouse_and_palette_and_scrolls() {
     assert_eq!(app.progress_dialog, Some((tab_id, 0)));
     let text = render_to_text(&mut app, 130, 36);
     assert!(text.contains("Agent Progress"), "{text}");
-    assert!(
-        text.contains("Context window   42,000 / 200,000 tokens (21%)"),
-        "{text}"
-    );
+    assert!(!text.contains("Context window"), "{text}");
+    assert!(!text.contains("42,000 / 200,000 tokens"), "{text}");
+    assert!(text.contains("Checklist   1/40"), "{text}");
     report(
         &mut app,
         Update::Context(Some(Context {
@@ -4320,10 +4319,10 @@ fn workflow_agent_progress_dialog_opens_from_mouse_and_palette_and_scrolls() {
         })),
     );
     let text = render_to_text(&mut app, 130, 36);
-    assert!(
-        text.contains("Context window   100,000 / 200,000 tokens (50%)"),
-        "{text}"
-    );
+    assert_eq!(app.progress_dialog, Some((tab_id, 0)));
+    assert!(!text.contains("Context window"), "{text}");
+    assert!(!text.contains("100,000 / 200,000 tokens"), "{text}");
+    assert!(text.contains("Checklist   1/40"), "{text}");
     // Arrow keys move one visual row and paging moves ten.
     for (code, expected) in [
         (KeyCode::Down, 1),
@@ -4378,10 +4377,9 @@ fn workflow_agent_progress_dialog_opens_from_mouse_and_palette_and_scrolls() {
     assert_eq!(app.progress_dialog, Some((tab_id, 0)));
     let text = render_to_text(&mut app, 130, 36);
     assert!(text.contains("Agent Progress"), "{text}");
-    assert!(
-        text.contains("Context window   100,000 / 200,000 tokens (50%)"),
-        "{text}"
-    );
+    assert!(!text.contains("Context window"), "{text}");
+    assert!(!text.contains("100,000 / 200,000 tokens"), "{text}");
+    assert!(text.contains("Checklist   1/40"), "{text}");
     // Anchored rendering keeps separate scroll state beside the workflow dialog.
     let progress = app.active_tasks.get(&key).unwrap().progress.clone();
     let workflow_rows = app.progress_rows.clone();
@@ -4403,7 +4401,7 @@ fn workflow_agent_progress_dialog_opens_from_mouse_and_palette_and_scrolls() {
             );
         })
         .unwrap();
-    assert_eq!(anchored_rect, Some(Rect::new(0, 5, 51, 19)));
+    assert_eq!(anchored_rect, Some(Rect::new(15, 5, 20, 19)));
     assert_eq!(anchored_scroll.offset, 10);
     assert_eq!(app.progress_dialog, Some((tab_id, 0)));
     assert_eq!(app.progress_rows, workflow_rows);
@@ -4491,6 +4489,8 @@ fn workflow_agent_progress_dialog_sizes_to_longest_line() {
     let text = buffer_to_text(&buffer);
     assert!(text.contains(&format!("{icon} active item")), "{text}");
     assert!(text.contains("✓ done item"), "{text}");
+    assert!(!text.contains("Context window"), "{text}");
+    assert!(!text.contains("42,000 / 200,000 tokens"), "{text}");
 
     // A 104-cell line grows the dialog to fit it exactly (plus borders).
     report(
@@ -4532,6 +4532,165 @@ fn workflow_agent_progress_dialog_sizes_to_longest_line() {
     // On a small terminal the baseline width is preserved (full width).
     let buffer = render_to_buffer(&mut app, 60, 30);
     assert_eq!(popup_width(&buffer), 60);
+}
+
+#[test]
+fn workflow_agent_progress_context_only_is_visible_but_not_openable_and_closes_dialog() {
+    use crate::agent_progress::{Context, Entry, Status, Update};
+    use crate::harness_adapters::HarnessStreamEvent;
+    let (_temp, root) = temp_root();
+    let (mut app, tx, _log) = test_app_with_channels(root.clone());
+    let (key, id) = seed_detached_active_task(&mut app, &root, "implement");
+    send_step_started(&mut app, key, id);
+    let report = |app: &mut TuiApp, update| {
+        app.handle_task_event(
+            key,
+            TaskEvent::Harness(HarnessStreamEvent::Progress {
+                step_id: "step".into(),
+                update,
+            }),
+        );
+    };
+    let palette_entry = |app: &TuiApp| {
+        app.palette_entries("progress")
+            .into_iter()
+            .find(|entry| entry.label == "Agent Progress")
+    };
+    report(
+        &mut app,
+        Update::Context(Some(Context {
+            used: 42000,
+            capacity: Some(200000),
+        })),
+    );
+    let tab_id = app.push_tab(MainTabKind::ActiveTask(
+        super::super::tasks::active_task_tab(Some(key), "implement".into(), Some(id)),
+    ));
+    app.active_tasks.get_mut(&key).unwrap().tab_id = Some(tab_id);
+
+    // Context alone stays visible but offers no hit or palette entry, and
+    // clicking the reading does nothing.
+    let buffer = render_to_buffer(&mut app, 120, 32);
+    let text = buffer_to_text(&buffer);
+    assert!(text.contains("Ctx 21%"), "{text}");
+    assert!(app.layout.progress_hits.is_empty());
+    assert!(palette_entry(&app).is_none());
+    assert!(app.progress_dialog.is_none());
+    let (x, y) = text_position(&buffer, "Ctx 21%").expect("context reading");
+    app.handle_mouse_event(mouse(MouseEventKind::Down(MouseButton::Left), x, y));
+    assert!(app.progress_dialog.is_none());
+
+    // A notice by itself is dialog content and remains openable. A stale
+    // hit or palette entry captured before the notice disappears must not
+    // open (or keep) a dialog once only context remains.
+    report(
+        &mut app,
+        Update::ProviderNotice(Some("Provider notice here".into())),
+    );
+    let text = render_to_text(&mut app, 120, 32);
+    assert!(text.contains("Provider notice here"), "{text}");
+    assert_eq!(app.layout.progress_hits.len(), 1);
+    assert_eq!(app.layout.progress_hits[0].1, tab_id);
+    let stale_hit = app.layout.progress_hits[0].0;
+    report(&mut app, Update::ProviderNotice(None));
+    app.handle_mouse_event(mouse(
+        MouseEventKind::Down(MouseButton::Left),
+        stale_hit.x,
+        stale_hit.y,
+    ));
+    assert!(app.progress_dialog.is_none());
+
+    report(
+        &mut app,
+        Update::ProviderNotice(Some("Provider notice here".into())),
+    );
+    let _ = render_to_buffer(&mut app, 120, 32);
+    let stale_entry = palette_entry(&app).expect("notice-only palette entry");
+    app.execute_palette_entry(stale_entry.clone(), &tx);
+    assert_eq!(app.progress_dialog, Some((tab_id, 0)));
+    let text = render_to_text(&mut app, 130, 36);
+    assert!(text.contains("Agent Progress"), "{text}");
+    assert!(text.contains("Provider notice here"), "{text}");
+    assert!(!text.contains("Context window"), "{text}");
+    assert!(!text.contains("42,000"), "{text}");
+    report(&mut app, Update::ProviderNotice(None));
+    app.execute_palette_entry(stale_entry, &tx);
+    assert!(app.progress_dialog.is_none());
+    let text = render_to_text(&mut app, 120, 32);
+    assert!(text.contains("Ctx 21%"), "{text}");
+    assert!(!text.contains("Agent Progress"), "{text}");
+    assert!(app.layout.progress_hits.is_empty());
+    assert!(palette_entry(&app).is_none());
+
+    // Checklist content opens the dialog; clearing it closes the dialog.
+    report(
+        &mut app,
+        Update::Checklist(vec![
+            Entry {
+                status: Status::Completed,
+                text: "Done step".into(),
+            },
+            Entry {
+                status: Status::Active,
+                text: "Current step".into(),
+            },
+        ]),
+    );
+    let text = render_to_text(&mut app, 120, 32);
+    assert!(text.contains("Ctx 21%"), "{text}");
+    assert!(text.contains("Checklist 1/2"), "{text}");
+    assert_eq!(app.layout.progress_hits.len(), 1);
+    let hit = app.layout.progress_hits[0].0;
+    app.handle_mouse_event(mouse(MouseEventKind::Down(MouseButton::Left), hit.x, hit.y));
+    assert_eq!(app.progress_dialog, Some((tab_id, 0)));
+    let text = render_to_text(&mut app, 130, 36);
+    assert!(text.contains("Agent Progress"), "{text}");
+    assert!(text.contains("Done step"), "{text}");
+    assert!(!text.contains("Context window"), "{text}");
+    report(&mut app, Update::Checklist(Vec::new()));
+    let text = render_to_text(&mut app, 120, 32);
+    assert!(app.progress_dialog.is_none());
+    assert!(text.contains("Ctx 21%"), "{text}");
+    assert!(!text.contains("Agent Progress"), "{text}");
+    assert!(app.layout.progress_hits.is_empty());
+    assert!(palette_entry(&app).is_none());
+
+    // Tracked subagents likewise open the dialog; removing the last one
+    // closes it when only context remains.
+    app.active_tasks.get_mut(&key).unwrap().progress.apply(
+        crate::agent_progress::acp_tool(
+            "call",
+            &serde_json::json!({
+                "title": "launch_subagent",
+                "rawInput": {"name": "Alpha", "role": "researcher"},
+            }),
+            false,
+        )
+        .unwrap(),
+    );
+    let text = render_to_text(&mut app, 120, 32);
+    assert!(text.contains("Ctx 21%"), "{text}");
+    assert!(text.contains("Agents 1"), "{text}");
+    assert_eq!(app.layout.progress_hits.len(), 1);
+    let entry = palette_entry(&app).expect("subagent-only palette entry");
+    app.execute_palette_entry(entry, &tx);
+    assert_eq!(app.progress_dialog, Some((tab_id, 0)));
+    let text = render_to_text(&mut app, 130, 36);
+    assert!(text.contains("Subagents"), "{text}");
+    assert!(text.contains("Alpha"), "{text}");
+    assert!(!text.contains("Context window"), "{text}");
+    app.active_tasks
+        .get_mut(&key)
+        .unwrap()
+        .progress
+        .agents
+        .clear();
+    let text = render_to_text(&mut app, 120, 32);
+    assert!(app.progress_dialog.is_none());
+    assert!(text.contains("Ctx 21%"), "{text}");
+    assert!(!text.contains("Agent Progress"), "{text}");
+    assert!(app.layout.progress_hits.is_empty());
+    assert!(palette_entry(&app).is_none());
 }
 
 #[test]

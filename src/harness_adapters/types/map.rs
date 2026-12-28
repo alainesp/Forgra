@@ -178,6 +178,98 @@ mod tests {
         assert!(!restricted.trusted && !restricted.shell && !restricted.write);
     }
 
+    #[test]
+    fn muse_interactive_plan_review_full_access_is_shell_only() {
+        use crate::harness_adapters::{ApprovalPolicy, CodexSandboxMode};
+        use crate::muse_trust::{Action, Scope, missing, resolve, update};
+        for role in [HarnessRole::WorkflowPlan, HarnessRole::WorkflowReview] {
+            let (_dir, root) = crate::test_support::temp_git_repo();
+            let mut req = request(HarnessKind::Muse);
+            req.cwd = root.clone();
+            req.execution.workspace.catalog_root = Some(root.clone());
+            req.step_id = "chat".into();
+            req.harness_role = Some(role);
+            req.options.approval_policy = Some(ApprovalPolicy::FullAccess);
+            let err = resolve(&req, true).unwrap_err().to_string();
+            assert!(err.contains("grant unsandboxed-shell"), "{err}");
+            assert!(err.contains("grant chat-full-access"), "{err}");
+            let consent = missing(&req, true).unwrap().unwrap();
+            let question = consent.question();
+            assert!(
+                question.question.contains("unsandboxed-shell"),
+                "{}",
+                question.question
+            );
+            assert!(question.question.contains("chat-full-access"));
+            assert!(question.question.contains("Direct writes are disabled"));
+            assert!(!question.question.contains("Review disables"));
+            consent.grant(&req).unwrap();
+            let grants = update(&root, Action::Inspect, None).unwrap();
+            assert!(grants.enabled(Scope::UnsandboxedShell));
+            assert!(grants.enabled(Scope::ChatFullAccess));
+            assert!(!grants.enabled(Scope::Chat));
+            let policy = resolve(&req, true).unwrap();
+            assert!(policy.shell && !policy.write && !policy.trusted);
+            assert_eq!(policy.mode, "allowAll");
+            let audit = policy.audit();
+            assert_eq!(audit.requested, ApprovalPolicy::FullAccess);
+            assert_eq!(audit.effective, ApprovalPolicy::FullAccess);
+            assert_eq!(audit.provider_setting, "allowAll");
+            assert_eq!(audit.sandbox, CodexSandboxMode::ReadOnly);
+            assert!(
+                audit
+                    .reason
+                    .as_deref()
+                    .unwrap()
+                    .contains(crate::muse_trust::SHELL_WARNING)
+            );
+            // Workflow Plan and Review keep their existing restrictions.
+            let mut workflow = req.clone();
+            workflow.step_id = "review".into();
+            workflow.harness_role = Some(HarnessRole::WorkflowReview);
+            let policy = resolve(&workflow, false).unwrap();
+            assert!(policy.shell && !policy.write);
+            assert_eq!(policy.mode, "promptUnmatched");
+            assert_eq!(policy.audit().effective, ApprovalPolicy::Auto);
+            workflow.harness_role = Some(HarnessRole::WorkflowPlan);
+            workflow.step_id = "plan".into();
+            let policy = resolve(&workflow, false).unwrap();
+            assert!(!policy.shell && !policy.write);
+            // Ask never enables the shell through this path.
+            let mut ask = req.clone();
+            ask.harness_role = Some(HarnessRole::WorkflowAsk);
+            let policy = resolve(&ask, true).unwrap();
+            assert!(!policy.shell && policy.mode == "promptUnmatched");
+            // Plan with Auto needs no grants.
+            update(&root, Action::Revoke, Some(Scope::ChatFullAccess)).unwrap();
+            update(&root, Action::Revoke, Some(Scope::UnsandboxedShell)).unwrap();
+            let mut plan_auto = req.clone();
+            plan_auto.harness_role = Some(HarnessRole::WorkflowPlan);
+            plan_auto.options.approval_policy = Some(ApprovalPolicy::Auto);
+            let policy = resolve(&plan_auto, true).unwrap();
+            assert!(!policy.shell && !policy.write);
+            assert_eq!(policy.mode, "promptUnmatched");
+            assert!(missing(&plan_auto, true).unwrap().is_none());
+        }
+        // Outside Git, Full Access is retained with the shell unavailable.
+        let (_dir, outside) = crate::test_support::temp_utf8_dir();
+        for role in [HarnessRole::WorkflowPlan, HarnessRole::WorkflowReview] {
+            let mut req = request(HarnessKind::Muse);
+            req.cwd = outside.clone();
+            req.execution.workspace.catalog_root = Some(outside.clone());
+            req.step_id = "chat".into();
+            req.harness_role = Some(role);
+            req.options.approval_policy = Some(ApprovalPolicy::FullAccess);
+            let policy = resolve(&req, true).unwrap();
+            assert!(!policy.shell && !policy.write && !policy.trusted);
+            assert_eq!(policy.mode, "allowAll");
+            let audit = policy.audit();
+            assert_eq!(audit.effective, ApprovalPolicy::FullAccess);
+            assert_eq!(audit.sandbox, CodexSandboxMode::ReadOnly);
+            assert!(missing(&req, true).unwrap().is_none());
+        }
+    }
+
     #[tokio::test]
     async fn muse_live_interview_submits_all_answers_together() {
         use crate::harness_adapters::{

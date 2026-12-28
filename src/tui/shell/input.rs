@@ -991,7 +991,10 @@ impl TuiApp {
                     .iter()
                     .find(|(area, _)| point_in_rect(mouse.column, mouse.row, *area))
                     .map(|(_, id)| *id);
-                if hit.is_some_and(|id| self.agent_progress_progress(id).is_some()) {
+                if hit.is_some_and(|id| {
+                    self.agent_progress_progress(id)
+                        .is_some_and(|progress| progress.has_dialog_content())
+                }) {
                     self.progress_dialog = hit.map(|id| (id, 0));
                     return Ok(false);
                 }

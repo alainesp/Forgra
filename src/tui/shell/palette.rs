@@ -144,7 +144,7 @@ impl TuiApp {
         if self
             .active_tab_id()
             .and_then(|id| self.agent_progress_progress(id))
-            .is_some()
+            .is_some_and(|progress| progress.has_dialog_content())
         {
             entries.push(PaletteEntry::new(
                 "Agent Progress",
@@ -370,7 +370,10 @@ impl TuiApp {
             PaletteEntryKind::AgentProgress => {
                 self.progress_dialog = self
                     .active_tab_id()
-                    .filter(|&id| self.agent_progress_progress(id).is_some())
+                    .filter(|&id| {
+                        self.agent_progress_progress(id)
+                            .is_some_and(|progress| progress.has_dialog_content())
+                    })
                     .map(|id| (id, 0));
             }
             PaletteEntryKind::SplitRight => self.split_active_pane_right(),

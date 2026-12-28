@@ -22,6 +22,10 @@ impl Context {
 }
 
 impl Progress {
+    pub(in crate::tui) fn has_dialog_content(&self) -> bool {
+        self.notice.is_some() || !self.entries.is_empty() || !self.agents.is_empty()
+    }
+
     pub(in crate::tui) fn count_label(&self) -> Option<String> {
         let total = self.entries.len();
         let done = self
@@ -70,18 +74,6 @@ impl Progress {
         let mut lines = Vec::new();
         if let Some(note) = &self.notice {
             lines.push(Line::raw(note.clone()));
-        }
-        if let Some(ctx) = self.context {
-            let mut text = format!("Context window   {}", grouped(ctx.used));
-            if let (Some(cap), Some(percent)) = (ctx.capacity, ctx.percent()) {
-                text.push_str(&format!(" / {} tokens ({percent}%)", grouped(cap)));
-            } else {
-                text.push_str(" tokens");
-            }
-            lines.push(Line::styled(
-                text,
-                ctx.style(Style::default().fg(palette.text), palette),
-            ));
         }
         if let Some(count) = self.count_label() {
             if !lines.is_empty() {
@@ -236,18 +228,6 @@ impl Progress {
     }
 }
 
-fn grouped(n: u64) -> String {
-    let digits = n.to_string();
-    let mut result = String::new();
-    for (i, c) in digits.chars().enumerate() {
-        if i > 0 && (digits.len() - i).is_multiple_of(3) {
-            result.push(',');
-        }
-        result.push(c);
-    }
-    result
-}
-
 struct ProgressRows {
     lines: Vec<Line<'static>>,
     starts: Vec<(usize, usize)>,
@@ -365,7 +345,10 @@ impl TuiApp {
                 ),
                 row,
             );
-            if self.agent_progress_progress(id).is_some() {
+            if self
+                .agent_progress_progress(id)
+                .is_some_and(Progress::has_dialog_content)
+            {
                 self.layout.progress_hits.push((row, id));
             }
         }
@@ -391,6 +374,10 @@ impl TuiApp {
             self.progress_dialog = None;
             return;
         };
+        if !progress.has_dialog_content() {
+            self.progress_dialog = None;
+            return;
+        }
         let details = progress.details(self.icon_mode, self.palette);
         // Content-aware width: fit the longest rendered line (plus
         // borders) up to 90% of the terminal width, keeping the previous
@@ -662,6 +649,53 @@ mod tests {
         }
     }
 
+    #[test]
+    fn agent_progress_dialog_content_ignores_context_alone() {
+        let context = Some(Context {
+            used: 42000,
+            capacity: Some(200000),
+        });
+        assert!(!Progress::default().has_dialog_content());
+        assert!(
+            !Progress {
+                context,
+                ..Default::default()
+            }
+            .has_dialog_content()
+        );
+        assert!(
+            Progress {
+                notice: Some("Provider notice".to_owned()),
+                context,
+                ..Default::default()
+            }
+            .has_dialog_content()
+        );
+        assert!(
+            Progress {
+                context,
+                entries: vec![entry("Step", Status::Pending)],
+                ..Default::default()
+            }
+            .has_dialog_content()
+        );
+        let mut agents_only = Progress {
+            context,
+            ..Default::default()
+        };
+        agents_only.apply(
+            crate::agent_progress::acp_tool(
+                "call",
+                &serde_json::json!({"title": "launch_subagent"}),
+                false,
+            )
+            .unwrap(),
+        );
+        assert!(agents_only.has_dialog_content());
+        agents_only.agents.clear();
+        assert!(!agents_only.has_dialog_content());
+    }
+
     fn sample_progress() -> Progress {
         let mut progress = Progress {
             notice: Some("Provider notice here".to_owned()),
@@ -758,55 +792,59 @@ mod tests {
             .map(|line| line.to_string())
             .collect();
         assert_eq!(lines[0], "Provider notice here");
-        assert_eq!(lines[1], "Context window   42,000 / 200,000 tokens (21%)");
-        assert_eq!(lines[2], "");
-        assert_eq!(lines[3], "Checklist   1/4");
-        assert_eq!(lines[4], "  ✓ First done");
+        assert_eq!(lines[1], "");
+        assert_eq!(lines[2], "Checklist   1/4");
+        assert_eq!(lines[3], "  ✓ First done");
         // The active marker is the shared animated running icon.
         let active_icon = tui_running_status_icon(IconMode::Unicode, tui_running_status_frame());
         assert!(
-            (0..4).any(|frame| lines[5]
+            (0..4).any(|frame| lines[4]
                 == format!(
                     "  {} Second active",
                     tui_running_status_icon(IconMode::Unicode, frame)
                 )),
             "active line {:?} should use a running icon (frame icon {active_icon:?})",
-            lines[5]
+            lines[4]
         );
         assert!(
             active_icon == "◐" || active_icon == "◓" || active_icon == "◑" || active_icon == "◒"
         );
-        assert_eq!(lines[6], "  ○ Third pending");
-        assert_eq!(lines[7], "  ○ Fourth pending");
-        assert_eq!(lines[8], "Subagents");
-        assert_eq!(lines[9], "  #1 Alpha researcher  launching");
-        assert_eq!(lines[10], "  #2 Beta reviewer  launching");
+        assert_eq!(lines[5], "  ○ Third pending");
+        assert_eq!(lines[6], "  ○ Fourth pending");
+        assert_eq!(lines[7], "Subagents");
+        assert_eq!(lines[8], "  #1 Alpha researcher  launching");
+        assert_eq!(lines[9], "  #2 Beta reviewer  launching");
+        assert!(
+            lines.iter().all(|line| !line.contains("Context window")
+                && !line.contains("tokens")
+                && !line.contains("42,000")),
+            "{lines:?}"
+        );
         let unicode = progress.details(IconMode::Unicode, palette);
-        assert_eq!(unicode[1].style.fg, Some(palette.text));
-        assert_eq!(unicode[3].style.fg, Some(palette.accent));
-        assert_eq!(unicode[4].style.fg, Some(palette.muted));
-        assert_eq!(unicode[5].style.fg, Some(palette.accent));
-        assert_eq!(unicode[6].style.fg, Some(palette.text));
-        assert_eq!(unicode[8].style.fg, Some(palette.accent));
+        assert_eq!(unicode[2].style.fg, Some(palette.accent));
+        assert_eq!(unicode[3].style.fg, Some(palette.muted));
+        assert_eq!(unicode[4].style.fg, Some(palette.accent));
+        assert_eq!(unicode[5].style.fg, Some(palette.text));
+        assert_eq!(unicode[7].style.fg, Some(palette.accent));
 
         let ascii: Vec<String> = progress
             .details(IconMode::Ascii, palette)
             .iter()
             .map(|line| line.to_string())
             .collect();
-        assert_eq!(ascii[4], "  [x] First done");
+        assert_eq!(ascii[3], "  [x] First done");
         assert!(
             (0..4).any(|frame| {
-                ascii[5]
+                ascii[4]
                     == format!(
                         "  {} Second active",
                         tui_running_status_icon(IconMode::Ascii, frame)
                     )
             }),
             "ascii active line {:?}",
-            ascii[5]
+            ascii[4]
         );
-        assert_eq!(ascii[6], "  [ ] Third pending");
+        assert_eq!(ascii[5], "  [ ] Third pending");
         let nerd: Vec<String> = progress
             .details(IconMode::Nerd, palette)
             .iter()
@@ -814,43 +852,46 @@ mod tests {
             .collect();
         assert!(
             (0..4).any(|frame| {
-                nerd[5]
+                nerd[4]
                     == format!(
                         "  {} Second active",
                         tui_running_status_icon(IconMode::Nerd, frame)
                     )
             }),
             "nerd active line {:?}",
-            nerd[5]
+            nerd[4]
         );
 
-        for (used, capacity, expected, color) in [
-            (158_000, Some(200_000), "(79%)", palette.text),
-            (160_000, Some(200_000), "(80%)", palette.warning),
-            (188_000, Some(200_000), "(94%)", palette.warning),
-            (190_000, Some(200_000), "(95%)", palette.error),
-            (42_000, None, "tokens", palette.text),
-            (42_000, Some(0), "tokens", palette.text),
+        // A populated context value never reaches dialog details; the
+        // summary keeps the label, percentage, and warning colors.
+        for (used, capacity, expected_summary, color) in [
+            (158_000, Some(200_000), "Ctx 79%", palette.accent),
+            (160_000, Some(200_000), "Ctx 80%", palette.warning),
+            (188_000, Some(200_000), "Ctx 94%", palette.warning),
+            (190_000, Some(200_000), "Ctx 95%", palette.error),
+            (42_000, None, "Ctx 42k", palette.accent),
+            (42_000, Some(0), "Ctx 42k", palette.accent),
         ] {
             let progress = Progress {
                 context: Some(Context { used, capacity }),
                 ..Default::default()
             };
-            let line = &progress.details(IconMode::Unicode, palette)[0];
-            assert!(line.to_string().contains(expected), "{line}");
-            assert_eq!(line.style.fg, Some(color), "{line}");
-            assert!(!line.to_string().contains('%') || capacity.is_some_and(|c| c > 0));
+            let detail_lines: Vec<String> = progress
+                .details(IconMode::Unicode, palette)
+                .iter()
+                .map(|line| line.to_string())
+                .collect();
+            assert_eq!(detail_lines, ["No progress reported"]);
+            assert!(
+                detail_lines
+                    .iter()
+                    .all(|line| !line.contains("Context window") && !line.contains("tokens")),
+                "{detail_lines:?}"
+            );
+            let summary = progress.summary(palette, true, 80);
+            assert_eq!(summary.to_string(), expected_summary);
+            assert_eq!(summary.spans[0].style.fg, Some(color), "{summary}");
         }
-        let no_capacity = Progress {
-            context: Some(Context {
-                used: 42000,
-                capacity: None,
-            }),
-            ..Default::default()
-        }
-        .details(IconMode::Unicode, palette)[0]
-            .to_string();
-        assert_eq!(no_capacity, "Context window   42,000 tokens");
 
         for (status, color) in [
             (Status::Completed, palette.muted),
@@ -893,17 +934,22 @@ mod tests {
             IconMode::Unicode,
             &mut scroll,
         );
-        assert_eq!(rect, Some(Rect::new(0, 5, 29, 3)));
+        // Direct rendering of context-only progress keeps the defensive
+        // empty dialog; live UI paths never open it (see dialog tests).
+        assert_eq!(rect, Some(Rect::new(2, 5, 24, 3)));
         let rect = rect.unwrap();
         let title_row = buffer_row_text(&buffer, rect, rect.y);
         assert!(title_row.contains("Agent Progress"), "{title_row}");
         assert_eq!(buffer[(rect.x + 1, rect.y + 1)].symbol(), " ");
-        assert_eq!(buffer[(rect.x + 2, rect.y + 1)].symbol(), "C");
+        assert_eq!(buffer[(rect.x + 2, rect.y + 1)].symbol(), "N");
         assert_eq!(
             buffer[(rect.x.saturating_add(rect.width - 2), rect.y + 1)].symbol(),
             " "
         );
-        assert!(buffer_text(&buffer).contains("Context window   1 tokens"));
+        let text = buffer_text(&buffer);
+        assert!(text.contains("No progress reported"), "{text}");
+        assert!(!text.contains("Context window"), "{text}");
+        assert!(!text.contains("tokens"), "{text}");
 
         let mut scroll = ProgressScroll::default();
         let (rect, buffer) = anchored_render(
@@ -985,42 +1031,42 @@ mod tests {
             (
                 Rect::new(0, 0, 80, 24),
                 Rect::new(30, 0, 10, 1),
-                Rect::new(21, 3, 29, 3),
+                Rect::new(23, 3, 24, 3),
             ),
             // Near the bottom: above, exactly two cells over the anchor.
             (
                 Rect::new(0, 0, 80, 24),
                 Rect::new(30, 22, 10, 1),
-                Rect::new(21, 17, 29, 3),
+                Rect::new(23, 17, 24, 3),
             ),
             // Equal vertical space: below wins the tie.
             (
                 Rect::new(0, 0, 80, 24),
                 Rect::new(30, 11, 10, 2),
-                Rect::new(21, 15, 29, 3),
+                Rect::new(23, 15, 24, 3),
             ),
             // Horizontal clamping at both edges.
             (
                 Rect::new(0, 0, 80, 24),
                 Rect::new(0, 2, 4, 1),
-                Rect::new(0, 5, 29, 3),
+                Rect::new(0, 5, 24, 3),
             ),
             (
                 Rect::new(0, 0, 80, 24),
                 Rect::new(76, 2, 4, 1),
-                Rect::new(51, 5, 29, 3),
+                Rect::new(56, 5, 24, 3),
             ),
             // Exactly three usable rows below still selects vertical placement.
             (
                 Rect::new(0, 0, 80, 10),
                 Rect::new(30, 3, 10, 2),
-                Rect::new(21, 7, 29, 3),
+                Rect::new(23, 7, 24, 3),
             ),
             // Nonzero terminal origin.
             (
                 Rect::new(5, 5, 80, 24),
                 Rect::new(35, 7, 10, 1),
-                Rect::new(26, 10, 29, 3),
+                Rect::new(28, 10, 24, 3),
             ),
         ];
         for (terminal, anchor, expected) in cases {
@@ -1045,13 +1091,13 @@ mod tests {
             (
                 Rect::new(0, 0, 80, 8),
                 Rect::new(30, 3, 10, 2),
-                Rect::new(42, 0, 38, 8),
+                Rect::new(42, 0, 36, 8),
             ),
             // The wider left side wins.
             (
                 Rect::new(0, 0, 80, 8),
                 Rect::new(55, 3, 10, 2),
-                Rect::new(3, 0, 50, 8),
+                Rect::new(17, 0, 36, 8),
             ),
             // Tied horizontal space prefers the right side.
             (
@@ -1091,7 +1137,7 @@ mod tests {
             IconMode::Unicode,
             &mut scroll,
         );
-        assert_eq!(rect, Some(Rect::new(10, 5, 50, 13)));
+        assert_eq!(rect, Some(Rect::new(17, 5, 36, 12)));
     }
 
     #[test]
@@ -1142,7 +1188,7 @@ mod tests {
                 IconMode::Unicode,
                 &mut scroll,
             );
-            assert_eq!(rect, Some(Rect::new(25, 10, 29, 3)), "anchor {anchor:?}");
+            assert_eq!(rect, Some(Rect::new(28, 10, 24, 3)), "anchor {anchor:?}");
         }
 
         // Only the visible portion of an oversized label determines its center.
@@ -1156,7 +1202,7 @@ mod tests {
                 ThemePalette::default(),
                 &mut scroll,
             );
-            assert_eq!(rect, Some(Rect::new(46, 10, 29, 3)));
+            assert_eq!(rect, Some(Rect::new(48, 10, 24, 3)));
         })
         .unwrap();
 
@@ -1169,7 +1215,7 @@ mod tests {
             IconMode::Unicode,
             &mut scroll,
         );
-        assert_eq!(rect, Some(Rect::new(51, 5, 29, 3)));
+        assert_eq!(rect, Some(Rect::new(56, 5, 24, 3)));
 
         let mut scroll = ProgressScroll::default();
         let (rect, buffer) = anchored_render(
@@ -1320,7 +1366,10 @@ mod tests {
         let mut scroll = ProgressScroll::default();
         let (_, buffer) =
             anchored_render(&progress, terminal, anchor, IconMode::Unicode, &mut scroll);
-        assert!(buffer_text(&buffer).contains("42,000"));
+        let text = buffer_text(&buffer);
+        assert!(text.contains("Checklist   1/4"), "{text}");
+        assert!(!text.contains("42,000"), "{text}");
+        assert!(!text.contains("Context window"), "{text}");
 
         progress.context = Some(Context {
             used: 100000,
@@ -1334,7 +1383,8 @@ mod tests {
         let (_, buffer) =
             anchored_render(&progress, terminal, anchor, IconMode::Unicode, &mut scroll);
         let text = buffer_text(&buffer);
-        assert!(text.contains("100,000"), "{text}");
+        assert!(!text.contains("100,000"), "{text}");
+        assert!(!text.contains("Context window"), "{text}");
         assert!(text.contains("Checklist   2/2"), "{text}");
         assert!(text.contains("Renamed done"), "{text}");
         assert!(text.contains("#2 Beta reviewer  finished"), "{text}");
@@ -1460,7 +1510,9 @@ mod tests {
         assert!(texts[0].contains("Item 00"), "{}", texts[0]);
         assert!(texts[1].contains("Item 10"), "{}", texts[1]);
         assert!(texts[2].contains("Item 10"), "{}", texts[2]);
-        assert!(texts[3].contains("42,000"), "{}", texts[3]);
+        assert!(texts[3].contains("Item 00"), "{}", texts[3]);
+        assert!(!texts[3].contains("42,000"), "{}", texts[3]);
+        assert!(!texts[3].contains("Context window"), "{}", texts[3]);
         assert!(texts[4].contains("Agent Progress"), "{}", texts[4]);
     }
 }

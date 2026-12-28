@@ -1080,10 +1080,8 @@ fn dashboard_checklist_dialog_opens_for_workflow_card_and_scrolls() {
 
     let text = render_to_text(&mut app, 168, 40);
     assert!(text.contains("Agent Progress"), "{text}");
-    assert!(
-        text.contains("Context window   42 / 100 tokens (42%)"),
-        "{text}"
-    );
+    assert!(!text.contains("Context window"), "{text}");
+    assert!(!text.contains("42 / 100 tokens"), "{text}");
     assert!(text.contains("Checklist   5/12"), "{text}");
     assert!(text.contains("step 5"), "{text}");
     assert!(text.contains("Subagents"), "{text}");
@@ -1400,7 +1398,8 @@ fn dashboard_checklist_dialog_tracks_live_progress_resize_and_clamps_scroll() {
     )
     .unwrap();
     let text = render_to_text(&mut app, 168, 40);
-    assert!(text.contains("84 / 100 tokens (84%)"), "{text}");
+    assert!(!text.contains("Context window"), "{text}");
+    assert!(!text.contains("84 / 100 tokens"), "{text}");
     app.handle_key(
         KeyEvent::new(KeyCode::PageDown, KeyModifiers::NONE),
         &app_tx,
@@ -1529,7 +1528,8 @@ fn dashboard_checklist_dialog_opens_for_grouped_child() {
     let text = render_to_text(&mut app, 180, 40);
     assert!(text.contains("second-child-done"), "{text}");
     assert!(text.contains("second-child-current"), "{text}");
-    assert!(text.contains("63 / 100 tokens (63%)"), "{text}");
+    assert!(!text.contains("Context window"), "{text}");
+    assert!(!text.contains("63 / 100 tokens"), "{text}");
     assert!(!text.contains("first-child-done"), "{text}");
     app.handle_key(
         KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE),

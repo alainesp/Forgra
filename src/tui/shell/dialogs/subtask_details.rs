@@ -927,14 +927,20 @@ impl TuiApp {
                     .scroll
                     .saturating_add(viewport_height)
                     .min(total_lines);
-                for line_index in dialog.scroll.min(total_lines)..viewport_end {
+                for (line_index, line) in layout
+                    .lines
+                    .iter()
+                    .enumerate()
+                    .take(viewport_end)
+                    .skip(dialog.scroll.min(total_lines))
+                {
                     let y = body_area
                         .y
                         .saturating_add((line_index - dialog.scroll) as u16);
                     if y >= body_area.y.saturating_add(body_area.height) {
                         break;
                     }
-                    let line = layout.lines[line_index].clone();
+                    let line = line.clone();
                     frame.render_widget(
                         Paragraph::new(line),
                         Rect {

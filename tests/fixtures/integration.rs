@@ -922,6 +922,7 @@ fn fake_json_value_for_schema(schema_title: Option<&str>) -> Value {
 }
 
 #[cfg(test)]
+#[allow(clippy::items_after_test_module)]
 mod tests {
     use super::*;
     #[test]

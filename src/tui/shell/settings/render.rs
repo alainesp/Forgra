@@ -503,9 +503,8 @@ impl TuiApp {
                     SettingsLayoutMode::Paired => {
                         if let Some(paired) = layout.paired {
                             builder.push_cell(paired.score, "Score", bold);
-                            for index in 0..5 {
+                            for (index, &implement_rect) in paired.implement.iter().enumerate() {
                                 let column = SettingsColumn::from_index(index);
-                                let implement_rect = paired.implement[index];
                                 let label = difficulty_header_label(
                                     column,
                                     usize::from(implement_rect.width),
@@ -513,9 +512,8 @@ impl TuiApp {
                                 builder.push_cell(implement_rect, &label, bold);
                             }
                             builder.push_text_at(paired.divider_x, "│", divider_style);
-                            for index in 0..5 {
+                            for (index, &review_rect) in paired.review.iter().enumerate() {
                                 let column = SettingsColumn::from_index(index);
-                                let review_rect = paired.review[index];
                                 let label =
                                     difficulty_header_label(column, usize::from(review_rect.width));
                                 builder.push_cell(review_rect, &label, bold);
@@ -526,9 +524,8 @@ impl TuiApp {
                         if let Some(stacked) = layout.stacked {
                             builder.push_cell(stacked.score, "Score", bold);
                             builder.push_cell(stacked.role, "Role", bold);
-                            for index in 0..5 {
+                            for (index, &rect) in stacked.fields.iter().enumerate() {
                                 let column = SettingsColumn::from_index(index);
-                                let rect = stacked.fields[index];
                                 let label =
                                     difficulty_header_label(column, usize::from(rect.width));
                                 builder.push_cell(rect, &label, bold);

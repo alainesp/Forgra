@@ -1830,6 +1830,7 @@ fn task_title_from_prompt(prompt: &str) -> String {
 mod ownership_tests;
 
 #[cfg(test)]
+#[allow(clippy::items_after_test_module)]
 mod tests {
     use serde_json::json;
 

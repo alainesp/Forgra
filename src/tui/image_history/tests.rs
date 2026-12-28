@@ -666,7 +666,9 @@ fn summary_references_follow_each_message_in_order() {
     let events = messages.observe_images("turn/completed", &summary, Some(&store));
     assert_eq!(events.len(), 4);
     for (pair, entry) in events
-        .chunks_exact(2)
+        .as_chunks::<2>()
+        .0
+        .iter()
         .zip(store.manifest(&store.directory().unwrap()).unwrap().entries)
     {
         assert_eq!(pair[0].item_id(), Some(entry.message.as_str()));
@@ -740,7 +742,7 @@ fn diagnostics_and_structured_prose() {
     let mut events = vec![];
     store.prose(&mut output, &mut events);
     assert_eq!(events.len(), 4);
-    for pair in events.chunks_exact(2) {
+    for pair in events.as_chunks::<2>().0 {
         let meta = store.manifest(&store.directory().unwrap()).unwrap();
         let entry = meta.entries.iter().find(|e| e.id == id(&pair[1])).unwrap();
         assert_eq!(pair[0].item_id(), Some(entry.message.as_str()));

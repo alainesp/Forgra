@@ -648,7 +648,7 @@ fn verify_transcript_end(
     file.seek(SeekFrom::Start(end - 1))?;
     let mut newline = [0];
     file.read_exact(&mut newline)?;
-    anyhow::ensure!(newline == [b'\n'], "Torn transcript");
+    anyhow::ensure!(newline == *b"\n", "Torn transcript");
     Ok(())
 }
 

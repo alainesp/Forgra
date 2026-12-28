@@ -8079,7 +8079,7 @@ impl TuiApp {
                 let args = parse_git_args(rest.trim_start())?;
                 let parsed = parse_git_queue_command(args);
                 let git_base = self.git_base_dir().to_path_buf();
-                match enqueue_git_command_with_stage_all(
+                match enqueue_priority_git_command_with_stage_all(
                     &git_base,
                     parsed.args,
                     parsed.queue_commit,

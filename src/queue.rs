@@ -673,10 +673,45 @@ pub struct QueueItem {
     pub confirmed: bool,
 }
 
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+fn is_zero_u64(value: &u64) -> bool {
+    *value == 0
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct QueuePriorityGroup {
+    pub id: Uuid,
+    pub sequence: u64,
+    pub episode_id: Uuid,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub remote_sync_id: Option<Uuid>,
+    pub git_command_id: Uuid,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct QueuePriorityEpisode {
+    pub id: Uuid,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub group_ids: Vec<Uuid>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub bypassed_item_ids: Vec<Uuid>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub retried_item_ids: Vec<Uuid>,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub suspended_for_confirmation: bool,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct QueueState {
     pub paused: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub priority_groups: Vec<QueuePriorityGroup>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub priority_episode: Option<QueuePriorityEpisode>,
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub next_priority_sequence: u64,
 }
 
 impl QueueItem {
@@ -1032,9 +1067,10 @@ impl QueueStore {
                 unsupported.join(", ")
             );
         }
+        let priority_groups = self.read_state()?.priority_groups;
         Ok(QueueItemScan {
             unsupported,
-            items: order_queue_items(items),
+            items: order_queue_items_with_groups(items, &priority_groups),
             quarantined,
         })
     }
@@ -1216,12 +1252,229 @@ impl QueueStore {
         }
     }
 
+    fn write_queue_state(&self, state: &QueueState) -> Result<()> {
+        write_json(self.state_path(), state)
+    }
+
+    fn mutate_queue_state(&self, update: impl FnOnce(&mut QueueState) -> Result<()>) -> Result<()> {
+        self.ensure()?;
+        let _lock = self.acquire_task_delivery_enqueue_lock()?;
+        let mut state = self.read_state()?;
+        update(&mut state)?;
+        self.write_queue_state(&state)
+    }
+
+    pub fn has_eligible_queue_work(&self) -> bool {
+        let (Ok(items), Ok(state)) = (self.list_items(), self.read_state()) else {
+            return false;
+        };
+        queue_work_eligible(&items, &state)
+    }
+
+    fn close_priority_episode(&self) -> Result<()> {
+        self.mutate_queue_state(|state| {
+            state.priority_episode = None;
+            Ok(())
+        })
+    }
+
+    fn close_priority_episode_if_idle(&self) -> Result<()> {
+        self.mutate_queue_state(|state| {
+            if state.priority_episode.is_none() {
+                return Ok(());
+            }
+            let items = self.list_items_for_drain()?;
+            if matches!(queue_selection(&items, state), QueueSelection::Empty) {
+                state.priority_episode = None;
+            }
+            Ok(())
+        })
+    }
+
+    fn reconcile_priority_episode(&self) -> Result<()> {
+        self.mutate_queue_state(|state| {
+            if state.priority_episode.is_none() {
+                return Ok(());
+            }
+            let items = self.list_items_for_drain()?;
+            if priority_episode_needs_close(&items, state) {
+                state.priority_episode = None;
+            }
+            Ok(())
+        })
+    }
+
+    fn close_priority_episode_if_retried(&self, item_id: Uuid) -> Result<()> {
+        self.mutate_queue_state(|state| {
+            if let Some(episode) = &state.priority_episode
+                && episode.retried_item_ids.contains(&item_id)
+            {
+                state.priority_episode = None;
+            }
+            Ok(())
+        })
+    }
+
+    fn retry_priority_obligation(&self, item_id: Uuid) -> Result<Option<QueueItem>> {
+        self.ensure()?;
+        let _enqueue_lock = self.acquire_task_delivery_enqueue_lock()?;
+        let mut state = self.read_state()?;
+        let Some(episode) = state.priority_episode.as_ref() else {
+            return Ok(None);
+        };
+        if !episode.bypassed_item_ids.contains(&item_id)
+            || episode.retried_item_ids.contains(&item_id)
+        {
+            return Ok(None);
+        }
+        let still_blocked = match self.read_item(item_id) {
+            Ok(item) => item.status == QueueItemStatus::Blocked,
+            Err(_) => false,
+        };
+        let Some(episode) = state.priority_episode.as_mut() else {
+            return Ok(None);
+        };
+        episode.bypassed_item_ids.retain(|id| *id != item_id);
+        if !still_blocked {
+            // An item that is no longer blocked is skipped without consuming its episode retry.
+            self.write_queue_state(&state)?;
+            return Ok(None);
+        }
+        if !episode.retried_item_ids.contains(&item_id) {
+            episode.retried_item_ids.push(item_id);
+        }
+        // Persist the consumed obligation before retrying the item so a crash cannot
+        // make the same episode retry it twice.
+        self.write_queue_state(&state)?;
+        let item = self.retry_item_locked(item_id)?;
+        Ok(Some(item))
+    }
+
+    fn update_priority_episode_after_item(
+        &self,
+        item_id: Uuid,
+        status: QueueItemStatus,
+    ) -> Result<()> {
+        self.mutate_queue_state(|state| {
+            if !item_is_priority_member(&state.priority_groups, item_id) {
+                return Ok(());
+            }
+            match status {
+                QueueItemStatus::ConfirmationRequired => {
+                    if let Some(group_id) =
+                        priority_member_group(&state.priority_groups, item_id).map(|group| group.id)
+                    {
+                        associate_priority_group_with_active_episode(state, group_id);
+                    }
+                    state
+                        .priority_episode
+                        .as_mut()
+                        .expect("priority episode associated")
+                        .suspended_for_confirmation = true;
+                }
+                QueueItemStatus::Succeeded | QueueItemStatus::Reworked => {
+                    if state.priority_episode.is_some() {
+                        let items = self.list_items_for_drain()?;
+                        let suspended = priority_episode_suspended(&items, &state.priority_groups);
+                        if let Some(episode) = &mut state.priority_episode {
+                            episode.suspended_for_confirmation = suspended;
+                        }
+                    }
+                }
+                _ => {
+                    state.priority_episode = None;
+                }
+            }
+            Ok(())
+        })
+    }
+
+    // Callers hold the enqueue lock.
+    fn sync_priority_episode_after_retry_locked(&self, item_id: Uuid) -> Result<()> {
+        let mut state = self.read_state()?;
+        let Some(episode) = &mut state.priority_episode else {
+            return Ok(());
+        };
+        let mut changed = false;
+        if episode.bypassed_item_ids.contains(&item_id) {
+            episode.bypassed_item_ids.retain(|id| *id != item_id);
+            if !episode.retried_item_ids.contains(&item_id) {
+                episode.retried_item_ids.push(item_id);
+            }
+            changed = true;
+        }
+        if item_is_priority_member(&state.priority_groups, item_id) {
+            let suspended = {
+                let items = self.list_items_for_drain()?;
+                priority_episode_suspended(&items, &state.priority_groups)
+            };
+            if episode.suspended_for_confirmation != suspended {
+                episode.suspended_for_confirmation = suspended;
+                changed = true;
+            }
+        }
+        if changed {
+            self.write_queue_state(&state)?;
+        }
+        Ok(())
+    }
+
+    // Callers hold the enqueue lock.
+    fn sync_priority_episode_after_confirm_locked(&self, item_id: Uuid) -> Result<()> {
+        let mut state = self.read_state()?;
+        if !item_is_priority_member(&state.priority_groups, item_id)
+            || state.priority_episode.is_none()
+        {
+            return Ok(());
+        }
+        let items = self.list_items_for_drain()?;
+        let suspended = priority_episode_suspended(&items, &state.priority_groups);
+        if let Some(episode) = &mut state.priority_episode {
+            episode.suspended_for_confirmation = suspended;
+        }
+        self.write_queue_state(&state)
+    }
+
+    // Callers hold the enqueue lock.
+    fn close_priority_episode_locked(&self, item_id: Uuid) -> Result<()> {
+        let mut state = self.read_state()?;
+        let (is_member, was_bypassed, belongs_to_episode) = {
+            let Some(episode) = state.priority_episode.as_ref() else {
+                return Ok(());
+            };
+            let is_member = item_is_priority_member(&state.priority_groups, item_id);
+            let group_id =
+                priority_member_group(&state.priority_groups, item_id).map(|group| group.id);
+            (
+                is_member,
+                episode.bypassed_item_ids.contains(&item_id),
+                group_id.is_some_and(|group_id| episode.group_ids.contains(&group_id))
+                    || episode.retried_item_ids.contains(&item_id),
+            )
+        };
+        if was_bypassed {
+            // Cancelling an already bypassed target resolves that obligation without
+            // consuming an episode retry or discarding the rest of the episode.
+            if let Some(episode) = state.priority_episode.as_mut() {
+                episode.bypassed_item_ids.retain(|id| *id != item_id);
+            }
+            self.write_queue_state(&state)?;
+            return Ok(());
+        }
+        if is_member && belongs_to_episode {
+            state.priority_episode = None;
+            self.write_queue_state(&state)?;
+        }
+        Ok(())
+    }
+
     pub fn set_paused(&self, paused: bool) -> Result<QueueState> {
         self.ensure()?;
-        self.read_state()?;
-        let state = QueueState { paused };
-        write_json(self.state_path(), &state)?;
-        Ok(state)
+        self.mutate_queue_state(|state| {
+            state.paused = paused;
+            Ok(())
+        })?;
+        self.read_state()
     }
 
     pub fn append_log(&self, id: Uuid, text: impl AsRef<str>) -> Result<()> {
@@ -1244,15 +1497,30 @@ impl QueueStore {
     }
 
     pub fn recover_interrupted(&self) -> Result<usize> {
+        let state = self.read_state()?;
+        let priority_groups = state.priority_groups;
+        let episode_retried_ids = state
+            .priority_episode
+            .map(|episode| episode.retried_item_ids)
+            .unwrap_or_default();
         let mut count = 0;
+        let mut interrupted_priority_episode = false;
         for mut item in self.list_items_for_drain()? {
             if item.status == QueueItemStatus::Running {
+                if item_is_priority_member(&priority_groups, item.id)
+                    || episode_retried_ids.contains(&item.id)
+                {
+                    interrupted_priority_episode = true;
+                }
                 item.mark_interrupted();
                 self.write_item(&item)?;
                 count += 1;
             } else if item.status.drain_state() == QueueDrainState::Completed {
                 self.cleanup_conflict_resolution_lease(&mut item, false)?;
             }
+        }
+        if interrupted_priority_episode {
+            self.close_priority_episode()?;
         }
         Ok(count)
     }
@@ -1289,7 +1557,13 @@ impl QueueStore {
     }
 
     pub fn retry_item(&self, id: Uuid) -> Result<QueueItem> {
+        self.ensure()?;
         let _enqueue_lock = self.acquire_task_delivery_enqueue_lock()?;
+        self.retry_item_locked(id)
+    }
+
+    // Callers hold the enqueue lock.
+    fn retry_item_locked(&self, id: Uuid) -> Result<QueueItem> {
         let mut item = self.read_item(id)?;
         if item.status == QueueItemStatus::Running {
             bail!("cannot retry a running queue item");
@@ -1384,6 +1658,7 @@ impl QueueStore {
             &self.logs_dir().join(format!("{id}-acp.json")),
         )?;
         self.write_item(&item)?;
+        self.sync_priority_episode_after_retry_locked(id)?;
         self.append_log(id, "queued for retry")?;
         Ok(item)
     }
@@ -1412,6 +1687,30 @@ impl QueueStore {
         item.cancelled_by_user = true;
         item.mark_cancelled();
         self.write_item(&item)?;
+        self.close_priority_episode_locked(id)?;
+        let priority_prerequisites = self
+            .read_state()?
+            .priority_groups
+            .into_iter()
+            .filter(|group| group.git_command_id == id)
+            .filter_map(|group| group.remote_sync_id)
+            .collect::<Vec<_>>();
+        for sync_id in priority_prerequisites {
+            let Ok(mut sync) = self.read_item(sync_id) else {
+                continue;
+            };
+            if sync.status == QueueItemStatus::Running
+                || sync.status.drain_state() == QueueDrainState::Completed
+            {
+                continue;
+            }
+            self.cleanup_conflict_resolution_lease(&mut sync, false)?;
+            sync.cancelled_by_user = true;
+            sync.mark_cancelled();
+            self.write_item(&sync)?;
+            self.close_priority_episode_locked(sync_id)?;
+            self.append_log(sync_id, "cancelled")?;
+        }
         if let Some(metadata) = task {
             crate::checkout_gate::finish_item(&self.base, &metadata, id, true)?;
         }
@@ -1434,6 +1733,7 @@ impl QueueStore {
         item.confirmed = true;
         item.reset_to_pending();
         self.write_item(&item)?;
+        self.sync_priority_episode_after_confirm_locked(id)?;
         self.append_log(id, "high-risk git command confirmed")?;
         Ok(item)
     }
@@ -1911,7 +2211,83 @@ fn process_is_alive(pid: u32) -> bool {
     pid == std::process::id()
 }
 
-fn order_queue_items(mut items: Vec<QueueItem>) -> Vec<QueueItem> {
+fn priority_group_stage(group: &QueuePriorityGroup, item_id: Uuid) -> Option<u8> {
+    if group.remote_sync_id == Some(item_id) {
+        Some(0)
+    } else if group.git_command_id == item_id {
+        Some(1)
+    } else {
+        None
+    }
+}
+
+fn priority_member_group(
+    groups: &[QueuePriorityGroup],
+    item_id: Uuid,
+) -> Option<&QueuePriorityGroup> {
+    groups
+        .iter()
+        .find(|group| priority_group_stage(group, item_id).is_some())
+}
+
+fn priority_group_is_active(group: &QueuePriorityGroup, items: &[QueueItem]) -> bool {
+    // A cancelled or completed command retires the whole group even if a
+    // prerequisite was left behind; completed groups return to ordinary order.
+    items
+        .iter()
+        .find(|item| item.id == group.git_command_id)
+        .is_some_and(|item| item.status.drain_state() != QueueDrainState::Completed)
+}
+
+fn active_priority_groups<'a>(
+    items: &[QueueItem],
+    groups: &'a [QueuePriorityGroup],
+) -> Vec<&'a QueuePriorityGroup> {
+    let mut active: Vec<&QueuePriorityGroup> = groups
+        .iter()
+        .filter(|group| priority_group_is_active(group, items))
+        .collect();
+    active.sort_by_key(|group| (group.sequence, group.id));
+    active
+}
+
+fn order_queue_items_with_groups(
+    items: Vec<QueueItem>,
+    groups: &[QueuePriorityGroup],
+) -> Vec<QueueItem> {
+    if groups.is_empty() {
+        return order_ordinary_queue_items(items);
+    }
+    let active = active_priority_groups(&items, groups);
+    if active.is_empty() {
+        return order_ordinary_queue_items(items);
+    }
+    let mut priority_items: Vec<(u64, u8, QueueItem)> = Vec::new();
+    let mut ordinary_items: Vec<QueueItem> = Vec::new();
+    for item in items {
+        let active_member = item.status.drain_state() != QueueDrainState::Completed;
+        match active_member
+            .then(|| {
+                active.iter().find_map(|group| {
+                    priority_group_stage(group, item.id).map(|stage| (group.sequence, stage))
+                })
+            })
+            .flatten()
+        {
+            Some((sequence, stage)) => priority_items.push((sequence, stage, item)),
+            None => ordinary_items.push(item),
+        }
+    }
+    priority_items.sort_by_key(|item| (item.0, item.1));
+    let mut ordered: Vec<QueueItem> = priority_items
+        .into_iter()
+        .map(|(_, _, item)| item)
+        .collect();
+    ordered.extend(order_ordinary_queue_items(ordinary_items));
+    ordered
+}
+
+fn order_ordinary_queue_items(mut items: Vec<QueueItem>) -> Vec<QueueItem> {
     items.sort_by_key(|item| item.created_at);
 
     let non_push_items = items
@@ -2590,8 +2966,7 @@ pub fn enqueue_git_command_with_stage_all(
     } else {
         args
     };
-    let class = classify_git_command(&args);
-    if queue_commit || class != GitCommandClass::ReadOnly {
+    if git_command_needs_remote_sync(&args, queue_commit) {
         enqueue_remote_sync(
             &store,
             format!("before git {}", redacted_command_line(&args)),
@@ -2612,6 +2987,82 @@ pub fn enqueue_git_command_with_stage_all(
         },
     );
     write_queued_item(&store, item, "queued git command")
+}
+
+pub fn enqueue_priority_git_command(
+    base: &Utf8Path,
+    args: Vec<String>,
+    queue_commit: bool,
+) -> Result<Uuid> {
+    enqueue_priority_git_command_with_stage_all(base, args, queue_commit, false)
+}
+
+pub fn enqueue_priority_git_command_with_stage_all(
+    base: &Utf8Path,
+    args: Vec<String>,
+    queue_commit: bool,
+    stage_all: bool,
+) -> Result<Uuid> {
+    let store = QueueStore::new(base.to_path_buf());
+    store.ensure()?;
+    let args = if args.is_empty() {
+        vec!["status".to_owned()]
+    } else {
+        args
+    };
+    let needs_sync = git_command_needs_remote_sync(&args, queue_commit);
+    let sync_reason = format!("before git {}", redacted_command_line(&args));
+    let _lock = store.acquire_task_delivery_enqueue_lock()?;
+    let mut state = store.read_state()?;
+    let sequence = state
+        .priority_groups
+        .iter()
+        .map(|group| group.sequence)
+        .max()
+        .unwrap_or(0)
+        .max(state.next_priority_sequence)
+        + 1;
+    let episode_id = ensure_priority_episode(&mut state).id;
+    let group_id = Uuid::new_v4();
+    let git_command_id = Uuid::new_v4();
+    let remote_sync_id = needs_sync.then(Uuid::new_v4);
+    state.priority_groups.push(QueuePriorityGroup {
+        id: group_id,
+        sequence,
+        episode_id,
+        remote_sync_id,
+        git_command_id,
+    });
+    state.next_priority_sequence = sequence;
+    associate_priority_group_with_active_episode(&mut state, group_id);
+    // Persist the group definition before either member becomes runnable,
+    // so a crash cannot leave a command without its prerequisite.
+    store.write_queue_state(&state)?;
+    if let Some(sync_id) = remote_sync_id {
+        let mut sync_item = QueueItem::new(
+            QueueItemKind::RemoteSync {
+                reason: sync_reason,
+                allow_dirty: true,
+            },
+            QueueItemSource::System {
+                reason: "git command".to_owned(),
+            },
+        );
+        sync_item.id = sync_id;
+        write_queued_item(&store, sync_item, "queued remote sync")?;
+    }
+    let mut git_item = QueueItem::new(
+        QueueItemKind::GitCommand {
+            args,
+            queue_commit,
+            stage_all,
+        },
+        QueueItemSource::User {
+            label: "/git".to_owned(),
+        },
+    );
+    git_item.id = git_command_id;
+    write_queued_item(&store, git_item, "queued git command")
 }
 
 pub fn enqueue_selected_paths_commit(base: &Utf8Path, paths: Vec<String>) -> Result<Uuid> {
@@ -2708,6 +3159,10 @@ pub fn classify_git_command(args: &[String]) -> GitCommandClass {
     } else {
         GitCommandClass::Mutating
     }
+}
+
+fn git_command_needs_remote_sync(args: &[String], queue_commit: bool) -> bool {
+    queue_commit || classify_git_command(args) != GitCommandClass::ReadOnly
 }
 
 fn is_readonly_git_command(args: &[String]) -> bool {
@@ -3298,9 +3753,7 @@ impl QueueExecutor {
         self.store.cleanup_completed_rehearsal_leases()?;
         let mut report = QueueDrainReport::default();
         loop {
-            if self.store.read_state()?.paused {
-                return Ok(report);
-            }
+            let state = self.store.read_state()?;
             let items = self.store.list_items_for_drain()?;
             if items
                 .iter()
@@ -3312,13 +3765,56 @@ impl QueueExecutor {
                     .map(QueueBlockedItem::from_item);
                 return Ok(report);
             }
-            let mut item = match queue_drain_decision(&items) {
-                QueueDrainDecision::Runnable(item) => item.clone(),
-                QueueDrainDecision::Blocked(blocked) => {
-                    report.blocked = Some(blocked);
+            if state.priority_episode.is_some() && priority_episode_needs_close(&items, &state) {
+                self.store.reconcile_priority_episode()?;
+                continue;
+            }
+            let selection = queue_selection(&items, &state);
+            let mut item = match &selection {
+                QueueSelection::Priority { item_id, .. } => {
+                    let item = items
+                        .iter()
+                        .find(|item| item.id == *item_id)
+                        .expect("priority selection item exists");
+                    item.clone()
+                }
+                QueueSelection::Ordinary { item_id } => {
+                    let item = items
+                        .iter()
+                        .find(|item| item.id == *item_id)
+                        .expect("ordinary selection item exists");
+                    item.clone()
+                }
+                QueueSelection::Retry { item_id } => {
+                    // Automatic retries mutate the queue item, so they observe
+                    // the same display/start gate as executing a selected item.
+                    if !can_start() {
+                        return Ok(report);
+                    }
+                    match self.store.retry_priority_obligation(*item_id) {
+                        Ok(Some(_)) | Ok(None) => continue,
+                        Err(_) => {
+                            self.store.close_priority_episode()?;
+                            if let Ok(target) = self.store.read_item(*item_id) {
+                                report.blocked = Some(QueueBlockedItem::from_item(&target));
+                            }
+                            return Ok(report);
+                        }
+                    }
+                }
+                QueueSelection::Blocked(blocked) => {
+                    report.blocked = Some(blocked.clone());
                     return Ok(report);
                 }
-                QueueDrainDecision::Empty => return Ok(report),
+                QueueSelection::InvalidPriorityGroup => {
+                    bail!("queue priority group is incomplete; refusing to drain");
+                }
+                QueueSelection::Empty | QueueSelection::Paused => {
+                    if matches!(selection, QueueSelection::Empty) {
+                        self.store.close_priority_episode_if_idle()?;
+                    }
+                    return Ok(report);
+                }
             };
 
             // Check at the claim boundary, after queue I/O. An item already
@@ -3338,19 +3834,53 @@ impl QueueExecutor {
             ) {
                 crate::runtime_config::check_launch_harness_settings(&self.store.base)?;
             }
+            let was_priority;
             {
                 let _claim = self.store.acquire_task_delivery_enqueue_lock()?;
-                let current = self.store.read_item(item.id)?;
-                if current.status != item.status || current.updated_at != item.updated_at {
-                    continue;
+                // Re-read the schedule under the claim lock so an item
+                // enqueued concurrently cannot lose to a stale selection.
+                let fresh_state = self.store.read_state()?;
+                let fresh_items = self.store.list_items_for_drain()?;
+                let fresh_selection = queue_selection(&fresh_items, &fresh_state);
+                match fresh_selection {
+                    QueueSelection::Priority {
+                        item_id,
+                        bypassed_item_ids,
+                    } if item_id == item.id => {
+                        let current = self.store.read_item(item.id)?;
+                        // Admission owns the task execution lock before checking Running.
+                        // Probe it under the claim lock so neither side can miss the other.
+                        if self.store.delivery_execution_busy(&current)? {
+                            return Ok(report);
+                        }
+                        let mut state = fresh_state;
+                        record_priority_bypass(
+                            &mut state,
+                            &fresh_items,
+                            item_id,
+                            &bypassed_item_ids,
+                        );
+                        self.store.write_queue_state(&state)?;
+                        was_priority = true;
+                        item = current;
+                        self.mark_running(&mut item)?;
+                    }
+                    QueueSelection::Ordinary { item_id } if item_id == item.id => {
+                        let current = self.store.read_item(item.id)?;
+                        if self.store.delivery_execution_busy(&current)? {
+                            return Ok(report);
+                        }
+                        if fresh_state.priority_episode.is_some() {
+                            let mut state = fresh_state;
+                            state.priority_episode = None;
+                            self.store.write_queue_state(&state)?;
+                        }
+                        was_priority = false;
+                        item = current;
+                        self.mark_running(&mut item)?;
+                    }
+                    _ => continue,
                 }
-                // Admission owns the task execution lock before checking Running.
-                // Probe it under the claim lock so neither side can miss the other.
-                if self.store.delivery_execution_busy(&current)? {
-                    return Ok(report);
-                }
-                item = current;
-                self.mark_running(&mut item)?;
             }
             #[cfg(test)]
             if let Some(hook) = &self.before_execute_item {
@@ -3398,10 +3928,14 @@ impl QueueExecutor {
             if self.options.stop_after_rework && reworked_task_id.is_some() {
                 return Ok(report);
             }
-            if status.drain_state() == QueueDrainState::Blocked {
-                report.blocked = Some(QueueBlockedItem::from_item(&item));
-                return Ok(report);
+            if was_priority {
+                self.store
+                    .update_priority_episode_after_item(item.id, status)?;
+            } else if status.drain_state() == QueueDrainState::Blocked {
+                self.store.close_priority_episode_if_retried(item.id)?;
             }
+            // Do not stop just because this item became blocked. The next loop
+            // selection decides whether runnable priority work may bypass it.
         }
     }
 
@@ -6386,17 +6920,17 @@ impl QueueExecutor {
     }
 }
 
-enum QueueDrainDecision<'a> {
-    Runnable(&'a QueueItem),
+enum QueueDrainDecision {
+    Runnable,
     Blocked(QueueBlockedItem),
     Empty,
 }
 
-fn queue_drain_decision(items: &[QueueItem]) -> QueueDrainDecision<'_> {
+fn queue_drain_decision(items: &[QueueItem]) -> QueueDrainDecision {
     for item in items {
         match item.status.drain_state() {
             QueueDrainState::Completed => continue,
-            QueueDrainState::Runnable => return QueueDrainDecision::Runnable(item),
+            QueueDrainState::Runnable => return QueueDrainDecision::Runnable,
             QueueDrainState::Blocked => {
                 return QueueDrainDecision::Blocked(QueueBlockedItem::from_item(item));
             }
@@ -6406,7 +6940,399 @@ fn queue_drain_decision(items: &[QueueItem]) -> QueueDrainDecision<'_> {
 }
 
 pub fn has_runnable_pending_item(items: &[QueueItem]) -> bool {
-    matches!(queue_drain_decision(items), QueueDrainDecision::Runnable(_))
+    matches!(queue_drain_decision(items), QueueDrainDecision::Runnable)
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum QueueSelection {
+    Priority {
+        item_id: Uuid,
+        bypassed_item_ids: Vec<Uuid>,
+    },
+    Retry {
+        item_id: Uuid,
+    },
+    Ordinary {
+        item_id: Uuid,
+    },
+    Blocked(QueueBlockedItem),
+    InvalidPriorityGroup,
+    Empty,
+    Paused,
+}
+
+fn validate_priority_groups(
+    items: &[QueueItem],
+    groups: &[QueuePriorityGroup],
+    episode: Option<&QueuePriorityEpisode>,
+) -> Result<(), String> {
+    let mut group_ids = BTreeSet::new();
+    let mut sequences = BTreeSet::new();
+    let mut member_ids = BTreeSet::new();
+    for group in groups {
+        if !group_ids.insert(group.id) {
+            return Err(format!("duplicate priority group {}", group.id));
+        }
+        if !sequences.insert(group.sequence) {
+            return Err(format!(
+                "duplicate priority group sequence {}",
+                group.sequence
+            ));
+        }
+        let git = items
+            .iter()
+            .find(|item| item.id == group.git_command_id)
+            .ok_or_else(|| {
+                format!(
+                    "priority group {} is missing git command {}",
+                    group.id, group.git_command_id
+                )
+            })?;
+        let QueueItemKind::GitCommand {
+            args, queue_commit, ..
+        } = &git.kind
+        else {
+            return Err(format!(
+                "priority group {} git command {} has the wrong kind",
+                group.id, group.git_command_id
+            ));
+        };
+        if !member_ids.insert(git.id) {
+            return Err(format!(
+                "queue item {} belongs to multiple priority groups",
+                git.id
+            ));
+        }
+        if git_command_needs_remote_sync(args, *queue_commit) && group.remote_sync_id.is_none() {
+            return Err(format!(
+                "priority group {} is missing its remote sync prerequisite",
+                group.id
+            ));
+        }
+        if let Some(sync_id) = group.remote_sync_id {
+            if sync_id == git.id {
+                return Err(format!(
+                    "priority group {} prerequisite cites its own git command",
+                    group.id
+                ));
+            }
+            let sync = items
+                .iter()
+                .find(|item| item.id == sync_id)
+                .ok_or_else(|| {
+                    format!(
+                        "priority group {} is missing remote sync prerequisite {}",
+                        group.id, sync_id
+                    )
+                })?;
+            if !matches!(sync.kind, QueueItemKind::RemoteSync { .. }) {
+                return Err(format!(
+                    "priority group {} prerequisite {} has the wrong kind",
+                    group.id, sync_id
+                ));
+            }
+            if !member_ids.insert(sync.id) {
+                return Err(format!(
+                    "queue item {} belongs to multiple priority groups",
+                    sync.id
+                ));
+            }
+        }
+    }
+    if let Some(episode) = episode {
+        let mut episode_groups = BTreeSet::new();
+        for group_id in &episode.group_ids {
+            if !episode_groups.insert(*group_id) {
+                return Err(format!(
+                    "priority episode {} repeats group {}",
+                    episode.id, group_id
+                ));
+            }
+            let group = groups
+                .iter()
+                .find(|group| group.id == *group_id)
+                .ok_or_else(|| {
+                    format!(
+                        "priority episode {} references missing group {}",
+                        episode.id, group_id
+                    )
+                })?;
+            if group.episode_id != episode.id {
+                return Err(format!(
+                    "priority group {} does not belong to active episode {}",
+                    group.id, episode.id
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn priority_group_member_ids(group: &QueuePriorityGroup) -> Vec<Uuid> {
+    let mut ids = Vec::with_capacity(2);
+    if let Some(sync_id) = group.remote_sync_id {
+        ids.push(sync_id);
+    }
+    ids.push(group.git_command_id);
+    ids
+}
+
+fn item_is_priority_member(groups: &[QueuePriorityGroup], item_id: Uuid) -> bool {
+    priority_member_group(groups, item_id).is_some()
+}
+
+fn priority_episode_suspended(items: &[QueueItem], groups: &[QueuePriorityGroup]) -> bool {
+    items.iter().any(|item| {
+        item.status == QueueItemStatus::ConfirmationRequired
+            && item_is_priority_member(groups, item.id)
+    })
+}
+
+fn priority_episode_needs_close(items: &[QueueItem], state: &QueueState) -> bool {
+    let Some(episode) = state.priority_episode.as_ref() else {
+        return false;
+    };
+    active_priority_groups(items, &state.priority_groups)
+        .into_iter()
+        .flat_map(priority_group_member_ids)
+        .any(|item_id| {
+            let Some(item) = items.iter().find(|item| item.id == item_id) else {
+                return false;
+            };
+            match item.status {
+                QueueItemStatus::Blocked => !episode.bypassed_item_ids.contains(&item_id),
+                QueueItemStatus::Failed
+                | QueueItemStatus::Conflict
+                | QueueItemStatus::WaitingForUser
+                | QueueItemStatus::Interrupted
+                | QueueItemStatus::Cancelled => true,
+                _ => false,
+            }
+        })
+}
+
+fn ensure_priority_episode(state: &mut QueueState) -> &mut QueuePriorityEpisode {
+    if state.priority_episode.is_none() {
+        state.priority_episode = Some(QueuePriorityEpisode {
+            id: Uuid::new_v4(),
+            group_ids: Vec::new(),
+            bypassed_item_ids: Vec::new(),
+            retried_item_ids: Vec::new(),
+            suspended_for_confirmation: false,
+        });
+    }
+    state
+        .priority_episode
+        .as_mut()
+        .expect("priority episode ensured")
+}
+
+fn associate_priority_group_with_active_episode(state: &mut QueueState, group_id: Uuid) -> Uuid {
+    let episode_id = {
+        let episode = ensure_priority_episode(state);
+        if !episode.group_ids.contains(&group_id) {
+            episode.group_ids.push(group_id);
+        }
+        episode.id
+    };
+    if let Some(group) = state
+        .priority_groups
+        .iter_mut()
+        .find(|group| group.id == group_id)
+    {
+        group.episode_id = episode_id;
+    }
+    episode_id
+}
+
+fn record_priority_bypass(
+    state: &mut QueueState,
+    items: &[QueueItem],
+    selected_item_id: Uuid,
+    bypassed_item_ids: &[Uuid],
+) {
+    let selected_group_id =
+        priority_member_group(&state.priority_groups, selected_item_id).map(|group| group.id);
+    match selected_group_id {
+        Some(group_id) => {
+            associate_priority_group_with_active_episode(state, group_id);
+        }
+        None => {
+            ensure_priority_episode(state);
+        }
+    }
+    let episode = state
+        .priority_episode
+        .as_mut()
+        .expect("priority episode ensured");
+    for item_id in bypassed_item_ids {
+        if !episode.bypassed_item_ids.contains(item_id)
+            && !episode.retried_item_ids.contains(item_id)
+        {
+            episode.bypassed_item_ids.push(*item_id);
+        }
+    }
+    // Keep durable retry obligations in effective queue order: active priority
+    // groups first, then the ordinary queue order.
+    episode.bypassed_item_ids.sort_by_key(|item_id| {
+        items
+            .iter()
+            .position(|item| item.id == *item_id)
+            .unwrap_or(usize::MAX)
+    });
+}
+
+fn queue_selection(items: &[QueueItem], state: &QueueState) -> QueueSelection {
+    if validate_priority_groups(
+        items,
+        &state.priority_groups,
+        state.priority_episode.as_ref(),
+    )
+    .is_err()
+    {
+        return QueueSelection::InvalidPriorityGroup;
+    }
+    let active = active_priority_groups(items, &state.priority_groups);
+    let active_member_ids: BTreeSet<Uuid> = active
+        .iter()
+        .flat_map(|group| priority_group_member_ids(group))
+        .collect();
+    let find_item = |id: Uuid| items.iter().find(|item| item.id == id);
+
+    let mut lane_bypassed: Vec<Uuid> = Vec::new();
+    let mut candidate: Option<Uuid> = None;
+    let mut stopped_by: Option<Uuid> = None;
+    'lane: for group in &active {
+        for member_id in priority_group_member_ids(group) {
+            let Some(item) = find_item(member_id) else {
+                continue;
+            };
+            match item.status {
+                QueueItemStatus::Succeeded | QueueItemStatus::Reworked => continue,
+                QueueItemStatus::Cancelled => {
+                    if priority_group_stage(group, member_id) == Some(0) {
+                        // Never cross a cancelled prerequisite to run its dependent command.
+                        stopped_by = Some(item.id);
+                        break 'lane;
+                    }
+                    continue;
+                }
+                QueueItemStatus::Pending => {
+                    candidate = Some(item.id);
+                    break 'lane;
+                }
+                QueueItemStatus::Blocked => {
+                    lane_bypassed.push(item.id);
+                    break;
+                }
+                _ => {
+                    stopped_by = Some(item.id);
+                    break 'lane;
+                }
+            }
+        }
+    }
+
+    let ordinary_head = items.iter().find(|item| {
+        !active_member_ids.contains(&item.id)
+            && item.status.drain_state() != QueueDrainState::Completed
+    });
+
+    if let Some(candidate_id) = candidate {
+        return match ordinary_head {
+            Some(head) if head.status == QueueItemStatus::Blocked => {
+                let mut bypassed = lane_bypassed;
+                bypassed.push(head.id);
+                QueueSelection::Priority {
+                    item_id: candidate_id,
+                    bypassed_item_ids: bypassed,
+                }
+            }
+            Some(head)
+                if head.status != QueueItemStatus::Pending
+                    && head.status != QueueItemStatus::Running =>
+            {
+                if state.paused {
+                    QueueSelection::Paused
+                } else {
+                    QueueSelection::Blocked(QueueBlockedItem::from_item(head))
+                }
+            }
+            _ => QueueSelection::Priority {
+                item_id: candidate_id,
+                bypassed_item_ids: lane_bypassed,
+            },
+        };
+    }
+
+    if let Some(stopped_id) = stopped_by {
+        let report_id = lane_bypassed.first().copied().unwrap_or(stopped_id);
+        let report_item = find_item(report_id)
+            .or_else(|| find_item(stopped_id))
+            .expect("stopped priority item exists");
+        return QueueSelection::Blocked(QueueBlockedItem::from_item(report_item));
+    }
+    if state.paused {
+        return QueueSelection::Paused;
+    }
+    if let Some(episode) = &state.priority_episode
+        && !priority_episode_needs_close(items, state)
+    {
+        let suspended = episode.suspended_for_confirmation
+            || priority_episode_suspended(items, &state.priority_groups);
+        if !suspended {
+            let retry_item = episode
+                .bypassed_item_ids
+                .iter()
+                .enumerate()
+                .filter(|(_, item_id)| !episode.retried_item_ids.contains(item_id))
+                .filter(|(_, item_id)| {
+                    find_item(**item_id).is_some_and(|item| item.status == QueueItemStatus::Blocked)
+                })
+                .min_by_key(|(stored_index, item_id)| {
+                    (
+                        items
+                            .iter()
+                            .position(|item| item.id == **item_id)
+                            .unwrap_or(usize::MAX),
+                        *stored_index,
+                    )
+                })
+                .map(|(_, item_id)| *item_id);
+            if let Some(item_id) = retry_item {
+                return QueueSelection::Retry { item_id };
+            }
+        }
+    }
+    if let Some(first_bypassed) = lane_bypassed.first()
+        && let Some(item) = find_item(*first_bypassed)
+    {
+        return QueueSelection::Blocked(QueueBlockedItem::from_item(item));
+    }
+    for item in items
+        .iter()
+        .filter(|item| !active_member_ids.contains(&item.id))
+    {
+        match item.status.drain_state() {
+            QueueDrainState::Completed => continue,
+            QueueDrainState::Runnable => {
+                return QueueSelection::Ordinary { item_id: item.id };
+            }
+            QueueDrainState::Blocked => {
+                return QueueSelection::Blocked(QueueBlockedItem::from_item(item));
+            }
+        }
+    }
+    QueueSelection::Empty
+}
+
+pub fn queue_work_eligible(items: &[QueueItem], state: &QueueState) -> bool {
+    matches!(
+        queue_selection(items, state),
+        QueueSelection::Priority { .. }
+            | QueueSelection::Retry { .. }
+            | QueueSelection::Ordinary { .. }
+    )
 }
 
 pub fn first_queue_blocker(items: &[QueueItem]) -> Option<QueueBlockedItem> {

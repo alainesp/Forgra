@@ -1481,6 +1481,39 @@ fn git_panel_keyboard_amend_no_edit_queues_staged_command() {
 }
 
 #[test]
+fn git_panel_amend_uses_ordinary_enqueue_without_priority_group() {
+    let (_temp, root) = temp_git_root();
+    fs::write(root.join("tracked.txt"), "staged amend\n").unwrap();
+    crate::git::run_git_status_at(&root, ["add", "tracked.txt"]).unwrap();
+    let (mut app, app_tx, _log_tx) = test_app_with_channels(root.clone());
+    app.active_side_panel = SidePanel::Git;
+    app.focus_pane = FocusPane::Side;
+    app.git_selected_line = git_row_index(&app, |row| {
+        row.entry().is_some_and(|entry| entry.path == "tracked.txt")
+    });
+    app.git_panel_focus = GitPanelFocus::History;
+
+    app.handle_git_panel_key(
+        KeyEvent::new(KeyCode::Char('e'), KeyModifiers::NONE),
+        &app_tx,
+    );
+
+    assert!(app.queue_items.iter().any(|item| {
+        matches!(
+            &item.kind,
+            QueueItemKind::GitCommand {
+                args,
+                queue_commit: false,
+                stage_all: false,
+            } if args == &["commit", "--amend", "--no-edit"]
+        )
+    }));
+    let state = QueueStore::new(root).read_state().unwrap();
+    assert!(state.priority_groups.is_empty());
+    assert!(state.priority_episode.is_none());
+}
+
+#[test]
 fn git_panel_keyboard_amend_no_edit_requires_staged_changes() {
     let (_temp, root) = temp_git_root();
     fs::write(root.join("tracked.txt"), "unstaged amend\n").unwrap();

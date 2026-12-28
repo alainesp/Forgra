@@ -4335,10 +4335,13 @@ impl TuiApp {
         match store.list_items() {
             Ok(items) => {
                 self.queue_items = items;
-                self.queue_paused = store.read_state().is_ok_and(|state| state.paused);
+                let state = store.read_state().unwrap_or_default();
+                self.queue_paused = state.paused;
+                let eligible = queue_work_eligible(&self.queue_items, &state);
                 self.queue_projection.publish_now(QueueProjectionSnapshot {
                     items: self.queue_items.clone(),
                     paused: self.queue_paused,
+                    eligible,
                 });
                 self.dashboard_frame_cache.clear();
                 if self.selected_queue_item >= self.queue_items.len() {
@@ -4363,10 +4366,15 @@ impl TuiApp {
         if self.queue_worker_active || self.display_unavailable() {
             return;
         }
-        if self.queue_paused {
-            return;
-        }
-        if !has_runnable_pending_item(&self.queue_items) {
+        let store = self.queue_store();
+        let state = store.read_state().unwrap_or_else(|_| QueueState {
+            paused: self.queue_paused,
+            ..QueueState::default()
+        });
+        let eligible = store.has_eligible_queue_work()
+            || queue_work_eligible(&self.queue_items, &state)
+            || (!state.paused && has_runnable_pending_item(&self.queue_items));
+        if !eligible {
             return;
         }
         if tokio::runtime::Handle::try_current().is_err() {

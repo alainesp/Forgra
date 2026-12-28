@@ -92,10 +92,11 @@ mod deps {
     };
     pub(super) use crate::queue::{
         QueueBlockedItem, QueueDrainReport, QueueExecutor, QueueExecutorOptions, QueueItem,
-        QueueItemKind, QueueItemStatus, QueuePhase, QueueStore, enqueue_git_command_with_stage_all,
+        QueueItemKind, QueueItemStatus, QueuePhase, QueueState, QueueStore,
+        enqueue_git_command_with_stage_all, enqueue_priority_git_command_with_stage_all,
         enqueue_selected_paths_commit, enqueue_task_commit, enqueue_task_delivery_from_metadata,
         first_queue_blocker, has_runnable_pending_item, parse_git_queue_command,
-        reconcile_pending_task_deliveries,
+        queue_work_eligible, reconcile_pending_task_deliveries,
     };
     pub(super) use crate::registry::WorkflowSummary;
     pub(super) use crate::runtime_config::{load_forgra_config, load_validated_forgra_config};

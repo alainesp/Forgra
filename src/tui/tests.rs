@@ -128,7 +128,7 @@ use crate::queue::{
     QueueBlockedItem, QueueConflictResolutionMetadata, QueueDrainBusy, QueueDrainReport, QueueItem,
     QueueItemKind, QueueItemSource, QueueItemStatus, QueuePhase, QueueStore,
     QueueTaskDeliveryDestination, QueueTaskDeliveryRehearsalMetadata, enqueue_git_command,
-    enqueue_task_commit,
+    enqueue_priority_git_command, enqueue_task_commit,
 };
 use crate::rate_limits::{
     CODEX_FIVE_HOUR_WINDOW_MINS, CODEX_WEEKLY_WINDOW_MINS, ProviderRateLimitDetails,

@@ -1496,14 +1496,19 @@ impl TuiApp {
 pub(in crate::tui) struct QueueProjectionSnapshot {
     pub(in crate::tui) items: Vec<QueueItem>,
     pub(in crate::tui) paused: bool,
+    pub(in crate::tui) eligible: bool,
 }
 
 pub(in crate::tui) fn load_queue_projection(base: &Utf8Path) -> Result<QueueProjectionSnapshot> {
     record_projection_load();
     let store = QueueStore::new(base.to_path_buf());
+    let state = store.read_state().unwrap_or_default();
+    let items = store.list_items()?;
+    let eligible = queue_work_eligible(&items, &state);
     Ok(QueueProjectionSnapshot {
-        items: store.list_items()?,
-        paused: store.read_state().is_ok_and(|state| state.paused),
+        items,
+        paused: state.paused,
+        eligible,
     })
 }
 

@@ -1403,3 +1403,114 @@ fn composer_slash_completion_up_down_precedes_prompt_history() {
         Some(SlashCommandCompletion { selected: 0 })
     );
 }
+
+#[test]
+fn composer_git_command_uses_priority_enqueue() {
+    let (_temp, root) = temp_git_root();
+    let (mut app, app_tx, log_tx) = test_app_with_channels(root.clone());
+    app.composer.prompt = "/git status".to_owned();
+
+    app.handle_key(
+        KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
+        &app_tx,
+        &log_tx,
+    )
+    .unwrap();
+
+    let store = QueueStore::new(root);
+    let state = store.read_state().unwrap();
+    assert_eq!(state.priority_groups.len(), 1);
+    assert!(state.priority_episode.is_some());
+    let git_id = state.priority_groups[0].git_command_id;
+    assert_eq!(
+        store.read_item(git_id).unwrap().status,
+        QueueItemStatus::Pending
+    );
+    assert_eq!(app.queue_items.first().map(|item| item.id), Some(git_id));
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn composer_git_starts_worker_through_blocked_head_and_pause() {
+    let (_temp, root) = temp_git_root();
+    let store = QueueStore::new(root.clone());
+    let mut head = test_queue_item("blocked-head");
+    head.status = QueueItemStatus::Blocked;
+    store.write_item(&head).unwrap();
+    store.set_paused(true).unwrap();
+
+    let (mut app, _app_tx, log_tx) = test_app_with_channels(root.clone());
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    app.composer.prompt = "/git status".to_owned();
+    app.handle_key(
+        KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
+        &tx,
+        &log_tx,
+    )
+    .unwrap();
+    assert!(app.queue_worker_active);
+
+    let git_id = store.read_state().unwrap().priority_groups[0].git_command_id;
+    loop {
+        let message = rx.recv().await.expect("queue worker message");
+        app.handle_tui_message(message);
+        if !app.queue_worker_active {
+            break;
+        }
+    }
+    assert_eq!(
+        store.read_item(git_id).unwrap().status,
+        QueueItemStatus::Succeeded
+    );
+    assert_eq!(
+        store.read_item(head.id).unwrap().status,
+        QueueItemStatus::Blocked
+    );
+    let episode = store
+        .read_state()
+        .unwrap()
+        .priority_episode
+        .expect("retry deferred while paused");
+    assert!(episode.bypassed_item_ids.contains(&head.id));
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn queue_worker_starts_for_store_priority_with_stale_blocked_cache() {
+    let (_temp, root) = temp_git_root();
+    let store = QueueStore::new(root.clone());
+    let mut head = test_queue_item("blocked-head");
+    head.status = QueueItemStatus::Blocked;
+    store.write_item(&head).unwrap();
+    enqueue_priority_git_command(&root, vec!["status".to_owned()], false).unwrap();
+    store.set_paused(true).unwrap();
+
+    let (mut app, _app_tx, _log_tx) = test_app_with_channels(root.clone());
+    app.queue_items = vec![head.clone()];
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    app.start_queue_worker_if_needed(&tx);
+    assert!(app.queue_worker_active);
+
+    loop {
+        let message = rx.recv().await.expect("queue worker message");
+        app.handle_tui_message(message);
+        if !app.queue_worker_active {
+            break;
+        }
+    }
+    let state = store.read_state().unwrap();
+    let git_id = state.priority_groups[0].git_command_id;
+    assert_eq!(
+        store.read_item(git_id).unwrap().status,
+        QueueItemStatus::Succeeded
+    );
+    assert_eq!(
+        store.read_item(head.id).unwrap().status,
+        QueueItemStatus::Blocked
+    );
+    assert!(
+        state
+            .priority_episode
+            .expect("retry deferred while paused")
+            .bypassed_item_ids
+            .contains(&head.id)
+    );
+}

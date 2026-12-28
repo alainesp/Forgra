@@ -489,6 +489,7 @@ impl TuiApp {
         let queue_projection = ProjectionStore::from_snapshot(QueueProjectionSnapshot {
             items: queue_items.clone(),
             paused: queue_paused,
+            eligible: false,
         });
         let connector_config_projection = ProjectionStore::from_snapshot(
             load_connector_config_projection(&state_dir).unwrap_or_default(),

@@ -2,6 +2,7 @@ mod conflicts;
 mod delivery;
 mod enqueue;
 mod locking;
+mod priority;
 mod publication;
 mod recovery;
 mod rehearsal;

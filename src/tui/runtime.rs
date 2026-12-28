@@ -691,6 +691,7 @@ struct LoopMutationSnapshot {
     queue_worker_active: bool,
     queue_items_len: usize,
     queue_has_runnable_pending: bool,
+    queue_has_eligible_work: bool,
     queue_paused: bool,
     tab_count: usize,
     next_tab_id: u64,
@@ -705,6 +706,7 @@ impl LoopMutationSnapshot {
             queue_worker_active: app.queue_worker_active,
             queue_items_len: app.queue_items.len(),
             queue_has_runnable_pending: has_runnable_pending_item(&app.queue_items),
+            queue_has_eligible_work: app.queue_projection.snapshot().eligible,
             queue_paused: app.queue_paused,
             tab_count: app.tabs.len(),
             next_tab_id: app.next_tab_id,
@@ -921,6 +923,7 @@ fn terminal_event_should_check_work_queues(
         || before.queue_items_len != after.queue_items_len
         || before.queue_paused != after.queue_paused
         || before.queue_has_runnable_pending != after.queue_has_runnable_pending
+        || before.queue_has_eligible_work != after.queue_has_eligible_work
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

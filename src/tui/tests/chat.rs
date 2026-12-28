@@ -4440,6 +4440,296 @@ async fn muse_consent_worker_cancellation_preserves_newer_draft() {
     );
 }
 
+#[tokio::test]
+async fn muse_background_reply_precedes_next_prompt_in_chat() {
+    use crate::muse_trust::{Action, Scope, update};
+    let (_temp, root) = temp_git_root();
+    update(&root, Action::Grant, Some(Scope::Chat)).unwrap();
+    update(&root, Action::Grant, Some(Scope::UnsandboxedShell)).unwrap();
+    let script = muse_consent_fixture(&root);
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    let (logs, _) = mpsc::unbounded_channel();
+    let mut app = test_app(root.clone());
+    app.open_chat_draft(InteractiveHarness::Muse, InteractivePreset::Default, 0);
+    app.composer.set_prompt("first prompt".into());
+    app.handle_key(
+        KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
+        &tx,
+        &logs,
+    )
+    .unwrap();
+    while app.focused_chat().unwrap().status.is_running() {
+        app.handle_tui_message_with_sender(receive_tui_message(&mut rx).await, &tx);
+    }
+    assert!(app.error_message.is_none(), "{:?}", app.error_message);
+    // Existing chats predate the optional saved result. Reconciliation must
+    // verify their saved reply against the transcript instead.
+    let session_id = app.focused_chat().unwrap().session_id;
+    let recovery_path =
+        interactive_session_metadata_path(&root, session_id).with_file_name("muse.json");
+    let mut saved: serde_json::Value = crate::artifacts::read_json(&recovery_path).unwrap();
+    saved.as_object_mut().unwrap().remove("result");
+    crate::artifacts::write_json(&recovery_path, &saved).unwrap();
+
+    let agent = |turn: &str, id: &str, text: &str| {
+        serde_json::json!({"itemId":id,"kind":"agentMessage","turnId":turn,"revision":2,
+            "status":"completed","text":text,"messagePhase":"finalAnswer"})
+    };
+    fs::write(
+        script.join("session-resume"),
+        serde_json::json!({"jsonrpc":"2.0","id":"$id","result":{
+            "session":{"sessionId":"chat","workspaceRoot":root.as_str(),
+                "createdByClient":{"name":"forgra"},"providerId":"meta",
+                "activeTurnId":null,"status":"idle","approvalMode":{"mode":"onRequest"}},
+            "pendingRequests":[],"viewCursor":"348",
+            "lastTurn":{"turnId":"bg","terminal":"completed"},
+            "history":{"mode":"inline","items":[
+                agent("t", "agent", "reply"),
+                agent("bg", "bgItem", "Background hello")]}}})
+        .to_string(),
+    )
+    .unwrap();
+    let ev = |method: &str, params: serde_json::Value| serde_json::json!({"jsonrpc":"2.0","method":method,"params":params});
+    fs::write(
+        script.join("view-page"),
+        serde_json::json!({"jsonrpc":"2.0","id":"$id","result":{"events":[
+            ev("turn/started", serde_json::json!({"sessionId":"chat","turnId":"bg","viewCursor":"341"})),
+            ev("item/completed", serde_json::json!({"sessionId":"chat","viewCursor":"342","item":agent("bg", "bgItem", "Background hello")})),
+            ev("turn/completed", serde_json::json!({"sessionId":"chat","turnId":"bg","terminal":"completed","viewCursor":"348"})),
+        ],"nextCursor":"348"}})
+        .to_string(),
+    )
+    .unwrap();
+    fs::write(
+        script.join("turn-start"),
+        r#"{"jsonrpc":"2.0","id":"$id","result":{"commandId":"$command","turnId":"t2","status":"accepted","startedNewTurn":true,"disposition":"started"}}
+{"jsonrpc":"2.0","method":"item/completed","params":{"sessionId":"chat","item":{"turnId":"t2","kind":"agentMessage","messagePhase":"finalAnswer","itemId":"agent2","revision":2,"text":"reply two","status":"completed"}}}
+{"jsonrpc":"2.0","method":"turn/completed","params":{"sessionId":"chat","turnId":"t2","terminal":"completed","viewCursor":"done2"}}"#,
+    )
+    .unwrap();
+
+    app.composer.set_prompt("second prompt".into());
+    app.handle_key(
+        KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
+        &tx,
+        &logs,
+    )
+    .unwrap();
+    while app.focused_chat().unwrap().status.is_running() {
+        app.handle_tui_message_with_sender(receive_tui_message(&mut rx).await, &tx);
+    }
+    assert!(app.error_message.is_none(), "{:?}", app.error_message);
+    let requests = fs::read_to_string(script.join("requests")).unwrap();
+    assert_eq!(requests.matches("turn/start").count(), 2, "{requests}");
+    let log = fs::read_to_string(&app.focused_chat().unwrap().markdown_log_path).unwrap();
+    let label = log.find("Muse background update").expect("label");
+    let background = log.find("Background hello").expect("background reply");
+    let prompt = log.find("second prompt").expect("second prompt marker");
+    let reply = log.find("reply two").expect("second reply");
+    assert!(
+        label < background && background < prompt && prompt < reply,
+        "{log}"
+    );
+    assert_eq!(log.matches("Muse background update").count(), 1, "{log}");
+    let live = render_to_text(&mut app, 120, 40);
+    let live_label = live.find("Muse background update").expect("live label");
+    let live_background = live.find("Background hello").expect("live background");
+    let live_prompt = live.find("second prompt").expect("live prompt");
+    let live_reply = live.find("reply two").expect("live reply");
+    assert!(
+        live_label < live_background && live_background < live_prompt && live_prompt < live_reply,
+        "{live}"
+    );
+}
+
+#[tokio::test]
+async fn muse_cancellation_during_attach_restores_prompt_without_submitting() {
+    use crate::muse_trust::{Action, Scope, update};
+    let (_temp, root) = temp_git_root();
+    update(&root, Action::Grant, Some(Scope::Chat)).unwrap();
+    update(&root, Action::Grant, Some(Scope::UnsandboxedShell)).unwrap();
+    let script = muse_consent_fixture(&root);
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    let (logs, _) = mpsc::unbounded_channel();
+    let mut app = test_app(root.clone());
+    app.open_chat_draft(InteractiveHarness::Muse, InteractivePreset::Default, 0);
+    app.composer.set_prompt("first prompt".into());
+    app.handle_key(
+        KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
+        &tx,
+        &logs,
+    )
+    .unwrap();
+    while app.focused_chat().unwrap().status.is_running() {
+        app.handle_tui_message_with_sender(receive_tui_message(&mut rx).await, &tx);
+    }
+    assert!(app.error_message.is_none(), "{:?}", app.error_message);
+
+    fs::write(
+        script.join("session-resume"),
+        serde_json::json!({"jsonrpc":"2.0","id":"$id","result":{
+            "session":{"sessionId":"chat","workspaceRoot":root.as_str(),
+                "createdByClient":{"name":"forgra"},"providerId":"meta",
+                "activeTurnId":"bg","status":"running","approvalMode":{"mode":"onRequest"}},
+            "pendingRequests":[],"viewCursor":"341",
+            "lastTurn":{"turnId":"t","terminal":"completed"},
+            "history":{"mode":"inline","items":[
+                {"itemId":"agent","kind":"agentMessage","turnId":"t","revision":2,
+                 "status":"completed","text":"reply","messagePhase":"finalAnswer"}]}}})
+        .to_string(),
+    )
+    .unwrap();
+    app.composer.set_prompt("second prompt".into());
+    app.handle_key(
+        KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
+        &tx,
+        &logs,
+    )
+    .unwrap();
+    let requests_path = script.join("requests");
+    let started = Instant::now();
+    while !fs::read_to_string(&requests_path)
+        .unwrap_or_default()
+        .contains("session/resume")
+    {
+        assert!(
+            started.elapsed() < Duration::from_secs(10),
+            "attach never reached session/resume"
+        );
+        if let Ok(message) =
+            tokio::time::timeout(Duration::from_millis(20), receive_tui_message(&mut rx)).await
+        {
+            app.handle_tui_message_with_sender(message, &tx);
+        }
+    }
+    let log_path = app.focused_chat().unwrap().markdown_log_path.clone();
+    assert!(
+        !fs::read_to_string(&log_path)
+            .unwrap()
+            .contains("second prompt")
+    );
+    app.stop_codex_session_turn(app.active_pane_tab_id().unwrap());
+    while app.focused_chat().unwrap().status.is_running() {
+        app.handle_tui_message_with_sender(receive_tui_message(&mut rx).await, &tx);
+    }
+    assert_eq!(app.composer.prompt, "second prompt");
+    let requests = fs::read_to_string(&requests_path).unwrap();
+    assert_eq!(requests.matches("turn/start").count(), 1, "{requests}");
+    assert!(
+        !fs::read_to_string(&log_path)
+            .unwrap()
+            .contains("second prompt"),
+        "cancelled prompt marker was retained"
+    );
+}
+
+#[tokio::test]
+async fn muse_failed_attach_keeps_catch_up_and_retries_without_duplicate() {
+    use crate::muse_trust::{Action, Scope, update};
+    let (_temp, root) = temp_git_root();
+    update(&root, Action::Grant, Some(Scope::Chat)).unwrap();
+    update(&root, Action::Grant, Some(Scope::UnsandboxedShell)).unwrap();
+    let script = muse_consent_fixture(&root);
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    let (logs, _) = mpsc::unbounded_channel();
+    let mut app = test_app(root.clone());
+    app.open_chat_draft(InteractiveHarness::Muse, InteractivePreset::Default, 0);
+    app.composer.set_prompt("first prompt".into());
+    app.handle_key(
+        KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
+        &tx,
+        &logs,
+    )
+    .unwrap();
+    while app.focused_chat().unwrap().status.is_running() {
+        app.handle_tui_message_with_sender(receive_tui_message(&mut rx).await, &tx);
+    }
+    assert!(app.error_message.is_none(), "{:?}", app.error_message);
+
+    let agent = |turn: &str, id: &str, text: &str| {
+        serde_json::json!({"itemId":id,"kind":"agentMessage","turnId":turn,"revision":2,
+            "status":"completed","text":text,"messagePhase":"finalAnswer"})
+    };
+    fs::write(
+        script.join("session-resume"),
+        serde_json::json!({"jsonrpc":"2.0","id":"$id","result":{
+            "session":{"sessionId":"chat","workspaceRoot":root.as_str(),
+                "createdByClient":{"name":"forgra"},"providerId":"meta",
+                "activeTurnId":null,"status":"idle","approvalMode":{"mode":"onRequest"}},
+            "pendingRequests":[],"viewCursor":"348",
+            "lastTurn":{"turnId":"bg","terminal":"completed"},
+            "history":{"mode":"inline","items":[
+                agent("t", "agent", "reply"),
+                agent("bg", "bgItem", "Background hello")]}}})
+        .to_string(),
+    )
+    .unwrap();
+    let ev = |method: &str, params: serde_json::Value| serde_json::json!({"jsonrpc":"2.0","method":method,"params":params});
+    fs::write(
+        script.join("view-page"),
+        serde_json::json!({"jsonrpc":"2.0","id":"$id","result":{"events":[
+            ev("turn/started", serde_json::json!({"sessionId":"chat","turnId":"bg","viewCursor":"341"})),
+            ev("item/completed", serde_json::json!({"sessionId":"chat","viewCursor":"342","item":agent("bg", "bgItem", "Background hello")})),
+            ev("turn/completed", serde_json::json!({"sessionId":"chat","turnId":"bg","terminal":"completed","viewCursor":"348"})),
+        ],"nextCursor":"348"}})
+        .to_string(),
+    )
+    .unwrap();
+    fs::write(
+        script.join("session-setApprovalMode"),
+        r#"{"jsonrpc":"2.0","id":"$id","result":{"commandId":"$command","status":"accepted","applyOutcome":"completed","effectiveMode":{"mode":"onRequest","source":"forged","lastCommandId":"$command"}}}"#,
+    )
+    .unwrap();
+    app.composer.set_prompt("second prompt".into());
+    app.handle_key(
+        KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
+        &tx,
+        &logs,
+    )
+    .unwrap();
+    while app.focused_chat().unwrap().status.is_running() {
+        app.handle_tui_message_with_sender(receive_tui_message(&mut rx).await, &tx);
+    }
+    assert!(app.error_message.is_some());
+    assert_eq!(app.composer.prompt, "second prompt");
+    let log_path = app.focused_chat().unwrap().markdown_log_path.clone();
+    let log = fs::read_to_string(&log_path).unwrap();
+    assert_eq!(log.matches("Muse background update").count(), 1, "{log}");
+    assert!(!log.contains("second prompt"), "{log}");
+    assert!(render_to_text(&mut app, 120, 40).contains("Muse background update"));
+
+    fs::remove_file(script.join("session-setApprovalMode")).unwrap();
+    fs::write(
+        script.join("turn-start"),
+        r#"{"jsonrpc":"2.0","id":"$id","result":{"commandId":"$command","turnId":"t2","status":"accepted","startedNewTurn":true,"disposition":"started"}}
+{"jsonrpc":"2.0","method":"item/completed","params":{"sessionId":"chat","item":{"turnId":"t2","kind":"agentMessage","messagePhase":"finalAnswer","itemId":"agent2","revision":2,"text":"reply two","status":"completed"}}}
+{"jsonrpc":"2.0","method":"turn/completed","params":{"sessionId":"chat","turnId":"t2","terminal":"completed","viewCursor":"done2"}}"#,
+    )
+    .unwrap();
+    app.handle_key(
+        KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
+        &tx,
+        &logs,
+    )
+    .unwrap();
+    while app.focused_chat().unwrap().status.is_running() {
+        app.handle_tui_message_with_sender(receive_tui_message(&mut rx).await, &tx);
+    }
+    assert!(app.error_message.is_none(), "{:?}", app.error_message);
+    let requests = fs::read_to_string(script.join("requests")).unwrap();
+    assert_eq!(requests.matches("turn/start").count(), 2, "{requests}");
+    let log = fs::read_to_string(&log_path).unwrap();
+    let label = log.find("Muse background update").unwrap();
+    let background = log.find("Background hello").unwrap();
+    let prompt = log.find("second prompt").unwrap();
+    let reply = log.find("reply two").unwrap();
+    assert!(
+        label < background && background < prompt && prompt < reply,
+        "{log}"
+    );
+    assert_eq!(log.matches("Muse background update").count(), 1, "{log}");
+}
+
 pub(super) fn muse_consent_fixture(root: &camino::Utf8Path) -> camino::Utf8PathBuf {
     let script = root.join(".git/muse-fixture");
     fs::create_dir_all(&script).unwrap();

@@ -1,7 +1,7 @@
 use std::env;
 use std::fs::OpenOptions;
 use std::io::{BufRead, Read, Write};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::thread;
 use std::time::Duration;
 
@@ -1540,12 +1540,65 @@ fn run_opencode_acp_fixture(state_path: &Path) -> std::io::Result<()> {
     Ok(())
 }
 
+fn muse_state_dir(script: &Path) -> PathBuf {
+    if script.is_dir() {
+        script.to_path_buf()
+    } else {
+        PathBuf::from(".forgra-fake-muse")
+    }
+}
+
+fn muse_next_turn(state: &Path) -> String {
+    let _ = std::fs::create_dir_all(state);
+    let counter = state.join("turn-counter");
+    let next = std::fs::read_to_string(&counter)
+        .ok()
+        .and_then(|v| v.trim().parse::<u32>().ok())
+        .unwrap_or(0)
+        + 1;
+    let _ = std::fs::write(&counter, next.to_string());
+    let turn = format!("t{next}");
+    let _ = std::fs::write(state.join("last-turn"), &turn);
+    turn
+}
+
+fn muse_last_turn(state: &Path) -> String {
+    std::fs::read_to_string(state.join("last-turn"))
+        .ok()
+        .map(|v| v.trim().to_owned())
+        .filter(|v| !v.is_empty())
+        .unwrap_or_else(|| "t".to_owned())
+}
+
+fn muse_history(state: &Path) -> String {
+    std::fs::read_to_string(state.join("history"))
+        .unwrap_or_default()
+        .lines()
+        .filter(|line| !line.trim().is_empty())
+        .collect::<Vec<_>>()
+        .join(",")
+}
+
+fn muse_record_agent(state: &Path, turn: &str, text: &str) {
+    let _ = std::fs::create_dir_all(state);
+    let line = format!(
+        "{{\"itemId\":\"agent\",\"kind\":\"agentMessage\",\"turnId\":{},\"revision\":2,\"status\":\"completed\",\"text\":{},\"messagePhase\":\"finalAnswer\"}}\n",
+        json_string(turn),
+        json_string(text)
+    );
+    let path = state.join("history");
+    let mut history = std::fs::read_to_string(&path).unwrap_or_default();
+    history.push_str(&line);
+    let _ = std::fs::write(path, history);
+}
+
 // This path also runs from the standalone rustc fixture, without serde.
 fn muse_chat() {
     let args = env::args().skip(1).collect::<Vec<_>>();
     assert_eq!(args.iter().filter(|a| *a == "--disable-sandbox").count(), 1);
     let review = Path::new("review-test").exists();
     let script = Path::new(".git/muse-fixture");
+    let state = muse_state_dir(script);
     if script.is_dir() {
         writeln!(
             OpenOptions::new()
@@ -1591,10 +1644,22 @@ fn muse_chat() {
                 .unwrap();
             writeln!(log, "{line}").unwrap();
             if let Ok(frames) = std::fs::read_to_string(script.join(method.replace('/', "-"))) {
-                println!(
-                    "{}",
-                    frames.replace("\"$id\"", &id).replace("$command", &command)
-                );
+                let mut frames = frames.replace("\"$id\"", &id).replace("$command", &command);
+                if frames.contains("\"$turn\"") {
+                    let turn = if method == "turn/start" {
+                        muse_next_turn(&state)
+                    } else {
+                        muse_last_turn(&state)
+                    };
+                    frames = frames.replace("\"$turn\"", &json_string(&turn));
+                }
+                if method == "turn/start" {
+                    if let Some(turn) = json_string_field(&frames, "turnId") {
+                        let _ = std::fs::create_dir_all(&state);
+                        let _ = std::fs::write(state.join("last-turn"), turn);
+                    }
+                }
+                println!("{frames}");
                 continue;
             }
         }
@@ -1612,8 +1677,16 @@ fn muse_chat() {
         let result=match method.as_str(){
         "initialize"=>r#"{"serverInfo":{"name":"muse"},"schema":{"version":1,"compatibilityEpoch":2,"fingerprint":"sha256:2d615f67fd3e1a6f809d70d6943e761a0cb8c39b54315ee7be869c13c6dc9529"},"sandboxAvailability":"available","experimentalApi":false,"grantedCapabilities":[],"sessionDurability":"durable"}"#.into(),
         "initialized"=>continue,
-        "session/read"=>format!(r#"{{"session":{{"sessionId":"chat","workspaceRoot":{},"status":"notLoaded","createdByClient":{{"name":"forgra"}}}},"lastTurn":{{"turnId":"t","terminal":"completed"}},"viewCursor":"done","pendingRequests":[]}}"#,json_string(env::current_dir().unwrap().to_str().unwrap())),
-        "session/resume" if proposal=>format!(r#"{{"session":{{"sessionId":"chat","workspaceRoot":{},"createdByClient":{{"name":"forgra"}},"providerId":"meta","activeTurnId":null,"status":"idle","approvalMode":{{"mode":"onRequest"}}}},"pendingRequests":[],"viewCursor":"done","lastTurn":{{"turnId":"t","terminal":"completed"}}}}"#,json_string(env::current_dir().unwrap().to_str().unwrap())),
+        "session/read"=>{
+            let turn = muse_last_turn(&state);
+            let history = muse_history(&state);
+            format!(r#"{{"session":{{"sessionId":"chat","workspaceRoot":{},"status":"notLoaded","activeTurnId":null,"createdByClient":{{"name":"forgra"}}}},"lastTurn":{{"turnId":{},"terminal":"completed"}},"history":{{"mode":"inline","items":[{history}]}},"viewCursor":"done","pendingRequests":[]}}"#,json_string(env::current_dir().unwrap().to_str().unwrap()),json_string(&turn))
+        }
+        "session/resume"=>{
+            let turn = muse_last_turn(&state);
+            let history = muse_history(&state);
+            format!(r#"{{"session":{{"sessionId":"chat","workspaceRoot":{},"createdByClient":{{"name":"forgra"}},"providerId":"meta","activeTurnId":null,"status":"idle","approvalMode":{{"mode":"onRequest"}}}},"pendingRequests":[],"viewCursor":"done","lastTurn":{{"turnId":{},"terminal":"completed"}},"history":{{"mode":"inline","items":[{history}]}}}}"#,json_string(env::current_dir().unwrap().to_str().unwrap()),json_string(&turn))
+        }
         "session/fork"=>format!(r#"{{"session":{{"sessionId":"child","workspaceRoot":{},"status":"idle","forkedFrom":{{"sessionId":"chat","commandId":"{command}","isRewind":false}}}},"pendingRequests":[],"viewCursor":"child-head"}}"#,json_string(env::current_dir().unwrap().to_str().unwrap())),
         "session/start"=>format!(r#"{{"viewCursor":"head","session":{{"sessionId":"chat","status":"idle","activeTurnId":null,"providerId":"meta","workspaceRoot":"{}","approvalMode":{{"mode":"onRequest"}}}}}}"#,json_string_field(&line,"workspaceRoot").unwrap()),
         "session/setApprovalMode"=>format!(r#"{{"commandId":"{command}","status":"accepted","applyOutcome":"completed","effectiveMode":{{"mode":"{}","source":"approvalReconfigure","lastCommandId":"{command}"}}}}"#,json_string_field(&line,"mode").unwrap()),
@@ -1633,6 +1706,7 @@ fn muse_chat() {
                 println!(r#"{{"jsonrpc":"2.0","id":99,"method":"userInput/request","params":{interview}}}"#);
                 continue;
             }
+            let turn_id = muse_next_turn(&state);
             let text=if review{
                 writeln!(OpenOptions::new().create(true).append(true).open("requests.jsonl").unwrap(),"{line}").unwrap();
                 if line.contains("Fix findings 1 and 2"){
@@ -1651,19 +1725,20 @@ fn muse_chat() {
                 assert!(line.contains("Original reply") && line.contains("probe-plan"));
                 "<proposed_plan>Implement this proposal.</proposed_plan>"
             };
-            println!(r#"{{"jsonrpc":"2.0","id":{id},"result":{{"commandId":"{command}","turnId":"t","status":"accepted","startedNewTurn":true,"disposition":"started"}}}}"#);
+            muse_record_agent(&state, &turn_id, text);
+            println!(r#"{{"jsonrpc":"2.0","id":{id},"result":{{"commandId":"{command}","turnId":{},"status":"accepted","startedNewTurn":true,"disposition":"started"}}}}"#,json_string(&turn_id));
             if Path::new("report-usage").exists(){
                 for line in [
-                    r#"{"jsonrpc":"2.0","method":"session/modelChanged","params":{"sessionId":"chat","modelId":"muse-ember-1.1","providerId":"meta","viewCursor":"1"}}"#,
-                    r#"{"jsonrpc":"2.0","method":"session/reasoningEffortChanged","params":{"sessionId":"chat","reasoningEffort":"low","viewCursor":"2"}}"#,
-                    r#"{"jsonrpc":"2.0","method":"item/started","params":{"sessionId":"chat","item":{"turnId":"t","kind":"toolCall","itemId":"inspect","tool":"read","revision":1,"status":"inProgress"}}}"#,
-                    r#"{"jsonrpc":"2.0","method":"item/completed","params":{"sessionId":"chat","item":{"turnId":"t","kind":"toolCall","itemId":"inspect","tool":"read","revision":2,"status":"completed"}}}"#,
-                    r#"{"jsonrpc":"2.0","method":"session/tokenUsage","params":{"sessionId":"chat","turnId":"t","viewCursor":"3","modelId":"muse-ember-1.1","promptTokens":30,"usage":{"outputTokens":10,"cachedTokens":15,"reasoningTokens":2}}}"#,
-                    r#"{"jsonrpc":"2.0","method":"session/contextUsage","params":{"sessionId":"chat","viewCursor":"4","usedTokens":27,"windowTokens":100}}"#,
+                    r#"{"jsonrpc":"2.0","method":"session/modelChanged","params":{"sessionId":"chat","modelId":"muse-ember-1.1","providerId":"meta","viewCursor":"1"}}"#.to_owned(),
+                    r#"{"jsonrpc":"2.0","method":"session/reasoningEffortChanged","params":{"sessionId":"chat","reasoningEffort":"low","viewCursor":"2"}}"#.to_owned(),
+                    format!(r#"{{"jsonrpc":"2.0","method":"item/started","params":{{"sessionId":"chat","item":{{"turnId":{},"kind":"toolCall","itemId":"inspect","tool":"read","revision":1,"status":"inProgress"}}}}}}"#,json_string(&turn_id)),
+                    format!(r#"{{"jsonrpc":"2.0","method":"item/completed","params":{{"sessionId":"chat","item":{{"turnId":{},"kind":"toolCall","itemId":"inspect","tool":"read","revision":2,"status":"completed"}}}}}}"#,json_string(&turn_id)),
+                    format!(r#"{{"jsonrpc":"2.0","method":"session/tokenUsage","params":{{"sessionId":"chat","turnId":{},"viewCursor":"3","modelId":"muse-ember-1.1","promptTokens":30,"usage":{{"outputTokens":10,"cachedTokens":15,"reasoningTokens":2}}}}}}"#,json_string(&turn_id)),
+                    r#"{"jsonrpc":"2.0","method":"session/contextUsage","params":{"sessionId":"chat","viewCursor":"4","usedTokens":27,"windowTokens":100}}"#.to_owned(),
                 ]{println!("{line}");}
             }
-            println!(r#"{{"jsonrpc":"2.0","method":"item/completed","params":{{"sessionId":"chat","item":{{"turnId":"t","kind":"agentMessage","messagePhase":"finalAnswer","itemId":"agent","revision":2,"text":"{text}","status":"completed"}}}}}}"#);
-            println!(r#"{{"jsonrpc":"2.0","method":"turn/completed","params":{{"sessionId":"chat","turnId":"t","terminal":"completed","viewCursor":"done"}}}}"#);
+            println!(r#"{{"jsonrpc":"2.0","method":"item/completed","params":{{"sessionId":"chat","item":{{"turnId":{},"kind":"agentMessage","messagePhase":"finalAnswer","itemId":"agent","revision":2,"text":{},"status":"completed"}}}}}}"#,json_string(&turn_id),json_string(text));
+            println!(r#"{{"jsonrpc":"2.0","method":"turn/completed","params":{{"sessionId":"chat","turnId":{},"terminal":"completed","viewCursor":"done"}}}}"#,json_string(&turn_id));
             continue;
         }
         _=>panic!("unexpected Muse request {method}"),

@@ -415,6 +415,9 @@ pub(super) enum CodexSessionEvent {
     },
     PromptSent,
     MuseOpened(String),
+    MusePromptReady {
+        persisted: tokio::sync::oneshot::Sender<Result<()>>,
+    },
     AcpLaunchStarted(tokio::sync::oneshot::Sender<Result<()>>),
     AcpOpened {
         session: crate::acp::Session,
@@ -1374,6 +1377,29 @@ impl TuiApp {
         event: CodexSessionEvent,
         app_tx: Option<&mpsc::UnboundedSender<TuiMessage>>,
     ) {
+        if let CodexSessionEvent::MusePromptReady { persisted } = event {
+            let state = self.tab_by_id(tab_id).and_then(|tab| match &tab.kind {
+                MainTabKind::CodexSession(tab) => {
+                    Some((tab.active_turn_generation, tab.cancellation_token.clone()))
+                }
+                _ => None,
+            });
+            let result = match state {
+                None => Err(anyhow::anyhow!("Muse session closed")),
+                Some((active, _)) if active != Some(turn_generation) => {
+                    Err(anyhow::anyhow!("Muse prompt generation changed"))
+                }
+                Some((_, token)) if token.is_cancelled() => {
+                    Err(anyhow::anyhow!("Muse submission cancelled"))
+                }
+                Some(_) => {
+                    self.drain_codex_session_output_buffer(tab_id);
+                    Ok(())
+                }
+            };
+            let _ = persisted.send(result);
+            return;
+        }
         if matches!(
             event,
             CodexSessionEvent::Finished { .. }
@@ -1529,6 +1555,7 @@ impl TuiApp {
             CodexSessionEvent::MuseOpened(id) => {
                 tab.thread_id = Some(id);
             }
+            CodexSessionEvent::MusePromptReady { .. } => unreachable!("handled above"),
             CodexSessionEvent::AcpLaunchStarted(persisted) => {
                 let id = tab.session_id;
                 let index = tab.active_turn_index;
@@ -1963,6 +1990,28 @@ impl TuiApp {
 
     fn restore_failed_first_send(&mut self, tab_id: u64, id: Uuid) {
         self.recover_queued_inputs(tab_id);
+        // Catch-up replies were written before the failed send. Keep their
+        // durable live events when the captured draft replaces the tab.
+        let catch_up =
+            self.codex_session_tab_ref_by_id(tab_id)
+                .map(|tab| {
+                    tab.semantic_transcript
+                        .iter()
+                        .chain(
+                            tab.history
+                                .as_ref()
+                                .into_iter()
+                                .flat_map(|(_, history)| history.events.iter()),
+                        )
+                        .filter(|event| {
+                            event.item_id().is_some_and(|key| {
+                                key.starts_with(crate::muse::BACKGROUND_KEY_PREFIX)
+                            }) || crate::tui::image_history::reference(event).is_some()
+                        })
+                        .cloned()
+                        .collect::<Vec<_>>()
+                })
+                .unwrap_or_default();
         let Some(mut pending) = self
             .codex_session_tab_mut_by_id(tab_id)
             .and_then(|tab| tab.pending_first_send.take())
@@ -1986,11 +2035,34 @@ impl TuiApp {
         }
         let detached = cleared || self.in_chat_tree(id);
         let PendingFirstSend {
-            draft,
+            mut draft,
             input,
             linked,
             ..
         } = *pending;
+        if draft.harness == InteractiveHarness::Muse {
+            let mut seen = draft
+                .semantic_transcript
+                .iter()
+                .chain(
+                    draft
+                        .history
+                        .as_ref()
+                        .into_iter()
+                        .flat_map(|(_, history)| history.events.iter()),
+                )
+                .filter_map(|event| event.item_id().map(str::to_owned))
+                .collect::<std::collections::HashSet<_>>();
+            for event in catch_up {
+                let Some(key) = event.item_id().map(str::to_owned) else {
+                    continue;
+                };
+                if !seen.insert(key) {
+                    continue;
+                }
+                append_codex_session_semantic_event(&mut draft, event);
+            }
+        }
         self.restore_chat_tab(tab_id, id, draft, move |app, draft_id| {
             let origin = linked
                 .as_ref()
@@ -3587,7 +3659,13 @@ fn begin_codex_session_turn(
     tab.pending_fold_reveal = None;
     tab.follow_tail = true;
     tab.cancellation_token = CancellationToken::new();
-    if let Some(event) = launch_prompt_marker(tab.turn_generation, &options) {
+    // Muse continuations defer the prompt marker until background
+    // synchronization publishes any catch-up replies. The Muse host
+    // writes it durably in prompt_ready, before turn/start. Fresh
+    // drafts keep the immediate live marker.
+    let muse_continuation = tab.harness == InteractiveHarness::Muse
+        && tab.thread_id.as_deref().is_some_and(|id| !id.is_empty());
+    if !muse_continuation && let Some(event) = launch_prompt_marker(tab.turn_generation, &options) {
         if tab.harness == InteractiveHarness::OpenCode && !opencode_warning_emitted {
             let (_, read_only) = options.turn_approval(tab.ask.is_some());
             if !read_only {

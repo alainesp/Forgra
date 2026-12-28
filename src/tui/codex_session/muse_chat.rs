@@ -7,10 +7,13 @@ use crate::workflows::types::{PermissionPosture, StepArtifactFormat, StepMode};
 struct Host<'a> {
     context: CodexSessionTurnContext<'a>,
     writer: CodexSessionLogWriter,
+    transcript_path: Utf8PathBuf,
     steer: Option<mpsc::UnboundedReceiver<Steer>>,
     notice: Option<String>,
     id: String,
     claimed: Arc<AtomicBool>,
+    prompt_marker_written: bool,
+    defer_prompt: bool,
 }
 impl Host<'_> {
     fn send(&self, event: CodexSessionEvent) -> Result<()> {
@@ -19,6 +22,63 @@ impl Host<'_> {
             .send(codex_session_event_message(self.context.identity, event))
             .map_err(|_| anyhow!("Muse session closed"))
     }
+}
+
+pub(super) fn transcript_contains_item(path: &Utf8Path, key: &str) -> Result<bool> {
+    if !path.try_exists()? {
+        return Ok(false);
+    }
+    let file = std::fs::File::open(path)?;
+    let len = file.metadata()?.len();
+    let mut found = false;
+    crate::artifacts::scan_transcript_headers(
+        std::io::BufReader::new(file),
+        path,
+        0..len,
+        |_, _, meta, _| {
+            if meta.item_id.as_deref() == Some(key) {
+                found = true;
+            }
+        },
+    )?;
+    Ok(found)
+}
+
+fn saved_reply_from_transcript(path: &Utf8Path) -> Result<Option<String>> {
+    use crate::artifacts::TranscriptEventKind;
+    use std::io::{Read, Seek, SeekFrom};
+
+    if !path.try_exists()? {
+        return Ok(None);
+    }
+    let file = std::fs::File::open(path)?;
+    let len = file.metadata()?.len();
+    let mut reply = None;
+    crate::artifacts::scan_transcript_headers(
+        std::io::BufReader::new(file),
+        path,
+        0..len,
+        |_, body, meta, _| {
+            let assistant = meta.kind == TranscriptEventKind::Agent
+                || (meta.kind == TranscriptEventKind::ToolOutput
+                    && meta.method.as_deref() == Some(crate::codex_semantic::ASSISTANT_MESSAGE)
+                    && !meta
+                        .item_id
+                        .as_deref()
+                        .is_some_and(|id| id.starts_with(crate::muse::BACKGROUND_KEY_PREFIX)));
+            if assistant {
+                reply = Some(body);
+            }
+        },
+    )?;
+    let Some(range) = reply else {
+        return Ok(None);
+    };
+    let mut file = std::fs::File::open(path)?;
+    file.seek(SeekFrom::Start(range.start))?;
+    let mut bytes = vec![0; usize::try_from(range.end - range.start)?];
+    file.read_exact(&mut bytes)?;
+    Ok(Some(String::from_utf8(bytes)?))
 }
 #[async_trait::async_trait]
 impl crate::muse::Chat for Host<'_> {
@@ -87,21 +147,114 @@ impl crate::muse::Chat for Host<'_> {
         }
         Ok(())
     }
+    fn saved_reply(&self) -> Result<Option<String>> {
+        saved_reply_from_transcript(&self.transcript_path)
+    }
+    fn has_catch_up(&self, key: &str) -> Result<bool> {
+        transcript_contains_item(&self.transcript_path, key)
+    }
     async fn opened(&mut self, id: &str) -> Result<()> {
         self.id = id.into();
+        if !self.defer_prompt {
+            anyhow::ensure!(
+                !self.claimed.swap(true, Ordering::AcqRel),
+                "Muse submission cancelled"
+            );
+        }
+        Ok(())
+    }
+    async fn catch_up(&mut self, messages: Vec<crate::muse::CatchUpMessage>) -> Result<()> {
+        for message in messages {
+            if transcript_contains_item(&self.transcript_path, &message.key)? {
+                continue;
+            }
+            for event in &message.events {
+                self.writer.write_semantic_event(event)?;
+            }
+            self.writer.flush()?;
+            for event in message.events {
+                push_persisted_event(
+                    &self.writer.markdown,
+                    self.context.output_buffer,
+                    self.context.identity.turn_generation,
+                    event,
+                );
+            }
+        }
+        Ok(())
+    }
+    async fn prompt_ready(&mut self) -> Result<()> {
+        anyhow::ensure!(
+            !self.context.cancellation_token.is_cancelled(),
+            "Muse submission cancelled"
+        );
+        if !self.defer_prompt {
+            return Ok(());
+        }
+        let marker =
+            launch_prompt_marker(self.context.identity.turn_generation, self.context.options);
+        let already = match &marker {
+            Some(marker) => marker
+                .item_id()
+                .map(|key| transcript_contains_item(&self.transcript_path, key))
+                .transpose()?
+                .unwrap_or(false),
+            None => false,
+        };
+        anyhow::ensure!(
+            !self.context.cancellation_token.is_cancelled(),
+            "Muse submission cancelled"
+        );
         anyhow::ensure!(
             !self.claimed.swap(true, Ordering::AcqRel),
             "Muse submission cancelled"
         );
-        Ok(())
+        if !self.prompt_marker_written {
+            self.prompt_marker_written = true;
+            if let Some(marker) = marker {
+                if !already {
+                    self.writer.write_semantic_event(&marker)?;
+                    self.writer.flush()?;
+                }
+                push_persisted_event(
+                    &self.writer.markdown,
+                    self.context.output_buffer,
+                    self.context.identity.turn_generation,
+                    marker,
+                );
+            }
+        }
+        let _ = self.send(CodexSessionEvent::Progress(
+            crate::agent_progress::Update::ProviderNotice(None),
+        ));
+        let (persisted, receipt) = tokio::sync::oneshot::channel();
+        self.send(CodexSessionEvent::MusePromptReady { persisted })?;
+        tokio::select! {
+            biased;
+            _ = self.context.cancellation_token.cancelled() => Err(anyhow!("Muse submission cancelled")),
+            ack = receipt => {
+                ack.map_err(|_| anyhow!("Muse prompt acknowledgement closed"))??;
+                Ok(())
+            }
+        }
     }
     async fn sent(&mut self) -> Result<()> {
         self.send(CodexSessionEvent::PromptSent)?;
-        if let Some(marker) =
-            launch_prompt_marker(self.context.identity.turn_generation, self.context.options)
-        {
-            self.writer.write_semantic_event(&marker)?;
-            self.writer.flush()?;
+        if !self.defer_prompt && !self.prompt_marker_written {
+            self.prompt_marker_written = true;
+            if let Some(marker) =
+                launch_prompt_marker(self.context.identity.turn_generation, self.context.options)
+            {
+                let already = marker
+                    .item_id()
+                    .map(|key| transcript_contains_item(&self.transcript_path, key))
+                    .transpose()?
+                    .unwrap_or(false);
+                if !already {
+                    self.writer.write_semantic_event(&marker)?;
+                    self.writer.flush()?;
+                }
+            }
         }
         if self.context.ask.is_some() {
             persist_ask_opened(
@@ -268,17 +421,29 @@ pub(super) async fn run(
         output_buffer: &launch.output_buffer,
         app_tx,
     };
+    let continuation = !handoff
+        && !reset_model
+        && path.try_exists()?
+        && launch.thread_id.as_deref().is_some_and(|id| !id.is_empty());
     let mut host = Host {
         context,
         writer: CodexSessionLogWriter::open(&launch.log_paths)?,
+        transcript_path: launch.log_paths.markdown.clone(),
         steer: launch.steer.take(),
         notice,
         id: String::new(),
         claimed: launch.dispatch_claimed,
+        prompt_marker_written: false,
+        defer_prompt: launch.thread_id.as_deref().is_some_and(|id| !id.is_empty()),
     };
     request.execution.output.images = Some(host.context.images());
     if !crate::muse::consent(&request, Some(&mut host)).await? {
         return Ok(CodexSessionEvent::Stopped);
+    }
+    if continuation && !handoff {
+        let _ = host.send(CodexSessionEvent::Progress(
+            crate::agent_progress::Update::ProviderNotice(Some("Checking Muse updates…".into())),
+        ));
     }
     if !handoff
         && launch.ask.is_none()
@@ -334,4 +499,42 @@ pub(super) async fn run(
         proposal,
         Some(reply),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn transcript_item_lookup_supports_catch_up_dedup() -> Result<()> {
+        let (_dir, root) = crate::test_support::temp_utf8_dir();
+        let path = root.join("chat.md");
+        let key = "muse-background:chat:bg:bgItem@2";
+        let event = crate::artifacts::TranscriptEvent::tool_output(
+            Some(crate::codex_semantic::ASSISTANT_MESSAGE.into()),
+            None,
+            "**Muse background update**\n\nBackground hello",
+        )
+        .with_item_id(Some(key.into()))
+        .with_status(Some("2".into()));
+        fs::write(&path, encode_transcript_event(&event)?)?;
+        assert!(transcript_contains_item(&path, key)?);
+        assert!(!transcript_contains_item(
+            &path,
+            "muse-background:chat:bg:other@1"
+        )?);
+        assert!(!transcript_contains_item(&root.join("missing.md"), key)?);
+        assert_eq!(saved_reply_from_transcript(&path)?, None);
+        let normal = crate::artifacts::TranscriptEvent::agent("reply");
+        fs::write(
+            &path,
+            format!(
+                "{}{}",
+                encode_transcript_event(&normal)?,
+                encode_transcript_event(&event)?
+            ),
+        )?;
+        assert_eq!(saved_reply_from_transcript(&path)?, Some("reply".into()));
+        Ok(())
+    }
 }

@@ -329,7 +329,10 @@ async fn muse_completed_write_requires_unchanged_edits_index_and_head() -> Resul
 fn completed(root: &Utf8Path, cursor: &str, turn: &str) -> Value {
     json!({"session":{"sessionId":"chat","workspaceRoot":root,"createdByClient":{"name":"forgra"},
         "providerId":"meta","activeTurnId":null,"status":"idle","approvalMode":{"mode":"onRequest"}},
-        "pendingRequests":[],"viewCursor":cursor,"lastTurn":{"turnId":turn,"terminal":"completed"}})
+        "pendingRequests":[],"viewCursor":cursor,"lastTurn":{"turnId":turn,"terminal":"completed"},
+        "history":{"mode":"inline","items":[
+            {"itemId":"user","kind":"userMessage","turnId":"t","revision":1,"status":"completed","text":"First"},
+            {"itemId":"agent","kind":"agentMessage","turnId":"t","revision":2,"status":"completed","text":"reply","messagePhase":"finalAnswer"}]}})
 }
 
 #[tokio::test]
@@ -646,11 +649,19 @@ async fn muse_chat_checks_the_recorded_turn_and_cursor_before_continuing() -> Re
     foreign["session"]["createdByClient"]["name"] = json!("other");
     reply(&root, "session/read", foreign, &[]);
     assert!(execute(&req, "Next", false, Some(&mut chat)).await.is_err());
-    for (cursor, turn) in [("advanced", "t"), ("done", "external")] {
+    // Cursor and lastTurn on the pre-resume read are advisory now: an
+    // advanced head is reconciled from the attached snapshot and delta.
+    // Without a view/page response that reconciliation must stop.
+    for (cursor, turn) in [("advanced", "t")] {
         reply(&root, "session/read", completed(&root, cursor, turn), &[]);
-        assert!(execute(&req, "Next", false, Some(&mut chat)).await.is_err());
+        reply(&root, "session/resume", completed(&root, cursor, turn), &[]);
+        let error = execute(&req, "Next", false, Some(&mut chat))
+            .await
+            .err()
+            .unwrap();
+        assert!(format!("{error:#}").contains("/fresh"), "{error:#}");
     }
-    assert!(requests(&root, "session/resume").is_empty());
+    assert_eq!(requests(&root, "turn/start").len(), 1);
     reply(&root, "session/read", completed(&root, "done", "t"), &[]);
     reply(
         &root,
@@ -696,6 +707,678 @@ async fn muse_chat_checks_the_recorded_turn_and_cursor_before_continuing() -> Re
     reply(&root, "session/read", completed(&root, "branch", "t"), &[]);
     execute(&req, "Next", false, Some(&mut chat)).await?;
     assert_eq!(requests(&root, "turn/start").len(), 2);
+    Ok(())
+}
+
+struct RecordingChat {
+    log: Vec<String>,
+    messages: Vec<Vec<crate::artifacts::TranscriptEvent>>,
+    written: std::collections::HashSet<String>,
+    fail_catch_up_once: bool,
+    fail_prompt_ready_once: bool,
+}
+
+impl RecordingChat {
+    fn new() -> Self {
+        Self {
+            log: vec![],
+            messages: vec![],
+            written: Default::default(),
+            fail_catch_up_once: false,
+            fail_prompt_ready_once: false,
+        }
+    }
+}
+
+#[async_trait::async_trait]
+impl Chat for RecordingChat {
+    fn stream(&mut self, _: HarnessStreamEvent) -> Result<()> {
+        Ok(())
+    }
+    fn approval(&mut self, _: approval::Resolution) -> Result<()> {
+        Ok(())
+    }
+    fn verify_permissions(&self) -> Result<()> {
+        Ok(())
+    }
+    async fn opened(&mut self, _: &str) -> Result<()> {
+        self.log.push("opened".into());
+        Ok(())
+    }
+    async fn sent(&mut self) -> Result<()> {
+        self.log.push("sent".into());
+        Ok(())
+    }
+    fn has_catch_up(&self, key: &str) -> Result<bool> {
+        Ok(self.written.contains(key))
+    }
+    async fn catch_up(&mut self, messages: Vec<crate::muse::CatchUpMessage>) -> Result<()> {
+        self.log.push("catch_up".into());
+        for message in messages {
+            if !self.written.insert(message.key) {
+                continue;
+            }
+            self.messages.push(message.events);
+        }
+        if self.fail_catch_up_once {
+            self.fail_catch_up_once = false;
+            anyhow::bail!("simulated crash after catch-up write");
+        }
+        Ok(())
+    }
+    async fn prompt_ready(&mut self) -> Result<()> {
+        self.log.push("prompt_ready".into());
+        if self.fail_prompt_ready_once {
+            self.fail_prompt_ready_once = false;
+            anyhow::bail!("simulated failure before prompt commit");
+        }
+        Ok(())
+    }
+    async fn question(&mut self, _: HarnessUserQuestion) -> Result<HarnessLiveAnswer> {
+        unreachable!()
+    }
+    async fn delivery(&mut self, _: Uuid, _: crate::acp::Delivery) -> Result<()> {
+        unreachable!()
+    }
+    fn steer(&mut self) -> Option<&mut tokio::sync::mpsc::UnboundedReceiver<crate::acp::Steer>> {
+        None
+    }
+}
+
+fn agent_item(turn: &str, id: &str, text: &str, status: &str) -> Value {
+    json!({"itemId":id,"kind":"agentMessage","turnId":turn,"revision":2,
+        "status":status,"text":text,"messagePhase":"finalAnswer"})
+}
+
+fn resume_view(
+    root: &Utf8Path,
+    cursor: &str,
+    items: Vec<Value>,
+    last_turn: Value,
+    status: &str,
+    active: Value,
+) -> Value {
+    json!({"session":{"sessionId":"chat","workspaceRoot":root,"createdByClient":{"name":"forgra"},
+        "providerId":"meta","activeTurnId":active,"status":status,"approvalMode":{"mode":"onRequest"}},
+        "pendingRequests":[],"viewCursor":cursor,"lastTurn":last_turn,
+        "history":{"mode":"inline","items":items}})
+}
+
+fn delta_ev(method: &str, params: Value) -> Value {
+    json!({"jsonrpc":"2.0","method":method,"params":params})
+}
+
+fn page_reply(root: &Utf8Path, events: Vec<Value>, head: &str) {
+    reply(
+        root,
+        "view/page",
+        json!({"events":events,"nextCursor":head}),
+        &[],
+    );
+}
+
+fn second_turn(root: &Utf8Path, text: &str) {
+    reply(
+        root,
+        "turn/start",
+        json!({"commandId":"$command","turnId":"t2",
+        "status":"accepted","startedNewTurn":true,"disposition":"started"}),
+        &[
+            json!({"jsonrpc":"2.0","method":"item/completed","params":{"sessionId":"chat",
+            "item":{"turnId":"t2","kind":"agentMessage","messagePhase":"finalAnswer",
+            "itemId":"agent2","revision":2,"text":text,"status":"completed"}}}),
+            json!({"jsonrpc":"2.0","method":"turn/completed","params":{"sessionId":"chat",
+            "turnId":"t2","terminal":"completed","viewCursor":"done2"}}),
+        ],
+    );
+}
+
+async fn first_chat_turn(root: &Utf8Path, req: &HarnessRequest) -> Result<Utf8PathBuf> {
+    turn(root, "reply one");
+    let mut chat = TestChat(root, vec![]);
+    execute(req, "First", false, Some(&mut chat)).await?;
+    Ok(req
+        .execution
+        .workspace
+        .muse_recovery
+        .as_ref()
+        .unwrap()
+        .path
+        .clone())
+}
+
+fn background_reply_events() -> Vec<Value> {
+    vec![
+        delta_ev(
+            "turn/started",
+            json!({"sessionId":"chat","turnId":"bg","viewCursor":"341"}),
+        ),
+        delta_ev(
+            "item/completed",
+            json!({"sessionId":"chat","viewCursor":"342","item":agent_item("bg","bgItem","Background hello","completed")}),
+        ),
+        delta_ev(
+            "turn/completed",
+            json!({"sessionId":"chat","turnId":"bg","terminal":"completed","viewCursor":"348"}),
+        ),
+    ]
+}
+
+#[tokio::test]
+async fn muse_benign_background_tail_advances_watermark() -> Result<()> {
+    let (_dir, root) = crate::test_support::temp_git_repo();
+    let req = request(&root, "chat");
+    let path = first_chat_turn(&root, &req).await?;
+    reply(&root, "session/read", completed(&root, "done", "t"), &[]);
+    reply(
+        &root,
+        "session/resume",
+        resume_view(
+            &root,
+            "348",
+            vec![agent_item("t", "agent", "reply one", "completed")],
+            json!({"turnId":"bg","terminal":"cancelled"}),
+            "idle",
+            json!(null),
+        ),
+        &[],
+    );
+    page_reply(
+        &root,
+        vec![
+            delta_ev(
+                "session/branchChanged",
+                json!({"sessionId":"chat","viewCursor":"341"}),
+            ),
+            delta_ev(
+                "session/statusChanged",
+                json!({"sessionId":"chat","status":"running","viewCursor":"342"}),
+            ),
+            delta_ev(
+                "item/completed",
+                json!({"sessionId":"chat","viewCursor":"343","item":{"itemId":"tool","kind":"toolCall","turnId":"bg","revision":2,"status":"completed"}}),
+            ),
+            delta_ev(
+                "turn/completed",
+                json!({"sessionId":"chat","turnId":"bg","terminal":"cancelled","viewCursor":"348"}),
+            ),
+        ],
+        "348",
+    );
+    second_turn(&root, "reply two");
+    let mut chat = RecordingChat::new();
+    let out = execute(&req, "Next", false, Some(&mut chat)).await?;
+    assert_eq!(out.text, "reply two");
+    assert!(chat.messages.is_empty(), "{:?}", chat.log);
+    assert_eq!(chat.log, ["opened", "prompt_ready", "sent"]);
+    assert_eq!(requests(&root, "turn/start").len(), 2);
+    let saved = Recovery::load(&path)?;
+    assert_eq!(saved.turn.as_deref(), Some("t2"));
+    assert_eq!(saved.cursor, "done2");
+    Ok(())
+}
+
+#[tokio::test]
+async fn muse_background_reply_is_published_before_next_prompt() -> Result<()> {
+    let (_dir, root) = crate::test_support::temp_git_repo();
+    let req = request(&root, "chat");
+    first_chat_turn(&root, &req).await?;
+    reply(&root, "session/read", completed(&root, "done", "t"), &[]);
+    reply(
+        &root,
+        "session/resume",
+        resume_view(
+            &root,
+            "348",
+            vec![
+                agent_item("t", "agent", "reply one", "completed"),
+                agent_item("bg", "bgItem", "Background hello", "completed"),
+            ],
+            json!({"turnId":"bg","terminal":"completed"}),
+            "idle",
+            json!(null),
+        ),
+        &[],
+    );
+    page_reply(&root, background_reply_events(), "348");
+    second_turn(&root, "reply two");
+    let mut chat = RecordingChat::new();
+    let out = execute(&req, "Next", false, Some(&mut chat)).await?;
+    assert_eq!(out.text, "reply two");
+    assert_eq!(chat.log, ["catch_up", "opened", "prompt_ready", "sent"]);
+    assert_eq!(chat.messages.len(), 1);
+    let main = &chat.messages[0][0];
+    assert!(
+        main.body().contains("Muse background update"),
+        "{}",
+        main.body()
+    );
+    assert!(main.body().contains("Background hello"), "{}", main.body());
+    assert!(
+        main.item_id()
+            .is_some_and(|id| id.starts_with("muse-background:")),
+        "{:?}",
+        main.item_id()
+    );
+    assert_eq!(requests(&root, "turn/start").len(), 2);
+    Ok(())
+}
+
+#[tokio::test]
+async fn muse_foreign_activity_stops_before_submit() -> Result<()> {
+    let (_dir, root) = crate::test_support::temp_git_repo();
+    let req = request(&root, "chat");
+    let path = first_chat_turn(&root, &req).await?;
+    reply(&root, "session/read", completed(&root, "done", "t"), &[]);
+    reply(
+        &root,
+        "session/resume",
+        resume_view(
+            &root,
+            "341",
+            vec![agent_item("t", "agent", "reply one", "completed")],
+            json!({"turnId":"foreign","terminal":"completed"}),
+            "idle",
+            json!(null),
+        ),
+        &[],
+    );
+    second_turn(&root, "reply two");
+    page_reply(
+        &root,
+        vec![delta_ev(
+            "item/completed",
+            json!({"sessionId":"chat","viewCursor":"341","item":{"itemId":"fu","kind":"userMessage","turnId":"foreign","revision":1,"status":"completed","text":"foreign prompt"}}),
+        )],
+        "341",
+    );
+    let mut chat = RecordingChat::new();
+    let error = execute(&req, "Next", false, Some(&mut chat))
+        .await
+        .err()
+        .unwrap();
+    assert!(format!("{error:#}").contains("/fresh"), "{error:#}");
+    assert!(
+        !chat.log.iter().any(|e| e == "prompt_ready"),
+        "{:?}",
+        chat.log
+    );
+    assert_eq!(requests(&root, "turn/start").len(), 1);
+    assert_eq!(Recovery::load(&path)?.cursor, "done");
+    page_reply(
+        &root,
+        vec![delta_ev(
+            "turn/queued",
+            json!({"sessionId":"chat","turnId":"foreign","viewCursor":"341"}),
+        )],
+        "341",
+    );
+    let error = execute(&req, "Next", false, Some(&mut chat))
+        .await
+        .err()
+        .unwrap();
+    assert!(format!("{error:#}").contains("queued"), "{error:#}");
+    assert_eq!(requests(&root, "turn/start").len(), 1);
+    Ok(())
+}
+
+#[tokio::test]
+async fn muse_retracted_saved_reply_stops_ask_continuation() -> Result<()> {
+    let (_dir, root) = crate::test_support::temp_git_repo();
+    let mut req = request(&root, "ask");
+    req.harness_role = Some(HarnessRole::WorkflowAsk);
+    turn(&root, "reply one");
+    let mut first = RecordingChat::new();
+    execute(&req, "Original", false, Some(&mut first)).await?;
+    reply(&root, "session/read", completed(&root, "done", "t"), &[]);
+    reply(
+        &root,
+        "session/resume",
+        resume_view(
+            &root,
+            "341",
+            vec![agent_item("t", "agent", "reply one", "failed")],
+            json!({"turnId":"t","terminal":"failed"}),
+            "idle",
+            json!(null),
+        ),
+        &[],
+    );
+    page_reply(
+        &root,
+        vec![delta_ev(
+            "session/branchChanged",
+            json!({"sessionId":"chat","viewCursor":"341"}),
+        )],
+        "341",
+    );
+    let mut chat = RecordingChat::new();
+    let error = match execute(&req, "different prompt", false, Some(&mut chat)).await {
+        Ok(out) => panic!(
+            "expected retracted failure, got success text={:?} starts={}",
+            out.text,
+            requests(&root, "turn/start").len()
+        ),
+        Err(error) => error,
+    };
+    assert!(format!("{error:#}").contains("/fresh"), "{error:#}");
+    assert_eq!(requests(&root, "turn/start").len(), 1);
+    Ok(())
+}
+
+#[tokio::test]
+async fn muse_ask_background_reply_is_not_skipped() -> Result<()> {
+    let (_dir, root) = crate::test_support::temp_git_repo();
+    let mut req = request(&root, "ask");
+    req.harness_role = Some(HarnessRole::WorkflowAsk);
+    turn(&root, "reply one");
+    let mut first = RecordingChat::new();
+    execute(&req, "Original", false, Some(&mut first)).await?;
+    reply(&root, "session/read", completed(&root, "done", "t"), &[]);
+    reply(
+        &root,
+        "session/resume",
+        resume_view(
+            &root,
+            "348",
+            vec![
+                agent_item("t", "agent", "reply one", "completed"),
+                agent_item("bg", "bgItem", "Background hello", "completed"),
+            ],
+            json!({"turnId":"bg","terminal":"completed"}),
+            "idle",
+            json!(null),
+        ),
+        &[],
+    );
+    page_reply(&root, background_reply_events(), "348");
+    let mut chat = RecordingChat::new();
+    let error = execute(&req, "different prompt", false, Some(&mut chat))
+        .await
+        .err()
+        .unwrap();
+    assert!(format!("{error:#}").contains("/fresh"), "{error:#}");
+    assert!(chat.messages.is_empty());
+    assert_eq!(requests(&root, "turn/start").len(), 1);
+    Ok(())
+}
+
+#[tokio::test]
+async fn muse_rewritten_or_unavailable_saved_history_is_conflict() -> Result<()> {
+    let (_dir, root) = crate::test_support::temp_git_repo();
+    let req = request(&root, "chat");
+    let path = first_chat_turn(&root, &req).await?;
+    reply(&root, "session/read", completed(&root, "done", "t"), &[]);
+
+    reply(
+        &root,
+        "session/resume",
+        resume_view(
+            &root,
+            "341",
+            vec![agent_item("t", "agent", "rewritten", "completed")],
+            json!({"turnId":"t","terminal":"completed"}),
+            "idle",
+            json!(null),
+        ),
+        &[],
+    );
+    let mut chat = RecordingChat::new();
+    let error = execute(&req, "Next", false, Some(&mut chat))
+        .await
+        .err()
+        .unwrap();
+    assert!(format!("{error:#}").contains("changed"), "{error:#}");
+    assert!(format!("{error:#}").contains("/fresh"), "{error:#}");
+    assert_eq!(Recovery::load(&path)?.cursor, "done");
+
+    let mut missing = completed(&root, "done", "t");
+    missing.as_object_mut().unwrap().remove("history");
+    reply(&root, "session/resume", missing, &[]);
+    let error = execute(&req, "Next", false, Some(&mut chat))
+        .await
+        .err()
+        .unwrap();
+    assert!(format!("{error:#}").contains("/fresh"), "{error:#}");
+
+    reply(
+        &root,
+        "session/resume",
+        resume_view(
+            &root,
+            "341",
+            vec![agent_item("t", "agent", "reply one", "completed")],
+            json!({"turnId":"t","terminal":"completed"}),
+            "idle",
+            json!(null),
+        ),
+        &[],
+    );
+    page_reply(
+        &root,
+        vec![delta_ev(
+            "session/futureThing",
+            json!({"sessionId":"chat","viewCursor":"341"}),
+        )],
+        "341",
+    );
+    let error = execute(&req, "Next", false, Some(&mut chat))
+        .await
+        .err()
+        .unwrap();
+    assert!(
+        format!("{error:#}").contains("unaccounted event"),
+        "{error:#}"
+    );
+    page_reply(
+        &root,
+        vec![delta_ev(
+            "item/completed",
+            json!({"sessionId":"chat","viewCursor":"341",
+                "item":agent_item("t","agent","rewritten","completed")}),
+        )],
+        "341",
+    );
+    let error = execute(&req, "Next", false, Some(&mut chat))
+        .await
+        .err()
+        .unwrap();
+    assert!(
+        format!("{error:#}").contains("saved turn was changed"),
+        "{error:#}"
+    );
+    assert_eq!(requests(&root, "turn/start").len(), 1);
+    assert!(!chat.log.iter().any(|event| event == "prompt_ready"));
+    Ok(())
+}
+
+#[tokio::test]
+async fn muse_blocked_background_turn_is_not_answered() -> Result<()> {
+    let (_dir, root) = crate::test_support::temp_git_repo();
+    let req = request(&root, "chat");
+    first_chat_turn(&root, &req).await?;
+    reply(&root, "session/read", completed(&root, "done", "t"), &[]);
+    let mut pending = resume_view(
+        &root,
+        "341",
+        vec![agent_item("t", "agent", "reply one", "completed")],
+        json!({"turnId":"t","terminal":"completed"}),
+        "running",
+        json!("bg"),
+    );
+    pending["pendingRequests"] = json!([{"kind":"approval","approvalId":"a"}]);
+    reply(&root, "session/resume", pending, &[]);
+    let mut chat = RecordingChat::new();
+    let error = execute(&req, "Next", false, Some(&mut chat))
+        .await
+        .err()
+        .unwrap();
+    assert!(
+        format!("{error:#}").contains("waiting for input"),
+        "{error:#}"
+    );
+    assert_eq!(requests(&root, "turn/start").len(), 1);
+
+    reply(
+        &root,
+        "session/resume",
+        resume_view(
+            &root,
+            "341",
+            vec![agent_item("t", "agent", "reply one", "completed")],
+            json!({"turnId":"t","terminal":"completed"}),
+            "running",
+            json!("bg"),
+        ),
+        &[
+            json!({"jsonrpc":"2.0","id":99,"method":"approval/request","params":{"sessionId":"chat","turnId":"bg","viewCursor":"341"}}),
+        ],
+    );
+    let error = execute(&req, "Next", false, Some(&mut chat))
+        .await
+        .err()
+        .unwrap();
+    assert!(
+        format!("{error:#}").contains("waiting for input"),
+        "{error:#}"
+    );
+    assert!(
+        !chat.log.iter().any(|e| e == "prompt_ready"),
+        "{:?}",
+        chat.log
+    );
+    assert!(requests(&root, "approval/decide").is_empty());
+    assert_eq!(requests(&root, "turn/start").len(), 1);
+    Ok(())
+}
+
+#[tokio::test]
+async fn muse_catch_up_retry_does_not_duplicate() -> Result<()> {
+    let (_dir, root) = crate::test_support::temp_git_repo();
+    let req = request(&root, "chat");
+    let path = first_chat_turn(&root, &req).await?;
+    reply(&root, "session/read", completed(&root, "done", "t"), &[]);
+    reply(
+        &root,
+        "session/resume",
+        resume_view(
+            &root,
+            "348",
+            vec![
+                agent_item("t", "agent", "reply one", "completed"),
+                agent_item("bg", "bgItem", "Background hello", "completed"),
+            ],
+            json!({"turnId":"bg","terminal":"completed"}),
+            "idle",
+            json!(null),
+        ),
+        &[],
+    );
+    page_reply(&root, background_reply_events(), "348");
+    second_turn(&root, "reply two");
+    let mut chat = RecordingChat::new();
+    chat.fail_catch_up_once = true;
+    // First attempt records the import, then fails before the watermark
+    // can advance. Cloning its written set into the retry stands in for
+    // the durable transcript dedup the real host performs by identity.
+    assert!(execute(&req, "Next", false, Some(&mut chat)).await.is_err());
+    assert_eq!(Recovery::load(&path)?.cursor, "done");
+    let before = chat.messages.len();
+    let mut dedup = RecordingChat::new();
+    dedup.written.clone_from(&chat.written);
+    dedup.messages.clone_from(&chat.messages);
+    let out = execute(&req, "Next", false, Some(&mut dedup)).await?;
+    assert_eq!(out.text, "reply two");
+    assert_eq!(dedup.messages.len(), before);
+    assert_eq!(requests(&root, "turn/start").len(), 2);
+    Ok(())
+}
+
+#[tokio::test]
+async fn muse_retry_after_saved_watermark_does_not_repeat_catch_up() -> Result<()> {
+    let (_dir, root) = crate::test_support::temp_git_repo();
+    let req = request(&root, "chat");
+    let path = first_chat_turn(&root, &req).await?;
+    reply(&root, "session/read", completed(&root, "done", "t"), &[]);
+    reply(
+        &root,
+        "session/resume",
+        resume_view(
+            &root,
+            "348",
+            vec![
+                agent_item("t", "agent", "reply one", "completed"),
+                agent_item("bg", "bgItem", "Background hello", "completed"),
+            ],
+            json!({"turnId":"bg","terminal":"completed"}),
+            "idle",
+            json!(null),
+        ),
+        &[],
+    );
+    page_reply(&root, background_reply_events(), "348");
+    second_turn(&root, "reply two");
+    let mut chat = RecordingChat::new();
+    chat.fail_prompt_ready_once = true;
+    assert!(execute(&req, "Next", false, Some(&mut chat)).await.is_err());
+    assert_eq!(Recovery::load(&path)?.cursor, "348");
+    assert_eq!(chat.messages.len(), 1);
+    let out = execute(&req, "Next", false, Some(&mut chat)).await?;
+    assert_eq!(out.text, "reply two");
+    assert_eq!(chat.messages.len(), 1);
+    assert_eq!(requests(&root, "turn/start").len(), 2);
+    Ok(())
+}
+
+#[tokio::test]
+async fn muse_cancellation_during_attach_never_starts_turn() -> Result<()> {
+    let (_dir, root) = crate::test_support::temp_git_repo();
+    let req = request(&root, "chat");
+    first_chat_turn(&root, &req).await?;
+    reply(&root, "session/read", completed(&root, "done", "t"), &[]);
+    reply(
+        &root,
+        "session/resume",
+        resume_view(
+            &root,
+            "341",
+            vec![agent_item("t", "agent", "reply one", "completed")],
+            json!({"turnId":"t","terminal":"completed"}),
+            "running",
+            json!("bg"),
+        ),
+        &[],
+    );
+    let token = req.execution.control.cancellation_token.clone();
+    let root2 = root.clone();
+    let handle = tokio::spawn(async move {
+        let mut chat = RecordingChat::new();
+        let result = execute(&req, "Next", false, Some(&mut chat)).await;
+        (result, chat.log)
+    });
+    let requests_path = root2.join(".git/muse-fixture/requests");
+    let mut attached = false;
+    for _ in 0..200 {
+        if requests_path.try_exists().unwrap_or(false)
+            && fs::read_to_string(&requests_path)
+                .unwrap_or_default()
+                .contains("session/resume")
+        {
+            attached = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    assert!(attached, "resume never reached");
+    token.cancel();
+    let (result, log) = tokio::time::timeout(Duration::from_secs(20), handle)
+        .await
+        .expect("execute hung after cancellation")
+        .unwrap();
+    let error = result.err().unwrap();
+    assert!(format!("{error:#}").contains("cancelled"), "{error:#}");
+    assert!(!log.iter().any(|e| e == "prompt_ready"), "{log:?}");
+    assert_eq!(requests(&root, "turn/start").len(), 1);
     Ok(())
 }
 
@@ -1171,6 +1854,7 @@ async fn image_history_muse_fragment_and_correction_recover_only_the_final_revis
 #[tokio::test]
 async fn workflow_steering_muse_uses_the_active_workflow_session() -> Result<()> {
     let (_dir, root) = crate::test_support::temp_git_repo();
+    grant_shell(&root)?;
     let mut req = request(&root, "implement");
     writable(&mut req, HarnessRole::WorkflowImplement);
     let (mut active, _events) = crate::workflow_steering::fixture(&mut req, Uuid::new_v4(), &root);

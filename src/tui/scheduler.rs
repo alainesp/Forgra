@@ -1245,7 +1245,7 @@ impl TuiApp {
             repair.steering = None;
             (origin, run.metadata.target.clone(), repair)
         });
-        #[cfg(all(test, feature = "tui-harness-tests"))]
+        #[cfg(test)]
         let adapters = self.scheduler_adapters.clone();
         tokio::spawn(async move {
             let result = execute_tui_launch_manifest_with_predecessors(
@@ -1254,7 +1254,7 @@ impl TuiApp {
                 manifest,
                 control,
                 &serial_predecessors,
-                #[cfg(all(test, feature = "tui-harness-tests"))]
+                #[cfg(test)]
                 adapters,
             )
             .await;
@@ -1533,128 +1533,4 @@ fn load_task_cost_forecast_input(
     let mut input = TaskCostForecastInput::new(metadata, options, harness_config, model_catalog);
     input.load_prior_calls(&store);
     Ok(Some(input))
-}
-
-/// Recreate the owning TUI from disk between handoffs. Startup recovery and
-/// pending-delivery reconciliation run inside `TuiApp::new`; the caller then
-/// refreshes dependency transitions and hydrates the startup window, exactly
-/// as the scheduler does after a real restart. The previous app must already
-/// be dropped so this recreation owns the workspace.
-#[cfg(all(test, feature = "tui-harness-tests"))]
-fn reopen_hydrated_owner(base: &Utf8Path, capacity: usize) -> Result<TuiApp> {
-    let mut app = super::tests::test_app(base.to_owned());
-    anyhow::ensure!(
-        app.owns_workspace(),
-        "reopened TUI does not own workspace {base}"
-    );
-    app.max_active_tasks = capacity;
-    if app.refresh_dependency_waiting_tasks()? {
-        app.refresh_tasks();
-    }
-    app.hydrate_queued_task_window_for_startup_restore()?;
-    Ok(app)
-}
-
-/// Recreate the owner between handoffs, without dispatching a real provider.
-#[cfg(all(test, feature = "tui-harness-tests"))]
-pub(crate) fn assert_plan_subtask_launch(base: &Utf8Path, expected: Uuid) -> Result<()> {
-    let mut app = reopen_hydrated_owner(base, 1)?;
-    assert_eq!(app.active_tasks.len(), 1);
-    let key = app
-        .next_queued_task_key()
-        .context("Expected one ready launch")?;
-    assert_eq!(app.active_tasks[&key].task_id, Some(expected));
-    assert!(app.evaluate_serial_predecessors(key)?);
-    let task = app
-        .recent_tasks
-        .iter_mut()
-        .find(|t| t.metadata.id == expected)
-        .unwrap();
-    if task.metadata.plan_member().is_some() {
-        let serial = task.metadata.serial;
-        task.metadata.status = TaskStatus::Completed;
-        assert_eq!(app.serial_group_handoff(), serial);
-    }
-    Ok(())
-}
-
-/// Restart-safe variant of `assert_plan_subtask_launch` for the automatic
-/// scenario: capacity above one keeps the worker limit from concealing
-/// incorrectly runnable siblings, and `None` requires that no task at all is
-/// dispatchable after dependency refresh and startup hydration.
-#[cfg(all(test, feature = "tui-harness-tests"))]
-pub(crate) fn assert_plan_subtask_launch_choice(
-    base: &Utf8Path,
-    expected: Option<Uuid>,
-    capacity: usize,
-) -> Result<()> {
-    let mut app = reopen_hydrated_owner(base, capacity)?;
-    if let Some(expected) = expected {
-        let key = app
-            .next_queued_task_key()
-            .context("Expected one ready launch")?;
-        assert_eq!(app.active_tasks[&key].task_id, Some(expected));
-        assert!(app.evaluate_serial_predecessors(key)?);
-        app.active_tasks.remove(&key);
-    }
-    assert!(
-        app.next_queued_task_key().is_none(),
-        "unexpected runnable task after restart"
-    );
-    Ok(())
-}
-
-/// Hold dispatch while the owning TUI prepares the workflow and its manifest.
-#[cfg(all(test, feature = "tui-harness-tests"))]
-pub(crate) fn prepare_tui_launch(
-    base: &Utf8Path,
-    input: crate::workflows::types::WorkflowInput,
-    options: TaskOptions,
-) -> Result<Uuid> {
-    let mut app = reopen_hydrated_owner(base, 0)?;
-    let (tx, _rx) = mpsc::unbounded_channel();
-    let (logs, _events) = mpsc::unbounded_channel();
-    app.launch_start_run(
-        "plan_implement_review".into(),
-        input,
-        None,
-        options,
-        &tx,
-        &logs,
-    );
-    if let Some(error) = app.error_message {
-        bail!("{error}");
-    }
-    let [task] = app.recent_tasks.as_slice() else {
-        bail!("expected a single prepared task");
-    };
-    assert_eq!(task.metadata.status, TaskStatus::Queued);
-    Ok(task.metadata.id)
-}
-
-/// Recreate the owning TUI from disk without refreshing dependencies or
-/// hydrating launches: startup recovery and pending-delivery reconciliation
-/// inside `TuiApp::new` are the only transitions under test.
-#[cfg(all(test, feature = "tui-harness-tests"))]
-pub(crate) fn reopen_owning_tui(base: &Utf8Path) -> Result<()> {
-    let app = super::tests::test_app(base.to_owned());
-    anyhow::ensure!(
-        app.owns_workspace(),
-        "reopened TUI does not own workspace {base}"
-    );
-    Ok(())
-}
-
-/// Explicitly resume a task through a freshly reopened owning TUI. The
-/// receiver stays alive for the call; capacity zero holds any follow-up
-/// dispatch so the test executes the durable manifest itself.
-#[cfg(all(test, feature = "tui-harness-tests"))]
-pub(crate) fn resume_task_with_owning_tui(
-    base: &Utf8Path,
-    task_id: Uuid,
-    capacity: usize,
-) -> Result<()> {
-    let mut app = reopen_hydrated_owner(base, capacity)?;
-    let (tx, _rx) = mpsc::unbounded_channel();
-    app.launch_resume_task(task_id, &tx)
 }

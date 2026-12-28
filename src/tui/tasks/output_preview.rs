@@ -601,7 +601,7 @@ fn prepend_artifact_preview_banner(
         .collect();
 }
 
-#[cfg(all(test, feature = "tui-harness-tests"))]
+#[cfg(test)]
 pub(in crate::tui) fn wrap_artifact_preview(
     text: &Text<'static>,
     headers: &[(usize, FoldId)],

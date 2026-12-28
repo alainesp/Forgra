@@ -15,18 +15,6 @@ pub(super) struct Snapshot {
 }
 
 impl Snapshot {
-    #[cfg(all(test, feature = "tui-harness-tests"))]
-    pub(super) fn sample() -> Self {
-        let text = "approved".to_string();
-        Self {
-            path: "sample.md".into(),
-            range: None,
-            bytes: text.len(),
-            digest: crate::trust_store::sha256_hex(text.as_bytes()),
-            id: Uuid::new_v4(),
-            text,
-        }
-    }
     pub(super) fn label(&self) -> String {
         format!(
             "{}{} · {} B",

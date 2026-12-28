@@ -253,18 +253,6 @@ pub(in crate::tui) fn read_clipboard_image_content() -> Result<Option<ClipboardC
     })
 }
 
-#[cfg(all(test, feature = "tui-harness-tests"))]
-pub(in crate::tui) fn set_test_clipboard_error(error: Option<String>) {
-    TEST_CLIPBOARD.with(|clipboard| {
-        clipboard.borrow_mut().error = error;
-    });
-}
-
-#[cfg(all(test, feature = "tui-harness-tests"))]
-pub(in crate::tui) fn take_test_clipboard_text() -> Option<String> {
-    TEST_CLIPBOARD.with(|clipboard| clipboard.borrow_mut().text.take())
-}
-
 #[cfg(test)]
 pub(in crate::tui) fn set_test_clipboard_image(image: Option<ClipboardImage>) {
     TEST_CLIPBOARD.with(|clipboard| {
@@ -273,15 +261,6 @@ pub(in crate::tui) fn set_test_clipboard_image(image: Option<ClipboardImage>) {
             clipboard.unsupported_image = None;
         }
         clipboard.image = image;
-    });
-}
-
-#[cfg(all(test, feature = "tui-harness-tests"))]
-pub(in crate::tui) fn set_test_clipboard_unsupported_image(message: Option<String>) {
-    TEST_CLIPBOARD.with(|clipboard| {
-        let mut clipboard = clipboard.borrow_mut();
-        clipboard.image = None;
-        clipboard.unsupported_image = message;
     });
 }
 

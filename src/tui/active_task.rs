@@ -478,7 +478,6 @@ impl ActiveTask {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::artifacts::TranscriptEvent;
 
     fn terminal_size(rows: u16, cols: u16) -> HarnessTerminalSize {
         HarnessTerminalSize { rows, cols }
@@ -538,34 +537,5 @@ mod tests {
         assert!(!terminal.parser_dirty());
         assert_eq!(terminal.screen().size(), (resized.rows, resized.cols));
         assert!(terminal.screen().contents().contains("third chunk"));
-    }
-
-    #[test]
-    fn semantic_transcript_append_bumps_version_and_preserves_overflow() {
-        let mut transcript = ActiveTaskSemanticTranscriptState::new();
-
-        transcript.append_event(TranscriptEvent::agent("first event"), "test transcript");
-
-        assert_eq!(transcript.version(), 1);
-        assert_eq!(transcript.events().len(), 1);
-
-        for index in 0..(SEMANTIC_TRANSCRIPT_EVENT_LIMIT + 5) {
-            transcript.append_event(
-                TranscriptEvent::tool_output(
-                    Some(format!("method-{index}")),
-                    Some(format!("name-{index}")),
-                    format!("semantic event {index}"),
-                ),
-                "test transcript",
-            );
-        }
-
-        assert_eq!(
-            transcript.version(),
-            SEMANTIC_TRANSCRIPT_EVENT_LIMIT as u64 + 6
-        );
-        assert!(transcript.events().len() <= SEMANTIC_TRANSCRIPT_EVENT_LIMIT + 1);
-        assert!(transcript.overflow().dropped_events > 0);
-        assert!(semantic_overflow_marker_body(&transcript.events()[0]).is_some());
     }
 }

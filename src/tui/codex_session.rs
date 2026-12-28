@@ -341,7 +341,7 @@ impl CodexQueuedTurns {
         Self::default()
     }
 
-    #[cfg(all(test, feature = "tui-harness-tests"))]
+    #[cfg(test)]
     pub(super) fn push_back(&mut self, options: InteractiveLaunchOptions) {
         self.push_back_with_turn_index(options, None);
     }
@@ -470,14 +470,6 @@ pub(super) struct CodexSessionPendingQuestion {
 }
 
 impl TuiApp {
-    #[cfg(all(test, feature = "tui-harness-tests"))]
-    pub(super) fn open_codex_session_tab(
-        &mut self,
-        options: InteractiveLaunchOptions,
-        app_tx: &mpsc::UnboundedSender<TuiMessage>,
-    ) {
-        self.open_native_chat(self.composer.interactive_harness, options, app_tx, None);
-    }
     pub(super) fn focused_chat(&self) -> Option<&CodexSessionTab> {
         match &self.active_pane_tab()?.kind {
             MainTabKind::CodexSession(tab) => Some(tab),
@@ -864,7 +856,7 @@ impl TuiApp {
                 }
             }
             app.status_message = Some(format!("{} session started", harness.label()));
-            #[cfg(all(test, feature = "tui-harness-tests"))]
+            #[cfg(test)]
             if let Some(launches) = &mut app.captured_chat_launches {
                 launches.push(launch.options);
                 return;
@@ -1048,7 +1040,7 @@ impl TuiApp {
             session_title,
             session_attachments,
         );
-        #[cfg(all(test, feature = "tui-harness-tests"))]
+        #[cfg(test)]
         if let Some(launches) = &mut self.captured_chat_launches {
             launches.push(launch.options);
             return true;
@@ -1211,7 +1203,7 @@ impl TuiApp {
                 app.finish_plan_replacement(origin, tab_id, recovery);
             }
             app.status_message = Some(format!("{} session started", harness.label()));
-            #[cfg(all(test, feature = "tui-harness-tests"))]
+            #[cfg(test)]
             if let Some(launches) = &mut app.captured_chat_launches {
                 launches.push(launch.options);
                 return;
@@ -1348,7 +1340,7 @@ impl TuiApp {
                 opencode_warning_emitted,
             );
             launch.fresh_ask = fresh;
-            #[cfg(all(test, feature = "tui-harness-tests"))]
+            #[cfg(test)]
             if let Some(launches) = &mut self.captured_chat_launches {
                 launches.push(launch.options);
                 return Ok(());
@@ -3750,7 +3742,7 @@ pub(super) struct CodexSessionTurnLaunch {
     opencode_warning_emitted: bool,
 }
 
-#[cfg(all(test, feature = "tui-harness-tests"))]
+#[cfg(test)]
 pub(super) fn prepare_next_queued_codex_session_turn(
     tab_id: u64,
     tab: &mut CodexSessionTab,
@@ -6295,7 +6287,7 @@ fn codex_session_markdown_options_for_body_area(
     }
 }
 
-#[cfg(all(test, feature = "tui-harness-tests"))]
+#[cfg(test)]
 #[test]
 fn muse_proposal_requires_complete_envelope() {
     use crate::artifacts::TranscriptEvent;

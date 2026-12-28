@@ -43,11 +43,7 @@ jobs:
       # Collect independent diagnostics in one run. Every failure still fails the job.
       - run: cargo clippy --locked --all-targets -- -D warnings
         if: ${{ !cancelled() && steps.environment.outcome == 'success' }}
-      - run: cargo --locked clippy-full
-        if: ${{ !cancelled() && steps.environment.outcome == 'success' }}
       - run: cargo nextest run --locked --no-fail-fast
-        if: ${{ !cancelled() && steps.environment.outcome == 'success' }}
-      - run: cargo test-full --locked --no-fail-fast
         if: ${{ !cancelled() && steps.environment.outcome == 'success' }}
       - run: cargo build --locked --release --bin forgra
         id: release

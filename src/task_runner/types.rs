@@ -47,24 +47,17 @@ impl SubtaskSpec {
             options: TaskOptions::default(),
         }
     }
-
-    pub fn with_options(mut self, options: TaskOptions) -> Self {
-        self.options = options;
-        self
-    }
 }
 
 #[derive(Debug, Clone)]
 #[cfg(test)]
-pub struct PreparedSubtaskGroup {
-    pub parent: TaskOutcome,
-    pub children: Vec<TaskOutcome>,
-}
+pub struct PreparedSubtaskGroup {}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[cfg(test)]
 pub(crate) enum SubtaskGroupExecutionMode {
     Serial,
+    #[allow(dead_code)]
     Parallel,
 }
 

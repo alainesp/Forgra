@@ -322,7 +322,7 @@ pub(in crate::tui) struct GitCommitFile {
     pub(in crate::tui) status: GitCommitFileStatus,
 }
 
-#[cfg(all(test, feature = "tui-harness-tests"))]
+#[cfg(test)]
 impl GitCommitFile {
     pub(in crate::tui) fn display_path(&self) -> String {
         self.old_path.as_ref().map_or_else(
@@ -511,7 +511,7 @@ impl GitPanelRow {
         }
     }
 
-    #[cfg(all(test, feature = "tui-harness-tests"))]
+    #[cfg(test)]
     pub(in crate::tui) fn is_changed_group_header(&self, status: GitFileStatus) -> bool {
         matches!(
             &self.kind,

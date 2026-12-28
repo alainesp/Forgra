@@ -68,7 +68,7 @@ pub(crate) fn reference(event: &TranscriptEvent) -> Option<Uuid> {
 
 type Job = Box<dyn FnOnce() + Send>;
 fn background<T: Send + 'static>(job: impl FnOnce() -> Result<T> + Send + 'static) -> Result<T> {
-    #[cfg(all(test, feature = "tui-harness-tests"))]
+    #[cfg(test)]
     crate::tui::guarded_fs::check();
     static QUEUE: OnceLock<mpsc::SyncSender<Job>> = OnceLock::new();
     let queue = QUEUE.get_or_init(|| {
@@ -414,13 +414,6 @@ impl ImageStore {
         ensure!(manifest.owner == self.owner, "Foreign image manifest");
         Ok(manifest)
     }
-    #[cfg(test)]
-    fn save(&self, entry: Entry, bytes: Result<Vec<u8>>) -> Result<Entry> {
-        self.save_entries([(entry, bytes)])?
-            .pop()
-            .context("Missing image entry")
-    }
-
     // Load one original at a time and publish all references for a message
     // in one manifest write. Failed blobs do not consume the remaining quota.
     fn save_entries(

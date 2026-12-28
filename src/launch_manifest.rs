@@ -276,11 +276,11 @@ pub(crate) async fn execute_tui_launch_manifest_with_predecessors(
     manifest: TuiLaunchManifest,
     control: TaskControl,
     serial_predecessors: &[Uuid],
-    #[cfg(all(test, feature = "tui-harness-tests"))] adapters: Option<HarnessAdapterMap>,
+    #[cfg(test)] adapters: Option<HarnessAdapterMap>,
 ) -> Result<TaskOutcome> {
-    #[cfg(all(test, feature = "tui-harness-tests"))]
+    #[cfg(test)]
     let adapters = adapters.unwrap_or_else(HarnessAdapterMap::real);
-    #[cfg(not(all(test, feature = "tui-harness-tests")))]
+    #[cfg(not(test))]
     let adapters = HarnessAdapterMap::real();
     execute_tui_launch_manifest_with_lock_and_predecessors(
         base,
@@ -504,7 +504,7 @@ pub(crate) fn resume_tui_launch_manifest(
 }
 
 pub fn read_tui_launch_manifest(task_dir: &Utf8Path) -> Result<TuiLaunchManifest> {
-    #[cfg(all(test, feature = "tui-harness-tests"))]
+    #[cfg(test)]
     crate::tui::guarded_fs::check();
     let path = tui_launch_manifest_path(task_dir);
     let bytes = fs::read(&path).with_context(|| format!("reading {path}"))?;

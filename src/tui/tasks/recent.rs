@@ -67,21 +67,6 @@ pub(in crate::tui) fn load_recent_tasks_cached(
     Ok(tasks)
 }
 
-#[cfg(all(test, feature = "tui-harness-tests"))]
-pub(in crate::tui) fn load_recent_task_from_dir_cached(
-    task_id: Uuid,
-    task_dir: Utf8PathBuf,
-    cache: &mut RecentTaskCache,
-) -> Result<Option<RecentTask>> {
-    let metadata_path = task_metadata_path(&task_dir);
-    if !metadata_path.exists() {
-        cache.entries.remove(&metadata_path);
-        return Ok(None);
-    }
-    let task = load_recent_task_at_path_cached(task_dir, metadata_path, cache)?;
-    Ok(task.filter(|task| task.metadata.id == task_id))
-}
-
 fn load_recent_task_at_path_cached(
     task_dir: Utf8PathBuf,
     metadata_path: Utf8PathBuf,

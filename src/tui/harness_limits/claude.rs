@@ -64,14 +64,6 @@ impl ClaudeLimits {
         true
     }
 
-    #[cfg(all(test, feature = "tui-harness-tests"))]
-    pub(in crate::tui) fn begin_for_test(&mut self) -> u64 {
-        self.pending = true;
-        self.next = None;
-        self.generation = self.generation.wrapping_add(1);
-        self.generation
-    }
-
     fn windows(&self, now: i64) -> impl Iterator<Item = (&str, WindowValue, Option<i64>)> {
         self.sample.iter().flat_map(move |(at, windows)| {
             windows.iter().map(move |w| {

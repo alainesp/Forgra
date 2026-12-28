@@ -5,29 +5,6 @@ use super::{
 
 const EFFORTS: &[&str] = &["Low", "Medium", "High", "XHigh", "Max", "Ultra", "Thinking"];
 
-#[cfg(all(test, feature = "tui-harness-tests"))]
-pub(crate) const OBSERVED_MODELS: &str = "\
-gemini-4-neon-high\tGemini Neon (High)
-gemini-4-neon-xhigh\tGemini Neon (XHigh)
-gemini-4-neon-medium\tGemini Neon (Medium)
-gemini-4-neon-low\tGemini Neon (Low)
-gemini-4-carbon-high\tGemini Carbon (High)
-gemini-4-carbon-medium\tGemini Carbon (Medium)
-gemini-4-carbon-low\tGemini Carbon (Low)
-gemini-helium-high\tGemini Helium (High)
-gemini-helium-xhigh\tGemini Helium (XHigh)
-gemini-helium-medium\tGemini Helium (Medium)
-gemini-helium-low\tGemini Helium (Low)
-gemini-4-hydrogen-high\tGemini Hydrogen (High)
-gemini-4-hydrogen-xhigh\tGemini Hydrogen (XHigh)
-gemini-4-hydrogen-medium\tGemini Hydrogen (Medium)
-gemini-4-hydrogen-low\tGemini Hydrogen (Low)
-gemini-4-argon-medium\tGemini Argon (Medium)
-gemini-4-argon-high\tGemini Argon (High)
-gemini-4-argon-low\tGemini Argon (Low)
-gemini-pro-orchestrator-neon\tOrchestrator (Neon)
-gemini-pro-orchestrator-g1-pro\tOrchestrator (Argon)";
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct AntigravityModelFamily {
     pub(crate) canonical_name: &'static str,

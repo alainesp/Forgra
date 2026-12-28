@@ -11,8 +11,6 @@ pub struct FakeAction {
 
 #[derive(Debug, Clone)]
 enum FakeOutcome {
-    #[cfg(test)]
-    Usage(u64, u64, Box<FakeOutcome>),
     Json(Value),
     Text(String),
     AskUser(HarnessQuestionBatch),
@@ -23,8 +21,6 @@ enum FakeOutcome {
     },
     InvalidJson(String),
     Fail(String),
-    #[cfg(test)]
-    Timeout,
     WaitUntilCancelled,
 }
 
@@ -50,12 +46,6 @@ enum FakeEffectKind {
 }
 
 impl FakeAction {
-    #[cfg(test)]
-    pub(crate) fn with_usage(mut self, live: u64, final_tokens: u64) -> Self {
-        self.outcome = FakeOutcome::Usage(live, final_tokens, Box::new(self.outcome));
-        self
-    }
-
     pub fn json(value: Value) -> Self {
         Self::new(FakeOutcome::Json(value))
     }
@@ -87,10 +77,6 @@ impl FakeAction {
         Self::new(FakeOutcome::InvalidJson(text))
     }
 
-    #[cfg(test)]
-    pub(crate) fn timeout() -> Self {
-        Self::new(FakeOutcome::Timeout)
-    }
     pub fn fail(message: String) -> Self {
         Self::new(FakeOutcome::Fail(message))
     }
@@ -265,28 +251,6 @@ async fn fake_response(
     outcome: FakeOutcome,
 ) -> Result<HarnessResponse> {
     match outcome {
-        #[cfg(test)]
-        FakeOutcome::Usage(live, final_tokens, outcome) => {
-            let usage = crate::artifacts::StepUsageMetrics {
-                tokens_written: live,
-                ..Default::default()
-            };
-            request
-                .execution
-                .output
-                .event_sender
-                .as_ref()
-                .unwrap()
-                .send(HarnessStreamEvent::Usage {
-                    step_id: request.step_id.clone(),
-                    usage,
-                    request_usage: Vec::new(),
-                })
-                .unwrap();
-            let mut response = Box::pin(fake_response(request, final_prompt, *outcome)).await?;
-            response.usage.tokens_written = final_tokens;
-            Ok(response)
-        }
         FakeOutcome::Json(value) => fake_json_response(request, final_prompt, value).await,
         FakeOutcome::Text(text) => fake_text_response(request, final_prompt, text).await,
         FakeOutcome::AskUser(user_question) => {
@@ -327,10 +291,6 @@ async fn fake_response(
                 None,
                 None,
             ))
-        }
-        #[cfg(test)]
-        FakeOutcome::Timeout => {
-            Err(std::io::Error::new(std::io::ErrorKind::TimedOut, "request timed out").into())
         }
         FakeOutcome::Fail(message) => bail!("{message}"),
         FakeOutcome::WaitUntilCancelled => {

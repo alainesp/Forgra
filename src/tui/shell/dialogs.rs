@@ -1866,7 +1866,7 @@ pub(in crate::tui) fn render_audit_findings_dialog(
     }
 }
 
-#[cfg(all(test, feature = "tui-harness-tests"))]
+#[cfg(test)]
 pub(in crate::tui) fn confirmation_popup_rect(area: Rect, message: &str) -> Rect {
     confirmation_layout(area, message, None).0
 }

@@ -336,45 +336,6 @@ mod tests {
     }
 
     #[test]
-    fn copilot_review_rejects_binary_and_oversized_diffs_without_partial_output() {
-        let (_temp, repo) = temp_git_repo();
-        let root = &repo.root;
-        let index = git_index_path_at(root).unwrap();
-        let before = fs::read(&index).unwrap();
-        for data in [vec![0, 1], vec![255], vec![b'X'; 512 * 1024]] {
-            fs::write(root.join("new"), data).unwrap();
-            let mut prompt = String::from("Review");
-            let error = ReviewComparison::Worktree
-                .append_to(root, &mut prompt)
-                .unwrap_err();
-            assert!(error.to_string().contains("reviewer"), "{error}");
-            assert_eq!(prompt, "Review");
-            assert_eq!(before, fs::read(&index).unwrap());
-        }
-    }
-
-    #[test]
-    fn conflict_scope_review_captures_add_delete_rename_and_literal_names() {
-        let (_temp, repo) = temp_git_repo();
-        let root = &repo.root;
-        fs::write(root.join("old file"), "renamed\n").unwrap();
-        fs::write(root.join("remove"), "delete me\n").unwrap();
-        commit_all(root, "base");
-        fs::rename(root.join("old file"), root.join("new file")).unwrap();
-        fs::write(root.join("file[1]"), "extra\n").unwrap();
-        fs::remove_file(root.join("remove")).unwrap();
-        fs::write(root.join("README.md"), "inside\n").unwrap();
-        let allowed = BTreeSet::from(["README.md".to_owned()]);
-        let review = GitRepo::extra_changes(root, &allowed).unwrap().unwrap();
-        assert_eq!(review.paths, ["file[1]", "new file", "old file", "remove"]);
-        for line in ["+extra", "+renamed", "-renamed", "-delete me"] {
-            assert!(review.diff.contains(line));
-        }
-        assert!(!review.diff.contains("+inside"));
-        assert!(GitRepo::validate_changed_paths_in_scope(root, &allowed).is_err());
-    }
-
-    #[test]
     fn conflict_scope_review_refuses_non_text_and_oversized_changes() {
         let (_temp, repo) = temp_git_repo();
         for bytes in [

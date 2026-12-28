@@ -1,7 +1,7 @@
 use std::env;
 use std::fs;
 use std::io::Write;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Mutex as StdMutex;
 
 use camino::{Utf8Path, Utf8PathBuf};
@@ -143,21 +143,6 @@ pub(crate) fn dead_test_pid() -> u32 {
     }
 }
 
-pub(crate) fn supports_direct_tree_merge(root: &Utf8Path) -> bool {
-    crate::git::run_git_raw_at(
-        root,
-        [
-            "merge-tree",
-            "--write-tree",
-            "--merge-base=HEAD",
-            "HEAD",
-            "HEAD^{tree}",
-        ],
-    )
-    .unwrap()
-    .success
-}
-
 pub(crate) fn temp_git_repo() -> (TempDir, Utf8PathBuf) {
     let (temp, root) = temp_utf8_dir();
     for (path, contents) in fixtures::GIT_SEED {
@@ -168,7 +153,6 @@ pub(crate) fn temp_git_repo() -> (TempDir, Utf8PathBuf) {
     (temp, root)
 }
 
-#[cfg(feature = "tui-harness-tests")]
 pub(crate) fn copy_git_template(template_root: &Utf8Path) -> (TempDir, Utf8PathBuf) {
     let (temp, root) = temp_utf8_dir();
     copy_dir_all(template_root, &root);
@@ -192,7 +176,6 @@ pub(crate) fn commit_all(root: &Utf8Path, message: &str) {
     run_git_status_at(root, ["commit", "-m", message]).unwrap();
 }
 
-#[cfg(feature = "tui-harness-tests")]
 fn copy_dir_all(source: &Utf8Path, destination: &Utf8Path) {
     fs::create_dir_all(destination).unwrap();
     for entry in source.read_dir_utf8().unwrap() {
@@ -215,6 +198,17 @@ fn trim_git_template(root: &Utf8Path) {
             fs::remove_dir_all(path).unwrap();
         }
     }
+}
+
+pub(crate) fn fixture_exe(dir: &Path) -> PathBuf {
+    let exe = dir.join(format!("fake-harness{}", env::consts::EXE_SUFFIX));
+    fs::write(&exe, fixtures::FAKE_HARNESS).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&exe, fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    exe
 }
 
 // Never fall through to the installed launcher in unit or TUI tests.

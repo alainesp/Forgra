@@ -92,11 +92,6 @@ impl TuiApp {
         profile_for_role_or_default(&self.forgra_config, role)
     }
 
-    #[cfg(all(test, feature = "tui-harness-tests"))]
-    pub(in crate::tui) fn set_role_profile(&mut self, role: HarnessRole, profile: HarnessProfile) {
-        self.save_role_profile(role, profile, TrustIntent::Authorize);
-    }
-
     pub(in crate::tui) fn save_role_profile(
         &mut self,
         role: HarnessRole,

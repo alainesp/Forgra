@@ -1541,12 +1541,8 @@ mod tests {
         let temp = tempfile::tempdir().unwrap();
         let lock_path = temp.path().join("descendant.lock");
         let ready_path = temp.path().join("ready.txt");
-        let mut command = Command::new(std::env::current_exe().unwrap());
-        command.args([
-            "--ignored",
-            "--exact",
-            "codex_app_server::tests::fake_app_server_parent_helper",
-        ]);
+        let mut command = Command::new(crate::test_support::fixture_exe(temp.path()));
+        command.env("FORGRA_FIXTURE_CHILD_MODE", "codex-lock-parent");
         command.env("FORGRA_CODEX_LOCK_PATH", &lock_path);
         command.env("FORGRA_CODEX_READY_PATH", &ready_path);
         let client = CodexAppServerClient::spawn_command_with_cwd_and_environment(
@@ -1579,58 +1575,6 @@ mod tests {
             .share_mode(0)
             .open(&lock_path)
             .expect("descendant lock should be released before shutdown returns");
-    }
-
-    #[cfg(windows)]
-    #[test]
-    #[ignore]
-    fn fake_app_server_parent_helper() {
-        let Some(lock_path) = std::env::var_os("FORGRA_CODEX_LOCK_PATH") else {
-            return;
-        };
-        let Some(ready_path) = std::env::var_os("FORGRA_CODEX_READY_PATH") else {
-            return;
-        };
-        let mut child = std::process::Command::new(std::env::current_exe().unwrap());
-        child.args([
-            "--ignored",
-            "--exact",
-            "codex_app_server::tests::fake_app_server_descendant_helper",
-        ]);
-        child.env("FORGRA_CODEX_LOCK_PATH", lock_path);
-        child.env("FORGRA_CODEX_READY_PATH", ready_path);
-        child
-            .stdin(std::process::Stdio::null())
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null());
-        let mut child = child.spawn().unwrap();
-        std::thread::sleep(Duration::from_secs(30));
-        let _ = child.kill();
-        let _ = child.wait();
-    }
-
-    #[cfg(windows)]
-    #[test]
-    #[ignore]
-    fn fake_app_server_descendant_helper() {
-        use std::os::windows::fs::OpenOptionsExt;
-
-        let Some(lock_path) = std::env::var_os("FORGRA_CODEX_LOCK_PATH") else {
-            return;
-        };
-        let Some(ready_path) = std::env::var_os("FORGRA_CODEX_READY_PATH") else {
-            return;
-        };
-        let _lock = std::fs::OpenOptions::new()
-            .create(true)
-            .truncate(false)
-            .read(true)
-            .write(true)
-            .share_mode(0)
-            .open(lock_path)
-            .unwrap();
-        std::fs::write(ready_path, b"ready").unwrap();
-        std::thread::sleep(Duration::from_secs(30));
     }
 
     #[test]

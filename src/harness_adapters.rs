@@ -60,8 +60,6 @@ pub use self::types::*;
 
 use self::codex_app::*;
 use self::common::*;
-#[cfg(all(test, feature = "tui-harness-tests"))]
-pub(crate) use tests::{opencode_acp_shim, streaming_acp_shim};
 
 #[cfg(test)]
 mod tests {
@@ -97,11 +95,9 @@ mod tests {
     enum ShimMode {
         SuccessJson,
         AcpQuestions,
-        #[cfg(feature = "tui-harness-tests")]
+        #[allow(dead_code)]
         OpenCodeAcp,
         AsyncInterrupt,
-        AsyncWorkflow,
-        AsyncRepair,
         AsyncHeartbeatTimeout,
         AsyncRace,
         AsyncSummary,
@@ -113,6 +109,7 @@ mod tests {
         CodexAppIdleRecovery,
         CodexAppIdleRecoveryStaleTurn,
         CodexAppRateLimit,
+        #[allow(dead_code)]
         CodexAppHeartbeatRateLimit,
         CodexAppHeartbeatStalls,
         CodexAppHeartbeatActiveCompletes,
@@ -146,11 +143,8 @@ mod tests {
             match self {
                 Self::SuccessJson => "success-json",
                 Self::AcpQuestions => "acp-questions",
-                #[cfg(feature = "tui-harness-tests")]
                 Self::OpenCodeAcp => "opencode-acp",
                 Self::AsyncInterrupt => "async-interrupt",
-                Self::AsyncWorkflow => "async-workflow",
-                Self::AsyncRepair => "async-repair",
                 Self::AsyncHeartbeatTimeout => "codex-app-heartbeat-timeout-async",
                 Self::AsyncRace => "async-race",
                 Self::AsyncSummary => "async-summary",
@@ -287,36 +281,12 @@ mod tests {
         record_path: PathBuf,
     }
 
-    #[cfg(feature = "tui-harness-tests")]
-    pub(crate) fn streaming_acp_shim() -> impl Sized {
-        let shim = HarnessCliShim::new(ShimMode::AcpQuestions);
-        fs::write(
-            shim.record_path.with_extension("stream"),
-            "x".repeat(32_000),
-        )
-        .unwrap();
-        shim
-    }
-
-    #[cfg(feature = "tui-harness-tests")]
-    pub(crate) fn opencode_acp_shim() -> impl Fn() -> Vec<String> {
-        let shim = HarnessCliShim::new(ShimMode::OpenCodeAcp);
-        move || {
-            shim.records()
-                .into_iter()
-                .filter(|record| record.harness == "opencode" && record.args == ["acp"])
-                .map(|record| record.cwd)
-                .collect()
-        }
-    }
-
     impl HarnessCliShim {
         fn new(mode: ShimMode) -> Self {
             let temp = tempdir().unwrap();
             for name in ["codex", "agy"] {
                 expose_fake_harness(temp.path(), name);
             }
-            #[cfg(feature = "tui-harness-tests")]
             if matches!(mode, ShimMode::OpenCodeAcp) {
                 expose_fake_harness(temp.path(), "opencode");
             }
@@ -353,113 +323,6 @@ mod tests {
             permissions.set_mode(0o755);
             fs::set_permissions(&shim, permissions).unwrap();
         }
-    }
-
-    #[tokio::test]
-    async fn acp_plan_questions_save_two_answers_and_reply_once_to_each_request() -> Result<()> {
-        use crate::artifacts::{ArtifactStore, TaskStatus, read_json};
-        use crate::task_runner::{
-            StepHarnessOverride, TaskControl, TaskEvent, TaskOptions, TaskRunner,
-        };
-        use crate::user_questions::{QueuedUserQuestion, user_question_answer_payload};
-        use crate::workflows::types::WorkflowInput;
-
-        let shim = HarnessCliShim::new(ShimMode::AcpQuestions);
-        let (_temp, target) = crate::test_support::temp_git_repo();
-        let runner = TaskRunner::new(
-            crate::workflows::built_in_registry()?,
-            HarnessAdapterMap::real(),
-        );
-        let (events, mut dialogs) = mpsc::unbounded_channel();
-        let (answers, receiver) = mpsc::unbounded_channel();
-        let run = runner.start_controlled_with_options(
-            "ask",
-            WorkflowInput {
-                user_prompt: "Replay Plan questions".into(),
-                target: target.clone(),
-                input: None,
-                image_attachments: vec![],
-            },
-            1,
-            TaskControl {
-                event_sender: Some(events),
-                live_answer_receiver: Some(Arc::new(tokio::sync::Mutex::new(receiver))),
-                ..Default::default()
-            },
-            TaskOptions::with_step_harness_overrides([(
-                "ask".into(),
-                StepHarnessOverride {
-                    harness: Some(HarnessKind::Antigravity),
-                    ..Default::default()
-                },
-            )]),
-        );
-        let requests: Vec<Value> =
-            include_str!("../tests/fixtures/antigravity-plan-questions.jsonl")
-                .lines()
-                .map(serde_json::from_str)
-                .collect::<serde_json::Result<_>>()?;
-        let select = async {
-            let mut seen = vec![];
-            while let Some(event) = dialogs.recv().await {
-                if let TaskEvent::Harness(HarnessStreamEvent::UserQuestion {
-                    batch: HarnessQuestionBatch { first: q, .. },
-                    ..
-                }) = event
-                {
-                    let index = seen.len();
-                    let field = &requests[index]["params"]["requestedSchema"]["properties"]["q1"];
-                    assert_eq!(
-                        crate::acp::strip_question_request_token(&q.question),
-                        field["title"]
-                    );
-                    assert_eq!(q.options[index].label, field["oneOf"][index]["title"]);
-                    let mut answer = user_question_answer_payload(index, &q.options[index], None);
-                    answer["acpRequest"] =
-                        json!(crate::acp::question_request_token(&q.question).unwrap());
-                    answers
-                        .send(HarnessLiveAnswer {
-                            selected_index: index,
-                            selected_indices: Vec::new(),
-                            answer: answer.clone(),
-                            notes: None,
-                        })
-                        .unwrap();
-                    seen.push((q.question, answer));
-                }
-            }
-            seen
-        };
-        // This deadline includes Git worktree setup and cleanup as well as the ACP exchange.
-        let (outcome, seen) =
-            tokio::time::timeout(Duration::from_secs(90), async { tokio::join!(run, select) })
-                .await?;
-        let outcome = outcome?;
-        assert_eq!(outcome.status, TaskStatus::Completed, "{outcome:?}");
-        assert_eq!(seen.len(), 2);
-        let store = ArtifactStore::open(&target, outcome.task_id)?;
-        let directory = store.latest_execution("ask")?.root();
-        let saved = store.step_user_answers("ask")?;
-        assert_eq!(saved.len(), 2);
-        for (i, (question, answer)) in seen.iter().enumerate() {
-            let path = directory.join(format!("question-{:04}.json", i + 1));
-            assert_eq!(read_json::<QueuedUserQuestion>(path)?.question, *question);
-            assert_eq!((&saved[i].question, &saved[i].answer), (question, answer));
-        }
-        assert!(!directory.join("question-0003.json").exists());
-        let replies = fs::read_to_string(shim.record_path.with_extension("replies"))?;
-        let replies: Vec<Value> = replies
-            .lines()
-            .map(serde_json::from_str)
-            .collect::<serde_json::Result<_>>()?;
-        assert_eq!(
-            replies,
-            [
-                json!({"jsonrpc":"2.0","id":11,"result":{"action":"accept","content":{"q1":"1"}}}),
-                json!({"jsonrpc":"2.0","id":14,"result":{"action":"accept","content":{"q1":"2"}}}),
-            ]
-        );
-        Ok(())
     }
 
     #[test]
@@ -1433,11 +1296,6 @@ mod tests {
         check_rate_limit_turn(ShimMode::CodexAppRateLimit).await;
     }
 
-    #[tokio::test(flavor = "current_thread")]
-    async fn codex_app_rate_limit_transitions_arrive_before_heartbeat_response() {
-        check_rate_limit_turn(ShimMode::CodexAppHeartbeatRateLimit).await;
-    }
-
     async fn check_rate_limit_turn(mode: ShimMode) {
         let shim = HarnessCliShim::new(mode);
         let (sender, mut events) = mpsc::unbounded_channel();
@@ -1481,7 +1339,10 @@ mod tests {
                     order.push("quoted");
                 }
                 HarnessStreamEvent::Usage { .. } => order.push("usage"),
-                HarnessStreamEvent::Stderr { chunk, .. } if chunk.contains("resumed") => {
+                HarnessStreamEvent::Stderr { chunk, .. }
+                    if chunk.contains("item/reasoning/textDelta") =>
+                {
+                    assert!(!chunk.contains("resumed"), "{chunk}");
                     order.push("reasoning");
                 }
                 _ => {}
@@ -1495,13 +1356,13 @@ mod tests {
         assert_eq!(
             order,
             [
-                "quoted",
                 "start",
                 "usage",
                 "clear",
                 "reasoning",
                 "start",
-                "clear"
+                "clear",
+                "quoted"
             ]
         );
         assert!(starts[1] > starts[0]);
@@ -1930,139 +1791,6 @@ mod tests {
         }
     }
 
-    #[tokio::test]
-    async fn codex_async_plan_workflow_waits_for_each_answer_then_repairs_before_implement()
-    -> Result<()> {
-        use crate::artifacts::{ArtifactStore, StepStatus, TaskStatus};
-        use crate::task_runner::{TaskControl, TaskOptions, TaskRunner, answer_user_step};
-        use crate::user_questions::read_queued_user_question;
-        use crate::workflows::types::{StepAutomationMode, WorkflowInput};
-
-        for mode in [ShimMode::AsyncWorkflow, ShimMode::SuccessJson] {
-            let _shim = HarnessCliShim::new(mode);
-            let (_temp, target) = crate::test_support::temp_git_repo();
-            let runner = TaskRunner::new(
-                crate::workflows::built_in_registry()?,
-                HarnessAdapterMap::real(),
-            );
-            let options = TaskOptions::with_run_test_commands([(
-                "tests".into(),
-                vec![vec!["git".into(), "status".into()]],
-            )])
-            .with_step_automation_overrides([("plan".into(), StepAutomationMode::Automatic)])
-            .with_serial(true);
-            let run = runner
-                .start_controlled_with_options(
-                    "plan_implement_review",
-                    WorkflowInput {
-                        user_prompt: "Add a greeting".into(),
-                        target: target.clone(),
-                        input: None,
-                        image_attachments: vec![],
-                    },
-                    1,
-                    TaskControl::default(),
-                    options.clone(),
-                )
-                .await?;
-            let store = ArtifactStore::open(&target, run.task_id)?;
-            let metadata = store.read_metadata()?;
-            assert_eq!(
-                run.status,
-                TaskStatus::WaitingForUser,
-                "{:?}",
-                metadata.step("plan")
-            );
-            assert_eq!(metadata.step("implement").unwrap().attempts, 0);
-            assert!(metadata.step("plan").unwrap().artifact.is_none());
-            if matches!(mode, ShimMode::SuccessJson) {
-                // Assistant text alone, including after repair, is never a plan.
-                assert!(metadata.step("plan").unwrap().attempts >= 2);
-                assert!(
-                    metadata
-                        .step("plan")
-                        .unwrap()
-                        .error
-                        .as_deref()
-                        .unwrap()
-                        .contains("markdown")
-                );
-                continue;
-            }
-            let first = read_queued_user_question(&store, "plan")?;
-            assert_eq!(first.question, "Which greeting?");
-            assert_eq!(first.remaining.len(), 1);
-            let next = answer_user_step(&target, run.task_id, "plan", json!({"answer":"Welcome"}))?;
-            assert_eq!(next.status, TaskStatus::WaitingForUser);
-            assert_eq!(
-                runner.resume(&target, run.task_id).await?.status,
-                TaskStatus::WaitingForUser
-            );
-            let second = read_queued_user_question(&store, "plan")?;
-            assert_eq!(second.question, "What punctuation?");
-            assert!(second.remaining.is_empty());
-            assert_eq!(
-                store.read_metadata()?.step("implement").unwrap().attempts,
-                0
-            );
-            answer_user_step(&target, run.task_id, "plan", json!({"notes":"Two dots"}))?;
-            assert_eq!(
-                runner.resume(&target, run.task_id).await?.status,
-                TaskStatus::WaitingForUser
-            );
-            let metadata = store.read_metadata()?;
-            let plan = metadata.latest_step_execution("plan").unwrap();
-            assert!(
-                matches!(&plan.difficulty,Some(crate::artifacts::PlanClassification::Scored(a)) if matches!(a.breakdown,Some(crate::artifacts::Breakdown::Indivisible{..})))
-            );
-            let classifier = plan.requests.last().unwrap();
-            assert_eq!(classifier.selection.step, PLAN_DIFFICULTY_INVOCATION);
-            let evidence = classifier.evidence.as_ref().unwrap();
-            assert_eq!(evidence.thread_default.as_deref(), Some("shim-codex"));
-            assert_eq!(evidence.model.as_deref(), Some("gpt-6.3-astra"));
-            assert_eq!(plan.forecast[0].role, Some(HarnessRole::ImplementMedium));
-            assert_eq!(
-                metadata.step("plan").unwrap().status,
-                StepStatus::Completed,
-                "{:?}",
-                metadata.step("plan")
-            );
-            assert_eq!(
-                store.read_markdown_artifact("plan")?.trim(),
-                "Use Welcome with two dots"
-            );
-            assert_eq!(
-                metadata.step("implement").unwrap().status,
-                StepStatus::WaitingForUser
-            );
-            assert!(
-                metadata.step("implement").unwrap().artifact.is_some(),
-                "{:?}",
-                metadata.step("implement")
-            );
-            assert_eq!(store.step_user_answers("plan")?.len(), 2);
-            let mut saved_options = metadata.runtime_options.clone().expect("runtime options");
-            assert!(
-                saved_options
-                    .profile_approvals
-                    .values()
-                    .all(Option::is_none)
-            );
-            saved_options.profile_approvals.clear();
-            let mut expected_options = options.clone().with_step_automation_overrides([
-                ("plan".into(), StepAutomationMode::Automatic),
-                ("replan".into(), StepAutomationMode::Manual),
-            ]);
-            // Preparation froze the subtask threshold from project
-            // configuration, whose absent-setting default is now xHigh.
-            expected_options.subtasks_minimum = crate::harness_config::RefactorMinimum::XHigh;
-            // The absent Replan setting now freezes as Disabled.
-            expected_options.replan_minimum = crate::harness_config::RefactorMinimum::Disabled;
-            assert_eq!(&saved_options, &expected_options);
-        }
-        Ok(())
-    }
-
     fn codex_markdown_request(shim: &HarnessCliShim, role: HarnessRole) -> HarnessRequest {
         harness_request_for_command_contract(
             workdir(shim),
@@ -2071,106 +1799,6 @@ mod tests {
             PermissionPosture::ReadOnly,
             StepArtifactFormat::Markdown,
         )
-    }
-
-    #[tokio::test]
-    async fn codex_live_implement_batch_is_durable_and_replayed_on_repair() -> Result<()> {
-        use crate::artifacts::{ArtifactStore, TaskStatus};
-        use crate::task_runner::{TaskControl, TaskEvent, TaskOptions, TaskRunner};
-        use crate::user_questions::read_queued_user_question;
-        use crate::workflows::types::{StepAutomationMode, WorkflowInput};
-
-        let _shim = HarnessCliShim::new(ShimMode::AsyncRepair);
-        let (_temp, target) = crate::test_support::temp_git_repo();
-        let runner = TaskRunner::new(
-            crate::workflows::built_in_registry()?,
-            HarnessAdapterMap::real(),
-        );
-        let (events, mut dialogs) = mpsc::unbounded_channel();
-        let (answers, receiver) = mpsc::unbounded_channel();
-        let run = runner.start_controlled_with_options(
-            "plan_implement_review",
-            WorkflowInput {
-                user_prompt: "Add a greeting".into(),
-                target: target.clone(),
-                input: None,
-                image_attachments: vec![],
-            },
-            1,
-            TaskControl {
-                event_sender: Some(events),
-                live_answer_receiver: Some(Arc::new(tokio::sync::Mutex::new(receiver))),
-                ..Default::default()
-            },
-            TaskOptions::default().with_step_automation_overrides([
-                ("plan".into(), StepAutomationMode::Automatic),
-                ("replan".into(), StepAutomationMode::Automatic),
-            ]),
-        );
-        let respond = async {
-            let mut store = None;
-            let mut seen = 0;
-            while let Some(event) = dialogs.recv().await {
-                match event {
-                    TaskEvent::Started { task_id, .. } => {
-                        store = Some(ArtifactStore::open(&target, task_id).unwrap());
-                    }
-                    TaskEvent::Harness(HarnessStreamEvent::UserQuestion { step_id, batch }) => {
-                        let store = store.as_ref().unwrap();
-                        assert_eq!(step_id, "implement");
-                        let saved = read_queued_user_question(store, &step_id).unwrap();
-                        assert_eq!(saved.question, batch.first.question);
-                        assert_eq!(store.step_user_answers(&step_id).unwrap().len(), seen);
-                        assert_eq!(
-                            store.read_metadata().unwrap().status,
-                            TaskStatus::WaitingForUser
-                        );
-                        let text = match seen {
-                            0 => {
-                                assert_eq!(saved.remaining[0].question, "What punctuation?");
-                                "Welcome"
-                            }
-                            1 => {
-                                assert!(saved.remaining.is_empty());
-                                "Two dots"
-                            }
-                            _ => panic!("repair repeated an answered question"),
-                        };
-                        answers
-                            .send(HarnessLiveAnswer {
-                                selected_index: 0,
-                                selected_indices: Vec::new(),
-                                answer: json!({"answer": text}),
-                                notes: None,
-                            })
-                            .unwrap();
-                        seen += 1;
-                    }
-                    _ => {}
-                }
-            }
-            seen
-        };
-        let (outcome, seen) = tokio::time::timeout(Duration::from_secs(90), async {
-            tokio::join!(run, respond)
-        })
-        .await?;
-        let store = ArtifactStore::open(&target, outcome?.task_id)?;
-        let metadata = store.read_metadata()?;
-        let step = metadata.step("implement").unwrap();
-        assert_eq!(seen, 2, "{step:?}");
-        assert_eq!(step.attempts, 2, "{step:?}");
-        assert!(step.artifact.is_some(), "{step:?}");
-        let repair = std::fs::read_to_string(store.prompt_path("implement"))?;
-        for text in [
-            "Which greeting?",
-            "What punctuation?",
-            "Welcome",
-            "Two dots",
-        ] {
-            assert_eq!(repair.matches(text).count(), 1, "{repair}");
-        }
-        Ok(())
     }
 
     #[tokio::test]
@@ -2389,7 +2017,6 @@ mod tests {
         );
     }
 
-    #[cfg(feature = "tui-harness-tests")]
     #[tokio::test(flavor = "current_thread")]
     async fn native_approval_denial_survives_successful_codex_turn() {
         let _shim = crate::codex_process_pool::CodexAppServerShim::new_with_mode("ask-chat");

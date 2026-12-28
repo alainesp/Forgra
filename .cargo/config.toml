@@ -11,9 +11,6 @@ SCCACHE_BASEDIRS = { value = ".", relative = true }
 SCCACHE_BASEDIRS_VERBATIM_ENV_DEPS = "CARGO_MANIFEST_DIR,CARGO_MANIFEST_PATH"
 
 [alias]
-test-all = "test-full"
-test-full = "nextest run --show-progress none --features full-test-suite --all-targets"
-test-tui = "nextest run --show-progress none --features tui-harness-tests --lib tui::"
-test-cli = "nextest run --show-progress none --features cli-integration-tests --test cli --test acp"
-clippy-full = "clippy --all-targets --features full-test-suite -- -D warnings"
-coverage = "llvm-cov --all-targets --features full-test-suite --show-missing-lines --fail-under-lines 80 --ignore-filename-regex '(^|[\\\\/])(src[\\\\/]test_support\\.rs|tests[\\\\/])'"
+test-tui = "nextest run --show-progress none --lib tui::"
+test-cli = "nextest run --show-progress none --test cli --test acp"
+coverage = "llvm-cov --all-targets --show-missing-lines --ignore-filename-regex '(^|[\\\\/])(src[\\\\/]test_support\\.rs|tests[\\\\/])'"

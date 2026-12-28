@@ -316,7 +316,7 @@ fn execution_visible_files(
     let mut seen = BTreeSet::new();
     for file_name in CANONICAL_VISIBLE_FILES {
         let path = dir.join(file_name);
-        #[cfg(all(test, feature = "tui-harness-tests"))]
+        #[cfg(test)]
         crate::tui::guarded_fs::check();
         if path.is_file() {
             let relative = format!("{}/{}", execution.execution_dir, file_name);
@@ -543,7 +543,7 @@ pub(in crate::tui::tasks) fn cycle_task_output_focus(
     }
 }
 
-#[cfg(all(test, feature = "tui-harness-tests"))]
+#[cfg(test)]
 mod tests {
     use super::*;
 

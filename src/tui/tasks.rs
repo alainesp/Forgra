@@ -2985,52 +2985,6 @@ impl TuiApp {
         }
     }
 
-    #[cfg(all(test, feature = "tui-harness-tests"))]
-    pub(super) fn open_or_focus_active_task_output(&mut self, task_key: TaskKey) {
-        let Some(active) = self.active_tasks.get(&task_key) else {
-            return;
-        };
-        let workflow_id = active.workflow_id.clone();
-        let task_id = active.task_id;
-        let existing_tab_id = active.tab_id.and_then(|tab_id| {
-            self.tab_by_id(tab_id)
-                .is_some_and(|tab| tab_matches_active_task(tab, task_key, task_id))
-                .then_some(tab_id)
-        });
-        let tab_id = existing_tab_id.or_else(|| {
-            self.tabs
-                .iter()
-                .find(|tab| tab_matches_active_task(tab, task_key, task_id))
-                .map(|tab| tab.id)
-        });
-
-        let tab_id = if let Some(tab_id) = tab_id {
-            if let Some(tab) = self.tab_mut_by_id(tab_id)
-                && let MainTabKind::ActiveTask(tab) = &mut tab.kind
-            {
-                tab.task_key = Some(task_key);
-                tab.task_id = task_id;
-            }
-            self.activate_tab_by_id(tab_id);
-            tab_id
-        } else {
-            self.push_tab_auto_panel(MainTabKind::ActiveTask(active_task_tab(
-                Some(task_key),
-                workflow_id,
-                task_id,
-            )))
-        };
-
-        if let Some(active) = self.active_tasks.get_mut(&task_key) {
-            let detached = active.detached;
-            active.tab_id = Some(tab_id);
-            active.detached = false;
-            if detached {
-                self.request_step_history(task_key, Default::default());
-            }
-        }
-    }
-
     pub(super) fn attach_active_task_tab(
         &mut self,
         task_key: TaskKey,
@@ -4998,51 +4952,6 @@ impl TuiApp {
         }
     }
 
-    #[cfg(all(test, feature = "tui-harness-tests"))]
-    pub(super) fn refresh_active_tasks(&mut self) {
-        if self.active_tasks.is_empty() {
-            return;
-        }
-        let active_tasks = self
-            .active_tasks
-            .values()
-            .filter_map(|active| Some((active.task_id?, active.task_dir.clone()?)))
-            .collect::<Vec<_>>();
-        if active_tasks.is_empty() {
-            return;
-        }
-        let mut refreshed = Vec::new();
-        for (task_id, task_dir) in active_tasks {
-            match load_recent_task_from_dir_cached(task_id, task_dir, &mut self.recent_task_cache) {
-                Ok(Some(task)) => refreshed.push(task),
-                Ok(None) => {}
-                Err(error) => {
-                    self.error_message = Some(format!("{error:#}"));
-                    return;
-                }
-            }
-        }
-        self.upsert_recent_tasks(refreshed);
-    }
-
-    #[cfg(all(test, feature = "tui-harness-tests"))]
-    fn upsert_recent_tasks(&mut self, tasks: Vec<RecentTask>) {
-        for task in tasks {
-            if let Some(existing) = self
-                .recent_tasks
-                .iter_mut()
-                .find(|run| run.metadata.id == task.metadata.id)
-            {
-                *existing = task;
-            } else {
-                self.recent_tasks.push(task);
-            }
-        }
-        self.recent_tasks
-            .sort_by_key(|run| std::cmp::Reverse(run.metadata.updated_at));
-        self.terminal_title_counts = terminal_title_counts(&self.recent_tasks);
-    }
-
     pub(super) fn recent_task(&self, task_id: Uuid) -> Option<&RecentTask> {
         self.recent_tasks
             .iter()
@@ -5062,23 +4971,6 @@ impl TuiApp {
         edit.cursor = edit.text.len();
         self.task_label_editor = Some(TaskLabelEditorState { task_id, edit });
         self.clear_transient_overlays();
-    }
-
-    #[cfg(all(test, feature = "tui-harness-tests"))]
-    pub(super) fn open_label_editor_for_task_selection(&mut self, selection: TaskCardSelection) {
-        let task_id = match selection {
-            TaskCardSelection::Active(task_key) => self
-                .active_tasks
-                .get(&task_key)
-                .and_then(|active| active.task_id),
-            TaskCardSelection::Recent(task_id) => Some(task_id),
-            TaskCardSelection::Session(_) => None,
-        };
-        if let Some(task_id) = task_id {
-            self.open_task_label_editor(task_id);
-        } else {
-            self.error_message = Some("task metadata is not available yet".to_owned());
-        }
     }
 
     pub(super) fn task_delivery_queue_item(&self, task_id: Uuid) -> Option<&QueueItem> {
@@ -5755,15 +5647,6 @@ impl TaskTab {
 
 fn tab_displays_task_output(tab: &MainTab, task_id: Uuid) -> bool {
     matches!(&tab.kind, MainTabKind::Task(run) if run.task_id == task_id)
-}
-
-#[cfg(all(test, feature = "tui-harness-tests"))]
-fn tab_matches_active_task(tab: &MainTab, task_key: TaskKey, task_id: Option<Uuid>) -> bool {
-    matches!(
-        &tab.kind,
-        MainTabKind::ActiveTask(run)
-            if run.task_key == Some(task_key) || (task_id.is_some() && run.task_id == task_id)
-    )
 }
 
 fn tab_displays_task(tab: &MainTab, task_id: Uuid) -> bool {

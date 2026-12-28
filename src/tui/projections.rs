@@ -1,34 +1,34 @@
 use super::*;
 use crate::acp::live_usage::InvocationKey;
 use crate::task_delivery::final_patch_path_is_real;
-#[cfg(all(test, feature = "tui-harness-tests"))]
+#[cfg(test)]
 use std::cell::Cell;
 
-#[cfg(all(test, feature = "tui-harness-tests"))]
+#[cfg(test)]
 thread_local! {
     static PROJECTION_LOAD_COUNT: Cell<usize> = const { Cell::new(0) };
     static DASHBOARD_AUDIT_LOAD_COUNT: Cell<usize> = const { Cell::new(0) };
     pub(super) static SERIAL_PREDECESSOR_CHECKS: Cell<usize> = const { Cell::new(0) };
 }
 
-#[cfg(all(test, feature = "tui-harness-tests"))]
+#[cfg(test)]
 pub(in crate::tui) fn reset_projection_load_counts() {
     PROJECTION_LOAD_COUNT.with(|count| count.set(0));
     DASHBOARD_AUDIT_LOAD_COUNT.with(|count| count.set(0));
 }
 
-#[cfg(all(test, feature = "tui-harness-tests"))]
+#[cfg(test)]
 pub(in crate::tui) fn projection_load_count() -> usize {
     PROJECTION_LOAD_COUNT.with(Cell::get)
 }
 
-#[cfg(all(test, feature = "tui-harness-tests"))]
+#[cfg(test)]
 pub(in crate::tui) fn dashboard_audit_load_count() -> usize {
     DASHBOARD_AUDIT_LOAD_COUNT.with(Cell::get)
 }
 
 pub(in crate::tui) fn record_projection_load() {
-    #[cfg(all(test, feature = "tui-harness-tests"))]
+    #[cfg(test)]
     PROJECTION_LOAD_COUNT.with(|count| count.set(count.get().saturating_add(1)));
 }
 
@@ -82,11 +82,6 @@ impl<T> ProjectionStore<T> {
 
     pub(in crate::tui) fn published_generation(&self) -> u64 {
         self.published_generation
-    }
-
-    #[cfg(all(test, feature = "tui-harness-tests"))]
-    pub(in crate::tui) fn requested_generation(&self) -> u64 {
-        self.generation
     }
 
     pub(in crate::tui) fn snapshot(&self) -> Arc<T> {
@@ -686,7 +681,7 @@ fn project_task_actions(
                 metadata.depends_on.sort_unstable();
                 metadata.depends_on.dedup();
             }
-            #[cfg(all(test, feature = "tui-harness-tests"))]
+            #[cfg(test)]
             SERIAL_PREDECESSOR_CHECKS
                 .with(|count| count.set(count.get() + metadata.depends_on.len()));
             projection.serial_ready = evaluate_task_dependencies(base, &metadata).is_satisfied();
@@ -753,7 +748,7 @@ fn project_task_actions(
     }
 }
 
-#[cfg(all(test, feature = "tui-harness-tests"))]
+#[cfg(test)]
 pub(super) fn project_fixture_tasks(app: &mut TuiApp) {
     let batch_heads = serial_batch_heads(&app.recent_tasks);
     for task in &app.recent_tasks {
@@ -852,7 +847,7 @@ fn load_dashboard_task_projection(
         .iter()
         .zip(signature.iter().skip(1))
     {
-        #[cfg(all(test, feature = "tui-harness-tests"))]
+        #[cfg(test)]
         DASHBOARD_AUDIT_LOAD_COUNT.with(|count| count.set(count.get().saturating_add(1)));
         for transcript in &execution.transcripts {
             if let crate::artifacts::TranscriptRequest::Explain { request_id, .. } =

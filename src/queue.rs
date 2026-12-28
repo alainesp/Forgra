@@ -3717,15 +3717,6 @@ impl QueueExecutor {
         self
     }
 
-    #[cfg(test)]
-    fn with_before_execute_item(
-        mut self,
-        hook: impl Fn(&QueueItem) + Send + Sync + 'static,
-    ) -> Self {
-        self.before_execute_item = Some(std::sync::Arc::new(hook));
-        self
-    }
-
     pub async fn drain(&self) -> Result<QueueDrainReport> {
         self.drain_while(|| true).await
     }

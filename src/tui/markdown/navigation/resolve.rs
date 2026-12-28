@@ -160,14 +160,6 @@ impl Scope {
         ensure!(*self == actual, "Link ownership changed");
         Ok(())
     }
-
-    #[cfg(all(test, feature = "tui-harness-tests"))]
-    pub(in crate::tui) fn task_id(&self) -> Option<Uuid> {
-        match self.owner {
-            Owner::Task { id, .. } => Some(id),
-            _ => None,
-        }
-    }
 }
 
 pub(in crate::tui) enum ImageScope<'a> {

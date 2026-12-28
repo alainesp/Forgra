@@ -7,14 +7,14 @@ The [repaint and typing rule](tui.md#disk-free-repainting-and-typing) applies to
 Require focused regression coverage whenever changing these paths. Start with the existing [Dashboard test](../src/tui/tests/dashboard.rs).
 
 ```sh
-cargo nextest run --features tui-harness-tests --lib ordinary_character_input_and_dashboard_redraw_do_not_cross_projection_loaders
+cargo nextest run --lib ordinary_character_input_and_dashboard_redraw_do_not_cross_projection_loaders
 ```
 
 1. Prepare fixtures before entering the guard. Include real artifact references, other visible panes and an empty cache. Exercise a warm cache and invalidation too.
 2. Hold the value returned by `guarded_fs::forbid_io()` on the UI thread through key processing, frame preparation and drawing. Drop it before fixture cleanup. Check projection load counters separately. The Dashboard test covers streaming tasks, a character, redraw, state capture and a prepared waiting question. For title rendering, seed a recorded Plan or Git artifact so the test reaches the file-backed title branch. It cannot establish coverage of other surfaces or data-dependent branches.
 3. Hold a worker response back and verify input and drawing still complete with cached data or a loading state. Release it and verify publication requests a repaint. Test explicit disk actions and worker failures outside the guarded scope. Preserve durable acknowledgments and recovery across shutdown.
 
-With `cfg(all(test, feature = "tui-harness-tests"))`, the [TUI filesystem alias](../src/tui/mod.rs) uses [guarded_fs](../src/tui/guarded_fs.rs). Its thread-local flag makes `check()` panic until guard drop. It wraps `read`, `read_to_string`, `read_dir`, `metadata`, `symlink_metadata`, `canonicalize`, `create_dir_all` and `write`. Explicit checks also cover selected artifact JSON reads, atomic persistence, store discovery, launch manifest reads, output file probes and Git command construction.
+With `cfg(test)`, the [TUI filesystem alias](../src/tui/mod.rs) uses [guarded_fs](../src/tui/guarded_fs.rs). Its thread-local flag makes `check()` panic until guard drop. It wraps `read`, `read_to_string`, `read_dir`, `metadata`, `symlink_metadata`, `canonicalize`, `create_dir_all` and `write`. Explicit checks also cover selected artifact JSON reads, atomic persistence, store discovery, launch manifest reads, output file probes and Git command construction.
 
 For [task output](../src/tui/tasks.rs), install the runtime channel (`runtime_tx`) as the event loop does. Exercise entry loading, live output, saved transcript tabs, preview and replay, folder and Copy availability, and Continue on an earlier Ask execution. Without a channel, synchronous fallbacks can check paths, compute signatures or read files. A failure in that setup alone does not demonstrate production repaint I/O. Trace explicit clicks separately from rendering the controls.
 
@@ -69,7 +69,7 @@ cargo run --bin profiler_tool -- --profile-tests --test-arg output_buffer --test
 
 The [Windows helper](../src/bin/profiler_tool.rs) defaults to the current repository and the `GeneralProfile.light` and `CPU.light` profiles. Reproduce the lag in the Windows Terminal window it opens, exit the TUI, then press Enter in the helper window to stop recording. For a running TUI, pass `--no-launch-tui --skip-build`. Use `--forgra-bin <PATH>` for an existing executable.
 
-Test mode runs `cargo nextest run` with the forwarded arguments, including test build time. To profile gated scenarios, include `--test-arg=--features --test-arg=full-test-suite` and a focused filter. Follow [scheduled Tests guidance](../AGENTS.md#validation) during workflow implementation.
+Test mode runs `cargo nextest run` with the forwarded arguments, including test build time. To profile one scenario, pass a focused filter. Follow [scheduled Tests guidance](../AGENTS.md#validation) during workflow implementation.
 
 If needed, use `--no-export`, `--wpr-profile <PROFILE>`, or `--profile-dir <DIR>`. Explicit profiles replace the defaults. For file attribution, check `wpr -profiles` and request `--wpr-profile GeneralProfile --wpr-profile CPU --wpr-profile FileIO` when available. The helper requests UAC elevation when required, saves the trace even when the profiled test command fails, and reports the workload failure afterward. TUI traces use `.forgra/profiles/tui-latency-*.etl`; test traces use `test-profile-*.etl`.
 

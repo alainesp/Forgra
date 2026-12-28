@@ -131,7 +131,7 @@ impl AskImplementation {
     }
 }
 
-#[cfg(all(test, feature = "tui-harness-tests"))]
+#[cfg(test)]
 #[test]
 fn ask_handoff_image_requires_matching_digest_even_for_same_size_png() {
     let (_temp, root) = crate::test_support::temp_utf8_dir();
@@ -550,7 +550,7 @@ fn events(path: &Utf8Path) -> Result<Vec<TranscriptEvent>> {
 
 // Each execution and reply has its own file. Reserve a disjoint offset
 // range per file before inserting synthetic prompt and answer messages.
-#[cfg(all(test, feature = "tui-harness-tests"))]
+#[cfg(test)]
 pub(super) fn indexed_ask_history(
     base: &Utf8Path,
     record: &InteractiveSessionRecord,

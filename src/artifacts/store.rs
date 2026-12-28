@@ -200,7 +200,7 @@ impl ArtifactStore {
     }
 
     pub fn find_from(base: &Utf8Path, task_id: Uuid) -> Result<Self> {
-        #[cfg(all(test, feature = "tui-harness-tests"))]
+        #[cfg(test)]
         crate::tui::guarded_fs::check();
         let direct = task_root(base, task_id);
         if direct.exists() {

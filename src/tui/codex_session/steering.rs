@@ -437,11 +437,6 @@ impl TuiApp {
 }
 
 impl InteractiveSessionTurnRecord {
-    #[cfg(all(test, feature = "tui-harness-tests"))]
-    pub(in crate::tui) fn insert_steering(&self, events: &mut Vec<TranscriptEvent>, start: usize) {
-        self.insert_steering_with(events, start, |item| Some(item.event()));
-    }
-
     // Count original body bytes (one unit for empty events) before live trimming.
     // Insert backwards so equal offsets retain their submission order.
     pub(in crate::tui) fn insert_steering_with(

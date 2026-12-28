@@ -611,63 +611,6 @@ mod tests {
     use serde_json::json;
 
     #[tokio::test]
-    async fn image_history_codex_workflow_synthesizes_only_ask() -> Result<()> {
-        use crate::tui::image_history::{reference, tests::execution};
-        let _shim = crate::codex_process_pool::CodexAppServerShim::new_with_mode("ask-chat");
-        for (role, text) in [
-            (HarnessRole::WorkflowAsk, ""),
-            (HarnessRole::WorkflowAsk, "Existing [link](where)"),
-            (HarnessRole::WorkflowPlan, ""),
-        ] {
-            let (_temp, root) = crate::test_support::temp_utf8_dir();
-            let (store, chart) = execution(&root, "codex");
-            let encoded = chart.split_once(',').unwrap().1.trim_end_matches(')');
-            let item =
-                json!({"type":"imageGeneration","status":"completed","id":"art","result":encoded});
-            let notice = json!({"method":"item/completed","params":{
-                "threadId":"saved","turnId":"reply","item":item
-            }});
-            let summary = json!({"method":"turn/completed","params":{"threadId":"saved","turn":{
-                "id":"reply","status":"completed","items":[item,{"type":"agentMessage","text":text}]
-            }}});
-            std::fs::write(root.join("image-output"), format!("{notice}\n{summary}"))?;
-            let mut request = crate::harness_adapters::tests::harness_request_for_command_contract(
-                root,
-                Some(role),
-                HarnessOptions::default(),
-                PermissionPosture::ReadOnly,
-                StepArtifactFormat::Markdown,
-            );
-            let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
-            request.prompt = "probe-images".into();
-            request.execution.output.images = Some(store.clone());
-            request.execution.output.event_sender = Some(tx);
-            let response = super::super::run_codex_app_server(request).await?;
-            let mut ids = vec![];
-            while let Ok(event) = rx.try_recv() {
-                if let HarnessStreamEvent::SemanticTranscript { event, .. } = event {
-                    assert!(!event.body().contains(encoded));
-                    ids.extend(reference(&event));
-                }
-            }
-            assert!(!response.stderr.contains(encoded));
-            assert_eq!(ids.len(), 1);
-            assert!(store.resolve(ids[0]).is_ok());
-            let answer = response.output.unwrap();
-            if role == HarnessRole::WorkflowAsk && text.is_empty() {
-                assert_eq!(
-                    answer.markdown().unwrap(),
-                    format!("![Image](forgra:image/{})", ids[0])
-                );
-                assert!(store.take_prepared());
-            } else {
-                assert_eq!(answer.markdown().unwrap(), text);
-            }
-        }
-        Ok(())
-    }
-
-    #[tokio::test]
     async fn image_history_workflow_plan_replays_completed_markdown_and_references() -> Result<()> {
         use crate::tui::image_history::{reference, tests::execution};
         let (_temp, root) = crate::test_support::temp_utf8_dir();

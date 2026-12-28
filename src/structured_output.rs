@@ -273,7 +273,7 @@ mod tests {
         });
 
         let normalized = normalize_schema(schema).unwrap();
-        assert_eq!(normalized["required"], json!(["detail", "name"]));
+        assert_eq!(normalized["required"], json!(["name", "detail"]));
         assert_eq!(normalized["additionalProperties"], false);
         assert_eq!(
             normalized["properties"]["detail"]["anyOf"][0]["additionalProperties"],

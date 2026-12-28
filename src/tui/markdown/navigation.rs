@@ -247,7 +247,7 @@ impl TuiApp {
     }
 
     pub(in crate::tui) fn activate_document_link(&mut self, x: u16, y: u16) -> bool {
-        #[cfg(all(test, feature = "tui-harness-tests"))]
+        #[cfg(test)]
         if let Some(tx) = self.images.test_viewer.clone() {
             return self.activate_document_link_with(x, y, move |request| {
                 tx.send(request.clone())?;

@@ -3,7 +3,7 @@ use super::git_command::{
 };
 use super::*;
 
-#[cfg(all(test, feature = "tui-harness-tests"))]
+#[cfg(test)]
 pub(in crate::tui) fn load_git_history(base: &Utf8Path) -> GitHistorySnapshot {
     match try_load_git_history(base) {
         Ok(snapshot) => snapshot,

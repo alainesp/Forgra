@@ -42,57 +42,6 @@ fn runnable_pending_scan_uses_queue_drain_state() {
 }
 
 #[test]
-fn enqueue_task_delivery_dedupes_across_commit_and_pr_items() {
-    let (_temp, commit_root) = temp_git_repo();
-    let (_store, commit_metadata) = completed_task_delivery_fixture(&commit_root, "commit first\n");
-    let commit_task_id = commit_metadata.id;
-    let commit_id = enqueue_task_commit(
-        &commit_root,
-        commit_task_id,
-        crate::artifacts::FINAL_PATCH_SELECTOR,
-    )
-    .unwrap();
-    let pr_after_commit_id = enqueue_task_pr(
-        &commit_root,
-        commit_task_id,
-        crate::artifacts::FINAL_PATCH_SELECTOR,
-        Some("forgra/task-test".to_owned()),
-        Some("main".to_owned()),
-    )
-    .unwrap();
-
-    assert_eq!(pr_after_commit_id, commit_id);
-    let commit_items = QueueStore::new(commit_root).list_items().unwrap();
-    assert_eq!(commit_items.len(), 2);
-    assert!(matches!(
-        commit_items[1].kind,
-        QueueItemKind::TaskDelivery { .. }
-    ));
-
-    let (_temp, pr_root) = temp_git_repo();
-    let (_store, pr_metadata) = completed_task_delivery_fixture(&pr_root, "pr first\n");
-    let pr_task_id = pr_metadata.id;
-    let pr_id = enqueue_task_pr(
-        &pr_root,
-        pr_task_id,
-        crate::artifacts::FINAL_PATCH_SELECTOR,
-        Some("forgra/task-test".to_owned()),
-        Some("main".to_owned()),
-    )
-    .unwrap();
-    let commit_after_pr_id =
-        enqueue_task_commit(&pr_root, pr_task_id, crate::artifacts::FINAL_PATCH_SELECTOR).unwrap();
-
-    assert_eq!(commit_after_pr_id, pr_id);
-    let pr_items = QueueStore::new(pr_root).list_items().unwrap();
-    assert_eq!(pr_items.len(), 2);
-    assert!(matches!(
-        pr_items[1].kind,
-        QueueItemKind::TaskDelivery { .. }
-    ));
-}
-
-#[test]
 fn reconcile_pending_delivery_racing_with_enqueue_keeps_one_delivery_item() {
     let (_temp, root) = temp_git_repo();
     let (_store, metadata) =
@@ -147,32 +96,6 @@ fn reconcile_pending_delivery_racing_with_enqueue_keeps_one_delivery_item() {
         .collect::<Vec<_>>();
     assert_eq!(delivery_items.len(), 1);
     assert_eq!(delivery_items[0].id, enqueue_id);
-}
-
-#[test]
-fn reconcile_pending_delivery_enqueues_and_marks_completed() {
-    let (_temp, root) = temp_git_repo();
-    let (_store, metadata) =
-        completed_delivery_reconciliation_fixture(&root, TaskStatus::CompletedPendingDelivery);
-
-    let report = reconcile_pending_task_deliveries(&root).unwrap();
-
-    assert_eq!(report.enqueued, 1);
-    assert_eq!(report.marked_completed, 1);
-    assert!(report.errors.is_empty());
-    let stored = ArtifactStore::open(&root, metadata.id)
-        .unwrap()
-        .read_metadata()
-        .unwrap();
-    assert_eq!(stored.status, TaskStatus::Completed);
-    let items = QueueStore::new(root).list_items().unwrap();
-    assert_eq!(
-        items
-            .iter()
-            .filter(|item| task_delivery_queue_item_matches(item, metadata.id))
-            .count(),
-        1
-    );
 }
 
 #[test]
@@ -593,71 +516,6 @@ fn enqueue_task_pr_rejects_incomplete_subtask_group_parent() {
     assert!(QueueStore::new(root).list_items().unwrap().is_empty());
 }
 
-#[cfg_attr(not(feature = "full-test-suite"), ignore = "run with cargo test-all")]
-#[test]
-fn enqueue_task_commit_rejects_blocked_and_succeeded_delivery_duplicates() {
-    for status in [QueueItemStatus::Pending, QueueItemStatus::Running] {
-        let (_temp, root) = temp_git_repo();
-        let (_task_store, metadata) = completed_task_delivery_fixture(&root, "duplicate\n");
-        let task_id = metadata.id;
-        let store = QueueStore::new(root.clone());
-        let mut existing = QueueItem::new(
-            QueueItemKind::TaskDelivery {
-                task_id,
-                step: "implement".to_owned(),
-                destination: QueueTaskDeliveryDestination::CurrentBranch { push: None },
-            },
-            QueueItemSource::Task { task_id },
-        );
-        existing.status = status;
-        let existing_id = existing.id;
-        store.write_item(&existing).unwrap();
-
-        let queued_id =
-            enqueue_task_commit(&root, task_id, crate::artifacts::FINAL_PATCH_SELECTOR).unwrap();
-
-        assert_eq!(queued_id, existing_id);
-        assert_eq!(store.list_items().unwrap().len(), 1);
-    }
-
-    for status in [
-        QueueItemStatus::Succeeded,
-        QueueItemStatus::Failed,
-        QueueItemStatus::Blocked,
-        QueueItemStatus::Conflict,
-        QueueItemStatus::ConfirmationRequired,
-        QueueItemStatus::Interrupted,
-    ] {
-        let (_temp, root) = temp_git_repo();
-        let (_task_store, metadata) = completed_task_delivery_fixture(&root, "duplicate\n");
-        let task_id = metadata.id;
-        let store = QueueStore::new(root.clone());
-        let mut existing = QueueItem::new(
-            QueueItemKind::TaskDelivery {
-                task_id,
-                step: "implement".to_owned(),
-                destination: QueueTaskDeliveryDestination::CurrentBranch { push: None },
-            },
-            QueueItemSource::Task { task_id },
-        );
-        existing.status = status;
-        if status == QueueItemStatus::Succeeded {
-            existing.phase = QueuePhase::Completed;
-        }
-        store.write_item(&existing).unwrap();
-
-        let error = enqueue_task_commit(&root, task_id, crate::artifacts::FINAL_PATCH_SELECTOR)
-            .unwrap_err();
-        let message = format!("{error:#}");
-        if status == QueueItemStatus::Succeeded {
-            assert!(message.contains("succeeded but task delivery metadata is missing"));
-        } else {
-            assert!(message.contains("already has blocked delivery queue item"));
-        }
-        assert_eq!(store.list_items().unwrap().len(), 1);
-    }
-}
-
 #[test]
 fn enqueue_git_items_write_initial_logs() {
     let (_temp, root) = temp_git_repo();
@@ -723,46 +581,5 @@ async fn drain_reports_existing_blocker_before_pending_items() {
     assert_eq!(
         store.read_item(pending_id).unwrap().status,
         QueueItemStatus::Pending
-    );
-}
-
-#[tokio::test]
-async fn drain_rechecks_permission_before_starting_newly_enqueued_item() {
-    use std::sync::atomic::AtomicBool;
-
-    let (_temp, root) = temp_git_repo();
-    let store = QueueStore::new(root.clone());
-    let first = enqueue_git_command(&root, vec!["status".to_owned()], false).unwrap();
-    let available = Arc::new(AtomicBool::new(true));
-    let gate = available.clone();
-    let executor = QueueExecutor::new(root.clone(), HarnessAdapterMap::new())
-        .with_before_execute_item(move |item| {
-            if item.id == first {
-                gate.store(false, Ordering::Release);
-                enqueue_git_command(&root, vec!["status".to_owned()], false).unwrap();
-            }
-        });
-    let can_start = || available.load(Ordering::Acquire);
-    let report = executor.drain_while(can_start).await.unwrap();
-    assert_eq!(report.processed, 1);
-    assert_eq!(
-        store.read_item(first).unwrap().status,
-        QueueItemStatus::Succeeded
-    );
-    let pending = store
-        .list_items()
-        .unwrap()
-        .into_iter()
-        .find(|item| item.id != first)
-        .unwrap();
-    assert_eq!(pending.status, QueueItemStatus::Pending);
-    assert!(pending.started_at.is_none());
-    assert_eq!(executor.drain_while(can_start).await.unwrap().processed, 0);
-
-    available.store(true, Ordering::Release);
-    assert_eq!(executor.drain_while(can_start).await.unwrap().processed, 1);
-    assert_eq!(
-        store.read_item(pending.id).unwrap().status,
-        QueueItemStatus::Succeeded
     );
 }

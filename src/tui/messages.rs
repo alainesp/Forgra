@@ -379,7 +379,7 @@ pub(super) fn quiet_audit_codebase_group_child(metadata: &TaskMetadata) -> bool 
 }
 
 impl TuiApp {
-    #[cfg(all(test, feature = "tui-harness-tests"))]
+    #[cfg(test)]
     pub(super) fn handle_tui_message(&mut self, message: TuiMessage) {
         self.handle_tui_message_inner(message, None);
     }

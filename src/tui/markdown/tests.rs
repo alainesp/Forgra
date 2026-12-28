@@ -378,7 +378,6 @@ fn assistant_references_tables_streaming_and_literal_content() {
 
 #[test]
 fn markdown_document_themes_and_guarded_reflow() {
-    #[cfg(feature = "tui-harness-tests")]
     let _guard = crate::tui::guarded_fs::forbid_io();
     for p in [
         ThemePalette::default(),
@@ -588,7 +587,6 @@ fn markdown_partial_copy_respects_structure_and_link_boundaries() {
 
 #[test]
 fn markdown_reflow_preserves_markers_decoded_urls_and_tab_columns() {
-    #[cfg(feature = "tui-harness-tests")]
     let _guard = crate::tui::guarded_fs::forbid_io();
     let body = |source: &str, width| {
         let doc = assistant_preview(
@@ -790,7 +788,6 @@ fn markdown_list_fences_keep_prefixes_and_copy_only_code_indentation() {
 
 #[test]
 fn markdown_mermaid_selection_copies_original_source_inside_document() {
-    #[cfg(feature = "tui-harness-tests")]
     let _guard = crate::tui::guarded_fs::forbid_io();
     let diagram = "```mermaid\ngraph LR\n  A --> B\n```";
     let source = format!("Before\n\n{diagram}\n\nAfter");
@@ -820,7 +817,6 @@ fn markdown_mermaid_selection_copies_original_source_inside_document() {
 
 #[test]
 fn markdown_selectable_reflow_and_single_reply_copy() {
-    #[cfg(feature = "tui-harness-tests")]
     let _guard = crate::tui::guarded_fs::forbid_io();
     let preview = |source| assistant_preview(source, ThemePalette::default(), Default::default());
     for source in ["`echo ok`", "```sh\necho ok\n```"] {

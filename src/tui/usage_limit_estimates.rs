@@ -474,7 +474,7 @@ impl TuiApp {
         }
     }
 
-    #[cfg(all(test, feature = "tui-harness-tests"))]
+    #[cfg(test)]
     pub(super) fn current_limit_estimates<'a>(
         &mut self,
         updates: impl IntoIterator<Item = LimitTask<'a>>,

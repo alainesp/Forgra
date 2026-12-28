@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 use std::thread;
 use std::time::Duration;
 
-#[cfg(feature = "cli-integration-tests")]
+#[cfg(forgra_fixture_integration)]
 mod integration;
 #[cfg(windows)]
 mod windows_console;
@@ -1760,10 +1760,139 @@ fn muse_chat() {
     }
 }
 
+// Subprocess modes for parent tests covering process-tree termination,
+// inherited handles, and file-lock release. Selected by
+// FORGRA_FIXTURE_CHILD_MODE so no ignored test is needed to spawn them.
+fn run_fixture_child(mode: &str) {
+    match mode {
+        "bounded-parent" => bounded_parent(),
+        "bounded-descendant" => bounded_descendant(),
+        "bounded-lock-parent" => lock_parent(
+            "FORGRA_BOUNDED_LOCK_PATH",
+            "FORGRA_BOUNDED_LOCK_READY",
+            "bounded-lock-descendant",
+        ),
+        "bounded-lock-descendant" => {
+            lock_descendant("FORGRA_BOUNDED_LOCK_PATH", "FORGRA_BOUNDED_LOCK_READY")
+        }
+        "codex-lock-parent" => lock_parent(
+            "FORGRA_CODEX_LOCK_PATH",
+            "FORGRA_CODEX_READY_PATH",
+            "codex-lock-descendant",
+        ),
+        "codex-lock-descendant" => {
+            lock_descendant("FORGRA_CODEX_LOCK_PATH", "FORGRA_CODEX_READY_PATH")
+        }
+        "version-probe" => version_probe(),
+        other => panic!("unknown fixture child mode: {other}"),
+    }
+}
+
+fn bounded_parent() {
+    let ready_path = env::var_os("FORGRA_BOUNDED_PROCESS_READY").expect("ready path");
+    let marker_path = env::var_os("FORGRA_BOUNDED_PROCESS_MARKER").expect("marker path");
+    let mut command = std::process::Command::new(env::current_exe().unwrap());
+    command.env("FORGRA_FIXTURE_CHILD_MODE", "bounded-descendant");
+    command.env("FORGRA_BOUNDED_PROCESS_MARKER", &marker_path);
+    if let Some(delay) = env::var_os("FORGRA_BOUNDED_PROCESS_DELAY_MS") {
+        command.env("FORGRA_BOUNDED_PROCESS_DELAY_MS", delay);
+    }
+    let mut child = command.spawn().expect("spawn descendant");
+    std::fs::write(ready_path, b"ready").expect("write ready marker");
+    if env::var_os("FORGRA_BOUNDED_PROCESS_PARENT_EXIT").is_some() {
+        std::mem::forget(child);
+        std::process::exit(0);
+    }
+    thread::sleep(Duration::from_secs(30));
+    let _ = child.kill();
+    let _ = child.wait();
+}
+
+fn bounded_descendant() {
+    let Some(marker_path) = env::var_os("FORGRA_BOUNDED_PROCESS_MARKER") else {
+        return;
+    };
+    let delay = env::var("FORGRA_BOUNDED_PROCESS_DELAY_MS")
+        .ok()
+        .and_then(|delay| delay.parse::<u64>().ok())
+        .map(Duration::from_millis)
+        .unwrap_or_else(|| Duration::from_secs(4));
+    thread::sleep(delay);
+    std::fs::write(marker_path, b"alive").expect("write descendant marker");
+    thread::sleep(Duration::from_secs(30));
+}
+
+fn lock_parent(lock_env: &str, ready_env: &str, descendant_mode: &str) {
+    let lock_path = env::var_os(lock_env).expect("lock path");
+    let ready_path = env::var_os(ready_env).expect("ready path");
+    let mut command = std::process::Command::new(env::current_exe().unwrap());
+    command.env("FORGRA_FIXTURE_CHILD_MODE", descendant_mode);
+    command.env(lock_env, &lock_path);
+    command.env(ready_env, &ready_path);
+    command
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null());
+    let mut child = command.spawn().unwrap();
+    thread::sleep(Duration::from_secs(30));
+    let _ = child.kill();
+    let _ = child.wait();
+}
+
+#[cfg(windows)]
+fn lock_descendant(lock_env: &str, ready_env: &str) {
+    use std::os::windows::fs::OpenOptionsExt;
+
+    let lock_path = env::var_os(lock_env).expect("lock path");
+    let ready_path = env::var_os(ready_env).expect("ready path");
+    let _lock = std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .read(true)
+        .write(true)
+        .share_mode(0)
+        .open(lock_path)
+        .unwrap();
+    std::fs::write(ready_path, b"ready").unwrap();
+    thread::sleep(Duration::from_secs(30));
+}
+
+#[cfg(not(windows))]
+fn lock_descendant(lock_env: &str, ready_env: &str) {
+    use std::io::Write;
+
+    let Some(lock_path) = env::var_os(lock_env) else {
+        return;
+    };
+    let ready_path = env::var_os(ready_env).expect("ready path");
+    let mut lock = std::fs::File::create_new(lock_path).unwrap();
+    lock.lock().unwrap();
+    lock.write_all(b"ready").unwrap();
+    std::fs::write(ready_path, b"ready").unwrap();
+    std::mem::forget(lock);
+    thread::sleep(Duration::from_secs(30));
+}
+
+fn version_probe() {
+    use std::io::Write;
+
+    let Some(path) = env::var_os("FORGRA_TEST_VERSION_PROBE_LOCK") else {
+        return;
+    };
+    let mut lock = std::fs::File::create_new(path).unwrap();
+    lock.lock().unwrap();
+    lock.write_all(b"ready").unwrap();
+    thread::sleep(Duration::from_secs(30));
+}
+
 fn main() {
     let harness = harness_name();
     if harness == "muse-chat" {
         return muse_chat();
+    }
+    if let Ok(child_mode) = env::var("FORGRA_FIXTURE_CHILD_MODE") {
+        run_fixture_child(&child_mode);
+        return;
     }
     let record_path =
         env::var_os("FORGRA_FAKE_AGENT_RECORD").expect("FORGRA_FAKE_AGENT_RECORD is required");
@@ -1884,7 +2013,7 @@ fn main() {
             .unwrap();
         return;
     }
-    #[cfg(feature = "cli-integration-tests")]
+    #[cfg(forgra_fixture_integration)]
     if matches!(mode.as_str(), "integration" | "identity") {
         integration::run(&mode, &harness, &args, Path::new(&record_path)).unwrap();
         return;

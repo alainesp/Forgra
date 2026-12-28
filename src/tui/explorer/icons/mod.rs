@@ -164,5 +164,5 @@ pub(super) fn span(
     )
 }
 
-#[cfg(all(test, feature = "tui-harness-tests"))]
+#[cfg(test)]
 mod tests;

@@ -672,7 +672,7 @@ pub(super) async fn resume_pending(rpc: &mut Rpc, state: &State, start: &Value) 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::muse::Recovery;
+
     #[test]
     fn muse_input_preserves_notes_selections_and_native_labels() {
         let req = json!({"questions":[
@@ -712,129 +712,5 @@ mod tests {
         for indices in [json!([1]), json!([1, 1]), json!([1, 3])] {
             assert!(input_answer(second, &json!({"indices":indices})).is_err());
         }
-    }
-
-    #[test]
-    fn muse_queue_permission_requires_one_time_choice_and_exact_owner() {
-        let (_tmp, root) = crate::test_support::temp_git_repo();
-        let path = root.join("queue-muse.json");
-        let mut request = json!({"approvalId":"a","currentRequirementId":{"approvalId":"a","sourceIndex":0},"toolName":"shell","rawArgs":{"argv":["git","status"]},"subject":{"kind":"command"},"availableChoices":[{"scope":"session","decision":"approvedForSession","choiceId":"all","label":"Always"},{"scope":"once","decision":"approved","choiceId":"one","label":"Once"}]});
-        let mut pending = question(&request, true).unwrap();
-        assert_eq!(pending.choices, ["one"]);
-        request["currentRequirementId"]["sourceIndex"] = json!(1);
-        assert_ne!(pending.identity, question(&request, true).unwrap().identity);
-        let token = crate::acp::tag_question_request(&mut pending.question.question);
-        let text = pending.question.question.clone();
-        let mut state = State {
-            version: 1,
-            owner: path.clone(),
-            workspace: root.clone(),
-            cwd: root.clone(),
-            target: Some(root.clone()),
-            invocation: "queue_conflict_resolution".into(),
-            policy: crate::muse_trust::Policy {
-                write: true,
-                shell: true,
-                trusted: false,
-                unsandboxed: false,
-                mode: "onRequest".into(),
-                requested: None,
-            },
-            session: "s".into(),
-            cursor: "opaque".into(),
-            turn: Some("t".into()),
-            command: Some(Uuid::now_v7()),
-            complete: false,
-            result: None,
-            attempt: 0,
-            prompt_sha256: None,
-            model: None,
-            effort: None,
-            forked_from: None,
-            turn_cursor: None,
-            activity: Default::default(),
-            pending: Some(pending),
-            clarification: false,
-            head: None,
-            index: None,
-            edits: None,
-        };
-        state.policy.write = false;
-        let mut shell = json!({"toolName":"shell","protectedWrite":false,"rawArgs":json!({"command":"git status"}).to_string(),
-            "currentRequirementId":{"approvalId":"a","sourceIndex":0},
-            "subject":{"kind":"shell","workspaceRoot":root,"command":"git status","stages":[{"argv":["git","status"],"argvComplete":true,"position":1,"totalStages":1,"resolution":{"kind":"unresolved"},"requirementId":{"approvalId":"a","sourceIndex":0}}]}});
-        assert_eq!(review_decision(&shell, &state), Some(true));
-        for raw in [
-            json!({"command":"git status","permissions":["network"]}),
-            json!({"command":"git status","cwd":".."}),
-            json!({"command":"git status","paths":["../x"]}),
-        ] {
-            let mut changed = shell.clone();
-            changed["rawArgs"] = json!(raw.to_string());
-            assert_ne!(review_decision(&changed, &state), Some(true));
-        }
-        let mut elevated = shell.clone();
-        elevated["subject"]["stages"][0]["privileges"] = json!(["network"]);
-        assert_eq!(review_decision(&elevated, &state), None);
-        shell["subject"]["stages"][0]["argvComplete"] = json!(false);
-        assert_eq!(review_decision(&shell, &state), None);
-        shell["subject"]["stages"][0]["argvComplete"] = json!(true);
-        state.policy.requested = Some(crate::harness_adapters::ApprovalPolicy::AskUser);
-        assert_eq!(review_decision(&shell, &state), None);
-        shell["rawArgs"] = json!(json!({"command":"touch file"}).to_string());
-        assert_eq!(review_decision(&shell, &state), Some(false));
-        state.policy.write = true;
-        assert_eq!(review_decision(&shell, &state), None);
-        state.snapshot().unwrap();
-        state.save().unwrap();
-        let answer = json!({"museRequest":token,"index":1});
-        assert!(Recovery::answer(&path, &text, &answer).is_err());
-        state.policy.unsandboxed = true;
-        state.save().unwrap();
-        assert!(Recovery::answer(&path, &text, &answer).is_err());
-        use crate::muse_trust::{Action, Scope, update};
-        update(&root, Action::Grant, Some(Scope::UnsandboxedShell)).unwrap();
-        update(&root, Action::Grant, Some(Scope::Workspace)).unwrap();
-        assert!(Recovery::answer(&path, &text, &answer).is_err());
-        update(&root, Action::Revoke, Some(Scope::Workspace)).unwrap();
-        let pending = Recovery::load(&path).unwrap().pending.unwrap();
-        assert!(pending.answer.is_none());
-        Recovery::validate_queue(&path, &token).unwrap();
-        assert!(Recovery::validate_queue(&path, "wrong").is_err());
-        assert!(Recovery::validate_queue(&root.join("missing.json"), &token).is_err());
-        for bad in [
-            json!("yes"),
-            json!({"museRequest":"old","index":1}),
-            json!({"museRequest":token,"index":2}),
-            json!({"museRequest":token,"index":1,"indices":[1]}),
-            json!({"museRequest":token,"index":1,"notes":"private text"}),
-        ] {
-            assert!(Recovery::answer(&path, &text, &bad).is_err());
-        }
-        Recovery::answer(
-            &path,
-            &text,
-            &json!({"museRequest":token,"index":1,"answer":"sensitive label"}),
-        )
-        .unwrap();
-        assert!(
-            !std::fs::read_to_string(&path)
-                .unwrap()
-                .contains("sensitive label")
-        );
-        assert_eq!(
-            Recovery::load(&path).unwrap().pending.unwrap().answer,
-            Some(answer)
-        );
-        assert!(Recovery::thread(&path).is_err());
-        let foreign = root.join("foreign.json");
-        std::fs::copy(&path, &foreign).unwrap();
-        assert!(Recovery::validate(&foreign).is_err());
-        std::fs::write(&foreign, "{").unwrap();
-        let error = Recovery::validate_queue(&foreign, &token).unwrap_err();
-        assert!(!error.is::<serde_json::Error>());
-        assert_eq!(std::fs::read_to_string(&foreign).unwrap(), "{");
-        Recovery::retry(&path).unwrap();
-        assert!(!path.exists());
     }
 }

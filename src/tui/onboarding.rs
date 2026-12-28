@@ -99,15 +99,6 @@ pub(super) enum OnboardingAutomationChoice {
 }
 
 impl OnboardingAutomationChoice {
-    #[cfg(all(test, feature = "tui-harness-tests"))]
-    pub(super) fn id(self) -> &'static str {
-        match self {
-            Self::Manual => "manual",
-            Self::SemiAuto => "semi-auto",
-            Self::Auto => "auto",
-        }
-    }
-
     fn label(self) -> &'static str {
         match self {
             Self::Manual => "Manual",
@@ -3406,7 +3397,6 @@ mod tests {
 
     use super::*;
 
-    #[cfg(feature = "tui-harness-tests")]
     #[test]
     fn onboarding_preset_change_cancels_detection_and_keeps_manual_commands() {
         let (_temp, root) = crate::test_support::temp_utf8_dir();

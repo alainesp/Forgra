@@ -202,8 +202,6 @@ pub(in crate::tui) struct ComposerPromptRenderData {
 pub(in crate::tui) struct ComposerPromptRenderCache {
     pub(in crate::tui) key: ComposerPromptRenderCacheKey,
     pub(in crate::tui) data: ComposerPromptRenderData,
-    #[cfg(all(test, feature = "tui-harness-tests"))]
-    pub(in crate::tui) generation: u64,
 }
 
 impl ComposerPromptRenderCache {
@@ -220,38 +218,6 @@ impl ComposerPromptRenderCache {
             && self.key.prompt_width == prompt_width
             && self.key.workflow_ids == workflow_ids
             && self.key.skill_names == skill_names
-    }
-
-    #[cfg(all(test, feature = "tui-harness-tests"))]
-    pub(in crate::tui) fn generation(&self) -> u64 {
-        self.generation
-    }
-
-    #[cfg(all(test, feature = "tui-harness-tests"))]
-    pub(in crate::tui) fn key(&self) -> &ComposerPromptRenderCacheKey {
-        &self.key
-    }
-}
-
-impl ComposerPromptRenderCacheKey {
-    #[cfg(all(test, feature = "tui-harness-tests"))]
-    pub(in crate::tui) fn prompt(&self) -> &str {
-        &self.prompt
-    }
-
-    #[cfg(all(test, feature = "tui-harness-tests"))]
-    pub(in crate::tui) fn prompt_width(&self) -> usize {
-        self.prompt_width
-    }
-
-    #[cfg(all(test, feature = "tui-harness-tests"))]
-    pub(in crate::tui) fn workflow_ids(&self) -> &[String] {
-        &self.workflow_ids
-    }
-
-    #[cfg(all(test, feature = "tui-harness-tests"))]
-    pub(in crate::tui) fn skill_names(&self) -> &[String] {
-        &self.skill_names
     }
 }
 
@@ -963,7 +929,7 @@ pub(in crate::tui) fn composer_prompt_spans(
     spans
 }
 
-#[cfg(all(test, feature = "tui-harness-tests"))]
+#[cfg(test)]
 pub(in crate::tui) fn composer_prompt_viewport_with_rows(
     prompt: &str,
     prompt_width: usize,

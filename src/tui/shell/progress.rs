@@ -1448,7 +1448,6 @@ mod tests {
         assert_eq!(second.offset, 0);
     }
 
-    #[cfg(feature = "tui-harness-tests")]
     #[test]
     fn agent_progress_anchored_disk_free_repaint() {
         let mut progress = numbered_progress(30);

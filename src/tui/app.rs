@@ -18,7 +18,7 @@ pub struct TuiApp {
         BTreeMap<Uuid, BTreeMap<u32, crate::tui::task_cost::AttemptUsage>>,
     pub(super) dashboard_task_projections: BTreeMap<Uuid, DashboardTaskProjection>,
     pub(super) task_dashboard_projection: ProjectionStore<TaskDashboardSnapshot>,
-    #[cfg(all(test, feature = "tui-harness-tests"))]
+    #[cfg(test)]
     pub(super) captured_chat_launches: Option<Vec<InteractiveLaunchOptions>>,
     pub(super) chat_composer: Option<(Uuid, ComposerState)>,
     pub(super) failed_chat_drafts: BTreeMap<Uuid, Uuid>,
@@ -159,7 +159,7 @@ pub struct TuiApp {
     pub(super) last_answer_order: u64,
     pub(super) writer: Option<WorkspaceWriter>,
     pub(super) live_automation: tokio::sync::watch::Sender<crate::task_runner::WorkspaceAutomation>,
-    #[cfg(all(test, feature = "tui-harness-tests"))]
+    #[cfg(test)]
     pub(super) scheduler_adapters: Option<crate::harness_adapters::HarnessAdapterMap>,
     pub(super) workflow_overrides: WorkflowOverrides,
     pub(super) workflow_git_delivery: WorkflowGitDelivery,
@@ -553,7 +553,7 @@ impl TuiApp {
             live_step_costs: BTreeMap::new(),
             live_execution_usages: BTreeMap::new(),
             task_dashboard_projection,
-            #[cfg(all(test, feature = "tui-harness-tests"))]
+            #[cfg(test)]
             captured_chat_launches: None,
             chat_composer: None,
             failed_chat_drafts: BTreeMap::new(),
@@ -709,7 +709,7 @@ impl TuiApp {
             writer: None,
             charts: ChartsState::from_filters(ui_state.charts.clone()),
             live_automation: tokio::sync::watch::channel(Default::default()).0,
-            #[cfg(all(test, feature = "tui-harness-tests"))]
+            #[cfg(test)]
             scheduler_adapters: None,
             workflow_overrides: config.workflow_overrides,
             workflow_git_delivery: config.workflow_git_delivery,

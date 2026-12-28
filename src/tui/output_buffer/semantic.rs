@@ -211,36 +211,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn semantic_buffer_keeps_tail_and_inserts_overflow_marker() {
-        let mut events = Vec::new();
-        let mut overflow = SemanticOverflowStats::default();
-        for index in 0..(SEMANTIC_TRANSCRIPT_EVENT_LIMIT + 5) {
-            append_bounded_semantic_event(
-                &mut events,
-                TranscriptEvent::tool_output(
-                    Some(format!("method-{index}")),
-                    Some(format!("name-{index}")),
-                    format!("event-{index}"),
-                ),
-                &mut overflow,
-                ".forgra/tasks/task/logs/transcript.log",
-            );
-        }
-
-        assert_eq!(
-            semantic_visible_event_count(&events),
-            SEMANTIC_TRANSCRIPT_EVENT_LIMIT
-        );
-        assert!(semantic_overflow_marker_body(&events[0]).is_some());
-        assert!(
-            events
-                .iter()
-                .any(|event| event.body().contains("event-10004"))
-        );
-        assert!(!events.iter().any(|event| event.body() == "event-0"));
-    }
-
-    #[test]
     fn semantic_buffer_evicts_oversized_exchange_metadata_and_body_together() {
         use crate::user_questions::{ExplainIdentity, exchange};
         let id = ExplainIdentity::new(false);

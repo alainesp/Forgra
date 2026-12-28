@@ -1035,14 +1035,6 @@ impl TuiApp {
         self.charts.refresh_filters(&self.recent_tasks, now);
     }
 
-    #[cfg(all(test, feature = "tui-harness-tests"))]
-    pub(super) fn refresh_chart_cache(&mut self) {
-        let now = OffsetDateTime::now_utc();
-        self.update_ask_contributions(now);
-        self.charts.warm_source_loc(&self.base_dir);
-        self.charts.refresh_task_data(&self.recent_tasks, now);
-    }
-
     pub(super) fn refresh_chart_filter_cache(&mut self) {
         let now = OffsetDateTime::now_utc();
         self.charts.refresh_filters(&self.recent_tasks, now);

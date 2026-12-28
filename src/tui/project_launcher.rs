@@ -224,10 +224,7 @@ fn spawn_macos_terminal(executable: &Path, project_dir: &Utf8Path) -> Result<()>
 #[cfg(target_os = "macos")]
 pub(super) const MAC_LAUNCH_TIMEOUT: Duration = Duration::from_secs(20);
 
-#[cfg(any(
-    target_os = "macos",
-    all(test, any(unix, feature = "tui-harness-tests"))
-))]
+#[cfg(any(target_os = "macos", all(test, unix)))]
 pub(super) enum MacLaunch {
     Terminal,
     Finder,
@@ -240,10 +237,7 @@ pub(super) fn is_mac_launch_error(message: &str) -> bool {
     message.starts_with(TERMINAL_HELP) || message.starts_with(FINDER_HELP)
 }
 
-#[cfg(any(
-    target_os = "macos",
-    all(test, any(unix, feature = "tui-harness-tests"))
-))]
+#[cfg(any(target_os = "macos", all(test, unix)))]
 pub(super) fn run_mac_launch(
     command: std::process::Command,
     launch: MacLaunch,

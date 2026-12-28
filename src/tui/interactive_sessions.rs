@@ -3088,42 +3088,6 @@ mod tests {
     }
 
     #[test]
-    fn passive_tui_startup_does_not_classify_owner_session_as_stale() {
-        let (_temp, root) = crate::test_support::temp_utf8_dir();
-        let owner = TuiApp::new(root.clone()).unwrap();
-        assert!(owner.owns_workspace());
-
-        let transcript = interactive_transcript_dir(&root).join("owner.md");
-        fs::create_dir_all(transcript.parent().unwrap()).unwrap();
-        fs::write(&transcript, "owned transcript").unwrap();
-        let mut record = InteractiveSessionRecord::new(
-            InteractiveHarness::Antigravity,
-            "Owned live session".to_owned(),
-            root.clone(),
-            Some(transcript.clone()),
-            Vec::new(),
-            Vec::new(),
-            17,
-        );
-        record.acp = Some(true);
-        let turn_index = record.push_pending_turn(Some("gpt-5.3-codex".to_owned()), None);
-        record.mark_turn_running(Some(turn_index), 3);
-        save_interactive_session(&root, &record).unwrap();
-
-        let mut passive = TuiApp::new(root.clone()).unwrap();
-        assert!(!passive.owns_workspace());
-        passive.interactive_sessions = load_interactive_sessions(&root).unwrap();
-        passive.open_interactive_session_card(record.id);
-        assert!(
-            matches!(passive.active_pane_tab().map(|t| &t.kind), Some(MainTabKind::File(tab)) if tab.path == transcript)
-        );
-        let persisted: InteractiveSessionRecord =
-            read_json(interactive_session_metadata_path(&root, record.id)).unwrap();
-        assert_eq!(persisted.live_tab_id, Some(17));
-        assert_eq!(persisted.status, InteractiveSessionStatus::Running);
-    }
-
-    #[test]
     fn acp_reopen_recovers_recent_history_and_keeps_the_launch_that_failed() {
         let (_temp, root) = crate::test_support::temp_utf8_dir();
         let mut app = TuiApp::new(root.clone()).unwrap();

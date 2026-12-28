@@ -152,19 +152,19 @@ impl Default for IconMode {
 }
 
 impl IconMode {
-    #[cfg(all(test, feature = "tui-harness-tests"))]
+    #[cfg(test)]
     pub(super) fn from_id(id: &str) -> Option<Self> {
         ICON_MODE_INFOS
             .iter()
             .find_map(|info| (info.id == id).then_some(info.mode))
     }
 
-    #[cfg(all(test, feature = "tui-harness-tests"))]
+    #[cfg(test)]
     pub(super) fn id(self) -> &'static str {
         self.info().id
     }
 
-    #[cfg(all(test, feature = "tui-harness-tests"))]
+    #[cfg(test)]
     fn info(self) -> &'static IconModeInfo {
         ICON_MODE_INFOS
             .iter()
@@ -630,7 +630,7 @@ pub(super) enum FooterField {
 }
 
 impl FooterField {
-    #[cfg(all(test, feature = "tui-harness-tests"))]
+    #[cfg(test)]
     pub(super) fn from_id(id: &str) -> Option<Self> {
         if id == "run_status" {
             return Some(Self::TaskStatus);
@@ -640,7 +640,7 @@ impl FooterField {
             .find_map(|info| (info.id == id).then_some(info.field))
     }
 
-    #[cfg(all(test, feature = "tui-harness-tests"))]
+    #[cfg(test)]
     pub(super) fn id(self) -> &'static str {
         FOOTER_FIELD_INFOS
             .iter()

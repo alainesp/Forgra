@@ -959,11 +959,7 @@ fn main() {
     fn run_windows_child_test(test_name: &str, envs: &[(&str, &Path)]) {
         let current_exe = std::env::current_exe().expect("current test executable");
         let mut command = StdCommand::new(current_exe);
-        command
-            .arg(test_name)
-            .arg("--exact")
-            .arg("--ignored")
-            .arg("--nocapture");
+        command.arg(test_name).arg("--exact").arg("--nocapture");
         for (name, value) in envs {
             command.env(name, value);
         }
@@ -1350,8 +1346,20 @@ fn main() {
 
     #[cfg(windows)]
     #[test]
-    #[ignore]
     fn capture_cmd_environment_ignores_cwd_and_path_cmd_exe_child() {
+        // Subprocess entry dispatched by the parent test through env vars.
+        // A plain suite run has no dispatch env and returns immediately.
+        if [
+            "FORGRA_TEST_FAKE_CWD",
+            "FORGRA_TEST_FAKE_PATH_DIR",
+            "FORGRA_TEST_FAKE_CMD_MARKER",
+            "FORGRA_TEST_VSDEVCMD",
+        ]
+        .iter()
+        .any(|name| std::env::var_os(name).is_none())
+        {
+            return;
+        }
         let fake_cwd = required_env_path("FORGRA_TEST_FAKE_CWD");
         let fake_path_dir = required_env_path("FORGRA_TEST_FAKE_PATH_DIR");
         let marker = required_env_path("FORGRA_TEST_FAKE_CMD_MARKER");
@@ -1418,8 +1426,22 @@ fn main() {
 
     #[cfg(windows)]
     #[test]
-    #[ignore]
     fn vswhere_path_ignores_cwd_and_path_vswhere_exe_child() {
+        // Subprocess entry dispatched by the parent test through env vars.
+        if [
+            "FORGRA_TEST_FAKE_CWD",
+            "FORGRA_TEST_FAKE_PATH_DIR",
+            "FORGRA_TEST_FAKE_VSWHERE",
+            "FORGRA_TEST_FAKE_CWD_VSWHERE",
+            "FORGRA_TEST_PROGRAM_W6432",
+            "FORGRA_TEST_PROGRAM_FILES",
+            "FORGRA_TEST_PROGRAM_FILES_X86",
+        ]
+        .iter()
+        .any(|name| std::env::var_os(name).is_none())
+        {
+            return;
+        }
         let fake_cwd = required_env_path("FORGRA_TEST_FAKE_CWD");
         let fake_path_dir = required_env_path("FORGRA_TEST_FAKE_PATH_DIR");
         let fake_vswhere = required_env_path("FORGRA_TEST_FAKE_VSWHERE");

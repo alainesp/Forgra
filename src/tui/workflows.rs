@@ -332,31 +332,6 @@ impl TuiApp {
         registry.require(workflow_id)?.graph(&input)
     }
 
-    #[cfg(all(test, feature = "tui-harness-tests"))]
-    pub(super) fn composer_workflow_graph_layout(
-        &self,
-        workflow_id: &str,
-        graph: &WorkflowGraph,
-    ) -> ComposerWorkflowGraphLayout {
-        self.composer_workflow_graph_layout_with_density(
-            workflow_id,
-            graph,
-            ComposerWorkflowLabelDensity::Full,
-        )
-    }
-
-    #[cfg(all(test, feature = "tui-harness-tests"))]
-    pub(super) fn composer_workflow_graph_layout_with_density(
-        &self,
-        workflow_id: &str,
-        graph: &WorkflowGraph,
-        density: ComposerWorkflowLabelDensity,
-    ) -> ComposerWorkflowGraphLayout {
-        let resolver = self.composer_workflow_layout_resolver(workflow_id, graph);
-        let densities = vec![density; graph.steps().len()];
-        resolver.layout(graph, &densities)
-    }
-
     pub(super) fn workflow_step_expanded(&self, workflow_id: &str, step_id: &str) -> bool {
         if workflow_id != crate::workflows::PLAN_IMPLEMENT_REVIEW_WORKFLOW_ID {
             return true;

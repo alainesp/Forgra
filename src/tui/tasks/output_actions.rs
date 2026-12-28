@@ -251,11 +251,6 @@ pub(in crate::tui) fn launch_file_manager(path: &Utf8Path) -> Result<()> {
     Ok(())
 }
 
-#[cfg(all(test, feature = "tui-harness-tests"))]
-pub(in crate::tui) fn take_test_opened_artifacts_folder() -> Option<Utf8PathBuf> {
-    TEST_OPENED_ARTIFACTS_FOLDER.with(|opened| opened.borrow_mut().take())
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;

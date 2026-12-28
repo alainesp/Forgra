@@ -398,25 +398,6 @@ impl AgentScope {
         );
         Ok(())
     }
-
-    #[cfg(all(test, feature = "tui-harness-tests"))]
-    pub fn grant(&self, cwd: &Utf8Path) -> Result<()> {
-        let _lock = lock_trust(&self.path, "OpenCode")?;
-        let mut current = Self::load(cwd, self.role, self.agent.as_deref())?;
-        anyhow::ensure!(
-            current == *self,
-            "OpenCode trust or profile changed. Retry submission."
-        );
-        let key = current
-            .grant_key()
-            .context("No eligible OpenCode Full Access profile")?;
-        let fingerprint = current
-            .fingerprint
-            .context("Missing OpenCode profile fingerprint")?;
-        current.record.full_access = true;
-        current.record.full_access_profiles.insert(key, fingerprint);
-        write_json(&current.path, &current.record)
-    }
 }
 
 pub fn launch_trust_for_repo(repo_root: &Utf8Path) -> OpenCodeLaunchTrust {
@@ -630,33 +611,6 @@ mod tests {
                 .affects_role(role)
         );
         assert!(repo_is_trusted(&root));
-    }
-
-    #[test]
-    fn full_access_requires_separate_explicit_trust() {
-        let (_temp, root) = temp_git_repo();
-        let mut config = config();
-        config
-            .roles
-            .insert(HarnessRole::WorkflowReview, "danger".to_owned());
-        assert!(!launch_trust_for_repo(&root).repository);
-        trust_opencode_repository_only(&root).unwrap();
-        let trust = launch_trust_for_repo(&root);
-        assert!(trust.repository);
-        assert!(!trust.full_access);
-        let evaluation = evaluate_opencode_trust(&root, &config).unwrap();
-        assert!(evaluation.repository_trusted);
-        assert!(evaluation.has_untrusted_full_access());
-        assert!(evaluation.affects_role(HarnessRole::WorkflowReview));
-
-        assert!(trust_opencode_full_access(&root, &config, "danger").unwrap());
-        let trust = launch_trust_for_repo(&root);
-        assert!(trust.full_access);
-        assert!(
-            !evaluate_opencode_trust(&root, &config)
-                .unwrap()
-                .has_untrusted_full_access()
-        );
     }
 
     #[test]

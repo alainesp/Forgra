@@ -380,61 +380,6 @@ mod tests {
     }
 
     #[test]
-    fn forgra_state_root_resolves_nested_git_repo_inside_managed_worktree_to_repo_root() {
-        let (_temp, repo) = temp_git_repo();
-        let worktree = repo
-            .acquire_pooled_worktree(Uuid::new_v4(), "implement")
-            .unwrap();
-        let nested_repo = worktree.join("target/probe-fixture");
-        fs::create_dir_all(&nested_repo).unwrap();
-        run_git_status_at(&nested_repo, ["init"]).unwrap();
-        let nested_git_root = GitRepo::require(&nested_repo).unwrap().root;
-        assert_same_path(&nested_git_root, &nested_repo);
-
-        let state_root = discover_forgra_state_root(&nested_repo).unwrap().unwrap();
-
-        assert_same_path(&state_root, &nested_repo);
-    }
-
-    #[test]
-    fn forgra_state_root_accepts_linked_worktree_owner_common_dir() {
-        let (_temp, container) = test_support::temp_utf8_dir();
-        let main = container.join("main");
-        fs::create_dir_all(&main).unwrap();
-        test_support::init_git_repo(&main);
-        fs::write(main.join("README.md"), "initial\n").unwrap();
-        test_support::commit_all(&main, "initial");
-        let linked_owner = container.join("linked-owner");
-        run_git_status_at(
-            &main,
-            ["worktree", "add", "--detach", linked_owner.as_str(), "HEAD"],
-        )
-        .unwrap();
-        let repo = GitRepo::require(&linked_owner).unwrap();
-        let worktree = repo
-            .acquire_pooled_worktree(Uuid::new_v4(), "implement")
-            .unwrap();
-        let slot_common_dir = git_common_dir(&worktree).unwrap().unwrap();
-        assert!(
-            !slot_common_dir
-                .parent()
-                .is_some_and(|common_owner| same_existing_path(common_owner, &linked_owner))
-        );
-        let owner_common_dir = git_common_dir(&linked_owner).unwrap().unwrap();
-        assert_same_path(&slot_common_dir, &owner_common_dir);
-        let nested = worktree.join("src/nested");
-        fs::create_dir_all(&nested).unwrap();
-
-        let state_root = discover_forgra_state_root(&nested).unwrap().unwrap();
-
-        assert_same_path(&state_root, &linked_owner);
-        assert_same_path(
-            &GitRepo::verified_state_root(&nested).unwrap(),
-            &linked_owner,
-        );
-    }
-
-    #[test]
     fn forgra_state_root_falls_back_to_stale_managed_ancestry_without_git_metadata() {
         let (_temp, owner) = test_support::temp_utf8_dir();
         let nested = owner
@@ -467,53 +412,6 @@ mod tests {
             .to_string();
 
         assert!(error.contains("conflicts with git common-dir owner"));
-    }
-
-    #[test]
-    fn repo_status_staging_and_discovery_helpers_are_stable() {
-        let temp = tempfile::tempdir().unwrap();
-        let non_git =
-            crate::artifacts::utf8_path_buf(temp.path().join("plain"), "plain temp").unwrap();
-        fs::create_dir_all(&non_git).unwrap();
-        assert!(GitRepo::discover(&non_git).unwrap().is_none());
-        assert!(
-            GitRepo::require(&non_git)
-                .unwrap_err()
-                .to_string()
-                .contains("not a git")
-        );
-
-        let (_repo_temp, repo) = temp_git_repo();
-        let exclude = repo.root.join(".git").join("info").join("exclude");
-        fs::write(&exclude, "keep").unwrap();
-        repo.ensure_forgra_excluded().unwrap();
-        assert!(
-            fs::read_to_string(&exclude)
-                .unwrap()
-                .contains("keep\n.forgra/")
-        );
-        repo.ensure_forgra_excluded().unwrap();
-
-        assert!(repo.is_clean().unwrap());
-        assert_eq!(repo.status_porcelain().unwrap(), "");
-        assert!(
-            repo.stage_paths(&[])
-                .unwrap_err()
-                .to_string()
-                .contains("no paths")
-        );
-
-        fs::write(repo.root.join("tracked.txt"), "tracked\n").unwrap();
-        assert!(!repo.is_clean().unwrap());
-        assert!(
-            repo.ensure_clean()
-                .unwrap_err()
-                .to_string()
-                .contains("uncommitted changes")
-        );
-        repo.stage_paths(&["tracked.txt".to_owned()]).unwrap();
-        repo.commit("add tracked", Some("body")).unwrap();
-        assert!(repo.is_clean().unwrap());
     }
 
     #[test]

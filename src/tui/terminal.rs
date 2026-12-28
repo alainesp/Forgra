@@ -896,7 +896,7 @@ fn usize_to_terminal_coord(value: usize) -> u16 {
     value.min(u16::MAX as usize) as u16
 }
 
-#[cfg(any(not(windows), all(test, feature = "tui-harness-tests")))]
+#[cfg(any(not(windows), test))]
 pub(super) fn draw_tui_frame<B>(
     terminal: &mut Terminal<B>,
     app: &mut TuiApp,
@@ -929,7 +929,7 @@ pub(super) fn draw_windows_frame(
     draw_console_frame(terminal, app, repaint, windows_terminal_mode::viewport)
 }
 
-#[cfg(any(windows, all(test, feature = "tui-harness-tests")))]
+#[cfg(any(windows, test))]
 pub(super) fn draw_console_frame<B: ratatui::backend::Backend<Error = io::Error>>(
     terminal: &mut Terminal<B>,
     app: &mut TuiApp,

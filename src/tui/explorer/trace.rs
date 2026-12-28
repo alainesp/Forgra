@@ -255,7 +255,7 @@ pub(in crate::tui) fn explorer_trace_path(state_dir: &Utf8Path) -> Utf8PathBuf {
 }
 
 impl TuiApp {
-    #[cfg(all(test, feature = "tui-harness-tests"))]
+    #[cfg(test)]
     pub(in crate::tui) fn enable_explorer_trace(&mut self) {
         if self.explorer_trace.is_none() {
             self.explorer_trace = Some(ExplorerTrace::new());
@@ -352,7 +352,7 @@ impl TuiApp {
         trace.save(&self.state_dir)
     }
 
-    #[cfg(all(test, feature = "tui-harness-tests"))]
+    #[cfg(test)]
     pub(in crate::tui) fn explorer_trace_report(&self) -> Option<ExplorerTraceReport> {
         self.explorer_trace.as_ref().map(ExplorerTrace::report)
     }

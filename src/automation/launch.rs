@@ -707,7 +707,6 @@ mod tests {
         assert!(completed[2].outcome.is_ok());
     }
 
-    #[cfg_attr(not(feature = "full-test-suite"), ignore = "run with cargo test-all")]
     #[test]
     fn recovers_answered_stopped_automation_launch_manifests() {
         let (_temp, root) = crate::test_support::temp_git_repo();

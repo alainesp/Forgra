@@ -22,7 +22,7 @@ pub(in crate::tui) struct Catalog {
 
 impl Scope {
     pub(in crate::tui) fn load(&self, base: &Utf8Path) -> Result<Catalog> {
-        #[cfg(all(test, feature = "tui-harness-tests"))]
+        #[cfg(test)]
         crate::tui::guarded_fs::check();
         let mut catalog = Catalog::default();
         match self {
@@ -242,7 +242,7 @@ impl OriginalRef {
     }
 
     fn read(&self) -> Result<Resolved> {
-        #[cfg(all(test, feature = "tui-harness-tests"))]
+        #[cfg(test)]
         crate::tui::guarded_fs::check();
         let store = ImageStore {
             base: self.base.clone(),

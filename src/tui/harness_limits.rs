@@ -65,13 +65,6 @@ impl CopilotLimits {
         false
     }
 
-    #[cfg(all(test, feature = "tui-harness-tests"))]
-    pub(super) fn begin_for_test(&mut self) -> u64 {
-        self.generation += 1;
-        self.pending = true;
-        self.due = false;
-        self.generation
-    }
     pub(super) fn label(&self) -> String {
         let refresh = self.pending || self.due;
         match &self.sample {
@@ -1375,20 +1368,8 @@ impl MuseLimits {
     }
 }
 
-#[cfg(all(test, feature = "tui-harness-tests"))]
+#[cfg(test)]
 impl MuseLimits {
-    pub(in crate::tui) fn pending(&self) -> bool {
-        self.pending
-    }
-    pub(in crate::tui) fn has_snapshot(&self) -> bool {
-        self.snapshot.is_some()
-    }
-    pub(in crate::tui) fn begin_for_test(&mut self) -> u64 {
-        self.pending = true;
-        self.next = None;
-        self.generation = self.generation.wrapping_add(1);
-        self.generation
-    }
     pub(in crate::tui) fn set_state_for_test(
         &mut self,
         snapshot: Option<Allowance>,

@@ -72,8 +72,6 @@ use crate::rate_limits::{
     provider_rate_limit_error_details,
 };
 use crate::registry::WorkflowRegistry;
-#[cfg(test)]
-use crate::runtime_config::load_validated_forgra_config;
 use crate::skills::{PinnedSkillSource, SkillRegistry, validate_skill_name};
 use crate::task_dependencies::{
     DEPENDENCY_POLL_INTERVAL, EffectivePrerequisites, evaluate_task_dependencies,
@@ -2937,21 +2935,6 @@ impl TaskRunner {
     }
 
     #[cfg(test)]
-    pub fn prepare_parallel_subtask_group(
-        &self,
-        title: impl Into<String>,
-        target: Utf8PathBuf,
-        children: Vec<SubtaskSpec>,
-    ) -> Result<PreparedSubtaskGroup> {
-        self.prepare_subtask_group_with_mode(
-            title,
-            target,
-            children,
-            SubtaskGroupExecutionMode::Parallel,
-        )
-    }
-
-    #[cfg(test)]
     fn prepare_subtask_group_with_mode(
         &self,
         title: impl Into<String>,
@@ -3055,10 +3038,7 @@ impl TaskRunner {
         );
         parent_store.write_runtime_metadata_preserving_user_fields(&mut parent_metadata)?;
 
-        Ok(PreparedSubtaskGroup {
-            parent: TaskOutcome::from_store(&parent_store, &parent_metadata),
-            children: child_outcomes,
-        })
+        Ok(PreparedSubtaskGroup {})
     }
 
     pub(crate) fn prepare_start_with_storage_base(
@@ -3277,26 +3257,6 @@ impl TaskRunner {
         Ok(outcome)
     }
 
-    #[cfg(test)]
-    pub async fn start_prepared_with_options(
-        &self,
-        base: &Utf8Path,
-        task_id: Uuid,
-        control: TaskControl,
-        run_options: TaskOptions,
-    ) -> Result<TaskOutcome> {
-        let store = ArtifactStore::find_from(base, task_id)?;
-        let execution_lock = store.acquire_execution_lock()?;
-        self.start_prepared_with_options_locked(
-            base,
-            task_id,
-            control,
-            run_options,
-            &execution_lock,
-        )
-        .await
-    }
-
     pub(crate) async fn start_prepared_with_options_locked(
         &self,
         base: &Utf8Path,
@@ -3485,26 +3445,6 @@ impl TaskRunner {
             return run_outcome_from_base(base, &metadata);
         }
         let run_options = restore_task_options(&metadata);
-        self.resume_controlled_with_options_locked(
-            base,
-            task_id,
-            control,
-            run_options,
-            &execution_lock,
-        )
-        .await
-    }
-
-    #[cfg(test)]
-    pub async fn resume_controlled_with_options(
-        &self,
-        base: &Utf8Path,
-        task_id: Uuid,
-        control: TaskControl,
-        run_options: TaskOptions,
-    ) -> Result<TaskOutcome> {
-        let store = ArtifactStore::find_from(base, task_id)?;
-        let execution_lock = store.acquire_execution_lock()?;
         self.resume_controlled_with_options_locked(
             base,
             task_id,

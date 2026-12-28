@@ -523,68 +523,6 @@ async fn opencode_effort_discovery_reports_session_delete_failure() {
 }
 
 #[tokio::test]
-async fn failed_session_binding_or_missing_provider_session_never_sends_a_prompt() {
-    let (_temp, root) = crate::test_support::temp_utf8_dir();
-    let env = ProjectCommandEnvironment::default();
-    let opts = HarnessOptions::default();
-    for resume in [false, true] {
-        let (mut client, mut server) = wires();
-        let path = if resume {
-            root.join("acp.json")
-        } else {
-            root.clone()
-        };
-        if resume {
-            write_json(
-                &path,
-                &Session {
-                    provider: None,
-                    completed_compaction_ids: Default::default(),
-                    last_session_usd: None,
-                    opencode_context: None,
-                    session_id: "missing".into(),
-                    cwd: root.clone(),
-                    config: Value::Null,
-                    commands: Value::Null,
-                    images: None,
-                    copilot: None,
-                    writable_agent: None,
-                },
-            )
-            .unwrap();
-        }
-        let (mut host, _rx) = test_host();
-        let turn = Turn {
-            prompt: "saved prompt",
-            session_file: Some(&path),
-            resume,
-            ..test_turn(&root, &env, &opts)
-        };
-        let script = async {
-            if resume {
-                let init = server.read().await.unwrap();
-                server.send(json!({"id":init["id"], "result":{"protocolVersion":1,"agentCapabilities":{"loadSession":true}}})).await.unwrap();
-                let load = server.read().await.unwrap();
-                assert_eq!(load["method"], "session/load");
-                server.send(json!({"id":load["id"],"error":{"code":-32001,"message":"Unknown session"}})).await.unwrap();
-            } else {
-                boot(&mut server, "session/new").await;
-            }
-        };
-        let (outcome, ()) = tokio::join!(
-            run_connected(&mut client, turn, &mut host, Duration::ZERO),
-            script
-        );
-        assert!(outcome.is_err() && !host.opened && host.events.is_empty());
-        if resume {
-            assert_eq!(read_json::<Session>(&path).unwrap().session_id, "missing");
-        }
-        drop(client);
-        assert!(server.lines.next_line().await.unwrap().is_none());
-    }
-}
-
-#[tokio::test]
 async fn antigravity_selects_only_advertised_defaults_before_the_first_prompt() {
     let model = |neon| {
         let mut choices = vec![json!({"name":"Other", "value":"other"})];

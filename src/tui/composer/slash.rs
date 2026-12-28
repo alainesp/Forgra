@@ -251,33 +251,7 @@ pub(in crate::tui) fn slash_command_line(prompt: &str) -> Option<&str> {
     line.starts_with('/').then_some(line)
 }
 
-#[cfg(all(test, feature = "tui-harness-tests"))]
-pub(in crate::tui) fn slash_command_completion(
-    prompt: &str,
-    selected: usize,
-    workflows: &[WorkflowSummary],
-) -> Option<SlashCommandCompletion> {
-    slash_command_completion_with_skills(prompt, selected, workflows, &[])
-}
-
-#[cfg(all(test, feature = "tui-harness-tests"))]
-pub(in crate::tui) fn slash_command_completion_with_skills(
-    prompt: &str,
-    selected: usize,
-    workflows: &[WorkflowSummary],
-    skills: &[String],
-) -> Option<SlashCommandCompletion> {
-    let line = slash_command_line(prompt)?;
-    if line.find(char::is_whitespace).is_some() {
-        return None;
-    }
-    let matches = slash_command_matches_with_skills(prompt, workflows, skills);
-    Some(SlashCommandCompletion {
-        selected: selected.min(matches.len().saturating_sub(1)),
-    })
-}
-
-#[cfg(all(test, feature = "tui-harness-tests"))]
+#[cfg(test)]
 pub(in crate::tui) fn slash_command_matches(
     prompt: &str,
     workflows: &[WorkflowSummary],

@@ -1122,12 +1122,8 @@ mod tests {
         let temp = tempfile::tempdir().unwrap();
         let lock_path = temp.path().join("descendant.lock");
         let ready_path = temp.path().join("ready.txt");
-        let mut command = TokioCommand::new(std::env::current_exe().unwrap());
-        command.args([
-            "--ignored",
-            "--exact",
-            "bounded_process::tests::windows_lock_parent_helper",
-        ]);
+        let mut command = TokioCommand::new(crate::test_support::fixture_exe(temp.path()));
+        command.env("FORGRA_FIXTURE_CHILD_MODE", "bounded-lock-parent");
         command.env("FORGRA_BOUNDED_LOCK_PATH", &lock_path);
         command.env("FORGRA_BOUNDED_LOCK_READY", &ready_path);
         let label = "Windows async descendant lock test";
@@ -1184,7 +1180,7 @@ mod tests {
         let temp = tempfile::tempdir().expect("temp dir");
         let ready_path = temp.path().join("ready.txt");
         let marker_path = temp.path().join("descendant-alive.txt");
-        let mut command = test_binary_command("bounded_process::tests::process_tree_parent_helper");
+        let mut command = fixture_parent_command(temp.path());
         command.env("FORGRA_BOUNDED_PROCESS_READY", &ready_path);
         command.env("FORGRA_BOUNDED_PROCESS_MARKER", &marker_path);
         let label = "blocking process tree test";
@@ -1222,12 +1218,8 @@ mod tests {
         let temp = tempfile::tempdir().expect("temp dir");
         let ready_path = temp.path().join("ready.txt");
         let marker_path = temp.path().join("descendant-alive.txt");
-        let mut command = TokioCommand::new(std::env::current_exe().expect("test binary path"));
-        command.args([
-            "--ignored",
-            "--exact",
-            "bounded_process::tests::process_tree_parent_helper",
-        ]);
+        let mut command = TokioCommand::new(crate::test_support::fixture_exe(temp.path()));
+        command.env("FORGRA_FIXTURE_CHILD_MODE", "bounded-parent");
         command.env("FORGRA_BOUNDED_PROCESS_READY", &ready_path);
         command.env("FORGRA_BOUNDED_PROCESS_MARKER", &marker_path);
         command.env("FORGRA_BOUNDED_PROCESS_DELAY_MS", "1000");
@@ -1275,7 +1267,7 @@ mod tests {
         let ready_path = temp.path().join("ready.txt");
         let marker_path = temp.path().join("descendant-alive.txt");
         let timeout = Duration::from_secs(5);
-        let mut command = test_binary_command("bounded_process::tests::process_tree_parent_helper");
+        let mut command = fixture_parent_command(temp.path());
         command.env("FORGRA_BOUNDED_PROCESS_READY", &ready_path);
         command.env("FORGRA_BOUNDED_PROCESS_MARKER", &marker_path);
         command.env("FORGRA_BOUNDED_PROCESS_DELAY_MS", "1000");
@@ -1310,7 +1302,7 @@ mod tests {
         let temp = tempfile::tempdir().expect("temp dir");
         let ready_path = temp.path().join("ready.txt");
         let marker_path = temp.path().join("descendant-alive.txt");
-        let mut command = test_binary_command("bounded_process::tests::process_tree_parent_helper");
+        let mut command = fixture_parent_command(temp.path());
         command.env("FORGRA_BOUNDED_PROCESS_READY", &ready_path);
         command.env("FORGRA_BOUNDED_PROCESS_MARKER", &marker_path);
         command.env("FORGRA_BOUNDED_PROCESS_DELAY_MS", "1000");
@@ -1371,96 +1363,6 @@ mod tests {
 
         job.terminate().expect("terminate job");
         let _ = child.wait();
-    }
-
-    #[test]
-    #[ignore]
-    fn process_tree_parent_helper() {
-        let Some(ready_path) = std::env::var_os("FORGRA_BOUNDED_PROCESS_READY") else {
-            return;
-        };
-        let Some(marker_path) = std::env::var_os("FORGRA_BOUNDED_PROCESS_MARKER") else {
-            return;
-        };
-        let mut command =
-            test_binary_command("bounded_process::tests::process_tree_descendant_helper");
-        command.env("FORGRA_BOUNDED_PROCESS_MARKER", marker_path);
-        if let Some(delay) = std::env::var_os("FORGRA_BOUNDED_PROCESS_DELAY_MS") {
-            command.env("FORGRA_BOUNDED_PROCESS_DELAY_MS", delay);
-        }
-        let mut child = command.spawn().expect("spawn descendant helper");
-        std::fs::write(ready_path, b"ready").expect("write ready marker");
-        if std::env::var_os("FORGRA_BOUNDED_PROCESS_PARENT_EXIT").is_some() {
-            std::mem::forget(child);
-            std::process::exit(0);
-        }
-        thread::sleep(Duration::from_secs(30));
-        let _ = child.kill();
-        let _ = child.wait();
-    }
-
-    #[test]
-    #[ignore]
-    fn process_tree_descendant_helper() {
-        let Some(marker_path) = std::env::var_os("FORGRA_BOUNDED_PROCESS_MARKER") else {
-            return;
-        };
-        let delay = std::env::var("FORGRA_BOUNDED_PROCESS_DELAY_MS")
-            .ok()
-            .and_then(|delay| delay.parse::<u64>().ok())
-            .map(Duration::from_millis)
-            .unwrap_or_else(|| Duration::from_secs(4));
-        thread::sleep(delay);
-        std::fs::write(marker_path, b"alive").expect("write descendant marker");
-        thread::sleep(Duration::from_secs(30));
-    }
-
-    #[cfg(windows)]
-    #[test]
-    #[ignore]
-    fn windows_lock_parent_helper() {
-        let Some(lock_path) = std::env::var_os("FORGRA_BOUNDED_LOCK_PATH") else {
-            return;
-        };
-        let Some(ready_path) = std::env::var_os("FORGRA_BOUNDED_LOCK_READY") else {
-            return;
-        };
-        let mut command =
-            test_binary_command("bounded_process::tests::windows_lock_descendant_helper");
-        command.env("FORGRA_BOUNDED_LOCK_PATH", lock_path);
-        command.env("FORGRA_BOUNDED_LOCK_READY", ready_path);
-        command
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null());
-        let mut child = command.spawn().unwrap();
-        thread::sleep(Duration::from_secs(30));
-        let _ = child.kill();
-        let _ = child.wait();
-    }
-
-    #[cfg(windows)]
-    #[test]
-    #[ignore]
-    fn windows_lock_descendant_helper() {
-        use std::os::windows::fs::OpenOptionsExt;
-
-        let Some(lock_path) = std::env::var_os("FORGRA_BOUNDED_LOCK_PATH") else {
-            return;
-        };
-        let Some(ready_path) = std::env::var_os("FORGRA_BOUNDED_LOCK_READY") else {
-            return;
-        };
-        let _lock = std::fs::OpenOptions::new()
-            .create(true)
-            .truncate(false)
-            .read(true)
-            .write(true)
-            .share_mode(0)
-            .open(lock_path)
-            .unwrap();
-        std::fs::write(ready_path, b"ready").unwrap();
-        thread::sleep(Duration::from_secs(30));
     }
 
     #[test]
@@ -1552,9 +1454,9 @@ mod tests {
         "sleep 30"
     }
 
-    fn test_binary_command(test_name: &str) -> StdCommand {
-        let mut command = StdCommand::new(std::env::current_exe().expect("test binary path"));
-        command.args(["--ignored", "--exact", test_name]);
+    fn fixture_parent_command(dir: &std::path::Path) -> StdCommand {
+        let mut command = StdCommand::new(crate::test_support::fixture_exe(dir));
+        command.env("FORGRA_FIXTURE_CHILD_MODE", "bounded-parent");
         command
     }
 }

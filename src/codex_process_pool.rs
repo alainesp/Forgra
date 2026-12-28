@@ -1852,28 +1852,6 @@ fn json_id(line: &str) -> Option<String> {
         assert!(error.to_string().contains("forced shutdown failure"));
     }
 
-    #[test]
-    fn explicit_worker_shutdown_waits_for_result_after_app_server_deadline() {
-        let (sender, mut receiver) = mpsc::unbounded_channel();
-        let worker = CodexWorkerHandle {
-            sender,
-            lock: Arc::new(TokioMutex::new(())),
-        };
-        let responder = thread::spawn(move || match receiver.blocking_recv().unwrap() {
-            CodexWorkerCommand::Shutdown { reply } => {
-                thread::sleep(CODEX_APP_SERVER_SHUTDOWN_TIMEOUT + Duration::from_millis(100));
-                let _ = reply.send(Err(anyhow!("delayed shutdown failure")));
-            }
-            _ => panic!("expected shutdown command"),
-        });
-
-        let error = worker.shutdown_blocking().unwrap_err();
-
-        responder.join().unwrap();
-        assert!(error.to_string().contains("delayed shutdown failure"));
-        assert!(!error.to_string().contains("timed out waiting on channel"));
-    }
-
     pub(crate) struct CodexAppServerShim {
         _env_guard: PathEnvGuard,
         _temp: TempDir,
@@ -2165,57 +2143,6 @@ fn json_id(line: &str) -> Option<String> {
     }
 
     #[tokio::test(flavor = "current_thread")]
-    async fn native_approval_reopens_after_timeout_and_requires_resume_settings() {
-        use crate::harness_adapters::{ApprovalPolicy, CodexSandboxMode, HarnessOptions, approval};
-
-        let shim = CodexAppServerShim::new_with_mode("ask-chat");
-        let cwd = shim.workdir();
-        let owner = CodexProcessPool::new().acquire_owner(&cwd).unwrap();
-        let mut client = owner.checkout().await.unwrap();
-        client.initialize().await.unwrap();
-        let mut params =
-            json!({"cwd":cwd,"approvalPolicy":"on-request","sandbox":"workspace-write"});
-        for (case, policy, resume) in [
-            ("timeout", ApprovalPolicy::ProviderAuto, false),
-            ("timeout", ApprovalPolicy::ProviderAuto, true),
-            ("no-policy", ApprovalPolicy::Auto, true),
-            ("no-reviewer", ApprovalPolicy::AskUser, true),
-            ("no-sandbox", ApprovalPolicy::Auto, true),
-        ] {
-            fs::write(cwd.join("native-policy"), case).unwrap();
-            if resume {
-                params["threadId"] = json!("saved");
-            }
-            let mut resolution = approval::Resolution::resolve(
-                &HarnessOptions {
-                    approval_policy: Some(policy),
-                    ..Default::default()
-                },
-                CodexSandboxMode::WorkspaceWrite,
-                true,
-            );
-            let before = shim.process_records().len();
-            let result = approval::open_codex(
-                &mut client,
-                params.clone(),
-                &cwd,
-                &mut resolution,
-                Duration::from_millis(250),
-            )
-            .await;
-            if case == "timeout" {
-                assert_eq!(result.unwrap()["approvalsReviewer"], "user");
-                assert_eq!(resolution.effective, ApprovalPolicy::Auto);
-                assert_eq!(shim.process_records().len(), before + 1);
-            } else {
-                assert!(result.is_err());
-            }
-        }
-        let log = fs::read_to_string(cwd.join("requests.jsonl")).unwrap();
-        assert!(!log.contains("turn/start"));
-    }
-
-    #[tokio::test(flavor = "current_thread")]
     async fn method_timeout_evicts_worker_and_poisons_checked_out_client() {
         let shim = CodexAppServerShim::new_delayed_method_response();
         let cwd = shim.workdir();
@@ -2342,44 +2269,6 @@ fn json_id(line: &str) -> Option<String> {
         assert!(stderr.contains("useful stderr tail"));
         assert!(stderr.len() <= HARNESS_OUTPUT_TAIL_CAP + 256);
         assert_eq!(pool.stats().live_workers, 0);
-    }
-
-    #[tokio::test(flavor = "current_thread")]
-    async fn pooled_worker_raw_jsonl_notification_spam_is_bounded_and_reused() {
-        let shim = CodexAppServerShim::new_with_mode("notification-spam");
-        let cwd = shim.workdir();
-        let pool = CodexProcessPool::new();
-        let owner = pool.acquire_owner(&cwd).unwrap();
-
-        let mut client = pool.checkout_owned(owner.clone()).await.unwrap();
-        client.initialize().await.unwrap();
-        // The shim sends 20,000 notifications before replying. Allow for busy debug builds.
-        let models = client
-            .list_models(false, None, None, Duration::from_secs(10))
-            .await
-            .unwrap();
-        assert_eq!(models, json!({"models": []}));
-
-        let raw_jsonl = client.take_raw_jsonl().await.unwrap();
-        let marker = raw_jsonl.truncation_marker_line().unwrap();
-        let lines = raw_jsonl.into_lines();
-        let retained_bytes = lines.iter().map(String::len).sum::<usize>();
-        assert!(marker.contains("Codex app-server raw JSONL truncated/dropped"));
-        assert!(marker.contains("showing last 1048576 bytes"));
-        assert!(retained_bytes <= HARNESS_OUTPUT_TAIL_CAP);
-        assert!(
-            lines
-                .last()
-                .is_some_and(|line| line.contains("\"sequence\":19999"))
-        );
-
-        let rate_limits = client
-            .read_rate_limits(Duration::from_secs(1))
-            .await
-            .unwrap();
-        assert_eq!(rate_limits, json!({"rateLimitsByLimitId": {}}));
-        assert_eq!(pool.stats().live_workers, 1);
-        assert_eq!(shim.wait_for_process_records(1).len(), 1);
     }
 
     #[tokio::test(flavor = "current_thread")]

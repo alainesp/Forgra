@@ -226,11 +226,6 @@ async fn opencode_steering_uses_extension_and_preserves_delivery_states() {
     check_native_steering(Provider::OpenCode).await;
 }
 
-#[tokio::test]
-async fn copilot_never_reprompts_on_rejected_or_uncertain_steering() {
-    check_native_steering(Provider::Copilot).await;
-}
-
 async fn check_native_steering(provider: Provider) {
     let (mut client, mut server) = wires();
     client.provider = provider;

@@ -407,7 +407,7 @@ impl TuiApp {
     }
 }
 
-#[cfg(all(test, feature = "tui-harness-tests"))]
+#[cfg(test)]
 impl TuiApp {
     pub(in crate::tui) fn seed_permission_preview(&mut self, provider: Provider, mode: Mode) {
         let cwd = self.chat_launch_cwd().unwrap();

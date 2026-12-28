@@ -1,9 +1,9 @@
 mod opencode;
 mod deps {
-    #[cfg(all(test, feature = "tui-harness-tests"))]
+    #[cfg(test)]
     pub(super) use super::guarded_fs as fs;
     pub(super) use std::collections::{BTreeMap, BTreeSet, VecDeque};
-    #[cfg(not(all(test, feature = "tui-harness-tests")))]
+    #[cfg(not(test))]
     pub(super) use std::fs;
     pub(super) use std::io::{self, Cursor, Read, Write};
     pub(super) use std::path::{Path, PathBuf};
@@ -255,17 +255,8 @@ fn step_display_name(id: &str) -> &str {
     }
 }
 
-#[cfg(all(test, feature = "tui-harness-tests"))]
-pub(crate) use scheduler::{
-    assert_plan_subtask_launch, assert_plan_subtask_launch_choice, prepare_tui_launch,
-    reopen_owning_tui, resume_task_with_owning_tui,
-};
-
-#[cfg(all(test, feature = "tui-harness-tests"))]
+#[cfg(test)]
 mod tests;
 
-#[cfg(all(test, feature = "tui-harness-tests"))]
-pub(crate) use tests::save_low_automatic_split_thresholds;
-
-#[cfg(all(test, feature = "tui-harness-tests"))]
+#[cfg(test)]
 pub(crate) mod guarded_fs;

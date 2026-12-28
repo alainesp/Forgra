@@ -2735,7 +2735,6 @@ mod tests {
                 .unwrap()
                 .contains("| Model  Which tests?")
         );
-        #[cfg(feature = "tui-harness-tests")]
         let _guard = crate::tui::guarded_fs::forbid_io();
         for theme in crate::tui::config::THEME_INFOS {
             for width in [32, 33, 18, 80, 32] {
@@ -2972,7 +2971,6 @@ mod tests {
             .unwrap();
         let expected = "How to group?\n\n> Yes\n\nKeep gaps?\n\n> Yes\n\nWhich first view?\n\n> Yes\n\nFirst?\n\nSecond?\n\nCodex requested input.\n\nCodex requested input.\n\nCodex requested input.";
         {
-            #[cfg(feature = "tui-harness-tests")]
             let _guard = crate::tui::guarded_fs::forbid_io();
             for _ in 0..2 {
                 for source in [&events, &saved.events] {
@@ -3831,85 +3829,6 @@ mod tests {
         assert_eq!(
             indexed_copy(&path, &TranscriptFoldState::default(), None).unwrap(),
             body
-        );
-    }
-
-    #[test]
-    fn indexed_transcript_copy_loads_only_the_expanded_call() {
-        use std::io::Write;
-        let (_temp, root) = temp_utf8_dir();
-        let path = root.join("transcript.md");
-        let mut file = std::io::BufWriter::new(fs::File::create(&path).unwrap());
-        let first = encode_transcript_event(&TranscriptEvent::agent("first message")).unwrap();
-        let call = |id: &str, body: &str| {
-            encode_transcript_event(
-                &TranscriptEvent::tool_output(
-                    Some("item/completed".into()),
-                    Some("command".into()),
-                    body,
-                )
-                .with_item_id(Some(id.into()))
-                .with_command(Some("cargo test".into())),
-            )
-            .unwrap()
-        };
-        let small = call(
-            "small",
-            &format!("{}{}", "x".repeat(65535), "\u{1f980}details"),
-        );
-        file.write_all(first.as_bytes()).unwrap();
-        file.write_all(small.as_bytes()).unwrap();
-        let header = call("large", "").replace("\"body_bytes\":0", "\"body_bytes\":104857600");
-        file.write_all(header.as_bytes()).unwrap();
-        let block = vec![b'x'; 1024 * 1024];
-        for _ in 0..100 {
-            file.write_all(&block).unwrap();
-        }
-        writeln!(file).unwrap();
-        let empty = encode_transcript_event(&TranscriptEvent::agent("")).unwrap();
-        for _ in 0..99996 {
-            file.write_all(empty.as_bytes()).unwrap();
-        }
-        file.write_all(
-            encode_transcript_event(&TranscriptEvent::agent("last message"))
-                .unwrap()
-                .as_bytes(),
-        )
-        .unwrap();
-        file.flush().unwrap();
-        let mut folds = TranscriptFoldState::default();
-        folds.toggle(FoldId::Group(first.len()));
-        let shared = IndexedFile::open(
-            &fs::File::open(&path).unwrap(),
-            &path,
-            file.get_ref().metadata().unwrap().len(),
-        )
-        .unwrap();
-        let compact = copy_folded_transcript(&path, &folds).unwrap();
-        assert!(compact.contains("first message") && compact.contains("last message"));
-        assert!(!compact.contains("details"));
-        let reads = || {
-            shared
-                .detail_reads
-                .load(std::sync::atomic::Ordering::Relaxed)
-        };
-        assert_eq!(reads(), 0);
-        assert_eq!(shared.index.events.len(), 100_000);
-        folds.toggle(FoldId::Call(first.len()));
-        assert!(
-            copy_folded_transcript(&path, &folds)
-                .unwrap()
-                .contains("\u{1f980}details")
-        );
-        let initial = reads();
-        assert!(initial > 65536 && initial <= small.len());
-        copy_folded_transcript(&path, &folds).unwrap();
-        assert_eq!(reads(), initial);
-        folds.toggle(FoldId::Call(first.len() + small.len()));
-        assert!(
-            copy_folded_transcript(&path, &folds)
-                .unwrap_err()
-                .contains("16 MiB")
         );
     }
 

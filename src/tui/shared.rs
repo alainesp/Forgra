@@ -480,24 +480,24 @@ pub(in crate::tui) fn format_byte_size(bytes: u64) -> String {
     format!("{value:.1} {}", UNITS[unit_index])
 }
 
-#[cfg(all(test, feature = "tui-harness-tests"))]
+#[cfg(test)]
 thread_local! {
     static RUNNING_STATUS_FRAME_OVERRIDE: std::cell::Cell<Option<usize>> =
         const { std::cell::Cell::new(None) };
 }
 
-#[cfg(all(test, feature = "tui-harness-tests"))]
+#[cfg(test)]
 pub(super) struct RunningStatusFrameOverride {
     previous: Option<usize>,
 }
 
-#[cfg(all(test, feature = "tui-harness-tests"))]
+#[cfg(test)]
 pub(super) fn override_tui_running_status_frame(frame: usize) -> RunningStatusFrameOverride {
     let previous = RUNNING_STATUS_FRAME_OVERRIDE.with(|slot| slot.replace(Some(frame % 4)));
     RunningStatusFrameOverride { previous }
 }
 
-#[cfg(all(test, feature = "tui-harness-tests"))]
+#[cfg(test)]
 impl Drop for RunningStatusFrameOverride {
     fn drop(&mut self) {
         RUNNING_STATUS_FRAME_OVERRIDE.with(|slot| slot.set(self.previous));
@@ -505,7 +505,7 @@ impl Drop for RunningStatusFrameOverride {
 }
 
 pub(super) fn tui_running_status_frame() -> usize {
-    #[cfg(all(test, feature = "tui-harness-tests"))]
+    #[cfg(test)]
     if let Some(frame) = RUNNING_STATUS_FRAME_OVERRIDE.with(std::cell::Cell::get) {
         return frame;
     }

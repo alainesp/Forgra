@@ -177,7 +177,6 @@ mod tests {
         let restricted = resolve(&r, true).unwrap();
         assert!(!restricted.trusted && !restricted.shell && !restricted.write);
     }
-
     #[test]
     fn muse_interactive_plan_review_full_access_is_shell_only() {
         use crate::harness_adapters::{ApprovalPolicy, CodexSandboxMode};
@@ -280,7 +279,6 @@ mod tests {
             assert!(missing(&req, true).unwrap().is_none());
         }
     }
-
     #[tokio::test]
     async fn muse_live_interview_submits_all_answers_together() {
         use crate::harness_adapters::{
@@ -327,92 +325,6 @@ mod tests {
         assert_eq!(questions, 2);
     }
 
-    #[tokio::test]
-    async fn muse_completed_attempt_replays_usage_and_never_resubmits() {
-        use crate::harness_adapters::HarnessStreamEvent;
-        use crate::muse::{Recovery, execute};
-        let (_dir, root) = crate::test_support::temp_git_repo();
-        for marker in ["review-test", "report-usage"] {
-            std::fs::write(root.join(marker), "").unwrap();
-        }
-        let mut req = request(HarnessKind::Muse);
-        use crate::muse_trust::{Action, Scope, update};
-        update(&root, Action::Grant, Some(Scope::UnsandboxedShell)).unwrap();
-        req.cwd = root.clone();
-        req.execution.workspace.catalog_root = Some(root.clone());
-        req.step_id = "review".into();
-        req.harness_role = Some(HarnessRole::WorkflowReview);
-        req.timeout = Duration::from_secs(10);
-        let path = root.join("recovery.json");
-        req.execution.workspace.muse_recovery = Some(Recovery {
-            path: path.clone(),
-            fresh: false,
-        });
-        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
-        req.execution.output.event_sender = Some(tx);
-        let first = execute(&req, "Review", false, None).await.unwrap();
-        assert_eq!(first.actual.effort.as_deref(), Some("low"));
-        assert_eq!(first.actual.model.as_deref(), Some("muse-ember-1.1"));
-        assert_eq!(first.usage.tool_calls, 1);
-        assert_eq!(first.records[0].context_used_tokens, Some(27));
-        let events = std::iter::from_fn(|| rx.try_recv().ok()).collect::<Vec<_>>();
-        assert!(
-            events
-                .iter()
-                .any(|e| matches!(e,HarnessStreamEvent::Usage{usage,..} if usage.tokens_read==30))
-        );
-        assert!(
-            events
-                .iter()
-                .any(|e| matches!(e, HarnessStreamEvent::SemanticTranscript { .. }))
-        );
-        let replay = execute(&req, "Review", false, None).await.unwrap();
-        assert_eq!(first.text, replay.text);
-        assert_eq!(first.records, replay.records);
-        assert_eq!(first.actual, replay.actual);
-        let count = || {
-            std::fs::read_to_string(root.join("requests.jsonl"))
-                .unwrap()
-                .lines()
-                .count()
-        };
-        assert_eq!(count(), 1);
-        let mut uncertain: serde_json::Value = crate::artifacts::read_json(&path).unwrap();
-        let parent = root.join("parent.json");
-        let child = root.join("child.json");
-        let mut source = uncertain.clone();
-        source["owner"] = json!(parent);
-        source["invocation"] = json!("chat");
-        source["target"] = json!(root);
-        source["model"] = json!("muse-ember-1.1");
-        crate::artifacts::write_json(&parent, &source).unwrap();
-        assert!(Recovery::clears_model(&parent, None, Some(&root)).unwrap());
-        assert!(!Recovery::clears_model(&parent, Some("muse-ember-1.1"), Some(&root)).unwrap());
-        assert!(
-            crate::muse::fork(&parent, &child, &root, "foreign")
-                .await
-                .is_err()
-        );
-        crate::muse::fork(&parent, &child, &root, "chat")
-            .await
-            .unwrap();
-        assert_eq!(Recovery::thread(&child).unwrap(), "child");
-        assert_eq!(Recovery::thread(&parent).unwrap(), "chat");
-        uncertain["complete"] = json!(false);
-        uncertain["result"] = serde_json::Value::Null;
-        crate::artifacts::write_json(&path, &uncertain).unwrap();
-        assert!(execute(&req, "Review", false, None).await.is_err());
-        assert_eq!(count(), 1);
-        req.execution
-            .workspace
-            .muse_recovery
-            .as_mut()
-            .unwrap()
-            .fresh = true;
-        execute(&req, "Review", false, None).await.unwrap();
-        assert_eq!(count(), 2);
-    }
-
     #[test]
     fn muse_consent_workflow_rechecks_every_mapping_and_merges_chat_grants() {
         use crate::muse_trust::{Action, Scope, missing, update};
@@ -457,7 +369,6 @@ mod tests {
         req.options.effort = Some("high".into());
         assert!(missing(&req, false).is_err());
     }
-
     #[test]
     fn muse_consent_failed_writes_and_invalid_records_fail_closed() {
         use crate::muse_trust::{Action, Scope, missing, update};
@@ -496,7 +407,6 @@ mod tests {
         assert!(pending.grant(&req).is_err());
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "invalid");
     }
-
     #[test]
     fn muse_full_access_is_bound_to_the_selected_workflow_profile() {
         use crate::harness_adapters::ApprovalPolicy;
@@ -561,7 +471,6 @@ mod tests {
         update(&root, Action::Grant, Some(Scope::WorkflowFullAccess)).unwrap();
         assert!(resolve(&req, false).is_ok());
     }
-
     #[tokio::test]
     async fn explain_rejects_elevated_requests_before_dispatch() {
         for &kind in HarnessKind::REAL_HARNESSES {

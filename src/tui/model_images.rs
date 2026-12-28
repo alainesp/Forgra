@@ -180,7 +180,7 @@ pub(super) struct Images {
     history_revision: u64,
     graphics: Graphics,
     pub dialog: Option<Projection>,
-    #[cfg(all(test, feature = "tui-harness-tests"))]
+    #[cfg(test)]
     pub test_viewer: Option<std::sync::mpsc::Sender<markdown::navigation::Request>>,
 }
 
@@ -205,7 +205,7 @@ impl Images {
             history_revision: image_history::revision(),
             graphics: Default::default(),
             dialog: None,
-            #[cfg(all(test, feature = "tui-harness-tests"))]
+            #[cfg(test)]
             test_viewer: None,
         }
     }

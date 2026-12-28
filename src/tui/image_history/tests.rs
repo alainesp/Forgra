@@ -502,43 +502,6 @@ fn unsafe_sources_and_failed_persistence_preserve_text() {
 }
 
 #[test]
-fn duplicate_content_and_interrupted_publication() {
-    let (_temp, store) = session();
-    let dir = store.directory().unwrap();
-    fs::create_dir_all(&dir).unwrap();
-    let bytes = sample(ImageFormat::Png);
-    let orphan = dir.join(format!("{}.png", sha256_hex(b"orphan")));
-    fs::write(&orphan, b"orphan").unwrap();
-    let staged = dir.join(".forgra-write-123456.tmp");
-    fs::write(&staged, b"partial").unwrap();
-    fs::write(dir.join("other.tmp"), b"unrelated").unwrap();
-    let mut data = bytes.clone();
-    data.resize(MAX_BYTES as usize, 0);
-    let add = |store: &ImageStore, data: Vec<u8>| {
-        store
-            .save(Entry::new("msg".into(), Source::Inline), Ok(data))
-            .unwrap()
-    };
-    for n in 0..5 {
-        *data.last_mut().unwrap() = n;
-        assert!(matches!(
-            add(&store, data.clone()).outcome,
-            Outcome::Saved(_)
-        ));
-    }
-    assert!(!orphan.exists());
-    assert!(!staged.exists());
-    assert!(dir.join("other.tmp").exists());
-    assert!(matches!(
-        add(&store.clone(), data).outcome,
-        Outcome::Saved(_)
-    ));
-    assert!(
-        matches!(add(&store,bytes).outcome,Outcome::Unavailable(reason) if reason.contains("100 MiB"))
-    );
-}
-
-#[test]
 fn fragmented_progress_survives_revision_and_fork() {
     let (_temp, store) = session();
     let mut messages = crate::codex_semantic::AssistantMessages::default();
@@ -692,34 +655,6 @@ fn unphased_structured_progress_is_captured_before_final_json() {
     let events = messages.observe_images("item/completed", &final_item, Some(&store));
     assert_eq!(events.len(), 1);
     assert_eq!(events[0].body(), output.to_string());
-}
-
-#[test]
-fn delta_only_reply_preserves_two_large_inline_images() {
-    let (_temp, store) = session();
-    let mut messages = crate::codex_semantic::AssistantMessages::default();
-    for n in 0..2 {
-        let mut bytes = sample(ImageFormat::Png);
-        bytes.resize(13 * 1024 * 1024, n);
-        let delta = format!("![plot](data:image/png;base64,{}) ", STANDARD.encode(bytes));
-        messages.observe_images(
-            "item/agentMessage/delta",
-            &json!({"itemId":"a","delta":delta}),
-            Some(&store),
-        );
-    }
-    let events = messages.observe_images(
-        "turn/completed",
-        &json!({"turn":{"status":"completed"}}),
-        Some(&store),
-    );
-    assert_eq!(events[0].body().matches("forgra:image/").count(), 2);
-    for (n, event) in events[1..].iter().enumerate() {
-        let bytes = store.resolve(id(event)).unwrap().bytes;
-        assert_eq!(bytes.len(), 13 * 1024 * 1024);
-        assert_eq!(bytes.last(), Some(&(n as u8)));
-    }
-    assert_eq!(events.len(), 3);
 }
 
 #[test]

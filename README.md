@@ -264,7 +264,7 @@ cargo clippy --all-targets -- -D warnings
 cargo nextest run
 ```
 
-[Cargo aliases](.cargo/config.toml) include `cargo test-tui`, `cargo test-cli`, `cargo clippy-full`, and `cargo test-full`. See the [maintainer guide](AGENTS.md) for validation rules and the guides to [simplification](docs/simplify.md) and [Windows profiling](docs/profiling.md).
+[Cargo aliases](.cargo/config.toml) include the focused `cargo test-tui` and `cargo test-cli` filters; the default `cargo nextest run` executes the complete suite. See the [maintainer guide](AGENTS.md) for validation rules and the guides to [simplification](docs/simplify.md) and [Windows profiling](docs/profiling.md).
 
 ### Sharing builds across worktrees
 

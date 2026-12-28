@@ -179,9 +179,9 @@ Without a live answer channel, or if the interrupt fails, Forgra saves the batch
 
 ## Deterministic fixtures
 
-Library tests install the dependency-free executable built by [build.rs](../tests/fixtures/build.rs) and embedded in the test binary. The Cargo binary uses the same source with `cli-integration-tests` for ACP and Doctor. The fixture also serves deterministic OpenCode CLI and ACP responses (`opencode models --standalone`, `debug agents --standalone`, session config options, steering, usage, compaction, and Plan proposals). Set `FORGRA_FAKE_AGENT_RECORD` to the invocation log path and select behavior with `FORGRA_FAKE_AGENT_MODE`. Prefer the fake adapter for task-runner unit tests.
+Library tests install the executable built by [build.rs](../tests/fixtures/build.rs) and embedded in the test binary; the CLI and ACP integration targets use the same embedded fixture for ACP and Doctor. The fixture also serves deterministic OpenCode CLI and ACP responses (`opencode models --standalone`, `debug agents --standalone`, session config options, steering, usage, compaction, and Plan proposals). Set `FORGRA_FAKE_AGENT_RECORD` to the invocation log path and select behavior with `FORGRA_FAKE_AGENT_MODE`. Prefer the fake adapter for task-runner unit tests.
 
-Run focused protocol regressions and use `cargo test-tui` for TUI changes. Broad live-session changes require `cargo test-full`, which includes the gated suites. Follow the [scheduled Tests guidance](../AGENTS.md#validation).
+Run focused protocol regressions and use `cargo test-tui` for TUI changes. Broad live-session changes run the complete default suite (`cargo nextest run`). Follow the [scheduled Tests guidance](../AGENTS.md#validation).
 
 ## Failure triage
 

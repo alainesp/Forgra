@@ -141,7 +141,7 @@ impl ComposerMode {
         COMPOSER_MODE_INFOS.iter().map(|info| info.mode)
     }
 
-    #[cfg(all(test, feature = "tui-harness-tests"))]
+    #[cfg(test)]
     pub(super) fn from_id(id: &str) -> Option<Self> {
         COMPOSER_MODE_INFOS
             .iter()
@@ -413,7 +413,7 @@ pub(super) struct ComposerState {
     pub(super) selection_preferred_column: Option<ComposerSelectionColumn>,
     pub(super) collapsed_pastes: Vec<CollapsedPasteBlock>,
     pub(super) prompt_render_cache: Option<ComposerPromptRenderCache>,
-    #[cfg(all(test, feature = "tui-harness-tests"))]
+    #[cfg(test)]
     pub(super) prompt_render_cache_generation: u64,
     pub(super) image_attachments: Vec<ComposerImageAttachment>,
     pub(super) focus: ComposerFocus,
@@ -496,7 +496,7 @@ impl ComposerState {
             failed_inputs: Vec::new(),
             collapsed_pastes: Vec::new(),
             prompt_render_cache: None,
-            #[cfg(all(test, feature = "tui-harness-tests"))]
+            #[cfg(test)]
             prompt_render_cache_generation: 0,
             image_attachments: Vec::new(),
             focus: ComposerFocus::Prompt,
@@ -1985,7 +1985,7 @@ impl TuiApp {
             mention_ranges,
             syntax_ranges,
         };
-        #[cfg(all(test, feature = "tui-harness-tests"))]
+        #[cfg(test)]
         {
             self.composer.prompt_render_cache_generation = self
                 .composer
@@ -2001,8 +2001,6 @@ impl TuiApp {
                 skill_names,
             },
             data: data.clone(),
-            #[cfg(all(test, feature = "tui-harness-tests"))]
-            generation: self.composer.prompt_render_cache_generation,
         });
         data
     }
@@ -5377,24 +5375,6 @@ impl TuiApp {
 
     pub(super) fn reset_file_mention_candidate_refresh_session(&mut self) {
         self.file_mention_candidate_refresh_session = None;
-    }
-
-    #[cfg(all(test, feature = "tui-harness-tests"))]
-    pub(super) fn handle_file_mention_candidates_loaded(
-        &mut self,
-        request_id: u64,
-        candidates: Vec<FileMentionCandidate>,
-    ) {
-        if self.file_mention_candidate_refresh_pending != Some(request_id) {
-            return;
-        }
-        self.file_mention_candidate_refresh_pending = None;
-        self.file_mention_candidates = candidates;
-        if !self.prompt_has_selection()
-            && file_mention_token_at(&self.composer.prompt, self.composer.cursor).is_some()
-        {
-            self.refresh_file_completion(true);
-        }
     }
 
     fn chat_modes_enabled(&self) -> bool {
@@ -10598,12 +10578,6 @@ impl TuiApp {
             .map_or(&self.forgra_config, |cached| &cached.config)
     }
 
-    #[cfg(all(test, feature = "tui-harness-tests"))]
-    fn composer_profiles_root(&self) -> &Utf8Path {
-        self.composer_profile_cache()
-            .map_or(self.state_dir.as_path(), |cached| cached.root.as_path())
-    }
-
     pub(super) fn effective_composer_target_config(
         &self,
         harness: InteractiveHarness,
@@ -10742,16 +10716,6 @@ impl TuiApp {
         config.model = resolved.model;
         config.effort = resolved.effort;
         config
-    }
-
-    #[cfg(all(test, feature = "tui-harness-tests"))]
-    pub(super) fn interactive_harness_options(
-        &self,
-        harness: InteractiveHarness,
-        preset: InteractivePreset,
-    ) -> HarnessOptions {
-        self.interactive_harness_options_for_launch(self.composer_profiles_root(), harness, preset)
-            .unwrap()
     }
 
     pub(super) fn interactive_harness_options_for_launch(

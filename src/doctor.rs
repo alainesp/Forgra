@@ -1175,12 +1175,11 @@ mod tests {
     fn command_version_timeout_returns_promptly() {
         let temp = tempdir().unwrap();
         let hanging = write_version_script(temp.path(), "hanging-version", ScriptMode::Hanging);
-        let test_binary = std::env::current_exe().unwrap();
-        // Starting the test binary and locking the file are part of the probe's deadline.
+        // Starting the fixture binary and locking the file are part of the probe's deadline.
         let timeout = DOCTOR_PROBE_TIMEOUT;
         let started = Instant::now();
 
-        assert!(command_version(&hanging, &[test_binary.to_str().unwrap()]).is_none());
+        assert!(command_version(&hanging, &[]).is_none());
         let elapsed = started.elapsed();
         assert!(
             (timeout..timeout + Duration::from_secs(2)).contains(&elapsed),
@@ -1205,11 +1204,7 @@ mod tests {
             child.creation_flags(windows_sys::Win32::System::Threading::CREATE_NO_WINDOW);
         }
         let output = child
-            .args([
-                "--ignored",
-                "--exact",
-                "doctor::tests::console_title_probe_descendant",
-            ])
+            .args(["--exact", "doctor::tests::console_title_probe_descendant"])
             .env("FORGRA_TEST_TITLE_PROBE_SCRIPT", &probe)
             .output()
             .unwrap();
@@ -1223,7 +1218,6 @@ mod tests {
 
     #[cfg(windows)]
     #[test]
-    #[ignore = "spawned by the console title probe test"]
     fn console_title_probe_descendant() {
         use windows_sys::Win32::System::Console::{GetConsoleTitleW, SetConsoleTitleW};
 
@@ -1260,20 +1254,6 @@ mod tests {
         assert_eq!(console_title(), expected_title);
     }
 
-    #[test]
-    #[ignore = "spawned by the hanging version probe"]
-    fn version_probe_descendant() {
-        use std::io::Write;
-
-        let Some(path) = std::env::var_os("FORGRA_TEST_VERSION_PROBE_LOCK") else {
-            return;
-        };
-        let mut lock = fs::File::create_new(path).unwrap();
-        lock.lock().unwrap();
-        lock.write_all(b"ready").unwrap();
-        std::thread::sleep(Duration::from_secs(30));
-    }
-
     enum ScriptMode {
         Stdout,
         Stderr,
@@ -1300,10 +1280,13 @@ mod tests {
             }
             MuseScriptMode::Empty => "@echo off\r\nexit /b 0\r\n".to_owned(),
             MuseScriptMode::Failure => "@echo off\r\necho failed 1>&2\r\nexit /b 7\r\n".to_owned(),
-            MuseScriptMode::Hanging => format!(
-                "@echo off\r\nset \"FORGRA_TEST_VERSION_PROBE_LOCK=%~dp0descendant.lock\"\r\n\"{}\" --ignored --exact doctor::tests::version_probe_descendant\r\n",
-                std::env::current_exe().unwrap().display()
-            ),
+            MuseScriptMode::Hanging => {
+                let exe = crate::test_support::fixture_exe(dir);
+                format!(
+                    "@echo off\r\nset \"FORGRA_TEST_VERSION_PROBE_LOCK=%~dp0descendant.lock\"\r\nset \"FORGRA_FIXTURE_CHILD_MODE=version-probe\"\r\n\"{}\"\r\n",
+                    exe.display()
+                )
+            }
         };
         fs::write(&path, body).unwrap();
         path
@@ -1338,10 +1321,13 @@ mod tests {
             }
             MuseScriptMode::Empty => "#!/bin/sh\nexit 0\n".to_owned(),
             MuseScriptMode::Failure => "#!/bin/sh\necho failed >&2\nexit 7\n".to_owned(),
-            MuseScriptMode::Hanging => format!(
-                "#!/bin/sh\nexport FORGRA_TEST_VERSION_PROBE_LOCK=\"$(dirname \"$0\")/descendant.lock\"\n'{}' --ignored --exact doctor::tests::version_probe_descendant\nexit $?\n",
-                std::env::current_exe().unwrap().display()
-            ),
+            MuseScriptMode::Hanging => {
+                let exe = crate::test_support::fixture_exe(dir);
+                format!(
+                    "#!/bin/sh\nexport FORGRA_TEST_VERSION_PROBE_LOCK=\"$(dirname \"$0\")/descendant.lock\"\nexport FORGRA_FIXTURE_CHILD_MODE=version-probe\n'{}'\nexit $?\n",
+                    exe.display()
+                )
+            }
         };
         fs::write(&path, body).unwrap();
         let mut permissions = fs::metadata(&path).unwrap().permissions();
@@ -1408,11 +1394,13 @@ mod tests {
             ScriptMode::Stderr => format!("@echo off\r\necho {name} 1.0 1>&2\r\n"),
             ScriptMode::Empty => "@echo off\r\nexit /b 0\r\n".to_owned(),
             ScriptMode::Failure => "@echo off\r\necho failed 1>&2\r\nexit /b 7\r\n".to_owned(),
-            ScriptMode::Hanging => concat!(
-                "@echo off\r\nset \"FORGRA_TEST_VERSION_PROBE_LOCK=%~dp0descendant.lock\"\r\n",
-                "\"%~1\" --ignored --exact doctor::tests::version_probe_descendant\r\n",
-            )
-            .to_owned(),
+            ScriptMode::Hanging => {
+                let exe = crate::test_support::fixture_exe(dir);
+                format!(
+                    "@echo off\r\nset \"FORGRA_TEST_VERSION_PROBE_LOCK=%~dp0descendant.lock\"\r\nset \"FORGRA_FIXTURE_CHILD_MODE=version-probe\"\r\n\"{}\"\r\n",
+                    exe.display()
+                )
+            }
         };
         fs::write(&path, body).unwrap();
         path
@@ -1428,11 +1416,13 @@ mod tests {
             ScriptMode::Stderr => format!("#!/bin/sh\nprintf '%s\\n' '{name} 1.0' >&2\n"),
             ScriptMode::Empty => "#!/bin/sh\nexit 0\n".to_owned(),
             ScriptMode::Failure => "#!/bin/sh\necho failed >&2\nexit 7\n".to_owned(),
-            ScriptMode::Hanging => concat!(
-                "#!/bin/sh\nexport FORGRA_TEST_VERSION_PROBE_LOCK=\"$(dirname \"$0\")/descendant.lock\"\n",
-                "\"$1\" --ignored --exact doctor::tests::version_probe_descendant\nexit $?\n",
-            )
-            .to_owned(),
+            ScriptMode::Hanging => {
+                let exe = crate::test_support::fixture_exe(dir);
+                format!(
+                    "#!/bin/sh\nexport FORGRA_TEST_VERSION_PROBE_LOCK=\"$(dirname \"$0\")/descendant.lock\"\nexport FORGRA_FIXTURE_CHILD_MODE=version-probe\n'{}'\nexit $?\n",
+                    exe.display()
+                )
+            }
         };
         fs::write(&path, body).unwrap();
         let mut permissions = fs::metadata(&path).unwrap().permissions();

@@ -28,15 +28,6 @@ pub(in crate::tui::tasks) fn saved_task_parser(size: HarnessTerminalSize) -> vt1
     )
 }
 
-#[cfg(all(test, feature = "tui-harness-tests"))]
-pub(in crate::tui) fn task_transcript_replay_bytes(
-    _run: &RecentTask,
-    transcript_path: &Utf8Path,
-    _file_len: u64,
-) -> Vec<u8> {
-    task_transcript_replay_render(transcript_path, IconMode::default(), 0).bytes
-}
-
 pub(in crate::tui::tasks) struct TaskTranscriptReplayRender {
     pub(in crate::tui::tasks) bytes: Vec<u8>,
     pub(in crate::tui::tasks) has_running_commands: bool,

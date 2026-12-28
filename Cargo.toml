@@ -9,23 +9,9 @@ build = "tests/fixtures/build.rs"
 [profile.dev]
 debug = "line-tables-only"
 
-[features]
-default = []
-full-test-suite = [
-    "tui-harness-tests",
-    "cli-integration-tests",
-]
-tui-harness-tests = []
-cli-integration-tests = []
-
 [[bin]]
 name = "forgra"
 path = "src/main.rs"
-
-[[bin]]
-name = "fake_harness"
-path = "tests/fixtures/fake_harness.rs"
-required-features = ["cli-integration-tests"]
 
 [[bin]]
 name = "profiler_tool"
@@ -34,12 +20,10 @@ path = "src/bin/profiler_tool.rs"
 [[test]]
 name = "acp"
 path = "tests/acp.rs"
-required-features = ["cli-integration-tests"]
 
 [[test]]
 name = "cli"
 path = "tests/cli.rs"
-required-features = ["cli-integration-tests"]
 
 [dependencies]
 acp-adapter = "=0.23.0"
@@ -99,7 +83,11 @@ libc = "0.2"
 arboard = { version = "3", features = ["wayland-data-control"] }
 
 [build-dependencies]
+acp-adapter = "=0.23.0"
+anyhow = "1.0.98"
+serde_json = "1.0.140"
 tempfile = "3.20.0"
+uuid = { version = "1.17.0", features = ["serde", "v4", "v7"] }
 
 [dev-dependencies]
 assert_cmd = "2.0.17"

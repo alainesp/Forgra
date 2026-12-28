@@ -805,7 +805,7 @@ impl TuiApp {
         }
     }
 
-    #[cfg(all(test, feature = "tui-harness-tests"))]
+    #[cfg(test)]
     pub(in crate::tui) fn handle_mouse_event(&mut self, mouse: MouseEvent) {
         let (app_tx, _) = mpsc::unbounded_channel();
         let (log_tx, _) = mpsc::unbounded_channel();

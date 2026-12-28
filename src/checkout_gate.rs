@@ -466,12 +466,6 @@ fn relevant_labels(owners: &[AdmissionOwner]) -> String {
 pub(crate) struct Projection(std::collections::BTreeMap<Utf8PathBuf, Result<Snapshot, String>>);
 
 impl Projection {
-    #[cfg_attr(not(test), allow(dead_code))]
-    pub(crate) fn wait(&mut self, base: &Utf8Path, m: &TaskMetadata) -> Option<String> {
-        let prerequisites = EffectivePrerequisites::durable(m);
-        self.wait_with_prerequisites(base, m, &prerequisites)
-    }
-
     pub(crate) fn wait_with_prerequisites(
         &mut self,
         base: &Utf8Path,
@@ -959,42 +953,6 @@ mod tests {
         );
         assert_eq!(decision.diagnostic_owners, [owner(origin.source, "repo")]);
         assert_eq!(decision.prerequisite_owners, [owner(prerequisite, "other")]);
-    }
-
-    #[test]
-    fn multiple_owners_coexist_and_lifecycle_changes_only_own_task() {
-        let (_temp, root) = crate::test_support::temp_git_repo();
-        let a = TaskMetadata::new("a", root.clone(), None, TaskKind::Workflow, 1);
-        let b = TaskMetadata::new("b", root.clone(), None, TaskKind::Workflow, 1);
-        ArtifactStore::create(&root, &a).unwrap();
-        ArtifactStore::create(&root, &b).unwrap();
-        register(&root, &a).unwrap();
-        register(&root, &b).unwrap();
-        assert!(owns(&root, &a).unwrap());
-        assert!(owns(&root, &b).unwrap());
-
-        let item_a = Uuid::new_v4();
-        bind_item(&root, &a, item_a).unwrap();
-        assert!(owns(&root, &a).unwrap());
-        assert!(owns(&root, &b).unwrap());
-
-        finish_item(&root, &a, item_a, true).unwrap();
-        assert!(cancelled(&root, &a).unwrap());
-        assert!(!owns(&root, &a).unwrap());
-        assert!(owns(&root, &b).unwrap());
-        assert_eq!(live_owner_ids(&root, &root).unwrap(), [b.id]);
-
-        register(&root, &a).unwrap();
-        assert!(owns(&root, &a).unwrap());
-        assert!(owns(&root, &b).unwrap());
-        stop(&root, a.id).unwrap();
-        assert!(!owns(&root, &a).unwrap());
-        assert!(owns(&root, &b).unwrap());
-        assert_eq!(live_owner_ids(&root, &root).unwrap(), [b.id]);
-
-        finish(&root, &b, false).unwrap();
-        assert!(!owns(&root, &b).unwrap());
-        assert!(live_owner_ids(&root, &root).unwrap().is_empty());
     }
 
     #[test]

@@ -1323,7 +1323,7 @@ pub(super) fn highlighted_file_text_without_line_numbers(
     )
 }
 
-#[cfg(all(test, feature = "tui-harness-tests"))]
+#[cfg(test)]
 pub(super) fn load_git_diff_content(base: &Utf8Path, entry: &GitChangeEntry) -> GitDiffContent {
     load_git_diff_target_content(base, &GitDiffTarget::Worktree(entry.clone()))
 }
@@ -1623,7 +1623,7 @@ impl GitDiffTab {
         }
     }
 
-    #[cfg(all(test, feature = "tui-harness-tests"))]
+    #[cfg(test)]
     pub(super) fn prepare_syntax(&mut self, palette: ThemePalette) {
         if let GitDiffContent::Diff(doc) = &self.content {
             self.syntax = Some(DiffSyntax::prepare(doc, palette));
@@ -1740,7 +1740,7 @@ fn restore_git_diff_anchors(diff: &mut GitDiffTab) {
     }
 }
 
-#[cfg(all(test, feature = "tui-harness-tests"))]
+#[cfg(test)]
 pub(super) fn load_git_diff_target_content(
     base: &Utf8Path,
     target: &GitDiffTarget,
@@ -5148,25 +5148,5 @@ fn diff_line(index: usize, text: &str) -> DiffLine {
     }
 }
 
-#[cfg(all(test, feature = "tui-harness-tests"))]
-impl GitDiffTab {
-    pub(super) fn delay_syntax(&mut self, palette: ThemePalette) -> impl FnOnce() + use<> {
-        self.syntax = None;
-        self.active = true;
-        let result = Arc::new(OnceLock::new());
-        self.recolor = Some(Box::new(PendingSyntax {
-            palette,
-            result: result.clone(),
-        }));
-        let GitDiffContent::Diff(doc) = self.content.clone() else {
-            panic!()
-        };
-        move || {
-            let _ = result.set(Some(DiffSyntax::prepare(&doc, palette)));
-        }
-    }
-
-    pub(super) fn timing_ready(&self) -> bool {
-        self.wrapped.is_some()
-    }
-}
+#[cfg(test)]
+impl GitDiffTab {}

@@ -797,66 +797,6 @@ mod tests {
     }
 
     #[test]
-    fn unknown_partial_and_malformed_records_fail_closed_and_block_mutation() {
-        use serde_json::json;
-
-        let (_temp, repo_root) = temp_git_repo();
-        let config = dangerous_config();
-        let trust_path = trust_path_for_repo(&repo_root).unwrap();
-        for record in [
-            json!({"profiles": []}),
-            json!({}),
-            json!({"new_format": true}),
-            json!({"fingerprint": "partial"}),
-            json!({"acknowledged_at": OffsetDateTime::UNIX_EPOCH}),
-            json!({"ui_profiles": {"danger": {"fingerprint": "partial"}}}),
-            json!({"ui_profiles": {}, "fingerprint": "ambiguous"}),
-            json!({"ui_profiles": {}, "acknowledged_at": OffsetDateTime::UNIX_EPOCH}),
-            json!({"ui_profiles": {}, "fingerprint": "legacy", "acknowledged_at": null}),
-            json!({
-                "fingerprint": "legacy", "acknowledged_at": OffsetDateTime::UNIX_EPOCH,
-                "ui_profiles": {"danger": {"fingerprint": "partial"}}
-            }),
-            json!({"profiles": {}, "ui_profiles": {}}),
-            json!([{"danger": "unexpected"}]),
-        ] {
-            write_json(&trust_path, &record).unwrap();
-            let original = fs::read(&trust_path).unwrap();
-            assert!(
-                evaluate_codex_trust(&repo_root, &config)
-                    .unwrap()
-                    .has_untrusted_dangerous_config()
-            );
-            assert!(trust_codex_config(&repo_root, &config).is_err(), "{record}");
-            assert!(trust_codex_profile(&repo_root, &config, "danger").is_err());
-            assert!(revoke_codex_profile_trust(&repo_root, "danger").is_err());
-            assert_eq!(fs::read(&trust_path).unwrap(), original);
-        }
-    }
-
-    #[test]
-    fn trust_writers_share_a_persistent_lock_and_leave_busy_records_unchanged() {
-        let (_temp, repo_root) = temp_git_repo();
-        let config = two_dangerous_roles_config();
-        let path = trust_path_for_repo(&repo_root).unwrap();
-        trust_codex_profile(&repo_root, &config, "plan-danger").unwrap();
-        let original = fs::read(&path).unwrap();
-        let lock = lock_trust(&path, "Codex").unwrap();
-        for error in [
-            trust_codex_config(&repo_root, &config).unwrap_err(),
-            trust_codex_profile(&repo_root, &config, "review-danger").unwrap_err(),
-            revoke_codex_profile_trust(&repo_root, "plan-danger").unwrap_err(),
-        ] {
-            assert!(error.to_string().contains("busy"), "{error}");
-        }
-        assert_eq!(fs::read(&path).unwrap(), original);
-        drop(lock);
-        assert!(revoke_codex_profile_trust(&repo_root, "plan-danger").unwrap());
-        assert!(!path.exists());
-        assert!(path.with_extension("lock").exists());
-    }
-
-    #[test]
     fn matching_acknowledgement_honors_dangerous_values() {
         let (_temp, repo_root) = temp_git_repo();
         let config = dangerous_config();

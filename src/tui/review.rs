@@ -113,13 +113,6 @@ impl ReviewScope {
         })
     }
 
-    #[cfg(all(test, feature = "tui-harness-tests"))]
-    pub fn trusted(&self) -> Result<bool> {
-        Ok(self
-            .trusted_fingerprint(load_validated_forgra_config(&self.root)?)?
-            .is_some())
-    }
-
     // Provider grants cover only privileged settings. Review-specific
     // grants are bound to the complete Review scope.
     pub(super) fn trusted_fingerprint(
@@ -738,7 +731,7 @@ impl TuiApp {
     }
 }
 
-#[cfg(all(test, feature = "tui-harness-tests"))]
+#[cfg(test)]
 mod tests {
     use super::*;
     #[test]

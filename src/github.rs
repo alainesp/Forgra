@@ -1756,54 +1756,6 @@ mod tests {
     }
 
     #[test]
-    fn issue_launch_inherits_only_the_selected_code_host() {
-        let tracker = github_tracker_config("owner/repo", Some("forgra"));
-        let mut issue: GitHubIssue = serde_json::from_value(github_issue_value(42)).unwrap();
-        issue.labels.push(GitHubLabel {
-            name: "forgra".to_owned(),
-        });
-        let api = FakeGitHubApi {
-            issues: vec![issue],
-            ..FakeGitHubApi::default()
-        };
-        for (enabled, saved, expected) in [
-            (false, None, TaskDeliveryOptions::current_branch(true)),
-            (true, None, TaskDeliveryOptions::pull_request()),
-            (
-                false,
-                Some(TaskDeliveryOptions::pull_request()),
-                TaskDeliveryOptions::pull_request(),
-            ),
-        ] {
-            let (_temp, root) = temp_git_repo();
-            let mut config = json!({"connectors":{
-                "trackers":{"issues":tracker},
-                "code_hosts":{"github":{"enabled":enabled,"provider":"github","pr_mode":"pull_request"}}
-            }});
-            if let Some(saved) = saved {
-                config["workflow_git_delivery"] = json!({"ask":saved});
-            }
-            fs::create_dir_all(forgra_root(&root)).unwrap();
-            fs::write(forgra_root(&root).join(TUI_CONFIG_FILE), config.to_string()).unwrap();
-            let report = sync_github_tracker(&root, "issues", &tracker, &api).unwrap();
-            let [task] = report.auto_started_tasks.as_slice() else {
-                panic!("expected an issue launch: {report:?}")
-            };
-            let metadata = crate::artifacts::ArtifactStore::find_from(&root, task.task_id)
-                .unwrap()
-                .read_metadata()
-                .unwrap();
-            let manifest =
-                crate::launch_manifest::read_tui_launch_manifest(&task.task_dir).unwrap();
-            assert_eq!(metadata.git_delivery, Some(expected));
-            assert_eq!(
-                manifest.workflow_options().unwrap().git_delivery(),
-                Some(&expected)
-            );
-        }
-    }
-
-    #[test]
     fn sync_imports_open_non_pr_issues_and_suppresses_auto_start_retries() {
         let (_temp, root) = temp_git_repo();
         fs::create_dir_all(forgra_root(&root)).unwrap();

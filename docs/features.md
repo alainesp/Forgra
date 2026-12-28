@@ -8,10 +8,10 @@ Start with [building Forgra and running Ask](cli.md#first-run). For a guided set
 
 | Capability | Contract | Guide |
 | --- | --- | --- |
-| Muse Code | Native MSP workflow steps, interactive chats, Ask continuations and repository trust controls. CLI Doctor checks an isolated host, model discovery and available allowance windows. | [MSP baseline](muse.md) |
+| Muse | Native MSP workflow steps, interactive chats, Ask continuations and repository trust controls. CLI Doctor checks an isolated host, model discovery and available allowance windows. | [MSP baseline](muse.md) |
 | Workflow orchestration | Compiled DAGs, typed artifacts, checkpoints, durable task state, dependencies, resume, and retry | [Workflows](workflows.md) |
 | Repository isolation | One task worktree, patch capture, refresh/replay, pooling, queued delivery and retained failure state | [Worktrees](worktrees.md) |
-| Harness integration | Codex app-server, Antigravity ACP, OpenCode ACP, [Copilot ACP](copilot.md), Muse Code native MSP, and deterministic fakes | [Workflows](workflows.md), [Codex workflow harness](codex-workflow-harness.md), [Muse Code](muse.md) |
+| Harness integration | Codex app-server, Antigravity ACP, OpenCode ACP, [Copilot ACP](copilot.md), Muse native MSP, and deterministic fakes | [Workflows](workflows.md), [Codex workflow harness](codex-workflow-harness.md), [Muse Code](muse.md) |
 | Terminal workspace | Restorable panes and tabs, bounded task scheduling, composer workflows, repository views, Backlog, and Charts | [TUI](tui.md) |
 | Interactive chats | In-memory drafts, live steering, queued follow-ups, grouped tool activity and read-only continuations of completed Ask answers | [Composer](tui.md#composer-workflows), [Steering](tui.md#steering-and-recovering-chat-messages) |
 | Live progress | Turn-scoped checklist and context readings on cards and in open tabs | [Agent Progress](tui.md#agent-progress) |

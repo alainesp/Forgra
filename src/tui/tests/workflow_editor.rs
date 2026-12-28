@@ -5714,7 +5714,7 @@ fn compose_muse_layout(
 ) -> (String, Vec<(ComposerWorkflowDetailField, usize, usize)>) {
     let model = model.unwrap_or("Auto");
     let effort = effort.unwrap_or("Auto");
-    let provider = "Muse Code";
+    let provider = "Muse";
     match density {
         ComposerWorkflowLabelDensity::Full => {
             let model_start = provider.len() + 3;
@@ -5894,7 +5894,7 @@ fn workflow_composer_muse_labels_and_click_targets_cover_every_editable_step() {
                 composer_workflow_field_hit(&app, step_id, ComposerWorkflowField::Effort);
             assert_eq!(
                 buffer_area_text(&buffer, harness.area),
-                "Muse Code",
+                "Muse",
                 "{workflow_id}/{step_id} harness hit"
             );
             assert_eq!(
@@ -6377,7 +6377,7 @@ fn workflow_composer_muse_empty_catalogs_keep_automatic_pickers_without_io() {
             &app.workflow_graph_for_id(&workflow_id).unwrap(),
         );
         let node = composer_workflow_node_for_step(&layout, "plan");
-        assert_eq!(node.detail, "Muse Code / Auto / Auto");
+        assert_eq!(node.detail, "Muse / Auto / Auto");
         let model_hit = composer_workflow_field_hit(&app, "plan", ComposerWorkflowField::Model);
         let effort_hit = composer_workflow_field_hit(&app, "plan", ComposerWorkflowField::Effort);
         assert_eq!(buffer_area_text(&buffer, model_hit.area), "Auto");
@@ -6464,15 +6464,15 @@ fn workflow_composer_muse_inherited_values_and_harness_backed_git() {
     let full = app.composer_workflow_graph_layout(&workflow_id, &graph);
     assert_eq!(
         composer_workflow_node_for_step(&full, "plan").detail,
-        "Muse Code / muse-ember-1.1 / Auto"
+        "Muse / muse-ember-1.1 / Auto"
     );
     assert_eq!(
         composer_workflow_node_for_step(&full, "git").detail,
-        "Muse Code / Auto / high"
+        "Muse / Auto / high"
     );
     assert_eq!(
         composer_workflow_node_for_step(&full, "replan").detail,
-        "Muse Code / Auto / Auto"
+        "Muse / Auto / Auto"
     );
     let content_width = composer_workflow_preview_content_width_for_test(&graph, &full);
     let terminal_width =
@@ -6529,7 +6529,7 @@ fn workflow_composer_muse_inherited_values_and_harness_backed_git() {
     let full = app.composer_workflow_graph_layout(&workflow_id, &graph);
     assert_eq!(
         composer_workflow_node_for_step(&full, "plan").detail,
-        "Muse Code / muse-ember-1.1 / low"
+        "Muse / muse-ember-1.1 / low"
     );
     let content_width = composer_workflow_preview_content_width_for_test(&graph, &full);
     let terminal_width =
@@ -6549,7 +6549,7 @@ fn workflow_composer_muse_inherited_values_and_harness_backed_git() {
     let ask_full = app.composer_workflow_graph_layout("ask", &ask_graph);
     assert_eq!(
         composer_workflow_node_for_step(&ask_full, "ask").detail,
-        "Muse Code / muse-wonder-1.0 / high"
+        "Muse / muse-wonder-1.0 / high"
     );
     let ask_width = terminal_width_for_composer_workflow_preview_content(
         &mut app,
@@ -6623,7 +6623,7 @@ fn workflow_composer_muse_mixed_difficulty_profiles_preserve_comparisons() {
                 ("muse", None, None),
                 ("muse", None, None),
             ],
-            "Muse Code / Auto / Auto",
+            "Muse / Auto / Auto",
             "Auto",
             "Auto",
         ),
@@ -6634,7 +6634,7 @@ fn workflow_composer_muse_mixed_difficulty_profiles_preserve_comparisons() {
                 ("muse", Some("muse-ember-1.1"), None),
                 ("muse", None, None),
             ],
-            "Muse Code / Multiple / Auto",
+            "Muse / Multiple / Auto",
             "Multiple",
             "Auto",
         ),
@@ -6645,7 +6645,7 @@ fn workflow_composer_muse_mixed_difficulty_profiles_preserve_comparisons() {
                 ("muse", Some("muse-ember-1.1"), Some("high")),
                 ("muse", Some("muse-ember-1.1"), Some("high")),
             ],
-            "Muse Code / muse-ember-1.1 / Multiple",
+            "Muse / muse-ember-1.1 / Multiple",
             "muse-ember-1.1",
             "Multiple",
         ),
@@ -6765,7 +6765,7 @@ fn workflow_composer_muse_collapsed_replan_refactor_menus_and_expansion_without_
         );
         let entries = app.composer_workflow_title_menu_entries_for_step_id(step);
         let debug = format!("{entries:?}");
-        assert!(debug.contains("Harness: Muse Code"), "{step}: {debug}");
+        assert!(debug.contains("Harness: Muse"), "{step}: {debug}");
         assert!(debug.contains("Model: Auto"), "{step}: {debug}");
         assert!(debug.contains("Effort: Auto"), "{step}: {debug}");
 
@@ -6776,7 +6776,7 @@ fn workflow_composer_muse_collapsed_replan_refactor_menus_and_expansion_without_
             title.area.y,
         ));
         let menu = render_to_text(&mut app, 300, 30);
-        assert!(menu.contains("Harness: Muse Code"), "{step}: {menu}");
+        assert!(menu.contains("Harness: Muse"), "{step}: {menu}");
         assert!(menu.contains("Model: Auto"), "{step}: {menu}");
         assert!(menu.contains("Effort: Auto"), "{step}: {menu}");
         let model_entry = popover_hit(&app, |kind| {
@@ -6913,7 +6913,7 @@ fn workflow_composer_muse_disabled_steps_keep_restrictions_without_io() {
             let full_node = composer_workflow_node_for_step(&full, step);
             assert!(full_node.disabled);
             if expanded {
-                assert_eq!(full_node.detail, "Muse Code / Auto / Auto");
+                assert_eq!(full_node.detail, "Muse / Auto / Auto");
                 assert!(!full_node.detail_segments.is_empty());
             } else {
                 assert!(full_node.collapsed);
@@ -6990,10 +6990,7 @@ fn workflow_composer_muse_narrow_horizontal_scroll_reveals_fields_without_io() {
         "{:?}",
         app.composer_workflow_title_menu_entries_for_step_id("git")
     );
-    assert!(
-        hidden_entries.contains("Harness: Muse Code"),
-        "{hidden_entries}"
-    );
+    assert!(hidden_entries.contains("Harness: Muse"), "{hidden_entries}");
     assert!(hidden_entries.contains("Model: Auto"), "{hidden_entries}");
     assert!(hidden_entries.contains("Effort: Auto"), "{hidden_entries}");
     assert!(
@@ -7114,7 +7111,7 @@ fn workflow_composer_muse_cold_warm_typing_resize_and_picker_navigation_without_
     let cold = render_to_text(&mut app, width, 30);
     let warm = render_to_text(&mut app, width, 30);
     assert_eq!(cold, warm);
-    assert!(cold.contains("Muse Code"), "{cold}");
+    assert!(cold.contains("Muse"), "{cold}");
     assert!(cold.contains("Auto"), "{cold}");
 
     app.handle_key(
@@ -8803,7 +8800,7 @@ fn muse_assert_diagram_fields(
         for expected in expected_steps {
             assert_eq!(expected.workflow_id, workflow_id);
             for (field, value) in [
-                (ComposerWorkflowField::Harness, "Muse Code"),
+                (ComposerWorkflowField::Harness, "Muse"),
                 (
                     ComposerWorkflowField::Model,
                     expected.effective_model.unwrap_or("Auto"),

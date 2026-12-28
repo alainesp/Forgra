@@ -289,6 +289,9 @@ fn muse_capability(path: Option<std::path::PathBuf>, version: Option<String>) ->
     }
 }
 
+// The upstream launcher prints a `Muse Code ...` version prefix. Preserve it
+// verbatim; it belongs to the external product and is intentionally
+// independent of Forgra's `Muse` provider label.
 fn muse_version_probe(executable: &Path, timeout: Duration) -> Option<String> {
     // A temporary directory keeps the probe out of the repository whether it
     // runs in the CLI or on a background TUI thread.
@@ -923,6 +926,15 @@ mod tests {
         assert_eq!(capability.auth, "unknown");
         assert!(capability.executable_available());
         assert_eq!(capability.readiness(), Readiness::Unknown);
+
+        // The upstream launcher's `Muse Code ...` version prefix is preserved
+        // verbatim, independent of Forgra's `Muse` provider label.
+        let upstream_script = write_muse_script(temp.path(), MuseScriptMode::UpstreamVersion);
+        let upstream = check_muse_harness_for_path(Some(upstream_script), DOCTOR_PROBE_TIMEOUT);
+        assert_eq!(
+            upstream.version.as_deref(),
+            Some("Muse Code 1.5.4 (1.5.4-R11531.1)")
+        );
     }
 
     #[test]
@@ -1272,6 +1284,7 @@ mod tests {
 
     enum MuseScriptMode {
         Success,
+        UpstreamVersion,
         Empty,
         Failure,
         Hanging,
@@ -1282,6 +1295,9 @@ mod tests {
         let path = dir.join("muse.cmd");
         let body = match mode {
             MuseScriptMode::Success => "@echo off\r\necho Muse Code 9.9.9-test\r\n".to_owned(),
+            MuseScriptMode::UpstreamVersion => {
+                "@echo off\r\necho Muse Code 1.5.4 (1.5.4-R11531.1)\r\n".to_owned()
+            }
             MuseScriptMode::Empty => "@echo off\r\nexit /b 0\r\n".to_owned(),
             MuseScriptMode::Failure => "@echo off\r\necho failed 1>&2\r\nexit /b 7\r\n".to_owned(),
             MuseScriptMode::Hanging => format!(
@@ -1316,6 +1332,9 @@ mod tests {
         let body = match mode {
             MuseScriptMode::Success => {
                 "#!/bin/sh\nprintf '%s\\n' 'Muse Code 9.9.9-test'\n".to_owned()
+            }
+            MuseScriptMode::UpstreamVersion => {
+                "#!/bin/sh\nprintf '%s\\n' 'Muse Code 1.5.4 (1.5.4-R11531.1)'\n".to_owned()
             }
             MuseScriptMode::Empty => "#!/bin/sh\nexit 0\n".to_owned(),
             MuseScriptMode::Failure => "#!/bin/sh\necho failed >&2\nexit 7\n".to_owned(),

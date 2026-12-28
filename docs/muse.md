@@ -2,7 +2,7 @@
 
 Forgra uses a dedicated Muse Code MSP host for workflow and automation steps, Ask, and interactive chats. Use `muse` in harness profiles or `/muse`, `/muse-plan` and `/muse-review` in the TUI. Omitted models and efforts use Automatic for all three presets. [CLI Doctor](cli.md) probes availability separately. A successful probe does not grant trust or establish that a turn will succeed.
 
-In an existing project with a restricted provider list, open a role’s Harness picker in Settings and choose **Enable Muse**. This appends Muse to the project list and highlights **Muse Code**. Confirm again to assign that role. A new assignment starts with Automatic model and effort. Reselecting Muse keeps explicit choices. These actions grant no permissions.
+In an existing project with a restricted provider list, open a role’s Harness picker in Settings and choose **Enable Muse**. This appends Muse to the project list and highlights **Muse**. Confirm again to assign that role. A new assignment starts with Automatic model and effort. Reselecting Muse keeps explicit choices. These actions grant no permissions.
 
 Muse onboarding presets and new Settings assignments use Automatic model and effort. Selecting Muse for a workflow step in the composer is separate: it can save `muse-ember-1.1` with confirmed `high` effort from the target catalog, save Ember with automatic effort when `high` is unconfirmed, or clear overrides to inherit the Muse role when Ember is unavailable. Manual reselection and saved overrides are preserved across catalog refreshes. See [TUI model selection](tui.md#composer-workflows) and [workflow resolution](workflows.md#harness-and-runtime-resolution).
 

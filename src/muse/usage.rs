@@ -11,6 +11,9 @@ use tokio::time::Instant;
 
 const NO_USAGE_REASON: &str = "server_sent_no_usage";
 
+// The upstream launcher's `muse --version` prefix ("Muse Code ") is external
+// product text, intentionally independent of Forgra's "Muse" provider label.
+
 async fn output(exe: &Path, root: &Path, args: &[&str]) -> Option<Vec<u8>> {
     let mut cmd = muse_command(exe);
     cmd.args(args).current_dir(root);

@@ -2131,7 +2131,7 @@ fn interactive_permissions_shortcut_keeps_controls_on_the_selected_provider() ->
     {
         let _guard = super::super::guarded_fs::forbid_io();
         let header = composer_header_line_text(&mut app, 200, 30);
-        assert!(header.contains("Muse Code / saved-muse"), "{header}");
+        assert!(header.contains("Muse / saved-muse"), "{header}");
         assert!(
             header.contains("Codex") && header.contains("Ask the User"),
             "{header}"

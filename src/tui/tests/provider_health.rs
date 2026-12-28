@@ -276,7 +276,7 @@ fn dismissed_warning_stays_dismissed_until_success_then_warns_again() {
     ));
     let text = render_to_text(&mut app, 160, 24);
     assert!(
-        text.contains("Model discovery stopped working for Muse Code"),
+        text.contains("Model discovery stopped working for Muse"),
         "{text}"
     );
     assert!(text.contains("boom three"), "{text}");

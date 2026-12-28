@@ -1,6 +1,6 @@
 # Forgra
 
-Forgra is a Rust CLI and terminal workspace for AI coding with **Codex**, **Antigravity**, **OpenCode**, **Muse Code**, and **Claude Code**. Ask questions about a repository, chat with an agent, or take a change from a plan to a reviewed patch.
+Forgra is a Rust CLI and terminal workspace for AI coding with **Codex**, **Antigravity**, **OpenCode**, **Muse**, and **Claude Code**. Ask questions about a repository, chat with an agent, or take a change from a plan to a reviewed patch.
 
 You can **[automate almost the entire development process](#integrations-and-automation)**. Forgra can pick up a labeled issue, plan and implement a change, run configured tests, review the patch, fix findings, and open a GitHub pull request. You choose which steps need your approval.
 
@@ -22,7 +22,7 @@ You can **[automate almost the entire development process](#integrations-and-aut
 ### From a question to a pull request
 
 - **[Chat and planning](#terminal-workspace)** — Ask how a module works, follow up on the answer, then use `/plan` to sketch a change. Send the approved plan to a new workflow without rewriting the request.
-- **[Resumable workflows](#built-in-workflows)** — Mix providers between steps, such as Codex implementing a change and Antigravity, OpenCode, or Muse Code reviewing it against the approved plan. Resume interrupted work with the original prompts, settings, and history.
+- **[Resumable workflows](#built-in-workflows)** — Mix providers between steps, such as Codex implementing a change and Antigravity, OpenCode, or Muse reviewing it against the approved plan. Resume interrupted work with the original prompts, settings, and history.
 - **[Isolated Git delivery](#delivery-and-recovery)** — Run tasks in parallel in separate [Git worktrees](docs/worktrees.md#isolation). The queue rehearses each patch against the latest target commit and runs configured checks before committing or opening a pull request.
 - **[Batch tasks and code audits](#run-a-workflow-across-many-items)** — Use `/for-each` to add email validation to several forms with one prompt. For a combined report across modules, run `/audit-codebase` and send selected findings to Backlog.
 - **[Usage and cost charts](docs/tui.md#charts-contract)** — Check provider quotas as you work. Compare token usage, estimated costs, and code changes by task, model, or workflow.
@@ -53,7 +53,7 @@ You need **Rust 1.92+** with Cargo, **Git** (2.45+ recommended for conflict reco
 | Codex | Run `codex login` or configure an OpenAI API key | `/codex` |
 | Antigravity | Use an ACP-capable `agy` and sign in with a personal Google account via `agy` or `agy acp --login` | `/agy` |
 | OpenCode 2 | Check `opencode acp --help`, then run `opencode auth login` if your provider requires it | `/opencode` |
-| Muse Code | Install the `muse` launcher and authenticate in Muse (`muse --version` to verify; Windows also checks `%LOCALAPPDATA%\Programs\muse\muse.cmd`) | `/muse` |
+| Muse | Install the `muse` launcher and authenticate in Muse (`muse --version` to verify; Windows also checks `%LOCALAPPDATA%\Programs\muse\muse.cmd`) | `/muse` |
 | Claude Code | Install Claude Code 2.1.248+ and run `claude auth login`. See [restricted execution and trust](docs/cli.md#claude-code). | `/claude` |
 
 ```sh
@@ -219,7 +219,7 @@ For a broader audit, `/audit-codebase` combines findings across modules. Use `/s
 - **Review** — Set `review.minimum_impact` to `low`, `medium`, `high`, or `disabled` in `.forgra/config.json`. Disabled skips Review.
 - **Repair effort** — Set `review.rework_effort` to `adaptive` to raise effort one supported level for two or more High findings, five or more High and Medium findings combined, or a High finding that recurs after the previous repair. You can override the effort for a single repair at the [Review checkpoint](docs/tui.md#review-checkpoint).
 - **Prompts** — Open [Settings → Prompts](docs/tui.md#prompt-catalog-settings) to edit and preview templates. For example, edit `workflow.ask.ask` to request file paths and symbol names in answers. Keep `{{user_prompt}}` for the question. Edits apply to new tasks.
-- **Skills** — Invoke project and user skills with `$skill` for Codex or `/skill` for Antigravity, OpenCode, and Muse Code.
+- **Skills** — Invoke project and user skills with `$skill` for Codex or `/skill` for Antigravity, OpenCode, and Muse.
 
 Forgra defines [workflows in Rust](docs/workflows.md#graph-contract). Each step must produce JSON that matches its schema or non-empty Markdown. Project settings, prompt overrides, tasks, and worktrees live under `.forgra/`, excluded locally through `.git/info/exclude`.
 

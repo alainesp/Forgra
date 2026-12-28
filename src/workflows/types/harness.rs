@@ -80,7 +80,7 @@ impl HarnessKind {
             Self::Antigravity => "Antigravity",
             Self::OpenCode => "OpenCode",
             Self::Copilot => "Copilot",
-            Self::Muse => "Muse Code",
+            Self::Muse => "Muse",
             Self::Claude => "Claude Code",
             Self::FakeCodex => "fake-codex",
             Self::FakeAntigravity => "fake-antigravity",
@@ -372,7 +372,7 @@ mod tests {
             ),
             (HarnessKind::OpenCode, "opencode", "opencode", "OpenCode"),
             (HarnessKind::Copilot, "copilot", "copilot", "Copilot"),
-            (HarnessKind::Muse, "muse", "muse", "Muse Code"),
+            (HarnessKind::Muse, "muse", "muse", "Muse"),
             (HarnessKind::Claude, "claude", "claude", "Claude Code"),
         ] {
             assert_eq!(kind.harness_id(), harness_id);

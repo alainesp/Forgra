@@ -3946,7 +3946,7 @@ fn difficulty_profile_muse_auto_labels_cover_combinations_modes_and_layouts() {
                 assert_difficulty_profile_dialog_labels(
                     &mut app,
                     step_id,
-                    ["Muse Code"; 4],
+                    ["Muse"; 4],
                     [expected_model; 4],
                     [expected_effort; 4],
                 );
@@ -3985,7 +3985,7 @@ fn difficulty_profile_mixed_providers_preserve_default_and_explicit_labels() {
             assert_difficulty_profile_dialog_labels(
                 &mut app,
                 step_id,
-                ["Muse Code", "Antigravity", "OpenCode", "Codex"],
+                ["Muse", "Antigravity", "OpenCode", "Codex"],
                 ["Auto", "Carbon", "gpt-6.2-sol", "Sol 6.2"],
                 ["Auto", "Auto", "Default", "High"],
             );

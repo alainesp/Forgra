@@ -517,7 +517,10 @@ pub(crate) async fn diagnose(detected: HarnessCapability) -> HarnessCapability {
         available: false,
         version: detected.version,
         auth: "unknown".into(),
-        adapter: "Muse Code launcher unavailable".into(),
+        adapter: format!(
+            "{} launcher unavailable",
+            crate::workflows::types::HarnessKind::Muse.display_name()
+        ),
     };
     let trust = std::env::current_dir()
         .ok()

@@ -67,7 +67,7 @@ fn muse_probe(args: &[String]) -> Result<()> {
     }
     let mut ids = std::collections::HashSet::new();
     let root = env::current_dir()?;
-    let session = json!({"sessionId":"probe","status":"idle","activeTurnId":null,"forkedFrom":null,"turnCount":0,"providerId":"meta",
+    let session = json!({"sessionId":"probe","status":"idle","activeTurnId":null,"forkedFrom":null,"turnCount":0,"providerId":"meta","modelId":"muse-ember-1.1",
         "createdByClient":{"name":"forgra"},"workspaceRoot":root,"approvalMode":{"mode":"onRequest"}});
     let request = json!({"sessionId":"probe","turnId":"t","approvalId":"approval","currentRequirementId":{"approvalId":"approval","sourceIndex":0},"toolName":"read","subject":{"kind":"fileAccess","access":"read"},"rawArgs":"{}","availableChoices":[{"scope":"once","choiceId":"one","decision":"approved","label":"Once"}]});
     let mut terminal = None;
@@ -78,6 +78,7 @@ fn muse_probe(args: &[String]) -> Result<()> {
     let mut earlier = usage.clone();
     earlier["params"]["viewCursor"] = json!("before");
     earlier["params"]["promptTokens"] = json!(10);
+    let mut selected_model = "muse-ember-1.1".to_owned();
     for line in std::io::stdin().lock().lines() {
         let msg: Value = serde_json::from_str(&line?)?;
         let Some(method) = msg["method"].as_str() else {
@@ -90,6 +91,9 @@ fn muse_probe(args: &[String]) -> Result<()> {
                     | "initialized"
                     | "session/start"
                     | "session/setApprovalMode"
+                    | "session/setModel"
+                    | "session/setReasoningEffort"
+                    | "session/read"
                     | "model/list"
             ));
         }
@@ -111,7 +115,11 @@ fn muse_probe(args: &[String]) -> Result<()> {
                 assert_eq!(Path::new(params["workspaceRoot"].as_str().unwrap()), root);
                 json!({"viewCursor":"head","session":session})
             }
-            "session/read" => json!({"session":session}),
+            "session/read" => {
+                let mut current = session.clone();
+                current["modelId"] = json!(selected_model);
+                json!({"session":current})
+            }
             "session/resume" => {
                 resuming = true;
                 assert_eq!(params["history"], "snapshot");
@@ -236,9 +244,24 @@ fn muse_probe(args: &[String]) -> Result<()> {
                 });
                 Value::Null
             }
+            "session/setModel" => {
+                assert_eq!(params["sessionId"], "probe");
+                if let Some(model) = params["modelId"].as_str() {
+                    selected_model = model.to_owned();
+                }
+                json!({"commandId":params["commandId"],"status":"accepted"})
+            }
+            "session/setReasoningEffort" => {
+                assert_eq!(params["sessionId"], "probe");
+                println!(
+                    "{}",
+                    json!({"jsonrpc":"2.0","method":"session/reasoningEffortChanged","params":{"sessionId":"probe","reasoningEffort":params["reasoningEffort"],"viewCursor":"effort"}})
+                );
+                json!({"commandId":params["commandId"],"status":"accepted"})
+            }
             "model/list" => {
                 assert_eq!(params["sessionId"], "probe");
-                json!({"source":"providerCatalog","providerId":"meta","profileId":null,"models":[{"modelId":"muse-ember-1.1","providerId":"meta","profileId":null}]})
+                json!({"source":"providerCatalog","providerId":"meta","profileId":null,"models":[{"modelId":"muse-ember-1.1","providerId":"meta","profileId":null,"variants":["low","medium","high","xhigh","max"]}]})
             }
             _ => unreachable!(),
         };

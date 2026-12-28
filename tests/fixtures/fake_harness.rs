@@ -1628,6 +1628,7 @@ fn muse_chat() {
             ]
         );
     }
+    let mut selected_model = "muse-ember-1.1".to_owned();
     for line in std::io::stdin().lock().lines() {
         let line = line.unwrap();
         let id = json_id(&line);
@@ -1653,11 +1654,12 @@ fn muse_chat() {
                     };
                     frames = frames.replace("\"$turn\"", &json_string(&turn));
                 }
-                if method == "turn/start" {
-                    if let Some(turn) = json_string_field(&frames, "turnId") {
-                        let _ = std::fs::create_dir_all(&state);
-                        let _ = std::fs::write(state.join("last-turn"), turn);
-                    }
+                let start_turn = (method == "turn/start")
+                    .then(|| json_string_field(&frames, "turnId"))
+                    .flatten();
+                if let Some(turn) = start_turn {
+                    let _ = std::fs::create_dir_all(&state);
+                    let _ = std::fs::write(state.join("last-turn"), turn);
                 }
                 println!("{frames}");
                 continue;
@@ -1680,16 +1682,24 @@ fn muse_chat() {
         "session/read"=>{
             let turn = muse_last_turn(&state);
             let history = muse_history(&state);
-            format!(r#"{{"session":{{"sessionId":"chat","workspaceRoot":{},"status":"notLoaded","activeTurnId":null,"createdByClient":{{"name":"forgra"}}}},"lastTurn":{{"turnId":{},"terminal":"completed"}},"history":{{"mode":"inline","items":[{history}]}},"viewCursor":"done","pendingRequests":[]}}"#,json_string(env::current_dir().unwrap().to_str().unwrap()),json_string(&turn))
+            format!(r#"{{"session":{{"sessionId":"chat","workspaceRoot":{},"status":"notLoaded","modelId":"{}","activeTurnId":null,"createdByClient":{{"name":"forgra"}}}},"lastTurn":{{"turnId":{},"terminal":"completed"}},"history":{{"mode":"inline","items":[{history}]}},"viewCursor":"done","pendingRequests":[]}}"#,json_string(env::current_dir().unwrap().to_str().unwrap()),selected_model,json_string(&turn))
         }
         "session/resume"=>{
             let turn = muse_last_turn(&state);
             let history = muse_history(&state);
-            format!(r#"{{"session":{{"sessionId":"chat","workspaceRoot":{},"createdByClient":{{"name":"forgra"}},"providerId":"meta","activeTurnId":null,"status":"idle","approvalMode":{{"mode":"onRequest"}}}},"pendingRequests":[],"viewCursor":"done","lastTurn":{{"turnId":{},"terminal":"completed"}},"history":{{"mode":"inline","items":[{history}]}}}}"#,json_string(env::current_dir().unwrap().to_str().unwrap()),json_string(&turn))
+            format!(r#"{{"session":{{"sessionId":"chat","workspaceRoot":{},"createdByClient":{{"name":"forgra"}},"providerId":"meta","modelId":"{}","activeTurnId":null,"status":"idle","approvalMode":{{"mode":"onRequest"}}}},"pendingRequests":[],"viewCursor":"done","lastTurn":{{"turnId":{},"terminal":"completed"}},"history":{{"mode":"inline","items":[{history}]}}}}"#,json_string(env::current_dir().unwrap().to_str().unwrap()),selected_model,json_string(&turn))
         }
-        "session/fork"=>format!(r#"{{"session":{{"sessionId":"child","workspaceRoot":{},"status":"idle","forkedFrom":{{"sessionId":"chat","commandId":"{command}","isRewind":false}}}},"pendingRequests":[],"viewCursor":"child-head"}}"#,json_string(env::current_dir().unwrap().to_str().unwrap())),
-        "session/start"=>format!(r#"{{"viewCursor":"head","session":{{"sessionId":"chat","status":"idle","activeTurnId":null,"providerId":"meta","workspaceRoot":"{}","approvalMode":{{"mode":"onRequest"}}}}}}"#,json_string_field(&line,"workspaceRoot").unwrap()),
+        "session/fork"=>format!(r#"{{"session":{{"sessionId":"child","workspaceRoot":{},"status":"idle","modelId":"{}","forkedFrom":{{"sessionId":"chat","commandId":"{command}","isRewind":false}}}},"pendingRequests":[],"viewCursor":"child-head"}}"#,json_string(env::current_dir().unwrap().to_str().unwrap()),selected_model),
+        "session/start"=>format!(r#"{{"viewCursor":"head","session":{{"sessionId":"chat","status":"idle","activeTurnId":null,"providerId":"meta","modelId":"{}","workspaceRoot":"{}","approvalMode":{{"mode":"onRequest"}}}}}}"#,selected_model,json_string_field(&line,"workspaceRoot").unwrap()),
         "session/setApprovalMode"=>format!(r#"{{"commandId":"{command}","status":"accepted","applyOutcome":"completed","effectiveMode":{{"mode":"{}","source":"approvalReconfigure","lastCommandId":"{command}"}}}}"#,json_string_field(&line,"mode").unwrap()),
+        "model/list"=>r#"{"providerId":"meta","source":"providerCatalog","profileId":null,"models":[{"modelId":"muse-ember-1.1","displayLabel":"muse-ember-1.1","providerId":"meta","profileId":null,"variants":["low","medium","high","xhigh","max"]},{"modelId":"muse-wonder-1.0","displayLabel":"muse-wonder-1.0","providerId":"meta","profileId":null,"variants":["low","medium","high","xhigh","max"]},{"modelId":"muse-spark-1.3","displayLabel":"muse-spark-1.3","providerId":"meta","profileId":null,"variants":["low","medium","high","xhigh","max"]}]}"#.into(),
+        "session/setModel"=>{selected_model=json_string_field(&line,"modelId").unwrap_or(selected_model);format!(r#"{{"commandId":"{command}","status":"accepted"}}"#)},
+        "session/setReasoningEffort"=>{
+            let effort=json_string_field(&line,"reasoningEffort").unwrap_or_default();
+            println!(r#"{{"jsonrpc":"2.0","id":{id},"result":{{"commandId":"{command}","status":"accepted"}}}}"#);
+            println!(r#"{{"jsonrpc":"2.0","method":"session/reasoningEffortChanged","params":{{"sessionId":"chat","reasoningEffort":"{effort}","viewCursor":"effort"}}}}"#);
+            continue;
+        }
         "approval/listPending"=>format!(r#"{{"approvals":[],"userInputs":[{interview}]}}"#),
         "userInput/answer"=>{
             assert!(line.contains(r#""selectedLabel":"alpha""#));

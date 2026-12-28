@@ -3904,14 +3904,14 @@ fn assert_difficulty_profile_dialog_labels(
 }
 
 #[test]
-fn difficulty_profile_muse_auto_labels_cover_combinations_modes_and_layouts() {
+fn difficulty_profile_muse_preset_labels_cover_combinations_modes_and_layouts() {
     let (_temp, root) = temp_root();
     let mut app = test_app(root);
     let workflow = app.composer.workflow_id.clone();
     let combinations = [
-        (None, None, "Auto", "Auto"),
+        (None, None, "muse-ember-1.1", "Max"),
         (Some("muse-ember-1.1"), None, "muse-ember-1.1", "Auto"),
-        (None, Some("high"), "Auto", "High"),
+        (None, Some("high"), "muse-ember-1.1", "High"),
         (
             Some("muse-ember-1.1"),
             Some("high"),
@@ -3986,8 +3986,8 @@ fn difficulty_profile_mixed_providers_preserve_default_and_explicit_labels() {
                 &mut app,
                 step_id,
                 ["Muse", "Antigravity", "OpenCode", "Codex"],
-                ["Auto", "Carbon", "gpt-6.2-sol", "Sol 6.2"],
-                ["Auto", "Auto", "Default", "High"],
+                ["muse-ember-1.1", "Carbon", "gpt-6.2-sol", "Sol 6.2"],
+                ["Max", "Auto", "Default", "High"],
             );
         }
     }

@@ -24,6 +24,8 @@ pub struct HarnessRoleInfo {
 const DEFAULT_ROLE_HARNESS: HarnessKind = HarnessKind::Codex;
 const CODEX_WORKFLOW_DEEP_REASONING_EFFORT: &str = "xhigh";
 pub const DEFAULT_OPENCODE_MODEL: &str = "opencode-go/deepseek-v4.1-flash";
+pub(crate) const MUSE_DEFAULT_MODEL: &str = "muse-ember-1.1";
+pub(crate) const MUSE_DEFAULT_EFFORT: &str = "max";
 pub const DEFAULT_QUEUE_TEST_TIMEOUT_SECONDS: u64 = 60 * 30;
 
 pub const HARNESS_ROLE_INFOS: [HarnessRoleInfo; 16] = [
@@ -1157,9 +1159,12 @@ pub(crate) fn preset_selection(
     const HELIUM: &str = "Gemini Helium";
 
     let role = normalized_preset_role(role?)?;
+    if harness.real_kind() == HarnessKind::Muse {
+        return Some((MUSE_DEFAULT_MODEL, MUSE_DEFAULT_EFFORT));
+    }
     let category = preset_category(role);
     let choices = match (harness.real_kind(), preset) {
-        (HarnessKind::Muse | HarnessKind::Claude | HarnessKind::Copilot, _) => return None,
+        (HarnessKind::Claude | HarnessKind::Copilot, _) => return None,
         (HarnessKind::Codex, Quality) => [
             (ASTRA, "medium"),
             (ASTRA, "medium"),
@@ -1899,31 +1904,167 @@ mod tests {
     use super::*;
 
     #[test]
-    fn muse_presets_are_automatic_and_keep_explicit_selections() {
+    fn muse_presets_resolve_ember_max_and_keep_explicit_selections() {
         let catalog = HarnessCatalog::with_static_fallbacks();
+        let muse_profile = |model: Option<&str>, effort: Option<&str>| HarnessProfile {
+            opencode_agent: None,
+            harness: HarnessKind::Muse,
+            model: model.map(str::to_owned),
+            effort: effort.map(str::to_owned),
+            codex_service_tier: None,
+            codex_sandbox: None,
+            approval_policy: None,
+        };
         for preset in [
             ModelPreset::Cheap,
             ModelPreset::Balance,
             ModelPreset::Quality,
         ] {
+            assert!(preset_selection(HarnessKind::Muse, preset, None).is_none());
+            assert!(preset_selection(HarnessKind::Muse, preset, Some(HarnessRole::Fast)).is_none());
             for info in onboarding_roles() {
-                assert!(onboarding_selection(HarnessKind::Muse, preset, info.role).is_none());
+                assert_eq!(
+                    onboarding_selection(HarnessKind::Muse, preset, info.role),
+                    Some(("muse-ember-1.1", "max"))
+                );
                 let mut profile = profile_for_role_or_default(&ForgraConfig::default(), info.role);
                 profile.apply_step_model_settings(Some(HarnessKind::Muse), &None, &None);
-                let mut effective = effective_profile_from_base_with_preset(
+                let effective = effective_profile_from_base_with_preset(
                     &catalog,
                     Some(info.role),
                     profile,
                     preset,
                 );
-                assert_eq!(
-                    (effective.model.take(), effective.effort.take()),
-                    (None, None)
+                assert_eq!(effective.model.as_deref(), Some("muse-ember-1.1"));
+                assert_eq!(effective.effort.as_deref(), Some("max"));
+
+                let effort_only = effective_profile_from_base_with_preset(
+                    &catalog,
+                    Some(info.role),
+                    muse_profile(None, Some("high")),
+                    preset,
                 );
+                assert_eq!(effort_only.model.as_deref(), Some("muse-ember-1.1"));
+                assert_eq!(effort_only.effort.as_deref(), Some("high"));
+
+                let model_only = effective_profile_from_base_with_preset(
+                    &catalog,
+                    Some(info.role),
+                    muse_profile(Some("muse-wonder-1.0"), None),
+                    preset,
+                );
+                assert_eq!(model_only.model.as_deref(), Some("muse-wonder-1.0"));
+                assert_eq!(model_only.effort, None);
+
+                let fully_explicit = effective_profile_from_base_with_preset(
+                    &catalog,
+                    Some(info.role),
+                    muse_profile(Some("muse-wonder-1.0"), Some("low")),
+                    preset,
+                );
+                assert_eq!(fully_explicit.model.as_deref(), Some("muse-wonder-1.0"));
+                assert_eq!(fully_explicit.effort.as_deref(), Some("low"));
+
+                let mut effective = effective;
                 effective.effort = Some("high".into());
                 effective.apply_step_model_settings(None, &Some("muse-ember-1.1".into()), &None);
                 assert!(effective.effort.is_none());
                 assert_eq!(effective.model.as_deref(), Some("muse-ember-1.1"));
+            }
+        }
+        // Other harnesses keep their existing matrices.
+        assert_eq!(
+            preset_selection(
+                HarnessKind::Claude,
+                ModelPreset::Balance,
+                Some(HarnessRole::Git)
+            ),
+            None
+        );
+        assert_eq!(
+            preset_selection(
+                HarnessKind::Copilot,
+                ModelPreset::Balance,
+                Some(HarnessRole::Git)
+            ),
+            None
+        );
+        assert!(
+            preset_selection(
+                HarnessKind::Codex,
+                ModelPreset::Balance,
+                Some(HarnessRole::Git)
+            )
+            .is_some()
+        );
+        assert!(
+            preset_selection(
+                HarnessKind::Antigravity,
+                ModelPreset::Balance,
+                Some(HarnessRole::Git)
+            )
+            .is_some()
+        );
+        assert!(
+            preset_selection(
+                HarnessKind::OpenCode,
+                ModelPreset::Balance,
+                Some(HarnessRole::Git)
+            )
+            .is_some()
+        );
+    }
+
+    #[test]
+    fn muse_onboarding_apply_writes_ember_max_for_all_roles() {
+        for preset in [
+            ModelPreset::Quality,
+            ModelPreset::Balance,
+            ModelPreset::Cheap,
+        ] {
+            let (_temp, root) = temp_utf8_dir();
+            apply_onboarding_config(
+                &root,
+                &[HarnessKind::Muse],
+                HarnessKind::Muse,
+                preset,
+                ApprovalPolicy::AskUser,
+                None,
+                None,
+                None,
+            )
+            .unwrap();
+            let config = load_validated_forgra_config(&root).unwrap();
+            let saved: serde_json::Value =
+                serde_json::from_str(&fs::read_to_string(config_path(&root)).unwrap()).unwrap();
+            for info in onboarding_roles() {
+                let profile = profile_for_role(&config, info.role).unwrap();
+                assert_eq!(
+                    profile.harness,
+                    HarnessKind::Muse,
+                    "{preset:?} {:?}",
+                    info.role
+                );
+                assert_eq!(
+                    profile.model.as_deref(),
+                    Some("muse-ember-1.1"),
+                    "{preset:?} {:?}",
+                    info.role
+                );
+                assert_eq!(
+                    profile.effort.as_deref(),
+                    Some("max"),
+                    "{preset:?} {:?}",
+                    info.role
+                );
+                let name = &config.roles[&info.role];
+                let stored = &saved["harness_profiles"][name];
+                assert_eq!(
+                    stored["model"], "muse-ember-1.1",
+                    "{preset:?} {:?}",
+                    info.role
+                );
+                assert_eq!(stored["effort"], "max", "{preset:?} {:?}", info.role);
             }
         }
     }

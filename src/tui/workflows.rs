@@ -141,8 +141,8 @@ impl WorkflowPreviewProfiles<'_> {
     }
 
     pub(super) fn muse_selection_defaults(&self) -> (Option<String>, Option<String>) {
-        const MODEL: &str = "muse-ember-1.1";
-        const EFFORT: &str = "high";
+        const MODEL: &str = crate::harness_config::MUSE_DEFAULT_MODEL;
+        const EFFORT: &str = crate::harness_config::MUSE_DEFAULT_EFFORT;
         let entry = self.catalog.harness(HarnessKind::Muse);
         let Some(model) = entry.models.iter().find(|model| model.value == MODEL) else {
             return (None, None);

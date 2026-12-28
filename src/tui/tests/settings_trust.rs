@@ -443,7 +443,10 @@ fn muse_enable_is_separate_from_assignment_and_requires_owner() {
         select(&mut app, HarnessKind::Muse, click);
         let profile = app.effective_role_profile(ROLE);
         assert_eq!(profile.harness, HarnessKind::Muse);
-        assert_eq!((profile.model, profile.effort), (None, None));
+        assert_eq!(
+            (profile.model.as_deref(), profile.effort.as_deref()),
+            (Some("muse-ember-1.1"), Some("max"))
+        );
         assert_eq!(
             app.effective_role_profile(HarnessRole::WorkflowAsk).harness,
             HarnessKind::Codex

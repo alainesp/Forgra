@@ -1078,6 +1078,63 @@ fn chat_modes_header_aligns_and_prioritizes_notice() {
 }
 
 #[test]
+fn muse_new_chat_targets_resolve_preset_pair_and_keep_explicit_choices() {
+    for preset in InteractivePreset::all() {
+        let (_temp, root) = temp_git_root();
+        let mut app = test_app(root);
+        app.open_chat_draft(InteractiveHarness::Muse, preset.persistent(), 0);
+        let resolved = |app: &TuiApp| {
+            let config =
+                app.effective_composer_target_config(InteractiveHarness::Muse, preset.persistent());
+            (config.model.clone(), config.effort.clone())
+        };
+        assert_eq!(
+            resolved(&app),
+            (Some("muse-ember-1.1".to_owned()), Some("max".to_owned())),
+            "{preset:?} new Muse chat"
+        );
+        {
+            let target = app
+                .composer
+                .targets
+                .entry(InteractiveHarness::Muse)
+                .or_default();
+            target.model = Some("muse-wonder-1.0".to_owned());
+            target.effort = Some("low".to_owned());
+        }
+        assert_eq!(
+            resolved(&app),
+            (Some("muse-wonder-1.0".to_owned()), Some("low".to_owned())),
+            "{preset:?} explicit Muse chat target"
+        );
+        app.composer
+            .targets
+            .entry(InteractiveHarness::Muse)
+            .or_default()
+            .effort = None;
+        assert_eq!(
+            resolved(&app),
+            (Some("muse-wonder-1.0".to_owned()), None),
+            "{preset:?} model-only Muse chat target"
+        );
+        {
+            let target = app
+                .composer
+                .targets
+                .entry(InteractiveHarness::Muse)
+                .or_default();
+            target.model = None;
+            target.effort = Some("low".to_owned());
+        }
+        assert_eq!(
+            resolved(&app),
+            (Some("muse-ember-1.1".to_owned()), Some("low".to_owned())),
+            "{preset:?} effort-only Muse chat target"
+        );
+    }
+}
+
+#[test]
 fn chat_header_orders_fields_for_every_provider_and_mode() {
     for harness in InteractiveHarness::all() {
         for preset in InteractivePreset::all() {

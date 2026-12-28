@@ -6929,7 +6929,7 @@ fn muse_settings_grants_and_cached_render_are_independent() {
 }
 
 #[test]
-fn muse_settings_every_role_uses_automatic_and_preserves_reselection() {
+fn muse_settings_every_role_uses_preset_pair_and_preserves_reselection() {
     let (_temp, root) = temp_git_root();
     let mut app = test_app(root.clone());
     app.open_core_tab(MainView::Settings);
@@ -6956,7 +6956,8 @@ fn muse_settings_every_role_uses_automatic_and_preserves_reselection() {
             "{role:?} {:?}",
             app.error_message
         );
-        assert!(profile.model.is_none() && profile.effort.is_none());
+        assert_eq!(profile.model.as_deref(), Some("muse-ember-1.1"));
+        assert_eq!(profile.effort.as_deref(), Some("max"));
         assert!(
             profile.codex_sandbox.is_none()
                 && profile.codex_service_tier.is_none()
@@ -7036,6 +7037,14 @@ fn muse_settings_every_role_uses_automatic_and_preserves_reselection() {
     let profile = app.effective_role_profile(role);
     assert_eq!(profile.model.as_deref(), Some("ember"));
     assert_eq!(profile.effort, None);
+    app.settings.popover = Some(SettingsPopover::Model {
+        value: String::new(),
+        selected_entry: Some(0),
+    });
+    app.handle_settings_popover_key(enter);
+    let profile = app.effective_role_profile(role);
+    assert_eq!(profile.model.as_deref(), Some("muse-ember-1.1"));
+    assert_eq!(profile.effort.as_deref(), Some("max"));
 }
 
 #[test]

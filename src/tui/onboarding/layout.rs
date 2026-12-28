@@ -1432,7 +1432,40 @@ fn feedback(w: &OnboardingWizard) -> Option<String> {
         .or_else(|| w.last_test_result.as_ref().map(|r| r.summary.clone()))
 }
 
+fn inline_test_stop(w: &OnboardingWizard) -> bool {
+    w.step == OnboardingStep::Tests
+        && w.test_run_pending
+        && !w.detection_pending
+        && w.editing_command.is_none()
+}
+
+fn test_run_status_row(message: &str, width: usize, p: ThemePalette) -> Row {
+    const STOP: &str = "[S Stop]";
+    const GAP: usize = 1;
+    const MIN_TRUNCATED_MESSAGE: usize = 4;
+    let stop_width = display_width(STOP);
+    let style = primary_dialog_button_style(p);
+    let available = width.saturating_sub(stop_width + GAP);
+    let visible = if display_width(message) <= available {
+        message.to_owned()
+    } else if available >= MIN_TRUNCATED_MESSAGE {
+        truncate_display_width(message, available)
+    } else {
+        String::new()
+    };
+    let mut row = Row::default();
+    if !visible.is_empty() {
+        row.push(visible, style);
+    }
+    row.pad(width.saturating_sub(stop_width));
+    row.control(STOP, style, Some(Action::Key(KeyCode::Char('s'))));
+    row
+}
+
 fn footer(w: &OnboardingWizard, width: usize, p: ThemePalette, owner: bool) -> Vec<Row> {
+    if inline_test_stop(w) {
+        return Vec::new();
+    }
     use KeyCode::*;
     let mut left = Row::default();
     let mut right = Row::default();
@@ -1670,6 +1703,7 @@ impl TuiApp {
         }
         let mut footer = footer(w, width, p, owner);
         let mut status = feedback(w);
+        let inline_stop = inline_test_stop(w);
         let height = usize::from(area.height) - if area.height >= 34 { 4 } else { 0 };
         // Reserve both borders and one body row before allocating chrome.
         let mut spare = height - 3;
@@ -1841,12 +1875,16 @@ impl TuiApp {
         }
         let mut y = body_area.bottom() + gap as u16;
         if let Some(message) = status {
-            let style = if w.busy() {
-                primary_dialog_button_style(p)
+            if inline_stop {
+                test_run_status_row(&message, width, p).draw(frame, line(y), p, hits);
             } else {
-                Style::default().fg(p.warning)
-            };
-            frame.render_widget(Paragraph::new(message).style(style), line(y));
+                let style = if w.busy() {
+                    primary_dialog_button_style(p)
+                } else {
+                    Style::default().fg(p.warning)
+                };
+                frame.render_widget(Paragraph::new(message).style(style), line(y));
+            }
             y += 1;
         }
         for row in footer {

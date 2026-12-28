@@ -5156,3 +5156,385 @@ fn muse_onboarding_prefers_ready_and_preserves_manual_primary_without_io() {
     assert_eq!(app.onboarding.as_ref().unwrap().primary_harness, Some(muse));
     render(&mut app, 120);
 }
+
+#[test]
+fn onboarding_running_test_phases_render_inline_stop() {
+    let (_temp, root) = temp_root();
+    let mut app = TuiApp::new(root).unwrap();
+    app.icon_mode = IconMode::Ascii;
+    let set_pending =
+        |app: &mut TuiApp, phase: Option<OnboardingTestRunPhase>, tests_only: bool| {
+            let onboarding = app.onboarding.as_mut().unwrap();
+            onboarding.step = OnboardingStep::Tests;
+            onboarding.tests_only = tests_only;
+            onboarding.primary_harness = Some(HarnessKind::Codex);
+            onboarding.detection_pending = false;
+            onboarding.test_run_pending = true;
+            onboarding.test_run_request_id = 9;
+            onboarding.test_run_phase = phase;
+            onboarding.test_run_error = None;
+            onboarding.last_test_result = None;
+            onboarding.editing_command = None;
+            onboarding.test_commands = vec![
+                vec!["cargo".to_owned(), "fmt".to_owned(), "--check".to_owned()],
+                vec!["cargo".to_owned(), "test".to_owned()],
+            ];
+        };
+    for (phase, message, tests_only) in [
+        (
+            None,
+            "running test commands before saving onboarding...",
+            false,
+        ),
+        (
+            Some(OnboardingTestRunPhase::InitialTests),
+            "running test commands before saving onboarding...",
+            false,
+        ),
+        (
+            Some(OnboardingTestRunPhase::CargoTestFallback),
+            "nextest unavailable, retrying tests with cargo test...",
+            false,
+        ),
+        (
+            Some(OnboardingTestRunPhase::HarnessRepair),
+            "asking Codex to revise tests and retrying once...",
+            false,
+        ),
+        (
+            Some(OnboardingTestRunPhase::InitialTests),
+            "running test commands before saving onboarding...",
+            true,
+        ),
+    ] {
+        set_pending(&mut app, phase, tests_only);
+        let buffer = render_to_buffer(&mut app, 120, 30);
+        let text = buffer_to_text(&buffer);
+        let body = onboarding_body_hit(&app).body_area;
+        let message_row =
+            row_containing(&buffer, message).unwrap_or_else(|| panic!("{message} missing: {text}"));
+        let stop_row = row_containing(&buffer, "[S Stop]")
+            .unwrap_or_else(|| panic!("[S Stop] missing: {text}"));
+        assert_eq!(message_row, stop_row, "{text}");
+        assert_eq!(text.matches("[S Stop]").count(), 1, "{text}");
+        let (message_x, _) = text_position(&buffer, message).unwrap();
+        let (stop_x, _) = text_position(&buffer, "[S Stop]").unwrap();
+        assert_eq!(message_x, body.x, "{text}");
+        assert_eq!(stop_x + 8, body.x + body.width, "{text}");
+        assert!(stop_x > message_x + message.len() as u16 - 1, "{text}");
+        let stop_actions: Vec<Rect> = app
+            .layout
+            .onboarding_actions
+            .iter()
+            .filter(|(_, action)| *action == OnboardingAction::Key(KeyCode::Char('s')))
+            .map(|(rect, _)| *rect)
+            .collect();
+        assert_eq!(
+            stop_actions,
+            vec![Rect::new(stop_x, stop_row, 8, 1)],
+            "{text}"
+        );
+        assert!(
+            !app.layout
+                .onboarding_actions
+                .iter()
+                .any(|(_, action)| { matches!(action, OnboardingAction::Key(KeyCode::Enter)) }),
+            "save must stay unavailable while checking: {text}"
+        );
+        if tests_only {
+            assert!(text.contains("Project Tests"), "{text}");
+            assert!(
+                row_containing(&buffer, "Project Tests").unwrap() < stop_row,
+                "{text}"
+            );
+        }
+    }
+}
+
+#[test]
+fn onboarding_inline_stop_truncates_message_in_narrow_dialog() {
+    let (_temp, root) = temp_root();
+    let mut app = TuiApp::new(root).unwrap();
+    app.icon_mode = IconMode::Ascii;
+    let (app_tx, _) = mpsc::unbounded_channel();
+    {
+        let onboarding = app.onboarding.as_mut().unwrap();
+        onboarding.step = OnboardingStep::Tests;
+        onboarding.primary_harness = Some(HarnessKind::Codex);
+        onboarding.test_run_pending = true;
+        onboarding.test_run_request_id = 9;
+        onboarding.test_run_phase = Some(OnboardingTestRunPhase::InitialTests);
+        onboarding.test_commands = vec![vec!["cargo".to_owned(), "test".to_owned()]];
+    }
+    let buffer = render_to_buffer(&mut app, 40, 30);
+    let text = buffer_to_text(&buffer);
+    let body = onboarding_body_hit(&app).body_area;
+    let stop_row = row_containing(&buffer, "[S Stop]").expect("inline stop row");
+    let row = buffer_row_text(&buffer, stop_row, 0, buffer.area.width);
+    assert!(row.contains("running test commands before…"), "{row}");
+    assert!(row.contains("… [S Stop]"), "{row}");
+    assert!(!text.contains("before saving onboarding"), "{text}");
+    let (stop_x, _) = text_position(&buffer, "[S Stop]").unwrap();
+    assert_eq!(stop_x + 8, body.x + body.width, "{text}");
+    let stop_actions: Vec<Rect> = app
+        .layout
+        .onboarding_actions
+        .iter()
+        .filter(|(_, action)| *action == OnboardingAction::Key(KeyCode::Char('s')))
+        .map(|(rect, _)| *rect)
+        .collect();
+    assert_eq!(stop_actions, vec![Rect::new(stop_x, stop_row, 8, 1)]);
+
+    // Message and gap cells are not click targets.
+    app.click_onboarding(body.x + 1, stop_row, &app_tx).unwrap();
+    assert!(app.onboarding.as_ref().unwrap().test_run_pending);
+    app.click_onboarding(stop_x - 1, stop_row, &app_tx).unwrap();
+    assert!(app.onboarding.as_ref().unwrap().test_run_pending);
+
+    app.click_onboarding(stop_x, stop_row, &app_tx).unwrap();
+    let onboarding = app.onboarding.as_ref().unwrap();
+    assert!(!onboarding.test_run_pending);
+    assert_eq!(
+        onboarding.test_run_error.as_deref(),
+        Some("test run stopped")
+    );
+
+    let buffer = render_to_buffer(&mut app, 40, 30);
+    let text = buffer_to_text(&buffer);
+    assert!(!text.contains("[S Stop]"), "{text}");
+    let stopped_row = row_containing(&buffer, "test run stopped").expect("stopped row");
+    let edit_row = row_containing(&buffer, "[Edit]").expect("edit footer row");
+    assert_ne!(stopped_row, edit_row, "{text}");
+}
+
+#[test]
+fn onboarding_inline_stop_alone_when_only_button_fits() {
+    let (_temp, root) = temp_root();
+    let mut app = TuiApp::new(root).unwrap();
+    app.icon_mode = IconMode::Ascii;
+    {
+        let onboarding = app.onboarding.as_mut().unwrap();
+        onboarding.step = OnboardingStep::Tests;
+        onboarding.primary_harness = Some(HarnessKind::Codex);
+        onboarding.test_run_pending = true;
+        onboarding.test_run_request_id = 9;
+        onboarding.test_run_phase = Some(OnboardingTestRunPhase::InitialTests);
+        onboarding.test_commands = vec![vec!["cargo".to_owned(), "test".to_owned()]];
+    }
+    let buffer = render_to_buffer(&mut app, 14, 30);
+    let text = buffer_to_text(&buffer);
+    let body = onboarding_body_hit(&app).body_area;
+    let stop_row = row_containing(&buffer, "[S Stop]").expect("stop-only row");
+    let row = buffer_row_text(&buffer, stop_row, 0, buffer.area.width);
+    assert!(!row.contains("running"), "{row}");
+    assert!(!row.contains('…'), "{row}");
+    let (stop_x, _) = text_position(&buffer, "[S Stop]").unwrap();
+    assert_eq!(stop_x + 8, body.x + body.width, "{text}");
+    assert_eq!(text.matches("[S Stop]").count(), 1, "{text}");
+    let stop_actions: Vec<Rect> = app
+        .layout
+        .onboarding_actions
+        .iter()
+        .filter(|(_, action)| *action == OnboardingAction::Key(KeyCode::Char('s')))
+        .map(|(rect, _)| *rect)
+        .collect();
+    assert_eq!(stop_actions, vec![Rect::new(stop_x, stop_row, 8, 1)]);
+}
+
+#[test]
+fn onboarding_inline_stop_reclaims_footer_row_at_short_height() {
+    let (_temp, root) = temp_root();
+    let mut app = TuiApp::new(root).unwrap();
+    app.icon_mode = IconMode::Ascii;
+    {
+        let onboarding = app.onboarding.as_mut().unwrap();
+        onboarding.step = OnboardingStep::Tests;
+        onboarding.primary_harness = Some(HarnessKind::Codex);
+        onboarding.test_commands = numbered_test_commands(14);
+    }
+
+    // Detection keeps its separate status and footer Stop rows.
+    app.onboarding.as_mut().unwrap().detection_pending = true;
+    let detection = render_to_buffer(&mut app, 100, 16);
+    let detection_text = buffer_to_text(&detection);
+    let detection_viewport = onboarding_body_hit(&app).viewport_height;
+    let detecting_row = row_containing(&detection, "[Detecting]").expect("detecting row");
+    let detection_stop_row = row_containing(&detection, "[S Stop]").expect("detection stop row");
+    assert!(detecting_row < detection_stop_row, "{detection_text}");
+
+    // A running test check composes message and Stop into one row, so the
+    // reclaimed footer row becomes one more visible body row.
+    {
+        let onboarding = app.onboarding.as_mut().unwrap();
+        onboarding.detection_pending = false;
+        onboarding.test_run_pending = true;
+        onboarding.test_run_request_id = 9;
+        onboarding.test_run_phase = Some(OnboardingTestRunPhase::InitialTests);
+    }
+    let buffer = render_to_buffer(&mut app, 100, 16);
+    let text = buffer_to_text(&buffer);
+    let hit = onboarding_body_hit(&app);
+    assert_eq!(hit.viewport_height, detection_viewport + 1, "{text}");
+    assert_eq!(text.matches("[S Stop]").count(), 1, "{text}");
+    let stop_row = row_containing(&buffer, "running test commands before saving onboarding")
+        .expect("inline status row");
+    assert!(
+        buffer_row_text(&buffer, stop_row, 0, buffer.area.width).contains("[S Stop]"),
+        "{text}"
+    );
+    assert!(stop_row >= hit.body_area.bottom(), "{text}");
+    // The composed row is the dialog's last content row: the bottom border
+    // follows immediately, inside the 16-row terminal (no clipping).
+    let border_row = buffer_row_text(&buffer, stop_row + 1, 0, buffer.area.width);
+    assert!(border_row.contains('└'), "{border_row}");
+    assert!(stop_row + 1 < buffer.area.height, "{text}");
+}
+
+#[test]
+fn onboarding_non_running_test_states_keep_separate_footer_layout() {
+    let (_temp, root) = temp_root();
+    let mut app = TuiApp::new(root).unwrap();
+    app.icon_mode = IconMode::Ascii;
+    let reset = |app: &mut TuiApp| {
+        let onboarding = app.onboarding.as_mut().unwrap();
+        onboarding.step = OnboardingStep::Tests;
+        onboarding.tests_only = false;
+        onboarding.primary_harness = Some(HarnessKind::Codex);
+        onboarding.detection_pending = false;
+        onboarding.detection_started = true;
+        onboarding.test_run_pending = false;
+        onboarding.test_run_phase = None;
+        onboarding.test_run_error = None;
+        onboarding.last_test_result = None;
+        onboarding.editing_command = None;
+        onboarding.test_commands = vec![vec!["cargo".to_owned(), "test".to_owned()]];
+    };
+    let (app_tx, _) = mpsc::unbounded_channel();
+
+    // Detection: [Detecting] status row, then the footer Stop row.
+    reset(&mut app);
+    app.onboarding.as_mut().unwrap().detection_pending = true;
+    let buffer = render_to_buffer(&mut app, 120, 30);
+    let text = buffer_to_text(&buffer);
+    let detecting_row = row_containing(&buffer, "[Detecting]").expect("detecting row");
+    let stop_row = row_containing(&buffer, "[S Stop]").expect("detection stop row");
+    assert!(detecting_row < stop_row, "{text}");
+    assert!(
+        !buffer_row_text(&buffer, stop_row, 0, buffer.area.width).contains("[Detecting]"),
+        "{text}"
+    );
+
+    // Successful result: summary status row above the edit footer.
+    reset(&mut app);
+    app.onboarding.as_mut().unwrap().last_test_result = Some(RunTestsResult {
+        passed: true,
+        summary: "all test commands passed".to_owned(),
+        commands: Vec::new(),
+    });
+    let buffer = render_to_buffer(&mut app, 120, 30);
+    let text = buffer_to_text(&buffer);
+    assert!(!text.contains("[S Stop]"), "{text}");
+    let summary_row = row_containing(&buffer, "all test commands passed").expect("summary row");
+    let edit_row = row_containing(&buffer, "[E Edit]").expect("edit footer row");
+    assert!(summary_row < edit_row, "{text}");
+
+    // Failure: error status row above the edit footer.
+    reset(&mut app);
+    app.onboarding.as_mut().unwrap().test_run_error = Some("test run failed".to_owned());
+    let buffer = render_to_buffer(&mut app, 120, 30);
+    let text = buffer_to_text(&buffer);
+    assert!(!text.contains("[S Stop]"), "{text}");
+    let failed_row = row_containing(&buffer, "test run failed").expect("failed row");
+    let edit_row = row_containing(&buffer, "[E Edit]").expect("edit footer row");
+    assert!(failed_row < edit_row, "{text}");
+
+    // Edit error: error status row above the editing footer.
+    reset(&mut app);
+    app.onboarding.as_mut().unwrap().editing_command = Some("cargo test 'bad".to_owned());
+    app.handle_onboarding_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE), &app_tx)
+        .unwrap();
+    let buffer = render_to_buffer(&mut app, 120, 30);
+    let text = buffer_to_text(&buffer);
+    assert!(!text.contains("[S Stop]"), "{text}");
+    let error_row = row_containing(&buffer, "invalid command syntax").expect("edit error row");
+    let accept_row = row_containing(&buffer, "[Enter Accept]").expect("accept footer row");
+    assert!(error_row < accept_row, "{text}");
+
+    // Stopped: stopped status row above the edit footer, no Stop control.
+    reset(&mut app);
+    app.onboarding.as_mut().unwrap().test_run_error = Some("test run stopped".to_owned());
+    let buffer = render_to_buffer(&mut app, 120, 30);
+    let text = buffer_to_text(&buffer);
+    assert!(!text.contains("[S Stop]"), "{text}");
+    let stopped_row = row_containing(&buffer, "test run stopped").expect("stopped row");
+    let edit_row = row_containing(&buffer, "[E Edit]").expect("edit footer row");
+    assert!(stopped_row < edit_row, "{text}");
+}
+
+#[test]
+fn onboarding_inline_stop_click_and_s_key_both_cancel() {
+    let (_temp, root) = temp_root();
+    let mut app = TuiApp::new(root).unwrap();
+    app.icon_mode = IconMode::Ascii;
+    let (app_tx, _) = mpsc::unbounded_channel();
+    let set_pending = |app: &mut TuiApp| {
+        let onboarding = app.onboarding.as_mut().unwrap();
+        onboarding.step = OnboardingStep::Tests;
+        onboarding.tests_only = false;
+        onboarding.primary_harness = Some(HarnessKind::Codex);
+        onboarding.detection_pending = false;
+        onboarding.test_run_pending = true;
+        onboarding.test_run_request_id = 9;
+        onboarding.test_run_phase = Some(OnboardingTestRunPhase::InitialTests);
+        onboarding.test_run_error = None;
+        onboarding.last_test_result = None;
+        onboarding.editing_command = None;
+        onboarding.test_commands = vec![vec!["cargo".to_owned(), "test".to_owned()]];
+    };
+
+    set_pending(&mut app);
+    render_to_buffer(&mut app, 120, 30);
+    let stop_rect = app
+        .layout
+        .onboarding_actions
+        .iter()
+        .find(|(_, action)| *action == OnboardingAction::Key(KeyCode::Char('s')))
+        .map(|(rect, _)| *rect)
+        .expect("inline stop hitbox");
+    app.click_onboarding(stop_rect.x + 2, stop_rect.y, &app_tx)
+        .unwrap();
+    {
+        let onboarding = app.onboarding.as_ref().unwrap();
+        assert!(!onboarding.test_run_pending);
+        assert_eq!(
+            onboarding.test_run_error.as_deref(),
+            Some("test run stopped")
+        );
+    }
+    let text = render_to_text(&mut app, 120, 30);
+    assert!(!text.contains("[S Stop]"), "{text}");
+    assert!(text.contains("test run stopped"), "{text}");
+
+    set_pending(&mut app);
+    let text = render_to_text(&mut app, 120, 30);
+    assert!(text.contains("[S Stop]"), "{text}");
+    app.handle_onboarding_key(
+        KeyEvent::new(KeyCode::Char('s'), KeyModifiers::NONE),
+        &app_tx,
+    )
+    .unwrap();
+    {
+        let onboarding = app.onboarding.as_ref().unwrap();
+        assert!(!onboarding.test_run_pending);
+        assert_eq!(
+            onboarding.test_run_error.as_deref(),
+            Some("test run stopped")
+        );
+    }
+    let buffer = render_to_buffer(&mut app, 120, 30);
+    let text = buffer_to_text(&buffer);
+    assert!(!text.contains("[S Stop]"), "{text}");
+    let stopped_row = row_containing(&buffer, "test run stopped").expect("stopped row");
+    let edit_row = row_containing(&buffer, "[E Edit]").expect("edit footer row");
+    assert_ne!(stopped_row, edit_row, "{text}");
+}

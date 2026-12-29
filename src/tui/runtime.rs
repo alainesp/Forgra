@@ -1099,6 +1099,7 @@ pub async fn run() -> Result<()> {
     }
     let fork = app.drain_opencode_fork().await;
     let accounting = app.drain_explanations().await;
+    app.shutdown_all_muse_workers().await;
     app.flush_workspace_writer()?;
     fork?;
     accounting?;

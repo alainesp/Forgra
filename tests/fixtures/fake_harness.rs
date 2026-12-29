@@ -1592,6 +1592,87 @@ fn muse_record_agent(state: &Path, turn: &str, text: &str) {
     let _ = std::fs::write(path, history);
 }
 
+fn muse_head_cursor(state: &Path) -> String {
+    std::fs::read_to_string(state.join("head-cursor"))
+        .map(|v| v.trim().to_owned())
+        .ok()
+        .filter(|v| !v.is_empty())
+        .unwrap_or_else(|| "done".to_owned())
+}
+
+fn muse_append_event(state: &Path, line: &str) {
+    let _ = std::fs::create_dir_all(state);
+    let _ = OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(state.join("events.jsonl"))
+        .map(|mut file| writeln!(file, "{line}"));
+}
+
+/// Emit one automatic background turn. Script files in the fixture
+/// directory control the beats: `auto-pause` holds the turn open,
+/// `auto-request` makes it ask a provider question first, and
+/// `auto-text` overrides the final answer text.
+fn muse_auto_turn(script: PathBuf, state: PathBuf) {
+    let turn = "auto1";
+    let _ = std::fs::create_dir_all(&state);
+    let _ = std::fs::write(state.join("auto-running"), turn);
+    let started = format!(
+        r#"{{"jsonrpc":"2.0","method":"turn/started","params":{{"sessionId":"chat","turnId":"{turn}","viewCursor":"done-a1"}}}}"#
+    );
+    muse_append_event(&state, &started);
+    println!("{started}");
+    if script.join("auto-request").exists() {
+        let _ = std::fs::write(state.join("auto-request-pending"), turn);
+        let request = format!(
+            r#"{{"jsonrpc":"2.0","id":9001,"method":"userInput/request","params":{{"sessionId":"chat","turnId":"{turn}","userInputId":"auto-form","viewCursor":"done-a2","questions":[{{"id":"q","question":"Background question?","options":[{{"label":"yes"}},{{"label":"no"}}],"selection":{{"mode":"single"}}}}]}}}}"#
+        );
+        muse_append_event(&state, &request);
+        println!("{request}");
+    }
+    for _ in 0..3000 {
+        if !state.join("auto-running").exists() {
+            return;
+        }
+        let interrupted = std::fs::read_to_string(state.join("interrupted"))
+            .unwrap_or_default()
+            .lines()
+            .any(|line| line.trim() == turn);
+        if interrupted {
+            return;
+        }
+        let paused = script.join("auto-pause").exists();
+        let awaiting =
+            script.join("auto-request").exists() && !state.join("auto-answered").exists();
+        if !paused && !awaiting {
+            break;
+        }
+        thread::sleep(Duration::from_millis(20));
+    }
+    if !state.join("auto-running").exists() {
+        return;
+    }
+    let text = std::fs::read_to_string(script.join("auto-text"))
+        .map(|v| v.trim().to_owned())
+        .ok()
+        .filter(|v| !v.is_empty())
+        .unwrap_or_else(|| "Background update text".to_owned());
+    muse_record_agent(&state, turn, &text);
+    let completed = format!(
+        r#"{{"jsonrpc":"2.0","method":"item/completed","params":{{"sessionId":"chat","item":{{"turnId":"{turn}","kind":"agentMessage","messagePhase":"finalAnswer","itemId":"agent","revision":2,"text":{},"status":"completed"}},"viewCursor":"done-a3"}}}}"#,
+        json_string(&text)
+    );
+    let terminal = format!(
+        r#"{{"jsonrpc":"2.0","method":"turn/completed","params":{{"sessionId":"chat","turnId":"{turn}","terminal":"completed","viewCursor":"done-a4"}}}}"#
+    );
+    muse_append_event(&state, &completed);
+    muse_append_event(&state, &terminal);
+    println!("{completed}");
+    println!("{terminal}");
+    let _ = std::fs::write(state.join("head-cursor"), "done-a4");
+    let _ = std::fs::remove_file(state.join("auto-running"));
+}
+
 // This path also runs from the standalone rustc fixture, without serde.
 fn muse_chat() {
     let args = env::args().skip(1).collect::<Vec<_>>();
@@ -1614,6 +1695,20 @@ fn muse_chat() {
             eprintln!("unrecognized option --disable-sandbox");
             std::process::exit(2);
         }
+        writeln!(
+            OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(script.join("launch-pids"))
+                .unwrap(),
+            "{}",
+            std::process::id()
+        )
+        .unwrap();
+        // A fresh host process resumes the session without the dead
+        // predecessor's automatic turn still running; a pending
+        // provider request does persist with the session.
+        let _ = std::fs::remove_file(script.join("auto-running"));
     }
     let interview = r#"{"sessionId":"chat","turnId":"t","userInputId":"form","viewCursor":"prompt","questions":[{"id":"a","question":"First?","options":[{"label":"alpha"}],"selection":{"mode":"single"}},{"id":"b","question":"Second?","options":[{"label":"left"},{"label":"right"}],"selection":{"mode":"multiple"}}]}"#;
     let proposal = Path::new("proposal-test").exists();
@@ -1682,12 +1777,28 @@ fn muse_chat() {
         "session/read"=>{
             let turn = muse_last_turn(&state);
             let history = muse_history(&state);
-            format!(r#"{{"session":{{"sessionId":"chat","workspaceRoot":{},"status":"notLoaded","modelId":"{}","activeTurnId":null,"createdByClient":{{"name":"forgra"}}}},"lastTurn":{{"turnId":{},"terminal":"completed"}},"history":{{"mode":"inline","items":[{history}]}},"viewCursor":"done","pendingRequests":[]}}"#,json_string(env::current_dir().unwrap().to_str().unwrap()),selected_model,json_string(&turn))
+            let head = muse_head_cursor(&state);
+            let auto = std::fs::read_to_string(state.join("auto-running")).unwrap_or_default();
+            let auto_turn = auto.trim();
+            let (status, active) = if auto_turn.is_empty() {
+                ("notLoaded", "null".to_owned())
+            } else {
+                ("running", json_string(auto_turn))
+            };
+            let pending = if state.join("auto-request-pending").exists() {
+                let pending_turn = std::fs::read_to_string(state.join("auto-request-pending")).unwrap_or_default();
+                let pending_turn = if pending_turn.trim().is_empty() { auto_turn } else { pending_turn.trim() };
+                format!(r#"[{{"kind":"userInput","userInputId":"auto-form","sessionId":"chat","turnId":{}}}]"#,json_string(pending_turn))
+            } else {
+                "[]".to_owned()
+            };
+            format!(r#"{{"session":{{"sessionId":"chat","workspaceRoot":{},"status":"{}","modelId":"{}","activeTurnId":{},"createdByClient":{{"name":"forgra"}}}},"lastTurn":{{"turnId":{},"terminal":"completed"}},"history":{{"mode":"inline","items":[{history}]}},"viewCursor":{},"pendingRequests":{}}}"#,json_string(env::current_dir().unwrap().to_str().unwrap()),status,selected_model,active,json_string(&turn),json_string(&head),pending)
         }
         "session/resume"=>{
             let turn = muse_last_turn(&state);
             let history = muse_history(&state);
-            format!(r#"{{"session":{{"sessionId":"chat","workspaceRoot":{},"createdByClient":{{"name":"forgra"}},"providerId":"meta","modelId":"{}","activeTurnId":null,"status":"idle","approvalMode":{{"mode":"onRequest"}}}},"pendingRequests":[],"viewCursor":"done","lastTurn":{{"turnId":{},"terminal":"completed"}},"history":{{"mode":"inline","items":[{history}]}}}}"#,json_string(env::current_dir().unwrap().to_str().unwrap()),selected_model,json_string(&turn))
+            let head = muse_head_cursor(&state);
+            format!(r#"{{"session":{{"sessionId":"chat","workspaceRoot":{},"createdByClient":{{"name":"forgra"}},"providerId":"meta","modelId":"{}","activeTurnId":null,"status":"idle","approvalMode":{{"mode":"onRequest"}}}},"pendingRequests":[],"viewCursor":{},"lastTurn":{{"turnId":{},"terminal":"completed"}},"history":{{"mode":"inline","items":[{history}]}}}}"#,json_string(env::current_dir().unwrap().to_str().unwrap()),selected_model,json_string(&head),json_string(&turn))
         }
         "session/fork"=>format!(r#"{{"session":{{"sessionId":"child","workspaceRoot":{},"status":"idle","modelId":"{}","forkedFrom":{{"sessionId":"chat","commandId":"{command}","isRewind":false}}}},"pendingRequests":[],"viewCursor":"child-head"}}"#,json_string(env::current_dir().unwrap().to_str().unwrap()),selected_model),
         "session/start"=>format!(r#"{{"viewCursor":"head","session":{{"sessionId":"chat","status":"idle","activeTurnId":null,"providerId":"meta","modelId":"{}","workspaceRoot":"{}","approvalMode":{{"mode":"onRequest"}}}}}}"#,selected_model,json_string_field(&line,"workspaceRoot").unwrap()),
@@ -1700,8 +1811,81 @@ fn muse_chat() {
             println!(r#"{{"jsonrpc":"2.0","method":"session/reasoningEffortChanged","params":{{"sessionId":"chat","reasoningEffort":"{effort}","viewCursor":"effort"}}}}"#);
             continue;
         }
-        "approval/listPending"=>format!(r#"{{"approvals":[],"userInputs":[{interview}]}}"#),
+        "approval/listPending"|"userInput/listPending"=>{
+            if state.join("auto-request-pending").exists() {
+                let auto_turn = std::fs::read_to_string(state.join("auto-running")).unwrap_or_else(|_| "auto1".to_owned());
+                format!(r#"{{"approvals":[],"userInputs":[{{"sessionId":"chat","turnId":{},"userInputId":"auto-form","viewCursor":"done-a2","questions":[{{"id":"q","question":"Background question?","options":[{{"label":"yes"}},{{"label":"no"}}],"selection":{{"mode":"single"}}}}]}}]}}"#,json_string(auto_turn.trim()))
+            } else {
+                format!(r#"{{"approvals":[],"userInputs":[{interview}]}}"#)
+            }
+        }
+        "approval/decide"=>format!(r#"{{"commandId":"{command}","status":"accepted","approvalId":{}}}"#,json_string(&json_string_field(&line,"approvalId").unwrap_or_default())),
+        "view/page"=>{
+            let cursor = json_string_field(&line,"cursor").unwrap_or_default();
+            let stored = std::fs::read_to_string(state.join("events.jsonl")).unwrap_or_default();
+            let mut selected: Vec<String> = Vec::new();
+            let mut next = cursor.clone();
+            for event in stored.lines().filter(|l| !l.trim().is_empty()) {
+                let Some(event_cursor) = json_string_field(event,"viewCursor") else { continue };
+                if event_cursor.as_str() > cursor.as_str() || cursor.is_empty() {
+                    next = event_cursor.clone();
+                    selected.push(event.to_owned());
+                }
+            }
+            format!(r#"{{"events":[{}],"nextCursor":{}}}"#,selected.join(","),json_string(&next))
+        }
+        "turn/steer"=>{
+            let expected = json_string_field(&line,"expectedTurnId").unwrap_or_default();
+            if script.join("steer-reject").exists() {
+                format!(r#"{{"commandId":"{command}","status":"rejected","turnId":{}}}"#,json_string(&expected))
+            } else if script.join("steer-mismatch").exists() {
+                format!(r#"{{"commandId":"{command}","status":"accepted","turnId":"other","startedNewTurn":false}}"#)
+            } else {
+                let text = json_string_field(&line,"text").unwrap_or_default();
+                let item_id = format!("steered-{command}");
+                let _ = std::fs::create_dir_all(&state);
+                let history_line = format!("{{\"itemId\":{},\"kind\":\"userMessage\",\"turnId\":{},\"revision\":1,\"status\":\"completed\",\"text\":{},\"commandId\":{}}}\n",json_string(&item_id),json_string(&expected),json_string(&text),json_string(&command));
+                let mut history = std::fs::read_to_string(state.join("history")).unwrap_or_default();
+                history.push_str(&history_line);
+                let _ = std::fs::write(state.join("history"), history);
+                let event = format!(r#"{{"jsonrpc":"2.0","method":"item/completed","params":{{"sessionId":"chat","item":{{"turnId":{},"itemId":{},"kind":"userMessage","status":"completed","revision":1,"text":{},"commandId":{}}},"viewCursor":"done-a2s"}}}}"#,json_string(&expected),json_string(&item_id),json_string(&text),json_string(&command));
+                muse_append_event(&state, &event);
+                println!("{event}");
+                format!(r#"{{"commandId":"{command}","status":"accepted","turnId":{},"startedNewTurn":false}}"#,json_string(&expected))
+            }
+        }
+        "turn/interrupt"=>{
+            let turn_id = json_string_field(&line,"turnId").unwrap_or_default();
+            let _ = std::fs::create_dir_all(&state);
+            writeln!(OpenOptions::new().create(true).append(true).open(state.join("interrupted")).unwrap(),"{turn_id}").unwrap();
+            println!(r#"{{"jsonrpc":"2.0","id":{id},"result":{{"commandId":"{command}","status":"accepted","turnId":{}}}}}"#,json_string(&turn_id));
+            let auto = std::fs::read_to_string(state.join("auto-running")).unwrap_or_default();
+            let pending_turn = std::fs::read_to_string(state.join("auto-request-pending"))
+                .unwrap_or_default();
+            if pending_turn.trim() == turn_id {
+                let _ = std::fs::remove_file(state.join("auto-request-pending"));
+            }
+            if auto.trim() == turn_id {
+                let _ = std::fs::remove_file(state.join("auto-running"));
+                let _ = std::fs::remove_file(state.join("auto-request-pending"));
+                let terminal = format!(r#"{{"jsonrpc":"2.0","method":"turn/completed","params":{{"sessionId":"chat","turnId":{},"terminal":"cancelled","viewCursor":"done-a9"}}}}"#,json_string(&turn_id));
+                muse_append_event(&state, &terminal);
+                let _ = std::fs::write(state.join("head-cursor"), "done-a9");
+                println!("{terminal}");
+            } else if !turn_id.is_empty() {
+                println!(r#"{{"jsonrpc":"2.0","method":"turn/completed","params":{{"sessionId":"chat","turnId":{},"terminal":"cancelled"}}}}"#,json_string(&turn_id));
+            }
+            continue;
+        }
         "userInput/answer"=>{
+            if line.contains(r#""userInputId":"auto-form""#) {
+                let _ = std::fs::create_dir_all(&state);
+                writeln!(OpenOptions::new().create(true).append(true).open(state.join("auto-answers")).unwrap(),"{line}").unwrap();
+                let _ = std::fs::write(state.join("auto-answered"), "yes");
+                let _ = std::fs::remove_file(state.join("auto-request-pending"));
+                println!(r#"{{"jsonrpc":"2.0","id":{id},"result":{{"commandId":"{command}","status":"accepted","userInputId":"auto-form"}}}}"#);
+                continue;
+            }
             assert!(line.contains(r#""selectedLabel":"alpha""#));
             assert!(line.contains(r#""selectedLabels":["right","left"]"#));
             assert!(line.contains(r#""note":"extra""#));
@@ -1722,20 +1906,24 @@ fn muse_chat() {
                 if line.contains("Fix findings 1 and 2"){
                     assert_eq!(args,["serve","--disable-sandbox"]);assert!(line.contains("Second finding"));
                 }else{assert_eq!(args,["serve","--disable-sandbox","--disable-write"]);}
-                "First finding. Second finding"
+                "First finding. Second finding".to_owned()
             }else if proposal{
                 if line.contains("Implement the following plan"){
                     assert_eq!(args,["serve","--disable-sandbox"]);
-                    "Implemented"
+                    "Implemented".to_owned()
                 }else{
                     assert_eq!(args,["serve","--disable-sandbox","--disable-write","--disable-shell"]);
-                    if line.contains("probe-plan-question"){"Ordinary reply"}else{"<proposed_plan>Ship it</proposed_plan>"}
+                    if line.contains("probe-plan-question"){"Ordinary reply".to_owned()}else{"<proposed_plan>Ship it</proposed_plan>".to_owned()}
                 }
+            }else if script.is_dir(){
+                let extracted = json_string_field(&line,"text").unwrap_or_default();
+                if extracted.is_empty() { "Fake reply".to_owned() } else { format!("Reply: {extracted}") }
             }else{
                 assert!(line.contains("Original reply") && line.contains("probe-plan"));
-                "<proposed_plan>Implement this proposal.</proposed_plan>"
+                "<proposed_plan>Implement this proposal.</proposed_plan>".to_owned()
             };
-            muse_record_agent(&state, &turn_id, text);
+            muse_record_agent(&state, &turn_id, &text);
+            let turn_cursor = muse_head_cursor(&state);
             println!(r#"{{"jsonrpc":"2.0","id":{id},"result":{{"commandId":"{command}","turnId":{},"status":"accepted","startedNewTurn":true,"disposition":"started"}}}}"#,json_string(&turn_id));
             if Path::new("report-usage").exists(){
                 for line in [
@@ -1747,8 +1935,15 @@ fn muse_chat() {
                     r#"{"jsonrpc":"2.0","method":"session/contextUsage","params":{"sessionId":"chat","viewCursor":"4","usedTokens":27,"windowTokens":100}}"#.to_owned(),
                 ]{println!("{line}");}
             }
-            println!(r#"{{"jsonrpc":"2.0","method":"item/completed","params":{{"sessionId":"chat","item":{{"turnId":{},"kind":"agentMessage","messagePhase":"finalAnswer","itemId":"agent","revision":2,"text":{},"status":"completed"}}}}}}"#,json_string(&turn_id),json_string(text));
-            println!(r#"{{"jsonrpc":"2.0","method":"turn/completed","params":{{"sessionId":"chat","turnId":{},"terminal":"completed","viewCursor":"done"}}}}"#,json_string(&turn_id));
+            println!(r#"{{"jsonrpc":"2.0","method":"item/completed","params":{{"sessionId":"chat","item":{{"turnId":{},"kind":"agentMessage","messagePhase":"finalAnswer","itemId":"agent","revision":2,"text":{},"status":"completed"}},"viewCursor":{}}}}}"#,json_string(&turn_id),json_string(&text),json_string(&turn_cursor));
+            println!(r#"{{"jsonrpc":"2.0","method":"turn/completed","params":{{"sessionId":"chat","turnId":{},"terminal":"completed","viewCursor":{}}}}}"#,json_string(&turn_id),json_string(&turn_cursor));
+            let _ = std::fs::write(state.join("head-cursor"), &turn_cursor);
+            if script.is_dir() && script.join("auto-after-turn").exists() && !state.join("auto-emitted").exists() {
+                let _ = std::fs::write(state.join("auto-emitted"), "yes");
+                let auto_script = script.to_path_buf();
+                let auto_state = state.clone();
+                thread::spawn(move || muse_auto_turn(auto_script, auto_state));
+            }
             continue;
         }
         _=>panic!("unexpected Muse request {method}"),

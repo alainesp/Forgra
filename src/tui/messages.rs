@@ -54,6 +54,14 @@ pub(super) enum TuiMessage {
         id: u64,
         capability: HarnessCapability,
     },
+    MuseFreshReady {
+        tab_id: u64,
+        prompt: String,
+        replay: bool,
+    },
+    MuseClearReady {
+        tab_id: u64,
+    },
     Task(TuiTaskMessage),
     QueueFinished {
         result: Result<QueueDrainReport, String>,
@@ -304,6 +312,8 @@ impl TuiMessage {
             | Self::TranscriptCopy(..)
             | Self::PermissionPreview(..)
             | Self::ReviewRows(..)
+            | Self::MuseFreshReady { .. }
+            | Self::MuseClearReady { .. }
             | Self::Onboarding(_) => TuiMessageEffects::redraw(),
         }
     }
@@ -475,6 +485,32 @@ impl TuiApp {
                 self.sync_provider_readiness();
                 if let Some(tx) = app_tx {
                     self.start_next_diagnostic(tx);
+                }
+            }
+            TuiMessage::MuseFreshReady {
+                tab_id,
+                prompt,
+                replay,
+            } => {
+                let Some(app_tx) = app_tx else {
+                    return;
+                };
+                if self.tab_by_id(tab_id).is_some() {
+                    self.activate_tab_by_id(tab_id);
+                }
+                let intent = if replay {
+                    SubmissionIntent::Replay
+                } else {
+                    SubmissionIntent::Replacement
+                };
+                if let Err(error) = self.submit_interactive_launch(None, &prompt, app_tx, intent) {
+                    self.error_message = Some(format!("Cannot start fresh Muse chat: {error:#}"));
+                }
+            }
+            TuiMessage::MuseClearReady { tab_id } => {
+                if self.tab_by_id(tab_id).is_some() {
+                    self.activate_tab_by_id(tab_id);
+                    self.clear_chat_in_place();
                 }
             }
             TuiMessage::MuseRecheckFinished { id, capability } => {
@@ -973,6 +1009,16 @@ impl TuiApp {
                 );
                 // A replacement session can reuse a tab and generation. Never
                 // attribute a late provider confirmation to its successor.
+                // Persistent Muse background events are chat-scoped rather
+                // than tied to the Forgra turn that happened to launch the
+                // worker.
+                let muse_chat_scoped = matches!(
+                    &event,
+                    CodexSessionEvent::MuseBackgroundActivity(_)
+                        | CodexSessionEvent::MuseBackgroundQuestion { .. }
+                        | CodexSessionEvent::MuseBackgroundQuestionUnavailable { .. }
+                        | CodexSessionEvent::MuseWorkerRegistered { .. }
+                );
                 if (background
                     && self
                         .codex_session_tab_ref_by_id(identity.tab_id)
@@ -981,7 +1027,9 @@ impl TuiApp {
                         .codex_session_tab_ref_by_id(identity.tab_id)
                         .is_some_and(|tab| {
                             tab.session_id == identity.session_id
-                                && tab.active_turn_index == Some(identity.turn_index)
+                                && (tab.active_turn_index == Some(identity.turn_index)
+                                    || (muse_chat_scoped
+                                        && tab.harness == InteractiveHarness::Muse))
                         })
                 {
                     self.handle_codex_session_event_with_sender(

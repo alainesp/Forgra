@@ -135,7 +135,7 @@ impl ImageStore {
                 step,
                 sequence,
             } => resolve::ImageScope::Execution(*task, step, *sequence),
-            Owner::Chat { session, .. } => {
+            Owner::Chat { session, .. } | Owner::ChatBackground { session } => {
                 let record = self.checked_session(legacy)?;
                 resolve::ImageScope::Chat(*session, record.cwd)
             }

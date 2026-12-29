@@ -345,12 +345,14 @@ impl Recovery {
     }
     pub fn needs_handoff(path: &Utf8Path, req: &HarnessRequest) -> Result<bool> {
         let state = Self::load(path)?;
+        let current = crate::muse_trust::inspect_policy(req, true)?;
+        let grant_restorable = state.policy.trusted
+            && !current.trusted
+            && state.policy.matches_posture_except_trust(&current);
         Ok(state.complete
             && ((state.model.is_some() && req.options.model.is_none())
                 || state.cwd != req.cwd
-                || !state
-                    .policy
-                    .can_resume(&crate::muse_trust::resolve(req, true)?)))
+                || (!state.policy.can_resume(&current) && !grant_restorable)))
     }
     pub fn thread(path: &Utf8Path) -> Result<String> {
         let state = Self::load(path)?;

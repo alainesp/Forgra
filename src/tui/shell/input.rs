@@ -399,11 +399,34 @@ impl TuiApp {
     }
 
     pub(in crate::tui) fn request_quit_after_background(&mut self) -> bool {
+        let muse_detach = self.tabs.iter().find_map(|tab| match &tab.kind {
+            MainTabKind::CodexSession(chat)
+                if chat.harness == InteractiveHarness::Muse
+                    && crate::tui::codex_session::muse_background_busy(chat) =>
+            {
+                Some((
+                    chat.title.clone(),
+                    crate::tui::codex_session::muse_background_work_description(chat),
+                ))
+            }
+            _ => None,
+        });
         if self.tabs.iter().any(|tab| self.has_unsent_chat(tab)) {
-            let (message, action) = if !self.active_tasks.is_empty() {
+            let (mut message, action) = if !self.active_tasks.is_empty() {
                 (
                     self.active_task_quit_confirmation_message(),
                     ConfirmAction::QuitAfterAbortAllTasks,
+                )
+            } else if let Some((title, work)) = &muse_detach {
+                (
+                    format!(
+                        "Quit and detach Muse from '{title}'? {work} is active; detaching Muse cancels its managed commands and the session resumes later."
+                    ),
+                    if self.live_process_count() > 0 {
+                        ConfirmAction::QuitWithLiveTerminals
+                    } else {
+                        ConfirmAction::QuitWithLiveInteractive
+                    },
                 )
             } else {
                 let live = self.live_quit_session_description();
@@ -414,10 +437,8 @@ impl TuiApp {
                 };
                 (message, ConfirmAction::QuitWithLiveTerminals)
             };
-            self.confirmation = Some((
-                format!("Unsent chat drafts will be discarded. {message}"),
-                action,
-            ));
+            message = format!("Unsent chat drafts will be discarded. {message}");
+            self.confirmation = Some((message, action));
             return false;
         }
         if !self.active_tasks.is_empty() {
@@ -429,9 +450,23 @@ impl TuiApp {
             false
         } else if self.live_process_count() > 0 {
             self.composer.caret_epoch = Instant::now();
+            let message = muse_detach.as_ref().map_or_else(
+                || "Kill all live terminal sessions and quit?".to_owned(),
+                |(title, work)| {
+                    format!(
+                        "Detach Muse from '{title}' ({work}), kill all live terminal sessions and quit? Detaching Muse cancels its managed commands; the session resumes later."
+                    )
+                },
+            );
+            self.confirmation = Some((message, ConfirmAction::QuitWithLiveTerminals));
+            false
+        } else if let Some((title, work)) = &muse_detach {
+            self.composer.caret_epoch = Instant::now();
             self.confirmation = Some((
-                "Kill all live terminal sessions and quit?".to_owned(),
-                ConfirmAction::QuitWithLiveTerminals,
+                format!(
+                    "Quit and detach Muse from '{title}'? {work} is active; detaching Muse cancels its managed commands and the session resumes later."
+                ),
+                ConfirmAction::QuitWithLiveInteractive,
             ));
             false
         } else if self.live_codex_session_count() > 0 {
@@ -477,6 +512,7 @@ impl TuiApp {
             InteractiveHarness::Codex,
             InteractiveHarness::Antigravity,
             InteractiveHarness::OpenCode,
+            InteractiveHarness::Muse,
             InteractiveHarness::Copilot,
         ] {
             let live = self.tabs.iter().any(|tab| {

@@ -95,7 +95,7 @@ pub(super) async fn workflow_question(
 fn question(p: &Value, approval: bool) -> Result<Pending> {
     question_at(p, approval, 0)
 }
-fn question_at(p: &Value, approval: bool, position: usize) -> Result<Pending> {
+pub(crate) fn question_at(p: &Value, approval: bool, position: usize) -> Result<Pending> {
     let mut options = vec![];
     let mut choices = vec![];
     let (question, kind) = if approval {
@@ -196,7 +196,12 @@ fn question_at(p: &Value, approval: bool, position: usize) -> Result<Pending> {
 
 // Updated notifications carry only a partial approval. Resolve them back to
 // the full action and check the same snapshot immediately before submission.
-async fn live_request(rpc: &mut Rpc, state: &State, p: &Value, approval: bool) -> Result<Value> {
+async fn live_request(
+    rpc: &mut Rpc<'_>,
+    state: &State,
+    p: &Value,
+    approval: bool,
+) -> Result<Value> {
     let (list, key) = if approval {
         ("approvals", "approvalId")
     } else {
@@ -225,7 +230,7 @@ async fn live_request(rpc: &mut Rpc, state: &State, p: &Value, approval: bool) -
 pub(super) struct AnswerBlocked;
 
 pub(super) async fn dialog(
-    rpc: &mut Rpc,
+    rpc: &mut Rpc<'_>,
     req: &HarnessRequest,
     chat: &mut Option<&mut dyn Chat>,
     state: &mut State,
@@ -364,7 +369,7 @@ pub(super) async fn dialog(
     Ok(None)
 }
 
-fn input_answer(q: &Value, answer: &Value) -> Result<Value> {
+pub(crate) fn input_answer(q: &Value, answer: &Value) -> Result<Value> {
     let mut item = json!({"questionId":string(q,"id")?});
     let options = q["options"]
         .as_array()
@@ -623,7 +628,7 @@ fn review_decision(p: &Value, state: &State) -> Option<bool> {
     decision
 }
 
-pub(super) async fn resume_pending(rpc: &mut Rpc, state: &State, start: &Value) -> Result<()> {
+pub(super) async fn resume_pending(rpc: &mut Rpc<'_>, state: &State, start: &Value) -> Result<()> {
     let saved = state.pending.as_ref().context("Missing saved request")?;
     ensure!(
         saved.submitted.is_none(),
@@ -651,20 +656,17 @@ pub(super) async fn resume_pending(rpc: &mut Rpc, state: &State, start: &Value) 
     }
     let full = found.context("Muse request changed or expired. Retry for a fresh decision.")?;
     // A host can also reissue a presentation while listPending is in flight.
-    if let Some(i) = rpc
-        .events
-        .iter()
-        .position(|e| e["method"] == method && e["params"][key] == full[key])
-    {
-        let event = rpc.events.remove(i).unwrap();
+    if let Some(i) = rpc.buffered_position(method, key, &full[key]) {
+        let event = rpc
+            .take_buffered_at(i)
+            .context("Missing Muse presentation")?;
         ensure!(
             question(&event["params"], approval)?.identity == saved.identity,
             "Changed Muse presentation"
         );
-        rpc.events.push_front(event);
+        rpc.push_front_event(event);
     } else {
-        rpc.events
-            .push_front(json!({"method":method,"params":full}));
+        rpc.push_front_event(json!({"method":method,"params":full}));
     }
     Ok(())
 }

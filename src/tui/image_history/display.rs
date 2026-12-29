@@ -52,6 +52,11 @@ impl Scope {
                         let index = inherited.index(&mut catalog.known);
                         catalog.add_turn(index);
                     }
+                    // Persistent background output has no active turn to own
+                    // its images; expose the chat-scoped background store.
+                    let background = ImageStore::chat_background(base, *session);
+                    let index = background.index(&mut catalog.known);
+                    catalog.add_turn(index);
                 }
                 for turn in record.turns {
                     let store = ImageStore::turn(

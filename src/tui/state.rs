@@ -261,6 +261,17 @@ pub(super) enum ConfirmAction {
     KillCodexSession {
         tab_id: u64,
     },
+    StopMuseHost {
+        tab_id: u64,
+    },
+    FreshMuseChat {
+        tab_id: u64,
+        prompt: String,
+        replay: bool,
+    },
+    ClearMuseChat {
+        tab_id: u64,
+    },
     KillProcess {
         tab_id: u64,
     },
@@ -334,6 +345,9 @@ impl ConfirmAction {
             Self::StopAcpTurn { .. }
             | Self::DiscardChat { .. }
             | Self::KillCodexSession { .. }
+            | Self::StopMuseHost { .. }
+            | Self::FreshMuseChat { .. }
+            | Self::ClearMuseChat { .. }
             | Self::KillProcess { .. }
             | Self::ClosePane { .. }
             | Self::QuitWithLiveInteractive
@@ -374,6 +388,9 @@ impl ConfirmAction {
             | Self::StopAcpTurn { .. }
             | Self::DiscardChat { .. }
             | Self::KillCodexSession { .. }
+            | Self::StopMuseHost { .. }
+            | Self::FreshMuseChat { .. }
+            | Self::ClearMuseChat { .. }
             | Self::KillProcess { .. }
             | Self::ClosePane { .. }
             | Self::QuitWithLiveInteractive
@@ -408,6 +425,9 @@ impl ConfirmAction {
             | Self::StopAcpTurn { .. }
             | Self::DiscardChat { .. }
             | Self::KillCodexSession { .. }
+            | Self::StopMuseHost { .. }
+            | Self::FreshMuseChat { .. }
+            | Self::ClearMuseChat { .. }
             | Self::KillProcess { .. }
             | Self::ClosePane { .. }
             | Self::QuitWithLiveInteractive
@@ -482,6 +502,9 @@ impl ConfirmAction {
             Self::StopAcpTurn { .. }
             | Self::DiscardChat { .. }
             | Self::KillCodexSession { .. }
+            | Self::StopMuseHost { .. }
+            | Self::FreshMuseChat { .. }
+            | Self::ClearMuseChat { .. }
             | Self::KillProcess { .. }
             | Self::ClosePane { .. }
             | Self::QuitWithLiveInteractive

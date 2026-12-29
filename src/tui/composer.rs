@@ -7960,7 +7960,37 @@ impl TuiApp {
             }
             if self.focused_chat().is_some() && token == "/clear" {
                 if rest.trim().is_empty() {
-                    self.clear_chat_in_place();
+                    let background = self.focused_chat().is_some_and(|chat| {
+                        chat.harness == InteractiveHarness::Muse
+                            && chat.active_turn_generation.is_none()
+                            && crate::tui::codex_session::muse_background_active(chat)
+                    });
+                    if background {
+                        let tab_id = self.active_pane_tab_id().unwrap_or_default();
+                        let (title, work) = self.focused_chat().map_or_else(
+                            || ("Muse".to_owned(), "background work".to_owned()),
+                            |chat| {
+                                (
+                                    chat.title.clone(),
+                                    crate::tui::codex_session::muse_background_work_description(
+                                        chat,
+                                    ),
+                                )
+                            },
+                        );
+                        self.confirmation = Some((
+                            format!(
+                                "Clear and replace Muse chat '{title}'? Detaching Muse cancels {work} and its managed commands; the session resumes later."
+                            ),
+                            ConfirmAction::ClearMuseChat { tab_id },
+                        ));
+                    } else {
+                        let tab_id = self.active_pane_tab_id().unwrap_or_default();
+                        if let Some(worker) = self.take_muse_worker_for_replacement(tab_id) {
+                            self.shutdown_muse_worker(worker);
+                        }
+                        self.clear_chat_in_place();
+                    }
                 } else {
                     self.error_message = Some("Use /clear without arguments.".into());
                 }
@@ -9268,8 +9298,10 @@ impl TuiApp {
         let harness = session.harness;
         let confirmation = consent.chat;
         let replay = intent == SubmissionIntent::Replay;
-        let saved = replay.then(|| self.replay_launch()).flatten();
-        let preset = saved.map_or(self.composer.interactive_preset.persistent(), |l| l.preset);
+        let saved = replay.then(|| self.replay_launch().cloned()).flatten();
+        let preset = saved
+            .as_ref()
+            .map_or(self.composer.interactive_preset.persistent(), |l| l.preset);
         if consent.review.is_some() && preset != InteractivePreset::Review {
             self.error_message = Some("Replay changed. Retry submission.".into());
             return Ok(());
@@ -9310,15 +9342,54 @@ impl TuiApp {
             ));
             return Ok(());
         }
-        if session.is_draft || (!compact && session.status.is_running()) {
+        let muse_detach = harness == InteractiveHarness::Muse
+            && session.active_turn_generation.is_none()
+            && crate::tui::codex_session::muse_background_active(session);
+        let session_ask = session.ask;
+        let session_acp_settings = session.acp_settings.clone();
+        if session.is_draft || (!compact && session.status.is_running() && !muse_detach) {
             self.error_message =
                 Some("Use /clear without arguments or /fresh in an idle conversation".into());
             return Ok(());
         }
+        if harness == InteractiveHarness::Muse
+            && !compact
+            && matches!(
+                intent,
+                SubmissionIntent::Replacement | SubmissionIntent::Replay
+            )
+        {
+            let tab_id = self.active_pane_tab_id().unwrap_or_default();
+            if muse_detach {
+                let title = session.title.clone();
+                let work = crate::tui::codex_session::muse_background_work_description(session);
+                self.confirmation = Some((
+                    format!(
+                        "Start a fresh Muse conversation? Detaching Muse from '{title}' cancels {work} and its managed commands; the old session resumes later."
+                    ),
+                    ConfirmAction::FreshMuseChat {
+                        tab_id,
+                        prompt: rest.trim().to_owned(),
+                        replay,
+                    },
+                ));
+                return Ok(());
+            }
+            if let Some(worker) = self.take_muse_worker_for_replacement(tab_id) {
+                self.error_message = None;
+                crate::tui::codex_session::spawn_muse_fresh_after_shutdown(
+                    worker,
+                    tab_id,
+                    rest.trim().to_owned(),
+                    replay,
+                    app_tx.clone(),
+                );
+                return Ok(());
+            }
+        }
         if compact
             && harness != InteractiveHarness::Codex
-            && !session
-                .acp_settings
+            && !session_acp_settings
                 .as_ref()
                 .is_some_and(|s| s.available_commands().iter().any(|(n, _)| n == "compact"))
         {
@@ -9359,7 +9430,7 @@ impl TuiApp {
             options.harness_options.model = effective.model;
             options.harness_options.effort = effective.effort;
         }
-        if let Some(key) = session.ask {
+        if let Some(key) = session_ask {
             // A fresh Ask stays attached to the answer. Never send it through
             // the standalone chat path, which can be writable.
             anyhow::ensure!(
@@ -9423,7 +9494,7 @@ impl TuiApp {
                     .and_then(|token| token.strip_prefix('/'))
                     .is_some_and(|name| {
                         name == "provider"
-                            || session.acp_settings.as_ref().is_some_and(|settings| {
+                            || session_acp_settings.as_ref().is_some_and(|settings| {
                                 settings.available_commands().iter().any(|(n, _)| n == name)
                             })
                     });

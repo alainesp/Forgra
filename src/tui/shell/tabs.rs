@@ -44,6 +44,19 @@ impl TuiApp {
         {
             super::super::codex_session::close_opencode_host(session);
         }
+        // Closing a chat stops its persistent Muse host; accepted
+        // closure removes the handle so late events cannot repaint.
+        if let MainTabKind::CodexSession(session) = &mut self.tabs[index].kind {
+            session.cancellation_token.cancel();
+            session.pending_question = None;
+            session.pending_question_generation = None;
+            session.muse_question_identity = None;
+            session.muse_question_epoch = None;
+            session.muse_question_unavailable = false;
+            if let Some(worker) = session.muse_worker.clone() {
+                self.shutdown_muse_worker(worker);
+            }
+        }
         self.clear_task_output_caches_for_tab(tab_id);
         self.task_transcript_replay_cache.remove(&tab_id);
         self.transcript_fold_states.remove(&tab_id);

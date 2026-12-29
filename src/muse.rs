@@ -1,14 +1,23 @@
 //! Native MSP discovery and dedicated execution hosts.
+mod chat_record;
+mod chat_worker;
 mod dialog;
 mod events;
 #[cfg(test)]
 #[path = "../tests/support/muse.rs"]
 pub(crate) mod fixture;
+mod history;
+mod host;
 mod recovery;
 mod run;
+pub(crate) use chat_record::ChatRecord;
+pub(crate) use chat_worker::{
+    ChatSink, ChatWorker, PromptIntent, UnconfirmedRetry, WorkerOutcome, WorkerSnapshot,
+    shutdown_worker,
+};
 pub(crate) use recovery::Recovery;
 pub(crate) use run::{
-    BACKGROUND_KEY_PREFIX, CatchUpMessage, Chat, consent, consent_approved, execute, fork,
+    BACKGROUND_KEY_PREFIX, CatchUpMessage, Chat, Outcome, consent, consent_approved, execute, fork,
     validate_workspace,
 };
 mod transport;

@@ -359,6 +359,7 @@ impl TuiApp {
                             input: None,
                             options,
                             turn_index: None,
+                            muse_intent: crate::muse::PromptIntent::Normal,
                         },
                     );
                     inserted += 1;

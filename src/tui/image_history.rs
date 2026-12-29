@@ -98,6 +98,9 @@ pub(super) enum Owner {
         turn: u32,
         generation: u64,
     },
+    ChatBackground {
+        session: Uuid,
+    },
     Ask {
         key: AskKey,
         session: Uuid,
@@ -288,6 +291,15 @@ impl ImageStore {
             },
         }
     }
+    /// Chat-scoped store for persistent background output, which has no
+    /// active user turn whose image store could own it.
+    pub(crate) fn chat_background(base: &Utf8Path, session: Uuid) -> Self {
+        Self {
+            base: base.to_owned(),
+            last: Default::default(),
+            owner: Owner::ChatBackground { session },
+        }
+    }
     pub(crate) fn execution(store: &ArtifactStore, step: &str, sequence: u32) -> Result<Self> {
         crate::id_validation::validate_step_id(step)?;
         Ok(Self {
@@ -317,7 +329,9 @@ impl ImageStore {
     fn checked_session(&self, legacy: bool) -> Result<InteractiveSessionRecord> {
         let base = &self.base;
         let (id, record) = match self.owner {
-            Owner::Chat { session, .. } => (session, Self::chat_record(base, session)?),
+            Owner::Chat { session, .. } | Owner::ChatBackground { session } => {
+                (session, Self::chat_record(base, session)?)
+            }
             Owner::Ask { key, session, .. } => {
                 direct(base, &key.dir(base).join("session.json"))?;
                 direct(base, &key.dir(base).join("muse.json"))?;
@@ -386,6 +400,12 @@ impl ImageStore {
             Owner::Chat { session, turn, .. } => {
                 self.session()?;
                 Self::turn_directory(base, *session, *turn, None)
+            }
+            Owner::ChatBackground { session } => {
+                self.session()?;
+                interactive_session_dir(base, *session)
+                    .join("images")
+                    .join("background")
             }
             Owner::Ask {
                 key, session, turn, ..

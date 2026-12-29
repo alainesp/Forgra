@@ -175,6 +175,13 @@ pub(super) struct CodexSessionTab {
     pub(super) active_turn_index: Option<u32>,
     pub(super) cancellation_token: CancellationToken,
     pub(super) codex_process_owner: Option<Arc<CodexProcessOwner>>,
+    pub(super) muse_worker: Option<Arc<tokio::sync::Mutex<crate::muse::ChatWorker>>>,
+    pub(super) muse_snapshot: Option<Arc<std::sync::Mutex<crate::muse::WorkerSnapshot>>>,
+    pub(super) muse_background_active: bool,
+    pub(super) pending_question_generation: Option<u64>,
+    pub(super) muse_question_identity: Option<String>,
+    pub(super) muse_question_epoch: Option<u64>,
+    pub(super) muse_question_unavailable: bool,
     pub(super) pending_question: Option<CodexSessionPendingQuestion>,
     pub(super) opencode_host: Option<acp_chat_host::OpenCodeChatHost>,
     pub(super) opencode_closed_generation: u64,
@@ -195,7 +202,8 @@ pub(super) struct PendingFoldReveal {
 impl CodexSessionTab {
     fn question_generation(&self) -> Option<u64> {
         if self.pending_question.is_some() {
-            self.active_turn_generation
+            self.pending_question_generation
+                .or(self.active_turn_generation)
         } else if let Some(key) = self.opencode_background.dialog_keys.front() {
             Some(*key)
         } else {
@@ -292,6 +300,13 @@ impl CodexSessionTab {
             active_turn_index: None,
             cancellation_token: CancellationToken::new(),
             codex_process_owner,
+            muse_worker: None,
+            muse_snapshot: None,
+            muse_background_active: false,
+            pending_question_generation: None,
+            muse_question_identity: None,
+            muse_question_epoch: None,
+            muse_question_unavailable: false,
             pending_question: None,
             opencode_host: None,
             opencode_closed_generation: 0,
@@ -315,6 +330,7 @@ pub(super) struct CodexQueuedTurn {
     fallback: Option<Uuid>,
     pub(super) options: InteractiveLaunchOptions,
     pub(super) turn_index: Option<u32>,
+    pub(super) muse_intent: crate::muse::PromptIntent,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -371,6 +387,7 @@ impl CodexQueuedTurns {
             fallback: None,
             options,
             turn_index,
+            muse_intent: crate::muse::PromptIntent::Normal,
         });
         self.turns.back_mut().unwrap()
     }
@@ -438,6 +455,25 @@ pub(super) enum CodexSessionEvent {
     MuseOpened(String),
     MusePromptReady {
         persisted: tokio::sync::oneshot::Sender<Result<()>>,
+    },
+    MuseWorkerRegistered {
+        worker: Arc<tokio::sync::Mutex<crate::muse::ChatWorker>>,
+        snapshot: Arc<std::sync::Mutex<crate::muse::WorkerSnapshot>>,
+    },
+    MuseBackgroundActivity(bool),
+    MuseBackgroundQuestion {
+        identity: String,
+        epoch: u64,
+        restored_indices: Vec<usize>,
+        explain: Option<Box<crate::user_questions::ExplainIdentity>>,
+        question: String,
+        options: Vec<UserQuestionOption>,
+        kind: HarnessQuestionKind,
+        answer_sender: mpsc::UnboundedSender<HarnessLiveAnswer>,
+    },
+    MuseBackgroundQuestionUnavailable {
+        identity: String,
+        epoch: u64,
     },
     AcpLaunchStarted(tokio::sync::oneshot::Sender<Result<()>>),
     AcpOpened {
@@ -912,6 +948,7 @@ impl TuiApp {
             Some(turn_index),
             Some(self.live_acp_usage.clone()),
             opencode_warning_emitted,
+            None,
         );
         if harness == InteractiveHarness::Antigravity {
             self.model_catalog
@@ -1028,6 +1065,15 @@ impl TuiApp {
         let session_id = tab.session_id;
         let cwd = tab.cwd.clone();
         let is_running = tab.status.is_running();
+        let submission_intent = muse_prompt_intent(tab);
+        // A Muse chat can be Running only because an automatic turn or
+        // detached command is active while the saved turn is complete.
+        // A new prompt must still launch a turn task so the worker can
+        // steer it or wait for a safe boundary.
+        let muse_background_only = harness == InteractiveHarness::Muse
+            && tab.active_turn_generation.is_none()
+            && muse_background_busy(tab);
+        let queue_while_running = is_running && !muse_background_only;
         if tab.cancellation_token.is_cancelled() && tab.active_turn_generation.is_some() {
             self.error_message = Some(
                 "The provider is finishing the cancellation. Your prompt is still in the composer."
@@ -1136,18 +1182,20 @@ impl TuiApp {
             return false;
         };
         if turn_index.is_none() {
-            self.error_message = Some(if is_running {
+            self.error_message = Some(if queue_while_running {
                 "Could not persist queued turn".into()
             } else {
                 "Could not persist the new turn".into()
             });
             return true;
         }
-        if is_running || queue_behind_background {
+        if queue_while_running || queue_behind_background {
             tab.acp_edits = HarnessOptions::default();
-            tab.queued_turns
-                .push_back_with_turn_index(options, turn_index)
-                .input = Some(input);
+            let queued = tab
+                .queued_turns
+                .push_back_with_turn_index(options, turn_index);
+            queued.input = Some(input);
+            queued.muse_intent = submission_intent;
             tab.pending_fold_reveal = None;
             tab.follow_tail = true;
             self.status_message = Some(format!(
@@ -1176,6 +1224,7 @@ impl TuiApp {
             turn_index,
             Some(self.live_acp_usage.clone()),
             opencode_warning_emitted,
+            Some(submission_intent),
         );
         self.mark_interactive_session_running(
             session_id,
@@ -1314,6 +1363,7 @@ impl TuiApp {
             Some(turn_index),
             Some(self.live_acp_usage.clone()),
             opencode_warning_emitted,
+            None,
         );
         if harness == InteractiveHarness::Antigravity {
             self.model_catalog
@@ -1481,6 +1531,7 @@ impl TuiApp {
                 Some(index),
                 Some(live_usage_store),
                 opencode_warning_emitted,
+                None,
             );
             launch.fresh_ask = fresh;
             #[cfg(test)]
@@ -1560,7 +1611,23 @@ impl TuiApp {
         let Some(tab) = self.codex_session_tab_mut_by_id(tab_id) else {
             return;
         };
-        if tab.active_turn_generation != Some(turn_generation) {
+        // Persistent-host background events are not tied to a
+        // Forgra-owned turn generation: activity projections,
+        // worker registration, and background questions arrive
+        // while no turn is active.
+        let muse_background_event = matches!(
+            event,
+            CodexSessionEvent::MuseBackgroundActivity(_)
+                | CodexSessionEvent::MuseBackgroundQuestion { .. }
+                | CodexSessionEvent::MuseBackgroundQuestionUnavailable { .. }
+        ) || (tab.harness == InteractiveHarness::Muse
+            && tab.active_turn_generation.is_none()
+            && matches!(
+                event,
+                CodexSessionEvent::UserQuestion { .. }
+                    | CodexSessionEvent::MuseWorkerRegistered { .. }
+            ));
+        if tab.active_turn_generation != Some(turn_generation) && !muse_background_event {
             return;
         }
         let event = if tab.cancellation_token.is_cancelled() {
@@ -1598,6 +1665,88 @@ impl TuiApp {
                 let _ = saved.send(self.record_delivery(tab_id, session, id, status));
             }
             CodexSessionEvent::ActiveTools(count) => tab.active_tools = count,
+            CodexSessionEvent::MuseWorkerRegistered { worker, snapshot } => {
+                let background_active = snapshot
+                    .lock()
+                    .map(|snap| snap.background_active)
+                    .unwrap_or(false);
+                tab.muse_background_active = background_active;
+                if background_active
+                    && tab.active_turn_generation.is_none()
+                    && !matches!(tab.status, CodexSessionStatus::Failed(_))
+                {
+                    tab.status = CodexSessionStatus::Running;
+                }
+                tab.muse_worker = Some(worker);
+                tab.muse_snapshot = Some(snapshot);
+            }
+            CodexSessionEvent::MuseBackgroundActivity(active) => {
+                tab.muse_background_active = active;
+                if tab.active_turn_generation.is_none()
+                    && !matches!(tab.status, CodexSessionStatus::Failed(_))
+                {
+                    tab.status = if active || tab.pending_question.is_some() {
+                        CodexSessionStatus::Running
+                    } else {
+                        CodexSessionStatus::Idle
+                    };
+                }
+            }
+            CodexSessionEvent::MuseBackgroundQuestion {
+                identity,
+                epoch,
+                restored_indices,
+                explain,
+                question,
+                options,
+                kind,
+                answer_sender,
+            } => {
+                if tab
+                    .muse_snapshot
+                    .as_ref()
+                    .and_then(|snapshot| snapshot.lock().ok().map(|snap| snap.epoch))
+                    .is_some_and(|current| current != 0 && current != epoch)
+                {
+                    return;
+                }
+                let generation = musebackground_question_generation(epoch);
+                let key = UserQuestionKey::codex_session(tab_id, generation);
+                let previous_generation = tab
+                    .pending_question_generation
+                    .filter(|previous| *previous != generation);
+                tab.pending_question = Some(CodexSessionPendingQuestion {
+                    restored_indices,
+                    explain,
+                    question,
+                    options,
+                    kind,
+                    answer_sender,
+                });
+                tab.pending_question_generation = Some(generation);
+                tab.muse_question_identity = Some(identity);
+                tab.muse_question_epoch = Some(epoch);
+                tab.muse_question_unavailable = false;
+                tab.status = CodexSessionStatus::Running;
+                self.clear_codex_session_question_dialog_state(&key);
+                if let Some(previous) = previous_generation {
+                    self.clear_codex_session_question_dialog_state(
+                        &UserQuestionKey::codex_session(tab_id, previous),
+                    );
+                }
+                self.status_message = Some(format!("{harness} is waiting for input"));
+            }
+            CodexSessionEvent::MuseBackgroundQuestionUnavailable { identity, epoch } => {
+                if tab.muse_question_identity.as_deref() == Some(identity.as_str())
+                    && tab.muse_question_epoch == Some(epoch)
+                {
+                    tab.muse_question_unavailable = true;
+                    self.status_message = Some(
+                        "Muse host unavailable: lost while waiting for input. Reconnect by submitting a prompt, cancel the interrupted turn, or use /fresh."
+                            .into(),
+                    );
+                }
+            }
             CodexSessionEvent::OpenCodeStartupNotice(notice) => {
                 let before = codex_session_retention_marker(tab);
                 if tab.ask.is_some() {
@@ -1872,6 +2021,8 @@ impl TuiApp {
                     kind,
                     answer_sender,
                 });
+                tab.pending_question_generation =
+                    tab.active_turn_generation.or(Some(turn_generation));
                 tab.status = CodexSessionStatus::Running;
                 self.clear_codex_session_question_dialog_state(&key);
                 self.status_message = Some(format!("{harness} session is waiting for input"));
@@ -2144,7 +2295,7 @@ impl TuiApp {
         }
     }
 
-    fn recover_queued_inputs(&mut self, tab_id: u64) {
+    pub(super) fn recover_queued_inputs(&mut self, tab_id: u64) {
         let Some(tab) = self.codex_session_tab_mut_by_id(tab_id) else {
             return;
         };
@@ -2485,7 +2636,12 @@ impl TuiApp {
                 let Some(tab) = self.codex_session_tab_mut_by_id(tab_id) else {
                     return;
                 };
-                if tab.active_turn_generation != Some(batch.turn_generation) {
+                let chat_scoped_background = batch.turn_generation
+                    == MUSE_BACKGROUND_TURN_GENERATION
+                    && tab.harness == InteractiveHarness::Muse;
+                if tab.active_turn_generation != Some(batch.turn_generation)
+                    && !chat_scoped_background
+                {
                     continue;
                 }
                 if !batch.output.is_empty() {
@@ -3717,7 +3873,9 @@ impl TuiApp {
                 .map_err(|_| anyhow!("OpenCode background answer channel closed"))?;
             return Ok(());
         }
-        if tab.active_turn_generation != Some(turn_generation) {
+        if tab.active_turn_generation != Some(turn_generation)
+            && tab.pending_question_generation != Some(turn_generation)
+        {
             bail!("Codex session question is stale");
         }
         let Some(request) = &tab.pending_question else {
@@ -3794,6 +3952,10 @@ impl TuiApp {
             .send(answer)
             .map_err(|_| anyhow!("Codex session answer channel closed"))?;
         tab.pending_question = None;
+        tab.pending_question_generation = None;
+        tab.muse_question_identity = None;
+        tab.muse_question_epoch = None;
+        tab.muse_question_unavailable = false;
         if skip_answer_marker {
             return Ok(());
         }
@@ -3852,6 +4014,35 @@ impl TuiApp {
         }
     }
 
+    pub(super) fn take_muse_worker_for_replacement(
+        &mut self,
+        tab_id: u64,
+    ) -> Option<Arc<tokio::sync::Mutex<crate::muse::ChatWorker>>> {
+        let index = self.tab_index_by_id(tab_id)?;
+        let MainTabKind::CodexSession(chat) = &mut self.tabs[index].kind else {
+            return None;
+        };
+        if chat.harness != InteractiveHarness::Muse {
+            return None;
+        }
+        let question_generation = chat.question_generation().unwrap_or_default();
+        chat.queued_turns.clear();
+        chat.pending_question = None;
+        chat.pending_question_generation = None;
+        chat.muse_question_identity = None;
+        chat.muse_question_epoch = None;
+        chat.muse_question_unavailable = false;
+        chat.muse_background_active = false;
+        chat.muse_snapshot = None;
+        chat.status = CodexSessionStatus::Idle;
+        let worker = chat.muse_worker.take();
+        self.clear_codex_session_question_dialog_state(&UserQuestionKey::codex_session(
+            tab_id,
+            question_generation,
+        ));
+        worker
+    }
+
     pub(super) fn kill_all_codex_session_tabs(&mut self) {
         let tab_ids = self
             .tabs
@@ -3870,16 +4061,31 @@ impl TuiApp {
                 host.shutdown_async();
             }
         }
+        let mut muse_workers = Vec::new();
         for tab in &mut self.tabs {
-            if let MainTabKind::CodexSession(session) = &mut tab.kind
-                && session.status.is_running()
-            {
-                killed_sessions.push(session.session_id);
-                kill_running_codex_session(session);
+            if let MainTabKind::CodexSession(session) = &mut tab.kind {
+                if session.harness == InteractiveHarness::Muse {
+                    session.cancellation_token.cancel();
+                    session.pending_question = None;
+                    session.pending_question_generation = None;
+                    session.muse_question_identity = None;
+                    session.muse_question_epoch = None;
+                    session.muse_question_unavailable = false;
+                    if let Some(worker) = session.muse_worker.clone() {
+                        muse_workers.push(worker);
+                    }
+                }
+                if session.status.is_running() {
+                    killed_sessions.push(session.session_id);
+                    kill_running_codex_session(session);
+                }
             }
         }
         for session_id in killed_sessions {
             self.mark_interactive_session_killed(session_id);
+        }
+        for worker in muse_workers {
+            self.shutdown_muse_worker(worker);
         }
     }
 
@@ -3889,6 +4095,59 @@ impl TuiApp {
             return;
         };
         if !tab.status.is_running() {
+            return;
+        }
+        // Persistent Muse host with only background work showing:
+        // Stop interrupts the automatic turn, or asks before
+        // stopping the host when only detached commands remain.
+        if tab.harness == InteractiveHarness::Muse
+            && tab.ask.is_none()
+            && tab.active_turn_generation.is_none()
+            && (muse_background_busy(tab) || tab.pending_question.is_some())
+        {
+            let worker = tab.muse_worker.clone();
+            let snapshot = tab
+                .muse_snapshot
+                .as_ref()
+                .and_then(|snapshot| snapshot.lock().ok().map(|guard| guard.clone()));
+            let work = muse_background_work_description(tab);
+            let title = tab.title.clone();
+            let Some(worker) = worker else {
+                return;
+            };
+            if snapshot
+                .as_ref()
+                .is_some_and(|snap| snap.auto_turn.is_some())
+            {
+                tab.pending_question = None;
+                if let Some(key) = key {
+                    self.clear_codex_session_question_dialog_state(&key);
+                }
+                self.status_message = Some("Stopping Muse background turn".into());
+                spawn_muse_stop_auto_turn(worker);
+            } else if snapshot.as_ref().is_some_and(|snap| snap.blocked) {
+                tab.pending_question = None;
+                tab.pending_question_generation = None;
+                tab.muse_question_identity = None;
+                tab.muse_question_epoch = None;
+                tab.muse_question_unavailable = false;
+                if let Some(key) = key {
+                    self.clear_codex_session_question_dialog_state(&key);
+                }
+                spawn_muse_cancel_blocked(worker);
+                self.status_message = Some("Cancelled interrupted Muse background turn".into());
+            } else if snapshot.as_ref().is_some_and(|snap| snap.unconfirmed) {
+                self.status_message = None;
+                spawn_muse_discard_unconfirmed(worker);
+                self.status_message = Some("Discarded unconfirmed Muse prompt".into());
+            } else {
+                self.confirmation = Some((
+                    format!(
+                        "Stop the Muse host for '{title}'? {work} will be cancelled; detaching Muse cancels its managed commands and the session resumes later."
+                    ),
+                    ConfirmAction::StopMuseHost { tab_id },
+                ));
+            }
             return;
         }
         let session_id = tab.session_id;
@@ -3931,6 +4190,28 @@ fn codex_session_question_step_id(tab_id: u64, turn_generation: u64) -> String {
     format!("codex-session-{tab_id}-{turn_generation}")
 }
 
+pub(super) fn muse_prompt_intent(tab: &CodexSessionTab) -> crate::muse::PromptIntent {
+    if tab.harness != InteractiveHarness::Muse || tab.ask.is_some() {
+        return crate::muse::PromptIntent::Normal;
+    }
+    match &tab.muse_snapshot {
+        Some(snapshot) => snapshot
+            .lock()
+            .map_or(crate::muse::PromptIntent::Normal, |snap| {
+                if snap.auto_turn.is_some()
+                    && !snap.background_waiting
+                    && !snap.blocked
+                    && !snap.unconfirmed
+                {
+                    crate::muse::PromptIntent::SteerAttempt
+                } else {
+                    crate::muse::PromptIntent::Normal
+                }
+            }),
+        None => crate::muse::PromptIntent::Normal,
+    }
+}
+
 fn begin_codex_session_turn(
     tab_id: u64,
     tab: &mut CodexSessionTab,
@@ -3938,6 +4219,7 @@ fn begin_codex_session_turn(
     turn_index: Option<u32>,
     live_usage_store: Option<crate::acp::live_usage::LiveUsageStore>,
     opencode_warning_emitted: bool,
+    muse_intent: Option<crate::muse::PromptIntent>,
 ) -> CodexSessionTurnLaunch {
     if tab.harness == InteractiveHarness::Muse
         && tab.pending_first_send.is_none()
@@ -4021,7 +4303,10 @@ fn begin_codex_session_turn(
         tab.markdown_log_path = paths.markdown;
         tab.jsonl_log_path = paths.jsonl;
     }
+    let muse_intent = muse_intent.unwrap_or_else(|| muse_prompt_intent(tab));
     CodexSessionTurnLaunch {
+        muse_worker: tab.muse_worker.clone(),
+        muse_intent,
         dispatch_claimed: tab
             .pending_first_send
             .as_ref()
@@ -4077,6 +4362,8 @@ pub(super) struct CodexSessionTurnLaunch {
     pub(super) options: InteractiveLaunchOptions,
     pub(super) cancellation_token: CancellationToken,
     pub(super) codex_process_owner: Option<Arc<CodexProcessOwner>>,
+    pub(super) muse_worker: Option<Arc<tokio::sync::Mutex<crate::muse::ChatWorker>>>,
+    pub(super) muse_intent: crate::muse::PromptIntent,
     pub(super) output_buffer: SharedCodexSessionOutputBuffer,
     pub(super) log_paths: CodexSessionLogPaths,
     live_usage_store: Option<crate::acp::live_usage::LiveUsageStore>,
@@ -4114,22 +4401,36 @@ pub(super) fn prepare_next_queued_codex_session_turn_with_store(
         queued_turn.turn_index,
         live_usage_store,
         opencode_warning_emitted,
+        Some(queued_turn.muse_intent),
     );
     launch.fallback = queued_turn.fallback;
     Some(launch)
 }
 
 fn finish_active_codex_session_turn(tab: &mut CodexSessionTab) {
+    let background = tab.harness == InteractiveHarness::Muse && muse_background_active(tab);
     if tab.queued_turns.is_empty() {
         tab.ask_lock = None;
     }
     tab.pending_question = None;
+    tab.pending_question_generation = None;
+    tab.muse_question_identity = None;
+    tab.muse_question_epoch = None;
+    tab.muse_question_unavailable = false;
     tab.steer = None;
     tab.active_options = None;
     tab.active_tools = 0;
     tab.active_turn_generation = None;
     tab.active_turn_index = None;
-    tab.status = CodexSessionStatus::Idle;
+    tab.status = if background {
+        CodexSessionStatus::Running
+    } else {
+        CodexSessionStatus::Idle
+    };
+}
+
+fn musebackground_question_generation(epoch: u64) -> u64 {
+    (1u64 << 63) | (epoch & (u64::MAX >> 1))
 }
 
 fn close_pending_acp_exchange(tab: &mut CodexSessionTab) {
@@ -4153,9 +4454,169 @@ fn close_pending_acp_exchange(tab: &mut CodexSessionTab) {
     }
 }
 
+fn spawn_muse_worker_thread<F>(future: F)
+where
+    F: std::future::Future<Output = ()> + Send + 'static,
+{
+    std::thread::spawn(move || {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build();
+        if let Ok(runtime) = runtime {
+            runtime.block_on(future);
+        }
+    });
+}
+
+pub(super) fn spawn_muse_stop_auto_turn(worker: Arc<tokio::sync::Mutex<crate::muse::ChatWorker>>) {
+    spawn_muse_worker_thread(async move {
+        let mut guard = worker.lock().await;
+        let _ = guard.stop_auto_turn().await;
+    });
+}
+
+pub(super) fn spawn_muse_discard_unconfirmed(
+    worker: Arc<tokio::sync::Mutex<crate::muse::ChatWorker>>,
+) {
+    spawn_muse_worker_thread(async move {
+        let mut guard = worker.lock().await;
+        let _ = guard.discard_unconfirmed().await;
+    });
+}
+
+pub(super) fn spawn_muse_stop_host(worker: Arc<tokio::sync::Mutex<crate::muse::ChatWorker>>) {
+    spawn_muse_worker_thread(async move {
+        let mut guard = worker.lock().await;
+        let _ = guard.stop_host().await;
+    });
+}
+
+pub(super) fn spawn_muse_fresh_after_shutdown(
+    worker: Arc<tokio::sync::Mutex<crate::muse::ChatWorker>>,
+    tab_id: u64,
+    prompt: String,
+    replay: bool,
+    app_tx: mpsc::UnboundedSender<TuiMessage>,
+) {
+    spawn_muse_worker_thread(async move {
+        crate::muse::shutdown_worker(&worker).await;
+        let _ = app_tx.send(TuiMessage::MuseFreshReady {
+            tab_id,
+            prompt,
+            replay,
+        });
+    });
+}
+
+pub(super) fn spawn_muse_clear_after_shutdown(
+    worker: Arc<tokio::sync::Mutex<crate::muse::ChatWorker>>,
+    tab_id: u64,
+    app_tx: mpsc::UnboundedSender<TuiMessage>,
+) {
+    spawn_muse_worker_thread(async move {
+        crate::muse::shutdown_worker(&worker).await;
+        let _ = app_tx.send(TuiMessage::MuseClearReady { tab_id });
+    });
+}
+
+pub(super) fn spawn_muse_cancel_blocked(worker: Arc<tokio::sync::Mutex<crate::muse::ChatWorker>>) {
+    spawn_muse_worker_thread(async move {
+        let mut guard = worker.lock().await;
+        let _ = guard.resolve_blocked_cancel().await;
+    });
+}
+
+impl TuiApp {
+    /// Stop one chat's persistent Muse host off the UI thread.
+    pub(super) fn shutdown_muse_worker(
+        &self,
+        worker: Arc<tokio::sync::Mutex<crate::muse::ChatWorker>>,
+    ) {
+        spawn_muse_worker_thread(async move {
+            crate::muse::shutdown_worker(&worker).await;
+        });
+    }
+
+    /// Application-exit teardown: every live Muse host shuts down
+    /// concurrently with the existing bounded timeouts.
+    pub(super) async fn shutdown_all_muse_workers(&mut self) {
+        // Drop UI question senders first so a worker blocked presenting a
+        // background question can observe shutdown instead of holding its
+        // lock while no UI remains to answer it.
+        for tab in &mut self.tabs {
+            if let MainTabKind::CodexSession(chat) = &mut tab.kind {
+                chat.cancellation_token.cancel();
+                chat.pending_question = None;
+                chat.pending_question_generation = None;
+                chat.muse_question_identity = None;
+                chat.muse_question_epoch = None;
+                chat.muse_question_unavailable = false;
+            }
+        }
+        let workers: Vec<_> = self
+            .tabs
+            .iter()
+            .filter_map(|tab| match &tab.kind {
+                MainTabKind::CodexSession(chat) => chat.muse_worker.clone(),
+                _ => None,
+            })
+            .collect();
+        let mut tasks = tokio::task::JoinSet::new();
+        for worker in workers {
+            tasks.spawn(async move {
+                crate::muse::shutdown_worker(&worker).await;
+            });
+        }
+        while tasks.join_next().await.is_some() {}
+    }
+}
+
+pub(super) fn muse_snapshot_of(chat: &CodexSessionTab) -> Option<crate::muse::WorkerSnapshot> {
+    chat.muse_snapshot
+        .as_ref()
+        .and_then(|snapshot| snapshot.lock().ok().map(|guard| guard.clone()))
+}
+
+pub(super) fn muse_background_active(chat: &CodexSessionTab) -> bool {
+    chat.muse_background_active
+        || muse_snapshot_of(chat).is_some_and(|snapshot| snapshot.background_active)
+}
+
+pub(super) fn muse_background_busy(chat: &CodexSessionTab) -> bool {
+    muse_background_active(chat)
+        || chat.pending_question.is_some()
+        || muse_snapshot_of(chat)
+            .is_some_and(|snapshot| snapshot.background_active || snapshot.blocked)
+}
+
+pub(super) fn muse_background_work_description(chat: &CodexSessionTab) -> String {
+    let snapshot = muse_snapshot_of(chat);
+    let Some(snapshot) = snapshot else {
+        return "background work".to_owned();
+    };
+    if let Some(turn) = snapshot.auto_turn.as_deref() {
+        return format!("automatic turn {turn}");
+    }
+    if snapshot.background_waiting {
+        return "a provider request waiting for input".to_owned();
+    }
+    if snapshot.blocked || snapshot.blocked_unavailable {
+        return "an unresolved background request".to_owned();
+    }
+    "background work".to_owned()
+}
+
 fn stop_active_codex_session_turn(tab: &mut CodexSessionTab) {
     tab.ask_lock = None;
     tab.pending_question = None;
+    tab.pending_question_generation = None;
+    tab.muse_question_identity = None;
+    tab.muse_question_epoch = None;
+    tab.muse_question_unavailable = false;
+    tab.pending_question_generation = None;
+    tab.muse_question_identity = None;
+    tab.muse_question_epoch = None;
+    tab.muse_question_unavailable = false;
     tab.steer = None;
     tab.active_options = None;
     tab.active_tools = 0;
@@ -4167,6 +4628,10 @@ fn stop_active_codex_session_turn(tab: &mut CodexSessionTab) {
 fn fail_active_codex_session_turn(tab: &mut CodexSessionTab, error: &str) {
     tab.ask_lock = None;
     tab.pending_question = None;
+    tab.pending_question_generation = None;
+    tab.muse_question_identity = None;
+    tab.muse_question_epoch = None;
+    tab.muse_question_unavailable = false;
     tab.steer = None;
     tab.active_options = None;
     tab.active_tools = 0;
@@ -4183,7 +4648,11 @@ pub(super) fn kill_running_codex_session(tab: &mut CodexSessionTab) {
     tab.status = CodexSessionStatus::Failed("killed".to_owned());
 }
 
-#[derive(Debug, Clone, Copy)]
+/// Output-buffer generation for chat-scoped Muse background events.
+/// Active Forgra turns start at generation 1, so zero is unambiguous.
+pub(super) const MUSE_BACKGROUND_TURN_GENERATION: u64 = 0;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) struct CodexSessionTurnIdentity {
     pub(super) tab_id: u64,
     pub(super) session_id: Uuid,

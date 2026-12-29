@@ -125,6 +125,97 @@ impl TuiApp {
             ConfirmAction::KillCodexSession { tab_id } => {
                 self.kill_codex_session_tab(tab_id);
             }
+            ConfirmAction::StopMuseHost { tab_id } => {
+                let worker = self.tab_by_id(tab_id).and_then(|tab| match &tab.kind {
+                    MainTabKind::CodexSession(chat) => chat.muse_worker.clone(),
+                    _ => None,
+                });
+                if let Some(worker) = worker {
+                    // Paused queue entries do not relaunch Muse; return
+                    // them to recoverable drafts until explicitly resumed.
+                    self.recover_queued_inputs(tab_id);
+                    crate::tui::codex_session::spawn_muse_stop_host(worker);
+                    self.status_message =
+                        Some("Stopping Muse host; background commands cancelled".into());
+                }
+            }
+            ConfirmAction::ClearMuseChat { tab_id } => {
+                let worker = self.tab_by_id(tab_id).and_then(|tab| match &tab.kind {
+                    MainTabKind::CodexSession(chat) => chat.muse_worker.clone(),
+                    _ => None,
+                });
+                if let Some(index) = self.tab_index_by_id(tab_id) {
+                    self.clear_codex_session_question_dialog_state_for_tab(tab_id);
+                    if let MainTabKind::CodexSession(chat) = &mut self.tabs[index].kind {
+                        chat.queued_turns.clear();
+                        chat.pending_question = None;
+                        chat.pending_question_generation = None;
+                        chat.muse_question_identity = None;
+                        chat.muse_question_epoch = None;
+                        chat.muse_question_unavailable = false;
+                        chat.muse_background_active = false;
+                        chat.muse_worker = None;
+                        chat.muse_snapshot = None;
+                        chat.status = CodexSessionStatus::Idle;
+                    }
+                }
+                if let Some(worker) = worker {
+                    crate::tui::codex_session::spawn_muse_clear_after_shutdown(
+                        worker,
+                        tab_id,
+                        app_tx.clone(),
+                    );
+                } else {
+                    self.clear_chat_in_place();
+                }
+            }
+            ConfirmAction::FreshMuseChat {
+                tab_id,
+                prompt,
+                replay,
+            } => {
+                let worker = self.tab_by_id(tab_id).and_then(|tab| match &tab.kind {
+                    MainTabKind::CodexSession(chat) => chat.muse_worker.clone(),
+                    _ => None,
+                });
+                if let Some(index) = self.tab_index_by_id(tab_id) {
+                    self.clear_codex_session_question_dialog_state_for_tab(tab_id);
+                    if let MainTabKind::CodexSession(chat) = &mut self.tabs[index].kind {
+                        chat.queued_turns.clear();
+                        chat.pending_question = None;
+                        chat.pending_question_generation = None;
+                        chat.muse_question_identity = None;
+                        chat.muse_question_epoch = None;
+                        chat.muse_question_unavailable = false;
+                        chat.muse_background_active = false;
+                        chat.muse_worker = None;
+                        chat.muse_snapshot = None;
+                        chat.status = CodexSessionStatus::Idle;
+                    }
+                }
+                self.error_message = None;
+                if let Some(worker) = worker {
+                    crate::tui::codex_session::spawn_muse_fresh_after_shutdown(
+                        worker,
+                        tab_id,
+                        prompt,
+                        replay,
+                        app_tx.clone(),
+                    );
+                } else {
+                    let intent = if replay {
+                        SubmissionIntent::Replay
+                    } else {
+                        SubmissionIntent::Replacement
+                    };
+                    if let Err(error) =
+                        self.submit_interactive_launch(None, &prompt, app_tx, intent)
+                    {
+                        self.error_message =
+                            Some(format!("Cannot start fresh Muse chat: {error:#}"));
+                    }
+                }
+            }
             ConfirmAction::KillProcess { tab_id } => {
                 self.kill_process_tab(tab_id);
             }

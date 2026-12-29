@@ -126,6 +126,7 @@ impl ImageStore {
                 })
                 .collect();
             groups.extend(Self::inherited(&base, parent)?);
+            groups.push(Self::chat_background(&base, parent));
             for source in groups {
                 let dest = Self {
                     base: base.clone(),

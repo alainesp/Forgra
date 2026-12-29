@@ -341,6 +341,279 @@ impl InteractiveLaunchOptions {
     }
 }
 
+/// Chat-scoped transcript owner for the persistent Muse worker.
+/// All background writes (imports, questions, steered notes) go
+/// through this sink; per-turn streaming keeps the existing Host.
+struct WorkerSink {
+    writer: CodexSessionLogWriter,
+    transcript_path: Utf8PathBuf,
+    identity: CodexSessionTurnIdentity,
+    epoch: u64,
+    output_buffer: SharedCodexSessionOutputBuffer,
+    app_tx: mpsc::UnboundedSender<TuiMessage>,
+    images: crate::tui::image_history::ImageStore,
+    verifier: Arc<dyn Fn() -> Result<()> + Send + Sync>,
+}
+
+impl WorkerSink {
+    fn new(
+        state_dir: &Utf8Path,
+        log_paths: &CodexSessionLogPaths,
+        identity: CodexSessionTurnIdentity,
+        output_buffer: SharedCodexSessionOutputBuffer,
+        app_tx: mpsc::UnboundedSender<TuiMessage>,
+    ) -> Result<Self> {
+        Ok(Self {
+            writer: CodexSessionLogWriter::open(log_paths)?,
+            transcript_path: log_paths.markdown.clone(),
+            identity,
+            epoch: 0,
+            output_buffer,
+            app_tx,
+            images: crate::tui::image_history::ImageStore::chat_background(
+                state_dir,
+                identity.session_id,
+            ),
+            verifier: Arc::new(|| Ok(())),
+        })
+    }
+
+    fn send(&self, event: CodexSessionEvent) -> Result<()> {
+        self.app_tx
+            .send(codex_session_event_message(self.identity, event))
+            .map_err(|_| anyhow!("Muse session closed"))
+    }
+}
+
+#[async_trait::async_trait]
+impl crate::muse::ChatSink for WorkerSink {
+    fn has_identity(&self, key: &str) -> Result<bool> {
+        transcript_contains_item(&self.transcript_path, key)
+    }
+
+    fn verify(&self) -> Result<()> {
+        (self.verifier)()
+    }
+
+    fn set_verifier(&mut self, verifier: Arc<dyn Fn() -> Result<()> + Send + Sync>) {
+        self.verifier = verifier;
+    }
+
+    fn capture(&self, key: &str, text: &str) -> (String, Vec<crate::artifacts::TranscriptEvent>) {
+        let capture = self.images.capture_markdown(
+            key.to_owned(),
+            text,
+            Some(crate::log_redaction::redact_secrets),
+        );
+        (capture.text, capture.events)
+    }
+
+    async fn import(&mut self, events: Vec<crate::artifacts::TranscriptEvent>) -> Result<()> {
+        for event in &events {
+            self.writer.write_semantic_event(event)?;
+        }
+        self.writer.flush()?;
+        for event in events {
+            push_persisted_event(
+                &self.writer.markdown,
+                &self.output_buffer,
+                MUSE_BACKGROUND_TURN_GENERATION,
+                event,
+            );
+        }
+        Ok(())
+    }
+
+    async fn present_question(
+        &mut self,
+        mut question: HarnessUserQuestion,
+        identity: &str,
+    ) -> Result<HarnessLiveAnswer> {
+        if question.kind.is_acp_question()
+            || question.kind == HarnessQuestionKind::AcpForm
+            || matches!(question.kind, HarnessQuestionKind::MuseInput { .. })
+        {
+            let id = question.explain.get_or_insert_with(|| {
+                let mut id = crate::user_questions::ExplainIdentity::new(false);
+                id.secret = true;
+                id
+            });
+            let event = crate::user_questions::exchange(id, &question.question, None, false);
+            self.writer.write_semantic_event(&event)?;
+            self.writer.flush()?;
+            push_persisted_event(
+                &self.writer.markdown,
+                &self.output_buffer,
+                MUSE_BACKGROUND_TURN_GENERATION,
+                event,
+            );
+        }
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let epoch = self.epoch;
+        self.send(CodexSessionEvent::MuseBackgroundQuestion {
+            identity: identity.to_owned(),
+            epoch,
+            restored_indices: question.restored_indices,
+            explain: question.explain,
+            question: question.question,
+            options: question.options,
+            kind: question.kind,
+            answer_sender: tx,
+        })?;
+        rx.recv().await.context("Muse background question closed")
+    }
+
+    fn activity(&mut self, active: bool) {
+        let _ = self.send(CodexSessionEvent::MuseBackgroundActivity(active));
+    }
+
+    fn steered_note(&mut self, turn: &str, text: &str) -> Result<()> {
+        let identity = format!("{turn}:{}", crate::trust_store::sha256_hex(text.as_bytes()));
+        self.steered_note_identity(&identity, turn, text)
+    }
+
+    fn steered_note_identity(&mut self, identity: &str, turn: &str, text: &str) -> Result<()> {
+        let key = format!("muse-steered:{turn}:{identity}");
+        if self.has_identity(&key)? {
+            return Ok(());
+        }
+        let event = crate::artifacts::TranscriptEvent::tool_output(
+            Some("muse/steeredPrompt".into()),
+            None,
+            format!(
+                "**Steered into a Muse background turn**\n\n{}",
+                crate::log_redaction::redact_secrets(text)
+            ),
+        )
+        .with_item_id(Some(key));
+        self.writer.write_semantic_event(&event)?;
+        self.writer.flush()?;
+        push_persisted_event(
+            &self.writer.markdown,
+            &self.output_buffer,
+            MUSE_BACKGROUND_TURN_GENERATION,
+            event,
+        );
+        Ok(())
+    }
+
+    fn set_epoch(&mut self, epoch: u64) {
+        self.epoch = epoch;
+    }
+
+    fn question_unavailable(&mut self, identity: &str, epoch: u64) {
+        let _ = self.send(CodexSessionEvent::MuseBackgroundQuestionUnavailable {
+            identity: identity.to_owned(),
+            epoch,
+        });
+    }
+
+    fn set_generation(&mut self, generation: u64) {
+        self.identity.turn_generation = generation;
+    }
+
+    fn conversation_text(&self) -> Result<String> {
+        let text = std::fs::read_to_string(&self.transcript_path).unwrap_or_default();
+        let mut bodies = Vec::new();
+        for event in crate::artifacts::decode_transcript_events(&text)
+            .unwrap_or_default()
+            .into_iter()
+            .flatten()
+        {
+            bodies.push(event.body().to_owned());
+        }
+        Ok(bodies.join("\n\n"))
+    }
+}
+
+#[allow(clippy::large_enum_variant)]
+enum PersistentOutcome {
+    Turn(crate::muse::Outcome),
+    Steered,
+}
+
+/// Launch values captured before the per-turn Host moves fields
+/// out of the launch.
+struct WorkerLaunchCtx {
+    worker: Option<Arc<tokio::sync::Mutex<crate::muse::ChatWorker>>>,
+    intent: crate::muse::PromptIntent,
+    identity: CodexSessionTurnIdentity,
+    log_paths: CodexSessionLogPaths,
+    state_dir: Utf8PathBuf,
+    output_buffer: SharedCodexSessionOutputBuffer,
+    options: InteractiveLaunchOptions,
+    cwd: Utf8PathBuf,
+}
+
+async fn run_persistent(
+    ctx: &WorkerLaunchCtx,
+    request: &HarnessRequest,
+    host: &mut Host<'_>,
+    record_path: &Utf8Path,
+    app_tx: &mpsc::UnboundedSender<TuiMessage>,
+) -> Result<PersistentOutcome> {
+    let worker = match &ctx.worker {
+        Some(worker) => worker.clone(),
+        None => {
+            let sink = WorkerSink::new(
+                &ctx.state_dir,
+                &ctx.log_paths,
+                ctx.identity,
+                ctx.output_buffer.clone(),
+                app_tx.clone(),
+            )?;
+            let worker = Arc::new(tokio::sync::Mutex::new(crate::muse::ChatWorker::new(
+                record_path.to_owned(),
+                Box::new(sink),
+            )));
+            {
+                let mut guard = worker.lock().await;
+                guard.bind_arc(worker.clone());
+            }
+            let snapshot = worker.lock().await.snapshot();
+            let _ = app_tx.send(codex_session_event_message(
+                ctx.identity,
+                CodexSessionEvent::MuseWorkerRegistered {
+                    worker: worker.clone(),
+                    snapshot,
+                },
+            ));
+            worker
+        }
+    };
+    let mut guard = worker.lock().await;
+    guard.note_generation(ctx.identity.turn_generation);
+    let options = ctx.options.clone();
+    let cwd = ctx.cwd.clone();
+    guard.set_verifier(Arc::new(move || options.verify_permissions(&cwd)));
+    let snapshot = guard
+        .snapshot()
+        .lock()
+        .map(|snap| snap.clone())
+        .unwrap_or_default();
+    let mut chat_opt: Option<&mut dyn crate::muse::Chat> = Some(host);
+    if snapshot.unconfirmed {
+        let sha = crate::trust_store::sha256_hex(request.prompt.as_bytes());
+        if guard.unconfirmed_text_sha().as_deref() == Some(sha.as_str())
+            && let crate::muse::UnconfirmedRetry::Steered { .. } = guard.retry_unconfirmed().await?
+        {
+            return Ok(PersistentOutcome::Steered);
+        }
+    }
+    if snapshot.blocked {
+        guard
+            .resolve_blocked_reconnect(request, &request.prompt, &mut chat_opt)
+            .await?;
+    }
+    match guard
+        .run_turn(request, &request.prompt, false, &mut chat_opt, ctx.intent)
+        .await?
+    {
+        crate::muse::WorkerOutcome::Turn(outcome) => Ok(PersistentOutcome::Turn(outcome)),
+        crate::muse::WorkerOutcome::Steered { .. } => Ok(PersistentOutcome::Steered),
+    }
+}
+
 pub(super) async fn run(
     mut launch: CodexSessionTurnLaunch,
     app_tx: mpsc::UnboundedSender<TuiMessage>,
@@ -425,6 +698,16 @@ pub(super) async fn run(
         && !reset_model
         && path.try_exists()?
         && launch.thread_id.as_deref().is_some_and(|id| !id.is_empty());
+    let worker_ctx = WorkerLaunchCtx {
+        worker: launch.muse_worker.clone(),
+        intent: launch.muse_intent,
+        identity: launch.identity,
+        log_paths: launch.log_paths.clone(),
+        state_dir: launch.state_dir.clone(),
+        output_buffer: launch.output_buffer.clone(),
+        options: launch.options.clone(),
+        cwd: launch.cwd.clone(),
+    };
     let mut host = Host {
         context,
         writer: CodexSessionLogWriter::open(&launch.log_paths)?,
@@ -437,7 +720,9 @@ pub(super) async fn run(
         defer_prompt: launch.thread_id.as_deref().is_some_and(|id| !id.is_empty()),
     };
     request.execution.output.images = Some(host.context.images());
-    if !crate::muse::consent(&request, Some(&mut host)).await? {
+    let chat_record_path = crate::muse::ChatRecord::path_for(&path);
+    let worker_app_tx = host.context.app_tx.clone();
+    if launch.ask.is_some() && !crate::muse::consent(&request, Some(&mut host)).await? {
         return Ok(CodexSessionEvent::Stopped);
     }
     if continuation && !handoff {
@@ -467,7 +752,36 @@ pub(super) async fn run(
         request.execution.workspace.muse_recovery =
             Some(crate::muse::Recovery { path, fresh: true });
     }
-    let outcome = crate::muse::execute(&request, &request.prompt, false, Some(&mut host)).await;
+    let outcome: Result<crate::muse::Outcome> = if launch.ask.is_some() {
+        crate::muse::execute(&request, &request.prompt, false, Some(&mut host)).await
+    } else {
+        match run_persistent(
+            &worker_ctx,
+            &request,
+            &mut host,
+            &chat_record_path,
+            &worker_app_tx,
+        )
+        .await
+        {
+            Ok(PersistentOutcome::Turn(outcome)) => Ok(outcome),
+            Ok(PersistentOutcome::Steered) => {
+                // The steered prompt is recorded as a transcript note, not
+                // a saved turn; settle the first-send gate without writing
+                // a user-turn prompt marker.
+                let _ = host.send(CodexSessionEvent::PromptSent);
+                return persist_codex_session_terminal_success(
+                    &host.context,
+                    &mut host.writer,
+                    Default::default(),
+                    vec![],
+                    None,
+                    None,
+                );
+            }
+            Err(error) => Err(error),
+        }
+    };
     if launch.cancellation_token.is_cancelled() {
         return Ok(CodexSessionEvent::Stopped);
     }

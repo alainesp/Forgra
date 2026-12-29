@@ -1,4 +1,5 @@
 use super::dialog::{ask, dialog};
+use super::transport::Wire;
 use super::{
     recovery::{Pending, State},
     *,
@@ -13,9 +14,8 @@ use crate::{
 };
 use anyhow::bail;
 use camino::Utf8Path;
-use tokio::process::{ChildStdin, ChildStdout};
 use tokio::sync::mpsc;
-pub(super) type Rpc = Connection<BufReader<ChildStdout>, ChildStdin>;
+pub(super) type Rpc<'a> = Wire<'a>;
 
 pub(crate) const BACKGROUND_LABEL: &str = "Muse background update";
 pub(crate) const BACKGROUND_KEY_PREFIX: &str = "muse-background:";
@@ -195,10 +195,60 @@ async fn confirm_retry(req: &HarnessRequest) -> Result<()> {
     Ok(())
 }
 
-enum SessionStart {
+pub(crate) enum SessionStart {
     Fresh,
     Resume(State),
     Retry(State),
+}
+
+/// Local recovery decision made before any host is opened.
+#[allow(clippy::large_enum_variant)]
+pub(crate) enum Prepared {
+    Start(SessionStart),
+    Completed(Outcome),
+}
+
+pub(crate) async fn prepare_start(
+    req: &HarnessRequest,
+    root: &Utf8Path,
+    chat: bool,
+    policy: &Policy,
+    prompt: &str,
+) -> Result<Prepared> {
+    let ws = &req.execution.workspace;
+    let mut start = SessionStart::Fresh;
+    if let Some(recovery) = &ws.muse_recovery
+        && let Some(mut saved) = recovery.prior(req, root, chat, policy)?
+    {
+        if saved.complete && !chat {
+            if let Some(result) = saved.completed_result(policy, prompt)? {
+                if let Some(audit) = &result.actual.approval {
+                    req.execution.output.record_approval(audit);
+                }
+                return Ok(Prepared::Completed(result));
+            }
+        } else if !chat && policy.shell && (recovery.fresh || saved.pending.is_none()) {
+            confirm_retry(req).await?;
+            start = SessionStart::Retry(saved);
+        } else {
+            ensure!(
+                saved.policy.can_resume(policy),
+                "Muse restrictions changed. Inspect retained work and retry explicitly or use /fresh."
+            );
+            ensure!(
+                saved.complete || saved.pending.is_some(),
+                "Muse delivery uncertain. Inspect the workspace and retry explicitly."
+            );
+            if saved.pending.is_some() {
+                saved.verify_snapshot()?;
+            }
+            saved.policy.clone_from(policy);
+            start = SessionStart::Resume(saved);
+        }
+        // Snapshot verification and human confirmation can both take time.
+        policy.recheck(req, chat)?;
+    }
+    Ok(Prepared::Start(start))
 }
 
 pub(crate) async fn execute(
@@ -224,38 +274,10 @@ pub(crate) async fn execute(
     let policy = resolve(req, chat.is_some())?;
     // Handle local recovery before opening a host. A verified result does
     // not need a provider connection, and retains its original approval audit.
-    let mut start = SessionStart::Fresh;
-    if let Some(recovery) = &ws.muse_recovery
-        && let Some(mut saved) = recovery.prior(req, root, chat.is_some(), &policy)?
-    {
-        if saved.complete && chat.is_none() {
-            if let Some(result) = saved.completed_result(&policy, prompt)? {
-                if let Some(audit) = &result.actual.approval {
-                    req.execution.output.record_approval(audit);
-                }
-                return Ok(result);
-            }
-        } else if chat.is_none() && policy.shell && (recovery.fresh || saved.pending.is_none()) {
-            confirm_retry(req).await?;
-            start = SessionStart::Retry(saved);
-        } else {
-            ensure!(
-                saved.policy.can_resume(&policy),
-                "Muse restrictions changed. Inspect retained work and retry explicitly or use /fresh."
-            );
-            ensure!(
-                saved.complete || saved.pending.is_some(),
-                "Muse delivery uncertain. Inspect the workspace and retry explicitly."
-            );
-            if saved.pending.is_some() {
-                saved.verify_snapshot()?;
-            }
-            saved.policy.clone_from(&policy);
-            start = SessionStart::Resume(saved);
-        }
-        // Snapshot verification and human confirmation can both take time.
-        policy.recheck(req, chat.is_some())?;
-    }
+    let start = match prepare_start(req, root, chat.is_some(), &policy, prompt).await? {
+        Prepared::Completed(result) => return Ok(result),
+        Prepared::Start(start) => start,
+    };
     #[cfg(not(test))]
     let exe = resolve_muse()?;
     #[cfg(test)]
@@ -293,11 +315,14 @@ pub(crate) async fn execute(
     );
     rpc.execution = true;
     let mut active = None;
-    let result = tokio::select! {
-        biased;
-        _ = req.execution.control.cancellation_token.cancelled() => Err(anyhow::anyhow!("Muse cancelled")),
-        _ = tokio::time::sleep(req.timeout), if !req.timeout.is_zero() => Err(anyhow::anyhow!("Muse turn timed out")),
-        result = run(&mut rpc, req, root, policy, start, prompt, plan, &mut chat, &mut active) => result,
+    let result = {
+        let mut wire = Wire::Ephemeral(&mut rpc);
+        tokio::select! {
+            biased;
+            _ = req.execution.control.cancellation_token.cancelled() => Err(anyhow::anyhow!("Muse cancelled")),
+            _ = tokio::time::sleep(req.timeout), if !req.timeout.is_zero() => Err(anyhow::anyhow!("Muse turn timed out")),
+            result = run(&mut wire, req, root, policy, start, prompt, plan, &mut chat, &mut active) => result,
+        }
     };
     // Revocation blocks new input, including answers, without cancelling
     // commands the user has already authorized.
@@ -355,7 +380,7 @@ pub(crate) async fn execute(
     }
 }
 
-async fn confirm_mode(rpc: &mut Rpc, session: &Value, mode_name: &str) -> Result<()> {
+async fn confirm_mode(rpc: &mut Rpc<'_>, session: &Value, mode_name: &str) -> Result<()> {
     let id = &session["sessionId"];
     let command = Uuid::now_v7();
     let response = rpc
@@ -384,8 +409,8 @@ async fn confirm_mode(rpc: &mut Rpc, session: &Value, mode_name: &str) -> Result
     Ok(())
 }
 
-async fn configure(
-    rpc: &mut Rpc,
+pub(crate) async fn configure(
+    rpc: &mut Rpc<'_>,
     session: &Value,
     req: &HarnessRequest,
     clear_effort: bool,
@@ -447,20 +472,17 @@ async fn configure(
             "Muse effort not accepted"
         );
         rpc.call("session/read", json!({"sessionId":id})).await?;
-        ensure!(
-            rpc.events
-                .iter()
-                .rev()
-                .find(|e| e["method"] == "session/reasoningEffortChanged"
-                    && e["params"]["sessionId"] == *id)
-                .is_some_and(|e| e["params"].get("reasoningEffort") == Some(&json!(effort))),
-            "Muse effort not confirmed"
-        );
+        let confirmed = rpc
+            .buffered_rev_find(|e| {
+                e["method"] == "session/reasoningEffortChanged" && e["params"]["sessionId"] == *id
+            })
+            .is_some_and(|e| e["params"].get("reasoningEffort") == Some(&json!(effort)));
+        ensure!(confirmed, "Muse effort not confirmed");
     }
     Ok(())
 }
 
-fn attached_items(view: &Value, head: &str) -> Result<Vec<Value>> {
+pub(crate) fn attached_items(view: &Value, head: &str) -> Result<Vec<Value>> {
     let items = match view["history"]["mode"].as_str() {
         Some("inline") => view["history"]["items"].as_array().cloned(),
         Some("snapshot" | "anchoredSnapshot")
@@ -482,7 +504,7 @@ fn attached_items(view: &Value, head: &str) -> Result<Vec<Value>> {
     Ok(items)
 }
 
-fn saved_turn_id(state: &State) -> Option<String> {
+pub(super) fn saved_turn_id(state: &State) -> Option<String> {
     state
         .turn
         .clone()
@@ -493,11 +515,11 @@ fn saved_turn_id(state: &State) -> Option<String> {
 /// exactly. Tool and notice items carry display output only (Muse keeps the
 /// full output behind `outputRef`), so their truncation or late lifecycle
 /// updates never change what the user saw as the saved reply.
-fn is_message_item(item: &Value) -> bool {
+pub(super) fn is_message_item(item: &Value) -> bool {
     matches!(item["kind"].as_str(), Some("agentMessage" | "userMessage"))
 }
 
-fn truncated_message(item: &Value) -> bool {
+pub(super) fn truncated_message(item: &Value) -> bool {
     is_message_item(item) && item["truncated"] == true
 }
 
@@ -606,7 +628,11 @@ fn verify_saved_turn(
     Ok(())
 }
 
-fn background_turns(items: &[Value], saved_turn: &str) -> Result<TurnItems> {
+pub(super) fn background_turns(
+    items: &[Value],
+    saved_turn: &str,
+    forgive_user: &dyn Fn(&Value) -> bool,
+) -> Result<TurnItems> {
     // Anchor on the saved turn's last message, not its last item: a
     // backgrounded tool can receive late lifecycle events after the reply,
     // and those must not hide background replies ordered before them.
@@ -629,6 +655,9 @@ fn background_turns(items: &[Value], saved_turn: &str) -> Result<TurnItems> {
             .ok_or_else(|| conflict("Muse background history is malformed"))?;
         let kind = item["kind"].as_str().unwrap_or_default();
         if kind == "userMessage" {
+            if forgive_user(item) {
+                continue;
+            }
             return Err(conflict("Muse has a new user message"));
         }
         if turn == saved_turn {
@@ -677,7 +706,7 @@ fn background_turns(items: &[Value], saved_turn: &str) -> Result<TurnItems> {
     Ok(by_turn)
 }
 
-fn same_items(left: &ItemTexts, right: &ItemTexts) -> bool {
+pub(super) fn same_items(left: &ItemTexts, right: &ItemTexts) -> bool {
     left.len() == right.len()
         && left.iter().all(|(id, rev, text)| {
             right.iter().any(|(other_id, other_rev, other_text)| {
@@ -686,7 +715,7 @@ fn same_items(left: &ItemTexts, right: &ItemTexts) -> bool {
         })
 }
 
-fn catch_up_key(session: &str, turn: &str, items: &ItemTexts) -> String {
+pub(super) fn catch_up_key(session: &str, turn: &str, items: &ItemTexts) -> String {
     format!(
         "{BACKGROUND_KEY_PREFIX}{}:{}:{}",
         session,
@@ -699,266 +728,7 @@ fn catch_up_key(session: &str, turn: &str, items: &ItemTexts) -> String {
     )
 }
 
-fn classify_delta(
-    saved: &State,
-    view: &Value,
-    snapshot_turns: &TurnItems,
-    delta: &[Value],
-    interactive: bool,
-    has_catch_up: &dyn Fn(&str) -> Result<bool>,
-    req: &HarnessRequest,
-) -> Result<Vec<CatchUpMessage>> {
-    let saved_turn = saved_turn_id(saved);
-    let mut observed: TurnItems = Vec::new();
-    let mut seen_turns: std::collections::HashSet<String> = Default::default();
-    let mut terminal: std::collections::HashMap<String, String> = Default::default();
-    for event in delta {
-        let method = event["method"]
-            .as_str()
-            .filter(|s| !s.is_empty())
-            .ok_or_else(|| conflict("Muse history event is malformed"))?;
-        let p = &event["params"];
-        ensure!(
-            p["sessionId"] == saved.session,
-            "{}",
-            conflict("Foreign Muse history")
-        );
-        match method {
-            "view/gap" => {
-                return Err(conflict("Muse history has a gap"));
-            }
-            "approval/request" | "userInput/request" => {
-                return Err(conflict("Muse background turn is waiting for input"));
-            }
-            "session/closed" | "session/modelRouteUnserved" => {
-                return Err(conflict("Muse session closed"));
-            }
-            "turn/queued" => {
-                return Err(conflict("Muse has queued input from elsewhere"));
-            }
-            "turn/retracted" => {
-                return Err(conflict("Muse history was retracted"));
-            }
-            "turn/started" => {
-                let turn = p["turnId"]
-                    .as_str()
-                    .filter(|s| !s.trim().is_empty())
-                    .ok_or_else(|| conflict("Muse background turn is malformed"))?;
-                seen_turns.insert(turn.to_owned());
-            }
-            "turn/completed" => {
-                let turn = p["turnId"]
-                    .as_str()
-                    .filter(|s| !s.trim().is_empty())
-                    .ok_or_else(|| conflict("Muse background turn is malformed"))?;
-                let state = p["terminal"]
-                    .as_str()
-                    .filter(|s| !s.trim().is_empty())
-                    .ok_or_else(|| conflict("Muse background turn is malformed"))?;
-                if saved_turn.as_deref() == Some(turn) {
-                    ensure!(
-                        state == "completed",
-                        "{}",
-                        conflict("Muse saved turn was changed")
-                    );
-                } else {
-                    seen_turns.insert(turn.to_owned());
-                    if let Some(previous) = terminal.insert(turn.to_owned(), state.to_owned()) {
-                        ensure!(
-                            previous == state,
-                            "{}",
-                            conflict("Conflicting Muse turn completion")
-                        );
-                    }
-                }
-            }
-            "item/completed" | "item/started" | "item/updated" => {
-                if !p["item"].is_object() {
-                    return Err(conflict("Muse background item is malformed"));
-                }
-                let item = &p["item"];
-                let kind = item["kind"].as_str().unwrap_or_default();
-                let turn = item["turnId"]
-                    .as_str()
-                    .filter(|s| !s.trim().is_empty())
-                    .ok_or_else(|| conflict("Muse background item is malformed"))?;
-                if kind == "userMessage" {
-                    return Err(conflict("Muse has a new user message"));
-                }
-                if saved_turn.as_deref() == Some(turn) {
-                    if is_message_item(item) {
-                        return Err(conflict("Muse saved turn was changed"));
-                    }
-                    // A command the saved turn backgrounded can finish or be
-                    // cancelled after the turn completed (e.g. at host exit).
-                    continue;
-                }
-                seen_turns.insert(turn.to_owned());
-                if kind != "agentMessage"
-                    || item["messagePhase"] != "finalAnswer"
-                    || method != "item/completed"
-                    || item["status"] != "completed"
-                {
-                    continue;
-                }
-                let id = item["itemId"]
-                    .as_str()
-                    .filter(|s| !s.trim().is_empty())
-                    .ok_or_else(|| conflict("Muse background item is malformed"))?
-                    .to_owned();
-                let rev = item["revision"]
-                    .as_u64()
-                    .ok_or_else(|| conflict("Muse background item is malformed"))?;
-                let text = item["text"]
-                    .as_str()
-                    .ok_or_else(|| conflict("Muse background item is malformed"))?
-                    .to_owned();
-                let slot = match observed.iter().position(|(t, _)| t == turn) {
-                    Some(index) => index,
-                    None => {
-                        observed.push((turn.to_owned(), Vec::new()));
-                        observed.len() - 1
-                    }
-                };
-                let items = &mut observed[slot].1;
-                if let Some(existing) = items.iter_mut().find(|(seen, _, _)| *seen == id) {
-                    if rev == existing.1 && text != existing.2 {
-                        return Err(conflict("Conflicting Muse background revision"));
-                    }
-                    if rev > existing.1 {
-                        existing.1 = rev;
-                        existing.2 = text;
-                    }
-                } else {
-                    items.push((id, rev, text));
-                }
-            }
-            "item/delta" => {}
-            "turn/foregroundCompleted"
-            | "turn/modelAttemptStarted"
-            | "turn/modelRetryScheduled"
-            | "turn/retryScheduled"
-            | "turn/unqueued" => {
-                if let Some(turn) = p["turnId"].as_str().filter(|s| !s.trim().is_empty()) {
-                    seen_turns.insert(turn.to_owned());
-                }
-            }
-            "session/branchChanged"
-            | "session/statusChanged"
-            | "session/approvalModeChanged"
-            | "session/modelChanged"
-            | "session/reasoningEffortChanged"
-            | "session/tokenUsage"
-            | "session/contextUsage"
-            | "session/todoListChanged"
-            | "session/goalChanged"
-            | "session/nameChanged"
-            | "session/started"
-            | "session/viewHealthChanged"
-            | "session/leaveCompleted"
-            | "session/listChanged"
-            | "usage/changed"
-            | "approval/requested"
-            | "approval/resolved"
-            | "approval/reviewing"
-            | "approval/updated"
-            | "userInput/requested"
-            | "userInput/engaged"
-            | "userInput/settled"
-            | "monitor/inboxItemAdmitted"
-            | "monitor/inboxItemDrained"
-            | "monitor/inboxItemVoided"
-            | "plugin/changed"
-            | "plugin/marketplaceChanged"
-            | "skill/changed"
-            | "computerUseSetup/changed"
-            | "recap/completed"
-            | "model/completed" => {}
-            _ => return Err(conflict("Muse history contains an unaccounted event")),
-        }
-    }
-    let terminal_for = |turn: &str| -> Option<&str> {
-        terminal.get(turn).map(String::as_str).or_else(|| {
-            (view["lastTurn"]["turnId"] == turn)
-                .then(|| view["lastTurn"]["terminal"].as_str())
-                .flatten()
-        })
-    };
-    for (turn, items) in &observed {
-        if snapshot_turns.iter().any(|(t, _)| t == turn) {
-            continue;
-        }
-        match terminal_for(turn) {
-            Some("completed") => {
-                if !joined_messages(items).trim().is_empty() {
-                    return Err(conflict("Muse background reply is missing from snapshot"));
-                }
-            }
-            Some(_) => {}
-            None => return Err(conflict("Muse background turn is incomplete")),
-        }
-    }
-    let mut messages = Vec::new();
-    for (turn, items) in snapshot_turns {
-        let joined = joined_messages(items);
-        if joined.trim().is_empty() {
-            if let Some((_, delta_items)) = observed.iter().find(|(t, _)| t == turn) {
-                ensure!(
-                    delta_items
-                        .iter()
-                        .all(|(_, _, text)| text.trim().is_empty()),
-                    "{}",
-                    conflict("Muse background reply changed")
-                );
-            }
-            continue;
-        }
-        let key = catch_up_key(&saved.session, turn, items);
-        // The snapshot also retains replies already incorporated through an
-        // older watermark. Skip them only when the durable transcript proves
-        // that identity exists; otherwise the cursor range lost their events.
-        if interactive && has_catch_up(&key)? {
-            continue;
-        }
-        ensure!(
-            seen_turns.contains(turn),
-            "{}",
-            conflict("Muse background reply is missing from history")
-        );
-        if matches!(terminal_for(turn), Some(status) if status != "completed") {
-            continue;
-        }
-        let Some((_, delta_items)) = observed.iter().find(|(t, _)| t == turn) else {
-            return Err(conflict("Muse background reply is missing from history"));
-        };
-        ensure!(
-            same_items(items, delta_items),
-            "{}",
-            conflict("Muse background reply changed")
-        );
-        let max_rev = items.iter().map(|(_, rev, _)| *rev).max().unwrap_or(0);
-        let (text, references) = if let Some(store) = &req.execution.output.images {
-            let capture = store.capture_markdown(key.clone(), &joined, Some(redact_secrets));
-            (capture.text, capture.events)
-        } else {
-            (redact_secrets(&joined), Vec::new())
-        };
-        let body = format!("**{BACKGROUND_LABEL}**\n\n{}", redact_secrets(&text));
-        let main = TranscriptEvent::tool_output(
-            Some(crate::codex_semantic::ASSISTANT_MESSAGE.into()),
-            None,
-            body,
-        )
-        .with_item_id(Some(key.clone()))
-        .with_status(Some(max_rev.to_string()));
-        let mut events = vec![main];
-        events.extend(references);
-        messages.push(CatchUpMessage { key, events });
-    }
-    Ok(messages)
-}
-
-async fn drain_background(rpc: &mut Rpc, saved: &State, resumed: &Value) -> Result<Value> {
+async fn drain_background(rpc: &mut Rpc<'_>, saved: &State, resumed: &Value) -> Result<Value> {
     let saved_turn = saved_turn_id(saved);
     let mut view = resumed.clone();
     for _ in 0..4 {
@@ -1034,9 +804,23 @@ async fn drain_background(rpc: &mut Rpc, saved: &State, resumed: &Value) -> Resu
     Ok(view)
 }
 
+/// Attached session state retained by a persistent host between turns.
+/// Ephemeral hosts drop it with the host at turn end.
+pub(crate) struct Attached {
+    pub state: State,
+    pub id: String,
+    pub session: Value,
+    /// Full session/start or session/resume result, retained for
+    /// effort evidence readers.
+    pub view: Value,
+    pub audit: crate::harness_adapters::approval::Resolution,
+    pub retry: Option<State>,
+    pub continuing: bool,
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn run(
-    rpc: &mut Rpc,
+    rpc: &mut Rpc<'_>,
     req: &HarnessRequest,
     root: &Utf8Path,
     policy: Policy,
@@ -1046,11 +830,46 @@ async fn run(
     chat: &mut Option<&mut dyn Chat>,
     active: &mut Option<(String, String)>,
 ) -> Result<Outcome> {
-    let deadline = (!req.timeout.is_zero()).then(|| tokio::time::Instant::now() + req.timeout);
-    initialize(rpc).await?;
+    let mut attached = attach(
+        rpc, req, root, &policy, start, prompt, chat, true, None, false,
+    )
+    .await?;
+    turn_loop(
+        rpc,
+        req,
+        root,
+        &policy,
+        &mut attached,
+        prompt,
+        plan,
+        chat,
+        active,
+    )
+    .await
+}
+
+/// Host ownership: initialize (once per host), start or resume the
+/// session, reconcile the saved cursor, confirm approval mode and
+/// per-turn model/effort configuration. No user input is sent here.
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn attach(
+    rpc: &mut Rpc<'_>,
+    req: &HarnessRequest,
+    root: &Utf8Path,
+    policy: &Policy,
+    start: SessionStart,
+    prompt: &str,
+    chat: &mut Option<&mut dyn Chat>,
+    initialize_wire: bool,
+    forgra: Option<&super::history::ForgraPrompts>,
+    defer_imports: bool,
+) -> Result<Attached> {
+    if initialize_wire {
+        initialize(rpc).await?;
+    }
     let ws = &req.execution.workspace;
     let recovery = ws.muse_recovery.as_ref();
-    let (old, mut retry) = match start {
+    let (old, retry) = match start {
         SessionStart::Fresh => (None, None),
         SessionStart::Resume(saved) => (Some(saved), None),
         SessionStart::Retry(saved) => (None, Some(saved)),
@@ -1106,7 +925,6 @@ async fn run(
             let Some(saved_turn) = saved_turn_id(saved) else {
                 return Err(conflict("Muse saved turn is missing"));
             };
-            let snapshot_turns = background_turns(&items, &saved_turn)?;
             let delta = if head != saved.cursor {
                 page_history(rpc, &saved.session, &saved.cursor, head)
                     .await
@@ -1115,30 +933,68 @@ async fn run(
                 Vec::new()
             };
             let interactive = chat.is_some() && req.harness_role != Some(HarnessRole::WorkflowAsk);
-            let messages = {
+            let prompts = forgra.cloned().unwrap_or_default();
+            let imports = {
                 let has_catch_up = |key: &str| -> Result<bool> {
-                    match chat.as_deref() {
-                        Some(host) => host.has_catch_up(key),
-                        None => Ok(false),
+                    if interactive {
+                        match chat.as_deref() {
+                            Some(host) => host.has_catch_up(key),
+                            None => Ok(false),
+                        }
+                    } else {
+                        Ok(false)
                     }
                 };
-                classify_delta(
-                    saved,
-                    &resumed,
-                    &snapshot_turns,
-                    &delta,
-                    interactive,
+                match super::history::classify_live(
+                    &saved.session,
+                    Some(&saved_turn),
+                    &saved.cursor,
+                    head,
+                    &super::history::LiveWindow {
+                        delta: &delta,
+                        snapshot: &resumed,
+                        items: &items,
+                    },
+                    &prompts,
                     &has_catch_up,
-                    req,
-                )?
+                ) {
+                    super::history::Classification::Advance { imports, .. } => imports,
+                    super::history::Classification::Blocked(
+                        super::history::BlockedReason::ActiveTurn,
+                    ) => return Err(conflict("Muse background turn is active")),
+                    super::history::Classification::Blocked(
+                        super::history::BlockedReason::WaitingForInput,
+                    ) => return Err(conflict("Muse background turn is waiting for input")),
+                    super::history::Classification::Conflict(message) => {
+                        return Err(anyhow::anyhow!(message));
+                    }
+                }
             };
-            if !messages.is_empty() {
+            if !imports.is_empty() {
                 ensure!(
                     interactive,
                     "{}",
                     conflict("Muse produced a reply without a Forgra prompt")
                 );
-                if let Some(host) = chat.as_mut() {
+                if !defer_imports && let Some(host) = chat.as_mut() {
+                    let mut messages = Vec::with_capacity(imports.len());
+                    for import in imports {
+                        let (text, references) = if let Some(store) = &req.execution.output.images {
+                            let capture = store.capture_markdown(
+                                import.key.clone(),
+                                &import.joined(),
+                                Some(redact_secrets),
+                            );
+                            (capture.text, capture.events)
+                        } else {
+                            (redact_secrets(&import.joined()), Vec::new())
+                        };
+                        let events = super::history::import_events(&import, &text, references);
+                        messages.push(CatchUpMessage {
+                            key: import.key.clone(),
+                            events,
+                        });
+                    }
                     host.catch_up(messages).await?;
                 }
             }
@@ -1196,7 +1052,7 @@ async fn run(
         edits: None,
     });
     let head = string(&start, "viewCursor")?;
-    let mut continuing = state.pending.is_some() && state.turn.is_some();
+    let continuing = state.pending.is_some() && state.turn.is_some();
     if continuing {
         ensure!(
             session["status"] == "running"
@@ -1216,7 +1072,7 @@ async fn run(
                 state.save()?;
             }
         }
-        rpc.events.clear();
+        rpc.clear_buffered();
     } else {
         ensure!(
             session["status"] == "idle" && session.get("activeTurnId") == Some(&Value::Null),
@@ -1260,7 +1116,7 @@ async fn run(
         super::dialog::resume_pending(rpc, &state, &start).await?;
         // Use the live revision and cursor checks before handling the pending request.
         for event in history.into_iter().rev() {
-            rpc.events.push_front(event);
+            rpc.push_front_event(event);
         }
     } else {
         configure(
@@ -1273,13 +1129,45 @@ async fn run(
         state.model = req.options.model.clone();
         state.effort = req.options.effort.clone();
     }
+    Ok(Attached {
+        state,
+        id: id.to_owned(),
+        session: session.clone(),
+        view: start.clone(),
+        audit,
+        retry,
+        continuing,
+    })
+}
+
+/// One-turn execution over an attached session. Returns at
+/// `turn/completed`; closing the host is the caller's decision.
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn turn_loop(
+    rpc: &mut Rpc<'_>,
+    req: &HarnessRequest,
+    _root: &Utf8Path,
+    policy: &Policy,
+    attached: &mut Attached,
+    prompt: &str,
+    plan: bool,
+    chat: &mut Option<&mut dyn Chat>,
+    active: &mut Option<(String, String)>,
+) -> Result<Outcome> {
+    let deadline = (!req.timeout.is_zero()).then(|| tokio::time::Instant::now() + req.timeout);
+    let id = &attached.id;
+    let start = &attached.view;
+    let audit = attached.audit.clone();
+    let state = &mut attached.state;
+    let retry = &mut attached.retry;
+    let mut continuing = attached.continuing;
     let mut out = Outcome::default();
     out.actual.approval = Some(audit);
     out.actual.effort = start["history"]["snapshot"]["state"]["reasoningEffort"]["reasoningEffort"]
         .as_str()
         .map(str::to_owned);
-    out.actual.thread_id = Some(id.into());
-    out.actual.provider = Some(format!("muse/{}", string(session, "providerId")?));
+    out.actual.thread_id = Some(id.clone());
+    out.actual.provider = Some(format!("muse/{}", string(&attached.session, "providerId")?));
     let mut text = prompt.to_owned();
     if !continuing && let Some(p) = state.pending.take() {
         let answer = p.answer.as_ref().context("Missing Muse Plan answer")?;
@@ -1334,6 +1222,7 @@ async fn run(
             }
         }
         continuing = false;
+        attached.continuing = false;
         let turn = state.turn.clone().context("Missing Muse turn")?;
         *active = Some((id.into(), turn.clone()));
         out.actual.turn_id = Some(turn.clone());
@@ -1351,11 +1240,11 @@ async fn run(
                 _ = tokio::time::sleep(idle.idle_timeout), if idle.enabled() => {
                     bail!("Muse stopped reporting activity. Inspect the retained workspace before retrying.")
                 }
-                input = crate::workflow_steering::Turn::receive(&mut steering), if steering.is_some() && state.pending.is_none() && rpc.events.is_empty() => {
+                input = crate::workflow_steering::Turn::receive(&mut steering), if steering.is_some() && state.pending.is_none() && rpc.buffered_empty() => {
                     let Some((submission, input)) = input else {continue};
                     let active = steering.as_mut().unwrap();
                     if !input.images.is_empty() || !active.matches(id, &turn)
-                        || !resolve(req, false).is_ok_and(|current| current == policy)
+                        || !resolve(req, false).is_ok_and(|current| current == *policy)
                     {
                         active.finish(submission, crate::acp::Delivery::NotSent);
                         continue;
@@ -1406,18 +1295,18 @@ async fn run(
             }
             let p = &event["params"];
             if let Some(s) = p.get("sessionId") {
-                ensure!(s == id, "Foreign Muse session event");
+                ensure!(s == id.as_str(), "Foreign Muse session event");
             }
             let method = string(&event, "method")?;
             if method == "view/gap" {
-                ensure!(p["sessionId"] == id, "Missing Muse gap owner");
+                ensure!(p["sessionId"] == id.as_str(), "Missing Muse gap owner");
                 let after = p["after"]
                     .as_str()
                     .or(state.turn_cursor.as_deref())
                     .unwrap_or(&state.cursor);
                 let missing = page_history(rpc, id, after, string(p, "next")?).await?;
                 for message in missing.into_iter().rev() {
-                    rpc.events.push_front(message);
+                    rpc.push_front_event(message);
                 }
                 continue;
             }
@@ -1434,7 +1323,7 @@ async fn run(
                     if let Some(active) = steering.as_mut() {
                         active.pause(true);
                     }
-                    if let Some(q) = dialog(rpc, req, chat, &mut state, &event).await? {
+                    if let Some(q) = dialog(rpc, req, chat, state, &event).await? {
                         out.question = Some(q);
                         *active = None;
                         return Ok(out);
@@ -1448,7 +1337,7 @@ async fn run(
                         continue;
                     }
                     ensure!(
-                        p["sessionId"] == id
+                        p["sessionId"] == id.as_str()
                             && p["terminal"] == "completed"
                             && state.pending.is_none(),
                         "Muse turn failed, cancelled or mismatched"
@@ -1465,7 +1354,7 @@ async fn run(
                 | "session/contextUsage"
                 | "session/modelChanged"
                 | "session/reasoningEffortChanged" => {
-                    ensure!(p["sessionId"] == id, "Missing Muse event owner");
+                    ensure!(p["sessionId"] == id.as_str(), "Missing Muse event owner");
                     let completed = method == "item/completed" && items.observe(p, &turn)?;
                     if let Some(store) = &req.execution.output.images
                         && method.starts_with("item/")
@@ -1501,7 +1390,7 @@ async fn run(
                     break;
                 };
                 let Some((submission, status)) = rpc.take_steer(&message, &turn) else {
-                    rpc.events.push_front(message);
+                    rpc.push_front_event(message);
                     break;
                 };
                 steering.finish(submission, status);
@@ -1541,7 +1430,7 @@ async fn run(
                         answer: None,
                         submitted: None,
                     };
-                    if let Some(answer) = ask(req, chat, &mut state, pending).await? {
+                    if let Some(answer) = ask(req, chat, state, pending).await? {
                         text = format!(
                             "User answer: {}. Continue planning.",
                             state
@@ -1553,7 +1442,7 @@ async fn run(
                         state.pending = None;
                         continue;
                     }
-                    out.question = state.pending.map(|p| p.question);
+                    out.question = state.pending.take().map(|p| p.question);
                     return Ok(out);
                 }
             }
@@ -1868,7 +1757,7 @@ impl Items {
     }
 }
 
-fn joined_messages(messages: &[(String, u64, String)]) -> String {
+pub(super) fn joined_messages(messages: &[(String, u64, String)]) -> String {
     messages
         .iter()
         .map(|(_, _, text)| text.as_str())
@@ -1876,7 +1765,7 @@ fn joined_messages(messages: &[(String, u64, String)]) -> String {
         .join("\n")
 }
 
-async fn turn_history(rpc: &mut Rpc, state: &State, start: &Value) -> Result<Vec<Value>> {
+async fn turn_history(rpc: &mut Rpc<'_>, state: &State, start: &Value) -> Result<Vec<Value>> {
     let turn = state.turn.as_deref().context("Missing Muse turn")?;
     let history = &start["history"];
     let head = string(start, "viewCursor")?;
@@ -1929,7 +1818,12 @@ async fn turn_history(rpc: &mut Rpc, state: &State, start: &Value) -> Result<Vec
     Ok(replay)
 }
 
-async fn page_history(rpc: &mut Rpc, id: &str, after: &str, next: &str) -> Result<Vec<Value>> {
+pub(crate) async fn page_history(
+    rpc: &mut Rpc<'_>,
+    id: &str,
+    after: &str,
+    next: &str,
+) -> Result<Vec<Value>> {
     let mut cursor = after.to_owned();
     let mut missing = vec![];
     for _ in 0..64 {
@@ -1968,7 +1862,7 @@ async fn page_history(rpc: &mut Rpc, id: &str, after: &str, next: &str) -> Resul
     bail!("Muse history exceeds recovery limit")
 }
 
-async fn initialize(rpc: &mut Rpc) -> Result<()> {
+async fn initialize(rpc: &mut Rpc<'_>) -> Result<()> {
     let init = rpc
         .call(
             "initialize",
@@ -2016,7 +1910,10 @@ pub(crate) async fn fork(
         child.stdin.take().unwrap(),
     );
     let result = async {
-        initialize(&mut rpc).await?;
+        {
+            let mut wire = Wire::Ephemeral(&mut rpc);
+            initialize(&mut wire).await?;
+        }
         let read = rpc.call("session/read", json!({"sessionId":id})).await?;
         // Fork copies history without an interactive reconciliation surface.
         // Only an unchanged completed parent can be forked safely.
@@ -2055,7 +1952,10 @@ pub(crate) async fn fork(
                 && fork["pendingRequests"] == json!([]),
             "Mismatched Muse fork"
         );
-        confirm_mode(&mut rpc, session, "promptUnmatched").await?;
+        {
+            let mut wire = Wire::Ephemeral(&mut rpc);
+            confirm_mode(&mut wire, session, "promptUnmatched").await?;
+        }
         state.session = child.into();
         state.forked_from = Some((id.into(), command));
         state.cursor = rpc

@@ -60,6 +60,21 @@ impl TuiApp {
             return;
         }
         let unsent = self.has_unsent_chat(&self.tabs[index]);
+        if let MainTabKind::CodexSession(chat) = &self.tabs[index].kind
+            && chat.harness == InteractiveHarness::Muse
+            && (crate::tui::codex_session::muse_background_busy(chat)
+                || chat.muse_question_unavailable)
+        {
+            let work = crate::tui::codex_session::muse_background_work_description(chat);
+            self.confirmation = Some((
+                format!(
+                    "Close Muse chat '{}'? {work} will be stopped; detaching Muse cancels its managed commands and the session resumes later.",
+                    chat.title
+                ),
+                ConfirmAction::KillCodexSession { tab_id },
+            ));
+            return;
+        }
         if let Some(mut confirmation) = close_tab_confirmation(tab_id, &self.tabs[index]) {
             if unsent {
                 confirmation.0 =
@@ -116,12 +131,22 @@ impl TuiApp {
         tab_ids: &[u64],
     ) -> Option<String> {
         let mut live_codex_sessions = 0;
+        let mut live_muse_background = 0;
         let mut live_processes = 0;
-        for guard in tab_ids
-            .iter()
-            .filter_map(|tab_id| self.tab_by_id(*tab_id).and_then(tab_close_guard))
-        {
+        for (tab_id, guard) in tab_ids.iter().filter_map(|tab_id| {
+            self.tab_by_id(*tab_id)
+                .and_then(|tab| tab_close_guard(tab).map(|guard| (*tab_id, guard)))
+        }) {
+            let muse_background = self.tab_by_id(tab_id).is_some_and(|tab| {
+                matches!(
+                    &tab.kind,
+                    MainTabKind::CodexSession(chat)
+                        if chat.harness == InteractiveHarness::Muse
+                            && crate::tui::codex_session::muse_background_busy(chat)
+                )
+            });
             match guard {
+                TabCloseGuard::CodexSession if muse_background => live_muse_background += 1,
                 TabCloseGuard::CodexSession => live_codex_sessions += 1,
                 TabCloseGuard::Process => live_processes += 1,
             }
@@ -156,6 +181,11 @@ impl TuiApp {
         }
         if live_codex_sessions > 0 {
             parts.push(format!("{live_codex_sessions} live Codex session(s)"));
+        }
+        if live_muse_background > 0 {
+            parts.push(format!(
+                "{live_muse_background} Muse background chat(s); detaching Muse cancels managed commands"
+            ));
         }
         if live_processes > 0 {
             parts.push(format!("{live_processes} live terminal process(es)"));

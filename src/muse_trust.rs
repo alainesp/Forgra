@@ -237,6 +237,16 @@ impl Policy {
         self == current || (!self.shell && self.matches_except_sandbox(current))
     }
 
+    /// Whether the resolved write/shell/mode posture is unchanged,
+    /// ignoring only repository-grant trust that consent can restore.
+    pub fn matches_posture_except_trust(&self, current: &Self) -> bool {
+        self.write == current.write
+            && self.shell == current.shell
+            && self.unsandboxed == current.unsandboxed
+            && self.mode == current.mode
+            && self.requested == current.requested
+    }
+
     pub(crate) fn recheck(&self, req: &HarnessRequest, chat: bool) -> Result<()> {
         ensure!(resolve(req, chat)? == *self, "Muse authorization changed");
         Ok(())
@@ -427,6 +437,13 @@ impl Consent {
 
 pub(crate) fn missing(req: &HarnessRequest, chat: bool) -> Result<Option<Consent>> {
     Ok(inspect(req, chat, true)?.1.filter(|c| !c.scopes.is_empty()))
+}
+
+/// Intended policy without requiring grants to already exist.
+/// Callers that bundle grant handling (consent) use this to compare
+/// specifications before deciding whether replacement is needed.
+pub(crate) fn inspect_policy(req: &HarnessRequest, chat: bool) -> Result<Policy> {
+    Ok(inspect(req, chat, false)?.0)
 }
 
 pub(crate) fn resolve(req: &HarnessRequest, chat: bool) -> Result<Policy> {

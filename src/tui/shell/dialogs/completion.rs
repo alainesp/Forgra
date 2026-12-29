@@ -3,6 +3,13 @@ use crate::artifacts::{StepExecutionRecord, validate_json};
 use crate::path_containment::ContainmentRoots;
 use crate::workflows::types::{CommitMessage, validate_commit_message_contract};
 
+fn shows_step_preview_history(step_id: &str) -> bool {
+    matches!(
+        crate::artifacts::configuration_id(step_id),
+        "implement" | "review" | "refactor"
+    )
+}
+
 pub(super) fn commit_message_body_text(message: &CommitMessage) -> Text<'static> {
     let mut text = Text::from(Line::from(Span::styled(
         message.subject.clone(),
@@ -213,11 +220,7 @@ impl CompletionResultDialog {
                     CompletionResult::Unavailable(message)
                 }
             });
-        let show_history = origin.is_some()
-            && matches!(
-                crate::artifacts::configuration_id(step_id),
-                "implement" | "review"
-            );
+        let show_history = origin.is_some() && shows_step_preview_history(step_id);
         Self {
             fix_approval: None,
             fix_origin: None,

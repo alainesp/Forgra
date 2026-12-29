@@ -733,6 +733,27 @@ pub(in crate::tui) struct UserQuestionDetailsToggleHit {
     pub(in crate::tui) area: Rect,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(in crate::tui) struct ExplanationHit {
+    pub(in crate::tui) key: UserQuestionKey,
+    pub(in crate::tui) task_id: Uuid,
+    pub(in crate::tui) step_id: String,
+    pub(in crate::tui) area: Rect,
+    pub(in crate::tui) text_area: Rect,
+    pub(in crate::tui) viewport_height: usize,
+    pub(in crate::tui) total_rows: usize,
+    pub(in crate::tui) overflows: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(in crate::tui) struct QuestionRegionHit {
+    pub(in crate::tui) key: UserQuestionKey,
+    pub(in crate::tui) task_id: Uuid,
+    pub(in crate::tui) step_id: String,
+    pub(in crate::tui) area: Rect,
+    pub(in crate::tui) overflows: bool,
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(in crate::tui) struct UserQuestionDialogHits {
     pub(in crate::tui) approval_buttons: Vec<ApprovalButtonHit>,
@@ -741,6 +762,8 @@ pub(in crate::tui) struct UserQuestionDialogHits {
     pub(in crate::tui) option_hits: Vec<UserQuestionOptionHit>,
     pub(in crate::tui) cursor_target: Option<Position>,
     pub(in crate::tui) model_picker: Option<ModelPickerHit>,
+    pub(in crate::tui) explanation: Option<ExplanationHit>,
+    pub(in crate::tui) question_region: Option<QuestionRegionHit>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1078,6 +1101,8 @@ pub(in crate::tui) struct UiLayout {
     pub(in crate::tui) onboarding_body_hit: Option<OnboardingBodyHit>,
     pub(in crate::tui) details_toggle_hit: Option<UserQuestionDetailsToggleHit>,
     pub(in crate::tui) user_question_option_hits: Vec<UserQuestionOptionHit>,
+    pub(in crate::tui) explanation_hit: Option<ExplanationHit>,
+    pub(in crate::tui) question_region_hit: Option<QuestionRegionHit>,
     pub(in crate::tui) displayed_acp_request: Option<String>,
     pub(in crate::tui) displayed_question_path: Option<String>,
     pub(in crate::tui) displayed_conflict_review: Option<DisplayedConflictReview>,

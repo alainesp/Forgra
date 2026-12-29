@@ -1438,16 +1438,18 @@ impl TuiApp {
         match visible_modal_dialog {
             VisibleModalDialog::ProtectedUserQuestion | VisibleModalDialog::UserQuestion => {
                 self.clear_transient_overlays();
-                if let Some(question) = self.pending_user_question_dialog()
-                    && let Some(panel) = question
+                if let Some(question) = self.pending_user_question_dialog() {
+                    if let Some(panel) = question
                         .explain_id()
                         .and_then(|id| self.explanations.get(&id))
-                {
-                    if point_in_rect(column, row, panel.button) {
+                        && point_in_rect(column, row, panel.button)
+                    {
                         self.explain_action(&question, app_tx);
                         return Ok(Some(false));
                     }
-                    if point_in_rect(column, row, panel.body) {
+                    if self.layout.explanation_hit.as_ref().is_some_and(|hit| {
+                        hit.key == question.key && point_in_rect(column, row, hit.area)
+                    }) {
                         return Ok(Some(false));
                     }
                 }
@@ -1968,14 +1970,25 @@ impl TuiApp {
         if let Some(visible_modal_dialog) = self.select_visible_modal_dialog() {
             match visible_modal_dialog {
                 VisibleModalDialog::ProtectedUserQuestion | VisibleModalDialog::UserQuestion => {
-                    if let Some(panel) = self
+                    let question_key = self
                         .pending_user_question_dialog()
-                        .and_then(|q| q.explain_id())
-                        .and_then(|id| self.explanations.get_mut(&id))
-                        && panel.open
-                        && point_in_rect(column, row, panel.body)
-                    {
-                        panel.scroll(delta);
+                        .map(|question| question.key.clone());
+                    let explanation_hit = self
+                        .layout
+                        .explanation_hit
+                        .clone()
+                        .filter(|hit| Some(&hit.key) == question_key.as_ref())
+                        .filter(|hit| point_in_rect(column, row, hit.area));
+                    if let Some(hit) = explanation_hit {
+                        if hit.overflows
+                            && let Some(panel) = self
+                                .pending_user_question_dialog()
+                                .and_then(|q| q.explain_id())
+                                .and_then(|id| self.explanations.get_mut(&id))
+                            && panel.open
+                        {
+                            panel.scroll(delta);
+                        }
                         return;
                     }
                     if self.plan_dialog_mouse(false, column, row, Some(delta)) {
@@ -1983,6 +1996,18 @@ impl TuiApp {
                     }
                     if self.approval_body_hit_at(column, row).is_some() {
                         self.scroll_approval_body_by_mouse(delta);
+                        return;
+                    }
+                    if let Some(hit) = self
+                        .layout
+                        .question_region_hit
+                        .clone()
+                        .filter(|hit| Some(&hit.key) == question_key.as_ref())
+                        .filter(|hit| point_in_rect(column, row, hit.area))
+                    {
+                        if hit.overflows {
+                            self.scroll_approval_body_by_mouse(delta);
+                        }
                         return;
                     }
                     if self.approval_dialog_hit_at(column, row).is_some() {

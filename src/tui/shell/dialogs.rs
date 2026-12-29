@@ -56,8 +56,12 @@ const AUDIT_FINDING_QUEUED_LABEL: &str = "[ Queued ]";
 const AUDIT_FINDING_ACTION_BUTTON_GAP: &str = "   ";
 const AUDIT_FINDINGS_DIALOG_MIN_WIDTH: u16 = 72;
 const AUDIT_FINDINGS_DIALOG_MAX_WIDTH: u16 = 124;
-const USER_QUESTION_DIALOG_MIN_WIDTH: u16 = 56;
+const USER_QUESTION_DIALOG_MIN_WIDTH: u16 = 40;
 const USER_QUESTION_DIALOG_MAX_WIDTH: u16 = 120;
+const USER_QUESTION_HINT: &str = "Space toggles · Enter confirms";
+const USER_QUESTION_ANSWER_PLACEHOLDER: &str = "Type an answer and press Enter to submit.";
+const USER_QUESTION_DETAILS_PLACEHOLDER: &str =
+    "Add details or press Enter to submit without them.";
 const DETAILS_TOGGLE_COLLAPSED_LABEL: &str = "[ D Details ]";
 const DETAILS_TOGGLE_EXPANDED_LABEL: &str = "[ D Hide ]";
 const DETAILS_TOGGLE_RESERVED_WIDTH: u16 = 13;
@@ -3698,7 +3702,6 @@ mod tests {
                     editing: false,
                     header_action: 0,
                     panel_text: None,
-                    panel_sticky_reader: false,
                     multi: false,
                     other_index: None,
                     checked_options: &std::collections::BTreeSet::new(),
@@ -3713,11 +3716,13 @@ mod tests {
             );
             (layout.popup.width, layout.popup.height)
         };
-        assert_eq!(size(&question), (180, 37));
+        // Capped at 120 columns and nearly full height (58 of 60 rows)
+        // when the wrapped prompt overflows; content-sized otherwise.
+        assert_eq!(size(&question), (120, 58));
         question.question = "Continue?".into();
-        assert_eq!(size(&question), (120, 8));
+        assert_eq!(size(&question), (40, 4));
         question.options[0].label = "x".repeat(120);
-        assert_eq!(size(&question), (180, 8));
+        assert_eq!(size(&question), (120, 4));
     }
 
     #[test]
@@ -4976,6 +4981,8 @@ pub(in crate::tui) fn render_user_question_dialog(
             option_hits: Vec::new(),
             cursor_target: approval.cursor_target,
             model_picker: approval.model_picker.or(plan_model_picker),
+            explanation: None,
+            question_region: None,
         };
     }
 
@@ -4989,7 +4996,6 @@ pub(in crate::tui) fn render_user_question_dialog(
         .as_deref()
         .filter(|p| p.open && !p.loading())
         .map(|p| p.text());
-    let panel_sticky_reader = panel.as_deref().is_some_and(|p| p.open && p.sticky_reader);
 
     let permission_title = state.as_deref().and_then(|s| s.permission_title.clone());
     let details_available = permission_title.is_some();
@@ -5026,7 +5032,6 @@ pub(in crate::tui) fn render_user_question_dialog(
                 .saturating_add(details_header_action)
                 .saturating_add(header_gap),
             panel_text,
-            panel_sticky_reader,
             multi,
             other_index,
             checked_options: &checked_options,
@@ -5063,11 +5068,7 @@ pub(in crate::tui) fn render_user_question_dialog(
         } else {
             2
         },
-        if layout.explanation_reader {
-            0
-        } else {
-            layout.padding
-        },
+        layout.padding,
     );
     if inner.width == 0 || inner.height == 0 {
         render_dialog_subtask_indicator(frame, popup, anchor.as_ref(), palette);
@@ -5115,6 +5116,7 @@ pub(in crate::tui) fn render_user_question_dialog(
     let panel_right = details_toggle
         .as_ref()
         .map_or(action_right, |hit| hit.area.x.saturating_sub(1));
+    let mut explanation_hit: Option<ExplanationHit> = None;
 
     if let Some(p) = panel.as_mut() {
         let shortcut = if editing { "Alt+E" } else { "E" };
@@ -5170,68 +5172,39 @@ pub(in crate::tui) fn render_user_question_dialog(
             let width = usize::from(inner.width.max(1));
             let rows = explain::wrap_panel_text(p.text(), width);
             let total = rows.len();
-            if layout.explanation_reader {
-                let available = usize::from(inner.height);
-                let footer_height = usize::from(total > available);
-                let text_height = available.saturating_sub(footer_height);
-                p.apply_viewport(&rows, text_height, width);
-                p.presentation = explain::Presentation::Reader;
-                p.sticky_reader = true;
-                p.body = inner;
-                if text_height > 0 {
-                    frame.render_widget(
-                        Paragraph::new(
-                            rows.iter()
-                                .skip(p.offset)
-                                .take(text_height)
-                                .map(|row| Line::from(row.text.clone()))
-                                .collect::<Vec<_>>(),
-                        )
-                        .style(palette.text_style()),
-                        Rect {
-                            height: u16::try_from(text_height).unwrap_or(u16::MAX),
-                            ..inner
-                        },
-                    );
-                }
-                if footer_height > 0 {
-                    let range = if text_height == 0 {
-                        format!(" PgUp/PgDn 0 of {total} ")
-                    } else {
-                        let start = p.offset + 1;
-                        let end = (p.offset + text_height).min(total);
-                        format!(" PgUp/PgDn  {start}\u{2013}{end} of {total} ")
-                    };
-                    frame.render_widget(
-                        Paragraph::new(range).style(palette.muted_style()),
-                        Rect {
-                            y: inner.bottom().saturating_sub(1),
-                            height: 1,
-                            ..inner
-                        },
-                    );
-                }
-                render_dialog_subtask_indicator(frame, popup, anchor.as_ref(), palette);
-                return UserQuestionDialogHits {
-                    details_toggle,
-                    ..Default::default()
-                };
-            }
-            let height = layout.panel_rows.min(inner.height);
-            p.apply_viewport(&rows, usize::from(height), width);
-            p.presentation = explain::Presentation::Inline;
-            p.sticky_reader = false;
+            let text_height =
+                usize::from(layout.explanation_text_rows).min(usize::from(inner.height));
+            let range_row = layout.explanation_range_row && text_height > 0;
+            let region_height = u16::try_from(text_height + usize::from(range_row))
+                .unwrap_or(u16::MAX)
+                .min(inner.height);
+            p.apply_viewport(&rows, text_height, width);
+            let region_y = inner.bottom().saturating_sub(region_height);
             p.body = Rect {
-                y: inner.bottom().saturating_sub(height),
-                height,
+                y: region_y,
+                height: u16::try_from(text_height).unwrap_or(u16::MAX),
                 ..inner
             };
-            if height > 0 {
+            explanation_hit = Some(ExplanationHit {
+                key: question.key.clone(),
+                task_id: question.task_id,
+                step_id: question.step_id.clone(),
+                area: Rect {
+                    y: region_y,
+                    height: region_height,
+                    ..inner
+                },
+                text_area: p.body,
+                viewport_height: text_height,
+                total_rows: total,
+                overflows: text_height > 0 && total > text_height,
+            });
+            if text_height > 0 {
                 frame.render_widget(
                     Paragraph::new(
                         rows.iter()
                             .skip(p.offset)
-                            .take(usize::from(height))
+                            .take(text_height)
                             .map(|row| Line::from(row.text.clone()))
                             .collect::<Vec<_>>(),
                     )
@@ -5239,7 +5212,21 @@ pub(in crate::tui) fn render_user_question_dialog(
                     p.body,
                 );
             }
-            inner.height = inner.height.saturating_sub(height);
+            if range_row {
+                let start = p.offset + 1;
+                let end = (p.offset + text_height).min(total);
+                frame.render_widget(
+                    Paragraph::new(format!(" PgUp/PgDn  {start}\u{2013}{end} of {total} "))
+                        .style(palette.muted_style()),
+                    Rect {
+                        y: p.body.bottom(),
+                        height: 1,
+                        ..inner
+                    },
+                );
+            }
+            let reduction = region_height.saturating_add(layout.separation_rows);
+            inner.height = inner.height.saturating_sub(reduction);
         }
     }
     let question_height = layout.question_height;
@@ -5319,6 +5306,7 @@ pub(in crate::tui) fn render_user_question_dialog(
     );
 
     let mut option_hits = Vec::new();
+    let mut options_truncated = false;
     let mut y = question_area.bottom().saturating_add(layout.question_gap);
     let content_bottom = inner.bottom().saturating_sub(layout.hint_height);
     let mut cursor_target = None;
@@ -5350,11 +5338,18 @@ pub(in crate::tui) fn render_user_question_dialog(
             remaining -= rows as u16;
             first_visible = index;
         }
+        if first_visible > 0 {
+            options_truncated = true;
+        }
         for (index, row_lines) in layout.options.into_iter().enumerate().skip(first_visible) {
             let available = options_bottom.saturating_sub(y);
             let row_height = u16::try_from(row_lines.len()).unwrap_or(u16::MAX);
             if available == 0 || (row_height > available && index != first_visible) {
+                options_truncated = true;
                 break;
+            }
+            if row_height > available {
+                options_truncated = true;
             }
             let row_height = row_height.min(available);
             let row_area = Rect {
@@ -5393,44 +5388,21 @@ pub(in crate::tui) fn render_user_question_dialog(
                         height: layout.editor_height,
                     },
                     &state.notes,
-                    Some("Type an answer and press Enter to submit."),
+                    Some(ordinary_question_editor_placeholder(question, true)),
                     palette,
                 );
             } else {
-                let custom_answer = question
-                    .question_kind
-                    .is_some_and(HarnessQuestionKind::is_acp_question);
                 let label_height = u16::from(layout.editor_height > 1);
-                let label = if custom_answer {
-                    "Your answer"
-                } else {
-                    "Details (optional)"
-                };
                 frame.render_widget(
                     Paragraph::new(Line::from(vec![
                         Span::styled(
-                            label,
+                            ordinary_question_editor_label(question),
                             Style::default()
                                 .fg(palette.accent)
                                 .add_modifier(Modifier::BOLD),
                         ),
                         Span::styled(
-                            if matches!(
-                                question.question_kind,
-                                Some(
-                                    HarnessQuestionKind::AcpForm
-                                        | HarnessQuestionKind::AcpPermission
-                                        | HarnessQuestionKind::CodexAppServerApproval
-                                )
-                            ) {
-                                if question.key.workflow_task_id().is_some() {
-                                    "  Esc dismiss  Up/Down select"
-                                } else {
-                                    "  Esc back  Up/Down select"
-                                }
-                            } else {
-                                "  Up/Down select"
-                            },
+                            ordinary_question_editor_hint(question),
                             palette.muted_style(),
                         ),
                     ])),
@@ -5451,11 +5423,7 @@ pub(in crate::tui) fn render_user_question_dialog(
                         height: layout.editor_height - label_height,
                     },
                     &state.notes,
-                    Some(if custom_answer {
-                        "Type an answer and press Enter to submit."
-                    } else {
-                        "Add details or press Enter to submit without them."
-                    }),
+                    Some(ordinary_question_editor_placeholder(question, false)),
                     palette,
                 );
             }
@@ -5464,7 +5432,7 @@ pub(in crate::tui) fn render_user_question_dialog(
     if layout.hint_height > 0 {
         frame.render_widget(
             Paragraph::new(Line::from(Span::styled(
-                "Space toggles · Enter confirms",
+                USER_QUESTION_HINT,
                 palette.muted_style(),
             ))),
             Rect {
@@ -5476,6 +5444,9 @@ pub(in crate::tui) fn render_user_question_dialog(
         );
     }
     render_dialog_subtask_indicator(frame, popup, anchor.as_ref(), palette);
+    let editor_desired_height = editor_rows_needed(text_only, editing);
+    let question_overflows =
+        max_scroll > 0 || options_truncated || layout.editor_height < editor_desired_height;
     UserQuestionDialogHits {
         approval_buttons: Vec::new(),
         approval_body,
@@ -5483,6 +5454,14 @@ pub(in crate::tui) fn render_user_question_dialog(
         option_hits,
         cursor_target,
         model_picker: None,
+        explanation: explanation_hit,
+        question_region: Some(QuestionRegionHit {
+            key: question.key.clone(),
+            task_id: question.task_id,
+            step_id: question.step_id.clone(),
+            area: inner,
+            overflows: question_overflows,
+        }),
     }
 }
 
@@ -5505,7 +5484,6 @@ struct QuestionControls<'a> {
     editing: bool,
     header_action: u16,
     panel_text: Option<&'a str>,
-    panel_sticky_reader: bool,
     multi: bool,
     other_index: Option<usize>,
     checked_options: &'a std::collections::BTreeSet<usize>,
@@ -5529,8 +5507,30 @@ struct OrdinaryQuestionLayout<'a> {
     editor_height: u16,
     editor_gap: u16,
     hint_height: u16,
-    explanation_reader: bool,
-    panel_rows: u16,
+    separation_rows: u16,
+    explanation_text_rows: u16,
+    explanation_range_row: bool,
+}
+
+struct OrdinaryRawMeasure {
+    lines: Vec<QuestionWrappedLine>,
+    row_starts: Vec<(usize, usize)>,
+    options: Vec<Vec<Line<'static>>>,
+    option_rows: usize,
+    selected_option_rows: usize,
+    clipped_label: usize,
+    title_overflows: bool,
+    editor_rows: usize,
+}
+
+struct OrdinaryAllocation {
+    question_height: u16,
+    editor_height: u16,
+    hint_height: u16,
+    separation_rows: u16,
+    explanation_text_rows: u16,
+    explanation_range_row: bool,
+    hidden_rows: usize,
 }
 
 fn muse_permission_dialog(question: &UserQuestionDialog) -> bool {
@@ -5558,7 +5558,6 @@ fn ordinary_question_layout<'a>(
         editing,
         header_action,
         panel_text,
-        panel_sticky_reader,
         multi,
         other_index,
         checked_options,
@@ -5572,15 +5571,9 @@ fn ordinary_question_layout<'a>(
         body
     };
     let body_sources = ordinary_question_body_sources(details, body);
-    let available_width = area
-        .width
-        .saturating_sub(4)
-        .max(USER_QUESTION_DIALOG_MIN_WIDTH)
-        .min(area.width);
-    let width = available_width.min(USER_QUESTION_DIALOG_MAX_WIDTH);
     let permission = muse_permission_dialog(question);
     let inline_capacity = (area.height / 3).min(12);
-    let measure = |width: u16| {
+    let measure_raw = |width: u16| {
         let pad = if permission {
             permission_padding(width)
         } else {
@@ -5660,76 +5653,57 @@ fn ordinary_question_layout<'a>(
             let rows = options.iter().map(Vec::len).sum::<usize>().max(1);
             (options, rows, option_layout.clipped_label)
         };
-        let editor_rows = if text_only {
-            DIALOG_TEXT_BOX_ROWS
-        } else if editing {
-            1 + DIALOG_TEXT_BOX_ROWS
-        } else {
-            0
-        };
-        let hint_rows = usize::from(multi && !text_only);
-        let content_rows = lines.len() + option_rows + hint_rows + usize::from(editor_rows);
-        let (explanation_reader, panel_rows) = match panel_text {
-            Some(text) => {
-                let reader = !permission
-                    && (panel_sticky_reader
-                        || explain::wrap_panel_text(text, usize::from(content_width.max(1))).len()
-                            > usize::from(inline_capacity));
-                (reader, if reader { 0 } else { inline_capacity })
-            }
-            None => (false, 0),
-        };
-        let (rows, chrome, baseline) = if explanation_reader {
-            // The explanation replaces the question and uses the full height.
-            (0, area.height, area.height)
-        } else {
-            let panel_rows = usize::from(panel_rows);
-            let desired = if permission {
-                content_rows + 5
-            } else {
-                (content_rows + 6 + usize::from(editing && !text_only)).max(8) + panel_rows
-            };
-            let fixed = 2 + option_rows + hint_rows + usize::from(editor_rows) + panel_rows;
-            (
-                lines.len(),
-                u16::try_from(fixed).unwrap_or(u16::MAX),
-                desired.min(area.height as usize) as u16,
-            )
-        };
-        Reading {
-            rows,
-            chrome,
-            baseline,
-            title: (UnicodeWidthStr::width(title) + usize::from(header_action))
-                .max(usize::from(width.saturating_sub(2)) + clipped_label),
-            model: (
-                title_overflows,
-                lines,
-                row_starts,
-                options,
-                option_rows,
-                editor_rows,
-                content_rows,
-                explanation_reader,
-                panel_rows,
-            ),
-            progress: |(_, _, starts, ..), n| starts[n],
-        }
-    };
-    let (
-        popup,
-        (
-            title_overflows,
+        let editor_rows = editor_rows_needed(text_only, editing);
+        let selected_option_rows = options.get(selected).map_or(0, Vec::len);
+        OrdinaryRawMeasure {
             lines,
             row_starts,
             options,
             option_rows,
-            editor_rows,
-            content_rows,
-            explanation_reader,
-            panel_rows,
-        ),
-    ) = if permission {
+            selected_option_rows,
+            clipped_label,
+            title_overflows,
+            editor_rows: usize::from(editor_rows),
+        }
+    };
+    let hint_desired = usize::from(multi && !text_only);
+    let content_width_at = |width: u16| -> usize {
+        let pad = if permission {
+            permission_padding(width)
+        } else {
+            2
+        };
+        usize::from(width.saturating_sub(2 + 2 * pad)).max(1)
+    };
+    let explanation_rows_at = |width: u16| -> usize {
+        panel_text.map_or(0, |text| {
+            explain::wrap_panel_text(text, content_width_at(width)).len()
+        })
+    };
+    // Permission dialogs keep their existing sizing through the shared
+    // fitting helpers; ordinary questions use content-sized allocation below.
+    let measure_reading = |width: u16| {
+        let raw = measure_raw(width);
+        let hint_rows = hint_desired;
+        let content_rows = raw.lines.len() + raw.option_rows + hint_rows + raw.editor_rows;
+        let panel_rows = if permission && panel_text.is_some() {
+            inline_capacity
+        } else {
+            0
+        };
+        let desired = content_rows + 5;
+        let fixed = 2 + raw.option_rows + hint_rows + raw.editor_rows + usize::from(panel_rows);
+        Reading {
+            rows: raw.lines.len(),
+            chrome: u16::try_from(fixed).unwrap_or(u16::MAX),
+            baseline: desired.min(area.height as usize) as u16,
+            title: (UnicodeWidthStr::width(title) + usize::from(header_action))
+                .max(usize::from(width.saturating_sub(2)) + raw.clipped_label),
+            model: (raw, panel_rows),
+            progress: |(raw, _), n| raw.row_starts[n],
+        }
+    };
+    if permission {
         let body_width = body_sources
             .iter()
             .map(|line| UnicodeWidthStr::width(line.text))
@@ -5756,55 +5730,448 @@ fn ordinary_question_layout<'a>(
         // Muse can use the full terminal width and normally stays centered.
         let floor = portrait_min_width(area);
         let width = (natural.min(area.width as usize) as u16).max(floor);
-        if let Some(card) = card.filter(|a| floor > 0 && a.task_card) {
-            fit_reading(area, width, floor, Some(card), measure)
-        } else {
-            let layout = measure(width);
-            (centered_rect(width, layout.baseline, area), layout.model)
+        let (popup, (raw, panel_rows)) =
+            if let Some(card) = card.filter(|a| floor > 0 && a.task_card) {
+                fit_reading(area, width, floor, Some(card), measure_reading)
+            } else {
+                let measured = measure_reading(width);
+                (
+                    centered_rect(width, measured.baseline, area),
+                    measured.model,
+                )
+            };
+        let OrdinaryRawMeasure {
+            lines,
+            row_starts,
+            options,
+            option_rows: raw_option_rows,
+            title_overflows,
+            editor_rows,
+            ..
+        } = raw;
+        let content_rows = lines.len() + raw_option_rows + hint_desired + editor_rows;
+        let rows = popup.height.saturating_sub(2 + panel_rows);
+        let spare = usize::from(rows).saturating_sub(content_rows);
+        let question_gap = u16::from(spare > 0);
+        let editor_gap = u16::from(editing && !text_only && spare > 1);
+        let padding = u16::from(spare >= usize::from(question_gap + editor_gap) + 2);
+        let hint_height = u16::from(multi && !text_only).min(rows);
+        let rows_after_hint = rows.saturating_sub(hint_height);
+        let option_rows_u16 = u16::try_from(raw_option_rows).unwrap_or(u16::MAX);
+        let editor_height = u16::try_from(editor_rows)
+            .unwrap_or(u16::MAX)
+            .min(
+                rows_after_hint
+                    .saturating_sub(1)
+                    .saturating_sub(option_rows_u16)
+                    .max(2),
+            )
+            .min(rows_after_hint.saturating_sub(2));
+        let question_height = rows_after_hint
+            .saturating_sub(option_rows_u16)
+            .saturating_sub(editor_height)
+            .max(u16::from(rows_after_hint > 1))
+            .min(u16::try_from(lines.len()).unwrap_or(u16::MAX));
+        return OrdinaryQuestionLayout {
+            popup,
+            title: if title_overflows { "Question" } else { title },
+            lines,
+            row_starts,
+            options,
+            padding,
+            question_height,
+            question_gap,
+            editor_height,
+            editor_gap,
+            hint_height,
+            separation_rows: 0,
+            explanation_text_rows: panel_rows,
+            explanation_range_row: false,
+        };
+    }
+
+    // Ordinary questions are content-sized. The preferred width comes from
+    // the longest unwrapped question line, option, title-plus-header,
+    // editor placeholder, and hint, bounded by the 40-column floor and the
+    // 120-column cap (or a narrower terminal).
+    let floor_width = USER_QUESTION_DIALOG_MIN_WIDTH.min(area.width);
+    let cap_width = USER_QUESTION_DIALOG_MAX_WIDTH.min(area.width);
+    let mut popup_needed = UnicodeWidthStr::width(title) + usize::from(header_action) + 2;
+    let mut content_lengths: Vec<usize> = Vec::new();
+    for source in &body_sources {
+        let length = UnicodeWidthStr::width(source.text);
+        content_lengths.push(length);
+        popup_needed = popup_needed.max(length + 6);
+    }
+    if let Some(text) = panel_text {
+        // Explanation lines contribute wider candidate widths below, but do
+        // not widen the preferred (question-sized) width: widening is only
+        // used when the height would otherwise overflow.
+        for line in text.lines() {
+            content_lengths.push(UnicodeWidthStr::width(line));
         }
-    } else {
-        fit_dialog(
-            area,
+    }
+    let recommended_prefix =
+        question_option_layout(&question.options, u16::MAX, icon_mode, multi, other_index)
+            .recommended_marker_prefix_width;
+    for (index, option) in question.options.iter().enumerate() {
+        let length = if text_only {
+            let label = text_only_option_label(question, option);
+            let description = sanitized_user_question_description(&option.description);
+            UnicodeWidthStr::width(label.as_str())
+                + if description.is_empty() {
+                    0
+                } else {
+                    2 + UnicodeWidthStr::width(description.as_str())
+                }
+        } else {
+            let label = sanitized_user_question_label(&option.label);
+            let description = sanitized_user_question_description(&option.description);
+            let prefix = question_option_marker_prefix_width(
+                index,
+                recommended_prefix,
+                multi && other_index != Some(index),
+            );
+            prefix
+                + UnicodeWidthStr::width(label.as_str())
+                + if description.is_empty() {
+                    0
+                } else {
+                    2 + UnicodeWidthStr::width(description.as_str())
+                }
+        };
+        content_lengths.push(length);
+        popup_needed = popup_needed.max(length + 6);
+    }
+    if editor_rows_needed(text_only, editing) > 0 {
+        let placeholder =
+            UnicodeWidthStr::width(ordinary_question_editor_placeholder(question, text_only))
+                + COMPOSER_PROMPT_PREFIX_WIDTH;
+        let editor_width = if text_only {
+            placeholder
+        } else {
+            placeholder.max(
+                UnicodeWidthStr::width(ordinary_question_editor_label(question))
+                    + UnicodeWidthStr::width(ordinary_question_editor_hint(question)),
+            )
+        };
+        content_lengths.push(editor_width);
+        popup_needed = popup_needed.max(editor_width + 6);
+    }
+    if hint_desired > 0 {
+        let hint = UnicodeWidthStr::width(USER_QUESTION_HINT);
+        content_lengths.push(hint);
+        popup_needed = popup_needed.max(hint + 6);
+    }
+    let preferred_width = popup_needed
+        .max(usize::from(floor_width))
+        .min(usize::from(cap_width)) as u16;
+    // Bounded, content-derived wider candidates: widths at which long
+    // lines unwrap to one, two, or three rows, thinned to at most seven
+    // intermediate widths plus the preferred width and the cap.
+    let mut breaks = std::collections::BTreeSet::new();
+    for length in &content_lengths {
+        for divisor in [1usize, 2, 3] {
+            let candidate = length.div_ceil(divisor) + 6;
+            if candidate > usize::from(preferred_width) && candidate < usize::from(cap_width) {
+                breaks.insert(candidate as u16);
+            }
+        }
+    }
+    let mut intermediate: Vec<u16> = breaks.into_iter().collect();
+    if intermediate.len() > 7 {
+        let last = intermediate.len() - 1;
+        intermediate = (0..7)
+            .map(|index| intermediate[index * last / 6])
+            .collect::<std::collections::BTreeSet<_>>()
+            .into_iter()
+            .collect();
+    }
+    let mut candidate_widths = vec![preferred_width];
+    candidate_widths.extend(intermediate);
+    if cap_width > preferred_width {
+        candidate_widths.push(cap_width);
+    }
+    candidate_widths.dedup();
+    if candidate_widths.is_empty() {
+        candidate_widths.push(cap_width);
+    }
+    struct Candidate {
+        width: u16,
+        raw: OrdinaryRawMeasure,
+        expl_total: usize,
+        natural_popup_height: u16,
+        max_popup_height: u16,
+        fits: bool,
+        hidden: usize,
+    }
+    let mut candidates: Vec<Candidate> = Vec::new();
+    for width in candidate_widths {
+        let raw = measure_raw(width);
+        let expl_total = explanation_rows_at(width);
+        let question_natural = raw.lines.len() + raw.option_rows + raw.editor_rows + hint_desired;
+        let natural_inner = question_natural + usize::from(expl_total > 0) + expl_total;
+        let natural_popup_height = u16::try_from(natural_inner + 2).unwrap_or(u16::MAX);
+        let max_popup_height = ordinary_max_popup_height(
+            area.height,
+            ordinary_question_min_inner_rows(&raw, text_only),
+        );
+        let fits = natural_popup_height <= max_popup_height;
+        let hidden = allocate_ordinary(
+            &raw,
+            hint_desired,
+            text_only,
+            expl_total,
+            usize::from(max_popup_height.saturating_sub(2)),
+        )
+        .hidden_rows;
+        candidates.push(Candidate {
             width,
-            USER_QUESTION_DIALOG_MIN_WIDTH,
-            card,
-            DialogSizing::Workflow,
-            measure,
+            raw,
+            expl_total,
+            natural_popup_height,
+            max_popup_height,
+            fits,
+            hidden,
+        });
+    }
+    // Attached to the task card only while the complete natural content
+    // fits in adjacent space at some candidate width; otherwise center
+    // using the available screen rather than restricting the explanation.
+    let mut anchored_choice: Option<(usize, Rect)> = None;
+    if let Some(anchor) = card.filter(|a| a.task_card) {
+        for (index, candidate) in candidates.iter().enumerate() {
+            if !candidate.fits {
+                continue;
+            }
+            let size = Rect {
+                x: 0,
+                y: 0,
+                width: candidate.width,
+                height: candidate.natural_popup_height,
+            };
+            if let Some(placed) = anchored_popup_rect(area, anchor.card_area, size) {
+                anchored_choice = Some((index, placed));
+                break;
+            }
+        }
+    }
+    let (index, popup) = if let Some(choice) = anchored_choice {
+        choice
+    } else if let Some(index) = candidates.iter().position(|candidate| candidate.fits) {
+        let candidate = &candidates[index];
+        (
+            index,
+            centered_rect(candidate.width, candidate.natural_popup_height, area),
+        )
+    } else {
+        let index = candidates
+            .iter()
+            .enumerate()
+            .min_by_key(|(_, candidate)| (candidate.hidden, candidate.width))
+            .map_or(0, |(index, _)| index);
+        let candidate = &candidates[index];
+        (
+            index,
+            centered_rect(candidate.width, candidate.max_popup_height, area),
         )
     };
-
-    let rows = popup.height.saturating_sub(2 + panel_rows);
-    let spare = usize::from(rows).saturating_sub(content_rows);
-    let question_gap = u16::from(spare > 0);
-    let editor_gap = u16::from(editing && !text_only && spare > 1);
-    let padding = u16::from(spare >= usize::from(question_gap + editor_gap) + 2);
-
-    let hint_height = u16::from(multi && !text_only).min(rows);
-    let rows = rows.saturating_sub(hint_height);
-    // Keep a question row and the selected option even in a reduced editor.
-    let option_rows = u16::try_from(option_rows).unwrap_or(u16::MAX);
-    let editor_height = editor_rows
-        .min(rows.saturating_sub(1).saturating_sub(option_rows).max(2))
-        .min(rows.saturating_sub(2));
-    let question_height = rows
-        .saturating_sub(option_rows)
-        .saturating_sub(editor_height)
-        .max(if permission { u16::from(rows > 1) } else { 1 })
-        .min(u16::try_from(lines.len()).unwrap_or(u16::MAX));
+    let popup = if card.is_some_and(|a| !a.task_card) {
+        anchored_popup_rect(area, card.unwrap().card_area, popup).unwrap_or(popup)
+    } else {
+        popup
+    };
+    let candidate = candidates.swap_remove(index);
+    let inner_rows = usize::from(popup.height.saturating_sub(2));
+    let allocation = allocate_ordinary(
+        &candidate.raw,
+        hint_desired,
+        text_only,
+        candidate.expl_total,
+        inner_rows,
+    );
+    let raw = candidate.raw;
     OrdinaryQuestionLayout {
         popup,
-        title: if title_overflows { "Question" } else { title },
-        lines,
-        row_starts,
-        options,
-        padding,
+        title: if raw.title_overflows {
+            "Question"
+        } else {
+            title
+        },
+        lines: raw.lines,
+        row_starts: raw.row_starts,
+        options: raw.options,
+        padding: 0,
+        question_height: allocation.question_height,
+        question_gap: 0,
+        editor_height: allocation.editor_height,
+        editor_gap: 0,
+        hint_height: allocation.hint_height,
+        separation_rows: allocation.separation_rows,
+        explanation_text_rows: allocation.explanation_text_rows,
+        explanation_range_row: allocation.explanation_range_row,
+    }
+}
+
+fn editor_rows_needed(text_only: bool, editing: bool) -> u16 {
+    if text_only {
+        DIALOG_TEXT_BOX_ROWS
+    } else if editing {
+        1 + DIALOG_TEXT_BOX_ROWS
+    } else {
+        0
+    }
+}
+
+fn editor_min_rows(text_only: bool, editor_desired: usize) -> usize {
+    if editor_desired == 0 {
+        0
+    } else if text_only {
+        1
+    } else {
+        2
+    }
+}
+
+fn ordinary_question_min_inner_rows(raw: &OrdinaryRawMeasure, text_only: bool) -> usize {
+    let editor_min = editor_min_rows(text_only, raw.editor_rows);
+    let active_control = if raw.editor_rows > 0 {
+        editor_min
+    } else {
+        raw.selected_option_rows
+    };
+    1 + active_control
+}
+
+fn ordinary_max_popup_height(area_height: u16, min_inner_rows: usize) -> u16 {
+    let screen_limit = if area_height > 2 {
+        area_height - 2
+    } else {
+        area_height
+    };
+    let minimum = u16::try_from(min_inner_rows.saturating_add(2))
+        .unwrap_or(u16::MAX)
+        .min(area_height);
+    screen_limit.max(minimum)
+}
+
+fn allocate_ordinary(
+    raw: &OrdinaryRawMeasure,
+    hint_desired: usize,
+    text_only: bool,
+    expl_total: usize,
+    inner_rows: usize,
+) -> OrdinaryAllocation {
+    let prompt_total = raw.lines.len();
+    let option_natural = raw.option_rows;
+    let editor_desired = raw.editor_rows;
+    let question_natural = prompt_total + option_natural + editor_desired + hint_desired;
+    let separation_natural = usize::from(expl_total > 0);
+    let active_rows = raw.selected_option_rows;
+    let editor_min = editor_min_rows(text_only, editor_desired);
+    let question_min_no_hint = ordinary_question_min_inner_rows(raw, text_only);
+    let question_min_with_hint = question_min_no_hint + hint_desired;
+    let allocate_question = |question_rows: usize| -> (u16, u16, u16, usize) {
+        let hint = if hint_desired > 0 && question_rows >= question_min_with_hint {
+            hint_desired
+        } else {
+            0
+        };
+        let remaining = question_rows.saturating_sub(hint);
+        let (prompt, editor) = if remaining >= prompt_total + option_natural + editor_desired {
+            (prompt_total, editor_desired)
+        } else {
+            let after_fixed = remaining.saturating_sub(option_natural + editor_desired);
+            if after_fixed >= 1 {
+                (after_fixed.min(prompt_total), editor_desired)
+            } else {
+                let prompt = 1.min(prompt_total).min(remaining);
+                let available = remaining.saturating_sub(prompt);
+                let editor = if editor_desired == 0 {
+                    0
+                } else if available >= editor_min.saturating_add(active_rows) {
+                    editor_desired.min(available.saturating_sub(active_rows))
+                } else {
+                    editor_desired.min(available)
+                };
+                (prompt, editor)
+            }
+        };
+        let options_space = remaining.saturating_sub(prompt + editor);
+        let used = prompt + option_natural.min(options_space) + editor + hint;
+        (
+            u16::try_from(prompt).unwrap_or(u16::MAX),
+            u16::try_from(editor).unwrap_or(u16::MAX),
+            u16::try_from(hint).unwrap_or(u16::MAX),
+            used,
+        )
+    };
+    let to_u16 = |value: usize| u16::try_from(value).unwrap_or(u16::MAX);
+    if question_natural + separation_natural + expl_total <= inner_rows {
+        let (question_height, editor_height, hint_height, used) =
+            allocate_question(question_natural);
+        return OrdinaryAllocation {
+            question_height,
+            editor_height,
+            hint_height,
+            separation_rows: to_u16(separation_natural),
+            explanation_text_rows: to_u16(expl_total),
+            explanation_range_row: false,
+            hidden_rows: question_natural.saturating_sub(used),
+        };
+    }
+    if expl_total == 0 {
+        let (question_height, editor_height, hint_height, used) = allocate_question(inner_rows);
+        return OrdinaryAllocation {
+            question_height,
+            editor_height,
+            hint_height,
+            separation_rows: 0,
+            explanation_text_rows: 0,
+            explanation_range_row: false,
+            hidden_rows: question_natural.saturating_sub(used),
+        };
+    }
+    let reserve_text = expl_total.min(3);
+    let reserve = reserve_text + usize::from(expl_total > reserve_text);
+    if inner_rows >= question_min_no_hint + separation_natural + reserve {
+        let question_rows = inner_rows - separation_natural - reserve;
+        let (question_height, editor_height, hint_height, used) = allocate_question(question_rows);
+        let unused = question_rows.saturating_sub(used);
+        let explanation_text = (reserve_text + unused).min(expl_total);
+        return OrdinaryAllocation {
+            question_height,
+            editor_height,
+            hint_height,
+            separation_rows: to_u16(separation_natural),
+            explanation_text_rows: to_u16(explanation_text),
+            explanation_range_row: expl_total > explanation_text,
+            hidden_rows: question_natural.saturating_sub(used)
+                + expl_total.saturating_sub(explanation_text),
+        };
+    }
+    // Extreme terminals: preserve one prompt row and the active control,
+    // drop the separation and hint, and give the rest to the explanation.
+    // Keep the range row only when a text row remains after reserving it.
+    let question_rows = question_min_no_hint.min(inner_rows);
+    let (question_height, editor_height, hint_height, used) = allocate_question(question_rows);
+    let explanation_rows = inner_rows.saturating_sub(used);
+    let (explanation_text, explanation_range_row) = if expl_total <= explanation_rows {
+        (expl_total, false)
+    } else if explanation_rows >= 2 {
+        (explanation_rows - 1, true)
+    } else {
+        (explanation_rows, false)
+    };
+    OrdinaryAllocation {
         question_height,
-        question_gap,
         editor_height,
-        editor_gap,
         hint_height,
-        explanation_reader,
-        panel_rows,
+        separation_rows: 0,
+        explanation_text_rows: to_u16(explanation_text),
+        explanation_range_row,
+        hidden_rows: question_natural.saturating_sub(used)
+            + expl_total.saturating_sub(explanation_text),
     }
 }
 
@@ -6764,6 +7131,51 @@ fn ordinary_question_body_sources<'a>(
         );
     }
     lines
+}
+
+fn ordinary_question_editor_label(question: &UserQuestionDialog) -> &'static str {
+    if question
+        .question_kind
+        .is_some_and(HarnessQuestionKind::is_acp_question)
+    {
+        "Your answer"
+    } else {
+        "Details (optional)"
+    }
+}
+
+fn ordinary_question_editor_placeholder(
+    question: &UserQuestionDialog,
+    text_only: bool,
+) -> &'static str {
+    if text_only
+        || question
+            .question_kind
+            .is_some_and(HarnessQuestionKind::is_acp_question)
+    {
+        USER_QUESTION_ANSWER_PLACEHOLDER
+    } else {
+        USER_QUESTION_DETAILS_PLACEHOLDER
+    }
+}
+
+fn ordinary_question_editor_hint(question: &UserQuestionDialog) -> &'static str {
+    if matches!(
+        question.question_kind,
+        Some(
+            HarnessQuestionKind::AcpForm
+                | HarnessQuestionKind::AcpPermission
+                | HarnessQuestionKind::CodexAppServerApproval
+        )
+    ) {
+        if question.key.workflow_task_id().is_some() {
+            "  Esc dismiss  Up/Down select"
+        } else {
+            "  Esc back  Up/Down select"
+        }
+    } else {
+        "  Up/Down select"
+    }
 }
 
 pub(in crate::tui) struct ApprovalDialogRenderResult {
@@ -12043,6 +12455,19 @@ impl TuiApp {
                 self.explain_action(&question, app_tx);
                 return Ok(());
             }
+            let explanation_overflows = self
+                .layout
+                .explanation_hit
+                .as_ref()
+                .filter(|hit| hit.key == question.key)
+                .map_or_else(
+                    || {
+                        self.explanations
+                            .get(&id)
+                            .is_some_and(|panel| panel.open && panel.max > 0)
+                    },
+                    |hit| hit.overflows,
+                );
             if let Some(panel) = self.explanations.get_mut(&id)
                 && panel.open
             {
@@ -12051,19 +12476,9 @@ impl TuiApp {
                         panel.close();
                         return Ok(());
                     }
-                    _ if panel.is_reader() => {
-                        match key.code {
-                            KeyCode::PageUp => panel.scroll_page(-1),
-                            KeyCode::PageDown => panel.scroll_page(1),
-                            KeyCode::Up => panel.scroll(-1),
-                            KeyCode::Down => panel.scroll(1),
-                            KeyCode::Home => panel.scroll_home(),
-                            KeyCode::End => panel.scroll_end(),
-                            _ => {}
-                        }
-                        return Ok(());
-                    }
-                    KeyCode::PageUp | KeyCode::PageDown if !panel.loading() => {
+                    KeyCode::PageUp | KeyCode::PageDown
+                        if !panel.loading() && explanation_overflows =>
+                    {
                         panel.scroll_page(if key.code == KeyCode::PageUp { -1 } else { 1 });
                         return Ok(());
                     }
@@ -12445,12 +12860,7 @@ impl TuiApp {
         let Some(question) = self.pending_user_question_dialog() else {
             return;
         };
-        if self.user_question_submission_pending_for(&question.key)
-            || question
-                .explain_id()
-                .and_then(|id| self.explanations.get(&id))
-                .is_some_and(|p| p.open && p.is_reader())
-        {
+        if self.user_question_submission_pending_for(&question.key) {
             return;
         }
         if let Some(picker) = self

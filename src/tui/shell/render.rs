@@ -367,6 +367,8 @@ impl TuiApp {
             self.layout.model_picker = hits.model_picker;
             self.layout.details_toggle_hit = hits.details_toggle;
             self.layout.user_question_option_hits = hits.option_hits;
+            self.layout.explanation_hit = hits.explanation;
+            self.layout.question_region_hit = hits.question_region;
             self.layout.displayed_acp_request = question.acp_request_token().map(str::to_owned);
             self.layout.displayed_conflict_review = question.conflict_review();
             self.layout
@@ -497,6 +499,8 @@ impl TuiApp {
             self.layout.model_picker = hits.model_picker;
             self.layout.details_toggle_hit = hits.details_toggle;
             self.layout.user_question_option_hits = hits.option_hits;
+            self.layout.explanation_hit = hits.explanation;
+            self.layout.question_region_hit = hits.question_region;
             self.layout.displayed_acp_request = question.acp_request_token().map(str::to_owned);
             self.layout.displayed_conflict_review = question.conflict_review();
             self.layout

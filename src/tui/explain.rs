@@ -18,18 +18,9 @@ pub(super) enum Outcome {
     Unavailable,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub(super) enum Presentation {
-    #[default]
-    Inline,
-    Reader,
-}
-
 #[derive(Default)]
 pub(super) struct Panel {
     pub open: bool,
-    pub presentation: Presentation,
-    pub sticky_reader: bool,
     pub button: Rect,
     pub body: Rect,
     pub offset: usize,
@@ -50,8 +41,6 @@ impl Drop for Panel {
 impl Panel {
     pub fn close(&mut self) {
         self.open = false;
-        self.presentation = Presentation::Inline;
-        self.sticky_reader = false;
         self.body = Rect::default();
         if let Some((_, token)) = self.running.take() {
             token.cancel();
@@ -64,16 +53,12 @@ impl Panel {
         self.viewport = 0;
         self.anchor = (0, 0);
         self.cached_width = None;
-        self.presentation = Presentation::Inline;
-        self.sticky_reader = false;
     }
 
     pub fn finish(&mut self, request: Uuid, result: Outcome) {
         if self.running.as_ref().is_some_and(|(id, _)| *id == request) {
             self.running = None;
             self.result = Some(result);
-            self.presentation = Presentation::Inline;
-            self.sticky_reader = false;
         }
     }
 
@@ -88,8 +73,12 @@ impl Panel {
         panel
     }
 
-    pub fn is_reader(&self) -> bool {
-        self.open && self.presentation == Presentation::Reader && self.result.is_some()
+    #[cfg(test)]
+    pub(super) fn with_error_for_test(text: &'static str) -> Self {
+        let mut panel = Self::default();
+        panel.open = true;
+        panel.result = Some(Outcome::Error(text));
+        panel
     }
 
     pub fn loading(&self) -> bool {
@@ -126,23 +115,19 @@ impl Panel {
     }
 
     pub fn scroll(&mut self, delta: isize) {
-        self.offset = self.offset.saturating_add_signed(delta).min(self.max);
+        let offset = self.offset.saturating_add_signed(delta).min(self.max);
+        if offset == self.offset {
+            // A clamp while the whole explanation fits or the view is at an
+            // edge must not replace the saved passage with the visible top.
+            return;
+        }
+        self.offset = offset;
         self.sync_anchor();
     }
 
     pub fn scroll_page(&mut self, direction: isize) {
         let page = self.viewport.max(1) as isize;
         self.scroll(direction.signum() * page);
-    }
-
-    pub fn scroll_home(&mut self) {
-        self.offset = 0;
-        self.sync_anchor();
-    }
-
-    pub fn scroll_end(&mut self) {
-        self.offset = self.max;
-        self.sync_anchor();
     }
 
     pub(super) fn apply_viewport(
@@ -298,8 +283,6 @@ impl TuiApp {
         }
         if !panel.open && cached {
             panel.open = true;
-            panel.presentation = Presentation::Inline;
-            panel.sticky_reader = false;
             return;
         }
         if !self.ensure_workspace_owner("explain questions") {

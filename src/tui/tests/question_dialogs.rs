@@ -197,10 +197,38 @@ fn render_explain_panel(
     width: u16,
     height: u16,
 ) -> (Buffer, UserQuestionDialogHits) {
+    render_explain_panel_anchored(panel, question, width, height, None)
+}
+
+fn render_explain_panel_anchored(
+    panel: &mut crate::tui::explain::Panel,
+    question: &UserQuestionDialog,
+    width: u16,
+    height: u16,
+    card_area: Option<Rect>,
+) -> (Buffer, UserQuestionDialogHits) {
+    render_explain_panel_with_state(panel, question, None, width, height, card_area)
+}
+
+fn render_explain_panel_with_state(
+    panel: &mut crate::tui::explain::Panel,
+    question: &UserQuestionDialog,
+    state: Option<&mut UserQuestionUiState>,
+    width: u16,
+    height: u16,
+    card_area: Option<Rect>,
+) -> (Buffer, UserQuestionDialogHits) {
     let backend = TestBackend::new(width, height);
     let mut terminal = Terminal::new(backend).unwrap();
     let mut reading = DialogReading::default();
     let mut hits = None;
+    let anchor = card_area.map(|card_area| DialogAnchor {
+        task_card: true,
+        card_area,
+        connector_style: ratatui::style::Style::default(),
+        ownership_arrow: true,
+        subtask_indicator: None,
+    });
     terminal
         .draw(|frame| {
             hits = Some(render_user_question_dialog(
@@ -211,19 +239,47 @@ fn render_explain_panel(
                     images: None,
                     panel: Some(panel),
                     feedback: None,
-                    state: None,
+                    state,
                     reading: &mut reading,
                     selection: None,
                     has_active_tasks: false,
                     palette: ThemePalette::default(),
                     icon_mode: IconMode::Unicode,
-                    anchor: None,
+                    anchor,
                     focused_approval_button: None,
                 },
             ));
         })
         .unwrap();
     (terminal.backend().buffer().clone(), hits.unwrap())
+}
+
+fn popup_rect_from_buffer(buffer: &Buffer) -> Rect {
+    let mut top = None;
+    let mut bottom = None;
+    let mut left = None;
+    let mut right = 0u16;
+    for y in 0..buffer.area.height {
+        for x in 0..buffer.area.width {
+            let symbol = buffer[(x, y)].symbol();
+            if ["\u{250c}", "\u{256d}", "\u{2554}"].contains(&symbol) {
+                top.get_or_insert(y);
+                left.get_or_insert(x);
+            }
+            if ["\u{2510}", "\u{256e}", "\u{2557}"].contains(&symbol) {
+                right = right.max(x);
+            }
+            if ["\u{2514}", "\u{2570}", "\u{255a}"].contains(&symbol) {
+                bottom.get_or_insert(y);
+            }
+        }
+    }
+    Rect::new(
+        left.expect("popup left border"),
+        top.expect("popup top border"),
+        right - left.unwrap() + 1,
+        bottom.expect("popup bottom border") - top.unwrap() + 1,
+    )
 }
 
 fn numbered_rows(count: usize) -> String {
@@ -233,57 +289,113 @@ fn numbered_rows(count: usize) -> String {
         .join("\n")
 }
 
+fn explain_test_app(
+    root: Utf8PathBuf,
+    question_text: &str,
+    panel: crate::tui::explain::Panel,
+) -> (TuiApp, uuid::Uuid) {
+    let run = waiting_question_task_with_id(
+        &root,
+        None,
+        "ask",
+        "confirm",
+        question_text,
+        UserQuestionPresentation::Question,
+        OffsetDateTime::UNIX_EPOCH,
+    );
+    let path = pending_question_path(&run, "confirm");
+    let mut saved: serde_json::Value = read_json(&path).unwrap();
+    saved["question_kind"] = json!(HarnessQuestionKind::AcpQuestion {
+        other_index: Some(1),
+        multi: false,
+    });
+    saved["options"] = json!([
+        {"label": "Alpha", "description": "First choice", "recommended": true},
+        {"label": "Other", "description": "Write a custom answer"},
+    ]);
+    let mut identity = crate::user_questions::ExplainIdentity::new(false);
+    identity.origin = Some((root.clone(), Default::default()));
+    saved["explain"] = json!(identity);
+    write_json(&path, &saved).unwrap();
+    let mut app = test_app(root);
+    app.refresh_tasks();
+    app.explanations.insert(identity.id, panel);
+    (app, identity.id)
+}
+
 #[test]
-fn short_explanation_stays_inline_long_explanation_opens_reader() {
+fn short_explanation_grows_dialog_inline_and_long_one_splits_viewports() {
     let question = explain_render_question();
     let mut short =
         crate::tui::explain::Panel::with_text_for_test("Short one\nShort two\nShort three");
     let (buffer, hits) = render_explain_panel(&mut short, &question, 100, 30);
     let text = buffer_to_text(&buffer);
-    assert!(!short.is_reader());
+    let popup = popup_rect_from_buffer(&buffer);
+    assert_eq!((popup.width, popup.height), (41, 9), "{text}");
     assert!(text.contains("Choose wisely?"), "{text}");
     assert!(text.contains("Alpha"), "{text}");
     assert!(text.contains("Short two"), "{text}");
-    assert!(!hits.option_hits.is_empty());
+    assert!(!text.contains("PgUp/PgDn"), "{text}");
+    assert_eq!(hits.option_hits.len(), 2);
+    let explanation = hits.explanation.as_ref().expect("explanation hit");
+    assert!(!explanation.overflows);
+    assert_eq!(explanation.viewport_height, 3);
+    assert_eq!(explanation.total_rows, 3);
+    assert!(!hits.question_region.as_ref().unwrap().overflows);
+    let other = row_containing(&buffer, "Other").unwrap();
+    let first = row_containing(&buffer, "Short one").unwrap();
+    assert_eq!(first, other + 2, "one blank separation row\n{text}");
 
     let mut long = crate::tui::explain::Panel::with_text_for_test(&numbered_rows(40));
     let (buffer, hits) = render_explain_panel(&mut long, &question, 100, 24);
     let text = buffer_to_text(&buffer);
-    assert!(long.is_reader());
+    let popup = popup_rect_from_buffer(&buffer);
+    // Nearly full screen height (one row above and below), content-preferred
+    // width retained on the hidden-row tie against wider candidates.
+    assert_eq!((popup.width, popup.height), (41, 22), "{text}");
+    assert_eq!((popup.y, popup.y + popup.height), (1, 23), "{text}");
+    assert!(text.contains("Alpha"), "{text}");
     assert!(text.contains("Row 00"), "{text}");
-    assert!(!text.contains("Alpha"), "{text}");
-    assert!(text.contains("PgUp/PgDn"), "{text}");
-    assert!(text.contains("1\u{2013}21 of 40"), "{text}");
-    assert!(hits.option_hits.is_empty());
-    assert!(hits.approval_body.is_none());
-    assert_eq!(long.body.height as usize, long.viewport + 1);
-    assert!(long.body.height >= 20, "reader body {:?}", long.body);
+    assert!(text.contains("Row 14"), "{text}");
+    assert!(!text.contains("Row 15"), "{text}");
+    assert!(!text.contains("Row 39"), "{text}");
+    assert!(text.contains("1\u{2013}15 of 40"), "{text}");
+    assert_eq!(hits.option_hits.len(), 2);
+    let explanation = hits.explanation.as_ref().expect("explanation hit");
+    assert!(explanation.overflows);
+    assert_eq!(explanation.viewport_height, 15);
+    assert_eq!(explanation.total_rows, 40);
+    assert_eq!(explanation.area.height, 16);
+    assert_eq!(long.body.height as usize, long.viewport);
+    assert_eq!(long.viewport, 15);
 
     long.scroll(5);
     let (buffer, _) = render_explain_panel(&mut long, &question, 100, 24);
     let text = buffer_to_text(&buffer);
-    assert!(text.contains("6\u{2013}26 of 40"), "{text}");
+    assert!(text.contains("Row 05"), "{text}");
+    assert!(text.contains("6\u{2013}20 of 40"), "{text}");
 
-    long.scroll_end();
+    long.scroll(1000);
     let (buffer, _) = render_explain_panel(&mut long, &question, 100, 24);
     let text = buffer_to_text(&buffer);
     assert!(text.contains("Row 39"), "{text}");
-    assert!(text.contains("20\u{2013}40 of 40"), "{text}");
+    assert!(text.contains("26\u{2013}40 of 40"), "{text}");
     let last = row_containing(&buffer, "Row 39").unwrap();
     let footer = row_containing(&buffer, "PgUp/PgDn").unwrap();
     assert!(last < footer, "last {last} footer {footer}\n{text}");
 }
 
 #[test]
-fn reader_without_overflow_has_no_footer_and_keeps_final_unicode_line() {
+fn fitting_explanation_has_no_range_row_and_keeps_final_unicode_line() {
     let question = explain_render_question();
     let mut fitting =
         crate::tui::explain::Panel::with_text_for_test(&numbered_rows(15).replace("Row", "Entry"));
-    let (buffer, _) = render_explain_panel(&mut fitting, &question, 100, 24);
+    let (buffer, hits) = render_explain_panel(&mut fitting, &question, 100, 24);
     let text = buffer_to_text(&buffer);
-    assert!(fitting.is_reader(), "{text}");
     assert!(!text.contains("PgUp/PgDn"), "{text}");
     assert!(text.contains("Entry 14"), "{text}");
+    assert!(text.contains("Alpha"), "{text}");
+    assert!(!hits.explanation.as_ref().unwrap().overflows);
 
     let mut lines = vec![
         "Start".to_owned(),
@@ -296,88 +408,142 @@ fn reader_without_overflow_has_no_footer_and_keeps_final_unicode_line() {
     lines.push("最終行マーカー".to_owned());
     let mut panel = crate::tui::explain::Panel::with_text_for_test(&lines.join("\n"));
     let _ = render_explain_panel(&mut panel, &question, 60, 20);
-    assert!(panel.is_reader());
-    panel.scroll_end();
+    panel.scroll(1000);
     let (buffer, _) = render_explain_panel(&mut panel, &question, 60, 20);
     let text = buffer_to_text(&buffer);
     assert!(text.replace(' ', "").contains("最終行マーカー"), "{text}");
+    assert!(text.contains("Alpha"), "{text}");
     let last = row_containing(&buffer, "最").unwrap();
     let footer = row_containing(&buffer, "PgUp/PgDn").unwrap();
     assert!(last < footer, "\n{text}");
 }
 
 #[test]
-fn reader_is_sticky_promotes_on_narrow_and_resumes_passage() {
+fn ordinary_dialog_is_content_sized_at_floor_cap_and_narrow_terminals() {
     let question = explain_render_question();
+    let mut closed = crate::tui::explain::Panel::default();
+    let (buffer, hits) = render_explain_panel(&mut closed, &question, 200, 60);
+    let text = buffer_to_text(&buffer);
+    let popup = popup_rect_from_buffer(&buffer);
+    // No eight-row minimum and no widest-dialog width: one prompt row and
+    // two option rows plus borders; the Other option's natural width sets
+    // 41 columns, just above the 40-column floor.
+    assert_eq!((popup.width, popup.height), (41, 5), "{text}");
+    assert!(hits.explanation.is_none());
+    assert!(text.contains("Explain"), "{text}");
 
-    let mut sticky = crate::tui::explain::Panel::with_text_for_test("Only line");
-    sticky.sticky_reader = true;
-    let (buffer, _) = render_explain_panel(&mut sticky, &question, 120, 30);
-    assert!(sticky.is_reader());
-    assert!(!buffer_to_text(&buffer).contains("Alpha"));
+    let mut wide_question = explain_render_question();
+    wide_question.options[0].label = "x".repeat(60);
+    let (buffer, _) = render_explain_panel(&mut closed, &wide_question, 200, 60);
+    let text = buffer_to_text(&buffer);
+    let popup = popup_rect_from_buffer(&buffer);
+    assert_eq!((popup.width, popup.height), (87, 5), "{text}");
+    assert!(text.contains(&"x".repeat(47)), "{text}");
 
-    let wrapping_lines = (0..8)
-        .map(|index| format!("Line {index:02} {}", "x".repeat(70)))
+    let (buffer, _) = render_explain_panel(&mut closed, &question, 30, 20);
+    let text = buffer_to_text(&buffer);
+    let popup = popup_rect_from_buffer(&buffer);
+    assert_eq!((popup.width, popup.height), (30, 8), "{text}");
+    assert!(text.contains("Choose wisely?"), "{text}");
+}
+
+#[test]
+fn width_grows_before_scrolling_and_least_hidden_wins_without_a_fit() {
+    let question = explain_render_question();
+    let paragraph = (0..30)
+        .map(|index| if index == 29 { "zzzzz" } else { "aaaaa" })
         .collect::<Vec<_>>()
-        .join("\n");
-    let mut responsive = crate::tui::explain::Panel::with_text_for_test(&wrapping_lines);
-    let (buffer, _) = render_explain_panel(&mut responsive, &question, 120, 40);
+        .join(" ");
+    let mut panel = crate::tui::explain::Panel::with_text_for_test(&paragraph);
+    // At the 40-column preferred width the paragraph needs six rows and
+    // overflows an 11-row terminal; at 66 columns it needs three and fits.
+    let (buffer, hits) = render_explain_panel(&mut panel, &question, 120, 11);
     let text = buffer_to_text(&buffer);
-    assert!(!responsive.is_reader(), "{text}");
+    let popup = popup_rect_from_buffer(&buffer);
+    assert_eq!((popup.width, popup.height), (66, 9), "{text}");
+    assert!(text.contains("zzzzz"), "{text}");
     assert!(text.contains("Alpha"), "{text}");
-    let (buffer, _) = render_explain_panel(&mut responsive, &question, 50, 40);
-    let text = buffer_to_text(&buffer);
-    assert!(responsive.is_reader(), "{text}");
-    assert!(!text.contains("Alpha"), "{text}");
-    let (buffer, _) = render_explain_panel(&mut responsive, &question, 120, 40);
-    let text = buffer_to_text(&buffer);
-    assert!(responsive.is_reader(), "{text}");
-    assert!(!text.contains("Alpha"), "{text}");
-    responsive.close();
-    responsive.open = true;
-    let (buffer, _) = render_explain_panel(&mut responsive, &question, 120, 40);
-    let text = buffer_to_text(&buffer);
-    assert!(!responsive.is_reader(), "{text}");
-    assert!(text.contains("Alpha"), "{text}");
+    assert!(!text.contains("PgUp/PgDn"), "{text}");
+    assert!(!hits.explanation.as_ref().unwrap().overflows);
 
+    // No candidate fits an 8-row terminal: 96 columns hides the least
+    // (both explanation rows visible), beating the preferred width.
+    let mut panel = crate::tui::explain::Panel::with_text_for_test(&paragraph);
+    let (buffer, hits) = render_explain_panel(&mut panel, &question, 120, 8);
+    let text = buffer_to_text(&buffer);
+    let popup = popup_rect_from_buffer(&buffer);
+    assert_eq!((popup.width, popup.height), (96, 6), "{text}");
+    assert!(text.contains("zzzzz"), "{text}");
+    assert!(text.contains("Alpha"), "{text}");
+    assert!(!text.contains("PgUp/PgDn"), "{text}");
+    assert_eq!(hits.explanation.as_ref().unwrap().viewport_height, 2);
+}
+
+#[test]
+fn reading_passage_survives_resize_clamp_close_and_reopen() {
+    let question = explain_render_question();
     let paragraph = (0..200)
         .map(|index| format!("w{index:03}"))
         .collect::<Vec<_>>()
         .join(" ");
-    let mut promoted = crate::tui::explain::Panel::with_text_for_test(&paragraph);
-    promoted.anchor = (0, 250);
-    let (buffer, _) = render_explain_panel(&mut promoted, &question, 60, 20);
+    let mut panel = crate::tui::explain::Panel::with_text_for_test(&paragraph);
+    panel.anchor = (0, 250);
+    let (buffer, _) = render_explain_panel(&mut panel, &question, 60, 20);
     let text = buffer_to_text(&buffer);
-    assert!(promoted.is_reader(), "{text}");
+    assert!(text.contains("w050"), "{text}");
+    assert!(!text.contains("w000"), "{text}");
+    assert!(text.contains("Alpha"), "{text}");
+
+    // Growing the terminal shows everything; the temporary clamp to the
+    // top must not erase the saved passage.
+    let (buffer, _) = render_explain_panel(&mut panel, &question, 120, 40);
+    let text = buffer_to_text(&buffer);
+    assert!(text.contains("w000"), "{text}");
+    assert!(text.contains("w050"), "{text}");
+
+    let (buffer, _) = render_explain_panel(&mut panel, &question, 60, 20);
+    let text = buffer_to_text(&buffer);
     assert!(text.contains("w050"), "{text}");
     assert!(!text.contains("w000"), "{text}");
 
-    let mut panel = crate::tui::explain::Panel::with_text_for_test(&numbered_rows(40));
-    let _ = render_explain_panel(&mut panel, &question, 100, 24);
-    panel.scroll(10);
-    assert_eq!(panel.anchor, (10, 0));
-    let (buffer, _) = render_explain_panel(&mut panel, &question, 60, 24);
-    let text = buffer_to_text(&buffer);
-    assert!(panel.is_reader());
-    assert!(text.contains("Row 10"), "{text}");
-    assert!(text.contains("\u{2013}"), "{text}");
-
     panel.close();
     panel.open = true;
-    let (buffer, _) = render_explain_panel(&mut panel, &question, 100, 24);
+    let (buffer, _) = render_explain_panel(&mut panel, &question, 60, 20);
     let text = buffer_to_text(&buffer);
-    assert!(panel.is_reader());
-    assert!(text.contains("Row 10"), "{text}");
+    assert!(text.contains("w050"), "{text}");
 
     panel.reset_reading();
     assert_eq!(panel.offset, 0);
     assert_eq!(panel.anchor, (0, 0));
-    let (buffer, _) = render_explain_panel(&mut panel, &question, 100, 24);
-    assert!(buffer_to_text(&buffer).contains("Row 00"));
+    let (buffer, _) = render_explain_panel(&mut panel, &question, 60, 20);
+    assert!(buffer_to_text(&buffer).contains("w000"));
 }
 
 #[test]
-fn reader_keys_wheel_and_clicks_leave_question_unchanged() {
+fn dialog_detaches_from_task_card_when_scrolling_is_required_and_restores() {
+    let question = explain_render_question();
+    let card = Rect::new(2, 2, 20, 5);
+    let mut short = crate::tui::explain::Panel::with_text_for_test("One\nTwo\nThree");
+    let (buffer, _) = render_explain_panel_anchored(&mut short, &question, 100, 24, Some(card));
+    let text = buffer_to_text(&buffer);
+    let popup = popup_rect_from_buffer(&buffer);
+    assert_eq!(popup, Rect::new(0, 9, 41, 9), "{text}");
+
+    let mut long = crate::tui::explain::Panel::with_text_for_test(&numbered_rows(40));
+    let (buffer, _) = render_explain_panel_anchored(&mut long, &question, 100, 24, Some(card));
+    let text = buffer_to_text(&buffer);
+    let popup = popup_rect_from_buffer(&buffer);
+    assert_eq!(popup, Rect::new(29, 1, 41, 22), "{text}");
+    assert!(text.contains("Alpha"), "{text}");
+    assert!(text.contains("Row 00"), "{text}");
+
+    let (buffer, _) = render_explain_panel_anchored(&mut short, &question, 100, 24, Some(card));
+    let popup = popup_rect_from_buffer(&buffer);
+    assert_eq!(popup, Rect::new(0, 9, 41, 9));
+}
+
+#[test]
+fn inline_explanation_keys_wheel_clicks_and_editing_stay_with_question() {
     let (_temp, root) = temp_root();
     let run = waiting_question_task_with_id(
         &root,
@@ -411,8 +577,12 @@ fn reader_keys_wheel_and_clicks_leave_question_unchanged() {
     );
     let text = render_to_text(&mut app, 100, 24);
     assert!(text.contains("Row 00"), "{text}");
-    assert!(!text.contains("Alpha"), "{text}");
+    assert!(text.contains("Alpha"), "{text}");
     assert!(app.pending_user_question_dialog().is_some());
+    let explanation_hit = app.layout.explanation_hit.clone().expect("explanation hit");
+    assert!(explanation_hit.overflows);
+    assert_eq!(explanation_hit.viewport_height, 15);
+    assert!(!app.layout.question_region_hit.as_ref().unwrap().overflows);
 
     let dialog = app.pending_user_question_dialog().unwrap();
     let state = app.ensure_user_question_state(&dialog);
@@ -425,46 +595,81 @@ fn reader_keys_wheel_and_clicks_leave_question_unchanged() {
             .unwrap();
     };
 
+    // Up/Down keep moving the selected answer; the explanation does not move.
     key(&mut app, KeyCode::Down);
-    let panel = app.explanations.get(&identity.id).unwrap();
-    assert_eq!(panel.offset, 1);
-    assert!(panel.is_reader());
+    assert_eq!(app.explanations.get(&identity.id).unwrap().offset, 0);
     assert_eq!(
         app.user_question_state.as_ref().unwrap().selected_option,
-        selected_before
+        selected_before + 1
     );
 
+    // PageDown scrolls the overflowing explanation by its text viewport.
     key(&mut app, KeyCode::PageDown);
-    let panel = app.explanations.get(&identity.id).unwrap();
-    assert!(panel.offset > 1, "offset {}", panel.offset);
+    assert_eq!(app.explanations.get(&identity.id).unwrap().offset, 15);
+    // Home/End no longer scroll or swallow: the explanation stays put.
     key(&mut app, KeyCode::Home);
-    assert_eq!(app.explanations.get(&identity.id).unwrap().offset, 0);
+    assert_eq!(app.explanations.get(&identity.id).unwrap().offset, 15);
     key(&mut app, KeyCode::End);
-    assert_eq!(
-        app.explanations.get(&identity.id).unwrap().offset,
-        app.explanations.get(&identity.id).unwrap().max
-    );
-    key(&mut app, KeyCode::Home);
+    assert_eq!(app.explanations.get(&identity.id).unwrap().offset, 15);
 
-    key(&mut app, KeyCode::Enter);
+    // Digit 2 activates Other and re-enters the editor; typing and paste
+    // then behave as before despite the long explanation being visible.
     key(&mut app, KeyCode::Char('2'));
+    assert!(app.user_question_state.as_ref().unwrap().editing_notes);
+    key(&mut app, KeyCode::Char('x'));
     app.handle_user_question_paste("more");
     assert!(app.pending_user_question_dialog().is_some());
     assert!(app.explanations.get(&identity.id).unwrap().open);
     assert_eq!(
         app.user_question_state.as_ref().unwrap().selected_option,
-        selected_before
+        selected_before + 1
     );
     assert_eq!(
         app.user_question_state.as_ref().unwrap().notes.text,
-        "draft"
+        "draftxmore"
     );
 
     let _ = render_to_text(&mut app, 100, 24);
     let body = app.explanations.get(&identity.id).unwrap().body;
     let before = app.explanations.get(&identity.id).unwrap().offset;
     app.handle_mouse_event(mouse(MouseEventKind::ScrollDown, body.x + 2, body.y + 2));
-    assert!(app.explanations.get(&identity.id).unwrap().offset > before);
+    assert_eq!(
+        app.explanations.get(&identity.id).unwrap().offset,
+        before + 1
+    );
+    let hit = app.layout.explanation_hit.clone().expect("explanation hit");
+    app.handle_mouse_event(mouse(
+        MouseEventKind::ScrollDown,
+        hit.area.x + 2,
+        hit.area.y + hit.area.height - 1,
+    ));
+    assert_eq!(
+        app.explanations.get(&identity.id).unwrap().offset,
+        before + 2
+    );
+    let region = app
+        .layout
+        .question_region_hit
+        .clone()
+        .expect("question region hit");
+    app.handle_mouse_event(mouse(
+        MouseEventKind::ScrollDown,
+        region.area.x + 2,
+        region.area.y + 1,
+    ));
+    assert_eq!(
+        app.explanations.get(&identity.id).unwrap().offset,
+        before + 2
+    );
+    assert_eq!(
+        app.user_question_state
+            .as_ref()
+            .unwrap()
+            .approval_body_scroll,
+        0
+    );
+
+    // Clicking the explanation never selects an answer.
     app.handle_mouse_event(mouse(
         MouseEventKind::Down(MouseButton::Left),
         body.x + 2,
@@ -472,18 +677,43 @@ fn reader_keys_wheel_and_clicks_leave_question_unchanged() {
     ));
     assert!(app.pending_user_question_dialog().is_some());
     assert!(app.explanations.get(&identity.id).unwrap().open);
+    assert_eq!(
+        app.user_question_state.as_ref().unwrap().selected_option,
+        selected_before + 1
+    );
+    // Clicking the Other choice in the question region still works.
+    let other_hit = app
+        .layout
+        .user_question_option_hits
+        .iter()
+        .find(|hit| hit.option_index == 1)
+        .cloned()
+        .expect("Other option hit");
+    app.handle_mouse_event(mouse(
+        MouseEventKind::Down(MouseButton::Left),
+        other_hit.area.x + 1,
+        other_hit.area.y,
+    ));
+    assert!(app.pending_user_question_dialog().is_some());
+    assert_eq!(
+        app.user_question_state.as_ref().unwrap().selected_option,
+        selected_before + 1
+    );
 
+    // Esc hides the open explanation first, preserving the draft; a second
+    // Esc applies the question's normal dismissal.
     key(&mut app, KeyCode::Esc);
     assert!(!app.explanations.get(&identity.id).unwrap().open);
+    assert!(app.pending_user_question_dialog().is_some());
     let text = render_to_text(&mut app, 100, 24);
     assert!(text.contains("Alpha"), "{text}");
     assert_eq!(
         app.user_question_state.as_ref().unwrap().selected_option,
-        selected_before
+        selected_before + 1
     );
     assert_eq!(
         app.user_question_state.as_ref().unwrap().notes.text,
-        "draft"
+        "draftxmore"
     );
     assert!(app.user_question_state.as_ref().unwrap().editing_notes);
     key(&mut app, KeyCode::Esc);
@@ -491,7 +721,39 @@ fn reader_keys_wheel_and_clicks_leave_question_unchanged() {
 }
 
 #[test]
-fn inline_panel_keeps_option_navigation_and_reader_hide_button_closes() {
+fn extreme_terminals_preserve_prompt_and_selected_option() {
+    let question = explain_render_question();
+    let mut panel = crate::tui::explain::Panel::with_text_for_test(&numbered_rows(40));
+    let (buffer, hits) = render_explain_panel(&mut panel, &question, 50, 8);
+    let text = buffer_to_text(&buffer);
+    let popup = popup_rect_from_buffer(&buffer);
+    assert_eq!((popup.width, popup.height), (41, 6), "{text}");
+    assert!(text.contains("Alpha"), "{text}");
+    assert!(text.contains("Row 00"), "{text}");
+    assert!(!text.contains("Row 01"), "{text}");
+    assert!(text.contains("1\u{2013}1 of 40"), "{text}");
+    let explanation = hits.explanation.as_ref().unwrap();
+    assert_eq!(explanation.viewport_height, 1);
+    assert_eq!(explanation.area.height, 2);
+    assert_eq!(hits.question_region.as_ref().unwrap().area.height, 2);
+
+    // With only one explanation row available, the range row is omitted
+    // rather than dropping the last readable line.
+    let mut panel = crate::tui::explain::Panel::with_text_for_test(&numbered_rows(40));
+    let (buffer, hits) = render_explain_panel(&mut panel, &question, 50, 7);
+    let text = buffer_to_text(&buffer);
+    let popup = popup_rect_from_buffer(&buffer);
+    assert_eq!((popup.width, popup.height), (41, 5), "{text}");
+    assert!(text.contains("Alpha"), "{text}");
+    assert!(text.contains("Row 00"), "{text}");
+    assert!(!text.contains("PgUp/PgDn"), "{text}");
+    let explanation = hits.explanation.as_ref().unwrap();
+    assert_eq!(explanation.viewport_height, 1);
+    assert_eq!(explanation.area.height, 1);
+}
+
+#[test]
+fn inline_panel_keeps_option_navigation_and_hide_button_closes() {
     let (_temp, root) = temp_root();
     let run = waiting_question_task_with_id(
         &root,
@@ -526,7 +788,7 @@ fn inline_panel_keeps_option_navigation_and_reader_hide_button_closes() {
     let text = render_to_text(&mut app, 100, 30);
     assert!(text.contains("Alpha"), "{text}");
     assert!(text.contains("Short one"), "{text}");
-    assert!(!app.explanations.get(&identity.id).unwrap().is_reader());
+    assert!(!app.layout.explanation_hit.as_ref().unwrap().overflows);
 
     let dialog = app.pending_user_question_dialog().unwrap();
     let state = app.ensure_user_question_state(&dialog);
@@ -547,7 +809,7 @@ fn inline_panel_keeps_option_navigation_and_reader_hide_button_closes() {
         crate::tui::explain::Panel::with_text_for_test(&numbered_rows(40)),
     );
     let _ = render_to_text(&mut app, 100, 24);
-    assert!(app.explanations.get(&identity.id).unwrap().is_reader());
+    assert!(app.layout.explanation_hit.as_ref().unwrap().overflows);
     let button = app.explanations.get(&identity.id).unwrap().button;
     assert!(button.width > 0);
     app.handle_mouse_event(mouse(
@@ -563,4 +825,341 @@ fn inline_panel_keeps_option_navigation_and_reader_hide_button_closes() {
         selected_after
     );
     assert_eq!(app.user_question_state.as_ref().unwrap().notes.text, "keep");
+}
+
+#[test]
+fn loading_explanation_reserves_no_body_and_result_grows_dialog() {
+    let question = explain_render_question();
+    let mut loading = crate::tui::explain::Panel::default();
+    loading.open = true;
+    assert!(loading.loading());
+    let (buffer, hits) = render_explain_panel(&mut loading, &question, 100, 30);
+    let text = buffer_to_text(&buffer);
+    let popup = popup_rect_from_buffer(&buffer);
+    // Only the question-sized dialog: no explanation body is reserved
+    // while generating, just the status beside Cancel on the border.
+    assert_eq!((popup.width, popup.height), (41, 5), "{text}");
+    assert!(text.contains("Cancel"), "{text}");
+    assert!(hits.explanation.is_none());
+    assert_eq!(loading.body.height, 0);
+
+    let mut done =
+        crate::tui::explain::Panel::with_text_for_test("Short one\nShort two\nShort three");
+    let (buffer, hits) = render_explain_panel(&mut done, &question, 100, 30);
+    let text = buffer_to_text(&buffer);
+    let popup = popup_rect_from_buffer(&buffer);
+    assert_eq!((popup.width, popup.height), (41, 9), "{text}");
+    assert!(text.contains("Short three"), "{text}");
+    assert!(hits.explanation.is_some());
+
+    // Hiding shrinks back to the question-only size.
+    done.close();
+    let (buffer, _) = render_explain_panel(&mut done, &question, 100, 30);
+    let popup = popup_rect_from_buffer(&buffer);
+    assert_eq!((popup.width, popup.height), (41, 5));
+
+    let mut error =
+        crate::tui::explain::Panel::with_error_for_test("Error one\nError two\nError three");
+    let (buffer, hits) = render_explain_panel(&mut error, &question, 100, 30);
+    let text = buffer_to_text(&buffer);
+    let popup = popup_rect_from_buffer(&buffer);
+    assert_eq!((popup.width, popup.height), (41, 9), "{text}");
+    assert!(text.contains("Error three"), "{text}");
+    assert!(text.contains("Retry"), "{text}");
+    assert!(hits.explanation.is_some());
+
+    // Retrying clears the result and returns to the question-sized dialog.
+    let mut retry = crate::tui::explain::Panel::default();
+    retry.open = true;
+    assert!(retry.loading());
+    let (buffer, hits) = render_explain_panel(&mut retry, &question, 100, 30);
+    let popup = popup_rect_from_buffer(&buffer);
+    assert_eq!((popup.width, popup.height), (41, 5));
+    assert!(hits.explanation.is_none());
+}
+
+#[test]
+fn overflowing_explanation_reserves_its_window_and_returns_unused_rows() {
+    let question = explain_render_question();
+    let mut panel = crate::tui::explain::Panel::with_text_for_test(&numbered_rows(40));
+    let (buffer, hits) = render_explain_panel(&mut panel, &question, 100, 12);
+    let text = buffer_to_text(&buffer);
+    assert_eq!(popup_rect_from_buffer(&buffer).height, 10, "{text}");
+    assert!(text.contains("Alpha"), "{text}");
+    assert!(text.contains("1\u{2013}3 of 40"), "{text}");
+    let explanation = hits.explanation.as_ref().unwrap();
+    assert_eq!(explanation.viewport_height, 3);
+    assert_eq!(explanation.area.height, 4);
+
+    // Extra rows go back to the explanation after the question fits.
+    let (buffer, hits) = render_explain_panel(&mut panel, &question, 100, 14);
+    let text = buffer_to_text(&buffer);
+    assert_eq!(popup_rect_from_buffer(&buffer).height, 12, "{text}");
+    assert!(text.contains("Alpha"), "{text}");
+    assert!(text.contains("1\u{2013}5 of 40"), "{text}");
+    let explanation = hits.explanation.as_ref().unwrap();
+    assert_eq!(explanation.viewport_height, 5);
+    assert_eq!(explanation.area.height, 6);
+}
+
+#[test]
+fn content_sized_width_accounts_for_title_header_and_editor_controls() {
+    let question = explain_render_question();
+    let mut closed = crate::tui::explain::Panel::default();
+    let mut titled = question.clone();
+    titled.question_kind = Some(HarnessQuestionKind::AcpOpenCodeQuestion {
+        other_index: Some(1),
+        multi: false,
+    });
+    let title = "T".repeat(60);
+    titled.question = format!("{title}\nBody");
+    let (buffer, _) = render_explain_panel(&mut closed, &titled, 100, 30);
+    let text = buffer_to_text(&buffer);
+    assert_eq!(
+        popup_rect_from_buffer(&buffer),
+        Rect::new(11, 12, 77, 5),
+        "{text}"
+    );
+    assert!(text.contains(&title), "{text}");
+    assert!(text.contains("Explain"), "{text}");
+
+    let mut state =
+        UserQuestionUiState::new(question.key.clone(), UserQuestionDraftState::new(), None);
+    state.draft.editing_notes = true;
+    let (buffer, _) =
+        render_explain_panel_with_state(&mut closed, &question, Some(&mut state), 100, 30, None);
+    let text = buffer_to_text(&buffer);
+    assert_eq!(
+        popup_rect_from_buffer(&buffer),
+        Rect::new(25, 10, 50, 9),
+        "{text}"
+    );
+    assert!(
+        text.contains("Type an answer and press Enter to submit."),
+        "{text}"
+    );
+    assert!(text.contains("Your answer  Up/Down select"), "{text}");
+
+    let mut details = question;
+    details.question_kind = None;
+    let mut state =
+        UserQuestionUiState::new(details.key.clone(), UserQuestionDraftState::new(), None);
+    state.draft.editing_notes = true;
+    let (buffer, _) =
+        render_explain_panel_with_state(&mut closed, &details, Some(&mut state), 100, 30, None);
+    let text = buffer_to_text(&buffer);
+    assert_eq!(
+        popup_rect_from_buffer(&buffer),
+        Rect::new(20, 10, 59, 9),
+        "{text}"
+    );
+    assert!(
+        text.contains("Add details or press Enter to submit without them."),
+        "{text}"
+    );
+    assert!(
+        text.contains("Details (optional)  Up/Down select"),
+        "{text}"
+    );
+}
+
+#[test]
+fn question_and_explanation_scroll_in_separate_viewports() {
+    let (_temp, root) = temp_root();
+    let long_question = (0..30)
+        .map(|index| format!("Prompt {index:02}"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    let (mut app, identity) = explain_test_app(
+        root,
+        &long_question,
+        crate::tui::explain::Panel::with_text_for_test(&numbered_rows(40)),
+    );
+    let text = render_to_text(&mut app, 100, 24);
+    assert!(text.contains("Alpha"), "{text}");
+    assert!(text.contains("Prompt 00"), "{text}");
+    assert!(text.contains("Row 00"), "{text}");
+    let explanation = app.layout.explanation_hit.clone().expect("explanation hit");
+    let region = app
+        .layout
+        .question_region_hit
+        .clone()
+        .expect("question region hit");
+    assert!(explanation.overflows);
+    assert!(region.overflows);
+    assert!(app.layout.approval_body_hit.is_some());
+
+    let (app_tx, log_tx) = test_channels();
+    app.handle_key(
+        KeyEvent::new(KeyCode::PageDown, KeyModifiers::NONE),
+        &app_tx,
+        &log_tx,
+    )
+    .unwrap();
+    assert_eq!(
+        app.explanations.get(&identity).unwrap().offset,
+        explanation.viewport_height
+    );
+    assert_eq!(
+        app.user_question_state
+            .as_ref()
+            .unwrap()
+            .approval_body_scroll,
+        0
+    );
+
+    app.handle_mouse_event(mouse(
+        MouseEventKind::ScrollDown,
+        region.area.x + 1,
+        region.area.y + 1,
+    ));
+    let question_scroll = app
+        .user_question_state
+        .as_ref()
+        .unwrap()
+        .approval_body_scroll;
+    assert!(question_scroll > 0);
+    assert_eq!(
+        app.explanations.get(&identity).unwrap().offset,
+        explanation.viewport_height
+    );
+
+    // With a fitting explanation, PageDown scrolls the overflowing question.
+    app.explanations.insert(
+        identity,
+        crate::tui::explain::Panel::with_text_for_test("Short explanation"),
+    );
+    let _ = render_to_text(&mut app, 100, 24);
+    let explanation = app.layout.explanation_hit.clone().expect("explanation hit");
+    assert!(!explanation.overflows);
+    assert!(app.layout.question_region_hit.as_ref().unwrap().overflows);
+    let before = app
+        .user_question_state
+        .as_ref()
+        .unwrap()
+        .approval_body_scroll;
+    app.handle_key(
+        KeyEvent::new(KeyCode::PageDown, KeyModifiers::NONE),
+        &app_tx,
+        &log_tx,
+    )
+    .unwrap();
+    assert!(
+        app.user_question_state
+            .as_ref()
+            .unwrap()
+            .approval_body_scroll
+            > before
+    );
+    assert_eq!(app.explanations.get(&identity).unwrap().offset, 0);
+}
+
+#[test]
+fn extreme_terminals_preserve_the_active_editor() {
+    let mut text_only = text_only_dialog(
+        Some(HarnessQuestionKind::AcpQuestion {
+            other_index: Some(0),
+            multi: false,
+        }),
+        text_only_option("Other", "Write a custom answer", false),
+    );
+    text_only.question = "Type answer?".to_owned();
+    let mut state =
+        UserQuestionUiState::new(text_only.key.clone(), UserQuestionDraftState::new(), None);
+    let mut panel = crate::tui::explain::Panel::with_text_for_test(&numbered_rows(20));
+    let (buffer, hits) =
+        render_explain_panel_with_state(&mut panel, &text_only, Some(&mut state), 40, 5, None);
+    let text = buffer_to_text(&buffer);
+    assert_eq!(popup_rect_from_buffer(&buffer).height, 4, "{text}");
+    assert!(text.contains("Type answer?"), "{text}");
+    assert!(text.contains("Type an answer"), "{text}");
+    assert!(!text.contains("Row 00"), "{text}");
+    let explanation = hits.explanation.as_ref().unwrap();
+    assert_eq!(explanation.viewport_height, 0);
+    assert!(!explanation.overflows);
+
+    let (buffer, hits) =
+        render_explain_panel_with_state(&mut panel, &text_only, Some(&mut state), 40, 7, None);
+    let text = buffer_to_text(&buffer);
+    assert_eq!(popup_rect_from_buffer(&buffer).height, 5, "{text}");
+    assert!(text.contains("Type answer?"), "{text}");
+    assert!(text.contains("Type an answer"), "{text}");
+    assert!(text.contains("Row 00"), "{text}");
+    assert!(!text.contains("PgUp/PgDn"), "{text}");
+    assert!(!text.contains("Other"), "{text}");
+    let explanation = hits.explanation.as_ref().unwrap();
+    assert_eq!(explanation.viewport_height, 1);
+    assert_eq!(explanation.area.height, 1);
+    assert_eq!(hits.question_region.as_ref().unwrap().area.height, 2);
+
+    let editing = explain_render_question();
+    let mut state =
+        UserQuestionUiState::new(editing.key.clone(), UserQuestionDraftState::new(), None);
+    state.draft.editing_notes = true;
+    let mut panel = crate::tui::explain::Panel::with_text_for_test(&numbered_rows(20));
+    let (buffer, _) =
+        render_explain_panel_with_state(&mut panel, &editing, Some(&mut state), 50, 6, None);
+    let text = buffer_to_text(&buffer);
+    assert_eq!(popup_rect_from_buffer(&buffer).height, 5, "{text}");
+    assert!(text.contains("Your answer"), "{text}");
+    assert!(
+        text.contains("Type an answer and press Enter to submit."),
+        "{text}"
+    );
+    assert!(!text.contains("Alpha"), "{text}");
+}
+
+#[test]
+fn reading_passage_survives_rewrap_and_wheel_clamp() {
+    let question = explain_render_question();
+    let paragraph = (0..200)
+        .map(|index| format!("w{index:03}"))
+        .collect::<Vec<_>>()
+        .join(" ");
+    let mut panel = crate::tui::explain::Panel::with_text_for_test(&paragraph);
+    panel.anchor = (0, 250);
+    let (buffer, _) = render_explain_panel(&mut panel, &question, 30, 20);
+    let text = buffer_to_text(&buffer);
+    assert!(text.contains("w050"), "{text}");
+    assert!(!text.contains("w000"), "{text}");
+
+    let (buffer, _) = render_explain_panel(&mut panel, &question, 60, 20);
+    let text = buffer_to_text(&buffer);
+    assert!(text.contains("w050"), "{text}");
+
+    // Everything fits at this size. A clamped wheel event must not replace
+    // the saved passage with the top of the explanation.
+    let (buffer, _) = render_explain_panel(&mut panel, &question, 120, 40);
+    let text = buffer_to_text(&buffer);
+    assert!(text.contains("w000"), "{text}");
+    assert!(text.contains("w199"), "{text}");
+    let anchor = panel.anchor;
+    panel.scroll(1);
+    assert_eq!(panel.anchor, anchor);
+
+    let (buffer, _) = render_explain_panel(&mut panel, &question, 30, 20);
+    let text = buffer_to_text(&buffer);
+    assert!(text.contains("w050"), "{text}");
+    assert!(!text.contains("w000"), "{text}");
+}
+
+#[test]
+fn explanation_wrapping_preserves_graphemes_on_narrow_terminals() {
+    let text = "a\u{301}b\u{301}c\u{301}d\u{301}e\u{301}";
+    let rows = crate::tui::explain::wrap_panel_text(text, 1);
+    assert_eq!(
+        rows.iter().map(|row| row.text.as_str()).collect::<Vec<_>>(),
+        ["a\u{301}", "b\u{301}", "c\u{301}", "d\u{301}", "e\u{301}"]
+    );
+
+    let question = explain_render_question();
+    let mut panel = crate::tui::explain::Panel::with_text_for_test(text);
+    let (buffer, hits) = render_explain_panel(&mut panel, &question, 10, 20);
+    let rendered = buffer_to_text(&buffer);
+    assert!(
+        rendered.contains("a\u{301}b\u{301}c\u{301}d\u{301}"),
+        "{rendered}"
+    );
+    assert!(rendered.contains("e\u{301}"), "{rendered}");
+    assert!(hits.explanation.is_some());
 }

@@ -2533,6 +2533,142 @@ mod tests {
     }
 
     #[test]
+    fn muse_shell_events_survive_reload_and_show_command_once() {
+        // The exact event shape the Muse adapter now emits for a shell tool:
+        // an empty running body and output-only completion, with the exact
+        // command carried in metadata on both records.
+        let events = vec![
+            TranscriptEvent::tool_call(
+                "item/started",
+                Some("powershell".to_owned()),
+                json!(null),
+                "",
+            )
+            .with_item_id(Some("tool-1".to_owned()))
+            .with_command(Some("cargo test".to_owned()))
+            .with_status(Some("inProgress".to_owned())),
+            TranscriptEvent::tool_output(
+                Some("item/completed".to_owned()),
+                Some("powershell".to_owned()),
+                "test ok\n",
+            )
+            .with_item_id(Some("tool-1".to_owned()))
+            .with_command(Some("cargo test".to_owned()))
+            .with_status(Some("completed".to_owned())),
+        ];
+        let mut stored = String::new();
+        for event in &events {
+            stored.push_str(&crate::artifacts::encode_transcript_event(event).unwrap());
+        }
+        let decoded = crate::artifacts::decode_transcript_events(&stored)
+            .unwrap()
+            .unwrap();
+        assert_eq!(decoded, events);
+
+        for harness in [None, Some(InteractiveHarness::Muse)] {
+            let options = SemanticTranscriptRenderOptions {
+                harness,
+                ..Default::default()
+            };
+            let folded = render_semantic_transcript_with_options(
+                &decoded,
+                &TranscriptFoldState::default(),
+                ThemePalette::default(),
+                options,
+            );
+            let header = folded.header_lines[0].1;
+            let mut folds = TranscriptFoldState::default();
+            folds.toggle(header);
+            folds.toggle(FoldId::Call(header.offset()));
+            let expanded = render_semantic_transcript_with_options(
+                &decoded,
+                &folds,
+                ThemePalette::default(),
+                options,
+            );
+            let text = line_strings(&expanded.text).join("\n");
+            // One grouped command header, with the output beneath it. The
+            // expanded details repeat the recorded command as their title,
+            // matching every other command event's existing presentation.
+            assert_eq!(text.matches("$ cargo test").count(), 1, "{text}");
+            assert!(text.contains("test ok"), "{text}");
+            assert!(
+                text.find("$ cargo test").unwrap() < text.find("test ok").unwrap(),
+                "{text}"
+            );
+            assert!(!text.contains("Running powershell"), "{text}");
+            assert!(!text.contains("powershell - test ok"), "{text}");
+        }
+    }
+
+    #[test]
+    fn older_muse_tool_records_load_and_render_unchanged() {
+        let events = vec![
+            TranscriptEvent::tool_call(
+                "item/started",
+                Some("powershell".to_owned()),
+                json!(null),
+                "Running powershell",
+            )
+            .with_item_id(Some("tool-1".to_owned()))
+            .with_status(Some("inProgress".to_owned())),
+            TranscriptEvent::tool_output(
+                Some("item/completed".to_owned()),
+                Some("powershell".to_owned()),
+                "powershell - test ok\n",
+            )
+            .with_item_id(Some("tool-1".to_owned()))
+            .with_status(Some("completed".to_owned())),
+        ];
+        let mut stored = String::new();
+        for event in &events {
+            stored.push_str(&crate::artifacts::encode_transcript_event(event).unwrap());
+        }
+        let decoded = crate::artifacts::decode_transcript_events(&stored)
+            .unwrap()
+            .unwrap();
+        assert_eq!(decoded, events);
+
+        let text = fully_expanded_semantic_transcript_text(&decoded);
+        assert!(text.contains("Running powershell"), "{text}");
+        assert!(text.contains("powershell - test ok"), "{text}");
+    }
+
+    #[test]
+    fn muse_multiline_command_survives_reload_in_expanded_details() {
+        let command = "cargo test\ncargo clippy";
+        let events = vec![
+            TranscriptEvent::tool_call("item/started", Some("bash".to_owned()), json!(null), "")
+                .with_item_id(Some("tool-1".to_owned()))
+                .with_command(Some(command.to_owned()))
+                .with_status(Some("inProgress".to_owned())),
+            TranscriptEvent::tool_output(
+                Some("item/completed".to_owned()),
+                Some("bash".to_owned()),
+                "ok\n",
+            )
+            .with_item_id(Some("tool-1".to_owned()))
+            .with_command(Some(command.to_owned()))
+            .with_status(Some("completed".to_owned())),
+        ];
+        let mut stored = String::new();
+        for event in &events {
+            stored.push_str(&crate::artifacts::encode_transcript_event(event).unwrap());
+        }
+        let decoded = crate::artifacts::decode_transcript_events(&stored)
+            .unwrap()
+            .unwrap();
+        let mut folds = TranscriptFoldState::default();
+        folds.toggle(FoldId::Group(0));
+        folds.toggle(FoldId::Call(0));
+        let expanded = render_semantic_transcript(&decoded, &folds, ThemePalette::default());
+        let text = line_strings(&expanded.text).join("\n");
+        assert!(text.contains("$ cargo test"), "{text}");
+        assert!(text.contains("cargo clippy"), "{text}");
+        assert!(text.contains("ok"), "{text}");
+    }
+
+    #[test]
     fn codex_command_and_body_lines_normalize_powershell_wrappers_at_render_time() {
         let wrapper = r#""C:\Program Files\PowerShell\7\pwsh.exe" -Command "Get-ChildItem src""#;
         let events = vec![

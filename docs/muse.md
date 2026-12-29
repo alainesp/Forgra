@@ -44,6 +44,10 @@ CLI, automation, queue delivery and passive windows cannot approve a launch inte
 
 [Steer in Artifacts](tui.md#steering-a-workflow-step) sends text to the active Muse turn with MSP `turn/steer`. Forgra rechecks the workflow authorization before dispatch and correlates the reply with the command and expected turn. Chat grants do not authorize workflow corrections. An uncertain correction is never replayed on resume or fresh-session retry.
 
+## Tool activity in transcripts
+
+New Muse tool activity records the exact redacted shell command when the host exposes one — the item’s explicit `commandText`, or the `command`/`cmd` field of its serialized `args` — for the `powershell`, `shell` and `bash` tools. The command is stored in transcript command metadata and shown once with the tool’s output beneath it; the tool name stays in the header. Running events carry no generated `Running <tool>` body, and completed events contain only the tool output, with no tool-name prefix. While a shell command runs, the live progress notice shows a bounded first-line preview of the command (`Running …`). When no command is exposed, a bounded redacted `displayLabel` or `bashTitle` supplies the running event’s display detail and progress notice, but it is never recorded as the command; with neither available, the running event has no generated body and the shell tool has no progress notice. Multiline commands are kept intact in expanded details. Transcripts and interactive sessions recorded before this change are deliberately left unchanged, including any existing `Running powershell` wording: only new activity uses the exact-command presentation.
+
 ## Interrupted work
 
 If a submitted writable workflow turn is interrupted without a pending question, inspect the retained worktree before choosing **Resume** in the owning TUI. **Retry in fresh session** sends the step prompt again with the retained edits in place. The previous turn may already have run commands. **Cancel** is selected by default and keeps the interrupted record. Plan subtasks use the same recovery path.

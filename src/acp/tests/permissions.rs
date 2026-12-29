@@ -914,3 +914,133 @@ fn permission_decision_supports_absolute_path_and_normalized_locations() {
         Some(json!({"outcome":{"outcome":"selected","optionId":"ok"}}))
     );
 }
+
+#[tokio::test]
+async fn undecided_permission_waits_for_the_selected_answer() {
+    let (_temp, root) = crate::test_support::temp_utf8_dir();
+    let (mut client, mut server) = wires();
+    let (mut host, mut questions) = test_host();
+    let env = ProjectCommandEnvironment::default();
+    let opts = HarnessOptions::default();
+    let turn = test_turn(&root, &env, &opts);
+    let guard = AcpGuard::new(
+        "undecided_permission_waits_for_the_selected_answer",
+        client.provider,
+        turn.read_only,
+        server.trace(),
+    );
+    let script = async {
+        boot(&mut server, "session/new").await;
+        let prompt = server
+            .expect_read("session/prompt", |msg| msg["method"] == "session/prompt")
+            .await;
+        for (id, expected) in [(70_u64, "once"), (71_u64, "deny")] {
+            server
+                .send(json!({
+                    "id": id,
+                    "method": "session/request_permission",
+                    "params": {
+                        "sessionId": "s",
+                        "toolCall": {
+                            "kind": "execute",
+                            "rawInput": {"command": "cargo check", "cwd": root}
+                        },
+                        "options": [
+                            {"name": "Allow once", "optionId": "once", "kind": "allow_once"},
+                            {"name": "Reject", "optionId": "deny", "kind": "reject_once"}
+                        ]
+                    }
+                }))
+                .await
+                .unwrap();
+            let (question_id, answer) = questions.recv().await.unwrap();
+            assert_eq!(question_id, json!(id));
+            assert!(
+                tokio::time::timeout(Duration::from_millis(250), server.read())
+                    .await
+                    .is_err(),
+                "permission answered before the user selected an option"
+            );
+            answer
+                .send(json!({"outcome": {"outcome": "selected", "optionId": expected}}))
+                .unwrap();
+            let reply = server
+                .expect_read("permission response", |msg| msg["id"] == id)
+                .await;
+            assert_eq!(
+                reply["result"],
+                json!({"outcome": {"outcome": "selected", "optionId": expected}})
+            );
+        }
+        finish(&mut server, &prompt, Value::Null).await;
+    };
+    let (result, ()) = guard
+        .run(
+            run_connected(&mut client, turn, &mut host, Duration::ZERO),
+            script,
+        )
+        .await;
+    result.unwrap();
+}
+
+#[tokio::test]
+async fn automatic_permission_replies_without_a_user_question() {
+    let (_temp, root) = crate::test_support::temp_utf8_dir();
+    let (mut client, mut server) = wires();
+    let (mut host, mut questions) = test_host();
+    let env = ProjectCommandEnvironment::default();
+    let opts = HarnessOptions {
+        approval_policy: Some(ApprovalPolicy::Auto),
+        ..Default::default()
+    };
+    let turn = test_turn(&root, &env, &opts);
+    let guard = AcpGuard::new(
+        "automatic_permission_replies_without_a_user_question",
+        client.provider,
+        turn.read_only,
+        server.trace(),
+    );
+    let script = async {
+        boot(&mut server, "session/new").await;
+        let prompt = server
+            .expect_read("session/prompt", |msg| msg["method"] == "session/prompt")
+            .await;
+        server
+            .send(json!({
+                "id": 72,
+                "method": "session/request_permission",
+                "params": {
+                    "sessionId": "s",
+                    "toolCall": {
+                        "kind": "execute",
+                        "rawInput": {"command": "git status --short", "cwd": root}
+                    },
+                    "options": [
+                        {"name": "Allow once", "optionId": "once", "kind": "allow_once"},
+                        {"name": "Reject", "optionId": "deny", "kind": "reject_once"}
+                    ]
+                }
+            }))
+            .await
+            .unwrap();
+        let reply = server
+            .expect_read("automatic permission response", |msg| msg["id"] == 72)
+            .await;
+        assert_eq!(
+            reply["result"],
+            json!({"outcome": {"outcome": "selected", "optionId": "once"}})
+        );
+        assert!(
+            questions.try_recv().is_err(),
+            "automatic permission opened a user question"
+        );
+        finish(&mut server, &prompt, Value::Null).await;
+    };
+    let (result, ()) = guard
+        .run(
+            run_connected(&mut client, turn, &mut host, Duration::ZERO),
+            script,
+        )
+        .await;
+    result.unwrap();
+}

@@ -248,15 +248,6 @@ impl Host for ChatHost<'_> {
         );
         Ok(())
     }
-    fn immediate_answer(&mut self, dialog: &AcpDialog) -> Result<Option<Value>> {
-        if self.context.ask.is_some()
-            && dialog.question.kind == HarnessQuestionKind::AcpPermission
-            && dialog.automatic.is_none()
-        {
-            return Ok(Some(json!({"outcome":{"outcome":"cancelled"}})));
-        }
-        Ok(dialog.automatic.clone())
-    }
     fn question(&mut self, dialog: &AcpDialog) -> Result<PendingAnswer> {
         let dialog = dialog.clone();
         let identity = self.context.identity;
@@ -1185,5 +1176,342 @@ fn interactive_proposal_explicit_markers() {
         "<proposed_plan><proposed_plan>x</proposed_plan>",
     ] {
         assert_eq!(proposed_plan(invalid), None);
+    }
+}
+
+#[cfg(test)]
+mod permission_tests {
+    use super::*;
+    use crate::acp::DialogAnswer;
+    use crate::acp::provider::Provider;
+    use crate::harness_adapters::{ApprovalPolicy, HarnessLiveAnswer, HarnessOptions};
+
+    fn launch_options(policy: ApprovalPolicy) -> InteractiveLaunchOptions {
+        InteractiveLaunchOptions {
+            opencode_approval: None,
+            permissions: None,
+            agent_selection: None,
+            provider_command: false,
+            text_files: vec![],
+            review: None,
+            compact: false,
+            selections: None,
+            native_thread: None,
+            display_prompt: None,
+            submitted: None,
+            prompt: "inspect".into(),
+            skill: None,
+            preset: InteractivePreset::Default,
+            harness_options: HarnessOptions {
+                approval_policy: Some(policy),
+                ..Default::default()
+            },
+            image_attachments: Vec::new(),
+        }
+    }
+
+    fn chat_host<'a>(
+        root: &'a Utf8Path,
+        options: &'a InteractiveLaunchOptions,
+        buffer: &'a SharedCodexSessionOutputBuffer,
+        ask: Option<AskKey>,
+        app_tx: mpsc::UnboundedSender<TuiMessage>,
+    ) -> ChatHost<'a> {
+        let paths = CodexSessionLogPaths {
+            markdown: root.join("session.md"),
+            jsonl: root.join("session.jsonl"),
+        };
+        ChatHost {
+            tools: LiveTools::default(),
+            ask_role: HarnessRole::WorkflowAsk,
+            compact: false,
+            fallback: None,
+            context: CodexSessionTurnContext {
+                evidence: None,
+                harness: InteractiveHarness::OpenCode,
+                ask,
+                identity: CodexSessionTurnIdentity {
+                    tab_id: 1,
+                    session_id: Uuid::new_v4(),
+                    turn_index: 0,
+                    turn_generation: 1,
+                },
+                base_dir: root,
+                state_dir: root,
+                options,
+                cancellation_token: CancellationToken::new(),
+                output_buffer: buffer,
+                app_tx,
+            },
+            writer: CodexSessionLogWriter::open(&paths).unwrap(),
+            marker: None,
+            pending_ask: None,
+            live_usage: None,
+            opencode_warning_emitted: false,
+        }
+    }
+
+    fn execute_tool(root: &Utf8Path, command: &str) -> Value {
+        json!({
+            "kind": "execute",
+            "name": "shell",
+            "title": command,
+            "rawInput": {"command": command, "cwd": root.as_str()}
+        })
+    }
+
+    // OpenCode read-only requests strip persistent grants from execute requests,
+    // so an edit request keeps allow_always available to exercise fallback.
+    fn edit_tool() -> Value {
+        json!({
+            "kind": "edit",
+            "name": "edit",
+            "rawInput": {"path": "README.md"}
+        })
+    }
+
+    fn full_choices() -> Value {
+        json!([
+            {"kind": "allow_once", "optionId": "once", "name": "Allow once"},
+            {"kind": "allow_always", "optionId": "always", "name": "Always allow"},
+            {"kind": "reject_once", "optionId": "deny", "name": "Reject"}
+        ])
+    }
+
+    fn permission_dialog(
+        root: &Utf8Path,
+        policy: ApprovalPolicy,
+        tool: Value,
+        choices: Value,
+    ) -> AcpDialog {
+        let opts = HarnessOptions {
+            approval_policy: Some(policy),
+            ..Default::default()
+        };
+        AcpDialog::new_for(
+            Provider::OpenCode,
+            &json!({
+                "id": 7,
+                "method": "session/request_permission",
+                "params": {"sessionId": "s", "toolCall": tool, "options": choices}
+            }),
+            &opts,
+            true,
+            root,
+        )
+        .unwrap()
+        .unwrap()
+    }
+
+    fn selected(id: &str) -> Option<Value> {
+        Some(json!({"outcome": {"outcome": "selected", "optionId": id}}))
+    }
+
+    fn ask_key() -> AskKey {
+        AskKey {
+            task: Uuid::new_v4(),
+            sequence: 1,
+        }
+    }
+
+    #[test]
+    fn ask_undecided_permission_is_not_cancelled() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = Utf8PathBuf::from_path_buf(temp.path().to_path_buf()).unwrap();
+        let options = launch_options(ApprovalPolicy::AskUser);
+        let dialog = permission_dialog(
+            &root,
+            ApprovalPolicy::AskUser,
+            execute_tool(&root, "cargo check"),
+            full_choices(),
+        );
+        assert_eq!(dialog.automatic, None);
+        // Ordinary-chat control: identical decision without an Ask context.
+        for ask in [Some(ask_key()), None] {
+            let (app_tx, _app_rx) = mpsc::unbounded_channel();
+            let buffer =
+                shared_codex_session_output_buffer(1, root.join("session.md"), app_tx.clone());
+            let mut host = chat_host(&root, &options, &buffer, ask, app_tx);
+            assert_eq!(Host::immediate_answer(&mut host, &dialog).unwrap(), None);
+        }
+    }
+
+    #[tokio::test]
+    async fn ask_undecided_permission_uses_interactive_question() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = Utf8PathBuf::from_path_buf(temp.path().to_path_buf()).unwrap();
+        let options = launch_options(ApprovalPolicy::AskUser);
+        let (app_tx, mut app_rx) = mpsc::unbounded_channel();
+        let buffer = shared_codex_session_output_buffer(1, root.join("session.md"), app_tx.clone());
+        let dialog = permission_dialog(
+            &root,
+            ApprovalPolicy::AskUser,
+            execute_tool(&root, "cargo check"),
+            full_choices(),
+        );
+        assert_eq!(dialog.automatic, None);
+        assert_eq!(dialog.question.kind, HarnessQuestionKind::AcpPermission);
+        assert_eq!(
+            dialog
+                .question
+                .options
+                .iter()
+                .map(|option| option.label.as_str())
+                .collect::<Vec<_>>(),
+            ["Allow once", "Reject"]
+        );
+        let mut host = chat_host(&root, &options, &buffer, Some(ask_key()), app_tx);
+        for (selected_index, expected) in [(0, "once"), (1, "deny")] {
+            let pending = host.question(&dialog).unwrap();
+            let task = tokio::spawn(pending);
+            let message = tokio::time::timeout(Duration::from_secs(5), app_rx.recv())
+                .await
+                .expect("permission question timed out")
+                .expect("app channel closed");
+            let TuiMessage::Session(TuiSessionMessage::CodexEvent {
+                event:
+                    CodexSessionEvent::UserQuestion {
+                        kind,
+                        options: emitted,
+                        answer_sender,
+                        ..
+                    },
+                ..
+            }) = message
+            else {
+                panic!("expected permission question event");
+            };
+            assert_eq!(kind, HarnessQuestionKind::AcpPermission);
+            assert_eq!(emitted, dialog.question.options);
+            answer_sender
+                .send(HarnessLiveAnswer {
+                    selected_index,
+                    selected_indices: Vec::new(),
+                    answer: Value::Null,
+                    notes: None,
+                })
+                .unwrap();
+            let answer = task.await.unwrap().unwrap();
+            match answer {
+                DialogAnswer::Reply(value) => assert_eq!(value, selected(expected).unwrap()),
+                DialogAnswer::Pause(_) => panic!("permission answer must reply, not pause"),
+            }
+        }
+    }
+
+    #[test]
+    fn ask_automatic_permissions_pass_through_unchanged() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = Utf8PathBuf::from_path_buf(temp.path().to_path_buf()).unwrap();
+        let cancelled = Some(json!({"outcome": {"outcome": "cancelled"}}));
+        let always_and_reject = json!([
+            {"kind": "allow_always", "optionId": "always", "name": "Always allow"},
+            {"kind": "reject_once", "optionId": "deny", "name": "Reject"}
+        ]);
+        let always_only = json!([
+            {"kind": "allow_always", "optionId": "always", "name": "Always allow"}
+        ]);
+        let cases = [
+            (
+                ApprovalPolicy::Auto,
+                permission_dialog(
+                    &root,
+                    ApprovalPolicy::Auto,
+                    execute_tool(&root, "git status --short"),
+                    full_choices(),
+                ),
+                selected("once"),
+            ),
+            (
+                ApprovalPolicy::Auto,
+                permission_dialog(
+                    &root,
+                    ApprovalPolicy::Auto,
+                    execute_tool(&root, "git reset --hard"),
+                    full_choices(),
+                ),
+                selected("deny"),
+            ),
+            (
+                ApprovalPolicy::FullAccess,
+                permission_dialog(
+                    &root,
+                    ApprovalPolicy::FullAccess,
+                    execute_tool(&root, "git reset --hard"),
+                    full_choices(),
+                ),
+                selected("once"),
+            ),
+            (
+                ApprovalPolicy::FullAccess,
+                permission_dialog(
+                    &root,
+                    ApprovalPolicy::FullAccess,
+                    edit_tool(),
+                    always_and_reject,
+                ),
+                selected("deny"),
+            ),
+            (
+                ApprovalPolicy::FullAccess,
+                permission_dialog(&root, ApprovalPolicy::FullAccess, edit_tool(), always_only),
+                cancelled,
+            ),
+        ];
+        for (_, dialog, _) in &cases[3..] {
+            assert!(
+                dialog
+                    .question
+                    .options
+                    .iter()
+                    .any(|option| option.label == "Always allow"),
+                "fallback cases must offer allow_always"
+            );
+        }
+        // Ordinary-chat control: automatic decisions are unchanged without Ask.
+        for ask in [Some(ask_key()), None] {
+            let (app_tx, mut app_rx) = mpsc::unbounded_channel();
+            let buffer =
+                shared_codex_session_output_buffer(1, root.join("session.md"), app_tx.clone());
+            for (policy, dialog, expected) in &cases {
+                let options = launch_options(*policy);
+                let mut host = chat_host(&root, &options, &buffer, ask, app_tx.clone());
+                assert_eq!(dialog.automatic, *expected);
+                assert_eq!(
+                    Host::immediate_answer(&mut host, dialog).unwrap(),
+                    *expected
+                );
+                assert!(
+                    app_rx.try_recv().is_err(),
+                    "automatic answer opened a question"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn ask_unusable_permission_stays_automatically_cancelled() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = Utf8PathBuf::from_path_buf(temp.path().to_path_buf()).unwrap();
+        let options = launch_options(ApprovalPolicy::AskUser);
+        let (app_tx, mut app_rx) = mpsc::unbounded_channel();
+        let buffer = shared_codex_session_output_buffer(1, root.join("session.md"), app_tx.clone());
+        let dialog = permission_dialog(
+            &root,
+            ApprovalPolicy::AskUser,
+            execute_tool(&root, "cargo check"),
+            json!([]),
+        );
+        let cancelled = Some(json!({"outcome": {"outcome": "cancelled"}}));
+        assert_eq!(dialog.automatic, cancelled);
+        let mut host = chat_host(&root, &options, &buffer, Some(ask_key()), app_tx);
+        assert_eq!(
+            Host::immediate_answer(&mut host, &dialog).unwrap(),
+            cancelled
+        );
+        assert!(
+            app_rx.try_recv().is_err(),
+            "unusable permission opened a question"
+        );
     }
 }

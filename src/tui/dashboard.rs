@@ -7300,7 +7300,7 @@ fn dashboard_step_style(
         crate::artifacts::StepStatus::Pending if attempts > 0 => {
             Style::default().fg(palette.warning)
         }
-        crate::artifacts::StepStatus::Pending => Style::default().fg(Color::DarkGray),
+        crate::artifacts::StepStatus::Pending => tui_unexecuted_step_style(),
         crate::artifacts::StepStatus::WaitingForUser => Style::default()
             .fg(palette.warning)
             .add_modifier(Modifier::BOLD),
@@ -7790,6 +7790,35 @@ mod tests {
                     }
                 }
             }
+        }
+    }
+
+    #[test]
+    fn dashboard_pending_step_styles_distinguish_unexecuted_from_retry() {
+        for palette in [
+            ThemePalette::default_theme(),
+            ThemePalette::dark(),
+            ThemePalette::light(),
+            ThemePalette::high_contrast(),
+        ] {
+            let unexecuted = dashboard_step_style(
+                TaskStatus::Running,
+                crate::artifacts::StepStatus::Pending,
+                0,
+                palette,
+            );
+            assert_eq!(unexecuted, tui_unexecuted_step_style());
+            assert_eq!(unexecuted, Style::default().fg(Color::DarkGray));
+            assert_eq!(unexecuted.fg, Some(Color::DarkGray));
+
+            let retry = dashboard_step_style(
+                TaskStatus::Running,
+                crate::artifacts::StepStatus::Pending,
+                1,
+                palette,
+            );
+            assert_eq!(retry.fg, Some(palette.warning));
+            assert_eq!(retry, Style::default().fg(palette.warning));
         }
     }
 

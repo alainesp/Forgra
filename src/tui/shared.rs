@@ -1,5 +1,5 @@
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
-use ratatui::style::Style;
+use ratatui::style::{Color, Style};
 use ratatui::text::{Line, Span, Text};
 use time::OffsetDateTime;
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
@@ -530,6 +530,10 @@ pub(super) fn tui_running_status_icon(mode: IconMode, frame: usize) -> &'static 
         IconMode::Ascii => ASCII[frame % ASCII.len()],
         IconMode::Unicode | IconMode::Nerd => UNICODE[frame % UNICODE.len()],
     }
+}
+
+pub(super) fn tui_unexecuted_step_style() -> Style {
+    Style::default().fg(Color::DarkGray)
 }
 
 pub(super) fn tui_failure_status_icon(mode: IconMode) -> &'static str {

@@ -119,7 +119,7 @@ impl Progress {
                         };
                         lines.push(Line::styled(
                             format!("  {icon} {}", entry.text),
-                            Style::default().fg(palette.muted),
+                            tui_unexecuted_step_style(),
                         ));
                     }
                 }
@@ -1022,10 +1022,14 @@ mod tests {
         assert_eq!(unicode[3].spans[2].content, " First done");
         assert_eq!(unicode[3].spans[2].style.fg, Some(palette.muted));
         assert_eq!(unicode[4].style.fg, Some(palette.accent));
-        // Pending: the whole row (marker and text) uses the muted row style.
-        assert_eq!(unicode[5].style.fg, Some(palette.muted));
+        // Pending: the whole row (marker and text) uses the shared
+        // unexecuted-step style, not the theme muted color.
+        assert_eq!(unicode[5].style.fg, Some(Color::DarkGray));
+        assert_eq!(unicode[5].style, tui_unexecuted_step_style());
         assert_eq!(unicode[5].to_string(), "  ○ Third pending");
         assert_eq!(unicode[5].spans[0].content, "  ○ Third pending");
+        assert_eq!(unicode[6].style.fg, Some(Color::DarkGray));
+        assert_eq!(unicode[6].style, tui_unexecuted_step_style());
         assert_eq!(unicode[7].style.fg, Some(palette.accent));
 
         let ascii: Vec<String> = progress
@@ -1055,7 +1059,8 @@ mod tests {
         assert_eq!(ascii_lines[3].spans[2].content, " First done");
         assert_eq!(ascii_lines[3].spans[2].style.fg, Some(palette.muted));
         assert_eq!(ascii_lines[4].style.fg, Some(palette.accent));
-        assert_eq!(ascii_lines[5].style.fg, Some(palette.muted));
+        assert_eq!(ascii_lines[5].style.fg, Some(Color::DarkGray));
+        assert_eq!(ascii_lines[5].style, tui_unexecuted_step_style());
         assert_eq!(ascii_lines[5].spans[0].content, "  [ ] Third pending");
         let nerd: Vec<String> = progress
             .details(IconMode::Nerd, palette)
@@ -1108,7 +1113,7 @@ mod tests {
         for (status, color) in [
             (Status::Completed, palette.muted),
             (Status::Active, palette.accent),
-            (Status::Pending, palette.muted),
+            (Status::Pending, Color::DarkGray),
         ] {
             let wrapped = Progress {
                 entries: vec![entry(&"x".repeat(40), status)],
@@ -1134,7 +1139,7 @@ mod tests {
             }
             assert_eq!(cells, 40, "{}", buffer_text(&buffer));
             // The marker cell keeps its own status color after wrapping:
-            // success for completed (the only success cell), muted for
+            // success for completed (the only success cell), DarkGray for
             // pending, and accent for active.
             match status {
                 Status::Completed => {
@@ -1161,7 +1166,7 @@ mod tests {
                         for x in rect.x + 1..rect.right() - 1 {
                             let cell = &buffer[(x, y)];
                             if cell.symbol() == "○" {
-                                assert_eq!(cell.fg, palette.muted);
+                                assert_eq!(cell.fg, Color::DarkGray);
                                 markers += 1;
                             }
                         }
@@ -1227,6 +1232,51 @@ mod tests {
         assert_eq!(success_cells, 1, "{}", buffer_text(&buffer));
         assert!(first_row_text > 0, "{}", buffer_text(&buffer));
         assert!(continuation_text > 0, "{}", buffer_text(&buffer));
+    }
+
+    #[test]
+    fn agent_progress_pending_rows_use_dark_gray_across_themes() {
+        let progress = sample_progress();
+        for palette in [
+            ThemePalette::default_theme(),
+            ThemePalette::dark(),
+            ThemePalette::light(),
+            ThemePalette::high_contrast(),
+        ] {
+            for icons in [IconMode::Unicode, IconMode::Ascii] {
+                let lines = progress.details(icons, palette);
+                // Completed keeps its success marker and muted text.
+                assert_eq!(
+                    lines[3].spans[1].style.fg,
+                    Some(palette.success),
+                    "completed marker {palette:?} {icons:?}"
+                );
+                assert_eq!(
+                    lines[3].spans[2].style.fg,
+                    Some(palette.muted),
+                    "completed text {palette:?} {icons:?}"
+                );
+                // Active remains accent-colored.
+                assert_eq!(
+                    lines[4].style.fg,
+                    Some(palette.accent),
+                    "active row {palette:?} {icons:?}"
+                );
+                // Pending rows are always DarkGray, regardless of theme.
+                for index in [5, 6] {
+                    assert_eq!(
+                        lines[index].style.fg,
+                        Some(Color::DarkGray),
+                        "pending row {index} {palette:?} {icons:?}"
+                    );
+                    assert_eq!(
+                        lines[index].style,
+                        tui_unexecuted_step_style(),
+                        "pending style {index} {palette:?} {icons:?}"
+                    );
+                }
+            }
+        }
     }
 
     #[test]

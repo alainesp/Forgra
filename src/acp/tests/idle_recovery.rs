@@ -129,12 +129,9 @@ async fn opencode_idle_warns_then_cancels_without_second_prompt() {
     let (mut host, _rx) = test_host();
     let env = ProjectCommandEnvironment::default();
     let opts = HarnessOptions::default();
-    let turn = Turn {
-        read_only: false,
-        ..test_turn(Utf8Path::new("."), &env, &opts)
-    };
+    let turn = opencode_writable_turn(Utf8Path::new("."), &env, &opts);
     let script = async {
-        opencode_boot(&mut server).await;
+        opencode_writable_boot(&mut server).await;
         let start = tokio::time::Instant::now();
         for _ in 0..3 {
             tokio::time::sleep(Duration::from_secs(300)).await;
@@ -168,13 +165,10 @@ async fn opencode_settlement_timeout_leaves_unknown_and_ignores_late_report() {
     let (mut host, _) = test_host();
     let env = ProjectCommandEnvironment::default();
     let opts = HarnessOptions::default();
-    let turn = Turn {
-        read_only: false,
-        session_file: Some(&path),
-        ..test_turn(&root, &env, &opts)
-    };
+    let mut turn = opencode_writable_turn(&root, &env, &opts);
+    turn.session_file = Some(&path);
     let script = async {
-        let prompt = opencode_boot(&mut server).await;
+        let prompt = opencode_writable_boot(&mut server).await;
         finish(&mut server, &prompt, Value::Null).await;
         tokio::time::sleep(Duration::from_millis(600)).await;
         update(&mut server, opencode_usd_update(0.20, 420, 1000)).await;
@@ -290,12 +284,9 @@ async fn opencode_idle_child_outlives_parent_and_stalls_after_seventy_minutes() 
     let (mut host, _) = test_host();
     let env = ProjectCommandEnvironment::default();
     let opts = HarnessOptions::default();
-    let turn = Turn {
-        read_only: false,
-        ..test_turn(Utf8Path::new("."), &env, &opts)
-    };
+    let turn = opencode_writable_turn(Utf8Path::new("."), &env, &opts);
     let script = async {
-        opencode_boot(&mut server).await;
+        opencode_writable_boot(&mut server).await;
         let mut tool = json!({"sessionUpdate":"tool_call","toolCallId":"same","status":"started"});
         update(&mut server, tool.clone()).await;
         tool["_meta"] = json!({"opencode/child-session":{"id":"child"}});

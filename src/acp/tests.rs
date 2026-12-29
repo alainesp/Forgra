@@ -6,6 +6,9 @@ mod questions;
 mod sessions;
 mod steering;
 mod usage;
+mod wire;
+
+pub(crate) use wire::{AcpGuard, FakeServer};
 
 use super::*;
 use crate::harness_adapters::{ApprovalPolicy, HarnessLiveAnswer};
@@ -71,9 +74,17 @@ async fn image_history_ignores_stale_acp_text_and_tool_boundaries() {
     let env = ProjectCommandEnvironment::default();
     let opts = HarnessOptions::default();
     let turn = test_turn(&root, &env, &opts);
+    let guard = AcpGuard::new(
+        "image_history_ignores_stale_acp_text_and_tool_boundaries",
+        client.provider,
+        turn.read_only,
+        server.trace(),
+    );
     let script = async {
         boot(&mut server, "session/new").await;
-        let prompt = server.read().await.unwrap();
+        let prompt = server
+            .expect_read("session/prompt", |msg| msg["method"] == "session/prompt")
+            .await;
         let text = |s| json!({"sessionUpdate":"agent_message_chunk","content":{"text":s}});
         update(&mut server, text("![start](")).await;
         for u in [
@@ -90,10 +101,12 @@ async fn image_history_ignores_stale_acp_text_and_tool_boundaries() {
         update(&mut server, text("plot)")).await;
         finish(&mut server, &prompt, Value::Null).await;
     };
-    let (result, ()) = tokio::join!(
-        run_connected(&mut client, turn, &mut host, Duration::ZERO),
-        script
-    );
+    let (result, ()) = guard
+        .run(
+            run_connected(&mut client, turn, &mut host, Duration::ZERO),
+            script,
+        )
+        .await;
     assert_eq!(result.unwrap().text, "![start](plot)");
 }
 
@@ -112,9 +125,9 @@ fn wire(stream: DuplexStream) -> Wire {
     }
 }
 
-pub(super) fn wires() -> (Wire, Wire) {
+pub(super) fn wires() -> (Wire, FakeServer) {
     let (a, b) = tokio::io::duplex(16384);
-    (wire(a), wire(b))
+    (wire(a), FakeServer::new(wire(b)))
 }
 
 fn test_host() -> (TestHost, mpsc::UnboundedReceiver<(Value, ReplySender)>) {
@@ -174,6 +187,16 @@ fn test_turn<'a>(
         cancellation: CancellationToken::new(),
         steer: None,
     }
+}
+
+fn opencode_writable_turn<'a>(
+    cwd: &'a Utf8Path,
+    environment: &'a ProjectCommandEnvironment,
+    options: &'a HarnessOptions,
+) -> Turn<'a> {
+    let mut turn = test_turn(cwd, environment, options);
+    turn.read_only = false;
+    turn
 }
 
 type ReplySender = oneshot::Sender<Value>;
@@ -341,18 +364,20 @@ impl Host for TestHost {
         Ok(Box::pin(async { Ok(DialogAnswer::Reply(recv.await?)) }))
     }
 }
-async fn boot(server: &mut Wire, method: &str) {
+async fn boot(server: &mut FakeServer, method: &str) {
     boot_with_images(server, method, false).await;
 }
-async fn boot_with_images(server: &mut Wire, method: &str, images: bool) {
-    let init = server.read().await.unwrap();
-    assert_eq!(init["method"], "initialize");
+async fn boot_with_images(server: &mut FakeServer, method: &str, images: bool) {
+    let init = server
+        .expect_read("initialize", |msg| msg["method"] == "initialize")
+        .await;
     let caps = &init["params"]["clientCapabilities"];
     assert_eq!(caps["elicitation"]["form"], json!({}));
     assert_eq!(caps["session"]["compaction"], json!({}));
     server.send(json!({"id":init["id"],"result":{"protocolVersion":1,"agentCapabilities":{"loadSession":true,"promptCapabilities":{"image":images}}}})).await.unwrap();
-    let new = server.read().await.unwrap();
-    assert_eq!(new["method"], method);
+    let new = server
+        .expect_read(method, |msg| msg["method"] == method)
+        .await;
     // A load can replay both output and provider events before it responds.
     if method == "session/load" {
         update(server,json!({"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"prior history"}})).await;
@@ -362,17 +387,17 @@ async fn boot_with_images(server: &mut Wire, method: &str, images: bool) {
         .await
         .unwrap();
 }
-async fn update(server: &mut Wire, update: Value) {
+async fn update(server: &mut FakeServer, update: Value) {
     server
         .send(json!({"method":"session/update","params":{"sessionId":"s","update":update}}))
         .await
         .unwrap();
 }
-async fn permission(server: &mut Wire, id: u64) {
+async fn permission(server: &mut FakeServer, id: u64) {
     server.send(json!({"id":id,"method":"session/request_permission","params":{"sessionId":"s","toolCall":{"kind":"other","title":"Inspect"},"options":[{"name":"Allow once","optionId":"ok","kind":"allow_once"}]}})).await.unwrap();
 }
 
-async fn finish(server: &mut Wire, prompt: &Value, usage: Value) {
+async fn finish(server: &mut FakeServer, prompt: &Value, usage: Value) {
     server
         .send(json!({"id":prompt["id"],"result":{"stopReason":"end_turn","usage":usage}}))
         .await
@@ -449,7 +474,7 @@ fn multi_live_answer(selected_indices: &[usize], notes: Option<&str>) -> Harness
     }
 }
 
-async fn assert_resumed_session_charge(saved: Option<f64>, fresh: Option<f64>) {
+async fn assert_resumed_session_charge(test_name: &str, saved: Option<f64>, fresh: Option<f64>) {
     let (_temp, root) = crate::test_support::temp_utf8_dir();
     let path = root.join("session.json");
     crate::artifacts::write_json(
@@ -479,14 +504,18 @@ async fn assert_resumed_session_charge(saved: Option<f64>, fresh: Option<f64>) {
         resume: true,
         ..test_turn(&root, &env, &opts)
     };
+    let guard = AcpGuard::new(test_name, client.provider, turn.read_only, server.trace());
     let script = async {
-        let init = server.read().await.unwrap();
+        let init = server
+            .expect_read("initialize", |msg| msg["method"] == "initialize")
+            .await;
         server
             .send(json!({"id":init["id"],"result":{"protocolVersion":1,"agentCapabilities":{"loadSession":true}}}))
             .await
             .unwrap();
-        let load = server.read().await.unwrap();
-        assert_eq!(load["method"], "session/load");
+        let load = server
+            .expect_read("session/load", |msg| msg["method"] == "session/load")
+            .await;
         // History is not an acknowledgement, even when the load reply is empty.
         update(
             &mut server,
@@ -509,8 +538,11 @@ async fn assert_resumed_session_charge(saved: Option<f64>, fresh: Option<f64>) {
             .await
             .unwrap();
         if let Some(balance) = fresh {
-            let set_mode = server.read().await.unwrap();
-            assert_eq!(set_mode["method"], "session/set_mode");
+            let set_mode = server
+                .expect_read("session/set_mode", |msg| {
+                    msg["method"] == "session/set_mode"
+                })
+                .await;
             update(
                 &mut server,
                 json!({"sessionUpdate":"available_commands_update",
@@ -533,7 +565,9 @@ async fn assert_resumed_session_charge(saved: Option<f64>, fresh: Option<f64>) {
                 .await
                 .unwrap();
         }
-        let prompt = server.read().await.unwrap();
+        let prompt = server
+            .expect_read("session/prompt", |msg| msg["method"] == "session/prompt")
+            .await;
         update(
             &mut server,
             json!({"sessionUpdate":"config_option_update","promptId":99,
@@ -557,10 +591,12 @@ async fn assert_resumed_session_charge(saved: Option<f64>, fresh: Option<f64>) {
             .await
             .unwrap();
     };
-    let (result, ()) = tokio::join!(
-        run_connected(&mut client, turn, &mut host, Duration::ZERO),
-        script
-    );
+    let (result, ()) = guard
+        .run(
+            run_connected(&mut client, turn, &mut host, Duration::ZERO),
+            script,
+        )
+        .await;
     let result = result.unwrap();
     let usd = result.request_usage[0]
         .reported_turn_usd
@@ -590,6 +626,7 @@ async fn assert_resumed_session_charge(saved: Option<f64>, fresh: Option<f64>) {
 }
 
 async fn run_usage_reports(
+    test_name: &str,
     reports: impl IntoIterator<Item = Value>,
     final_usage: Value,
 ) -> (Outcome, TestHost) {
@@ -599,9 +636,12 @@ async fn run_usage_reports(
     let env = ProjectCommandEnvironment::default();
     let opts = HarnessOptions::default();
     let turn = test_turn(&root, &env, &opts);
+    let guard = AcpGuard::new(test_name, client.provider, turn.read_only, server.trace());
     let script = async {
         boot(&mut server, "session/new").await;
-        let prompt = server.read().await.unwrap();
+        let prompt = server
+            .expect_read("session/prompt", |msg| msg["method"] == "session/prompt")
+            .await;
         for usage in reports {
             update(
                 &mut server,
@@ -611,14 +651,16 @@ async fn run_usage_reports(
         }
         finish(&mut server, &prompt, final_usage).await;
     };
-    let (outcome, ()) = tokio::join!(
-        run_connected(&mut client, turn, &mut host, Duration::ZERO),
-        script
-    );
+    let (outcome, ()) = guard
+        .run(
+            run_connected(&mut client, turn, &mut host, Duration::ZERO),
+            script,
+        )
+        .await;
     (outcome.unwrap(), host)
 }
 
-async fn assert_model_switch_delta(report_switch_early: bool) {
+async fn assert_model_switch_delta(test_name: &str, report_switch_early: bool) {
     let mut reports = vec![json!({"inputTokens":40000,"outputTokens":0,"model":"gemini-4-neon"})];
     let mut usage = json!({"inputTokens":41000,"outputTokens":0});
     if report_switch_early {
@@ -626,7 +668,7 @@ async fn assert_model_switch_delta(report_switch_early: bool) {
     } else {
         usage["model"] = json!("gemini-4-argon");
     }
-    let (result, _) = run_usage_reports(reports, usage).await;
+    let (result, _) = run_usage_reports(test_name, reports, usage).await;
     assert_eq!(result.usage.tokens_read, 41_000);
     assert_eq!(result.request_usage.len(), 2);
     assert_eq!(
@@ -646,21 +688,28 @@ fn completion(id: &str) -> Value {
         "summary":"private summary"})
 }
 
-async fn opencode_open_reply(server: &mut Wire, open: &Value) {
+async fn opencode_open_reply(server: &mut FakeServer, open: &Value) {
     server.send(json!({"id":open["id"],"result":{"sessionId":"s","configOptions":[
         {"category":"mode","id":"mode","currentValue":"build","options":[{"value":"build","name":"Build"}]},
         {"category":"model","id":"model","currentValue":"p/m","options":[{"value":"p/m","name":"Model"}]}
     ]}})).await.unwrap();
 }
 
-async fn opencode_boot(server: &mut Wire) -> Value {
-    let init = server.read().await.unwrap();
+async fn opencode_writable_boot(server: &mut FakeServer) -> Value {
+    let init = server
+        .expect_read("initialize", |msg| msg["method"] == "initialize")
+        .await;
     server.send(json!({"id":init["id"],"result":{"protocolVersion":1,"agentCapabilities":{"loadSession":true}}})).await.unwrap();
-    let open = server.read().await.unwrap();
+    let open = server
+        .expect_read("session/new", |msg| msg["method"] == "session/new")
+        .await;
     opencode_open_reply(server, &open).await;
-    let prompt = server.read().await.unwrap();
-    assert_eq!(prompt["method"], "session/prompt");
-    prompt
+    server
+        .expect_read(
+            "session/prompt (writable OpenCode script; a mode/configuration request selecting forgra-readonly here means the writable script was used with a read-only setup)",
+            |msg| msg["method"] == "session/prompt",
+        )
+        .await
 }
 
 fn opencode_usd_update(amount: f64, used: u64, size: u64) -> Value {
@@ -694,29 +743,21 @@ async fn image_history_acp_wire_orders_blocks_and_synthesizes_only_ask() {
         host.ask = ask;
         let env = ProjectCommandEnvironment::default();
         let opts = HarnessOptions::default();
-        let mut turn = test_turn(&root, &env, &opts);
         let open = provider == Provider::OpenCode;
-        turn.read_only = !open;
+        let turn = if open {
+            opencode_writable_turn(&root, &env, &opts)
+        } else {
+            test_turn(&root, &env, &opts)
+        };
         let script = async {
-            if open {
-                let init = server.read().await.unwrap();
-                server.send(json!({"id":init["id"],"result":{"protocolVersion":1,"agentCapabilities":{}}})).await.unwrap();
-                let new = server.read().await.unwrap();
-                server
-                    .send(json!({"id":new["id"],"result":{"sessionId":"s",
-                        "modes":{"currentModeId":"build","availableModes":[{"id":"build"}]},
-                        "configOptions":[{"category":"mode","id":"mode","currentValue":"build",
-                            "options":[{"value":"build","name":"Build"}]},
-                            {"category":"model","id":"model","currentValue":"p/m",
-                            "options":[{"value":"p/m","name":"Model"}]}]
-                    }}))
-                    .await
-                    .unwrap();
+            let prompt = if open {
+                opencode_writable_boot(&mut server).await
             } else {
                 boot(&mut server, "session/new").await;
-            }
-            let prompt = server.read().await.unwrap();
-            assert_eq!(prompt["method"], "session/prompt");
+                server
+                    .expect_read("session/prompt", |msg| msg["method"] == "session/prompt")
+                    .await
+            };
             let image = json!({"type":"image","data":encoded,"mimeType":"image/png",
                 "uri":"https://invalid.example/ignored"});
             let chunk = |value: Value| json!({"sessionUpdate":"agent_message_chunk","messageId":"final","content":value});
@@ -797,9 +838,18 @@ async fn image_history_acp_placement_uses_retained_bytes_and_preserves_redaction
     host.images = Some(images.clone());
     let env = ProjectCommandEnvironment::default();
     let opts = HarnessOptions::default();
+    let turn = test_turn(&root, &env, &opts);
+    let guard = AcpGuard::new(
+        "image_history_acp_placement_uses_retained_bytes_and_preserves_redaction",
+        client.provider,
+        turn.read_only,
+        server.trace(),
+    );
     let script = async {
         boot(&mut server, "session/new").await;
-        let prompt = server.read().await.unwrap();
+        let prompt = server
+            .expect_read("session/prompt", |msg| msg["method"] == "session/prompt")
+            .await;
         for content in [
             json!({"type":"text","text":"Bearer "}),
             json!({"type":"image","mimeType":"image/png","data":data}),
@@ -817,15 +867,12 @@ async fn image_history_acp_placement_uses_retained_bytes_and_preserves_redaction
         }
         finish(&mut server, &prompt, Value::Null).await;
     };
-    let (result, ()) = tokio::join!(
-        run_connected(
-            &mut client,
-            test_turn(&root, &env, &opts),
-            &mut host,
-            Duration::ZERO
-        ),
-        script
-    );
+    let (result, ()) = guard
+        .run(
+            run_connected(&mut client, turn, &mut host, Duration::ZERO),
+            script,
+        )
+        .await;
     let text = result.unwrap().text;
     let retained: String = host.events.iter().map(TranscriptEvent::body).collect();
     assert_eq!(retained, crate::log_redaction::redact_secrets(&text));

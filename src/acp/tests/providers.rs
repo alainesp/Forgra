@@ -49,8 +49,16 @@ async fn claude_rechecks_repository_trust_after_a_review_dialog() -> Result<()> 
     };
     let turn = test_turn(&root, &env, &opts);
     let opened = opened_claude(&turn);
+    let guard = AcpGuard::new(
+        "claude_rechecks_repository_trust_after_a_review_dialog",
+        client.provider,
+        turn.read_only,
+        server.trace(),
+    );
     let script = async {
-        assert_eq!(server.read().await.unwrap()["method"], "session/prompt");
+        server
+            .expect_read("session/prompt", |msg| msg["method"] == "session/prompt")
+            .await;
         permission(&mut server, 27).await;
         let (_, reply) = questions.recv().await.unwrap();
         update(&root, Action::Revoke, Some(Scope::Repository)).unwrap();
@@ -58,16 +66,18 @@ async fn claude_rechecks_repository_trust_after_a_review_dialog() -> Result<()> 
             .send(json!({"outcome":{"outcome":"selected","optionId":"ok"}}))
             .unwrap();
     };
-    let (result, ()) = tokio::join!(
-        run_connected_with_session(
-            &mut client,
-            turn,
-            &mut host,
-            Duration::from_secs(5),
-            Some(opened)
-        ),
-        script
-    );
+    let (result, ()) = guard
+        .run(
+            run_connected_with_session(
+                &mut client,
+                turn,
+                &mut host,
+                Duration::from_secs(5),
+                Some(opened),
+            ),
+            script,
+        )
+        .await;
     let error = result.err().unwrap().to_string();
     assert!(error.contains("authorization changed"), "{error}");
     Ok(())
@@ -154,9 +164,18 @@ async fn opencode_resolves_display_model_and_resets_default_effort() {
         copilot: None,
         writable_agent: None,
     };
+    let guard = AcpGuard::new(
+        "opencode_resolves_display_model_and_resets_default_effort",
+        client.provider,
+        turn.read_only,
+        server.trace(),
+    );
     let script = async {
-        let model = server.read().await.unwrap();
-        assert_eq!(model["method"], "session/set_config_option");
+        let model = server
+            .expect_read("session/set_config_option", |msg| {
+                msg["method"] == "session/set_config_option"
+            })
+            .await;
         assert_eq!(model["params"]["configId"], "model");
         assert_eq!(
             model["params"]["value"],
@@ -169,8 +188,11 @@ async fn opencode_resolves_display_model_and_resets_default_effort() {
             }))
             .await
             .unwrap();
-        let effort = server.read().await.unwrap();
-        assert_eq!(effort["method"], "session/set_config_option");
+        let effort = server
+            .expect_read("session/set_config_option", |msg| {
+                msg["method"] == "session/set_config_option"
+            })
+            .await;
         assert_eq!(effort["params"]["configId"], "effort");
         assert_eq!(effort["params"]["value"], "default");
         server
@@ -182,10 +204,12 @@ async fn opencode_resolves_display_model_and_resets_default_effort() {
             .unwrap();
     };
     let mut updates = Vec::new();
-    let (result, ()) = tokio::join!(
-        client.configure_opencode_session(&turn, &mut session, &mut updates),
-        script
-    );
+    let (result, ()) = guard
+        .run(
+            client.configure_opencode_session(&turn, &mut session, &mut updates),
+            script,
+        )
+        .await;
     result.unwrap();
     assert_eq!(
         session.current_value("model"),
@@ -238,15 +262,23 @@ async fn opencode_effort_discovery_learns_each_offered_model_and_deletes_session
         "p/plain".to_owned(),
         "missing".to_owned(),
     ];
+    let guard = AcpGuard::new(
+        "opencode_effort_discovery_learns_each_offered_model_and_deletes_session",
+        client.provider,
+        false,
+        server.trace(),
+    );
     let script = async {
-        let init = server.read().await.unwrap();
-        assert_eq!(init["method"], "initialize");
+        let init = server
+            .expect_read("initialize", |msg| msg["method"] == "initialize")
+            .await;
         server
             .send(json!({"id": init["id"], "result": {"protocolVersion": 1}}))
             .await
             .unwrap();
-        let new = server.read().await.unwrap();
-        assert_eq!(new["method"], "session/new");
+        let new = server
+            .expect_read("session/new", |msg| msg["method"] == "session/new")
+            .await;
         server
             .send(json!({
                 "id": new["id"],
@@ -255,8 +287,11 @@ async fn opencode_effort_discovery_learns_each_offered_model_and_deletes_session
             .await
             .unwrap();
         for model in ["p/one", "p/two", "p/plain"] {
-            let select = server.read().await.unwrap();
-            assert_eq!(select["method"], "session/set_config_option");
+            let select = server
+                .expect_read("session/set_config_option", |msg| {
+                    msg["method"] == "session/set_config_option"
+                })
+                .await;
             assert_eq!(select["params"]["sessionId"], "probe");
             assert_eq!(select["params"]["configId"], "model");
             assert_eq!(select["params"]["value"], model);
@@ -268,18 +303,21 @@ async fn opencode_effort_discovery_learns_each_offered_model_and_deletes_session
                 .await
                 .unwrap();
         }
-        let delete = server.read().await.unwrap();
-        assert_eq!(delete["method"], "session/delete");
+        let delete = server
+            .expect_read("session/delete", |msg| msg["method"] == "session/delete")
+            .await;
         assert_eq!(delete["params"]["sessionId"], "probe");
         server
             .send(json!({"id": delete["id"], "result": {}}))
             .await
             .unwrap();
     };
-    let (result, ()) = tokio::join!(
-        probe_opencode_model_efforts(&mut client, &root, &models),
-        script
-    );
+    let (result, ()) = guard
+        .run(
+            probe_opencode_model_efforts(&mut client, &root, &models),
+            script,
+        )
+        .await;
     let efforts = result.unwrap();
     assert_eq!(efforts["p/one"], ["low"]);
     assert_eq!(efforts["p/two"], ["none", "low"]);
@@ -314,13 +352,23 @@ async fn opencode_effort_discovery_continues_after_per_model_failures() {
         "p/no-config".to_owned(),
         "p/two".to_owned(),
     ];
+    let guard = AcpGuard::new(
+        "opencode_effort_discovery_continues_after_per_model_failures",
+        client.provider,
+        false,
+        server.trace(),
+    );
     let script = async {
-        let init = server.read().await.unwrap();
+        let init = server
+            .expect_read("initialize", |msg| msg["method"] == "initialize")
+            .await;
         server
             .send(json!({"id": init["id"], "result": {"protocolVersion": 1}}))
             .await
             .unwrap();
-        let new = server.read().await.unwrap();
+        let new = server
+            .expect_read("session/new", |msg| msg["method"] == "session/new")
+            .await;
         server
             .send(json!({
                 "id": new["id"],
@@ -329,7 +377,11 @@ async fn opencode_effort_discovery_continues_after_per_model_failures() {
             .await
             .unwrap();
         for model in ["p/one", "p/bad", "p/no-config", "p/two"] {
-            let select = server.read().await.unwrap();
+            let select = server
+                .expect_read("session/set_config_option", |msg| {
+                    msg["method"] == "session/set_config_option"
+                })
+                .await;
             assert_eq!(select["params"]["value"], model);
             match model {
                 "p/bad" => server
@@ -352,17 +404,20 @@ async fn opencode_effort_discovery_continues_after_per_model_failures() {
                     .unwrap(),
             }
         }
-        let delete = server.read().await.unwrap();
-        assert_eq!(delete["method"], "session/delete");
+        let delete = server
+            .expect_read("session/delete", |msg| msg["method"] == "session/delete")
+            .await;
         server
             .send(json!({"id": delete["id"], "result": {}}))
             .await
             .unwrap();
     };
-    let (result, ()) = tokio::join!(
-        probe_opencode_model_efforts_outcome(&mut client, &root, &models),
-        script
-    );
+    let (result, ()) = guard
+        .run(
+            probe_opencode_model_efforts_outcome(&mut client, &root, &models),
+            script,
+        )
+        .await;
     let probe = result.unwrap();
     assert_eq!(probe.discovery.efforts["p/one"], ["low"]);
     assert_eq!(probe.discovery.efforts["p/two"], ["high"]);
@@ -407,13 +462,23 @@ async fn opencode_effort_discovery_rejects_unconfirmed_model_selection() {
         ])
     };
     let models = vec!["p/one".to_owned(), "p/two".to_owned()];
+    let guard = AcpGuard::new(
+        "opencode_effort_discovery_rejects_unconfirmed_model_selection",
+        client.provider,
+        false,
+        server.trace(),
+    );
     let script = async {
-        let init = server.read().await.unwrap();
+        let init = server
+            .expect_read("initialize", |msg| msg["method"] == "initialize")
+            .await;
         server
             .send(json!({"id": init["id"], "result": {"protocolVersion": 1}}))
             .await
             .unwrap();
-        let new = server.read().await.unwrap();
+        let new = server
+            .expect_read("session/new", |msg| msg["method"] == "session/new")
+            .await;
         server
             .send(json!({
                 "id": new["id"],
@@ -421,7 +486,11 @@ async fn opencode_effort_discovery_rejects_unconfirmed_model_selection() {
             }))
             .await
             .unwrap();
-        let first = server.read().await.unwrap();
+        let first = server
+            .expect_read("session/set_config_option", |msg| {
+                msg["method"] == "session/set_config_option"
+            })
+            .await;
         assert_eq!(first["params"]["value"], "p/one");
         server
             .send(json!({
@@ -430,7 +499,11 @@ async fn opencode_effort_discovery_rejects_unconfirmed_model_selection() {
             }))
             .await
             .unwrap();
-        let second = server.read().await.unwrap();
+        let second = server
+            .expect_read("session/set_config_option", |msg| {
+                msg["method"] == "session/set_config_option"
+            })
+            .await;
         assert_eq!(second["params"]["value"], "p/two");
         server
             .send(json!({
@@ -439,17 +512,20 @@ async fn opencode_effort_discovery_rejects_unconfirmed_model_selection() {
             }))
             .await
             .unwrap();
-        let delete = server.read().await.unwrap();
-        assert_eq!(delete["method"], "session/delete");
+        let delete = server
+            .expect_read("session/delete", |msg| msg["method"] == "session/delete")
+            .await;
         server
             .send(json!({"id": delete["id"], "result": {}}))
             .await
             .unwrap();
     };
-    let (result, ()) = tokio::join!(
-        probe_opencode_model_efforts_outcome(&mut client, &root, &models),
-        script
-    );
+    let (result, ()) = guard
+        .run(
+            probe_opencode_model_efforts_outcome(&mut client, &root, &models),
+            script,
+        )
+        .await;
     let probe = result.unwrap();
     assert_eq!(probe.discovery.efforts["p/one"], ["low"]);
     assert!(!probe.discovery.efforts.contains_key("p/two"));
@@ -478,13 +554,23 @@ async fn opencode_effort_discovery_reports_session_delete_failure() {
         ]}
     ]);
     let models = vec!["p/one".to_owned()];
+    let guard = AcpGuard::new(
+        "opencode_effort_discovery_reports_session_delete_failure",
+        client.provider,
+        false,
+        server.trace(),
+    );
     let script = async {
-        let init = server.read().await.unwrap();
+        let init = server
+            .expect_read("initialize", |msg| msg["method"] == "initialize")
+            .await;
         server
             .send(json!({"id": init["id"], "result": {"protocolVersion": 1}}))
             .await
             .unwrap();
-        let new = server.read().await.unwrap();
+        let new = server
+            .expect_read("session/new", |msg| msg["method"] == "session/new")
+            .await;
         server
             .send(json!({
                 "id": new["id"],
@@ -492,7 +578,11 @@ async fn opencode_effort_discovery_reports_session_delete_failure() {
             }))
             .await
             .unwrap();
-        let select = server.read().await.unwrap();
+        let select = server
+            .expect_read("session/set_config_option", |msg| {
+                msg["method"] == "session/set_config_option"
+            })
+            .await;
         server
             .send(json!({
                 "id": select["id"],
@@ -500,8 +590,9 @@ async fn opencode_effort_discovery_reports_session_delete_failure() {
             }))
             .await
             .unwrap();
-        let delete = server.read().await.unwrap();
-        assert_eq!(delete["method"], "session/delete");
+        let delete = server
+            .expect_read("session/delete", |msg| msg["method"] == "session/delete")
+            .await;
         server
             .send(json!({
                 "id": delete["id"],
@@ -510,10 +601,12 @@ async fn opencode_effort_discovery_reports_session_delete_failure() {
             .await
             .unwrap();
     };
-    let (result, ()) = tokio::join!(
-        probe_opencode_model_efforts(&mut client, &root, &models),
-        script
-    );
+    let (result, ()) = guard
+        .run(
+            probe_opencode_model_efforts(&mut client, &root, &models),
+            script,
+        )
+        .await;
     let error = format!("{:#}", result.unwrap_err());
     assert!(
         error.contains("deleting OpenCode discovery session"),
@@ -1292,25 +1385,34 @@ async fn opencode_unadvertised_agent_is_rejected_before_prompt() {
         opencode_agent: Some("absent".into()),
         ..Default::default()
     };
-    let turn = Turn {
-        read_only: false,
-        ..test_turn(Utf8Path::new("."), &env, &opts)
-    };
+    let turn = opencode_writable_turn(Utf8Path::new("."), &env, &opts);
+    let guard = AcpGuard::new(
+        "opencode_unadvertised_agent_is_rejected_before_prompt",
+        client.provider,
+        turn.read_only,
+        server.trace(),
+    );
     let script = async {
-        let init = server.read().await.unwrap();
+        let init = server
+            .expect_read("initialize", |msg| msg["method"] == "initialize")
+            .await;
         server
             .send(json!({"id":init["id"],"result":{"protocolVersion":1,"agentCapabilities":{}}}))
             .await
             .unwrap();
-        let open = server.read().await.unwrap();
+        let open = server
+            .expect_read("session/new", |msg| msg["method"] == "session/new")
+            .await;
         server.send(json!({"id":open["id"],"result":{"sessionId":"s","configOptions":[
             {"category":"mode","id":"mode","currentValue":"build","options":[{"value":"build","name":"Build"}]}
         ]}})).await.unwrap();
     };
-    let (result, ()) = tokio::join!(
-        run_connected(&mut client, turn, &mut host, Duration::from_secs(3)),
-        script
-    );
+    let (result, ()) = guard
+        .run(
+            run_connected(&mut client, turn, &mut host, Duration::from_secs(3)),
+            script,
+        )
+        .await;
     assert!(result.err().unwrap().to_string().contains("absent"));
 }
 
@@ -1324,13 +1426,10 @@ async fn opencode_settlement_confirms_exact_before_or_after_response() {
         let (mut host, _) = test_host();
         let env = ProjectCommandEnvironment::default();
         let opts = HarnessOptions::default();
-        let turn = Turn {
-            read_only: false,
-            session_file: Some(&path),
-            ..test_turn(&root, &env, &opts)
-        };
+        let mut turn = opencode_writable_turn(&root, &env, &opts);
+        turn.session_file = Some(&path);
         let script = async {
-            let prompt = opencode_boot(&mut server).await;
+            let prompt = opencode_writable_boot(&mut server).await;
             let report = opencode_usd_update(0.20, 420, 1000);
             if report_after {
                 finish(
@@ -1385,13 +1484,10 @@ async fn opencode_terminal_report_requires_following_activity_but_tolerates_othe
         let (mut host, _) = test_host();
         let env = ProjectCommandEnvironment::default();
         let opts = HarnessOptions::default();
-        let turn = Turn {
-            read_only: false,
-            session_file: Some(&path),
-            ..test_turn(&root, &env, &opts)
-        };
+        let mut turn = opencode_writable_turn(&root, &env, &opts);
+        turn.session_file = Some(&path);
         let script = async {
-            let prompt = opencode_boot(&mut server).await;
+            let prompt = opencode_writable_boot(&mut server).await;
             if trailing_activity {
                 update(&mut server, opencode_usd_update(0.20, 420, 1000)).await;
                 update(
@@ -1485,12 +1581,9 @@ async fn opencode_context_survives_resume_but_not_load_history_or_model_change()
     let (mut host, _) = test_host();
     let env = ProjectCommandEnvironment::default();
     let opts = HarnessOptions::default();
-    let turn = Turn {
-        read_only: false,
-        resume: true,
-        session_file: Some(&path),
-        ..test_turn(&root, &env, &opts)
-    };
+    let mut turn = opencode_writable_turn(&root, &env, &opts);
+    turn.resume = true;
+    turn.session_file = Some(&path);
     let script = async {
         let init = server.read().await.unwrap();
         server
@@ -1546,13 +1639,10 @@ async fn opencode_context_survives_resume_but_not_load_history_or_model_change()
     {
         let env = ProjectCommandEnvironment::default();
         let opts = HarnessOptions::default();
-        let turn = Turn {
-            read_only: false,
-            session_file: Some(&path),
-            ..test_turn(&root, &env, &opts)
-        };
+        let mut turn = opencode_writable_turn(&root, &env, &opts);
+        turn.session_file = Some(&path);
         let script = async {
-            let prompt = opencode_boot(&mut server).await;
+            let prompt = opencode_writable_boot(&mut server).await;
             update(&mut server, opencode_usd_update(0.20, 420, 1000)).await;
             update(
                 &mut server,
@@ -1583,13 +1673,10 @@ async fn opencode_compaction_clears_saved_context() {
     let (mut host, _) = test_host();
     let env = ProjectCommandEnvironment::default();
     let opts = HarnessOptions::default();
-    let turn = Turn {
-        read_only: false,
-        session_file: Some(&path),
-        ..test_turn(&root, &env, &opts)
-    };
+    let mut turn = opencode_writable_turn(&root, &env, &opts);
+    turn.session_file = Some(&path);
     let script = async {
-        let prompt = opencode_boot(&mut server).await;
+        let prompt = opencode_writable_boot(&mut server).await;
         update(&mut server, opencode_usd_update(0.20, 420, 1000)).await;
         update(
             &mut server,
@@ -1653,12 +1740,9 @@ async fn opencode_settlement_only_after_success() {
         let (mut host, _) = test_host();
         let env = ProjectCommandEnvironment::default();
         let opts = HarnessOptions::default();
-        let turn = Turn {
-            read_only: false,
-            ..test_turn(&root, &env, &opts)
-        };
+        let turn = opencode_writable_turn(&root, &env, &opts);
         let script = async move {
-            let prompt = opencode_boot(&mut server).await;
+            let prompt = opencode_writable_boot(&mut server).await;
             if complete {
                 finish(&mut server, &prompt, json!({})).await;
             }

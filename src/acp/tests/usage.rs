@@ -53,9 +53,17 @@ async fn live_usage_counts_unicode_and_merged_tools_without_changing_saved_repor
         prompt: "字符😀ab",
         ..test_turn(&root, &env, &opts)
     };
+    let guard = AcpGuard::new(
+        "live_usage_counts_unicode_and_merged_tools_without_changing_saved_reports",
+        client.provider,
+        turn.read_only,
+        server.trace(),
+    );
     let script = async {
         boot(&mut server, "session/new").await;
-        let prompt = server.read().await.unwrap();
+        let prompt = server
+            .expect_read("session/prompt", |msg| msg["method"] == "session/prompt")
+            .await;
         let id = prompt["id"].as_u64().unwrap();
         let segments = || store.snapshots()[&key].prompts[&id].clone();
         assert_eq!(segments()[0].model.as_deref(), Some("Gemini 4 Argon"));
@@ -93,7 +101,9 @@ async fn live_usage_counts_unicode_and_merged_tools_without_changing_saved_repor
         assert_eq!(first.input_tokens, None);
         assert_eq!(store.snapshots()[&key].reported_usd, None);
         answer.send(json!({})).unwrap();
-        server.read().await.unwrap();
+        server
+            .expect_read("response id=70", |msg| msg["id"] == 70)
+            .await;
         update(&mut server, json!({"sessionUpdate":"usage_update","usage":{"model":"gemini-4-neon","inputTokens":50,"outputTokens":0}})).await;
         update(&mut server, json!({"sessionUpdate":"usage_update","usage":{"model":"gemini-4-argon","inputTokens":51},"cost":{"currency":"USD","amount":0.12}})).await;
         update(
@@ -116,13 +126,17 @@ async fn live_usage_counts_unicode_and_merged_tools_without_changing_saved_repor
         assert_eq!(parts[1].output_chars, 2);
         assert_eq!(store.snapshots()[&key].reported_usd, Some(0.12));
         answer.send(json!({})).unwrap();
-        server.read().await.unwrap();
+        server
+            .expect_read("response id=71", |msg| msg["id"] == 71)
+            .await;
         finish(&mut server, &prompt, Value::Null).await;
     };
-    let (result, ()) = tokio::join!(
-        run_connected(&mut client, turn, &mut host, Duration::ZERO),
-        script
-    );
+    let (result, ()) = guard
+        .run(
+            run_connected(&mut client, turn, &mut host, Duration::ZERO),
+            script,
+        )
+        .await;
     let result = result.unwrap();
     assert!(host.progress.context.is_none());
     assert_eq!(result.usage.tokens_read, 51);
@@ -156,19 +170,31 @@ async fn acp_steering_preserves_prompt_models_and_balance_coverage() {
             steer: Some(steering),
             ..test_turn(&root, &env, &opts)
         };
+        let guard = AcpGuard::new(
+            "acp_steering_preserves_prompt_models_and_balance_coverage",
+            client.provider,
+            turn.read_only,
+            server.trace(),
+        );
         let script = async {
             let config = |model: &str| {
                 json!([{"id":"model","currentValue":model,
                 "options":[{"value":"orch","name":"Orchestrator"},{"value":"gemini","name":"Gemini 3.1 Pro"}]}])
             };
-            let init = server.read().await.unwrap();
+            let init = server
+                .expect_read("initialize", |msg| msg["method"] == "initialize")
+                .await;
             server
                 .send(json!({"id":init["id"],"result":{"protocolVersion":1}}))
                 .await
                 .unwrap();
-            let new = server.read().await.unwrap();
+            let new = server
+                .expect_read("session/new", |msg| msg["method"] == "session/new")
+                .await;
             server.send(json!({"id":new["id"],"result":{"sessionId":"s","modes":{"currentModeId":"default","availableModes":[{"id":"default"}]},"configOptions":config("orch")}})).await.unwrap();
-            let primary = server.read().await.unwrap();
+            let primary = server
+                .expect_read("session/prompt", |msg| msg["method"] == "session/prompt")
+                .await;
             let balance =
                 json!({"sessionUpdate":"usage_update","cost":{"currency":"USD","amount":0.20}});
             update(&mut server, balance.clone()).await;
@@ -183,14 +209,20 @@ async fn acp_steering_preserves_prompt_models_and_balance_coverage() {
             assert_eq!(read_json::<Session>(&path).unwrap().last_session_usd, None);
             steer.send("steer".into()).unwrap();
             answer.send(json!({})).unwrap();
-            assert_eq!(server.read().await.unwrap()["id"], 101);
-            let added = server.read().await.unwrap();
+            server
+                .expect_read("response id=101", |msg| msg["id"] == 101)
+                .await;
+            let added = server
+                .expect_read("session/prompt", |msg| msg["method"] == "session/prompt")
+                .await;
             assert_eq!(read_json::<Session>(&path).unwrap().last_session_usd, None);
             update(&mut server, balance).await;
             update(&mut server, completion("primary")).await;
             if cancel {
                 token.cancel();
-                assert_eq!(server.read().await.unwrap()["method"], "session/cancel");
+                server
+                    .expect_read("session/cancel", |msg| msg["method"] == "session/cancel")
+                    .await;
                 update(&mut server, completion("drain")).await;
                 update(&mut server, completion("drain")).await;
                 server
@@ -202,10 +234,12 @@ async fn acp_steering_preserves_prompt_models_and_balance_coverage() {
             }
             server.send(json!({"id":primary["id"],"result":{"stopReason":"end_turn","usage":{"inputTokens":10000,"outputTokens":0}}})).await.unwrap();
         };
-        let (result, ()) = tokio::join!(
-            run_connected(&mut client, turn, &mut host, Duration::ZERO),
-            script
-        );
+        let (result, ()) = guard
+            .run(
+                run_connected(&mut client, turn, &mut host, Duration::ZERO),
+                script,
+            )
+            .await;
         assert_eq!(result.is_err(), cancel);
         assert_eq!(host.counts.last(), Some(&(1 + u64::from(cancel))));
         let records = host.snapshots.last().unwrap();
@@ -244,9 +278,17 @@ async fn acp_session_checkpoint_waits_for_durable_usage() {
         session_file: Some(&path),
         ..test_turn(&root, &env, &opts)
     };
+    let guard = AcpGuard::new(
+        "acp_session_checkpoint_waits_for_durable_usage",
+        client.provider,
+        turn.read_only,
+        server.trace(),
+    );
     let script = async {
         boot(&mut server, "session/new").await;
-        let prompt = server.read().await.unwrap();
+        let prompt = server
+            .expect_read("session/prompt", |msg| msg["method"] == "session/prompt")
+            .await;
         update(
             &mut server,
             json!({"sessionUpdate":"usage_update","cost":{"currency":"USD","amount":0.20}}),
@@ -263,10 +305,12 @@ async fn acp_session_checkpoint_waits_for_durable_usage() {
         assert_eq!(read_json::<Session>(&path).unwrap().last_session_usd, None);
         persist.send(()).unwrap();
     };
-    let (result, ()) = tokio::join!(
-        run_connected(&mut client, turn, &mut host, Duration::ZERO),
-        script
-    );
+    let (result, ()) = guard
+        .run(
+            run_connected(&mut client, turn, &mut host, Duration::ZERO),
+            script,
+        )
+        .await;
     let result = result.unwrap();
     assert_eq!(
         host.snapshots[0][0]
@@ -307,6 +351,12 @@ async fn acp_session_usd_survives_resume_and_excludes_unattributable_balances() 
             resume,
             ..test_turn(&root, &env, &opts)
         };
+        let guard = AcpGuard::new(
+            "acp_session_usd_survives_resume_and_excludes_unattributable_balances",
+            client.provider,
+            turn.read_only,
+            server.trace(),
+        );
         let script = async {
             boot(
                 &mut server,
@@ -317,7 +367,9 @@ async fn acp_session_usd_survives_resume_and_excludes_unattributable_balances() 
                 },
             )
             .await;
-            let prompt = server.read().await.unwrap();
+            let prompt = server
+                .expect_read("session/prompt", |msg| msg["method"] == "session/prompt")
+                .await;
             for total in totals {
                 update(
                     &mut server,
@@ -331,10 +383,12 @@ async fn acp_session_usd_survives_resume_and_excludes_unattributable_balances() 
                 .await
                 .unwrap();
         };
-        let (result, ()) = tokio::join!(
-            run_connected(&mut client, turn, &mut host, Duration::ZERO),
-            script
-        );
+        let (result, ()) = guard
+            .run(
+                run_connected(&mut client, turn, &mut host, Duration::ZERO),
+                script,
+            )
+            .await;
         let result = result.unwrap();
         assert!(result.usage.is_empty());
         let usd = result.request_usage[0]
@@ -355,13 +409,23 @@ async fn acp_session_usd_survives_resume_and_excludes_unattributable_balances() 
 
 #[tokio::test]
 async fn acp_session_load_ignores_replayed_model_and_balance_without_reply_config() {
-    assert_resumed_session_charge(Some(0.20), None).await;
+    assert_resumed_session_charge(
+        "acp_session_load_ignores_replayed_model_and_balance_without_reply_config",
+        Some(0.20),
+        None,
+    )
+    .await;
 }
 
 #[tokio::test]
 async fn acp_resumed_session_uses_balance_observed_during_configuration() {
     for saved in [None, Some(0.20)] {
-        assert_resumed_session_charge(saved, Some(0.25)).await;
+        assert_resumed_session_charge(
+            "acp_resumed_session_uses_balance_observed_during_configuration",
+            saved,
+            Some(0.25),
+        )
+        .await;
     }
 }
 
@@ -380,15 +444,27 @@ async fn acp_untagged_balance_during_steering_does_not_cover_later_steer_tokens(
         steer: Some(steering),
         ..test_turn(&root, &env, &opts)
     };
+    let guard = AcpGuard::new(
+        "acp_untagged_balance_during_steering_does_not_cover_later_steer_tokens",
+        client.provider,
+        turn.read_only,
+        server.trace(),
+    );
     let script = async {
         boot(&mut server, "session/new").await;
-        let primary = server.read().await.unwrap();
+        let primary = server
+            .expect_read("session/prompt", |msg| msg["method"] == "session/prompt")
+            .await;
         permission(&mut server, 101).await;
         let (_, answer) = dialogs.recv().await.unwrap();
         steer.send("steer".into()).unwrap();
         answer.send(json!({})).unwrap();
-        assert_eq!(server.read().await.unwrap()["id"], 101);
-        let added = server.read().await.unwrap();
+        server
+            .expect_read("response id=101", |msg| msg["id"] == 101)
+            .await;
+        let added = server
+            .expect_read("session/prompt", |msg| msg["method"] == "session/prompt")
+            .await;
         // Untagged $0.25 arrives while primary and steer overlap; steer then consumes 10,000 tokens.
         update(
             &mut server,
@@ -404,10 +480,12 @@ async fn acp_untagged_balance_during_steering_does_not_cover_later_steer_tokens(
             .await
             .unwrap();
     };
-    let (result, ()) = tokio::join!(
-        run_connected(&mut client, turn, &mut host, Duration::ZERO),
-        script
-    );
+    let (result, ()) = guard
+        .run(
+            run_connected(&mut client, turn, &mut host, Duration::ZERO),
+            script,
+        )
+        .await;
     let result = result.unwrap();
     assert!(result.request_usage[0].reported_turn_usd.is_none());
     assert_eq!(read_json::<Session>(&path).unwrap().last_session_usd, None);
@@ -431,10 +509,20 @@ async fn overlapping_usage_requires_fresh_coverage_of_the_last_outstanding_promp
                 session_file: Some(&path),
                 ..test_turn(&root, &env, &opts)
             };
+            let guard = AcpGuard::new(
+                "overlapping_usage_requires_fresh_coverage_of_the_last_outstanding_prompt",
+                client.provider,
+                turn.read_only,
+                server.trace(),
+            );
             let script = async {
                 boot(&mut server, "session/new").await;
-                let primary = server.read().await.unwrap();
-                let added = server.read().await.unwrap();
+                let primary = server
+                    .expect_read("session/prompt", |msg| msg["method"] == "session/prompt")
+                    .await;
+                let added = server
+                    .expect_read("session/prompt", |msg| msg["method"] == "session/prompt")
+                    .await;
                 let (first, last) = if primary_first {
                     (&primary, &added)
                 } else {
@@ -461,10 +549,12 @@ async fn overlapping_usage_requires_fresh_coverage_of_the_last_outstanding_promp
                 }
                 finish(&mut server, last, json!({"outputTokens":5})).await;
             };
-            let (outcome, ()) = tokio::join!(
-                run_connected(&mut client, turn, &mut host, Duration::ZERO),
-                script
-            );
+            let (outcome, ()) = guard
+                .run(
+                    run_connected(&mut client, turn, &mut host, Duration::ZERO),
+                    script,
+                )
+                .await;
             let outcome = outcome.unwrap();
             assert_eq!(outcome.usage.tokens_read, if fresh { 19 } else { 18 });
             assert_eq!(outcome.usage.tokens_written, 5);
@@ -499,10 +589,20 @@ async fn declining_a_steer_cannot_transfer_its_balance_to_a_newer_steer() {
         session_file: Some(&path),
         ..test_turn(&root, &env, &opts)
     };
+    let guard = AcpGuard::new(
+        "declining_a_steer_cannot_transfer_its_balance_to_a_newer_steer",
+        client.provider,
+        turn.read_only,
+        server.trace(),
+    );
     let script = async {
         boot(&mut server, "session/new").await;
-        let primary = server.read().await.unwrap();
-        let first = server.read().await.unwrap();
+        let primary = server
+            .expect_read("session/prompt", |msg| msg["method"] == "session/prompt")
+            .await;
+        let first = server
+            .expect_read("session/prompt", |msg| msg["method"] == "session/prompt")
+            .await;
         finish(&mut server, &primary, json!({"inputTokens":5})).await;
         let cost = json!({"currency":"USD","amount":0.25});
         update(
@@ -516,8 +616,12 @@ async fn declining_a_steer_cannot_transfer_its_balance_to_a_newer_steer() {
         assert_eq!(read_json::<Session>(&path).unwrap().last_session_usd, None);
         steer.send("second".into()).unwrap();
         answer.send(json!({})).unwrap();
-        assert_eq!(server.read().await.unwrap()["id"], 101);
-        let second = server.read().await.unwrap();
+        server
+            .expect_read("response id=101", |msg| msg["id"] == 101)
+            .await;
+        let second = server
+            .expect_read("session/prompt", |msg| msg["method"] == "session/prompt")
+            .await;
         server
             .send(json!({"id":first["id"],"error":{"code":-1,"message":"declined"}}))
             .await
@@ -529,10 +633,12 @@ async fn declining_a_steer_cannot_transfer_its_balance_to_a_newer_steer() {
         .await;
         finish(&mut server, &second, json!({"inputTokens":7})).await;
     };
-    let (outcome, ()) = tokio::join!(
-        run_connected(&mut client, turn, &mut host, Duration::ZERO),
-        script
-    );
+    let (outcome, ()) = guard
+        .run(
+            run_connected(&mut client, turn, &mut host, Duration::ZERO),
+            script,
+        )
+        .await;
     let outcome = outcome.unwrap();
     assert_eq!(outcome.usage.tokens_read, 12);
     assert_eq!(outcome.request_usage.len(), 2);
@@ -549,6 +655,7 @@ async fn declining_a_steer_cannot_transfer_its_balance_to_a_newer_steer() {
 async fn older_usage_cannot_fill_missing_counters_on_the_active_model() {
     let first = json!({"model":"first","inputTokens":10,"outputTokens":2,"cachedWriteTokens":4});
     let (outcome, _) = run_usage_reports(
+        "older_usage_cannot_fill_missing_counters_on_the_active_model",
         [first.clone(), json!({"model":"second","outputTokens":3})],
         first,
     )
@@ -569,6 +676,7 @@ async fn older_usage_cannot_fill_missing_counters_on_the_active_model() {
 #[tokio::test]
 async fn older_models_are_ignored_but_partial_counter_advances_still_split_usage() {
     let (outcome, host) = run_usage_reports(
+        "older_models_are_ignored_but_partial_counter_advances_still_split_usage",
         [
             json!({"inputTokens":10,"outputTokens":5,"cachedReadTokens":4,"model":"first"}),
             json!({"inputTokens":9,"outputTokens":5,"model":"old"}),
@@ -602,12 +710,20 @@ async fn older_models_are_ignored_but_partial_counter_advances_still_split_usage
 
 #[tokio::test]
 async fn acp_cumulative_model_switch_preserves_earlier_tokens_and_splits_delta() {
-    assert_model_switch_delta(false).await;
+    assert_model_switch_delta(
+        "acp_cumulative_model_switch_preserves_earlier_tokens_and_splits_delta",
+        false,
+    )
+    .await;
 }
 
 #[tokio::test]
 async fn acp_model_switch_at_zero_delta_applies_to_next_unlabeled_usage() {
-    assert_model_switch_delta(true).await;
+    assert_model_switch_delta(
+        "acp_model_switch_at_zero_delta_applies_to_next_unlabeled_usage",
+        true,
+    )
+    .await;
 }
 
 #[tokio::test]
@@ -618,9 +734,17 @@ async fn compactions_preserve_partial_text_and_usage() {
     let env = ProjectCommandEnvironment::default();
     let opts = HarnessOptions::default();
     let turn = test_turn(&root, &env, &opts);
+    let guard = AcpGuard::new(
+        "compactions_preserve_partial_text_and_usage",
+        client.provider,
+        turn.read_only,
+        server.trace(),
+    );
     let script = async {
         boot(&mut server, "session/new").await;
-        let prompt = server.read().await.unwrap();
+        let prompt = server
+            .expect_read("session/prompt", |msg| msg["method"] == "session/prompt")
+            .await;
         for status in ["in_progress", "failed", "cancelled", "unknown"] {
             update(
                 &mut server,
@@ -666,10 +790,12 @@ async fn compactions_preserve_partial_text_and_usage() {
         }
         finish(&mut server, &prompt, json!({"outputTokens":4})).await;
     };
-    let (result, ()) = tokio::join!(
-        run_connected(&mut client, turn, &mut host, Duration::ZERO),
-        script
-    );
+    let (result, ()) = guard
+        .run(
+            run_connected(&mut client, turn, &mut host, Duration::ZERO),
+            script,
+        )
+        .await;
     let result = result.unwrap();
     assert_eq!(result.text, "Authorization: Bearer abcdefghijk");
     assert_eq!(host.counts, [1, 2, 2, 2]);
@@ -707,16 +833,26 @@ async fn failed_compaction_usage_ack_does_not_checkpoint_id() {
         session_file: Some(&path),
         ..test_turn(&root, &env, &opts)
     };
+    let guard = AcpGuard::new(
+        "failed_compaction_usage_ack_does_not_checkpoint_id",
+        client.provider,
+        turn.read_only,
+        server.trace(),
+    );
     let script = async {
         boot(&mut server, "session/new").await;
-        let _prompt = server.read().await.unwrap();
+        let _prompt = server
+            .expect_read("session/prompt", |msg| msg["method"] == "session/prompt")
+            .await;
         update(&mut server, completion("live")).await;
         drop(pending.recv().await.unwrap());
     };
-    let (result, ()) = tokio::join!(
-        run_connected(&mut client, turn, &mut host, Duration::ZERO),
-        script
-    );
+    let (result, ()) = guard
+        .run(
+            run_connected(&mut client, turn, &mut host, Duration::ZERO),
+            script,
+        )
+        .await;
     assert!(result.is_err());
     assert_eq!(host.events.len(), 1);
     let legacy = read_json::<Value>(&path).unwrap();
@@ -738,11 +874,8 @@ async fn opencode_setup_usage_context_is_saved_and_seeded() {
     let (mut host, _) = test_host();
     let env = ProjectCommandEnvironment::default();
     let opts = HarnessOptions::default();
-    let turn = Turn {
-        read_only: false,
-        session_file: Some(&path),
-        ..test_turn(&root, &env, &opts)
-    };
+    let mut turn = opencode_writable_turn(&root, &env, &opts);
+    turn.session_file = Some(&path);
     let script = async {
         let init = server.read().await.unwrap();
         server

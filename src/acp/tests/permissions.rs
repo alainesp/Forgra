@@ -100,10 +100,7 @@ async fn opencode_read_only_mode_restores_the_writable_primary_agent() {
     assert_eq!(resolution.provider_setting, "forgra-readonly");
     assert_eq!(session.writable_agent.as_deref(), Some("custom-primary"));
 
-    let writable_turn = Turn {
-        read_only: false,
-        ..test_turn(&root, &env, &opts)
-    };
+    let writable_turn = opencode_writable_turn(&root, &env, &opts);
     let script = async {
         let select = server.read().await.unwrap();
         assert_eq!(select["method"], "session/set_config_option");
@@ -139,10 +136,7 @@ async fn opencode_read_only_mode_restores_the_writable_primary_agent() {
             opencode_agent: agent.map(str::to_owned),
             ..Default::default()
         };
-        let turn = Turn {
-            read_only: false,
-            ..test_turn(&root, &env, &opts)
-        };
+        let turn = opencode_writable_turn(&root, &env, &opts);
         let script = async {
             let request = server.read().await.unwrap();
             assert_eq!(request["params"]["value"], expected);
@@ -177,27 +171,38 @@ async fn cancel_with_pending_permission_discards_its_reply() {
         cancellation: token.clone(),
         ..test_turn(&root, &env, &opts)
     };
+    let guard = AcpGuard::new(
+        "cancel_with_pending_permission_discards_its_reply",
+        c.provider,
+        turn.read_only,
+        s.trace(),
+    );
     let script = async {
         boot(&mut s, "session/new").await;
-        let msg = s.read().await.unwrap();
+        let msg = s
+            .expect_read("session/prompt", |msg| msg["method"] == "session/prompt")
+            .await;
         let cost = json!({"sessionUpdate":"usage_update","size":1000,"used":50,"cost":{"currency":"USD","amount":0.20}});
         update(&mut s, cost.clone()).await;
         update(&mut s, cost).await;
         permission(&mut s, 7).await;
         let (_, answer) = questions.recv().await.unwrap();
         token.cancel();
-        let cancel = s.read().await.unwrap();
-        assert_eq!(cancel["method"], "session/cancel");
+        let cancel = s
+            .expect_read("session/cancel", |msg| msg["method"] == "session/cancel")
+            .await;
         assert_eq!(cancel["params"]["sessionId"], "s");
         s.send(json!({"id":msg["id"],"result":{"stopReason":"cancelled"}}))
             .await
             .unwrap();
         answer
     };
-    let (result, late) = tokio::join!(
-        run_connected(&mut c, turn, &mut host, Duration::ZERO),
-        script
-    );
+    let (result, late) = guard
+        .run(
+            run_connected(&mut c, turn, &mut host, Duration::ZERO),
+            script,
+        )
+        .await;
     assert!(result.is_err());
     assert!(late.send(json!(true)).is_err());
     assert_eq!(host.snapshots.len(), 1);
@@ -290,9 +295,17 @@ async fn live_usage_keeps_permission_arguments_and_later_results_on_their_own_mo
     let env = ProjectCommandEnvironment::default();
     let opts = HarnessOptions::default();
     let turn = test_turn(&root, &env, &opts);
+    let guard = AcpGuard::new(
+        "live_usage_keeps_permission_arguments_and_later_results_on_their_own_models",
+        client.provider,
+        turn.read_only,
+        server.trace(),
+    );
     let script = async {
         boot(&mut server, "session/new").await;
-        let prompt = server.read().await.unwrap();
+        let prompt = server
+            .expect_read("session/prompt", |msg| msg["method"] == "session/prompt")
+            .await;
         let id = prompt["id"].as_u64().unwrap();
         let segments = || live.lock().prompts[&id].clone();
         let arguments = json!({"CommandLine":"cargo check -p crate-1"});
@@ -317,7 +330,9 @@ async fn live_usage_keeps_permission_arguments_and_later_results_on_their_own_mo
         let (_, answer) = questions.recv().await.unwrap();
         assert_eq!(segments()[0].output_chars, argument_chars);
         answer.send(json!({})).unwrap();
-        server.read().await.unwrap();
+        server
+            .expect_read("response id=60", |msg| msg["id"] == 60)
+            .await;
 
         update(
             &mut server,
@@ -355,13 +370,17 @@ async fn live_usage_keeps_permission_arguments_and_later_results_on_their_own_mo
         assert_eq!(parts[1].input_tokens, None);
         assert_eq!(parts[1].output_tokens, None);
         answer.send(json!({})).unwrap();
-        server.read().await.unwrap();
+        server
+            .expect_read("response id=61", |msg| msg["id"] == 61)
+            .await;
         finish(&mut server, &prompt, Value::Null).await;
     };
-    let (result, ()) = tokio::join!(
-        run_connected(&mut client, turn, &mut host, Duration::ZERO),
-        script
-    );
+    let (result, ()) = guard
+        .run(
+            run_connected(&mut client, turn, &mut host, Duration::ZERO),
+            script,
+        )
+        .await;
     let result = result.unwrap();
     assert_eq!(result.usage.tool_calls, 1);
     assert_eq!(result.usage.tokens_read, 0);

@@ -45,9 +45,17 @@ async fn antigravity_update_steps_replaces_checklist_and_ignores_stale_invalid_a
         ("ReplacementStep3", "done"),
     ]);
 
+    let guard = AcpGuard::new(
+        "antigravity_update_steps_replaces_checklist_and_ignores_stale_invalid_and_late",
+        client.provider,
+        turn.read_only,
+        server.trace(),
+    );
     let script = async {
         boot(&mut server, "session/new").await;
-        let prompt = server.read().await.unwrap();
+        let prompt = server
+            .expect_read("session/prompt", |msg| msg["method"] == "session/prompt")
+            .await;
         let prompt_id = prompt["id"].clone();
         update(
             &mut server,
@@ -99,10 +107,12 @@ async fn antigravity_update_steps_replaces_checklist_and_ignores_stale_invalid_a
         .await;
         finish(&mut server, &prompt, json!({"inputTokens": 1})).await;
     };
-    let (result, ()) = tokio::join!(
-        run_connected(&mut client, turn, &mut host, Duration::ZERO),
-        script
-    );
+    let (result, ()) = guard
+        .run(
+            run_connected(&mut client, turn, &mut host, Duration::ZERO),
+            script,
+        )
+        .await;
     result.unwrap();
 
     assert_eq!(host.progress.entries.len(), 3);
@@ -151,13 +161,16 @@ async fn opencode_update_steps_is_not_interpreted_as_checklist() {
     host.provider = Provider::OpenCode;
     let env = ProjectCommandEnvironment::default();
     let opts = HarnessOptions::default();
-    let turn = Turn {
-        read_only: false,
-        ..test_turn(&root, &env, &opts)
-    };
+    let turn = opencode_writable_turn(&root, &env, &opts);
 
+    let guard = AcpGuard::new(
+        "opencode_update_steps_is_not_interpreted_as_checklist",
+        client.provider,
+        turn.read_only,
+        server.trace(),
+    );
     let script = async {
-        let prompt = opencode_boot(&mut server).await;
+        let prompt = opencode_writable_boot(&mut server).await;
         update(
             &mut server,
             update_steps_call(
@@ -170,10 +183,12 @@ async fn opencode_update_steps_is_not_interpreted_as_checklist() {
         .await;
         finish(&mut server, &prompt, json!({"inputTokens": 1})).await;
     };
-    let (result, ()) = tokio::join!(
-        run_connected(&mut client, turn, &mut host, Duration::ZERO),
-        script
-    );
+    let (result, ()) = guard
+        .run(
+            run_connected(&mut client, turn, &mut host, Duration::ZERO),
+            script,
+        )
+        .await;
     result.unwrap();
 
     assert!(host.progress.entries.is_empty());

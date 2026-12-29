@@ -12,13 +12,23 @@ async fn setup_notifications_drive_later_selections_and_survive_empty_replies() 
         ..Default::default()
     };
     let turn = test_turn(&root, &env, &opts);
+    let guard = AcpGuard::new(
+        "setup_notifications_drive_later_selections_and_survive_empty_replies",
+        client.provider,
+        turn.read_only,
+        server.trace(),
+    );
     let script = async {
-        let init = server.read().await.unwrap();
+        let init = server
+            .expect_read("initialize", |msg| msg["method"] == "initialize")
+            .await;
         server
             .send(json!({"id":init["id"],"result":{"protocolVersion":1}}))
             .await
             .unwrap();
-        let new = server.read().await.unwrap();
+        let new = server
+            .expect_read("session/new", |msg| msg["method"] == "session/new")
+            .await;
         update(&mut server, completion("opening")).await;
         let mut config =
             json!([{"id":"model","currentValue":"first","options":[{"value":"second"}]}]);
@@ -32,7 +42,11 @@ async fn setup_notifications_drive_later_selections_and_survive_empty_replies() 
             .send(json!({"id":new["id"],"result":{"sessionId":"s","modes":{"currentModeId":"default","availableModes":[{"id":"default"}]}}}))
             .await
             .unwrap();
-        let model = server.read().await.unwrap();
+        let model = server
+            .expect_read("session/set_config_option", |msg| {
+                msg["method"] == "session/set_config_option"
+            })
+            .await;
         assert_eq!(model["params"]["value"], "second");
         config[0]["currentValue"] = json!("second");
         config
@@ -48,7 +62,11 @@ async fn setup_notifications_drive_later_selections_and_survive_empty_replies() 
             .send(json!({"id":model["id"],"result":{}}))
             .await
             .unwrap();
-        let effort = server.read().await.unwrap();
+        let effort = server
+            .expect_read("session/set_config_option", |msg| {
+                msg["method"] == "session/set_config_option"
+            })
+            .await;
         assert_eq!(effort["params"]["value"], "high");
         update(&mut server, completion("config")).await;
         update(&mut server, json!({"sessionUpdate":"available_commands_update","availableCommands":[{"name":"/late"}]})).await;
@@ -58,7 +76,7 @@ async fn setup_notifications_drive_later_selections_and_survive_empty_replies() 
             .await
             .unwrap();
     };
-    let (opened, ()) = tokio::join!(client.open(&turn, &mut host), script);
+    let (opened, ()) = guard.run(client.open(&turn, &mut host), script).await;
     let (session, _, _) = opened.unwrap();
     assert_eq!(
         session.completed_compaction_ids,
@@ -81,9 +99,17 @@ async fn agent_progress_resets_on_primary_continuation() {
     let env = ProjectCommandEnvironment::default();
     let opts = HarnessOptions::default();
     let turn = test_turn(&root, &env, &opts);
+    let guard = AcpGuard::new(
+        "agent_progress_resets_on_primary_continuation",
+        client.provider,
+        turn.read_only,
+        server.trace(),
+    );
     let script = async {
         boot(&mut server, "session/new").await;
-        let primary = server.read().await.unwrap();
+        let primary = server
+            .expect_read("session/prompt", |msg| msg["method"] == "session/prompt")
+            .await;
         update(
             &mut server,
             json!({"sessionUpdate":"usage_update","used":42,"size":100}),
@@ -97,7 +123,9 @@ async fn agent_progress_resets_on_primary_continuation() {
         )
         .await;
         finish(&mut server, &primary, json!({"inputTokens":7})).await;
-        let next = server.read().await.unwrap();
+        let next = server
+            .expect_read("session/prompt", |msg| msg["method"] == "session/prompt")
+            .await;
         assert_eq!(next["params"]["prompt"][0]["text"], "answer");
         for prompt in [&primary, &next] {
             update(
@@ -108,10 +136,12 @@ async fn agent_progress_resets_on_primary_continuation() {
         }
         finish(&mut server, &next, json!({"inputTokens":3})).await;
     };
-    let (result, ()) = tokio::join!(
-        run_connected(&mut client, turn, &mut host, Duration::ZERO),
-        script
-    );
+    let (result, ()) = guard
+        .run(
+            run_connected(&mut client, turn, &mut host, Duration::ZERO),
+            script,
+        )
+        .await;
     assert_eq!(result.unwrap().usage.tokens_read, 10);
     assert_eq!(host.live_tools.len(), 1);
     assert_eq!(host.progress, Default::default());
@@ -150,9 +180,17 @@ async fn invalid_prompt_ids_never_fall_back_to_a_single_prompt() {
     let env = ProjectCommandEnvironment::default();
     let opts = HarnessOptions::default();
     let turn = test_turn(&root, &env, &opts);
+    let guard = AcpGuard::new(
+        "invalid_prompt_ids_never_fall_back_to_a_single_prompt",
+        client.provider,
+        turn.read_only,
+        server.trace(),
+    );
     let script = async {
         boot(&mut server, "session/new").await;
-        let prompt = server.read().await.unwrap();
+        let prompt = server
+            .expect_read("session/prompt", |msg| msg["method"] == "session/prompt")
+            .await;
         for id in [json!(99), json!("3"), Value::Null] {
             update(
                 &mut server,
@@ -163,10 +201,12 @@ async fn invalid_prompt_ids_never_fall_back_to_a_single_prompt() {
         }
         finish(&mut server, &prompt, json!({"inputTokens":1})).await;
     };
-    let (outcome, ()) = tokio::join!(
-        run_connected(&mut client, turn, &mut host, Duration::ZERO),
-        script
-    );
+    let (outcome, ()) = guard
+        .run(
+            run_connected(&mut client, turn, &mut host, Duration::ZERO),
+            script,
+        )
+        .await;
     let outcome = outcome.unwrap();
     assert_eq!(outcome.usage.tokens_read, 1);
     assert!(outcome.request_usage[0].reported_turn_usd.is_none());
@@ -192,8 +232,16 @@ async fn compactions_are_session_scoped_and_replay_is_silent() {
             resume,
             ..test_turn(&root, &env, &opts)
         };
+        let guard = AcpGuard::new(
+            "compactions_are_session_scoped_and_replay_is_silent",
+            client.provider,
+            turn.read_only,
+            server.trace(),
+        );
         let script = async {
-            let init = server.read().await.unwrap();
+            let init = server
+                .expect_read("initialize", |msg| msg["method"] == "initialize")
+                .await;
             let caps = if method == "session/resume" {
                 json!({"sessionCapabilities":{"resume":{}}})
             } else {
@@ -204,14 +252,18 @@ async fn compactions_are_session_scoped_and_replay_is_silent() {
                 .send(json!({"id":init["id"],"result":init_result}))
                 .await
                 .unwrap();
-            let open = server.read().await.unwrap();
+            let open = server
+                .expect_read(method, |msg| msg["method"] == method)
+                .await;
             assert_eq!(open["method"], method);
             update(&mut server, completion(method)).await;
             server
                 .send(json!({"id":open["id"],"result":{"sessionId":"s","modes":{"currentModeId":"default","availableModes":[{"id":"default"}]}}}))
                 .await
                 .unwrap();
-            let prompt = server.read().await.unwrap();
+            let prompt = server
+                .expect_read("session/prompt", |msg| msg["method"] == "session/prompt")
+                .await;
             update(
                 &mut server,
                 json!({"sessionUpdate":"usage_update","used":42,"size":100}),
@@ -221,10 +273,12 @@ async fn compactions_are_session_scoped_and_replay_is_silent() {
             update(&mut server, completion("live")).await;
             finish(&mut server, &prompt, Value::Null).await;
         };
-        let (result, ()) = tokio::join!(
-            run_connected(&mut client, turn, &mut host, Duration::ZERO),
-            script
-        );
+        let (result, ()) = guard
+            .run(
+                run_connected(&mut client, turn, &mut host, Duration::ZERO),
+                script,
+            )
+            .await;
         assert_eq!(
             result.unwrap().usage.context_window_compactions,
             u64::from(!resume)
@@ -266,8 +320,16 @@ async fn manual_acp_reselects_default_after_setup_mode_changes() {
             ..Default::default()
         };
         let turn = test_turn(&root, &env, &options);
+        let guard = AcpGuard::new(
+            "manual_acp_reselects_default_after_setup_mode_changes",
+            client.provider,
+            turn.read_only,
+            server.trace(),
+        );
         let script = async {
-            let init = server.read().await.unwrap();
+            let init = server
+                .expect_read("initialize", |msg| msg["method"] == "initialize")
+                .await;
             server
                 .send(json!({"id":init["id"],"result":{"protocolVersion":1}}))
                 .await
@@ -278,7 +340,17 @@ async fn manual_acp_reselects_default_after_setup_mode_changes() {
                 {"id":"mode","currentValue":"default","options":[{"value":"default"},{"value":"auto"}]}
             ]);
             for step in ["opening", "model", "thought_level"] {
-                let request = server.read().await.unwrap();
+                let request = if step == "opening" {
+                    server
+                        .expect_read("session/new", |msg| msg["method"] == "session/new")
+                        .await
+                } else {
+                    server
+                        .expect_read("session/set_config_option", |msg| {
+                            msg["method"] == "session/set_config_option"
+                        })
+                        .await
+                };
                 if step != "opening" {
                     let index = usize::from(step == "thought_level");
                     config[index]["currentValue"] = request["params"]["value"].clone();
@@ -299,22 +371,28 @@ async fn manual_acp_reselects_default_after_setup_mode_changes() {
                     .await
                     .unwrap();
             }
-            let set = server.read().await.unwrap();
-            assert_eq!(set["method"], "session/set_config_option");
+            let set = server
+                .expect_read("session/set_config_option", |msg| {
+                    msg["method"] == "session/set_config_option"
+                })
+                .await;
             assert_eq!(set["params"]["configId"], "mode");
             assert_eq!(set["params"]["value"], "default");
             server
                 .send(json!({"id":set["id"],"result":{"configOptions":config}}))
                 .await
                 .unwrap();
-            let prompt = server.read().await.unwrap();
-            assert_eq!(prompt["method"], "session/prompt");
+            let prompt = server
+                .expect_read("session/prompt", |msg| msg["method"] == "session/prompt")
+                .await;
             finish(&mut server, &prompt, json!({})).await;
         };
-        let (result, ()) = tokio::join!(
-            run_connected(&mut client, turn, &mut host, Duration::from_secs(3)),
-            script
-        );
+        let (result, ()) = guard
+            .run(
+                run_connected(&mut client, turn, &mut host, Duration::from_secs(3)),
+                script,
+            )
+            .await;
         assert_eq!(result.unwrap().approval.unwrap().effective, policy);
     }
 }
@@ -335,20 +413,33 @@ async fn manual_acp_waits_for_legacy_confirmation_and_checks_live_changes() {
             ..Default::default()
         };
         let turn = test_turn(&root, &env, &options);
+        let guard = AcpGuard::new(
+            "manual_acp_waits_for_legacy_confirmation_and_checks_live_changes",
+            client.provider,
+            turn.read_only,
+            server.trace(),
+        );
         let script = async {
-            let init = server.read().await.unwrap();
+            let init = server
+                .expect_read("initialize", |msg| msg["method"] == "initialize")
+                .await;
             server
                 .send(json!({"id":init["id"],"result":{"protocolVersion":1}}))
                 .await
                 .unwrap();
-            let open = server.read().await.unwrap();
+            let open = server
+                .expect_read("session/new", |msg| msg["method"] == "session/new")
+                .await;
             server
                 .send(json!({"id":open["id"],"result":{"sessionId":"s","modes":{
                 "currentModeId":"auto","availableModes":[{"id":"auto"},{"id":"default"}]}}}))
                 .await
                 .unwrap();
-            let set = server.read().await.unwrap();
-            assert_eq!(set["method"], "session/set_mode");
+            let set = server
+                .expect_read("session/set_mode", |msg| {
+                    msg["method"] == "session/set_mode"
+                })
+                .await;
             assert_eq!(set["params"]["modeId"], "default");
             server
                 .send(json!({"id":set["id"],"result":{}}))
@@ -361,18 +452,21 @@ async fn manual_acp_waits_for_legacy_confirmation_and_checks_live_changes() {
             )
             .await;
             if confirmed {
-                let prompt = server.read().await.unwrap();
-                assert_eq!(prompt["method"], "session/prompt");
+                let prompt = server
+                    .expect_read("session/prompt", |msg| msg["method"] == "session/prompt")
+                    .await;
                 if changed {
                     update(&mut server, json!({"sessionUpdate":"current_mode_update","currentModeId":"auto","promptId":prompt["id"]})).await;
                 }
                 finish(&mut server, &prompt, json!({})).await;
             }
         };
-        let (result, ()) = tokio::join!(
-            run_connected(&mut client, turn, &mut host, Duration::from_secs(3)),
-            script
-        );
+        let (result, ()) = guard
+            .run(
+                run_connected(&mut client, turn, &mut host, Duration::from_secs(3)),
+                script,
+            )
+            .await;
         assert_eq!(result.is_ok(), confirmed && !changed);
         drop(client);
         assert!(server.read().await.is_err());
@@ -418,17 +512,30 @@ async fn native_acp_requires_fresh_matching_selection_before_prompt() {
             read_only: false,
             ..test_turn(&root, &env, &options)
         };
+        let guard = AcpGuard::new(
+            "native_acp_requires_fresh_matching_selection_before_prompt",
+            client.provider,
+            turn.read_only,
+            server.trace(),
+        );
         let script = async {
-            let init = server.read().await.unwrap();
+            let init = server
+                .expect_read("initialize", |msg| msg["method"] == "initialize")
+                .await;
             server
                 .send(json!({"id":init["id"],"result":{"protocolVersion":1}}))
                 .await
                 .unwrap();
-            let new = server.read().await.unwrap();
+            let new = server
+                .expect_read("session/new", |msg| msg["method"] == "session/new")
+                .await;
             if case == "legacy" {
                 server.send(json!({"id":new["id"],"result":{"sessionId":"s","modes":{"availableModes":[{"id":"auto"},{"id":"default"}],"currentModeId":"default"}}})).await.unwrap();
-                let select = server.read().await.unwrap();
-                assert_eq!(select["method"], "session/set_mode");
+                let select = server
+                    .expect_read("session/set_mode", |msg| {
+                        msg["method"] == "session/set_mode"
+                    })
+                    .await;
                 assert_eq!(select["params"]["modeId"], "auto");
                 server
                     .send(json!({"id":select["id"],"result":{}}))
@@ -439,8 +546,9 @@ async fn native_acp_requires_fresh_matching_selection_before_prompt() {
                     json!({"sessionUpdate":"current_mode_update","currentModeId":"auto"}),
                 )
                 .await;
-                let prompt = server.read().await.unwrap();
-                assert_eq!(prompt["method"], "session/prompt");
+                let prompt = server
+                    .expect_read("session/prompt", |msg| msg["method"] == "session/prompt")
+                    .await;
                 finish(&mut server, &prompt, json!({})).await;
                 return;
             }
@@ -451,7 +559,11 @@ async fn native_acp_requires_fresh_matching_selection_before_prompt() {
             let config = |mode: &str| json!([{"id":"mode","currentValue":mode,"options":choices}]);
             server.send(json!({"id":new["id"],"result":{"sessionId":"s","configOptions":config("default")}})).await.unwrap();
             if !matches!(case, "unavailable" | "recovery") {
-                let select = server.read().await.unwrap();
+                let select = server
+                    .expect_read("session/set_config_option", |msg| {
+                        msg["method"] == "session/set_config_option"
+                    })
+                    .await;
                 assert_eq!(select["params"]["value"], "auto");
                 if case == "contradiction" {
                     update(
@@ -485,7 +597,11 @@ async fn native_acp_requires_fresh_matching_selection_before_prompt() {
                 }
             }
             if !matches!(case, "ok" | "notification") {
-                let fallback = server.read().await.unwrap();
+                let fallback = server
+                    .expect_read("session/set_config_option", |msg| {
+                        msg["method"] == "session/set_config_option"
+                    })
+                    .await;
                 assert_eq!(fallback["params"]["value"], "default");
                 if case == "past-default" {
                     update(&mut server, json!({"sessionUpdate":"current_mode_update","currentModeId":"default","promptId":42})).await;
@@ -502,15 +618,18 @@ async fn native_acp_requires_fresh_matching_selection_before_prompt() {
                     .unwrap();
             }
             if case != "unsafe" {
-                let prompt = server.read().await.unwrap();
-                assert_eq!(prompt["method"], "session/prompt");
+                let prompt = server
+                    .expect_read("session/prompt", |msg| msg["method"] == "session/prompt")
+                    .await;
                 finish(&mut server, &prompt, json!({})).await;
             }
         };
-        let (result, ()) = tokio::join!(
-            run_connected(&mut client, turn, &mut host, Duration::from_secs(3)),
-            script
-        );
+        let (result, ()) = guard
+            .run(
+                run_connected(&mut client, turn, &mut host, Duration::from_secs(3)),
+                script,
+            )
+            .await;
         if matches!(case, "unsafe" | "wrong-session" | "past-default") {
             assert!(result.is_err());
             drop(client);

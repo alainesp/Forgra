@@ -24,3 +24,8 @@ max-threads = 2
 platform = 'cfg(windows)'
 filter = 'test(/^harness_adapters::tests::/)'
 test-group = 'windows-harness-adapters'
+
+# Bound fake-wire ACP exchanges that stall without making progress.
+[[profile.default.overrides]]
+filter = 'test(/^acp::tests::/)'
+slow-timeout = { period = "30s", terminate-after = 2 }

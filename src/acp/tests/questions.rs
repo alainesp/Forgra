@@ -609,12 +609,9 @@ async fn opencode_idle_ignores_completed_interview_prompt() {
     host.continuation = Some("next question".into());
     let env = ProjectCommandEnvironment::default();
     let opts = HarnessOptions::default();
-    let turn = Turn {
-        read_only: false,
-        ..test_turn(Utf8Path::new("."), &env, &opts)
-    };
+    let turn = opencode_writable_turn(Utf8Path::new("."), &env, &opts);
     let script = async {
-        let first = opencode_boot(&mut server).await;
+        let first = opencode_writable_boot(&mut server).await;
         let mut call =
             json!({"sessionUpdate":"tool_call_update","toolCallId":"old","status":"completed"});
         update(&mut server, call.clone()).await;
@@ -1248,14 +1245,25 @@ async fn opencode_interview_older_cost_does_not_replace_latest_balance() {
         if !resume {
             host.continuation = Some("next question".into());
         }
-        let turn = Turn {
-            read_only: false,
-            resume,
-            session_file: Some(&path),
-            ..test_turn(&root, &env, &opts)
-        };
+        let mut turn = opencode_writable_turn(&root, &env, &opts);
+        turn.resume = resume;
+        turn.session_file = Some(&path);
         let script = async {
-            let first = opencode_boot(&mut server).await;
+            let first = if resume {
+                let init = server
+                    .expect_read("initialize", |msg| msg["method"] == "initialize")
+                    .await;
+                server.send(json!({"id":init["id"],"result":{"protocolVersion":1,"agentCapabilities":{"loadSession":true}}})).await.unwrap();
+                let open = server
+                    .expect_read("session/load", |msg| msg["method"] == "session/load")
+                    .await;
+                opencode_open_reply(&mut server, &open).await;
+                server
+                    .expect_read("session/prompt", |msg| msg["method"] == "session/prompt")
+                    .await
+            } else {
+                opencode_writable_boot(&mut server).await
+            };
             if resume {
                 update(&mut server, opencode_usd_update(1.0, 50, 100)).await;
                 finish(&mut server, &first, Value::Null).await;

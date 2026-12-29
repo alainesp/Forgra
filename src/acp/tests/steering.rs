@@ -248,11 +248,8 @@ async fn check_native_steering(provider: Provider) {
         model: Some("opencode/deepseek-v4.1-flash-free".into()),
         ..Default::default()
     };
-    let turn = Turn {
-        read_only: false,
-        steer: Some(rx),
-        ..test_turn(&root, &env, &opts)
-    };
+    let mut turn = opencode_writable_turn(&root, &env, &opts);
+    turn.steer = Some(rx);
     let script = async {
         let init = server.read().await.unwrap();
         assert_eq!(init["method"], "initialize");
@@ -457,13 +454,10 @@ async fn opencode_child_output_retry_and_unsupported_steer_are_isolated() {
         ..Default::default()
     };
     let (tx, rx) = mpsc::unbounded_channel();
-    let turn = Turn {
-        read_only: false,
-        steer: Some(rx),
-        ..test_turn(Utf8Path::new("."), &env, &opts)
-    };
+    let mut turn = opencode_writable_turn(Utf8Path::new("."), &env, &opts);
+    turn.steer = Some(rx);
     let script = async {
-        let prompt = opencode_boot(&mut server).await;
+        let prompt = opencode_writable_boot(&mut server).await;
         let input = Steer::from("follow up");
         let id = input.id;
         tx.send(input).unwrap();

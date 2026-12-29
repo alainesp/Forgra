@@ -11531,7 +11531,7 @@ impl TuiApp {
     }
 
     pub(in crate::tui) fn clear_transient_overlays(&mut self) {
-        self.dashboard_checklist_dialog = None;
+        self.dashboard_progress_dialog = None;
         self.subtask_details = None;
         self.git_view.menu = None;
         self.progress_dialog = None;

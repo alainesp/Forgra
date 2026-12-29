@@ -299,12 +299,19 @@ pub(in crate::tui) struct DashboardCardTextSelectionTarget {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(in crate::tui) struct DashboardChecklistHit {
+pub(in crate::tui) enum DashboardProgressReading {
+    Checklist,
+    Agents,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(in crate::tui) struct DashboardProgressHit {
     pub(in crate::tui) pane_id: u64,
     pub(in crate::tui) tab_id: u64,
     pub(in crate::tui) selection: TaskCardSelection,
     pub(in crate::tui) task_id: Option<Uuid>,
     pub(in crate::tui) source: crate::tui::dashboard::DashboardProgressSource,
+    pub(in crate::tui) reading: DashboardProgressReading,
     pub(in crate::tui) area: Rect,
     pub(in crate::tui) card_area: Rect,
 }
@@ -316,12 +323,12 @@ pub(in crate::tui) struct ProgressScroll {
     pub(in crate::tui) rows: ReadingRows,
 }
 
-// Transient Dashboard checklist dialog: the original checklist target plus
+// Transient Dashboard progress dialog: the original progress target plus
 // its own scroll state and latest rendered rectangle. The target is matched
-// against freshly generated checklist hits on every frame.
+// against freshly generated progress hits on every frame.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(in crate::tui) struct DashboardChecklistDialog {
-    pub(in crate::tui) target: DashboardChecklistHit,
+pub(in crate::tui) struct DashboardProgressDialog {
+    pub(in crate::tui) target: DashboardProgressHit,
     pub(in crate::tui) scroll: ProgressScroll,
     pub(in crate::tui) rendered: Option<Rect>,
 }
@@ -1042,7 +1049,7 @@ pub(in crate::tui) struct UiLayout {
     pub(in crate::tui) preference_panels: Vec<Rect>,
     pub(in crate::tui) main_content_hits: Vec<MainContentHit>,
     pub(in crate::tui) dashboard_step_targets: Vec<crate::tui::dashboard::DashboardCardStepTargets>,
-    pub(in crate::tui) dashboard_checklist_hits: Vec<DashboardChecklistHit>,
+    pub(in crate::tui) dashboard_progress_hits: Vec<DashboardProgressHit>,
     pub(in crate::tui) warning_close_hits: Vec<WarningCloseHit>,
     pub(in crate::tui) prompt_hits: Vec<PromptHit>,
     pub(in crate::tui) dashboard_card_text_body_hits: Vec<DashboardCardTextBodyHit>,

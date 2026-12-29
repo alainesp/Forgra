@@ -439,7 +439,7 @@ fn codex_session_tab_ref(app: &TuiApp, tab_id: u64) -> &CodexSessionTab {
         .expect("Codex session tab")
 }
 
-fn codex_session_stub(title: &str) -> CodexSessionTab {
+pub(super) fn codex_session_stub(title: &str) -> CodexSessionTab {
     let cwd = crate::artifacts::current_utf8_dir().unwrap();
     let state_dir = cwd.clone();
     let markdown_log_path = forgra_root(&cwd)

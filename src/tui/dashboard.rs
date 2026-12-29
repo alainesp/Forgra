@@ -136,7 +136,7 @@ impl DashboardTaskFeed {
     }
 }
 
-/// Identifies the in-memory progress behind a card's checklist label.
+/// Identifies the in-memory progress behind a card's progress readings.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(in crate::tui) enum DashboardProgressSource {
     ActiveTask(TaskKey),
@@ -1099,24 +1099,52 @@ impl TuiApp {
                 self.palette,
                 scope == TaskDetailHitScope::Dashboard,
             );
-            if let Some(left) = &progress.left {
-                if scope == TaskDetailHitScope::Dashboard
-                    && let Some(span) = progress.checklist_span
-                    && let Some(source) = card.aggregate_metadata.progress_source
-                    && let Some(area) = dashboard_checklist_rect(card_area, left.width(), span)
-                {
-                    self.layout
-                        .dashboard_checklist_hits
-                        .push(DashboardChecklistHit {
-                            pane_id: hit.pane_id,
-                            tab_id: hit.tab_id,
-                            selection: card.selection,
-                            task_id: card.task_id,
-                            source,
-                            area,
-                            card_area,
-                        });
+            if scope == TaskDetailHitScope::Dashboard
+                && let Some(source) = card.aggregate_metadata.progress_source
+            {
+                let badge_area = badge.as_ref().map(|(area, _, _)| *area);
+                let checklist_area = progress.left.as_ref().and_then(|left| {
+                    progress.checklist_span.and_then(|span| {
+                        dashboard_progress_rect(card_area, left.width(), span, false)
+                    })
+                });
+                let right_width = progress.right.as_ref().map_or(0, Line::width);
+                let context_area = progress
+                    .context_span
+                    .and_then(|span| dashboard_progress_rect(card_area, right_width, span, true));
+                let agents_area = progress
+                    .agents_span
+                    .and_then(|span| dashboard_progress_rect(card_area, right_width, span, true));
+                let mut candidates = Vec::new();
+                if let Some(area) = checklist_area {
+                    candidates.push((DashboardProgressReading::Checklist, area));
                 }
+                if let Some(area) = agents_area {
+                    candidates.push((DashboardProgressReading::Agents, area));
+                }
+                for (reading, area) in candidates {
+                    if !dashboard_progress_target_blocked(
+                        area,
+                        badge_area,
+                        context_area,
+                        &self.layout.dashboard_progress_hits,
+                    ) {
+                        self.layout
+                            .dashboard_progress_hits
+                            .push(DashboardProgressHit {
+                                pane_id: hit.pane_id,
+                                tab_id: hit.tab_id,
+                                selection: card.selection,
+                                task_id: card.task_id,
+                                source,
+                                reading,
+                                area,
+                                card_area,
+                            });
+                    }
+                }
+            }
+            if let Some(left) = &progress.left {
                 border = border.title_bottom(left.clone());
             }
             if let Some(right) = progress.right {
@@ -1481,26 +1509,26 @@ impl TuiApp {
             .copied()
     }
 
-    pub(in crate::tui) fn dashboard_checklist_hit_at(
+    pub(in crate::tui) fn dashboard_progress_hit_at(
         &self,
         column: u16,
         row: u16,
-    ) -> Option<DashboardChecklistHit> {
+    ) -> Option<DashboardProgressHit> {
         self.layout
-            .dashboard_checklist_hits
+            .dashboard_progress_hits
             .iter()
             .rev()
             .find(|hit| point_in_rect(column, row, hit.area))
             .copied()
     }
 
-    /// Resolves a checklist hit rebuilt on the latest frame back to the
+    /// Resolves a progress hit rebuilt on the latest frame back to the
     /// in-memory progress it was captured from. Missing sources, sources whose
-    /// displayed task no longer matches, and progress without a checklist are
-    /// rejected.
-    pub(in crate::tui) fn dashboard_checklist_progress_for_hit(
+    /// displayed task no longer matches, and progress without dialog content
+    /// (for example context alone) are rejected.
+    pub(in crate::tui) fn dashboard_progress_for_hit(
         &self,
-        hit: &DashboardChecklistHit,
+        hit: &DashboardProgressHit,
     ) -> Option<&crate::agent_progress::Progress> {
         let progress = match hit.source {
             DashboardProgressSource::ActiveTask(task_key) => {
@@ -1525,7 +1553,7 @@ impl TuiApp {
                 self.session_progress(session_id)?
             }
         };
-        (!progress.entries.is_empty()).then_some(progress)
+        progress.has_dialog_content().then_some(progress)
     }
 
     pub(in crate::tui) fn handle_dashboard_card_text_mouse_down(
@@ -5103,38 +5131,57 @@ fn difficulty_badge(
 
 /// Bottom-border progress readings split around the centered difficulty
 /// badge: the checklist count alone sits at the bottom-left, while the
-/// agent count and context reading stay right-aligned. `checklist_span` is
-/// the count's `(offset, width)` in display cells from the start of the
-/// left line (leading padding included). The count is underlined only when
-/// `underline_checklist` is set (Dashboard cards, whose labels are
-/// clickable); other scopes keep the plain muted reading.
+/// agent count and context reading stay right-aligned. Each span is the
+/// reading's `(offset, width)` in display cells from the start of its
+/// final rendered line (leading padding included). Readings are
+/// underlined only when `underline_progress` is set (Dashboard cards,
+/// whose labels are clickable); other scopes keep plain muted readings.
 #[derive(Debug, Clone, Default)]
 struct DashboardProgressLines {
     left: Option<Line<'static>>,
     right: Option<Line<'static>>,
     checklist_span: Option<(usize, usize)>,
+    agents_span: Option<(usize, usize)>,
+    context_span: Option<(usize, usize)>,
 }
+
+type DashboardProgressSpan = Option<(usize, usize)>;
 
 fn dashboard_progress_right_line(
     agents: Option<Span<'static>>,
     context: Option<Span<'static>>,
     muted: Style,
-) -> Option<Line<'static>> {
+) -> (
+    Option<Line<'static>>,
+    DashboardProgressSpan,
+    DashboardProgressSpan,
+) {
     if agents.is_none() && context.is_none() {
-        return None;
+        return (None, None, None);
     }
     let mut spans = vec![Span::styled(" ", muted)];
+    let mut offset = 1usize;
+    let mut agents_span = None;
+    let mut context_span = None;
     if let Some(agents) = agents {
+        agents_span = Some((offset, agents.width()));
+        offset += agents.width();
         spans.push(agents);
         if context.is_some() {
             spans.push(Span::styled(" · ", muted));
+            offset += display_width(" · ");
         }
     }
     if let Some(context) = context {
+        context_span = Some((offset, context.width()));
         spans.push(context);
     }
     spans.push(Span::styled(" ", muted));
-    Some(Line::from(spans).right_aligned())
+    (
+        Some(Line::from(spans).right_aligned()),
+        agents_span,
+        context_span,
+    )
 }
 
 fn dashboard_progress_label(
@@ -5142,7 +5189,7 @@ fn dashboard_progress_label(
     card_area: Rect,
     badge_area: Option<Rect>,
     palette: ThemePalette,
-    underline_checklist: bool,
+    underline_progress: bool,
 ) -> DashboardProgressLines {
     let mut lines = DashboardProgressLines::default();
     if !card.running && !card.waiting_for_user {
@@ -5185,7 +5232,7 @@ fn dashboard_progress_label(
     {
         let count_width = display_width(count);
         if count_width < left_avail {
-            let style = if underline_checklist {
+            let style = if underline_progress {
                 muted.add_modifier(Modifier::UNDERLINED)
             } else {
                 muted
@@ -5210,8 +5257,13 @@ fn dashboard_progress_label(
     let include_context = context_span
         .as_ref()
         .is_some_and(|span| span.width() + 2 <= right_avail);
+    let agents_style = if underline_progress && show_counts {
+        muted.add_modifier(Modifier::UNDERLINED)
+    } else {
+        muted
+    };
     let agents_span = (show_counts && metadata.agents > 0)
-        .then(|| Span::styled(format!("Agents {}", metadata.agents), muted));
+        .then(|| Span::styled(format!("Agents {}", metadata.agents), agents_style));
     let include_agents = agents_span.as_ref().is_some_and(|span| {
         let width = span.width()
             + 2
@@ -5222,7 +5274,7 @@ fn dashboard_progress_label(
             };
         width <= right_avail
     });
-    lines.right = dashboard_progress_right_line(
+    let (right, agents_line_span, context_line_span) = dashboard_progress_right_line(
         if include_agents {
             agents_span.clone()
         } else {
@@ -5235,6 +5287,9 @@ fn dashboard_progress_label(
         },
         muted,
     );
+    lines.right = right;
+    lines.agents_span = agents_line_span;
+    lines.context_span = context_line_span;
 
     if shared {
         let total = lines.left.as_ref().map_or(0, Line::width)
@@ -5242,11 +5297,14 @@ fn dashboard_progress_label(
         if total > titles_width {
             // Drop the agent count first, then the checklist count; the
             // context reading keeps its priority throughout.
-            lines.right = dashboard_progress_right_line(
+            let (right, _, context_line_span) = dashboard_progress_right_line(
                 None,
                 if include_context { context_span } else { None },
                 muted,
             );
+            lines.right = right;
+            lines.agents_span = None;
+            lines.context_span = context_line_span;
             let total = lines.left.as_ref().map_or(0, Line::width)
                 + lines.right.as_ref().map_or(0, Line::width);
             if total > titles_width {
@@ -5258,40 +5316,61 @@ fn dashboard_progress_label(
     lines
 }
 
-/// Maps a checklist span inside the left-aligned bottom-border line to
-/// screen cells. The line is rendered by `Block` into the titles area
-/// between the border cells on the card's bottom row, left-aligned; the
-/// caller has already limited fitting to the space beside any difficulty
-/// badge, so a line wider than the titles area cannot be placed exactly
+/// Maps a span inside a final bottom-border progress line to screen
+/// cells. The line is rendered by `Block` into the titles area between
+/// the border cells on the card's bottom row: left-aligned lines start
+/// at the titles area's left edge, right-aligned lines end at its right
+/// edge. A line wider than the titles area, a zero-width or overflowing
+/// span, or a span extending beyond the line cannot be placed exactly
 /// and is omitted.
-fn dashboard_checklist_rect(
+fn dashboard_progress_rect(
     card_area: Rect,
     line_width: usize,
-    checklist_span: (usize, usize),
+    span: (usize, usize),
+    right_aligned: bool,
 ) -> Option<Rect> {
-    if card_area.width < 3 || card_area.height == 0 {
+    if card_area.width < 3 {
         return None;
     }
     let titles_width = usize::from(card_area.width - 2);
     if line_width == 0 || line_width > titles_width {
         return None;
     }
-    let (offset, width) = checklist_span;
+    let (offset, width) = span;
     if width == 0 || offset.checked_add(width)? > line_width {
         return None;
     }
-    if width > usize::from(u16::MAX) {
+    let titles_x = card_area.x.checked_add(1)?;
+    let titles_right = titles_x.checked_add(card_area.width - 2)?;
+    let titles_y = card_area.y.checked_add(card_area.height.checked_sub(1)?)?;
+    let line_x = if right_aligned {
+        titles_right.checked_sub(u16::try_from(line_width).ok()?)?
+    } else {
+        titles_x
+    };
+    let x = line_x.checked_add(u16::try_from(offset).ok()?)?;
+    let width = u16::try_from(width).ok()?;
+    if x < titles_x || x.checked_add(width)? > titles_right {
         return None;
     }
-    let x = card_area
-        .x
-        .checked_add(1)?
-        .checked_add(u16::try_from(offset).ok()?)?;
-    let width = width as u16;
-    if x.checked_add(width)? > card_area.right().saturating_sub(1) {
-        return None;
-    }
-    Some(Rect::new(x, card_area.bottom() - 1, width, 1))
+    Some(Rect::new(x, titles_y, width, 1))
+}
+
+fn dashboard_progress_rects_intersect(a: Rect, b: Rect) -> bool {
+    a.x < b.right() && b.x < a.right() && a.y < b.bottom() && b.y < a.bottom()
+}
+
+fn dashboard_progress_target_blocked(
+    area: Rect,
+    badge_area: Option<Rect>,
+    context_area: Option<Rect>,
+    registered: &[DashboardProgressHit],
+) -> bool {
+    badge_area.is_some_and(|badge| dashboard_progress_rects_intersect(area, badge))
+        || context_area.is_some_and(|context| dashboard_progress_rects_intersect(area, context))
+        || registered
+            .iter()
+            .any(|registered| dashboard_progress_rects_intersect(area, registered.area))
 }
 
 fn dashboard_session_card_border_style(
@@ -7710,7 +7789,11 @@ mod tests {
         };
         let both_empty = |lines: &DashboardProgressLines| {
             assert!(
-                lines.left.is_none() && lines.right.is_none() && lines.checklist_span.is_none()
+                lines.left.is_none()
+                    && lines.right.is_none()
+                    && lines.checklist_span.is_none()
+                    && lines.agents_span.is_none()
+                    && lines.context_span.is_none()
             );
         };
         both_empty(&label(&card, 80));
@@ -7812,7 +7895,11 @@ mod tests {
         let palette = app.palette;
         let area80 = Rect::new(10, 0, 80, 8);
         let empty = |lines: &DashboardProgressLines| {
-            lines.left.is_none() && lines.right.is_none() && lines.checklist_span.is_none()
+            lines.left.is_none()
+                && lines.right.is_none()
+                && lines.checklist_span.is_none()
+                && lines.agents_span.is_none()
+                && lines.context_span.is_none()
         };
         assert!(empty(&dashboard_progress_label(
             &card, area80, None, palette, true
@@ -7861,13 +7948,41 @@ mod tests {
             }
             if let Some(right) = &lines.right {
                 assert_eq!(right.alignment, Some(ratatui::layout::Alignment::Right));
+                // The agents span names exactly the underlined cells on the
+                // right; context, separators, and spacing stay plain.
+                let expected_span = |needle: &str| -> Option<(usize, usize)> {
+                    let text = expected_right?;
+                    let start = text.find(needle)?;
+                    let rest = &text[start..];
+                    let end = rest.find(" · ").unwrap_or(rest.len());
+                    let word = rest[..end].trim_end();
+                    Some((display_width(&text[..start]), display_width(word)))
+                };
+                assert_eq!(lines.agents_span, expected_span("Agents"), "agents span");
+                assert_eq!(lines.context_span, expected_span("ctx"), "context span");
+                let mut x = 0usize;
+                let mut underlined = None;
                 for text_span in &right.spans {
-                    assert!(
-                        !text_span.style.add_modifier.contains(Modifier::UNDERLINED),
-                        "unexpected underline on {:?}",
-                        text_span.content
-                    );
+                    if text_span.style.add_modifier.contains(Modifier::UNDERLINED) {
+                        assert_eq!(text_span.style.fg, Some(palette.muted));
+                        assert!(
+                            text_span.content.starts_with("Agents"),
+                            "unexpected underline on {:?}",
+                            text_span.content
+                        );
+                        assert!(underlined.is_none(), "right line underlined twice");
+                        underlined = Some((x, text_span.width()));
+                    }
+                    x += text_span.width();
                 }
+                assert_eq!(
+                    underlined, lines.agents_span,
+                    "right underline matches span"
+                );
+                assert_eq!(x, right.width());
+            } else {
+                assert_eq!(lines.agents_span, None);
+                assert_eq!(lines.context_span, None);
             }
             if let (Some((offset, width)), Some(left)) = (span, &lines.left) {
                 let cells: String = left.to_string().chars().skip(offset).take(width).collect();
@@ -8043,7 +8158,6 @@ mod tests {
                 let mut underlined = None;
                 for span_text in &line.spans {
                     if span_text.style.add_modifier.contains(Modifier::UNDERLINED) {
-                        assert!(is_left, "width {width}: underline on right");
                         assert!(underlined.is_none(), "width {width}: {text:?}");
                         assert_eq!(span_text.style.fg, Some(palette.muted));
                         underlined = Some((x, span_text.width(), span_text.content.to_string()));
@@ -8060,58 +8174,194 @@ mod tests {
                         pair => panic!("width {width}: mismatched span {pair:?}"),
                     }
                 } else {
-                    assert!(underlined.is_none(), "width {width}");
+                    match (lines.agents_span, underlined) {
+                        (Some((offset, span_width)), Some((x, underlined_width, text))) => {
+                            assert_eq!((offset, span_width), (x, underlined_width));
+                            assert_eq!(text, "Agents 2");
+                        }
+                        (None, None) => {}
+                        pair => panic!("width {width}: mismatched agents span {pair:?}"),
+                    }
+                    if let Some((offset, span_width)) = lines.context_span {
+                        let segment: String = text.chars().skip(offset).take(span_width).collect();
+                        assert!(segment.starts_with("ctx"), "width {width}: {segment:?}");
+                    }
                 }
             }
             if lines.left.is_some() {
                 assert_eq!(lines.checklist_span, Some((1, 3)), "width {width}");
             }
+            if lines.right.is_none() {
+                assert_eq!(lines.agents_span, None, "width {width}");
+                assert_eq!(lines.context_span, None, "width {width}");
+            }
         }
     }
 
     #[test]
-    fn dashboard_checklist_rect_maps_left_aligned_line() {
+    fn dashboard_progress_rect_maps_both_alignments() {
         let card = Rect::new(10, 5, 40, 8);
         // Titles area spans x 11..49 on the bottom row (y 12); the
         // left-aligned line starts at x 11 regardless of its width.
         assert_eq!(
-            dashboard_checklist_rect(card, 4, (1, 3)),
+            dashboard_progress_rect(card, 4, (1, 3), false),
             Some(Rect::new(12, 12, 3, 1))
         );
         assert_eq!(
-            dashboard_checklist_rect(card, 10, (1, 8)),
+            dashboard_progress_rect(card, 10, (1, 8), false),
             Some(Rect::new(12, 12, 8, 1))
         );
         assert_eq!(
-            dashboard_checklist_rect(card, 10, (2, 8)),
+            dashboard_progress_rect(card, 10, (2, 8), false),
             Some(Rect::new(13, 12, 8, 1))
         );
         assert_eq!(
-            dashboard_checklist_rect(card, 38, (30, 8)),
+            dashboard_progress_rect(card, 38, (30, 8), false),
             Some(Rect::new(41, 12, 8, 1))
         );
+        // Right-aligned lines end at the titles area's right edge, so
+        // the same span lands further right in a narrower line.
+        assert_eq!(
+            dashboard_progress_rect(card, 20, (1, 8), true),
+            Some(Rect::new(30, 12, 8, 1))
+        );
+        assert_eq!(
+            dashboard_progress_rect(card, 10, (1, 8), true),
+            Some(Rect::new(40, 12, 8, 1))
+        );
+        assert_eq!(
+            dashboard_progress_rect(card, 38, (30, 8), true),
+            Some(Rect::new(41, 12, 8, 1))
+        );
+        assert_eq!(
+            dashboard_progress_rect(card, 10, (0, 10), true),
+            Some(Rect::new(39, 12, 10, 1))
+        );
         // Impossible placements omit the target instead of guessing.
-        assert_eq!(dashboard_checklist_rect(card, 39, (1, 8)), None);
-        assert_eq!(dashboard_checklist_rect(card, 10, (3, 8)), None);
-        assert_eq!(dashboard_checklist_rect(card, 10, (1, 0)), None);
-        assert_eq!(dashboard_checklist_rect(card, 0, (0, 1)), None);
-        assert_eq!(
-            dashboard_checklist_rect(Rect::new(0, 0, 2, 4), 1, (0, 1)),
-            None
-        );
-        assert_eq!(
-            dashboard_checklist_rect(Rect::new(0, 0, 10, 0), 4, (1, 2)),
-            None
-        );
-        for (line_width, span) in [(8, (1, 6)), (38, (30, 8)), (4, (1, 2))] {
-            let rect = dashboard_checklist_rect(card, line_width, span).unwrap();
+        for right_aligned in [false, true] {
+            assert_eq!(
+                dashboard_progress_rect(card, 39, (1, 8), right_aligned),
+                None
+            );
+            assert_eq!(
+                dashboard_progress_rect(card, 10, (3, 8), right_aligned),
+                None
+            );
+            assert_eq!(
+                dashboard_progress_rect(card, 10, (1, 0), right_aligned),
+                None
+            );
+            assert_eq!(
+                dashboard_progress_rect(card, 0, (0, 1), right_aligned),
+                None
+            );
+            assert_eq!(
+                dashboard_progress_rect(card, usize::MAX, (1, 8), right_aligned),
+                None
+            );
+            assert_eq!(
+                dashboard_progress_rect(Rect::new(0, 0, 2, 4), 1, (0, 1), right_aligned),
+                None
+            );
+            assert_eq!(
+                dashboard_progress_rect(Rect::new(0, 0, 10, 0), 4, (1, 2), right_aligned),
+                None
+            );
+            assert_eq!(
+                dashboard_progress_rect(card, 10, (usize::MAX, 1), right_aligned),
+                None
+            );
+            assert_eq!(
+                dashboard_progress_rect(card, 10, (10, 1), right_aligned),
+                None
+            );
+            assert_eq!(
+                dashboard_progress_rect(Rect::new(u16::MAX, 0, 10, 8), 4, (1, 2), right_aligned),
+                None
+            );
+            assert_eq!(
+                dashboard_progress_rect(Rect::new(0, u16::MAX, 10, 2), 4, (1, 2), right_aligned),
+                None
+            );
+        }
+        for (line_width, span, right_aligned) in
+            [(8, (1, 6), false), (38, (30, 8), true), (4, (1, 2), false)]
+        {
+            let rect = dashboard_progress_rect(card, line_width, span, right_aligned).unwrap();
             assert!(rect.x > card.x && rect.right() < card.right(), "{rect:?}");
             assert_eq!(rect.y, card.bottom() - 1);
         }
+        assert!(dashboard_progress_rects_intersect(
+            Rect::new(10, 12, 5, 1),
+            Rect::new(14, 12, 5, 1)
+        ));
+        assert!(!dashboard_progress_rects_intersect(
+            Rect::new(10, 12, 5, 1),
+            Rect::new(15, 12, 5, 1)
+        ));
+        assert!(!dashboard_progress_rects_intersect(
+            Rect::new(10, 12, 5, 1),
+            Rect::new(10, 13, 5, 1)
+        ));
     }
 
     #[test]
-    fn dashboard_checklist_hit_avoids_difficulty_badge() {
+    fn dashboard_progress_target_rejects_badge_context_and_registered_overlap() {
+        let area = Rect::new(10, 12, 8, 1);
+        let registered = DashboardProgressHit {
+            pane_id: 1,
+            tab_id: 1,
+            selection: TaskCardSelection::Session(Uuid::nil()),
+            task_id: None,
+            source: DashboardProgressSource::ChatSession(Uuid::nil()),
+            reading: DashboardProgressReading::Checklist,
+            area: Rect::new(16, 12, 8, 1),
+            card_area: Rect::new(0, 0, 40, 13),
+        };
+        assert!(dashboard_progress_target_blocked(
+            area,
+            None,
+            None,
+            std::slice::from_ref(&registered)
+        ));
+        assert!(!dashboard_progress_target_blocked(area, None, None, &[]));
+        assert!(!dashboard_progress_target_blocked(
+            area,
+            None,
+            None,
+            &[DashboardProgressHit {
+                area: Rect::new(18, 12, 4, 1),
+                ..registered
+            }]
+        ));
+        assert!(dashboard_progress_target_blocked(
+            area,
+            Some(Rect::new(12, 12, 4, 1)),
+            None,
+            &[]
+        ));
+        assert!(!dashboard_progress_target_blocked(
+            area,
+            Some(Rect::new(18, 12, 4, 1)),
+            None,
+            &[]
+        ));
+        assert!(dashboard_progress_target_blocked(
+            area,
+            None,
+            Some(Rect::new(4, 12, 8, 1)),
+            &[]
+        ));
+        assert!(!dashboard_progress_target_blocked(
+            area,
+            None,
+            Some(Rect::new(18, 12, 8, 1)),
+            &[]
+        ));
+    }
+
+    #[test]
+    fn dashboard_progress_hit_avoids_difficulty_badge() {
         use crate::agent_progress::{Context, Entry, Status};
         use crate::artifacts::{Difficulty, PlanClassification, StepStatus};
 
@@ -8167,12 +8417,23 @@ mod tests {
                 status: Status::Pending,
             },
         ];
+        active.progress.apply(
+            crate::agent_progress::acp_tool(
+                "call",
+                &serde_json::json!({
+                    "title":"Run invoke_subagent",
+                    "rawInput":{"Role":"Alpha","TypeName":"explore"}
+                }),
+                false,
+            )
+            .unwrap(),
+        );
         app.open_core_tab(MainView::Dashboard);
         let muted_fg = app.palette.muted_style().fg;
         let mut widest_hits = Vec::new();
         for width in [44u16, 56, 72, 96, 128] {
             let buffer = render_dashboard_test_buffer(&mut app, width, 40);
-            let hits = app.layout.dashboard_checklist_hits.clone();
+            let hits = app.layout.dashboard_progress_hits.clone();
             if width == 128 {
                 widest_hits.clone_from(&hits);
             }
@@ -8182,19 +8443,24 @@ mod tests {
                 .iter()
                 .find(|hit| matches!(hit.kind, MainContentHitKind::Difficulty(_, _)))
                 .map(|hit| hit.area);
-            for hit in &hits {
+            for (index, hit) in hits.iter().enumerate() {
                 assert_eq!(hit.selection, TaskCardSelection::Active(task_key));
                 assert_eq!(hit.source, DashboardProgressSource::ActiveTask(task_key));
                 assert_eq!(hit.task_id, Some(run_id));
+                assert_eq!(hit.area.y, hit.card_area.bottom() - 1);
+                let expected = match hit.reading {
+                    DashboardProgressReading::Checklist => "2/4",
+                    DashboardProgressReading::Agents => "Agents 1",
+                };
                 let text: String = (0..hit.area.width)
                     .map(|dx| buffer[(hit.area.x + dx, hit.area.y)].symbol().to_string())
                     .collect();
-                assert_eq!(text, "2/4", "width {width}");
+                assert_eq!(text, expected, "width {width}");
                 for dx in 0..hit.area.width {
                     let cell = &buffer[(hit.area.x + dx, hit.area.y)];
                     assert!(
                         cell.modifier.contains(Modifier::UNDERLINED),
-                        "width {width}"
+                        "width {width}, {text}"
                     );
                     assert_eq!(Some(cell.fg), muted_fg, "width {width}");
                 }
@@ -8202,13 +8468,13 @@ mod tests {
                     !buffer[(hit.area.x - 1, hit.area.y)]
                         .modifier
                         .contains(Modifier::UNDERLINED),
-                    "width {width}"
+                    "width {width}, {text}"
                 );
                 assert!(
                     !buffer[(hit.area.right(), hit.area.y)]
                         .modifier
                         .contains(Modifier::UNDERLINED),
-                    "width {width}"
+                    "width {width}, {text}"
                 );
                 if let Some(badge) = badge {
                     let overlaps = hit.area.x < badge.right()
@@ -8216,26 +8482,459 @@ mod tests {
                         && hit.area.y == badge.y;
                     assert!(!overlaps, "width {width}: hit {hit:?} over badge {badge:?}");
                 }
+                for other in hits.iter().skip(index + 1) {
+                    assert!(
+                        !dashboard_progress_rects_intersect(hit.area, other.area),
+                        "width {width}: {hit:?} overlaps {other:?}"
+                    );
+                }
                 let progress = app
-                    .dashboard_checklist_progress_for_hit(hit)
-                    .expect("checklist hit resolves");
+                    .dashboard_progress_for_hit(hit)
+                    .expect("progress hit resolves");
                 assert_eq!(progress.count_label(), Some("2/4".to_owned()));
+                assert_eq!(progress.agents.len(), 1);
                 assert_eq!(
-                    app.dashboard_checklist_hit_at(hit.area.x, hit.area.y),
+                    app.dashboard_progress_hit_at(hit.area.x, hit.area.y),
                     Some(*hit)
                 );
             }
             if width == 128 {
                 assert!(badge.is_some(), "expected a difficulty badge at width 128");
-                assert_eq!(hits.len(), 1);
+                assert!(
+                    hits.iter()
+                        .any(|hit| hit.reading == DashboardProgressReading::Checklist)
+                );
+                assert!(
+                    hits.iter()
+                        .any(|hit| hit.reading == DashboardProgressReading::Agents)
+                );
                 // Warm rendering rebuilds the identical content and target. Compare symbols
                 // because the running-card border intentionally blinks with wall-clock time.
                 let warm = render_dashboard_test_buffer(&mut app, width, 40);
                 assert_eq!(dashboard_buffer_text(&warm), dashboard_buffer_text(&buffer));
-                assert_eq!(app.layout.dashboard_checklist_hits, hits);
+                assert_eq!(app.layout.dashboard_progress_hits, hits);
             }
         }
-        assert_eq!(widest_hits.len(), 1);
+        assert_eq!(widest_hits.len(), 2);
+    }
+
+    #[test]
+    fn dashboard_agents_and_checklist_hits_open_one_dialog() {
+        use crate::agent_progress::{Context, Entry, Status};
+        use crossterm::event::{KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
+
+        let (_temp, root) = crate::test_support::temp_utf8_dir();
+        let mut app = TuiApp::new(root.clone()).unwrap();
+        app.onboarding = None;
+        app.set_side_panel_visible(false);
+        let run = dashboard_test_task(&root, "plan", TaskStatus::Running);
+        let run_id = run.metadata.id;
+        let task_key = insert_dashboard_test_active(&mut app, &run, ActiveTaskPhase::Running);
+        app.recent_tasks = vec![run];
+        let batch = serde_json::json!({
+            "title":"Run invoke_subagent","status":"in_progress",
+            "rawInput":{"Subagents":[
+                {"Role":"Alpha","TypeName":"explore","Prompt":"inspect parsers","Model":"model-a"},
+                {"Role":"Beta","TypeName":"review","Prompt":"check tests"}
+            ]}
+        });
+        {
+            let active = app.active_tasks.get_mut(&task_key).unwrap();
+            active.progress.entries = vec![
+                Entry {
+                    text: "first".into(),
+                    status: Status::Completed,
+                },
+                Entry {
+                    text: "second".into(),
+                    status: Status::Active,
+                },
+            ];
+            active.progress.context = Some(Context {
+                used: 16,
+                capacity: Some(100),
+            });
+            active
+                .progress
+                .apply(crate::agent_progress::acp_tool("call", &batch, false).unwrap());
+        }
+        app.open_core_tab(MainView::Dashboard);
+        let focus_before = app.focus_pane;
+        let click = |x: u16, y: u16| MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: x,
+            row: y,
+            modifiers: KeyModifiers::NONE,
+        };
+        let hit_text = |buffer: &ratatui::buffer::Buffer, hit: &DashboardProgressHit| -> String {
+            (0..hit.area.width)
+                .map(|dx| buffer[(hit.area.x + dx, hit.area.y)].symbol().to_string())
+                .collect()
+        };
+
+        let buffer = render_dashboard_test_buffer(&mut app, 128, 40);
+        let hits = app.layout.dashboard_progress_hits.clone();
+        assert_eq!(hits.len(), 2, "{hits:?}");
+        let checklist_hit = *hits
+            .iter()
+            .find(|hit| hit.reading == DashboardProgressReading::Checklist)
+            .expect("checklist hit");
+        let agents_hit = *hits
+            .iter()
+            .find(|hit| hit.reading == DashboardProgressReading::Agents)
+            .expect("agents hit");
+        for hit in [&checklist_hit, &agents_hit] {
+            assert_eq!(hit.selection, TaskCardSelection::Active(task_key));
+            assert_eq!(hit.source, DashboardProgressSource::ActiveTask(task_key));
+            assert_eq!(hit.task_id, Some(run_id));
+            let progress = app
+                .dashboard_progress_for_hit(hit)
+                .expect("hit resolves to live progress");
+            assert_eq!(progress.count_label().as_deref(), Some("1/2"));
+            assert_eq!(progress.agents.len(), 2);
+            assert_eq!(
+                app.dashboard_progress_hit_at(hit.area.x, hit.area.y),
+                Some(*hit)
+            );
+        }
+        assert!(!dashboard_progress_rects_intersect(
+            checklist_hit.area,
+            agents_hit.area
+        ));
+        assert_eq!(hit_text(&buffer, &checklist_hit), "1/2");
+        assert_eq!(hit_text(&buffer, &agents_hit), "Agents 2");
+        let muted_fg = app.palette.muted_style().fg;
+        for (x, y) in [
+            (checklist_hit.area.x, checklist_hit.area.y),
+            (agents_hit.area.x, agents_hit.area.y),
+        ] {
+            let cell = &buffer[(x, y)];
+            assert!(cell.modifier.contains(Modifier::UNDERLINED), "({x},{y})");
+            assert_eq!(Some(cell.fg), muted_fg);
+        }
+        // Nothing else on the bottom row is underlined: separators,
+        // spacing, context, and badge text stay plain.
+        for x in 0..128u16 {
+            let cell = &buffer[(x, agents_hit.area.y)];
+            if cell.modifier.contains(Modifier::UNDERLINED) {
+                assert!(
+                    point_in_rect(x, agents_hit.area.y, checklist_hit.area)
+                        || point_in_rect(x, agents_hit.area.y, agents_hit.area),
+                    "unexpected underline at x={x}: {:?}",
+                    cell.symbol()
+                );
+            }
+        }
+
+        // Opening from the agents reading anchors one dialog on the card
+        // without moving focus or selection. The click is consumed before
+        // any card action or text selection starts.
+        let selection_before = app.selected_task_card;
+        app.handle_mouse_event(click(agents_hit.area.x, agents_hit.area.y));
+        assert!(app.dashboard_progress_dialog.is_some());
+        assert!(app.mouse.pending_dashboard_card_click.is_none());
+        assert_eq!(app.selected_task_card, selection_before);
+        assert_eq!(app.focus_pane, focus_before);
+        let mut release = click(agents_hit.area.x, agents_hit.area.y);
+        release.kind = MouseEventKind::Up(MouseButton::Left);
+        app.handle_mouse_event(release);
+        assert!(app.dashboard_progress_dialog.is_some());
+        assert_eq!(app.selected_task_card, selection_before);
+        assert_eq!(app.focus_pane, focus_before);
+        let dialog = app
+            .dashboard_progress_dialog
+            .as_ref()
+            .expect("dialog opens");
+        assert_eq!(dialog.target.reading, DashboardProgressReading::Agents);
+        assert_eq!(dialog.target.selection, TaskCardSelection::Active(task_key));
+        let buffer = render_dashboard_test_buffer(&mut app, 128, 40);
+        let text = dashboard_buffer_text(&buffer);
+        assert!(text.contains("Subagents"), "{text}");
+        assert!(text.contains("Batch: 1/2"), "{text}");
+        assert!(text.contains("inspect parsers"), "{text}");
+        assert!(text.contains("model-a"), "{text}");
+        let dialog = app
+            .dashboard_progress_dialog
+            .as_ref()
+            .expect("dialog stays anchored");
+        assert_eq!(dialog.target.reading, DashboardProgressReading::Agents);
+        let rendered = dialog.rendered.expect("rendered dialog");
+        app.dashboard_progress_mouse(click(rendered.x, rendered.y));
+        assert!(
+            app.dashboard_progress_dialog.is_some(),
+            "click inside keeps dialog"
+        );
+
+        // Clicking the other reading is an outside click: dismiss only.
+        app.handle_mouse_event(click(checklist_hit.area.x, checklist_hit.area.y));
+        assert!(app.dashboard_progress_dialog.is_none());
+        assert_eq!(app.focus_pane, focus_before);
+        assert_eq!(app.selected_task_card, selection_before);
+
+        // Repeating the originating reading toggles its dialog closed.
+        app.open_dashboard_progress_dialog(checklist_hit);
+        let _ = render_dashboard_test_buffer(&mut app, 128, 40);
+        assert!(app.dashboard_progress_dialog.is_some());
+        app.dashboard_progress_mouse(click(checklist_hit.area.x, checklist_hit.area.y));
+        assert!(app.dashboard_progress_dialog.is_none());
+
+        // Escape dismisses too.
+        app.open_dashboard_progress_dialog(agents_hit);
+        app.dashboard_progress_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+        assert!(app.dashboard_progress_dialog.is_none());
+
+        // Agents-only progress still registers and opens the dialog.
+        app.active_tasks
+            .get_mut(&task_key)
+            .unwrap()
+            .progress
+            .entries
+            .clear();
+        let _ = render_dashboard_test_buffer(&mut app, 128, 40);
+        let hits = app.layout.dashboard_progress_hits.clone();
+        assert_eq!(hits.len(), 1, "{hits:?}");
+        assert_eq!(hits[0].reading, DashboardProgressReading::Agents);
+        app.open_dashboard_progress_dialog(hits[0]);
+        let buffer = render_dashboard_test_buffer(&mut app, 128, 40);
+        assert!(app.dashboard_progress_dialog.is_some());
+        assert!(dashboard_buffer_text(&buffer).contains("Subagents"));
+
+        // Context alone registers nothing and cannot open or retain one.
+        {
+            let active = app.active_tasks.get_mut(&task_key).unwrap();
+            active.progress.agents.clear();
+        }
+        let _ = render_dashboard_test_buffer(&mut app, 128, 40);
+        assert!(app.layout.dashboard_progress_hits.is_empty());
+        assert!(
+            app.dashboard_progress_dialog.is_none(),
+            "dialog closes with its reading"
+        );
+        assert!(app.dashboard_progress_for_hit(&agents_hit).is_none());
+        app.open_dashboard_progress_dialog(agents_hit);
+        assert!(app.dashboard_progress_dialog.is_none());
+        assert_eq!(app.focus_pane, focus_before);
+    }
+
+    #[test]
+    fn dashboard_grouped_card_agents_hit_uses_displayed_child() {
+        use crate::artifacts::StepStatus;
+
+        let (_temp, root) = crate::test_support::temp_utf8_dir();
+        let mut app = TuiApp::new(root.clone()).unwrap();
+        app.onboarding = None;
+        app.set_side_panel_visible(false);
+        let (mut parent, mut first, second) =
+            group_totals_test_group(&root, TaskStatus::Running, false);
+        let first_id = first.metadata.id;
+        parent.metadata.steps = vec![group_totals_test_step(
+            "plan",
+            Some(group_totals_at(0)),
+            Some(group_totals_at(120)),
+            StepStatus::Completed,
+        )];
+        first.metadata.status = TaskStatus::Running;
+        first.metadata.steps = vec![group_totals_test_step(
+            "implement",
+            Some(group_totals_at(120)),
+            None,
+            StepStatus::Running,
+        )];
+        let task_key = insert_dashboard_test_active(&mut app, &first, ActiveTaskPhase::Running);
+        app.recent_tasks = vec![parent, first, second];
+        {
+            let active = app.active_tasks.get_mut(&task_key).unwrap();
+            let batch = serde_json::json!({
+                "title":"Run invoke_subagent","status":"in_progress",
+                "rawInput":{"Role":"Alpha","TypeName":"explore","Prompt":"child task"}
+            });
+            active
+                .progress
+                .apply(crate::agent_progress::acp_tool("call", &batch, false).unwrap());
+        }
+        app.open_core_tab(MainView::Dashboard);
+        let _ = render_dashboard_test_buffer(&mut app, 128, 40);
+        let hits = app.layout.dashboard_progress_hits.clone();
+        let agents_hit = hits
+            .iter()
+            .find(|hit| hit.reading == DashboardProgressReading::Agents)
+            .expect("grouped agents hit");
+        assert_eq!(agents_hit.task_id, Some(first_id));
+        assert_eq!(
+            agents_hit.source,
+            DashboardProgressSource::ActiveTask(task_key)
+        );
+        app.open_dashboard_progress_dialog(*agents_hit);
+        let buffer = render_dashboard_test_buffer(&mut app, 128, 40);
+        assert!(app.dashboard_progress_dialog.is_some());
+        let text = dashboard_buffer_text(&buffer);
+        assert!(text.contains("Alpha"), "{text}");
+        assert!(text.contains("child task"), "{text}");
+    }
+
+    #[test]
+    fn dashboard_narrow_agents_drop_clears_hit_and_closes_dialog() {
+        use crate::agent_progress::{Context, Entry, Status};
+
+        let (_temp, root) = crate::test_support::temp_utf8_dir();
+        let mut app = TuiApp::new(root.clone()).unwrap();
+        app.onboarding = None;
+        app.set_side_panel_visible(false);
+        let run = dashboard_test_task(&root, "plan", TaskStatus::Running);
+        let task_key = insert_dashboard_test_active(&mut app, &run, ActiveTaskPhase::Running);
+        app.recent_tasks = vec![run];
+        {
+            let active = app.active_tasks.get_mut(&task_key).unwrap();
+            active.progress.entries = vec![Entry {
+                text: "first".into(),
+                status: Status::Completed,
+            }];
+            active.progress.context = Some(Context {
+                used: 12_345_678,
+                capacity: None,
+            });
+            active.progress.apply(
+                crate::agent_progress::acp_tool(
+                    "call",
+                    &serde_json::json!({
+                        "title":"Run invoke_subagent",
+                        "rawInput":{"Role":"Alpha","TypeName":"explore"}
+                    }),
+                    false,
+                )
+                .unwrap(),
+            );
+        }
+        app.open_core_tab(MainView::Dashboard);
+        let _ = render_dashboard_test_buffer(&mut app, 128, 40);
+        let wide_hits = app.layout.dashboard_progress_hits.clone();
+        let agents_hit = *wide_hits
+            .iter()
+            .find(|hit| hit.reading == DashboardProgressReading::Agents)
+            .unwrap_or_else(|| panic!("wide agents hit: {wide_hits:?}"));
+        app.open_dashboard_progress_dialog(agents_hit);
+        let _ = render_dashboard_test_buffer(&mut app, 128, 40);
+        assert!(app.dashboard_progress_dialog.is_some());
+
+        // At the minimum card width the shared budget drops the agent count
+        // while keeping checklist and context; the open dialog closes.
+        let _ = render_dashboard_test_buffer(&mut app, 32, 40);
+        let narrow_hits = app.layout.dashboard_progress_hits.clone();
+        assert!(
+            !narrow_hits
+                .iter()
+                .any(|hit| hit.reading == DashboardProgressReading::Agents),
+            "{narrow_hits:?}"
+        );
+        assert!(
+            narrow_hits
+                .iter()
+                .any(|hit| hit.reading == DashboardProgressReading::Checklist),
+            "{narrow_hits:?}"
+        );
+        assert!(app.dashboard_progress_dialog.is_none());
+        // Re-rendering the narrow layout keeps the stale target absent.
+        let _ = render_dashboard_test_buffer(&mut app, 32, 40);
+        assert!(
+            !app.layout
+                .dashboard_progress_hits
+                .iter()
+                .any(|hit| hit.reading == DashboardProgressReading::Agents)
+        );
+        assert!(app.dashboard_progress_dialog.is_none());
+    }
+
+    #[test]
+    fn dashboard_chat_card_agents_dialog_is_live_and_reanchors() {
+        use crate::agent_progress::Update;
+
+        let (_temp, root) = crate::test_support::temp_utf8_dir();
+        let mut app = TuiApp::new(root.clone()).unwrap();
+        app.onboarding = None;
+        app.set_side_panel_visible(false);
+        let record = dashboard_test_interactive_session(
+            &root,
+            InteractiveHarness::Antigravity,
+            "Antigravity chat",
+            InteractiveSessionStatus::Running,
+        );
+        let session_id = record.id;
+        let mut tab = crate::tui::tests::codex_session_stub("Antigravity chat");
+        tab.session_id = session_id;
+        tab.harness = InteractiveHarness::Antigravity;
+        let batch = serde_json::json!({
+            "title":"Run invoke_subagent","status":"in_progress",
+            "rawInput":{"Subagents":[
+                {"Role":"Alpha","TypeName":"explore","Prompt":"chat child task","Model":"model-chat"},
+                {"Role":"Beta","TypeName":"review"}
+            ]}
+        });
+        tab.progress
+            .apply(crate::agent_progress::acp_tool("call", &batch, false).unwrap());
+        let tab_id = app.push_tab(MainTabKind::CodexSession(Box::new(tab)));
+        app.interactive_sessions = vec![record];
+        app.open_core_tab(MainView::Dashboard);
+        let focus_before = app.focus_pane;
+        let _ = render_dashboard_test_buffer(&mut app, 128, 40);
+        let hits = app.layout.dashboard_progress_hits.clone();
+        let agents_hit = *hits
+            .iter()
+            .find(|hit| hit.reading == DashboardProgressReading::Agents)
+            .unwrap_or_else(|| panic!("chat agents hit: {hits:?}"));
+        assert!(
+            hits.iter()
+                .all(|hit| hit.reading != DashboardProgressReading::Checklist)
+        );
+        assert_eq!(agents_hit.selection, TaskCardSelection::Session(session_id));
+        assert_eq!(agents_hit.task_id, Some(session_id));
+        assert_eq!(
+            agents_hit.source,
+            DashboardProgressSource::ChatSession(session_id)
+        );
+        app.open_dashboard_progress_dialog(agents_hit);
+        let buffer = render_dashboard_test_buffer(&mut app, 128, 40);
+        let text = dashboard_buffer_text(&buffer);
+        assert!(text.contains("Alpha"), "{text}");
+        assert!(text.contains("chat child task"), "{text}");
+        assert!(text.contains("model-chat"), "{text}");
+        let anchored = app
+            .dashboard_progress_dialog
+            .as_ref()
+            .expect("chat dialog stays open")
+            .clone();
+        assert_eq!(anchored.target, agents_hit);
+        // A live progress update is visible without reopening the dialog.
+        if let MainTabKind::CodexSession(chat) = &mut app
+            .tabs
+            .iter_mut()
+            .find(|tab| tab.id == tab_id)
+            .expect("chat tab")
+            .kind
+        {
+            chat.progress.apply(Update::AgentsGroup {
+                group_id: "call".into(),
+                status: "launched".into(),
+                batch_total: None,
+                launch_title: None,
+            });
+        }
+        let buffer = render_dashboard_test_buffer(&mut app, 36, 40);
+        let text = dashboard_buffer_text(&buffer);
+        assert!(text.contains("launched"), "{text}");
+        let reanchored = app
+            .dashboard_progress_dialog
+            .as_ref()
+            .expect("chat dialog follows live progress");
+        assert_eq!(reanchored.target.selection, agents_hit.selection);
+        assert_ne!(reanchored.target.card_area, agents_hit.card_area);
+        let fresh = app
+            .layout
+            .dashboard_progress_hits
+            .iter()
+            .find(|hit| hit.reading == DashboardProgressReading::Agents)
+            .expect("fresh chat agents hit");
+        assert_eq!(reanchored.target, *fresh);
+        assert_eq!(app.focus_pane, focus_before);
     }
 
     fn dashboard_test_task(root: &Utf8Path, title: &str, status: TaskStatus) -> RecentTask {

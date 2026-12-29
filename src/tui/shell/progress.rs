@@ -117,6 +117,8 @@ impl Progress {
                 "Subagents",
                 Style::default().fg(palette.accent),
             ));
+            let label_style = palette.muted_style();
+            let value_style = palette.text_style();
             for (index, a) in self.agents.iter().enumerate() {
                 lines.push(Line::from(format!(
                     "  #{} {} {}  {}",
@@ -125,6 +127,39 @@ impl Progress {
                     a.role,
                     a.status
                 )));
+                let batch = match (a.batch_position, a.batch_total) {
+                    (Some(position), Some(total)) => Some(format!("{position}/{total}")),
+                    _ => None,
+                };
+                if batch.is_some() || a.launch_title.is_some() {
+                    let mut spans = Vec::new();
+                    if let Some(batch) = &batch {
+                        spans.push(Span::styled("    Batch: ", label_style));
+                        spans.push(Span::styled(batch.clone(), value_style));
+                    }
+                    if let Some(title) = &a.launch_title {
+                        if !spans.is_empty() {
+                            spans.push(Span::styled(" · ", label_style));
+                        } else {
+                            spans.push(Span::styled("    ", label_style));
+                        }
+                        spans.push(Span::styled("Launch: ", label_style));
+                        spans.push(Span::styled(title.clone(), value_style));
+                    }
+                    lines.push(Line::from(spans));
+                }
+                if let Some(task) = &a.task {
+                    lines.push(Line::from(vec![
+                        Span::styled("    Task: ", label_style),
+                        Span::styled(task.clone(), value_style),
+                    ]));
+                }
+                if let Some(model) = &a.model {
+                    lines.push(Line::from(vec![
+                        Span::styled("    Model: ", label_style),
+                        Span::styled(model.clone(), value_style),
+                    ]));
+                }
             }
         }
         if lines.is_empty() {
@@ -414,12 +449,12 @@ impl TuiApp {
         self.progress_dialog = Some((id, offset));
     }
 
-    fn fresh_dashboard_checklist_hit(
+    fn fresh_dashboard_progress_hit(
         &self,
-        target: DashboardChecklistHit,
-    ) -> Option<DashboardChecklistHit> {
+        target: DashboardProgressHit,
+    ) -> Option<DashboardProgressHit> {
         self.layout
-            .dashboard_checklist_hits
+            .dashboard_progress_hits
             .iter()
             .find(|hit| {
                 hit.pane_id == target.pane_id
@@ -427,28 +462,29 @@ impl TuiApp {
                     && hit.selection == target.selection
                     && hit.task_id == target.task_id
                     && hit.source == target.source
+                    && hit.reading == target.reading
             })
             .copied()
     }
 
-    fn check_dashboard_checklist_dialog(&mut self) -> bool {
+    fn check_dashboard_progress_dialog(&mut self) -> bool {
         let Some(target) = self
-            .dashboard_checklist_dialog
+            .dashboard_progress_dialog
             .as_ref()
             .map(|dialog| dialog.target)
         else {
             return false;
         };
         let valid = self
-            .fresh_dashboard_checklist_hit(target)
-            .is_some_and(|fresh| self.dashboard_checklist_progress_for_hit(&fresh).is_some());
+            .fresh_dashboard_progress_hit(target)
+            .is_some_and(|fresh| self.dashboard_progress_for_hit(&fresh).is_some());
         if !valid {
-            self.dashboard_checklist_dialog = None;
+            self.dashboard_progress_dialog = None;
         }
         valid
     }
 
-    fn dashboard_checklist_dialog_superseded_by_other_overlay(&self) -> bool {
+    fn dashboard_progress_dialog_superseded_by_other_overlay(&self) -> bool {
         self.pending_quit.is_some()
             || self.tree.open
             || self.notifications.details_open()
@@ -463,58 +499,58 @@ impl TuiApp {
             || self.recovery_picker.is_some()
     }
 
-    pub(in crate::tui) fn dismiss_superseded_dashboard_checklist_dialog(&mut self) {
-        if self.dashboard_checklist_dialog.is_some()
-            && self.dashboard_checklist_dialog_superseded_by_other_overlay()
+    pub(in crate::tui) fn dismiss_superseded_dashboard_progress_dialog(&mut self) {
+        if self.dashboard_progress_dialog.is_some()
+            && self.dashboard_progress_dialog_superseded_by_other_overlay()
         {
-            self.dashboard_checklist_dialog = None;
+            self.dashboard_progress_dialog = None;
         }
     }
 
-    pub(in crate::tui) fn invalidate_dashboard_checklist_geometry(&mut self) {
-        if let Some(dialog) = self.dashboard_checklist_dialog.as_mut() {
+    pub(in crate::tui) fn invalidate_dashboard_progress_geometry(&mut self) {
+        if let Some(dialog) = self.dashboard_progress_dialog.as_mut() {
             dialog.rendered = None;
         }
     }
 
-    pub(in crate::tui) fn route_dashboard_checklist_input(
+    pub(in crate::tui) fn route_dashboard_progress_input(
         &mut self,
         handle: impl FnOnce(&mut Self),
     ) -> bool {
-        if self.dashboard_checklist_dialog.is_none() {
+        if self.dashboard_progress_dialog.is_none() {
             return false;
         }
-        if self.check_dashboard_checklist_dialog() {
+        if self.check_dashboard_progress_dialog() {
             handle(self);
         }
         true
     }
 
-    pub(in crate::tui) fn open_dashboard_checklist_dialog(&mut self, hit: DashboardChecklistHit) {
-        if self.dashboard_checklist_progress_for_hit(&hit).is_none() {
+    pub(in crate::tui) fn open_dashboard_progress_dialog(&mut self, hit: DashboardProgressHit) {
+        if self.dashboard_progress_for_hit(&hit).is_none() {
             return;
         }
         self.clear_transient_overlays();
-        self.dashboard_checklist_dialog = Some(DashboardChecklistDialog {
+        self.dashboard_progress_dialog = Some(DashboardProgressDialog {
             target: hit,
             scroll: ProgressScroll::default(),
             rendered: None,
         });
     }
 
-    pub(in crate::tui) fn dashboard_checklist_key(&mut self, key: KeyEvent) {
+    pub(in crate::tui) fn dashboard_progress_key(&mut self, key: KeyEvent) {
         if key.kind != KeyEventKind::Press {
             return;
         }
         match key.code {
-            KeyCode::Esc => self.dashboard_checklist_dialog = None,
+            KeyCode::Esc => self.dashboard_progress_dialog = None,
             KeyCode::Up
             | KeyCode::Down
             | KeyCode::PageUp
             | KeyCode::PageDown
             | KeyCode::Home
             | KeyCode::End => {
-                if let Some(dialog) = self.dashboard_checklist_dialog.as_mut() {
+                if let Some(dialog) = self.dashboard_progress_dialog.as_mut() {
                     dialog.scroll.scroll_key(key.code);
                 }
             }
@@ -522,7 +558,7 @@ impl TuiApp {
         }
     }
 
-    pub(in crate::tui) fn dashboard_checklist_mouse(&mut self, mouse: MouseEvent) {
+    pub(in crate::tui) fn dashboard_progress_mouse(&mut self, mouse: MouseEvent) {
         match mouse.kind {
             MouseEventKind::ScrollDown | MouseEventKind::ScrollUp => {
                 let code = if mouse.kind == MouseEventKind::ScrollDown {
@@ -530,46 +566,46 @@ impl TuiApp {
                 } else {
                     KeyCode::Up
                 };
-                if let Some(dialog) = self.dashboard_checklist_dialog.as_mut() {
+                if let Some(dialog) = self.dashboard_progress_dialog.as_mut() {
                     dialog.scroll.scroll_key(code);
                 }
             }
             MouseEventKind::Down(MouseButton::Left) => {
                 let Some((target, rendered)) = self
-                    .dashboard_checklist_dialog
+                    .dashboard_progress_dialog
                     .as_ref()
                     .map(|dialog| (dialog.target, dialog.rendered))
                 else {
                     return;
                 };
-                if let Some(fresh) = self.fresh_dashboard_checklist_hit(target)
+                if let Some(fresh) = self.fresh_dashboard_progress_hit(target)
                     && point_in_rect(mouse.column, mouse.row, fresh.area)
                 {
-                    self.dashboard_checklist_dialog = None;
+                    self.dashboard_progress_dialog = None;
                     return;
                 }
                 if rendered.is_some_and(|area| point_in_rect(mouse.column, mouse.row, area)) {
                     return;
                 }
-                self.dashboard_checklist_dialog = None;
+                self.dashboard_progress_dialog = None;
             }
             _ => {}
         }
     }
 
-    pub(in crate::tui) fn render_dashboard_checklist_dialog(
+    pub(in crate::tui) fn render_dashboard_progress_dialog(
         &mut self,
         frame: &mut Frame<'_>,
         root: Rect,
     ) -> bool {
         // Keep the scroll state local while borrowing live progress from the app.
-        let Some(mut dialog) = self.dashboard_checklist_dialog.take() else {
+        let Some(mut dialog) = self.dashboard_progress_dialog.take() else {
             return false;
         };
-        let Some(fresh) = self.fresh_dashboard_checklist_hit(dialog.target) else {
+        let Some(fresh) = self.fresh_dashboard_progress_hit(dialog.target) else {
             return false;
         };
-        let Some(progress) = self.dashboard_checklist_progress_for_hit(&fresh) else {
+        let Some(progress) = self.dashboard_progress_for_hit(&fresh) else {
             return false;
         };
         dialog.rendered = progress.render_anchored_progress_dialog(
@@ -585,7 +621,7 @@ impl TuiApp {
         }
         self.set_cursor_target(None);
         dialog.target = fresh;
-        self.dashboard_checklist_dialog = Some(dialog);
+        self.dashboard_progress_dialog = Some(dialog);
         true
     }
 }
@@ -694,6 +730,113 @@ mod tests {
         assert!(agents_only.has_dialog_content());
         agents_only.agents.clear();
         assert!(!agents_only.has_dialog_content());
+    }
+
+    #[test]
+    fn enriched_antigravity_details_show_only_reported_fields() {
+        let palette = ThemePalette::default();
+        let mut progress = Progress::default();
+        let batch = serde_json::json!({
+            "title":"Run invoke_subagent","status":"in_progress",
+            "rawInput":{"Subagents":[
+                {"Role":"Alpha","TypeName":"explore","Prompt":"inspect the parser","Model":"model-a"},
+                {"Role":"Beta","TypeName":"review"}
+            ]}
+        });
+        progress.apply(crate::agent_progress::acp_tool("call", &batch, false).unwrap());
+        let lines: Vec<String> = progress
+            .details(IconMode::Unicode, palette)
+            .iter()
+            .map(|line| line.to_string())
+            .collect();
+        assert_eq!(lines[0], "Subagents");
+        assert_eq!(lines[1], "  #1 Alpha explore  launching");
+        assert_eq!(lines[2], "    Batch: 1/2 · Launch: Run invoke_subagent");
+        assert_eq!(lines[3], "    Task: inspect the parser");
+        assert_eq!(lines[4], "    Model: model-a");
+        assert_eq!(lines[5], "  #2 Beta review  launching");
+        assert_eq!(lines[6], "    Batch: 2/2 · Launch: Run invoke_subagent");
+        assert_eq!(lines.len(), 7, "{lines:?}");
+        assert!(
+            lines.iter().all(|line| !line.contains("Activity")
+                && !line.contains("Message")
+                && !line.contains("latest")),
+            "{lines:?}"
+        );
+        // A single launch shows only its launch line, no batch or empty labels.
+        let mut single = Progress::default();
+        let solo = serde_json::json!({
+            "title":"Run invoke_subagent","status":"completed",
+            "rawInput":{"Role":"Solo","TypeName":"explore","Prompt":"do it"}
+        });
+        single.apply(crate::agent_progress::acp_tool("solo", &solo, false).unwrap());
+        let lines: Vec<String> = single
+            .details(IconMode::Unicode, palette)
+            .iter()
+            .map(|line| line.to_string())
+            .collect();
+        assert_eq!(lines[0], "Subagents");
+        assert_eq!(lines[1], "  #1 Solo explore  launched");
+        assert_eq!(lines[2], "    Launch: Run invoke_subagent");
+        assert_eq!(lines[3], "    Task: do it");
+        assert_eq!(lines.len(), 4, "{lines:?}");
+        assert!(
+            lines
+                .iter()
+                .all(|line| !line.contains("Batch:") && !line.contains("Model:"))
+        );
+        // Providers without launch details keep the single-line rows.
+        let mut plain = Progress::default();
+        let event = serde_json::json!({"threadId":"p","turnId":"t","item":{"type":"subAgentActivity","agentThreadId":"c","agentPath":"child","agentRole":"worker","kind":"running"}});
+        plain.apply(crate::agent_progress::codex("item/completed", &event, "p", "t").unwrap());
+        let lines: Vec<String> = plain
+            .details(IconMode::Unicode, palette)
+            .iter()
+            .map(|line| line.to_string())
+            .collect();
+        assert_eq!(lines, ["Subagents", "  #1 child worker  running"]);
+    }
+
+    #[test]
+    fn agents_only_progress_renders_anchored_dialog_and_scrolls_long_tasks() {
+        let mut progress = Progress::default();
+        let long_task = "word ".repeat(40).trim().to_owned();
+        let batch = serde_json::json!({
+            "title":"Run invoke_subagent","status":"in_progress",
+            "rawInput":{"Subagents":[
+                {"Role":"Alpha","TypeName":"explore","Prompt":long_task},
+                {"Role":"Beta","TypeName":"review","Prompt":"short task"}
+            ]}
+        });
+        progress.apply(crate::agent_progress::acp_tool("call", &batch, false).unwrap());
+        assert!(progress.has_dialog_content());
+        assert!(progress.entries.is_empty());
+        let mut scroll = ProgressScroll::default();
+        let (rect, buffer) = anchored_render(
+            &progress,
+            Rect::new(0, 0, 60, 10),
+            Rect::new(20, 1, 10, 1),
+            IconMode::Unicode,
+            &mut scroll,
+        );
+        let rect = rect.expect("agents-only anchored dialog");
+        let text = buffer_text(&buffer);
+        assert!(text.contains("Subagents"), "{text}");
+        assert!(text.contains("Batch: 1/2"), "{text}");
+        assert!(text.contains("word"), "{text}");
+        // The long task wraps, and scrolling reaches the second child.
+        scroll.scroll_key(KeyCode::End);
+        let (_, buffer) = anchored_render(
+            &progress,
+            Rect::new(0, 0, 60, 10),
+            Rect::new(20, 1, 10, 1),
+            IconMode::Unicode,
+            &mut scroll,
+        );
+        let text = buffer_text(&buffer);
+        assert!(text.contains("#2 Beta review"), "{text}");
+        assert!(text.contains("short task"), "{text}");
+        let _ = rect;
     }
 
     fn sample_progress() -> Progress {
@@ -813,7 +956,9 @@ mod tests {
         assert_eq!(lines[6], "  ○ Fourth pending");
         assert_eq!(lines[7], "Subagents");
         assert_eq!(lines[8], "  #1 Alpha researcher  launching");
-        assert_eq!(lines[9], "  #2 Beta reviewer  launching");
+        assert_eq!(lines[9], "    Launch: launch_subagent");
+        assert_eq!(lines[10], "  #2 Beta reviewer  launching");
+        assert_eq!(lines[11], "    Launch: launch_subagent");
         assert!(
             lines.iter().all(|line| !line.contains("Context window")
                 && !line.contains("tokens")
@@ -1137,7 +1282,7 @@ mod tests {
             IconMode::Unicode,
             &mut scroll,
         );
-        assert_eq!(rect, Some(Rect::new(17, 5, 36, 12)));
+        assert_eq!(rect, Some(Rect::new(17, 5, 36, 14)));
     }
 
     #[test]

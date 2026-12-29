@@ -340,7 +340,7 @@ fn composer_plain_enter_guard_scope(app: &TuiApp) -> bool {
     !app.dashboard_composer_busy() && composer_prompt_has_input(app)
 }
 
-#[cfg(any(windows, test))]
+#[cfg(windows)]
 pub(super) fn prepare_commit_completion(app: &TuiApp, converter: &mut WindowsVtInputConverter) {
     if app.dashboard_composer_busy()
         && composer_prompt_has_input(app)

@@ -30,6 +30,20 @@ use crate::workflows::types::{
 
 use super::*;
 
+#[cfg(unix)]
+fn commit_message_adapters(subject: &str, body: Option<&str>) -> HarnessAdapterMap {
+    let fake = Arc::new(FakeHarnessAdapter::with_actions([(
+        "queue_commit_message".to_owned(),
+        vec![FakeAction::json(json!({
+            "subject": subject,
+            "body": body
+        }))],
+    )]));
+    let mut adapters = HarnessAdapterMap::new();
+    adapters.insert(HarnessKind::Codex, fake);
+    adapters
+}
+
 #[derive(Default)]
 struct ReusingGitHubApiForQueue {
     pulls: Mutex<BTreeMap<String, GitHubPullRequest>>,

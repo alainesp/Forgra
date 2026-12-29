@@ -540,7 +540,7 @@ async fn selected_paths_commit_pathspec_magic_filename_does_not_broaden_staging(
 
     let report = QueueExecutor::new(
         root.clone(),
-        selected_path_commit_adapters("Add magic filename"),
+        commit_message_adapters("Add magic filename", None),
     )
     .drain()
     .await

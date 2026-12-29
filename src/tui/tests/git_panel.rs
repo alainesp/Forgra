@@ -155,6 +155,18 @@ fn branch_picker_candidates_parse_local_and_remote_refs() {
 }
 
 #[cfg(unix)]
+fn git_row_index(app: &TuiApp, matches: impl Fn(&GitPanelRow) -> bool) -> usize {
+    app.git_rows().iter().position(matches).expect("git row")
+}
+
+#[cfg(unix)]
+fn cached_git_paths(root: &Utf8Path) -> Vec<String> {
+    let bytes =
+        crate::git::run_git_bytes_at(root, ["diff", "--cached", "--name-only", "-z"]).unwrap();
+    crate::git::parse_nul_terminated_paths(&bytes)
+}
+
+#[cfg(unix)]
 #[test]
 fn git_panel_actions_use_decoded_control_character_paths_on_unix() {
     let (_temp, root) = temp_git_root();

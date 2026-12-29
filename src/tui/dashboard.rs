@@ -8228,9 +8228,10 @@ mod tests {
             if width == 128 {
                 assert!(badge.is_some(), "expected a difficulty badge at width 128");
                 assert_eq!(hits.len(), 1);
-                // Warm rendering rebuilds the identical target.
+                // Warm rendering rebuilds the identical content and target. Compare symbols
+                // because the running-card border intentionally blinks with wall-clock time.
                 let warm = render_dashboard_test_buffer(&mut app, width, 40);
-                assert_eq!(warm, buffer);
+                assert_eq!(dashboard_buffer_text(&warm), dashboard_buffer_text(&buffer));
                 assert_eq!(app.layout.dashboard_checklist_hits, hits);
             }
         }

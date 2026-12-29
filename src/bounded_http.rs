@@ -569,7 +569,7 @@ mod tests {
             let (mut stream, _) = listener.accept().unwrap();
             read_request(&mut stream);
             stream
-                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n")
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n")
                 .unwrap();
             thread::sleep(Duration::from_millis(500));
         });
@@ -595,7 +595,8 @@ mod tests {
             let (mut stream, _) = listener.accept().unwrap();
             read_request(&mut stream);
             thread::sleep(Duration::from_millis(500));
-            let _ = stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok");
+            let _ = stream
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok");
         });
 
         let config = BoundedHttpConfig {
@@ -639,7 +640,7 @@ mod tests {
             let (mut stream, _) = listener.accept().unwrap();
             read_request(&mut stream);
             stream
-                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 11\r\n\r\n")
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 11\r\nConnection: close\r\n\r\n")
                 .unwrap();
             for chunk in [b"{\"ok\"".as_slice(), b":", b"true", b"}"] {
                 stream.write_all(chunk).unwrap();
@@ -679,7 +680,7 @@ mod tests {
             let (mut stream, _) = listener.accept().unwrap();
             read_request(&mut stream);
             stream
-                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\n")
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\nConnection: close\r\n\r\n")
                 .unwrap();
             thread::sleep(Duration::from_millis(250));
         });
@@ -712,7 +713,9 @@ mod tests {
         thread::spawn(move || {
             let (mut stream, _) = listener.accept().unwrap();
             read_request(&mut stream);
-            stream.write_all(b"HTTP/1.1 200 OK\r\n\r\nabcd").unwrap();
+            stream
+                .write_all(b"HTTP/1.1 200 OK\r\nConnection: close\r\n\r\nabcd")
+                .unwrap();
         });
 
         let config = BoundedHttpConfig {
@@ -740,7 +743,7 @@ mod tests {
             read_request(&mut stream);
             stream
                 .write_all(
-                    b"HTTP/1.1 500 Internal Server Error\r\nContent-Length: 11\r\n\r\nhello world",
+                    b"HTTP/1.1 500 Internal Server Error\r\nContent-Length: 11\r\nConnection: close\r\n\r\nhello world",
                 )
                 .unwrap();
         });
@@ -778,12 +781,12 @@ mod tests {
                 if attempt == 0 {
                     stream
                         .write_all(
-                            b"HTTP/1.1 500 Internal Server Error\r\nContent-Length: 5\r\n\r\nretry",
+                            b"HTTP/1.1 500 Internal Server Error\r\nContent-Length: 5\r\nConnection: close\r\n\r\nretry",
                         )
                         .unwrap();
                 } else {
                     stream
-                        .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 11\r\n\r\n{\"ok\":true}")
+                        .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 11\r\nConnection: close\r\n\r\n{\"ok\":true}")
                         .unwrap();
                 }
             }
@@ -816,12 +819,14 @@ mod tests {
                 if attempt == 0 {
                     stream
                         .write_all(
-                            b"HTTP/1.1 429 Too Many Requests\r\nRetry-After: 1\r\nContent-Length: 5\r\n\r\nretry",
+                            b"HTTP/1.1 429 Too Many Requests\r\nRetry-After: 1\r\nContent-Length: 5\r\nConnection: close\r\n\r\nretry",
                         )
                         .unwrap();
                 } else {
                     stream
-                        .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok")
+                        .write_all(
+                            b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok",
+                        )
                         .unwrap();
                 }
             }
@@ -956,7 +961,9 @@ mod tests {
                 stream.set_read_timeout(Some(timeout)).unwrap();
                 stream.set_write_timeout(Some(timeout)).unwrap();
                 read_request(&mut stream);
-                let response = format!("HTTP/1.1 {status}\r\nContent-Length: 5\r\n\r\nretry");
+                let response = format!(
+                    "HTTP/1.1 {status}\r\nContent-Length: 5\r\nConnection: close\r\n\r\nretry"
+                );
                 stream.write_all(response.as_bytes()).unwrap();
             });
 

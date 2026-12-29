@@ -1133,7 +1133,7 @@ mod tests {
                 let body = serde_json::to_vec(&response).unwrap();
                 write!(
                     stream,
-                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n",
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n",
                     body.len()
                 )
                 .unwrap();

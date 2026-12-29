@@ -3598,6 +3598,7 @@ gemini-pro-orchestrator-neon\tOrchestrator (Neon)",
             original_path: Option<OsString>,
             joined_path: OsString,
         ) -> Self {
+            #[cfg_attr(not(windows), allow(unused_mut))]
             let mut originals = vec![
                 ("PATH", original_path),
                 (

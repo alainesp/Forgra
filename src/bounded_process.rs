@@ -18,6 +18,8 @@ pub(crate) const VSDEVCMD_TIMEOUT: Duration = Duration::from_secs(120);
 pub(crate) const LOCAL_GIT_TIMEOUT: Duration = Duration::from_secs(120);
 pub(crate) const REMOTE_GIT_TIMEOUT: Duration = Duration::from_secs(300);
 const KILLED_BLOCKING_OUTPUT_DRAIN_TIMEOUT: Duration = Duration::from_secs(2);
+#[cfg(unix)]
+const KILLED_PROCESS_GROUP_EXIT_TIMEOUT: Duration = Duration::from_secs(2);
 
 #[derive(Debug, Clone)]
 pub(crate) struct BoundedProcessTimeout {
@@ -159,8 +161,11 @@ fn wait_for_blocking_output(
         if StdInstant::now() >= options.deadline {
             let termination = process_tree.terminate(&mut child, &label);
             let _ = child.wait();
+            let reaped = process_tree.root_exited();
             let (stdout, stderr) = readers.collect_after_termination(options.termination);
-            termination.with_context(|| format!("terminating {label}"))?;
+            termination
+                .and(reaped)
+                .with_context(|| format!("terminating {label}"))?;
             return Err(BoundedProcessTimeout::new(label, options.timeout, stdout, stderr).into());
         }
         thread::sleep(
@@ -696,8 +701,11 @@ impl ProcessTreeCore {
         }
 
         #[cfg(unix)]
-        if let Some(result) = self.terminate_unix_process_group() {
-            return result;
+        if self.termination.is_process_tree() {
+            if let Some(result) = self.terminate_unix_process_group() {
+                result?;
+            }
+            self.wait_for_unix_process_group_exit()?;
         }
 
         Ok(())
@@ -709,17 +717,45 @@ impl ProcessTreeCore {
             return None;
         }
         self.termination_attempted = true;
-        let process_group = self.process_group.take()?;
+        let process_group = self.process_group?;
         let result = unsafe { libc::kill(-process_group, libc::SIGKILL) };
         if result == 0 {
             return Some(Ok(()));
         }
 
+        self.process_group = None;
         let error = io::Error::last_os_error();
         if error.raw_os_error() == Some(libc::ESRCH) {
             Some(Ok(()))
         } else {
             Some(Err(error))
+        }
+    }
+
+    #[cfg(unix)]
+    fn wait_for_unix_process_group_exit(&mut self) -> io::Result<()> {
+        let Some(process_group) = self.process_group else {
+            return Ok(());
+        };
+        let deadline = StdInstant::now() + KILLED_PROCESS_GROUP_EXIT_TIMEOUT;
+        loop {
+            let result = unsafe { libc::kill(-process_group, 0) };
+            if result == 0 {
+                if StdInstant::now() >= deadline {
+                    return Err(io::Error::new(
+                        io::ErrorKind::TimedOut,
+                        format!("process group {process_group} did not exit after SIGKILL"),
+                    ));
+                }
+                thread::sleep(Duration::from_millis(5));
+                continue;
+            }
+            self.process_group = None;
+            let error = io::Error::last_os_error();
+            if error.raw_os_error() == Some(libc::ESRCH) {
+                return Ok(());
+            }
+            return Err(error);
         }
     }
 }
@@ -1103,22 +1139,17 @@ mod tests {
         assert!(String::from_utf8_lossy(&output.stderr).contains(STDERR_MARKER));
     }
 
-    #[cfg(windows)]
     #[tokio::test]
     async fn async_timeout_waits_for_descendant_lock_release() {
         assert_async_tree_lock_released(false).await;
     }
 
-    #[cfg(windows)]
     #[tokio::test]
     async fn async_cancellation_waits_for_descendant_lock_release() {
         assert_async_tree_lock_released(true).await;
     }
 
-    #[cfg(windows)]
     async fn assert_async_tree_lock_released(cancel: bool) {
-        use std::os::windows::fs::OpenOptionsExt;
-
         let temp = tempfile::tempdir().unwrap();
         let lock_path = temp.path().join("descendant.lock");
         let ready_path = temp.path().join("ready.txt");
@@ -1126,7 +1157,7 @@ mod tests {
         command.env("FORGRA_FIXTURE_CHILD_MODE", "bounded-lock-parent");
         command.env("FORGRA_BOUNDED_LOCK_PATH", &lock_path);
         command.env("FORGRA_BOUNDED_LOCK_READY", &ready_path);
-        let label = "Windows async descendant lock test";
+        let label = "async descendant lock test";
         let termination = ProcessTermination::ProcessTree;
         configure_async_command(&mut command, termination);
         let child = command.spawn().expect("spawn lock parent");
@@ -1167,11 +1198,26 @@ mod tests {
             assert!(error.is::<BoundedProcessTimeout>(), "{error:#}");
         }
 
+        assert_descendant_lock_released(&lock_path);
+    }
+
+    #[cfg(windows)]
+    fn assert_descendant_lock_released(lock_path: &std::path::Path) {
+        use std::os::windows::fs::OpenOptionsExt;
+
         std::fs::OpenOptions::new()
             .read(true)
             .write(true)
             .share_mode(0)
             .open(lock_path)
+            .expect("descendant lock should be released before bounded command returns");
+    }
+
+    #[cfg(unix)]
+    fn assert_descendant_lock_released(lock_path: &std::path::Path) {
+        std::fs::File::open(lock_path)
+            .expect("open descendant lock")
+            .try_lock()
             .expect("descendant lock should be released before bounded command returns");
     }
 

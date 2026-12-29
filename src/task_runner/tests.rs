@@ -56,11 +56,6 @@ fn environment_assert_command(expected: &str) -> Vec<String> {
     ]
 }
 
-#[cfg(not(windows))]
-fn pwd_command() -> Vec<String> {
-    vec!["pwd".to_owned()]
-}
-
 fn command_step(id: &str) -> Step {
     Step::tool::<RunTestsResult>(
         id,

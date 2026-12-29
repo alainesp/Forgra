@@ -781,6 +781,28 @@ fn unix_tui_hangup_restores_terminal_and_removes_owner_file() {
 }
 
 #[cfg(unix)]
+fn run_git_status_at<const N: usize>(
+    root: &camino::Utf8Path,
+    args: [&str; N],
+) -> Result<(), String> {
+    let label = args.join(" ");
+    let output = std::process::Command::new("git")
+        .arg("-C")
+        .arg(root.as_str())
+        .args(args)
+        .output()
+        .expect("run git");
+    if output.status.success() {
+        Ok(())
+    } else {
+        Err(format!(
+            "git {label} failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        ))
+    }
+}
+
+#[cfg(unix)]
 fn check_unix_tui_shutdown(signal: libc::c_int) {
     for args in [&[][..], &["tui"][..]] {
         check_unix_tui_shutdown_case(signal, args);

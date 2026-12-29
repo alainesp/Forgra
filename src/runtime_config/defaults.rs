@@ -433,7 +433,7 @@ mod tests {
                 .minimum_difficulty,
             RefactorMinimum::Medium
         );
-        // An older version 1 snapshot without `subtasks` seeds the xHigh default.
+        // An older version 1 snapshot without `subtasks` seeds the Disabled default.
         let (_legacy, legacy) = temp_utf8_dir();
         fs::write(
             &path,
@@ -444,7 +444,7 @@ mod tests {
         let legacy_config = harness::load_validated_forgra_config(&legacy).unwrap();
         assert_eq!(
             legacy_config.subtasks.minimum_difficulty,
-            RefactorMinimum::XHigh
+            RefactorMinimum::Disabled
         );
         // A snapshot without `replan` seeds the Disabled default, while
         // Refactor keeps its 7+ default.

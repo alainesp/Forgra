@@ -160,12 +160,12 @@ fn onboarding_subtasks_threshold_inherits_cycles_resets_and_focuses() {
         app.onboarding.as_ref().unwrap().subtasks,
         RefactorMinimum::Disabled
     );
-    // Reset restores the xHigh default in the wizard only.
+    // Reset restores the Disabled default in the wizard only.
     app.handle_onboarding_key(key(KeyCode::Char(' ')), &tx)
         .unwrap();
     assert_eq!(
         app.onboarding.as_ref().unwrap().subtasks,
-        RefactorMinimum::XHigh
+        RefactorMinimum::Disabled
     );
 
     // With Review enabled, Subtasks sits after Effort and before Refactor
@@ -197,6 +197,33 @@ fn onboarding_subtasks_threshold_inherits_cycles_resets_and_focuses() {
             );
         }
     }
+}
+
+#[test]
+fn onboarding_fresh_wizard_starts_with_disabled_subtasks() {
+    use crate::harness_config::RefactorMinimum;
+
+    // No saved project threshold: the fresh wizard starts at Disabled and
+    // renders the automatic-execution hint without writing configuration.
+    let (_temp, root) = temp_root();
+    let mut app = TuiApp::new(root.clone()).unwrap();
+    assert_eq!(
+        app.onboarding.as_ref().unwrap().subtasks,
+        RefactorMinimum::Disabled
+    );
+    app.onboarding
+        .as_mut()
+        .unwrap()
+        .set_step(OnboardingStep::Tasks);
+    app.onboarding.as_mut().unwrap().setup_focus = OnboardingSetupFocus::Subtasks;
+    {
+        let _guard = super::super::guarded_fs::forbid_io();
+        let text = render_to_text(&mut app, 120, 40);
+        assert!(text.contains("Minimum auto-subtask difficulty"), "{text}");
+        assert!(text.contains("Disabled"), "{text}");
+        assert!(text.contains("Skip automatic subtasks."), "{text}");
+    }
+    assert!(!forgra_config_path(&root).exists());
 }
 
 #[test]
@@ -364,14 +391,14 @@ fn onboarding_setup_descriptions_follow_keys_without_io() {
     check(&[Tab, Left], "Reuse the original Implement effort.");
     check(&[Right, Right], "Raise effort one level per repair.");
     check(&[Char(' ')], "Raise effort as findings warrant.");
-    check(&[Tab, Right], "Skip automatic subtasks.");
-    check(&[Right], "Split all scored Auto Plans.");
+    check(&[Tab, Right], "Split all scored Auto Plans.");
     for threshold in ["4+", "7+", "9+"] {
         check(
             &[Right],
             &format!("Split scored Auto Plans rated {threshold}."),
         );
     }
+    check(&[Right], "Skip automatic subtasks.");
     check(&[Tab, Right], "Run Refactor on plans rated 9+.");
     check(&[Right], "Skip Refactor.");
     check(&[Right], "Run Refactor on all plans.");

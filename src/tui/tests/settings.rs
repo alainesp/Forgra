@@ -54,3 +54,52 @@ fn settings_mouse_opens_github_text_rows() {
         })
     ));
 }
+
+#[test]
+fn settings_subtasks_without_saved_threshold_displays_disabled_and_saves_choice() {
+    use crate::harness_config::RefactorMinimum;
+
+    // No .forgra/config.json exists: the missing subtasks threshold resolves
+    // to Disabled in Settings instead of the former 9+ default.
+    let (_temp, root) = temp_root();
+    assert!(!forgra_config_path(&root).exists());
+    let mut app = test_app(root.clone());
+    assert_eq!(
+        app.forgra_config.subtasks.minimum_difficulty,
+        RefactorMinimum::Disabled
+    );
+    app.open_core_tab(MainView::Settings);
+    let text = render_to_text(&mut app, 180, 36);
+    assert!(text.contains("Minimum auto-subtask difficulty"), "{text}");
+    assert!(
+        text.contains("Disables automatic subtask execution."),
+        "{text}"
+    );
+
+    // Explicitly choosing 9+ in the picker saves and displays that choice.
+    app.settings.selection =
+        SettingsSelection::Action(SettingsAction::MinimumAutoSubtaskDifficulty);
+    app.handle_settings_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+    assert!(
+        matches!(
+            app.settings.popover,
+            Some(SettingsPopover::MinimumDifficulty { selected: 4, .. })
+        ),
+        "{:?}",
+        app.settings.popover
+    );
+    app.handle_settings_key(KeyEvent::new(KeyCode::Up, KeyModifiers::NONE));
+    app.handle_settings_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+    assert_eq!(
+        app.forgra_config.subtasks.minimum_difficulty,
+        RefactorMinimum::XHigh
+    );
+    let saved: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(forgra_config_path(&root)).unwrap()).unwrap();
+    assert_eq!(saved["subtasks"]["minimum_difficulty"], "xhigh");
+    let text = render_to_text(&mut app, 180, 36);
+    assert!(
+        text.contains("Automatically runs subtasks only on 9+ Auto Plans."),
+        "{text}"
+    );
+}

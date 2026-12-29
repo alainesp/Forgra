@@ -783,7 +783,7 @@ impl Default for ReplanConfig {
 }
 
 pub(crate) fn default_subtasks_minimum() -> RefactorMinimum {
-    RefactorMinimum::XHigh
+    RefactorMinimum::Disabled
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -2751,7 +2751,7 @@ mod tests {
                 .unwrap()
                 .subtasks
                 .minimum_difficulty,
-            XHigh
+            Disabled
         );
         // Missing sections and fields default Replan to Disabled while
         // Refactor keeps its 7+ default; explicit values are preserved.
@@ -2781,7 +2781,7 @@ mod tests {
                 .unwrap()
                 .subtasks
                 .minimum_difficulty,
-            RefactorMinimum::XHigh
+            RefactorMinimum::Disabled
         );
         assert!(!path.exists(), "reads must not create configuration");
         fs::create_dir_all(path.parent().unwrap()).unwrap();
@@ -2792,7 +2792,7 @@ mod tests {
                     .unwrap()
                     .subtasks
                     .minimum_difficulty,
-                RefactorMinimum::XHigh
+                RefactorMinimum::Disabled
             );
             assert_eq!(fs::read_to_string(&path).unwrap(), raw);
         }

@@ -665,6 +665,57 @@ fn review_minimum_queued_launch_uses_target_repository() {
 }
 
 #[test]
+fn subtasks_minimum_preparation_freezes_missing_default_and_explicit_threshold() {
+    use crate::harness_config::{RefactorMinimum, update_subtasks_minimum};
+
+    // A project with no saved subtasks threshold freezes Disabled into a
+    // new task prepared for its target repository.
+    let (_workspace, base) = temp_git_repo();
+    let (_repo, target) = temp_git_repo();
+    let (task, manifest) = crate::launch_manifest::prepare_triggered_workflow_launch(
+        &base,
+        "plan_implement_review",
+        workflow_input(&target, "split changes"),
+        1,
+        TaskOptions::default(),
+    )
+    .unwrap();
+    assert_eq!(
+        manifest.workflow_options().unwrap().subtasks_minimum,
+        RefactorMinimum::Disabled
+    );
+    let store = ArtifactStore::open(&base, task.task_id).unwrap();
+    let metadata = store.read_metadata().unwrap();
+    assert_eq!(
+        metadata.runtime_options.unwrap().subtasks_minimum,
+        RefactorMinimum::Disabled
+    );
+
+    // An explicitly configured threshold remains frozen as configured even
+    // after the project setting changes.
+    update_subtasks_minimum(&target, RefactorMinimum::XHigh).unwrap();
+    let (task, manifest) = crate::launch_manifest::prepare_triggered_workflow_launch(
+        &base,
+        "plan_implement_review",
+        workflow_input(&target, "split more changes"),
+        1,
+        TaskOptions::default(),
+    )
+    .unwrap();
+    assert_eq!(
+        manifest.workflow_options().unwrap().subtasks_minimum,
+        RefactorMinimum::XHigh
+    );
+    update_subtasks_minimum(&target, RefactorMinimum::Low).unwrap();
+    let store = ArtifactStore::open(&base, task.task_id).unwrap();
+    let metadata = store.read_metadata().unwrap();
+    assert_eq!(
+        metadata.runtime_options.unwrap().subtasks_minimum,
+        RefactorMinimum::XHigh
+    );
+}
+
+#[test]
 fn review_minimum_matrix_and_legacy_options() {
     use ReviewImpact::*;
     for (minimum, expected) in [

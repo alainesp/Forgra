@@ -3359,6 +3359,13 @@ async fn run_prompt<W: tokio::io::AsyncWrite + Unpin, R: tokio::io::AsyncRead + 
                                 let state = calls.entry(id.to_owned()).or_insert_with(|| json!({}));
                                 merge_tool_update(state, u);
                                 if current
+                                    && provider == Provider::Antigravity
+                                    && let Some(checklist_update) =
+                                        crate::agent_progress::antigravity_checklist(state, u)
+                                {
+                                    host.progress(checklist_update);
+                                }
+                                if current
                                     && let Some(update) = crate::agent_progress::acp_tool(
                                         id,
                                         state,

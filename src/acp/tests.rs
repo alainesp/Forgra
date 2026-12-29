@@ -1,5 +1,6 @@
 mod idle_recovery;
 mod permissions;
+mod progress;
 mod providers;
 mod questions;
 mod sessions;
@@ -138,6 +139,7 @@ fn test_host() -> (TestHost, mpsc::UnboundedReceiver<(Value, ReplySender)>) {
         first_model: None,
         continuation: None,
         progress: Default::default(),
+        progress_updates: vec![],
         live_tools: vec![],
         snapshots: vec![],
         counts: vec![],
@@ -190,6 +192,7 @@ struct TestHost {
     provider_defaults: bool,
     continuation: Option<String>,
     progress: crate::agent_progress::Progress,
+    progress_updates: Vec<crate::agent_progress::Update>,
     live_tools: Vec<Value>,
     live: Option<live_usage::LiveUsageHandle>,
     idle_timeout: Option<Duration>,
@@ -288,6 +291,7 @@ impl Host for TestHost {
     }
 
     fn progress(&mut self, update: crate::agent_progress::Update) {
+        self.progress_updates.push(update.clone());
         self.progress.apply(update);
     }
 

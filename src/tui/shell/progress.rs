@@ -686,6 +686,38 @@ mod tests {
     }
 
     #[test]
+    fn antigravity_update_steps_replacement_count_label() {
+        fn call(steps: serde_json::Value) -> Update {
+            let wire = serde_json::json!({
+                "title": "Run update_steps",
+                "rawInput": {"steps": steps},
+            });
+            crate::agent_progress::antigravity_checklist(&wire, &wire).unwrap()
+        }
+        let mut initial = Vec::new();
+        for i in 1..=9 {
+            initial.push(serde_json::json!({
+                "title": format!("Step {i}"),
+                "status": if i == 1 { "in_progress" } else { "pending" },
+            }));
+        }
+        let mut progress = Progress::default();
+        progress.apply(call(serde_json::json!(initial)));
+        assert_eq!(progress.count_label().as_deref(), Some("0/9"));
+
+        let replacement = (1..=3)
+            .map(|i| {
+                serde_json::json!({
+                    "title": format!("Done {i}"),
+                    "status": "done",
+                })
+            })
+            .collect::<Vec<_>>();
+        progress.apply(call(serde_json::json!(replacement)));
+        assert_eq!(progress.count_label().as_deref(), Some("3/3"));
+    }
+
+    #[test]
     fn agent_progress_dialog_content_ignores_context_alone() {
         let context = Some(Context {
             used: 42000,

@@ -385,8 +385,7 @@ fn swarm_task_text(task: &Value) -> Option<String> {
     )
 }
 
-pub(crate) fn acp_tool(id: &str, state: &Value, known: bool) -> Option<Update> {
-    let input = &state["rawInput"];
+fn normalized_tool_name(state: &Value) -> String {
     let title = state["title"].as_str().unwrap_or_default();
     let swarm = &state["_meta"]["antigravity"]["swarm"];
     let tool = swarm["tool"]
@@ -400,11 +399,19 @@ pub(crate) fn acp_tool(id: &str, state: &Value, known: bool) -> Option<Update> {
         .collect::<String>()
         .to_ascii_lowercase()
         .replace(['_', '-', ' '], "");
-    let tool = tool
-        .strip_prefix("running")
+    tool.strip_prefix("running")
         .or_else(|| tool.strip_prefix("run"))
         .unwrap_or(&tool)
-        .trim_end_matches('?');
+        .trim_end_matches('?')
+        .to_owned()
+}
+
+pub(crate) fn acp_tool(id: &str, state: &Value, known: bool) -> Option<Update> {
+    let input = &state["rawInput"];
+    let title = state["title"].as_str().unwrap_or_default();
+    let swarm = &state["_meta"]["antigravity"]["swarm"];
+    let tool = normalized_tool_name(state);
+    let tool = tool.as_str();
     let swarm_action = swarm["action"]
         .as_str()
         .or_else(|| input["action"].as_str());
@@ -586,7 +593,34 @@ fn context(used: &Value, size: &Value) -> Option<Update> {
     })))
 }
 
-fn checklist(items: &Value, field: &str, active: &str) -> Option<Update> {
+fn acp_plan_status(status: &str) -> Option<Status> {
+    match status {
+        "pending" => Some(Status::Pending),
+        "completed" => Some(Status::Completed),
+        "in_progress" => Some(Status::Active),
+        _ => None,
+    }
+}
+
+fn codex_plan_status(status: &str) -> Option<Status> {
+    match status {
+        "pending" => Some(Status::Pending),
+        "completed" => Some(Status::Completed),
+        "inProgress" => Some(Status::Active),
+        _ => None,
+    }
+}
+
+fn antigravity_step_status(status: &str) -> Option<Status> {
+    match status {
+        "pending" => Some(Status::Pending),
+        "in_progress" => Some(Status::Active),
+        "done" | "completed" => Some(Status::Completed),
+        _ => None,
+    }
+}
+
+fn checklist(items: &Value, field: &str, status: fn(&str) -> Option<Status>) -> Option<Update> {
     let items = items.as_array()?;
     if items.len() > 512 {
         return None;
@@ -594,12 +628,7 @@ fn checklist(items: &Value, field: &str, active: &str) -> Option<Update> {
     let entries = items
         .iter()
         .map(|item| {
-            let status = match item["status"].as_str()? {
-                "pending" => Status::Pending,
-                "completed" => Status::Completed,
-                s if s == active => Status::Active,
-                _ => return None,
-            };
+            let status = status(item["status"].as_str()?)?;
             let text: String = item[field]
                 .as_str()?
                 .chars()
@@ -627,9 +656,20 @@ fn checklist(items: &Value, field: &str, active: &str) -> Option<Update> {
 pub(crate) fn acp(update: &Value) -> Option<Update> {
     match update["sessionUpdate"].as_str()? {
         "usage_update" => context(&update["used"], &update["size"]),
-        "plan" => checklist(&update["entries"], "content", "in_progress"),
+        "plan" => checklist(&update["entries"], "content", acp_plan_status),
         _ => None,
     }
+}
+
+/// Antigravity reports its checklist as an `update_steps` tool call. Only the
+/// steps carried by the incoming wire update count, so a later status-only
+/// update for an older call cannot replay its stale checklist.
+pub(crate) fn antigravity_checklist(state: &Value, update: &Value) -> Option<Update> {
+    if normalized_tool_name(state) != "updatesteps" {
+        return None;
+    }
+    let steps = update.pointer("/rawInput/steps")?;
+    checklist(steps, "title", antigravity_step_status)
 }
 
 pub(crate) fn codex(method: &str, params: &Value, thread: &str, turn: &str) -> Option<Update> {
@@ -647,7 +687,7 @@ pub(crate) fn codex(method: &str, params: &Value, thread: &str, turn: &str) -> O
             (!from.is_empty() && !to.is_empty() && from != to).then_some(Update::Context(None))
         }
         "item/started" | "item/updated" | "item/completed" => codex_agents(&params["item"]),
-        "turn/plan/updated" => checklist(&params["plan"], "step", "inProgress"),
+        "turn/plan/updated" => checklist(&params["plan"], "step", codex_plan_status),
         _ => None,
     }
 }
@@ -1182,5 +1222,234 @@ mod tests {
         assert!(p.context.is_some());
         p.apply(Update::Reset);
         assert_eq!(p, Progress::default());
+    }
+
+    fn update_steps(title: &str, steps: Value) -> Option<Update> {
+        let call = json!({"title": title, "rawInput": {"steps": steps}});
+        antigravity_checklist(&call, &call)
+    }
+
+    fn step(title: &str, status: &str) -> Value {
+        json!({"title": title, "status": status})
+    }
+
+    #[test]
+    fn antigravity_update_steps_recognition_and_status_mapping() {
+        let steps = json!([
+            step("First", "pending"),
+            step("Second", "in_progress"),
+            step("Third", "done"),
+            step("Fourth", "completed"),
+        ]);
+        let expected = Some(Update::Checklist(vec![
+            Entry {
+                text: "First".into(),
+                status: Status::Pending,
+            },
+            Entry {
+                text: "Second".into(),
+                status: Status::Active,
+            },
+            Entry {
+                text: "Third".into(),
+                status: Status::Completed,
+            },
+            Entry {
+                text: "Fourth".into(),
+                status: Status::Completed,
+            },
+        ]));
+        for title in [
+            "Run update_steps",
+            "Running update_steps",
+            "update_steps",
+            "update-steps",
+            "Update Steps",
+        ] {
+            assert_eq!(update_steps(title, steps.clone()), expected, "{title}");
+        }
+        for call in [
+            json!({"name": "update_steps", "rawInput": {"steps": steps}}),
+            json!({"toolName": "update_steps", "rawInput": {"steps": steps}}),
+            json!({"_meta": {"toolName": "update_steps"}, "rawInput": {"steps": steps}}),
+        ] {
+            assert_eq!(antigravity_checklist(&call, &call), expected, "{call}");
+        }
+        let call = json!({
+            "_meta": {"antigravity": {"swarm": {"tool": "update_steps"}}},
+            "title": "something else",
+            "rawInput": {"steps": steps},
+        });
+        assert_eq!(antigravity_checklist(&call, &call), expected);
+        for title in ["update_plan", "update_steps_extra", "swarm"] {
+            assert_eq!(update_steps(title, steps.clone()), None, "{title}");
+        }
+    }
+
+    #[test]
+    fn antigravity_update_steps_rejects_unsupported_statuses() {
+        for status in ["failed", "skipped", "cancelled", "inProgress", "DONE", ""] {
+            assert_eq!(
+                update_steps("update_steps", json!([step("Task", status)])),
+                None,
+                "{status}"
+            );
+        }
+        // Antigravity-only aliases stay out of the ACP plan and Codex paths.
+        assert!(
+            acp(&json!({"sessionUpdate": "plan", "entries": [
+                {"content": "Task", "status": "done"}
+            ]}))
+            .is_none()
+        );
+        assert!(
+            codex(
+                "turn/plan/updated",
+                &json!({"threadId": "a", "turnId": "b", "plan": [
+                    {"step": "Task", "status": "done"}
+                ]}),
+                "a",
+                "b",
+            )
+            .is_none()
+        );
+        assert!(
+            acp(&json!({"sessionUpdate": "plan", "entries": [
+                {"content": "Task", "status": "inProgress"}
+            ]}))
+            .is_none()
+        );
+        assert!(
+            codex(
+                "turn/plan/updated",
+                &json!({"threadId": "a", "turnId": "b", "plan": [
+                    {"step": "Task", "status": "in_progress"}
+                ]}),
+                "a",
+                "b",
+            )
+            .is_none()
+        );
+    }
+
+    #[test]
+    fn antigravity_update_steps_sanitizes_labels_and_enforces_limits() {
+        let long =
+            update_steps("update_steps", json!([step(&"x".repeat(900), "pending")])).unwrap();
+        let Update::Checklist(entries) = long else {
+            panic!("expected checklist");
+        };
+        assert_eq!(entries[0].text.len(), 512);
+
+        let messy = update_steps(
+            "update_steps",
+            json!([step("  a\u{202e}b\tc\u{2066}d  ", "pending")]),
+        )
+        .unwrap();
+        let Update::Checklist(entries) = messy else {
+            panic!("expected checklist");
+        };
+        assert_eq!(entries[0].text, "a b c d");
+
+        for label in ["", "   ", "\t\n"] {
+            assert_eq!(
+                update_steps("update_steps", json!([step(label, "pending")])),
+                None,
+                "{label:?}"
+            );
+        }
+
+        let max: Vec<Value> = (0..512).map(|_| step("Task", "pending")).collect();
+        assert!(update_steps("update_steps", Value::Array(max)).is_some());
+        let over: Vec<Value> = (0..513).map(|_| step("Task", "pending")).collect();
+        assert_eq!(update_steps("update_steps", Value::Array(over)), None);
+    }
+
+    #[test]
+    fn antigravity_update_steps_rejects_malformed_payloads() {
+        let state = json!({"title": "Run update_steps"});
+        for update in [
+            json!({"title": "Run update_steps"}),
+            json!({"title": "Run update_steps", "rawInput": "steps"}),
+            json!({"title": "Run update_steps", "rawInput": {}}),
+            json!({"title": "Run update_steps", "rawInput": {"steps": {}}}),
+            json!({"title": "Run update_steps", "rawInput": {"steps": "x"}}),
+            json!({"title": "Run update_steps", "rawInput": {"steps": ["Task"]}}),
+            json!({"title": "Run update_steps", "rawInput": {"steps": [42]}}),
+            json!({"title": "Run update_steps", "rawInput": {"steps": [null]}}),
+            json!({"title": "Run update_steps", "rawInput": {"steps": [{"status": "pending"}]}}),
+            json!({"title": "Run update_steps", "rawInput": {"steps": [{"title": 7, "status": "pending"}]}}),
+            json!({"title": "Run update_steps", "rawInput": {"steps": [{"title": "Task"}]}}),
+            json!({"title": "Run update_steps", "rawInput": {"steps": [{"title": "Task", "status": 1}]}}),
+            json!({"title": "Run update_steps", "rawInput": {"steps": [
+                {"title": "Good", "status": "pending"},
+                {"title": "Bad", "status": "failed"},
+            ]}}),
+        ] {
+            assert_eq!(antigravity_checklist(&state, &update), None, "{update}");
+        }
+    }
+
+    #[test]
+    fn antigravity_update_steps_replaces_clears_and_never_replays() {
+        let mut progress = Progress::default();
+        let initial: Vec<Value> = (1..=9)
+            .map(|i| step(&format!("Initial {i}"), "pending"))
+            .collect();
+        progress.apply(update_steps("Run update_steps", json!(initial)).unwrap());
+        assert_eq!(progress.entries.len(), 9);
+
+        let replacement = json!([
+            step("Replacement 1", "done"),
+            step("Replacement 2", "done"),
+            step("Replacement 3", "completed"),
+        ]);
+        progress.apply(update_steps("update_steps", replacement).unwrap());
+        assert_eq!(progress.entries.len(), 3);
+        assert_eq!(progress.entries[0].text, "Replacement 1");
+        assert!(
+            progress
+                .entries
+                .iter()
+                .all(|e| e.status == Status::Completed)
+        );
+
+        // An invalid list leaves the previous checklist intact.
+        assert_eq!(
+            update_steps("update_steps", json!([step("Bad", "skipped")])),
+            None
+        );
+        assert_eq!(progress.entries.len(), 3);
+        assert_eq!(progress.entries[0].text, "Replacement 1");
+
+        // An explicitly empty list clears the checklist.
+        assert_eq!(
+            update_steps("update_steps", json!([])),
+            Some(Update::Checklist(vec![]))
+        );
+        progress.apply(update_steps("update_steps", json!([])).unwrap());
+        assert!(progress.entries.is_empty());
+
+        // A status-only update returns nothing even when the accumulated
+        // state still carries the earlier steps payload.
+        let state = json!({
+            "title": "Run update_steps",
+            "rawInput": {"steps": [step("Stale", "pending")]},
+        });
+        let late = json!({
+            "sessionUpdate": "tool_call_update",
+            "toolCallId": "old",
+            "status": "completed",
+        });
+        assert_eq!(antigravity_checklist(&state, &late), None);
+        let late_with_other_input = json!({
+            "sessionUpdate": "tool_call_update",
+            "toolCallId": "old",
+            "rawInput": {"other": true},
+        });
+        assert_eq!(antigravity_checklist(&state, &late_with_other_input), None);
+
+        // update_steps is a checklist, never a subagent launch.
+        assert_eq!(acp_tool("call", &state), None);
     }
 }

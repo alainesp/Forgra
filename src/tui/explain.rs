@@ -18,14 +18,25 @@ pub(super) enum Outcome {
     Unavailable,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(super) enum Presentation {
+    #[default]
+    Inline,
+    Reader,
+}
+
 #[derive(Default)]
 pub(super) struct Panel {
     pub open: bool,
-    pub compact: bool,
+    pub presentation: Presentation,
+    pub sticky_reader: bool,
     pub button: Rect,
     pub body: Rect,
     pub offset: usize,
     pub max: usize,
+    pub viewport: usize,
+    pub(super) anchor: (usize, usize),
+    pub(super) cached_width: Option<usize>,
     running: Option<(Uuid, CancellationToken)>,
     result: Option<Outcome>,
 }
@@ -39,17 +50,46 @@ impl Drop for Panel {
 impl Panel {
     pub fn close(&mut self) {
         self.open = false;
+        self.presentation = Presentation::Inline;
+        self.sticky_reader = false;
         self.body = Rect::default();
         if let Some((_, token)) = self.running.take() {
             token.cancel();
         }
     }
 
+    pub(super) fn reset_reading(&mut self) {
+        self.offset = 0;
+        self.max = 0;
+        self.viewport = 0;
+        self.anchor = (0, 0);
+        self.cached_width = None;
+        self.presentation = Presentation::Inline;
+        self.sticky_reader = false;
+    }
+
     pub fn finish(&mut self, request: Uuid, result: Outcome) {
         if self.running.as_ref().is_some_and(|(id, _)| *id == request) {
             self.running = None;
             self.result = Some(result);
+            self.presentation = Presentation::Inline;
+            self.sticky_reader = false;
         }
+    }
+
+    #[cfg(test)]
+    pub(super) fn with_text_for_test(text: &str) -> Self {
+        let mut panel = Self::default();
+        panel.open = true;
+        panel.result = Some(Outcome::Text {
+            text: text.to_owned(),
+            cost: "$0.01".to_owned(),
+        });
+        panel
+    }
+
+    pub fn is_reader(&self) -> bool {
+        self.open && self.presentation == Presentation::Reader && self.result.is_some()
     }
 
     pub fn loading(&self) -> bool {
@@ -87,7 +127,108 @@ impl Panel {
 
     pub fn scroll(&mut self, delta: isize) {
         self.offset = self.offset.saturating_add_signed(delta).min(self.max);
+        self.sync_anchor();
     }
+
+    pub fn scroll_page(&mut self, direction: isize) {
+        let page = self.viewport.max(1) as isize;
+        self.scroll(direction.signum() * page);
+    }
+
+    pub fn scroll_home(&mut self) {
+        self.offset = 0;
+        self.sync_anchor();
+    }
+
+    pub fn scroll_end(&mut self) {
+        self.offset = self.max;
+        self.sync_anchor();
+    }
+
+    pub(super) fn apply_viewport(
+        &mut self,
+        rows: &[PanelWrappedRow],
+        viewport: usize,
+        width: usize,
+    ) {
+        let max = rows.len().saturating_sub(viewport);
+        let anchor_row = panel_row_for_anchor(rows, self.anchor);
+        self.offset = anchor_row.min(max);
+        // Keep the original passage when it is merely clamped into viewport range;
+        // a later resize can then return it to the top.
+        if self.offset == anchor_row
+            && let Some(row) = rows.get(self.offset)
+        {
+            self.anchor = row.anchor;
+        }
+        self.max = max;
+        self.viewport = viewport;
+        self.cached_width = Some(width);
+    }
+
+    fn sync_anchor(&mut self) {
+        let Some(width) = self.cached_width else {
+            if self.offset == 0 {
+                self.anchor = (0, 0);
+            }
+            return;
+        };
+        let rows = wrap_panel_text(self.text(), width);
+        if let Some(row) = rows.get(self.offset) {
+            self.anchor = row.anchor;
+        } else if self.offset == 0 {
+            self.anchor = (0, 0);
+        }
+    }
+}
+
+pub(super) struct PanelWrappedRow {
+    pub text: String,
+    pub anchor: (usize, usize),
+}
+
+pub(super) fn wrap_panel_text(text: &str, width: usize) -> Vec<PanelWrappedRow> {
+    let mut rows = Vec::new();
+    for (line_index, line) in text.lines().enumerate() {
+        let graphemes = question_wrap_graphemes(line);
+        dialog_wrap_line(line, &graphemes, width, |start, row| {
+            rows.push(PanelWrappedRow {
+                text: row,
+                anchor: (line_index, start),
+            });
+        });
+    }
+    if rows.is_empty() {
+        rows.push(PanelWrappedRow {
+            text: String::new(),
+            anchor: (0, 0),
+        });
+    }
+    rows
+}
+
+pub(super) fn panel_row_for_anchor(rows: &[PanelWrappedRow], anchor: (usize, usize)) -> usize {
+    if rows.is_empty() {
+        return 0;
+    }
+    let (line, character) = anchor;
+    let mut last_same_line = None;
+    for (index, row) in rows.iter().enumerate() {
+        if row.anchor.0 > line {
+            return last_same_line.unwrap_or(index);
+        }
+        if row.anchor.0 == line {
+            last_same_line = Some(index);
+            if row.anchor.1 > character {
+                return if index > 0 && rows[index - 1].anchor.0 == line {
+                    index - 1
+                } else {
+                    index
+                };
+            }
+        }
+    }
+    last_same_line.unwrap_or(rows.len() - 1)
 }
 
 impl UserQuestionDialog {
@@ -157,6 +298,8 @@ impl TuiApp {
         }
         if !panel.open && cached {
             panel.open = true;
+            panel.presentation = Presentation::Inline;
+            panel.sticky_reader = false;
             return;
         }
         if !self.ensure_workspace_owner("explain questions") {
@@ -239,9 +382,8 @@ impl TuiApp {
         let token = CancellationToken::new();
         let request = Uuid::new_v4();
         panel.open = true;
-        panel.offset = 0;
+        panel.reset_reading();
         panel.result = None;
-        panel.compact = false;
         panel.body = Rect::default();
         panel.running = Some((request, token.clone()));
         let tx = tx.clone();
@@ -1415,11 +1557,8 @@ mod tests {
         }
         let token = CancellationToken::new();
         let stale = Uuid::new_v4();
-        let mut p = Panel {
-            running: Some((stale, token.clone())),
-            result: None,
-            ..Default::default()
-        };
+        let mut p = Panel::default();
+        p.running = Some((stale, token.clone()));
         p.close();
         assert!(token.is_cancelled());
         let fresh = Uuid::new_v4();

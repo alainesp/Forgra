@@ -1371,7 +1371,7 @@ impl TuiApp {
                         self.explain_action(&question, app_tx);
                         return Ok(Some(false));
                     }
-                    if (panel.open && panel.compact) || point_in_rect(column, row, panel.body) {
+                    if point_in_rect(column, row, panel.body) {
                         return Ok(Some(false));
                     }
                 }
@@ -1897,7 +1897,7 @@ impl TuiApp {
                         .and_then(|q| q.explain_id())
                         .and_then(|id| self.explanations.get_mut(&id))
                         && panel.open
-                        && (panel.compact || point_in_rect(column, row, panel.body))
+                        && point_in_rect(column, row, panel.body)
                     {
                         panel.scroll(delta);
                         return;

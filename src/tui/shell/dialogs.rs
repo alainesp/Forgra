@@ -478,7 +478,7 @@ fn render_selectable_body(
 }
 
 #[derive(Debug, Clone)]
-struct DialogWrapChar {
+pub(in crate::tui) struct DialogWrapChar {
     byte_start: usize,
     ch: char,
     width: usize,
@@ -512,7 +512,7 @@ fn dialog_wrap_chars(line: &str) -> Vec<DialogWrapChar> {
         .collect()
 }
 
-fn question_wrap_graphemes(line: &str) -> Vec<DialogWrapChar> {
+pub(in crate::tui) fn question_wrap_graphemes(line: &str) -> Vec<DialogWrapChar> {
     // Match Paragraph's cell widths and keep each grapheme intact at row breaks.
     line.grapheme_indices(true)
         .map(|(byte_start, symbol)| {
@@ -530,7 +530,7 @@ fn question_wrap_graphemes(line: &str) -> Vec<DialogWrapChar> {
         .collect()
 }
 
-fn dialog_wrap_line(
+pub(in crate::tui) fn dialog_wrap_line(
     line: &str,
     chars: &[DialogWrapChar],
     width: usize,
@@ -3696,9 +3696,9 @@ mod tests {
                 QuestionControls {
                     selected: 0,
                     editing: false,
-                    compact: false,
                     header_action: 0,
-                    panel_rows: 0,
+                    panel_text: None,
+                    panel_sticky_reader: false,
                     multi: false,
                     other_index: None,
                     checked_options: &std::collections::BTreeSet::new(),
@@ -4985,16 +4985,11 @@ pub(in crate::tui) fn render_user_question_dialog(
         .map_or(0, |state| state.selected_option)
         .min(question.options.len().saturating_sub(1));
     let editing = text_only || state.as_deref().is_some_and(|state| state.editing_notes);
-    let open = panel.as_ref().is_some_and(|p| p.open);
-    if let Some(p) = panel.as_mut() {
-        p.compact = area.height < 16 && !p.loading();
-    }
-    let compact = panel.as_ref().is_some_and(|p| p.open && p.compact);
-    let extra = if open && panel.as_ref().is_some_and(|p| !p.loading()) {
-        (area.height / 3).min(12)
-    } else {
-        0
-    };
+    let panel_text = panel
+        .as_deref()
+        .filter(|p| p.open && !p.loading())
+        .map(|p| p.text());
+    let panel_sticky_reader = panel.as_deref().is_some_and(|p| p.open && p.sticky_reader);
 
     let permission_title = state.as_deref().and_then(|s| s.permission_title.clone());
     let details_available = permission_title.is_some();
@@ -5027,11 +5022,11 @@ pub(in crate::tui) fn render_user_question_dialog(
         QuestionControls {
             selected,
             editing,
-            compact,
             header_action: panel_header_action
                 .saturating_add(details_header_action)
                 .saturating_add(header_gap),
-            panel_rows: extra,
+            panel_text,
+            panel_sticky_reader,
             multi,
             other_index,
             checked_options: &checked_options,
@@ -5068,7 +5063,11 @@ pub(in crate::tui) fn render_user_question_dialog(
         } else {
             2
         },
-        if compact { 0 } else { layout.padding },
+        if layout.explanation_reader {
+            0
+        } else {
+            layout.padding
+        },
     );
     if inner.width == 0 || inner.height == 0 {
         render_dialog_subtask_indicator(frame, popup, anchor.as_ref(), palette);
@@ -5159,43 +5158,88 @@ pub(in crate::tui) fn render_user_question_dialog(
                 );
             }
         }
-        let height = if compact { inner.height } else { extra };
-        p.body = Rect {
-            y: inner.bottom().saturating_sub(height),
-            height,
-            ..inner
-        };
-        if height > 0 {
-            let mut lines = Vec::new();
-            for line in p.text().lines() {
-                dialog_wrap_line(
-                    line,
-                    &question_wrap_graphemes(line),
-                    inner.width.into(),
-                    |_, text| lines.push(Line::from(text)),
+        if !p.open || p.loading() {
+            p.body = Rect {
+                y: inner.bottom(),
+                height: 0,
+                ..inner
+            };
+            p.max = 0;
+            p.viewport = 0;
+        } else {
+            let width = usize::from(inner.width.max(1));
+            let rows = explain::wrap_panel_text(p.text(), width);
+            let total = rows.len();
+            if layout.explanation_reader {
+                let available = usize::from(inner.height);
+                let footer_height = usize::from(total > available);
+                let text_height = available.saturating_sub(footer_height);
+                p.apply_viewport(&rows, text_height, width);
+                p.presentation = explain::Presentation::Reader;
+                p.sticky_reader = true;
+                p.body = inner;
+                if text_height > 0 {
+                    frame.render_widget(
+                        Paragraph::new(
+                            rows.iter()
+                                .skip(p.offset)
+                                .take(text_height)
+                                .map(|row| Line::from(row.text.clone()))
+                                .collect::<Vec<_>>(),
+                        )
+                        .style(palette.text_style()),
+                        Rect {
+                            height: u16::try_from(text_height).unwrap_or(u16::MAX),
+                            ..inner
+                        },
+                    );
+                }
+                if footer_height > 0 {
+                    let range = if text_height == 0 {
+                        format!(" PgUp/PgDn 0 of {total} ")
+                    } else {
+                        let start = p.offset + 1;
+                        let end = (p.offset + text_height).min(total);
+                        format!(" PgUp/PgDn  {start}\u{2013}{end} of {total} ")
+                    };
+                    frame.render_widget(
+                        Paragraph::new(range).style(palette.muted_style()),
+                        Rect {
+                            y: inner.bottom().saturating_sub(1),
+                            height: 1,
+                            ..inner
+                        },
+                    );
+                }
+                render_dialog_subtask_indicator(frame, popup, anchor.as_ref(), palette);
+                return UserQuestionDialogHits {
+                    details_toggle,
+                    ..Default::default()
+                };
+            }
+            let height = layout.panel_rows.min(inner.height);
+            p.apply_viewport(&rows, usize::from(height), width);
+            p.presentation = explain::Presentation::Inline;
+            p.sticky_reader = false;
+            p.body = Rect {
+                y: inner.bottom().saturating_sub(height),
+                height,
+                ..inner
+            };
+            if height > 0 {
+                frame.render_widget(
+                    Paragraph::new(
+                        rows.iter()
+                            .skip(p.offset)
+                            .take(usize::from(height))
+                            .map(|row| Line::from(row.text.clone()))
+                            .collect::<Vec<_>>(),
+                    )
+                    .style(palette.text_style()),
+                    p.body,
                 );
             }
-            p.max = lines.len().saturating_sub(height.into());
-            p.offset = p.offset.min(p.max);
-            frame.render_widget(
-                Paragraph::new(
-                    lines
-                        .into_iter()
-                        .skip(p.offset)
-                        .take(height.into())
-                        .collect::<Vec<_>>(),
-                )
-                .style(palette.text_style()),
-                p.body,
-            );
-        }
-        inner.height = inner.height.saturating_sub(height);
-        if compact {
-            render_dialog_subtask_indicator(frame, popup, anchor.as_ref(), palette);
-            return UserQuestionDialogHits {
-                details_toggle,
-                ..Default::default()
-            };
+            inner.height = inner.height.saturating_sub(height);
         }
     }
     let question_height = layout.question_height;
@@ -5459,9 +5503,9 @@ pub(in crate::tui) struct UserQuestionDialogRenderOptions<'a> {
 struct QuestionControls<'a> {
     selected: usize,
     editing: bool,
-    compact: bool,
     header_action: u16,
-    panel_rows: u16,
+    panel_text: Option<&'a str>,
+    panel_sticky_reader: bool,
     multi: bool,
     other_index: Option<usize>,
     checked_options: &'a std::collections::BTreeSet<usize>,
@@ -5485,6 +5529,8 @@ struct OrdinaryQuestionLayout<'a> {
     editor_height: u16,
     editor_gap: u16,
     hint_height: u16,
+    explanation_reader: bool,
+    panel_rows: u16,
 }
 
 fn muse_permission_dialog(question: &UserQuestionDialog) -> bool {
@@ -5510,9 +5556,9 @@ fn ordinary_question_layout<'a>(
     let QuestionControls {
         selected,
         editing,
-        compact,
-        panel_rows,
         header_action,
+        panel_text,
+        panel_sticky_reader,
         multi,
         other_index,
         checked_options,
@@ -5533,6 +5579,7 @@ fn ordinary_question_layout<'a>(
         .min(area.width);
     let width = available_width.min(USER_QUESTION_DIALOG_MAX_WIDTH);
     let permission = muse_permission_dialog(question);
+    let inline_capacity = (area.height / 3).min(12);
     let measure = |width: u16| {
         let pad = if permission {
             permission_padding(width)
@@ -5622,7 +5669,17 @@ fn ordinary_question_layout<'a>(
         };
         let hint_rows = usize::from(multi && !text_only);
         let content_rows = lines.len() + option_rows + hint_rows + usize::from(editor_rows);
-        let (rows, chrome, baseline) = if compact && !permission {
+        let (explanation_reader, panel_rows) = match panel_text {
+            Some(text) => {
+                let reader = !permission
+                    && (panel_sticky_reader
+                        || explain::wrap_panel_text(text, usize::from(content_width.max(1))).len()
+                            > usize::from(inline_capacity));
+                (reader, if reader { 0 } else { inline_capacity })
+            }
+            None => (false, 0),
+        };
+        let (rows, chrome, baseline) = if explanation_reader {
             // The explanation replaces the question and uses the full height.
             (0, area.height, area.height)
         } else {
@@ -5653,13 +5710,25 @@ fn ordinary_question_layout<'a>(
                 option_rows,
                 editor_rows,
                 content_rows,
+                explanation_reader,
+                panel_rows,
             ),
             progress: |(_, _, starts, ..), n| starts[n],
         }
     };
     let (
         popup,
-        (title_overflows, lines, row_starts, options, option_rows, editor_rows, content_rows),
+        (
+            title_overflows,
+            lines,
+            row_starts,
+            options,
+            option_rows,
+            editor_rows,
+            content_rows,
+            explanation_reader,
+            panel_rows,
+        ),
     ) = if permission {
         let body_width = body_sources
             .iter()
@@ -5734,6 +5803,8 @@ fn ordinary_question_layout<'a>(
         editor_height,
         editor_gap,
         hint_height,
+        explanation_reader,
+        panel_rows,
     }
 }
 
@@ -11950,16 +12021,22 @@ impl TuiApp {
                         panel.close();
                         return Ok(());
                     }
-                    KeyCode::PageUp | KeyCode::PageDown if !panel.loading() => {
-                        let page = panel.body.height.max(1) as isize;
-                        panel.scroll(if key.code == KeyCode::PageUp {
-                            -page
-                        } else {
-                            page
-                        });
+                    _ if panel.is_reader() => {
+                        match key.code {
+                            KeyCode::PageUp => panel.scroll_page(-1),
+                            KeyCode::PageDown => panel.scroll_page(1),
+                            KeyCode::Up => panel.scroll(-1),
+                            KeyCode::Down => panel.scroll(1),
+                            KeyCode::Home => panel.scroll_home(),
+                            KeyCode::End => panel.scroll_end(),
+                            _ => {}
+                        }
                         return Ok(());
                     }
-                    _ if panel.compact => return Ok(()),
+                    KeyCode::PageUp | KeyCode::PageDown if !panel.loading() => {
+                        panel.scroll_page(if key.code == KeyCode::PageUp { -1 } else { 1 });
+                        return Ok(());
+                    }
                     _ => {}
                 }
             }
@@ -12342,7 +12419,7 @@ impl TuiApp {
             || question
                 .explain_id()
                 .and_then(|id| self.explanations.get(&id))
-                .is_some_and(|p| p.open && p.compact)
+                .is_some_and(|p| p.open && p.is_reader())
         {
             return;
         }

@@ -153,10 +153,12 @@ pub(super) struct OnboardingHarnessChoice {
     pub(super) muse_detection: Option<OnboardingMuseDetection>,
 }
 
-/// Muse detection is separate from general readiness: a resolved launcher
-/// plus a confirmed version is `Detected`, a resolved launcher without one
-/// needs a Doctor check, and no launcher is `Missing`. `None` on the choice
-/// means Doctor has not reported yet.
+/// Internal Muse recheck classification: a resolved launcher plus a
+/// confirmed version is `Detected` (rendered through the shared readiness
+/// path as Ready), a resolved launcher without one needs a Doctor check,
+/// and no launcher is `Missing`. These variants no longer define a separate
+/// user-facing readiness state. `None` on the choice means Doctor has not
+/// reported yet.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum OnboardingMuseDetection {
     Missing,

@@ -66,7 +66,8 @@ impl HarnessCapability {
             Readiness::Attention
         } else if !self.available {
             Readiness::Unknown
-        } else if self.auth.contains("signed in")
+        } else if self.name == "muse"
+            || self.auth.contains("signed in")
             || self.auth.contains("not required")
             || self.auth.contains("ACP v1 confirmed")
             || self.auth.contains("ACP v1 session ready")
@@ -258,8 +259,9 @@ const MUSE_VERSION_MAX_CHARS: usize = 80;
 /// Shared Muse capability for CLI Doctor, the TUI Doctor report and onboarding.
 ///
 /// Detection only confirms that the launcher resolved and `muse --version`
-/// succeeded. `available` and the unknown authentication state stay as they
-/// were: no MSP session, sign-in, trust or turn readiness is claimed.
+/// succeeded with a non-empty version. That confirmation sets `available`
+/// and readiness `Ready`; it claims nothing about authentication, trust,
+/// MSP compatibility, or whether a turn will succeed.
 pub(crate) fn check_muse_harness() -> HarnessCapability {
     check_muse_harness_for_path(crate::commands::resolve_muse().ok(), DOCTOR_PROBE_TIMEOUT)
 }
@@ -275,9 +277,13 @@ fn check_muse_harness_for_path(
 }
 
 fn muse_capability(path: Option<std::path::PathBuf>, version: Option<String>) -> HarnessCapability {
+    let available = path.is_some()
+        && version
+            .as_deref()
+            .is_some_and(|version| !version.trim().is_empty());
     HarnessCapability {
         name: HarnessKind::Muse.harness_id().into(),
-        available: false,
+        available,
         version,
         path: path.map(|p| p.display().to_string()),
         auth: "unknown".into(),
@@ -895,24 +901,34 @@ mod tests {
     }
 
     #[test]
-    fn muse_launcher_detection_never_verifies_access() {
+    fn muse_launcher_detection_reports_ready_without_verifying_access() {
         let installed = muse_capability(Some("fake-muse".into()), Some("Muse Code 1.0".into()));
         assert_eq!(installed.path.as_deref(), Some("fake-muse"));
-        assert!(installed.executable_available() && !installed.available);
+        assert!(installed.executable_available() && installed.available);
         assert_eq!(installed.version.as_deref(), Some("Muse Code 1.0"));
         assert_eq!(installed.auth, "unknown");
         assert!(installed.adapter.contains("--disable-sandbox"));
         assert!(installed.adapter.contains(crate::muse_trust::SHELL_WARNING));
-        assert_eq!(installed.readiness(), Readiness::Unknown);
+        assert_eq!(installed.readiness(), Readiness::Ready);
+
+        let unconfirmed = muse_capability(Some("fake-muse".into()), None);
+        assert!(unconfirmed.executable_available() && !unconfirmed.available);
+        assert_eq!(unconfirmed.readiness(), Readiness::Unknown);
+
         assert_eq!(
             muse_capability(None, None).readiness(),
             Readiness::Unavailable
         );
         assert!(!muse_capability(None, None).executable_available());
+
+        // Attention-producing auth still takes precedence over Ready.
+        let mut attention = installed.clone();
+        attention.auth = "sign-in required".into();
+        assert_eq!(attention.readiness(), Readiness::Attention);
     }
 
     #[test]
-    fn muse_doctor_probe_exposes_version_without_claiming_readiness() {
+    fn muse_doctor_probe_exposes_version_and_reports_ready() {
         let temp = tempdir().unwrap();
         let script = write_muse_script(temp.path(), MuseScriptMode::Success);
         let capability = check_muse_harness_for_path(Some(script.clone()), DOCTOR_PROBE_TIMEOUT);
@@ -922,10 +938,10 @@ mod tests {
             Some(script.display().to_string().as_str())
         );
         assert_eq!(capability.version.as_deref(), Some("Muse Code 9.9.9-test"));
-        assert!(!capability.available);
+        assert!(capability.available);
         assert_eq!(capability.auth, "unknown");
         assert!(capability.executable_available());
-        assert_eq!(capability.readiness(), Readiness::Unknown);
+        assert_eq!(capability.readiness(), Readiness::Ready);
 
         // The upstream launcher's `Muse Code ...` version prefix is preserved
         // verbatim, independent of Forgra's `Muse` provider label.
@@ -951,6 +967,7 @@ mod tests {
             assert_eq!(capability.version, None);
             assert!(!capability.available);
             assert!(capability.executable_available());
+            assert_eq!(capability.readiness(), Readiness::Unknown);
         }
 
         let missing = temp.path().join("missing-muse.cmd");
@@ -1037,13 +1054,13 @@ mod tests {
         };
 
         let text = format_report(&report);
-        assert!(text.contains("check"), "{text}");
+        assert!(text.contains("ok      muse"), "{text}");
         assert!(text.contains("muse"), "{text}");
         assert!(text.contains("Muse Code 9.9.9-test"), "{text}");
 
         let json = serde_json::to_string(&report).unwrap();
         assert!(json.contains(r#""name":"muse""#), "{json}");
-        assert!(json.contains(r#""available":false"#), "{json}");
+        assert!(json.contains(r#""available":true"#), "{json}");
         assert!(
             json.contains(r#""version":"Muse Code 9.9.9-test""#),
             "{json}"

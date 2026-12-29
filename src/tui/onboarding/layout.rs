@@ -562,16 +562,18 @@ impl Body {
                 // and enabled state, only the status reports the check.
                 ("Detecting", p.muted_style())
             } else if h.harness == HarnessKind::Muse
-                && let Some(detection) = h.muse_detection
+                && matches!(
+                    h.muse_detection,
+                    Some(OnboardingMuseDetection::CheckDoctor | OnboardingMuseDetection::Missing)
+                )
             {
-                match detection {
-                    OnboardingMuseDetection::Detected => {
-                        ("Detected", Style::default().fg(p.success))
-                    }
+                // A confirmed Muse capability (Detected) falls through to
+                // the shared readiness path below and renders as Ready.
+                match h.muse_detection.unwrap() {
                     OnboardingMuseDetection::CheckDoctor => {
                         ("Check Doctor", Style::default().fg(p.warning))
                     }
-                    OnboardingMuseDetection::Missing => ("Missing", Style::default().fg(p.error)),
+                    _ => ("Missing", Style::default().fg(p.error)),
                 }
             } else if !h.available {
                 if h.version == "detecting" {

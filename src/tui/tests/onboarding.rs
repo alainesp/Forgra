@@ -3042,11 +3042,85 @@ fn muse_onboarding_prefers_ready_and_preserves_manual_primary_without_io() {
     render(&mut app, 120);
 }
 
+#[test]
+fn muse_ready_primary_selection_wins_unknown_loses_tie_and_keeps_manual() {
+    let (_temp, root) = temp_root();
+    let mut app = TuiApp::new(root).unwrap();
+    let muse = HarnessKind::Muse;
+    let antigravity = HarnessKind::Antigravity;
+    let codex_kind = HarnessKind::Codex;
+
+    // An installed Antigravity with Unknown readiness: executable present
+    // but not confirmed available.
+    let unknown_antigravity = HarnessCapability {
+        name: "antigravity".to_owned(),
+        path: Some("agy-path".to_owned()),
+        available: false,
+        version: Some("agy 1.0".to_owned()),
+        auth: "managed by the harness CLI; Forgra only checks command availability".to_owned(),
+        adapter: "test adapter".to_owned(),
+    };
+    assert_eq!(
+        unknown_antigravity.readiness(),
+        crate::doctor::Readiness::Unknown
+    );
+
+    let mut report = muse_detection_report(muse_detection_capability(
+        Some("fake-muse"),
+        Some("Muse Code 9.9.9-test"),
+    ));
+    report.harnesses.push(unknown_antigravity.clone());
+    app.handle_tui_message(TuiMessage::DoctorFinished(report.clone()));
+    // Ready Muse wins automatic primary selection over installed Unknown.
+    assert_eq!(app.onboarding.as_ref().unwrap().primary_harness, Some(muse));
+
+    // A Ready Codex earlier in the provider order wins the tie.
+    let mut ready_codex = onboarding_doctor_report(codex_kind, true).harnesses;
+    ready_codex[0].auth = "signed in".to_owned();
+    assert_eq!(ready_codex[0].readiness(), crate::doctor::Readiness::Ready);
+    report.harnesses.extend(ready_codex);
+    app.handle_tui_message(TuiMessage::DoctorFinished(report.clone()));
+    assert_eq!(
+        app.onboarding.as_ref().unwrap().primary_harness,
+        Some(codex_kind)
+    );
+
+    // An explicit manual primary choice is preserved across rechecks, even
+    // when Muse is Ready.
+    let antigravity_index = app
+        .onboarding
+        .as_ref()
+        .unwrap()
+        .harnesses
+        .iter()
+        .position(|choice| choice.harness == antigravity)
+        .unwrap();
+    let (tx, _rx) = mpsc::unbounded_channel();
+    {
+        let _guard = super::super::guarded_fs::forbid_io();
+        let wizard = app.onboarding.as_mut().unwrap();
+        wizard.setup_focus = OnboardingSetupFocus::Harnesses;
+        wizard.selected_harness = antigravity_index;
+        app.handle_onboarding_key(KeyEvent::new(KeyCode::Char('p'), KeyModifiers::NONE), &tx)
+            .unwrap();
+    }
+    assert_eq!(
+        app.onboarding.as_ref().unwrap().primary_harness,
+        Some(antigravity)
+    );
+    app.handle_tui_message(TuiMessage::DoctorFinished(report));
+    assert_eq!(
+        app.onboarding.as_ref().unwrap().primary_harness,
+        Some(antigravity)
+    );
+}
+
 fn muse_detection_capability(path: Option<&str>, version: Option<&str>) -> HarnessCapability {
+    let available = path.is_some() && version.is_some_and(|version| !version.trim().is_empty());
     HarnessCapability {
         name: "muse".to_owned(),
         path: path.map(ToOwned::to_owned),
-        available: false,
+        available,
         version: version.map(ToOwned::to_owned),
         auth: "unknown".to_owned(),
         adapter: "test adapter".to_owned(),
@@ -3169,10 +3243,20 @@ fn muse_recheck_updates_label_and_version_without_clearing_manual_primary() {
         render_to_text(&mut app, 130, 35)
     };
     assert!(
-        text.lines().any(|line| line.contains("Muse")
-            && line.contains("Detected")
-            && line.contains("9.9.9")),
+        text.lines()
+            .any(|line| line.contains("Muse") && line.contains("Ready") && line.contains("9.9.9")),
         "{text}"
+    );
+    assert!(
+        !text
+            .lines()
+            .any(|line| line.contains("Muse") && line.contains("Detected")),
+        "{text}"
+    );
+    // The background recheck preserved the current selection.
+    assert_eq!(
+        app.onboarding.as_ref().unwrap().selected_harness,
+        muse_index
     );
     assert!(
         text.lines()

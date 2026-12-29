@@ -227,7 +227,7 @@ impl AcpGuard {
         &self,
         client: C,
         script: S,
-    ) -> Result<(C::Output, S::Output), AcpTimeoutReport>
+    ) -> Result<(C::Output, S::Output), Box<AcpTimeoutReport>>
     where
         C: Future + Sized,
         S: Future + Sized,
@@ -254,7 +254,7 @@ impl AcpGuard {
             Ok(outputs) => Ok(outputs),
             Err(_) => {
                 let snapshot = self.trace.snapshot();
-                Err(AcpTimeoutReport {
+                Err(Box::new(AcpTimeoutReport {
                     test_name: self.test_name.clone(),
                     provider: self.provider.display_name().into(),
                     read_only: self.read_only,
@@ -265,7 +265,7 @@ impl AcpGuard {
                     expectation: snapshot.expectation,
                     last_client_request: snapshot.last_client_request,
                     last_server_message: snapshot.last_server_message,
-                })
+                }))
             }
         }
     }

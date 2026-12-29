@@ -8056,7 +8056,13 @@ impl TuiApp {
                 if !self.ensure_workspace_owner("queue git commands") {
                     return Ok(false);
                 }
-                let args = parse_git_args(rest.trim_start())?;
+                let args = match parse_git_args(rest.trim_start()) {
+                    Ok(args) => args,
+                    Err(error) => {
+                        self.error_message = Some(format!("{error:#}"));
+                        return Ok(false);
+                    }
+                };
                 let parsed = parse_git_queue_command(args);
                 let git_base = self.git_base_dir().to_path_buf();
                 match enqueue_priority_git_command_with_stage_all(
@@ -8109,7 +8115,7 @@ impl TuiApp {
         app_tx: &mpsc::UnboundedSender<TuiMessage>,
         log_tx: &mpsc::UnboundedSender<TaskEvent>,
     ) -> Result<()> {
-        let (depends_on, prompt) = parse_leading_dependencies(&self.composer.prompt)?;
+        let (depends_on, prompt) = parse_leading_dependencies(&self.composer.prompt);
         let Some(task) = self.composer_submission_prompt(&prompt)? else {
             self.error_message = Some("task is required".to_owned());
             return Ok(());
@@ -8139,7 +8145,7 @@ impl TuiApp {
         app_tx: &mpsc::UnboundedSender<TuiMessage>,
         log_tx: &mpsc::UnboundedSender<TaskEvent>,
     ) -> Result<()> {
-        let (depends_on, prompt) = parse_leading_dependencies(prompt)?;
+        let (depends_on, prompt) = parse_leading_dependencies(prompt);
         let Some(task) = self.composer_submission_prompt(&prompt)? else {
             self.error_message = Some("task is required".to_owned());
             return Ok(());
@@ -8174,7 +8180,7 @@ impl TuiApp {
             return Ok(());
         }
 
-        let (depends_on, args) = parse_leading_dependencies(raw_args)?;
+        let (depends_on, args) = parse_leading_dependencies(raw_args);
         let command = parse_for_each_command(&args)?;
         let batch_id = Uuid::new_v4();
         let workflow_id = self.composer.workflow_id.clone();
@@ -8270,7 +8276,7 @@ impl TuiApp {
         args: &str,
         _app_tx: &mpsc::UnboundedSender<TuiMessage>,
     ) -> Result<()> {
-        let (depends_on, prompt) = parse_leading_dependencies(args)?;
+        let (depends_on, prompt) = parse_leading_dependencies(args);
         let prompt = if prompt.trim().is_empty() && !self.composer.image_attachments.is_empty() {
             PromptCatalog::load_from_owner(&self.state_dir)?.render(
                 "tui.image_only_fallback",

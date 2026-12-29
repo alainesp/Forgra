@@ -843,30 +843,42 @@ pub(in crate::tui) fn parse_audit_codebase_command(args: &str) -> Result<AuditCo
     })
 }
 
-pub(in crate::tui) fn parse_leading_dependencies(input: &str) -> Result<(Vec<Uuid>, String)> {
+pub(in crate::tui) fn parse_leading_dependencies(input: &str) -> (Vec<Uuid>, String) {
     let mut parser = ForEachArgParser::new(input);
     let mut depends_on = Vec::new();
     loop {
+        parser.skip_whitespace();
         let before = parser.position;
-        let Some(flag) = parser.next_word()? else {
+        let Some(after_flag) = input[before..].strip_prefix("--depends-on") else {
             break;
         };
-        if flag != "--depends-on" {
-            parser.position = before;
+        if !after_flag.chars().next().is_some_and(char::is_whitespace) {
             break;
         }
-        let value = parser
-            .next_word()?
-            .ok_or_else(|| anyhow!("--depends-on requires a task id"))?;
-        let task_id = value
-            .parse::<Uuid>()
-            .with_context(|| format!("invalid --depends-on task id '{value}'"))?;
+        match parser.next_word() {
+            Ok(Some(flag)) if flag == "--depends-on" => {}
+            _ => {
+                parser.position = before;
+                break;
+            }
+        }
+        let value = match parser.next_word() {
+            Ok(Some(value)) => value,
+            _ => {
+                parser.position = before;
+                break;
+            }
+        };
+        let Ok(task_id) = value.parse::<Uuid>() else {
+            parser.position = before;
+            break;
+        };
         depends_on.push(task_id);
     }
-    Ok((
+    (
         depends_on,
         parser.input[parser.position..].trim_start().to_owned(),
-    ))
+    )
 }
 
 struct ForEachArgParser<'a> {
@@ -1276,14 +1288,23 @@ mod tests {
         assert!(parse_for_each_command(r#"--items [one] --do 'Do {{item}}' --parallel"#).is_err());
     }
 
+    const REPRODUCER_PROMPT: &str = "don't change the Dashboard provider usage warnings";
+
+    #[test]
+    fn leading_dependency_parser_reproducer_apostrophe_preserves_prompt() {
+        let (depends_on, prompt) = parse_leading_dependencies(REPRODUCER_PROMPT);
+
+        assert!(depends_on.is_empty());
+        assert_eq!(prompt, REPRODUCER_PROMPT);
+    }
+
     #[test]
     fn leading_dependency_parser_accepts_repeatable_flags() {
         let first = Uuid::new_v4();
         let second = Uuid::new_v4();
         let (depends_on, prompt) = parse_leading_dependencies(&format!(
             "--depends-on {first} --depends-on {second} implement this"
-        ))
-        .unwrap();
+        ));
 
         assert_eq!(depends_on, vec![first, second]);
         assert_eq!(prompt, "implement this");
@@ -1294,12 +1315,89 @@ mod tests {
         let dependency = Uuid::new_v4();
         let (depends_on, prompt) = parse_leading_dependencies(&format!(
             "--depends-on {dependency} --items [one] --do 'Handle {{{{item}}}}'"
-        ))
-        .unwrap();
+        ));
 
         assert_eq!(depends_on, vec![dependency]);
         assert_eq!(prompt, "--items [one] --do 'Handle {{item}}'");
-        assert!(parse_leading_dependencies("--depends-on not-a-uuid task").is_err());
+
+        let (depends_on, prompt) = parse_leading_dependencies("--depends-on not-a-uuid task");
+        assert!(depends_on.is_empty());
+        assert_eq!(prompt, "--depends-on not-a-uuid task");
+    }
+
+    #[test]
+    fn leading_dependency_parser_unmatched_quotes_are_literal_prompt_text() {
+        for input in [
+            "don't stop believing",
+            "\"unfinished double quote",
+            "'unfinished single quote",
+        ] {
+            let (depends_on, prompt) = parse_leading_dependencies(input);
+            assert!(depends_on.is_empty(), "{input:?}");
+            assert_eq!(prompt, input, "{input:?}");
+        }
+
+        let (depends_on, prompt) = parse_leading_dependencies("  \t don't stop believing");
+        assert!(depends_on.is_empty());
+        assert_eq!(prompt, "don't stop believing");
+    }
+
+    #[test]
+    fn leading_dependency_parser_accepts_quoted_uuids_and_tab_separator() {
+        let first = Uuid::new_v4();
+        let second = Uuid::new_v4();
+        let third = Uuid::new_v4();
+        let (depends_on, prompt) = parse_leading_dependencies(&format!(
+            "  --depends-on {first}\t--depends-on '{second}' --depends-on \"{third}\" don't stop"
+        ));
+
+        assert_eq!(depends_on, vec![first, second, third]);
+        assert_eq!(prompt, "don't stop");
+    }
+
+    #[test]
+    fn leading_dependency_parser_apostrophes_after_valid_dependencies() {
+        let dependency = Uuid::new_v4();
+        let (depends_on, prompt) =
+            parse_leading_dependencies(&format!("--depends-on {dependency} {REPRODUCER_PROMPT}"));
+
+        assert_eq!(depends_on, vec![dependency]);
+        assert_eq!(prompt, REPRODUCER_PROMPT);
+    }
+
+    #[test]
+    fn leading_dependency_parser_malformed_pairs_are_literal_prompt_text() {
+        for input in [
+            "--depends-on not-a-uuid task",
+            "--depends-on 'unterminated task",
+            "--depends-on \"unterminated task",
+            "--depends-on",
+            "--depends-onx task",
+            "--depends-on-value task",
+            "implement this",
+            "",
+            "   ",
+        ] {
+            let (depends_on, prompt) = parse_leading_dependencies(input);
+            assert!(depends_on.is_empty(), "{input:?}");
+            assert_eq!(prompt, input.trim_start(), "{input:?}");
+        }
+    }
+
+    #[test]
+    fn leading_dependency_parser_valid_then_malformed_keeps_valid_dependency() {
+        let dependency = Uuid::new_v4();
+        let (depends_on, prompt) = parse_leading_dependencies(&format!(
+            "--depends-on {dependency} --depends-on not-a-uuid do it"
+        ));
+        assert_eq!(depends_on, vec![dependency]);
+        assert_eq!(prompt, "--depends-on not-a-uuid do it");
+
+        let (depends_on, prompt) = parse_leading_dependencies(&format!(
+            "--depends-on {dependency} --depends-on 'unterminated do it"
+        ));
+        assert_eq!(depends_on, vec![dependency]);
+        assert_eq!(prompt, "--depends-on 'unterminated do it");
     }
 
     #[test]

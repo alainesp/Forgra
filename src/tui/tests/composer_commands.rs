@@ -147,3 +147,133 @@ fn composer_slash_workflows_do_not_shadow_static_utilities() {
     assert_eq!(matches[0].description, "Run git in this workspace");
     assert!(matches!(matches[0].kind, SlashCommandKind::Git));
 }
+
+fn workflow_submission_app() -> (
+    TempDir,
+    TuiApp,
+    mpsc::UnboundedSender<TuiMessage>,
+    mpsc::UnboundedSender<TaskEvent>,
+) {
+    let (temp, root) = temp_git_root();
+    let (mut app, tx, logs) = test_app_with_channels(root);
+    // Keep the prepared task queued instead of spawning a harness worker.
+    app.max_active_tasks = 0;
+    app.composer.mode = ComposerMode::Workflow;
+    app.composer.workflow_id = "plan_implement_review".to_owned();
+    app.composer.focus = ComposerFocus::Prompt;
+    app.composer.slash_completion = None;
+    app.composer.file_completion = None;
+    app.focus_pane = FocusPane::Composer;
+    (temp, app, tx, logs)
+}
+
+fn submit_prompt_with_enter(
+    app: &mut TuiApp,
+    tx: &mpsc::UnboundedSender<TuiMessage>,
+    logs: &mpsc::UnboundedSender<TaskEvent>,
+    prompt: &str,
+) -> bool {
+    app.composer.set_prompt(prompt.to_owned());
+    app.composer.slash_completion = None;
+    app.composer.file_completion = None;
+    app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE), tx, logs)
+        .unwrap()
+}
+
+fn prepared_metadata(app: &TuiApp, prompt: &str) -> TaskMetadata {
+    let active = app
+        .active_tasks
+        .values()
+        .find(|active| active.prompt.as_deref() == Some(prompt))
+        .unwrap_or_else(|| {
+            panic!(
+                "no prepared task with prompt {prompt:?}; active prompts: {:?}",
+                app.active_tasks
+                    .values()
+                    .map(|active| active.prompt.clone())
+                    .collect::<Vec<_>>()
+            )
+        });
+    let task_id = active.task_id.unwrap();
+    ArtifactStore::find_from(&app.state_dir, task_id)
+        .unwrap()
+        .read_metadata()
+        .unwrap()
+}
+
+#[test]
+fn workflow_prompt_with_apostrophe_submits_on_enter() {
+    let (_temp, mut app, tx, logs) = workflow_submission_app();
+    let prompt = "don't change the Dashboard provider usage warnings";
+
+    let should_quit = submit_prompt_with_enter(&mut app, &tx, &logs, prompt);
+
+    assert!(!should_quit);
+    assert_eq!(app.error_message, None);
+    let metadata = prepared_metadata(&app, prompt);
+    assert_eq!(metadata.input.as_ref().unwrap().user_prompt, prompt);
+    assert!(metadata.depends_on.is_empty());
+    assert!(app.composer.prompt.is_empty());
+}
+
+#[test]
+fn workflow_prompt_with_leading_dependency_and_apostrophe_submits_on_enter() {
+    let (_temp, mut app, tx, logs) = workflow_submission_app();
+    assert!(!submit_prompt_with_enter(
+        &mut app,
+        &tx,
+        &logs,
+        "prepare predecessor task"
+    ));
+    assert_eq!(app.error_message, None);
+    let dependency = prepared_metadata(&app, "prepare predecessor task").id;
+    let task_prompt = "don't stop believing";
+    let prompt = format!("--depends-on {dependency} {task_prompt}");
+
+    let should_quit = submit_prompt_with_enter(&mut app, &tx, &logs, &prompt);
+
+    assert!(!should_quit);
+    assert_eq!(app.error_message, None);
+    let metadata = prepared_metadata(&app, task_prompt);
+    assert_eq!(metadata.input.as_ref().unwrap().user_prompt, task_prompt);
+    assert_eq!(metadata.depends_on, vec![dependency]);
+}
+
+#[test]
+fn serial_prompt_with_apostrophe_submits_on_enter() {
+    let (_temp, mut app, tx, logs) = workflow_submission_app();
+    let task_prompt = "don't stop believing";
+    let prompt = format!("/serial {task_prompt}");
+
+    let should_quit = submit_prompt_with_enter(&mut app, &tx, &logs, &prompt);
+
+    assert!(!should_quit);
+    assert_eq!(app.error_message, None);
+    let metadata = prepared_metadata(&app, task_prompt);
+    assert_eq!(metadata.input.as_ref().unwrap().user_prompt, task_prompt);
+}
+
+#[test]
+fn git_command_with_unterminated_quote_shows_inline_error_and_keeps_draft() {
+    let (_temp, mut app, tx, logs) = workflow_submission_app();
+    let prompt = "/git commit -m \"unterminated";
+
+    let should_quit = submit_prompt_with_enter(&mut app, &tx, &logs, prompt);
+
+    assert!(!should_quit);
+    let error = app.error_message.as_deref().unwrap_or_else(|| {
+        panic!(
+            "expected git parse error, prompt: {:?}",
+            app.composer.prompt
+        )
+    });
+    assert!(error.contains("git command parse failed"), "{error}");
+    assert_eq!(app.composer.prompt, prompt);
+    assert!(
+        QueueStore::new(app.state_dir.clone())
+            .list_items()
+            .unwrap()
+            .is_empty()
+    );
+    assert!(app.queue_items.is_empty());
+}

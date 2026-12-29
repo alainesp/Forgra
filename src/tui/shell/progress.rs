@@ -84,32 +84,41 @@ impl Progress {
                 Style::default().fg(palette.accent),
             ));
             for entry in &self.entries {
-                let (icon, color) = match entry.status {
-                    Status::Completed => (
-                        if icons == IconMode::Ascii {
+                match entry.status {
+                    Status::Completed => {
+                        let icon = if icons == IconMode::Ascii {
                             "[x]"
                         } else {
                             "✓"
-                        },
-                        palette.muted,
-                    ),
-                    Status::Active => (
-                        tui_running_status_icon(icons, tui_running_status_frame()),
-                        palette.accent,
-                    ),
-                    Status::Pending => (
-                        if icons == IconMode::Ascii {
+                        };
+                        lines.push(Line::from(vec![
+                            Span::raw("  "),
+                            Span::styled(icon, Style::default().fg(palette.success)),
+                            Span::styled(
+                                format!(" {}", entry.text),
+                                Style::default().fg(palette.muted),
+                            ),
+                        ]));
+                    }
+                    Status::Active => {
+                        let icon = tui_running_status_icon(icons, tui_running_status_frame());
+                        lines.push(Line::styled(
+                            format!("  {icon} {}", entry.text),
+                            Style::default().fg(palette.accent),
+                        ));
+                    }
+                    Status::Pending => {
+                        let icon = if icons == IconMode::Ascii {
                             "[ ]"
                         } else {
                             "○"
-                        },
-                        palette.text,
-                    ),
-                };
-                lines.push(Line::styled(
-                    format!("  {icon} {}", entry.text),
-                    Style::default().fg(color),
-                ));
+                        };
+                        lines.push(Line::styled(
+                            format!("  {icon} {}", entry.text),
+                            Style::default().fg(palette.muted),
+                        ));
+                    }
+                }
             }
         }
         if !self.agents.is_empty() {
@@ -999,9 +1008,20 @@ mod tests {
         );
         let unicode = progress.details(IconMode::Unicode, palette);
         assert_eq!(unicode[2].style.fg, Some(palette.accent));
-        assert_eq!(unicode[3].style.fg, Some(palette.muted));
+        // Completed: unstyled indent, success marker, muted text.
+        assert_eq!(unicode[3].to_string(), "  ✓ First done");
+        assert_eq!(unicode[3].spans.len(), 3, "{:?}", unicode[3].spans);
+        assert_eq!(unicode[3].spans[0].content, "  ");
+        assert_eq!(unicode[3].spans[0].style.fg, None);
+        assert_eq!(unicode[3].spans[1].content, "✓");
+        assert_eq!(unicode[3].spans[1].style.fg, Some(palette.success));
+        assert_eq!(unicode[3].spans[2].content, " First done");
+        assert_eq!(unicode[3].spans[2].style.fg, Some(palette.muted));
         assert_eq!(unicode[4].style.fg, Some(palette.accent));
-        assert_eq!(unicode[5].style.fg, Some(palette.text));
+        // Pending: the whole row (marker and text) uses the muted row style.
+        assert_eq!(unicode[5].style.fg, Some(palette.muted));
+        assert_eq!(unicode[5].to_string(), "  ○ Third pending");
+        assert_eq!(unicode[5].spans[0].content, "  ○ Third pending");
         assert_eq!(unicode[7].style.fg, Some(palette.accent));
 
         let ascii: Vec<String> = progress
@@ -1022,6 +1042,17 @@ mod tests {
             ascii[4]
         );
         assert_eq!(ascii[5], "  [ ] Third pending");
+        let ascii_lines = progress.details(IconMode::Ascii, palette);
+        assert_eq!(ascii_lines[3].spans.len(), 3, "{:?}", ascii_lines[3].spans);
+        assert_eq!(ascii_lines[3].spans[0].content, "  ");
+        assert_eq!(ascii_lines[3].spans[0].style.fg, None);
+        assert_eq!(ascii_lines[3].spans[1].content, "[x]");
+        assert_eq!(ascii_lines[3].spans[1].style.fg, Some(palette.success));
+        assert_eq!(ascii_lines[3].spans[2].content, " First done");
+        assert_eq!(ascii_lines[3].spans[2].style.fg, Some(palette.muted));
+        assert_eq!(ascii_lines[4].style.fg, Some(palette.accent));
+        assert_eq!(ascii_lines[5].style.fg, Some(palette.muted));
+        assert_eq!(ascii_lines[5].spans[0].content, "  [ ] Third pending");
         let nerd: Vec<String> = progress
             .details(IconMode::Nerd, palette)
             .iter()
@@ -1073,7 +1104,7 @@ mod tests {
         for (status, color) in [
             (Status::Completed, palette.muted),
             (Status::Active, palette.accent),
-            (Status::Pending, palette.text),
+            (Status::Pending, palette.muted),
         ] {
             let wrapped = Progress {
                 entries: vec![entry(&"x".repeat(40), status)],
@@ -1098,7 +1129,100 @@ mod tests {
                 }
             }
             assert_eq!(cells, 40, "{}", buffer_text(&buffer));
+            // The marker cell keeps its own status color after wrapping:
+            // success for completed (the only success cell), muted for
+            // pending, and accent for active.
+            match status {
+                Status::Completed => {
+                    let mut markers = 0;
+                    let mut success_cells = 0;
+                    for y in rect.y + 1..rect.bottom() - 1 {
+                        for x in rect.x + 1..rect.right() - 1 {
+                            let cell = &buffer[(x, y)];
+                            if cell.symbol() == "✓" {
+                                assert_eq!(cell.fg, palette.success);
+                                markers += 1;
+                            }
+                            if cell.fg == palette.success {
+                                success_cells += 1;
+                            }
+                        }
+                    }
+                    assert_eq!(markers, 1, "{}", buffer_text(&buffer));
+                    assert_eq!(success_cells, 1, "{}", buffer_text(&buffer));
+                }
+                Status::Pending => {
+                    let mut markers = 0;
+                    for y in rect.y + 1..rect.bottom() - 1 {
+                        for x in rect.x + 1..rect.right() - 1 {
+                            let cell = &buffer[(x, y)];
+                            if cell.symbol() == "○" {
+                                assert_eq!(cell.fg, palette.muted);
+                                markers += 1;
+                            }
+                        }
+                    }
+                    assert_eq!(markers, 1, "{}", buffer_text(&buffer));
+                }
+                Status::Active => {
+                    let mut markers = 0;
+                    for y in rect.y + 1..rect.bottom() - 1 {
+                        for x in rect.x + 1..rect.right() - 1 {
+                            let cell = &buffer[(x, y)];
+                            if ["◐", "◓", "◑", "◒"].contains(&cell.symbol()) {
+                                assert_eq!(cell.fg, palette.accent);
+                                markers += 1;
+                            }
+                        }
+                    }
+                    assert_eq!(markers, 1, "{}", buffer_text(&buffer));
+                }
+            }
         }
+
+        // Focused rendered-dialog check: a wrapped completed row keeps its
+        // continuation text muted while the leading marker is the only
+        // success-colored cell in the dialog.
+        let long_text = "xxxx ".repeat(10);
+        let wrapped_completed = Progress {
+            entries: vec![entry(long_text.trim(), Status::Completed)],
+            ..Default::default()
+        };
+        let (rect, buffer) = anchored_render(
+            &wrapped_completed,
+            Rect::new(0, 0, 24, 20),
+            Rect::new(8, 1, 8, 1),
+            IconMode::Unicode,
+            &mut ProgressScroll::default(),
+        );
+        let rect = rect.expect("wrapped completed popup");
+        let mut marker: Option<(u16, u16)> = None;
+        let mut success_cells = 0;
+        let mut first_row_text = 0;
+        let mut continuation_text = 0;
+        for y in rect.y + 1..rect.bottom() - 1 {
+            for x in rect.x + 1..rect.right() - 1 {
+                let cell = &buffer[(x, y)];
+                if cell.symbol() == "✓" {
+                    assert_eq!(cell.fg, palette.success);
+                    marker = Some((x, y));
+                }
+                if cell.fg == palette.success {
+                    success_cells += 1;
+                }
+                if cell.symbol() == "x" {
+                    assert_eq!(cell.fg, palette.muted, "text cell ({x}, {y})");
+                    match marker {
+                        Some((_, marker_y)) if y > marker_y => continuation_text += 1,
+                        _ => first_row_text += 1,
+                    }
+                }
+            }
+        }
+        assert!(marker.is_some(), "{}", buffer_text(&buffer));
+        assert_eq!(success_cells, 1, "{}", buffer_text(&buffer));
+        assert!(first_row_text > 0, "{}", buffer_text(&buffer));
+        assert!(continuation_text > 0, "{}", buffer_text(&buffer));
     }
 
     #[test]

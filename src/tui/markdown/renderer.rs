@@ -127,7 +127,12 @@ impl MarkdownRenderer {
         let mut link = None;
         self.source_line_starts = source_line_starts(source);
         self.source_lines = source.split('\n').map(str::to_owned).collect();
-        let mut parser = Parser::new_ext(source, markdown_options()).into_offset_iter();
+        // Parser-only shadow: same layout and offsets as `source`, with
+        // recovered outer fences switched to the other fence character.
+        // The original source remains authoritative for text and spans.
+        let recovered = super::fences::recover_nested_fences(source);
+        let shadow = &recovered.source;
+        let mut parser = Parser::new_ext(shadow, markdown_options()).into_offset_iter();
         let mut pending = None;
         while let Some((event, range)) = pending.take().or_else(|| parser.next()) {
             let markup = &source[range.clone()];
@@ -220,6 +225,7 @@ impl MarkdownRenderer {
             text: Text::from(self.lines),
             source_lines: self.source_lines,
             line_source_spans: self.line_source_spans,
+            recovered_unclosed_starts: recovered.unclosed_starts,
         }
     }
 

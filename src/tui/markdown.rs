@@ -4,6 +4,7 @@ use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
 
 mod ansi;
+mod fences;
 mod layout;
 pub(super) mod navigation;
 pub(super) use layout::*;
@@ -55,6 +56,9 @@ pub(super) struct MarkdownPreviewText {
     pub(super) layout: Vec<Vec<Run>>,
     pub(super) source_lines: Vec<String>,
     pub(super) line_source_spans: Vec<Option<MarkdownSourceLineSpan>>,
+    /// Source lines where a recovered outer `markdown` fence has no
+    /// intended closer; their final line is content, not a fence.
+    pub(super) recovered_unclosed_starts: Vec<usize>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

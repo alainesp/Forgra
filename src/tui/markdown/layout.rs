@@ -360,7 +360,10 @@ impl MarkdownPreviewText {
             {
                 let fence = opener.as_bytes()[0];
                 let len = opener.bytes().take_while(|b| *b == fence).count();
-                let closed = lines.len() > 1
+                // A recovered outer fence with no intended closer keeps
+                // its final fence-looking line as content.
+                let closed = !self.recovered_unclosed_starts.contains(&s.start)
+                    && lines.len() > 1
                     && lines.last().is_some_and(|s| {
                         s.trim().len() >= len && s.trim().bytes().all(|b| b == fence)
                     });

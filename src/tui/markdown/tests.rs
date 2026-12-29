@@ -954,3 +954,316 @@ fn subtask_mermaid_fallback_keeps_details_and_original_source() {
         assert_eq!(preview.source_lines.join("\n"), source);
     }
 }
+
+fn fence_plain(source: &str) -> String {
+    plain_text(&assistant_preview(source, ThemePalette::default(), Default::default()).text)
+}
+
+fn row_with(doc: &MarkdownPreviewText, needle: &str) -> usize {
+    doc.text
+        .lines
+        .iter()
+        .position(|line| line.to_string().contains(needle))
+        .unwrap_or_else(|| panic!("no rendered row contains {needle:?}"))
+}
+
+#[test]
+fn markdown_nested_fences_render_as_one_block_and_copy() {
+    let inner = "# Inner heading\nProse with **bold** stays literal.\n| A | B |\n|---|---|---|\n| 1 | 2 |\n\n```rust\nfn one() {}\n```\n\nMiddle prose\n\n```rust\nfn two() {}\n```";
+    let source = format!(
+        "Before\n\n```markdown\n{inner}\n```\n\nAfter *emph* paragraph\n\n```rust\nfn three() {{}}\n```\n"
+    );
+    let doc = assistant_preview(&source, ThemePalette::default(), Default::default());
+    let plain = plain_text(&doc.text);
+    assert!(plain.contains("│ # Inner heading"), "{plain}");
+    assert!(
+        plain.contains("│ Prose with **bold** stays literal."),
+        "{plain}"
+    );
+    assert!(plain.contains("│ |---|---|---|"), "{plain}");
+    assert!(plain.contains("│ fn one() {}"), "{plain}");
+    assert!(plain.contains("│ fn two() {}"), "{plain}");
+    let lines: Vec<&str> = plain.lines().collect();
+    let start = lines
+        .iter()
+        .position(|line| line.contains("# Inner heading"))
+        .unwrap();
+    let after = lines
+        .iter()
+        .position(|line| line.trim() == "After emph paragraph")
+        .unwrap();
+    assert!(
+        lines[start..after - 1]
+            .iter()
+            .all(|line| line.contains('│')),
+        "{plain}"
+    );
+    assert!(plain.contains("│ fn three() {}"), "{plain}");
+
+    let pos = |row, column| SelectableTextPosition { row, column };
+    let first = row_with(&doc, "# Inner heading");
+    let two = row_with(&doc, "fn two() {}");
+    assert_eq!(
+        doc.copy_fragment(0, pos(first, 0), pos(two + 1, 100), false),
+        inner
+    );
+    let one = row_with(&doc, "fn one() {}");
+    let middle = row_with(&doc, "Middle prose");
+    assert_eq!(
+        doc.copy_fragment(0, pos(one, 5), pos(middle, 8), false),
+        "one() {}\n```\n\nMiddle"
+    );
+}
+
+#[test]
+fn markdown_nested_fence_streaming_prefixes_stay_in_block() {
+    let open = "```markdown\n# Heading\n```rust\nfn a() {}\n";
+    let plain = fence_plain(open);
+    assert!(plain.contains("│ # Heading"), "{plain}");
+    assert!(plain.contains("│ fn a() {}"), "{plain}");
+
+    let after_inner = format!("{open}```\n\nMiddle\n");
+    let plain = fence_plain(&after_inner);
+    assert!(plain.contains("│ Middle"), "{plain}");
+    assert!(plain.lines().any(|line| line.trim() == "│ ```"), "{plain}");
+
+    let after_outer = format!("{after_inner}```\n\nAfter\n");
+    let plain = fence_plain(&after_outer);
+    assert!(plain.contains("│ Middle"), "{plain}");
+    assert!(plain.lines().any(|line| line.trim() == "After"), "{plain}");
+}
+
+#[test]
+fn markdown_nested_fences_containers_and_variants() {
+    let cases = [
+        // Tilde outer fence switched in the shadow to backticks.
+        "~~~markdown\n# Inside\n~~~rust\nfn x() {}\n~~~\n~~~\n\nAfter\n",
+        // Longer runs and case-insensitive labels.
+        "````MARKDOWN\n# Inside\n````Rust\nfn x() {}\n````\n``````\n\nAfter\n",
+        // List item with the `md` alias.
+        "- ```md\n  # Inside\n  ```rust\n  fn x() {}\n  ```\n  ```\n\nAfter\n",
+        // Blockquote.
+        "> ```markdown\n> # Inside\n> ```rust\n> fn x() {}\n> ```\n> ```\n\nAfter\n",
+        // Blockquote containing a list item.
+        "> - ```markdown\n>   # Inside\n>   ```rust\n>   fn x() {}\n>   ```\n>   ```\n\nAfter\n",
+        // Nested list item.
+        "- parent\n  - ```markdown\n    # Inside\n    ```rust\n    fn x() {}\n    ```\n    ```\n\nAfter\n",
+        // Indented outer fence with varying inner indentation.
+        "  ```markdown\n  # Inside\n ```rust\n fn x() {}\n ```\n  ```\n\nAfter\n",
+        // Ordered list item.
+        "1. ```markdown\n   # Inside\n   ```rust\n   fn x() {}\n   ```\n   ```\n\nAfter\n",
+        // Blockquote markers without a following space, then extra indent.
+        ">```markdown\n># Inside\n>   ```rust\n>fn x() {}\n>```\n>```\n\nAfter\n",
+        // Nested blockquote.
+        ">> ```markdown\n>> # Inside\n>> ```rust\n>> fn x() {}\n>> ```\n>> ```\n\nAfter\n",
+        // Blockquote inside a list item.
+        "- > ```markdown\n  > # Inside\n  > ```rust\n  > fn x() {}\n  > ```\n  > ```\n\nAfter\n",
+        // Tilde inner block inside a backtick outer block.
+        "```markdown\n# Inside\n~~~rust\nfn x() {}\n~~~\n```\n\nAfter\n",
+        // Loose list item with the fence on its own line.
+        "- Item\n\n  ```markdown\n  # Inside\n  ```rust\n  fn x() {}\n  ```\n  ```\n\nAfter\n",
+        // Loose nested list item, indented past three columns.
+        "- parent\n\n  - child\n\n    ```markdown\n    # Inside\n    ```rust\n    fn x() {}\n    ```\n    ```\n\nAfter\n",
+        // Loose wide ordered marker.
+        "10. Item\n\n    ```markdown\n    # Inside\n    ```rust\n    fn x() {}\n    ```\n    ```\n\nAfter\n",
+    ];
+    for source in cases {
+        let plain = fence_plain(source);
+        assert!(plain.contains("# Inside"), "{source}\n{plain}");
+        assert!(plain.contains("fn x() {}"), "{source}\n{plain}");
+        assert!(
+            plain.lines().any(|line| line.trim() == "After"),
+            "{source}\n{plain}"
+        );
+    }
+    let plain = fence_plain(cases[2]);
+    assert!(plain.contains("│ # Inside"), "{plain}");
+    let plain = fence_plain(cases[3]);
+    assert!(plain.contains("│ │ # Inside"), "{plain}");
+}
+
+#[test]
+fn markdown_nested_fence_untouched_cases_keep_standard_rendering() {
+    // A longer outer fence already contains the shorter inner fences.
+    let plain = fence_plain("````markdown\n# Inside\n```rust\nfn x() {}\n```\n````\n\nAfter\n");
+    assert!(plain.contains("│ # Inside"), "{plain}");
+    assert!(plain.lines().any(|line| line.trim() == "After"), "{plain}");
+
+    // A non-Markdown outer label keeps standard pairing.
+    let plain = fence_plain("```text\ninside\n```rust\nfn x() {}\n```\n\nAfter *emph*\n");
+    assert!(plain.contains("│ fn x() {}"), "{plain}");
+    assert!(
+        plain.lines().any(|line| line.trim() == "After emph"),
+        "{plain}"
+    );
+
+    // A bare inner fence remains ambiguous and closes the outer block.
+    let plain = fence_plain("```markdown\ninside\n```\n\nAfter *emph*\n");
+    assert!(plain.contains("│ inside"), "{plain}");
+    assert!(
+        plain.lines().any(|line| line.trim() == "After emph"),
+        "{plain}"
+    );
+
+    // Fence-looking text inside another code block is not a candidate.
+    let plain =
+        fence_plain("~~~rust\n```markdown\n```rust\nfn fake() {}\n```\n```\n~~~\n\nAfter *emph*\n");
+    assert!(plain.contains("│ fn fake() {}"), "{plain}");
+    assert!(
+        plain.lines().any(|line| line.trim() == "After emph"),
+        "{plain}"
+    );
+}
+
+#[test]
+fn markdown_nested_fence_unfinished_inner_pairing() {
+    let source = "```markdown\n```rust\nfn unfinished() {}\n```\n";
+    let doc = assistant_preview(source, ThemePalette::default(), Default::default());
+    let plain = plain_text(&doc.text);
+    assert!(
+        plain.lines().any(|line| line.trim() == "│ ```rust"),
+        "{plain}"
+    );
+    assert!(
+        plain
+            .lines()
+            .any(|line| line.trim() == "│ fn unfinished() {}"),
+        "{plain}"
+    );
+    assert!(plain.lines().any(|line| line.trim() == "│ ```"), "{plain}");
+    let pos = |row, column| SelectableTextPosition { row, column };
+    let fn_row = row_with(&doc, "fn unfinished() {}");
+    assert_eq!(
+        doc.copy_fragment(0, pos(fn_row - 1, 0), pos(fn_row + 1, 100), false),
+        "```rust\nfn unfinished() {}\n```"
+    );
+
+    // An unfinished block of the other fence character treats a
+    // would-be outer closer as literal content.
+    let plain = fence_plain("```markdown\n~~~rust\nfn x() {}\n```\n");
+    assert!(
+        plain.lines().any(|line| line.trim() == "│ ~~~rust"),
+        "{plain}"
+    );
+    assert!(plain.lines().any(|line| line.trim() == "│ ```"), "{plain}");
+
+    // In a list, the recovered block ends with the list item.
+    let plain = fence_plain(
+        "- ```markdown\n  ```rust\n  fn x() {}\n  ```\n  still in list code\n\nAfter\n",
+    );
+    assert!(plain.contains("│ still in list code"), "{plain}");
+    assert!(plain.lines().any(|line| line.trim() == "After"), "{plain}");
+}
+
+#[test]
+fn markdown_nested_fence_alternate_collision_stays_standard() {
+    // A bare tilde fence inside the intended outer block would close
+    // the tilde shadow early, so the original rendering stands.
+    let plain = fence_plain(
+        "```markdown\n# Heading\n~~~\n```rust\nfn x() {}\n```\nmore intended outer content\n```\n\nAfter\n",
+    );
+    assert!(plain.contains("│ # Heading"), "{plain}");
+    assert!(
+        plain
+            .lines()
+            .any(|line| line.trim() == "more intended outer content"),
+        "{plain}"
+    );
+    assert!(
+        plain.lines().any(|line| line.trim() == "│ After"),
+        "{plain}"
+    );
+
+    // The outer info string contains a backtick, which is invalid for
+    // the alternate backtick fence.
+    let plain = fence_plain("~~~markdown `\n```rust\nfn x() {}\n~~~\nmore intended content\n");
+    assert!(plain.contains("│ fn x() {}"), "{plain}");
+    assert!(
+        plain
+            .lines()
+            .any(|line| line.trim() == "more intended content"),
+        "{plain}"
+    );
+
+    // Closing an alternate-character inner block is itself a bare
+    // alternate fence in the covered content.
+    let plain = fence_plain(
+        "```markdown\n~~~rust\nfn x() {}\n```\n~~~\nmore intended outer content\n```\n\nAfter intended\n",
+    );
+    assert!(plain.contains("│ fn x() {}"), "{plain}");
+    assert!(
+        plain.lines().any(|line| line.trim() == "│ After intended"),
+        "{plain}"
+    );
+
+    // A trailing tab on the intended closer is not a closing fence
+    // pulldown-cmark recognizes, so the rewrite stays unsafe.
+    let plain = fence_plain("```markdown\n```rust\nfn x() {}\n```\n```\t\n\nAfter\n```\n\nFinal\n");
+    assert!(
+        plain.lines().any(|line| line.trim() == "│ After"),
+        "{plain}"
+    );
+    assert!(plain.lines().any(|line| line.trim() == "Final"), "{plain}");
+}
+
+#[test]
+fn markdown_nested_fences_sequential_skipped_and_short_inner() {
+    // A second outer block hidden by the broken parse's pairing is
+    // recovered once the first block is repaired.
+    let plain = fence_plain(
+        "```markdown\n```rust\nfn one() {}\n```\n```\n\nMiddle *prose*\n\n```markdown\n```rust\nfn two() {}\n```\n```\n\nAfter\n",
+    );
+    assert!(plain.contains("│ fn one() {}"), "{plain}");
+    assert!(plain.contains("│ fn two() {}"), "{plain}");
+    assert!(
+        plain.lines().any(|line| line.trim() == "Middle prose"),
+        "{plain}"
+    );
+    assert!(plain.lines().any(|line| line.trim() == "After"), "{plain}");
+
+    // A candidate created by the premature close but covered by the
+    // accepted repair is skipped, not repaired on its own.
+    let plain = fence_plain(
+        "```markdown\n```rust\nfn x() {}\n```\n\nSome prose\n\n```markdown\nstill intended outer content\n```\n```\n\nAfter\n",
+    );
+    assert!(plain.contains("│ still intended outer content"), "{plain}");
+    assert!(plain.lines().any(|line| line.trim() == "After"), "{plain}");
+
+    // A bare fence shorter than its inner opener does not close it.
+    let plain = fence_plain("```markdown\n````rust\nfn x() {}\n```\n````\n```\n\nAfter\n");
+    assert!(plain.lines().any(|line| line.trim() == "│ ```"), "{plain}");
+    assert!(plain.lines().any(|line| line.trim() == "After"), "{plain}");
+
+    // CRLF sources keep their line endings in whole-block copy.
+    let source = "```markdown\n```rust\nfn x() {}\n```\n```\n\nAfter\n";
+    let doc = assistant_preview(
+        &source.replace('\n', "\r\n"),
+        ThemePalette::default(),
+        Default::default(),
+    );
+    let pos = |row, column| SelectableTextPosition { row, column };
+    let fn_row = row_with(&doc, "fn x() {}");
+    assert_eq!(
+        doc.copy_fragment(0, pos(fn_row - 1, 0), pos(fn_row + 1, 100), false),
+        "```rust\r\nfn x() {}\r\n```"
+    );
+}
+
+#[test]
+fn markdown_nested_fence_container_copy() {
+    let pos = |row, column| SelectableTextPosition { row, column };
+    let inner = "# Inside\n```rust\nfn x() {}\n```";
+    for source in [
+        "- ```markdown\n  # Inside\n  ```rust\n  fn x() {}\n  ```\n  ```\n\nAfter\n",
+        "> ```markdown\n> # Inside\n> ```rust\n> fn x() {}\n> ```\n> ```\n\nAfter\n",
+    ] {
+        let doc = assistant_preview(source, ThemePalette::default(), Default::default());
+        let first = row_with(&doc, "# Inside");
+        let fn_row = row_with(&doc, "fn x() {}");
+        assert_eq!(
+            doc.copy_fragment(0, pos(first, 0), pos(fn_row + 1, 100), false),
+            inner,
+            "{source}"
+        );
+    }
+}

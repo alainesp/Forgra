@@ -54,6 +54,22 @@ pub(crate) fn check_repo_launch_harness_settings(
     load_repo_launch_config(repo_root, storage_base).map(drop)
 }
 
+/// Shared launch-config loading with Codex/OpenCode trust gating applied
+/// (in-memory downgrade of untrusted dangerous profiles, with warnings).
+/// Used by queue and Git-panel harness calls so every path gates alike.
+/// Antigravity trust is enforced at ACP launch authorization.
+pub(crate) fn load_gated_repo_launch_config(
+    repo_root: &Utf8Path,
+    storage_base: &Utf8Path,
+) -> anyhow::Result<(ForgraConfig, Vec<String>)> {
+    let config = load_repo_launch_config(repo_root, storage_base)?;
+    let (config, codex) = crate::codex_trust::gate_repo_codex_config(repo_root, config)?;
+    let (config, opencode) = crate::opencode_trust::gate_repo_opencode_config(repo_root, config)?;
+    let mut warnings = codex.warnings;
+    warnings.extend(opencode.warnings);
+    Ok((config, warnings))
+}
+
 /// Validate each participating workspace once. Only the verified owner can
 /// supply a preference in place of the target project's own preference.
 pub(crate) fn load_repo_launch_config(

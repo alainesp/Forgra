@@ -156,9 +156,24 @@ impl<W: tokio::io::AsyncWrite + Unpin, R: tokio::io::AsyncRead + Unpin> Connecti
         // The adapter can return provisional choices while the CLI starts.
         // Setting manual mode synchronizes the catalog with the live process.
         self.select_mode(session, config, "default", true).await?;
+        // With no explicit effort, a resume or model change must not carry a
+        // stale effort into the new selection: reset to the advertised
+        // default thought_level captured before any model change.
+        let default_effort = session.current_value("thought_level").map(str::to_owned);
+        let model_changed = turn
+            .options
+            .model
+            .as_deref()
+            .is_some_and(|model| session.current_value("model") != Some(model));
+        let reset_effort = (turn.resume || model_changed)
+            .then_some(default_effort.as_deref())
+            .flatten();
         for (category, choice) in [
             ("model", turn.options.model.as_deref()),
-            ("thought_level", turn.options.effort.as_deref()),
+            (
+                "thought_level",
+                turn.options.effort.as_deref().or(reset_effort),
+            ),
         ] {
             let Some(value) = choice else { continue };
             let label = if category == "model" {

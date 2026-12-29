@@ -1450,8 +1450,14 @@ pub(super) fn cleanup_interactive_session(base: &Utf8Path, session_id: Uuid) -> 
     crate::artifacts::remove_file_if_exists(&path)
         .with_context(|| format!("removing interactive session metadata {path}"))?;
     let session_dir = interactive_session_dir(base, session_id);
-    if record.acp == Some(true) {
-        crate::artifacts::remove_file_if_exists(session_dir.join("acp.json"))?;
+    for sidecar in [
+        "acp.json",
+        "claude-origin-acp.json",
+        "background.jsonl",
+        "muse.json",
+        "muse-chat.json",
+    ] {
+        crate::artifacts::remove_file_if_exists(session_dir.join(sidecar))?;
     }
     match fs::remove_dir(&session_dir) {
         Ok(()) => {}
@@ -2299,6 +2305,7 @@ mod tests {
         let (options, snapshot) = super::super::composer::catalog_interactive_launch_options(
             &root,
             InteractiveLaunchOptions {
+                skill_source: None,
                 opencode_approval: None,
                 permissions: None,
                 agent_selection: None,
@@ -2363,6 +2370,7 @@ mod tests {
         );
         record.push_pending_turn(None, None);
         record.turns[0].acp_launch = Some(InteractiveLaunchOptions {
+            skill_source: None,
             opencode_approval: None,
             permissions: None,
             agent_selection: None,
@@ -2897,6 +2905,7 @@ mod tests {
         );
         let matching_turn = matching.push_pending_turn(Some("gpt-5.3-codex".to_owned()), None);
         matching.turns[0].acp_launch = Some(InteractiveLaunchOptions {
+            skill_source: None,
             opencode_approval: None,
             permissions: None,
             agent_selection: None,
@@ -3142,6 +3151,7 @@ mod tests {
             },
         ));
         let launch = InteractiveLaunchOptions {
+            skill_source: None,
             opencode_approval: None,
             permissions: None,
             agent_selection: None,

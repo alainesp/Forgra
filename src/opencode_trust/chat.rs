@@ -141,7 +141,7 @@ impl Scope {
         let trust = trust.to_path_buf();
         let path = trust.with_file_name("forgra-opencode-chat-trust.json");
         let existing = read_trust_record(&trust)?;
-        let present = existing.is_some();
+        let present = existing.as_ref().is_some_and(|r| r.repository());
         let preset = config.model_preset;
         let profile = AgentScope::from_record(
             root,
@@ -222,6 +222,10 @@ impl Scope {
     pub fn authorized(&self) -> bool {
         !self.authorization().needs_confirmation(true)
     }
+    pub fn is_authorized_for_full_access(&self) -> bool {
+        !self.authorization().needs_confirmation(true)
+    }
+
     pub fn grant(&self, full_access: bool) -> Result<()> {
         self.update(if full_access {
             Change::GrantAgent
@@ -253,7 +257,10 @@ impl Scope {
             return Ok(true);
         }
         if !current.repository {
-            repository_only_locked(path.clone(), None)?;
+            // Restore repository trust without discarding profile snapshots
+            // stored while repository trust was revoked.
+            let existing = read_trust_record(path)?;
+            repository_only_locked(path.clone(), existing)?;
         }
         if matches!(change, Change::GrantAgent)
             && let Err(index) = found
@@ -281,6 +288,88 @@ impl Scope {
     }
 }
 
+/// Configured Default-chat agent for `ImplementMedium` (its `opencode_agent`,
+/// otherwise the provider default) and whether it is authorized.
+pub(crate) fn configured_agent_authorized(
+    root: &Utf8Path,
+    config: &ForgraConfig,
+) -> Result<(Option<String>, bool)> {
+    let role = HarnessRole::ImplementMedium;
+    let agent = crate::harness_config::profile_for_role_or_default(config, role)
+        .opencode_agent
+        .clone();
+    let scope = Scope::load(root, role, agent.as_deref())?;
+    Ok((agent, scope.is_authorized_for_full_access()))
+}
+
+pub(crate) fn grant_configured_agent_full_access(
+    root: &Utf8Path,
+    config: &ForgraConfig,
+) -> Result<String> {
+    let role = HarnessRole::ImplementMedium;
+    let agent = crate::harness_config::profile_for_role_or_default(config, role)
+        .opencode_agent
+        .clone();
+    Scope::load(root, role, agent.as_deref())?.grant(true)?;
+    Ok(agent.unwrap_or_else(|| "provider-default".to_owned()))
+}
+
+pub(crate) fn revoke_configured_agent_full_access(
+    root: &Utf8Path,
+    config: &ForgraConfig,
+) -> Result<bool> {
+    let role = HarnessRole::ImplementMedium;
+    let agent = crate::harness_config::profile_for_role_or_default(config, role)
+        .opencode_agent
+        .clone();
+    Scope::load(root, role, agent.as_deref())?.forget()
+}
+
+/// Stored chat agent grants as display ids (`provider-default` or name).
+pub(crate) fn stored_agents(root: &Utf8Path) -> Result<Vec<String>> {
+    let root = GitRepo::verified_state_root(root)?;
+    let common = GitRepo::discover_common_dir(&root)?.context("Missing OpenCode repository")?;
+    let repo_hash = sha256_hex(common.as_str().as_bytes());
+    let trust = trust_path(&root, HarnessKind::OpenCode)?;
+    let path = trust.with_file_name("forgra-opencode-chat-trust.json");
+    let Some(record): Option<Record> = crate::trust_store::read_optional_trust(&path)? else {
+        return Ok(Vec::new());
+    };
+    ensure!(
+        record.version == 1 && record.repository == repo_hash,
+        "Unsupported or foreign OpenCode chat trust record at {path}"
+    );
+    Ok(record
+        .agents
+        .iter()
+        .map(|agent| match agent {
+            Agent::ProviderDefault => "provider-default".to_owned(),
+            Agent::Named(name) => name.clone(),
+        })
+        .collect())
+}
+
+pub(crate) fn revoke_all_chat_agents(root: &Utf8Path) -> Result<(bool, Utf8PathBuf)> {
+    let root = GitRepo::verified_state_root(root)?;
+    let common = GitRepo::discover_common_dir(&root)?.context("Missing OpenCode repository")?;
+    let repo_hash = sha256_hex(common.as_str().as_bytes());
+    let trust = trust_path(&root, HarnessKind::OpenCode)?;
+    let path = trust.with_file_name("forgra-opencode-chat-trust.json");
+    let _lock = lock_trust(&path, "OpenCode chat")?;
+    let existed = path.try_exists()?;
+    if existed {
+        // Validate before deleting, so corrupt or foreign records stay intact.
+        let record: Record = crate::trust_store::read_optional_trust(&path)?
+            .context("OpenCode chat trust disappeared")?;
+        ensure!(
+            record.version == 1 && record.repository == repo_hash,
+            "Unsupported or foreign OpenCode chat trust record at {path}"
+        );
+        crate::artifacts::remove_file_if_exists(&path)?;
+    }
+    Ok((existed, path))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -305,6 +394,29 @@ mod tests {
         assert!(!load(Some("build"))?.authorized());
         load(None)?.grant(false)?;
         assert!(load(Some("build"))?.authorized());
+        Ok(())
+    }
+
+    #[test]
+    fn granting_chat_after_repository_revocation_preserves_workflow_snapshots() -> Result<()> {
+        let (_temp, root) = temp_git_repo();
+        crate::artifacts::write_json(
+            crate::harness_config::config_path(&root),
+            &serde_json::json!({
+                "roles": {"implement_medium": "build"},
+                "harness_profiles": {
+                    "build": {"harness": "opencode", "approval_policy": "full_access"}
+                }
+            }),
+        )?;
+        let config = crate::harness_config::load_validated_forgra_config(&root)?;
+        trust_opencode_config(&root, &config)?;
+        assert!(revoke_opencode_repository(&root)?);
+        assert!(evaluate_opencode_trust(&root, &config)?.has_untrusted_full_access());
+
+        Scope::load(&root, ROLE, Some("build"))?.grant(true)?;
+        assert!(!evaluate_opencode_trust(&root, &config)?.has_untrusted_full_access());
+        assert!(Scope::load(&root, ROLE, Some("build"))?.authorized());
         Ok(())
     }
 

@@ -271,9 +271,9 @@ pub(crate) enum InteractiveHarnessId {
     Codex,
     Antigravity,
     OpenCode,
-    Copilot,
     Muse,
     Claude,
+    Copilot,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -326,7 +326,8 @@ pub(crate) struct ValidatedWorkflowNodeOverride {
 
 impl ValidatedWorkflowNodeOverride {
     fn is_empty(&self) -> bool {
-        self.remembered_opencode.is_none()
+        !self.follow_opencode_role
+            && self.remembered_opencode.is_none()
             && self.role_selection.is_none()
             && self.harness.is_none()
             && self.model.is_none()
@@ -766,6 +767,21 @@ fn validate_composer(raw: RawComposerConfig) -> Result<ValidatedComposerConfig> 
                 "composer target '{target}' sets codex_service_tier, but codex_service_tier is only valid for codex targets"
             );
         }
+        if config
+            .model
+            .as_deref()
+            .is_some_and(|value| value.trim().eq_ignore_ascii_case("default"))
+        {
+            bail!("composer target '{target}' sets model to the retired 'default' sentinel");
+        }
+        if harness != InteractiveHarnessId::OpenCode
+            && config
+                .effort
+                .as_deref()
+                .is_some_and(|value| value.trim().eq_ignore_ascii_case("default"))
+        {
+            bail!("composer target '{target}' sets effort to the retired 'default' sentinel");
+        }
         targets.insert(
             harness,
             ValidatedComposerTargetConfig {
@@ -858,6 +874,13 @@ fn validate_workflow_overrides(
             {
                 bail!(
                     "workflow override '{workflow_id}.{step_id}' sets codex_service_tier with an explicit non-Codex harness"
+                );
+            }
+            if harness.is_some_and(|harness| harness.real_kind() != HarnessKind::OpenCode)
+                && (raw_override.follow_opencode_role || raw_override.remembered_opencode.is_some())
+            {
+                bail!(
+                    "workflow override '{workflow_id}.{step_id}' sets OpenCode-only fields with an explicit non-OpenCode harness"
                 );
             }
             let commands = raw_override

@@ -2,7 +2,7 @@ use super::*;
 
 use crate::harness_config::profile_name_for_role_or_default;
 use crate::runtime_config::load_validated_forgra_config;
-use crate::trust_store::{lock_trust, read_trust_json, sha256_hex, trust_path};
+use crate::trust_store::{lock_trust, sha256_hex};
 
 const ROLE: HarnessRole = HarnessRole::ReviewHigh;
 
@@ -14,27 +14,8 @@ pub(super) fn requested_review_policy(
         .unwrap_or(ApprovalPolicy::AskUser)
 }
 
-#[derive(Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct ReviewGrants {
-    version: u8,
-    fingerprints: std::collections::BTreeSet<String>,
-}
-
-fn grants(path: &Utf8Path) -> Result<ReviewGrants> {
-    let Some(value) = read_trust_json(path)? else {
-        return Ok(ReviewGrants {
-            version: 1,
-            fingerprints: Default::default(),
-        });
-    };
-    let record: ReviewGrants = serde_json::from_value(value)?;
-    anyhow::ensure!(record.version == 1, "Unsupported Review trust record");
-    Ok(record)
-}
-
 fn review_path(root: &Utf8Path) -> Result<Utf8PathBuf> {
-    Ok(trust_path(root, HarnessKind::Codex)?.with_file_name("forgra-review-trust.json"))
+    crate::review_trust::review_path(root)
 }
 
 pub(super) fn revoke_review(root: &Utf8Path) -> Result<()> {
@@ -47,10 +28,7 @@ pub(super) fn revoke_review(root: &Utf8Path) -> Result<()> {
     if path.try_exists()? {
         crate::artifacts::write_json(
             &path,
-            &ReviewGrants {
-                version: 1,
-                fingerprints: Default::default(),
-            },
+            &serde_json::json!({"version": 2, "fingerprints": {}}),
         )?;
     }
     Ok(())
@@ -154,24 +132,43 @@ impl ReviewScope {
                 return Ok(Some(fingerprint));
             }
         }
-        Ok(grants(&self.path)?
-            .fingerprints
-            .get(&self.fingerprint)
-            .cloned())
+        let repository_revoked = match self.harness {
+            InteractiveHarness::Codex => {
+                crate::codex_trust::repository_explicitly_revoked(&self.root)?
+            }
+            InteractiveHarness::OpenCode => {
+                crate::opencode_trust::repository_explicitly_revoked(&self.root)?
+            }
+            _ => false,
+        };
+        if repository_revoked {
+            return Ok(None);
+        }
+        Ok(crate::review_trust::load(&self.root)?
+            .trusted(&self.fingerprint, self.harness.id())
+            .then(|| self.fingerprint.clone()))
     }
 
     pub fn grant(&self, cwd: &Utf8Path) -> Result<()> {
-        let _lock = lock_trust(&self.path, "Review")?;
         anyhow::ensure!(
             Self::load(cwd, self.harness, self.agent.clone())? == *self,
             "Review settings or repository changed. Retry the review."
         );
-        let mut record = grants(&self.path)?;
+        // Validate the shared Review store before mutating provider trust.
+        let _ = crate::review_trust::load(&self.root)?;
         if self.harness == InteractiveHarness::OpenCode {
             crate::opencode_trust::trust_opencode_repository_only(&self.root)?;
+        } else if self.harness == InteractiveHarness::Codex {
+            let config = load_validated_forgra_config(&self.root)?;
+            crate::codex_trust::update_codex_scope(
+                &self.root,
+                &config,
+                crate::codex_trust::CodexTrustAction::Grant,
+                crate::codex_trust::CodexTrustScope::Repository,
+            )?;
         }
-        record.fingerprints.insert(self.fingerprint.clone());
-        crate::artifacts::write_json(&self.path, &record)
+        crate::review_trust::grant(&self.root, &self.fingerprint, self.harness.harness_kind())?;
+        Ok(())
     }
 }
 

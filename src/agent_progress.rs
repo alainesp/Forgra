@@ -73,7 +73,7 @@ impl Progress {
             Update::ProviderNotice(value) => self.notice = value,
             Update::Reset => *self = Self::default(),
             Update::Context(value) => self.context = value,
-            Update::Checklist(entries) => self.entries = entries,
+            Update::Checklist(entries) => self.entries = sanitize_checklist(entries),
         }
     }
 
@@ -618,6 +618,35 @@ fn antigravity_step_status(status: &str) -> Option<Status> {
         "done" | "completed" => Some(Status::Completed),
         _ => None,
     }
+}
+
+/// Shared checklist sanitization for every provider: bounded item and
+/// character counts, control/bidi stripping, and secret redaction.
+fn sanitize_checklist(entries: Vec<Entry>) -> Vec<Entry> {
+    entries
+        .into_iter()
+        .take(512)
+        .filter_map(|entry| {
+            let text: String = crate::log_redaction::redact_secrets(&entry.text)
+                .chars()
+                .take(512)
+                .map(|c| {
+                    if c.is_control()
+                        || matches!(c, '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
+                    {
+                        ' '
+                    } else {
+                        c
+                    }
+                })
+                .collect();
+            let text = text.trim();
+            (!text.is_empty()).then(|| Entry {
+                text: text.into(),
+                status: entry.status,
+            })
+        })
+        .collect()
 }
 
 fn checklist(items: &Value, field: &str, status: fn(&str) -> Option<Status>) -> Option<Update> {

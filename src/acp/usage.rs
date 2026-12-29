@@ -812,8 +812,29 @@ impl TurnUsage {
             first.reported_turn_usd_partial = partial_usd.clone();
         }
         {
+            let copilot_live = (session.provider() == Provider::Copilot)
+                .then(|| records.first())
+                .flatten()
+                .map(|record| {
+                    (
+                        record.copilot_provenance.clone(),
+                        record.copilot_nano_aiu,
+                        record.copilot_premium_requests.clone(),
+                    )
+                });
             let live = &self.live;
             let mut snapshot = live.handle.lock();
+            if let Some((provenance, nano_aiu, premium)) = copilot_live
+                && let Some(segment) = snapshot
+                    .prompts
+                    .values_mut()
+                    .next()
+                    .and_then(|segments| segments.first_mut())
+            {
+                segment.copilot_provenance = provenance;
+                segment.copilot_nano_aiu = nano_aiu;
+                segment.copilot_premium_requests = premium;
+            }
             if self.accounting.completed {
                 match (&exact_usd, &partial_usd) {
                     (Some(exact), _) => {
@@ -844,6 +865,7 @@ impl TurnUsage {
             || self.compactions != result.usage.context_window_compactions
         {
             let mut usage = StepUsageMetrics {
+                tool_calls: result.usage.tool_calls,
                 context_window_compactions: self.compactions,
                 ..StepUsageMetrics::default()
             };

@@ -180,6 +180,8 @@ impl TuiApp {
                     "Muse Harness Limits",
                     "Antigravity Harness Limits",
                     "OpenCode Harness Limits",
+                    "Claude Code Harness Limits",
+                    "Copilot Harness Limits",
                 ],
             ),
             PaletteEntry::new("Split pane right", PaletteEntryKind::SplitRight),

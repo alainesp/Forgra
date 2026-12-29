@@ -2,6 +2,42 @@ use super::deps::*;
 use super::*;
 use crate::harness_output::append_bytes_lossless;
 
+/// Typed effort-selection failure shared by every adapter. Review-effort
+/// rejection keys off this type first and only falls back to message
+/// phrases for errors raised outside Forgra's adapters.
+#[derive(Debug)]
+#[allow(dead_code)] // harness/model/effort payload for caller diagnostics
+pub(crate) struct EffortUnavailableError {
+    pub harness: HarnessKind,
+    pub model: Option<String>,
+    pub effort: String,
+    message: String,
+}
+
+impl EffortUnavailableError {
+    pub(crate) fn new(
+        harness: HarnessKind,
+        model: Option<String>,
+        effort: impl Into<String>,
+        message: impl Into<String>,
+    ) -> Self {
+        Self {
+            harness,
+            model,
+            effort: effort.into(),
+            message: message.into(),
+        }
+    }
+}
+
+impl std::fmt::Display for EffortUnavailableError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
+impl std::error::Error for EffortUnavailableError {}
+
 pub(super) fn harness_idle_recovery_prompt(
     request: &HarnessRequest,
     original_prompt: &str,

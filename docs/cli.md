@@ -25,7 +25,7 @@ Maintainers can run [macOS 26](../.github/workflows/macos.yml) from GitHub Actio
 
 Install Git and Rust 1.92 or newer with Cargo. For 1.92 use the [build helper](../scripts/cargo-1.92.py) as described in the [README](../README.md). In the Forgra source checkout, run `cargo build --release --bin forgra`. Add the absolute path of its `target/release` directory to your PATH or substitute the full executable path below.
 
-Install a harness on PATH. The default Ask role uses Codex. Run `codex login` for ChatGPT sign-in or configure [API key access](https://developers.openai.com/codex/auth/). For Antigravity, install an ACP-capable `agy`. Sign in through an interactive `agy` session or use `agy acp --login` with a **personal Google Account**. ACP reuses the cached credentials. See [Google's ACP guide](https://antigravity.google/docs/ide/extensions/acp/). For OpenCode 2, install `opencode` and run `opencode acp --help`; authenticate with `opencode auth login` if your configured provider requires it. For Muse, install the `muse` launcher and authenticate in Muse itself; Forgra resolves `muse` on `PATH` and, on Windows, `%LOCALAPPDATA%\Programs\muse\muse.cmd` as a fallback. See [Muse Code compatibility](muse.md). Forgra discovers OpenCode models with `opencode models --standalone`. Read-only OpenCode runs validate a Forgra-managed `forgra-readonly` agent before submission and do not require repository trust; untrusted repositories disable OpenCode project config and plugins. For writable runs, grant repository trust through the writable chat dialog, `forgra trust opencode`, Settings or [onboarding](tui.md#onboarding-and-validation). Review the project configuration and plugins first.
+Install a harness on PATH. The default Ask role uses Codex. Run `codex login` for ChatGPT sign-in or configure [API key access](https://developers.openai.com/codex/auth/). For Antigravity, install an ACP-capable `agy`. Sign in through an interactive `agy` session or use `agy acp --login` with a **personal Google Account**. ACP reuses the cached credentials. See [Google's ACP guide](https://antigravity.google/docs/ide/extensions/acp/). For OpenCode 2, install `opencode` and run `opencode acp --help`; authenticate with `opencode auth login` if your configured provider requires it. For Muse, install the `muse` launcher and authenticate in Muse itself; Forgra resolves `muse` on `PATH` and, on Windows, `%LOCALAPPDATA%\Programs\muse\muse.cmd` as a fallback. See [Muse Code compatibility](muse.md). Forgra discovers OpenCode models with `opencode models --standalone`. Read-only OpenCode runs validate a Forgra-managed `forgra-readonly` agent before submission and do not require repository trust; untrusted repositories disable OpenCode project config and plugins. For writable runs, grant repository trust through the writable chat dialog, `forgra trust opencode grant repository`, Settings `[t]` or [onboarding](tui.md#onboarding-and-validation). Review the project configuration and plugins first.
 
 Change to the Git checkout you want to inspect, with at least one commit. If using Antigravity, run `forgra tui` there and select Antigravity for the Ask role in [Settings](tui.md#configuration-boundaries). **Opening the owning TUI can start existing tasks and drain the queue immediately**, including commits and pushes. Check the selected harness and discover the public workflows.
 
@@ -179,15 +179,23 @@ Queue execution is intentionally not exposed as a general manual drain command. 
 
 | Command | Purpose and class | Safety or recovery semantics |
 | --- | --- | --- |
-| `forgra trust claude [inspect\|grant\|revoke] [scope] [--target <path>] [--json]` | Manages [Claude Code grants](#claude-code). **Local.** | Defaults to inspection. Grants are independent and stay in Git’s local info directory. |
-| `forgra trust codex` | Acknowledges each dangerous Codex repository profile. **Local.** | Replaces `.git/info/forgra-codex-trust.json` with a `profiles` map of current dangerous profile fingerprints, removing stale entries. Safe configurations do nothing. Only matching fingerprints grant trust. Unsupported or malformed records block updates and remain intact. CLI and TUI writers share a persistent `.git/info/forgra-codex-trust.lock` file and retry for up to 250 ms before reporting a busy writer. |
-| `forgra trust opencode` | Trusts repository OpenCode configuration/plugins and acknowledges current Full Access OpenCode profiles in mapped roles. **Local.** | Writes `.git/info/forgra-opencode-trust.json` with `version: 1`, `full_access`, and per-profile `full_access_profiles` fingerprints. The record's presence grants repository trust for project config and plugins. Profile authorization requires a matching explicitly acknowledged fingerprint; stale profile entries are dropped. Unsupported or malformed records fail closed and remain intact. Writers share `.git/info/forgra-opencode-trust.lock` and retry for up to 250 ms before reporting a busy writer. |
-| `forgra trust muse inspect [--target <path>] [--json]` | Shows saved Muse repository grants. **Local.** | The default action is `inspect`. Scopes are independent; inspect grants no permission. |
-| `forgra trust muse grant <scope> [--target <path>] [--json]` | Grants one of `unsandboxed-shell`, `workspace`, `workflow-full-access`, `chat` or `chat-full-access`. **Local.** | Run `forgra trust muse grant unsandboxed-shell` to authorize shell commands. The retired `windows-unsandboxed-workflow` scope grants nothing. Only `workflow-full-access` fingerprints current Full Access profiles and mappings. Repeat it after changes. |
-| `forgra trust muse revoke <scope> [--target <path>] [--json]` | Revokes one Muse scope. **Local.** | `forgra trust muse revoke unsandboxed-shell` blocks further shell-enabled submissions without interrupting running commands or changing any other grant. |
+| `forgra trust <provider> [inspect\|grant\|revoke] [scope] [--target <path>] [--json]` | Manages Git-local trust for `codex`, `antigravity` (`agy` alias), `opencode`, `muse`, `claude` or `copilot`. **Local.** | Defaults to read-only `inspect` for every provider. `grant` and `revoke` require an explicit scope; `all` is valid only for `revoke`. Legacy mutating forms (`forgra trust codex`, `forgra trust opencode`, Copilot `--workflow-full-access`/`--chat-full-access`/`--revoke`) are rejected with an error naming the `grant`/`revoke` replacement. Human output and `--json` share one envelope per provider. Records bind to the Git common-dir identity; valid legacy records migrate lazily on the next mutation, corrupt records stay untouched and fail closed. Muse scopes stay independent: granting one never implies another, and retired Windows grants are never converted. |
 | `forgra trust jira-host <site_url>` | Trusts a custom Jira HTTPS origin for this repository. **Local.** | Atlassian Cloud tenant origins are pre-trusted. Custom origins are normalized and stored in `.git/info/forgra-jira-host-trust.json` before credentials are read. |
 | `forgra github sync` | Syncs the configured GitHub tracker connector. **Inspect / Local / Prepare.** | A missing or disabled connector returns a disabled report without reading a token. Enabled sync can update Backlog state and prepare trusted auto-start tasks. TUI sync covers all enabled tracker providers. |
 | `forgra github issue create --backlog-id <id>` | Creates or returns a GitHub issue for a local Backlog item. **Remote mutation / Local.** | The CLI constructs the authenticated client even for an existing GitHub link. It reuses that link and refuses a different provider’s link. See [concurrent creation](connectors.md#concurrent-changes). |
+
+Supported scopes by provider:
+
+| Provider | Scopes |
+| --- | --- |
+| Codex | `repository`, `workflow-full-access`, `chat-full-access`, `review-chat-full-access` |
+| Antigravity | `repository`, `workflow-full-access`, `chat-full-access`, `review-chat-full-access` |
+| OpenCode | `repository`, `workflow-full-access`, `chat-full-access`, `ask-full-access`, `review-chat-full-access` |
+| Muse | `workspace`, `workflow-full-access`, `chat`, `chat-full-access`, `unsandboxed-shell` |
+| Claude Code | `repository`, `workflow-full-access`, `chat-full-access`, `review-chat-full-access` |
+| Copilot | `repository`, `workflow-full-access`, `chat-full-access` |
+
+`grant` and `revoke` require an explicit scope; `revoke all` removes every grant for the provider. Granting a Full Access scope also records repository trust (except Muse, whose scopes stay independent); revoking `repository` leaves dependent grants stored but inert. `grant workflow-full-access` fingerprints the currently mapped eligible profiles and fails without writing when none exist. Antigravity trust lives in `.git/info/forgra-antigravity-trust.json`; Antigravity can access files outside the workspace, so its warnings are shown on every grant. The same scopes are managed in Settings with `[t]`.
 
 Configuration, authentication, untrusted issue handling, and publication are canonical in [Connectors](connectors.md).
 
@@ -241,12 +249,13 @@ Set a role's harness to `copilot` and select an advertised model. See [Copilot c
 
 | Command in the target repository | Local effect |
 | --- | --- |
-| `forgra trust copilot` | Allow ordinary writable sessions |
-| `forgra trust copilot --workflow-full-access` | Authorize the current mapped writable Full Access profiles |
-| `forgra trust copilot --chat-full-access` | Authorize Full Access for chat separately |
-| `forgra trust copilot --revoke` | Remove repository and Full Access grants |
+| `forgra trust copilot` | Inspect repository and Full Access grants (read-only) |
+| `forgra trust copilot grant repository` | Allow ordinary writable sessions |
+| `forgra trust copilot grant workflow-full-access` | Authorize the current mapped writable Full Access profiles |
+| `forgra trust copilot grant chat-full-access` | Authorize Full Access for chat separately |
+| `forgra trust copilot revoke all` | Remove repository and Full Access grants |
 
-The Full Access commands also establish repository trust. Add `--revoke` to either scoped command to withdraw only that scope. Use `--target` for another checkout and `--json` for a machine-readable report.
+Granting a Full Access scope also establishes repository trust; revoking `repository` leaves stored dependent grants inert until it is re-granted. Use `--target` for another checkout and `--json` for a machine-readable report. The retired flag forms are rejected.
 
 ## OpenCode diagnostics and profiles
 

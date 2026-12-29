@@ -922,6 +922,30 @@ impl TuiApp {
                     contribution: usage_contribution(usage, result, turn.elapsed_ms(now)),
                 });
             }
+            for request in &record.background_usage {
+                let usage = request.usage();
+                if !crate::tui::task_cost::token_usage_present(usage)
+                    && request.reported_turn_usd.is_none()
+                    && request.reported_turn_usd_partial.is_none()
+                {
+                    continue;
+                }
+                let model = request
+                    .model
+                    .clone()
+                    .or_else(|| request.model_id.clone())
+                    .unwrap_or_else(|| UNKNOWN_MODEL.into());
+                let result = crate::tui::task_cost::estimate_background_request_cost(
+                    request,
+                    PricingPeriod::at(now),
+                );
+                turns.push(AskContribution {
+                    model,
+                    harness: record.harness.id().into(),
+                    at: record.updated_at,
+                    contribution: usage_contribution(usage, Some(result), 0),
+                });
+            }
         }
         if replies != self.charts.ask_replies {
             self.charts.ask_replies = replies;
@@ -1059,10 +1083,29 @@ fn format_tilde_usd(usd: f64) -> String {
 
 fn live_chart_usage(snapshot: &LiveUsage) -> StepUsageMetrics {
     let tokens = estimate_live_acp_tokens(snapshot);
+    let tokens_cached = tokens.cached.value.unwrap_or_default();
+    let tokens_cache_written = snapshot
+        .prompts
+        .values()
+        .flat_map(|segments| segments.iter())
+        .filter_map(|segment| segment.cache_write_input_tokens)
+        .fold(0u64, u64::saturating_add);
+    // OpenCode live input excludes cache reads/writes; normalize to the
+    // inclusive form used by the Charts token math.
+    let opencode_input = snapshot.provider == crate::acp::provider::Provider::OpenCode;
+    let tokens_read = tokens.input.value.unwrap_or_default();
+    let tokens_read = if opencode_input {
+        tokens_read
+            .saturating_add(tokens_cached)
+            .saturating_add(tokens_cache_written)
+    } else {
+        tokens_read
+    };
     StepUsageMetrics {
-        tokens_read: tokens.input.value.unwrap_or_default(),
+        tokens_read,
         tokens_written: tokens.output.value.unwrap_or_default(),
-        tokens_cached: tokens.cached.value.unwrap_or_default(),
+        tokens_cached,
+        tokens_cache_written,
         ..Default::default()
     }
 }

@@ -39,9 +39,6 @@ impl Progress {
     fn summary(&self, palette: ThemePalette, show_context: bool, width: usize) -> Line<'static> {
         let base = Style::default().fg(palette.accent);
         let mut spans = Vec::new();
-        if let Some(note) = &self.notice {
-            return Line::styled(note.clone(), base);
-        }
         if show_context && let Some(ctx) = self.context {
             spans.push(Span::styled(ctx.label(), ctx.style(base, palette)));
         }
@@ -58,6 +55,13 @@ impl Progress {
                     spans.push(Span::styled(format!(" +{more}"), base));
                 }
             }
+        }
+        // Notices never hide context or checklist state; they follow it.
+        if let Some(note) = &self.notice {
+            if !spans.is_empty() {
+                spans.push(Span::raw(" · "));
+            }
+            spans.push(Span::styled(note.clone(), base));
         }
         let mut line = Line::from(spans);
         if !self.agents.is_empty() {

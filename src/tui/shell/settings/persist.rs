@@ -9,7 +9,7 @@ pub(in crate::tui) enum TrustIntent {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(in crate::tui) enum HarnessChoice {
     Provider(HarnessKind),
-    EnableMuse,
+    Enable(HarnessKind),
     FollowAsk,
 }
 
@@ -22,8 +22,12 @@ impl TuiApp {
             .map(HarnessChoice::Provider)
             .collect();
         let enabled = &self.forgra_config.harnesses.enabled;
-        if !enabled.is_empty() && !enabled.contains(&HarnessKind::Muse) {
-            choices.push(HarnessChoice::EnableMuse);
+        if !enabled.is_empty() {
+            for harness in HarnessKind::REAL_HARNESSES {
+                if !enabled.contains(harness) {
+                    choices.push(HarnessChoice::Enable(*harness));
+                }
+            }
         }
         if role == HarnessRole::Explain {
             choices.push(HarnessChoice::FollowAsk);
@@ -31,8 +35,13 @@ impl TuiApp {
         choices
     }
 
-    pub(super) fn enable_muse_in_settings(&mut self, role: HarnessRole, mut selected: usize) {
-        match crate::harness_config::enable_muse(&self.state_dir) {
+    pub(super) fn enable_harness_in_settings(
+        &mut self,
+        role: HarnessRole,
+        mut selected: usize,
+        harness: HarnessKind,
+    ) {
+        match crate::harness_config::enable_harness(&self.state_dir, harness) {
             Ok(enabled) => {
                 self.invalidate_config_inputs();
                 self.forgra_config.harnesses.enabled = enabled;
@@ -42,8 +51,8 @@ impl TuiApp {
                 selected = self
                     .settings_harness_choices(role)
                     .iter()
-                    .position(|choice| *choice == HarnessChoice::Provider(HarnessKind::Muse))
-                    .expect("Muse is enabled");
+                    .position(|choice| *choice == HarnessChoice::Provider(harness))
+                    .unwrap_or(selected);
                 if let Some(tx) = self.runtime_tx.clone() {
                     self.start_model_catalog_refresh(&tx);
                 }
@@ -101,15 +110,8 @@ impl TuiApp {
         if !self.ensure_workspace_owner("update settings profile") {
             return;
         }
-        if profile.harness == HarnessKind::Muse
-            && [profile.model.as_deref(), profile.effort.as_deref()]
-                .into_iter()
-                .flatten()
-                .any(|v| v.trim().eq_ignore_ascii_case("default"))
-        {
-            self.error_message = Some("Use Automatic instead of the retired default value.".into());
-            return;
-        }
+        // The retired "default" sentinel is validated for every provider in
+        // update_role_profile_with_split before the atomic write.
         let previous_name = profile_name_for_role_or_default(&self.forgra_config, role);
         let previous = self.settings_edit_profile(role);
         if role == HarnessRole::ReviewHigh
@@ -138,7 +140,7 @@ impl TuiApp {
                 if intent == TrustIntent::Preserve
                     && saved.approval_policy == Some(ApprovalPolicy::FullAccess)
                 {
-                    if saved.harness == HarnessKind::Codex {
+                    if saved.harness.real_kind() == HarnessKind::Codex {
                         revoke_codex_profile_trust(&self.state_dir, name)?;
                     } else if saved.harness.real_kind() == HarnessKind::OpenCode {
                         crate::opencode_trust::revoke_opencode_profile_trust(
@@ -170,12 +172,12 @@ impl TuiApp {
                         return Ok(());
                     }
                     let full = saved.approval_policy == Some(ApprovalPolicy::FullAccess);
-                    let codex = full && saved.harness == HarnessKind::Codex;
+                    let codex = full && saved.harness.real_kind() == HarnessKind::Codex;
                     let opencode = full && saved.harness.real_kind() == HarnessKind::OpenCode;
                     // Attempt every revocation before reporting errors or granting trust.
                     let mut errors = Vec::new();
-                    let mut revoke = |name: &str, harness| {
-                        let result = if harness == HarnessKind::Codex {
+                    let mut revoke = |name: &str, harness: HarnessKind| {
+                        let result = if harness.real_kind() == HarnessKind::Codex {
                             revoke_codex_profile_trust(&self.state_dir, name)
                         } else {
                             crate::opencode_trust::revoke_opencode_profile_trust(
@@ -189,7 +191,10 @@ impl TuiApp {
                     };
                     if previous_name != profile_name
                         && previous.approval_policy == Some(ApprovalPolicy::FullAccess)
-                        && matches!(previous.harness, HarnessKind::Codex | HarnessKind::OpenCode)
+                        && matches!(
+                            previous.harness.real_kind(),
+                            HarnessKind::Codex | HarnessKind::OpenCode
+                        )
                     {
                         revoke(&previous_name, previous.harness);
                     }
@@ -283,15 +288,7 @@ impl TuiApp {
         let profile = self
             .effective_role_profile(role)
             .for_display(&self.model_catalog);
-        // Workflow pickers retain their separate fallback effort choices.
-        if matches!(profile.harness, HarnessKind::Muse | HarnessKind::Claude) {
-            let efforts = profile
-                .model
-                .as_deref()
-                .and_then(|model| self.model_catalog.efforts_for_model(profile.harness, model))
-                .unwrap_or_default();
-            return picker_entries_for_efforts(profile.harness, efforts, profile.effort.as_deref());
-        }
+        // All providers share the catalog-backed effort picker.
         effort_picker_entries(
             &self.model_catalog,
             profile.harness,

@@ -664,21 +664,23 @@ impl Page {
             ),
             self.muted(),
         );
-        add(
-            "Account-wide allowance estimates (unfiltered)".into(),
-            self.accent(),
-        );
-        let [five, week] = app
-            .chart_limit_allowances(OffsetDateTime::now_utc())
-            .unwrap_or_default()
-            .map(|v| {
-                v.map(format_tilde_usd)
-                    .unwrap_or_else(|| "collecting data".into())
-            });
-        add(
-            format!("Limits  Codex 5h {five} wk {week}"),
-            Style::default(),
-        );
+        if app.limit_relevance.codex {
+            add(
+                "Account-wide allowance estimates (unfiltered)".into(),
+                self.accent(),
+            );
+            let [five, week] = app
+                .chart_limit_allowances(OffsetDateTime::now_utc())
+                .unwrap_or_default()
+                .map(|v| {
+                    v.map(format_tilde_usd)
+                        .unwrap_or_else(|| "collecting data".into())
+                });
+            add(
+                format!("Limits  Codex 5h {five} wk {week}"),
+                Style::default(),
+            );
+        }
         lines
     }
 

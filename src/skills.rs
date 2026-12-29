@@ -238,6 +238,35 @@ impl SkillRegistry {
         Ok(format!("{:x}", hasher.finalize()))
     }
 
+    /// Copilot native roots. Project customization is trust-gated exactly
+    /// like Claude: without repository trust no skills are discovered.
+    pub(crate) fn copilot(base: &Utf8Path) -> Result<Self> {
+        Self::copilot_with_home(base, home_dir())
+    }
+
+    pub(crate) fn copilot_with_home(base: &Utf8Path, home: Option<Utf8PathBuf>) -> Result<Self> {
+        let mut registry = Self::default();
+        if !crate::copilot_trust::trusted(base) {
+            return Ok(registry);
+        }
+        const PROJECT_ROOTS: &[&str] = &[".github/skills", ".agents/skills", ".claude/skills"];
+        const PERSONAL_ROOTS: &[&str] = &[".copilot/skills", ".agents/skills", ".claude/skills"];
+        let base_canonical = base.canonicalize_utf8().unwrap_or_else(|_| base.to_owned());
+        let git_root = GitRepo::discover(&base_canonical)?
+            .map(|repo| repo.root.canonicalize_utf8().unwrap_or(repo.root));
+        for dir in project_scan_dirs_with_git_root(base, git_root.as_deref())? {
+            for root in PROJECT_ROOTS {
+                registry.scan_root(&dir.join(root));
+            }
+        }
+        if let Some(home) = home {
+            for root in PERSONAL_ROOTS {
+                registry.scan_root(&home.join(root));
+            }
+        }
+        Ok(registry)
+    }
+
     pub fn discover_with_home(base: &Utf8Path, home: Option<Utf8PathBuf>) -> Result<Self> {
         let mut registry = Self::default();
         for root in skill_search_roots(base, home)? {
@@ -578,6 +607,36 @@ mod tests {
         );
         assert_eq!(registry.get("grill-me").unwrap().sources.len(), 2);
         assert!(registry.warnings().is_empty());
+    }
+
+    #[test]
+    fn copilot_skills_require_trust_and_use_native_roots() {
+        let (_temp, root) = temp_git_repo();
+        write_skill(
+            &root.join(".github/skills/gh-skill"),
+            "---\nname: gh-skill\n---\nbody\n",
+        );
+        let home = tempdir().unwrap();
+        let home = Utf8PathBuf::from_path_buf(home.path().to_path_buf()).unwrap();
+        write_skill(
+            &home.join(".copilot/skills/personal-skill"),
+            "---\nname: personal-skill\n---\nbody\n",
+        );
+        // Untrusted: no discovery from any root.
+        let untrusted = SkillRegistry::copilot_with_home(&root, Some(home.clone())).unwrap();
+        assert!(untrusted.names().next().is_none());
+        // Trusted: native project and personal roots.
+        crate::copilot_trust::update_scoped(
+            &root,
+            crate::copilot_trust::Action::Grant,
+            crate::copilot_trust::Scope::Repository,
+        )
+        .unwrap();
+        let trusted = SkillRegistry::copilot_with_home(&root, Some(home)).unwrap();
+        assert!(trusted.contains("gh-skill"));
+        assert!(trusted.contains("personal-skill"));
+        let pin = PinnedSkillSource::resolve(&trusted, "gh-skill").unwrap();
+        pin.verify().unwrap();
     }
 
     #[test]

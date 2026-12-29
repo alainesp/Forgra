@@ -337,7 +337,6 @@ fn clear_panel_warnings(app: &mut TuiApp) {
     app.model_catalog_local_warning = None;
     app.provider_health.warning = None;
     app.harness_limits_warning = None;
-    app.codex_limits_warning = None;
     app.task_recovery_warning = None;
     app.projection_warning = None;
     app.project_warning = None;
@@ -525,6 +524,7 @@ pub(super) fn codex_session_stub(title: &str) -> CodexSessionTab {
 
 fn codex_launch_options(prompt: &str) -> InteractiveLaunchOptions {
     InteractiveLaunchOptions {
+        skill_source: None,
         opencode_approval: None,
         permissions: None,
         agent_selection: None,

@@ -1,5 +1,5 @@
 use super::*;
-use crate::harness_config::{ModelPreset, default_subtasks_minimum, onboarding_selection};
+use crate::harness_config::{ModelPreset, default_subtasks_minimum};
 
 use crate::harness_config::ForgraConfig;
 use crate::harness_config::ReviewReworkEffort;
@@ -137,6 +137,12 @@ impl OnboardingAutomationChoice {
             Self::SemiAuto => ApprovalPolicy::ProviderAuto,
             Self::Auto => ApprovalPolicy::FullAccess,
         }
+    }
+
+    /// SemiAuto maps to conservative Auto (not Native Auto) for OpenCode and
+    /// Copilot, which have no Native Auto mode.
+    fn approval_policy_for(self, harness: HarnessKind) -> ApprovalPolicy {
+        crate::harness_config::approval_policy_for_harness(self.approval_policy(), harness)
     }
 
     fn remote_push_after_task_delivery(self) -> bool {
@@ -1846,7 +1852,7 @@ impl TuiApp {
             .expect("apply_enabled checked primary harness");
         let uses_opencode = onboarding.uses_opencode();
         let automation = onboarding.automation;
-        let approval_policy = automation.approval_policy();
+        let approval_policy = automation.approval_policy_for(primary_harness);
         let max_active = onboarding.max_active;
         let commands = (onboarding.command_source != CommandSource::Omitted
             || !commands.is_empty())
@@ -2229,22 +2235,28 @@ impl TuiApp {
         if wizard.tests_only {
             let mut profile =
                 effective_profile_for_role(&self.forgra_config, &self.model_catalog, role);
-            profile.codex_sandbox = Some(CodexSandboxMode::ReadOnly);
+            profile.codex_sandbox = (profile.harness.real_kind() == HarnessKind::Codex)
+                .then_some(CodexSandboxMode::ReadOnly);
             profile.approval_policy = Some(ApprovalPolicy::AskUser);
             let enabled = &self.forgra_config.harnesses.enabled;
             return (enabled.is_empty() || enabled.contains(&profile.harness)).then_some(profile);
         }
         let primary_harness = wizard.primary_harness?;
-        let pair = if primary_harness == HarnessKind::Copilot {
-            crate::harness_config::copilot_selection(&self.model_catalog, wizard.model_preset, role)
-        } else {
-            onboarding_selection(primary_harness, wizard.model_preset, role)
+        let pair = crate::harness_config::preset_selection_with_catalog(
+            primary_harness,
+            Some(&self.model_catalog),
+            wizard.model_preset,
+            Some(role),
+        );
+        let (model, effort) = match pair {
+            Some((model, effort)) => (Some(model), Some(effort)),
+            None => (None, None),
         };
         Some(HarnessProfile {
             opencode_agent: None,
             harness: primary_harness,
-            model: pair.map(|(m, _)| m.into()),
-            effort: pair.map(|(_, e)| e.into()),
+            model,
+            effort,
             codex_service_tier: None,
             codex_sandbox: None,
             approval_policy: None,

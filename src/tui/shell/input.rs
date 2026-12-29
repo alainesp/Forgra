@@ -1615,7 +1615,10 @@ impl TuiApp {
             self.opencode_limits
                 .on_open(OffsetDateTime::now_utc().unix_timestamp());
         }
-        if view == LimitsView::Overview && self.owns_workspace() && self.show_copilot_limits() {
+        if (view == LimitsView::Overview || view == LimitsView::Copilot)
+            && self.owns_workspace()
+            && self.show_copilot_limits()
+        {
             self.copilot_limits.open();
         }
         self.harness_limits_overlay = Some(HarnessLimitsOverlay {
@@ -2398,18 +2401,16 @@ impl TuiApp {
                     }
                 }
             }
-            PopoverHitKind::ClaudeTrustOption(index) => {
-                if let Some(SettingsPopover::ClaudeTrust { selected, .. }) =
-                    &mut self.settings.popover
-                    && index < 4
-                {
-                    *selected = index;
-                }
-            }
-            PopoverHitKind::MuseTrustOption(index) => {
-                if let Some(SettingsPopover::MuseTrust { selected, grants }) =
-                    &mut self.settings.popover
-                    && index < grants.len()
+            PopoverHitKind::TrustOption(index) => {
+                if let Some(SettingsPopover::Trust {
+                    providers,
+                    provider_index,
+                    selected,
+                    ..
+                }) = &mut self.settings.popover
+                    && providers
+                        .get(*provider_index)
+                        .is_some_and(|provider| index < provider.scopes.len())
                 {
                     *selected = index;
                 }

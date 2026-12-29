@@ -49,6 +49,7 @@ pub(crate) use self::codex_questions::{
     codex_harness_user_questions, codex_user_input_questions, codex_user_question_id,
     codex_user_question_options, codex_user_question_text,
 };
+pub(crate) use self::common::EffortUnavailableError;
 pub use self::fake::{FakeAction, FakeEffect, FakeHarnessAdapter, FakeHarnessCall};
 pub use self::routing::{
     AntigravityAdapter, ClaudeAdapter, CodexAdapter, CopilotAdapter, MuseAdapter, OpenCodeAdapter,

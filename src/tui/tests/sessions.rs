@@ -4,6 +4,7 @@ use super::*;
 fn codex_session_start_params_default_to_implement_effort() {
     let (_temp, root) = temp_root();
     let options = InteractiveLaunchOptions {
+        skill_source: None,
         opencode_approval: None,
         permissions: None,
         agent_selection: None,
@@ -52,6 +53,7 @@ fn codex_session_service_tier_params_override_global_defaults() {
         (Some(CodexServiceTierOverride::Fast), Some(json!("fast"))),
     ] {
         let options = InteractiveLaunchOptions {
+            skill_source: None,
             opencode_approval: None,
             permissions: None,
             agent_selection: None,
@@ -84,6 +86,7 @@ fn codex_session_service_tier_params_override_global_defaults() {
 fn codex_session_start_params_infer_plan_and_preserve_explicit_effort() {
     let (_temp, root) = temp_root();
     let plan = InteractiveLaunchOptions {
+        skill_source: None,
         opencode_approval: None,
         permissions: None,
         agent_selection: None,
@@ -146,6 +149,7 @@ fn codex_session_turn_input_includes_local_images_after_text() {
     let (_temp, root) = temp_root();
     let image_path = root.join("attachments/image-01.png");
     let options = InteractiveLaunchOptions {
+        skill_source: None,
         opencode_approval: None,
         permissions: None,
         agent_selection: None,

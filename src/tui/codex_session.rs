@@ -426,7 +426,15 @@ pub(super) fn codex_session_agent_state(tab: &CodexSessionTab) -> AgentSessionSt
         CodexSessionStatus::Idle if !tab.opencode_background.dialogs.is_empty() => {
             AgentSessionState::WaitingForInput
         }
+        CodexSessionStatus::Idle if tab.pending_question.is_some() => {
+            AgentSessionState::WaitingForInput
+        }
         CodexSessionStatus::Idle if tab.opencode_background.has_active() => {
+            AgentSessionState::Working
+        }
+        CodexSessionStatus::Idle
+            if tab.harness == InteractiveHarness::Muse && muse_background_busy(tab) =>
+        {
             AgentSessionState::Working
         }
         CodexSessionStatus::Idle => AgentSessionState::Done,
@@ -791,7 +799,7 @@ impl TuiApp {
     pub(in crate::tui) fn open_native_chat(
         &mut self,
         harness: InteractiveHarness,
-        options: InteractiveLaunchOptions,
+        mut options: InteractiveLaunchOptions,
         app_tx: &mpsc::UnboundedSender<TuiMessage>,
         linked: Option<(Utf8PathBuf, LinkedStartup)>,
     ) {
@@ -848,6 +856,20 @@ impl TuiApp {
         };
         let output_buffer =
             shared_codex_session_output_buffer(tab_id, log_paths.markdown.clone(), app_tx.clone());
+        if harness == InteractiveHarness::Copilot
+            && options.skill_source.is_none()
+            && let Some(skill) = options.skill.as_deref()
+        {
+            let pin = crate::skills::SkillRegistry::copilot(&cwd)
+                .and_then(|registry| crate::skills::PinnedSkillSource::resolve(&registry, skill));
+            match pin {
+                Ok(pin) => options.skill_source = Some(pin),
+                Err(error) => {
+                    self.error_message = Some(format!("{error:#}"));
+                    return;
+                }
+            }
+        }
         let mut replay = options.clone();
         replay.submitted = Some(false);
         replay.selections = Some(self.composer.chat_selections());
@@ -1874,7 +1896,9 @@ impl TuiApp {
                 {
                     tab.active_quota_model = Some(model.to_owned());
                 }
-                let learned = tab.harness.supports_text_files().then(|| session.clone());
+                let learned = (tab.harness.is_acp()
+                    && tab.harness != InteractiveHarness::Antigravity)
+                    .then(|| session.clone());
                 tab.acp_settings = Some(session);
                 tab.acp_settings_live = true;
                 if let Some(session) = learned {
@@ -7464,6 +7488,7 @@ mod tests {
 
     fn test_codex_launch_options(prompt: &str) -> InteractiveLaunchOptions {
         InteractiveLaunchOptions {
+            skill_source: None,
             opencode_approval: None,
             permissions: None,
             agent_selection: None,

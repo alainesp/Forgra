@@ -712,6 +712,9 @@ pub(super) struct ReviewDraft {
 }
 
 pub(super) fn review_effort_label(level: &str) -> &str {
+    if level.eq_ignore_ascii_case("thinking") {
+        return "Thinking";
+    }
     ["Minimal", "Low", "Medium", "High", "XHigh", "Max", "Ultra"]
         .into_iter()
         .find(|label| label.eq_ignore_ascii_case(level))

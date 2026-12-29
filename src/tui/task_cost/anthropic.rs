@@ -10,11 +10,11 @@ pub(super) fn rates(id: &str, tier: &str, input: u64) -> Option<TokenRates> {
         "fable-5-1" | "mythos-5-1" => (10., 0.25, 50.),
         "fable-5" | "mythos-5" => (10., 1., 50.),
         "mythos-preview" => (25., 2.5, 125.),
-        "opus" | "opus-5-5" => (4., 0.2, 20.),
+        "opus" | "opus-5-5" | "opus-5-6" => (4., 0.2, 20.),
         "opus-5" | "opus-4-8" | "opus-4-7" | "opus-4-6" | "opus-4-5" | "opus-4-5-20251101" => {
             (5., 0.5, 25.)
         }
-        "sonnet" | "sonnet-5-5" => (2., 0.1, 10.),
+        "sonnet" | "sonnet-5-5" | "sonnet-5-6" => (2., 0.1, 10.),
         "sonnet-5" => (2., 0.2, 10.),
         "sonnet-4-6" => (3., 0.3, 15.),
         "haiku" | "haiku-5-5" if input > 100_000 => (0.5, 0.05, 2.5),
@@ -30,6 +30,7 @@ pub(super) fn rates(id: &str, tier: &str, input: u64) -> Option<TokenRates> {
                 id.as_str(),
                 "opus"
                     | "opus-5-5"
+                    | "opus-5-6"
                     | "opus-5"
                     | "opus-4-8"
                     | "fable"

@@ -87,7 +87,10 @@ pub(in crate::tui) fn settings_harness_entries() -> &'static [HarnessKind] {
 }
 
 pub(in crate::tui) fn provider_approval_entries(harness: HarnessKind) -> &'static [ApprovalPolicy] {
-    if harness.real_kind() == HarnessKind::Copilot {
+    if matches!(
+        harness.real_kind(),
+        HarnessKind::Copilot | HarnessKind::OpenCode
+    ) {
         &[
             ApprovalPolicy::AskUser,
             ApprovalPolicy::Auto,
@@ -166,7 +169,10 @@ fn automatic_acp_model_entry(harness: HarnessKind) -> Option<PickerEntry> {
 
 fn automatic_acp_effort_entry(harness: HarnessKind) -> Option<PickerEntry> {
     match harness.real_kind() {
-        HarnessKind::Antigravity | HarnessKind::Muse | HarnessKind::Claude => Some(PickerEntry {
+        HarnessKind::Antigravity
+        | HarnessKind::Muse
+        | HarnessKind::Claude
+        | HarnessKind::Copilot => Some(PickerEntry {
             label: "Automatic".to_owned(),
             value: String::new(),
         }),
@@ -174,7 +180,12 @@ fn automatic_acp_effort_entry(harness: HarnessKind) -> Option<PickerEntry> {
             label: "Default".to_owned(),
             value: "default".to_owned(),
         }),
-        _ => None,
+        HarnessKind::Codex => None,
+        HarnessKind::FakeCodex
+        | HarnessKind::FakeAntigravity
+        | HarnessKind::FakeOpenCode
+        | HarnessKind::FakeMuse
+        | HarnessKind::FakeCopilot => None,
     }
 }
 

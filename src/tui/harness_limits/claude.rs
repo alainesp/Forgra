@@ -64,6 +64,14 @@ impl ClaudeLimits {
         true
     }
 
+    pub(super) fn resets(&self) -> impl Iterator<Item = i64> + '_ {
+        self.sample.iter().flat_map(|(_, windows)| {
+            windows
+                .iter()
+                .filter_map(|window| window.resets_at.map(|reset| (reset / 1000) as i64))
+        })
+    }
+
     fn windows(&self, now: i64) -> impl Iterator<Item = (&str, WindowValue, Option<i64>)> {
         self.sample.iter().flat_map(move |(at, windows)| {
             windows.iter().map(move |w| {

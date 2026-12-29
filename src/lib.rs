@@ -1,6 +1,7 @@
 pub(crate) mod acp;
 pub mod agent_progress;
 mod antigravity_limits;
+pub(crate) mod antigravity_trust;
 pub mod artifacts;
 pub mod automation;
 pub(crate) mod bounded_http;
@@ -44,6 +45,7 @@ pub mod queue;
 pub(crate) mod rate_limits;
 pub mod registry;
 pub(crate) mod remote_tracker_prompt;
+pub(crate) mod review_trust;
 pub(crate) mod runtime_config;
 pub(crate) mod skills;
 pub(crate) mod structured_output;

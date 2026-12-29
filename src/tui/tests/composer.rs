@@ -116,6 +116,7 @@ fn interactive_composer_plan_and_review_presets_use_read_only_intent() {
     let (plan, _) = catalog_interactive_launch_options(
         &root,
         InteractiveLaunchOptions {
+            skill_source: None,
             opencode_approval: None,
             permissions: None,
             agent_selection: None,
@@ -145,6 +146,7 @@ fn interactive_composer_plan_and_review_presets_use_read_only_intent() {
     let (review, _) = catalog_interactive_launch_options(
         &root,
         InteractiveLaunchOptions {
+            skill_source: None,
             opencode_approval: None,
             permissions: None,
             agent_selection: None,

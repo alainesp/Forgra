@@ -53,7 +53,13 @@ async fn report_effort_warning(
     note: String,
 ) -> Result<()> {
     if request.execution.workspace.explanation {
-        bail!("requested effort unavailable");
+        return Err(crate::harness_adapters::EffortUnavailableError::new(
+            request.harness,
+            request.options.model.clone(),
+            request.options.effort.clone().unwrap_or_default(),
+            "requested effort unavailable",
+        )
+        .into());
     }
     emit_semantic_transcript_event(request, codex_tool_output_event("warning", "codex", &note));
     if let Some(sender) = &request.execution.output.effort_warnings {

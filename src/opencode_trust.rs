@@ -16,16 +16,25 @@ const TRUST_VERSION: u8 = 1;
 pub(crate) const UNTRUSTED_OPENCODE_WARNING_PREFIX: &str =
     "untrusted repository OpenCode project configuration";
 pub(crate) const UNTRUSTED_OPENCODE_WARNING_SUFFIX: &str =
-    " disabled; run `forgra trust opencode` from this repository to include it";
+    " disabled; run `forgra trust opencode grant repository` from this repository to include it";
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct OpenCodeTrustRecord {
     version: u8,
+    /// `None` is a legacy record whose presence granted repository trust.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    repository_trusted: Option<bool>,
     #[serde(default)]
     full_access: bool,
     #[serde(default)]
     full_access_profiles: BTreeMap<String, String>,
+}
+
+impl OpenCodeTrustRecord {
+    fn repository(&self) -> bool {
+        self.repository_trusted.unwrap_or(true)
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -82,13 +91,16 @@ impl OpenCodeTrustCommandReport {
 
 impl OpenCodeTrustRecord {
     fn trusts_profile(&self, name: &str, fingerprint: &str) -> bool {
-        self.full_access
+        self.repository()
+            && self.full_access
             && self.full_access_profiles.get(name).map(String::as_str) == Some(fingerprint)
     }
 
     fn empty() -> Self {
+        // A freshly created record is a repository-only grant.
         Self {
             version: TRUST_VERSION,
+            repository_trusted: Some(true),
             full_access: false,
             full_access_profiles: BTreeMap::new(),
         }
@@ -219,7 +231,7 @@ pub(crate) fn evaluate_opencode_trust_at(
     config: &ForgraConfig,
 ) -> Result<OpenCodeTrustEvaluation> {
     let record = read_trust_record(&trust_path).ok().flatten();
-    let repository_trusted = record.is_some();
+    let repository_trusted = record.as_ref().is_some_and(|r| r.repository());
     let profiles = full_access_profiles(config);
     let mut untrusted = BTreeSet::new();
     let mut affected_roles = BTreeSet::new();
@@ -288,7 +300,10 @@ pub fn repo_is_trusted(repo_root: &Utf8Path) -> bool {
 }
 
 pub(crate) fn repo_is_trusted_at(trust_path: &Utf8Path) -> bool {
-    read_trust_record(trust_path).ok().flatten().is_some()
+    read_trust_record(trust_path)
+        .ok()
+        .flatten()
+        .is_some_and(|record| record.repository())
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -342,6 +357,7 @@ impl AgentScope {
         config: ForgraConfig,
     ) -> Result<Option<Self>> {
         Ok(read_trust_record(path)?
+            .filter(|record| record.repository())
             .map(|record| Self::from_record(root, role, agent, path.to_owned(), record, config)))
     }
 
@@ -431,13 +447,37 @@ impl AgentScope {
     }
 }
 
+/// Stored Full Access profile names for the repository-level trust record.
+pub(crate) fn stored_full_access_profiles(repo_root: &Utf8Path) -> Result<Vec<String>> {
+    let trust_path = trust_path_for_repo(repo_root)?;
+    Ok(read_trust_record(&trust_path)?
+        .filter(OpenCodeTrustRecord::repository)
+        .map(|record| record.full_access_profiles.keys().cloned().collect())
+        .unwrap_or_default())
+}
+
+/// True only when a repository record exists and explicitly revokes
+/// repository trust. A missing legacy record does not block legacy grants.
+pub(crate) fn repository_explicitly_revoked(repo_root: &Utf8Path) -> Result<bool> {
+    let trust_path = trust_path_for_repo(repo_root)?;
+    Ok(read_trust_record(&trust_path)?
+        .is_some_and(|record| record.repository_trusted == Some(false)))
+}
+
+pub(crate) fn validate_trust_record(repo_root: &Utf8Path) -> Result<()> {
+    let trust_path = trust_path_for_repo(repo_root)?;
+    read_trust_record(&trust_path).map(drop)
+}
+
 pub fn launch_trust_for_repo(repo_root: &Utf8Path) -> OpenCodeLaunchTrust {
     let record = trust_path_for_repo(repo_root)
         .ok()
         .and_then(|path| read_trust_record(&path).ok().flatten());
     OpenCodeLaunchTrust {
-        repository: record.is_some(),
-        full_access: record.as_ref().is_some_and(|record| record.full_access),
+        repository: record.as_ref().is_some_and(|r| r.repository()),
+        full_access: record
+            .as_ref()
+            .is_some_and(|record| record.repository() && record.full_access),
     }
 }
 
@@ -453,6 +493,7 @@ pub fn trust_opencode_config(
         .collect::<BTreeMap<_, _>>();
     let record = OpenCodeTrustRecord {
         version: TRUST_VERSION,
+        repository_trusted: Some(true),
         full_access: !full_access_entries.is_empty(),
         full_access_profiles: full_access_entries,
     };
@@ -482,9 +523,13 @@ fn repository_only_locked(
     trust_path: Utf8PathBuf,
     existing: Option<OpenCodeTrustRecord>,
 ) -> Result<OpenCodeTrustCommandReport> {
-    let written = existing.is_none();
-    let record = existing.unwrap_or_else(OpenCodeTrustRecord::empty);
+    let written = match &existing {
+        None => true,
+        Some(record) => record.repository_trusted != Some(true),
+    };
+    let mut record = existing.unwrap_or_else(OpenCodeTrustRecord::empty);
     if written {
+        record.repository_trusted = Some(true);
         write_json(&trust_path, &record)?;
     }
     Ok(OpenCodeTrustCommandReport::trusted(
@@ -507,10 +552,14 @@ pub fn trust_opencode_full_access(
     let trust_path = trust_path_for_repo(repo_root)?;
     let _lock = lock_trust(&trust_path, "OpenCode")?;
     let mut record = read_trust_record(&trust_path)?.unwrap_or_else(OpenCodeTrustRecord::empty);
-    if record.full_access && record.full_access_profiles.get(profile_name) == Some(fingerprint) {
+    if record.repository()
+        && record.full_access
+        && record.full_access_profiles.get(profile_name) == Some(fingerprint)
+    {
         return Ok(false);
     }
     record.full_access = true;
+    record.repository_trusted = Some(true);
     record
         .full_access_profiles
         .insert(profile_name.to_owned(), fingerprint.clone());
@@ -538,6 +587,68 @@ pub fn revoke_opencode_profile_trust(repo_root: &Utf8Path, profile_name: &str) -
         write_json(&trust_path, &record)?;
     }
     Ok(removed)
+}
+
+/// `grant workflow-full-access` backend: fails without writing when no
+/// mapped Full Access profiles exist; otherwise snapshots them and implies
+/// repository trust.
+pub fn trust_opencode_workflow_full_access(
+    repo_root: &Utf8Path,
+    config: &ForgraConfig,
+) -> Result<OpenCodeTrustCommandReport> {
+    let profiles = full_access_profiles(config);
+    anyhow::ensure!(
+        !profiles.is_empty(),
+        "No mapped OpenCode Full Access profiles; nothing was written"
+    );
+    trust_opencode_config(repo_root, config)
+}
+
+pub fn revoke_opencode_repository(repo_root: &Utf8Path) -> Result<bool> {
+    let trust_path = trust_path_for_repo(repo_root)?;
+    if !trust_path.try_exists()? {
+        return Ok(false);
+    }
+    let _lock = lock_trust(&trust_path, "OpenCode")?;
+    let Some(mut record) = read_trust_record(&trust_path)? else {
+        return Ok(false);
+    };
+    if record.repository_trusted == Some(false) {
+        return Ok(false);
+    }
+    record.repository_trusted = Some(false);
+    write_json(&trust_path, &record)?;
+    Ok(true)
+}
+
+pub fn revoke_opencode_workflow(repo_root: &Utf8Path) -> Result<bool> {
+    let trust_path = trust_path_for_repo(repo_root)?;
+    if !trust_path.try_exists()? {
+        return Ok(false);
+    }
+    let _lock = lock_trust(&trust_path, "OpenCode")?;
+    let Some(mut record) = read_trust_record(&trust_path)? else {
+        return Ok(false);
+    };
+    if record.full_access_profiles.is_empty() && !record.full_access {
+        return Ok(false);
+    }
+    record.full_access_profiles.clear();
+    record.full_access = false;
+    write_json(&trust_path, &record)?;
+    Ok(true)
+}
+
+pub fn revoke_opencode_all(repo_root: &Utf8Path) -> Result<(bool, Utf8PathBuf)> {
+    let trust_path = trust_path_for_repo(repo_root)?;
+    let _lock = lock_trust(&trust_path, "OpenCode")?;
+    let existed = trust_path.try_exists()?;
+    if existed {
+        // Validate before deleting, so corrupt records stay intact.
+        read_trust_record(&trust_path)?;
+        crate::artifacts::remove_file_if_exists(&trust_path)?;
+    }
+    Ok((existed, trust_path))
 }
 
 fn untrusted_opencode_warning(role: Option<HarnessRole>, trust_path: &Utf8Path) -> String {

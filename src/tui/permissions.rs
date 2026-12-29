@@ -45,6 +45,14 @@ enum Authorization {
         granted: bool,
         workspace: bool,
     },
+    AntigravityChat {
+        repository: bool,
+        full: bool,
+    },
+    CodexChat {
+        repository: bool,
+        full: bool,
+    },
 }
 
 #[derive(Clone, Debug)]
@@ -133,9 +141,13 @@ impl PreviewLocation {
     }
 
     fn trust_path(&self, harness: HarnessKind) -> Option<Utf8PathBuf> {
+        let stem = match harness.real_kind() {
+            HarnessKind::Antigravity => "antigravity",
+            other => other.command_name(),
+        };
         self.info_dir
             .as_ref()
-            .map(|dir| dir.join(format!("forgra-{}-trust.json", harness.command_name())))
+            .map(|dir| dir.join(format!("forgra-{stem}-trust.json")))
     }
 
     fn required_trust_path(&self, harness: HarnessKind) -> Result<Utf8PathBuf> {
@@ -281,6 +293,18 @@ impl Snapshot {
                 &location.required_trust_path(HarnessKind::Claude)?,
                 mode,
             )?,
+            (Provider::Antigravity, Mode::Default | Mode::Plan | Mode::Review) => {
+                Self::antigravity_authorization_at(
+                    root,
+                    &location.required_trust_path(HarnessKind::Antigravity)?,
+                    mode,
+                )?
+            }
+            (Provider::Codex, Mode::Default) if snapshot.source == Source::Chat => {
+                Self::codex_chat_authorization_at(
+                    &location.required_trust_path(HarnessKind::Codex)?,
+                )?
+            }
             (Provider::Muse, Mode::Default | Mode::Plan | Mode::Review) => {
                 let grants = MuseGrants::for_verified_path(
                     root,
@@ -311,6 +335,31 @@ impl Snapshot {
             } else {
                 Scope::ChatFullAccess
             }),
+        })
+    }
+
+    fn antigravity_authorization_at(
+        root: &Utf8Path,
+        trust_path: &Utf8Path,
+        mode: Mode,
+    ) -> Result<Authorization> {
+        use crate::antigravity_trust::Scope as AGScope;
+        let grants = crate::antigravity_trust::load_at(root, trust_path)?;
+        Ok(Authorization::AntigravityChat {
+            repository: grants.enabled(AGScope::Repository),
+            full: grants.enabled(if mode == Mode::Review {
+                AGScope::ReviewChatFullAccess
+            } else {
+                AGScope::ChatFullAccess
+            }),
+        })
+    }
+
+    fn codex_chat_authorization_at(trust_path: &Utf8Path) -> Result<Authorization> {
+        let snapshot = crate::codex_trust::codex_trust_snapshot_at(trust_path)?;
+        Ok(Authorization::CodexChat {
+            repository: snapshot.repository_trusted,
+            full: snapshot.chat_full_access,
         })
     }
 
@@ -401,7 +450,10 @@ impl Snapshot {
         let review = self.mode == Mode::Review;
         let outside = review
             && self.common_dir.is_none()
-            && matches!(self.provider, Provider::Codex | Provider::OpenCode);
+            && matches!(
+                self.provider,
+                Provider::Codex | Provider::OpenCode | Provider::Antigravity | Provider::Claude
+            );
         let untrusted = self
             .required_profile()
             .filter(|_| !matches!(self.authorization, Authorization::Profile { .. }));
@@ -426,6 +478,29 @@ impl Snapshot {
             }
         }
         if self.source == Source::RepositoryOnly {
+            policy = Policy::AskUser;
+        }
+        let antigravity_untrusted = self.provider == Provider::Antigravity
+            && self.requested == Policy::FullAccess
+            && !matches!(
+                self.authorization,
+                Authorization::AntigravityChat {
+                    repository: true,
+                    full: true,
+                }
+            );
+        let codex_chat_untrusted = self.provider == Provider::Codex
+            && self.mode == Mode::Default
+            && self.source == Source::Chat
+            && self.requested == Policy::FullAccess
+            && !matches!(
+                self.authorization,
+                Authorization::CodexChat {
+                    repository: true,
+                    full: true,
+                }
+            );
+        if (antigravity_untrusted || codex_chat_untrusted) && policy == Policy::FullAccess {
             policy = Policy::AskUser;
         }
         let restricted = self.mode == Mode::Plan || review && policy != Policy::FullAccess;
@@ -460,6 +535,25 @@ impl Snapshot {
         }
         if self.source == Source::RepositoryOnly {
             result.add_reason("OpenCode repository trust does not grant this agent Full Access");
+        }
+        if antigravity_untrusted {
+            result.add_reason(
+                "Antigravity Full Access requires repository and chat trust (forgra trust antigravity)",
+            );
+        }
+        if codex_chat_untrusted {
+            result.add_reason(
+                "Codex Default-chat Full Access requires Git repository trust and chat-full-access (forgra trust codex grant chat-full-access)",
+            );
+        }
+        if self.provider == Provider::Antigravity
+            && self.mode == Mode::Plan
+            && self.common_dir.is_none()
+        {
+            result.fallback(
+                "Outside Git, Antigravity Plan is restricted to read-only Auto (Conservative)",
+            );
+            result.sandbox = Sandbox::ReadOnly;
         }
         if outside {
             result.fallback("Outside Git, Review is restricted to read-only Auto (Conservative)");
@@ -505,8 +599,13 @@ impl Snapshot {
                 result.fallback("Copilot Native Auto is unavailable");
             }
         }
-        if self.provider == Provider::OpenCode && self.mode == Mode::Plan {
-            result.sandbox = Sandbox::ReadOnly;
+        if self.provider == Provider::OpenCode {
+            if policy == Policy::ProviderAuto {
+                result.fallback("OpenCode Native Auto is unavailable");
+            }
+            if self.mode == Mode::Plan {
+                result.sandbox = Sandbox::ReadOnly;
+            }
         }
         result
     }
@@ -660,6 +759,24 @@ impl Snapshot {
                         self.mode,
                     )? == self.authorization,
                     "Claude Code trust changed. Retry submission."
+                );
+            }
+            Authorization::AntigravityChat { .. } => {
+                ensure!(
+                    Self::antigravity_authorization_at(
+                        root,
+                        &location.required_trust_path(HarnessKind::Antigravity)?,
+                        self.mode,
+                    )? == self.authorization,
+                    "Antigravity trust changed. Retry submission."
+                );
+            }
+            Authorization::CodexChat { .. } => {
+                ensure!(
+                    Self::codex_chat_authorization_at(
+                        &location.required_trust_path(HarnessKind::Codex)?,
+                    )? == self.authorization,
+                    "Codex chat trust changed. Retry submission."
                 );
             }
             Authorization::OpenCodeReadOnly { repository } => {

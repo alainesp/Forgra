@@ -244,7 +244,7 @@ fn task_step_executor_label_uses_graph_step_kind_over_legacy_harness_metadata() 
 
     assert_eq!(
         task_step_executor_label(&tests, tests.metadata.step("implement").unwrap()),
-        "FakeCodex"
+        "fake-codex"
     );
     assert_eq!(
         task_step_executor_label(&tests, tests.metadata.step("tests").unwrap()),

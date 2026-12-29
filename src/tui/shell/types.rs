@@ -352,8 +352,7 @@ pub(in crate::tui) enum PopoverHitKind {
     SettingsApprovalEntry(usize),
     ReviewImpactOption(usize),
     ReviewEffortOption(usize),
-    ClaudeTrustOption(usize),
-    MuseTrustOption(usize),
+    TrustOption(usize),
     AutoReviewReworksOption(usize),
     MinimumDifficultyOption(usize),
     GitHubOption(usize),
@@ -968,6 +967,7 @@ pub(in crate::tui) enum LimitsView {
     Muse,
     Antigravity,
     OpenCode,
+    Copilot,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]

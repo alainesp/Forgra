@@ -27,11 +27,13 @@ pub(crate) enum Scope {
     ChatFullAccess,
 }
 
-#[derive(Serialize, Deserialize, Default)]
+#[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Grants {
     version: u8,
     root: Utf8PathBuf,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    repository_identity: Option<String>,
     workspace: bool,
     chat: bool,
     chat_full_access: bool,
@@ -49,8 +51,16 @@ fn read(root: &Utf8Path, path: &Utf8Path) -> Result<Grants> {
         root: root.to_owned(),
         ..Default::default()
     });
+    let valid = match &record.repository_identity {
+        Some(id) => crate::trust_store::repository_identity(root, HarnessKind::Muse)
+            .is_ok_and(|expected| expected == *id),
+        // Legacy root-bound records stay valid only for a worktree sharing
+        // the same canonical common dir; retired Windows grants inside are
+        // never converted (see `_retired`).
+        None => crate::trust_store::legacy_root_shares_common_dir(root, &record.root),
+    };
     ensure!(
-        record.version == 1 && record.root == root,
+        record.version == 1 && valid,
         "Invalid Muse trust record at {path}"
     );
     Ok(record)
@@ -62,10 +72,13 @@ struct Profiles {
     roles: BTreeMap<String, Vec<HarnessRole>>,
 }
 
-fn profiles(root: &Utf8Path, cfg: &crate::harness_config::ForgraConfig) -> Result<Profiles> {
+fn profiles_for_binding(
+    binding: &str,
+    cfg: &crate::harness_config::ForgraConfig,
+) -> Result<Profiles> {
     let mut profiles = Profiles::default();
     for (name, profile) in &cfg.harness_profiles {
-        if profile.harness == HarnessKind::Muse
+        if profile.harness.real_kind() == HarnessKind::Muse
             && profile.approval_policy == Some(ApprovalPolicy::FullAccess)
         {
             let roles: Vec<_> = cfg
@@ -77,13 +90,18 @@ fn profiles(root: &Utf8Path, cfg: &crate::harness_config::ForgraConfig) -> Resul
             if !roles.is_empty() {
                 profiles.fingerprints.insert(
                     name.clone(),
-                    sha256_hex(&serde_json::to_vec(&(root, name, profile, &roles))?),
+                    sha256_hex(&serde_json::to_vec(&(binding, name, profile, &roles))?),
                 );
                 profiles.roles.insert(name.clone(), roles);
             }
         }
     }
     Ok(profiles)
+}
+
+fn profiles(root: &Utf8Path, cfg: &crate::harness_config::ForgraConfig) -> Result<Profiles> {
+    let identity = crate::trust_store::repository_identity(root, HarnessKind::Muse)?;
+    profiles_for_binding(&identity, cfg)
 }
 
 impl Scope {
@@ -94,7 +112,7 @@ impl Scope {
         Self::ChatFullAccess,
         Self::UnsandboxedShell,
     ];
-    fn command(self) -> &'static str {
+    pub(crate) fn command(self) -> &'static str {
         match self {
             Self::Chat => "chat",
             Self::ChatFullAccess => "chat-full-access",
@@ -152,12 +170,19 @@ fn chat_scope(full: bool) -> Scope {
 pub(crate) const SHELL_WARNING: &str = "Shell commands run as the local user, can access files outside the worktree and use the network.";
 
 pub(crate) fn status(root: &Utf8Path) -> Result<(String, bool)> {
-    let grants = update(root, Action::Inspect, None)?;
-    let cfg = crate::runtime_config::load_validated_forgra_config(&grants.root)?;
-    let current = profiles(&grants.root, &cfg)?.fingerprints;
-    let ready = current
-        .iter()
-        .all(|(k, v)| grants.workflow_full_access.get(k) == Some(v));
+    let root = crate::git::GitRepo::verified_state_root(root)?;
+    let grants = read(&root, &trust_path(&root, HarnessKind::Muse)?)?;
+    let cfg = crate::runtime_config::load_validated_forgra_config(&root)?;
+    let current = profiles(&root, &cfg)?.fingerprints;
+    let legacy = (grants.repository_identity.is_none())
+        .then(|| profiles_for_binding(grants.root.as_str(), &cfg).map(|p| p.fingerprints))
+        .transpose()?;
+    let ready = current.iter().all(|(k, v)| {
+        grants.workflow_full_access.get(k) == Some(v)
+            || legacy
+                .as_ref()
+                .is_some_and(|legacy| legacy.get(k) == Some(v))
+    });
     Ok((
         format!(
             "workspace trust {}, writable chat {}, Full Access chat {}, workflow Full Access {}, unsandboxed-shell {}",
@@ -188,7 +213,10 @@ pub(crate) fn update(root: &Utf8Path, action: Action, scope: Option<Scope>) -> R
         return read(root, &path);
     }
     let _guard = lock_trust(&path, "Muse")?;
+    let existed = path.try_exists()?;
     let mut record = read(root, &path)?;
+    let before = record.clone();
+    record.root = root.clone();
     let scope = scope.context("Specify a Muse trust scope")?;
     let grant = matches!(action, Action::Grant);
     let fingerprints = if grant && scope == Scope::WorkflowFullAccess {
@@ -200,8 +228,37 @@ pub(crate) fn update(root: &Utf8Path, action: Action, scope: Option<Scope>) -> R
         BTreeMap::new()
     };
     record.set(scope, grant, &fingerprints);
-    write_json(&path, &record)?;
+    if let Ok(id) = crate::trust_store::repository_identity(root, HarnessKind::Muse) {
+        record.repository_identity = Some(id);
+    }
+    let has_state = record.workspace
+        || record.chat
+        || record.chat_full_access
+        || record.unsandboxed_shell
+        || !record.workflow_full_access.is_empty();
+    if record != before && (existed || has_state) {
+        write_json(&path, &record)?;
+    }
     Ok(record)
+}
+
+pub(crate) fn revoke_all(root: &Utf8Path) -> Result<(Grants, Utf8PathBuf)> {
+    let root = crate::git::GitRepo::verified_state_root(root)?;
+    let path = trust_path(&root, HarnessKind::Muse)?;
+    let _guard = lock_trust(&path, "Muse")?;
+    if path.try_exists()? {
+        // Validate before deleting, so corrupt or foreign records stay intact.
+        read(&root, &path)?;
+        crate::artifacts::remove_file_if_exists(&path)?;
+    }
+    Ok((
+        Grants {
+            version: 1,
+            root: root.clone(),
+            ..Default::default()
+        },
+        path,
+    ))
 }
 
 impl Grants {
@@ -544,8 +601,9 @@ fn inspect(req: &HarnessRequest, chat: bool, consent: bool) -> Result<(Policy, O
         policy.trusted = grants.workspace;
         policy.mode = match requested {
             Some(ApprovalPolicy::FullAccess) => "allowAll",
-            Some(ApprovalPolicy::Auto | ApprovalPolicy::AskUser) => "promptUnmatched",
-            _ => "onRequest",
+            Some(ApprovalPolicy::ProviderAuto) => "onRequest",
+            // Omitted, AskUser and Auto all map to promptUnmatched.
+            _ => "promptUnmatched",
         }
         .into();
     }
@@ -599,7 +657,16 @@ fn inspect(req: &HarnessRequest, chat: bool, consent: bool) -> Result<(Policy, O
             ) && covered.fingerprints.contains_key(name),
             "Muse Full Access options differ from the configured profile. Remove overrides or update the mapped Muse profile."
         );
-        if grants.workflow_full_access.get(name) != covered.fingerprints.get(name) {
+        let legacy_match = if grants.repository_identity.is_none() {
+            profiles_for_binding(grants.root.as_str(), cfg)?
+                .fingerprints
+                .get(name)
+                .is_some_and(|legacy| grants.workflow_full_access.get(name) == Some(legacy))
+        } else {
+            false
+        };
+        if grants.workflow_full_access.get(name) != covered.fingerprints.get(name) && !legacy_match
+        {
             scopes.push(Scope::WorkflowFullAccess);
         }
         profile = Some(name.clone());

@@ -206,8 +206,13 @@ impl RepoContext {
     /// Repository trust record path for one harness, matching
     /// `crate::trust_store::trust_path` without another Git invocation.
     pub(crate) fn trust_path(&self, harness: HarnessKind) -> Utf8PathBuf {
-        self.info_dir()
-            .join(format!("forgra-{}-trust.json", harness.command_name()))
+        // The trust record is named for the provider id, not the `agy`
+        // command: `forgra-antigravity-trust.json`.
+        let stem = match harness.real_kind() {
+            HarnessKind::Antigravity => "antigravity",
+            other => other.command_name(),
+        };
+        self.info_dir().join(format!("forgra-{stem}-trust.json"))
     }
 }
 

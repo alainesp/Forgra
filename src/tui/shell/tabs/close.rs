@@ -131,8 +131,21 @@ impl TuiApp {
         tab_ids: &[u64],
     ) -> Option<String> {
         let mut live_codex_sessions = 0;
-        let mut live_muse_background = 0;
         let mut live_processes = 0;
+        // Muse background work counts independently of foreground running
+        // state, so an idle Muse tab with busy background work still asks.
+        let live_muse_background = tab_ids
+            .iter()
+            .filter_map(|tab_id| self.tab_by_id(*tab_id))
+            .filter(|tab| {
+                matches!(
+                    &tab.kind,
+                    MainTabKind::CodexSession(chat)
+                        if chat.harness == InteractiveHarness::Muse
+                            && crate::tui::codex_session::muse_background_busy(chat)
+                )
+            })
+            .count();
         for (tab_id, guard) in tab_ids.iter().filter_map(|tab_id| {
             self.tab_by_id(*tab_id)
                 .and_then(|tab| tab_close_guard(tab).map(|guard| (*tab_id, guard)))
@@ -146,7 +159,7 @@ impl TuiApp {
                 )
             });
             match guard {
-                TabCloseGuard::CodexSession if muse_background => live_muse_background += 1,
+                TabCloseGuard::CodexSession if muse_background => {}
                 TabCloseGuard::CodexSession => live_codex_sessions += 1,
                 TabCloseGuard::Process => live_processes += 1,
             }
@@ -167,7 +180,12 @@ impl TuiApp {
                 _ => false,
             })
             .count();
-        if live_codex_sessions == 0 && live_processes == 0 && drafts == 0 && background == 0 {
+        if live_codex_sessions == 0
+            && live_muse_background == 0
+            && live_processes == 0
+            && drafts == 0
+            && background == 0
+        {
             return None;
         }
         let mut parts = Vec::new();
@@ -229,12 +247,18 @@ enum TabCloseGuard {
 }
 
 impl TabCloseGuard {
-    fn confirmation(self, tab_id: u64) -> (String, ConfirmAction) {
+    fn confirmation(self, tab_id: u64, tab: &MainTab) -> (String, ConfirmAction) {
         match self {
-            Self::CodexSession => (
-                "Kill this Codex session?".to_owned(),
-                ConfirmAction::KillCodexSession { tab_id },
-            ),
+            Self::CodexSession => {
+                let name = match &tab.kind {
+                    MainTabKind::CodexSession(session) => session.harness.label(),
+                    _ => "Codex",
+                };
+                (
+                    format!("Kill this {name} session?"),
+                    ConfirmAction::KillCodexSession { tab_id },
+                )
+            }
             Self::Process => (
                 "Kill this terminal process?".to_owned(),
                 ConfirmAction::KillProcess { tab_id },
@@ -244,7 +268,7 @@ impl TabCloseGuard {
 }
 
 fn close_tab_confirmation(tab_id: u64, tab: &MainTab) -> Option<(String, ConfirmAction)> {
-    tab_close_guard(tab).map(|guard| guard.confirmation(tab_id))
+    tab_close_guard(tab).map(|guard| guard.confirmation(tab_id, tab))
 }
 
 pub(in crate::tui) fn is_detachable_running_acp_tab(tab: &MainTab) -> bool {

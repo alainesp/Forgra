@@ -191,10 +191,8 @@ pub struct TuiApp {
     pub(super) opencode_read: Option<tokio_util::sync::CancellationToken>,
     pub(super) opencode_fork: Option<(Uuid, tokio::task::JoinHandle<Result<()>>)>,
     pub(super) opencode_view: Option<opencode::View>,
-    pub(super) muse_discovery: Option<(u64, crate::harness_catalog::MuseDiscovery)>,
     pub(super) model_catalog_pending: bool,
     pub(super) limit_relevance: LimitRelevance,
-    pub(super) codex_limits_warning: Option<String>,
     pub(super) agy_limits: AntigravityLimits,
     pub(super) claude_limits: ClaudeLimits,
     pub(super) muse_limits: MuseLimits,
@@ -331,6 +329,10 @@ fn default_project_registry_path() -> (Option<std::path::PathBuf>, Option<String
 }
 
 impl TuiApp {
+    pub(super) fn muse_discovery(&self) -> Option<(u64, crate::harness_catalog::DiscoveryState)> {
+        self.provider_health.muse_discovery()
+    }
+
     pub fn new(current_dir: Utf8PathBuf) -> Result<Self> {
         #[cfg(test)]
         let path = None;
@@ -755,10 +757,8 @@ impl TuiApp {
             opencode_read: None,
             opencode_fork: None,
             opencode_view: None,
-            muse_discovery: None,
             model_catalog_pending: false,
             limit_relevance: LimitRelevance::default(),
-            codex_limits_warning: None,
             agy_limits: AntigravityLimits::default(),
             claude_limits: Default::default(),
             muse_limits: Default::default(),

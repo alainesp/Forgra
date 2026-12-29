@@ -286,7 +286,7 @@ impl HarnessCatalog {
         let harness = harness.real_kind();
         if matches!(
             harness,
-            HarnessKind::Muse | HarnessKind::Claude | HarnessKind::Copilot
+            HarnessKind::Muse | HarnessKind::Claude | HarnessKind::Copilot | HarnessKind::OpenCode
         ) {
             return None;
         }
@@ -595,10 +595,18 @@ impl HarnessModel {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum MuseDiscovery {
+pub(crate) enum DiscoveryState {
     Fresh,
     Empty,
     Failed,
+}
+
+fn note_discovery(report: &mut CatalogRefresh, harness: HarnessKind, state: DiscoveryState) {
+    let stamp = generation();
+    report.discoveries.insert(harness, (stamp, state));
+    if harness.real_kind() == HarnessKind::Muse {
+        report.muse = Some((stamp, state));
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -615,7 +623,8 @@ pub struct ModelDiscoveryOutcome {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CatalogRefresh {
-    pub(crate) muse: Option<(u64, MuseDiscovery)>,
+    pub(crate) muse: Option<(u64, DiscoveryState)>,
+    pub(crate) discoveries: BTreeMap<HarnessKind, (u64, DiscoveryState)>,
     pub fresh: Vec<HarnessKind>,
     pub catalog: HarnessCatalog,
     pub warnings: Vec<String>,
@@ -817,18 +826,27 @@ async fn refresh_with_muse(
 ) -> CatalogRefresh {
     if let Err(error) = crate::runtime_config::check_launch_harness_settings(&base) {
         let warning = error.to_string();
-        return CatalogRefresh {
-            muse: Some((generation(), MuseDiscovery::Failed)),
+        let stamp = generation();
+        let mut report = CatalogRefresh {
+            muse: Some((stamp, DiscoveryState::Failed)),
+            discoveries: BTreeMap::new(),
             fresh: vec![],
             catalog: cached,
             warnings: vec![warning.clone()],
             outcomes: vec![],
             local_warnings: vec![warning],
         };
+        for harness in HarnessKind::REAL_HARNESSES {
+            report
+                .discoveries
+                .insert(*harness, (stamp, DiscoveryState::Failed));
+        }
+        return report;
     }
     let started = generation();
     let mut report = CatalogRefresh {
         muse: None,
+        discoveries: BTreeMap::new(),
         fresh: vec![],
         catalog: cached,
         warnings: vec![],
@@ -852,18 +870,30 @@ async fn refresh_with_muse(
                 ));
                 return;
             }
+            if matches!(
+                kind,
+                HarnessKind::Codex | HarnessKind::Antigravity | HarnessKind::OpenCode
+            ) && crate::commands::resolve_command(kind.command_name()).is_err()
+            {
+                let _ = tx.send((
+                    kind,
+                    Err(anyhow::anyhow!("{} command not found", kind.command_name())),
+                    false,
+                ));
+                return;
+            }
             // Copilot discovery opens a native session. Unit tests only use
             // deterministic catalogs. The CLI fixtures install their own shim.
             if kind == HarnessKind::Copilot {
+                if cfg!(test) {
+                    return;
+                }
                 if crate::commands::resolve_command("copilot").is_err() {
                     let _ = tx.send((
                         kind,
                         Err(anyhow::anyhow!("copilot command not found")),
                         false,
                     ));
-                    return;
-                }
-                if cfg!(test) {
                     return;
                 }
             }
@@ -894,19 +924,23 @@ async fn refresh_with_muse(
         let mut muse_failure: Option<String> = None;
         while let Some((kind, result, reportable)) = rx.recv().await {
             if kind == HarnessKind::Muse {
-                report.muse = Some((started, MuseDiscovery::Failed));
+                note_discovery(&mut report, kind, DiscoveryState::Failed);
             }
             let mut outcome_status: Option<ModelDiscoveryStatus> = None;
             let outcome_slot = &mut outcome_status;
             let result = result.and_then(|(mut entry, warnings)| {
-                if kind == HarnessKind::Muse {
-                    if entry.models.is_empty() {
-                        report.muse = Some((started, MuseDiscovery::Empty));
+                if scrub_probe_catalog_entry(&mut entry) {
+                    report.local_warnings.push(format!(
+                        "{} model discovery returned probe fake entries; ignoring them",
+                        kind.display_name()
+                    ));
+                }
+                if entry.models.is_empty() {
+                    note_discovery(&mut report, kind, DiscoveryState::Empty);
+                    if kind == HarnessKind::Muse {
+                        anyhow::bail!("Muse returned no usable models.");
                     }
-                    scrub_probe_catalog_entry(&mut entry);
-                    anyhow::ensure!(!entry.models.is_empty(), "Muse returned no usable models.");
-                } else {
-                    anyhow::ensure!(!entry.models.is_empty(), "empty model list");
+                    anyhow::bail!("empty model list");
                 }
                 report.local_warnings.extend(warnings.iter().cloned());
                 report.warnings.extend(warnings);
@@ -976,9 +1010,7 @@ async fn refresh_with_muse(
                     return Ok(());
                 }
                 report.catalog = catalog;
-                if kind == HarnessKind::Muse {
-                    report.muse = Some((started, MuseDiscovery::Fresh));
-                }
+                note_discovery(&mut report, kind, DiscoveryState::Fresh);
                 if !stale {
                     *outcome_slot = Some(ModelDiscoveryStatus::Success);
                     if !report.fresh.contains(&kind) {
@@ -993,11 +1025,16 @@ async fn refresh_with_muse(
                 if kind == HarnessKind::Muse {
                     // Other workers may still reconcile a newer durable Muse catalog.
                     if crate::muse::empty_catalog_error(&error) {
-                        report.muse = Some((started, MuseDiscovery::Empty));
+                        note_discovery(&mut report, kind, DiscoveryState::Empty);
                     }
                     muse_failure = Some(format!("{error}"));
                     failure_detail = Some(detail);
                 } else {
+                    if detail.contains("empty model list") {
+                        note_discovery(&mut report, kind, DiscoveryState::Empty);
+                    } else {
+                        note_discovery(&mut report, kind, DiscoveryState::Failed);
+                    }
                     if reportable {
                         report.warnings.push(format!(
                             "{} model discovery failed. Retaining previous choices. {}",
@@ -1015,7 +1052,7 @@ async fn refresh_with_muse(
                 .and_then(|entry| entry.generation)
                 && stamp > started
             {
-                report.muse = Some((stamp, MuseDiscovery::Fresh));
+                note_discovery(&mut report, HarnessKind::Muse, DiscoveryState::Fresh);
             }
             let superseded = report
                 .catalog
@@ -1081,7 +1118,7 @@ pub fn merge_catalog_results(
                         harness.display_name()
                     ));
                 }
-                if harness.real_kind() == HarnessKind::Muse && catalog.models.is_empty() {
+                if catalog.models.is_empty() {
                     continue;
                 }
                 if harness.real_kind() == HarnessKind::OpenCode {
@@ -3244,7 +3281,6 @@ gemini-pro-orchestrator-neon\tOrchestrator (Neon)",
             HarnessKind::Antigravity,
             HarnessKind::OpenCode,
             HarnessKind::Claude,
-            HarnessKind::Copilot,
         ] {
             assert!(
                 refresh.outcomes.iter().any(|outcome| {
@@ -3258,6 +3294,13 @@ gemini-pro-orchestrator-neon\tOrchestrator (Neon)",
                 refresh.outcomes
             );
         }
+        // Unit tests skip native Copilot discovery before resolving the CLI.
+        assert!(
+            !refresh
+                .outcomes
+                .iter()
+                .any(|outcome| outcome.harness == HarnessKind::Copilot)
+        );
         assert!(refresh.local_warnings.is_empty());
     }
 

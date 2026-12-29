@@ -664,6 +664,7 @@ struct RedrawDeadlines {
     queue_refresh: Option<Instant>,
     harness_limits_refresh: Option<Instant>,
     opencode_limits_refresh: Option<Instant>,
+    antigravity_limits_refresh: Option<Instant>,
     github_sync: Option<Instant>,
     pending_quit: Option<Instant>,
     composer_paste_enter_guard: Option<Instant>,
@@ -684,6 +685,7 @@ impl RedrawDeadlines {
             self.queue_refresh,
             self.harness_limits_refresh,
             self.opencode_limits_refresh,
+            self.antigravity_limits_refresh,
             self.github_sync,
             self.pending_quit,
             self.composer_paste_enter_guard,
@@ -1553,6 +1555,7 @@ async fn run_loop(
                 .chain(app.claude_limits.next)
                 .chain(app.muse_limits.next)
                 .min(),
+            antigravity_limits_refresh: app.agy_limits.next_refresh_at(),
             github_sync: next_connector_sync,
             pending_quit: app.pending_quit_deadline(),
             composer_paste_enter_guard: composer_paste_enter_guard.pending_deadline(),

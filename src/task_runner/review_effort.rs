@@ -540,6 +540,12 @@ fn effort_question(record: &crate::artifacts::ReviewRework) -> String {
 }
 
 pub(super) fn rejected(error: &anyhow::Error) -> bool {
+    if error
+        .chain()
+        .any(|cause| cause.is::<crate::harness_adapters::EffortUnavailableError>())
+    {
+        return true;
+    }
     let message = format!("{error:#}").to_ascii_lowercase();
     [
         "does not offer effort",

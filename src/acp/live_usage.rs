@@ -124,4 +124,7 @@ pub(crate) struct LiveSegment {
     pub thought_tokens: u64,
     pub cached_input_tokens: u64,
     pub cache_write_input_tokens: Option<u64>,
+    pub copilot_provenance: Option<String>,
+    pub copilot_nano_aiu: Option<u64>,
+    pub copilot_premium_requests: Option<serde_json::Number>,
 }

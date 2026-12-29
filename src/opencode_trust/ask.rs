@@ -116,7 +116,8 @@ impl Scope {
                         .ok()
                         .flatten()
                         .is_some_and(|record| {
-                            record.full_access
+                            record.repository()
+                                && record.full_access
                                 && record.full_access_profiles.get(&profile) == Some(hash)
                         })
             });
@@ -171,19 +172,33 @@ impl Scope {
         if let Some(record) = self.read_consent()?
             && record.fingerprint == self.fingerprint
         {
-            return Ok(record.granted);
+            // Ask consent is a dependent grant: repository revocation leaves
+            // it stored but inert until repository trust is re-granted.
+            return Ok(record.granted && crate::opencode_trust::repo_is_trusted(&self.root));
         }
-        Ok(!checkout && self.legacy)
+        Ok(!checkout && self.legacy && crate::opencode_trust::repo_is_trusted(&self.root))
     }
 
     pub fn set(&self, granted: bool) -> Result<()> {
         let _lock = lock_trust(&self.path, "OpenCode Ask")?;
-        self.read_consent()?;
+        let existing = self.read_consent()?;
         let current = Self::load(&self.root)?;
         ensure!(
             self.fingerprint == current.fingerprint && self.path == current.path,
             "Ask profile changed. Reopen the Ask step menu."
         );
+        if existing.as_ref().is_some_and(|record| {
+            record.fingerprint == self.fingerprint && record.granted == granted
+        }) {
+            if granted {
+                crate::opencode_trust::trust_opencode_repository_only(&self.root)?;
+            }
+            return Ok(());
+        }
+        if granted {
+            // Granting Ask Full Access also records base repository trust.
+            crate::opencode_trust::trust_opencode_repository_only(&self.root)?;
+        }
         // A negative decision also suppresses fallback to pre-existing profile trust.
         write_json(
             &self.path,
@@ -204,6 +219,23 @@ pub(crate) fn require(target: &Utf8Path, checkout: bool) -> Result<()> {
         "{INSTRUCTIONS}"
     );
     Ok(())
+}
+
+pub(crate) fn validate_existing(target: &Utf8Path) -> Result<()> {
+    Scope::load(target)?.read_consent().map(drop)
+}
+
+pub(crate) fn remove_existing(target: &Utf8Path) -> Result<bool> {
+    let Some(repo) = crate::git::GitRepo::discover(target)? else {
+        return Ok(false);
+    };
+    let scope = Scope::load(&repo.root)?;
+    if !scope.path.try_exists()? {
+        return Ok(false);
+    }
+    scope.read_consent()?;
+    crate::artifacts::remove_file_if_exists(&scope.path)?;
+    Ok(true)
 }
 
 pub(crate) fn revoke_existing(target: &Utf8Path) -> Result<()> {
@@ -263,6 +295,30 @@ mod tests {
     use std::fs;
 
     #[test]
+    fn ask_consent_is_inert_while_repository_trust_is_revoked() -> Result<()> {
+        let (_temp, root) = temp_git_repo();
+        write_json(
+            crate::harness_config::config_path(&root),
+            &serde_json::json!({
+                "roles": {"ask": "helper"},
+                "harness_profiles": {
+                    "helper": {"harness": "opencode", "approval_policy": "full_access"}
+                }
+            }),
+        )?;
+        let config = load_validated_forgra_config(&root)?;
+        trust_opencode_config(&root, &config)?;
+        let scope = Scope::load(&root)?;
+        scope.set(true)?;
+        assert!(scope.trusted(false)?);
+        revoke_opencode_repository(&root)?;
+        assert!(!scope.trusted(false)?);
+        trust_opencode_repository_only(&root)?;
+        assert!(scope.trusted(false)?);
+        Ok(())
+    }
+
+    #[test]
     fn opencode_ask_consent_is_scoped_and_fails_closed() -> Result<()> {
         let (_temp, root) = temp_git_repo();
         let (_other, other) = temp_git_repo();
@@ -280,7 +336,7 @@ mod tests {
         assert!(require(&root, false).is_err());
         scope.set(true)?;
         require(&root, true)?;
-        assert_eq!(launch_trust_for_repo(&root), OpenCodeLaunchTrust::default());
+        assert!(launch_trust_for_repo(&root).repository);
         fs::copy(&scope.path, Scope::load(&other)?.path)?;
         assert!(require(&other, true).is_err());
         update_role_profile(&root, ROLE, |p| {

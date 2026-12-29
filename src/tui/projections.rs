@@ -175,6 +175,7 @@ impl<T> ProjectionStore<T> {
 
 #[derive(Debug, Clone, Default)]
 pub(in crate::tui) struct DashboardCostProjection {
+    pub(in crate::tui) copilot: CopilotCharges,
     pub(in crate::tui) known_usd: f64,
     pub(in crate::tui) priceable_attempts: usize,
     pub(in crate::tui) unpriceable_attempts: usize,
@@ -186,6 +187,7 @@ impl DashboardCostProjection {
     fn add_invocation(&mut self, cost: Option<&UsageCostResult>) {
         match cost {
             Some(result) => {
+                self.copilot.add(result.copilot);
                 if let Some(cost) = result.amount() {
                     self.known_usd += cost;
                     self.priceable_attempts = self.priceable_attempts.saturating_add(1);
@@ -206,6 +208,7 @@ impl DashboardCostProjection {
     }
 
     pub(in crate::tui) fn merge(&mut self, other: &Self) {
+        self.copilot.add(other.copilot);
         self.known_usd += other.known_usd;
         self.priceable_attempts = self
             .priceable_attempts

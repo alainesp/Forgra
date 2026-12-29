@@ -14,6 +14,7 @@ struct Host<'a> {
     claimed: Arc<AtomicBool>,
     prompt_marker_written: bool,
     defer_prompt: bool,
+    active_tools: std::collections::HashSet<String>,
 }
 impl Host<'_> {
     fn send(&self, event: CodexSessionEvent) -> Result<()> {
@@ -96,6 +97,21 @@ impl crate::muse::Chat for Host<'_> {
                 persisted: None,
             }),
             SemanticTranscript { event, .. } => {
+                use crate::artifacts::TranscriptEventKind;
+                match event.kind() {
+                    TranscriptEventKind::ToolCall => {
+                        if let Some(id) = event.item_id() {
+                            self.active_tools.insert(id.to_owned());
+                        }
+                    }
+                    TranscriptEventKind::ToolOutput => {
+                        if let Some(id) = event.item_id() {
+                            self.active_tools.remove(id);
+                        }
+                    }
+                    TranscriptEventKind::Agent => {}
+                }
+                let _ = self.send(CodexSessionEvent::ActiveTools(self.active_tools.len()));
                 self.writer.write_semantic_event(&event)?;
                 self.writer.flush()?;
                 push_persisted_event(
@@ -718,6 +734,7 @@ pub(super) async fn run(
         claimed: launch.dispatch_claimed,
         prompt_marker_written: false,
         defer_prompt: launch.thread_id.as_deref().is_some_and(|id| !id.is_empty()),
+        active_tools: std::collections::HashSet::new(),
     };
     request.execution.output.images = Some(host.context.images());
     let chat_record_path = crate::muse::ChatRecord::path_for(&path);

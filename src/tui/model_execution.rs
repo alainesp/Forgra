@@ -16,11 +16,17 @@ use crate::workflows::types::{HarnessKind, HarnessRole, StepKind, ToolSpec};
 
 fn provider(kind: HarnessKind) -> &'static str {
     match kind.real_kind() {
+        HarnessKind::Codex => "Codex",
         HarnessKind::Antigravity => "AGY",
         HarnessKind::OpenCode => "OpenCode",
-        HarnessKind::Copilot => "Copilot",
         HarnessKind::Muse => "Muse",
-        _ => "Codex",
+        HarnessKind::Claude => "Claude Code",
+        HarnessKind::Copilot => "Copilot",
+        HarnessKind::FakeCodex
+        | HarnessKind::FakeAntigravity
+        | HarnessKind::FakeOpenCode
+        | HarnessKind::FakeMuse
+        | HarnessKind::FakeCopilot => unreachable!("real_kind normalizes fake harness variants"),
     }
 }
 fn model(kind: HarnessKind, value: &str) -> String {

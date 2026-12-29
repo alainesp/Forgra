@@ -26,8 +26,19 @@ fn plan_approval_dialog_anchors_and_keeps_controls_visible() {
     );
     let body = app.layout.approval_body_hit.as_ref().unwrap();
 
-    assert_eq!(body.dialog_area.y, card.area.bottom() + 2);
-    assert_dashboard_connector_below(&buffer, card.area, "↑│");
+    if body.dialog_area.y == card.area.bottom() + 2 {
+        assert_dashboard_connector_below(&buffer, card.area, "↑│");
+    } else {
+        // The anchored placement may sit beside the card when that keeps
+        // the dialog closer to the terminal center; it must still butt
+        // against the card with the two-cell connector gap.
+        assert_eq!(body.dialog_area.x, card.area.right() + 2);
+        assert!(body.dialog_area.y <= card.area.bottom());
+        assert!(card.area.y <= body.dialog_area.bottom());
+        let mid_y = card.area.y + card.area.height / 2;
+        let connector_y = mid_y.clamp(body.dialog_area.y, body.dialog_area.bottom() - 1);
+        assert_eq!(buffer[(card.area.right(), connector_y)].symbol(), "←");
+    }
     assert!(body.dialog_area.x.saturating_add(body.dialog_area.width) <= 260);
     assert!(body.dialog_area.y.saturating_add(body.dialog_area.height) <= height);
     for button in &app.layout.approval_button_hits {

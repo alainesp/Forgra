@@ -190,17 +190,23 @@ fn workflow_models(
                     })
                 })
         })
-        .chain(work.classification.then(|| {
-            let role = HarnessRole::Classification;
-            let profile = crate::harness_config::effective_profile_for_role(config, catalog, role)
-                .for_display(catalog);
-            StepQuota {
-                step: CLASSIFIER.into(),
-                role: Some(role),
-                model: QuotaModel::new(profile.harness, profile.model).unwrap(),
-                automatic: false,
-            }
-        }))
+        .chain(
+            work.classification
+                .then(|| {
+                    let role = HarnessRole::Classification;
+                    let profile =
+                        crate::harness_config::effective_profile_for_role(config, catalog, role)
+                            .for_display(catalog);
+                    QuotaModel::new(profile.harness, profile.model).map(|model| StepQuota {
+                        step: CLASSIFIER.into(),
+                        role: Some(role),
+                        model,
+                        automatic: false,
+                    })
+                })
+                .into_iter()
+                .flatten(),
+        )
         .collect()
 }
 
@@ -481,6 +487,9 @@ impl TuiApp {
                 models.push(QuotaModel::Muse);
                 continue;
             }
+            if session.harness == InteractiveHarness::Copilot {
+                continue;
+            }
             if session.harness == InteractiveHarness::OpenCode {
                 let mut pushed = false;
                 for (index, turn) in session.turns.iter().enumerate().filter(|(_, t)| {
@@ -571,7 +580,9 @@ impl TuiApp {
         self.limit_relevance.opencode_models = opencode_models;
         let claude = models.contains(&QuotaModel::Claude)
             || HARNESS_ROLE_INFOS.iter().any(|info| {
-                profile_for_role_or_default(&self.forgra_config, info.role).harness
+                profile_for_role_or_default(&self.forgra_config, info.role)
+                    .harness
+                    .real_kind()
                     == HarnessKind::Claude
             });
         if self.limit_relevance.claude != claude {

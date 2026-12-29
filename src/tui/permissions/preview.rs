@@ -135,6 +135,22 @@ impl Snapshot {
             Authorization::Claude { full: false, .. } if self.requested == Policy::FullAccess => {
                 Some("Claude Code Full Access grant required")
             }
+            Authorization::AntigravityChat {
+                repository: false, ..
+            } if self.mode == Mode::Default => Some("repository trust required"),
+            Authorization::AntigravityChat { full: false, .. }
+                if self.requested == Policy::FullAccess =>
+            {
+                Some("Antigravity Full Access grant required")
+            }
+            Authorization::CodexChat {
+                repository: false, ..
+            } if self.mode == Mode::Default => Some("repository trust required"),
+            Authorization::CodexChat { full: false, .. }
+                if self.requested == Policy::FullAccess =>
+            {
+                Some("Codex chat-full-access grant required")
+            }
             Authorization::Review { grant: None, .. } => Some("Trust required"),
             Authorization::MuseChat { granted: false, .. }
                 if self.muse_chat_required() && self.requested == Policy::FullAccess =>
@@ -164,10 +180,26 @@ impl Snapshot {
                     && self.mode == Mode::Default
                     && matches!(
                         self.provider,
-                        Provider::Muse | Provider::OpenCode | Provider::Claude | Provider::Copilot
+                        Provider::Codex
+                            | Provider::Muse
+                            | Provider::OpenCode
+                            | Provider::Claude
+                            | Provider::Copilot
+                            | Provider::Antigravity
                     ) =>
             {
                 Some("Git trust required")
+            }
+            // An explicit Codex Full Access chat request outside Git has no
+            // authorization record at all, so surface the grant requirement
+            // instead of silently reporting no pending state.
+            Authorization::None
+                if self.provider == Provider::Codex
+                    && self.mode == Mode::Default
+                    && self.source == Source::Chat
+                    && self.requested == Policy::FullAccess =>
+            {
+                Some("Git repository and chat-full-access required")
             }
             _ => None,
         }
@@ -179,8 +211,10 @@ impl Snapshot {
         let reason = approval.reason.as_deref()?;
         let why = if self.mode == Mode::Review
             && self.common_dir.is_none()
-            && matches!(self.provider, Provider::Codex | Provider::OpenCode)
-        {
+            && matches!(
+                self.provider,
+                Provider::Codex | Provider::OpenCode | Provider::Antigravity | Provider::Claude
+            ) {
             "outside Git"
         } else if let Some(required) = self.required_profile()
             && !matches!(self.authorization, Authorization::Profile { .. })

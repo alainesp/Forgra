@@ -305,11 +305,28 @@ impl RequestUsageRecord {
     }
 
     pub fn usage(&self) -> StepUsageMetrics {
+        let cache_written = self.cache_writes().unwrap_or_default();
+        // OpenCode reports input excluding cache reads and writes. Normalize
+        // to the inclusive form the Charts token math expects, so cache
+        // tokens are neither double-subtracted nor dropped from totals.
+        let opencode_input = matches!(
+            self.provider
+                .as_deref()
+                .map(|provider| provider.trim().to_ascii_lowercase()),
+            Some(ref id) if matches!(id.as_str(), "opencode" | "opencode-go" | "opencode-go/")
+        );
+        let tokens_read = if opencode_input {
+            self.input_tokens
+                .saturating_add(self.cached_input_tokens)
+                .saturating_add(cache_written)
+        } else {
+            self.input_tokens
+        };
         StepUsageMetrics {
-            tokens_read: self.input_tokens,
+            tokens_read,
             tokens_written: self.output_tokens,
             tokens_cached: self.cached_input_tokens,
-            tokens_cache_written: self.cache_writes().unwrap_or_default(),
+            tokens_cache_written: cache_written,
             ..StepUsageMetrics::default()
         }
     }

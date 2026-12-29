@@ -204,19 +204,23 @@ fn difficulty_role_headers() -> [String; 2] {
     })
 }
 
-fn preview_cell(primary: HarnessKind, preset: ModelPreset, role: HarnessRole) -> ProfileCell {
-    let (model, effort) = if primary == HarnessKind::Copilot {
-        ("From catalog", "If supported")
-    } else {
-        onboarding_selection(primary, preset, role).unwrap_or(("Automatic", "Automatic"))
-    };
+fn preview_cell(
+    catalog: Option<&crate::harness_catalog::HarnessCatalog>,
+    primary: HarnessKind,
+    preset: ModelPreset,
+    role: HarnessRole,
+) -> ProfileCell {
+    let (model, effort) =
+        crate::harness_config::preset_selection_with_catalog(primary, catalog, preset, Some(role))
+            .unwrap_or_else(|| ("Automatic".to_owned(), "Automatic".to_owned()));
     ProfileCell {
-        model: model_label(model.strip_prefix("opencode-go/").unwrap_or(model)),
-        effort: effort.to_owned(),
+        model: model_label(&model),
+        effort,
     }
 }
 
 fn difficulty_profile_rows(
+    catalog: Option<&crate::harness_catalog::HarnessCatalog>,
     preset: ModelPreset,
     primary: HarnessKind,
     ascii: bool,
@@ -233,7 +237,7 @@ fn difficulty_profile_rows(
                     .find_map(|(role, tier)| (tier == difficulty).then_some(role))
                     .expect("every difficulty tier has implement and review roles")
             });
-            let cells = roles.map(|role| preview_cell(primary, preset, role));
+            let cells = roles.map(|role| preview_cell(catalog, primary, preset, role));
             DifficultyProfileRow {
                 range: difficulty.range_label(ascii),
                 cells,
@@ -242,12 +246,16 @@ fn difficulty_profile_rows(
         .collect()
 }
 
-fn role_profile_rows(preset: ModelPreset, primary: HarnessKind) -> Vec<RoleProfileRow> {
+fn role_profile_rows(
+    catalog: Option<&crate::harness_catalog::HarnessCatalog>,
+    preset: ModelPreset,
+    primary: HarnessKind,
+) -> Vec<RoleProfileRow> {
     ROLE_PROFILE_ROLES
         .into_iter()
         .map(|(role, label)| RoleProfileRow {
             name: label.to_owned(),
-            cell: preview_cell(primary, preset, role),
+            cell: preview_cell(catalog, primary, preset, role),
         })
         .collect()
 }
@@ -283,16 +291,24 @@ fn role_profile_max_effort_width(rows: &[RoleProfileRow]) -> usize {
         .unwrap_or_default()
 }
 
-fn role_profiles_natural_width(preset: ModelPreset, primary: HarnessKind) -> usize {
-    let rows = role_profile_rows(preset, primary);
+fn role_profiles_natural_width(
+    catalog: Option<&crate::harness_catalog::HarnessCatalog>,
+    preset: ModelPreset,
+    primary: HarnessKind,
+) -> usize {
+    let rows = role_profile_rows(catalog, preset, primary);
     let role_width = role_profile_name_width(&rows);
     let value_width = display_width(ROLE_PROFILE_HEADERS[1])
         .max(role_profile_max_model_width(&rows) + 3 + role_profile_max_effort_width(&rows));
     PROFILE_INDENT + role_width + PROFILE_GAP + value_width
 }
 
-fn role_profiles_popup_width(preset: ModelPreset, primary: HarnessKind) -> u16 {
-    let inner = role_profiles_natural_width(preset, primary);
+fn role_profiles_popup_width(
+    catalog: Option<&crate::harness_catalog::HarnessCatalog>,
+    preset: ModelPreset,
+    primary: HarnessKind,
+) -> u16 {
+    let inner = role_profiles_natural_width(catalog, preset, primary);
     let popup = if inner >= 84 {
         inner + 6
     } else if inner >= 56 {
@@ -621,7 +637,7 @@ impl Body {
         }
         if w.enables(HarnessKind::Muse) {
             self.warning("Muse Contributor mode can allow Meta to train on submitted content and responses. Forgra leaves your setting unchanged.");
-            self.warning("Workspace trust activates project instructions, skills and integrations. Manage independent Muse grants in Settings [m].");
+            self.warning("Workspace trust activates project instructions, skills and integrations. Manage trust grants in Settings [t].");
         }
     }
 
@@ -658,8 +674,8 @@ impl Body {
             }
         }
         if let Some(primary) = w.primary_harness {
-            self.role_profiles(w.model_preset, primary);
-            self.difficulty_profiles(w.model_preset, primary);
+            self.role_profiles(catalog, w.model_preset, primary);
+            self.difficulty_profiles(catalog, w.model_preset, primary);
             self.warning("Applying onboarding resets model and effort for 16 roles.");
             for warning in
                 onboarding_catalog_warnings(catalog, primary, w.model_preset, w.uses_opencode())
@@ -832,10 +848,15 @@ impl Body {
         row
     }
 
-    fn role_profiles(&mut self, preset: ModelPreset, primary: HarnessKind) {
+    fn role_profiles(
+        &mut self,
+        catalog: &crate::harness_catalog::HarnessCatalog,
+        preset: ModelPreset,
+        primary: HarnessKind,
+    ) {
         let p = self.p;
         self.heading("Role profiles");
-        let rows = role_profile_rows(preset, primary);
+        let rows = role_profile_rows(Some(catalog), preset, primary);
         let headers = ROLE_PROFILE_HEADERS;
         let indent = if self.width > 2 { PROFILE_INDENT } else { 0 };
         let role_width = role_profile_name_width(&rows);
@@ -966,10 +987,15 @@ impl Body {
         }
     }
 
-    fn difficulty_profiles(&mut self, preset: ModelPreset, primary: HarnessKind) {
+    fn difficulty_profiles(
+        &mut self,
+        catalog: &crate::harness_catalog::HarnessCatalog,
+        preset: ModelPreset,
+        primary: HarnessKind,
+    ) {
         let p = self.p;
         self.heading("Plan difficulty profiles");
-        let rows = difficulty_profile_rows(preset, primary, self.ascii);
+        let rows = difficulty_profile_rows(Some(catalog), preset, primary, self.ascii);
         let headers = difficulty_role_headers();
         let indent = if self.width > 2 { PROFILE_INDENT } else { 0 };
         let available = self.width.saturating_sub(indent);
@@ -1391,17 +1417,17 @@ fn onboarding_catalog_warnings(
                     found.efforts.join(", ")
                 ));
             } else if found.efforts.is_empty() {
-                let probed = harness == HarnessKind::OpenCode
+                let probed = matches!(harness, HarnessKind::OpenCode | HarnessKind::Muse)
                     && entry
                         .discovered_effort_models
                         .iter()
                         .any(|probed| probed == &found.value || probed == model);
-                if probed && harness == HarnessKind::OpenCode {
+                if probed {
                     warnings.insert(format!(
                         "Model '{}' was confirmed with no effort variants (Default only); preset effort '{effort}' is unavailable. Change it in Settings before launch.",
                         found.value
                     ));
-                } else {
+                } else if harness != HarnessKind::Codex {
                     warnings.insert(format!(
                         "Model '{}' has not been probed for effort variants yet; preset effort '{effort}' is unverified.",
                         found.value
@@ -1661,9 +1687,11 @@ impl TuiApp {
         let requested_popup_width = (longest + 10).clamp(100, 65535) as u16;
         let desired_popup_width = if w.step != OnboardingStep::Tests {
             match w.primary_harness {
-                Some(primary) => {
-                    requested_popup_width.max(role_profiles_popup_width(w.model_preset, primary))
-                }
+                Some(primary) => requested_popup_width.max(role_profiles_popup_width(
+                    Some(&self.model_catalog),
+                    w.model_preset,
+                    primary,
+                )),
                 None => requested_popup_width,
             }
         } else {

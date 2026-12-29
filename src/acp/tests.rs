@@ -392,7 +392,7 @@ impl Host for TestHost {
         Ok(())
     }
     fn event(&mut self, e: TranscriptEvent) -> Result<()> {
-        if e.body().starts_with("No OpenCode activity") {
+        if e.body().starts_with("No ") && e.body().contains(" activity for ") {
             self.idle_warnings.push(tokio::time::Instant::now());
         }
         self.events.push(e);

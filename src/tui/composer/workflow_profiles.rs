@@ -343,9 +343,17 @@ fn composer_workflow_step_title(step_id: &str) -> &'static str {
 
 fn profile_default_label(profile: &HarnessProfile) -> &'static str {
     match profile.harness.real_kind() {
-        HarnessKind::Antigravity | HarnessKind::Muse => "Auto",
+        HarnessKind::Antigravity
+        | HarnessKind::Muse
+        | HarnessKind::Claude
+        | HarnessKind::Copilot => "Auto",
         HarnessKind::OpenCode => "Default",
-        _ => "",
+        HarnessKind::Codex => "",
+        HarnessKind::FakeCodex
+        | HarnessKind::FakeAntigravity
+        | HarnessKind::FakeOpenCode
+        | HarnessKind::FakeMuse
+        | HarnessKind::FakeCopilot => unreachable!("real_kind normalizes fake harness variants"),
     }
 }
 

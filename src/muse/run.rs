@@ -431,11 +431,18 @@ pub(crate) async fn configure(
                 .iter()
                 .find(|m| m.value == model)
                 .context("Missing Muse model")?;
-            ensure!(
-                entry.efforts.contains(effort),
-                "Muse effort unavailable for {model}. Available: {:?}",
-                entry.efforts
-            );
+            if !entry.efforts.contains(effort) {
+                return Err(crate::harness_adapters::EffortUnavailableError::new(
+                    crate::workflows::types::HarnessKind::Muse,
+                    Some(model.to_owned()),
+                    effort.clone(),
+                    format!(
+                        "Muse effort unavailable for {model}. Available: {:?}",
+                        entry.efforts
+                    ),
+                )
+                .into());
+            }
         }
         if let Some(model) = &req.options.model {
             ensure!(

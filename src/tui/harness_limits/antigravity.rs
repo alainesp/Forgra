@@ -169,6 +169,10 @@ impl AntigravityLimits {
         self.sample.iter().flat_map(QuotaSample::resets)
     }
 
+    pub(in crate::tui) fn next_refresh_at(&self) -> Option<Instant> {
+        self.next_refresh
+    }
+
     fn begin_refresh(&mut self, direct: bool, now: Instant) -> bool {
         if !(self.is_relevant() || direct)
             || self.pending

@@ -40,29 +40,27 @@ impl TuiApp {
         }
     }
 
-    fn muse_picker_hint(&self) -> Option<&'static str> {
-        use crate::harness_catalog::MuseDiscovery;
-        if self
+    fn muse_picker_hint(&self) -> Option<String> {
+        use crate::harness_catalog::DiscoveryState;
+        if self.settings.selection_removed {
+            return Some("Choice removed. Select again.".into());
+        }
+        let harness = self
             .effective_role_profile(self.selected_settings_role())
             .harness
-            != HarnessKind::Muse
-        {
-            return None;
-        }
-        if self.settings.selection_removed {
-            return Some("Choice removed. Select again.");
-        }
+            .real_kind();
+        let name = harness.display_name();
         let empty = self
             .model_catalog
             .harnesses
-            .get(&HarnessKind::Muse)
+            .get(&harness)
             .is_none_or(|e| e.models.is_empty());
-        match self.muse_discovery.map(|v| v.1) {
-            Some(MuseDiscovery::Empty) => Some("Muse returned no models."),
-            Some(MuseDiscovery::Failed) => Some("Muse discovery failed."),
-            None if self.model_catalog_pending && empty => Some("Loading Muse models…"),
-            None if self.model_catalog_pending => Some("Refreshing Muse models…"),
-            _ if empty => Some("No discovered Muse models."),
+        match self.provider_health.discovery_state(harness).map(|v| v.1) {
+            Some(DiscoveryState::Empty) => Some(format!("{name} returned no models.")),
+            Some(DiscoveryState::Failed) => Some(format!("{name} discovery failed.")),
+            None if self.model_catalog_pending && empty => Some(format!("Loading {name} models…")),
+            None if self.model_catalog_pending => Some(format!("Refreshing {name} models…")),
+            _ if empty => Some(format!("No discovered {name} models.")),
             _ => None,
         }
     }
@@ -72,43 +70,73 @@ impl TuiApp {
             return;
         };
         match &popover {
-            SettingsPopover::ClaudeTrust { selected, grants } => {
-                let entries = crate::claude_trust::Scope::ALL
-                    .into_iter()
-                    .zip(grants)
-                    .map(|(scope, on)| {
-                        format!("{}  {}", if *on { "Saved" } else { "Off  " }, scope.label())
+            SettingsPopover::Trust {
+                providers,
+                provider_index,
+                selected,
+                pending_scope,
+            } => {
+                let Some(provider) = providers.get(*provider_index) else {
+                    return;
+                };
+                let entries = provider
+                    .scopes
+                    .iter()
+                    .map(|scope| {
+                        format!(
+                            "{}  {} ({})",
+                            if scope.granted { "Saved" } else { "Off  " },
+                            scope.label,
+                            scope.status
+                        )
                     })
                     .collect::<Vec<_>>();
+                let hint = if let Some(scope) = pending_scope {
+                    let warning = provider.warnings.first().map_or("", String::as_str);
+                    format!(
+                        "Confirm dangerous grant {scope}? {warning} Enter confirm · Esc cancel (Cancel selected)"
+                    )
+                } else if let Some(error) = &provider.error {
+                    format!("Trust unavailable: {error}")
+                } else if provider.warnings.is_empty() {
+                    String::new()
+                } else {
+                    provider.warnings.join(" ")
+                };
+                let title = match provider.harness.real_kind() {
+                    HarnessKind::Codex => {
+                        "Codex trust · ←/→ provider · ↑/↓ scope · + grant · - revoke · r refresh · Esc close"
+                    }
+                    HarnessKind::Antigravity => {
+                        "Antigravity trust · ←/→ provider · ↑/↓ scope · + grant · - revoke · r refresh · Esc close"
+                    }
+                    HarnessKind::OpenCode => {
+                        "OpenCode trust · ←/→ provider · ↑/↓ scope · + grant · - revoke · r refresh · Esc close"
+                    }
+                    HarnessKind::Muse => {
+                        "Muse trust · ←/→ provider · ↑/↓ scope · + grant · - revoke · r refresh · Esc close"
+                    }
+                    HarnessKind::Claude => {
+                        "Claude Code trust · ←/→ provider · ↑/↓ scope · + grant · - revoke · r refresh · Esc close"
+                    }
+                    HarnessKind::Copilot => {
+                        "Copilot trust · ←/→ provider · ↑/↓ scope · + grant · - revoke · r refresh · Esc close"
+                    }
+                    HarnessKind::FakeCodex
+                    | HarnessKind::FakeAntigravity
+                    | HarnessKind::FakeOpenCode
+                    | HarnessKind::FakeMuse
+                    | HarnessKind::FakeCopilot => unreachable!("real_kind normalizes fakes"),
+                };
                 self.render_settings_list_popover(
                     frame,
                     area,
                     ListPopoverRender {
-                        title: "Claude repository grants · + grant  - revoke  Esc close",
+                        title,
                         entries: &entries,
                         selected: *selected,
-                        hit_kind: PopoverHitKind::ClaudeTrustOption,
-                        hint: None,
-                    },
-                );
-            }
-            SettingsPopover::MuseTrust { selected, grants } => {
-                let entries = crate::muse_trust::Scope::ALL
-                    .into_iter()
-                    .zip(grants)
-                    .map(|(scope, on)| {
-                        format!("{}  {}", if *on { "Saved" } else { "Off  " }, scope.label())
-                    })
-                    .collect::<Vec<_>>();
-                self.render_settings_list_popover(
-                    frame,
-                    area,
-                    ListPopoverRender {
-                        title: "Muse repository grants · + grant  - revoke  Esc close",
-                        entries: &entries,
-                        selected: *selected,
-                        hit_kind: PopoverHitKind::MuseTrustOption,
-                        hint: Some(crate::muse_trust::SHELL_WARNING),
+                        hit_kind: PopoverHitKind::TrustOption,
+                        hint: (!hint.is_empty()).then_some(hint.as_str()),
                     },
                 );
             }
@@ -214,7 +242,9 @@ impl TuiApp {
                     .iter()
                     .map(|choice| {
                         let harness = match choice {
-                            HarnessChoice::EnableMuse => return "Enable Muse".into(),
+                            HarnessChoice::Enable(harness) => {
+                                return format!("Enable {}", harness.display_name());
+                            }
                             HarnessChoice::FollowAsk => return "Follow Ask".into(),
                             HarnessChoice::Provider(harness) => harness,
                         };
@@ -275,6 +305,7 @@ impl TuiApp {
             } => {
                 let entries =
                     self.settings_model_entries_for_query(self.selected_settings_role(), value);
+                let hint = self.muse_picker_hint();
                 self.render_settings_editor_popover(
                     frame,
                     area,
@@ -285,7 +316,7 @@ impl TuiApp {
                         entries: &entries,
                         hit_kind: PopoverHitKind::SettingsModelEntry,
                         model_picker: Some(ModelPickerKind::SettingsModel),
-                        hint: self.muse_picker_hint(),
+                        hint: hint.as_deref(),
                     },
                 );
             }
@@ -295,6 +326,7 @@ impl TuiApp {
             } => {
                 let entries =
                     self.settings_effort_entries_for_query(self.selected_settings_role(), value);
+                let hint = self.muse_picker_hint();
                 self.render_settings_editor_popover(
                     frame,
                     area,
@@ -305,7 +337,7 @@ impl TuiApp {
                         entries: &entries,
                         hit_kind: PopoverHitKind::SettingsEffortEntry,
                         model_picker: None,
-                        hint: self.muse_picker_hint(),
+                        hint: hint.as_deref(),
                     },
                 );
             }
@@ -568,7 +600,7 @@ impl TuiApp {
             SettingsColumn::Effort => {
                 let value = effort_picker_value(profile.harness, profile.effort.as_deref());
                 let entries = self.settings_effort_entries(role);
-                if profile.harness == HarnessKind::Copilot && entries.is_empty() {
+                if profile.harness.real_kind() == HarnessKind::Copilot && entries.is_empty() {
                     return;
                 }
                 let selected_entry = matching_picker_entry(&value, &entries);

@@ -128,3 +128,65 @@ fn failed_trust_can_be_repaired() {
         Some(ApprovalPolicy::FullAccess)
     );
 }
+
+#[test]
+fn unified_trust_overlay_navigates_providers_and_confirms_dangerous_grants() {
+    let (_temp, root) = temp_git_root();
+    setup(&root);
+    let mut app = settings(&root);
+    let tx = mpsc::unbounded_channel().0;
+    app.handle_settings_key_with_tx(KeyEvent::new(KeyCode::Char('t'), KeyModifiers::NONE), &tx);
+    let Some(SettingsPopover::Trust {
+        providers,
+        provider_index,
+        ..
+    }) = &app.settings.popover
+    else {
+        panic!("expected unified Trust overlay");
+    };
+    assert_eq!(*provider_index, 0);
+    assert_eq!(
+        providers
+            .iter()
+            .map(|provider| provider.harness)
+            .collect::<Vec<_>>(),
+        crate::workflows::types::HarnessKind::REAL_HARNESSES
+    );
+    // Codex repository scope (index 0) grants immediately.
+    app.handle_settings_key_with_tx(KeyEvent::new(KeyCode::Char('+'), KeyModifiers::NONE), &tx);
+    assert!(app.error_message.is_none(), "{:?}", app.error_message);
+    let granted = crate::cli::trust_overlay_report(
+        HarnessKind::Codex,
+        &root,
+        crate::cli::TrustActionKind::Inspect,
+        None,
+    )
+    .unwrap();
+    assert!(
+        granted
+            .scopes
+            .iter()
+            .any(|scope| scope.scope == "repository" && scope.granted)
+    );
+    // Switch to Muse (canonical index 3) and select unsandboxed-shell.
+    for _ in 0..3 {
+        app.handle_settings_key_with_tx(KeyEvent::new(KeyCode::Right, KeyModifiers::NONE), &tx);
+    }
+    for _ in 0..4 {
+        app.handle_settings_key_with_tx(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE), &tx);
+    }
+    app.handle_settings_key_with_tx(KeyEvent::new(KeyCode::Char('+'), KeyModifiers::NONE), &tx);
+    // Dangerous grant waits for confirmation; Esc cancels without writing.
+    let Some(SettingsPopover::Trust { pending_scope, .. }) = &app.settings.popover else {
+        panic!("overlay closed");
+    };
+    assert_eq!(pending_scope.as_deref(), Some("unsandboxed-shell"));
+    let before = crate::muse_trust::Grants::for_verified_root(&root).unwrap();
+    assert!(!before.enabled(crate::muse_trust::Scope::UnsandboxedShell));
+    app.handle_settings_key_with_tx(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE), &tx);
+    app.handle_settings_key_with_tx(KeyEvent::new(KeyCode::Char('+'), KeyModifiers::NONE), &tx);
+    app.handle_settings_key_with_tx(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE), &tx);
+    assert!(app.error_message.is_none(), "{:?}", app.error_message);
+    let after = crate::muse_trust::Grants::for_verified_root(&root).unwrap();
+    assert!(after.enabled(crate::muse_trust::Scope::UnsandboxedShell));
+}

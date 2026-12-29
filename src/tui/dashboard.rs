@@ -5672,6 +5672,7 @@ struct DashboardGroupTotals {
 
 #[derive(Debug, Clone, Copy, Default)]
 struct DashboardCostSummary {
+    copilot: CopilotCharges,
     total_usd: f64,
     priceable_count: usize,
     has_unpriceable_attempt: bool,
@@ -5682,6 +5683,7 @@ struct DashboardCostSummary {
 impl DashboardCostSummary {
     fn from_projection(projection: &DashboardCostProjection) -> Self {
         Self {
+            copilot: projection.copilot,
             total_usd: projection.known_usd,
             priceable_count: projection.priceable_attempts,
             has_unpriceable_attempt: projection.unpriceable_attempts > 0,
@@ -5696,6 +5698,7 @@ impl DashboardCostSummary {
     }
 
     fn add_cost_result(&mut self, result: UsageCostResult) {
+        self.copilot.add(result.copilot);
         if let Some(usd) = result.amount() {
             self.add_priceable(usd);
         }
@@ -5709,6 +5712,7 @@ impl DashboardCostSummary {
     }
 
     fn merge(&mut self, other: Self) {
+        self.copilot.add(other.copilot);
         self.total_usd += other.total_usd;
         self.priceable_count = self.priceable_count.saturating_add(other.priceable_count);
         self.has_unpriceable_attempt |= other.has_unpriceable_attempt;
@@ -5718,6 +5722,9 @@ impl DashboardCostSummary {
 
     fn text(self) -> String {
         if self.priceable_count == 0 {
+            if let Some(copilot) = self.copilot.text() {
+                return copilot;
+            }
             return "$--".to_owned();
         }
         format_cost(
@@ -5965,6 +5972,19 @@ fn interactive_session_cost_summary_with_live(
             Some(result) => summary.add_cost_result(result),
             None => summary.add_unpriceable_attempt(),
         }
+    }
+    for request in &record.background_usage {
+        let usage = request.usage();
+        if !crate::tui::task_cost::token_usage_present(usage)
+            && request.reported_turn_usd.is_none()
+            && request.reported_turn_usd_partial.is_none()
+        {
+            continue;
+        }
+        summary.add_cost_result(crate::tui::task_cost::estimate_background_request_cost(
+            request,
+            PricingPeriod::current(),
+        ));
     }
     summary
 }
@@ -6384,8 +6404,7 @@ fn dashboard_step_cost_text(
             .as_ref()
             .map(|invocation| invocation.harness)
             .or(step.harness);
-        (dashboard_step_has_attempted_harness(step) && harness.is_some_and(|h| h.is_acp()))
-            .then(|| "$--".to_owned())
+        (dashboard_step_has_attempted_harness(step) && harness.is_some()).then(|| "$--".to_owned())
     })
 }
 
@@ -10931,7 +10950,7 @@ mod tests {
         assert_eq!(summaries[1].label, "replan");
         assert!(!summaries[1].historical_replan());
         assert_eq!(summaries[1].timer.as_deref(), Some("15s"));
-        assert_eq!(summaries[1].cost, None);
+        assert_eq!(summaries[1].cost.as_deref(), Some("$--"));
         run.metadata.steps[1].retry_state.original_plan = None;
         let summaries = dashboard_step_summaries_for_task_with_projection(&run, None, None);
         assert_eq!(summaries[1].timer.as_deref(), Some("3s"));

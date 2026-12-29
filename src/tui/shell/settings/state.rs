@@ -348,14 +348,28 @@ impl PromptSettingsState {
 }
 
 #[derive(Debug, Clone)]
+pub(in crate::tui) struct TrustScopeView {
+    pub(in crate::tui) id: String,
+    pub(in crate::tui) label: String,
+    pub(in crate::tui) status: String,
+    pub(in crate::tui) granted: bool,
+}
+
+#[derive(Debug, Clone)]
+pub(in crate::tui) struct TrustProviderView {
+    pub(in crate::tui) harness: crate::workflows::types::HarnessKind,
+    pub(in crate::tui) scopes: Vec<TrustScopeView>,
+    pub(in crate::tui) warnings: Vec<String>,
+    pub(in crate::tui) error: Option<String>,
+}
+
+#[derive(Debug, Clone)]
 pub(in crate::tui) enum SettingsPopover {
-    ClaudeTrust {
+    Trust {
+        providers: Vec<TrustProviderView>,
+        provider_index: usize,
         selected: usize,
-        grants: [bool; 4],
-    },
-    MuseTrust {
-        selected: usize,
-        grants: [bool; crate::muse_trust::Scope::ALL.len()],
+        pending_scope: Option<String>,
     },
     Harness {
         selected: usize,

@@ -49,7 +49,6 @@ use crate::harness_config::{
 use crate::log_redaction::{redact_command_args, redact_secrets};
 use crate::project_environment::{ProjectCommandEnvironment, resolve_project_environment};
 use crate::prompt_catalog::{PromptCatalog, PromptSnapshot, PromptValues};
-use crate::runtime_config::load_repo_launch_config;
 use crate::task_delivery::{
     DeliveryChannel, TaskDeliveryState, classify_task_delivery_for_metadata,
     delivery_queue_item_matches, final_patch_path_is_real, task_delivery_status_ready,
@@ -6167,9 +6166,13 @@ impl QueueExecutor {
         process_cwd: &Utf8Path,
         context: &QueueConflictResolutionContext,
     ) -> Result<()> {
-        let config = load_repo_launch_config(&repo.root, self.store.base())?;
+        let (config, trust_warnings) =
+            crate::runtime_config::load_gated_repo_launch_config(&repo.root, self.store.base())?;
+        for warning in trust_warnings {
+            self.store
+                .append_log(item.id, format!("warning: {warning}"))?;
+        }
         let (model_catalog, _model_catalog_warning) = load_tui_model_catalog(&repo.root);
-        let (config, _) = crate::opencode_trust::gate_repo_opencode_config(&repo.root, config)?;
         let project_environment =
             self.project_environment_for_config(process_cwd, &config, item.id)?;
         let profile = self.profile_for_role_or_default(
@@ -6231,8 +6234,15 @@ impl QueueExecutor {
         let schema = crate::structured_output::normalize_schema(serde_json::to_value(
             schema_for!(ConflictResolutionResult),
         )?)?;
-        let codex_process_owner = CodexProcessPool::global()
-            .acquire_owner_with_environment(process_cwd, project_environment.clone())?;
+        let codex_process_owner =
+            if profile.harness.real_kind() == crate::workflows::types::HarnessKind::Codex {
+                Some(
+                    CodexProcessPool::global()
+                        .acquire_owner_with_environment(process_cwd, project_environment.clone())?,
+                )
+            } else {
+                None
+            };
         let acp_logs = if acp_recovery.is_some() {
             HarnessExecutionOutput {
                 selection: None,
@@ -6268,7 +6278,7 @@ impl QueueExecutor {
                 HarnessExecutionControl::default(),
                 acp_logs,
                 HarnessExecutionWorkspace::new(
-                    Some(codex_process_owner),
+                    codex_process_owner,
                     Some(cwd.to_path_buf()),
                     project_environment,
                 )
@@ -6770,7 +6780,12 @@ impl QueueExecutor {
         config_root: &Utf8Path,
         process_cwd: &Utf8Path,
     ) -> Result<QueueCommitMessage> {
-        let config = load_repo_launch_config(config_root, self.store.base())?;
+        let (config, trust_warnings) =
+            crate::runtime_config::load_gated_repo_launch_config(config_root, self.store.base())?;
+        for warning in trust_warnings {
+            self.store
+                .append_log(item.id, format!("warning: {warning}"))?;
+        }
         self.set_phase(item, QueuePhase::GeneratingCommitMessage)?;
         let (model_catalog, _model_catalog_warning) = load_tui_model_catalog(config_root);
         let profile = self.profile_for_role_or_default(&config, &model_catalog, HarnessRole::Git);
@@ -6794,8 +6809,15 @@ impl QueueExecutor {
                 .with("changed_files", changed_files)
                 .with("diff", bounded_diff),
         )?;
-        let codex_process_owner = CodexProcessPool::global()
-            .acquire_owner_with_environment(process_cwd, project_environment.clone())?;
+        let codex_process_owner =
+            if profile.harness.real_kind() == crate::workflows::types::HarnessKind::Codex {
+                Some(
+                    CodexProcessPool::global()
+                        .acquire_owner_with_environment(process_cwd, project_environment.clone())?,
+                )
+            } else {
+                None
+            };
         let request = HarnessRequest {
             harness: profile.harness,
             harness_role: Some(HarnessRole::Git),
@@ -6816,15 +6838,12 @@ impl QueueExecutor {
             execution: HarnessExecution::new(
                 HarnessExecutionControl::default(),
                 HarnessExecutionOutput::default(),
-                HarnessExecutionWorkspace::new(
-                    Some(codex_process_owner),
-                    None,
-                    project_environment,
-                )
-                .with_catalog_root(config_root)
-                .with_prompt_snapshot(item.prompt_snapshot.clone()),
+                HarnessExecutionWorkspace::new(codex_process_owner, None, project_environment)
+                    .with_catalog_root(config_root)
+                    .with_prompt_snapshot(item.prompt_snapshot.clone()),
             ),
         };
+        let guard = crate::task_runner::ReadOnlyWorktreeGuard::capture(process_cwd)?;
         let execution = crate::structured_output::execute_direct_v2::<QueueCommitMessage, _>(
             &self.adapters,
             request,
@@ -6838,6 +6857,13 @@ impl QueueExecutor {
             error
         })
         .with_context(|| "generating commit message")?;
+        if let Some(warning) =
+            guard.detect_warning("Queue commit message", "queue_commit_message", 1)?
+        {
+            guard.restore_baseline()?;
+            self.store
+                .append_log(item.id, format!("warning: {}", warning.summary))?;
+        }
         if !execution.response.stdout.trim().is_empty() {
             self.store.append_log(item.id, execution.response.stdout)?;
         }

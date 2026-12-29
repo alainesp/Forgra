@@ -14,20 +14,26 @@ fn claude_trust_is_independent_and_revocable() {
     let run =
         |action: &str, scope: &str| ws.run_json(&["trust", "claude", action, scope, "--json"]);
     let before = run("grant", "repository");
-    assert_eq!(before["repository"], true);
-    assert_eq!(before["chat_full_access"], false);
-    assert_eq!(before["workflow_full_access"], json!({}));
+    assert_eq!(before["provider"], "claude");
+    assert_eq!(before["action"], "grant");
+    assert_eq!(before["scope"], "repository");
+    assert_eq!(before["details"]["repository"], true);
+    assert_eq!(before["details"]["chat_full_access"], false);
+    assert_eq!(before["details"]["workflow_full_access"], json!({}));
     let after = run("grant", "workflow-full-access");
-    assert!(after["workflow_full_access"]["native"].is_string());
+    assert!(after["details"]["workflow_full_access"]["native"].is_string());
     assert_eq!(
-        run("grant", "chat-full-access")["review_chat_full_access"],
+        run("grant", "chat-full-access")["details"]["review_chat_full_access"],
         false
     );
-    assert_eq!(
-        run("grant", "review-chat-full-access")["review_chat_full_access"],
-        true
-    );
-    assert_eq!(run("revoke", "repository")["repository"], false);
+    let review = run("grant", "review-chat-full-access");
+    assert_eq!(review["details"]["review_chat_full_access"], true);
+    assert_eq!(review["written"], true);
+    assert_eq!(run("revoke", "repository")["details"]["repository"], false);
+    // Dependent grants remain stored but inert after repository revocation.
+    let inspected = run("inspect", "workflow-full-access");
+    assert_eq!(inspected["scopes"][0]["scope"], "workflow-full-access");
+    assert_eq!(inspected["scopes"][0]["status"], "inactive");
     assert!(ws.root.join(".git/info/forgra-claude-trust.json").is_file());
 }
 

@@ -43,7 +43,7 @@ pub(super) fn model_labels<'a>(values: impl IntoIterator<Item = &'a str>) -> Vec
 fn short_label(value: &str) -> Option<String> {
     let (provider, name) = value.split_once(['-', ' '])?;
     let provider = provider.to_ascii_lowercase();
-    if !matches!(provider.as_str(), "gpt" | "claude" | "gemini") {
+    if !matches!(provider.as_str(), "gpt" | "claude" | "gemini" | "muse") {
         return None;
     }
 
@@ -82,6 +82,9 @@ fn short_label(value: &str) -> Option<String> {
                 format!("{family} {version}")
             };
             (label, rest)
+        }
+        ("muse", [family, version, rest @ ..]) if is_name(family) && is_version(version) => {
+            (format!("{} {version}", title(family)), rest)
         }
         ("gemini", [family, rest @ ..]) if is_unversioned_gemini_family(family) => {
             (title(family), rest)
@@ -212,6 +215,12 @@ fn snapshot(word: &str) -> Option<Date> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn muse_models_shorten_to_family_and_version() {
+        assert_eq!(model_label("muse-ember-1.1"), "Ember 1.1");
+        assert_eq!(model_label("muse-spark-2.0-fast"), "Spark 2.0 Fast");
+    }
 
     #[test]
     fn model_display_names() {

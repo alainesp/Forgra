@@ -763,7 +763,7 @@ impl TuiApp {
         &mut self,
         mut catalog: HarnessCatalog,
         mut fresh: Vec<HarnessKind>,
-        outcome: Option<(u64, crate::harness_catalog::MuseDiscovery)>,
+        discoveries: &BTreeMap<HarnessKind, (u64, crate::harness_catalog::DiscoveryState)>,
     ) {
         let muse = HarnessKind::Muse;
         let previous = self
@@ -772,17 +772,18 @@ impl TuiApp {
             .get(&muse)
             .and_then(|e| e.generation);
         let incoming = catalog.harnesses.get(&muse).and_then(|e| e.generation);
+        let muse_outcome = discoveries.get(&muse).copied();
         let older = incoming < previous
-            || outcome.is_some_and(|(stamp, _)| {
-                Some(stamp) < previous.max(self.muse_discovery.map(|v| v.0))
+            || muse_outcome.is_some_and(|(stamp, _)| {
+                Some(stamp) < previous.max(self.muse_discovery().map(|v| v.0))
             });
         if older {
             fresh.retain(|kind| *kind != muse);
             if let Some(entry) = self.model_catalog.harnesses.get(&muse) {
                 catalog.harnesses.insert(muse, entry.clone());
             }
-        } else if outcome.is_some() {
-            self.muse_discovery = outcome;
+        } else {
+            self.provider_health.record_discoveries(discoveries);
         }
         let picker = self.muse_picker_values();
         fresh.retain(|kind| {

@@ -180,12 +180,7 @@ impl AcpDialog {
         let label = provider.display_name();
         let (question, automatic) = match msg["method"].as_str() {
             Some("session/request_permission") => {
-                if (matches!(provider, Provider::Claude | Provider::Copilot)
-                    || (provider == Provider::OpenCode
-                        && read_only
-                        && p["toolCall"]["kind"] == "execute"))
-                    && let Some(choices) = p.get_mut("options").and_then(Value::as_array_mut)
-                {
+                if let Some(choices) = p.get_mut("options").and_then(Value::as_array_mut) {
                     // A persistent grant would let later commands skip review.
                     choices.retain(|v| {
                         matches!(v["kind"].as_str(), Some("allow_once" | "reject_once"))
@@ -978,10 +973,12 @@ fn permission_response(
             .map(selected)
     };
     let decline = || select("reject_once").unwrap_or_else(cancelled);
+    // Read-only edit denial precedes every Full Access branch, for every
+    // ACP provider; persistent grants are stripped before this point.
+    if read_only && matches!(tool["kind"].as_str(), Some("edit" | "delete" | "move")) {
+        return Some(decline());
+    }
     if provider == Provider::Claude {
-        if read_only && matches!(tool["kind"].as_str(), Some("edit" | "delete" | "move")) {
-            return Some(decline());
-        }
         if tool["rawInput"].get("questions").is_some()
             || tool["name"] == "AskUserQuestion"
             || tool["title"] == "AskUserQuestion"
@@ -1015,14 +1012,7 @@ fn permission_response(
         }
     }
     if policy == ApprovalPolicy::FullAccess {
-        return Some(
-            select("allow_once")
-                .or_else(|| select("allow_always"))
-                .unwrap_or_else(decline),
-        );
-    }
-    if read_only && matches!(tool["kind"].as_str(), Some("edit" | "delete" | "move")) {
-        return Some(decline());
+        return Some(select("allow_once").unwrap_or_else(decline));
     }
     if matches!(
         policy,

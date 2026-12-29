@@ -3,9 +3,12 @@ use tokio::time::Instant;
 
 #[derive(Debug, thiserror::Error)]
 #[error(
-    "OpenCode stopped after {0} minutes without activity. Inspect saved work and explicitly resume or retry."
+    "{provider} stopped after {minutes} minutes without activity. Inspect saved work and explicitly resume or retry."
 )]
-pub(crate) struct Stalled(pub(crate) u64);
+pub(crate) struct Stalled {
+    pub(crate) provider: String,
+    pub(crate) minutes: u64,
+}
 
 pub(super) fn retry(update: &Value) -> Option<Option<(Instant, String)>> {
     if update["sessionUpdate"] != "session_info_update" {

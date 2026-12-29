@@ -256,19 +256,25 @@ impl Idle {
         let timeout = self.timeout().expect("idle enabled");
         let minutes = timeout.as_secs() / 60;
         let total = (timeout + WARNING_GRACE).as_secs() / 60;
+        let provider = host.provider();
+        let name = provider.display_name();
         if self.warned {
-            return Ok(Some(Stalled(total)));
+            return Ok(Some(Stalled {
+                provider: name.to_owned(),
+                minutes: total,
+            }));
         }
         self.warned = true;
+        let method = format!("{}/idle", provider.harness_kind().harness_id());
         host.progress(crate::agent_progress::Update::ProviderNotice(Some(
-            format!("OpenCode inactive for {minutes} minutes"),
+            format!("{name} inactive for {minutes} minutes"),
         )));
         let warning = format!(
-            "No OpenCode activity for {minutes} minutes. This turn will stop after {total} minutes of inactivity."
+            "No {name} activity for {minutes} minutes. This turn will stop after {total} minutes of inactivity."
         );
         host.event(TranscriptEvent::tool_output(
-            Some("opencode/idle".into()),
-            Some("OpenCode".into()),
+            Some(method),
+            Some(name.into()),
             warning,
         ))?;
         Ok(None)

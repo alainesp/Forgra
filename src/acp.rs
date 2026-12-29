@@ -926,6 +926,54 @@ fn writable_opencode_scope(turn: &Turn<'_>, host: &impl Host) -> Result<(Utf8Pat
     }
 }
 
+fn antigravity_authorize(turn: &Turn<'_>, host: &impl Host) -> Result<Option<String>> {
+    let full = turn.options.full_access_requested();
+    let interactive = host.interactive();
+    let review_role = host.role().is_some_and(|role| role.is_review());
+    // Read-only workflow steps and non-Full-Access read-only chats use
+    // --sandbox without trust. Interactive Plan/Review chats requesting
+    // Full Access inside Git are the exception and are verified below.
+    if turn.read_only && !(interactive && full && (turn.plan || review_role)) {
+        return Ok(None);
+    }
+    // Hosts without any trust context (unit-test hosts) carry no repository
+    // or role to authorize against; real workflow/chat hosts always provide
+    // at least one of them and are enforced below.
+    if host.trust_root().is_none() && host.role().is_none() {
+        return Ok(None);
+    }
+    let target = host
+        .trust_root()
+        .or_else(|| crate::git::GitRepo::verified_state_root(turn.cwd).ok())
+        .context(
+            "Antigravity writable execution requires a Git repository with repository trust. Run `forgra trust antigravity grant repository` in this repository",
+        )?;
+    let grants = crate::antigravity_trust::load(&target)?;
+    if interactive {
+        grants.require_chat(full, review_role)?;
+    } else {
+        let role = host
+            .role()
+            .context("Antigravity writable workflow requires a mapped role")?;
+        grants.require_workflow(&target, role, turn.options)?;
+    }
+    let scope = crate::trust_store::sha256_hex(
+        serde_json::json!([
+            grants.repository_id(),
+            host.role(),
+            turn.options.model,
+            turn.options.effort,
+            turn.options.approval_policy,
+            full,
+            turn.plan,
+            review_role,
+        ])
+        .to_string()
+        .as_bytes(),
+    );
+    Ok(Some(scope))
+}
+
 impl<W, R> Connection<W, R> {
     fn recheck_authorization(&self, turn: &Turn<'_>, host: &impl Host) -> Result<()> {
         if self.provider == Provider::Claude {
@@ -941,11 +989,20 @@ impl<W, R> Connection<W, R> {
                 "Copilot workspace or authorization changed. Retry submission"
             );
             host.verified_full_review()?;
+        } else if self.provider == Provider::Antigravity {
+            ensure!(
+                antigravity_authorize(turn, host)? == self.writable_scope,
+                "Antigravity workspace or authorization changed. Retry submission"
+            );
+            host.verified_full_review()?;
         } else if let Some(expected) = &self.writable_scope {
             ensure!(
                 writable_opencode_scope(turn, host)?.1 == *expected,
                 "OpenCode repository, profile or agent changed. Retry submission."
             );
+        } else if self.provider == Provider::OpenCode {
+            check_ask_consent(turn, host)?;
+            host.verified_full_review()?;
         } else {
             host.verified_full_review()?;
         }
@@ -989,6 +1046,16 @@ impl Connection {
             let (resolved, scope) = writable_opencode_scope(turn, host)?;
             root = Some(resolved);
             writable_scope = Some(scope);
+        }
+        if provider == Provider::Antigravity {
+            writable_scope = antigravity_authorize(turn, host)?;
+            if !turn.read_only || writable_scope.is_some() {
+                let _ = host.event(TranscriptEvent::tool_output(
+                    Some("approval".into()),
+                    Some("antigravity".into()),
+                    crate::antigravity_trust::WARNING,
+                ));
+            }
         }
         let spec = provider::launch_spec(
             provider,
@@ -1844,6 +1911,18 @@ impl<W: tokio::io::AsyncWrite + Unpin, R: tokio::io::AsyncRead + Unpin> Connecti
                     let Some(chosen) = chosen else {
                         if explicit.is_none() {
                             continue;
+                        }
+                        if category == "thought_level" {
+                            return Err(crate::harness_adapters::EffortUnavailableError::new(
+                                provider.harness_kind(),
+                                turn.options.model.clone(),
+                                value.to_owned(),
+                                format!(
+                                    "ACP {category} selection '{value}' is unavailable. Offered choices: {}. Change the model or effort in the composer or Settings.",
+                                    option["options"]
+                                ),
+                            )
+                            .into());
                         }
                         bail!(
                             "ACP {category} selection '{value}' is unavailable. Offered choices: {}. Change the model or effort in the composer or Settings.",
@@ -2701,7 +2780,7 @@ async fn run_prompt<W: tokio::io::AsyncWrite + Unpin, R: tokio::io::AsyncRead + 
     // Only a primary (or recovery) prompt may publish a workflow endpoint.
     // An overlapping steering prompt never becomes the next destination.
     let steering_rpc = matches!(provider, Provider::OpenCode | Provider::Copilot);
-    let supported = !steering_rpc || client.steering;
+    let supported = provider != Provider::Claude && (!steering_rpc || client.steering);
     let open_workflow =
         |request: Option<&crate::harness_adapters::HarnessRequest>, session: &Session, id: u64| {
             if !supported {
@@ -2721,7 +2800,7 @@ async fn run_prompt<W: tokio::io::AsyncWrite + Unpin, R: tokio::io::AsyncRead + 
     let mut workflow = open_workflow(host.steering_request(), &session, id);
     let mut steering_deadline = None;
     let idle_timeout = if open_code {
-        Some(Duration::from_secs(600))
+        host.idle_timeout().or(Some(Duration::from_secs(600)))
     } else {
         host.idle_timeout()
     };
@@ -3053,17 +3132,20 @@ async fn run_prompt<W: tokio::io::AsyncWrite + Unpin, R: tokio::io::AsyncRead + 
                 match answer {
                     DialogAnswer::Reply(mut value) => {
                         // A permission dialog may have been open while a grant was revoked.
+                        let affirmative = dialog_is_affirmative(&dialog, &value);
                         if provider == Provider::Claude {
                             client.recheck_authorization(&turn, host)?;
-                        } else if provider == Provider::OpenCode
-                            && host.interactive()
-                            && dialog_is_affirmative(&dialog, &value)
+                        } else if affirmative
+                            && matches!(
+                                provider,
+                                Provider::OpenCode | Provider::Copilot | Provider::Antigravity
+                            )
                             && client.recheck_authorization(&turn, host).is_err()
                         {
                             value = dialog_cancelled_reply(&dialog);
                             host.event(TranscriptEvent::tool_output(
                                 Some("approval".into()),
-                                Some("opencode".into()),
+                                Some(provider.command_name().into()),
                                 "Authorization revoked; affirmative answer blocked.".to_owned(),
                             ))?;
                         }

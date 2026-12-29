@@ -56,10 +56,13 @@ pub(in crate::harness_adapters) fn codex_thread_start_params(request: &HarnessRe
 }
 
 fn codex_collaboration_mode_kind(request: &HarnessRequest) -> &'static str {
+    // Native plan mode is only for Markdown plan artifacts; JSON extraction
+    // workflows must not enter it.
     if matches!(
         request.harness_role,
         Some(HarnessRole::WorkflowPlan | HarnessRole::Replan)
-    ) {
+    ) && request.output_format == StepArtifactFormat::Markdown
+    {
         "plan"
     } else {
         "default"

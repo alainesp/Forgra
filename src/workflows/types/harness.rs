@@ -13,16 +13,16 @@ pub enum HarnessKind {
     Antigravity,
     #[serde(rename = "opencode")]
     OpenCode,
-    Copilot,
     Muse,
     Claude,
+    Copilot,
     FakeCodex,
     #[serde(rename = "fake_antigravity")]
     FakeAntigravity,
     #[serde(rename = "fake_opencode")]
     FakeOpenCode,
-    FakeCopilot,
     FakeMuse,
+    FakeCopilot,
 }
 
 impl HarnessKind {
@@ -387,6 +387,37 @@ mod tests {
             Some(HarnessKind::Antigravity)
         );
         assert_eq!(HarnessKind::from_harness_id("fake-codex"), None);
+    }
+
+    #[test]
+    fn harness_kind_derived_order_is_canonical() {
+        let mut real = HarnessKind::REAL_HARNESSES.to_vec();
+        real.sort();
+        assert_eq!(real, HarnessKind::REAL_HARNESSES);
+        assert!(HarnessKind::Codex < HarnessKind::Antigravity);
+        assert!(HarnessKind::Antigravity < HarnessKind::OpenCode);
+        assert!(HarnessKind::OpenCode < HarnessKind::Muse);
+        assert!(HarnessKind::Muse < HarnessKind::Claude);
+        assert!(HarnessKind::Claude < HarnessKind::Copilot);
+        assert!(HarnessKind::Copilot < HarnessKind::FakeCodex);
+        assert!(HarnessKind::FakeCodex < HarnessKind::FakeAntigravity);
+        assert!(HarnessKind::FakeAntigravity < HarnessKind::FakeOpenCode);
+        assert!(HarnessKind::FakeOpenCode < HarnessKind::FakeMuse);
+        assert!(HarnessKind::FakeMuse < HarnessKind::FakeCopilot);
+        // Wire values remain stable despite declaration reordering.
+        for (kind, wire) in [
+            (HarnessKind::Copilot, "copilot"),
+            (HarnessKind::Muse, "muse"),
+            (HarnessKind::Claude, "claude"),
+            (HarnessKind::FakeCopilot, "fake_copilot"),
+            (HarnessKind::FakeMuse, "fake_muse"),
+        ] {
+            assert_eq!(serde_json::to_value(kind).unwrap(), json!(wire));
+            assert_eq!(
+                serde_json::from_value::<HarnessKind>(json!(wire)).unwrap(),
+                kind
+            );
+        }
     }
 
     #[test]

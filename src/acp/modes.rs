@@ -121,7 +121,7 @@ impl<W: tokio::io::AsyncWrite + Unpin, R: tokio::io::AsyncRead + Unpin> Connecti
         }
         approval.provider_setting = desired.into();
         approval.provider_sandbox = Some(
-            if turn.options.full_access_requested() {
+            if turn.options.full_access_requested() && !turn.read_only {
                 "--dangerously-skip-permissions"
             } else if turn.read_only || native {
                 "--sandbox"
@@ -139,6 +139,11 @@ impl<W: tokio::io::AsyncWrite + Unpin, R: tokio::io::AsyncRead + Unpin> Connecti
         session: &mut Session,
     ) -> Result<Resolution> {
         let mut approval = turn.approval.clone();
+        if approval.requested == ApprovalPolicy::ProviderAuto
+            || approval.effective == ApprovalPolicy::ProviderAuto
+        {
+            approval.fallback("OpenCode Native Auto is unavailable");
+        }
         let option = session.config_option("mode").cloned();
         if turn.read_only {
             let option = option.with_context(|| {

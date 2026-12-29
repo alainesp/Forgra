@@ -16,8 +16,7 @@ use crate::workflows::types::{HarnessKind, HarnessRole};
 
 const FINGERPRINT_VERSION: u8 = 2;
 const UNTRUSTED_CODEX_WARNING_PREFIX: &str = "untrusted repo Codex dangerous config";
-const UNTRUSTED_CODEX_WARNING_SUFFIX: &str =
-    " ignored; run `forgra trust codex` from this repository to acknowledge fingerprint at ";
+const UNTRUSTED_CODEX_WARNING_SUFFIX: &str = " ignored; run `forgra trust codex grant workflow-full-access` from this repository to acknowledge fingerprint at ";
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct CodexTrustEvaluation {
@@ -56,6 +55,122 @@ pub struct CodexTrustCommandReport {
 #[serde(deny_unknown_fields)]
 struct CodexTrustAcknowledgement {
     profiles: BTreeMap<String, String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    repository_identity: Option<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    repository_trusted: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    chat_full_access: bool,
+}
+
+impl CodexTrustAcknowledgement {
+    fn fresh_for(root: &Utf8Path) -> Self {
+        Self {
+            repository_identity: crate::trust_store::repository_identity(root, HarnessKind::Codex)
+                .ok(),
+            ..Default::default()
+        }
+    }
+    fn bind_identity(&mut self, root: &Utf8Path) {
+        if let Ok(identity) = crate::trust_store::repository_identity(root, HarnessKind::Codex) {
+            self.repository_identity = Some(identity);
+        }
+    }
+    /// Legacy records without an identity remain valid (the file lives in
+    /// this repository's git dir); a present identity must match.
+    fn identity_valid(&self, root: &Utf8Path) -> bool {
+        match &self.repository_identity {
+            None => true,
+            Some(id) => crate::trust_store::repository_identity(root, HarnessKind::Codex)
+                .is_ok_and(|expected| &expected == id),
+        }
+    }
+    /// Identity check against the common directory embedded in an
+    /// already-resolved trust path; no further Git invocation.
+    fn identity_valid_for_trust_path(&self, trust_path: &Utf8Path) -> bool {
+        match &self.repository_identity {
+            None => true,
+            Some(id) => {
+                crate::trust_store::trust_path_common_dir(trust_path).is_some_and(|common| {
+                    &crate::trust_store::repository_identity_for_common_dir(
+                        &common,
+                        HarnessKind::Codex,
+                    ) == id
+                })
+            }
+        }
+    }
+    /// A legacy record's profile grants predate the repository scope and stay
+    /// valid until the next explicit mutation. New records always carry an
+    /// identity, so revoking `repository` makes their dependent profile grants
+    /// inert until repository trust is granted again.
+    fn profile_grants_active(&self) -> bool {
+        self.repository_trusted || self.repository_identity.is_none()
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct CodexTrustSnapshot {
+    pub trust_path: Utf8PathBuf,
+    pub repository_trusted: bool,
+    pub chat_full_access: bool,
+    pub trusted_profiles: Vec<String>,
+    #[serde(skip_serializing)]
+    pub workflow_full_access_active: bool,
+}
+
+pub(crate) fn codex_trust_snapshot(repo_root: &Utf8Path) -> Result<CodexTrustSnapshot> {
+    let trust_path = trust_path_for_repo(repo_root)?;
+    codex_trust_snapshot_at(&trust_path)
+}
+
+/// Snapshot from an already-resolved trust path; identity is verified
+/// against the common directory embedded in the path.
+pub(crate) fn codex_trust_snapshot_at(trust_path: &Utf8Path) -> Result<CodexTrustSnapshot> {
+    let ack = read_codex_trust_acknowledgement(trust_path)?;
+    if let Some(ack) = &ack {
+        anyhow::ensure!(
+            ack.identity_valid_for_trust_path(trust_path),
+            "Incompatible Codex trust record at {trust_path}"
+        );
+    }
+    let workflow_full_access_active = ack
+        .as_ref()
+        .is_some_and(CodexTrustAcknowledgement::profile_grants_active);
+    let ack = ack.unwrap_or_default();
+    Ok(CodexTrustSnapshot {
+        trust_path: trust_path.to_owned(),
+        repository_trusted: ack.repository_trusted,
+        chat_full_access: ack.chat_full_access,
+        trusted_profiles: ack.profiles.keys().cloned().collect(),
+        workflow_full_access_active,
+    })
+}
+
+/// Repository + chat Full Access authorization for Codex Default chat.
+#[allow(dead_code)]
+pub(crate) fn chat_full_access_authorized(repo_root: &Utf8Path) -> bool {
+    codex_trust_snapshot(repo_root).is_ok_and(|s| s.repository_trusted && s.chat_full_access)
+}
+
+#[allow(dead_code)]
+pub(crate) fn codex_repository_trusted(repo_root: &Utf8Path) -> bool {
+    codex_trust_snapshot(repo_root).is_ok_and(|s| s.repository_trusted)
+}
+
+/// True only when a new-format repository record exists and explicitly
+/// revokes repository trust. Missing or legacy records do not block legacy
+/// dependent grants.
+pub(crate) fn repository_explicitly_revoked(repo_root: &Utf8Path) -> Result<bool> {
+    let trust_path = trust_path_for_repo(repo_root)?;
+    let Some(ack) = read_codex_trust_acknowledgement(&trust_path)? else {
+        return Ok(false);
+    };
+    anyhow::ensure!(
+        ack.identity_valid(repo_root),
+        "Incompatible Codex trust record at {trust_path}"
+    );
+    Ok(ack.repository_identity.is_some() && !ack.repository_trusted)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -122,6 +237,7 @@ impl DangerousCodexProfile {
         Ok((granted == Some(&fingerprint)).then_some(fingerprint))
     }
 
+    #[cfg(test)]
     fn profile_entries(&self) -> Vec<String> {
         let mut entries = Vec::new();
         if self.approval_policy.is_some() {
@@ -141,6 +257,7 @@ impl DangerousCodexProfile {
 }
 
 impl DangerousCodexConfig {
+    #[cfg(test)]
     fn dangerous_entries(&self) -> Vec<String> {
         let mut entries = self
             .profiles
@@ -196,7 +313,12 @@ pub(crate) fn evaluate_codex_trust_at(
         });
     };
 
-    let acknowledgement = read_codex_trust_acknowledgement(&trust_path).ok().flatten();
+    let acknowledgement = read_codex_trust_acknowledgement(&trust_path)
+        .ok()
+        .flatten()
+        .filter(|ack| {
+            ack.identity_valid_for_trust_path(&trust_path) && ack.profile_grants_active()
+        });
     let untrusted_profiles =
         untrusted_profiles_for_acknowledgement(&dangerous, acknowledgement.as_ref())?;
     let affected_roles = affected_roles_for_untrusted_profiles(&dangerous, &untrusted_profiles);
@@ -230,39 +352,6 @@ pub fn gate_repo_codex_config(
     Ok((gated, evaluation))
 }
 
-pub fn trust_codex_config(
-    repo_root: &Utf8Path,
-    config: &ForgraConfig,
-) -> Result<CodexTrustCommandReport> {
-    let trust_path = trust_path_for_repo(repo_root)?;
-    let dangerous = dangerous_codex_config(config)?;
-    let Some(dangerous) = dangerous else {
-        return Ok(CodexTrustCommandReport {
-            trust_path,
-            trusted_profiles: Vec::new(),
-            written: false,
-            dangerous_entries: Vec::new(),
-        });
-    };
-    let profiles = dangerous
-        .profiles
-        .iter()
-        .map(|(name, profile)| Ok((name.clone(), profile.fingerprint()?)))
-        .collect::<Result<BTreeMap<_, _>>>()?;
-    let acknowledgement = CodexTrustAcknowledgement { profiles };
-    let _lock = lock_trust(&trust_path, "Codex")?;
-    let written = read_codex_trust_acknowledgement(&trust_path)?.as_ref() != Some(&acknowledgement);
-    if written {
-        write_json(&trust_path, &acknowledgement)?;
-    }
-    Ok(CodexTrustCommandReport {
-        trust_path,
-        trusted_profiles: acknowledgement.profiles.keys().cloned().collect(),
-        written,
-        dangerous_entries: dangerous.dangerous_entries(),
-    })
-}
-
 pub fn trust_codex_profile(
     repo_root: &Utf8Path,
     config: &ForgraConfig,
@@ -278,13 +367,23 @@ pub fn trust_codex_profile(
     };
     let fingerprint = profile.fingerprint()?;
     let _lock = lock_trust(&trust_path, "Codex")?;
-    let mut acknowledgement = read_codex_trust_acknowledgement(&trust_path)?.unwrap_or_default();
-    if acknowledgement.profiles.get(profile_name) == Some(&fingerprint) {
+    let mut acknowledgement = read_codex_trust_acknowledgement(&trust_path)?
+        .unwrap_or_else(|| CodexTrustAcknowledgement::fresh_for(repo_root));
+    anyhow::ensure!(
+        acknowledgement.identity_valid(repo_root),
+        "Incompatible Codex trust record at {trust_path}"
+    );
+    if acknowledgement.profiles.get(profile_name) == Some(&fingerprint)
+        && acknowledgement.repository_trusted
+        && acknowledgement.repository_identity.is_some()
+    {
         return Ok(false);
     }
     acknowledgement
         .profiles
         .insert(profile_name.to_owned(), fingerprint);
+    acknowledgement.repository_trusted = true;
+    acknowledgement.bind_identity(repo_root);
     write_json(&trust_path, &acknowledgement)?;
     Ok(true)
 }
@@ -295,9 +394,16 @@ pub fn revoke_codex_profile_trust(repo_root: &Utf8Path, profile_name: &str) -> R
     let Some(mut acknowledgement) = read_codex_trust_acknowledgement(&trust_path)? else {
         return Ok(false);
     };
+    anyhow::ensure!(
+        acknowledgement.identity_valid(repo_root),
+        "Incompatible Codex trust record at {trust_path}; the record was left untouched"
+    );
     let removed = acknowledgement.profiles.remove(profile_name).is_some();
     if removed {
-        if acknowledgement.profiles.is_empty() {
+        if acknowledgement.profiles.is_empty()
+            && !acknowledgement.repository_trusted
+            && !acknowledgement.chat_full_access
+        {
             match fs::remove_file(&trust_path) {
                 Ok(()) => {}
                 Err(error) if error.kind() == io::ErrorKind::NotFound => {}
@@ -311,6 +417,132 @@ pub fn revoke_codex_profile_trust(repo_root: &Utf8Path, profile_name: &str) -> R
         }
     }
     Ok(removed)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum CodexTrustAction {
+    Inspect,
+    Grant,
+    Revoke,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum CodexTrustScope {
+    Repository,
+    WorkflowFullAccess,
+    ChatFullAccess,
+}
+
+/// Unified CLI backend for Codex scopes except review-chat (handled via
+/// the shared review trust store by the caller, which also implies
+/// repository trust through `grant` here).
+pub(crate) fn update_codex_scope(
+    repo_root: &Utf8Path,
+    config: &ForgraConfig,
+    action: CodexTrustAction,
+    scope: CodexTrustScope,
+) -> Result<(CodexTrustSnapshot, CodexTrustCommandReport, bool)> {
+    let trust_path = trust_path_for_repo(repo_root)?;
+    if matches!(action, CodexTrustAction::Inspect) {
+        let snapshot = codex_trust_snapshot(repo_root)?;
+        let report = CodexTrustCommandReport {
+            trust_path: snapshot.trust_path.clone(),
+            trusted_profiles: snapshot.trusted_profiles.clone(),
+            written: false,
+            dangerous_entries: Vec::new(),
+        };
+        return Ok((snapshot, report, false));
+    }
+    let grant = matches!(action, CodexTrustAction::Grant);
+    // Validate workflow grant before any write.
+    let mut workflow_profiles: Option<BTreeMap<String, String>> = None;
+    if grant && scope == CodexTrustScope::WorkflowFullAccess {
+        let dangerous = dangerous_codex_config(config)?;
+        let Some(dangerous) = dangerous else {
+            anyhow::bail!(
+                "No dangerous Codex profiles to trust; nothing was written. Supported scopes: repository, workflow-full-access, chat-full-access, review-chat-full-access"
+            );
+        };
+        workflow_profiles = Some(
+            dangerous
+                .profiles
+                .iter()
+                .map(|(name, profile)| Ok((name.clone(), profile.fingerprint()?)))
+                .collect::<Result<BTreeMap<_, _>>>()?,
+        );
+        if workflow_profiles.as_ref().is_some_and(|p| p.is_empty()) {
+            anyhow::bail!("No dangerous Codex profiles to trust; nothing was written");
+        }
+    }
+    let _lock = lock_trust(&trust_path, "Codex")?;
+    let mut acknowledgement = read_codex_trust_acknowledgement(&trust_path)?
+        .unwrap_or_else(|| CodexTrustAcknowledgement::fresh_for(repo_root));
+    anyhow::ensure!(
+        acknowledgement.identity_valid(repo_root),
+        "Incompatible Codex trust record at {trust_path}"
+    );
+    let before = acknowledgement.clone();
+    match scope {
+        CodexTrustScope::Repository => acknowledgement.repository_trusted = grant,
+        CodexTrustScope::WorkflowFullAccess => {
+            acknowledgement.profiles = if grant {
+                workflow_profiles.unwrap_or_default()
+            } else {
+                BTreeMap::new()
+            };
+            if grant {
+                acknowledgement.repository_trusted = true;
+            }
+        }
+        CodexTrustScope::ChatFullAccess => {
+            acknowledgement.chat_full_access = grant;
+            if grant {
+                acknowledgement.repository_trusted = true;
+            }
+        }
+    }
+    acknowledgement.bind_identity(repo_root);
+    let written = acknowledgement != before;
+    if written {
+        write_json(&trust_path, &acknowledgement)?;
+    }
+    let snapshot = CodexTrustSnapshot {
+        trust_path: trust_path.clone(),
+        repository_trusted: acknowledgement.repository_trusted,
+        chat_full_access: acknowledgement.chat_full_access,
+        trusted_profiles: acknowledgement.profiles.keys().cloned().collect(),
+        workflow_full_access_active: acknowledgement.profile_grants_active(),
+    };
+    let report = CodexTrustCommandReport {
+        trust_path,
+        trusted_profiles: snapshot.trusted_profiles.clone(),
+        written,
+        dangerous_entries: Vec::new(),
+    };
+    Ok((snapshot, report, written))
+}
+
+pub(crate) fn revoke_codex_all(repo_root: &Utf8Path) -> Result<(bool, Utf8PathBuf)> {
+    let trust_path = trust_path_for_repo(repo_root)?;
+    let _lock = lock_trust(&trust_path, "Codex")?;
+    let existed = trust_path.try_exists()?;
+    if existed {
+        // Validate before deleting, so corrupt or foreign records stay intact.
+        let ack =
+            read_codex_trust_acknowledgement(&trust_path)?.context("Codex trust disappeared")?;
+        anyhow::ensure!(
+            ack.identity_valid(repo_root),
+            "Incompatible Codex trust record at {trust_path}; the record was left untouched"
+        );
+        match fs::remove_file(&trust_path) {
+            Ok(()) => {}
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            Err(e) => {
+                return Err(e).with_context(|| format!("removing Codex trust at {trust_path}"));
+            }
+        }
+    }
+    Ok((existed, trust_path))
 }
 
 pub(crate) fn codex_trust_warning_is_obsolete(
@@ -422,7 +654,10 @@ pub(crate) fn trusted_role_fingerprint_at(
     else {
         return Ok(None);
     };
-    let acknowledgement = read_codex_trust_acknowledgement(path).ok().flatten();
+    let acknowledgement = read_codex_trust_acknowledgement(path)
+        .ok()
+        .flatten()
+        .filter(|ack| ack.identity_valid_for_trust_path(path) && ack.profile_grants_active());
     profile.trusted_fingerprint(acknowledgement.as_ref())
 }
 
@@ -725,12 +960,16 @@ mod tests {
     #[test]
     fn trust_noop_does_not_write_without_dangerous_entries() {
         let (_temp, repo_root) = temp_git_repo();
-        let report = trust_codex_config(&repo_root, &safe_config()).unwrap();
+        // Unified workflow grant fails without writing when nothing is dangerous.
+        let result = update_codex_scope(
+            &repo_root,
+            &safe_config(),
+            CodexTrustAction::Grant,
+            CodexTrustScope::WorkflowFullAccess,
+        );
 
-        assert!(report.trusted_profiles.is_empty());
-        assert!(!report.written);
-        assert!(report.dangerous_entries.is_empty());
-        assert!(!report.trust_path.exists());
+        assert!(result.is_err());
+        assert!(!trust_path_for_repo(&repo_root).unwrap().exists());
     }
 
     #[test]
@@ -754,14 +993,29 @@ mod tests {
         )
         .unwrap();
 
-        let report = trust_codex_config(&repo_root, &config).unwrap();
+        let (_, report, _) = update_codex_scope(
+            &repo_root,
+            &config,
+            CodexTrustAction::Grant,
+            CodexTrustScope::WorkflowFullAccess,
+        )
+        .unwrap();
         assert!(report.written);
         assert_eq!(report.trusted_profiles, vec!["danger"]);
         let stored: serde_json::Value = read_json(&trust_path).unwrap();
         assert_eq!(stored["profiles"].as_object().unwrap().len(), 1);
         assert!(stored["profiles"]["danger"].is_string());
         assert!(stored.get("fingerprint").is_none());
-        assert!(!trust_codex_config(&repo_root, &config).unwrap().written);
+        assert!(
+            !update_codex_scope(
+                &repo_root,
+                &config,
+                CodexTrustAction::Grant,
+                CodexTrustScope::WorkflowFullAccess
+            )
+            .unwrap()
+            .2
+        );
 
         let json = serde_json::to_value(&report).unwrap();
         assert_eq!(json["trusted_profiles"], serde_json::json!(["danger"]));
@@ -808,7 +1062,15 @@ mod tests {
                     .unwrap()
                     .has_untrusted_dangerous_config()
             );
-            assert!(trust_codex_config(&repo_root, &config).is_err());
+            assert!(
+                update_codex_scope(
+                    &repo_root,
+                    &config,
+                    CodexTrustAction::Grant,
+                    CodexTrustScope::WorkflowFullAccess
+                )
+                .is_err()
+            );
             assert!(trust_codex_profile(&repo_root, &config, "danger").is_err());
             assert_eq!(read_json::<Value>(&trust_path).unwrap(), legacy);
         }
@@ -819,7 +1081,13 @@ mod tests {
         let (_temp, repo_root) = temp_git_repo();
         let config = dangerous_config();
 
-        let report = trust_codex_config(&repo_root, &config).unwrap();
+        let (_, report, _) = update_codex_scope(
+            &repo_root,
+            &config,
+            CodexTrustAction::Grant,
+            CodexTrustScope::WorkflowFullAccess,
+        )
+        .unwrap();
         assert!(report.written);
         let (gated, evaluation) = gate_repo_codex_config(&repo_root, config).unwrap();
 
@@ -837,7 +1105,13 @@ mod tests {
     fn changed_dangerous_config_invalidates_acknowledgement() {
         let (_temp, repo_root) = temp_git_repo();
         let mut config = dangerous_config();
-        trust_codex_config(&repo_root, &config).unwrap();
+        update_codex_scope(
+            &repo_root,
+            &config,
+            CodexTrustAction::Grant,
+            CodexTrustScope::WorkflowFullAccess,
+        )
+        .unwrap();
 
         config
             .roles
@@ -1020,7 +1294,17 @@ mod tests {
         let (_temp, repo_root) = temp_git_repo();
         let config = dangerous_config();
         trust_codex_profile(&repo_root, &config, "danger").unwrap();
+        assert!(codex_trust_snapshot(&repo_root).unwrap().repository_trusted);
 
+        // An explicit profile grant also establishes repository trust. Remove
+        // the base grant first so revoking the only profile empties the record.
+        update_codex_scope(
+            &repo_root,
+            &config,
+            CodexTrustAction::Revoke,
+            CodexTrustScope::Repository,
+        )
+        .unwrap();
         assert!(revoke_codex_profile_trust(&repo_root, "danger").unwrap());
         assert!(!trust_path_for_repo(&repo_root).unwrap().exists());
         let (gated, evaluation) = gate_repo_codex_config(&repo_root, config).unwrap();
@@ -1032,10 +1316,84 @@ mod tests {
     }
 
     #[test]
+    fn repository_revocation_inactivates_new_profile_grants_and_bad_identity_fails_closed() {
+        let (_temp, repo_root) = temp_git_repo();
+        let config = dangerous_config();
+        update_codex_scope(
+            &repo_root,
+            &config,
+            CodexTrustAction::Grant,
+            CodexTrustScope::WorkflowFullAccess,
+        )
+        .unwrap();
+        assert!(
+            !evaluate_codex_trust(&repo_root, &config)
+                .unwrap()
+                .has_untrusted_dangerous_config()
+        );
+
+        update_codex_scope(
+            &repo_root,
+            &config,
+            CodexTrustAction::Revoke,
+            CodexTrustScope::Repository,
+        )
+        .unwrap();
+        assert!(
+            evaluate_codex_trust(&repo_root, &config)
+                .unwrap()
+                .has_untrusted_dangerous_config()
+        );
+        assert!(
+            trusted_role_fingerprint(&repo_root, &config, HarnessRole::ImplementMedium)
+                .unwrap()
+                .is_none()
+        );
+
+        update_codex_scope(
+            &repo_root,
+            &config,
+            CodexTrustAction::Grant,
+            CodexTrustScope::Repository,
+        )
+        .unwrap();
+        assert!(
+            codex_trust_snapshot(&repo_root)
+                .unwrap()
+                .workflow_full_access_active
+        );
+
+        let path = trust_path_for_repo(&repo_root).unwrap();
+        let mut stored: serde_json::Value = read_json(&path).unwrap();
+        stored["repository_identity"] = serde_json::json!("foreign");
+        crate::artifacts::write_json(&path, &stored).unwrap();
+        let before = std::fs::read(&path).unwrap();
+        assert!(
+            evaluate_codex_trust(&repo_root, &config)
+                .unwrap()
+                .has_untrusted_dangerous_config()
+        );
+        assert!(
+            trusted_role_fingerprint(&repo_root, &config, HarnessRole::ImplementMedium)
+                .unwrap()
+                .is_none()
+        );
+        assert!(revoke_codex_all(&repo_root).is_err());
+        assert!(revoke_codex_profile_trust(&repo_root, "danger").is_err());
+        assert_eq!(std::fs::read(&path).unwrap(), before);
+    }
+
+    #[test]
     fn revoking_profile_from_cli_acknowledgement_removes_its_trust() {
         let (_temp, repo_root) = temp_git_repo();
         let config = dangerous_config();
-        trust_codex_config(&repo_root, &config).unwrap();
+        update_codex_scope(
+            &repo_root,
+            &config,
+            CodexTrustAction::Grant,
+            CodexTrustScope::WorkflowFullAccess,
+        )
+        .unwrap();
         assert!(revoke_codex_profile_trust(&repo_root, "danger").unwrap());
         let (gated, evaluation) = gate_repo_codex_config(&repo_root, config).unwrap();
 
@@ -1049,7 +1407,13 @@ mod tests {
     fn revoking_one_profile_preserves_other_profile_trust() {
         let (_temp, repo_root) = temp_git_repo();
         let config = two_dangerous_roles_config();
-        trust_codex_config(&repo_root, &config).unwrap();
+        update_codex_scope(
+            &repo_root,
+            &config,
+            CodexTrustAction::Grant,
+            CodexTrustScope::WorkflowFullAccess,
+        )
+        .unwrap();
 
         assert!(revoke_codex_profile_trust(&repo_root, "plan-danger").unwrap());
         let evaluation = evaluate_codex_trust(&repo_root, &config).unwrap();
@@ -1069,7 +1433,13 @@ mod tests {
         let generic = before.warnings[0].clone();
         let role = before.role_warning(HarnessRole::WorkflowPlan).unwrap();
 
-        trust_codex_config(&repo_root, &config).unwrap();
+        update_codex_scope(
+            &repo_root,
+            &config,
+            CodexTrustAction::Grant,
+            CodexTrustScope::WorkflowFullAccess,
+        )
+        .unwrap();
         let evaluation = evaluate_codex_trust(&repo_root, &config).unwrap();
 
         assert!(codex_trust_warning_is_obsolete(&generic, &evaluation));

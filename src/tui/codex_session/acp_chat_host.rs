@@ -1891,6 +1891,7 @@ mod tests {
         OpenCodeBgSteer {
             id: Uuid::new_v4(),
             options: InteractiveLaunchOptions {
+                skill_source: None,
                 opencode_approval: None,
                 permissions: None,
                 agent_selection: None,
@@ -1909,6 +1910,7 @@ mod tests {
                 submitted: None,
             },
             replay: InteractiveLaunchOptions {
+                skill_source: None,
                 opencode_approval: None,
                 permissions: None,
                 agent_selection: None,

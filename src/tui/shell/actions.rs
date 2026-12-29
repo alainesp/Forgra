@@ -696,7 +696,7 @@ impl TuiApp {
             return;
         }
         self.model_catalog_pending = true;
-        self.muse_discovery = None;
+        self.provider_health.clear_discoveries();
         self.notifications.accepted.clear();
         let unchanged = if hourly {
             self.notifications.opencode_ids()
@@ -730,7 +730,7 @@ impl TuiApp {
                     let _ = tx.send(TuiMessage::CatalogPartial(
                         partial.catalog.clone(),
                         partial.fresh.clone(),
-                        partial.muse,
+                        partial.discoveries.clone(),
                     ));
                 },
             )

@@ -113,7 +113,8 @@ pub(in crate::tui) async fn generate_git_commit_prefill(
     cancellation_token: CancellationToken,
 ) -> Result<GeneratedGitCommitPrefill> {
     let repo = GitRepo::require(base)?;
-    let config = crate::runtime_config::load_repo_launch_config(&repo.root, &repo.root)?;
+    let (config, trust_warnings) =
+        crate::runtime_config::load_gated_repo_launch_config(&repo.root, &repo.root)?;
     let scope = git_commit_generation_scope(&repo.root)?;
     let (model_catalog, _model_catalog_warning) =
         crate::harness_catalog::load_tui_model_catalog(&repo.root);
@@ -181,6 +182,8 @@ pub(in crate::tui) async fn generate_git_commit_prefill(
     if request.execution.control.cancellation_token.is_cancelled() {
         anyhow::bail!("commit message generation cancelled");
     }
+    // Protect the live checkout: this is a read-only generation.
+    let guard = crate::task_runner::ReadOnlyWorktreeGuard::capture(&repo.root)?;
     let message =
         crate::structured_output::execute_direct_v2::<crate::queue::QueueCommitMessage, _>(
             &adapters,
@@ -191,9 +194,21 @@ pub(in crate::tui) async fn generate_git_commit_prefill(
         .await
         .with_context(|| "generating commit message")?
         .parsed;
+    let mut guard_warning: Option<String> = None;
+    if let Some(warning) =
+        guard.detect_warning("Commit message generation", "tui_commit_message", 1)?
+    {
+        guard.restore_baseline()?;
+        guard_warning = Some(warning.summary);
+    }
     let message = normalize_git_commit_message(message)?;
     let command = generated_commit_command(scope.kind, &message);
-    let mut warnings = Vec::new();
+    let mut warnings = trust_warnings;
+    if let Some(note) = guard_warning
+        && !warnings.contains(&note)
+    {
+        warnings.push(note);
+    }
     while let Ok(note) = warnings_rx.try_recv() {
         if !warnings.contains(&note) {
             warnings.push(note);

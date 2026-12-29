@@ -507,9 +507,10 @@ fn opencode_read_only_shell_uses_one_time_grants_for_inspection() {
             request(ApprovalPolicy::Auto, kind, json!({})).automatic,
             selected("reject")
         );
+        // Read-only edit denial sits above every FullAccess branch.
         assert_eq!(
             request(ApprovalPolicy::FullAccess, kind, json!({})).automatic,
-            selected("once")
+            selected("reject")
         );
         assert_eq!(
             request(ApprovalPolicy::AskUser, kind, json!({})).automatic,
@@ -575,7 +576,12 @@ fn opencode_read_only_full_access_approves_every_request_with_one_time_grants() 
         json!({"kind":"execute","name":"shell","rawInput":"malformed"}),
     ] {
         let dialog = request(tool.clone(), choices.clone());
-        assert_eq!(dialog.automatic, selected("once"), "{tool}");
+        let expected = if matches!(tool["kind"].as_str(), Some("edit" | "delete" | "move")) {
+            selected("reject")
+        } else {
+            selected("once")
+        };
+        assert_eq!(dialog.automatic, expected, "{tool}");
         if tool["kind"] == "execute" {
             assert!(
                 dialog
@@ -651,7 +657,7 @@ fn opencode_read_only_full_access_never_selects_allow_always() {
 }
 
 #[test]
-fn writable_opencode_and_antigravity_keep_full_access_grant_preference() {
+fn writable_opencode_and_antigravity_never_select_persistent_grants() {
     let (_temp, root) = crate::test_support::temp_utf8_dir();
     let options = HarnessOptions {
         approval_policy: Some(ApprovalPolicy::FullAccess),
@@ -681,9 +687,11 @@ fn writable_opencode_and_antigravity_keep_full_access_grant_preference() {
         (Provider::OpenCode, false, edit.clone()),
         (Provider::Antigravity, false, edit),
     ] {
+        // Persistent grants are stripped uniformly; an always-only offer
+        // leaves no usable option, so the dialog cancels instead.
         assert_eq!(
-            request(provider, read_only, tool.clone(), json!([always])).automatic,
-            selected("always")
+            request(provider, read_only, tool.clone(), json!([always.clone()])).automatic,
+            cancelled
         );
         assert_eq!(
             request(provider, read_only, tool.clone(), json!([always, once])).automatic,
@@ -805,7 +813,11 @@ fn permission_replies_use_only_the_grants_allowed_by_the_effective_policy() {
     for read_only in [false, true] {
         assert_eq!(
             reply(ApprovalPolicy::FullAccess, read_only, &edit, &both),
-            selected("one")
+            if read_only {
+                Some(json!({"outcome":{"outcome":"cancelled"}}))
+            } else {
+                selected("one")
+            }
         );
         assert_eq!(
             reply(ApprovalPolicy::AskUser, read_only, &tool, &both),
@@ -823,7 +835,7 @@ fn permission_replies_use_only_the_grants_allowed_by_the_effective_policy() {
                 &tool,
                 std::slice::from_ref(&always)
             ),
-            None
+            Some(json!({"outcome":{"outcome":"cancelled"}}))
         );
     }
     for policy in [

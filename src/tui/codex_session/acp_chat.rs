@@ -382,9 +382,29 @@ pub(super) async fn run_acp_chat(
         );
         crate::skills::SkillRegistry::claude(&launch.cwd)?.require(name)?;
     }
+    // Copilot chats pin and inline verified skill contents; a leading
+    // /skill token is rejected by Copilot input checks.
+    let copilot_skill_contents = if launch.harness == InteractiveHarness::Copilot
+        && let Some(name) = &options.skill
+    {
+        anyhow::ensure!(
+            !read_only && launch.ask.is_none() && options.preset == InteractivePreset::Default,
+            "Copilot skills require a trusted writable Default chat"
+        );
+        let registry = crate::skills::SkillRegistry::copilot(&launch.cwd)?;
+        let pin = crate::skills::PinnedSkillSource::resolve(&registry, name)?;
+        if let Some(stored) = &options.skill_source {
+            anyhow::ensure!(stored == &pin, "Copilot skill source changed");
+        }
+        Some((name.clone(), pin.verified_contents()?))
+    } else {
+        None
+    };
     let proposing = !options.provider_command && is_plan_request(&options);
     let mut prompt = if options.compact {
         "/compact".to_owned()
+    } else if let Some((name, contents)) = &copilot_skill_contents {
+        format!("Selected skill {name}\n{contents}\n\n{}", options.prompt)
     } else {
         crate::skills::apply_skill_prompt(
             launch.harness.harness_kind(),
@@ -581,7 +601,7 @@ impl TuiApp {
     }
 
     pub(in crate::tui) fn read_chat_events(
-        record: &InteractiveSessionRecord,
+        _record: &InteractiveSessionRecord,
         markdown: &Utf8Path,
     ) -> Result<Vec<crate::artifacts::TranscriptEvent>> {
         let events = if markdown.try_exists()? {
@@ -589,9 +609,7 @@ impl TuiApp {
                 SAVED_TASK_REPLAY_HEADER_PROBE_LIMIT, SAVED_TASK_REPLAY_SIZE_LIMIT,
                 TranscriptAwareContent, read_transcript_aware_tail,
             };
-            if record.harness == InteractiveHarness::Codex {
-                crate::artifacts::validate_transcript_file(&fs::File::open(markdown)?, markdown)?;
-            }
+            crate::artifacts::validate_transcript_file(&fs::File::open(markdown)?, markdown)?;
             let tail = read_transcript_aware_tail(
                 markdown,
                 SAVED_TASK_REPLAY_SIZE_LIMIT,
@@ -1234,6 +1252,7 @@ mod permission_tests {
 
     fn launch_options(policy: ApprovalPolicy) -> InteractiveLaunchOptions {
         InteractiveLaunchOptions {
+            skill_source: None,
             opencode_approval: None,
             permissions: None,
             agent_selection: None,
@@ -1306,8 +1325,8 @@ mod permission_tests {
         })
     }
 
-    // OpenCode read-only requests strip persistent grants from execute requests,
-    // so an edit request keeps allow_always available to exercise fallback.
+    // Persistent grants are stripped for every ACP provider; edit requests
+    // exercise the read-only denial fallback without allow_always.
     fn edit_tool() -> Value {
         json!({
             "kind": "edit",
@@ -1506,12 +1525,12 @@ mod permission_tests {
         ];
         for (_, dialog, _) in &cases[3..] {
             assert!(
-                dialog
+                !dialog
                     .question
                     .options
                     .iter()
                     .any(|option| option.label == "Always allow"),
-                "fallback cases must offer allow_always"
+                "persistent grants must be stripped uniformly"
             );
         }
         // Ordinary-chat control: automatic decisions are unchanged without Ask.

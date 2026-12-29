@@ -155,7 +155,8 @@ impl HarnessProfile {
 
     pub(crate) fn picker_presets(&self) -> impl Iterator<Item = String> {
         self.model.clone().into_iter().chain(
-            (self.harness == HarnessKind::OpenCode).then(|| DEFAULT_OPENCODE_MODEL.to_owned()),
+            (self.harness.real_kind() == HarnessKind::OpenCode)
+                .then(|| DEFAULT_OPENCODE_MODEL.to_owned()),
         )
     }
 
@@ -198,11 +199,11 @@ impl HarnessProfile {
         {
             self.effort.clone_from(effort);
         }
+        if next.real_kind() != HarnessKind::Codex {
+            self.codex_sandbox = None;
+            self.codex_service_tier = None;
+        }
         if harness_changed {
-            if matches!(next.real_kind(), HarnessKind::Muse | HarnessKind::Claude) {
-                self.codex_sandbox = None;
-                self.codex_service_tier = None;
-            }
             self.opencode_agent = None;
         }
         self.harness = next;
@@ -928,6 +929,30 @@ pub(crate) fn update_role_profile_with_split(
     if role.read_only_role() {
         clear_read_only_permissions(&mut profile);
     }
+    // Validate the retired "default" sentinel for every provider before any
+    // atomic write. The OpenCode effort sentinel is the intentional exception:
+    // it maps to None (Automatic) rather than being stored.
+    if profile
+        .model
+        .as_deref()
+        .is_some_and(|value| value.trim().eq_ignore_ascii_case("default"))
+    {
+        bail!("model must not be the retired 'default' sentinel; use Automatic instead");
+    }
+    if profile.harness.real_kind() == HarnessKind::OpenCode
+        && profile
+            .effort
+            .as_deref()
+            .is_some_and(|value| value.trim().eq_ignore_ascii_case("default"))
+    {
+        profile.effort = None;
+    } else if profile
+        .effort
+        .as_deref()
+        .is_some_and(|value| value.trim().eq_ignore_ascii_case("default"))
+    {
+        bail!("effort must not be the retired 'default' sentinel; use Automatic instead");
+    }
     let profile_name = if config
         .roles
         .iter()
@@ -939,8 +964,10 @@ pub(crate) fn update_role_profile_with_split(
     } else {
         profile_name
     };
-    if profile.harness == HarnessKind::OpenCode || previous.harness == HarnessKind::OpenCode {
-        let source = if profile.harness == HarnessKind::OpenCode {
+    if profile.harness.real_kind() == HarnessKind::OpenCode
+        || previous.harness.real_kind() == HarnessKind::OpenCode
+    {
+        let source = if profile.harness.real_kind() == HarnessKind::OpenCode {
             &profile
         } else {
             &previous
@@ -1224,6 +1251,92 @@ pub(crate) fn preset_selection(
     Some(choices[category])
 }
 
+/// Role-scaled Claude tiers backed by the advertised catalog. Quality uses
+/// Sonnet for routine tiers and Opus for high/planning tiers; Balance uses
+/// Sonnet except planning-tier roles, which match Quality with Opus; Cheap
+/// uses Haiku for routine tiers and Sonnet from the high tier upward. A
+/// missing required advertised model falls back cleanly to Automatic (None).
+pub(crate) fn claude_preset_selection(
+    catalog: &HarnessCatalog,
+    preset: ModelPreset,
+    role: HarnessRole,
+) -> Option<(String, String)> {
+    use ModelPreset::*;
+    let category = preset_category(normalized_preset_role(role)?);
+    let family = match preset {
+        Quality => {
+            if category >= 2 {
+                "opus"
+            } else {
+                "sonnet"
+            }
+        }
+        Balance => {
+            if category >= 3 {
+                "opus"
+            } else {
+                "sonnet"
+            }
+        }
+        Cheap => {
+            if category >= 2 {
+                "sonnet"
+            } else {
+                "haiku"
+            }
+        }
+    };
+    let models = catalog.models_for_harness(HarnessKind::Claude);
+    let model = models
+        .iter()
+        .filter(|model| model.value.to_ascii_lowercase().contains(family))
+        .max_by_key(|model| (model.is_default, model.value.clone()))?;
+    let preferred = ["low", "medium", "high", "high"][category];
+    let effort = if model.efforts.is_empty() {
+        preferred.to_owned()
+    } else if model
+        .efforts
+        .iter()
+        .any(|known| known.eq_ignore_ascii_case(preferred))
+    {
+        model
+            .efforts
+            .iter()
+            .find(|known| known.eq_ignore_ascii_case(preferred))
+            .expect("preferred effort is offered")
+            .clone()
+    } else {
+        model
+            .default_effort
+            .clone()
+            .or_else(|| model.efforts.first().cloned())
+            .unwrap_or_else(|| preferred.to_owned())
+    };
+    Some((model.value.clone(), effort))
+}
+
+/// One catalog-backed preset lookup used by Settings, Onboarding, workflows,
+/// and Composer. Copilot and Claude resolve against the advertised catalog;
+/// other providers use the static preset matrix.
+pub(crate) fn preset_selection_with_catalog(
+    harness: HarnessKind,
+    catalog: Option<&HarnessCatalog>,
+    preset: ModelPreset,
+    role: Option<HarnessRole>,
+) -> Option<(String, String)> {
+    let role = role?;
+    match harness.real_kind() {
+        HarnessKind::Copilot => catalog
+            .and_then(|catalog| copilot_selection(catalog, preset, role))
+            .map(|(model, effort)| (model.to_owned(), effort.to_owned())),
+        HarnessKind::Claude => {
+            catalog.and_then(|catalog| claude_preset_selection(catalog, preset, role))
+        }
+        _ => preset_selection(harness, preset, Some(role))
+            .map(|(model, effort)| (model.to_owned(), effort.to_owned())),
+    }
+}
+
 pub(crate) fn onboarding_selection(
     harness: HarnessKind,
     preset: ModelPreset,
@@ -1347,8 +1460,11 @@ pub(crate) fn apply_onboarding_config(
     persist_expanded_roles(&mut root, &config)?;
     let mut assigned_profile_names = BTreeSet::new();
     let mut plan_profile = None;
-    let copilot_catalog = (primary_harness == HarnessKind::Copilot)
-        .then(|| crate::harness_catalog::load_tui_model_catalog(base).0);
+    let catalog = matches!(
+        primary_harness.real_kind(),
+        HarnessKind::Copilot | HarnessKind::Claude
+    )
+    .then(|| crate::harness_catalog::load_tui_model_catalog(base).0);
     let mut role_writes = Vec::with_capacity(HARNESS_ROLE_INFOS.len());
     for info in onboarding_roles() {
         let source_profile_name = profile_name_for_role_or_default(&config, info.role);
@@ -1362,14 +1478,19 @@ pub(crate) fn apply_onboarding_config(
             source_profile_name.clone()
         };
         let mut profile = profile_for_role_or_default(&config, info.role);
-        let pair = match &copilot_catalog {
-            Some(c) => copilot_selection(c, preset, info.role),
-            None => onboarding_selection(primary_harness, preset, info.role),
-        };
+        let pair = preset_selection_with_catalog(
+            primary_harness,
+            catalog.as_ref(),
+            preset,
+            Some(info.role),
+        );
         profile.harness = primary_harness;
-        profile.model = pair.map(|(m, _)| m.into());
-        profile.effort = pair.map(|(_, e)| e.into());
-        profile.approval_policy = Some(approval_policy);
+        profile.model = pair.as_ref().map(|(m, _)| m.clone());
+        profile.effort = pair.as_ref().map(|(_, e)| e.clone());
+        profile.approval_policy = Some(approval_policy_for_harness(
+            approval_policy,
+            primary_harness,
+        ));
         normalize_harness_profile_fields(&mut profile);
         if info.role == HarnessRole::Explain {
             profile.codex_service_tier = None;
@@ -1447,12 +1568,13 @@ fn write_project_environment_setup_to_root(
     Ok(())
 }
 
-pub(crate) fn enable_muse(base: &Utf8Path) -> Result<Vec<HarnessKind>> {
+pub(crate) fn enable_harness(base: &Utf8Path, harness: HarnessKind) -> Result<Vec<HarnessKind>> {
+    let harness = harness.real_kind();
     let path = config_path(base);
     let (mut root, config) = read_mutable_config_root(&path)?;
     let mut enabled = config.harnesses.enabled;
-    if !enabled.is_empty() && !enabled.contains(&HarnessKind::Muse) {
-        enabled.push(HarnessKind::Muse);
+    if !enabled.is_empty() && !enabled.contains(&harness) {
+        enabled.push(harness);
         write_enabled_harnesses_to_root(&mut root, &enabled)?;
         write_config_root(&path, &root)?;
     }
@@ -1538,7 +1660,7 @@ fn write_role_profile_to_root(
     );
     set_optional_profile_field(profile_object, "model", profile.model.as_deref());
     set_optional_profile_field(profile_object, "effort", profile.effort.as_deref());
-    let codex_service_tier = (profile.harness == HarnessKind::Codex)
+    let codex_service_tier = (profile.harness.real_kind() == HarnessKind::Codex)
         .then(|| {
             profile
                 .codex_service_tier
@@ -1548,7 +1670,7 @@ fn write_role_profile_to_root(
         .transpose()?
         .flatten();
     set_optional_json_field(profile_object, "codex_service_tier", codex_service_tier);
-    let codex_sandbox = (profile.harness == HarnessKind::Codex)
+    let codex_sandbox = (profile.harness.real_kind() == HarnessKind::Codex)
         .then(|| profile.codex_sandbox.map(serde_json::to_value).transpose())
         .transpose()?
         .flatten();
@@ -1713,11 +1835,7 @@ pub(crate) fn effective_profile_from_base_with_preset(
         profile.codex_service_tier = None;
     }
     let harness_kind = profile.harness.real_kind();
-    let pair = if harness_kind == HarnessKind::Copilot {
-        role.and_then(|r| copilot_selection(catalog, preset, r))
-    } else {
-        preset_selection(harness_kind, preset, role)
-    };
+    let pair = preset_selection_with_catalog(harness_kind, Some(catalog), preset, role);
     let model_absent = profile.model.is_none();
     let effort_absent = profile.effort.is_none();
     let explicit_model = normalized_optional_value(profile.model.as_deref());
@@ -1726,11 +1844,12 @@ pub(crate) fn effective_profile_from_base_with_preset(
         // Empty approval overrides explicitly request Automatic or Default.
         // A model-only choice also leaves effort negotiation to the provider.
         let model =
-            explicit_model.or_else(|| pair.filter(|_| model_absent).map(|(m, _)| m.to_owned()));
+            explicit_model.or_else(|| pair.clone().filter(|_| model_absent).map(|(m, _)| m));
         let effort = explicit_effort.or_else(|| {
             pair.filter(|_| model_absent && effort_absent)
-                .map(|(_, e)| e.to_owned())
+                .map(|(_, e)| e)
         });
+        profile.codex_sandbox = None;
         if harness_kind == HarnessKind::Antigravity {
             (profile.model, profile.effort) = catalog
                 .harness(profile.harness)
@@ -1742,9 +1861,9 @@ pub(crate) fn effective_profile_from_base_with_preset(
         }
         return profile;
     }
-    let preferred_effort = pair.map(|(_, effort)| effort).unwrap_or_else(|| {
-        role.map(|role| default_effort_for_harness_role(profile.harness, role))
-            .unwrap_or(DEFAULT_REASONING_EFFORT)
+    let preferred_effort = pair.clone().map(|(_, effort)| effort).unwrap_or_else(|| {
+        role.map(|role| default_effort_for_harness_role(profile.harness, role).to_owned())
+            .unwrap_or_else(|| DEFAULT_REASONING_EFFORT.to_owned())
     });
     match (explicit_model, explicit_effort) {
         (Some(model), Some(effort)) => {
@@ -1754,7 +1873,7 @@ pub(crate) fn effective_profile_from_base_with_preset(
         (Some(model), None) => {
             profile.model = Some(model);
             profile.effort = Some(
-                catalog.codex_default_effort_for_model(profile.model.as_deref(), preferred_effort),
+                catalog.codex_default_effort_for_model(profile.model.as_deref(), &preferred_effort),
             );
         }
         (None, Some(effort)) => {
@@ -1769,10 +1888,11 @@ pub(crate) fn effective_profile_from_base_with_preset(
                 profile.effort = Some(effort.to_owned());
             } else {
                 profile.model = catalog.default_model_for_harness(profile.harness, role);
-                profile.effort = Some(
-                    catalog
-                        .codex_default_effort_for_model(profile.model.as_deref(), preferred_effort),
-                );
+                profile.effort =
+                    Some(catalog.codex_default_effort_for_model(
+                        profile.model.as_deref(),
+                        &preferred_effort,
+                    ));
             }
         }
     }
@@ -1877,9 +1997,32 @@ pub(crate) fn normalized_optional_value(value: Option<&str>) -> Option<String> {
 }
 
 fn normalize_harness_profile_fields(profile: &mut HarnessProfile) {
-    if profile.harness != HarnessKind::Codex {
+    if profile.harness.real_kind() != HarnessKind::Codex {
         profile.codex_sandbox = None;
         profile.codex_service_tier = None;
+    }
+    if profile.harness.real_kind() != HarnessKind::OpenCode {
+        profile.opencode_agent = None;
+    } else if profile.approval_policy == Some(ApprovalPolicy::ProviderAuto) {
+        // OpenCode has no Native Auto; normalize on save.
+        profile.approval_policy = Some(ApprovalPolicy::Auto);
+    }
+}
+
+/// OpenCode and Copilot have no Native Auto approval mode.
+pub(crate) fn approval_policy_for_harness(
+    policy: ApprovalPolicy,
+    harness: HarnessKind,
+) -> ApprovalPolicy {
+    if policy == ApprovalPolicy::ProviderAuto
+        && matches!(
+            harness.real_kind(),
+            HarnessKind::OpenCode | HarnessKind::Copilot
+        )
+    {
+        ApprovalPolicy::Auto
+    } else {
+        policy
     }
 }
 
@@ -1902,6 +2045,62 @@ mod tests {
     use crate::test_support::temp_utf8_dir;
 
     use super::*;
+
+    #[test]
+    fn claude_presets_are_role_scaled_and_fall_back_to_automatic() {
+        use ModelPreset::*;
+        let model = |id: &str| crate::harness_catalog::HarnessModel {
+            efforts: vec!["low".into(), "medium".into(), "high".into()],
+            ..crate::harness_catalog::HarnessModel::plain(id)
+        };
+        let mut catalog = HarnessCatalog::default();
+        catalog
+            .harnesses
+            .entry(HarnessKind::Claude)
+            .or_default()
+            .models = vec![model("claude-haiku-4-5"), model("claude-sonnet-4-6")];
+        // Quality high tier needs Opus, which is not advertised: Automatic.
+        assert_eq!(
+            claude_preset_selection(&catalog, Quality, HarnessRole::ImplementHigh),
+            None
+        );
+        assert_eq!(
+            claude_preset_selection(&catalog, Quality, HarnessRole::ImplementMedium),
+            Some(("claude-sonnet-4-6".into(), "medium".into()))
+        );
+        assert_eq!(
+            claude_preset_selection(&catalog, Cheap, HarnessRole::ImplementLow),
+            Some(("claude-haiku-4-5".into(), "low".into()))
+        );
+        catalog
+            .harnesses
+            .entry(HarnessKind::Claude)
+            .or_default()
+            .models
+            .push(model("claude-opus-4-6"));
+        assert_eq!(
+            claude_preset_selection(&catalog, Quality, HarnessRole::ImplementHigh),
+            Some(("claude-opus-4-6".into(), "high".into()))
+        );
+        assert_eq!(
+            claude_preset_selection(&catalog, Balance, HarnessRole::WorkflowPlan),
+            Some(("claude-opus-4-6".into(), "high".into()))
+        );
+        assert_eq!(
+            claude_preset_selection(&catalog, Cheap, HarnessRole::ReviewHigh),
+            Some(("claude-sonnet-4-6".into(), "high".into()))
+        );
+        // Unified catalog-backed entry point resolves Claude and Copilot.
+        assert_eq!(
+            preset_selection_with_catalog(
+                HarnessKind::Claude,
+                Some(&catalog),
+                Quality,
+                Some(HarnessRole::ImplementMedium)
+            ),
+            Some(("claude-sonnet-4-6".to_owned(), "medium".to_owned()))
+        );
+    }
 
     #[test]
     fn muse_presets_resolve_ember_max_and_keep_explicit_selections() {
@@ -3014,7 +3213,7 @@ mod tests {
             assert_eq!(profile.effort.as_deref(), Some(effort));
             assert_eq!(
                 profile.approval_policy,
-                (!info.role.read_only_role()).then_some(ApprovalPolicy::ProviderAuto),
+                (!info.role.read_only_role()).then_some(ApprovalPolicy::Auto),
                 "{}",
                 info.id
             );
@@ -3137,7 +3336,7 @@ mod tests {
             assert_eq!(profile.effort.as_deref(), Some(effort));
             assert_eq!(
                 profile.approval_policy,
-                (!info.role.read_only_role()).then_some(ApprovalPolicy::ProviderAuto),
+                (!info.role.read_only_role()).then_some(ApprovalPolicy::Auto),
                 "{}",
                 info.id
             );
@@ -4832,7 +5031,7 @@ mod tests {
     fn muse_enable_reads_current_list_and_preserves_unrestricted_configs() {
         let (_temp, root) = temp_utf8_dir();
         let path = config_path(&root);
-        assert!(enable_muse(&root).unwrap().is_empty());
+        assert!(enable_harness(&root, HarnessKind::Muse).unwrap().is_empty());
         assert!(!path.exists());
         fs::create_dir_all(path.parent().unwrap()).unwrap();
         for raw in [
@@ -4841,15 +5040,15 @@ mod tests {
             r#"{"harnesses":{"enabled":["muse","codex"]}}"#,
         ] {
             fs::write(&path, raw).unwrap();
-            enable_muse(&root).unwrap();
+            enable_harness(&root, HarnessKind::Muse).unwrap();
             assert_eq!(fs::read_to_string(&path).unwrap(), raw);
         }
         fs::write(&path, r#"{"harnesses":{"enabled":["opencode","codex"]}}"#).unwrap();
         let expected = vec![HarnessKind::OpenCode, HarnessKind::Codex, HarnessKind::Muse];
-        assert_eq!(enable_muse(&root).unwrap(), expected);
-        assert_eq!(enable_muse(&root).unwrap(), expected);
+        assert_eq!(enable_harness(&root, HarnessKind::Muse).unwrap(), expected);
+        assert_eq!(enable_harness(&root, HarnessKind::Muse).unwrap(), expected);
         fs::write(&path, "{").unwrap();
-        assert!(enable_muse(&root).is_err());
+        assert!(enable_harness(&root, HarnessKind::Muse).is_err());
         assert_eq!(fs::read_to_string(&path).unwrap(), "{");
     }
 

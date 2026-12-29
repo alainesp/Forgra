@@ -16,7 +16,7 @@ pub(super) enum TuiMessage {
     CatalogPartial(
         HarnessCatalog,
         Vec<HarnessKind>,
-        Option<(u64, crate::harness_catalog::MuseDiscovery)>,
+        BTreeMap<HarnessKind, (u64, crate::harness_catalog::DiscoveryState)>,
     ),
     CatalogError(String),
     ModelImage(Box<model_images::Publication>),
@@ -474,8 +474,8 @@ impl TuiApp {
                 self.model_catalog_warning = Some(error);
             }
             TuiMessage::ChatTree(result) => self.tree_update(*result),
-            TuiMessage::CatalogPartial(catalog, fresh, muse) => {
-                self.publish_catalog(catalog, fresh, muse);
+            TuiMessage::CatalogPartial(catalog, fresh, discoveries) => {
+                self.publish_catalog(catalog, fresh, &discoveries);
             }
             TuiMessage::DoctorFinished(report) => {
                 self.doctor_pending = false;
@@ -1198,8 +1198,12 @@ impl TuiApp {
                     .iter()
                     .filter_map(|(&kind, entry)| entry.generation.map(|g| (kind, g)))
                     .collect();
-                self.publish_catalog(refresh.catalog.clone(), refresh.fresh.clone(), refresh.muse);
-                let muse_accepted = refresh.muse.is_none() || self.muse_discovery == refresh.muse;
+                self.publish_catalog(
+                    refresh.catalog.clone(),
+                    refresh.fresh.clone(),
+                    &refresh.discoveries,
+                );
+                let muse_accepted = refresh.muse.is_none() || self.muse_discovery() == refresh.muse;
                 for outcome in &refresh.outcomes {
                     let provider = outcome.harness.real_kind();
                     if provider == HarnessKind::Muse && !muse_accepted {
@@ -1341,7 +1345,6 @@ impl TuiApp {
                 if let Some(overlay) = &mut self.harness_limits_overlay {
                     overlay.codex_read_due = overlay.view == LimitsView::Overview && skipped_codex;
                 }
-                self.codex_limits_warning = harness_limit_error_summary(&entries);
                 self.retain_failed_codex_sample(&mut entries);
                 for entry in &entries {
                     if let HarnessLimitStatus::CodexUsage(details, at) = &entry.status
@@ -1354,9 +1357,10 @@ impl TuiApp {
                         );
                     }
                 }
+                let entry_warning = harness_limit_error_summary(&entries);
                 self.harness_limits = entries;
                 self.harness_limits_last_refresh = Some(Instant::now());
-                self.harness_limits_warning = refresh.warning;
+                self.harness_limits_warning = refresh.warning.or(entry_warning);
                 self.observe_usage_limits(OffsetDateTime::now_utc());
             }
             TuiRefreshMessage::Project { request_id, result } => {

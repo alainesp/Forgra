@@ -525,6 +525,82 @@ fn form_identity(dialog: &AcpDialog) -> String {
     format!("{:x}", Sha256::digest(dialog.params.to_string()))
 }
 
+fn is_affirmative_permission(dialog: &AcpDialog, reply: &Value) -> bool {
+    if reply["outcome"]["outcome"] != "selected" {
+        return false;
+    }
+    let Some(id) = reply["outcome"]["optionId"].as_str() else {
+        return false;
+    };
+    dialog.params["options"].as_array().is_some_and(|options| {
+        options
+            .iter()
+            .any(|option| option["optionId"] == id && option["kind"] == "allow_once")
+    })
+}
+
+/// Re-authorize a writable Full Access workflow turn at answer time.
+/// Read-only turns keep their documented managed-agent behavior.
+fn recheck_workflow_trust(request: &HarnessRequest, cwd: Option<&camino::Utf8Path>) -> bool {
+    use crate::workflows::types::{HarnessKind, PermissionPosture};
+    if !request.options.full_access_requested() {
+        return true;
+    }
+    let cwd = cwd.unwrap_or(request.cwd.as_path());
+    let role = request.harness_role;
+    if request.permission != PermissionPosture::WorkspaceWrite {
+        // OpenCode Ask Full Access is a scoped consent even on read-only turns.
+        if request.harness.real_kind() == HarnessKind::OpenCode
+            && role == Some(crate::workflows::types::HarnessRole::WorkflowAsk)
+        {
+            return crate::git::GitRepo::verified_state_root(cwd)
+                .and_then(|root| crate::opencode_trust::ask::require(&root, false))
+                .is_ok();
+        }
+        return true;
+    }
+    let result = match request.harness.real_kind() {
+        HarnessKind::Claude => {
+            let Some(role) = role else { return false };
+            let root = match crate::git::GitRepo::verified_state_root(cwd) {
+                Ok(root) => root,
+                Err(_) => return false,
+            };
+            match crate::claude_trust::update(&root, crate::claude_trust::Action::Inspect, None) {
+                Ok(grants) => grants.require_full(role, &request.options, false),
+                Err(error) => Err(error),
+            }
+        }
+        HarnessKind::Copilot => {
+            crate::copilot_trust::authorize(cwd, role, false, &request.options).map(|_| ())
+        }
+        HarnessKind::OpenCode => {
+            let Some(role) = role else { return false };
+            match crate::opencode_trust::AgentScope::load(
+                cwd,
+                role,
+                request.options.opencode_agent.as_deref(),
+            ) {
+                Ok(scope) => scope.require_full_access(),
+                Err(error) => Err(error),
+            }
+        }
+        HarnessKind::Antigravity => {
+            let Some(role) = role else { return false };
+            let root = match crate::git::GitRepo::verified_state_root(cwd) {
+                Ok(root) => root,
+                Err(_) => return false,
+            };
+            match crate::antigravity_trust::load(&root) {
+                Ok(grants) => grants.require_workflow(&root, role, &request.options),
+                Err(error) => Err(error),
+            }
+        }
+        _ => return true,
+    };
+    result.is_ok()
+}
+
 fn fingerprint(dialog: &AcpDialog, request: &HarnessRequest) -> Option<String> {
     let action = &dialog.params["toolCall"];
     let raw = &action["rawInput"];
@@ -627,6 +703,89 @@ fn fingerprint(dialog: &AcpDialog, request: &HarnessRequest) -> Option<String> {
     ))
 }
 
+fn workflow_immediate_answer_inner(
+    host: &mut WorkflowHost<'_>,
+    dialog: &AcpDialog,
+) -> Result<Option<Value>> {
+    if host.request.execution.workspace.explanation {
+        if dialog.question.kind == HarnessQuestionKind::AcpPermission {
+            return Ok(Some(json!({"outcome":{"outcome":"cancelled"}})));
+        }
+        anyhow::bail!("explanation cannot request user input");
+    }
+    // Do not replay a permission grant from an older diagnostic or offer
+    // an escalation beyond the current read-only inspection policy.
+    if host.request.execution.workspace.diagnostic
+        && dialog.question.kind == HarnessQuestionKind::AcpPermission
+    {
+        return Ok(Some(
+            dialog
+                .automatic
+                .clone()
+                .unwrap_or_else(|| json!({"outcome":{"outcome":"cancelled"}})),
+        ));
+    }
+    if host.request.step_id == PLAN_DIFFICULTY_INVOCATION {
+        bail!("unexpected question during Plan classification");
+    }
+    let session = host
+        .session
+        .as_ref()
+        .context("ACP session has not opened")?;
+    let recovery = host.request.execution.workspace.acp_recovery.as_ref();
+    let permission = dialog.question.kind == HarnessQuestionKind::AcpPermission;
+    if let Some(recovery) = recovery
+        && let Some(mut prior) = host.prior.as_ref().map(|p| p.lock().expect("ACP pause"))
+        && prior.session == session.session_id
+        && prior.workspace == session.cwd
+    {
+        let fingerprint = if permission
+            && (!prior.pending_permissions.is_empty() || prior.fingerprint.is_some())
+        {
+            fingerprint(dialog, host.request)
+        } else {
+            None
+        };
+        if let Some(key) = &fingerprint
+            && let Some(selection) = prior.pending_permissions.remove(key)
+        {
+            let reply = dialog.reply_permission(selection)?;
+            write_json(&recovery.path, &*prior)?;
+            return Ok(Some(reply));
+        }
+        let Some(answer) = prior.saved_answer(recovery) else {
+            return Ok(dialog.automatic.clone());
+        };
+        let replay = if fingerprint.is_some()
+            && fingerprint == prior.fingerprint
+            && let Some(selection) = permission_selection(&dialog.params["options"], answer)
+        {
+            Some(dialog.reply_permission(selection)?)
+        } else if !permission
+            && !prior.live_form_field
+            && prior
+                .form_identity
+                .as_ref()
+                .is_some_and(|id| id == &form_identity(dialog))
+            && prior.form.as_ref() == Some(&dialog.params["requestedSchema"])
+            && matches!(
+                answer["action"].as_str(),
+                Some("accept" | "decline" | "cancel")
+            )
+        {
+            Some(answer.clone())
+        } else {
+            None
+        };
+        if let Some(value) = replay {
+            prior.consume_answer(Some(&recovery.path))?;
+            host.clarification_sent = prior.clarification_sent;
+            return Ok(Some(value));
+        }
+    }
+    Ok(dialog.automatic.clone())
+}
+
 impl Host for WorkflowHost<'_> {
     fn steering_request(&self) -> Option<&HarnessRequest> {
         Some(self.request)
@@ -684,10 +843,11 @@ impl Host for WorkflowHost<'_> {
     fn recover_idle(&mut self, recoveries: u32, timeout: Duration) -> Result<String> {
         let policy = self.request.execution.idle_recovery.policy;
         if recoveries >= policy.max_recoveries {
-            bail!(
-                "{}",
-                harness_idle_stall_error(self.request.harness, timeout, recoveries)
-            );
+            let message = harness_idle_stall_error(self.request.harness, timeout, recoveries);
+            if self.request.harness.real_kind() == HarnessKind::Claude {
+                return Err(approval::ApprovalStop).context(message);
+            }
+            bail!("{message}");
         }
         let note = harness_idle_recovery_note(
             self.request.harness,
@@ -857,83 +1017,18 @@ impl Host for WorkflowHost<'_> {
         Ok(())
     }
     fn immediate_answer(&mut self, dialog: &AcpDialog) -> Result<Option<Value>> {
-        if self.request.execution.workspace.explanation {
-            if dialog.question.kind == HarnessQuestionKind::AcpPermission {
-                return Ok(Some(json!({"outcome":{"outcome":"cancelled"}})));
-            }
-            anyhow::bail!("explanation cannot request user input");
-        }
-        // Do not replay a permission grant from an older diagnostic or offer
-        // an escalation beyond the current read-only inspection policy.
-        if self.request.execution.workspace.diagnostic
-            && dialog.question.kind == HarnessQuestionKind::AcpPermission
+        let reply = workflow_immediate_answer_inner(self, dialog)?;
+        // Recheck trust before sending any affirmative answer; a grant
+        // revoked (or made stale) since the turn was authorized must not
+        // send the stale approval.
+        if dialog.question.kind == HarnessQuestionKind::AcpPermission
+            && let Some(value) = &reply
+            && is_affirmative_permission(dialog, value)
+            && !recheck_workflow_trust(self.request, self.session.as_ref().map(|s| s.cwd.as_path()))
         {
-            return Ok(Some(
-                dialog
-                    .automatic
-                    .clone()
-                    .unwrap_or_else(|| json!({"outcome":{"outcome":"cancelled"}})),
-            ));
+            return Ok(Some(json!({"outcome":{"outcome":"cancelled"}})));
         }
-        if self.request.step_id == PLAN_DIFFICULTY_INVOCATION {
-            bail!("unexpected question during Plan classification");
-        }
-        let session = self
-            .session
-            .as_ref()
-            .context("ACP session has not opened")?;
-        let recovery = self.request.execution.workspace.acp_recovery.as_ref();
-        let permission = dialog.question.kind == HarnessQuestionKind::AcpPermission;
-        if let Some(recovery) = recovery
-            && let Some(mut prior) = self.prior.as_ref().map(|p| p.lock().expect("ACP pause"))
-            && prior.session == session.session_id
-            && prior.workspace == session.cwd
-        {
-            let fingerprint = if permission
-                && (!prior.pending_permissions.is_empty() || prior.fingerprint.is_some())
-            {
-                fingerprint(dialog, self.request)
-            } else {
-                None
-            };
-            if let Some(key) = &fingerprint
-                && let Some(selection) = prior.pending_permissions.remove(key)
-            {
-                let reply = dialog.reply_permission(selection)?;
-                write_json(&recovery.path, &*prior)?;
-                return Ok(Some(reply));
-            }
-            let Some(answer) = prior.saved_answer(recovery) else {
-                return Ok(dialog.automatic.clone());
-            };
-            let replay = if fingerprint.is_some()
-                && fingerprint == prior.fingerprint
-                && let Some(selection) = permission_selection(&dialog.params["options"], answer)
-            {
-                Some(dialog.reply_permission(selection)?)
-            } else if !permission
-                && !prior.live_form_field
-                && prior
-                    .form_identity
-                    .as_ref()
-                    .is_some_and(|id| id == &form_identity(dialog))
-                && prior.form.as_ref() == Some(&dialog.params["requestedSchema"])
-                && matches!(
-                    answer["action"].as_str(),
-                    Some("accept" | "decline" | "cancel")
-                )
-            {
-                Some(answer.clone())
-            } else {
-                None
-            };
-            if let Some(value) = replay {
-                prior.consume_answer(Some(&recovery.path))?;
-                self.clarification_sent = prior.clarification_sent;
-                return Ok(Some(value));
-            }
-        }
-        Ok(dialog.automatic.clone())
+        Ok(reply)
     }
 
     async fn finish_prompt(&mut self, text: &mut String) -> Result<PromptAction> {
@@ -1174,7 +1269,11 @@ pub(super) async fn execute(request: HarnessRequest) -> Result<HarnessResponse> 
         let session: Session = read_json(path)?;
         // An old question can still be unconsumed after a resumed prompt was
         // sent. Only the submission record can distinguish that interruption.
-        session.ensure_settled()?;
+        if request.harness.real_kind() == HarnessKind::Copilot {
+            session.ensure_settled().context(approval::ApprovalStop)?;
+        } else {
+            session.ensure_settled()?;
+        }
         if request.harness.real_kind() == HarnessKind::Copilot
             && let Some(pause) = &prior
         {
@@ -1185,7 +1284,29 @@ pub(super) async fn execute(request: HarnessRequest) -> Result<HarnessResponse> 
         }
     }
     let resume = prior.is_some();
-    let mut prompt = if request.harness == HarnessKind::Claude
+    let mut prompt = if request.harness.real_kind() == HarnessKind::Copilot
+        && let Some(name) = &request.skill
+    {
+        anyhow::ensure!(
+            request.permission == PermissionPosture::WorkspaceWrite
+                && request.mode == crate::workflows::types::StepMode::Mutating,
+            "Copilot skills require a trusted writable workflow step"
+        );
+        let root = request
+            .execution
+            .workspace
+            .catalog_root
+            .as_deref()
+            .context("Missing Copilot skill target")?;
+        let registry = crate::skills::SkillRegistry::copilot(root)?;
+        let source = crate::skills::PinnedSkillSource::resolve(&registry, name)?;
+        anyhow::ensure!(
+            request.skill_source.as_ref() == Some(&source),
+            "Copilot skill source changed"
+        );
+        let contents = source.verified_contents()?;
+        format!("Selected skill {name}\n{contents}\n\n{}", request.prompt)
+    } else if request.harness.real_kind() == HarnessKind::Claude
         && let Some(name) = &request.skill
     {
         anyhow::ensure!(

@@ -5599,7 +5599,7 @@ pub(super) fn task_step_executor_label(
             StepKind::Harness => step
                 .harness
                 .or(Some(graph_step.harness))
-                .map(|harness| format!("{harness:?}"))
+                .map(|harness| harness.display_name().to_owned())
                 .unwrap_or_else(|| "Harness".to_owned()),
             StepKind::Tool { .. } => "Tool".to_owned(),
             StepKind::AskUser { .. } => "User input".to_owned(),
@@ -5607,7 +5607,7 @@ pub(super) fn task_step_executor_label(
     }
 
     step.harness
-        .map(|harness| format!("{harness:?}"))
+        .map(|harness| harness.display_name().to_owned())
         .unwrap_or_else(|| "Tool".to_owned())
 }
 

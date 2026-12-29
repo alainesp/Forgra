@@ -113,7 +113,7 @@ pub(crate) fn launch_spec(
     let args = match provider {
         Provider::Claude => bail!("Claude requires scoped launch"),
         Provider::Antigravity => antigravity_command_args(
-            turn.options.full_access_requested(),
+            turn.options.full_access_requested() && (!turn.read_only || verified_full_access),
             turn.read_only || turn.approval.requested == ApprovalPolicy::ProviderAuto,
         ),
         Provider::Copilot => return super::copilot::launch(turn),
@@ -134,13 +134,13 @@ pub(crate) fn launch_spec(
             } else {
                 ensure!(
                     trust.repository,
-                    "OpenCode writable execution requires repository trust. Run `forgra trust opencode` in the target repository to include project configuration and plugins"
+                    "OpenCode writable execution requires repository trust. Run `forgra trust opencode grant repository` in the target repository to include project configuration and plugins"
                 );
                 ensure!(
                     !turn.options.full_access_requested()
                         || trust.full_access
                         || verified_full_access,
-                    "OpenCode Full Access requires separate explicit trust. Run `forgra trust opencode` in the target repository to acknowledge Full Access"
+                    "OpenCode Full Access requires separate explicit trust. Run `forgra trust opencode grant workflow-full-access` in the target repository to acknowledge Full Access"
                 );
             }
             vec!["acp"]

@@ -109,6 +109,13 @@ impl TuiApp {
         let Some(tab) = self.focused_chat() else {
             return false;
         };
+        // Muse and Copilot image follow-ups always queue as the next turn.
+        if matches!(
+            tab.harness,
+            InteractiveHarness::Muse | InteractiveHarness::Copilot
+        ) {
+            return false;
+        }
         let Some(active) = &tab.active_options else {
             return false;
         };

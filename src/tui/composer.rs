@@ -23,7 +23,11 @@ impl CodexSessionTab {
         palette: ThemePalette,
         width: usize,
     ) -> Option<Line<'static>> {
-        let background_only = !self.status.is_running() && self.opencode_background.has_active();
+        let muse_background = self.harness == InteractiveHarness::Muse
+            && !self.status.is_running()
+            && muse_background_active(self);
+        let background_only =
+            !self.status.is_running() && (self.opencode_background.has_active() || muse_background);
         if (!self.status.is_running() && !background_only) || width == 0 {
             return None;
         }
@@ -37,7 +41,15 @@ impl CodexSessionTab {
         } else if self.active_options.as_ref().is_some_and(|o| o.compact) {
             (running, " Compacting", 0)
         } else if background_only {
-            (running, " Working", self.opencode_background.tools)
+            (
+                running,
+                " Working",
+                if self.harness == InteractiveHarness::Muse {
+                    self.active_tools
+                } else {
+                    self.opencode_background.tools
+                },
+            )
         } else {
             (running, " Working", self.active_tools)
         };
@@ -1395,6 +1407,8 @@ pub(super) struct InteractiveLaunchOptions {
     pub(super) display_prompt: Option<String>,
     pub(super) prompt: String,
     pub(super) skill: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) skill_source: Option<crate::skills::PinnedSkillSource>,
     pub(super) preset: InteractivePreset,
     pub(super) harness_options: HarnessOptions,
     pub(super) image_attachments: Vec<HarnessImageAttachment>,
@@ -4750,16 +4764,8 @@ impl TuiApp {
             return Ok(should_quit);
         }
 
-        if self.composer.focus == ComposerFocus::Prompt
-            && key.code == KeyCode::Enter
-            && key.modifiers == KeyModifiers::ALT
-            && self
-                .focused_acp_session()
-                .is_some_and(|t| t.ask.is_none() && t.status.is_running())
-        {
-            self.submit_composer(app_tx, log_tx)?;
-            return Ok(false);
-        }
+        // Alt+Enter always inserts a newline (see composer_newline_shortcut);
+        // plain Enter remains submit/steer for every provider.
         let mut should_quit = false;
         match key.code {
             KeyCode::Esc => {
@@ -6809,7 +6815,9 @@ impl TuiApp {
                         (target.model, target.effort) = selected;
                     } else if matches!(
                         active_harness,
-                        InteractiveHarness::OpenCode | InteractiveHarness::Copilot
+                        InteractiveHarness::OpenCode
+                            | InteractiveHarness::Copilot
+                            | InteractiveHarness::Claude
                     ) {
                         let model = normalized_optional_value(Some(&model));
                         if active_harness == InteractiveHarness::OpenCode
@@ -9462,6 +9470,7 @@ impl TuiApp {
             return Ok(());
         }
         let mut options = InteractiveLaunchOptions {
+            skill_source: None,
             permissions: None,
             opencode_approval: self.composer.opencode_approval,
             agent_selection: (harness == InteractiveHarness::OpenCode)
@@ -9595,6 +9604,7 @@ impl TuiApp {
             };
             options.text_files.clone_from(&saved.text_files);
             options.skill = saved.skill.clone();
+            options.skill_source = saved.skill_source.clone();
             options.image_attachments = saved.image_attachments.clone();
             if !options.image_attachments.is_empty()
                 && !self.validate_chat_images(
@@ -10069,6 +10079,7 @@ impl TuiApp {
                     && !prompt.trim_start().starts_with('/')
             });
         let mut options = InteractiveLaunchOptions {
+            skill_source: None,
             permissions: None,
             opencode_approval: self.composer.opencode_approval,
             agent_selection: (selected_harness == InteractiveHarness::OpenCode)
@@ -10386,6 +10397,7 @@ impl TuiApp {
             return Ok(None);
         }
         let mut options = InteractiveLaunchOptions {
+            skill_source: None,
             permissions: None,
             opencode_approval: composer.opencode_approval,
             agent_selection: (harness == InteractiveHarness::OpenCode)
@@ -11359,7 +11371,8 @@ pub(super) fn dynamic_composer_height_for_area(
     if area_height == 0 {
         return 0;
     }
-    let attachment_rows = u16::from(!composer.image_attachments.is_empty());
+    let attachment_rows =
+        u16::from(!composer.image_attachments.is_empty() || !composer.text_files.is_empty());
     let minimum_height = composer_height_for_mode(mode) + attachment_rows;
     let desired_height = composer_fixed_rows_for_mode(mode)
         .saturating_add(attachment_rows)

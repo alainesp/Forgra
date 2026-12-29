@@ -13,17 +13,59 @@ use std::collections::BTreeMap;
 
 pub(crate) const WARNING: &str = "Copilot uses your CLI sandbox configuration. Shell commands may run unsandboxed and project configuration can run code.";
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-struct Grants {
+pub(crate) struct Grants {
     version: u8,
     repository: String,
+    #[serde(default = "default_true")]
+    repository_trusted: bool,
     profiles: BTreeMap<String, String>,
     chat: Option<String>,
 }
 
 fn identity_from_common(common: &Utf8Path) -> String {
     sha256_hex(json!(["copilot", 1, common]).to_string().as_bytes())
+}
+
+fn default_true() -> bool {
+    true
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Scope {
+    Repository,
+    WorkflowFullAccess,
+    ChatFullAccess,
+}
+
+impl Scope {
+    pub(crate) const ALL: [Self; 3] = [
+        Self::Repository,
+        Self::WorkflowFullAccess,
+        Self::ChatFullAccess,
+    ];
+    pub(crate) fn id(self) -> &'static str {
+        match self {
+            Self::Repository => "repository",
+            Self::WorkflowFullAccess => "workflow-full-access",
+            Self::ChatFullAccess => "chat-full-access",
+        }
+    }
+    pub(crate) fn label(self) -> &'static str {
+        match self {
+            Self::Repository => "Repository trust for writable Copilot sessions",
+            Self::WorkflowFullAccess => "Full Access for mapped workflow profiles",
+            Self::ChatFullAccess => "Full Access in Default chat",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Action {
+    Inspect,
+    Grant,
+    Revoke,
 }
 
 fn read_at(_root: &Utf8Path, common: &Utf8Path, path: &Utf8Path) -> Result<Option<Grants>> {
@@ -48,7 +90,7 @@ fn profiles(repo: &str, config: &ForgraConfig) -> BTreeMap<String, String> {
         .harness_profiles
         .iter()
         .filter_map(|(name, profile)| {
-            if profile.harness != HarnessKind::Copilot
+            if profile.harness.real_kind() != HarnessKind::Copilot
                 || profile.approval_policy != Some(ApprovalPolicy::FullAccess)
             {
                 return None;
@@ -106,20 +148,26 @@ pub(crate) fn update(
     let root = GitRepo::verified_state_root(cwd)?;
     let path = trust_path(&root, HarnessKind::Copilot)?;
     let _lock = lock_trust(&path, "Copilot")?;
-    if revoke && !workflow && !chat {
-        crate::artifacts::remove_file_if_exists(&path)?;
-        return Ok(json!({"repository":false,"path":path}));
-    }
     let common = GitRepo::require(&root)?.common_dir()?;
     let repo = identity_from_common(&common);
     let existing = read_at(&root, &common, &path)?;
+    if revoke && !workflow && !chat {
+        // `read_at` validated the identity first; corrupt or foreign records are
+        // left untouched and fail closed.
+        if existing.is_some() {
+            crate::artifacts::remove_file_if_exists(&path)?;
+        }
+        return Ok(json!({"repository":false,"path":path}));
+    }
     ensure!(
         !revoke || existing.is_some(),
         "No Copilot repository grant to revoke"
     );
+    let before = existing.clone();
     let mut grants = existing.unwrap_or_else(|| Grants {
         version: 1,
         repository: repo.clone(),
+        repository_trusted: true,
         profiles: BTreeMap::new(),
         chat: None,
     });
@@ -136,23 +184,146 @@ pub(crate) fn update(
             grants.profiles = profiles(&repo, &config);
             ensure!(
                 !grants.profiles.is_empty(),
-                "No writable Copilot Full Access profiles configured"
+                "No writable Copilot Full Access profiles configured; nothing was written"
             );
         }
         if chat {
             grants.chat = Some(chat_key(&repo, &config));
         }
+        grants.repository_trusted = true;
+    } else if !revoke {
+        grants.repository_trusted = true;
     }
-    write_json(&path, &grants)?;
+    if before.as_ref() != Some(&grants) {
+        write_json(&path, &grants)?;
+    }
     Ok(
-        json!({"repository":true,"path":path,"workflowFullAccess":grants.profiles.keys().collect::<Vec<_>>(),"chatFullAccess":grants.chat.is_some(),"warning":WARNING}),
+        json!({"repository":grants.repository_trusted,"path":path,"workflowFullAccess":grants.profiles.keys().collect::<Vec<_>>(),"chatFullAccess":grants.chat.is_some(),"warning":WARNING}),
     )
 }
 
 pub(crate) fn trusted(cwd: &Utf8Path) -> bool {
     GitRepo::verified_state_root(cwd)
         .and_then(|root| read(&root))
-        .is_ok_and(|r| r.is_some())
+        .is_ok_and(|r| r.as_ref().is_some_and(|g| g.repository_trusted))
+}
+
+pub(crate) fn snapshot(cwd: &Utf8Path) -> Option<Grants> {
+    GitRepo::verified_state_root(cwd)
+        .and_then(|root| read(&root))
+        .ok()
+        .flatten()
+}
+
+impl Grants {
+    pub(crate) fn enabled(&self, scope: Scope) -> bool {
+        match scope {
+            Scope::Repository => self.repository_trusted,
+            Scope::WorkflowFullAccess => self.repository_trusted && !self.profiles.is_empty(),
+            Scope::ChatFullAccess => self.repository_trusted && self.chat.is_some(),
+        }
+    }
+    pub(crate) fn workflow_profiles(&self) -> Vec<String> {
+        self.profiles.keys().cloned().collect()
+    }
+    pub(crate) fn chat_stored(&self) -> bool {
+        self.chat.is_some()
+    }
+}
+
+/// Unified scoped update. Returns (value-for-json, written).
+pub(crate) fn update_scoped(
+    cwd: &Utf8Path,
+    action: Action,
+    scope: Scope,
+) -> Result<(serde_json::Value, bool)> {
+    if matches!(action, Action::Inspect) {
+        let root = GitRepo::verified_state_root(cwd)?;
+        let grants = read(&root)?;
+        let value = match &grants {
+            Some(g) => json!({
+                "repository": g.repository_trusted,
+                "path": trust_path(&root, HarnessKind::Copilot)?,
+                "workflowFullAccess": g.profiles.keys().collect::<Vec<_>>(),
+                "chatFullAccess": g.chat.is_some(),
+                "warning": WARNING,
+            }),
+            None => {
+                json!({"repository":false,"path":trust_path(&root, HarnessKind::Copilot)?,"workflowFullAccess":[],"chatFullAccess":false,"warning":WARNING})
+            }
+        };
+        return Ok((value, false));
+    }
+    let grant = matches!(action, Action::Grant);
+    match scope {
+        Scope::Repository => {
+            if grant {
+                // update(false,false,false) creates/trusts the record.
+                let root = GitRepo::verified_state_root(cwd)?;
+                let before = read(&root)?;
+                let value = update(cwd, false, false, false)?;
+                let written = read(&root)? != before;
+                Ok((value, written))
+            } else {
+                // Revoke only the base grant; dependents stay stored inert.
+                let root = GitRepo::verified_state_root(cwd)?;
+                let path = trust_path(&root, HarnessKind::Copilot)?;
+                let _lock = lock_trust(&path, "Copilot")?;
+                let mut grants = match read(&root)? {
+                    Some(g) => g,
+                    None => {
+                        return Ok((
+                            json!({"repository":false,"path":path,"workflowFullAccess":[],"chatFullAccess":false,"warning":WARNING}),
+                            false,
+                        ));
+                    }
+                };
+                let written = grants.repository_trusted;
+                if written {
+                    grants.repository_trusted = false;
+                    write_json(&path, &grants)?;
+                }
+                Ok((
+                    json!({"repository":false,"path":path,"workflowFullAccess":grants.profiles.keys().collect::<Vec<_>>(),"chatFullAccess":grants.chat.is_some(),"warning":WARNING}),
+                    written,
+                ))
+            }
+        }
+        Scope::WorkflowFullAccess | Scope::ChatFullAccess => {
+            let root = GitRepo::verified_state_root(cwd)?;
+            let before = read(&root)?;
+            if !grant && before.is_none() {
+                let path = trust_path(&root, HarnessKind::Copilot)?;
+                return Ok((
+                    json!({"repository":false,"path":path,"workflowFullAccess":[],"chatFullAccess":false,"warning":WARNING}),
+                    false,
+                ));
+            }
+            let value = update(
+                cwd,
+                scope == Scope::WorkflowFullAccess,
+                scope == Scope::ChatFullAccess,
+                !grant,
+            )?;
+            let written = read(&root)? != before;
+            Ok((value, written))
+        }
+    }
+}
+
+pub(crate) fn revoke_all(cwd: &Utf8Path) -> Result<(serde_json::Value, bool)> {
+    let root = GitRepo::verified_state_root(cwd)?;
+    let before = read(&root)?;
+    if before.is_none() {
+        let path = trust_path(&root, HarnessKind::Copilot)?;
+        return Ok((
+            json!({"repository":false,"path":path,"workflowFullAccess":[],"chatFullAccess":false,"warning":WARNING}),
+            false,
+        ));
+    }
+    let value = update(cwd, false, false, true)?;
+    let written = read(&root)? != before;
+    Ok((value, written))
 }
 
 pub(crate) fn authorize(
@@ -163,7 +334,7 @@ pub(crate) fn authorize(
 ) -> Result<String> {
     let root = GitRepo::verified_state_root(cwd)?;
     let grants = read(&root)?.context(
-        "Copilot writable execution requires repository trust. Run `forgra trust copilot` in this repository. Shell commands may run unsandboxed",
+        "Copilot writable execution requires repository trust. Run `forgra trust copilot grant repository` in this repository. Shell commands may run unsandboxed",
     )?;
     authorize_with_grants(&root, grants, role, chat, options)
 }
@@ -177,7 +348,7 @@ pub(crate) fn authorize_at(
     options: &HarnessOptions,
 ) -> Result<String> {
     let grants = read_at(root, common, trust_path)?.context(
-        "Copilot writable execution requires repository trust. Run `forgra trust copilot` in this repository. Shell commands may run unsandboxed",
+        "Copilot writable execution requires repository trust. Run `forgra trust copilot grant repository` in this repository. Shell commands may run unsandboxed",
     )?;
     authorize_with_grants(root, grants, role, chat, options)
 }
@@ -189,6 +360,10 @@ fn authorize_with_grants(
     chat: bool,
     options: &HarnessOptions,
 ) -> Result<String> {
+    ensure!(
+        grants.repository_trusted,
+        "Copilot writable execution requires repository trust. Run `forgra trust copilot grant repository` in this repository. Shell commands may run unsandboxed"
+    );
     if !options.full_access_requested() {
         return Ok(grants.repository);
     }
@@ -197,7 +372,7 @@ fn authorize_with_grants(
         let key = chat_key(&grants.repository, &config);
         ensure!(
             grants.chat.as_ref() == Some(&key),
-            "Copilot chat Full Access requires `forgra trust copilot --chat-full-access`"
+            "Copilot chat Full Access requires `forgra trust copilot grant chat-full-access`"
         );
         return Ok(key);
     }
@@ -214,7 +389,7 @@ fn authorize_with_grants(
         .context("Copilot Full Access requires a matching Full Access profile")?;
     ensure!(
         grants.profiles.get(name) == Some(key),
-        "Copilot workflow Full Access requires `forgra trust copilot --workflow-full-access` for the current profile"
+        "Copilot workflow Full Access requires `forgra trust copilot grant workflow-full-access` for the current profile"
     );
     let profile = &config.harness_profiles[name];
     ensure!(
@@ -260,10 +435,12 @@ mod tests {
         update(&root, true, false, true)?;
         configure("exact")?;
         assert!(check(true).is_ok() && check(false).is_err());
-        std::fs::write(trust_path(&root, HarnessKind::Copilot)?, "invalid grant")?;
-        update(&root, false, false, true)?;
+        let path = trust_path(&root, HarnessKind::Copilot)?;
+        std::fs::write(&path, "invalid grant")?;
+        // Corrupt records remain untouched and fail closed.
+        assert!(update(&root, false, false, true).is_err());
         assert!(!trusted(&root));
-        assert!(!trust_path(&root, HarnessKind::Copilot)?.try_exists()?);
+        assert_eq!(std::fs::read_to_string(&path)?, "invalid grant");
         Ok(())
     }
 }

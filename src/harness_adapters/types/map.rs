@@ -170,6 +170,8 @@ mod tests {
         update(&root, Action::Grant, Some(Scope::Workspace)).unwrap();
         r.options.approval_policy = None;
         assert!(resolve(&r, true).unwrap().trusted);
+        assert_eq!(resolve(&r, false).unwrap().mode, "promptUnmatched");
+        r.options.approval_policy = Some(ApprovalPolicy::ProviderAuto);
         assert_eq!(resolve(&r, false).unwrap().mode, "onRequest");
         update(&root, Action::Revoke, Some(Scope::Chat)).unwrap();
         assert!(resolve(&r, true).is_err());
@@ -397,7 +399,10 @@ mod tests {
         assert!(missing(&req, true).unwrap().is_none());
         update(&root, Action::Revoke, Some(Scope::Chat)).unwrap();
         let pending = prepare();
-        for (field, value) in [("version", json!(2)), ("root", json!("foreign"))] {
+        for (field, value) in [
+            ("version", json!(2)),
+            ("repository_identity", json!("foreign")),
+        ] {
             let mut data: serde_json::Value = serde_json::from_slice(&previous).unwrap();
             data[field] = value;
             crate::artifacts::write_json(&path, &data).unwrap();

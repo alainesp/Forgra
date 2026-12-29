@@ -79,6 +79,7 @@ enum Outcome {
         Utf8PathBuf,
         ProjectCommandEnvironment,
         String,
+        Option<String>,
     ),
 }
 pub(super) struct Update(Box<dyn FnOnce(&mut TuiApp) + Send + Sync>);
@@ -263,26 +264,69 @@ fn publish(root: &Utf8Path, id: Uuid, old: &Utf8Path, new: &Utf8Path) -> Result<
             record.cwd == old || record.cwd == new,
             "Session changed during switch"
         );
-        let acp = interactive_session_dir(root, id).join("acp.json");
+        let session_dir = interactive_session_dir(root, id);
+        let acp = session_dir.join("acp.json");
         let mut previous = None;
-        if record.harness.is_acp() && acp.try_exists()? {
-            let mut session: crate::acp::Session = read_json(&acp)?;
-            ensure!(
-                session.provider().harness_kind() == record.harness.harness_kind()
-                    && (session.cwd == old || session.cwd == new),
-                "ACP session changed during switch"
-            );
-            if session.cwd != new {
-                previous = Some(session.clone());
-                session.cwd = new.to_owned();
-                write_json(&acp, &session)?;
+        let mut cleared: Vec<(Utf8PathBuf, Vec<u8>)> = Vec::new();
+        // Claude and Muse native sessions are bound to the original
+        // worktree: switching clears their session files and the next turn
+        // is seeded from the bounded transcript handoff instead of
+        // rewriting the native session cwd.
+        let bound_sidecars: &[&str] = match record.harness {
+            InteractiveHarness::Claude => &["acp.json", "claude-origin-acp.json"],
+            InteractiveHarness::Muse => &["muse.json", "muse-chat.json"],
+            _ => &[],
+        };
+        let switching = record.cwd != new;
+        if switching {
+            if bound_sidecars.is_empty() && record.harness.is_acp() && acp.try_exists()? {
+                let mut session: crate::acp::Session = read_json(&acp)?;
+                ensure!(
+                    session.provider().harness_kind() == record.harness.harness_kind()
+                        && (session.cwd == old || session.cwd == new),
+                    "ACP session changed during switch"
+                );
+                if session.cwd != new {
+                    previous = Some(session.clone());
+                    session.cwd = new.to_owned();
+                    write_json(&acp, &session)?;
+                }
             }
-        }
-        if record.cwd != new {
+            for name in bound_sidecars {
+                let sidecar = session_dir.join(name);
+                if sidecar.try_exists()? {
+                    cleared.push((sidecar.clone(), std::fs::read(&sidecar)?));
+                    crate::artifacts::remove_file_if_exists(&sidecar)?;
+                }
+            }
             record.cwd = new.to_owned();
+            // Seed the bounded transcript handoff in the same durable record
+            // write as the new cwd so a switch cannot leave a fresh native
+            // session without its required context.
+            if matches!(
+                record.harness,
+                InteractiveHarness::Claude | InteractiveHarness::Muse
+            ) && record.pending_handoff.is_none()
+                && let Some(log) = record.transcript_path.as_ref()
+            {
+                let log_path = root.join(log);
+                let expected = forgra_root(root).join(CODEX_SESSION_LOG_DIR);
+                if log_path.parent() == Some(expected.as_path())
+                    && std::fs::symlink_metadata(&log_path).is_ok_and(|meta| meta.is_file())
+                    && let Ok(events) = TuiApp::read_chat_events(&record, &log_path)
+                {
+                    let history = handoff(&record, &events);
+                    if !history.is_empty() {
+                        record.pending_handoff = Some(history);
+                    }
+                }
+            }
             if let Err(error) = save_interactive_session(root, &record) {
                 if let Some(previous) = previous {
-                    write_json(acp, &previous)?;
+                    write_json(&acp, &previous)?;
+                }
+                for (sidecar, bytes) in cleared {
+                    let _ = std::fs::write(&sidecar, bytes);
                 }
                 return Err(error);
             }
@@ -618,7 +662,17 @@ impl Request {
                 }
             }
         }
-        Ok(Outcome::Switched(binding.map(Box::new), cwd, env, note))
+        let pending_handoff =
+            read_interactive_session(&interactive_session_metadata_path(&self.root, self.id))
+                .ok()
+                .and_then(|record| record.pending_handoff);
+        Ok(Outcome::Switched(
+            binding.map(Box::new),
+            cwd,
+            env,
+            note,
+            pending_handoff,
+        ))
     }
 
     fn spawn(mut self, action: Action, tx: mpsc::UnboundedSender<TuiMessage>) {
@@ -699,6 +753,16 @@ fn detach_chat_worker(chat: &mut CodexSessionTab) {
     if chat.harness == InteractiveHarness::OpenCode && chat.ask.is_none() {
         super::codex_session::close_opencode_host(chat);
     }
+    if let Some(worker) = chat.muse_worker.take() {
+        std::thread::spawn(move || {
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build();
+            if let Ok(runtime) = runtime {
+                runtime.block_on(crate::muse::shutdown_worker(&worker));
+            }
+        });
+    }
     chat.acp_settings_live = false;
 }
 
@@ -710,6 +774,9 @@ fn enabled(chat: &CodexSessionTab) -> bool {
         && !chat.restoring_history
         && !chat.awaiting_validation()
         && chat.ask.is_none()
+        && !(chat.harness == InteractiveHarness::Muse
+            && super::codex_session::muse_background_busy(chat))
+        && !(chat.harness == InteractiveHarness::OpenCode && chat.opencode_background.has_active())
 }
 
 impl TuiApp {
@@ -787,7 +854,13 @@ impl TuiApp {
             {
                 c.cwd = binding.original.clone();
                 detach_chat_worker(c);
-                if let Some(session) = &mut c.acp_settings {
+                if matches!(
+                    c.harness,
+                    InteractiveHarness::Claude | InteractiveHarness::Muse
+                ) {
+                    c.thread_id = None;
+                    c.acp_settings = None;
+                } else if let Some(session) = &mut c.acp_settings {
                     session.cwd = c.cwd.clone();
                 }
                 c.project_environment = env.clone();
@@ -971,15 +1044,20 @@ impl TuiApp {
             let MainTabKind::CodexSession(other) = &tab.kind else {
                 return false;
             };
+            let writable = other
+                .active_options
+                .as_ref()
+                .is_none_or(|options| !options.restricted_read_only())
+                || (0..other.queued_turns.len())
+                    .any(|i| !other.queued_turns[i].restricted_read_only());
+            let background_writer = (other.harness == InteractiveHarness::Muse
+                && super::codex_session::muse_background_busy(other))
+                || (other.harness == InteractiveHarness::OpenCode
+                    && other.opencode_background.has_active());
             other.session_id != session
                 && other.ask.is_none()
-                && other.status.is_running()
-                && (other
-                    .active_options
-                    .as_ref()
-                    .is_none_or(|options| !options.restricted_read_only())
-                    || (0..other.queued_turns.len())
-                        .any(|i| !other.queued_turns[i].restricted_read_only()))
+                && (other.status.is_running() || background_writer)
+                && writable
                 && other.cwd.starts_with(&self.state_dir)
                 && !self.in_chat_tree(other.session_id)
         })
@@ -1030,6 +1108,32 @@ impl TuiApp {
                 format!("Stop OpenCode background work ({summary}) and switch worktree?"),
                 ConfirmAction::SwitchWorktreeWithBackground {
                     tab_id,
+                    session_id: req.id,
+                },
+            ));
+            return;
+        }
+        if code == KeyCode::Enter
+            && switching
+            && let Some(req) = &self.tree.pending
+            && self.opencode_worktree_switch_approved != Some(req.id)
+            && let Some(tab) = self.tabs.iter().find_map(|tab| match &tab.kind {
+                MainTabKind::CodexSession(chat)
+                    if chat.session_id == req.id
+                        && chat.harness == InteractiveHarness::Muse
+                        && super::codex_session::muse_background_busy(chat)
+                        && !chat.is_draft =>
+                {
+                    Some(tab.id)
+                }
+                _ => None,
+            })
+        {
+            self.pending_opencode_worktree_switch = Some(req.id);
+            self.confirmation = Some((
+                "Stop Muse background work and switch worktree?".into(),
+                ConfirmAction::SwitchWorktreeWithBackground {
+                    tab_id: tab,
                     session_id: req.id,
                 },
             ));
@@ -1189,7 +1293,7 @@ impl TuiApp {
                 self.tree.pending = Some(req);
                 self.tree.menu(choices);
             }
-            Ok(Outcome::Switched(binding, cwd, env, note)) => {
+            Ok(Outcome::Switched(binding, cwd, env, note, pending_handoff)) => {
                 if let Some(b) = binding {
                     self.tree.bindings.insert(req.id, *b);
                 } else {
@@ -1202,7 +1306,13 @@ impl TuiApp {
                         chat.cwd = cwd.clone();
                         chat.project_environment = env.clone();
                         detach_chat_worker(chat);
-                        if let Some(session) = &mut chat.acp_settings {
+                        if matches!(
+                            chat.harness,
+                            InteractiveHarness::Claude | InteractiveHarness::Muse
+                        ) {
+                            chat.thread_id = None;
+                            chat.acp_settings = None;
+                        } else if let Some(session) = &mut chat.acp_settings {
                             session.cwd = cwd.clone();
                         }
                         chat.render_cache = None;
@@ -1214,6 +1324,9 @@ impl TuiApp {
                     .find(|r| r.id == req.id)
                 {
                     record.cwd = cwd.clone();
+                    if pending_handoff.is_some() {
+                        record.pending_handoff = pending_handoff;
+                    }
                 }
                 self.invalidate_task_dashboard_projection(None);
                 if self

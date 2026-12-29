@@ -524,6 +524,60 @@ pub(crate) fn resolved_step_harness_profile(
     explained_profile(step, profile_role, run_options, config, catalog).0
 }
 
+/// Revalidate trust after task and diagram overrides are merged into the final
+/// profile/options. Codex has no runtime trust gate of its own, and OpenCode's
+/// read-only Full Access path auto-approves permissions without checking a
+/// writable launch; both must fail closed here rather than inherit config-time
+/// gating that only saw the pre-override profile.
+fn ensure_resolved_step_trust(
+    root: &Utf8Path,
+    config: &ForgraConfig,
+    role: Option<HarnessRole>,
+    profile: &HarnessProfile,
+    options: &HarnessOptions,
+    permission: PermissionPosture,
+) -> Result<()> {
+    use crate::harness_adapters::ApprovalPolicy;
+    match profile.harness.real_kind() {
+        HarnessKind::Codex => {
+            let dangerous = options.approval_policy == Some(ApprovalPolicy::FullAccess)
+                || options.codex_sandbox
+                    == Some(crate::harness_adapters::CodexSandboxMode::DangerFullAccess);
+            if dangerous {
+                let role = role.context("Codex Full Access requires a mapped workflow role")?;
+                let name = config
+                    .roles
+                    .get(&role.manual_profile())
+                    .context("Codex Full Access requires a mapped role profile")?;
+                let mut check = config.clone();
+                check.harness_profiles.insert(name.clone(), profile.clone());
+                let evaluation = crate::codex_trust::evaluate_codex_trust(root, &check)?;
+                anyhow::ensure!(
+                    !evaluation.affects_role(role),
+                    "Codex Full Access is not trusted for this resolved profile. Run `forgra trust codex grant workflow-full-access` and retry without untrusted overrides."
+                );
+            }
+        }
+        HarnessKind::OpenCode if options.full_access_requested() => {
+            let role = role.context("OpenCode Full Access requires a mapped role")?;
+            if role.manual_profile() == HarnessRole::WorkflowAsk
+                && permission == PermissionPosture::ReadOnly
+            {
+                crate::opencode_trust::ask::require(root, false)?;
+            } else {
+                let scope = crate::opencode_trust::AgentScope::load(
+                    root,
+                    role,
+                    options.opencode_agent.as_deref(),
+                )?;
+                scope.require_full_access()?;
+            }
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
 fn explained_profile(
     step: &Step,
     profile_role: Option<HarnessRole>,
@@ -946,6 +1000,7 @@ fn step_emits_harness_request_with_skill(step: &Step) -> bool {
 enum SkillRoots {
     Shared,
     Claude,
+    Copilot,
 }
 
 impl SkillRoots {
@@ -953,6 +1008,7 @@ impl SkillRoots {
         match harness.real_kind() {
             HarnessKind::Codex | HarnessKind::Muse => Some(Self::Shared),
             HarnessKind::Claude => Some(Self::Claude),
+            HarnessKind::Copilot => Some(Self::Copilot),
             _ => None,
         }
     }
@@ -963,6 +1019,7 @@ impl SkillRoots {
         match self {
             Self::Shared => id.to_owned(),
             Self::Claude => format!("claude:{id}"),
+            Self::Copilot => format!("copilot:{id}"),
         }
     }
 }
@@ -1091,6 +1148,7 @@ fn reconcile_pinned_skill_sources(
                 std::collections::btree_map::Entry::Vacant(entry) => {
                     let registry = match source {
                         SkillRoots::Claude => SkillRegistry::claude(target),
+                        SkillRoots::Copilot => SkillRegistry::copilot(target),
                         SkillRoots::Shared => SkillRegistry::discover(target),
                     }
                     .with_context(|| format!("discovering skills for target '{target}'"))?;
@@ -1923,14 +1981,14 @@ impl WorktreeStatusSnapshot {
 }
 
 #[derive(Debug)]
-struct ReadOnlyWorktreeGuard {
+pub(crate) struct ReadOnlyWorktreeGuard {
     before: WorktreeStatusSnapshot,
     worktree_head: String,
     baseline_patch: String,
 }
 
 impl ReadOnlyWorktreeGuard {
-    fn capture(cwd: &Utf8Path) -> Result<Self> {
+    pub(crate) fn capture(cwd: &Utf8Path) -> Result<Self> {
         Ok(Self {
             before: WorktreeStatusSnapshot::capture(cwd)?,
             worktree_head: GitRepo::head_sha_at(cwd)?,
@@ -1938,7 +1996,7 @@ impl ReadOnlyWorktreeGuard {
         })
     }
 
-    fn detect_warning(
+    pub(crate) fn detect_warning(
         &self,
         label: &str,
         step_id: &str,
@@ -1970,7 +2028,7 @@ impl ReadOnlyWorktreeGuard {
         }))
     }
 
-    fn restore_baseline(&self) -> Result<()> {
+    pub(crate) fn restore_baseline(&self) -> Result<()> {
         GitRepo::reset_worktree_to(&self.before.cwd, &self.worktree_head).with_context(|| {
             format!(
                 "resetting read-only worktree '{}' to captured HEAD {}",
@@ -2000,10 +2058,10 @@ enum ReadOnlyChangedPathKind {
 }
 
 #[derive(Debug, Clone, Serialize)]
-struct ReadOnlyWorktreeWarning {
+pub(crate) struct ReadOnlyWorktreeWarning {
     step_id: String,
     attempt: u32,
-    summary: String,
+    pub(crate) summary: String,
     worktree_head: String,
     before_porcelain_status: String,
     after_porcelain_status: String,
@@ -4486,14 +4544,15 @@ impl TaskRunner {
             if step.harness_role == Some(HarnessRole::Replan) {
                 harness_options.force_codex_read_only_without_full_access();
             }
-            if harness.real_kind() == HarnessKind::OpenCode
-                && role == Some(HarnessRole::WorkflowAsk)
-                && harness_options.full_access_requested()
-                && step.permission == PermissionPosture::ReadOnly
-            {
-                crate::opencode_trust::ask::require(&repo.root, false)
-                    .context(crate::harness_adapters::approval::ApprovalStop)?;
-            }
+            ensure_resolved_step_trust(
+                &repo.root,
+                &options.harness_config,
+                role,
+                &profile,
+                &harness_options,
+                step.permission,
+            )
+            .context(crate::harness_adapters::approval::ApprovalStop)?;
             if !image_attachments.is_empty() {
                 let validation = options
                     .model_catalog
@@ -6958,10 +7017,7 @@ impl TaskRunner {
         let (event_sender, mut event_receiver) = mpsc::unbounded_channel();
         request.execution.output.event_sender = Some(event_sender);
         let (live_sender, live_receiver) = std::sync::mpsc::channel();
-        if interactive
-            && request.harness.uses_provider_defaults()
-            && control.live_answer_receiver.is_some()
-        {
+        if interactive && control.live_answer_receiver.is_some() {
             request.execution.control.muse_consent =
                 control.tui_owned && control.event_sender.is_some();
             request.execution.control.live_answer_receiver =
@@ -7332,6 +7388,15 @@ impl TaskRunner {
                 Some(HarnessRole::ConflictResolution),
                 options,
             )?;
+            ensure_resolved_step_trust(
+                &options.catalog_root,
+                &options.harness_config,
+                Some(HarnessRole::ConflictResolution),
+                &profile,
+                &profile.harness_options(),
+                PermissionPosture::WorkspaceWrite,
+            )
+            .context(crate::harness_adapters::approval::ApprovalStop)?;
             let schema = crate::structured_output::normalize_schema(serde_json::to_value(
                 schema_for!(ConflictResolutionResult),
             )?)?;
@@ -7522,6 +7587,15 @@ impl TaskRunner {
                 step.harness_role,
                 options,
             )?;
+            ensure_resolved_step_trust(
+                &options.catalog_root,
+                &options.harness_config,
+                step.harness_role,
+                &profile,
+                &harness_options,
+                PermissionPosture::ReadOnly,
+            )
+            .context(crate::harness_adapters::approval::ApprovalStop)?;
             let skill = resolved_step_skill(step, &options.run_options);
 
             let attempt = metadata

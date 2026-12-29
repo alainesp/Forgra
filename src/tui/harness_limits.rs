@@ -65,6 +65,15 @@ impl CopilotLimits {
         false
     }
 
+    pub(super) fn footer_spans(&self, palette: ThemePalette) -> Vec<Span<'static>> {
+        let mut spans = vec![Span::styled(
+            "Copilot ".to_owned(),
+            palette.footer_style(FooterTone::Muted),
+        )];
+        spans.extend(self.detail_row().into_line(palette, Style::default()).spans);
+        spans
+    }
+
     pub(super) fn detail_row(&self) -> HarnessLimitsDetailRow {
         let refresh = self.pending || self.due;
         match &self.sample {
@@ -714,6 +723,7 @@ impl TuiApp {
         codex
             .chain(self.opencode_limits.resets())
             .chain(self.agy_limits.resets())
+            .chain(self.claude_limits.resets())
             .filter_map(|secs| OffsetDateTime::from_unix_timestamp(secs).ok())
             .chain(muse)
             .filter(|reset| *reset > wall)

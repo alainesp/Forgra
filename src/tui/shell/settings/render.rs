@@ -299,7 +299,7 @@ impl TuiApp {
                     _ => "",
                 };
                 let model = profile.model.clone().unwrap_or_else(|| {
-                    if profile.harness == HarnessKind::Copilot {
+                    if profile.harness.real_kind() == HarnessKind::Copilot {
                         "Select model".into()
                     } else {
                         unspecified.to_owned()
@@ -352,12 +352,7 @@ impl TuiApp {
     ) -> (String, String) {
         const GENERAL: &str = "Settings · General";
         const DIFFICULTY: &str = "Plan Difficulty";
-        let defaults = || {
-            (
-                format!("{GENERAL} · Muse trust [m] · Claude trust [c]"),
-                DIFFICULTY.to_owned(),
-            )
-        };
+        let defaults = || (format!("{GENERAL} · Trust [t]"), DIFFICULTY.to_owned());
         let SettingsSelection::Role(role_index) = self.settings.selection else {
             return defaults();
         };

@@ -225,6 +225,15 @@ impl Activity {
                     }
                     Some("compaction") if method == "item/completed" => {
                         out.usage.context_window_compactions += 1;
+                        emit(Event::SemanticTranscript {
+                            step_id: step_id.clone(),
+                            event: crate::artifacts::TranscriptEvent::context_compaction()
+                                .with_item_id(Some(id.to_owned())),
+                        })?;
+                        emit(Event::Progress {
+                            step_id: step_id.clone(),
+                            update: Update::Context(None),
+                        })?;
                         publish_usage = true;
                     }
                     _ => {}

@@ -51,7 +51,7 @@ impl HarnessCapability {
         self.available
             || (matches!(
                 self.name.as_str(),
-                "antigravity" | "muse" | "claude" | "copilot"
+                "antigravity" | "opencode" | "muse" | "claude" | "copilot"
             ) && self.path.is_some())
     }
 
@@ -219,6 +219,99 @@ fn collect_config_trust_warnings() -> Vec<String> {
                 .map(|evaluation| evaluation.warnings)
                 .unwrap_or_default(),
         );
+        use crate::harness_adapters::ApprovalPolicy;
+        let uses = |kind: HarnessKind| {
+            config
+                .harness_profiles
+                .values()
+                .any(|profile| profile.harness.real_kind() == kind)
+        };
+        let uses_full = |kind: HarnessKind| {
+            config.harness_profiles.values().any(|profile| {
+                profile.harness.real_kind() == kind
+                    && profile.approval_policy == Some(ApprovalPolicy::FullAccess)
+            })
+        };
+        if uses(HarnessKind::Antigravity) {
+            if !crate::antigravity_trust::trusted(&repo.root) {
+                warnings.push(
+                    "Antigravity writable profiles need repository trust; run `forgra trust antigravity grant repository`."
+                        .into(),
+                );
+            }
+            if uses_full(HarnessKind::Antigravity)
+                && !crate::antigravity_trust::load(&repo.root)
+                    .is_ok_and(|g| g.enabled(crate::antigravity_trust::Scope::WorkflowFullAccess))
+            {
+                warnings.push(
+                    "Antigravity Full Access profiles are configured without a grant; run `forgra trust antigravity grant workflow-full-access`."
+                        .into(),
+                );
+            }
+        }
+        if uses(HarnessKind::Claude) {
+            let grants =
+                crate::claude_trust::update(&repo.root, crate::claude_trust::Action::Inspect, None)
+                    .ok();
+            if !grants
+                .as_ref()
+                .is_some_and(|g| g.enabled(crate::claude_trust::Scope::Repository))
+            {
+                warnings.push(
+                    "Claude Code writable profiles need repository trust; run `forgra trust claude grant repository`."
+                        .into(),
+                );
+            }
+            if uses_full(HarnessKind::Claude)
+                && !grants
+                    .as_ref()
+                    .is_some_and(|g| g.enabled(crate::claude_trust::Scope::WorkflowFullAccess))
+            {
+                warnings.push(
+                    "Claude Code Full Access profiles are configured without a grant; run `forgra trust claude grant workflow-full-access`."
+                        .into(),
+                );
+            }
+        }
+        if uses(HarnessKind::Copilot) {
+            if !crate::copilot_trust::trusted(&repo.root) {
+                warnings.push(
+                    "Copilot writable profiles need repository trust; run `forgra trust copilot grant repository`."
+                        .into(),
+                );
+            }
+            if uses_full(HarnessKind::Copilot)
+                && !crate::copilot_trust::snapshot(&repo.root)
+                    .is_some_and(|g| g.enabled(crate::copilot_trust::Scope::WorkflowFullAccess))
+            {
+                warnings.push(
+                    "Copilot Full Access profiles are configured without a grant; run `forgra trust copilot grant workflow-full-access`."
+                        .into(),
+                );
+            }
+        }
+        if uses(HarnessKind::Muse) {
+            let grants = crate::muse_trust::Grants::for_verified_root(&repo.root).ok();
+            if !grants
+                .as_ref()
+                .is_some_and(|g| g.enabled(crate::muse_trust::Scope::Workspace))
+            {
+                warnings.push(
+                    "Muse writable profiles need workspace trust; run `forgra trust muse grant workspace`."
+                        .into(),
+                );
+            }
+            if uses_full(HarnessKind::Muse)
+                && !grants
+                    .as_ref()
+                    .is_some_and(|g| g.enabled(crate::muse_trust::Scope::WorkflowFullAccess))
+            {
+                warnings.push(
+                    "Muse Full Access profiles are configured without a grant; run `forgra trust muse grant workflow-full-access`."
+                        .into(),
+                );
+            }
+        }
     }
     warnings.extend(collect_jira_host_trust_warnings(&repo.root));
     warnings
@@ -233,12 +326,12 @@ fn push_command_status(
 ) {
     let status = if available {
         "ok"
-    } else if name == "muse" && path.is_some() {
+    } else if path.is_some() {
         "check"
     } else {
         "missing"
     };
-    let _ = writeln!(out, "  {status:7} {name:8} {}", version.unwrap_or("-"));
+    let _ = writeln!(out, "  {status:7} {name:12} {}", version.unwrap_or("-"));
     if let Some(path) = path {
         let _ = writeln!(out, "           path: {path}");
     }
@@ -343,18 +436,18 @@ fn normalize_version_line(bytes: &[u8]) -> Option<String> {
 }
 
 fn check_harness(harness: HarnessKind, options: DoctorOptions) -> HarnessCapability {
-    if harness == HarnessKind::Codex {
+    if harness.real_kind() == HarnessKind::Codex {
         return check_codex_harness(options);
     }
     let name = harness.harness_id();
-    if harness == HarnessKind::Muse {
+    if harness.real_kind() == HarnessKind::Muse {
         return check_muse_harness();
     }
-    if harness == HarnessKind::Claude {
+    if harness.real_kind() == HarnessKind::Claude {
         return crate::claude::diagnose();
     }
     let status = command_status(harness.command_name(), VERSION_ARGS);
-    if harness == HarnessKind::Copilot {
+    if harness.real_kind() == HarnessKind::Copilot {
         let trusted = current_utf8_dir().is_ok_and(|cwd| crate::copilot_trust::trusted(&cwd));
         let probe = if status.version.is_some() {
             std::thread::spawn(|| -> anyhow::Result<_> {
@@ -920,6 +1013,17 @@ mod tests {
             Readiness::Unavailable
         );
         assert!(!muse_capability(None, None).executable_available());
+        // Installed-but-unconfirmed OpenCode counts as executable-available.
+        let opencode = HarnessCapability {
+            name: "opencode".into(),
+            path: Some("fake-opencode".into()),
+            available: false,
+            version: None,
+            auth: "unknown".into(),
+            adapter: String::new(),
+        };
+        assert!(opencode.executable_available() && !opencode.available);
+        assert_eq!(opencode.readiness(), Readiness::Unknown);
 
         // Attention-producing auth still takes precedence over Ready.
         let mut attention = installed.clone();

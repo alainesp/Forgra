@@ -233,9 +233,42 @@ pub(super) struct ProviderHealth {
     persistence_blocked: bool,
     dirty: bool,
     pub(super) warning: Option<String>,
+    discoveries: BTreeMap<HarnessKind, (u64, crate::harness_catalog::DiscoveryState)>,
 }
 
 impl ProviderHealth {
+    /// Latest per-provider discovery state (failed/empty/fresh). Loading is
+    /// represented by the absence of a state while a refresh is pending.
+    pub(super) fn discovery_state(
+        &self,
+        harness: HarnessKind,
+    ) -> Option<(u64, crate::harness_catalog::DiscoveryState)> {
+        self.discoveries.get(&harness.real_kind()).copied()
+    }
+
+    pub(super) fn muse_discovery(&self) -> Option<(u64, crate::harness_catalog::DiscoveryState)> {
+        self.discovery_state(HarnessKind::Muse)
+    }
+
+    pub(super) fn record_discoveries(
+        &mut self,
+        discoveries: &BTreeMap<HarnessKind, (u64, crate::harness_catalog::DiscoveryState)>,
+    ) {
+        for (harness, outcome) in discoveries {
+            let slot = self
+                .discoveries
+                .entry(harness.real_kind())
+                .or_insert((0, outcome.1));
+            if outcome.0 >= slot.0 {
+                *slot = *outcome;
+            }
+        }
+    }
+
+    pub(super) fn clear_discoveries(&mut self) {
+        self.discoveries.clear();
+    }
+
     pub(super) fn load(base: &Utf8Path, catalog: &HarnessCatalog, owner: bool) -> Self {
         if !owner {
             return Self {

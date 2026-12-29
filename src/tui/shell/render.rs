@@ -182,18 +182,19 @@ pub(in crate::tui) fn push_doctor_status(
     path: Option<&str>,
     palette: ThemePalette,
 ) {
-    let status = if available { "ok      " } else { "missing " };
-    let status_color = if available {
-        palette.success
+    let (status, status_color) = if available {
+        ("ok      ", palette.success)
+    } else if path.is_some() {
+        ("check   ", palette.warning)
     } else {
-        palette.error
+        ("missing ", palette.error)
     };
     lines.push(Line::from(vec![
         Span::styled(status, Style::default().fg(status_color)),
-        Span::raw(format!("{name:8} {}", version.unwrap_or("-"))),
+        Span::raw(format!("{name:12} {}", version.unwrap_or("-"))),
     ]));
     if let Some(path) = path {
-        lines.push(Line::from(format!("         path: {path}")));
+        lines.push(Line::from(format!("             path: {path}")));
     }
 }
 
@@ -1915,13 +1916,6 @@ impl TuiApp {
                     .iter()
                     .find(|cap| cap.name == h.harness_id())
                 {
-                    if *h == HarnessKind::Muse {
-                        lines.push(Line::from(format!(
-                            "muse: MSP / {} models / authentication and repository trust unconfirmed",
-                            self.model_source(*h)
-                        )));
-                        continue;
-                    }
                     lines.push(Line::from(format!(
                         "{}: {} / {} models",
                         cap.name,
@@ -2549,6 +2543,13 @@ impl TuiApp {
                     view: LimitsView::Codex,
                 });
             }
+            if self.show_copilot_limits() {
+                providers.push(FooterRenderedField {
+                    field,
+                    spans: self.copilot_limits.footer_spans(self.palette),
+                    view: LimitsView::Copilot,
+                });
+            }
             let opencode_present = opencode_minimum > 0;
             let agy_present = !agy.is_empty();
             if !agy_present && !opencode_present {
@@ -2745,11 +2746,6 @@ impl TuiApp {
         if view == LimitsView::Overview {
             detail.extend(self.codex_overview_rows(overlay.codex_read_due, now_epoch));
             codex_rows_end = Some(detail.len());
-            if self.show_copilot_limits() {
-                detail.push(HarnessLimitsDetailRow::Text(String::new()));
-                detail.push(HarnessLimitsDetailRow::Text("Copilot".into()));
-                detail.push(self.copilot_limits.detail_row());
-            }
         } else if view == LimitsView::Codex {
             let entries = self
                 .harness_limits
@@ -2768,22 +2764,8 @@ impl TuiApp {
             }
             codex_rows_end = Some(detail.len());
         }
-        if view == LimitsView::Claude
-            || (view == LimitsView::Overview && self.limit_relevance.claude)
-        {
-            if view == LimitsView::Overview {
-                detail.push(HarnessLimitsDetailRow::Text(String::new()));
-                detail.push(HarnessLimitsDetailRow::Text("Claude Code".into()));
-            }
-            detail.extend(self.claude_limits.rows(now_epoch));
-        }
-        if view == LimitsView::Muse || (view == LimitsView::Overview && self.limit_relevance.muse) {
-            if view == LimitsView::Overview {
-                detail.push(HarnessLimitsDetailRow::Text(String::new()));
-                detail.push(HarnessLimitsDetailRow::Text("Muse".into()));
-            }
-            detail.extend(self.muse_limits_detail_rows(now_ms));
-        }
+        // Canonical provider order: Codex, Antigravity, OpenCode, Muse,
+        // Claude Code, Copilot.
         if self.agy_limits.shows_in(view) {
             if view == LimitsView::Overview {
                 detail.push(HarnessLimitsDetailRow::Text(String::new()));
@@ -2806,6 +2788,37 @@ impl TuiApp {
                 self.opencode_limits
                     .detail_rows(&self.limit_relevance.opencode_models, now_epoch),
             );
+        }
+        if view == LimitsView::Muse || (view == LimitsView::Overview && self.limit_relevance.muse) {
+            if view == LimitsView::Overview {
+                detail.push(HarnessLimitsDetailRow::Text(String::new()));
+                detail.push(HarnessLimitsDetailRow::Text("Muse".into()));
+            }
+            detail.extend(self.muse_limits_detail_rows(now_ms));
+        }
+        if view == LimitsView::Claude
+            || (view == LimitsView::Overview && self.limit_relevance.claude)
+        {
+            if view == LimitsView::Overview {
+                detail.push(HarnessLimitsDetailRow::Text(String::new()));
+                detail.push(HarnessLimitsDetailRow::Text("Claude Code".into()));
+            }
+            detail.extend(self.claude_limits.rows(now_epoch));
+        }
+        if view == LimitsView::Copilot
+            || (view == LimitsView::Overview && self.show_copilot_limits())
+        {
+            if view == LimitsView::Overview {
+                detail.push(HarnessLimitsDetailRow::Text(String::new()));
+                detail.push(HarnessLimitsDetailRow::Text("Copilot".into()));
+            }
+            if view == LimitsView::Overview && !self.owns_workspace() {
+                detail.push(HarnessLimitsDetailRow::Text(
+                    OWNER_LIMITS_UNAVAILABLE.into(),
+                ));
+            } else {
+                detail.push(self.copilot_limits.detail_row());
+            }
         }
         let reset_index = detail
             .iter()
@@ -2880,6 +2893,7 @@ impl TuiApp {
             LimitsView::Muse => "Muse Harness Limits",
             LimitsView::Antigravity => "Antigravity Harness Limits",
             LimitsView::OpenCode => "OpenCode Harness Limits",
+            LimitsView::Copilot => "Copilot Harness Limits",
         });
         if overlay.max_scroll > 0 {
             let start = overlay.scroll.saturating_add(1);

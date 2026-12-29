@@ -2,8 +2,8 @@ use super::*;
 use crate::artifacts::{TaskKind, TaskMetadata};
 use crate::git::run_git_status_at;
 use crate::harness_adapters::{
-    HarnessAdapterMap, HarnessExecution, HarnessLiveAnswer, HarnessRequest, HarnessStreamEvent,
-    approval,
+    HarnessAdapterMap, HarnessExecution, HarnessLiveAnswer, HarnessOutput, HarnessRequest,
+    HarnessStreamEvent, approval,
 };
 use crate::muse::fixture;
 use crate::workflows::types::{
@@ -67,6 +67,34 @@ fn turn(root: &Utf8Path, text: &str) {
             "turnId":"t","terminal":"completed","viewCursor":"done"}}),
         ],
     );
+}
+
+#[tokio::test]
+async fn muse_multiple_final_answers_json_output_returns_last_document() -> Result<()> {
+    let (_dir, root) = crate::test_support::temp_git_repo();
+    let first_document = json!({"ok":false,"attempt":1});
+    let last_document = json!({"ok":true,"attempt":2});
+    let req = request(&root, "ask");
+    reply(
+        &root,
+        "turn/start",
+        json!({"commandId":"$command","turnId":"t",
+        "status":"accepted","startedNewTurn":true,"disposition":"started"}),
+        &[
+            json!({"jsonrpc":"2.0","method":"item/completed","params":{"sessionId":"chat",
+            "item":{"turnId":"t","kind":"agentMessage","messagePhase":"finalAnswer",
+            "itemId":"agent-first","revision":2,"text":first_document.to_string(),"status":"completed"}}}),
+            json!({"jsonrpc":"2.0","method":"item/completed","params":{"sessionId":"chat",
+            "item":{"turnId":"t","kind":"agentMessage","messagePhase":"finalAnswer",
+            "itemId":"agent-last","revision":2,"text":last_document.to_string(),"status":"completed"}}}),
+            json!({"jsonrpc":"2.0","method":"turn/completed","params":{"sessionId":"chat",
+            "turnId":"t","terminal":"completed","viewCursor":"done"}}),
+        ],
+    );
+    let response = HarnessAdapterMap::real().execute(req).await?;
+    assert_eq!(response.output, Some(HarnessOutput::Json(last_document)));
+    assert_ne!(response.output, Some(HarnessOutput::Json(first_document)));
+    Ok(())
 }
 
 fn requests(root: &Utf8Path, method: &str) -> Vec<Value> {

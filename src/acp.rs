@@ -2367,12 +2367,81 @@ async fn run_connected_with_session<
 }
 
 pub(crate) fn parse_json_output(text: &str) -> Option<Value> {
-    let text = text.trim();
-    let text = text
-        .strip_prefix("```json")
-        .and_then(|s| s.strip_suffix("```"))
-        .unwrap_or(text);
-    serde_json::from_str(text.trim()).ok()
+    let text = blank_json_fence_lines(text)?;
+    last_complete_json_value(&text)
+}
+
+fn blank_json_fence_lines(text: &str) -> Option<String> {
+    let mut blanked = String::with_capacity(text.len());
+    let mut fence: Option<(u8, usize)> = None;
+    for line in text.lines() {
+        if let Some((indent, marker, run, rest)) = fence_candidate(line) {
+            if indent > 3 {
+                return None;
+            }
+            match fence {
+                None => {
+                    if !is_json_fence_opening(rest) {
+                        return None;
+                    }
+                    fence = Some((marker, run));
+                }
+                Some((opening_marker, opening_run)) => {
+                    if marker != opening_marker
+                        || run < opening_run
+                        || !rest.bytes().all(|b| b == b' ' || b == b'\t')
+                    {
+                        return None;
+                    }
+                    fence = None;
+                }
+            }
+            blanked.push('\n');
+            continue;
+        }
+        blanked.push_str(line);
+        blanked.push('\n');
+    }
+    if fence.is_some() {
+        return None;
+    }
+    Some(blanked)
+}
+
+fn fence_candidate(line: &str) -> Option<(usize, u8, usize, &str)> {
+    let bytes = line.as_bytes();
+    let mut start = 0;
+    while start < bytes.len() && bytes[start] == b' ' {
+        start += 1;
+    }
+    if start >= bytes.len() || (bytes[start] != b'`' && bytes[start] != b'~') {
+        return None;
+    }
+    let marker = bytes[start];
+    let mut end = start;
+    while end < bytes.len() && bytes[end] == marker {
+        end += 1;
+    }
+    if end - start < 3 {
+        return None;
+    }
+    Some((start, marker, end - start, &line[end..]))
+}
+
+fn is_json_fence_opening(rest: &str) -> bool {
+    let rest = rest.trim_start_matches([' ', '\t']);
+    let Some(label) = rest.get(..4) else {
+        return false;
+    };
+    label.eq_ignore_ascii_case("json") && rest[4..].bytes().all(|b| b == b' ' || b == b'\t')
+}
+
+fn last_complete_json_value(text: &str) -> Option<Value> {
+    let mut last = None;
+    for value in serde_json::Deserializer::from_str(text).into_iter::<Value>() {
+        last = Some(value.ok()?);
+    }
+    last
 }
 
 fn prompt_blocks(text: &str, images: &[HarnessImageAttachment]) -> Result<Vec<Value>> {

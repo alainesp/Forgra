@@ -1,5 +1,6 @@
 mod chat_host;
 mod idle_recovery;
+mod json_output;
 mod permissions;
 mod progress;
 mod providers;

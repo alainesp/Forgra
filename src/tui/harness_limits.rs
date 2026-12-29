@@ -65,23 +65,50 @@ impl CopilotLimits {
         false
     }
 
-    pub(super) fn label(&self) -> String {
+    pub(super) fn detail_row(&self) -> HarnessLimitsDetailRow {
         let refresh = self.pending || self.due;
         match &self.sample {
-            Some((at, text)) => format!(
-                "{text} · {}{}",
-                relative_elapsed_text(at.elapsed()),
+            Some((at, text)) => {
+                let base = format!("{text} · {}", relative_elapsed_text(at.elapsed()));
                 if refresh {
-                    " · refreshing"
+                    HarnessLimitsDetailRow::Styled(vec![(
+                        format!("{base} · refreshing"),
+                        DetailTextStyle::Heading,
+                    )])
                 } else if self.stale {
-                    " · stale"
+                    HarnessLimitsDetailRow::Styled(vec![
+                        (format!("{base} · "), DetailTextStyle::Heading),
+                        ("stale".to_owned(), DetailTextStyle::Error),
+                    ])
                 } else {
-                    ""
+                    HarnessLimitsDetailRow::Styled(vec![(base, DetailTextStyle::Heading)])
                 }
-            ),
-            None if refresh => "Refreshing account limits".into(),
-            None => "Account limits unavailable".into(),
+            }
+            None if refresh => HarnessLimitsDetailRow::Styled(vec![(
+                "Refreshing account limits".to_owned(),
+                DetailTextStyle::Heading,
+            )]),
+            None => HarnessLimitsDetailRow::Styled(vec![(
+                "Account limits unavailable".to_owned(),
+                DetailTextStyle::Error,
+            )]),
         }
+    }
+}
+
+#[cfg(test)]
+impl CopilotLimits {
+    pub(in crate::tui) fn set_state_for_test(
+        &mut self,
+        sample: Option<String>,
+        pending: bool,
+        due: bool,
+        stale: bool,
+    ) {
+        self.sample = sample.map(|text| (Instant::now(), text));
+        self.pending = pending;
+        self.due = due;
+        self.stale = stale;
     }
 }
 impl TuiApp {
@@ -2866,5 +2893,148 @@ mod refresh_tests {
         let detail = harness_limits_detail_lines_at(&entries, false, None, None, 0).join("\n");
         assert!(detail.contains("  5h      94% left"));
         assert!(detail.contains("  weekly  99% left"));
+    }
+
+    fn copilot_segments(limits: &CopilotLimits) -> Vec<(String, DetailTextStyle)> {
+        match limits.detail_row() {
+            HarnessLimitsDetailRow::Styled(segments) => segments,
+            _ => panic!("expected a styled Copilot row"),
+        }
+    }
+
+    fn copilot_row_text(limits: &CopilotLimits) -> String {
+        copilot_segments(limits)
+            .iter()
+            .map(|(text, _)| text.as_str())
+            .collect()
+    }
+
+    fn copilot_with_sample() -> CopilotLimits {
+        CopilotLimits {
+            sample: Some((
+                Instant::now(),
+                "Premium requests remaining 3 / 10".to_owned(),
+            )),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn copilot_limits_unavailable_row_is_a_single_error_span() {
+        let palette = ThemePalette::default();
+        let limits = CopilotLimits::default();
+        assert_eq!(
+            copilot_segments(&limits),
+            vec![(
+                "Account limits unavailable".to_owned(),
+                DetailTextStyle::Error
+            )]
+        );
+        let line = limits
+            .detail_row()
+            .into_line(palette, palette.muted_style());
+        assert_eq!(line.spans.len(), 1);
+        assert_eq!(line.spans[0].content, "Account limits unavailable");
+        assert_eq!(line.spans[0].style.fg, Some(palette.error));
+        assert_eq!(line.to_string(), "Account limits unavailable");
+    }
+
+    #[test]
+    fn copilot_limits_stale_row_marks_only_the_stale_token_as_error() {
+        let palette = ThemePalette::default();
+        let mut limits = copilot_with_sample();
+        limits.stale = true;
+        assert_eq!(
+            copilot_row_text(&limits),
+            "Premium requests remaining 3 / 10 · just now · stale"
+        );
+        assert_eq!(
+            copilot_segments(&limits),
+            vec![
+                (
+                    "Premium requests remaining 3 / 10 · just now · ".to_owned(),
+                    DetailTextStyle::Heading
+                ),
+                ("stale".to_owned(), DetailTextStyle::Error),
+            ]
+        );
+        let line = limits
+            .detail_row()
+            .into_line(palette, palette.muted_style());
+        assert_eq!(line.spans.len(), 2);
+        assert_eq!(line.spans[0].style.fg, Some(palette.accent));
+        assert_eq!(line.spans[1].content, "stale");
+        assert_eq!(line.spans[1].style.fg, Some(palette.error));
+    }
+
+    #[test]
+    fn copilot_limits_loading_and_success_rows_have_no_error_span() {
+        let palette = ThemePalette::default();
+        for pending in [true, false] {
+            let limits = CopilotLimits {
+                pending,
+                due: !pending,
+                ..Default::default()
+            };
+            assert_eq!(
+                copilot_segments(&limits),
+                vec![(
+                    "Refreshing account limits".to_owned(),
+                    DetailTextStyle::Heading
+                )],
+                "pending={pending}"
+            );
+            let line = limits
+                .detail_row()
+                .into_line(palette, palette.muted_style());
+            assert!(
+                line.spans
+                    .iter()
+                    .all(|span| span.style.fg == Some(palette.accent)),
+                "pending={pending}: {:?}",
+                line.spans
+            );
+        }
+
+        for pending in [true, false] {
+            let mut limits = copilot_with_sample();
+            limits.pending = pending;
+            limits.due = !pending;
+            limits.stale = true;
+            assert_eq!(
+                copilot_row_text(&limits),
+                "Premium requests remaining 3 / 10 · just now · refreshing",
+                "pending={pending}"
+            );
+            assert!(
+                copilot_segments(&limits)
+                    .iter()
+                    .all(|(_, style)| *style == DetailTextStyle::Heading),
+                "pending={pending}"
+            );
+        }
+
+        let limits = copilot_with_sample();
+        assert_eq!(
+            copilot_segments(&limits),
+            vec![(
+                "Premium requests remaining 3 / 10 · just now".to_owned(),
+                DetailTextStyle::Heading
+            )]
+        );
+        assert_eq!(
+            copilot_row_text(&limits),
+            "Premium requests remaining 3 / 10 · just now"
+        );
+        let line = limits
+            .detail_row()
+            .into_line(palette, palette.muted_style());
+        assert!(
+            line.spans
+                .iter()
+                .all(|span| span.style.fg == Some(palette.accent)),
+            "{:?}",
+            line.spans
+        );
     }
 }

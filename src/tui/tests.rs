@@ -12,6 +12,7 @@ mod composer_commands;
 mod composer_editing;
 mod configuration;
 mod confirmations;
+mod copilot_limits;
 mod dashboard;
 mod dashboard_actions;
 mod dashboard_cards;

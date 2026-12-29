@@ -2750,7 +2750,7 @@ impl TuiApp {
             if self.show_copilot_limits() {
                 detail.push(HarnessLimitsDetailRow::Text(String::new()));
                 detail.push(HarnessLimitsDetailRow::Text("Copilot".into()));
-                detail.push(HarnessLimitsDetailRow::Text(self.copilot_limits.label()));
+                detail.push(self.copilot_limits.detail_row());
             }
         } else if view == LimitsView::Codex {
             let entries = self

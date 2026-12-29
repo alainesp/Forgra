@@ -299,6 +299,26 @@ pub(super) enum ConfirmAction {
         task_key: TaskKey,
     },
     QuitAfterAbortAllTasks,
+    OpenCodePostureSwitch {
+        tab_id: u64,
+    },
+    CloseTabWithBackground {
+        tab_id: u64,
+    },
+    ClearChatWithBackground {
+        tab_id: u64,
+    },
+    FreshChatWithBackground {
+        tab_id: u64,
+    },
+    SwitchWorktreeWithBackground {
+        tab_id: u64,
+        session_id: Uuid,
+    },
+    StopOpenCodeBackground {
+        tab_id: u64,
+    },
+    QuitWithOpenCodeBackground,
 }
 
 impl ConfirmAction {
@@ -329,7 +349,14 @@ impl ConfirmAction {
             | Self::ReplaceGlobalDefaults
             | Self::PruneIdleWorktrees
             | Self::ContinueLimitRisk { .. }
-            | Self::QuitAfterAbortAllTasks => None,
+            | Self::QuitAfterAbortAllTasks
+            | Self::OpenCodePostureSwitch { .. }
+            | Self::CloseTabWithBackground { .. }
+            | Self::ClearChatWithBackground { .. }
+            | Self::FreshChatWithBackground { .. }
+            | Self::SwitchWorktreeWithBackground { .. }
+            | Self::StopOpenCodeBackground { .. }
+            | Self::QuitWithOpenCodeBackground => None,
         }
     }
 
@@ -359,7 +386,14 @@ impl ConfirmAction {
             | Self::DeleteUntrackedPaths { .. }
             | Self::ReplaceGlobalDefaults
             | Self::PruneIdleWorktrees
-            | Self::QuitAfterAbortAllTasks => None,
+            | Self::QuitAfterAbortAllTasks
+            | Self::OpenCodePostureSwitch { .. }
+            | Self::CloseTabWithBackground { .. }
+            | Self::ClearChatWithBackground { .. }
+            | Self::FreshChatWithBackground { .. }
+            | Self::SwitchWorktreeWithBackground { .. }
+            | Self::StopOpenCodeBackground { .. }
+            | Self::QuitWithOpenCodeBackground => None,
         }
     }
 
@@ -389,8 +423,28 @@ impl ConfirmAction {
             | Self::ReplaceGlobalDefaults
             | Self::PruneIdleWorktrees
             | Self::ContinueLimitRisk { .. }
-            | Self::QuitAfterAbortAllTasks => None,
+            | Self::QuitAfterAbortAllTasks
+            | Self::OpenCodePostureSwitch { .. }
+            | Self::CloseTabWithBackground { .. }
+            | Self::ClearChatWithBackground { .. }
+            | Self::FreshChatWithBackground { .. }
+            | Self::SwitchWorktreeWithBackground { .. }
+            | Self::StopOpenCodeBackground { .. }
+            | Self::QuitWithOpenCodeBackground => None,
         }
+    }
+
+    pub(super) fn requires_default_cancel(&self) -> bool {
+        matches!(
+            self,
+            Self::OpenCodePostureSwitch { .. }
+                | Self::CloseTabWithBackground { .. }
+                | Self::ClearChatWithBackground { .. }
+                | Self::FreshChatWithBackground { .. }
+                | Self::SwitchWorktreeWithBackground { .. }
+                | Self::StopOpenCodeBackground { .. }
+                | Self::QuitWithOpenCodeBackground
+        )
     }
 
     pub(super) fn is_quit_action(&self) -> bool {
@@ -399,6 +453,7 @@ impl ConfirmAction {
             Self::QuitWithLiveInteractive
                 | Self::QuitWithLiveTerminals
                 | Self::QuitAfterAbortAllTasks
+                | Self::QuitWithOpenCodeBackground
         )
     }
 
@@ -431,7 +486,14 @@ impl ConfirmAction {
             | Self::ClosePane { .. }
             | Self::QuitWithLiveInteractive
             | Self::QuitWithLiveTerminals
-            | Self::ViewImplementationDiffs { .. } => None,
+            | Self::ViewImplementationDiffs { .. }
+            | Self::OpenCodePostureSwitch { .. }
+            | Self::CloseTabWithBackground { .. }
+            | Self::ClearChatWithBackground { .. }
+            | Self::FreshChatWithBackground { .. }
+            | Self::SwitchWorktreeWithBackground { .. }
+            | Self::StopOpenCodeBackground { .. }
+            | Self::QuitWithOpenCodeBackground => None,
         }
     }
 }

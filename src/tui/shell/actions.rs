@@ -128,19 +128,86 @@ impl TuiApp {
             ConfirmAction::KillProcess { tab_id } => {
                 self.kill_process_tab(tab_id);
             }
+            ConfirmAction::OpenCodePostureSwitch { tab_id } => {
+                if let Some((pending_tab, responder)) = self.pending_opencode_posture_switch.take()
+                    && pending_tab == tab_id
+                {
+                    let _ = responder.send(true);
+                }
+            }
+            ConfirmAction::CloseTabWithBackground { tab_id } => {
+                if let Some(tab) = self.codex_session_tab_mut_by_id(tab_id) {
+                    super::super::codex_session::close_opencode_host(tab);
+                }
+                // Preserve the existing unsent-draft and worktree-return
+                // confirmations after the background work is stopped.
+                self.close_tab_by_id(tab_id);
+            }
+            ConfirmAction::ClearChatWithBackground { tab_id } => {
+                if let Some(tab) = self.codex_session_tab_mut_by_id(tab_id) {
+                    super::super::codex_session::close_opencode_host(tab);
+                }
+                self.activate_tab_by_id(tab_id);
+                let done = self.pending_clear_chat_done.take();
+                self.clear_chat_with_done(done.unwrap_or_else(|| Box::new(|_| {})));
+            }
+            ConfirmAction::FreshChatWithBackground { tab_id } => {
+                if let Some((_, rest, intent)) = self.pending_opencode_fresh.take() {
+                    if let Some(tab) = self.codex_session_tab_mut_by_id(tab_id) {
+                        super::super::codex_session::close_opencode_host(tab);
+                    }
+                    self.activate_tab_by_id(tab_id);
+                    if let Err(error) = self.submit_interactive_launch(None, &rest, app_tx, intent)
+                    {
+                        self.error_message = Some(format!("{error:#}"));
+                    }
+                }
+            }
+            ConfirmAction::SwitchWorktreeWithBackground { tab_id, session_id } => {
+                self.pending_opencode_worktree_switch = None;
+                if let Some(tab) = self.codex_session_tab_mut_by_id(tab_id) {
+                    super::super::codex_session::close_opencode_host(tab);
+                }
+                self.opencode_worktree_switch_approved = Some(session_id);
+                self.tree_key(crossterm::event::KeyCode::Enter);
+                self.opencode_worktree_switch_approved = None;
+            }
+            ConfirmAction::StopOpenCodeBackground { tab_id } => {
+                if let Some(tab) = self.codex_session_tab_ref_by_id(tab_id)
+                    && let Some(host) = &tab.opencode_host
+                    && let Ok(receiver) = host.stop_background()
+                {
+                    std::thread::spawn(move || {
+                        let _ = receiver.blocking_recv();
+                    });
+                }
+            }
+            ConfirmAction::QuitWithOpenCodeBackground => {
+                self.pending_plan_choice = None;
+                let mut receipts = self.shutdown_all_opencode_hosts();
+                self.opencode_quit_receipts.append(&mut receipts);
+                if self.request_quit_after_background() {
+                    return Ok(self.finish_quit_with_host_receipts());
+                }
+                return Ok(false);
+            }
             ConfirmAction::ClosePane { pane_id } => {
                 self.force_close_pane(pane_id);
             }
             ConfirmAction::QuitWithLiveInteractive => {
                 self.pending_plan_choice = None;
+                let mut receipts = self.shutdown_all_opencode_hosts();
+                self.opencode_quit_receipts.append(&mut receipts);
                 self.kill_all_codex_session_tabs();
-                return Ok(true);
+                return Ok(self.finish_quit_with_host_receipts());
             }
             ConfirmAction::QuitWithLiveTerminals => {
                 self.pending_plan_choice = None;
+                let mut receipts = self.shutdown_all_opencode_hosts();
+                self.opencode_quit_receipts.append(&mut receipts);
                 self.kill_all_codex_session_tabs();
                 self.kill_all_process_tabs();
-                return Ok(true);
+                return Ok(self.finish_quit_with_host_receipts());
             }
             ConfirmAction::RetryPlanChild { parent, result } => {
                 if !self.ensure_workspace_owner("retry Plan subtask") {
@@ -277,10 +344,12 @@ impl TuiApp {
             }
             ConfirmAction::QuitAfterAbortAllTasks => {
                 self.pending_plan_choice = None;
+                let mut receipts = self.shutdown_all_opencode_hosts();
+                self.opencode_quit_receipts.append(&mut receipts);
                 self.abort_all_active_tasks();
                 self.kill_all_codex_session_tabs();
                 self.kill_all_process_tabs();
-                if self.active_tasks.is_empty() {
+                if self.active_tasks.is_empty() && self.opencode_quit_receipts.is_empty() {
                     return Ok(true);
                 }
                 self.pending_quit = Some(PendingQuit {
@@ -294,6 +363,16 @@ impl TuiApp {
         }
         self.show_next_pending_limit_confirmation();
         Ok(false)
+    }
+
+    fn finish_quit_with_host_receipts(&mut self) -> bool {
+        if self.opencode_quit_receipts.is_empty() {
+            return true;
+        }
+        self.pending_quit = Some(PendingQuit {
+            deadline: Instant::now() + Duration::from_secs(10),
+        });
+        false
     }
 
     fn delete_untracked_paths(&mut self, paths: Vec<String>) {

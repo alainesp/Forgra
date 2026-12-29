@@ -1074,6 +1074,7 @@ mod tests {
             attachments: Vec::new(),
             live_tab_id: None,
             turns,
+            background_usage: Vec::new(),
             prompt_snapshot: Box::new(
                 crate::prompt_catalog::PromptCatalog::load_from_owner(camino::Utf8Path::new("."))
                     .unwrap()

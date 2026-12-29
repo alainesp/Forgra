@@ -367,6 +367,38 @@ impl TuiApp {
         if self.return_before(chat_tree::After::Quit) {
             return false;
         }
+        let background: Vec<String> = self
+            .tabs
+            .iter()
+            .filter_map(|tab| match &tab.kind {
+                MainTabKind::CodexSession(chat)
+                    if chat.harness == InteractiveHarness::OpenCode
+                        && chat.opencode_background.has_active() =>
+                {
+                    Some(format!(
+                        "{} ({})",
+                        chat.title,
+                        chat.opencode_background.summary()
+                    ))
+                }
+                _ => None,
+            })
+            .collect();
+        if !background.is_empty() {
+            self.confirmation = Some((
+                format!(
+                    "OpenCode background work is running in {} chat(s): {}. Stop it and quit?",
+                    background.len(),
+                    background.join("; ")
+                ),
+                ConfirmAction::QuitWithOpenCodeBackground,
+            ));
+            return false;
+        }
+        self.request_quit_after_background()
+    }
+
+    pub(in crate::tui) fn request_quit_after_background(&mut self) -> bool {
         if self.tabs.iter().any(|tab| self.has_unsent_chat(tab)) {
             let (message, action) = if !self.active_tasks.is_empty() {
                 (
@@ -411,7 +443,16 @@ impl TuiApp {
             false
         } else {
             self.pending_plan_choice = None;
-            true
+            let receipts = self.shutdown_all_opencode_hosts();
+            self.opencode_quit_receipts.extend(receipts);
+            if self.opencode_quit_receipts.is_empty() {
+                true
+            } else {
+                self.pending_quit = Some(PendingQuit {
+                    deadline: Instant::now() + Duration::from_secs(10),
+                });
+                false
+            }
         }
     }
 

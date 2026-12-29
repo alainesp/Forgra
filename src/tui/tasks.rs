@@ -5623,7 +5623,18 @@ impl TuiApp {
                     |recent| format!("Task: {}", self.projected_task_display_name(recent)),
                 ),
             MainTabKind::CodexSession(tab) => {
-                agent_session_tab_title(self.icon_mode, codex_session_agent_state(tab), &tab.title)
+                let title = agent_session_tab_title(
+                    self.icon_mode,
+                    codex_session_agent_state(tab),
+                    &tab.title,
+                );
+                if !tab.opencode_background.dialogs.is_empty() {
+                    format!("{title} ?")
+                } else if tab.opencode_background.has_active() {
+                    format!("{title} ●")
+                } else {
+                    title
+                }
             }
             MainTabKind::BacklogDetail(detail) => self
                 .backlog_items

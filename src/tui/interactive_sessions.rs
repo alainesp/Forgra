@@ -160,6 +160,8 @@ pub(super) struct InteractiveSessionRecord {
     pub(super) live_tab_id: Option<u64>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub(super) turns: Vec<InteractiveSessionTurnRecord>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(super) background_usage: Vec<RequestUsageRecord>,
     pub(super) prompt_snapshot: Box<PromptSnapshot>,
 }
 
@@ -619,6 +621,7 @@ impl InteractiveSessionRecord {
             attachments,
             live_tab_id: Some(live_tab_id),
             turns: Vec::new(),
+            background_usage: Vec::new(),
             prompt_snapshot,
         }
     }
@@ -1016,6 +1019,21 @@ pub(super) fn interactive_session_usage(
         let cost = task_cost::estimate_interactive_turn_cost(record, turn, period);
         total.tokens.saturating_add_assign(usage);
         total.cost.merge_invocation(cost);
+    }
+    for request in &record.background_usage {
+        let usage = request.usage();
+        if !task_cost::token_usage_present(usage)
+            && request.reported_turn_usd.is_none()
+            && request.reported_turn_usd_partial.is_none()
+        {
+            continue;
+        }
+        total.tokens.saturating_add_assign(usage);
+        total
+            .cost
+            .merge_invocation(Some(task_cost::estimate_background_request_cost(
+                request, period,
+            )));
     }
     total
 }

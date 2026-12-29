@@ -1,4 +1,5 @@
 //! Bidirectional ACP v1 connection owned by one Forgra turn.
+pub(crate) mod chat_host;
 pub(crate) mod claude;
 pub(crate) mod copilot;
 mod dialog;
@@ -529,6 +530,23 @@ pub(crate) fn opencode_writable_warning_event() -> TranscriptEvent {
     )
 }
 
+/// Whether a dialog reply grants a permission or directs new work.
+pub(crate) fn dialog_is_affirmative(dialog: &AcpDialog, reply: &Value) -> bool {
+    if dialog.question.kind == crate::harness_adapters::HarnessQuestionKind::AcpPermission {
+        reply["outcome"]["outcome"] == "selected" && !dialog.permission_denied(reply)
+    } else {
+        reply["action"].as_str() == Some("accept")
+    }
+}
+
+pub(crate) fn dialog_cancelled_reply(dialog: &AcpDialog) -> Value {
+    if dialog.question.kind == crate::harness_adapters::HarnessQuestionKind::AcpPermission {
+        json!({"outcome":{"outcome":"cancelled"}})
+    } else {
+        json!({"action":"decline"})
+    }
+}
+
 pub(crate) trait Host {
     fn steering_request(&self) -> Option<&crate::harness_adapters::HarnessRequest> {
         None
@@ -676,6 +694,12 @@ struct Connection<W = ChildStdin, R = ChildStdout> {
     steering: bool,
     embedded: bool,
     setup: BTreeMap<String, SetupUpdates>,
+    /// Session updates that arrived while a prompt was outstanding but did
+    /// not belong to it. The persistent host drains these as background work.
+    deferred: VecDeque<Value>,
+    /// Only the persistent chat host re-routes non-current updates; one-shot
+    /// callers keep their original ignore/child-update behavior.
+    defer_background: bool,
 }
 
 #[derive(Default)]
@@ -1049,6 +1073,8 @@ impl Connection {
             steering: false,
             embedded: false,
             setup: BTreeMap::new(),
+            deferred: VecDeque::new(),
+            defer_background: false,
         })
     }
 }
@@ -2938,10 +2964,21 @@ async fn run_prompt<W: tokio::io::AsyncWrite + Unpin, R: tokio::io::AsyncRead + 
                 idle.restart(tokio::time::Instant::now(), host);
                 let (dialog, _) = pending.take().expect("active dialog");
                 match answer {
-                    DialogAnswer::Reply(value) => {
+                    DialogAnswer::Reply(mut value) => {
                         // A permission dialog may have been open while a grant was revoked.
                         if provider == Provider::Claude {
                             client.recheck_authorization(&turn, host)?;
+                        } else if provider == Provider::OpenCode
+                            && host.interactive()
+                            && dialog_is_affirmative(&dialog, &value)
+                            && client.recheck_authorization(&turn, host).is_err()
+                        {
+                            value = dialog_cancelled_reply(&dialog);
+                            host.event(TranscriptEvent::tool_output(
+                                Some("approval".into()),
+                                Some("opencode".into()),
+                                "Authorization revoked; affirmative answer blocked.".to_owned(),
+                            ))?;
                         }
                         client
                             .reply_dialog(&dialog, value, &mut result, host)
@@ -2967,10 +3004,16 @@ async fn run_prompt<W: tokio::io::AsyncWrite + Unpin, R: tokio::io::AsyncRead + 
                     {
                         let update = &msg["params"]["update"];
                         if update["_meta"].get("opencode/child-session").is_some() {
+                            if client.defer_background {
+                                client.deferred.push_back(msg);
+                            }
                             continue;
                         }
                         if update["sessionUpdate"] == "usage_update" {
                             if !usage.is_current_turn_update(update, &outstanding_prompts, true) {
+                                if client.defer_background {
+                                    client.deferred.push_back(msg);
+                                }
                                 continue;
                             }
                             let context = record_opencode_context(&mut session, update);
@@ -2993,7 +3036,16 @@ async fn run_prompt<W: tokio::io::AsyncWrite + Unpin, R: tokio::io::AsyncRead + 
                                 settlement_deadline = None;
                                 settlement_done = true;
                             }
+                        } else if client.defer_background {
+                            client.deferred.push_back(msg);
                         }
+                    } else if client.defer_background
+                        && open_code
+                        && msg.get("method").is_some()
+                        && msg.get("id").is_some()
+                        && msg["params"]["sessionId"] == session.session_id
+                    {
+                        client.deferred.push_back(msg);
                     } else if msg.get("method").is_some() && msg.get("id").is_some() {
                         client.unsupported(&msg["id"]).await?;
                     }
@@ -3006,6 +3058,16 @@ async fn run_prompt<W: tokio::io::AsyncWrite + Unpin, R: tokio::io::AsyncRead + 
                     && params["sessionId"] == session.session_id
                     && current_prompt_update(params, &outstanding_prompts)
                     && current_prompt_update(update, &outstanding_prompts);
+                if client.defer_background
+                    && open_code
+                    && msg["method"] == "session/update"
+                    && msg.get("id").is_none()
+                    && params["sessionId"] == session.session_id
+                    && !current_update
+                {
+                    client.deferred.push_back(msg);
+                    continue;
+                }
                 if current_update {
                     idle.update(params, open_code, &outstanding_prompts, host);
                 }
@@ -3141,6 +3203,17 @@ async fn run_prompt<W: tokio::io::AsyncWrite + Unpin, R: tokio::io::AsyncRead + 
                     if msg.get("id").is_some() {
                         client.unsupported(&msg["id"]).await?;
                     }
+                    continue;
+                }
+                if client.defer_background
+                    && open_code
+                    && msg.get("id").is_some()
+                    && !(current_prompt_update(params, &outstanding_prompts)
+                        && current_prompt_update(&params["toolCall"], &outstanding_prompts))
+                {
+                    // Provider requests from a background turn belong to the
+                    // long-lived host, never to this foreground worker.
+                    client.deferred.push_back(msg);
                     continue;
                 }
                 if msg.get("id").is_some() {

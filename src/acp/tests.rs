@@ -1,3 +1,4 @@
+mod chat_host;
 mod idle_recovery;
 mod permissions;
 mod progress;
@@ -122,6 +123,8 @@ fn wire(stream: DuplexStream) -> Wire {
         steering: false,
         embedded: false,
         setup: Default::default(),
+        deferred: Default::default(),
+        defer_background: false,
     }
 }
 

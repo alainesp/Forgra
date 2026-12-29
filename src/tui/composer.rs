@@ -23,16 +23,21 @@ impl CodexSessionTab {
         palette: ThemePalette,
         width: usize,
     ) -> Option<Line<'static>> {
-        if !self.status.is_running() || width == 0 {
+        let background_only = !self.status.is_running() && self.opencode_background.has_active();
+        if (!self.status.is_running() && !background_only) || width == 0 {
             return None;
         }
         let running = tui_running_status_icon(icons, frame);
-        let (icon, label, count) = if self.cancellation_token.is_cancelled() {
+        let (icon, label, count) = if self.cancellation_token.is_cancelled() && !background_only {
             (running, " Stopping", 0)
-        } else if self.pending_question.is_some() {
+        } else if self.pending_question.is_some()
+            || (background_only && !self.opencode_background.dialogs.is_empty())
+        {
             ("?", " Waiting for input", 0)
         } else if self.active_options.as_ref().is_some_and(|o| o.compact) {
             (running, " Compacting", 0)
+        } else if background_only {
+            (running, " Working", self.opencode_background.tools)
         } else {
             (running, " Working", self.active_tools)
         };
@@ -9283,6 +9288,26 @@ impl TuiApp {
         }
         if intent == SubmissionIntent::Replacement && !attached && rest.trim().is_empty() {
             self.error_message = Some("Restore the attachment or enter a fresh prompt.".into());
+            return Ok(());
+        }
+        let fresh_background = if (intent == SubmissionIntent::Replacement
+            || (intent == SubmissionIntent::Replay && saved.is_some()))
+            && harness == InteractiveHarness::OpenCode
+            && session.ask.is_none()
+            && session.opencode_background.has_active()
+        {
+            self.active_pane_tab()
+                .map(|tab| tab.id)
+                .map(|tab_id| (tab_id, session.opencode_background.summary()))
+        } else {
+            None
+        };
+        if let Some((tab_id, summary)) = fresh_background {
+            self.pending_opencode_fresh = Some((tab_id, rest.trim().to_owned(), intent.clone()));
+            self.confirmation = Some((
+                format!("Stop OpenCode background work ({summary}) and start a fresh session?"),
+                ConfirmAction::FreshChatWithBackground { tab_id },
+            ));
             return Ok(());
         }
         if session.is_draft || (!compact && session.status.is_running()) {

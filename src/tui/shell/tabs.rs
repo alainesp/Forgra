@@ -38,6 +38,12 @@ impl TuiApp {
             self.chat_drafts.remove(&session_id);
             self.detach_interactive_session_live_tab(session_id);
         }
+        if let MainTabKind::CodexSession(session) = &mut self.tabs[index].kind
+            && session.harness == InteractiveHarness::OpenCode
+            && session.ask.is_none()
+        {
+            super::super::codex_session::close_opencode_host(session);
+        }
         self.clear_task_output_caches_for_tab(tab_id);
         self.task_transcript_replay_cache.remove(&tab_id);
         self.transcript_fold_states.remove(&tab_id);

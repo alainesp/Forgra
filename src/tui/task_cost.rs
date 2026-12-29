@@ -1502,6 +1502,19 @@ fn token_usage_residual(
     }
 }
 
+pub(in crate::tui) fn estimate_background_request_cost(
+    request: &RequestUsageRecord,
+    period: PricingPeriod,
+) -> UsageCostResult {
+    estimate_request_cost(
+        request,
+        Provider::OpenCode,
+        request.model_id.as_deref(),
+        None,
+        period,
+    )
+}
+
 fn estimate_request_cost(
     request: &RequestUsageRecord,
     fallback_provider: Provider,

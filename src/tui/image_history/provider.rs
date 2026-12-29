@@ -183,6 +183,17 @@ impl DirectImages {
         content: &Value,
         offset: usize,
     ) -> Option<TranscriptEvent> {
+        self.acp_keyed(store, provider, content, offset, Uuid::new_v4().to_string())
+    }
+
+    pub(crate) fn acp_keyed(
+        &mut self,
+        store: &ImageStore,
+        provider: &str,
+        content: &Value,
+        offset: usize,
+        message: String,
+    ) -> Option<TranscriptEvent> {
         let mime = content["mimeType"].as_str().unwrap_or_default();
         let data = mime
             .get(..6)
@@ -190,7 +201,7 @@ impl DirectImages {
             .context("Invalid image MIME type")
             .and_then(|_| bounded(&content["data"]));
         let source = Source::Provider(provider.into());
-        self.capture(store, Uuid::new_v4().to_string(), offset, move || {
+        self.capture(store, message, offset, move || {
             let bytes = data.and_then(|data| inline(&data));
             (source, bytes)
         })

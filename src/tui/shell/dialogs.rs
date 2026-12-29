@@ -8958,17 +8958,37 @@ impl TuiApp {
         &mut self,
         message: &str,
     ) -> ConfirmationButton {
-        let index = self.ensure_dialog_button_focus(
+        let default_index = if self
+            .confirmation
+            .as_ref()
+            .is_some_and(|(_, action)| action.requires_default_cancel())
+        {
+            1
+        } else {
+            0
+        };
+        let index = self.ensure_dialog_button_focus_with_default(
             DialogButtonFocusTarget::Confirmation(message.to_owned()),
             CONFIRMATION_BUTTONS.len(),
+            default_index,
         );
         CONFIRMATION_BUTTONS[index]
     }
 
     fn move_confirmation_button_focus(&mut self, message: &str, delta: isize) {
-        self.move_dialog_button_focus(
+        let default_index = if self
+            .confirmation
+            .as_ref()
+            .is_some_and(|(_, action)| action.requires_default_cancel())
+        {
+            1
+        } else {
+            0
+        };
+        self.move_dialog_button_focus_from_default(
             DialogButtonFocusTarget::Confirmation(message.to_owned()),
             CONFIRMATION_BUTTONS.len(),
+            default_index,
             delta,
         );
     }
@@ -11331,8 +11351,18 @@ impl TuiApp {
             let MainTabKind::CodexSession(session) = &tab.kind else {
                 return None;
             };
-            let turn_generation = session.active_turn_generation?;
-            let pending = session.pending_question.as_ref()?;
+            let (turn_generation, pending) =
+                match (&session.pending_question, session.active_turn_generation) {
+                    (Some(pending), Some(generation)) => (generation, pending),
+                    (None, _) => match (
+                        session.opencode_background.dialogs.front(),
+                        session.opencode_background.dialog_keys.front(),
+                    ) {
+                        (Some(pending), Some(key)) => (*key, pending),
+                        _ => return None,
+                    },
+                    _ => return None,
+                };
             Some(UserQuestionDialog {
                 failed_git: false,
                 failed_plan: false,
@@ -13373,6 +13403,20 @@ impl TuiApp {
                 if let Err(error) = self.stop_queued_run(task_key) {
                     self.error_message = Some(format!("{error:#}"));
                 }
+            }
+            ConfirmAction::OpenCodePostureSwitch { .. } => {
+                if let Some((_, responder)) = self.pending_opencode_posture_switch.take() {
+                    let _ = responder.send(false);
+                }
+            }
+            ConfirmAction::FreshChatWithBackground { .. } => {
+                self.pending_opencode_fresh = None;
+            }
+            ConfirmAction::SwitchWorktreeWithBackground { .. } => {
+                self.pending_opencode_worktree_switch = None;
+            }
+            ConfirmAction::ClearChatWithBackground { .. } => {
+                self.pending_clear_chat_done = None;
             }
             _ => {}
         }

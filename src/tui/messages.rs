@@ -7,6 +7,7 @@ pub(super) struct ChatHistoryResult {
     pub recovered: Option<InteractiveSessionRecord>,
 }
 
+#[allow(clippy::large_enum_variant)]
 pub(super) enum TuiMessage {
     SteeringChanged,
     SteeringPaste(Uuid, Result<composer::steering::Paste, String>),
@@ -959,14 +960,29 @@ impl TuiApp {
                 }
             },
             TuiSessionMessage::CodexEvent { identity, event } => {
+                // Background host events belong to the chat, not to a turn
+                // generation; they route by tab/session identity only.
+                let background = matches!(
+                    event,
+                    CodexSessionEvent::OpenCodeHostStarted { .. }
+                        | CodexSessionEvent::OpenCodeBackgroundState { .. }
+                        | CodexSessionEvent::OpenCodeBackground { .. }
+                        | CodexSessionEvent::OpenCodeBackgroundQuestion { .. }
+                        | CodexSessionEvent::OpenCodeSteerDelivery { .. }
+                        | CodexSessionEvent::OpenCodePostureSwitch { .. }
+                );
                 // A replacement session can reuse a tab and generation. Never
                 // attribute a late provider confirmation to its successor.
-                if self
-                    .codex_session_tab_ref_by_id(identity.tab_id)
-                    .is_some_and(|tab| {
-                        tab.session_id == identity.session_id
-                            && tab.active_turn_index == Some(identity.turn_index)
-                    })
+                if (background
+                    && self
+                        .codex_session_tab_ref_by_id(identity.tab_id)
+                        .is_some_and(|tab| tab.session_id == identity.session_id))
+                    || self
+                        .codex_session_tab_ref_by_id(identity.tab_id)
+                        .is_some_and(|tab| {
+                            tab.session_id == identity.session_id
+                                && tab.active_turn_index == Some(identity.turn_index)
+                        })
                 {
                     self.handle_codex_session_event_with_sender(
                         identity.tab_id,

@@ -2,6 +2,8 @@ use super::dashboard::DashboardFrameCache;
 use super::*;
 use std::sync::atomic::{AtomicBool, Ordering};
 
+pub(super) type ClearChatDone = Box<dyn FnOnce(&mut TuiApp) + Send + Sync>;
+
 pub struct TuiApp {
     pub(super) tree: chat_tree::Switcher,
     pub(super) notifications: notifications::Notifications,
@@ -253,6 +255,12 @@ pub struct TuiApp {
     pub(super) progress_rows: ReadingRows,
     pub(super) confirmation_scroll: usize,
     pub(super) confirmation: Option<(String, ConfirmAction)>,
+    pub(super) pending_opencode_posture_switch: Option<(u64, tokio::sync::oneshot::Sender<bool>)>,
+    pub(super) pending_opencode_fresh: Option<(u64, String, SubmissionIntent)>,
+    pub(super) pending_opencode_worktree_switch: Option<Uuid>,
+    pub(super) opencode_worktree_switch_approved: Option<Uuid>,
+    pub(super) pending_clear_chat_done: Option<ClearChatDone>,
+    pub(super) opencode_quit_receipts: Vec<tokio::sync::oneshot::Receiver<()>>,
     pub(super) pending_quit: Option<PendingQuit>,
     pub(super) step_failure_dialogs: VecDeque<StepFailureDialog>,
     pub(super) completion_result_dialogs: VecDeque<CompletionResultDialog>,
@@ -802,6 +810,12 @@ impl TuiApp {
             progress_rows: ReadingRows::default(),
             confirmation_scroll: 0,
             confirmation: None,
+            pending_opencode_posture_switch: None,
+            pending_opencode_fresh: None,
+            pending_opencode_worktree_switch: None,
+            opencode_worktree_switch_approved: None,
+            pending_clear_chat_done: None,
+            opencode_quit_receipts: Vec::new(),
             pending_quit: None,
             step_failure_dialogs: VecDeque::new(),
             completion_result_dialogs: VecDeque::new(),

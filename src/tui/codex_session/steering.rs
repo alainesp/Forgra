@@ -88,7 +88,10 @@ pub(in crate::tui) fn refresh(tab: &mut CodexSessionTab, items: &[SteeringSubmis
     tab.semantic_transcript_version = tab.semantic_transcript_version.wrapping_add(1);
 }
 
-fn same_policy(launch: &InteractiveLaunchOptions, active: &InteractiveLaunchOptions) -> bool {
+pub(super) fn same_policy(
+    launch: &InteractiveLaunchOptions,
+    active: &InteractiveLaunchOptions,
+) -> bool {
     if let (Some(a), Some(b)) = (&launch.permissions, &active.permissions) {
         return a.same_effective_permissions(b)
             && launch.opencode_launch_id() == active.opencode_launch_id();

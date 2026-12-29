@@ -16,7 +16,14 @@ use serde_json::{Value, json};
 use std::sync::atomic::{AtomicBool, Ordering};
 
 mod acp_chat;
+mod acp_chat_host;
 pub(super) use acp_chat::proposed_plan;
+pub(in crate::tui) use acp_chat_host::close_opencode_host;
+#[cfg(test)]
+pub(super) use acp_chat_host::{
+    background_journal_path, journal_background_usage, merge_background_events,
+    read_background_journal, reconcile_background_journal, seen_background,
+};
 mod live_tools;
 mod muse_chat;
 pub(super) mod steering;
@@ -169,6 +176,9 @@ pub(super) struct CodexSessionTab {
     pub(super) cancellation_token: CancellationToken,
     pub(super) codex_process_owner: Option<Arc<CodexProcessOwner>>,
     pub(super) pending_question: Option<CodexSessionPendingQuestion>,
+    pub(super) opencode_host: Option<acp_chat_host::OpenCodeChatHost>,
+    pub(super) opencode_closed_generation: u64,
+    pub(super) opencode_background: acp_chat_host::OpenCodeBackgroundView,
     pub(super) queued_turns: CodexQueuedTurns,
     pub(super) scroll: usize,
     pub(super) follow_tail: bool,
@@ -186,6 +196,8 @@ impl CodexSessionTab {
     fn question_generation(&self) -> Option<u64> {
         if self.pending_question.is_some() {
             self.active_turn_generation
+        } else if let Some(key) = self.opencode_background.dialog_keys.front() {
+            Some(*key)
         } else {
             let plan = self.proposal.as_ref()?;
             plan.muse_question().map(|_| plan.generation)
@@ -281,6 +293,9 @@ impl CodexSessionTab {
             cancellation_token: CancellationToken::new(),
             codex_process_owner,
             pending_question: None,
+            opencode_host: None,
+            opencode_closed_generation: 0,
+            opencode_background: acp_chat_host::OpenCodeBackgroundView::default(),
             queued_turns: CodexQueuedTurns::new(),
             scroll: 0,
             follow_tail: true,
@@ -391,6 +406,12 @@ pub(super) fn codex_session_agent_state(tab: &CodexSessionTab) -> AgentSessionSt
             AgentSessionState::WaitingForInput
         }
         CodexSessionStatus::Running => AgentSessionState::Working,
+        CodexSessionStatus::Idle if !tab.opencode_background.dialogs.is_empty() => {
+            AgentSessionState::WaitingForInput
+        }
+        CodexSessionStatus::Idle if tab.opencode_background.has_active() => {
+            AgentSessionState::Working
+        }
         CodexSessionStatus::Idle => AgentSessionState::Done,
         CodexSessionStatus::Failed(_) => AgentSessionState::Failed,
     }
@@ -454,8 +475,47 @@ pub(super) enum CodexSessionEvent {
     },
     EmptyReview,
     Stopped,
+    SteeredIntoBackground,
     Failed {
         error: String,
+    },
+    OpenCodeHostStarted {
+        host: acp_chat_host::OpenCodeChatHost,
+        generation: u64,
+    },
+    OpenCodeBackgroundState {
+        generation: u64,
+        active: bool,
+        tools: usize,
+        labels: Vec<String>,
+        pending_dialog: bool,
+        failed: Option<String>,
+        session: Option<crate::acp::Session>,
+    },
+    OpenCodeBackground {
+        generation: u64,
+        record: Box<crate::acp::chat_host::BackgroundRecord>,
+    },
+    OpenCodeBackgroundQuestion {
+        generation: u64,
+        dialog_key: u64,
+        restored_indices: Vec<usize>,
+        explain: Option<Box<crate::user_questions::ExplainIdentity>>,
+        question: String,
+        options: Vec<UserQuestionOption>,
+        kind: HarnessQuestionKind,
+        answer_sender: mpsc::UnboundedSender<HarnessLiveAnswer>,
+    },
+    OpenCodeSteerDelivery {
+        session: Uuid,
+        id: Uuid,
+        status: Delivery,
+        revoked: bool,
+    },
+    OpenCodePostureSwitch {
+        generation: u64,
+        summary: String,
+        responder: tokio::sync::oneshot::Sender<bool>,
     },
 }
 
@@ -577,6 +637,30 @@ impl TuiApp {
     }
 
     pub(super) fn clear_chat_then(&mut self, done: impl FnOnce(&mut Self) + Send + Sync + 'static) {
+        let background = self.focused_chat().is_some_and(|chat| {
+            chat.harness == InteractiveHarness::OpenCode
+                && chat.ask.is_none()
+                && !chat.is_draft
+                && chat.opencode_background.has_active()
+        });
+        if background
+            && let (Some(tab_id), Some(chat)) = (
+                self.active_pane_tab_id(),
+                self.focused_chat()
+                    .map(|chat| chat.opencode_background.summary()),
+            )
+        {
+            self.pending_clear_chat_done = Some(Box::new(done));
+            self.confirmation = Some((
+                format!("Stop OpenCode background work ({chat}) and clear this conversation?"),
+                ConfirmAction::ClearChatWithBackground { tab_id },
+            ));
+            return;
+        }
+        self.clear_chat_with_done(Box::new(done));
+    }
+
+    pub(super) fn clear_chat_with_done(&mut self, done: Box<dyn FnOnce(&mut Self) + Send + Sync>) {
         let Some(chat) = self
             .focused_chat()
             .filter(|chat| chat.ask.is_none() && !chat.transcript_only)
@@ -607,6 +691,9 @@ impl TuiApp {
         {
             self.error_message = Some("Finish pending chat work before clearing".into());
             return;
+        }
+        if !is_draft && let Some(tab) = self.codex_session_tab_mut_by_id(old_id) {
+            acp_chat_host::close_opencode_host(tab);
         }
         if is_draft {
             draft.session_id = old_session;
@@ -729,6 +816,7 @@ impl TuiApp {
         replay.submitted = Some(false);
         replay.selections = Some(self.composer.chat_selections());
         let acp_launch = Some(replay);
+        let linked_origin = linked.as_ref().map(|(_, startup)| startup.origin);
         let linked_startup = linked.map(|(_, startup)| startup);
         let session_title = interactive_session_title(harness, &options);
         let session_attachments = options.image_attachments.clone();
@@ -739,6 +827,15 @@ impl TuiApp {
                 return;
             }
         };
+        if let Some(origin) = linked_origin {
+            for tab in &mut self.tabs {
+                if let MainTabKind::CodexSession(chat) = &mut tab.kind
+                    && chat.session_id == origin
+                {
+                    acp_chat_host::close_opencode_host(chat);
+                }
+            }
+        }
         let tab_title = harness.label().to_owned();
         let mut tab = CodexSessionTab::new(
             harness,
@@ -966,6 +1063,11 @@ impl TuiApp {
             return true;
         };
         let opencode_warning_emitted = record.opencode_warning_emitted();
+        let last_opencode_launch = record
+            .turns
+            .iter()
+            .rev()
+            .find_map(|turn| turn.acp_launch.clone());
         let (options, _) = match catalog_interactive_launch_options_from_snapshot(
             &cwd,
             options,
@@ -977,6 +1079,47 @@ impl TuiApp {
                 return true;
             }
         };
+        let mut queue_behind_background = false;
+        if !is_running
+            && harness == InteractiveHarness::OpenCode
+            && self
+                .codex_session_tab_ref_by_id(tab_id)
+                .is_some_and(|tab| tab.ask.is_none())
+            && let Some(host) = self
+                .codex_session_tab_ref_by_id(tab_id)
+                .and_then(|tab| tab.opencode_host.clone())
+        {
+            let snapshot = host.snapshot();
+            if snapshot.background_active
+                || snapshot.pending_dialog
+                || snapshot.background_tools > 0
+            {
+                let policy_changed = last_opencode_launch
+                    .as_ref()
+                    .is_some_and(|last| !steering::same_policy(&options, last));
+                if !policy_changed {
+                    let composer = plan_composer.unwrap_or(&self.composer);
+                    let mut input = composer.snapshot_input(self.correction_count(session_id));
+                    input.remember_turn(&options);
+                    if self.try_opencode_background_steer(
+                        tab_id,
+                        &host,
+                        &options,
+                        acp_launch.as_ref().unwrap_or(&options),
+                        input,
+                        app_tx,
+                    ) {
+                        return true;
+                    }
+                }
+                // Policy or posture changes go through the turn worker so an
+                // active host can ask Cancel / Stop and Switch. Inputs that
+                // only cannot steer queue behind the running background turn.
+                if !policy_changed {
+                    queue_behind_background = true;
+                }
+            }
+        }
         let turn_index = self.add_interactive_session_pending_turn(
             session_id,
             options.harness_options.model.clone(),
@@ -1000,7 +1143,7 @@ impl TuiApp {
             });
             return true;
         }
-        if is_running {
+        if is_running || queue_behind_background {
             tab.acp_edits = HarnessOptions::default();
             tab.queued_turns
                 .push_back_with_turn_index(options, turn_index)
@@ -1394,6 +1537,18 @@ impl TuiApp {
         }
         if matches!(
             event,
+            CodexSessionEvent::OpenCodeHostStarted { .. }
+                | CodexSessionEvent::OpenCodeBackgroundState { .. }
+                | CodexSessionEvent::OpenCodeBackground { .. }
+                | CodexSessionEvent::OpenCodeBackgroundQuestion { .. }
+                | CodexSessionEvent::OpenCodeSteerDelivery { .. }
+                | CodexSessionEvent::OpenCodePostureSwitch { .. }
+        ) {
+            self.handle_opencode_background_event(tab_id, event);
+            return;
+        }
+        if matches!(
+            event,
             CodexSessionEvent::Finished { .. }
                 | CodexSessionEvent::EmptyReview
                 | CodexSessionEvent::Stopped
@@ -1424,6 +1579,7 @@ impl TuiApp {
             CodexSessionEvent::Finished { .. }
                 | CodexSessionEvent::EmptyReview
                 | CodexSessionEvent::Stopped
+                | CodexSessionEvent::SteeredIntoBackground
                 | CodexSessionEvent::Failed { .. }
         );
         if terminal {
@@ -1864,6 +2020,43 @@ impl TuiApp {
                     .into(),
                 );
             }
+            CodexSessionEvent::SteeredIntoBackground => {
+                let session_id = tab.session_id;
+                let pending = tab.pending_first_send.take();
+                // The worker accepted this message inside a background turn,
+                // so it never emitted a user-owned prompt marker. Drop the
+                // provisional row shown while the prompt was dispatched.
+                let marker = format!("codex-turn:{turn_generation}");
+                let before = tab.semantic_transcript.len();
+                tab.semantic_transcript
+                    .retain(|event| event.item_id() != Some(marker.as_str()));
+                if tab.semantic_transcript.len() != before {
+                    tab.semantic_transcript_version =
+                        tab.semantic_transcript_version.wrapping_add(1);
+                }
+                finish_active_codex_session_turn(tab);
+                self.update_interactive_session(session_id, |record| {
+                    // The provider accepted this message inside its background
+                    // turn, so no user-owned turn or reply marker exists.
+                    record
+                        .turns
+                        .retain(|turn| turn.turn_generation != Some(turn_generation));
+                    if record.turns.iter().all(|turn| {
+                        !matches!(
+                            turn.status,
+                            InteractiveSessionTurnStatus::Pending
+                                | InteractiveSessionTurnStatus::Running
+                        )
+                    }) {
+                        record.status = InteractiveSessionStatus::Completed;
+                        record.completed_at = Some(time::OffsetDateTime::now_utc());
+                    }
+                });
+                if let Some(pending) = pending {
+                    self.finish_first_send(session_id, *pending);
+                }
+                self.status_message = Some("Message steered into OpenCode background work".into());
+            }
             CodexSessionEvent::Stopped => {
                 let key = UserQuestionKey::codex_session(tab_id, turn_generation);
                 let session_id = tab.session_id;
@@ -1875,6 +2068,14 @@ impl TuiApp {
                 self.status_message = Some(format!("{harness} turn stopped"));
                 self.restore_failed_first_send(tab_id, session_id);
                 self.clear_codex_session_question_dialog_state(&key);
+            }
+            CodexSessionEvent::OpenCodeHostStarted { .. }
+            | CodexSessionEvent::OpenCodeBackgroundState { .. }
+            | CodexSessionEvent::OpenCodeBackground { .. }
+            | CodexSessionEvent::OpenCodeBackgroundQuestion { .. }
+            | CodexSessionEvent::OpenCodeSteerDelivery { .. }
+            | CodexSessionEvent::OpenCodePostureSwitch { .. } => {
+                unreachable!("background host events are routed earlier")
             }
             CodexSessionEvent::Failed { error } => {
                 let key = UserQuestionKey::codex_session(tab_id, turn_generation);
@@ -1889,6 +2090,34 @@ impl TuiApp {
         if terminal {
             if opencode_turn {
                 self.note_opencode_activity();
+                let (bg_summary, unwatched) = match self.codex_session_tab_ref_by_id(tab_id) {
+                    Some(tab) => (
+                        tab.opencode_background
+                            .has_active()
+                            .then(|| tab.opencode_background.summary()),
+                        self.pane_tree.pane_for_tab(tab_id).is_none()
+                            && tab.opencode_host.is_some(),
+                    ),
+                    None => (None, false),
+                };
+                if unwatched {
+                    if let Some(tab) = self.codex_session_tab_mut_by_id(tab_id)
+                        && tab.harness == InteractiveHarness::OpenCode
+                    {
+                        acp_chat_host::close_opencode_host(tab);
+                    }
+                    self.status_message = Some(if let Some(summary) = bg_summary {
+                        format!(
+                            "OpenCode background work stopped ({summary}) because the tab was closed."
+                        )
+                    } else {
+                        "OpenCode host stopped because the tab was closed.".into()
+                    });
+                } else if let Some(summary) = bg_summary {
+                    self.status_message = Some(format!(
+                        "OpenCode background work continues ({summary}). Use Stop background to stop it."
+                    ));
+                }
             }
             if self.runtime_tx.is_some()
                 && let Some(MainTabKind::CodexSession(tab)) =
@@ -2004,6 +2233,39 @@ impl TuiApp {
                         .collect::<Vec<_>>()
                 })
                 .unwrap_or_default();
+        let current_opencode = self
+            .codex_session_tab_ref_by_id(tab_id)
+            .filter(|tab| tab.harness == InteractiveHarness::OpenCode && tab.ask.is_none())
+            .map(|tab| {
+                let events = tab
+                    .semantic_transcript
+                    .iter()
+                    .chain(
+                        tab.history
+                            .as_ref()
+                            .into_iter()
+                            .flat_map(|(_, history)| history.events.iter()),
+                    )
+                    .filter(|event| {
+                        matches!(
+                            event,
+                            crate::artifacts::TranscriptEvent::ToolOutput {
+                                method: Some(method),
+                                ..
+                            } if method == "opencode/background" || method == "forgra/steer"
+                        )
+                    })
+                    .cloned()
+                    .collect::<Vec<_>>();
+                (
+                    tab.session_id,
+                    tab.opencode_host.clone(),
+                    tab.opencode_closed_generation,
+                    tab.opencode_background.clone(),
+                    tab.acp_settings.clone(),
+                    events,
+                )
+            });
         let Some(mut pending) = self
             .codex_session_tab_mut_by_id(tab_id)
             .and_then(|tab| tab.pending_first_send.take())
@@ -2032,6 +2294,38 @@ impl TuiApp {
             linked,
             ..
         } = *pending;
+        if let Some((session_id, host, closed_generation, background, settings, events)) =
+            current_opencode
+            && session_id == draft.session_id
+        {
+            // OpenCode background work belongs to the chat, not to the
+            // failed foreground draft. Keep its live host, dialogs and blocks.
+            draft.opencode_host = host;
+            draft.opencode_closed_generation = closed_generation;
+            draft.opencode_background = background;
+            if settings.is_some() {
+                draft.acp_settings = settings;
+            }
+            for event in events {
+                let Some(item) = event.item_id().map(str::to_owned) else {
+                    continue;
+                };
+                if let Some(existing) = draft
+                    .semantic_transcript
+                    .iter_mut()
+                    .rev()
+                    .find(|candidate| candidate.item_id() == Some(item.as_str()))
+                {
+                    if existing != &event {
+                        *existing = event;
+                        draft.semantic_transcript_version =
+                            draft.semantic_transcript_version.wrapping_add(1);
+                    }
+                } else {
+                    append_codex_session_semantic_event(&mut draft, event);
+                }
+            }
+        }
         if draft.harness == InteractiveHarness::Muse {
             let mut seen = draft
                 .semantic_transcript
@@ -3283,6 +3577,14 @@ impl TuiApp {
                     &pending.restored_indices,
                     pending.explain.clone(),
                 )
+            } else if let Some(pending) = session.opencode_background.dialogs.front() {
+                (
+                    &pending.question,
+                    &pending.options,
+                    pending.kind,
+                    &pending.restored_indices,
+                    pending.explain.clone(),
+                )
             } else {
                 let consent = session.proposal.as_ref()?.muse_question()?;
                 (
@@ -3389,6 +3691,32 @@ impl TuiApp {
         let Some(tab) = self.codex_session_tab_mut_by_id(tab_id) else {
             bail!("Codex session tab is no longer open");
         };
+        if tab.pending_question.is_none()
+            && tab.opencode_background.dialog_keys.front() == Some(&turn_generation)
+        {
+            let request = tab
+                .opencode_background
+                .dialogs
+                .front()
+                .expect("background dialog key without dialog");
+            if request.kind.correlated()
+                && crate::acp::question_request_token(&request.question)
+                    != answer.answer["acpRequest"].as_str()
+            {
+                bail!("ACP question has changed");
+            }
+            let request = tab
+                .opencode_background
+                .dialogs
+                .pop_front()
+                .expect("background dialog present");
+            tab.opencode_background.dialog_keys.pop_front();
+            request
+                .answer_sender
+                .send(answer)
+                .map_err(|_| anyhow!("OpenCode background answer channel closed"))?;
+            return Ok(());
+        }
         if tab.active_turn_generation != Some(turn_generation) {
             bail!("Codex session question is stale");
         }
@@ -3535,6 +3863,13 @@ impl TuiApp {
             self.clear_codex_session_question_dialog_state_for_tab(tab_id);
         }
         let mut killed_sessions = Vec::new();
+        for main_tab in &mut self.tabs {
+            if let MainTabKind::CodexSession(session) = &mut main_tab.kind
+                && let Some(host) = &session.opencode_host
+            {
+                host.shutdown_async();
+            }
+        }
         for tab in &mut self.tabs {
             if let MainTabKind::CodexSession(session) = &mut tab.kind
                 && session.status.is_running()
@@ -3559,6 +3894,9 @@ impl TuiApp {
         let session_id = tab.session_id;
         let harness = tab.harness.label();
         tab.cancellation_token.cancel();
+        if tab.harness == InteractiveHarness::OpenCode && tab.ask.is_none() {
+            acp_chat_host::close_opencode_host(tab);
+        }
         if tab.harness != InteractiveHarness::Codex || tab.ask.is_some() {
             // Keep this generation attached until the provider finishes cancellation.
             // Its last usage snapshot must reach this turn before a follow-up can resume.
@@ -3716,6 +4054,9 @@ fn begin_codex_session_turn(
         },
         live_usage_store,
         opencode_warning_emitted,
+        opencode_host: (tab.harness == InteractiveHarness::OpenCode && tab.ask.is_none())
+            .then(|| tab.opencode_host.clone())
+            .flatten(),
     }
 }
 
@@ -3740,6 +4081,7 @@ pub(super) struct CodexSessionTurnLaunch {
     pub(super) log_paths: CodexSessionLogPaths,
     live_usage_store: Option<crate::acp::live_usage::LiveUsageStore>,
     opencode_warning_emitted: bool,
+    opencode_host: Option<acp_chat_host::OpenCodeChatHost>,
 }
 
 #[cfg(test)]

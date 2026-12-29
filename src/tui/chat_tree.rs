@@ -696,6 +696,9 @@ fn detach_chat_worker(chat: &mut CodexSessionTab) {
     if let Some(owner) = chat.codex_process_owner.take() {
         owner.release_detached();
     }
+    if chat.harness == InteractiveHarness::OpenCode && chat.ask.is_none() {
+        super::codex_session::close_opencode_host(chat);
+    }
     chat.acp_settings_live = false;
 }
 
@@ -988,6 +991,49 @@ impl TuiApp {
         {
             let busy = self.other_root_writer(req.id);
             self.tree.pending.as_mut().unwrap().busy = busy;
+        }
+        let switching = matches!(
+            self.tree
+                .choices
+                .get(self.tree.selected)
+                .map(|(_, action)| action),
+            Some(Action::Enter(..) | Action::Return(_))
+        ) || matches!(
+            self.tree
+                .choices
+                .get(self.tree.selected)
+                .map(|(_, action)| action),
+            Some(Action::Confirm(action))
+                if matches!(&**action, Action::Enter(..) | Action::Return(_))
+        );
+        if code == KeyCode::Enter
+            && switching
+            && let Some(req) = &self.tree.pending
+            && self.opencode_worktree_switch_approved != Some(req.id)
+            && let Some(tab) = self.tabs.iter().find_map(|tab| match &tab.kind {
+                MainTabKind::CodexSession(chat) if chat.session_id == req.id => Some((
+                    tab.id,
+                    chat.harness,
+                    chat.opencode_background.summary(),
+                    chat.opencode_background.has_active(),
+                    chat.is_draft,
+                )),
+                _ => None,
+            })
+            && tab.1 == InteractiveHarness::OpenCode
+            && tab.3
+            && !tab.4
+        {
+            let (tab_id, _, summary, _, _) = tab;
+            self.pending_opencode_worktree_switch = Some(req.id);
+            self.confirmation = Some((
+                format!("Stop OpenCode background work ({summary}) and switch worktree?"),
+                ConfirmAction::SwitchWorktreeWithBackground {
+                    tab_id,
+                    session_id: req.id,
+                },
+            ));
+            return;
         }
         self.tree.key(code);
     }

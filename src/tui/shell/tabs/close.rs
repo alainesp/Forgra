@@ -44,6 +44,21 @@ impl TuiApp {
             self.sync_context_from_active_tab();
             return;
         }
+        if let MainTabKind::CodexSession(tab) = &self.tabs[index].kind
+            && tab.harness == InteractiveHarness::OpenCode
+            && tab.ask.is_none()
+            && !tab.is_draft
+            && tab.opencode_background.has_active()
+        {
+            self.confirmation = Some((
+                format!(
+                    "Stop OpenCode background work ({}) and close this chat?",
+                    tab.opencode_background.summary()
+                ),
+                ConfirmAction::CloseTabWithBackground { tab_id },
+            ));
+            return;
+        }
         let unsent = self.has_unsent_chat(&self.tabs[index]);
         if let Some(mut confirmation) = close_tab_confirmation(tab_id, &self.tabs[index]) {
             if unsent {
@@ -116,12 +131,28 @@ impl TuiApp {
             .filter_map(|id| self.tab_by_id(*id))
             .filter(|tab| !is_detachable_running_acp_tab(tab) && self.has_unsent_chat(tab))
             .count();
-        if live_codex_sessions == 0 && live_processes == 0 && drafts == 0 {
+        let background = tab_ids
+            .iter()
+            .filter_map(|id| self.tab_by_id(*id))
+            .filter(|tab| match &tab.kind {
+                MainTabKind::CodexSession(chat) => {
+                    chat.harness == InteractiveHarness::OpenCode
+                        && chat.opencode_background.has_active()
+                }
+                _ => false,
+            })
+            .count();
+        if live_codex_sessions == 0 && live_processes == 0 && drafts == 0 && background == 0 {
             return None;
         }
         let mut parts = Vec::new();
         if drafts > 0 {
             parts.push(format!("{drafts} unsent chat draft(s)"));
+        }
+        if background > 0 {
+            parts.push(format!(
+                "{background} chat(s) with OpenCode background work"
+            ));
         }
         if live_codex_sessions > 0 {
             parts.push(format!("{live_codex_sessions} live Codex session(s)"));

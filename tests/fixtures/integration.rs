@@ -675,6 +675,7 @@ fn run_fake_opencode_acp(record_path: &Path) -> Result<()> {
         }));
         json!({"stopReason":"end_turn","usage":{"inputTokens":10,"outputTokens":4}})
     };
+    let mut background_pending = false;
     let lines = std::io::stdin().lock().lines();
     for line in lines {
         let message: Value = serde_json::from_str(&line?)?;
@@ -739,7 +740,26 @@ fn run_fake_opencode_acp(record_path: &Path) -> Result<()> {
                     Some(prompt),
                 );
                 let schema = fixture_schema_title(prompt);
-                if prompt.contains("FORGRA_OPENCODE_WAIT_STEER") {
+                if background_pending {
+                    update(
+                        json!({"sessionUpdate":"tool_call_update","toolCallId":"bg-tool-1","status":"completed","content":[{"type":"content","content":{"type":"text","text":"done"}}]}),
+                    );
+                    update(
+                        json!({"sessionUpdate":"agent_message_chunk","promptId":"bg-prompt-1","messageId":"bgm1","content":{"type":"text","text":"background reply\n"}}),
+                    );
+                    update(
+                        json!({"sessionUpdate":"usage_update","promptId":"bg-prompt-1","usage":{"inputTokens":10,"outputTokens":5,"totalTokens":15,"model":state["model"]},"cost":{"currency":"USD","amount":0.25}}),
+                    );
+                    background_pending = false;
+                }
+                if prompt.contains("FORGRA_BACKGROUND_TOOL") {
+                    update(
+                        json!({"sessionUpdate":"tool_call","toolCallId":"bg-tool-1","title":"sleep 30","kind":"execute","status":"in_progress"}),
+                    );
+                    background_pending = true;
+                    let output = "OpenCode chat reply\n".to_owned();
+                    finish(&mut state, output, &mut trailing_usage);
+                } else if prompt.contains("FORGRA_OPENCODE_WAIT_STEER") {
                     update(
                         json!({"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"working\n"}}),
                     );
@@ -781,6 +801,35 @@ fn run_fake_opencode_acp(record_path: &Path) -> Result<()> {
                 finish(&mut state, output, &mut trailing_usage)
             }
             Some("_session/steering") => {
+                if background_pending {
+                    if env::var("FORGRA_FAKE_OPENCODE_STEER_OUTCOME")
+                        .is_ok_and(|value| value == "promptRequired")
+                    {
+                        println!(
+                            "{}",
+                            json!({"jsonrpc":"2.0","id":id,"error":{"code":-32602,"message":"steering unavailable"}})
+                        );
+                        std::io::stdout().flush()?;
+                        continue;
+                    }
+
+                    update(
+                        json!({"sessionUpdate":"tool_call_update","toolCallId":"bg-tool-1","status":"completed","content":[{"type":"content","content":{"type":"text","text":"done"}}]}),
+                    );
+                    update(
+                        json!({"sessionUpdate":"agent_message_chunk","promptId":"bg-prompt-1","messageId":"bgm1","content":{"type":"text","text":"background reply\n"}}),
+                    );
+                    update(
+                        json!({"sessionUpdate":"usage_update","promptId":"bg-prompt-1","usage":{"inputTokens":10,"outputTokens":5,"totalTokens":15,"model":state["model"]},"cost":{"currency":"USD","amount":0.25}}),
+                    );
+                    background_pending = false;
+                    println!(
+                        "{}",
+                        json!({"jsonrpc":"2.0","id":id,"result":{"outcome":"injected"}})
+                    );
+                    std::io::stdout().flush()?;
+                    continue;
+                }
                 let Some((prompt_id, WaitingFor::Steering(pending_prompt, pending_schema))) =
                     &pending
                 else {
@@ -828,6 +877,18 @@ fn run_fake_opencode_acp(record_path: &Path) -> Result<()> {
                 finish(&mut state, output, &mut trailing_usage)
             }
             Some("session/cancel") => {
+                if background_pending {
+                    update(
+                        json!({"sessionUpdate":"tool_call_update","toolCallId":"bg-tool-1","status":"cancelled"}),
+                    );
+                    update(
+                        json!({"sessionUpdate":"usage_update","promptId":"bg-prompt-1","usage":{"inputTokens":10,"outputTokens":5,"totalTokens":15,"model":state["model"]},"cost":{"currency":"USD","amount":0.25}}),
+                    );
+                    background_pending = false;
+                    println!("{}", json!({"jsonrpc":"2.0","id":id,"result":{}}));
+                    std::io::stdout().flush()?;
+                    continue;
+                }
                 let Some((prompt_id, _)) = pending.take() else {
                     continue;
                 };

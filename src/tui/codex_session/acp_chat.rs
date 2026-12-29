@@ -2,7 +2,7 @@ use super::*;
 use crate::acp::{self, AcpDialog, Host, PendingAnswer, Session};
 use crate::artifacts::TranscriptEvent;
 
-fn session_file(state_dir: &Utf8Path, id: Uuid) -> Utf8PathBuf {
+pub(super) fn session_file(state_dir: &Utf8Path, id: Uuid) -> Utf8PathBuf {
     interactive_session_dir(state_dir, id).join("acp.json")
 }
 
@@ -27,17 +27,17 @@ pub(super) fn insert_prompt_notice(tab: &mut CodexSessionTab, notice: Transcript
     tab.semantic_transcript_version = tab.semantic_transcript_version.wrapping_add(1);
 }
 
-struct ChatHost<'a> {
-    tools: LiveTools,
-    ask_role: HarnessRole,
-    compact: bool,
-    fallback: Option<Uuid>,
-    context: CodexSessionTurnContext<'a>,
-    writer: CodexSessionLogWriter,
-    marker: Option<TranscriptEvent>,
-    pending_ask: Option<(String, Option<String>)>,
-    live_usage: Option<crate::acp::live_usage::LiveUsageHandle>,
-    opencode_warning_emitted: bool,
+pub(super) struct ChatHost<'a> {
+    pub(super) tools: LiveTools,
+    pub(super) ask_role: HarnessRole,
+    pub(super) compact: bool,
+    pub(super) fallback: Option<Uuid>,
+    pub(super) context: CodexSessionTurnContext<'a>,
+    pub(super) writer: CodexSessionLogWriter,
+    pub(super) marker: Option<TranscriptEvent>,
+    pub(super) pending_ask: Option<(String, Option<String>)>,
+    pub(super) live_usage: Option<crate::acp::live_usage::LiveUsageHandle>,
+    pub(super) opencode_warning_emitted: bool,
 }
 
 impl ChatHost<'_> {
@@ -269,6 +269,9 @@ pub(super) async fn run_acp_chat(
     app_tx: mpsc::UnboundedSender<TuiMessage>,
     handoff: bool,
 ) -> Result<CodexSessionEvent> {
+    if launch.harness == InteractiveHarness::OpenCode && launch.ask.is_none() {
+        return super::acp_chat_host::run_acp_chat_persistent(launch, app_tx, handoff).await;
+    }
     let writer = CodexSessionLogWriter::open(&launch.log_paths)?;
     let context = CodexSessionTurnContext {
         evidence: None,
@@ -482,6 +485,15 @@ impl TuiApp {
                 ),
                 ConfirmAction::StopAcpTurn { tab_id, generation },
             ));
+            return true;
+        }
+        if tab.harness == InteractiveHarness::OpenCode && tab.opencode_background.has_active() {
+            let summary = tab.opencode_background.summary();
+            self.confirmation = Some((
+                format!("Stop OpenCode background work ({summary})? The chat stays open."),
+                ConfirmAction::StopOpenCodeBackground { tab_id },
+            ));
+            return true;
         }
         true
     }
@@ -635,6 +647,7 @@ impl TuiApp {
         path: &Utf8Path,
         folds: &TranscriptFoldState,
         boundary: Option<u64>,
+        state_dir: &Utf8Path,
     ) -> Result<(u64, tasks::SemanticTranscriptSource)> {
         let len = match fs::metadata(path) {
             Ok(meta) => meta.len(),
@@ -648,6 +661,19 @@ impl TuiApp {
                 tasks::indexed_session_history(path, folds, false, Some(size), 0, Some(record))?
         {
             super::project_saved_commands(record, &mut source.events);
+            if record.harness == InteractiveHarness::OpenCode {
+                let journal = super::acp_chat_host::read_background_journal(
+                    &super::acp_chat_host::background_journal_path(state_dir, record.id),
+                );
+                let offsets = std::mem::take(&mut source.event_offsets);
+                let (events, offsets) = super::acp_chat_host::merge_background_events_with_offsets(
+                    source.events,
+                    offsets,
+                    &journal,
+                );
+                source.events = events;
+                source.event_offsets = offsets;
+            }
             tasks::restore_preview_steering(&mut source, record);
             return Ok((size, source));
         }
@@ -658,6 +684,12 @@ impl TuiApp {
         let mut events = Self::read_chat_events(record, path)?;
         super::project_saved_commands(record, &mut events);
         record.replay_steering(&mut events);
+        if record.harness == InteractiveHarness::OpenCode {
+            let journal = super::acp_chat_host::read_background_journal(
+                &super::acp_chat_host::background_journal_path(state_dir, record.id),
+            );
+            events = super::acp_chat_host::merge_background_events(events, &journal);
+        }
         Ok((0, tasks::SemanticTranscriptSource::from_replay(events)))
     }
 
@@ -739,7 +771,7 @@ impl TuiApp {
             let mut recovered = None;
             let mut load = || {
                 let Some(ask) = &record.ask else {
-                    return Self::load_chat_history(&record, &path, &folds, boundary);
+                    return Self::load_chat_history(&record, &path, &folds, boundary, &base);
                 };
                 let key = ask.key;
                 if recover && record.status.is_running() {
@@ -1053,6 +1085,17 @@ impl TuiApp {
             .filter_map(|t| t.turn_generation)
             .max()
             .unwrap_or_default();
+        let mut background_usage = None;
+        if record.harness == InteractiveHarness::OpenCode {
+            super::acp_chat_host::reconcile_background_journal(&self.state_dir, record.id);
+            let journal = super::acp_chat_host::read_background_journal(
+                &super::acp_chat_host::background_journal_path(&self.state_dir, record.id),
+            );
+            tab.opencode_background.seen_messages =
+                super::acp_chat_host::seen_background(&journal).messages;
+            background_usage = Some(super::acp_chat_host::journal_background_usage(&journal));
+            events = super::acp_chat_host::merge_background_events(events, &journal);
+        }
         record.replay_steering(&mut events);
         for event in events {
             append_codex_session_semantic_event(&mut tab, event);
@@ -1091,6 +1134,9 @@ impl TuiApp {
         let opencode = record.opencode_approval;
         let selection = record.agent_selection.clone();
         let mut record = record.clone();
+        if let Some(background_usage) = background_usage {
+            record.background_usage = background_usage;
+        }
         record.attach_live_tab(id);
         if !restoring {
             save_interactive_session(&self.state_dir, &record)?;

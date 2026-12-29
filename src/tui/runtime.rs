@@ -178,20 +178,36 @@ impl TuiApp {
 
     fn pending_quit_deadline(&self) -> Option<Instant> {
         self.pending_quit
-            .filter(|_| !self.active_tasks.is_empty())
+            .filter(|_| !self.active_tasks.is_empty() || !self.opencode_quit_receipts.is_empty())
             .map(|pending| pending.deadline)
     }
 
     pub(super) fn pending_quit_should_exit(&self, now: Instant) -> bool {
-        self.pending_quit
-            .is_some_and(|pending| self.active_tasks.is_empty() || now >= pending.deadline)
+        self.pending_quit.is_some_and(|pending| {
+            (self.active_tasks.is_empty() && self.opencode_quit_receipts.is_empty())
+                || now >= pending.deadline
+        })
+    }
+
+    pub(super) fn poll_opencode_quit_receipts(&mut self) {
+        let mut pending = Vec::new();
+        for mut receiver in self.opencode_quit_receipts.drain(..) {
+            use tokio::sync::oneshot::error::TryRecvError;
+            match receiver.try_recv() {
+                Ok(()) | Err(TryRecvError::Closed) => {}
+                Err(TryRecvError::Empty) => pending.push(receiver),
+            }
+        }
+        self.opencode_quit_receipts = pending;
     }
 
     #[cfg(any(unix, test))]
     pub(super) fn begin_signal_shutdown(&mut self, now: Instant, force_if_pending: bool) -> bool {
         self.pending_plan_choice = None;
         if let Some(pending) = &mut self.pending_quit {
-            if force_if_pending || self.active_tasks.is_empty() {
+            if force_if_pending
+                || (self.active_tasks.is_empty() && self.opencode_quit_receipts.is_empty())
+            {
                 return true;
             }
             pending.deadline = pending.deadline.min(now + SIGNAL_SHUTDOWN_TIMEOUT);
@@ -202,10 +218,12 @@ impl TuiApp {
         for active in self.active_tasks.values_mut() {
             active.cancel();
         }
+        let receipts = self.shutdown_all_opencode_hosts();
+        self.opencode_quit_receipts.extend(receipts);
         self.kill_all_codex_session_tabs();
         self.kill_all_process_tabs();
         self.persist_tui_state_if_changed();
-        if self.active_tasks.is_empty() {
+        if self.active_tasks.is_empty() && self.opencode_quit_receipts.is_empty() {
             return true;
         }
         self.pending_quit = Some(PendingQuit {
@@ -1353,6 +1371,7 @@ async fn run_loop(
             }
         }
         let now = Instant::now();
+        app.poll_opencode_quit_receipts();
         if app.tree.quit || app.pending_quit_should_exit(now) {
             #[cfg(unix)]
             if terminal_hung_up {

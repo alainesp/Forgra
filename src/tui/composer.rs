@@ -12008,6 +12008,12 @@ fn feature_suggestions_dialog(
         filter: FeatureSuggestionFilter::All,
         selected: 0,
         scroll: 0,
+        list_scroll: 0,
+        detail_scroll: 0,
+        detail_selected: None,
+        reveal_selection: false,
+        last_inner_width: 0,
+        last_inner_height: 0,
     })
 }
 

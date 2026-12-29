@@ -19,6 +19,7 @@ mod dashboard_cards;
 mod dialogs;
 mod display_width;
 mod explorer_trace;
+mod feature_suggestions;
 mod files;
 mod git_actions;
 mod git_diff;

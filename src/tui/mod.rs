@@ -109,7 +109,6 @@ mod deps {
         dismiss_checkpoint_for_dashboard, override_blocking_review_approval,
         recoverable_graphless_workflow_task, reject_checkpoint,
     };
-    pub(super) use crate::workflows::types::feature_suggestion_title_key;
     pub(super) use crate::workflows::types::{
         AuditCodebaseFinding, AuditCodebaseGap, AuditCodebaseModule, AuditCodebaseModulesResult,
         AuditCodebaseSummaryResult, FeatureSuggestion, FeatureSuggestionsResult,

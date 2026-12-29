@@ -521,22 +521,42 @@ pub(in crate::tui) enum FeatureSuggestionFilter {
     Sourced,
 }
 
-impl FeatureSuggestionFilter {
-    pub(in crate::tui) fn label(self) -> &'static str {
-        match self {
-            Self::All => "all",
-            Self::Sourced => "sourced",
-        }
-    }
-}
-
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(in crate::tui) struct FeatureSuggestionsDialog {
     pub(in crate::tui) task_id: Uuid,
     pub(in crate::tui) features: Vec<FeatureSuggestionDialogItem>,
     pub(in crate::tui) filter: FeatureSuggestionFilter,
     pub(in crate::tui) selected: usize,
+    /// Combined (inline) scroll offset in rows.
     pub(in crate::tui) scroll: usize,
+    /// Split-view list pane scroll offset in rows.
+    pub(in crate::tui) list_scroll: usize,
+    /// Split-view detail pane scroll offset in rows.
+    pub(in crate::tui) detail_scroll: usize,
+    /// Suggestion the detail scroll belongs to; a change resets detail reading.
+    pub(in crate::tui) detail_selected: Option<usize>,
+    /// Set when a handler changes selection so the next frame keeps the row visible.
+    pub(in crate::tui) reveal_selection: bool,
+    /// Inner size seen at the previous render, used to reflow on resize only.
+    pub(in crate::tui) last_inner_width: u16,
+    pub(in crate::tui) last_inner_height: u16,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(in crate::tui) struct FeatureSuggestionsLayoutInfo {
+    pub(in crate::tui) split: bool,
+    pub(in crate::tui) detail_pinned: bool,
+    pub(in crate::tui) inner_width: u16,
+    pub(in crate::tui) list_width: u16,
+    pub(in crate::tui) detail_width: u16,
+    pub(in crate::tui) list_row_count: usize,
+    pub(in crate::tui) list_viewport: usize,
+    pub(in crate::tui) detail_row_count: usize,
+    pub(in crate::tui) detail_viewport: usize,
+    pub(in crate::tui) combined_row_count: usize,
+    pub(in crate::tui) combined_viewport: usize,
+    /// Inline only: row where the selected detail sections start.
+    pub(in crate::tui) detail_start: usize,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -556,6 +576,12 @@ pub(in crate::tui) struct FeatureSuggestionsDialogHits {
     pub(in crate::tui) rows: Vec<FeatureSuggestionRowHit>,
     pub(in crate::tui) adds: Vec<FeatureSuggestionAddHit>,
     pub(in crate::tui) body: Option<DialogBodyHit>,
+    pub(in crate::tui) filter_all: Option<Rect>,
+    pub(in crate::tui) filter_sourced: Option<Rect>,
+    pub(in crate::tui) add_all: Option<Rect>,
+    pub(in crate::tui) list_area: Option<Rect>,
+    pub(in crate::tui) detail_area: Option<Rect>,
+    pub(in crate::tui) info: Option<FeatureSuggestionsLayoutInfo>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1092,6 +1118,12 @@ pub(in crate::tui) struct UiLayout {
     pub(in crate::tui) feature_suggestion_row_hits: Vec<FeatureSuggestionRowHit>,
     pub(in crate::tui) feature_suggestion_add_hits: Vec<FeatureSuggestionAddHit>,
     pub(in crate::tui) feature_suggestions_body_hit: Option<DialogBodyHit>,
+    pub(in crate::tui) feature_suggestion_filter_all_hit: Option<Rect>,
+    pub(in crate::tui) feature_suggestion_filter_sourced_hit: Option<Rect>,
+    pub(in crate::tui) feature_suggestion_add_all_hit: Option<Rect>,
+    pub(in crate::tui) feature_suggestion_list_area: Option<Rect>,
+    pub(in crate::tui) feature_suggestion_detail_area: Option<Rect>,
+    pub(in crate::tui) feature_suggestions_layout_info: Option<FeatureSuggestionsLayoutInfo>,
     pub(in crate::tui) audit_finding_row_hits: Vec<AuditFindingRowHit>,
     pub(in crate::tui) audit_finding_action_hits: Vec<AuditFindingActionHit>,
     pub(in crate::tui) audit_findings_body_hit: Option<DialogBodyHit>,

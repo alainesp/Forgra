@@ -18,11 +18,13 @@ use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 mod checkpoint;
 mod completion;
 mod conflict;
+mod feature_suggestions;
 mod plan;
 mod subtask_details;
 mod subtasks;
 use checkpoint::{CheckpointBuilder, LineStats, checkpoint_subsection_heading};
 pub(in crate::tui) use conflict::{ConflictLink, ConflictPresentation};
+pub(in crate::tui) use feature_suggestions::render_feature_suggestions_dialog;
 pub(in crate::tui) use plan::{PlanDocument, PlanReading};
 pub(in crate::tui) use subtask_details::SubtaskDetailsDialog;
 pub(in crate::tui) use subtasks::SubtasksDialog;
@@ -1395,214 +1397,6 @@ impl CardReading {
 }
 
 #[allow(clippy::too_many_arguments)]
-pub(in crate::tui) fn render_feature_suggestions_dialog(
-    frame: &mut Frame<'_>,
-    area: Rect,
-    dialog: &mut FeatureSuggestionsDialog,
-    reading: &mut CardReading,
-    images: &mut model_images::Images,
-    anchor: Option<&DialogAnchor>,
-    palette: ThemePalette,
-    icon_mode: IconMode,
-) -> FeatureSuggestionsDialogHits {
-    let visible_indices = feature_suggestion_visible_indices(dialog);
-    if !visible_indices.contains(&dialog.selected) {
-        dialog.selected = visible_indices.first().copied().unwrap_or(0);
-        dialog.scroll = 0;
-    }
-    let width = area.width.saturating_sub(4).clamp(
-        FEATURE_SUGGESTIONS_DIALOG_MIN_WIDTH,
-        FEATURE_SUGGESTIONS_DIALOG_MAX_WIDTH,
-    );
-    let (centered_popup, mut blocks) = fit_dialog(
-        area,
-        width,
-        FEATURE_SUGGESTIONS_DIALOG_MIN_WIDTH,
-        anchor,
-        DialogSizing::Workflow,
-        |w| {
-            let model = feature_suggestion_render_blocks(dialog, w.saturating_sub(6).max(1));
-            let rows = feature_suggestion_blocks_rendered_row_count(&model);
-            Reading {
-                rows,
-                chrome: 4,
-                baseline: feature_suggestions_popup_rect(area, w, rows).height,
-                title: model
-                    .iter()
-                    .map(|b| {
-                        display_width(&b.title)
-                            + 4
-                            + if dialog.features[b.index].added {
-                                FEATURE_SUGGESTIONS_ADDED_LABEL.len()
-                            } else {
-                                FEATURE_SUGGESTIONS_ADD_LABEL.len()
-                            }
-                    })
-                    .max()
-                    .unwrap_or(0),
-                model,
-                progress: |blocks, n| {
-                    let block = blocks.iter().find(|b| b.end() > n).unwrap();
-                    let count = n.saturating_sub(block.start + 1);
-                    let lines = block.reason_lines.iter().take(count).map(String::as_str);
-                    (
-                        block.index,
-                        usize::from(n > block.start) + text_progress(lines),
-                    )
-                },
-            }
-        },
-    );
-    render_dialog_backdrop(frame, area, centered_popup, palette, icon_mode, anchor);
-    frame.render_widget(Clear, centered_popup);
-
-    let inner = inset_rect(inner_panel_rect(centered_popup), 2, 1);
-    if inner.width == 0 || inner.height == 0 {
-        return FeatureSuggestionsDialogHits::default();
-    }
-
-    let content_area = Rect {
-        x: inner.x,
-        y: inner.y,
-        width: inner.width,
-        height: inner.height.max(1),
-    };
-
-    let indent = feature_suggestion_reason_indent_width(content_area.width.into()) as u16;
-    let image_area = Rect::new(
-        content_area.x + indent,
-        content_area.y,
-        content_area.width.saturating_sub(indent),
-        content_area.height,
-    );
-    let mut projection = model_images::Projection::default();
-    for block in &mut blocks {
-        block.start = projection.map(block.start);
-        if block.index == dialog.selected && !block.slots.empty() {
-            projection = detail_images(
-                images,
-                &mut block.slots,
-                &mut block.reason_lines,
-                block.start + 1,
-                image_area,
-                dialog.task_id,
-                SUGGEST_FEATURES_STEP_ID,
-            );
-        }
-    }
-    let rendered_row_count = feature_suggestion_blocks_rendered_row_count(&blocks);
-    let max_scroll = rendered_row_count.saturating_sub(content_area.height as usize);
-    if let Some(block) = blocks.iter().find(|b| b.index == dialog.selected) {
-        reading.refit(
-            (dialog.task_id, dialog.selected),
-            block.start + 1,
-            &block.reason_lines,
-            &mut dialog.scroll,
-        );
-    }
-    if let Some((selected_start, selected_end)) =
-        feature_suggestion_selected_rendered_range(&blocks, dialog.selected)
-    {
-        dialog.scroll = feature_suggestion_scroll_to_selection(
-            dialog.scroll,
-            content_area.height as usize,
-            selected_start,
-            selected_end,
-        );
-    }
-    dialog.scroll = dialog.scroll.min(max_scroll);
-
-    frame.render_widget(
-        Block::default()
-            .borders(Borders::ALL)
-            .title(feature_suggestions_title_line(
-                dialog,
-                content_area.height,
-                rendered_row_count,
-                max_scroll,
-                palette,
-            ))
-            .border_style(palette.border_style()),
-        centered_popup,
-    );
-    render_dialog_subtask_indicator(frame, centered_popup, anchor, palette);
-
-    let mut row_hits = Vec::new();
-    let mut add_hits = Vec::new();
-    let viewport_start = dialog.scroll;
-    let viewport_end = viewport_start.saturating_add(content_area.height as usize);
-    for block in &blocks {
-        let block_start = block.start;
-        let block_end = block.end();
-        let visible_start = block_start.max(viewport_start);
-        let visible_end = block_end.min(viewport_end);
-        if visible_start >= visible_end {
-            continue;
-        }
-
-        let hit_y = content_area
-            .y
-            .saturating_add(visible_start.saturating_sub(viewport_start) as u16);
-        row_hits.push(FeatureSuggestionRowHit {
-            index: block.index,
-            area: Rect {
-                x: content_area.x,
-                y: hit_y,
-                width: content_area.width,
-                height: visible_end.saturating_sub(visible_start) as u16,
-            },
-        });
-
-        let Some(item) = dialog.features.get(block.index) else {
-            continue;
-        };
-        let selected = block.index == dialog.selected;
-        for rendered_row in visible_start..visible_end {
-            let y = content_area
-                .y
-                .saturating_add(rendered_row.saturating_sub(viewport_start) as u16);
-            let row_area = Rect {
-                x: content_area.x,
-                y,
-                width: content_area.width,
-                height: 1,
-            };
-            if rendered_row == block_start {
-                if let Some(hit) = render_feature_suggestion_title_row(
-                    frame, row_area, block, item, selected, palette,
-                ) {
-                    add_hits.push(hit);
-                }
-            } else {
-                let reason_index = rendered_row.saturating_sub(block_start).saturating_sub(1);
-                let reason = block
-                    .reason_lines
-                    .get(reason_index)
-                    .map(String::as_str)
-                    .unwrap_or("");
-                render_feature_suggestion_reason_row(frame, row_area, reason, selected, palette);
-            }
-        }
-    }
-
-    images.paint(frame, image_area, dialog.scroll, &projection, true);
-
-    FeatureSuggestionsDialogHits {
-        rows: row_hits,
-        adds: add_hits,
-        body: Some(DialogBodyHit {
-            dialog_area: centered_popup,
-            content_area,
-            text_area: content_area,
-            viewport_height: content_area.height,
-            scroll: dialog.scroll,
-            row_count: rendered_row_count,
-            max_scroll,
-        }),
-    }
-}
-
-#[allow(clippy::too_many_arguments)]
 pub(in crate::tui) fn render_audit_findings_dialog(
     frame: &mut Frame<'_>,
     area: Rect,
@@ -2007,16 +1801,6 @@ fn completion_result_popup_rect(
     centered_rect(width, desired_height.clamp(minimum, available_height), area)
 }
 
-fn feature_suggestions_popup_rect(area: Rect, width: u16, rendered_row_count: usize) -> Rect {
-    let available_height = area.height.saturating_sub(4).max(1);
-    let desired_height = u16::try_from(rendered_row_count)
-        .unwrap_or(u16::MAX)
-        .saturating_add(4);
-    let min_height = 8_u16.min(available_height);
-    let height = desired_height.clamp(min_height, available_height);
-    centered_rect(width, height, area)
-}
-
 fn audit_findings_popup_rect(area: Rect, width: u16, rendered_row_count: usize) -> Rect {
     let available_height = area.height.saturating_sub(4).max(1);
     let desired_height = u16::try_from(rendered_row_count)
@@ -2107,31 +1891,6 @@ fn completion_result_dialog_title_line(
                 .spans
                 .push(Span::styled(scroll, palette.muted_style()));
         }
-    }
-    title
-}
-
-fn feature_suggestions_title_line(
-    dialog: &FeatureSuggestionsDialog,
-    viewport_height: u16,
-    rendered_row_count: usize,
-    max_scroll: usize,
-    palette: ThemePalette,
-) -> Line<'static> {
-    let mut title = Line::from(format!(
-        "Feature Suggestions · filter: {} · [f] toggle · [a] Add All",
-        dialog.filter.label()
-    ));
-    if max_scroll > 0 {
-        let start = dialog.scroll.saturating_add(1);
-        let end = dialog
-            .scroll
-            .saturating_add(viewport_height as usize)
-            .min(rendered_row_count);
-        title.spans.push(Span::styled(
-            format!(" {start}-{end}/{rendered_row_count}"),
-            palette.muted_style(),
-        ));
     }
     title
 }
@@ -2292,23 +2051,6 @@ fn completion_markdown_preview(
     )
 }
 
-#[derive(Debug, Clone)]
-struct FeatureSuggestionRenderBlock {
-    index: usize,
-    start: usize,
-    title: String,
-    slots: model_images::Slots,
-    reason_lines: Vec<String>,
-}
-
-impl FeatureSuggestionRenderBlock {
-    fn end(&self) -> usize {
-        self.start
-            .saturating_add(1)
-            .saturating_add(self.reason_lines.len())
-    }
-}
-
 fn detail_lines(fields: Vec<(String, String)>, width: usize) -> (Vec<String>, model_images::Slots) {
     let mut lines = vec![];
     let mut slots = model_images::Slots::default();
@@ -2360,277 +2102,6 @@ fn detail_images(
         );
     }
     projection
-}
-
-fn feature_suggestion_render_blocks(
-    dialog: &FeatureSuggestionsDialog,
-    row_width: u16,
-) -> Vec<FeatureSuggestionRenderBlock> {
-    let row_width = usize::from(row_width).max(1);
-    let reason_indent = feature_suggestion_reason_indent_width(row_width);
-    let reason_width = row_width.saturating_sub(reason_indent).max(1);
-    let mut start = 0_usize;
-    dialog
-        .features
-        .iter()
-        .enumerate()
-        .filter(|(_, item)| feature_suggestion_is_visible(dialog.filter, item))
-        .map(|(index, item)| {
-            let title = feature_suggestion_title_text(index, &item.suggestion);
-            let reason_lines = if index == dialog.selected {
-                std::iter::once(("Rationale: ".into(), item.suggestion.rationale.clone()))
-                    .chain(item.suggestion.evidence.iter().enumerate().map(
-                        |(evidence_index, evidence)| {
-                            let source = evidence
-                                .url
-                                .as_deref()
-                                .map(|url| format!(" - {url}"))
-                                .unwrap_or_default();
-                            (
-                                format!("Evidence {} [{}]: ", evidence_index + 1, evidence.kind),
-                                format!("{}{source}", evidence.summary),
-                            )
-                        },
-                    ))
-                    .collect()
-            } else {
-                Vec::new()
-            };
-            let (reason_lines, slots) = detail_lines(reason_lines, reason_width);
-            let block = FeatureSuggestionRenderBlock {
-                slots,
-                index,
-                start,
-                title,
-                reason_lines,
-            };
-            start = block.end();
-            block
-        })
-        .collect()
-}
-
-fn feature_suggestion_is_visible(
-    filter: FeatureSuggestionFilter,
-    item: &FeatureSuggestionDialogItem,
-) -> bool {
-    match filter {
-        FeatureSuggestionFilter::All => true,
-        FeatureSuggestionFilter::Sourced => item
-            .suggestion
-            .evidence
-            .iter()
-            .any(|evidence| evidence.url.is_some()),
-    }
-}
-
-fn feature_suggestion_visible_indices(dialog: &FeatureSuggestionsDialog) -> Vec<usize> {
-    dialog
-        .features
-        .iter()
-        .enumerate()
-        .filter_map(|(index, item)| {
-            feature_suggestion_is_visible(dialog.filter, item).then_some(index)
-        })
-        .collect()
-}
-
-fn feature_suggestion_rendered_row_count(
-    dialog: &FeatureSuggestionsDialog,
-    row_width: u16,
-) -> usize {
-    feature_suggestion_blocks_rendered_row_count(&feature_suggestion_render_blocks(
-        dialog, row_width,
-    ))
-}
-
-fn feature_suggestion_blocks_rendered_row_count(blocks: &[FeatureSuggestionRenderBlock]) -> usize {
-    blocks
-        .last()
-        .map(FeatureSuggestionRenderBlock::end)
-        .unwrap_or(0)
-}
-
-fn feature_suggestion_selected_rendered_range(
-    blocks: &[FeatureSuggestionRenderBlock],
-    selected: usize,
-) -> Option<(usize, usize)> {
-    blocks
-        .iter()
-        .find(|block| block.index == selected)
-        .map(|block| (block.start, block.end()))
-}
-
-fn feature_suggestion_index_at_rendered_row(
-    dialog: &FeatureSuggestionsDialog,
-    row_width: u16,
-    row: usize,
-) -> Option<usize> {
-    let ranges = feature_suggestion_render_blocks(dialog, row_width)
-        .into_iter()
-        .map(|block| (block.index, block.start, block.end()))
-        .collect::<Vec<_>>();
-    ExpandableCardController::<usize>::source_index_at_row(&ranges, row)
-}
-
-fn feature_suggestion_scroll_to_selection(
-    scroll: usize,
-    viewport_height: usize,
-    selected_start: usize,
-    selected_end: usize,
-) -> usize {
-    ExpandableCardController::<usize>::keep_range_visible(
-        scroll,
-        viewport_height,
-        selected_start,
-        selected_end,
-    )
-}
-
-fn feature_suggestion_title_text(index: usize, suggestion: &FeatureSuggestion) -> String {
-    let research_badge = if suggestion
-        .evidence
-        .iter()
-        .any(|evidence| evidence.url.is_some())
-    {
-        "sourced"
-    } else {
-        "local"
-    };
-    format!(
-        "[#{:02}] [{:03}] [{research_badge}] {}",
-        index + 1,
-        suggestion.score.clamp(1, 100),
-        suggestion.title
-    )
-}
-
-fn feature_suggestion_reason_indent_width(row_width: usize) -> usize {
-    display_width("[000] ").min(row_width.saturating_sub(1))
-}
-
-fn render_feature_suggestion_title_row(
-    frame: &mut Frame<'_>,
-    row_area: Rect,
-    block: &FeatureSuggestionRenderBlock,
-    item: &FeatureSuggestionDialogItem,
-    selected: bool,
-    palette: ThemePalette,
-) -> Option<FeatureSuggestionAddHit> {
-    let add_label = if item.added {
-        FEATURE_SUGGESTIONS_ADDED_LABEL
-    } else {
-        FEATURE_SUGGESTIONS_ADD_LABEL
-    };
-    let add_width = display_width(add_label)
-        .min(usize::from(row_area.width))
-        .min(usize::from(u16::MAX)) as u16;
-    let add_x = row_area
-        .x
-        .saturating_add(row_area.width.saturating_sub(add_width));
-    let title_width = usize::from(row_area.width.saturating_sub(add_width));
-    let title = pad_display_width(
-        &truncate_display_width(&block.title, title_width),
-        title_width,
-    );
-    let row_style = feature_suggestion_selection_bg(selected, palette);
-    let title_style =
-        feature_suggestion_title_style(item.suggestion.score as i32, selected, palette);
-    let add_style = feature_suggestion_add_style(item.added, selected, palette);
-    frame.render_widget(
-        Paragraph::new(Line::from(vec![
-            Span::styled(title, title_style),
-            Span::styled(add_label, add_style),
-        ]))
-        .style(row_style),
-        row_area,
-    );
-    Some(FeatureSuggestionAddHit {
-        index: block.index,
-        area: Rect {
-            x: add_x,
-            y: row_area.y,
-            width: add_width,
-            height: 1,
-        },
-    })
-}
-
-fn render_feature_suggestion_reason_row(
-    frame: &mut Frame<'_>,
-    row_area: Rect,
-    reason: &str,
-    selected: bool,
-    palette: ThemePalette,
-) {
-    let indent_width = feature_suggestion_reason_indent_width(usize::from(row_area.width));
-    let reason_width = usize::from(row_area.width).saturating_sub(indent_width);
-    let reason = pad_display_width(&truncate_display_width(reason, reason_width), reason_width);
-    frame.render_widget(
-        Paragraph::new(Line::from(vec![
-            Span::raw(" ".repeat(indent_width)),
-            Span::styled(reason, feature_suggestion_reason_style(selected, palette)),
-        ]))
-        .style(feature_suggestion_selection_bg(selected, palette)),
-        row_area,
-    );
-}
-
-fn feature_suggestion_title_style(importance: i32, selected: bool, palette: ThemePalette) -> Style {
-    if selected {
-        return Style::default()
-            .fg(palette.selection_fg)
-            .bg(palette.selection_bg)
-            .add_modifier(Modifier::BOLD);
-    }
-
-    let foreground = if importance >= 80 {
-        palette.success
-    } else if importance >= 50 {
-        palette.accent
-    } else {
-        palette.warning
-    };
-    Style::default().fg(foreground).add_modifier(Modifier::BOLD)
-}
-
-fn feature_suggestion_reason_style(selected: bool, palette: ThemePalette) -> Style {
-    if selected {
-        Style::default()
-            .fg(palette.selection_fg)
-            .bg(palette.selection_bg)
-    } else {
-        palette.muted_style()
-    }
-}
-
-fn feature_suggestion_add_style(added: bool, selected: bool, palette: ThemePalette) -> Style {
-    if selected {
-        let style = Style::default()
-            .fg(palette.selection_fg)
-            .bg(palette.selection_bg);
-        return if added {
-            style
-        } else {
-            style.add_modifier(Modifier::BOLD)
-        };
-    }
-
-    if added {
-        palette.muted_style()
-    } else {
-        Style::default()
-            .fg(palette.success)
-            .add_modifier(Modifier::BOLD)
-    }
-}
-
-fn feature_suggestion_selection_bg(selected: bool, palette: ThemePalette) -> Style {
-    if selected {
-        Style::default().bg(palette.selection_bg)
-    } else {
-        Style::default()
-    }
 }
 
 #[derive(Debug, Clone)]
@@ -2810,7 +2281,12 @@ fn audit_finding_scroll_to_selection(
     selected_start: usize,
     selected_end: usize,
 ) -> usize {
-    feature_suggestion_scroll_to_selection(scroll, viewport_height, selected_start, selected_end)
+    ExpandableCardController::<usize>::keep_range_visible(
+        scroll,
+        viewport_height,
+        selected_start,
+        selected_end,
+    )
 }
 
 fn audit_finding_title_text(finding: &AuditCodebaseFinding) -> String {
@@ -3749,41 +3225,36 @@ mod tests {
 
     #[test]
     fn model_images_detail_fields_keep_leading_code_fences() {
-        let mut dialog = FeatureSuggestionsDialog {
-            task_id: Uuid::nil(),
-            features: vec![FeatureSuggestionDialogItem {
+        fn detail_document(rationale: &str) -> (Vec<String>, model_images::Slots) {
+            let item = FeatureSuggestionDialogItem {
                 suggestion: FeatureSuggestion {
                     title: "Example".into(),
-                    rationale: "```md\n[example](plot.png)\n```".into(),
+                    rationale: rationale.to_owned(),
                     score: 80,
                     evidence: vec![],
                 },
                 added: false,
-            }],
-            filter: FeatureSuggestionFilter::All,
-            selected: 0,
-            scroll: 0,
-        };
-        let block = feature_suggestion_render_blocks(&dialog, 60).remove(0);
-        assert!(block.slots.empty());
-        assert!(
-            block
-                .reason_lines
-                .join("\n")
-                .contains("[example](plot.png)")
-        );
-        dialog.features[0]
-            .suggestion
-            .rationale
-            .push_str("\n\n[real](actual.png)");
-        let block = feature_suggestion_render_blocks(&dialog, 60).remove(0);
-        assert!(!block.slots.empty());
-        assert!(
-            block
-                .reason_lines
-                .join("\n")
-                .contains("[example](plot.png)")
-        );
+            };
+            let mut builder = feature_suggestions::DocumentBuilder::new();
+            feature_suggestions::append_detail_sections(
+                &mut builder,
+                &item,
+                60,
+                ThemePalette::default(),
+                IconMode::Ascii,
+            );
+            (
+                builder.lines.iter().map(ToString::to_string).collect(),
+                builder.slots,
+            )
+        }
+        let (lines, slots) = detail_document("```md\n[example](plot.png)\n```");
+        assert!(slots.empty());
+        assert!(lines.join("\n").contains("[example](plot.png)"));
+        let (lines, slots) =
+            detail_document("```md\n[example](plot.png)\n```\n\n[real](actual.png)");
+        assert!(!slots.empty());
+        assert!(lines.join("\n").contains("[example](plot.png)"));
     }
 
     #[test]
@@ -10172,12 +9643,19 @@ impl TuiApp {
             KeyCode::Esc => self.dismiss_feature_suggestions_dialog(),
             KeyCode::Up => self.move_feature_suggestions_selection(-1),
             KeyCode::Down => self.move_feature_suggestions_selection(1),
+            KeyCode::PageUp => self.scroll_feature_suggestions_page(-1),
+            KeyCode::PageDown => self.scroll_feature_suggestions_page(1),
             KeyCode::Char('f') => self.toggle_feature_suggestions_filter(),
             KeyCode::Char('a') => self.confirm_add_all_visible_feature_suggestions(),
             KeyCode::Enter => {
-                if let Some(index) = self
+                let selected = self
                     .pending_feature_suggestions_dialog()
-                    .map(|dialog| dialog.selected)
+                    .and_then(|dialog| {
+                        feature_suggestions::visible_indices(dialog)
+                            .contains(&dialog.selected)
+                            .then_some(dialog.selected)
+                    });
+                if let Some(index) = selected
                     && let Err(error) = self.add_feature_suggestion_to_backlog(index, app_tx)
                 {
                     self.error_message = Some(format!("{error:#}"));
@@ -10196,19 +9674,45 @@ impl TuiApp {
         let Some(dialog_hit) = self.feature_suggestions_dialog_hit_at(column, row) else {
             return false;
         };
-        if let Some(hit) = self.feature_suggestion_add_hit_at(column, row) {
-            if let Some(dialog) = self.pending_feature_suggestions_dialog_mut() {
-                dialog.selected = hit.index.min(dialog.features.len().saturating_sub(1));
-            }
+        if self
+            .layout
+            .feature_suggestion_filter_all_hit
+            .is_some_and(|area| point_in_rect(column, row, area))
+        {
+            self.set_feature_suggestions_filter(FeatureSuggestionFilter::All);
+        } else if self
+            .layout
+            .feature_suggestion_filter_sourced_hit
+            .is_some_and(|area| point_in_rect(column, row, area))
+        {
+            self.set_feature_suggestions_filter(FeatureSuggestionFilter::Sourced);
+        } else if self
+            .layout
+            .feature_suggestion_add_all_hit
+            .is_some_and(|area| point_in_rect(column, row, area))
+        {
+            self.confirm_add_all_visible_feature_suggestions();
+        } else if let Some(hit) = self.feature_suggestion_add_hit_at(column, row) {
+            self.select_feature_suggestion_index(hit.index);
             if let Err(error) = self.add_feature_suggestion_to_backlog(hit.index, app_tx) {
                 self.error_message = Some(format!("{error:#}"));
             }
-        } else if let Some(hit) = self.feature_suggestion_row_hit_at(column, row)
-            && let Some(dialog) = self.pending_feature_suggestions_dialog_mut()
-        {
-            dialog.selected = hit.index.min(dialog.features.len().saturating_sub(1));
+        } else if let Some(hit) = self.feature_suggestion_row_hit_at(column, row) {
+            self.select_feature_suggestion_index(hit.index);
         }
         point_in_rect(column, row, dialog_hit.dialog_area)
+    }
+
+    fn select_feature_suggestion_index(&mut self, index: usize) {
+        if let Some(dialog) = self.pending_feature_suggestions_dialog_mut() {
+            let index = index.min(dialog.features.len().saturating_sub(1));
+            if index != dialog.selected {
+                dialog.selected = index;
+                dialog.detail_scroll = 0;
+                dialog.detail_selected = Some(index);
+                dialog.reveal_selection = true;
+            }
+        }
     }
 
     pub(in crate::tui) fn scroll_feature_suggestions_dialog_by_mouse(
@@ -10217,17 +9721,86 @@ impl TuiApp {
         row: u16,
         delta: isize,
     ) -> bool {
-        let Some(hit) = self.feature_suggestions_dialog_hit_at(column, row) else {
+        if self
+            .feature_suggestions_dialog_hit_at(column, row)
+            .is_none()
+        {
             return false;
+        }
+        let Some(info) = self.layout.feature_suggestions_layout_info else {
+            return true;
         };
-        if point_in_rect(column, row, hit.content_area) {
-            self.scroll_feature_suggestions_rendered_rows(
-                delta.saturating_mul(3),
-                hit.content_area.width,
-                hit.viewport_height as usize,
-            );
+        let step = delta.saturating_mul(3);
+        let in_list = self
+            .layout
+            .feature_suggestion_list_area
+            .is_some_and(|area| point_in_rect(column, row, area));
+        let in_detail = self
+            .layout
+            .feature_suggestion_detail_area
+            .is_some_and(|area| point_in_rect(column, row, area));
+        if let Some(dialog) = self.pending_feature_suggestions_dialog_mut() {
+            if info.split && in_list {
+                dialog.list_scroll = feature_suggestions::scroll_by(
+                    dialog.list_scroll,
+                    step,
+                    info.list_row_count,
+                    info.list_viewport,
+                );
+            } else if info.split && in_detail {
+                dialog.detail_scroll = feature_suggestions::scroll_by(
+                    dialog.detail_scroll,
+                    step,
+                    info.detail_row_count,
+                    info.detail_viewport,
+                );
+            } else if !info.split && in_list {
+                dialog.scroll = feature_suggestions::scroll_by(
+                    dialog.scroll,
+                    step,
+                    info.combined_row_count,
+                    info.combined_viewport,
+                );
+                dialog.detail_scroll = feature_suggestions::inline_detail_scroll(
+                    dialog.scroll,
+                    info.detail_start,
+                    info.detail_row_count,
+                    info.detail_viewport,
+                );
+            }
         }
         true
+    }
+
+    fn scroll_feature_suggestions_page(&mut self, direction: isize) {
+        let Some(info) = self.layout.feature_suggestions_layout_info else {
+            return;
+        };
+        if let Some(dialog) = self.pending_feature_suggestions_dialog_mut() {
+            if info.split {
+                let viewport = info.detail_viewport.max(1);
+                dialog.detail_scroll = feature_suggestions::scroll_by(
+                    dialog.detail_scroll,
+                    direction.saturating_mul(viewport as isize),
+                    info.detail_row_count,
+                    viewport,
+                );
+            } else {
+                let viewport = info.combined_viewport.max(1);
+                dialog.scroll = feature_suggestions::scroll_by(
+                    dialog.scroll,
+                    direction.saturating_mul(viewport as isize),
+                    info.combined_row_count,
+                    viewport,
+                );
+                dialog.detail_scroll = feature_suggestions::inline_detail_scroll(
+                    dialog.scroll,
+                    info.detail_start,
+                    info.detail_row_count,
+                    info.detail_viewport,
+                );
+            }
+        }
     }
 
     pub(in crate::tui) fn feature_suggestion_add_hit_at(
@@ -10267,113 +9840,79 @@ impl TuiApp {
     }
 
     fn move_feature_suggestions_selection(&mut self, delta: isize) {
-        let hit = self.layout.feature_suggestions_body_hit.clone();
-        let viewport_height = hit
-            .as_ref()
-            .map(|hit| hit.viewport_height as usize)
-            .unwrap_or(1)
-            .max(1);
-        let row_width = hit.as_ref().map(|hit| hit.content_area.width).unwrap_or(1);
+        let info = self.layout.feature_suggestions_layout_info;
         let Some(dialog) = self.pending_feature_suggestions_dialog_mut() else {
             return;
         };
-        let len = dialog.features.len();
-        if len == 0 {
+        let visible = feature_suggestions::visible_indices(dialog);
+        if visible.is_empty() {
             dialog.selected = 0;
-            dialog.scroll = 0;
             return;
         }
-        let mut controller = ExpandableCardController::default();
-        controller.update_visible(
-            &dialog.features,
-            |item| feature_suggestion_title_key(&item.suggestion.title),
-            |item| feature_suggestion_is_visible(dialog.filter, item),
-        );
-        if controller.visible_indices().is_empty() {
-            dialog.selected = 0;
-            dialog.scroll = 0;
-            return;
-        }
-        controller.select_source_index(&dialog.features, dialog.selected, |item| {
-            feature_suggestion_title_key(&item.suggestion.title)
-        });
-        controller.set_scroll(dialog.scroll);
-        if let Some(selected) = controller.move_selection(&dialog.features, delta, |item| {
-            feature_suggestion_title_key(&item.suggestion.title)
-        }) {
+        let position = visible
+            .iter()
+            .position(|index| *index == dialog.selected)
+            .unwrap_or(0);
+        let new_position = if delta < 0 {
+            position.saturating_sub(delta.unsigned_abs())
+        } else {
+            position
+                .saturating_add(delta as usize)
+                .min(visible.len() - 1)
+        };
+        let selected = visible[new_position];
+        if selected != dialog.selected {
             dialog.selected = selected;
+            dialog.detail_scroll = 0;
+            dialog.detail_selected = Some(selected);
+            dialog.reveal_selection = true;
         }
-        dialog.scroll = controller.scroll();
-        let blocks = feature_suggestion_render_blocks(dialog, row_width);
-        if let Some((selected_start, selected_end)) =
-            feature_suggestion_selected_rendered_range(&blocks, dialog.selected)
+        if let Some(info) = info.filter(|info| info.split)
+            && let Some((start, end)) = feature_suggestions::entry_row_range(
+                dialog,
+                &visible,
+                dialog.selected,
+                info.list_width as usize,
+            )
         {
-            dialog.scroll = feature_suggestion_scroll_to_selection(
-                dialog.scroll,
-                viewport_height,
-                selected_start,
-                selected_end,
+            dialog.list_scroll = feature_suggestions::ensure_visible(
+                dialog.list_scroll,
+                info.list_viewport,
+                start,
+                end,
             );
         }
-        let rendered_row_count = feature_suggestion_blocks_rendered_row_count(&blocks);
-        dialog.scroll = dialog
-            .scroll
-            .min(rendered_row_count.saturating_sub(viewport_height));
     }
 
     fn toggle_feature_suggestions_filter(&mut self) {
-        let Some(dialog) = self.pending_feature_suggestions_dialog_mut() else {
-            return;
+        let target = match self
+            .pending_feature_suggestions_dialog()
+            .map(|dialog| dialog.filter)
+        {
+            Some(FeatureSuggestionFilter::All) => FeatureSuggestionFilter::Sourced,
+            Some(FeatureSuggestionFilter::Sourced) => FeatureSuggestionFilter::All,
+            None => return,
         };
-        let selected_key = dialog
-            .features
-            .get(dialog.selected)
-            .map(|item| feature_suggestion_title_key(&item.suggestion.title));
-        dialog.filter = match dialog.filter {
-            FeatureSuggestionFilter::All => FeatureSuggestionFilter::Sourced,
-            FeatureSuggestionFilter::Sourced => FeatureSuggestionFilter::All,
-        };
-        let visible = feature_suggestion_visible_indices(dialog);
-        let retained = selected_key.and_then(|key| {
-            visible.iter().copied().find(|index| {
-                dialog
-                    .features
-                    .get(*index)
-                    .is_some_and(|item| feature_suggestion_title_key(&item.suggestion.title) == key)
-            })
-        });
-        dialog.selected = retained.or_else(|| visible.first().copied()).unwrap_or(0);
-        if retained.is_none() {
-            dialog.scroll = 0;
-        }
+        self.set_feature_suggestions_filter(target);
     }
 
-    fn scroll_feature_suggestions_rendered_rows(
-        &mut self,
-        delta: isize,
-        row_width: u16,
-        viewport_height: usize,
-    ) {
-        let projection = self.images.dialog.clone().unwrap_or_default();
+    fn set_feature_suggestions_filter(&mut self, filter: FeatureSuggestionFilter) {
         let Some(dialog) = self.pending_feature_suggestions_dialog_mut() else {
             return;
         };
-        let viewport_height = viewport_height.max(1);
-        let rendered_row_count = feature_suggestion_rendered_row_count(dialog, row_width);
-        let max_scroll = projection
-            .map(rendered_row_count)
-            .saturating_sub(viewport_height);
-        dialog.scroll = if delta.is_negative() {
-            dialog.scroll.saturating_sub(delta.unsigned_abs())
-        } else {
-            dialog.scroll.saturating_add(delta as usize).min(max_scroll)
-        };
-        if let Some(index) = feature_suggestion_index_at_rendered_row(
-            dialog,
-            row_width,
-            projection.unmap(dialog.scroll),
-        ) {
-            dialog.selected = index.min(dialog.features.len().saturating_sub(1));
+        if dialog.filter == filter {
+            return;
+        }
+        let previous = dialog.selected;
+        dialog.filter = filter;
+        let visible = feature_suggestions::visible_indices(dialog);
+        if !visible.contains(&previous) {
+            dialog.selected = visible.first().copied().unwrap_or(0);
+        }
+        dialog.reveal_selection = true;
+        if dialog.selected != previous {
+            dialog.detail_scroll = 0;
+            dialog.detail_selected = Some(dialog.selected);
         }
     }
 
@@ -10429,7 +9968,7 @@ impl TuiApp {
         let Some(dialog) = self.pending_feature_suggestions_dialog() else {
             return;
         };
-        let count = feature_suggestion_visible_indices(dialog)
+        let count = feature_suggestions::visible_indices(dialog)
             .into_iter()
             .filter(|index| dialog.features.get(*index).is_some_and(|item| !item.added))
             .count();
@@ -10457,7 +9996,7 @@ impl TuiApp {
             .iter()
             .find(|dialog| dialog.task_id == task_id)
             .map(|dialog| {
-                feature_suggestion_visible_indices(dialog)
+                feature_suggestions::visible_indices(dialog)
                     .into_iter()
                     .filter(|index| dialog.features.get(*index).is_some_and(|item| !item.added))
                     .collect::<Vec<_>>()

@@ -604,6 +604,12 @@ impl TuiApp {
             };
             self.images = images;
             self.card_reading = reading;
+            self.layout.feature_suggestion_filter_all_hit = hits.filter_all;
+            self.layout.feature_suggestion_filter_sourced_hit = hits.filter_sourced;
+            self.layout.feature_suggestion_add_all_hit = hits.add_all;
+            self.layout.feature_suggestion_list_area = hits.list_area;
+            self.layout.feature_suggestion_detail_area = hits.detail_area;
+            self.layout.feature_suggestions_layout_info = hits.info;
             self.layout.feature_suggestion_row_hits = hits.rows;
             self.layout.feature_suggestion_add_hits = hits.adds;
             self.layout.feature_suggestions_body_hit = hits.body;

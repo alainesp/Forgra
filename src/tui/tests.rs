@@ -65,6 +65,7 @@ mod transcripts;
 mod ui_util;
 mod workflow_editor;
 mod workflow_fixtures;
+mod workflow_profiles;
 mod workspace;
 
 use limit_fixtures::*;

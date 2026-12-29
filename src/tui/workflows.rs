@@ -419,6 +419,7 @@ impl TuiApp {
             } else {
                 Vec::new()
             };
+            let profile_control = difficulty_step(workflow_id, &step.id) && !disabled;
             steps.push(ResolvedComposerWorkflowStep::new(
                 step,
                 automation,
@@ -427,6 +428,7 @@ impl TuiApp {
                 disabled,
                 minimum,
                 collapsed,
+                profile_control,
             ));
         }
         ComposerWorkflowLayoutResolver {
@@ -1000,6 +1002,7 @@ struct ResolvedComposerWorkflowStep {
     disabled: bool,
     collapsible: bool,
     collapsed: bool,
+    profile_control: bool,
     style: WorkflowNodeStyle,
     details: [ComposerWorkflowDetailRow; 3],
 }
@@ -1051,6 +1054,7 @@ pub(super) struct ComposerWorkflowNodeVisual {
     pub(super) disabled: bool,
     pub(super) collapsible: bool,
     pub(super) collapsed: bool,
+    pub(super) profile_control: bool,
     style: WorkflowNodeStyle,
 }
 
@@ -1166,9 +1170,17 @@ fn workflow_graph_layout(
         }
         diagram_step_indices.push(index);
         let node_id = workflow_mermaid_node_id(index);
+        let label = if visual.profile_control {
+            let pad = " ".repeat(
+                display_width(composer_workflow_profile_glyph(false, icon_mode)).saturating_add(1),
+            );
+            format!("{}{}{}\n{}", pad, visual.title, pad, visual.detail)
+        } else {
+            format!("{}\n{}", visual.title, visual.detail)
+        };
         diagram.nodes.push(mermaid_text::Node::new(
             node_id.clone(),
-            format!("{}\n{}", visual.title, visual.detail),
+            label,
             mermaid_text::NodeShape::Rectangle,
         ));
         diagram
@@ -1287,6 +1299,17 @@ fn workflow_mermaid_node_width(node: &mermaid_text::Node) -> usize {
     node.label_width() + 4
 }
 
+pub(super) fn composer_workflow_profile_glyph(manual: bool, icon_mode: IconMode) -> &'static str {
+    match (manual, icon_mode) {
+        (false, IconMode::Nerd) => "\u{f0ce}",
+        (false, IconMode::Unicode) => "▦",
+        (false, IconMode::Ascii) => "P",
+        (true, IconMode::Nerd) => "\u{f0e2}",
+        (true, IconMode::Unicode) => "↺",
+        (true, IconMode::Ascii) => "R",
+    }
+}
+
 fn workflow_mermaid_node_height(node: &mermaid_text::Node) -> usize {
     3 + node.label_line_count().saturating_sub(1)
 }
@@ -1301,6 +1324,7 @@ enum WorkflowNodeStyle {
 }
 
 impl ResolvedComposerWorkflowStep {
+    #[allow(clippy::too_many_arguments)]
     fn new(
         step: &Step,
         automation: StepAutomationMode,
@@ -1309,6 +1333,7 @@ impl ResolvedComposerWorkflowStep {
         disabled: bool,
         minimum: Option<RefactorMinimum>,
         collapsed: bool,
+        profile_control: bool,
     ) -> Self {
         let difficulty_text = minimum.map(|value| {
             let icon =
@@ -1377,6 +1402,7 @@ impl ResolvedComposerWorkflowStep {
             disabled,
             collapsible: minimum.is_some(),
             collapsed,
+            profile_control,
             style,
             details,
         }
@@ -1396,6 +1422,7 @@ impl ResolvedComposerWorkflowStep {
             disabled: self.disabled,
             collapsible: self.collapsible,
             collapsed: self.collapsed,
+            profile_control: self.profile_control,
             style: self.style,
         }
     }

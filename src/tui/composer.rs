@@ -1605,17 +1605,11 @@ impl TuiApp {
         } else {
             self.clear_composer_layout_hits();
             self.layout.composer = Some(area);
-            self.render_shared_header(frame, area, true, None);
+            self.render_shared_header(frame, area, true);
         }
     }
 
-    fn render_shared_header(
-        &mut self,
-        frame: &mut Frame<'_>,
-        area: Rect,
-        compact: bool,
-        workflow_header: Option<&ComposerWorkflowHeaderGeometry>,
-    ) {
+    fn render_shared_header(&mut self, frame: &mut Frame<'_>, area: Rect, compact: bool) {
         if area.is_empty() {
             return;
         }
@@ -1660,7 +1654,7 @@ impl TuiApp {
             return;
         }
         let line = if !compact {
-            self.composer_header_line(left, left.y, workflow_header)
+            self.composer_header_line(left, left.y)
         } else if self.composer.has_chat_input() {
             Line::from(" Composer · Draft")
         } else {
@@ -1700,7 +1694,7 @@ impl TuiApp {
         ])
         .areas(area);
         if self.dashboard_composer_busy() && prompt.is_empty() {
-            self.render_shared_header(frame, area, true, None);
+            self.render_shared_header(frame, area, true);
             return area;
         }
         let workflow_id = self.composer.workflow_id.clone();
@@ -1709,21 +1703,10 @@ impl TuiApp {
         } else {
             None
         };
-        let header_geometry = prepared_preview
-            .as_ref()
-            .and_then(|prepared| prepared.as_ref().ok())
-            .map(|prepared| {
-                composer_workflow_header_geometry(
-                    &prepared.graph,
-                    &prepared.composer_layout,
-                    prepared.scroll_x,
-                    usize::from(area.width),
-                )
-            });
         if self.chat_composer.is_none() {
-            self.render_shared_header(frame, header, false, header_geometry.as_ref());
+            self.render_shared_header(frame, header, false);
         } else if !header.is_empty() {
-            let line = self.composer_header_line(header, header.y, None);
+            let line = self.composer_header_line(header, header.y);
             frame.render_widget(
                 Paragraph::new(line).style(self.palette.composer_style()),
                 header,
@@ -2018,12 +2001,7 @@ impl TuiApp {
         }
     }
 
-    fn composer_header_line(
-        &mut self,
-        area: Rect,
-        y: u16,
-        workflow_header: Option<&ComposerWorkflowHeaderGeometry>,
-    ) -> Line<'static> {
+    fn composer_header_line(&mut self, area: Rect, y: u16) -> Line<'static> {
         if self.focused_chat().is_some() {
             return self.composer_interactive_chat_header_line(area, y);
         }
@@ -2055,17 +2033,6 @@ impl TuiApp {
             }
             return line;
         }
-        let prefix_before_name = display_width(" ")
-            .saturating_add(display_width("Workflow"))
-            .saturating_add(display_width(": "));
-        if self.composer.mode == ComposerMode::Workflow
-            && self.composer.workflow_id == crate::workflows::PLAN_IMPLEMENT_REVIEW_WORKFLOW_ID
-            && self.chat_composer.is_none()
-            && area.width as usize > prefix_before_name
-            && let Some(geometry) = workflow_header
-        {
-            return self.composer_workflow_header_line(area, y, geometry);
-        }
         let mut spans = Vec::new();
         let mut x = area.x;
         push_raw(&mut spans, &mut x, " ");
@@ -2080,13 +2047,11 @@ impl TuiApp {
         let mut shown = InteractivePreset::Default;
         match self.composer.mode {
             ComposerMode::Workflow => {
-                self.push_composer_control(
-                    &mut spans,
-                    &mut x,
-                    y,
-                    ComposerChip::Target,
-                    self.composer.workflow_id.clone(),
-                );
+                let remaining = usize::from(area.x.saturating_add(area.width).saturating_sub(x));
+                let label = truncate_display_width(&self.composer.workflow_id, remaining);
+                if !label.is_empty() {
+                    self.push_composer_control(&mut spans, &mut x, y, ComposerChip::Target, label);
+                }
             }
             ComposerMode::Interactive => {
                 let (destination, mode) = self.draft_permission_target();
@@ -2983,6 +2948,7 @@ impl TuiApp {
             area,
         );
         self.render_composer_workflow_collapse_icons(frame, &preview, &prepared.composer_layout);
+        self.render_composer_workflow_profile_icons(frame, &preview, &prepared.composer_layout);
         self.render_composer_workflow_final_automation_icon(
             frame,
             &preview,
@@ -3175,6 +3141,36 @@ impl TuiApp {
                         area,
                     });
             }
+            if node.profile_control {
+                let manual =
+                    self.composer_workflow_step_is_manual(preview.workflow_id, &node.step_id);
+                let action = if manual {
+                    ComposerWorkflowProfileAction::RestoreProfiles
+                } else {
+                    ComposerWorkflowProfileAction::OpenProfiles
+                };
+                let icon_width =
+                    display_width(composer_workflow_profile_glyph(manual, self.icon_mode));
+                if icon_width > 0 {
+                    let glyph_x = node_layout
+                        .x
+                        .saturating_add(node_layout.width)
+                        .saturating_sub(icon_width)
+                        .saturating_sub(2);
+                    let columns = glyph_x.saturating_sub(1)
+                        ..glyph_x.saturating_add(icon_width).saturating_add(1);
+                    if let Some(area) = preview.visible_row(columns, title_y) {
+                        self.layout.composer_workflow_profile_hits.push(
+                            ComposerWorkflowProfileHit {
+                                workflow_id: preview.workflow_id.to_owned(),
+                                step_id: node.step_id.clone(),
+                                action,
+                                area,
+                            },
+                        );
+                    }
+                }
+            }
 
             let detail_x = workflow_graph_node_label_x(node_layout, display_width(&node.detail));
             let detail_y = node_y.saturating_add(2);
@@ -3316,6 +3312,65 @@ impl TuiApp {
                     frame.buffer_mut()[(x, area.y)].set_symbol(&ch.to_string());
                 }
             }
+        }
+    }
+
+    fn render_composer_workflow_profile_icons(
+        &self,
+        frame: &mut Frame<'_>,
+        preview: &ComposerWorkflowPreviewRender<'_>,
+        composer_layout: &ComposerWorkflowGraphLayout,
+    ) {
+        for node_layout in &composer_layout.layout.nodes {
+            let Some(node) = composer_layout.nodes.get(node_layout.step_index) else {
+                continue;
+            };
+            if !node.profile_control || node.disabled {
+                continue;
+            }
+            let Some(row) = node_layout
+                .y
+                .saturating_add(1)
+                .checked_sub(preview.scroll_y)
+            else {
+                continue;
+            };
+            let manual = self.composer_workflow_step_is_manual(preview.workflow_id, &node.step_id);
+            let glyph = composer_workflow_profile_glyph(manual, self.icon_mode);
+            let icon_width = display_width(glyph);
+            if icon_width == 0 {
+                continue;
+            }
+            let glyph_x = node_layout
+                .x
+                .saturating_add(node_layout.width)
+                .saturating_sub(icon_width)
+                .saturating_sub(2);
+            let columns = glyph_x..glyph_x.saturating_add(icon_width);
+            let Some(area) = preview.visible_row(columns.clone(), row) else {
+                continue;
+            };
+            let visible_start = columns.start.max(preview.scroll_x);
+            let offset = visible_start.saturating_sub(columns.start);
+            let text = display_width_range(
+                glyph,
+                offset,
+                offset.saturating_add(usize::from(area.width)),
+            );
+            if text.is_empty() {
+                continue;
+            }
+            let mut style = Style::default().fg(if manual {
+                self.palette.renamed
+            } else {
+                self.palette.accent
+            });
+            if self.focus_pane == FocusPane::Composer
+                && self.composer.focus.workflow_step() == Some(node.step_id.as_str())
+            {
+                style = style.add_modifier(Modifier::BOLD | Modifier::UNDERLINED);
+            }
+            frame.render_widget(Paragraph::new(Span::styled(text, style)), area);
         }
     }
 
@@ -12143,7 +12198,7 @@ pub(super) struct ComposerWorkflowFinalAutomationIcon {
     pub(super) width: usize,
 }
 
-fn difficulty_step(workflow: &str, step: &str) -> bool {
+pub(super) fn difficulty_step(workflow: &str, step: &str) -> bool {
     workflow == crate::workflows::PLAN_IMPLEMENT_REVIEW_WORKFLOW_ID
         && matches!(step, "implement" | "review")
 }

@@ -92,6 +92,70 @@ pub(super) fn write_running_step_task(root: &Utf8Path, task_id: uuid::Uuid, work
     write_json(task_metadata_path(&task_dir), &metadata).unwrap();
 }
 
+pub(super) fn write_steerable_task(root: &Utf8Path, running: bool, attempts: u32) -> RecentTask {
+    let now = OffsetDateTime::now_utc();
+    let mut metadata = TaskMetadata::new(
+        "test",
+        root.to_path_buf(),
+        Some(WorkflowInput {
+            user_prompt: "steerable task".to_owned(),
+            target: root.to_path_buf(),
+            input: None,
+            image_attachments: Vec::new(),
+        }),
+        TaskKind::Workflow,
+        1,
+    );
+    metadata.status = if running {
+        TaskStatus::Running
+    } else {
+        TaskStatus::Completed
+    };
+    metadata.steps = vec![StepTaskMetadata {
+        id: "ask".to_owned(),
+        harness: Some(HarnessKind::FakeCodex),
+        mode: StepMode::ReadOnly,
+        status: if running {
+            StepStatus::Running
+        } else {
+            StepStatus::Completed
+        },
+        pending_question: None,
+        attempts,
+        worktree: None,
+        artifact: None,
+        patch: None,
+        auxiliary_artifacts: Vec::new(),
+        warnings: Vec::new(),
+        latest_harness_invocation: None,
+        usage: crate::artifacts::StepUsageMetrics::default(),
+        request_usage: Vec::new(),
+        eta_threshold_reached: false,
+        explanation_usage: Vec::new(),
+        retry_state: Default::default(),
+        error: None,
+        accumulated_elapsed_ms: 0,
+        started_at: Some(now),
+        completed_at: if running { None } else { Some(now) },
+    }];
+    record_test_step_executions(&mut metadata);
+    let store = ArtifactStore::create(root, &metadata).unwrap();
+    for execution in &metadata.step_executions {
+        let dir = store.root().join(&execution.execution_dir);
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("prompt.md"), "# Prompt\n\nvisible prompt\n").unwrap();
+        fs::write(
+            dir.join("transcript.md"),
+            "# Transcript\n\nsaved transcript\n",
+        )
+        .unwrap();
+    }
+    RecentTask {
+        metadata,
+        task_dir: store.root().to_path_buf(),
+    }
+}
+
 pub(super) fn write_step_error_task(
     root: &Utf8Path,
     workflow_id: &str,

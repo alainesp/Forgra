@@ -1,4 +1,5 @@
 use super::*;
+use crate::tui::composer::steering::Action as SteeringAction;
 
 #[test]
 fn task_display_name_prefers_commit_subject_from_artifacts() {
@@ -496,4 +497,387 @@ fn workflow_transcript_selection_survives_live_to_file_and_added_rows() {
     ];
     assert_ne!(live.selection_key(), entries[0].selection_key());
     assert_eq!(live.selection_key(), entries[1].selection_key());
+}
+
+struct SteerableFixture {
+    task_key: TaskKey,
+    task_id: uuid::Uuid,
+    turn: crate::workflow_steering::Turn,
+    _events: mpsc::UnboundedReceiver<crate::harness_adapters::HarnessStreamEvent>,
+}
+
+impl SteerableFixture {
+    fn seed_receipt(&mut self, app: &mut TuiApp, text: &str, status: crate::acp::Delivery) {
+        let endpoint = app
+            .active_tasks
+            .get(&self.task_key)
+            .expect("active task")
+            .steering
+            .as_ref()
+            .expect("steering subscription")
+            .borrow()
+            .clone()
+            .expect("published steering endpoint");
+        let receipt = endpoint.text(text);
+        let submitted = self
+            .turn
+            .try_recv()
+            .expect("provider turn accepts the steering submission");
+        self.turn.finish(submitted.id, status);
+        app.workflow_steering.push_receipt_for_test(receipt);
+    }
+}
+
+fn steerable_app(root: &Utf8Path, run: RecentTask) -> (TuiApp, SteerableFixture) {
+    let task_id = run.metadata.id;
+    let task_dir = run.task_dir.clone();
+    let mut app = test_app(root.to_path_buf());
+    app.recent_tasks = vec![run];
+    let task_key = app.allocate_task_key();
+    let mut active = ActiveTask::queued(
+        task_id,
+        task_dir,
+        "test".to_owned(),
+        Some("steerable task".to_owned()),
+        None,
+        HarnessTerminalSize::default(),
+        true,
+    );
+    active.phase = crate::tui::scheduler::ActiveTaskPhase::Running;
+    active.append_semantic_transcript_event(
+        "ask",
+        TranscriptEvent::agent("visible prompt\n".to_owned()),
+    );
+    let mut request = crate::workflow_steering::test_request(root, HarnessKind::Codex);
+    let (subscription, events) = crate::workflow_steering::fixture(&mut request, task_id, root);
+    let turn = crate::workflow_steering::Turn::open(&request, "session", "turn-1", None, true)
+        .expect("steering turn opens");
+    active.steering = Some(subscription);
+    app.active_tasks.insert(task_key, active);
+    (
+        app,
+        SteerableFixture {
+            task_key,
+            task_id,
+            turn,
+            _events: events,
+        },
+    )
+}
+
+fn steering_hit(
+    app: &TuiApp,
+    tab_id: u64,
+    matches_action: impl Fn(SteeringAction) -> bool,
+) -> Option<TaskOutputActionHit> {
+    app.layout
+        .task_output_action_hits
+        .iter()
+        .find(|hit| {
+            hit.tab_id == tab_id
+                && match hit.action {
+                    TaskOutputAction::Steering(action) => matches_action(action),
+                    _ => false,
+                }
+        })
+        .copied()
+}
+
+fn active_tab_id(app: &TuiApp) -> u64 {
+    app.tabs[app.active_tab].id
+}
+
+#[test]
+fn steerable_task_tab_resolves_active_key_and_renders_steer() {
+    let (_temp, root) = temp_root();
+    let (mut app, fixture) = steerable_app(&root, write_steerable_task(&root, true, 1));
+    assert!(
+        !app.tabs
+            .iter()
+            .any(|tab| matches!(tab.kind, MainTabKind::ActiveTask(_))),
+        "fixture simulates a diagram launch with no ActiveTask tab"
+    );
+
+    app.open_task_tab(fixture.task_id);
+
+    assert!(matches!(
+        active_tab_kind(&app),
+        Some(MainTabKind::Task(run)) if run.task_id == fixture.task_id
+    ));
+    let tab_id = active_tab_id(&app);
+    let state = app
+        .task_output_state_for_tab(tab_id)
+        .expect("task output state");
+    assert_eq!(state.active_task_key, Some(fixture.task_key));
+    assert!(matches!(
+        state.entries[state.selected_output],
+        TaskOutputEntry::LiveTranscript { .. }
+    ));
+
+    let _ = render_to_text(&mut app, 120, 40);
+    assert!(
+        steering_hit(&app, tab_id, |action| matches!(
+            action,
+            SteeringAction::Open(_)
+        ))
+        .is_some(),
+        "rendered live transcript exposes Steer"
+    );
+}
+
+#[test]
+fn steerable_dashboard_task_tab_supports_key_click_and_recovery() {
+    let (_temp, root) = temp_root();
+    let (mut app, mut fixture) = steerable_app(&root, write_steerable_task(&root, true, 1));
+    let (app_tx, log_tx) = test_channels();
+
+    let tab_id = app
+        .open_dashboard_task_output_tab(fixture.task_id)
+        .expect("dashboard task tab opens");
+    let _ = render_to_text(&mut app, 120, 40);
+    let _steer = steering_hit(&app, tab_id, |action| {
+        matches!(action, SteeringAction::Open(_))
+    })
+    .expect("Steer hit is rendered");
+
+    app.handle_key(
+        KeyEvent::new(KeyCode::Char('S'), KeyModifiers::SHIFT),
+        &app_tx,
+        &log_tx,
+    )
+    .unwrap();
+    let _ = render_to_text(&mut app, 120, 40);
+    assert!(
+        steering_hit(&app, tab_id, |action| action == SteeringAction::Send).is_some(),
+        "S shortcut opens the steering editor"
+    );
+    app.workflow_steering.dismiss(tab_id);
+
+    let _ = render_to_text(&mut app, 120, 40);
+    let steer = steering_hit(&app, tab_id, |action| {
+        matches!(action, SteeringAction::Open(_))
+    })
+    .expect("Steer hit is rendered again after dismissing the editor");
+    app.handle_mouse_event_with_channels(
+        mouse(
+            MouseEventKind::Down(MouseButton::Left),
+            steer.area.x,
+            steer.area.y,
+        ),
+        &app_tx,
+        &log_tx,
+    )
+    .unwrap();
+    let _ = render_to_text(&mut app, 120, 40);
+    assert!(
+        steering_hit(&app, tab_id, |action| action == SteeringAction::Send).is_some(),
+        "clicking Steer opens the steering editor"
+    );
+    app.workflow_steering.dismiss(tab_id);
+
+    fixture.seed_receipt(&mut app, "correction", crate::acp::Delivery::NotSent);
+    let _ = render_to_text(&mut app, 120, 40);
+    assert!(
+        steering_hit(&app, tab_id, |action| action == SteeringAction::Recover).is_some(),
+        "recoverable receipt exposes Recover"
+    );
+    app.handle_key(ctrl_key('r'), &app_tx, &log_tx).unwrap();
+    let _ = render_to_text(&mut app, 120, 40);
+    assert!(
+        steering_hit(&app, tab_id, |action| action == SteeringAction::Restore).is_some(),
+        "Ctrl+R opens steering recovery"
+    );
+}
+
+#[test]
+fn steerable_task_tab_loses_steering_when_active_task_removed() {
+    let (_temp, root) = temp_root();
+    let (mut app, fixture) = steerable_app(&root, write_steerable_task(&root, true, 1));
+
+    app.open_task_tab(fixture.task_id);
+    let tab_id = active_tab_id(&app);
+    let _ = render_to_text(&mut app, 120, 40);
+    assert!(
+        steering_hit(&app, tab_id, |action| matches!(
+            action,
+            SteeringAction::Open(_)
+        ))
+        .is_some()
+    );
+
+    app.active_tasks.remove(&fixture.task_key);
+    let state = app
+        .task_output_state_for_tab(tab_id)
+        .expect("task output state after removal");
+    assert_eq!(state.active_task_key, None);
+    let _ = render_to_text(&mut app, 120, 40);
+    assert!(
+        steering_hit(&app, tab_id, |action| matches!(
+            action,
+            SteeringAction::Open(_)
+        ))
+        .is_none(),
+        "removed active task renders no Steer hit"
+    );
+}
+
+#[test]
+fn completed_task_tab_keeps_static_transcript_without_steering() {
+    let (_temp, root) = temp_root();
+    let mut app = test_app(root.clone());
+    let run = write_steerable_task(&root, false, 1);
+    let task_id = run.metadata.id;
+    app.recent_tasks = vec![run];
+
+    app.open_task_tab(task_id);
+    let tab_id = active_tab_id(&app);
+    let state = app
+        .task_output_state_for_tab(tab_id)
+        .expect("completed task output state");
+    assert_eq!(state.active_task_key, None);
+    assert!(matches!(
+        &state.entries[state.selected_output],
+        TaskOutputEntry::File { label, .. } if label.as_str() == "transcript.md"
+    ));
+    let _ = render_to_text(&mut app, 120, 40);
+    assert!(
+        steering_hit(&app, tab_id, |action| matches!(
+            action,
+            SteeringAction::Open(_)
+        ))
+        .is_none(),
+        "completed task renders no Steer hit"
+    );
+}
+
+#[test]
+fn dashboard_output_reuses_existing_active_task_tab() {
+    let (_temp, root) = temp_root();
+    let (mut app, fixture) = steerable_app(&root, write_steerable_task(&root, true, 1));
+    let tab_id = app.push_tab(MainTabKind::ActiveTask(ActiveTaskTab {
+        task_key: Some(fixture.task_key),
+        workflow_id: "test".to_owned(),
+        task_id: Some(fixture.task_id),
+        selected_step: 0,
+        output: TaskOutputViewState::active_default(),
+        output_selection_locked: false,
+        follow_tail: true,
+    }));
+    if let Some(active) = app.active_tasks.get_mut(&fixture.task_key) {
+        active.tab_id = Some(tab_id);
+    }
+    let tabs_before = app.tabs.len();
+
+    let returned = app.open_dashboard_task_output_tab(fixture.task_id);
+
+    assert_eq!(returned, Some(tab_id));
+    assert_eq!(active_tab_id(&app), tab_id);
+    assert_eq!(
+        app.tabs.len(),
+        tabs_before,
+        "no duplicate Task tab is added"
+    );
+    assert!(
+        !app.tabs.iter().any(
+            |tab| matches!(&tab.kind, MainTabKind::Task(run) if run.task_id == fixture.task_id)
+        )
+    );
+}
+
+#[test]
+fn step_output_targeting_locks_selection_on_reused_active_task_tab() {
+    let (_temp, root) = temp_root();
+    let (mut app, fixture) = steerable_app(&root, write_steerable_task(&root, true, 2));
+    let tab_id = app.push_tab(MainTabKind::ActiveTask(ActiveTaskTab {
+        task_key: Some(fixture.task_key),
+        workflow_id: "test".to_owned(),
+        task_id: Some(fixture.task_id),
+        selected_step: 0,
+        output: TaskOutputViewState::active_default(),
+        output_selection_locked: false,
+        follow_tail: true,
+    }));
+    if let Some(tab) = app.tabs.iter_mut().find(|tab| tab.id == tab_id)
+        && let MainTabKind::ActiveTask(run) = &mut tab.kind
+    {
+        run.output.selected = 0;
+        run.output.content_scroll = 5;
+    }
+
+    app.open_task_execution_output(fixture.task_id, Some(1));
+
+    assert_eq!(active_tab_id(&app), tab_id);
+    {
+        let tab = app
+            .tabs
+            .iter()
+            .find(|tab| tab.id == tab_id)
+            .expect("active tab");
+        let MainTabKind::ActiveTask(run) = &tab.kind else {
+            panic!("tab stays an ActiveTask tab");
+        };
+        assert!(
+            run.output_selection_locked,
+            "execution targeting locks selection"
+        );
+        assert!(run.output.expanded_folders.contains("exec:1"));
+        assert_eq!(
+            run.output.content_scroll, 0,
+            "selection change resets scroll"
+        );
+    }
+    let state = app
+        .task_output_state_for_tab(tab_id)
+        .expect("state after execution targeting");
+    assert!(state.expanded_steps.contains("exec:1"));
+    assert!(matches!(
+        &state.entries[state.selected_output],
+        TaskOutputEntry::File { label, path, .. }
+            if label.as_str() == "transcript.md" && path.as_str() == "01-ask/transcript.md"
+    ));
+
+    let selected_before = state.selected_output;
+    let returned = app.open_dashboard_task_output_tab(fixture.task_id);
+    assert_eq!(
+        returned,
+        Some(tab_id),
+        "plain dashboard open reuses the tab"
+    );
+    let state = app
+        .task_output_state_for_tab(tab_id)
+        .expect("state after plain reuse");
+    assert_eq!(state.selected_output, selected_before);
+    assert!(state.expanded_steps.contains("exec:1"));
+
+    app.open_dashboard_task_step_output_tab(fixture.task_id, "ask");
+    {
+        let tab = app
+            .tabs
+            .iter()
+            .find(|tab| tab.id == tab_id)
+            .expect("active tab");
+        let MainTabKind::ActiveTask(run) = &tab.kind else {
+            panic!("tab stays an ActiveTask tab");
+        };
+        assert!(run.output_selection_locked);
+        assert!(run.output.expanded_folders.contains("exec:2"));
+    }
+    let state = app
+        .task_output_state_for_tab(tab_id)
+        .expect("state after step targeting");
+    assert!(state.expanded_steps.contains("exec:2"));
+    assert!(matches!(
+        &state.entries[state.selected_output],
+        TaskOutputEntry::LiveTranscript { step_id, path }
+            if step_id.as_str() == "ask"
+                && path.as_deref() == Some("02-ask/transcript.md")
+    ));
+    let _ = render_to_text(&mut app, 120, 40);
+    let state = app
+        .task_output_state_for_tab(tab_id)
+        .expect("state survives render");
+    assert!(matches!(
+        state.entries[state.selected_output],
+        TaskOutputEntry::LiveTranscript { .. }
+    ));
 }

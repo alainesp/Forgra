@@ -1145,6 +1145,7 @@ impl TuiApp {
                 selected_output,
                 selected_output_key,
             } => {
+                let active_task_key = self.active_task_key_for_task_id(task_id);
                 let entries = self
                     .recent_task(task_id)
                     .cloned()
@@ -1160,7 +1161,7 @@ impl TuiApp {
                     .unwrap_or(selected_output);
                 Some(TaskOutputTabState {
                     task_id: Some(task_id),
-                    active_task_key: None,
+                    active_task_key,
                     entries,
                     selected_output,
                     expanded_steps,
@@ -5304,6 +5305,9 @@ impl TuiApp {
         let Some((task_id, mut expanded_steps)) =
             self.tab_by_id(tab_id).and_then(|tab| match &tab.kind {
                 MainTabKind::Task(run) => Some((run.task_id, run.output.expanded_folders.clone())),
+                MainTabKind::ActiveTask(run) => run
+                    .task_id
+                    .map(|task_id| (task_id, run.output.expanded_folders.clone())),
                 _ => None,
             })
         else {
@@ -5319,19 +5323,32 @@ impl TuiApp {
         }
         let entries = task_output_entries(recent, &expanded_steps);
         let index = default_task_output_selection_from_entries(recent, &entries);
-        if let Some(tab) = self.tab_mut_by_id(tab_id)
-            && let MainTabKind::Task(run) = &mut tab.kind
-        {
-            run.output.expanded_folders = expanded_steps;
-            run.output.selected = index;
-            run.output.selected_key = entries.get(index).map(TaskOutputEntry::selection_key);
-            run.output.focus = TaskOutputFocus::Content;
+        if let Some(tab) = self.tab_mut_by_id(tab_id) {
+            match &mut tab.kind {
+                MainTabKind::Task(run) => {
+                    run.output.expanded_folders = expanded_steps;
+                    run.output.selected = index;
+                    run.output.selected_key =
+                        entries.get(index).map(TaskOutputEntry::selection_key);
+                    run.output.focus = TaskOutputFocus::Content;
+                }
+                MainTabKind::ActiveTask(run) => {
+                    run.output.expanded_folders = expanded_steps;
+                    run.output.selected = index;
+                    run.output.selected_key =
+                        entries.get(index).map(TaskOutputEntry::selection_key);
+                    run.output.focus = TaskOutputFocus::Content;
+                    run.output_selection_locked = true;
+                }
+                _ => {}
+            }
         }
     }
 
     fn expand_execution_and_select_primary_output(&mut self, tab_id: u64, sequence: u32) {
         let Some(task_id) = self.tab_by_id(tab_id).and_then(|tab| match &tab.kind {
             MainTabKind::Task(run) => Some(run.task_id),
+            MainTabKind::ActiveTask(run) => run.task_id,
             _ => None,
         }) else {
             return;
@@ -5357,16 +5374,31 @@ impl TuiApp {
             self.select_default_task_output(tab_id);
             return;
         };
-        if let Some(tab) = self.tab_mut_by_id(tab_id)
-            && let MainTabKind::Task(run) = &mut tab.kind
-        {
-            run.output.expanded_folders = expanded;
-            if run.output.selected != index {
-                run.output.content_scroll = 0;
+        if let Some(tab) = self.tab_mut_by_id(tab_id) {
+            match &mut tab.kind {
+                MainTabKind::Task(run) => {
+                    run.output.expanded_folders = expanded;
+                    if run.output.selected != index {
+                        run.output.content_scroll = 0;
+                    }
+                    run.output.selected = index;
+                    run.output.selected_key =
+                        entries.get(index).map(TaskOutputEntry::selection_key);
+                    run.output.focus = TaskOutputFocus::Content;
+                }
+                MainTabKind::ActiveTask(run) => {
+                    run.output.expanded_folders = expanded;
+                    if run.output.selected != index {
+                        run.output.content_scroll = 0;
+                    }
+                    run.output.selected = index;
+                    run.output.selected_key =
+                        entries.get(index).map(TaskOutputEntry::selection_key);
+                    run.output.focus = TaskOutputFocus::Content;
+                    run.output_selection_locked = true;
+                }
+                _ => {}
             }
-            run.output.selected = index;
-            run.output.selected_key = entries.get(index).map(TaskOutputEntry::selection_key);
-            run.output.focus = TaskOutputFocus::Content;
         }
     }
 }
@@ -5658,11 +5690,11 @@ impl TaskTab {
 
 fn tab_displays_task_output(tab: &MainTab, task_id: Uuid) -> bool {
     matches!(&tab.kind, MainTabKind::Task(run) if run.task_id == task_id)
+        || matches!(&tab.kind, MainTabKind::ActiveTask(run) if run.task_id == Some(task_id))
 }
 
 fn tab_displays_task(tab: &MainTab, task_id: Uuid) -> bool {
     tab_displays_task_output(tab, task_id)
-        || matches!(&tab.kind, MainTabKind::ActiveTask(run) if run.task_id == Some(task_id))
 }
 
 fn detail_tab_state(kind: &MainTabKind) -> Option<(Option<Uuid>, usize)> {

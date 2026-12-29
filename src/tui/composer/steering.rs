@@ -53,6 +53,11 @@ impl State {
             editor.input.finish_selection_drag();
         }
     }
+
+    #[cfg(test)]
+    pub(in crate::tui) fn push_receipt_for_test(&mut self, receipt: Receipt) {
+        self.receipts.push(receipt);
+    }
 }
 
 impl TuiApp {

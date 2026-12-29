@@ -2262,7 +2262,7 @@ impl TuiApp {
         let agy_minimum = self.agy_limits.minimum_footer_width(&agy);
         let opencode_minimum = if self.limit_relevance.opencode {
             self.opencode_limits
-                .minimum_footer_width(&self.limit_relevance.opencode_models)
+                .relevant_minimum_footer_width(&self.limit_relevance.opencode_models)
         } else {
             0
         };
@@ -2543,7 +2543,7 @@ impl TuiApp {
                     view: LimitsView::Codex,
                 });
             }
-            if self.show_copilot_limits() {
+            if self.limit_relevance.provider_relevant(HarnessKind::Copilot) {
                 providers.push(FooterRenderedField {
                     field,
                     spans: self.copilot_limits.footer_spans(self.palette),
@@ -2591,7 +2591,7 @@ impl TuiApp {
                 0
             };
             let opencode_line = if opencode_present {
-                self.opencode_limits.footer_line(
+                self.opencode_limits.relevant_footer_line(
                     &self.limit_relevance.opencode_models,
                     now,
                     self.palette,
@@ -2789,25 +2789,23 @@ impl TuiApp {
                     .detail_rows(&self.limit_relevance.opencode_models, now_epoch),
             );
         }
-        if view == LimitsView::Muse || (view == LimitsView::Overview && self.limit_relevance.muse) {
+        // The overview is explicit inspection: it lists every provider even
+        // when none is in live demand for the footer.
+        if view == LimitsView::Muse || view == LimitsView::Overview {
             if view == LimitsView::Overview {
                 detail.push(HarnessLimitsDetailRow::Text(String::new()));
                 detail.push(HarnessLimitsDetailRow::Text("Muse".into()));
             }
             detail.extend(self.muse_limits_detail_rows(now_ms));
         }
-        if view == LimitsView::Claude
-            || (view == LimitsView::Overview && self.limit_relevance.claude)
-        {
+        if view == LimitsView::Claude || view == LimitsView::Overview {
             if view == LimitsView::Overview {
                 detail.push(HarnessLimitsDetailRow::Text(String::new()));
                 detail.push(HarnessLimitsDetailRow::Text("Claude Code".into()));
             }
             detail.extend(self.claude_limits.rows(now_epoch));
         }
-        if view == LimitsView::Copilot
-            || (view == LimitsView::Overview && self.show_copilot_limits())
-        {
+        if view == LimitsView::Copilot || view == LimitsView::Overview {
             if view == LimitsView::Overview {
                 detail.push(HarnessLimitsDetailRow::Text(String::new()));
                 detail.push(HarnessLimitsDetailRow::Text("Copilot".into()));

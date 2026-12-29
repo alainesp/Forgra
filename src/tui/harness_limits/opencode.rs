@@ -479,6 +479,50 @@ impl OpenCodeLimits {
         format!("OpenCode +{}{stale}", items.len()).len() as u16
     }
 
+    fn footer_placeholder_text(&self) -> &'static str {
+        if self.snapshot.is_none()
+            && self.error.is_none()
+            && self.capability != OpenCodeCapability::Unsupported
+            && self.last_success_at.is_none()
+        {
+            "OpenCode loading"
+        } else {
+            "OpenCode unavailable"
+        }
+    }
+
+    /// Minimum width while the provider is in live demand, including the
+    /// provider-level placeholder shown before any limits are reported.
+    pub(in crate::tui) fn relevant_minimum_footer_width(&self, active_models: &[String]) -> u16 {
+        let minimum = self.minimum_footer_width(active_models);
+        if minimum > 0 {
+            minimum
+        } else {
+            self.footer_placeholder_text().len() as u16
+        }
+    }
+
+    /// Footer line for a provider in live demand: the reported limits when
+    /// available, otherwise one provider-level loading/unavailable state.
+    pub(in crate::tui) fn relevant_footer_line(
+        &self,
+        active_models: &[String],
+        now_epoch_secs: i64,
+        palette: ThemePalette,
+        max_width: usize,
+    ) -> Option<Vec<Span<'static>>> {
+        if let Some(line) = self.footer_line(active_models, now_epoch_secs, palette, max_width) {
+            return Some(line);
+        }
+        let text = self.footer_placeholder_text();
+        (text.len() <= max_width).then(|| {
+            vec![Span::styled(
+                text.to_owned(),
+                palette.footer_style(FooterTone::Muted),
+            )]
+        })
+    }
+
     pub(in crate::tui) fn footer_line(
         &self,
         active_models: &[String],

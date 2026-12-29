@@ -224,6 +224,17 @@ impl AntigravityLimits {
         let muted = palette.footer_style(FooterTone::Muted);
         let provider = self.sample.as_ref().and_then(|s| s.model.as_ref());
         let (groups, _) = QuotaSample::selected_groups(provider, &self.models);
+        if groups.is_empty() && self.is_relevant() {
+            // The provider is in live demand but no relevant model resolves
+            // to a known group yet: show one provider-level state instead of
+            // disappearing.
+            let status = if self.sample.is_none() && self.error.is_none() {
+                "loading"
+            } else {
+                "unavailable"
+            };
+            return vec![Line::from(Span::styled(format!("Agy {status}"), muted))];
+        }
         groups
             .into_iter()
             .map(|group| {
@@ -606,7 +617,9 @@ mod tests {
         .unwrap();
         limits.finish(Ok(sample), 100);
         limits.models.push(None);
-        assert!(limits.footer_entries(100).is_empty());
+        // Relevant (a model slot is selected) but unresolved: one
+        // provider-level unavailable state instead of an empty footer.
+        assert_eq!(limits.footer_entries(100), ["Agy unavailable"]);
         assert!(details(&limits).contains("did not report the default model"));
         set_models(
             &mut limits,

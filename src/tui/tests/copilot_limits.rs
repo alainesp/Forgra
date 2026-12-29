@@ -28,7 +28,9 @@ fn copilot_overview_error_states_use_palette_error() {
     let mut app = test_app(root);
     app.composer.mode = ComposerMode::Interactive;
     app.composer.interactive_harness = InteractiveHarness::Copilot;
-    assert!(app.show_copilot_limits());
+    app.sync_limit_relevance();
+    assert!(app.limit_relevance.copilot);
+    assert!(app.limit_relevance.provider_relevant(HarnessKind::Copilot));
     app.open_limits_view(Rect::new(2, 14, 18, 1), LimitsView::Overview);
     assert_eq!(
         app.harness_limits_overlay.as_ref().unwrap().view,

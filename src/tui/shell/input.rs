@@ -1599,13 +1599,13 @@ impl TuiApp {
     pub(in crate::tui) fn open_limits_view(&mut self, anchor: Rect, view: LimitsView) {
         self.clear_transient_overlays();
         self.layout.banked_reset_hits.clear();
-        if self.owns_workspace()
-            && self.limit_relevance.claude
-            && matches!(view, LimitsView::Claude | LimitsView::Overview)
-        {
+        // Explicit inspection is its own demand: opening a view (or the
+        // overview) requests reads for the shown providers even when they
+        // are not in live demand for the footer.
+        if self.owns_workspace() && matches!(view, LimitsView::Claude | LimitsView::Overview) {
             self.claude_limits.next = None;
         }
-        if self.owns_workspace() && self.limit_relevance.muse && self.muse_limits.shows_in(view) {
+        if self.owns_workspace() && self.muse_limits.shows_in(view) {
             self.muse_limits.on_open(crate::muse::usage::now());
         }
         if self.agy_limits.shows_in(view) {
@@ -1615,10 +1615,7 @@ impl TuiApp {
             self.opencode_limits
                 .on_open(OffsetDateTime::now_utc().unix_timestamp());
         }
-        if (view == LimitsView::Overview || view == LimitsView::Copilot)
-            && self.owns_workspace()
-            && self.show_copilot_limits()
-        {
+        if (view == LimitsView::Overview || view == LimitsView::Copilot) && self.owns_workspace() {
             self.copilot_limits.open();
         }
         self.harness_limits_overlay = Some(HarnessLimitsOverlay {

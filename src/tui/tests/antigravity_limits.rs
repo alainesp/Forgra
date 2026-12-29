@@ -35,12 +35,18 @@ fn antigravity_limits_unknown_model_stale_failure_and_reset() {
     let (_temp, root) = temp_root();
     let mut app = test_app(root);
     select_chat(&mut app, Some("Mystery Model"));
-    assert!(models_footer(&mut app, 100).is_empty());
+    // The provider is in live demand even though the model resolves to no
+    // known group, so the footer shows one provider-level state.
+    assert_eq!(models_footer(&mut app, 100), ["Agy loading"]);
+    assert!(
+        app.limit_relevance
+            .provider_relevant(HarnessKind::Antigravity)
+    );
     app.agy_limits
         .finish(Err("workspace trust required".into()), 100);
-    assert!(models_footer(&mut app, 100).is_empty());
+    assert_eq!(models_footer(&mut app, 100), ["Agy unavailable"]);
     app.agy_limits.finish(Ok(snapshot()), 100);
-    assert!(models_footer(&mut app, 100).is_empty());
+    assert_eq!(models_footer(&mut app, 100), ["Agy unavailable"]);
     select_chat(&mut app, Some("Gemini"));
     app.agy_limits.finish(Err("please sign in".into()), 210);
     assert!(models_footer(&mut app, 279).contains(&"Agy 5h 82% wk 64% stale".into()));

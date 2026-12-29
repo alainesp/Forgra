@@ -121,23 +121,25 @@ impl CopilotLimits {
     }
 }
 impl TuiApp {
-    pub(super) fn show_copilot_limits(&self) -> bool {
-        self.composer.interactive_harness == InteractiveHarness::Copilot
-            || self
-                .forgra_config
-                .harnesses
-                .enabled
-                .contains(&HarnessKind::Copilot)
-            || self
-                .forgra_config
-                .harness_profiles
-                .values()
-                .any(|p| p.harness == HarnessKind::Copilot)
-            || self
-                .model_catalog
-                .harnesses
-                .get(&HarnessKind::Copilot)
-                .is_some_and(|c| !c.models.is_empty())
+    // Copilot follows the same live-demand rule as every other provider:
+    // it is relevant only when the composer, an executing task, or an
+    // active chat uses it (see `LimitRelevance::providers`).
+    pub(super) fn copilot_overlay_direct(&self) -> bool {
+        self.harness_limits_overlay.as_ref().is_some_and(|overlay| {
+            matches!(overlay.view, LimitsView::Copilot | LimitsView::Overview)
+        })
+    }
+
+    pub(super) fn claude_overlay_direct(&self) -> bool {
+        self.harness_limits_overlay.as_ref().is_some_and(|overlay| {
+            matches!(overlay.view, LimitsView::Claude | LimitsView::Overview)
+        })
+    }
+
+    pub(super) fn muse_overlay_direct(&self) -> bool {
+        self.harness_limits_overlay
+            .as_ref()
+            .is_some_and(|overlay| matches!(overlay.view, LimitsView::Muse | LimitsView::Overview))
     }
 }
 const LIMIT_STATIC_WARNING_PERCENT: f64 = 70.0;
@@ -757,7 +759,7 @@ impl TuiApp {
         if !self.owns_workspace() {
             return vec![Text(OWNER_LIMITS_UNAVAILABLE.into())];
         }
-        if !self.limit_relevance.muse {
+        if !self.limit_relevance.muse && !self.muse_overlay_direct() {
             return vec![Text("Muse unavailable".into())];
         }
         self.muse_limits.detail_rows_at(now_ms)

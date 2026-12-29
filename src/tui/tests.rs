@@ -30,6 +30,7 @@ mod global_defaults;
 mod image_history;
 mod input;
 mod limit_fixtures;
+mod limit_relevance;
 mod limits;
 mod model_picker;
 mod muse_limits;

@@ -9,6 +9,7 @@ pub(in crate::tui) enum QuotaModel {
     Claude,
     Antigravity(Option<String>),
     OpenCode(Option<String>),
+    Copilot,
 }
 
 impl QuotaModel {
@@ -60,9 +61,20 @@ impl QuotaModel {
             .filter(|model| !model.is_empty() && !model.eq_ignore_ascii_case("auto"))
     }
 
+    pub(in crate::tui) fn provider(&self) -> HarnessKind {
+        match self {
+            Self::Codex => HarnessKind::Codex,
+            Self::Muse => HarnessKind::Muse,
+            Self::Claude => HarnessKind::Claude,
+            Self::Antigravity(_) => HarnessKind::Antigravity,
+            Self::OpenCode(_) => HarnessKind::OpenCode,
+            Self::Copilot => HarnessKind::Copilot,
+        }
+    }
+
     pub(in crate::tui) fn new(harness: HarnessKind, model: Option<String>) -> Option<Self> {
         match harness.real_kind() {
-            HarnessKind::Copilot => None,
+            HarnessKind::Copilot => Some(Self::Copilot),
             HarnessKind::Muse => Some(Self::Muse),
             HarnessKind::Claude => Some(Self::Claude),
             HarnessKind::Codex => Some(Self::Codex),
@@ -85,6 +97,7 @@ impl QuotaModel {
             Self::Claude => Self::Claude,
             Self::Antigravity(_) => Self::Antigravity(Some(model)),
             Self::OpenCode(_) => Self::OpenCode(Self::active_opencode_model(Some(model))),
+            Self::Copilot => Self::Copilot,
         }
     }
 }
@@ -93,6 +106,7 @@ impl QuotaModel {
 pub(in crate::tui) struct StepQuota {
     step: String,
     role: Option<HarnessRole>,
+    provider: HarnessKind,
     model: QuotaModel,
     automatic: bool,
 }
@@ -117,6 +131,19 @@ impl StepQuota {
         if self.step == "plan" && crate::task_runner::saved_plan(metadata).is_some() {
             return false;
         }
+        // Conditional steps exist only once the task materializes them.
+        if matches!(self.step.as_str(), "refactor" | "replan")
+            && metadata.step(&self.step).is_none()
+        {
+            return false;
+        }
+        // A skipped step never contributes, even before Plan completes.
+        if metadata
+            .step(&self.step)
+            .is_some_and(|step| step.status == crate::artifacts::StepStatus::Skipped)
+        {
+            return false;
+        }
         if metadata
             .step("plan")
             .is_none_or(|plan| plan.status != crate::artifacts::StepStatus::Completed)
@@ -139,11 +166,22 @@ pub(in crate::tui) struct LimitRelevance {
     pub(in crate::tui) codex: bool,
     pub(in crate::tui) claude: bool,
     pub(in crate::tui) muse: bool,
+    pub(in crate::tui) copilot: bool,
     pub(in crate::tui) codex_read_due: bool,
     pub(in crate::tui) opencode: bool,
     pub(in crate::tui) opencode_models: Vec<String>,
+    /// Providers in live demand (composer, executing tasks, active chats),
+    /// independent of any model-specific quota state. Copilot is included
+    /// here even though it has no quota model.
+    pub(in crate::tui) providers: BTreeSet<HarnessKind>,
     composer_graph: Option<ComposerGraph>,
     running: BTreeMap<Uuid, Vec<StepQuota>>,
+}
+
+impl LimitRelevance {
+    pub(in crate::tui) fn provider_relevant(&self, harness: HarnessKind) -> bool {
+        self.providers.contains(&harness.real_kind())
+    }
 }
 
 struct ComposerGraph {
@@ -164,13 +202,13 @@ fn workflow_models(
     graph
         .steps()
         .iter()
-        .filter(|step| step.id != "plan" || work.planning)
         .filter(|step| composer_workflow_step_has_profile(step))
         .filter(|step| {
-            (!matches!(step.id.as_str(), "refactor" | "replan")
-                || metadata
-                    .step(&step.id)
-                    .is_some_and(|s| s.status != crate::artifacts::StepStatus::Skipped))
+            metadata
+                .step(&step.id)
+                .is_none_or(|s| s.status != crate::artifacts::StepStatus::Skipped)
+                && (!matches!(step.id.as_str(), "refactor" | "replan")
+                    || metadata.step(&step.id).is_some())
                 && !crate::task_options::builtin_review_step_disabled(
                     &metadata.workflow_id,
                     &step.id,
@@ -185,6 +223,7 @@ fn workflow_models(
                     QuotaModel::new(profile.harness, profile.model).map(|model| StepQuota {
                         step: step.id.clone(),
                         role,
+                        provider: profile.harness.real_kind(),
                         model,
                         automatic: crate::task_runner::automatic_roles(step, options).is_some(),
                     })
@@ -200,6 +239,7 @@ fn workflow_models(
                     QuotaModel::new(profile.harness, profile.model).map(|model| StepQuota {
                         step: CLASSIFIER.into(),
                         role: Some(role),
+                        provider: profile.harness.real_kind(),
                         model,
                         automatic: false,
                     })
@@ -210,22 +250,46 @@ fn workflow_models(
         .collect()
 }
 
+fn pending_step_candidate(metadata: &TaskMetadata, id: &str) -> bool {
+    id == CLASSIFIER
+        || metadata
+            .step(id)
+            .is_some_and(|step| step.status == crate::artifacts::StepStatus::Pending)
+}
+
+// A live invocation keeps its launch preview until an audit replaces it. Only
+// forthcoming steps should follow changes to the diagram, target or catalog.
+fn merge_pending_run_models(
+    mut models: Vec<StepQuota>,
+    metadata: &TaskMetadata,
+    graph: &WorkflowGraph,
+    options: &TaskOptions,
+    config: &crate::harness_config::ForgraConfig,
+    catalog: &HarnessCatalog,
+) -> Vec<StepQuota> {
+    models.retain(|candidate| {
+        !pending_step_candidate(metadata, &candidate.step)
+            && (!matches!(candidate.step.as_str(), "refactor" | "replan")
+                || metadata.step(&candidate.step).is_some())
+    });
+    models.extend(
+        workflow_models(metadata, graph, options, config, catalog)
+            .into_iter()
+            .filter(|candidate| pending_step_candidate(metadata, &candidate.step)),
+    );
+    models
+}
+
 fn target_run_models(
     base: &Utf8Path,
     metadata: &TaskMetadata,
     previous: Option<&[StepQuota]>,
 ) -> Option<Vec<StepQuota>> {
     let graph = metadata.graph.as_ref()?;
-    let pending = |id: &str| {
-        id == CLASSIFIER
-            || metadata
-                .step(id)
-                .is_some_and(|step| step.status == crate::artifacts::StepStatus::Pending)
-    };
     // A live invocation keeps its launch preview until an audit replaces it.
     // Only forthcoming steps should follow changes to the diagram or target.
     let (options, config, catalog) = crate::task_runner::prospective_models(base, metadata).ok()?;
-    let mut models = previous.map_or_else(
+    let models = previous.map_or_else(
         || {
             workflow_models(
                 metadata,
@@ -237,16 +301,9 @@ fn target_run_models(
         },
         <[StepQuota]>::to_vec,
     );
-    let work = crate::task_runner::expected_plan_work(metadata, graph, &options);
-    models.retain(|candidate| {
-        !pending(&candidate.step) && (candidate.step != "plan" || work.planning)
-    });
-    models.extend(
-        workflow_models(metadata, graph, &options, &config, &catalog)
-            .into_iter()
-            .filter(|candidate| pending(&candidate.step)),
-    );
-    Some(models)
+    Some(merge_pending_run_models(
+        models, metadata, graph, &options, &config, &catalog,
+    ))
 }
 
 impl RecentTaskCache {
@@ -277,7 +334,7 @@ impl TuiApp {
         if self.composer.mode == ComposerMode::Interactive {
             match self.composer.interactive_harness {
                 InteractiveHarness::Claude => return vec![QuotaModel::Claude],
-                InteractiveHarness::Copilot => return vec![],
+                InteractiveHarness::Copilot => return vec![QuotaModel::Copilot],
                 InteractiveHarness::Muse => return vec![QuotaModel::Muse],
                 InteractiveHarness::Codex => return vec![QuotaModel::Codex],
                 InteractiveHarness::OpenCode => {
@@ -293,11 +350,13 @@ impl TuiApp {
                 InteractiveHarness::Antigravity => {}
             }
             // The turn below owns the active model, including usage-only changes.
+            // The selected chat still counts at provider level while its model
+            // is unresolved.
             if let Some(tab) = self.focused_acp_session()
                 && tab.active_turn_generation.is_some()
                 && tab.acp_edits.model.is_none()
             {
-                return Vec::new();
+                return vec![QuotaModel::Antigravity(None)];
             }
             if let Some(tab) = self.focused_acp_session()
                 && let Some(settings) = &tab.acp_settings
@@ -338,18 +397,16 @@ impl TuiApp {
             .and_then(|cache| cache.graph.as_ref())
             .map(|graph| {
                 let profiles = self.workflow_preview_profiles(id);
-                let review_minimum = profiles.review_minimum();
                 graph
                     .steps()
                     .iter()
                     .filter(|step| composer_workflow_step_has_profile(step))
                     .filter(|step| {
+                        // Conditional Replan/Refactor and disabled steps never
+                        // count from the composer alone, regardless of folding
+                        // or how much of the diagram is visible.
                         !matches!(step.id.as_str(), "refactor" | "replan")
-                            && !crate::task_options::builtin_review_step_disabled(
-                                id,
-                                &step.id,
-                                review_minimum,
-                            )
+                            && !profiles.disabled(id, &step.id)
                     })
                     .flat_map(|step| profiles.candidates(step))
                     .chain(profiles.classification(id, graph))
@@ -386,6 +443,30 @@ impl TuiApp {
         )
     }
 
+    fn refresh_workspace_run_quota_models(
+        &self,
+        metadata: &TaskMetadata,
+        graph: &WorkflowGraph,
+        previous: Option<&[StepQuota]>,
+    ) -> Vec<StepQuota> {
+        let Some(previous) = previous else {
+            return self.workspace_run_quota_models(metadata, graph);
+        };
+        let default_options = TaskOptions::default();
+        let options = metadata
+            .runtime_options
+            .as_ref()
+            .unwrap_or(&default_options);
+        merge_pending_run_models(
+            previous.to_vec(),
+            metadata,
+            graph,
+            options,
+            &self.forgra_config,
+            &self.model_catalog,
+        )
+    }
+
     pub(in crate::tui) fn sync_limit_relevance(&mut self) {
         self.sync_opencode_limits_context();
         let mut models = self.composer_quota_models();
@@ -395,11 +476,23 @@ impl TuiApp {
             .filter(|task| task.phase == ActiveTaskPhase::Running && !task.worker_exited)
             .filter_map(|task| task.task_id)
             .collect();
+        // Tasks this window tracks converge on their live worker state: a
+        // stale "Running" snapshot must not resurrect a task whose worker
+        // exited or that is only queued here. Snapshots for tasks tracked
+        // by another window still describe their live state.
+        let tracked: BTreeSet<_> = self
+            .active_tasks
+            .values()
+            .filter_map(|task| task.task_id)
+            .chain(self.pending_finishes.iter().map(|finish| finish.task_id))
+            .collect();
         let mut waiting = BTreeSet::new();
         for task in &self.recent_tasks {
             let metadata = &task.metadata;
             if metadata.status == TaskStatus::Running {
-                running.insert(metadata.id);
+                if !tracked.contains(&metadata.id) {
+                    running.insert(metadata.id);
+                }
             } else if metadata.status != TaskStatus::Queued {
                 // A newly launched worker may still have a queued snapshot.
                 // Keep launch settings during a live question, but hide all its groups.
@@ -409,25 +502,29 @@ impl TuiApp {
                 continue;
             }
             if running.contains(&metadata.id)
-                && (self
-                    .recent_task_cache
-                    .target_quota_models
-                    .contains_key(&metadata.id)
-                    || !self.limit_relevance.running.contains_key(&metadata.id))
                 && let Some(graph) = &metadata.graph
             {
-                let groups = self
-                    .recent_task_cache
-                    .target_quota_models
-                    .get(&metadata.id)
-                    .cloned()
-                    .unwrap_or_else(|| self.workspace_run_quota_models(metadata, graph));
+                let groups = if let Some(cached) =
+                    self.recent_task_cache.target_quota_models.get(&metadata.id)
+                {
+                    cached.clone()
+                } else {
+                    let previous = self
+                        .limit_relevance
+                        .running
+                        .get(&metadata.id)
+                        .map(Vec::as_slice);
+                    self.refresh_workspace_run_quota_models(metadata, graph, previous)
+                };
                 self.limit_relevance.running.insert(metadata.id, groups);
             }
         }
         self.limit_relevance
             .running
             .retain(|id, _| running.contains(id) || waiting.contains(id));
+        // Provider identity is captured alongside each step candidate, so a
+        // running Copilot step counts even though it has no quota model.
+        let mut providers = BTreeSet::new();
         for id in running {
             if let Some(assigned) = self.limit_relevance.running.get(&id) {
                 let metadata = self
@@ -447,6 +544,7 @@ impl TuiApp {
                     {
                         continue;
                     }
+                    providers.insert(candidate.provider);
                     let live = projection
                         .and_then(|p| p.live_quota_keys.get(step))
                         .and_then(|key| self.live_acp_usage.confirmed_model(key))
@@ -456,6 +554,14 @@ impl TuiApp {
                 }
             }
             if let Some(projection) = self.dashboard_task_projections.get(&id) {
+                // Recorded auxiliary work (for example conflict resolution)
+                // counts like a step while the task executes.
+                providers.extend(
+                    projection
+                        .auxiliary_quotas
+                        .values()
+                        .map(QuotaModel::provider),
+                );
                 models.extend(projection.auxiliary_quotas.iter().map(|(key, model)| {
                     self.live_acp_usage
                         .confirmed_model(key)
@@ -476,7 +582,14 @@ impl TuiApp {
             let active = chat
                 .filter(|tab| tab.active_turn_generation.is_some())
                 .and_then(|tab| tab.active_turn_index);
-            if !(session.status.is_running() || active.is_some()) {
+            // Only a live turn counts here; the selected chat is already
+            // counted by the composer path above, even while idle.
+            let live_turn = |turn: &InteractiveSessionTurnRecord| {
+                turn.status.is_running()
+                    || (turn.status.is_pending()
+                        && (Some(turn.index) == active || session.status.is_running()))
+            };
+            if !session.turns.iter().any(live_turn) {
                 continue;
             }
             if session.harness == InteractiveHarness::Claude {
@@ -488,13 +601,17 @@ impl TuiApp {
                 continue;
             }
             if session.harness == InteractiveHarness::Copilot {
+                models.push(QuotaModel::Copilot);
                 continue;
             }
             if session.harness == InteractiveHarness::OpenCode {
                 let mut pushed = false;
-                for (index, turn) in session.turns.iter().enumerate().filter(|(_, t)| {
-                    t.status.is_running() || (t.status.is_pending() && Some(t.index) == active)
-                }) {
+                for (index, turn) in session
+                    .turns
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, turn)| live_turn(turn))
+                {
                     let chat_model = chat.filter(|_| Some(turn.index) == active).and_then(|tab| {
                         tab.acp_edits.model.clone().or_else(|| {
                             tab.acp_settings
@@ -525,9 +642,12 @@ impl TuiApp {
                 }
                 continue;
             }
-            for (index, turn) in session.turns.iter().enumerate().filter(|(_, t)| {
-                t.status.is_running() || (t.status.is_pending() && Some(t.index) == active)
-            }) {
+            for (index, turn) in session
+                .turns
+                .iter()
+                .enumerate()
+                .filter(|(_, turn)| live_turn(turn))
+            {
                 if session.harness == InteractiveHarness::Codex {
                     models.push(QuotaModel::Codex);
                     break;
@@ -555,16 +675,15 @@ impl TuiApp {
                 models.push(QuotaModel::Antigravity(model.map(str::to_owned)));
             }
         }
-        let opencode_configured = HARNESS_ROLE_INFOS.iter().any(|info| {
-            profile_for_role_or_default(&self.forgra_config, info.role)
-                .harness
-                .real_kind()
-                == HarnessKind::OpenCode
-        });
-        let opencode = opencode_configured
-            || models
-                .iter()
-                .any(|model| matches!(model, QuotaModel::OpenCode(_)));
+        // Live demand is the only source of relevance: configured default
+        // roles, enabled harnesses, catalogs, and cached readings never keep
+        // a provider relevant outside the composer, executing tasks, and
+        // active chats above.
+        providers.extend(models.iter().map(QuotaModel::provider));
+        let claude_direct = self.claude_overlay_direct();
+        let muse_direct = self.muse_overlay_direct();
+        let copilot_direct = self.copilot_overlay_direct();
+        let opencode = providers.contains(&HarnessKind::OpenCode);
         if opencode && !self.limit_relevance.opencode {
             self.opencode_limits.on_became_relevant();
         }
@@ -578,33 +697,43 @@ impl TuiApp {
             }
         }
         self.limit_relevance.opencode_models = opencode_models;
-        let claude = models.contains(&QuotaModel::Claude)
-            || HARNESS_ROLE_INFOS.iter().any(|info| {
-                profile_for_role_or_default(&self.forgra_config, info.role)
-                    .harness
-                    .real_kind()
-                    == HarnessKind::Claude
-            });
+        let claude = providers.contains(&HarnessKind::Claude);
         if self.limit_relevance.claude != claude {
-            self.claude_limits.invalidate();
+            // Explicit inspection supplies its own demand until the view
+            // closes, so losing live relevance must not discard its read.
+            if claude || !claude_direct {
+                self.claude_limits.invalidate();
+            }
             self.limit_relevance.claude = claude;
         }
-        let muse = models.contains(&QuotaModel::Muse);
+        let muse = providers.contains(&HarnessKind::Muse);
         if muse != self.limit_relevance.muse {
-            self.muse_limits.invalidate();
+            if muse || !muse_direct {
+                self.muse_limits.invalidate();
+            }
             self.limit_relevance.muse = muse;
         }
-        let codex = models.contains(&QuotaModel::Codex);
+        let codex = providers.contains(&HarnessKind::Codex);
         if codex != self.limit_relevance.codex {
             self.limit_relevance.codex = codex;
             self.limit_relevance.codex_read_due = codex && !self.has_current_codex_windows();
         }
+        let copilot = providers.contains(&HarnessKind::Copilot);
+        self.limit_relevance.copilot = copilot;
+        if !copilot_direct {
+            // Closing an explicit view removes its inspection request; a late
+            // completion may still follow the cache rules, but relevance gates
+            // the footer so it cannot make the provider reappear.
+            self.copilot_limits.due = false;
+        }
+        self.limit_relevance.providers = providers;
         self.agy_limits.models = models
             .into_iter()
             .filter_map(|model| match model {
                 QuotaModel::Codex
                 | QuotaModel::Claude
                 | QuotaModel::Muse
+                | QuotaModel::Copilot
                 | QuotaModel::OpenCode(_) => None,
                 QuotaModel::Antigravity(name) => Some(name),
             })

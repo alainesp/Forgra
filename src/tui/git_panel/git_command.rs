@@ -93,7 +93,8 @@ where
         .collect::<Vec<_>>();
     use crate::bounded_process::{ProcessOptions, ProcessTermination, run_blocking_command};
     let mut command = crate::git::git_command(cwd);
-    command.args(args);
+    command.args(&args);
+    crate::git::note_git_spawn_args(&args);
     let output = run_blocking_command(
         command,
         "git command",

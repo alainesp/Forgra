@@ -2,6 +2,10 @@ use super::*;
 
 // Impl-only shell behavior.
 mod actions;
+#[allow(unused_imports)]
+pub(in crate::tui) use actions::{
+    load_project_refresh_snapshot, load_project_refresh_snapshot_with_context,
+};
 mod input;
 mod progress;
 mod proposal;

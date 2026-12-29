@@ -92,6 +92,10 @@ impl<T> ProjectionStore<T> {
         self.warning.as_deref()
     }
 
+    pub(in crate::tui) fn clear_warning(&mut self) {
+        self.warning = None;
+    }
+
     pub(in crate::tui) fn is_loaded(&self) -> bool {
         self.loaded
     }
@@ -101,6 +105,10 @@ impl<T> ProjectionStore<T> {
         if self.loading {
             self.refresh_again = true;
         }
+    }
+
+    pub(in crate::tui) fn is_loading(&self) -> bool {
+        self.loading
     }
 
     pub(in crate::tui) fn publish_now(&mut self, snapshot: T) {
@@ -462,6 +470,13 @@ struct DashboardAuditCacheEntry {
 pub(in crate::tui) struct DashboardAuditCache {
     pricing_period: PricingPeriod,
     entries: BTreeMap<Uuid, DashboardAuditCacheEntry>,
+    gate: crate::checkout_gate::Projection,
+}
+
+impl DashboardAuditCache {
+    pub(in crate::tui) fn retry_failed_targets(&mut self) {
+        self.gate.retry_failed_targets();
+    }
 }
 
 #[derive(Debug, Clone, Default)]
@@ -513,7 +528,8 @@ pub(in crate::tui) fn load_task_dashboard_snapshot(
             }
         }
     }
-    let mut gate = crate::checkout_gate::Projection::default();
+    let mut gate = std::mem::take(&mut audit_cache.gate);
+    gate.begin_load();
     let batch_heads = serial_batch_heads(&tasks);
     let mut dashboard = BTreeMap::new();
     let mut seen = BTreeSet::new();
@@ -582,6 +598,7 @@ pub(in crate::tui) fn load_task_dashboard_snapshot(
             ))
         })
         .collect();
+    audit_cache.gate = gate;
     Ok(TaskDashboardSnapshot {
         session_previews: BTreeMap::new(),
         completions: BTreeMap::new(),
@@ -1521,6 +1538,13 @@ pub(in crate::tui) fn load_connector_config_projection(
     })
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(in crate::tui) enum RepositoryIndexLoadKind {
+    Full,
+    Branches,
+    Mentions,
+}
+
 #[derive(Debug, Clone, Default)]
 pub(in crate::tui) struct RepositoryIndexProjection {
     pub(in crate::tui) chat_candidates: Option<(Utf8PathBuf, Vec<FileMentionCandidate>)>,
@@ -1528,21 +1552,35 @@ pub(in crate::tui) struct RepositoryIndexProjection {
     pub(in crate::tui) branches: Vec<BranchCandidate>,
     pub(in crate::tui) files: Vec<RepositoryFileIndexEntry>,
     pub(in crate::tui) branch_error: Option<String>,
+    pub(in crate::tui) mention_text_cache: MentionTextCache,
+    /// Last cached status for the active chat mention worktree.
+    pub(in crate::tui) chat_status: Option<(Utf8PathBuf, GitStatusSnapshot)>,
+    /// True when this publication refreshed the active chat worktree status.
+    pub(in crate::tui) chat_status_refreshed: bool,
 }
 
 pub(in crate::tui) fn load_repository_index_projection(
     base: &Utf8Path,
     allowed_root: &Utf8Path,
     git_status: &GitStatusSnapshot,
+    mut mention_text_cache: MentionTextCache,
 ) -> RepositoryIndexProjection {
     record_projection_load();
     let branches = load_branch_candidates(allowed_root, git_status.branch.as_deref());
     RepositoryIndexProjection {
         chat_candidates: None,
-        candidates: load_file_mention_candidates(base, allowed_root, git_status),
+        candidates: load_file_mention_candidates(
+            base,
+            allowed_root,
+            git_status,
+            &mut mention_text_cache,
+        ),
         branches: branches.as_ref().cloned().unwrap_or_default(),
         files: load_repository_file_index(allowed_root).unwrap_or_default(),
         branch_error: branches.err().map(|error| format!("{error:#}")),
+        mention_text_cache,
+        chat_status: None,
+        chat_status_refreshed: false,
     }
 }
 
@@ -1554,7 +1592,6 @@ impl TuiApp {
         self.start_task_dashboard_projection_worker(app_tx);
         self.start_queue_projection_worker(app_tx);
         self.start_connector_config_projection_worker(app_tx);
-        self.start_repository_index_projection_worker(app_tx);
     }
 
     pub(in crate::tui) fn invalidate_task_dashboard_projection(
@@ -1589,13 +1626,50 @@ impl TuiApp {
         }
     }
 
+    #[allow(dead_code)]
     pub(in crate::tui) fn invalidate_repository_index_projection(
         &mut self,
         app_tx: Option<&mpsc::UnboundedSender<TuiMessage>>,
     ) {
+        self.repository_index_dirty = true;
+        self.invalidate_repository_parts(app_tx, RepositoryIndexLoadKind::Full);
+    }
+
+    /// Mark file mention data dirty without starting a worker; the next
+    /// active mention session or explicit refresh loads it.
+    pub(in crate::tui) fn mark_file_mentions_dirty(&mut self) {
+        self.repository_index_dirty = true;
+        self.chat_mention_status_dirty = true;
+        self.repository_index_projection.invalidate();
+    }
+
+    /// Branch-picker demand: refresh only branch candidates, preserving the
+    /// cached mention candidates, file index, and classification cache.
+    pub(in crate::tui) fn invalidate_repository_branch_candidates(
+        &mut self,
+        app_tx: Option<&mpsc::UnboundedSender<TuiMessage>>,
+    ) {
+        self.invalidate_repository_parts(app_tx, RepositoryIndexLoadKind::Branches);
+    }
+
+    /// Active mention-session demand: one tracked/untracked path query,
+    /// preserving branch candidates and the file index.
+    pub(in crate::tui) fn invalidate_repository_mention_candidates(
+        &mut self,
+        app_tx: Option<&mpsc::UnboundedSender<TuiMessage>>,
+    ) {
+        self.invalidate_repository_parts(app_tx, RepositoryIndexLoadKind::Mentions);
+    }
+
+    fn invalidate_repository_parts(
+        &mut self,
+        app_tx: Option<&mpsc::UnboundedSender<TuiMessage>>,
+        kind: RepositoryIndexLoadKind,
+    ) {
+        self.repository_index_request_kind = kind;
         self.repository_index_projection.invalidate();
         if let Some(app_tx) = app_tx {
-            self.start_repository_index_projection_worker(app_tx);
+            self.start_repository_index_projection_worker_kind(app_tx, kind);
         }
     }
 
@@ -1794,9 +1868,10 @@ impl TuiApp {
         true
     }
 
-    fn start_repository_index_projection_worker(
+    fn start_repository_index_projection_worker_kind(
         &mut self,
         app_tx: &mpsc::UnboundedSender<TuiMessage>,
+        kind: RepositoryIndexLoadKind,
     ) -> bool {
         if tokio::runtime::Handle::try_current().is_err() {
             return false;
@@ -1806,27 +1881,128 @@ impl TuiApp {
         };
         let base = self.base_dir.clone();
         let allowed_root = self.git_base_dir().to_path_buf();
-        let chat = self
-            .mention_worktree()
-            .map(|(base, root)| (base.to_owned(), root.to_owned()));
+        let mention_active =
+            file_mention_token_at(&self.composer.prompt, self.composer.cursor).is_some();
+        let chat = match kind {
+            RepositoryIndexLoadKind::Branches => None,
+            RepositoryIndexLoadKind::Mentions => self
+                .mention_worktree()
+                .map(|(base, root)| (base.to_owned(), root.to_owned())),
+            RepositoryIndexLoadKind::Full if mention_active => self
+                .mention_worktree()
+                .map(|(base, root)| (base.to_owned(), root.to_owned())),
+            RepositoryIndexLoadKind::Full => None,
+        };
         let git_status = self.git_status.clone();
+        let chat_status_dirty = self.chat_mention_status_dirty;
+        let mut previous = (*self.repository_index_projection.snapshot()).clone();
+        previous.chat_status_refreshed = false;
         let tx = app_tx.clone();
+        let intent = match kind {
+            RepositoryIndexLoadKind::Branches | RepositoryIndexLoadKind::Mentions => {
+                crate::git::GitInvocationIntent::ExplicitLoad
+            }
+            RepositoryIndexLoadKind::Full => crate::git::GitInvocationIntent::BackgroundInspection,
+        };
         tokio::spawn(async move {
             let result = tokio::task::spawn_blocking(move || {
-                let mut projection =
-                    load_repository_index_projection(&base, &allowed_root, &git_status);
-                if let Some((cwd, root)) = chat {
-                    let status = try_load_git_status(&root).unwrap_or_default();
-                    let candidates = load_file_mention_candidates(&cwd, &root, &status);
-                    projection.chat_candidates = Some((cwd, candidates));
-                }
-                Ok(projection)
+                crate::git::with_git_intent_sync(intent, || {
+                    let projection = match kind {
+                        RepositoryIndexLoadKind::Branches => {
+                            let branches =
+                                load_branch_candidates(&allowed_root, git_status.branch.as_deref());
+                            previous.branches = branches.as_ref().cloned().unwrap_or_default();
+                            previous.branch_error =
+                                branches.err().map(|error| format!("{error:#}"));
+                            previous
+                        }
+                        RepositoryIndexLoadKind::Mentions => {
+                            if let Some((cwd, root)) = chat {
+                                let cached = previous
+                                    .chat_status
+                                    .as_ref()
+                                    .filter(|(path, _)| path == &root)
+                                    .map(|(_, status)| status.clone());
+                                let status = if !chat_status_dirty && cached.is_some() {
+                                    cached.unwrap_or_default()
+                                } else {
+                                    match try_load_git_status(&root) {
+                                        Ok(status) => {
+                                            previous.chat_status =
+                                                Some((root.clone(), status.clone()));
+                                            previous.chat_status_refreshed = true;
+                                            status
+                                        }
+                                        Err(_) => cached.unwrap_or_default(),
+                                    }
+                                };
+                                let candidates = load_file_mention_candidates(
+                                    &cwd,
+                                    &root,
+                                    &status,
+                                    &mut previous.mention_text_cache,
+                                );
+                                previous.chat_candidates = Some((cwd, candidates));
+                            } else {
+                                previous.candidates = load_file_mention_candidates(
+                                    &base,
+                                    &allowed_root,
+                                    &git_status,
+                                    &mut previous.mention_text_cache,
+                                );
+                            }
+                            previous
+                        }
+                        RepositoryIndexLoadKind::Full => {
+                            let cache = std::mem::take(&mut previous.mention_text_cache);
+                            let mut projection = load_repository_index_projection(
+                                &base,
+                                &allowed_root,
+                                &git_status,
+                                cache,
+                            );
+                            if let Some((cwd, root)) = chat {
+                                let cached = projection
+                                    .chat_status
+                                    .as_ref()
+                                    .filter(|(path, _)| path == &root)
+                                    .map(|(_, status)| status.clone());
+                                let status = if !chat_status_dirty && cached.is_some() {
+                                    cached.unwrap_or_default()
+                                } else {
+                                    match try_load_git_status(&root) {
+                                        Ok(status) => {
+                                            projection.chat_status =
+                                                Some((root.clone(), status.clone()));
+                                            projection.chat_status_refreshed = true;
+                                            status
+                                        }
+                                        Err(_) => cached.unwrap_or_default(),
+                                    }
+                                };
+                                let candidates = load_file_mention_candidates(
+                                    &cwd,
+                                    &root,
+                                    &status,
+                                    &mut projection.mention_text_cache,
+                                );
+                                projection.chat_candidates = Some((cwd, candidates));
+                            }
+                            projection
+                        }
+                    };
+                    Ok(projection)
+                })
             })
             .await
             .map_err(|error| format!("{error:#}"))
             .and_then(|result: std::result::Result<RepositoryIndexProjection, String>| result);
             let _ = tx.send(TuiMessage::Projection(
-                TuiProjectionMessage::RepositoryIndex { generation, result },
+                TuiProjectionMessage::RepositoryIndex {
+                    generation,
+                    kind,
+                    result: Box::new(result),
+                },
             ));
         });
         true
@@ -1943,24 +2119,49 @@ impl TuiApp {
                     self.start_connector_config_projection_worker(app_tx);
                 }
             }
-            TuiProjectionMessage::RepositoryIndex { generation, result } => {
+            TuiProjectionMessage::RepositoryIndex {
+                generation,
+                kind,
+                result,
+            } => {
                 let outcome = self
                     .repository_index_projection
-                    .finish_refresh(generation, result);
+                    .finish_refresh(generation, *result);
                 if outcome.published {
-                    self.file_mention_candidates = self
-                        .repository_index_projection
-                        .snapshot()
-                        .candidates
-                        .clone();
-                    self.explorer.replace_repository_index(
-                        self.repository_index_projection.snapshot().files.clone(),
-                    );
+                    let snapshot = self.repository_index_projection.snapshot();
+                    self.file_mention_candidates = snapshot.candidates.clone();
+                    if kind != RepositoryIndexLoadKind::Branches {
+                        self.explorer
+                            .replace_repository_index(snapshot.files.clone());
+                        self.repository_index_dirty = false;
+                        if snapshot.chat_status_refreshed {
+                            self.chat_mention_status_dirty = false;
+                        }
+                    }
                     if !self.prompt_has_selection()
                         && file_mention_token_at(&self.composer.prompt, self.composer.cursor)
                             .is_some()
                     {
                         self.refresh_file_completion(true);
+                    }
+                }
+                if kind == RepositoryIndexLoadKind::Branches && self.branch_picker.is_some() {
+                    let snapshot = self.repository_index_projection.snapshot();
+                    let discovery_error = snapshot
+                        .branch_error
+                        .clone()
+                        .or_else(|| {
+                            self.repository_index_projection
+                                .warning()
+                                .map(str::to_owned)
+                        })
+                        .map(|error| format!("branch list unavailable: {error}"));
+                    if let Some(picker) = self.branch_picker.as_mut() {
+                        if outcome.published {
+                            picker.candidates = snapshot.branches.clone();
+                            picker.clamp_for_filter();
+                        }
+                        picker.discovery_error = discovery_error;
                     }
                 }
                 if let Some(error) = self.repository_index_projection.warning() {
@@ -1972,7 +2173,8 @@ impl TuiApp {
                 if outcome.follow_up
                     && let Some(app_tx) = app_tx
                 {
-                    self.start_repository_index_projection_worker(app_tx);
+                    let kind = self.repository_index_request_kind;
+                    self.start_repository_index_projection_worker_kind(app_tx, kind);
                 }
             }
             TuiProjectionMessage::RepositoryTabs { generation, files } => {

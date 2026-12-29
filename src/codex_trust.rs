@@ -177,6 +177,15 @@ pub fn evaluate_codex_trust(
     config: &ForgraConfig,
 ) -> Result<CodexTrustEvaluation> {
     let trust_path = trust_path_for_repo(repo_root)?;
+    evaluate_codex_trust_at(trust_path, config)
+}
+
+/// Display evaluation using a trust path resolved from the workspace context.
+/// Authorization paths continue to resolve the repository freshly.
+pub(crate) fn evaluate_codex_trust_at(
+    trust_path: Utf8PathBuf,
+    config: &ForgraConfig,
+) -> Result<CodexTrustEvaluation> {
     let dangerous = dangerous_codex_config(config)?;
     let Some(dangerous) = dangerous else {
         return Ok(CodexTrustEvaluation {
@@ -388,8 +397,18 @@ fn dangerous_codex_config(config: &ForgraConfig) -> Result<Option<DangerousCodex
 }
 
 /// Bind queued chat permissions to the exact grant, including the role mapping.
+#[allow(dead_code)]
 pub(crate) fn trusted_role_fingerprint(
     root: &Utf8Path,
+    config: &ForgraConfig,
+    role: HarnessRole,
+) -> Result<Option<String>> {
+    let path = trust_path_for_repo(root)?;
+    trusted_role_fingerprint_at(&path, config, role)
+}
+
+pub(crate) fn trusted_role_fingerprint_at(
+    path: &Utf8Path,
     config: &ForgraConfig,
     role: HarnessRole,
 ) -> Result<Option<String>> {
@@ -403,8 +422,7 @@ pub(crate) fn trusted_role_fingerprint(
     else {
         return Ok(None);
     };
-    let path = trust_path_for_repo(root)?;
-    let acknowledgement = read_codex_trust_acknowledgement(&path).ok().flatten();
+    let acknowledgement = read_codex_trust_acknowledgement(path).ok().flatten();
     profile.trusted_fingerprint(acknowledgement.as_ref())
 }
 

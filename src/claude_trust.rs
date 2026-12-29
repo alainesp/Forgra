@@ -155,21 +155,11 @@ pub(crate) fn update(root: &Utf8Path, action: Action, scope: Option<Scope>) -> R
     let root = crate::git::GitRepo::require(root)?.root;
     let path = trust_path(&root, HarnessKind::Claude)?;
     let inspect = matches!(action, Action::Inspect);
-    let _lock = (!inspect)
-        .then(|| lock_trust(&path, "Claude Code"))
-        .transpose()?;
-    let mut grants = read_optional_trust::<Grants>(&path)?.unwrap_or_else(|| Grants {
-        root: root.clone(),
-        version: 1,
-        ..Default::default()
-    });
-    ensure!(
-        grants.version == 1 && grants.root == root,
-        "Invalid Claude Code trust record at {path}"
-    );
     if inspect {
-        return Ok(grants);
+        return inspect_at(&root, &path);
     }
+    let _lock = lock_trust(&path, "Claude Code")?;
+    let mut grants = read_grants_at(&root, &path)?;
     let grant = matches!(action, Action::Grant);
     match scope.context("Specify a Claude Code trust scope")? {
         Scope::Repository => grants.repository = grant,
@@ -191,4 +181,28 @@ pub(crate) fn update(root: &Utf8Path, action: Action, scope: Option<Scope>) -> R
     }
     write_json(&path, &grants)?;
     Ok(grants)
+}
+
+fn read_grants_at(root: &Utf8Path, path: &Utf8Path) -> Result<Grants> {
+    let grants = read_optional_trust::<Grants>(path)?.unwrap_or_else(|| Grants {
+        root: root.to_owned(),
+        version: 1,
+        ..Default::default()
+    });
+    ensure!(
+        grants.version == 1 && grants.root == root,
+        "Invalid Claude Code trust record at {path}"
+    );
+    Ok(grants)
+}
+
+pub(crate) fn inspect_at(root: &Utf8Path, path: &Utf8Path) -> Result<Grants> {
+    read_grants_at(root, path)
+}
+
+/// Display-only Claude repository trust check from an already-resolved
+/// context. Authorization paths still use fresh discovery.
+pub(crate) fn repository_trusted_with_context(context: &crate::git::RepoContext) -> Result<bool> {
+    let path = context.trust_path(HarnessKind::Claude);
+    Ok(inspect_at(&context.root, &path)?.repository)
 }

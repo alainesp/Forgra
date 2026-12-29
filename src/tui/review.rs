@@ -85,6 +85,18 @@ impl ReviewScope {
         harness: InteractiveHarness,
         agent: Option<String>,
     ) -> Result<Self> {
+        let path = review_path(root)?;
+        Self::from_verified_with_trust_path(root, common, config, harness, agent, path)
+    }
+
+    pub(super) fn from_verified_with_trust_path(
+        root: &Utf8Path,
+        common: &Utf8Path,
+        config: &crate::harness_config::ForgraConfig,
+        harness: InteractiveHarness,
+        agent: Option<String>,
+        path: Utf8PathBuf,
+    ) -> Result<Self> {
         anyhow::ensure!(
             requested_review_policy(config) == ApprovalPolicy::FullAccess,
             "Review approval changed"
@@ -104,7 +116,7 @@ impl ReviewScope {
             "agent": agent,
         });
         Ok(Self {
-            path: review_path(root)?,
+            path,
             root: root.to_owned(),
             harness,
             agent,
@@ -120,8 +132,10 @@ impl ReviewScope {
         config: crate::harness_config::ForgraConfig,
     ) -> Result<Option<String>> {
         if self.harness == InteractiveHarness::OpenCode {
-            let Some(agent) = crate::opencode_trust::AgentScope::for_config(
+            let trust = self.path.with_file_name("forgra-opencode-trust.json");
+            let Some(agent) = crate::opencode_trust::AgentScope::for_config_at(
                 &self.root,
+                &trust,
                 ROLE,
                 self.agent.as_deref(),
                 config,
@@ -132,11 +146,13 @@ impl ReviewScope {
             if let Some(fingerprint) = agent.trusted_fingerprint() {
                 return Ok(Some(fingerprint.to_owned()));
             }
-        } else if self.harness == InteractiveHarness::Codex
-            && let Some(fingerprint) =
-                crate::codex_trust::trusted_role_fingerprint(&self.root, &config, ROLE)?
-        {
-            return Ok(Some(fingerprint));
+        } else if self.harness == InteractiveHarness::Codex {
+            let trust = self.path.with_file_name("forgra-codex-trust.json");
+            if let Some(fingerprint) =
+                crate::codex_trust::trusted_role_fingerprint_at(&trust, &config, ROLE)?
+            {
+                return Ok(Some(fingerprint));
+            }
         }
         Ok(grants(&self.path)?
             .fingerprints

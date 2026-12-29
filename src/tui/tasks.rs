@@ -4691,8 +4691,7 @@ impl TuiApp {
         if let Some(tx) = self.runtime_tx.clone() {
             self.invalidate_task_dashboard_projection(Some(&tx));
             if project {
-                self.invalidate_pending_project_refresh();
-                self.start_project_refresh_worker_if_needed(&tx, Instant::now());
+                self.request_git_event_refresh(&tx);
             }
         } else {
             self.refresh_tasks();

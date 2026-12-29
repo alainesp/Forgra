@@ -52,6 +52,7 @@ fn review_diff(
         ])
         .args(args)
         .arg("--");
+    super::note_git_spawn_args(&[std::ffi::OsString::from(operation)]);
     let bytes = run_interactive(command, "git review diff", LOCAL_GIT_TIMEOUT, |input, output| {
         drop(input);
         let mut bytes = Vec::new();
@@ -200,6 +201,7 @@ impl GitRepo {
         )?;
         let mut fields = std::str::from_utf8(&raw)?.split_terminator('\0');
         let mut paths = Vec::new();
+        let mut old_blobs: Vec<(String, String)> = Vec::new();
         while let Some(header) = fields.next() {
             let name = fields.next().context("missing path in git diff")?;
             if allowed.contains(name) {
@@ -216,12 +218,8 @@ impl GitRepo {
                 "special file {name} requires manual recovery"
             );
             if old != "000000" {
-                let size = run_git_bytes_at(cwd, ["cat-file", "-s", blob])?;
-                ensure!(
-                    std::str::from_utf8(&size)?.trim().parse::<u64>()? <= REVIEW_FILE_LIMIT,
-                    "{name} exceeds the 256 KiB review limit"
-                );
-                check_text(&run_git_bytes_at(cwd, ["cat-file", "blob", blob])?, name)?;
+                // Old blobs are checked from the batch fetched below.
+                old_blobs.push((name.to_owned(), blob.to_owned()));
             }
             if new != "000000" {
                 let path = cwd.join(name);
@@ -246,36 +244,60 @@ impl GitRepo {
         if paths.is_empty() {
             return Ok(None);
         }
+        // Batch every old-side blob through one cat-file process.
+        if !old_blobs.is_empty() {
+            let specs = old_blobs
+                .iter()
+                .map(|(_, blob)| blob.clone())
+                .collect::<Vec<_>>();
+            let objects = super::context::cat_file_batch_at(
+                cwd,
+                &specs,
+                REVIEW_FILE_LIMIT,
+                crate::bounded_process::LOCAL_GIT_TIMEOUT,
+            )?;
+            for ((name, _), object) in old_blobs.iter().zip(objects) {
+                match object {
+                    super::context::BatchObject::Object { bytes, .. } => {
+                        check_text(&bytes, name)?;
+                    }
+                    super::context::BatchObject::TooLarge { .. } => {
+                        ensure!(false, "{name} exceeds the 256 KiB review limit");
+                    }
+                    super::context::BatchObject::Missing { .. }
+                    | super::context::BatchObject::Error { .. } => {
+                        anyhow::bail!("reading original blob for {name} for review");
+                    }
+                }
+            }
+        }
         // Only materialize a binary patch after every extra file passed the
         // size and text checks. Bracket rendering with the full digest.
         let digest = Self::resolution_digest(cwd)?;
-        let mut diff = String::new();
-        for name in &paths {
-            let bytes = run_git_bytes_at(
-                cwd,
-                [
-                    "--literal-pathspecs",
-                    "diff",
-                    "--no-color",
-                    "--no-renames",
-                    "--no-ext-diff",
-                    "--no-textconv",
-                    "--unified=3",
-                    "HEAD",
-                    "--",
-                    name,
-                ],
-            )?;
-            let text = std::str::from_utf8(&bytes)?;
-            ensure!(
-                !text.is_empty()
-                    && !text
-                        .lines()
-                        .any(|l| l.starts_with("Binary files ") || l == "GIT binary patch"),
-                "cannot render the complete text diff for {name}"
-            );
-            diff.push_str(text);
-        }
+        // One multi-path diff for every extra file.
+        let bytes = super::context::run_git_diff_paths_at(
+            cwd,
+            &[
+                "diff",
+                "--no-color",
+                "--no-renames",
+                "--no-ext-diff",
+                "--no-textconv",
+                "--unified=3",
+                "HEAD",
+            ],
+            &paths,
+            crate::bounded_process::LOCAL_GIT_TIMEOUT,
+        )?;
+        let diff = std::str::from_utf8(&bytes)?.to_owned();
+        ensure!(
+            !diff.is_empty()
+                && !diff
+                    .lines()
+                    .any(|l| l.starts_with("Binary files ") || l == "GIT binary patch"),
+            "cannot render the complete text diff for {}",
+            paths.join(", ")
+        );
         ensure!(
             Self::resolution_digest(cwd)? == digest,
             "resolution changed during review capture"

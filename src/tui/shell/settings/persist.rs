@@ -34,7 +34,7 @@ impl TuiApp {
     pub(super) fn enable_muse_in_settings(&mut self, role: HarnessRole, mut selected: usize) {
         match crate::harness_config::enable_muse(&self.state_dir) {
             Ok(enabled) => {
-                self.invalidate_pending_project_refresh();
+                self.invalidate_config_inputs();
                 self.forgra_config.harnesses.enabled = enabled;
                 self.settings.rendered_full_access = None;
                 self.layout.popover_hits.clear();
@@ -151,7 +151,7 @@ impl TuiApp {
             },
         ) {
             Ok(saved) => {
-                self.invalidate_pending_project_refresh();
+                self.invalidate_config_inputs();
                 let (config, _warning) = load_forgra_config(&self.state_dir);
                 let profile_name = profile_name_for_role_or_default(&config, role);
                 // A model or effort edit must never acknowledge a newly expanded

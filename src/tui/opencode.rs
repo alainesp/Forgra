@@ -707,7 +707,7 @@ impl View {
 }
 impl TuiApp {
     pub(super) fn refresh_ask_trust(&mut self) {
-        self.invalidate_pending_project_refresh();
+        self.invalidate_config_inputs();
         self.opencode_ask_trusted =
             crate::opencode_trust::ask::workflow_trusted(&self.state_dir, &self.forgra_config);
     }
@@ -1061,7 +1061,7 @@ impl TuiApp {
         }
         t.scope.grant(full)?;
         if !scope.repository {
-            self.invalidate_pending_project_refresh();
+            self.invalidate_config_inputs();
             self.opencode_trust_evaluation = crate::opencode_trust::evaluate_opencode_trust(
                 &self.state_dir,
                 &self.forgra_config,

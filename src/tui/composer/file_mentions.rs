@@ -17,6 +17,12 @@ pub(in crate::tui) struct FileMentionCandidate {
     pub(in crate::tui) changed: bool,
 }
 
+/// Text-vs-binary classification memo keyed by absolute path, validated by
+/// (size, modified) on every use. Persisted across repository-index loads
+/// so an unchanged file is sampled once per session, not once per refresh.
+pub(in crate::tui) type MentionTextCache =
+    std::collections::BTreeMap<String, (u64, Option<(u64, u32)>, bool)>;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(in crate::tui) struct FileMentionCandidateRefreshSession {
     pub(in crate::tui) token_start: usize,
@@ -65,22 +71,23 @@ pub(in crate::tui) fn load_file_mention_candidates(
     base: &Utf8Path,
     allowed_root: &Utf8Path,
     git_status: &GitStatusSnapshot,
+    mention_text_cache: &mut MentionTextCache,
 ) -> Vec<FileMentionCandidate> {
     let Ok(roots) =
         ContainmentRoots::from_existing_dirs([(allowed_root, "file mention workspace root")])
     else {
         return Vec::new();
     };
-    let Ok(output) = crate::git::git_command(base)
-        .args([
-            "ls-files",
-            "--cached",
-            "--others",
-            "--exclude-standard",
-            "-z",
-        ])
-        .output()
-    else {
+    let mut command = crate::git::git_command(base);
+    command.args([
+        "ls-files",
+        "--cached",
+        "--others",
+        "--exclude-standard",
+        "-z",
+    ]);
+    crate::git::note_git_spawn_args(&[std::ffi::OsString::from("ls-files")]);
+    let Ok(output) = command.output() else {
         return Vec::new();
     };
     if !output.status.success() {
@@ -97,7 +104,7 @@ pub(in crate::tui) fn load_file_mention_candidates(
         .filter(|path| !path.is_empty())
         .filter_map(|path| String::from_utf8(path.to_vec()).ok())
         .map(|path| path.replace('\\', "/"))
-        .filter(|path| file_mention_path_is_eligible(base, &roots, path))
+        .filter(|path| file_mention_path_is_eligible(base, &roots, path, mention_text_cache))
         .map(|path| FileMentionCandidate {
             changed: changed_paths.contains(&path),
             path,
@@ -122,6 +129,7 @@ fn file_mention_path_is_eligible(
     base: &Utf8Path,
     roots: &ContainmentRoots,
     relative: &str,
+    mention_text_cache: &mut MentionTextCache,
 ) -> bool {
     let Ok(path) = roots.resolve_existing_relative_file(
         base,
@@ -136,7 +144,39 @@ fn file_mention_path_is_eligible(
     if file_mention_blocked_binary_extension(relative) {
         return false;
     }
-    file_mention_looks_text(&path)
+    // Classify only new or changed files; unchanged (size, modified)
+    // entries reuse the previous sampling result.
+    let key = path.as_str().to_owned();
+    let stamp = fs::metadata(&path).ok().map(|metadata| {
+        (
+            metadata.len(),
+            metadata
+                .modified()
+                .ok()
+                .and_then(|modified| modified.duration_since(std::time::UNIX_EPOCH).ok())
+                .map(|elapsed| (elapsed.as_secs(), elapsed.subsec_nanos())),
+        )
+    });
+    if let Some((size, modified)) = stamp
+        && let Some((cached_size, cached_modified, text)) = mention_text_cache.get(&key).copied()
+        && cached_size == size
+        && cached_modified == modified
+    {
+        return text;
+    }
+    let text = file_mention_looks_text(&path);
+    if let Some((size, modified)) = stamp {
+        if mention_text_cache.len() >= 4096 {
+            mention_text_cache.retain(|path, _| std::path::Path::new(path).exists());
+            while mention_text_cache.len() >= 4096
+                && let Some(oldest) = mention_text_cache.keys().next().cloned()
+            {
+                mention_text_cache.remove(&oldest);
+            }
+        }
+        mention_text_cache.insert(key, (size, modified, text));
+    }
+    text
 }
 
 fn file_mention_known_asset(relative: &str) -> bool {

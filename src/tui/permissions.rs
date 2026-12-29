@@ -1,7 +1,6 @@
 //! Interactive turns freeze permissions at submission. Only authorization is
 //! checked again at dispatch. Ask continuations have their own saved contract.
 use super::*;
-use crate::git::GitRepo;
 use crate::harness_adapters::approval::Resolution;
 use crate::muse_trust::{Grants as MuseGrants, Scope as MuseScope};
 use crate::opencode_trust::chat::Authorization as ChatAuthorization;
@@ -113,6 +112,45 @@ impl Key {
     }
 }
 
+/// Display-only path information resolved by one fresh verification. The
+/// preview worker may retain this per active key; authorization always
+/// verifies a fresh handle and never converts this value into evidence.
+#[derive(Clone)]
+pub(super) struct PreviewLocation {
+    pub(super) root: Utf8PathBuf,
+    pub(super) common_dir: Option<Utf8PathBuf>,
+    info_dir: Option<Utf8PathBuf>,
+}
+
+impl PreviewLocation {
+    pub(super) fn verify(cwd: &Utf8Path) -> Result<Self> {
+        let (handle, _) = crate::git::VerifiedRepoHandle::verify_chat_location(cwd)?;
+        Ok(Self {
+            root: handle.state_root().to_path_buf(),
+            common_dir: handle.common_dir().map(Utf8Path::to_path_buf),
+            info_dir: handle.info_dir(),
+        })
+    }
+
+    fn trust_path(&self, harness: HarnessKind) -> Option<Utf8PathBuf> {
+        self.info_dir
+            .as_ref()
+            .map(|dir| dir.join(format!("forgra-{}-trust.json", harness.command_name())))
+    }
+
+    fn required_trust_path(&self, harness: HarnessKind) -> Result<Utf8PathBuf> {
+        self.trust_path(harness)
+            .context("Missing repository trust directory")
+    }
+
+    fn review_trust_path(&self) -> Result<Utf8PathBuf> {
+        self.info_dir
+            .as_ref()
+            .map(|dir| dir.join("forgra-review-trust.json"))
+            .context("Missing repository trust directory")
+    }
+}
+
 impl Snapshot {
     // Launch IDs bind consent to the exact provider configuration.
     // For preview reconciliation only compare permissions and the grants they need.
@@ -176,13 +214,16 @@ impl Snapshot {
         mode: Mode,
         composer: &ComposerState,
     ) -> Result<Self> {
-        Self::load_key(&Key::new(cwd, provider, mode, composer))
+        let key = Key::new(cwd, provider, mode, composer);
+        let location = PreviewLocation::verify(cwd)?;
+        Self::load_with_location(&key, &location)
     }
 
-    fn load_key(key: &Key) -> Result<Self> {
+    fn load_with_location(key: &Key, location: &PreviewLocation) -> Result<Self> {
         let cwd = &key.cwd;
         let (provider, mode) = (key.provider, key.mode);
-        let (root, common_dir) = GitRepo::verified_chat_location(cwd)?;
+        let root = location.root.clone();
+        let common_dir = location.common_dir.clone();
         let config = load_validated_forgra_config(&root)?;
         let role = interactive_preset_role(mode);
         let profile = profile_for_role_or_default(&config, role);
@@ -191,7 +232,7 @@ impl Snapshot {
             return Ok(snapshot);
         };
         if snapshot.required_profile() == Some(snapshot.configured)
-            && let Some(fingerprint) = snapshot.profile_fingerprint(&config)?
+            && let Some(fingerprint) = snapshot.profile_fingerprint(&config, location)?
         {
             snapshot.authorization = Authorization::Profile { fingerprint };
             return Ok(snapshot);
@@ -202,15 +243,18 @@ impl Snapshot {
             (Provider::Codex | Provider::OpenCode, Mode::Review)
                 if snapshot.requested == Policy::FullAccess =>
             {
-                let scope = snapshot.review_scope(&config)?;
+                let trust_path = location.review_trust_path()?;
+                let scope = snapshot.review_scope(&config, trust_path)?;
                 Authorization::Review {
                     grant: scope.trusted_fingerprint(config)?,
                     scope,
                 }
             }
             (Provider::Copilot, Mode::Default) => Authorization::CopilotChat {
-                granted: crate::copilot_trust::authorize(
-                    cwd,
+                granted: crate::copilot_trust::authorize_at(
+                    root,
+                    common,
+                    &location.required_trust_path(HarnessKind::Copilot)?,
                     None,
                     true,
                     &HarnessOptions {
@@ -221,18 +265,27 @@ impl Snapshot {
                 .is_ok(),
             },
             (Provider::OpenCode, Mode::Default) => {
-                let scope =
-                    opencode::ChatScope::from_verified(cwd, root, common, role, agent, config)?;
+                let trust = location.required_trust_path(HarnessKind::OpenCode)?;
+                let scope = opencode::ChatScope::from_verified_at(
+                    cwd, root, common, &trust, role, agent, config,
+                )?;
                 Authorization::OpenCodeChat(scope.authorization())
             }
             (Provider::OpenCode, _) => Authorization::OpenCodeReadOnly {
-                repository: crate::opencode_trust::repo_is_trusted(root),
+                repository: crate::opencode_trust::repo_is_trusted_at(
+                    &location.required_trust_path(HarnessKind::OpenCode)?,
+                ),
             },
-            (Provider::Claude, Mode::Default | Mode::Review) => {
-                Self::claude_authorization(root, mode)?
-            }
+            (Provider::Claude, Mode::Default | Mode::Review) => Self::claude_authorization_at(
+                root,
+                &location.required_trust_path(HarnessKind::Claude)?,
+                mode,
+            )?,
             (Provider::Muse, Mode::Default | Mode::Plan | Mode::Review) => {
-                let grants = MuseGrants::for_verified_root(root)?;
+                let grants = MuseGrants::for_verified_path(
+                    root,
+                    &location.required_trust_path(HarnessKind::Muse)?,
+                )?;
                 Authorization::MuseChat {
                     shell: grants.enabled(MuseScope::UnsandboxedShell),
                     granted: grants.chat_enabled(snapshot.requested == Policy::FullAccess),
@@ -244,9 +297,13 @@ impl Snapshot {
         Ok(snapshot)
     }
 
-    fn claude_authorization(root: &Utf8Path, mode: Mode) -> Result<Authorization> {
-        use crate::claude_trust::{Action, Scope, update};
-        let grants = update(root, Action::Inspect, None)?;
+    fn claude_authorization_at(
+        root: &Utf8Path,
+        trust_path: &Utf8Path,
+        mode: Mode,
+    ) -> Result<Authorization> {
+        use crate::claude_trust::Scope;
+        let grants = crate::claude_trust::inspect_at(root, trust_path)?;
         Ok(Authorization::Claude {
             repository: grants.repository,
             full: grants.enabled(if mode == Mode::Review {
@@ -320,14 +377,21 @@ impl Snapshot {
     fn profile_fingerprint(
         &self,
         config: &crate::harness_config::ForgraConfig,
+        location: &PreviewLocation,
     ) -> Result<Option<String>> {
         match self.configured {
-            HarnessKind::Codex => {
-                crate::codex_trust::trusted_role_fingerprint(&self.root, config, self.role)
-            }
-            HarnessKind::OpenCode => {
-                crate::opencode_trust::trusted_role_fingerprint(&self.root, config, self.role)
-            }
+            HarnessKind::Codex => match location.trust_path(HarnessKind::Codex) {
+                Some(path) => {
+                    crate::codex_trust::trusted_role_fingerprint_at(&path, config, self.role)
+                }
+                None => Ok(None),
+            },
+            HarnessKind::OpenCode => match location.trust_path(HarnessKind::OpenCode) {
+                Some(path) => {
+                    crate::opencode_trust::trusted_role_fingerprint_at(&path, config, self.role)
+                }
+                None => Ok(None),
+            },
             _ => Ok(None),
         }
     }
@@ -461,8 +525,12 @@ impl Snapshot {
         };
     }
 
-    fn review_scope(&self, config: &crate::harness_config::ForgraConfig) -> Result<ReviewScope> {
-        ReviewScope::from_verified(
+    fn review_scope(
+        &self,
+        config: &crate::harness_config::ForgraConfig,
+        trust_path: Utf8PathBuf,
+    ) -> Result<ReviewScope> {
+        ReviewScope::from_verified_with_trust_path(
             &self.root,
             self.common_dir
                 .as_deref()
@@ -470,6 +538,7 @@ impl Snapshot {
             config,
             self.provider,
             self.agent.clone(),
+            trust_path,
         )
     }
 
@@ -556,41 +625,49 @@ impl Snapshot {
     }
 
     fn verify(&self, cwd: &Utf8Path) -> Result<()> {
-        let (root, common) = GitRepo::verified_chat_location(cwd)?;
+        let location = PreviewLocation::verify(cwd)?;
         ensure!(
-            root == self.root && common == self.common_dir,
+            location.root == self.root && location.common_dir == self.common_dir,
             "Chat repository changed. Retry submission."
         );
+        let root = &location.root;
         match &self.authorization {
             Authorization::Profile { fingerprint }
                 if self.requested == Policy::FullAccess
                     || self.resolve().sandbox == Sandbox::DangerFullAccess =>
             {
-                let config = load_validated_forgra_config(&root)?;
+                let config = load_validated_forgra_config(root)?;
                 ensure!(
-                    self.profile_fingerprint(&config)?.as_ref() == Some(fingerprint),
+                    self.profile_fingerprint(&config, &location)?.as_ref() == Some(fingerprint),
                     "{} authorization changed. Retry submission.",
                     self.configured.display_name()
                 );
             }
             Authorization::Review { scope, grant } => {
-                let config = load_validated_forgra_config(&root)?;
+                let config = load_validated_forgra_config(root)?;
                 ensure!(
                     grant.is_some()
-                        && &self.review_scope(&config)? == scope
+                        && &(self.review_scope(&config, location.review_trust_path()?)?) == scope
                         && scope.trusted_fingerprint(config)? == *grant,
                     "Review Full Access authorization changed. Retry the review."
                 );
             }
             Authorization::Claude { .. } => {
                 ensure!(
-                    Self::claude_authorization(&root, self.mode)? == self.authorization,
+                    Self::claude_authorization_at(
+                        root,
+                        &location.required_trust_path(HarnessKind::Claude)?,
+                        self.mode,
+                    )? == self.authorization,
                     "Claude Code trust changed. Retry submission."
                 );
             }
             Authorization::OpenCodeReadOnly { repository } => {
                 ensure!(
-                    *repository == crate::opencode_trust::repo_is_trusted(&root),
+                    *repository
+                        == crate::opencode_trust::repo_is_trusted_at(
+                            &location.required_trust_path(HarnessKind::OpenCode)?
+                        ),
                     "OpenCode repository trust changed. Retry submission."
                 );
             }
@@ -599,7 +676,10 @@ impl Snapshot {
                 granted,
                 workspace,
             } => {
-                let grants = MuseGrants::for_verified_root(&root)?;
+                let grants = MuseGrants::for_verified_path(
+                    root,
+                    &location.required_trust_path(HarnessKind::Muse)?,
+                )?;
                 if self.muse_shell_required() {
                     ensure!(
                         !shell || grants.enabled(MuseScope::UnsandboxedShell),
@@ -622,7 +702,7 @@ impl Snapshot {
             _ if self.inherited_antigravity_full_access()
                 && self.configured == HarnessKind::Antigravity =>
             {
-                let config = load_validated_forgra_config(&root)?;
+                let config = load_validated_forgra_config(root)?;
                 let profile = profile_for_role_or_default(&config, self.role);
                 ensure!(
                     profile.harness == HarnessKind::Antigravity

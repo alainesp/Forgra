@@ -25,23 +25,15 @@ impl GitRepo {
             .ok_or_else(|| anyhow!("target '{}' is not a git repository", target))
     }
 
+    /// Fresh operation-scoped verification. Callers that need the resolved
+    /// paths should use this handle directly; it is never reusable evidence.
+    pub(crate) fn verify(target: &Utf8Path) -> Result<super::context::VerifiedRepoHandle> {
+        super::context::VerifiedRepoHandle::verify(target)
+    }
+
     /// Trust decisions cannot use workspace discovery's stale-slot fallback.
     pub(crate) fn verified_state_root(target: &Utf8Path) -> Result<Utf8PathBuf> {
-        let repo = Self::require(target)?;
-        let Some(slot) = managed_slot_for_git_root(&repo.root) else {
-            return Ok(repo.root);
-        };
-        let owner = Self::require(&slot.owner)?;
-        if !same_existing_path(&owner.root, &slot.owner)
-            || repo.common_dir()? != owner.common_dir()?
-        {
-            bail!(
-                "Cannot verify Forgra-managed worktree owner '{}' for {}",
-                slot.owner,
-                repo.root
-            );
-        }
-        Ok(slot.owner)
+        Ok(Self::verify(target)?.state_root().to_path_buf())
     }
 
     /// Only fall back to the chat directory outside Git. Invalid gitfiles and
@@ -49,13 +41,11 @@ impl GitRepo {
     pub(crate) fn verified_chat_location(
         cwd: &Utf8Path,
     ) -> Result<(Utf8PathBuf, Option<Utf8PathBuf>)> {
-        let common = Self::discover_common_dir(cwd)?;
-        let root = if common.is_some() {
-            Self::verified_state_root(cwd)?
-        } else {
-            cwd.to_owned()
-        };
-        Ok((root, common))
+        let (handle, _) = super::context::VerifiedRepoHandle::verify_chat_location(cwd)?;
+        Ok((
+            handle.state_root().to_path_buf(),
+            handle.common_dir().map(Utf8Path::to_path_buf),
+        ))
     }
 
     pub(crate) fn common_dir(&self) -> Result<Utf8PathBuf> {
@@ -188,7 +178,7 @@ pub(crate) fn managed_owner_for_git_root(root: &Utf8Path) -> Result<Option<Utf8P
         .transpose()
 }
 
-fn managed_slot_for_git_root(root: &Utf8Path) -> Option<ForgraManagedWorktreeAncestry> {
+pub(crate) fn managed_slot_for_git_root(root: &Utf8Path) -> Option<ForgraManagedWorktreeAncestry> {
     forgra_managed_worktree_ancestry(root)
         .filter(|ancestry| same_existing_path(root, &ancestry.worktree_root))
 }
@@ -232,9 +222,9 @@ fn git_common_dir_owner_label(common_dir: &Utf8Path) -> Utf8PathBuf {
 }
 
 #[derive(Debug, Clone)]
-struct ForgraManagedWorktreeAncestry {
-    owner: Utf8PathBuf,
-    worktree_root: Utf8PathBuf,
+pub(crate) struct ForgraManagedWorktreeAncestry {
+    pub(crate) owner: Utf8PathBuf,
+    pub(crate) worktree_root: Utf8PathBuf,
 }
 
 fn forgra_managed_worktree_ancestry(path: &Utf8Path) -> Option<ForgraManagedWorktreeAncestry> {
@@ -286,7 +276,7 @@ fn git_common_dir(target: &Utf8Path) -> Result<Option<Utf8PathBuf>> {
     Ok(Some(common_dir))
 }
 
-fn same_existing_path(left: &Utf8Path, right: &Utf8Path) -> bool {
+pub(crate) fn same_existing_path(left: &Utf8Path, right: &Utf8Path) -> bool {
     let left = left
         .canonicalize_utf8()
         .unwrap_or_else(|_| left.to_path_buf());

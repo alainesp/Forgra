@@ -22,23 +22,25 @@ struct Grants {
     chat: Option<String>,
 }
 
-fn identity(root: &Utf8Path) -> Result<String> {
-    let common = GitRepo::require(root)?.common_dir()?;
-    Ok(sha256_hex(
-        json!(["copilot", 1, common]).to_string().as_bytes(),
-    ))
+fn identity_from_common(common: &Utf8Path) -> String {
+    sha256_hex(json!(["copilot", 1, common]).to_string().as_bytes())
 }
 
-fn read(root: &Utf8Path) -> Result<Option<Grants>> {
-    let path = trust_path(root, HarnessKind::Copilot)?;
-    let record: Option<Grants> = read_optional_trust(&path)?;
+fn read_at(_root: &Utf8Path, common: &Utf8Path, path: &Utf8Path) -> Result<Option<Grants>> {
+    let record: Option<Grants> = read_optional_trust(path)?;
     if let Some(g) = &record {
         ensure!(
-            g.version == 1 && g.repository == identity(root)?,
+            g.version == 1 && g.repository == identity_from_common(common),
             "Incompatible or misplaced Copilot authorization at {path}"
         );
     }
     Ok(record)
+}
+
+fn read(root: &Utf8Path) -> Result<Option<Grants>> {
+    let common = GitRepo::require(root)?.common_dir()?;
+    let path = trust_path(root, HarnessKind::Copilot)?;
+    read_at(root, &common, &path)
 }
 
 fn profiles(repo: &str, config: &ForgraConfig) -> BTreeMap<String, String> {
@@ -108,8 +110,9 @@ pub(crate) fn update(
         crate::artifacts::remove_file_if_exists(&path)?;
         return Ok(json!({"repository":false,"path":path}));
     }
-    let repo = identity(&root)?;
-    let existing = read(&root)?;
+    let common = GitRepo::require(&root)?.common_dir()?;
+    let repo = identity_from_common(&common);
+    let existing = read_at(&root, &common, &path)?;
     ensure!(
         !revoke || existing.is_some(),
         "No Copilot repository grant to revoke"
@@ -162,10 +165,34 @@ pub(crate) fn authorize(
     let grants = read(&root)?.context(
         "Copilot writable execution requires repository trust. Run `forgra trust copilot` in this repository. Shell commands may run unsandboxed",
     )?;
+    authorize_with_grants(&root, grants, role, chat, options)
+}
+
+pub(crate) fn authorize_at(
+    root: &Utf8Path,
+    common: &Utf8Path,
+    trust_path: &Utf8Path,
+    role: Option<HarnessRole>,
+    chat: bool,
+    options: &HarnessOptions,
+) -> Result<String> {
+    let grants = read_at(root, common, trust_path)?.context(
+        "Copilot writable execution requires repository trust. Run `forgra trust copilot` in this repository. Shell commands may run unsandboxed",
+    )?;
+    authorize_with_grants(root, grants, role, chat, options)
+}
+
+fn authorize_with_grants(
+    root: &Utf8Path,
+    grants: Grants,
+    role: Option<HarnessRole>,
+    chat: bool,
+    options: &HarnessOptions,
+) -> Result<String> {
     if !options.full_access_requested() {
         return Ok(grants.repository);
     }
-    let config = load_validated_forgra_config(&root)?;
+    let config = load_validated_forgra_config(root)?;
     if chat {
         let key = chat_key(&grants.repository, &config);
         ensure!(

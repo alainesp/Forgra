@@ -12,6 +12,7 @@ struct Entry {
     key: Key,
     store: ProjectionStore<Option<Snapshot>>,
     worker: Option<u64>,
+    location: Option<PreviewLocation>,
 }
 
 #[derive(Default)]
@@ -25,6 +26,7 @@ pub(in crate::tui) struct PreviewResult {
     worker: u64,
     generation: u64,
     result: Result<Option<Snapshot>, String>,
+    location: Option<PreviewLocation>,
 }
 
 impl Cache {
@@ -32,6 +34,12 @@ impl Cache {
         self.active = None;
         for entry in &mut self.entries {
             entry.store.invalidate();
+        }
+    }
+
+    pub(in crate::tui) fn clear_failure_warnings(&mut self) {
+        for entry in &mut self.entries {
+            entry.store.clear_warning();
         }
     }
 
@@ -48,6 +56,7 @@ impl Cache {
                 key: key.clone(),
                 store: ProjectionStore::default(),
                 worker: None,
+                location: None,
             }
         };
         self.entries.push(entry);
@@ -80,18 +89,33 @@ impl Cache {
             return;
         };
         entry.worker = Some(worker);
+        let cached_location = entry.location.clone();
         let tx = tx.clone();
         let load = move || {
             // Dashboard targets may be relative. Normalize on the worker
             // just as the explicit launch does, keeping the raw cache key.
-            let result = crate::codex_process_pool::normalize_codex_process_cwd(&key.cwd)
-                .and_then(|cwd| Snapshot::load_key(&Key { cwd, ..key }))
-                .map(Some)
-                .map_err(|error| format!("{error:#}"));
+            let mut location = cached_location;
+            let loaded =
+                crate::codex_process_pool::normalize_codex_process_cwd(&key.cwd).and_then(|cwd| {
+                    let normalized = Key {
+                        cwd: cwd.clone(),
+                        ..key.clone()
+                    };
+                    let active_location = if let Some(location) = location.clone() {
+                        location
+                    } else {
+                        PreviewLocation::verify(&normalized.cwd)?
+                    };
+                    let snapshot = Snapshot::load_with_location(&normalized, &active_location)?;
+                    location = Some(active_location);
+                    Ok(snapshot)
+                });
+            let result = loaded.map(Some).map_err(|error| format!("{error:#}"));
             let _ = tx.send(TuiMessage::PermissionPreview(Box::new(PreviewResult {
                 worker,
                 generation,
                 result,
+                location,
             })));
         };
         if let Ok(runtime) = tokio::runtime::Handle::try_current() {
@@ -219,6 +243,9 @@ impl TuiApp {
             return;
         };
         entry.worker = None;
+        if result.location.is_some() {
+            entry.location = result.location;
+        }
         let outcome = entry.store.finish_refresh(result.generation, result.result);
         if outcome.follow_up
             && cache.active.as_ref() == Some(&entry.key)
@@ -297,7 +324,10 @@ impl TuiApp {
             cache.request(key.clone(), tx);
         }
         let entry = cache.entries.iter().find(|e| e.key == key);
-        let warning = entry.and_then(|e| e.store.warning());
+        let store_warning = entry.and_then(|e| e.store.warning());
+        let inputs_stale = self.permission_previews_stale;
+        let warning = store_warning
+            .or(inputs_stale.then_some("Configuration or trust inputs are unreadable"));
         let value = entry.map(|e| e.store.snapshot()).unwrap_or_default();
         let Some(snapshot) = value.as_ref() else {
             return Preview {
@@ -414,5 +444,28 @@ impl TuiApp {
         let key = Key::new(self.preview_cwd(), provider, mode, &self.composer);
         let snapshot = Snapshot::load(&cwd, provider, mode, &self.composer).unwrap();
         self.permission_previews.publish(key, snapshot);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::test_support::temp_git_repo;
+
+    #[test]
+    fn preview_location_reuses_verified_paths_without_git() {
+        let (_temp, root) = temp_git_repo();
+        let composer = ComposerState::from_config_with_history(ComposerConfig::default(), vec![]);
+        let key = Key::new(&root, Provider::Codex, Mode::Default, &composer);
+        let location = PreviewLocation::verify(&root).unwrap();
+        let _observer = crate::git::SpawnObserverGuard::start();
+        let _first = Snapshot::load_with_location(&key, &location).unwrap();
+        let _second = Snapshot::load_with_location(&key, &location).unwrap();
+        assert_eq!(
+            crate::git::SpawnObserverGuard::count(),
+            0,
+            "{:?}",
+            crate::git::SpawnObserverGuard::recorded()
+        );
     }
 }

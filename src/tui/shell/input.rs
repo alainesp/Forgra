@@ -613,6 +613,9 @@ impl TuiApp {
         if is_ctrl_char(key, 'b') {
             let requested = self.side_panel_override.unwrap_or(self.side_panel_visible);
             self.set_side_panel_visible(!requested);
+            if self.git_panel_visible() {
+                self.request_history_open_refresh(app_tx);
+            }
             return true;
         }
         if is_ctrl_char(key, 'e') {
@@ -621,6 +624,7 @@ impl TuiApp {
         }
         if is_ctrl_char(key, 'g') {
             self.reveal_side_panel(SidePanel::Git);
+            self.request_history_open_refresh(app_tx);
             return true;
         }
         if key.code == KeyCode::Esc && self.focus_pane == FocusPane::Side {
@@ -660,8 +664,7 @@ impl TuiApp {
                 self.status_message = Some("queue refreshed".to_owned());
                 return true;
             }
-            self.reload_tui_config();
-            self.refresh_project_state();
+            self.request_project_refresh(app_tx);
             self.start_model_catalog_refresh(app_tx);
             self.status_message = Some("project state refreshed".to_owned());
             return true;
@@ -693,11 +696,13 @@ impl TuiApp {
     }
 
     pub(in crate::tui) fn reveal_side_panel(&mut self, panel: SidePanel) {
+        let was_git_visible = self.git_panel_visible();
         self.active_side_panel = panel;
         // Before the first layout there is no visible panel to switch from.
         if !self.side_panel_visible || self.last_terminal_width.is_none() {
             self.set_side_panel_visible(true);
         }
+        self.note_git_panel_visibility(was_git_visible);
         if self.side_panel_visible {
             self.focus_pane = FocusPane::Side;
         }

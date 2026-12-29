@@ -609,12 +609,17 @@ pub(super) fn test_app(root: Utf8PathBuf) -> TuiApp {
     app.refresh_queue_lightweight();
     app.refresh_project_state();
     app.project_warning = None;
-    let repository =
-        load_repository_index_projection(&app.base_dir, app.git_base_dir(), &app.git_status);
+    let repository = load_repository_index_projection(
+        &app.base_dir,
+        app.git_base_dir(),
+        &app.git_status,
+        Default::default(),
+    );
     app.file_mention_candidates = repository.candidates.clone();
     app.explorer
         .replace_repository_index(repository.files.clone());
     app.repository_index_projection.publish_now(repository);
+    app.repository_index_dirty = false;
     let (ui_state, _) = load_tui_state(&app.state_dir);
     apply_explorer_selection_workspace_state(&mut app.explorer, &ui_state, &app.state_dir);
     app.backlog_selected_line = ui_state.backlog_selected_line.unwrap_or(0);

@@ -25,6 +25,8 @@ impl TuiApp {
         let failed = self.git_view.stale || self.git_status.error.is_some();
         let title = if self.git_view.stale {
             "Refresh failed"
+        } else if self.git_status_dirty && self.git_view.loaded {
+            "Refreshing Git status"
         } else {
             "Git status"
         };

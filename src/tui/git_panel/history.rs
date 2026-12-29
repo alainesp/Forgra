@@ -1,33 +1,73 @@
-use super::git_command::{
-    run_tui_git_at, run_tui_git_bytes_at, run_tui_git_checked_at, run_tui_git_raw_at,
-};
+use super::git_command::{run_tui_git_bytes_at, run_tui_git_checked_at, run_tui_git_raw_at};
 use super::*;
 
 #[cfg(test)]
 pub(in crate::tui) fn load_git_history(base: &Utf8Path) -> GitHistorySnapshot {
-    match try_load_git_history(base) {
+    match try_load_git_history_with_upstream(base, None, None) {
         Ok(snapshot) => snapshot,
         Err(error) => GitHistorySnapshot::unavailable(format!("{error:#}")),
     }
 }
 
+#[allow(dead_code)]
 pub(in crate::tui) fn try_load_git_history(base: &Utf8Path) -> Result<GitHistorySnapshot> {
-    let refs = parse_git_history_refs(&run_tui_git_at(
+    try_load_git_history_with_upstream(base, None, None)
+}
+
+/// History load reusing the upstream and HEAD oid already reported by the
+/// status snapshot in the same refresh, avoiding separate rev-parse calls.
+pub(in crate::tui) fn try_load_git_history_with_upstream(
+    base: &Utf8Path,
+    upstream_name: Option<&str>,
+    head_oid: Option<&str>,
+) -> Result<GitHistorySnapshot> {
+    try_load_git_history_inner(base, upstream_name.map(str::to_owned), head_oid, None)
+}
+
+pub(in crate::tui) fn try_load_git_history_with_status(
+    base: &Utf8Path,
+    upstream_name: Option<&str>,
+    head_oid: Option<&str>,
+    ahead: usize,
+    behind: usize,
+) -> Result<GitHistorySnapshot> {
+    try_load_git_history_inner(
         base,
-        [
-            "for-each-ref",
-            "--format=%(objectname)\t%(*objectname)\t%(refname)\t%(refname:short)",
-            "refs/heads",
-            "refs/remotes",
-            "refs/tags",
-        ],
-    )?);
-    let Some(head) = resolve_history_revision(base, "HEAD^{commit}")? else {
+        upstream_name.map(str::to_owned),
+        head_oid,
+        Some((ahead, behind)),
+    )
+}
+
+fn try_load_git_history_inner(
+    base: &Utf8Path,
+    upstream_name: Option<String>,
+    head_oid: Option<&str>,
+    status_counts: Option<(usize, usize)>,
+) -> Result<GitHistorySnapshot> {
+    if head_oid == Some("(initial)") {
         return Ok(GitHistorySnapshot::default());
+    }
+    let head =
+        match head_oid.filter(|oid| oid.len() >= 7 && oid.bytes().all(|b| b.is_ascii_hexdigit())) {
+            Some(oid) => oid.to_owned(),
+            None => match resolve_history_revision(base, "HEAD^{commit}")? {
+                Some(head) => head,
+                None => return Ok(GitHistorySnapshot::default()),
+            },
+        };
+    let upstream = match upstream_name {
+        // The status snapshot already proved this upstream exists; the
+        // rev-list range and log both accept the symbolic name directly.
+        Some(name) => Some(name),
+        // Status ran in this refresh and reported no upstream.
+        None if head_oid.is_some() => None,
+        None => resolve_history_revision(base, "@{upstream}^{commit}")?,
     };
-    let upstream = resolve_history_revision(base, "@{upstream}^{commit}")?;
     let mut statuses = BTreeMap::new();
-    if let Some(upstream) = &upstream {
+    if let Some(upstream) = &upstream
+        && status_counts != Some((0, 0))
+    {
         let range = format!("{head}...{upstream}");
         let output = run_tui_git_checked_at(
             base,
@@ -57,7 +97,8 @@ pub(in crate::tui) fn try_load_git_history(base: &Utf8Path) -> Result<GitHistory
         "log".to_owned(),
         "--graph".to_owned(),
         "--date-order".to_owned(),
-        "--format=%x1f%H%x1f%h%x1f%s".to_owned(),
+        "--decorate=full".to_owned(),
+        "--format=%x1f%H%x1f%h%x1f%D%x1f%s".to_owned(),
         "--max-count=50".to_owned(),
         head,
     ];
@@ -65,7 +106,7 @@ pub(in crate::tui) fn try_load_git_history(base: &Utf8Path) -> Result<GitHistory
 
     let output = run_tui_git_checked_at(base, args)?;
     Ok(GitHistorySnapshot {
-        commits: parse_git_history_log(&output.stdout, &refs, &statuses),
+        commits: parse_git_history_log(&output.stdout, &BTreeMap::new(), &statuses),
         error: None,
     })
 }
@@ -75,6 +116,7 @@ fn resolve_history_revision(base: &Utf8Path, revision: &str) -> Result<Option<St
     Ok(output.success.then(|| output.stdout.trim().to_owned()))
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
 pub(in crate::tui) fn parse_git_history_refs(output: &str) -> BTreeMap<String, Vec<GitHistoryRef>> {
     let mut refs: BTreeMap<String, Vec<GitHistoryRef>> = BTreeMap::new();
     for line in output.lines() {
@@ -146,21 +188,32 @@ pub(in crate::tui) fn parse_git_history_log(
         .lines()
         .filter_map(|line| {
             let marker = line.find('\x1f')?;
-            let fields = line[marker + 1..].splitn(3, '\x1f').collect::<Vec<_>>();
-            if fields.len() != 3 {
-                return None;
-            }
-            let sha = fields[0].trim();
-            let short_sha = fields[1].trim();
-            let subject = fields[2].trim();
+            let fields = line[marker + 1..].splitn(4, '\x1f').collect::<Vec<_>>();
+            // Four fields carry %D decorations before the subject; legacy
+            // three-field lines fall back to the caller-supplied refs map.
+            let (sha, short_sha, decorations, subject) = match fields.len() {
+                4 => (
+                    fields[0].trim(),
+                    fields[1].trim(),
+                    fields[2].trim(),
+                    fields[3].trim(),
+                ),
+                3 => (fields[0].trim(), fields[1].trim(), "", fields[2].trim()),
+                _ => return None,
+            };
             if sha.is_empty() || short_sha.is_empty() {
                 return None;
             }
+            let commit_refs = if decorations.is_empty() {
+                refs.get(sha).cloned().unwrap_or_default()
+            } else {
+                parse_git_history_decorations(decorations)
+            };
             Some(GitHistoryCommit {
                 sha: sha.to_owned(),
                 short_sha: short_sha.to_owned(),
                 subject: subject.to_owned(),
-                refs: refs.get(sha).cloned().unwrap_or_default(),
+                refs: commit_refs,
                 status: statuses
                     .get(sha)
                     .copied()
@@ -168,6 +221,37 @@ pub(in crate::tui) fn parse_git_history_log(
             })
         })
         .collect()
+}
+
+/// Parse `%D` decorations from `--decorate=full` output, e.g.
+/// `HEAD -> refs/heads/main, refs/remotes/origin/main, tag: refs/tags/v1`.
+fn parse_git_history_decorations(text: &str) -> Vec<GitHistoryRef> {
+    let mut refs: Vec<GitHistoryRef> = Vec::new();
+    for token in text.split(", ") {
+        let token = token.trim();
+        let target = token.strip_prefix("HEAD -> ").unwrap_or(token);
+        let (kind, name) = if let Some(name) = target.strip_prefix("refs/heads/") {
+            (GitHistoryRefKind::Local, name)
+        } else if let Some(name) = target.strip_prefix("refs/remotes/") {
+            (GitHistoryRefKind::Remote, name)
+        } else if let Some(name) = target.strip_prefix("tag: refs/tags/") {
+            (GitHistoryRefKind::Tag, name)
+        } else {
+            continue;
+        };
+        if kind == GitHistoryRefKind::Remote && name.ends_with("/HEAD") {
+            continue;
+        }
+        let reference = GitHistoryRef {
+            name: name.to_owned(),
+            kind,
+        };
+        if !refs.contains(&reference) {
+            refs.push(reference);
+        }
+    }
+    refs.sort_by_key(|reference| (reference.kind_sort_key(), reference.name.clone()));
+    refs
 }
 
 pub(in crate::tui) fn load_git_commit_files(

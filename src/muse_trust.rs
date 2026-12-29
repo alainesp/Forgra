@@ -121,6 +121,10 @@ impl Grants {
         read(root, &trust_path(root, HarnessKind::Muse)?)
     }
 
+    pub(crate) fn for_verified_path(root: &Utf8Path, path: &Utf8Path) -> Result<Self> {
+        read(root, path)
+    }
+
     pub(crate) fn chat_enabled(&self, full: bool) -> bool {
         self.enabled(chat_scope(full))
     }

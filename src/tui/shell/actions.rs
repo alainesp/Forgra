@@ -92,7 +92,7 @@ impl TuiApp {
                         self.remove_active_tasks_for_persisted_run(task_id);
                         self.status_message = Some(format!("removed {task_id}"));
                         self.refresh_tasks();
-                        self.refresh_project_state();
+                        self.request_project_refresh(app_tx);
                         self.main_view = MainView::Dashboard;
                     }
                     Err(error) => self.error_message = Some(format!("{error:#}")),
@@ -477,11 +477,11 @@ impl TuiApp {
         match crate::git::run_git_checked_at(&git_base, &args) {
             Ok(_) => {
                 self.status_message = Some(format!("deleted {} untracked path(s)", paths.len()));
-                self.refresh_project_state();
+                self.request_git_event_refresh_via_runtime();
             }
             Err(error) => {
                 self.error_message = Some(format!("{error:#}"));
-                self.refresh_project_state();
+                self.request_git_event_refresh_via_runtime();
             }
         }
     }
@@ -523,7 +523,7 @@ impl TuiApp {
         result: Result<WorktreePruneReport, String>,
     ) {
         self.worktree_prune_pending = false;
-        self.refresh_project_state();
+        self.request_git_event_refresh_via_runtime();
         match result {
             Ok(report) => {
                 self.status_message = Some(worktree_prune_status_message(&report));
@@ -630,13 +630,22 @@ impl TuiApp {
         self.active_tasks.remove(&task_key);
         self.status_message = Some(format!("task {task_id} stopped"));
         self.refresh_tasks();
-        self.refresh_project_state();
+        self.request_git_event_refresh_via_runtime();
         Ok(true)
     }
 
+    #[allow(dead_code)]
     pub(in crate::tui) fn reload_tui_config(&mut self) {
         let (config, warning) = load_tui_config(&self.state_dir);
+        self.apply_tui_config(config, warning);
+    }
+
+    fn apply_tui_config(&mut self, config: TuiConfig, warning: Option<String>) {
+        let worktree_sizes_visible = self.worktree_sizes_visible();
         self.footer_config = config.footer;
+        if self.worktree_sizes_visible() != worktree_sizes_visible {
+            self.worktree_sizes_checked_at = None;
+        }
         self.icon_mode = config.icon_mode;
         self.images.mode = config.model_images;
         self.theme_id = config.theme_id;
@@ -845,6 +854,21 @@ impl TuiApp {
     pub(in crate::tui) fn handle_terminal_focus_gained(&mut self) {
         self.terminal_focused = true;
         self.composer.reset_caret_blink();
+        // Focus gain marks relevant domains due; cached data stays visible
+        // until the worker publishes.
+        self.git_status_dirty = true;
+        self.git_history_checked_at = None;
+        self.config_checked_at = None;
+        self.skills_checked_at = None;
+        self.invalidate_pending_project_refresh();
+        self.dashboard_audit_cache.retry_failed_targets();
+        self.permission_previews.invalidate();
+        if let Some(tx) = self.runtime_tx.clone() {
+            if self.branch_picker.is_some() {
+                self.invalidate_repository_branch_candidates(Some(&tx));
+            }
+            self.start_project_refresh_worker_if_needed(&tx, Instant::now());
+        }
     }
 
     pub(in crate::tui) fn handle_terminal_focus_lost(&mut self) {
@@ -852,22 +876,165 @@ impl TuiApp {
     }
 
     pub(in crate::tui) fn invalidate_pending_project_refresh(&mut self) {
-        self.permission_previews.invalidate();
+        // Invalidate the in-flight result so the next worker reloads it.
+        // Domain-specific dirty flags remain the caller's responsibility.
         if let Some(pending) = self.project_refresh_pending.as_mut() {
             pending.invalidated = true;
         }
     }
 
-    pub(in crate::tui) fn refresh_project_state(&mut self) {
+    pub(in crate::tui) fn invalidate_config_inputs(&mut self) {
+        self.config_dirty = true;
+        self.skills_dirty = true;
+        self.permission_previews.invalidate();
         self.invalidate_pending_project_refresh();
-        let snapshot = load_project_refresh_snapshot(
-            &self.base_dir,
-            &self.state_dir,
-            self.git_base_dir(),
-            &self.explorer.root,
-            &self.explorer.expanded,
-            self.workflow_target_git_root.as_deref(),
-        );
+        if let Some(tx) = self.runtime_tx.clone() {
+            self.start_project_refresh_worker_if_needed(&tx, Instant::now());
+        }
+    }
+
+    /// Event-triggered Git refresh: record dirty status and file data, then
+    /// enqueue background inspection when the terminal is focused. Explicit
+    /// user refreshes keep using the forced explicit-load path.
+    pub(in crate::tui) fn request_git_event_refresh(
+        &mut self,
+        app_tx: &mpsc::UnboundedSender<TuiMessage>,
+    ) {
+        self.git_status_dirty = true;
+        self.mark_file_mentions_dirty();
+        if file_mention_token_at(&self.composer.prompt, self.composer.cursor).is_some() {
+            self.invalidate_repository_mention_candidates(Some(app_tx));
+        }
+        self.invalidate_pending_project_refresh();
+        if self.terminal_focused {
+            self.start_project_refresh_worker_if_needed(app_tx, Instant::now());
+        }
+    }
+
+    pub(in crate::tui) fn request_git_event_refresh_via_runtime(&mut self) {
+        if let Some(tx) = self.runtime_tx.clone() {
+            self.request_git_event_refresh(&tx);
+        } else {
+            self.refresh_project_state();
+        }
+    }
+
+    /// Explicit history open/focus: retain lazy-fetch behavior while loading
+    /// only the history domain (plus any already-due status/stash work).
+    pub(in crate::tui) fn request_history_open_refresh(
+        &mut self,
+        app_tx: &mpsc::UnboundedSender<TuiMessage>,
+    ) {
+        self.git_history_dirty = true;
+        self.invalidate_pending_project_refresh();
+        if let Some(pending) = self.project_refresh_pending.as_mut() {
+            pending.explicit_load = true;
+        }
+        self.start_project_refresh_worker_internal(app_tx, Instant::now(), false, true);
+    }
+
+    fn project_refresh_fingerprints(&self) -> ProjectRefreshFingerprints {
+        ProjectRefreshFingerprints {
+            config: self.config_fingerprint.clone(),
+            skills: self.skills_fingerprint.clone(),
+        }
+    }
+
+    pub(in crate::tui) fn git_panel_visible(&self) -> bool {
+        self.side_panel_visible && self.active_side_panel == SidePanel::Git
+    }
+
+    pub(in crate::tui) fn note_git_panel_visibility(&mut self, was_visible: bool) {
+        if !was_visible && self.git_panel_visible() {
+            self.git_history_dirty = true;
+            self.git_stashes_dirty = true;
+        }
+    }
+
+    fn history_visible(&self) -> bool {
+        self.git_panel_visible()
+    }
+
+    fn worktree_sizes_visible(&self) -> bool {
+        self.worktree_prune_confirmation_anchor.is_some()
+            || self.footer_config.fields.contains(&FooterField::Worktrees)
+            || self
+                .footer_config
+                .right_fields
+                .contains(&FooterField::Worktrees)
+    }
+
+    /// Domain needs for one refresh run, from in-memory deadlines only.
+    /// `force` is explicit user action (`r`, post-mutation handlers).
+    pub(in crate::tui) fn project_refresh_needs(
+        &self,
+        now: Instant,
+        force: bool,
+    ) -> ProjectRefreshNeeds {
+        fn due(checked_at: Option<Instant>, now: Instant, interval: Duration) -> bool {
+            checked_at.is_none_or(|checked| now.saturating_duration_since(checked) >= interval)
+        }
+        let focused = force || self.terminal_focused;
+        let worktree_sizes_visible = self.worktree_sizes_visible();
+        let stashes_due = self.git_panel_visible()
+            && (force
+                || (self.git_status.stash_count != Some(0)
+                    && (self.git_stashes_dirty || !self.git_stashes_loaded)));
+        ProjectRefreshNeeds {
+            status: focused
+                && (force
+                    || self.git_status_dirty
+                    || due(self.git_status_checked_at, now, GIT_STATUS_INTERVAL)),
+            stashes: focused && stashes_due,
+            history: focused
+                && self.history_visible()
+                && (force
+                    || self.git_history_dirty
+                    || !self.history_loaded
+                    || due(self.git_history_checked_at, now, GIT_HISTORY_INTERVAL)),
+            config: focused
+                && (force
+                    || self.config_dirty
+                    || due(self.config_checked_at, now, CONFIG_PROBE_INTERVAL)),
+            skills: focused
+                && (force
+                    || self.skills_dirty
+                    || due(self.skills_checked_at, now, SKILLS_PROBE_INTERVAL)),
+            worktree_sizes: worktree_sizes_visible
+                && (force
+                    || (self.terminal_focused
+                        && (self.worktree_sizes_checked_at.is_none()
+                            || self.worktree_prune_confirmation_anchor.is_some()))),
+        }
+    }
+
+    pub(in crate::tui) fn refresh_project_state(&mut self) {
+        self.dashboard_audit_cache.retry_failed_targets();
+        self.invalidate_pending_project_refresh();
+        let needs = self.project_refresh_needs(Instant::now(), true);
+        let repo_context = self.repo_context.clone();
+        let history_hint = (!needs.status && needs.history).then(|| {
+            (
+                self.git_status.head_oid.clone(),
+                self.git_status.upstream.clone(),
+            )
+        });
+        let snapshot =
+            crate::git::with_git_intent_sync(crate::git::GitInvocationIntent::ExplicitLoad, || {
+                load_project_refresh_snapshot_with_context(
+                    &self.base_dir,
+                    &self.state_dir,
+                    self.git_base_dir(),
+                    &self.explorer.root,
+                    &self.explorer.expanded,
+                    self.workflow_target_git_root.as_deref(),
+                    needs,
+                    &self.project_refresh_fingerprints(),
+                    repo_context,
+                    history_hint,
+                    true,
+                )
+            });
         self.apply_project_refresh_snapshot(snapshot);
     }
 
@@ -875,6 +1042,60 @@ impl TuiApp {
         &mut self,
         app_tx: &mpsc::UnboundedSender<TuiMessage>,
         now: Instant,
+    ) -> bool {
+        self.start_project_refresh_worker_internal(app_tx, now, false, false)
+    }
+
+    /// Explicit refresh (`r`): forces due domains with explicit-load Git
+    /// behavior instead of background inspection.
+    pub(in crate::tui) fn start_project_refresh_worker_forced(
+        &mut self,
+        app_tx: &mpsc::UnboundedSender<TuiMessage>,
+        now: Instant,
+    ) -> bool {
+        self.start_project_refresh_worker_internal(app_tx, now, true, true)
+    }
+
+    /// Handler entry point for explicit refreshes. Enqueues worker work when
+    /// a runtime is available; falls back to the synchronous load only where
+    /// no runtime exists (tests and pre-runtime paths). A pending refresh is
+    /// coalesced and upgraded to an explicit forced follow-up.
+    pub(in crate::tui) fn request_project_refresh(
+        &mut self,
+        app_tx: &mpsc::UnboundedSender<TuiMessage>,
+    ) {
+        self.dashboard_audit_cache.retry_failed_targets();
+        if self.branch_picker.is_some() {
+            self.invalidate_repository_branch_candidates(Some(app_tx));
+        }
+        self.invalidate_pending_project_refresh();
+        if let Some(pending) = self.project_refresh_pending.as_mut() {
+            pending.force = true;
+            pending.explicit_load = true;
+        }
+        if self.start_project_refresh_worker_forced(app_tx, Instant::now()) {
+            return;
+        }
+        if tokio::runtime::Handle::try_current().is_err() {
+            self.refresh_project_state();
+        }
+    }
+
+    /// Same as `request_project_refresh` using the stored runtime sender.
+    #[allow(dead_code)]
+    pub(in crate::tui) fn request_project_refresh_via_runtime(&mut self) {
+        match self.runtime_tx.clone() {
+            Some(tx) => self.request_project_refresh(&tx),
+            None => self.refresh_project_state(),
+        }
+    }
+
+    fn start_project_refresh_worker_internal(
+        &mut self,
+        app_tx: &mpsc::UnboundedSender<TuiMessage>,
+        now: Instant,
+        force: bool,
+        explicit_load: bool,
     ) -> bool {
         if self.project_refresh_pending.is_some() || tokio::runtime::Handle::try_current().is_err()
         {
@@ -887,7 +1108,23 @@ impl TuiApp {
             started_at: now,
             warned_stale: false,
             invalidated: false,
+            force,
+            explicit_load,
         });
+        let needs = self.project_refresh_needs(now, force);
+        let fingerprints = self.project_refresh_fingerprints();
+        let repo_context = self.repo_context.clone();
+        let history_hint = (!needs.status && needs.history).then(|| {
+            (
+                self.git_status.head_oid.clone(),
+                self.git_status.upstream.clone(),
+            )
+        });
+        let intent = if explicit_load {
+            crate::git::GitInvocationIntent::ExplicitLoad
+        } else {
+            crate::git::GitInvocationIntent::BackgroundInspection
+        };
         let base_dir = self.base_dir.clone();
         let state_dir = self.state_dir.clone();
         let git_base_dir = self.git_base_dir().to_path_buf();
@@ -897,14 +1134,21 @@ impl TuiApp {
         let tx = app_tx.clone();
         tokio::spawn(async move {
             let result = tokio::task::spawn_blocking(move || {
-                load_project_refresh_snapshot(
-                    &base_dir,
-                    &state_dir,
-                    &git_base_dir,
-                    &explorer_root,
-                    &explorer_expanded,
-                    workflow_target_git_root.as_deref(),
-                )
+                crate::git::with_git_intent_sync(intent, || {
+                    load_project_refresh_snapshot_with_context(
+                        &base_dir,
+                        &state_dir,
+                        &git_base_dir,
+                        &explorer_root,
+                        &explorer_expanded,
+                        workflow_target_git_root.as_deref(),
+                        needs,
+                        &fingerprints,
+                        repo_context,
+                        history_hint,
+                        force,
+                    )
+                })
             })
             .await
             .map_err(|error| format!("{error:#}"));
@@ -947,15 +1191,37 @@ impl TuiApp {
             return;
         }
         let invalidated = pending.invalidated;
+        let follow_up_force = pending.force;
+        let follow_up_explicit = pending.explicit_load;
         self.project_refresh_pending = None;
         if invalidated {
-            if let Some(tx) = self.runtime_tx.clone() {
-                self.start_project_refresh_worker_if_needed(&tx, Instant::now());
+            if (follow_up_force || self.terminal_focused)
+                && let Some(tx) = self.runtime_tx.clone()
+            {
+                self.start_project_refresh_worker_internal(
+                    &tx,
+                    Instant::now(),
+                    follow_up_force,
+                    follow_up_explicit,
+                );
             }
             return;
         }
         match result {
-            Ok(snapshot) => self.apply_project_refresh_snapshot(snapshot),
+            Ok(snapshot) => {
+                let stash_follow_up = self.apply_project_refresh_snapshot(snapshot);
+                // A status result can make visible history or stashes dirty
+                // (branch/HEAD/upstream or stash count changes). Start that
+                // coalesced follow-up immediately while focused.
+                let now = Instant::now();
+                let needs = self.project_refresh_needs(now, false);
+                if self.terminal_focused
+                    && (needs.history || stash_follow_up)
+                    && let Some(tx) = self.runtime_tx.clone()
+                {
+                    self.start_project_refresh_worker_internal(&tx, now, false, false);
+                }
+            }
             Err(error) => {
                 self.fail_git_status(error.clone());
                 self.project_warning = Some(format!("Project refresh failed: {error}"));
@@ -963,41 +1229,155 @@ impl TuiApp {
         }
     }
 
-    fn apply_project_refresh_snapshot(&mut self, snapshot: ProjectRefreshSnapshot) {
-        self.permission_previews.invalidate();
+    fn apply_project_refresh_snapshot(&mut self, snapshot: ProjectRefreshSnapshot) -> bool {
+        // Permission previews keep their cached display across unrelated
+        // refreshes; only a config/trust input revision invalidates them.
+        let now = Instant::now();
         let mut warnings = Vec::new();
+        let mut stash_follow_up = false;
         match snapshot.explorer_rows {
             Ok(rows) => self.explorer.replace_rows(rows),
             Err(error) => warnings.push(format!("Explorer refresh failed: {error}")),
         }
-        match snapshot.git_status {
-            Ok(status) => {
-                if self.git_status.branch.is_some() && self.git_status.branch != status.branch {
-                    self.reload_branch_tabs(self.runtime_tx.clone().as_ref());
+        let new_stashes = snapshot.git_stashes;
+        let status_loaded_ok = matches!(snapshot.git_status, Some(Ok(_)));
+        if let Some(git_status) = snapshot.git_status {
+            self.git_status_checked_at = Some(now);
+            self.git_status_dirty = false;
+            match git_status {
+                Ok(mut status) => {
+                    let branch_label_changed = self.git_status.branch != status.branch;
+                    let upstream_changed = self.git_status.upstream != status.upstream
+                        || self.git_status.ahead != status.ahead
+                        || self.git_status.behind != status.behind;
+                    let had_branch = self.git_status.branch.is_some();
+                    let head_changed = self.git_status.head_oid != status.head_oid;
+                    let groups_changed = self.git_status.groups != status.groups;
+                    let previous_stash_count = self.git_status.stash_count;
+                    let stash_count = status.stash_count;
+                    let previous_stashes = std::mem::take(&mut self.git_status.stashes);
+                    if stash_count == Some(0) {
+                        status.stashes.clear();
+                        self.git_stashes_loaded = true;
+                        self.git_stashes_dirty = false;
+                    } else if let Some(stashes) = new_stashes.clone() {
+                        match stashes {
+                            Ok(stashes) => {
+                                status.stashes = stashes;
+                                self.git_stashes_loaded = true;
+                                self.git_stashes_dirty = false;
+                            }
+                            Err(error) => {
+                                status.stashes = previous_stashes;
+                                self.git_stashes_dirty = true;
+                                warnings.push(format!("Git stash refresh failed: {error}"));
+                            }
+                        }
+                    } else {
+                        status.stashes = previous_stashes;
+                        if stash_count != previous_stash_count {
+                            self.git_stashes_loaded = stash_count == Some(0);
+                            self.git_stashes_dirty = stash_count != Some(0);
+                            if self.git_panel_visible()
+                                && stash_count != Some(0)
+                                && self.terminal_focused
+                            {
+                                stash_follow_up = true;
+                            }
+                        }
+                    }
+                    if branch_label_changed || upstream_changed || head_changed {
+                        self.git_history_dirty = true;
+                        self.git_history_checked_at = None;
+                        self.repository_index_dirty = true;
+                    }
+                    if had_branch && (branch_label_changed || head_changed) {
+                        self.reload_branch_tabs(self.runtime_tx.clone().as_ref());
+                    }
+                    if branch_label_changed
+                        && self.branch_picker.is_some()
+                        && let Some(tx) = self.runtime_tx.clone()
+                    {
+                        self.invalidate_repository_branch_candidates(Some(&tx));
+                    }
+                    self.publish_git_status(status);
+                    if groups_changed {
+                        self.update_mention_changed_flags();
+                        self.repository_index_dirty = true;
+                    }
+                    if groups_changed || branch_label_changed || head_changed {
+                        self.chat_mention_status_dirty = true;
+                    }
+                    if (groups_changed || branch_label_changed || head_changed)
+                        && file_mention_token_at(&self.composer.prompt, self.composer.cursor)
+                            .is_some()
+                        && let Some(tx) = self.runtime_tx.clone()
+                    {
+                        self.invalidate_repository_mention_candidates(Some(&tx));
+                    }
                 }
-                self.publish_git_status(status);
-            }
-            Err(error) => {
-                self.fail_git_status(error.clone());
-                warnings.push(format!("Git status refresh failed: {error}"));
+                Err(error) => {
+                    self.fail_git_status(error.clone());
+                    warnings.push(format!("Git status refresh failed: {error}"));
+                }
             }
         }
-        match snapshot.git_history {
-            Ok(history) => self.apply_git_history_refresh(history),
-            Err(error) => {
-                if !self.history_loaded {
-                    self.git_history = GitHistorySnapshot::unavailable(error.clone());
+        if let Some(stashes) = new_stashes
+            && !status_loaded_ok
+        {
+            match stashes {
+                Ok(stashes) => {
+                    self.git_status.stashes = stashes;
+                    self.git_stashes_loaded = true;
+                    self.git_stashes_dirty = false;
+                    self.rebuild_git_rows();
                 }
-                warnings.push(format!("Git history refresh failed: {error}"));
+                Err(error) => {
+                    self.git_stashes_dirty = true;
+                    warnings.push(format!("Git stash refresh failed: {error}"));
+                }
             }
         }
-        self.cached_claude_skills = snapshot.claude_skills;
-        match snapshot.skill_names {
-            Ok(names) => self.cached_skill_names = names,
-            Err(error) => warnings.push(format!("Skill refresh failed: {error}")),
+        if let Some(git_history) = snapshot.git_history {
+            self.git_history_checked_at = Some(now);
+            self.git_history_dirty = false;
+            match git_history {
+                Ok(history) => self.apply_git_history_refresh(history),
+                Err(error) => {
+                    if !self.history_loaded {
+                        self.git_history = GitHistorySnapshot::unavailable(error.clone());
+                    }
+                    warnings.push(format!("Git history refresh failed: {error}"));
+                }
+            }
+        }
+        if snapshot.skills_checked {
+            self.skills_checked_at = Some(now);
+            self.skills_dirty = false;
+        }
+        if let Some(claude_skills) = snapshot.claude_skills {
+            self.cached_claude_skills = claude_skills;
+        }
+        if let Some(skill_names) = snapshot.skill_names {
+            match skill_names {
+                Ok(names) => self.cached_skill_names = names,
+                Err(error) => warnings.push(format!("Skill refresh failed: {error}")),
+            }
+        }
+        if let Some(fingerprint) = snapshot.skills_fingerprint {
+            self.skills_fingerprint = Some(fingerprint);
+        }
+        let worktree_sizes_included = snapshot.worktree_sizes_included;
+        if worktree_sizes_included {
+            self.worktree_sizes_checked_at = Some(now);
         }
         match snapshot.worktrees {
-            Ok(snapshot) => {
+            Ok(mut snapshot) => {
+                if !worktree_sizes_included && snapshot.idle_reclaimable_bytes.is_none() {
+                    // Retain last measured sizes while the worktree view is
+                    // closed; counts are always fresh.
+                    snapshot.idle_reclaimable_bytes = self.worktree_snapshot.idle_reclaimable_bytes;
+                }
                 self.worktree_snapshot = snapshot;
                 self.worktree_warning = None;
             }
@@ -1016,6 +1396,32 @@ impl TuiApp {
                 self.backlog_warning = Some(format!("Backlog load failed: {error}"));
                 warnings.push(format!("Backlog load failed: {error}"));
             }
+        }
+        if snapshot.config_checked {
+            self.config_checked_at = Some(now);
+            self.config_dirty = false;
+            let was_stale = self.permission_previews_stale;
+            if snapshot.config_unreadable
+                || (snapshot.config_input_changed && snapshot.config_fingerprint.is_none())
+            {
+                self.permission_previews_stale = true;
+            } else if snapshot.config_input_changed {
+                self.permission_previews_stale = false;
+                self.permission_previews.invalidate();
+            } else {
+                // Confirming the previously evaluated digest clears a stale
+                // marker without reloading the preview.
+                self.permission_previews_stale = false;
+                if was_stale {
+                    self.permission_previews.clear_failure_warnings();
+                }
+            }
+        }
+        if let Some(fingerprint) = snapshot.config_fingerprint {
+            self.config_fingerprint = Some(fingerprint);
+        }
+        if let Some(repo_context) = snapshot.repo_context {
+            self.repo_context = Some(repo_context);
         }
         if let Some((config, trust, opencode_trust, ask_trusted)) = snapshot.forgra_config {
             let changed =
@@ -1046,6 +1452,9 @@ impl TuiApp {
                 self.invalidate_opencode_limits();
             }
         }
+        if let Some((config, warning)) = snapshot.tui_config {
+            self.apply_tui_config(config, warning);
+        }
         if let Some(cached) = snapshot.workflow_target_settings
             && self.workflow_target_git_root.as_deref() == Some(cached.root.as_path())
             && cached.root != self.state_dir
@@ -1057,6 +1466,22 @@ impl TuiApp {
         } else {
             Some(warnings.join("; "))
         };
+        stash_follow_up
+    }
+
+    fn update_mention_changed_flags(&mut self) {
+        let mut changed = BTreeSet::new();
+        for (_, entries) in self.git_status.groups.groups() {
+            for entry in entries {
+                changed.insert(entry.path.clone());
+                if let Some(old) = &entry.old_path {
+                    changed.insert(old.clone());
+                }
+            }
+        }
+        for candidate in &mut self.file_mention_candidates {
+            candidate.changed = changed.contains(&candidate.path);
+        }
     }
 
     pub(in crate::tui) fn persist_tui_state(&mut self) {
@@ -1125,42 +1550,331 @@ fn worktree_prune_warning(report: &WorktreePruneReport) -> Option<String> {
     ))
 }
 
-fn load_project_refresh_snapshot(
+#[allow(dead_code)]
+#[allow(clippy::too_many_arguments)]
+pub(in crate::tui) fn load_project_refresh_snapshot(
     base_dir: &Utf8Path,
     state_dir: &Utf8Path,
     git_base_dir: &Utf8Path,
     explorer_root: &Utf8Path,
     explorer_expanded: &BTreeSet<Utf8PathBuf>,
     workflow_target_git_root: Option<&Utf8Path>,
+    needs: ProjectRefreshNeeds,
+    fingerprints: &ProjectRefreshFingerprints,
+) -> ProjectRefreshSnapshot {
+    load_project_refresh_snapshot_with_context(
+        base_dir,
+        state_dir,
+        git_base_dir,
+        explorer_root,
+        explorer_expanded,
+        workflow_target_git_root,
+        needs,
+        fingerprints,
+        None,
+        None,
+        false,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(in crate::tui) fn load_project_refresh_snapshot_with_context(
+    base_dir: &Utf8Path,
+    state_dir: &Utf8Path,
+    git_base_dir: &Utf8Path,
+    explorer_root: &Utf8Path,
+    explorer_expanded: &BTreeSet<Utf8PathBuf>,
+    workflow_target_git_root: Option<&Utf8Path>,
+    needs: ProjectRefreshNeeds,
+    fingerprints: &ProjectRefreshFingerprints,
+    supplied_repo_context: Option<crate::git::RepoContext>,
+    history_hint: Option<(Option<String>, Option<String>)>,
+    reload_tui_config: bool,
 ) -> ProjectRefreshSnapshot {
     crate::tui::projections::record_projection_load();
-    let forgra_config = crate::runtime_config::load_validated_forgra_config(state_dir)
-        .ok()
-        .map(|config| {
-            let trust = evaluate_codex_trust(state_dir, &config).ok();
-            let opencode_trust =
-                crate::opencode_trust::evaluate_opencode_trust(state_dir, &config).ok();
-            let ask_trusted = crate::opencode_trust::ask::workflow_trusted(state_dir, &config);
-            (config, trust, opencode_trust, ask_trusted)
-        });
+    // Legacy cadence (explorer, backlog, workflow settings, worktree counts)
+    // runs every tick. Git/config/skills domains load only when due.
+    // Config/trust and skills probes fingerprint their exact inputs first:
+    // unchanged digests skip evaluation and parsing entirely.
+    let context_needed = needs.config || needs.skills;
+    let (repo_context, context_error, context_attempted) =
+        if let Some(context) = supplied_repo_context {
+            (Some(context), false, true)
+        } else if context_needed {
+            match crate::git::RepoContext::resolve(git_base_dir) {
+                Ok(Some(context)) => (Some(context), false, true),
+                Ok(None) => (None, false, true),
+                Err(_) => (None, true, true),
+            }
+        } else {
+            (None, false, false)
+        };
+    let config_probe = needs.config.then(|| {
+        config_input_fingerprint(
+            state_dir,
+            repo_context.as_ref(),
+            context_error,
+            context_attempted,
+        )
+    });
+    let config_inputs_changed = config_probe.as_ref().is_some_and(|probe| {
+        probe.unreadable || Some(probe.digest.as_str()) != fingerprints.config.as_deref()
+    });
+    let config_changed = needs.config && config_inputs_changed;
+    let mut config_unreadable =
+        needs.config && config_probe.as_ref().is_some_and(|probe| probe.unreadable);
+    let mut forgra_config = if config_changed && !config_unreadable {
+        crate::runtime_config::load_validated_forgra_config(state_dir)
+            .ok()
+            .map(|config| {
+                let (trust, opencode_trust, ask_trusted) = match repo_context.as_ref() {
+                    Some(context) => (
+                        crate::codex_trust::evaluate_codex_trust_at(
+                            context.trust_path(crate::workflows::types::HarnessKind::Codex),
+                            &config,
+                        )
+                        .ok(),
+                        crate::opencode_trust::evaluate_opencode_trust_at(
+                            context.trust_path(crate::workflows::types::HarnessKind::OpenCode),
+                            &config,
+                        )
+                        .ok(),
+                        crate::opencode_trust::ask::workflow_trusted_with_context(context, &config),
+                    ),
+                    None => (None, None, false),
+                };
+                (config, trust, opencode_trust, ask_trusted)
+            })
+    } else {
+        None
+    };
+    // Recheck the content digest after evaluation. A published fingerprint
+    // must describe the exact inputs that produced the evaluated preview.
+    let mut config_fingerprint = None;
+    if needs.config
+        && !config_unreadable
+        && (!config_changed || forgra_config.is_some())
+        && let Some(probe) = &config_probe
+    {
+        let after = config_input_fingerprint(
+            state_dir,
+            repo_context.as_ref(),
+            context_error,
+            context_attempted,
+        );
+        if after.unreadable {
+            config_unreadable = true;
+            forgra_config = None;
+        } else if after.digest == probe.digest {
+            config_fingerprint = Some(probe.digest.clone());
+        }
+    }
+    let git_root = repo_context.as_ref().map(|context| context.root.as_path());
+    let skills_inputs = needs
+        .skills
+        .then(|| skills_input_fingerprint(base_dir, git_root, repo_context.as_ref()))
+        .flatten();
+    let skills_parse = needs.skills
+        && (skills_inputs.is_none() || skills_inputs.as_ref() != fingerprints.skills.as_ref());
+    let mut skill_names = skills_parse.then(|| {
+        try_load_discovered_skill_names_with_git_root(base_dir, git_root)
+            .map_err(|error| format!("{error:#}"))
+    });
+    let mut claude_skills = skills_parse.then(|| match repo_context.as_ref() {
+        Some(context) => crate::skills::SkillRegistry::claude_with_context(base_dir, context)
+            .map(|registry| registry.names().map(str::to_owned).collect())
+            .unwrap_or_default(),
+        None => Vec::new(),
+    });
+    let mut skills_fingerprint = None;
+    if skills_parse && skill_names.as_ref().is_some_and(Result::is_ok) {
+        // Publish a manifest/trust digest only when a fresh check still
+        // matches the inputs that the parse read.
+        let after = skills_input_fingerprint(base_dir, git_root, repo_context.as_ref());
+        if after.is_some() && after == skills_inputs {
+            skills_fingerprint = skills_inputs;
+        } else {
+            skill_names = None;
+            claude_skills = None;
+        }
+    }
+    let git_status = needs
+        .status
+        .then(|| try_load_git_status(git_base_dir).map_err(|error| format!("{error:#}")));
+    let loaded_status = git_status.as_ref().and_then(|result| result.as_ref().ok());
+    let status_counts = loaded_status.map(|snapshot| (snapshot.ahead, snapshot.behind));
+    let (status_head_oid, status_upstream) = if let Some(snapshot) = loaded_status {
+        (snapshot.head_oid.clone(), snapshot.upstream.clone())
+    } else if let Some((head, upstream)) = history_hint {
+        (head, upstream)
+    } else {
+        (None, None)
+    };
+    let git_stashes = if needs.stashes {
+        match &git_status {
+            Some(Ok(status)) if status.stash_count == Some(0) => None,
+            Some(Err(_)) => None,
+            _ => Some(try_load_git_stashes(git_base_dir).map_err(|error| format!("{error:#}"))),
+        }
+    } else {
+        None
+    };
     ProjectRefreshSnapshot {
         explorer_rows: load_explorer_rows(explorer_root, explorer_expanded)
             .map_err(|error| format!("{error:#}")),
-        git_status: try_load_git_status(git_base_dir).map_err(|error| format!("{error:#}")),
-        git_history: try_load_git_history(git_base_dir).map_err(|error| format!("{error:#}")),
+        git_status,
+        git_stashes,
+        git_history: needs.history.then(|| {
+            match status_counts {
+                Some((ahead, behind)) => try_load_git_history_with_status(
+                    git_base_dir,
+                    status_upstream.as_deref(),
+                    status_head_oid.as_deref(),
+                    ahead,
+                    behind,
+                ),
+                None => try_load_git_history_with_upstream(
+                    git_base_dir,
+                    status_upstream.as_deref(),
+                    status_head_oid.as_deref(),
+                ),
+            }
+            .map_err(|error| format!("{error:#}"))
+        }),
         backlog_items: load_backlog_items(state_dir).map_err(|error| format!("{error:#}")),
-        claude_skills: crate::skills::SkillRegistry::claude(base_dir)
-            .map(|r| r.names().map(str::to_owned).collect())
-            .unwrap_or_default(),
-        skill_names: try_load_discovered_skill_names(base_dir)
-            .map_err(|error| format!("{error:#}")),
-        worktrees: crate::git::worktree_inventory(state_dir, true)
+        claude_skills,
+        skill_names,
+        skills_checked: needs.skills,
+        worktrees: crate::git::worktree_inventory(state_dir, needs.worktree_sizes)
             .map(WorktreeSnapshot::from)
             .map_err(|error| format!("{error:#}")),
+        worktree_sizes_included: needs.worktree_sizes,
         forgra_config,
+        config_checked: needs.config,
+        config_input_changed: config_changed,
+        config_unreadable,
+        config_fingerprint,
+        skills_fingerprint,
+        repo_context: repo_context.filter(|_| context_attempted),
+        tui_config: reload_tui_config.then(|| load_tui_config(state_dir)),
         workflow_target_settings: load_workflow_target_settings(
             state_dir,
             workflow_target_git_root,
         ),
+    }
+}
+
+fn skills_input_fingerprint(
+    base_dir: &Utf8Path,
+    git_root: Option<&Utf8Path>,
+    context: Option<&crate::git::RepoContext>,
+) -> Option<String> {
+    let manifest =
+        crate::skills::SkillRegistry::manifest_fingerprint_with_git_root(base_dir, git_root)
+            .ok()?;
+    let claude_trusted = context
+        .and_then(|context| crate::claude_trust::repository_trusted_with_context(context).ok());
+    Some(format!("{manifest}:{claude_trusted:?}"))
+}
+
+struct ConfigInputProbe {
+    digest: String,
+    unreadable: bool,
+}
+
+fn hash_input_file(hasher: &mut sha2::Sha256, unreadable: &mut bool, path: &Utf8Path) {
+    use sha2::Digest;
+    hasher.update(path.as_str().as_bytes());
+    hasher.update(b"\0");
+    match std::fs::read(path) {
+        Ok(bytes) => {
+            hasher.update(bytes.len().to_le_bytes());
+            hasher.update(&bytes);
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            hasher.update(b"absent");
+        }
+        Err(error) => {
+            *unreadable = true;
+            hasher.update(format!("unreadable:{:?}", error.kind()).as_bytes());
+        }
+    }
+}
+
+/// Content digest of every config/trust input the display evaluation reads:
+/// the Forgra config, the TUI document, portable defaults, and repository
+/// trust records under the Git common dir. Missing files are an ordinary
+/// input state; unreadable files mark the probe unreadable so authorization
+/// display state can show stale and retry. Uses the supplied repository
+/// context and never spawns Git.
+fn config_input_fingerprint(
+    state_dir: &Utf8Path,
+    repo_context: Option<&crate::git::RepoContext>,
+    context_error: bool,
+    context_attempted: bool,
+) -> ConfigInputProbe {
+    use sha2::{Digest, Sha256};
+    let mut hasher = Sha256::new();
+    let mut unreadable = false;
+    hash_input_file(
+        &mut hasher,
+        &mut unreadable,
+        &crate::harness_config::config_path(state_dir),
+    );
+    hash_input_file(
+        &mut hasher,
+        &mut unreadable,
+        &crate::runtime_config::tui_document::tui_config_path(state_dir),
+    );
+    if let Some(context) = repo_context {
+        hasher.update(b"repository:");
+        hasher.update(context.identity().as_str().as_bytes());
+        hasher.update(b"\0");
+        let info = context.info_dir();
+        let mut names = Vec::new();
+        let mut entry_errors = Vec::new();
+        match std::fs::read_dir(&info) {
+            Ok(entries) => {
+                for entry in entries {
+                    match entry {
+                        Ok(entry) => {
+                            let name = entry.file_name().to_string_lossy().into_owned();
+                            if name.starts_with("forgra-") && name.ends_with("-trust.json") {
+                                names.push(name);
+                            }
+                        }
+                        Err(error) => entry_errors.push(format!("{:?}", error.kind())),
+                    }
+                }
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => {
+                unreadable = true;
+                hasher.update(format!("trust-dir-unreadable:{:?}", error.kind()).as_bytes());
+            }
+        }
+        if !entry_errors.is_empty() {
+            unreadable = true;
+            entry_errors.sort();
+            hasher.update(b"trust-entry-unreadable");
+            for error in entry_errors {
+                hasher.update(error.as_bytes());
+            }
+        }
+        names.sort();
+        for name in names {
+            hash_input_file(&mut hasher, &mut unreadable, &info.join(name));
+        }
+    } else if context_error {
+        unreadable = true;
+        hasher.update(b"unresolved");
+    } else if context_attempted {
+        hasher.update(b"not-a-repository");
+    } else {
+        hasher.update(b"not-probed");
+    }
+    ConfigInputProbe {
+        digest: format!("{:x}", hasher.finalize()),
+        unreadable,
     }
 }

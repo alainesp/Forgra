@@ -147,7 +147,7 @@ impl TuiApp {
             harness_config::update_refactor_minimum(root, value)?;
             config.refactor.minimum_difficulty = value;
         }
-        self.invalidate_pending_project_refresh();
+        self.invalidate_config_inputs();
         Ok(())
     }
 

@@ -1500,7 +1500,8 @@ async fn run_loop(
                     app.invalidate_task_dashboard_projection(Some(&app_tx));
                 }
                 app.invalidate_connector_config_projection(Some(&app_tx));
-                app.invalidate_repository_index_projection(Some(&app_tx));
+                // Repository index is demand-driven (branch picker, mention
+                // sessions, status changes); no periodic rescan here.
                 next_project_refresh = now + PROJECT_REFRESH_INTERVAL;
                 check_work_queues = true;
             }

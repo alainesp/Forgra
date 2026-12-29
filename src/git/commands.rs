@@ -217,6 +217,7 @@ fn run_git_command_with_stdin(
     args: &[std::ffi::OsString],
     stdin: Stdio,
 ) -> Result<Output> {
+    super::context::note_git_spawn_args(args);
     if active_git_execution_context().is_none() {
         return command.stdin(stdin).output().with_context(|| "running git");
     }
@@ -237,6 +238,7 @@ fn run_git_command_with_stdin(
 pub(crate) fn git_command(cwd: &Utf8Path) -> Command {
     #[cfg(test)]
     crate::tui::guarded_fs::check();
+    super::context::note_git_spawn();
     git_command_for_platform(cwd, cfg!(windows))
 }
 
@@ -246,7 +248,12 @@ fn git_command_for_platform(cwd: &Utf8Path, windows: bool) -> Command {
         command.args(["-c", "core.longPaths=true"]);
     }
     command.arg("-C").arg(cwd.as_str());
-    if active_git_execution_context().is_some_and(|context| !context.terminal_prompt) {
+    let background = super::context::active_git_intent()
+        == Some(super::context::GitInvocationIntent::BackgroundInspection);
+    if background {
+        command.arg("--no-optional-locks");
+        command.envs(super::context::background_inspection_env());
+    } else if active_git_execution_context().is_some_and(|context| !context.terminal_prompt) {
         command.env("GIT_TERMINAL_PROMPT", "0");
     }
     command

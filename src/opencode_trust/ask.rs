@@ -81,9 +81,20 @@ impl Scope {
     }
 
     fn from_config(repo: crate::git::GitRepo, config: &ForgraConfig) -> Result<Self> {
+        let common_dir = repo.common_dir()?;
+        let path = trust_path(&repo.root, HarnessKind::OpenCode)?;
+        Self::from_location(repo.root, common_dir, path, config)
+    }
+
+    fn from_location(
+        root: Utf8PathBuf,
+        common_dir: Utf8PathBuf,
+        path: Utf8PathBuf,
+        config: &ForgraConfig,
+    ) -> Result<Self> {
         let profile = profile_name_for_role_or_default(config, ROLE);
         let base = profile_for_role_or_default(config, ROLE);
-        let tui = crate::runtime_config::tui_document::read_strict(&repo.root)?;
+        let tui = crate::runtime_config::tui_document::read_strict(&root)?;
         let step = tui
             .as_ref()
             .and_then(|doc| doc.workflow_overrides.get("ask"))
@@ -97,7 +108,6 @@ impl Scope {
             .iter()
             .filter(|(role, name)| !role.read_only_role() && **name == profile)
             .collect();
-        let path = trust_path(&repo.root, HarnessKind::OpenCode)?;
         let legacy = full_access_profiles(config)
             .get(&profile)
             .is_some_and(|(hash, roles)| {
@@ -111,7 +121,7 @@ impl Scope {
                         })
             });
         let identity = serde_json::json!({
-            "repository": repo.common_dir()?,
+            "repository": common_dir,
             "profile": profile,
             "roles": roles,
             "provider": base.harness,
@@ -122,7 +132,7 @@ impl Scope {
             "scope": "opencode/ask/forgra-readonly/full_access",
         });
         Ok(Self {
-            root: repo.root,
+            root,
             profile,
             agent: base.opencode_agent,
             provider: base.harness,
@@ -222,6 +232,27 @@ pub(crate) fn workflow_trusted(target: &Utf8Path, config: &ForgraConfig) -> bool
             .and_then(|repo| Scope::from_config(repo, config))
             .and_then(|scope| scope.trusted(false))
             .unwrap_or(false)
+}
+
+/// Display-only Ask trust check using the workspace context.
+pub(crate) fn workflow_trusted_with_context(
+    context: &crate::git::RepoContext,
+    config: &ForgraConfig,
+) -> bool {
+    let profile = profile_for_role_or_default(config, ROLE);
+    if profile.harness.real_kind() != HarnessKind::OpenCode
+        || profile.approval_policy != Some(ApprovalPolicy::FullAccess)
+    {
+        return false;
+    }
+    Scope::from_location(
+        context.root.clone(),
+        context.common_dir.clone(),
+        context.trust_path(HarnessKind::OpenCode),
+        config,
+    )
+    .and_then(|scope| scope.trusted(false))
+    .unwrap_or(false)
 }
 
 #[cfg(test)]

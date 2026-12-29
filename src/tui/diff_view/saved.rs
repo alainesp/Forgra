@@ -4,9 +4,14 @@ use std::io::{Read, Write};
 
 const PATCH_LIMIT: u64 = 32 * 1024 * 1024;
 
-pub(super) fn load(base: &Utf8Path, t: &SavedDiff, info: &mut SnapshotInfo) -> GitDiffContent {
+pub(super) fn load(
+    base: &Utf8Path,
+    t: &SavedDiff,
+    info: &mut SnapshotInfo,
+    checkpoint_cache: &std::sync::Mutex<CheckpointSnapshotCache>,
+) -> GitDiffContent {
     if let Some(live) = &t.live {
-        let content = load_agent_worktree_git_diff_content(base, live, info);
+        let content = load_agent_worktree_git_diff_content(base, live, info, checkpoint_cache);
         if !matches!(content, GitDiffContent::Unreadable(_)) {
             return content;
         }
@@ -274,16 +279,26 @@ fn render_section(repo: &Utf8Path, section: &Section<'_>) -> Result<GitDiffConte
             || headers == 0 && lines.peek().is_none() && (added || deleted),
         "missing patch hunks"
     );
-    let original_size = if added {
-        Some(0)
-    } else if let Ok(size) = run_tui_git_bytes_at(repo, ["cat-file", "-s", before]) {
-        let size = std::str::from_utf8(&size)?.trim().parse::<u64>()?;
-        if size > FILE_SIZE_LIMIT {
-            return Ok(GitDiffContent::TooLarge(size));
-        }
-        Some(size)
+    let (original_size, original_bytes) = if added {
+        (Some(0), Some(Vec::new()))
     } else {
-        None
+        match crate::git::cat_file_batch_at(
+            repo,
+            &[before.to_owned()],
+            FILE_SIZE_LIMIT,
+            super::git_panel::git_command::TUI_GIT_COMMAND_TIMEOUT,
+        )?
+        .into_iter()
+        .next()
+        {
+            Some(crate::git::BatchObject::Object { bytes, .. }) => {
+                (Some(bytes.len() as u64), Some(bytes))
+            }
+            Some(crate::git::BatchObject::TooLarge { size, .. }) => {
+                return Ok(GitDiffContent::TooLarge(size));
+            }
+            _ => (None, None),
+        }
     };
     let hunks = match parse_hunks(lines, added, deleted, original_size)? {
         ParsedHunks::Text(hunks) => hunks,
@@ -298,11 +313,8 @@ fn render_section(repo: &Utf8Path, section: &Section<'_>) -> Result<GitDiffConte
     let right = side(format!("Saved snapshot: {new}"), new);
     let original = if added {
         Some(Vec::new())
-    } else if original_size.is_some() {
-        match git_side_lines(diff_bytes(run_tui_git_bytes_at(
-            repo,
-            ["cat-file", "blob", before],
-        )?)) {
+    } else if let Some(bytes) = original_bytes {
+        match git_side_lines(diff_bytes(bytes)) {
             Ok(lines) => Some(lines),
             Err(e) => return Ok(e.into()),
         }
@@ -445,12 +457,14 @@ fn verify_result(repo: &Utf8Path, lines: &[String], expected: &str) -> Result<()
 
 fn git_with_input(repo: &Utf8Path, args: &[&str], input: &[u8]) -> Result<std::process::Output> {
     use std::process::Stdio;
-    let mut child = crate::git::git_command(repo)
+    let mut command = crate::git::git_command(repo);
+    command
         .args(args)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()?;
+        .stderr(Stdio::null());
+    crate::git::note_git_spawn_args(&[args.first().unwrap_or(&"git").to_string().into()]);
+    let mut child = command.spawn()?;
     let written = child
         .stdin
         .take()

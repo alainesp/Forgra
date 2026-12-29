@@ -192,6 +192,9 @@ impl TuiApp {
         }
         if !self.git_mutations_allowed() {
             menu.add(Retry, "r  Retry refresh");
+            if self.git_status_dirty && !self.git_view.stale {
+                menu.details.insert(0, "Refreshing Git status.".into());
+            }
             if self.git_view.stale {
                 menu.details.insert(
                     0,

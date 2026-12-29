@@ -29,6 +29,7 @@ pub(super) struct GitDiffTab {
     pending: Option<Arc<OnceLock<GitDiffTab>>>,
     queued: bool,
     active: bool,
+    checkpoint_loaded: bool,
     warning: Option<String>,
     syntax: Option<Arc<DiffSyntax>>,
     recolor: Option<Box<PendingSyntax>>,
@@ -1153,11 +1154,74 @@ impl TuiApp {
         &mut self,
         targets: impl ExactSizeIterator<Item = GitDiffTarget>,
     ) -> usize {
+        let targets = targets.collect::<Vec<_>>();
         let opened = targets.len();
+        if !targets.is_empty() {
+            // Refreshing one checkpoint execution replaces its shared handle
+            // and discards pending loads from the old snapshot without
+            // disturbing unrelated tasks.
+            let keys = targets
+                .iter()
+                .filter_map(target_checkpoint_key)
+                .collect::<std::collections::BTreeSet<_>>();
+            let saved_keys = targets
+                .iter()
+                .filter_map(|target| match target {
+                    GitDiffTarget::Saved(saved) if saved.live.is_none() => {
+                        Some((saved.task, saved.step.clone(), saved.sequence))
+                    }
+                    _ => None,
+                })
+                .collect::<std::collections::BTreeSet<_>>();
+            if !keys.is_empty()
+                && let Ok(mut cache) = self.checkpoint_snapshots.lock()
+            {
+                cache.invalidate(&keys);
+            }
+            for tab in &mut self.tabs {
+                if let MainTabKind::GitDiff(diff) = &mut tab.kind {
+                    let matches_saved = matches!(
+                        &diff.target,
+                        GitDiffTarget::Saved(saved)
+                            if saved.live.is_none()
+                                && saved_keys.contains(&(
+                                    saved.task,
+                                    saved.step.clone(),
+                                    saved.sequence
+                                ))
+                    );
+                    if target_checkpoint_key(&diff.target).is_some_and(|key| keys.contains(&key))
+                        || matches_saved
+                    {
+                        diff.pending = None;
+                        diff.queued = false;
+                        diff.checkpoint_loaded = false;
+                    }
+                }
+            }
+        }
         let mut first_tab_id = None;
         for target in targets {
             let tab_id = self.open_implement_diff(target);
+            // Only the first tab loads now; the rest load on activation via
+            // the focused-tab queue in `service_diffs`.
+            if first_tab_id.is_some()
+                && let Some(MainTab {
+                    kind: MainTabKind::GitDiff(diff),
+                    ..
+                }) = self.tabs.iter_mut().find(|tab| tab.id == tab_id)
+            {
+                diff.queued = false;
+            }
             first_tab_id.get_or_insert(tab_id);
+        }
+        if let Some(tab_id) = first_tab_id
+            && let Some(MainTab {
+                kind: MainTabKind::GitDiff(diff),
+                ..
+            }) = self.tabs.iter_mut().find(|tab| tab.id == tab_id)
+        {
+            diff.queued = true;
         }
         self.refresh_git_diff_tab_titles();
         if let Some(tab_id) = first_tab_id {
@@ -1432,7 +1496,14 @@ impl TuiApp {
                 changed = true;
             }
             let focused = self.focus_pane == FocusPane::Main && Some(tab.id) == active;
-            if focused && !diff.active && matches!(diff.target, GitDiffTarget::Worktree(_)) {
+            let queues_on_focus = match &diff.target {
+                GitDiffTarget::Worktree(_) => true,
+                GitDiffTarget::AgentWorktree(_) | GitDiffTarget::Saved(_) => {
+                    !diff.checkpoint_loaded
+                }
+                GitDiffTarget::CommitFile(_) => false,
+            };
+            if focused && !diff.active && queues_on_focus {
                 diff.queued = true;
             }
             diff.active = focused;
@@ -1464,12 +1535,13 @@ impl TuiApp {
                 let slot = Arc::new(OnceLock::new());
                 let weak = Arc::downgrade(&slot);
                 diff.pending = Some(slot);
+                let checkpoint_cache = Arc::clone(&self.checkpoint_snapshots);
                 submit_diff(Box::new(move || {
                     if weak.strong_count() == 0 {
                         return;
                     }
                     let mut snapshot = SnapshotInfo::default();
-                    let content = load_diff(&base, &target, &mut snapshot);
+                    let content = load_diff(&base, &target, &mut snapshot, &checkpoint_cache);
                     let mut loaded = GitDiffTab::new(target, content);
                     loaded.snapshot = snapshot;
                     if let Some(slot) = weak.upgrade() {
@@ -1482,6 +1554,12 @@ impl TuiApp {
                 diff.pending = None;
                 apply_reloaded_git_diff_tab(diff, result);
                 diff.retry_unavailable_approval();
+                if matches!(
+                    diff.target,
+                    GitDiffTarget::AgentWorktree(_) | GitDiffTarget::Saved(_)
+                ) {
+                    diff.checkpoint_loaded = !diff.queued;
+                }
                 if diff.snapshot.rename_alias.is_some() {
                     renames.push(tab.id);
                 }
@@ -1637,6 +1715,7 @@ impl GitDiffTab {
             pending: None,
             queued: false,
             active: false,
+            checkpoint_loaded: false,
             warning: None,
             syntax: None,
             recolor: None,
@@ -1682,8 +1761,12 @@ pub(super) fn apply_reloaded_git_diff_tab(diff: &mut GitDiffTab, reloaded: GitDi
             GitDiffContent::Diff(_) | GitDiffContent::Picker(_)
         )
     {
-        diff.warning = Some(format!("Refresh failed: {message}"));
-        return;
+        let checkpoint_target = matches!(&diff.target, GitDiffTarget::AgentWorktree(_))
+            || matches!(&diff.target, GitDiffTarget::Saved(target) if target.live.is_some());
+        if !checkpoint_target {
+            diff.warning = Some(format!("Refresh failed: {message}"));
+            return;
+        }
     }
     if let (GitDiffContent::Diff(old), GitDiffContent::Diff(new)) =
         (&diff.content, &reloaded.content)
@@ -1745,17 +1828,28 @@ pub(super) fn load_git_diff_target_content(
     base: &Utf8Path,
     target: &GitDiffTarget,
 ) -> GitDiffContent {
-    load_diff(base, target, &mut SnapshotInfo::default())
+    let checkpoint_cache = std::sync::Mutex::new(Default::default());
+    load_diff(
+        base,
+        target,
+        &mut SnapshotInfo::default(),
+        &checkpoint_cache,
+    )
 }
 
-fn load_diff(base: &Utf8Path, target: &GitDiffTarget, info: &mut SnapshotInfo) -> GitDiffContent {
+fn load_diff(
+    base: &Utf8Path,
+    target: &GitDiffTarget,
+    info: &mut SnapshotInfo,
+    checkpoint_cache: &std::sync::Mutex<CheckpointSnapshotCache>,
+) -> GitDiffContent {
     match target {
         GitDiffTarget::Worktree(entry) => load_worktree_git_diff_content(base, entry),
         GitDiffTarget::CommitFile(file) => load_committed_git_diff_content(base, file),
         GitDiffTarget::AgentWorktree(target) => {
-            load_agent_worktree_git_diff_content(base, target, info)
+            load_agent_worktree_git_diff_content(base, target, info, checkpoint_cache)
         }
-        GitDiffTarget::Saved(t) => saved::load(base, t, info),
+        GitDiffTarget::Saved(t) => saved::load(base, t, info, checkpoint_cache),
     }
 }
 
@@ -1891,10 +1985,147 @@ fn load_committed_git_diff_content(base: &Utf8Path, file: &GitCommitFile) -> Git
         .unwrap_or_else(GitDiffContent::from)
 }
 
+/// One verified change map per checkpoint execution, shared by every tab.
+/// Ownership and metadata are verified once while building it; a failed
+/// verification is shared so no tab can load content. Entries expire with
+/// the fallback interval so a later refresh re-verifies from fresh state.
+pub(super) struct CheckpointSnapshot {
+    verification: Result<(), String>,
+    changes: Result<std::collections::BTreeMap<String, WorktreeChange>, String>,
+}
+
+pub(super) type CheckpointSnapshotKey = (Utf8PathBuf, Uuid, String, u32, Option<u32>, String);
+
+#[derive(Default)]
+pub(super) struct CheckpointSnapshotCache {
+    generation: u64,
+    entries: std::collections::BTreeMap<
+        CheckpointSnapshotKey,
+        (std::time::Instant, Arc<CheckpointSnapshot>),
+    >,
+}
+
+impl CheckpointSnapshotCache {
+    fn invalidate(&mut self, keys: &std::collections::BTreeSet<CheckpointSnapshotKey>) {
+        self.generation = self.generation.wrapping_add(1);
+        for key in keys {
+            self.entries.remove(key);
+        }
+    }
+}
+
+const CHECKPOINT_SNAPSHOT_TTL: std::time::Duration = std::time::Duration::from_secs(30);
+
+fn checkpoint_snapshot_key(target: &AgentWorktreeDiffTarget) -> CheckpointSnapshotKey {
+    (
+        target.worktree_path.clone(),
+        target.task_id,
+        target.step_id.clone(),
+        target.execution,
+        target.sequence,
+        target.pending_question.clone(),
+    )
+}
+
+fn target_checkpoint_key(target: &GitDiffTarget) -> Option<CheckpointSnapshotKey> {
+    match target {
+        GitDiffTarget::AgentWorktree(target) => Some(checkpoint_snapshot_key(target)),
+        GitDiffTarget::Saved(target) => target.live.as_ref().map(checkpoint_snapshot_key),
+        GitDiffTarget::Worktree(_) | GitDiffTarget::CommitFile(_) => None,
+    }
+}
+
+fn verify_agent_worktree_checkpoint(
+    base: &Utf8Path,
+    target: &AgentWorktreeDiffTarget,
+) -> Result<()> {
+    let path = &target.worktree_path;
+    let repo = crate::git::GitRepo::require(base)?;
+    let recovered = path.file_name().filter(|name| {
+        name.strip_prefix("run-")
+            .is_some_and(|id| Uuid::parse_str(id).is_ok())
+    });
+    if !repo.owns_task_worktree(path, target.task_id, "run")?
+        && !repo.owns_task_worktree(path, target.task_id, recovered.unwrap_or(&target.step_id))?
+    {
+        bail!("Cannot verify ownership of task worktree {path}")
+    }
+    let metadata = ArtifactStore::find_from(base, target.task_id)?.read_metadata()?;
+    if metadata
+        .step(&target.step_id)
+        .is_none_or(|step| step.attempts != target.execution)
+        || metadata
+            .latest_step_execution(&target.step_id)
+            .map(|e| e.sequence)
+            != target.sequence
+        || metadata
+            .step(&target.question_step)
+            .and_then(|s| s.pending_question.as_ref())
+            != Some(&target.pending_question)
+        || metadata
+            .step(&target.step_id)
+            .and_then(|s| s.worktree.as_ref())
+            .or_else(|| {
+                metadata
+                    .step(&target.question_step)
+                    .and_then(|s| s.worktree.as_ref())
+            })
+            != Some(path)
+    {
+        bail!("Checkpoint execution has changed")
+    }
+    Ok(())
+}
+
+fn checkpoint_snapshot(
+    cache: &std::sync::Mutex<CheckpointSnapshotCache>,
+    base: &Utf8Path,
+    target: &AgentWorktreeDiffTarget,
+) -> Arc<CheckpointSnapshot> {
+    let key = checkpoint_snapshot_key(target);
+    let start_generation = if let Ok(entries) = cache.lock() {
+        if let Some((built_at, snapshot)) = entries.entries.get(&key)
+            && built_at.elapsed() < CHECKPOINT_SNAPSHOT_TTL
+        {
+            return Arc::clone(snapshot);
+        }
+        entries.generation
+    } else {
+        0
+    };
+    let verification =
+        verify_agent_worktree_checkpoint(base, target).map_err(|error| format!("{error:#}"));
+    let changes = if verification.is_ok() {
+        agent_worktree_changes(&target.worktree_path).map_err(|error| format!("{error:#}"))
+    } else {
+        Ok(Default::default())
+    };
+    let snapshot = Arc::new(CheckpointSnapshot {
+        verification,
+        changes,
+    });
+    if let Ok(mut entries) = cache.lock() {
+        // Do not install a snapshot built before a refresh invalidated this
+        // execution's shared handle.
+        if entries.generation == start_generation {
+            if entries.entries.len() >= 64 {
+                entries
+                    .entries
+                    .retain(|_, (built_at, _)| built_at.elapsed() < CHECKPOINT_SNAPSHOT_TTL);
+            }
+            entries
+                .entries
+                .insert(key, (std::time::Instant::now(), Arc::clone(&snapshot)));
+        }
+    }
+    snapshot
+}
+
 fn load_agent_worktree_git_diff_content(
     base: &Utf8Path,
     target: &AgentWorktreeDiffTarget,
     info: &mut SnapshotInfo,
+    checkpoint_cache: &std::sync::Mutex<CheckpointSnapshotCache>,
 ) -> GitDiffContent {
     if !target.worktree_path.exists() {
         return GitDiffContent::Unreadable(format!(
@@ -1902,99 +2133,66 @@ fn load_agent_worktree_git_diff_content(
             target.worktree_path
         ));
     }
-    let verify = || -> Result<()> {
-        let path = &target.worktree_path;
-        let repo = crate::git::GitRepo::require(base)?;
-        let recovered = path.file_name().filter(|name| {
-            name.strip_prefix("run-")
-                .is_some_and(|id| Uuid::parse_str(id).is_ok())
-        });
-        if !repo.owns_task_worktree(path, target.task_id, "run")?
-            && !repo.owns_task_worktree(
-                path,
-                target.task_id,
-                recovered.unwrap_or(&target.step_id),
-            )?
-        {
-            bail!("Cannot verify ownership of task worktree {path}")
-        }
-        let metadata = ArtifactStore::find_from(base, target.task_id)?.read_metadata()?;
-        if metadata
-            .step(&target.step_id)
-            .is_none_or(|step| step.attempts != target.execution)
-            || metadata
-                .latest_step_execution(&target.step_id)
-                .map(|e| e.sequence)
-                != target.sequence
-            || metadata
-                .step(&target.question_step)
-                .and_then(|s| s.pending_question.as_ref())
-                != Some(&target.pending_question)
-            || metadata
-                .step(&target.step_id)
-                .and_then(|s| s.worktree.as_ref())
-                .or_else(|| {
-                    metadata
-                        .step(&target.question_step)
-                        .and_then(|s| s.worktree.as_ref())
-                })
-                != Some(path)
-        {
-            bail!("Checkpoint execution has changed")
-        }
-        Ok(())
-    };
-    let mut capture = || -> Result<GitDiffContent> {
-        verify()?;
-        let change = agent_worktree_change(&target.worktree_path, &target.path)?;
-        let left_path = change.old;
-        let path = &change.new;
-        let alias = if left_path == target.path {
-            path
-        } else {
-            &left_path
-        };
-        let left = GitDiffSide {
-            title: format!("HEAD:{}", git_path_label(&left_path)),
-            path: Some(Utf8PathBuf::from(left_path.clone())),
-            source: GitContentSource::Head {
-                path: left_path.clone(),
-                missing_is_empty: true,
-            },
-        };
-        let right = GitDiffSide {
-            title: format!(
-                "snapshot {} #{}:{}",
-                target.step_id,
-                target.execution,
-                git_path_label(path)
-            ),
-            path: Some(Utf8PathBuf::from(path)),
-            source: GitContentSource::Worktree {
-                path: path.clone(),
-                missing_is_empty: true,
-            },
-        };
-        let result = load_git_diff_document(&target.worktree_path, left, right);
-        verify()?;
-        info.rename_alias = (alias != &target.path).then(|| alias.clone());
-        Ok(result
-            .map(|mut doc| {
-                if let Some(mode) = change.mode {
-                    doc.clean = false;
-                    if !doc.newline_note.is_empty() {
-                        doc.newline_note.push_str(" · ");
-                    }
-                    doc.newline_note.push_str(&mode);
-                }
-                GitDiffContent::Diff(doc.into())
-            })
-            .unwrap_or_else(GitDiffContent::from))
-    };
-    match capture() {
-        Ok(content) => content,
-        Err(e) => GitDiffContent::Unreadable(format!("Checkpoint capture failed: {e:#}")),
+    let snapshot = checkpoint_snapshot(checkpoint_cache, base, target);
+    if let Err(error) = &snapshot.verification {
+        return GitDiffContent::Unreadable(format!("Checkpoint capture failed: {error}"));
     }
+    let changes = match &snapshot.changes {
+        Ok(changes) => changes,
+        Err(error) => {
+            return GitDiffContent::Unreadable(format!("Checkpoint capture failed: {error}"));
+        }
+    };
+    let change = changes
+        .get(&target.path)
+        .cloned()
+        .unwrap_or_else(|| WorktreeChange {
+            old: target.path.clone(),
+            new: target.path.clone(),
+            mode: None,
+        });
+    let left_path = change.old.clone();
+    let path = &change.new;
+    let alias = if left_path == target.path {
+        path.clone()
+    } else {
+        left_path.clone()
+    };
+    let left = GitDiffSide {
+        title: format!("HEAD:{}", git_path_label(&left_path)),
+        path: Some(Utf8PathBuf::from(left_path.clone())),
+        source: GitContentSource::Head {
+            path: left_path.clone(),
+            missing_is_empty: true,
+        },
+    };
+    let right = GitDiffSide {
+        title: format!(
+            "snapshot {} #{}:{}",
+            target.step_id,
+            target.execution,
+            git_path_label(path)
+        ),
+        path: Some(Utf8PathBuf::from(path.clone())),
+        source: GitContentSource::Worktree {
+            path: path.clone(),
+            missing_is_empty: true,
+        },
+    };
+    let result = load_git_diff_document(&target.worktree_path, left, right);
+    info.rename_alias = (alias != target.path).then_some(alias);
+    result
+        .map(|mut doc| {
+            if let Some(mode) = &change.mode {
+                doc.clean = false;
+                if !doc.newline_note.is_empty() {
+                    doc.newline_note.push_str(" · ");
+                }
+                doc.newline_note.push_str(mode);
+            }
+            GitDiffContent::Diff(doc.into())
+        })
+        .unwrap_or_else(GitDiffContent::from)
 }
 
 fn load_git_diff_document(
@@ -2121,17 +2319,22 @@ fn dedupe_changed_file_paths(paths: &[String]) -> Vec<String> {
     deduped
 }
 
+#[derive(Clone)]
 struct WorktreeChange {
     old: String,
     new: String,
     mode: Option<String>,
 }
 
-fn agent_worktree_change(worktree: &Utf8Path, path: &str) -> Result<WorktreeChange> {
-    // Keep the full comparison so a pathspec cannot hide a rename endpoint.
+/// Full raw comparison parsed once into a path-keyed map (both rename
+/// endpoints keyed), so a pathspec cannot hide a rename endpoint.
+fn agent_worktree_changes(
+    worktree: &Utf8Path,
+) -> Result<std::collections::BTreeMap<String, WorktreeChange>> {
     let bytes = run_tui_git_bytes_at(worktree, ["diff", "--raw", "-z", "HEAD", "--"])?;
     let raw = String::from_utf8_lossy(&bytes);
     let mut fields = raw.split_terminator('\0');
+    let mut changes = std::collections::BTreeMap::new();
     while let Some(header) = fields.next() {
         let mut parts = header.trim_start_matches(':').split_whitespace();
         let before = parts.next().context("missing original mode")?;
@@ -2144,19 +2347,17 @@ fn agent_worktree_change(worktree: &Utf8Path, path: &str) -> Result<WorktreeChan
             first
         };
         let old = if status.starts_with('R') { first } else { new };
-        if old == path || new == path {
-            return Ok(WorktreeChange {
-                old: old.to_owned(),
-                new: new.to_owned(),
-                mode: (before != after).then(|| format!("Mode {before} → {after}")),
-            });
-        }
+        let change = WorktreeChange {
+            old: old.to_owned(),
+            new: new.to_owned(),
+            mode: (before != after).then(|| format!("Mode {before} → {after}")),
+        };
+        changes
+            .entry(change.old.clone())
+            .or_insert_with(|| change.clone());
+        changes.entry(change.new.clone()).or_insert(change);
     }
-    Ok(WorktreeChange {
-        old: path.to_owned(),
-        new: path.to_owned(),
-        mode: None,
-    })
+    Ok(changes)
 }
 
 pub(super) fn align_diff_lines(left: &[String], right: &[String]) -> Vec<DiffRow> {
@@ -3669,15 +3870,23 @@ fn git_blob(base: &Utf8Path, revision: &str, path: &str) -> Result<Option<FileCo
         fields.split_whitespace().nth(2)
     }
     .context("missing Git object ID")?;
-    let size = run_tui_git_bytes_at(base, ["cat-file", "-s", oid])?;
-    let size = std::str::from_utf8(&size)?.trim().parse::<u64>()?;
-    if size > FILE_SIZE_LIMIT {
-        return Ok(Some(FileContent::TooLarge(size)));
-    }
-    Ok(Some(diff_bytes(run_tui_git_bytes_at(
+    let objects = crate::git::cat_file_batch_at(
         base,
-        ["cat-file", "blob", oid],
-    )?)))
+        &[oid.to_owned()],
+        FILE_SIZE_LIMIT,
+        super::git_panel::git_command::TUI_GIT_COMMAND_TIMEOUT,
+    )?;
+    match objects.into_iter().next() {
+        Some(crate::git::BatchObject::Object { bytes, .. }) => Ok(Some(diff_bytes(bytes))),
+        Some(crate::git::BatchObject::TooLarge { size, .. }) => {
+            Ok(Some(FileContent::TooLarge(size)))
+        }
+        Some(crate::git::BatchObject::Missing { spec }) => {
+            bail!("Missing Git object {spec}")
+        }
+        Some(crate::git::BatchObject::Error { message, .. }) => bail!("{message}"),
+        None => bail!("Missing Git object {oid}"),
+    }
 }
 
 pub(super) fn normalized_git_object_path(path: &str) -> Result<String> {

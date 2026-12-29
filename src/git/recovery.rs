@@ -191,13 +191,14 @@ fn capture_files_at(worktree: &Utf8Path, directory: &Utf8Path, head: &str) -> Re
     }
     input.rewind()?;
     let pack = File::create(directory.join("objects.pack"))?;
-    let output = git_command(worktree)
+    let mut command = git_command(worktree);
+    command
         .args(["pack-objects", "--stdout", "--quiet"])
         .stdin(input)
         .stdout(pack.try_clone()?)
-        .stderr(Stdio::piped())
-        .spawn()?
-        .wait_with_output()?;
+        .stderr(Stdio::piped());
+    super::note_git_spawn_args(&[std::ffi::OsString::from("pack-objects")]);
+    let output = command.spawn()?.wait_with_output()?;
     ensure!(
         output.status.success(),
         "packing recovery objects: {}",
@@ -225,10 +226,12 @@ pub(crate) fn restore(worktree: &Utf8Path, directory: &Utf8Path) -> Result<()> {
         matches!(head.len(), 40 | 64) && head.bytes().all(|b| b.is_ascii_hexdigit()),
         "invalid recovery HEAD"
     );
-    let output = git_command(worktree)
+    let mut command = git_command(worktree);
+    command
         .args(["unpack-objects", "-q"])
-        .stdin(File::open(directory.join("objects.pack"))?)
-        .output()?;
+        .stdin(File::open(directory.join("objects.pack"))?);
+    super::note_git_spawn_args(&[std::ffi::OsString::from("unpack-objects")]);
+    let output = command.output()?;
     ensure!(
         output.status.success(),
         "unpacking recovery objects: {}",

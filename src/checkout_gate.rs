@@ -462,20 +462,63 @@ fn relevant_labels(owners: &[AdmissionOwner]) -> String {
         .join(", ")
 }
 
-#[derive(Default)]
-pub(crate) struct Projection(std::collections::BTreeMap<Utf8PathBuf, Result<Snapshot, String>>);
+/// Failed target lookups are retried after this fallback interval so a
+/// target created later is eventually found without rediscovering every tick.
+const TARGET_NEGATIVE_TTL: std::time::Duration = std::time::Duration::from_secs(5);
+const TARGET_CACHE_LIMIT: usize = 512;
+
+#[derive(Clone)]
+enum CachedTargetRoot {
+    Resolved(Utf8PathBuf),
+    Missing(std::time::Instant),
+    Failed(std::time::Instant, String),
+}
+
+/// Display-projection cache. Ownership snapshots are rebuilt per load (fresh
+/// ledger reads, no Git spawns); only target-root discovery is cached.
+/// Actual admission decisions never use this cache.
+#[derive(Clone, Default)]
+pub(crate) struct Projection {
+    snapshots: std::collections::BTreeMap<Utf8PathBuf, Result<Snapshot, String>>,
+    roots: std::collections::BTreeMap<Utf8PathBuf, CachedTargetRoot>,
+}
+
+impl std::fmt::Debug for Projection {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Projection")
+            .field("snapshots", &self.snapshots.len())
+            .field("roots", &self.roots.len())
+            .finish()
+    }
+}
 
 impl Projection {
+    /// Start a new dashboard load: keep discovered roots, drop snapshots so
+    /// ownership is re-read from the ledger.
+    pub(crate) fn begin_load(&mut self) {
+        self.snapshots.clear();
+    }
+
+    /// Focus gain and explicit refresh retry failed target discovery without
+    /// abandoning roots that already resolved.
+    pub(crate) fn retry_failed_targets(&mut self) {
+        self.roots
+            .retain(|_, cached| matches!(cached, CachedTargetRoot::Resolved(_)));
+    }
+
     pub(crate) fn wait_with_prerequisites(
         &mut self,
         base: &Utf8Path,
         m: &TaskMetadata,
         prerequisites: &EffectivePrerequisites,
     ) -> Option<String> {
-        let result = self
-            .0
-            .entry(m.target.clone())
-            .or_insert_with(|| project_target(base, &m.target).map_err(|e| format!("{e:#}")));
+        if !self.snapshots.contains_key(&m.target) {
+            let projected = self
+                .project_target_cached(base, &m.target)
+                .map_err(|e| format!("{e:#}"));
+            self.snapshots.insert(m.target.clone(), projected);
+        }
+        let result = &self.snapshots[&m.target];
         match result {
             Ok(snapshot) => snapshot
                 .admit_task(base, m, prerequisites)
@@ -484,21 +527,65 @@ impl Projection {
             Err(error) => Some(error.clone()),
         }
     }
+
+    fn project_target_cached(&mut self, base: &Utf8Path, target: &Utf8Path) -> Result<Snapshot> {
+        let now = std::time::Instant::now();
+        let root = match self.roots.get(target) {
+            Some(CachedTargetRoot::Resolved(root)) => Some(root.clone()),
+            Some(CachedTargetRoot::Missing(since))
+                if now.duration_since(*since) < TARGET_NEGATIVE_TTL =>
+            {
+                None
+            }
+            Some(CachedTargetRoot::Failed(since, error))
+                if now.duration_since(*since) < TARGET_NEGATIVE_TTL =>
+            {
+                return Err(anyhow::anyhow!(error.clone()));
+            }
+            _ => {
+                let discovered = GitRepo::discover(target);
+                if self.roots.len() >= TARGET_CACHE_LIMIT {
+                    self.roots
+                        .retain(|_, cached| matches!(cached, CachedTargetRoot::Resolved(_)));
+                }
+                match discovered {
+                    Ok(Some(repo)) => {
+                        let root = repo.root.canonicalize_utf8()?;
+                        self.roots.insert(
+                            target.to_path_buf(),
+                            CachedTargetRoot::Resolved(root.clone()),
+                        );
+                        Some(root)
+                    }
+                    Ok(None) => {
+                        self.roots
+                            .insert(target.to_path_buf(), CachedTargetRoot::Missing(now));
+                        None
+                    }
+                    Err(error) => {
+                        let message = format!("{error:#}");
+                        self.roots.insert(
+                            target.to_path_buf(),
+                            CachedTargetRoot::Failed(now, message.clone()),
+                        );
+                        return Err(anyhow::anyhow!(message));
+                    }
+                }
+            }
+        };
+        let Some(root) = root else {
+            // Invalid targets are diagnosed by the runner before execution.
+            return Ok(Snapshot::default());
+        };
+        let gate = Gate {
+            root,
+            workspace: base.canonicalize_utf8()?,
+        };
+        snapshot(&gate, base, None)
+    }
 }
 
-fn project_target(base: &Utf8Path, target: &Utf8Path) -> Result<Snapshot> {
-    let Some(repo) = GitRepo::discover(target)? else {
-        // Invalid targets are diagnosed by the runner before execution.
-        return Ok(Snapshot::default());
-    };
-    let gate = Gate {
-        root: repo.root.canonicalize_utf8()?,
-        workspace: base.canonicalize_utf8()?,
-    };
-    snapshot(&gate, base, None)
-}
-
-#[derive(Default)]
+#[derive(Default, Clone)]
 struct Snapshot {
     workspace: Utf8PathBuf,
     owners: Vec<AdmissionOwner>,

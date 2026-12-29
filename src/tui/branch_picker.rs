@@ -53,7 +53,7 @@ impl BranchPickerState {
         self.candidates.get(*index)
     }
 
-    fn clamp_for_filter(&mut self) {
+    pub(super) fn clamp_for_filter(&mut self) {
         let len = self.matching_indices().len();
         if len == 0 {
             self.selected = 0;
@@ -200,6 +200,11 @@ fn split_remote_tracking_ref(rest: &str) -> Option<(&str, &str)> {
 impl TuiApp {
     pub(super) fn open_branch_picker(&mut self, anchor: Rect) {
         self.clear_transient_overlays();
+        // Demand-driven: render cached candidates now, refresh branches in
+        // the background without rescanning files.
+        if let Some(tx) = self.runtime_tx.clone() {
+            self.invalidate_repository_branch_candidates(Some(&tx));
+        }
         let block_reason = self.branch_switch_block_reason();
         let candidates = self.repository_index_projection.snapshot().branches.clone();
         let repository = self.repository_index_projection.snapshot();
@@ -447,8 +452,8 @@ impl TuiApp {
         };
         if let Err(error) = result {
             self.error_message = Some(format!("git switch failed: {error:#}"));
-            self.invalidate_pending_project_refresh();
-            self.start_project_refresh_worker_if_needed(app_tx, Instant::now());
+            self.git_history_dirty = true;
+            self.request_git_event_refresh(app_tx);
             return;
         }
 
@@ -527,6 +532,7 @@ impl TuiApp {
                 &self.base_dir,
                 self.git_base_dir(),
                 &self.git_status,
+                Default::default(),
             );
             self.file_mention_candidates = repository.candidates.clone();
             self.explorer
@@ -535,12 +541,16 @@ impl TuiApp {
             return;
         }
         self.reload_branch_tabs(Some(app_tx));
-        self.invalidate_pending_project_refresh();
-        self.start_project_refresh_worker_if_needed(app_tx, Instant::now());
+        self.git_history_dirty = true;
+        self.request_git_event_refresh(app_tx);
         self.refresh_git_diff_tab_titles();
         self.file_mention_candidate_refresh_pending = None;
         self.file_mention_candidate_refresh_session = None;
-        self.invalidate_repository_index_projection(Some(app_tx));
+        if file_mention_token_at(&self.composer.prompt, self.composer.cursor).is_some() {
+            self.invalidate_repository_mention_candidates(Some(app_tx));
+        } else if self.branch_picker.is_some() {
+            self.invalidate_repository_branch_candidates(Some(app_tx));
+        }
     }
 
     fn start_branch_tab_reload(&self, app_tx: &mpsc::UnboundedSender<TuiMessage>) {

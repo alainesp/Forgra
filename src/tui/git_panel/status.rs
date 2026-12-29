@@ -2,12 +2,148 @@ use super::git_command::{run_tui_git_at, run_tui_git_bytes_at};
 use super::*;
 
 pub(in crate::tui) fn try_load_git_status(base: &Utf8Path) -> Result<GitStatusSnapshot> {
-    let output = run_tui_git_bytes_at(base, ["status", "--porcelain=v1", "--branch", "-z"])?;
-    let mut snapshot = parse_git_status_porcelain_z(&output);
-    snapshot.stashes = load_git_stashes(base)?;
-    Ok(snapshot)
+    // One status command carries branch, upstream, ahead/behind, changed
+    // paths, and the reported stash count. Listing stashes is a separate
+    // demand-driven facet (`try_load_git_stashes`).
+    let output = run_tui_git_bytes_at(
+        base,
+        ["status", "--porcelain=v2", "--branch", "--show-stash", "-z"],
+    )?;
+    Ok(parse_git_status_porcelain_v2(&output))
 }
 
+pub(in crate::tui) fn try_load_git_stashes(base: &Utf8Path) -> Result<Vec<GitStashEntry>> {
+    load_git_stashes(base)
+}
+
+/// Parse `git status --porcelain=v2 --branch --show-stash -z` into the same
+/// snapshot shape the v1 parser produces.
+pub(in crate::tui) fn parse_git_status_porcelain_v2(output: &[u8]) -> GitStatusSnapshot {
+    let mut snapshot = GitStatusSnapshot::default();
+    let mut fields = output
+        .split(|byte| *byte == 0)
+        .filter(|field| !field.is_empty())
+        .peekable();
+    while let Some(field) = fields.next() {
+        let text = String::from_utf8_lossy(field);
+        if let Some(head) = text.strip_prefix("# branch.head ") {
+            let head = head.trim();
+            snapshot.branch = Some(v1_branch_label(head));
+            continue;
+        }
+        if let Some(oid) = text.strip_prefix("# branch.oid ") {
+            snapshot.head_oid = Some(oid.trim().to_owned());
+            continue;
+        }
+        if let Some(upstream) = text.strip_prefix("# branch.upstream ") {
+            snapshot.upstream = Some(upstream.trim().to_owned());
+            continue;
+        }
+        if let Some(ab) = text.strip_prefix("# branch.ab ") {
+            for part in ab.split_whitespace() {
+                if let Some(value) = part.strip_prefix('+') {
+                    snapshot.ahead = value.parse().unwrap_or(0);
+                } else if let Some(value) = part.strip_prefix('-') {
+                    snapshot.behind = value.parse().unwrap_or(0);
+                }
+            }
+            continue;
+        }
+        if let Some(stash) = text.strip_prefix("# stash ") {
+            snapshot.stash_count = stash.trim().parse().ok();
+            continue;
+        }
+        if text.starts_with('#') {
+            continue;
+        }
+        let mut parts = text.splitn(9, ' ');
+        // v2 uses `.` for unmodified; the snapshot groups use v1's space.
+        let v1_xy = |xy: &str| xy.replace('.', " ");
+        match parts.next() {
+            Some("1") => {
+                let xy = parts.next().unwrap_or_default();
+                let path = parts.nth(6).unwrap_or_default();
+                if !path.is_empty() {
+                    push_git_status_entry(
+                        &mut snapshot.groups,
+                        &crate::git::GitStatusEntry {
+                            status: v1_xy(xy),
+                            paths: vec![path.to_owned()],
+                        },
+                    );
+                }
+            }
+            Some("2") => {
+                let xy = parts.next().unwrap_or_default();
+                // Ninth field is "<score> <path>".
+                let path = parts
+                    .nth(6)
+                    .and_then(|field| field.split_once(' ').map(|(_, rest)| rest))
+                    .unwrap_or_default();
+                let old_path = fields
+                    .next()
+                    .map(|bytes| String::from_utf8_lossy(bytes).into_owned());
+                if !path.is_empty() {
+                    let mut paths = vec![path.to_owned()];
+                    if let Some(old) = old_path {
+                        paths.push(old);
+                    }
+                    push_git_status_entry(
+                        &mut snapshot.groups,
+                        &crate::git::GitStatusEntry {
+                            status: v1_xy(xy),
+                            paths,
+                        },
+                    );
+                }
+            }
+            Some("u") => {
+                let xy = parts.next().unwrap_or_default();
+                let path = text.splitn(11, ' ').nth(10).unwrap_or_default();
+                if !path.is_empty() {
+                    push_git_status_entry(
+                        &mut snapshot.groups,
+                        &crate::git::GitStatusEntry {
+                            status: v1_xy(xy),
+                            paths: vec![path.to_owned()],
+                        },
+                    );
+                }
+            }
+            Some("?") => {
+                // Preserve leading whitespace in the literal pathname.
+                let path = text.strip_prefix("? ").unwrap_or_default();
+                if !path.is_empty() {
+                    push_git_status_entry(
+                        &mut snapshot.groups,
+                        &crate::git::GitStatusEntry {
+                            status: "??".to_owned(),
+                            paths: vec![path.to_owned()],
+                        },
+                    );
+                }
+            }
+            _ => {}
+        }
+    }
+    // Git omits the `# stash` header entirely when the count is zero.
+    if snapshot.stash_count.is_none() && snapshot.branch.is_some() {
+        snapshot.stash_count = Some(0);
+    }
+    snapshot.groups.parent_depths = distinguishing_parents(&snapshot.groups);
+    snapshot
+}
+
+/// Match the legacy v1 branch label for detached HEADs.
+fn v1_branch_label(head: &str) -> String {
+    if head == "(detached)" || head.starts_with("(detached from ") {
+        "HEAD (no branch)".to_owned()
+    } else {
+        head.to_owned()
+    }
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
 pub(in crate::tui) fn parse_git_status_porcelain_z(output: &[u8]) -> GitStatusSnapshot {
     let mut snapshot = GitStatusSnapshot::default();
     for field in output
@@ -135,6 +271,7 @@ fn parse_stash_index(reference: &str) -> Option<usize> {
         .ok()
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
 pub(in crate::tui) fn parse_git_branch(text: &str) -> Option<String> {
     let branch = text
         .trim()

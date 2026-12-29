@@ -31,6 +31,9 @@ impl TuiApp {
             } else {
                 GitPanelFocus::Status
             };
+            if self.git_panel_focus == GitPanelFocus::History {
+                self.request_history_open_refresh(app_tx);
+            }
             return;
         }
         if self.git_panel_focus == GitPanelFocus::History
@@ -239,14 +242,18 @@ impl TuiApp {
     ) {
         match action {
             GitPanelAction::Retry => {
-                self.start_project_refresh_worker_if_needed(app_tx, Instant::now());
+                self.request_project_refresh(app_tx);
                 return;
             }
             GitPanelAction::Fold | GitPanelAction::Diff => return self.activate_selected_git_row(),
             GitPanelAction::More => return self.open_git_menu(false),
             GitPanelAction::CommitMenu => return self.open_git_menu(true),
             _ if !self.git_mutations_allowed() => {
-                self.error_message = Some("Refresh Git status before making changes".into());
+                self.error_message = Some(if self.git_status_dirty {
+                    "Git status refresh pending".into()
+                } else {
+                    "Refresh Git status before making changes".into()
+                });
                 return;
             }
             GitPanelAction::CommitPath => return self.enqueue_selected_git_row_commit(app_tx),
@@ -281,7 +288,7 @@ impl TuiApp {
                 }
                 Err(error) => {
                     self.error_message = Some(format!("{error:#}"));
-                    self.refresh_project_state();
+                    self.request_git_event_refresh(app_tx);
                 }
             }
             return;
@@ -306,8 +313,9 @@ impl TuiApp {
         match run_git_panel_action(&git_base, action, &row, &self.git_status.groups) {
             Ok(message) => {
                 self.status_message = Some(message);
-                self.refresh_project_state();
-                if self.git_mutations_allowed()
+                let mutations_allowed_after_refresh = self.git_mutations_allowed();
+                self.request_git_event_refresh(app_tx);
+                if mutations_allowed_after_refresh
                     && let (Some(entry), Some(neighbors)) = (row.entry(), neighbors)
                 {
                     let rows = self.git_rows();
@@ -334,7 +342,7 @@ impl TuiApp {
             }
             Err(error) => {
                 self.error_message = Some(format!("{error:#}"));
-                self.refresh_project_state();
+                self.request_git_event_refresh(app_tx);
             }
         }
     }

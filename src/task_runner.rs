@@ -6186,8 +6186,7 @@ impl TaskRunner {
                     );
                 }
                 ToolSpec::CollectPatch => {
-                    let patch = GitRepo::diff_binary(run_worktree)?;
-                    let changed_files = GitRepo::changed_files(run_worktree)?;
+                    let (patch, changed_files) = GitRepo::capture_worktree_changes(run_worktree)?;
                     let patch_rel = store.write_patch_artifacts(&step.id, &patch)?;
                     metadata.step_mut(&step.id)?.patch = patch_rel.clone();
                     let result = CollectPatchResult {
@@ -6703,10 +6702,9 @@ impl TaskRunner {
             if let Err(error) = conflict_scope::validate_git_capture(store, metadata, step, cwd) {
                 return Ok(StepDisposition::BlockedImmediate(format!("{error:#}")));
             }
-            let changed_files = GitRepo::changed_files(cwd)?;
+            let (patch, changed_files) = GitRepo::capture_worktree_changes(cwd)?;
             validate_changed_files_for_step(step, &changed_files)
                 .with_context(|| "validating final git patch scope")?;
-            let patch = GitRepo::diff_binary(cwd)?;
             let patch_rel = store.write_patch_artifacts(&step.id, &patch)?;
             metadata.step_mut(&step.id)?.patch = patch_rel;
             metadata.step_mut(&step.id)?.retry_state.git_retry_patch = None;
@@ -10844,8 +10842,8 @@ fn git_conflict_resolution_file_line_stats(
     if status_porcelain.trim().is_empty() {
         return Ok(Vec::new());
     }
-    let old_paths = diff_old_path_by_changed_path(cwd)?;
-    let mut stats = Vec::new();
+    let diff = head_diff_maps(cwd)?;
+    let mut pairs: Vec<(String, String)> = Vec::new();
     for line in status_porcelain
         .lines()
         .filter(|line| !line.trim().is_empty())
@@ -10856,7 +10854,7 @@ fn git_conflict_resolution_file_line_stats(
             continue;
         };
         let old_path = status_old_path.unwrap_or_else(|| {
-            old_paths
+            diff.old_path_by_new_path
                 .get(&new_path)
                 .cloned()
                 .unwrap_or_else(|| new_path.clone())
@@ -10864,11 +10862,44 @@ fn git_conflict_resolution_file_line_stats(
         if new_path.ends_with('/') || cwd.join(&new_path).is_dir() {
             continue;
         }
-        let Some(file_stats) = implementation_file_line_stats_for_path(cwd, &old_path, &new_path)
-        else {
+        pairs.push((old_path, new_path));
+    }
+    let mut specs = Vec::new();
+    let indices = pairs
+        .iter()
+        .map(|(old_path, _)| {
+            let oid = diff.old_oid_by_path.get(old_path)?;
+            if oid.is_empty() {
+                return None;
+            }
+            specs.push(oid.clone());
+            Some(specs.len() - 1)
+        })
+        .collect::<Vec<_>>();
+    let objects = crate::git::cat_file_batch_at(
+        cwd,
+        &specs,
+        u64::MAX,
+        crate::bounded_process::LOCAL_GIT_TIMEOUT,
+    )
+    .unwrap_or_default();
+    let mut stats = Vec::new();
+    for ((_, new_path), index) in pairs.iter().zip(indices) {
+        let old_lines = match index.and_then(|index| objects.get(index)) {
+            Some(crate::git::BatchObject::Object { bytes, .. }) => {
+                match crate::git::bytes_to_text_lines(bytes.clone()) {
+                    Some(lines) => lines,
+                    None => continue,
+                }
+            }
+            _ => Vec::new(),
+        };
+        let Some(new_lines) = read_worktree_text_lines(cwd, new_path) else {
             continue;
         };
-        stats.push(file_stats);
+        stats.push(crate::git::implementation_file_line_stats_from_lines(
+            new_path, &old_lines, &new_lines,
+        ));
     }
     Ok(stats)
 }
@@ -15113,7 +15144,12 @@ fn enrich_mutating_output(
     metadata: &mut TaskMetadata,
     implementation_head: Option<String>,
 ) -> Result<Option<crate::artifacts::NoChange>> {
-    let patch = GitRepo::diff_binary(cwd)?;
+    let (patch, changed_files, old_oids) = if step.harness_role == Some(HarnessRole::Refactor) {
+        (GitRepo::diff_binary(cwd)?, Vec::new(), BTreeMap::new())
+    } else {
+        let capture = GitRepo::capture_worktree(cwd)?;
+        (capture.patch, capture.changed_files, capture.old_oids)
+    };
     if step.harness_role == Some(HarnessRole::Refactor) {
         let (delta, file_line_stats) = refactor::capture(store, metadata, cwd, &patch)?;
         let files = GitRepo::patch_touched_paths_from_text(&delta)
@@ -15136,7 +15172,6 @@ fn enrich_mutating_output(
         }
         return Ok(None);
     }
-    let changed_files = GitRepo::changed_files(cwd)?;
     if patch.trim().is_empty() {
         let verified_head = implementation_head.filter(|_| {
             is_implementation_result_step(step)
@@ -15171,7 +15206,11 @@ fn enrich_mutating_output(
     }
     validate_changed_files_for_step(step, &changed_files)?;
     let file_line_stats = if is_implementation_result_step(step) {
-        Some(implementation_file_line_stats(cwd, &changed_files)?)
+        Some(implementation_file_line_stats(
+            cwd,
+            &changed_files,
+            &old_oids,
+        )?)
     } else {
         None
     };
@@ -15263,37 +15302,50 @@ fn insert_implementation_file_line_stats(
 fn implementation_file_line_stats(
     cwd: &Utf8Path,
     changed_files: &[String],
+    old_oids: &BTreeMap<String, String>,
 ) -> Result<Option<Vec<ImplementationFileLineStats>>> {
-    let old_paths = diff_old_path_by_changed_path(cwd)?;
+    // Batch every HEAD-side read through one OID-only cat-file process;
+    // worktree sides are read directly from disk as before.
+    let mut specs = Vec::new();
+    let indices = changed_files
+        .iter()
+        .map(|path| {
+            let oid = old_oids.get(path)?;
+            if oid.is_empty() {
+                return None;
+            }
+            specs.push(oid.clone());
+            Some(specs.len() - 1)
+        })
+        .collect::<Vec<_>>();
+    let objects = crate::git::cat_file_batch_at(
+        cwd,
+        &specs,
+        u64::MAX,
+        crate::bounded_process::LOCAL_GIT_TIMEOUT,
+    )
+    .unwrap_or_default();
     let mut stats = Vec::new();
-    for path in changed_files {
-        let old_path = old_paths.get(path).map_or(path.as_str(), String::as_str);
-        let Some(file_stats) = implementation_file_line_stats_for_path(cwd, old_path, path) else {
+    for (path, index) in changed_files.iter().zip(indices) {
+        let old_lines = match index.and_then(|index| objects.get(index)) {
+            // A missing or unreadable HEAD side means empty content, as the
+            // previous per-file `git show` fallback did.
+            Some(crate::git::BatchObject::Object { bytes, .. }) => {
+                match crate::git::bytes_to_text_lines(bytes.clone()) {
+                    Some(lines) => lines,
+                    None => return Ok(None),
+                }
+            }
+            _ => Vec::new(),
+        };
+        let Some(new_lines) = read_worktree_text_lines(cwd, path) else {
             return Ok(None);
         };
-        stats.push(file_stats);
+        stats.push(crate::git::implementation_file_line_stats_from_lines(
+            path, &old_lines, &new_lines,
+        ));
     }
     Ok(Some(stats))
-}
-
-fn implementation_file_line_stats_for_path(
-    cwd: &Utf8Path,
-    old_path: &str,
-    path: &str,
-) -> Option<ImplementationFileLineStats> {
-    let old_lines = read_head_text_lines(cwd, old_path)?;
-    let new_lines = read_worktree_text_lines(cwd, path)?;
-    Some(crate::git::implementation_file_line_stats_from_lines(
-        path, &old_lines, &new_lines,
-    ))
-}
-
-fn read_head_text_lines(cwd: &Utf8Path, path: &str) -> Option<Vec<String>> {
-    let spec = format!("HEAD:{path}");
-    match crate::git::run_git_bytes_at(cwd, ["show", spec.as_str()]) {
-        Ok(bytes) => crate::git::bytes_to_text_lines(bytes),
-        Err(_) => Some(Vec::new()),
-    }
 }
 
 fn read_worktree_text_lines(cwd: &Utf8Path, path: &str) -> Option<Vec<String>> {
@@ -15304,35 +15356,36 @@ fn read_worktree_text_lines(cwd: &Utf8Path, path: &str) -> Option<Vec<String>> {
     }
 }
 
-fn diff_old_path_by_changed_path(cwd: &Utf8Path) -> Result<BTreeMap<String, String>> {
-    let bytes = crate::git::run_git_bytes_at(cwd, ["diff", "--name-status", "-z", "HEAD", "--"])?;
-    let fields = bytes
-        .split(|byte| *byte == 0)
-        .filter(|field| !field.is_empty())
-        .collect::<Vec<_>>();
-    let mut index = 0;
-    let mut old_paths = BTreeMap::new();
-    while index < fields.len() {
-        let status = String::from_utf8_lossy(fields[index]);
-        index += 1;
-        if status.starts_with('R') || status.starts_with('C') {
-            let old_path = next_diff_name_status_field(&fields, &mut index, "old path")?;
-            let new_path = next_diff_name_status_field(&fields, &mut index, "new path")?;
-            old_paths.insert(new_path, old_path);
-        } else {
-            let path = next_diff_name_status_field(&fields, &mut index, "path")?;
-            old_paths.insert(path.clone(), path);
-        }
-    }
-    Ok(old_paths)
+struct HeadDiffMaps {
+    old_path_by_new_path: BTreeMap<String, String>,
+    old_oid_by_path: BTreeMap<String, String>,
 }
 
-fn next_diff_name_status_field(fields: &[&[u8]], index: &mut usize, label: &str) -> Result<String> {
-    let field = fields
-        .get(*index)
-        .ok_or_else(|| anyhow!("git diff --name-status output is missing {label}"))?;
-    *index += 1;
-    Ok(String::from_utf8_lossy(field).into_owned())
+fn head_diff_maps(cwd: &Utf8Path) -> Result<HeadDiffMaps> {
+    let bytes =
+        crate::git::run_git_bytes_at(cwd, ["diff", "--raw", "-z", "--no-abbrev", "HEAD", "--"])?;
+    let mut old_path_by_new_path = BTreeMap::new();
+    let mut old_oid_by_path = BTreeMap::new();
+    for entry in crate::git::parse_raw_diff_entries(&bytes) {
+        let old_oid = entry.has_old_blob().then(|| entry.old_oid.clone());
+        if entry.is_rename_or_copy() && entry.paths.len() == 2 {
+            let old_path = &entry.paths[0];
+            let new_path = &entry.paths[1];
+            old_path_by_new_path.insert(new_path.clone(), old_path.clone());
+            if let Some(oid) = old_oid {
+                old_oid_by_path.insert(old_path.clone(), oid.clone());
+                old_oid_by_path.insert(new_path.clone(), oid);
+            }
+        } else if let Some(path) = entry.paths.first()
+            && let Some(oid) = old_oid
+        {
+            old_oid_by_path.insert(path.clone(), oid);
+        }
+    }
+    Ok(HeadDiffMaps {
+        old_path_by_new_path,
+        old_oid_by_path,
+    })
 }
 
 #[cfg(test)]

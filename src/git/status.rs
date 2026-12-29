@@ -346,6 +346,74 @@ pub(crate) fn parse_git_name_status_z(output: &[u8]) -> Vec<GitNameStatusEntry> 
     entries
 }
 
+/// One entry from `git diff --raw -z` output with old/new object IDs and
+/// the literal path or old/new rename pair.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct RawDiffEntry {
+    pub(crate) status: String,
+    pub(crate) old_mode: String,
+    pub(crate) new_mode: String,
+    pub(crate) old_oid: String,
+    pub(crate) new_oid: String,
+    pub(crate) paths: Vec<String>,
+}
+
+impl RawDiffEntry {
+    pub(crate) fn is_rename_or_copy(&self) -> bool {
+        self.status.starts_with('R') || self.status.starts_with('C')
+    }
+
+    pub(crate) fn has_old_blob(&self) -> bool {
+        self.old_mode != "000000" && self.old_oid.bytes().any(|byte| byte != b'0')
+    }
+
+    pub(crate) fn has_new_blob(&self) -> bool {
+        self.new_mode != "000000" && self.new_oid.bytes().any(|byte| byte != b'0')
+    }
+}
+
+/// Parse `git diff --raw -z` output. Each header is followed by one path, or
+/// old then new paths for renames/copies.
+pub(crate) fn parse_raw_diff_entries(output: &[u8]) -> Vec<RawDiffEntry> {
+    let fields: Vec<&[u8]> = output
+        .split(|byte| *byte == 0)
+        .filter(|field| !field.is_empty())
+        .collect();
+    let mut entries = Vec::new();
+    let mut index = 0;
+    while index < fields.len() {
+        let header = String::from_utf8_lossy(fields[index]);
+        index += 1;
+        let mut parts = header.trim_start_matches(':').split_whitespace();
+        let old_mode = parts.next().unwrap_or_default().to_owned();
+        let new_mode = parts.next().unwrap_or_default().to_owned();
+        let old_oid = parts.next().unwrap_or_default().to_owned();
+        let new_oid = parts.next().unwrap_or_default().to_owned();
+        let status = parts.next().unwrap_or_default().to_owned();
+        let rename = status.starts_with('R') || status.starts_with('C');
+        let mut paths = Vec::new();
+        for _ in 0..if rename { 2 } else { 1 } {
+            let Some(path) = fields.get(index) else {
+                break;
+            };
+            paths.push(String::from_utf8_lossy(path).into_owned());
+            index += 1;
+        }
+        if paths.is_empty() {
+            continue;
+        }
+        entries.push(RawDiffEntry {
+            status,
+            old_mode,
+            new_mode,
+            old_oid,
+            new_oid,
+            paths,
+        });
+    }
+    entries
+}
+
 pub(super) fn parse_git_name_status_z_paths(output: &[u8]) -> BTreeSet<String> {
     let mut paths = BTreeSet::new();
     for entry in parse_git_name_status_z(output) {

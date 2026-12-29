@@ -5417,7 +5417,19 @@ impl TuiApp {
         let session = FileMentionCandidateRefreshSession {
             token_start: token.start,
         };
+        let already_requested = self.file_mention_candidate_refresh_session == Some(session);
+        self.file_mention_candidate_refresh_session = Some(session);
+        // Each session start renders cached results and starts one path
+        // query; later keystrokes reuse the loaded result until data is dirty.
+        if !already_requested {
+            self.invalidate_repository_mention_candidates(Some(app_tx));
+            return;
+        }
+        if self.repository_index_projection.is_loading() {
+            return;
+        }
         if self.repository_index_projection.is_loaded()
+            && !self.repository_index_dirty
             && self.mention_worktree().is_none_or(|(cwd, _)| {
                 self.repository_index_projection
                     .snapshot()
@@ -5426,11 +5438,9 @@ impl TuiApp {
                     .is_some_and(|(path, _)| path == cwd)
             })
         {
-            self.file_mention_candidate_refresh_session = Some(session);
             return;
         }
-        self.file_mention_candidate_refresh_session = Some(session);
-        self.invalidate_repository_index_projection(Some(app_tx));
+        self.invalidate_repository_mention_candidates(Some(app_tx));
     }
 
     pub(super) fn reset_file_mention_candidate_refresh_session(&mut self) {
@@ -12072,9 +12082,19 @@ fn feature_suggestions_dialog(
     })
 }
 
+#[allow(dead_code)]
 pub(super) fn try_load_discovered_skill_names(base: &Utf8Path) -> Result<Vec<String>> {
     crate::tui::projections::record_projection_load();
     SkillRegistry::discover(base).map(|registry| registry.names().map(str::to_owned).collect())
+}
+
+pub(super) fn try_load_discovered_skill_names_with_git_root(
+    base: &Utf8Path,
+    git_root: Option<&Utf8Path>,
+) -> Result<Vec<String>> {
+    crate::tui::projections::record_projection_load();
+    SkillRegistry::discover_with_git_root(base, git_root)
+        .map(|registry| registry.names().map(str::to_owned).collect())
 }
 
 pub(super) fn interactive_launch_prompt(options: &InteractiveLaunchOptions) -> String {

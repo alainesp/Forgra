@@ -792,16 +792,16 @@ fn count_source_loc(base_dir: &Utf8Path, cancel: &CancellationToken) -> Option<u
     if cancel.is_cancelled() {
         return None;
     }
-    let output = crate::git::git_command(base_dir)
-        .args([
-            "ls-files",
-            "--cached",
-            "--others",
-            "--exclude-standard",
-            "-z",
-        ])
-        .output()
-        .ok()?;
+    let mut command = crate::git::git_command(base_dir);
+    command.args([
+        "ls-files",
+        "--cached",
+        "--others",
+        "--exclude-standard",
+        "-z",
+    ]);
+    crate::git::note_git_spawn_args(&[std::ffi::OsString::from("ls-files")]);
+    let output = command.output().ok()?;
     if !output.status.success() {
         return None;
     }

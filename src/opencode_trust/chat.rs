@@ -122,10 +122,23 @@ impl Scope {
         id: Option<&str>,
         config: ForgraConfig,
     ) -> Result<Self> {
+        let trust = trust_path(root, HarnessKind::OpenCode)?;
+        Self::from_verified_at(cwd, root, common, &trust, role, id, config)
+    }
+
+    pub(crate) fn from_verified_at(
+        cwd: &Utf8Path,
+        root: &Utf8Path,
+        common: &Utf8Path,
+        trust: &Utf8Path,
+        role: HarnessRole,
+        id: Option<&str>,
+        config: ForgraConfig,
+    ) -> Result<Self> {
         let agent = id.map_or(Agent::ProviderDefault, |id| Agent::Named(id.into()));
         agent.validate()?;
         let repository = sha256_hex(common.as_str().as_bytes());
-        let trust = trust_path(root, HarnessKind::OpenCode)?;
+        let trust = trust.to_path_buf();
         let path = trust.with_file_name("forgra-opencode-chat-trust.json");
         let existing = read_trust_record(&trust)?;
         let present = existing.is_some();

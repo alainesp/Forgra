@@ -3,6 +3,14 @@ use super::*;
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(in crate::tui) struct GitStatusSnapshot {
     pub(in crate::tui) branch: Option<String>,
+    pub(in crate::tui) upstream: Option<String>,
+    /// HEAD object id from `# branch.oid` (`(initial)` before first commit).
+    pub(in crate::tui) head_oid: Option<String>,
+    pub(in crate::tui) ahead: usize,
+    pub(in crate::tui) behind: usize,
+    /// Stash count reported by the status command itself (`--show-stash`).
+    /// `None` when the snapshot came from the legacy v1 parser in tests.
+    pub(in crate::tui) stash_count: Option<usize>,
     pub(in crate::tui) groups: GitStatusGroups,
     pub(in crate::tui) stashes: Vec<GitStashEntry>,
     pub(in crate::tui) error: Option<String>,
@@ -12,6 +20,11 @@ impl GitStatusSnapshot {
     pub(in crate::tui) fn unavailable(error: String) -> Self {
         Self {
             branch: None,
+            upstream: None,
+            head_oid: None,
+            ahead: 0,
+            behind: 0,
+            stash_count: None,
             groups: GitStatusGroups::default(),
             stashes: Vec::new(),
             error: Some(error),
@@ -59,7 +72,7 @@ impl GitStatusGroups {
             .find_map(|(status, entries)| entries.iter().any(|e| e.path == path).then_some(status))
     }
 
-    pub(super) fn groups(&self) -> [(GitFileStatus, &[GitChangeEntry]); 4] {
+    pub(in crate::tui) fn groups(&self) -> [(GitFileStatus, &[GitChangeEntry]); 4] {
         use GitFileStatus::*;
         [
             (Conflict, &self.conflicts),
@@ -589,7 +602,7 @@ impl TuiApp {
         self.git_view.rows.clone()
     }
 
-    pub(super) fn rebuild_git_rows(&mut self) {
+    pub(in crate::tui) fn rebuild_git_rows(&mut self) {
         self.git_view.rows = visible_rows(&self.git_status, &self.git_view.collapsed).into();
         self.layout.git_row_hits.clear();
         self.layout.git_action_hits.clear();
@@ -660,7 +673,7 @@ impl TuiApp {
     }
 
     pub(in crate::tui) fn git_mutations_allowed(&self) -> bool {
-        !self.tree.open && self.git_view.loaded && !self.git_view.stale
+        !self.tree.open && self.git_view.loaded && !self.git_view.stale && !self.git_status_dirty
     }
 }
 

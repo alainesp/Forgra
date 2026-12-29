@@ -118,6 +118,7 @@ pub(super) fn load(base: &Utf8Path, entry: &GitChangeEntry, path: &str) -> Optio
         .collect::<Vec<_>>();
     let mut command = crate::git::git_command(base);
     command.args(["cat-file", "--batch-command"]);
+    crate::git::note_git_spawn_args(&[std::ffi::OsString::from("cat-file")]);
     let result = run_interactive(
         command,
         "git cat-file",

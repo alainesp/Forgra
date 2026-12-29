@@ -124,7 +124,8 @@ pub(super) enum TuiProjectionMessage {
     },
     RepositoryIndex {
         generation: u64,
-        result: std::result::Result<RepositoryIndexProjection, String>,
+        kind: RepositoryIndexLoadKind,
+        result: Box<std::result::Result<RepositoryIndexProjection, String>>,
     },
     RepositoryTabs {
         generation: u64,
@@ -1109,7 +1110,7 @@ impl TuiApp {
         self.set_process_tab_status(index, PtyStatus::Exited(exit));
         self.error_message = Some(format!("terminal exited {label}"));
         if refresh_git {
-            self.refresh_project_state();
+            self.request_git_event_refresh_via_runtime();
         }
     }
 
@@ -1127,7 +1128,7 @@ impl TuiApp {
         self.set_process_tab_status(index, PtyStatus::Failed(error.clone()));
         self.error_message = Some(error);
         if refresh_git {
-            self.refresh_project_state();
+            self.request_git_event_refresh_via_runtime();
         }
     }
 
@@ -1178,7 +1179,7 @@ impl TuiApp {
         self.remove_tab_by_index(index);
         self.status_message = Some(format!("{title} exited successfully"));
         if refresh_git {
-            self.refresh_project_state();
+            self.request_git_event_refresh_via_runtime();
         }
     }
 

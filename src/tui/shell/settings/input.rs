@@ -569,7 +569,7 @@ impl TuiApp {
         };
         match result {
             Ok(()) => {
-                self.invalidate_pending_project_refresh();
+                self.invalidate_config_inputs();
                 match action {
                     SettingsAction::MinimumReplanDifficulty => {
                         self.forgra_config.replan.minimum_difficulty = minimum;
@@ -704,7 +704,7 @@ impl TuiApp {
                                 limit,
                             ) {
                                 Ok(()) => {
-                                    self.invalidate_pending_project_refresh();
+                                    self.invalidate_config_inputs();
                                     self.forgra_config.review.max_auto_reworks = limit;
                                 }
                                 Err(error) => self.error_message = Some(format!("{error:#}")),
@@ -733,7 +733,7 @@ impl TuiApp {
                                 effort,
                             ) {
                                 Ok(()) => {
-                                    self.invalidate_pending_project_refresh();
+                                    self.invalidate_config_inputs();
                                     self.forgra_config.review.rework_effort = Some(effort);
                                 }
                                 Err(error) => self.error_message = Some(format!("{error:#}")),
@@ -759,7 +759,7 @@ impl TuiApp {
                                 minimum,
                             ) {
                                 Ok(()) => {
-                                    self.invalidate_pending_project_refresh();
+                                    self.invalidate_config_inputs();
                                     self.forgra_config.review.minimum_impact = minimum;
                                 }
                                 Err(error) => self.error_message = Some(format!("{error:#}")),
@@ -818,7 +818,7 @@ impl TuiApp {
                         if entries.get(selected) == Some(&HarnessChoice::FollowAsk) {
                             match crate::harness_config::follow_ask(&self.state_dir) {
                                 Ok(()) => {
-                                    self.invalidate_pending_project_refresh();
+                                    self.invalidate_config_inputs();
                                     (self.forgra_config, self.error_message) =
                                         load_forgra_config(&self.state_dir);
                                     self.status_message = Some("Explain follows Ask".into());

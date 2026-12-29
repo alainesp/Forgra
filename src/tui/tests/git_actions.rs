@@ -208,6 +208,24 @@ fn git_history_parses_refs_and_graph_prefixes() {
     );
     assert_eq!(commits[1].status, GitHistoryCommitStatus::UpstreamOnly);
     assert!(parse_git_history_refs("").is_empty());
+    // Decorated-log lines carry refs in-band without a refs map.
+    let decorated = parse_git_history_log(
+        "* \x1faaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\x1faaaaaaa\x1fHEAD -> refs/heads/main, refs/remotes/origin/main, tag: refs/tags/v1\x1fmain subject\n",
+        &BTreeMap::new(),
+        &BTreeMap::new(),
+    );
+    assert_eq!(
+        decorated[0]
+            .refs
+            .iter()
+            .map(|reference| (&reference.name, reference.kind))
+            .collect::<Vec<_>>(),
+        vec![
+            (&"main".to_owned(), GitHistoryRefKind::Local),
+            (&"origin/main".to_owned(), GitHistoryRefKind::Remote),
+            (&"v1".to_owned(), GitHistoryRefKind::Tag),
+        ]
+    );
 }
 
 #[test]
@@ -267,7 +285,7 @@ fn git_history_empty_repo_without_head_returns_empty_history() {
     let (_temp, root) = temp_root();
     init_git_repo(&root);
 
-    let history = try_load_git_history(&root).unwrap();
+    let history = try_load_git_history_with_upstream(&root, None, None).unwrap();
 
     assert!(history.error.is_none());
     assert!(history.commits.is_empty());

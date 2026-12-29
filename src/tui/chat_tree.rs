@@ -1224,8 +1224,7 @@ impl TuiApp {
                     self.reset_file_mention_candidate_refresh_session();
                     self.composer.file_completion = None;
                     self.file_mention_candidates.clear();
-                    let tx = self.tree.tx.clone();
-                    self.invalidate_repository_index_projection(tx.as_ref());
+                    self.mark_file_mentions_dirty();
                 }
                 self.status_message = Some(format!("Chat directory {cwd} {note}"));
                 let after = self.tree.after.take();

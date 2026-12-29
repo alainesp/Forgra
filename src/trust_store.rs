@@ -9,18 +9,18 @@ use serde_json::Value;
 use sha2::{Digest, Sha256};
 
 use crate::artifacts::read_json;
-use crate::git::run_git_at;
 use crate::workflows::types::HarnessKind;
 
 pub(crate) fn trust_path(root: &Utf8Path, harness: HarnessKind) -> Result<Utf8PathBuf> {
-    let file = format!("info/forgra-{}-trust.json", harness.command_name());
-    let path = run_git_at(root, ["rev-parse", "--git-path", &file]).with_context(|| {
-        format!(
-            "resolving {} trust path for '{root}'",
-            harness.display_name()
-        )
-    })?;
-    Ok(root.join(path.trim()))
+    let context = crate::git::RepoContext::resolve(root)
+        .with_context(|| {
+            format!(
+                "resolving {} trust path for '{root}'",
+                harness.display_name()
+            )
+        })?
+        .with_context(|| format!("'{root}' is not a git repository"))?;
+    Ok(context.trust_path(harness))
 }
 
 pub(crate) fn read_trust_json(path: &Utf8Path) -> Result<Option<Value>> {

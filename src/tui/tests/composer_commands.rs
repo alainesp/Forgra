@@ -73,7 +73,13 @@ fn composer_file_mention_candidates_use_git_excludes_and_rank_changed_files() {
     fs::write(root.join("ignored.log"), "ignored\n").unwrap();
     let status = parse_git_status_porcelain_z(b"## main\0 M tracked.txt\0");
 
-    let candidates = load_file_mention_candidates(&root, &root, &status);
+    let mut mention_text_cache = Default::default();
+    let candidates = load_file_mention_candidates(&root, &root, &status, &mut mention_text_cache);
+    assert!(!mention_text_cache.is_empty());
+    let cached_len = mention_text_cache.len();
+    let repeated = load_file_mention_candidates(&root, &root, &status, &mut mention_text_cache);
+    assert_eq!(repeated, candidates);
+    assert_eq!(mention_text_cache.len(), cached_len);
     let paths = candidates
         .iter()
         .map(|candidate| candidate.path.as_str())
@@ -100,7 +106,12 @@ fn composer_file_mention_candidates_filter_symlink_to_outside_file() {
         return;
     }
 
-    let candidates = load_file_mention_candidates(&root, &root, &GitStatusSnapshot::default());
+    let candidates = load_file_mention_candidates(
+        &root,
+        &root,
+        &GitStatusSnapshot::default(),
+        &mut Default::default(),
+    );
 
     assert!(
         !candidates
@@ -122,7 +133,12 @@ fn composer_file_mention_candidates_keep_symlink_path_for_inside_git_root() {
         return;
     }
 
-    let candidates = load_file_mention_candidates(&nested, &root, &GitStatusSnapshot::default());
+    let candidates = load_file_mention_candidates(
+        &nested,
+        &root,
+        &GitStatusSnapshot::default(),
+        &mut Default::default(),
+    );
 
     assert!(
         candidates

@@ -18,8 +18,7 @@ use super::commands::{
 };
 use super::repo::GitRepo;
 use super::status::{
-    parse_git_name_status_z, parse_git_name_status_z_paths, parse_nul_terminated_paths,
-    run_git_nul_path_list,
+    parse_git_name_status_z_paths, parse_nul_terminated_paths, run_git_nul_path_list,
 };
 
 pub(crate) const UNTRACKED_PATH_CAPTURE_BUDGET_BYTES: usize = 24 * 1024;
@@ -48,6 +47,12 @@ impl fmt::Display for UntrackedPathCaptureBudgetExceeded {
 }
 
 impl std::error::Error for UntrackedPathCaptureBudgetExceeded {}
+
+pub(crate) struct WorktreeCapture {
+    pub(crate) patch: String,
+    pub(crate) changed_files: Vec<String>,
+    pub(crate) old_oids: BTreeMap<String, String>,
+}
 
 #[derive(Clone, Copy)]
 pub(crate) enum ReplayPatch<'a> {
@@ -155,6 +160,46 @@ impl GitRepo {
         mark_untracked_intent_to_add(worktree)?;
         let output = run_git_bytes_at(worktree, ["diff", "--name-status", "-z", "HEAD", "--"])?;
         Ok(parse_git_name_status_z_paths(&output).into_iter().collect())
+    }
+
+    /// Shared worktree capture: intent-to-add once, `HEAD` resolved once, one
+    /// raw diff for changed/renamed paths and old object IDs, one binary
+    /// patch. Produces the same patch bytes and file list as consecutive
+    /// `diff_binary` + `changed_files` calls against the real index.
+    pub(crate) fn capture_worktree(worktree: &Utf8Path) -> Result<WorktreeCapture> {
+        mark_untracked_intent_to_add(worktree)?;
+        let head = run_git_at(worktree, ["rev-parse", "--verify", "HEAD"])?
+            .trim()
+            .to_owned();
+        let raw = run_git_bytes_at(
+            worktree,
+            ["diff", "--raw", "-z", "--no-abbrev", head.as_str(), "--"],
+        )?;
+        let entries = super::parse_raw_diff_entries(&raw);
+        let mut changed = BTreeSet::new();
+        let mut old_oids = BTreeMap::new();
+        for entry in entries {
+            let old_oid = entry.has_old_blob().then_some(entry.old_oid);
+            for path in &entry.paths {
+                changed.insert(path.clone());
+            }
+            if let Some(oid) = old_oid {
+                for path in &entry.paths {
+                    old_oids.insert(path.clone(), oid.clone());
+                }
+            }
+        }
+        let patch = run_git_at(worktree, ["diff", "--binary", head.as_str(), "--"])?;
+        Ok(WorktreeCapture {
+            patch,
+            changed_files: changed.into_iter().collect(),
+            old_oids,
+        })
+    }
+
+    pub(crate) fn capture_worktree_changes(worktree: &Utf8Path) -> Result<(String, Vec<String>)> {
+        let capture = Self::capture_worktree(worktree)?;
+        Ok((capture.patch, capture.changed_files))
     }
 
     pub(crate) fn reset_worktree_to(worktree: &Utf8Path, commit: &str) -> Result<()> {
@@ -740,20 +785,6 @@ fn enforce_untracked_path_capture_budget(untracked: &[String]) -> Result<()> {
     .into())
 }
 
-fn read_refactor_accepted_blob(
-    worktree: &Utf8Path,
-    accepted_tree: &str,
-    path: &str,
-) -> Result<Vec<u8>> {
-    let spec = format!("{accepted_tree}:{path}");
-    run_git_bytes_at(worktree, ["cat-file", "blob", spec.as_str()])
-}
-
-fn read_refactor_index_blob(worktree: &Utf8Path, index: &Utf8Path, path: &str) -> Result<Vec<u8>> {
-    let spec = format!(":0:{path}");
-    Ok(checked_git_output_with_index(worktree, ["cat-file", "blob", spec.as_str()], index)?.stdout)
-}
-
 pub(crate) fn bytes_to_text_lines(bytes: Vec<u8>) -> Option<Vec<String>> {
     if bytes.contains(&0) {
         return None;
@@ -786,21 +817,16 @@ fn zero_line_stats(path: &str) -> ImplementationFileLineStats {
     }
 }
 
-fn refactor_line_stats(
-    worktree: &Utf8Path,
-    prepared: &PreparedRefactorIndex,
+fn refactor_line_stats_from_bytes(
     old_path: Option<&str>,
     new_path: Option<&str>,
+    old: Option<Vec<u8>>,
+    new: Option<Vec<u8>>,
 ) -> Option<ImplementationFileLineStats> {
-    // Only an absent side in the change record means empty content.
-    let old = match old_path {
-        Some(path) => read_refactor_accepted_blob(worktree, &prepared.accepted_tree, path).ok()?,
-        None => Vec::new(),
-    };
-    let new = match new_path {
-        Some(path) => read_refactor_index_blob(worktree, &prepared.index, path).ok()?,
-        None => Vec::new(),
-    };
+    // Only an absent side in the change record means empty content; a failed
+    // batch read for a present side yields no stats for that file.
+    let old = old?;
+    let new = new?;
     let path = new_path.or(old_path)?;
     if old == new {
         return Some(zero_line_stats(path));
@@ -810,6 +836,14 @@ fn refactor_line_stats(
         &bytes_to_text_lines(old)?,
         &bytes_to_text_lines(new)?,
     ))
+}
+
+#[derive(Clone)]
+struct RefactorStatSide {
+    old_path: Option<String>,
+    new_path: Option<String>,
+    old_oid: Option<String>,
+    new_oid: Option<String>,
 }
 
 fn collect_refactor_file_line_stats(
@@ -822,26 +856,79 @@ fn collect_refactor_file_line_stats(
         [
             "diff",
             "--cached",
-            "--name-status",
+            "--raw",
             "-z",
+            "--no-abbrev",
             "--find-renames",
             prepared.accepted_tree.as_str(),
             "--",
         ],
         &prepared.index,
     )?;
-    let entries = parse_git_name_status_z(&output.stdout);
+    let entries = super::parse_raw_diff_entries(&output.stdout);
+    let sides = entries
+        .into_iter()
+        .filter_map(|entry| {
+            let has_old_blob = entry.has_old_blob();
+            let has_new_blob = entry.has_new_blob();
+            let (old_path, new_path) =
+                match (entry.status.as_bytes().first(), entry.paths.as_slice()) {
+                    (Some(b'A'), [path]) => (None, Some(path.clone())),
+                    (Some(b'D'), [path]) => (Some(path.clone()), None),
+                    (Some(b'M' | b'T'), [path]) => (Some(path.clone()), Some(path.clone())),
+                    (Some(b'R'), [from, to]) => (Some(from.clone()), Some(to.clone())),
+                    _ => return None,
+                };
+            Some(RefactorStatSide {
+                old_path,
+                new_path,
+                old_oid: has_old_blob.then_some(entry.old_oid),
+                new_oid: has_new_blob.then_some(entry.new_oid),
+            })
+        })
+        .collect::<Vec<_>>();
+    // Fetch every affected blob through one OID-only cat-file process.
+    let mut oid_indices = BTreeMap::<String, usize>::new();
+    let mut specs = Vec::new();
+    let mut register = |oid: &Option<String>| -> Option<usize> {
+        let oid = oid.as_ref()?;
+        let next = specs.len();
+        Some(*oid_indices.entry(oid.clone()).or_insert_with(|| {
+            specs.push(oid.clone());
+            next
+        }))
+    };
+    let indices = sides
+        .iter()
+        .map(|side| (register(&side.old_oid), register(&side.new_oid)))
+        .collect::<Vec<_>>();
+    let timeout = crate::bounded_process::LOCAL_GIT_TIMEOUT;
+    let objects =
+        super::context::cat_file_batch_at(worktree, &specs, u64::MAX, timeout).unwrap_or_default();
+    let take_blob = |index: Option<usize>| match index.and_then(|index| objects.get(index)) {
+        Some(super::context::BatchObject::Object { bytes, .. }) => Some(bytes.clone()),
+        _ => None,
+    };
     let mut stats_by_path = BTreeMap::new();
-    for entry in entries {
-        let (old, new) = match (entry.status.as_bytes().first(), entry.paths.as_slice()) {
-            (Some(b'A'), [path]) => (None, Some(path.as_str())),
-            (Some(b'D'), [path]) => (Some(path.as_str()), None),
-            (Some(b'M' | b'T'), [path]) => (Some(path.as_str()), Some(path.as_str())),
-            (Some(b'R'), [from, to]) => (Some(from.as_str()), Some(to.as_str())),
-            _ => continue,
+    for (side, (old_index, new_index)) in sides.iter().zip(indices) {
+        let old_bytes = if side.old_path.is_none() {
+            Some(Vec::new())
+        } else {
+            take_blob(old_index)
         };
-        if let Some(stats) = refactor_line_stats(worktree, prepared, old, new) {
-            if let (Some(from), Some(to)) = (old, new)
+        let new_bytes = if side.new_path.is_none() {
+            Some(Vec::new())
+        } else {
+            take_blob(new_index)
+        };
+        let stats = refactor_line_stats_from_bytes(
+            side.old_path.as_deref(),
+            side.new_path.as_deref(),
+            old_bytes,
+            new_bytes,
+        );
+        if let Some(stats) = stats {
+            if let (Some(from), Some(to)) = (side.old_path.as_deref(), side.new_path.as_deref())
                 && from != to
             {
                 stats_by_path.insert(from.to_owned(), zero_line_stats(from));
@@ -1329,6 +1416,33 @@ mod tests {
                 .to_string()
                 .contains(path)
         );
+    }
+
+    #[test]
+    fn capture_worktree_changes_matches_separate_capture_and_file_list() {
+        let (_temp, repo) = temp_git_repo();
+        let root = &repo.root;
+        fs::create_dir_all(root.join("dir with space")).unwrap();
+        fs::write(root.join("old name.txt"), "old\n").unwrap();
+        fs::write(root.join("dir with space/keep.txt"), "keep\n").unwrap();
+        fs::write(root.join("binary.dat"), [0u8, 1, 2, 3]).unwrap();
+        test_support::commit_all(root, "base");
+        fs::rename(root.join("old name.txt"), root.join("new name.txt")).unwrap();
+        fs::write(root.join("new name.txt"), "new content\n").unwrap();
+        fs::write(root.join("dir with space/keep.txt"), "changed\n").unwrap();
+        fs::write(root.join("quote'name.txt"), "quoted\n").unwrap();
+        #[cfg(unix)]
+        fs::write(root.join("new\nline.txt"), "line\n").unwrap();
+        fs::write(root.join("binary.dat"), [0u8, 9, 8, 7]).unwrap();
+
+        let (patch, changed) = GitRepo::capture_worktree_changes(root).unwrap();
+        assert_eq!(patch, GitRepo::diff_binary(root).unwrap());
+        assert_eq!(changed, GitRepo::changed_files(root).unwrap());
+        assert!(changed.contains(&"old name.txt".to_owned()));
+        assert!(changed.contains(&"new name.txt".to_owned()));
+        assert!(changed.contains(&"quote'name.txt".to_owned()));
+        #[cfg(unix)]
+        assert!(changed.contains(&"new\nline.txt".to_owned()));
     }
 
     #[test]

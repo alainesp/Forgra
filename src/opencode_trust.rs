@@ -177,8 +177,18 @@ fn dangerous_entries(profiles: &BTreeMap<String, (String, Vec<HarnessRole>)>) ->
 
 // Inherited policies use the configured profile, independently of writable
 // chat grants and any agent override in the composer.
+#[allow(dead_code)]
 pub(crate) fn trusted_role_fingerprint(
     root: &Utf8Path,
+    config: &ForgraConfig,
+    role: HarnessRole,
+) -> Result<Option<String>> {
+    let path = trust_path_for_repo(root)?;
+    trusted_role_fingerprint_at(&path, config, role)
+}
+
+pub(crate) fn trusted_role_fingerprint_at(
+    path: &Utf8Path,
     config: &ForgraConfig,
     role: HarnessRole,
 ) -> Result<Option<String>> {
@@ -188,9 +198,7 @@ pub(crate) fn trusted_role_fingerprint(
     let Some((fingerprint, _)) = full_access_profiles(config).remove(name) else {
         return Ok(None);
     };
-    let record = read_trust_record(&trust_path_for_repo(root)?)
-        .ok()
-        .flatten();
+    let record = read_trust_record(path).ok().flatten();
     Ok(record
         .filter(|r| r.trusts_profile(name, &fingerprint))
         .map(|_| fingerprint))
@@ -201,6 +209,15 @@ pub fn evaluate_opencode_trust(
     config: &ForgraConfig,
 ) -> Result<OpenCodeTrustEvaluation> {
     let trust_path = trust_path_for_repo(repo_root)?;
+    evaluate_opencode_trust_at(trust_path, config)
+}
+
+/// Display evaluation using a trust path resolved from the workspace context.
+/// Authorization paths continue to resolve the repository freshly.
+pub(crate) fn evaluate_opencode_trust_at(
+    trust_path: Utf8PathBuf,
+    config: &ForgraConfig,
+) -> Result<OpenCodeTrustEvaluation> {
     let record = read_trust_record(&trust_path).ok().flatten();
     let repository_trusted = record.is_some();
     let profiles = full_access_profiles(config);
@@ -270,6 +287,10 @@ pub fn repo_is_trusted(repo_root: &Utf8Path) -> bool {
     launch_trust_for_repo(repo_root).repository
 }
 
+pub(crate) fn repo_is_trusted_at(trust_path: &Utf8Path) -> bool {
+    read_trust_record(trust_path).ok().flatten().is_some()
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct AgentScope {
     pub root: Utf8PathBuf,
@@ -310,8 +331,18 @@ impl AgentScope {
         config: ForgraConfig,
     ) -> Result<Option<Self>> {
         let path = trust_path(root, HarnessKind::OpenCode)?;
-        Ok(read_trust_record(&path)?
-            .map(|record| Self::from_record(root, role, agent, path, record, config)))
+        Self::for_config_at(root, &path, role, agent, config)
+    }
+
+    pub(crate) fn for_config_at(
+        root: &Utf8Path,
+        path: &Utf8Path,
+        role: HarnessRole,
+        agent: Option<&str>,
+        config: ForgraConfig,
+    ) -> Result<Option<Self>> {
+        Ok(read_trust_record(path)?
+            .map(|record| Self::from_record(root, role, agent, path.to_owned(), record, config)))
     }
 
     fn from_record(

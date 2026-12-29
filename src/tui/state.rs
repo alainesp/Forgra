@@ -6,6 +6,12 @@ pub(super) const SAVED_TASK_SCROLLBACK_LIMIT: usize = 10_000;
 pub(super) const ACTIVE_TASK_RAW_BUFFER_LIMIT: usize = 1_000_000;
 pub(super) const ACTIVE_TASK_REFRESH_INTERVAL: Duration = Duration::from_millis(500);
 pub(super) const PROJECT_REFRESH_INTERVAL: Duration = Duration::from_secs(5);
+/// Fallback cadence for Git status while focused. The 5-second legacy tick
+/// (explorer, backlog, workflow settings) carries no Git work between probes.
+pub(super) const GIT_STATUS_INTERVAL: Duration = Duration::from_secs(30);
+pub(super) const GIT_HISTORY_INTERVAL: Duration = Duration::from_secs(30);
+pub(super) const CONFIG_PROBE_INTERVAL: Duration = Duration::from_secs(30);
+pub(super) const SKILLS_PROBE_INTERVAL: Duration = Duration::from_secs(30);
 pub(super) const QUIT_AFTER_ABORT_TIMEOUT: Duration = Duration::from_secs(10);
 pub(super) const USER_QUESTION_SUBMISSION_FEEDBACK: Duration = Duration::from_millis(400);
 pub(super) const PLAN_CHOICE_ACTIVATION_DELAY: Duration = Duration::from_millis(400);
@@ -197,6 +203,8 @@ pub(super) struct ProjectRefreshPending {
     pub(super) started_at: Instant,
     pub(super) warned_stale: bool,
     pub(super) invalidated: bool,
+    pub(super) force: bool,
+    pub(super) explicit_load: bool,
 }
 
 pub(super) struct CachedWorkflowTargetSettings {
@@ -207,19 +215,56 @@ pub(super) struct CachedWorkflowTargetSettings {
 
 pub(super) struct ProjectRefreshSnapshot {
     pub(super) explorer_rows: std::result::Result<Vec<ExplorerRow>, String>,
-    pub(super) git_status: std::result::Result<GitStatusSnapshot, String>,
-    pub(super) git_history: std::result::Result<GitHistorySnapshot, String>,
+    /// `None` when the status domain was not due; the cached snapshot stays.
+    pub(super) git_status: Option<std::result::Result<GitStatusSnapshot, String>>,
+    /// `None` when stashes were not requested or their reported count is zero.
+    pub(super) git_stashes: Option<std::result::Result<Vec<GitStashEntry>, String>>,
+    /// `None` when history was not visible/due; the cached snapshot stays.
+    pub(super) git_history: Option<std::result::Result<GitHistorySnapshot, String>>,
     pub(super) backlog_items: std::result::Result<Vec<BacklogItem>, String>,
-    pub(super) claude_skills: Vec<String>,
-    pub(super) skill_names: std::result::Result<Vec<String>, String>,
+    /// `None` when the skills domain was not due.
+    pub(super) claude_skills: Option<Vec<String>>,
+    pub(super) skill_names: Option<std::result::Result<Vec<String>, String>>,
+    pub(super) skills_checked: bool,
     pub(super) worktrees: std::result::Result<WorktreeSnapshot, String>,
+    pub(super) worktree_sizes_included: bool,
     pub(super) forgra_config: Option<(
         crate::harness_config::ForgraConfig,
         Option<crate::codex_trust::CodexTrustEvaluation>,
         Option<crate::opencode_trust::OpenCodeTrustEvaluation>,
         bool,
     )>,
+    pub(super) config_checked: bool,
+    pub(super) config_input_changed: bool,
+    pub(super) config_unreadable: bool,
+    /// Fingerprint computed by this run when the config probe evaluated
+    /// readable inputs successfully.
+    pub(super) config_fingerprint: Option<String>,
+    pub(super) skills_fingerprint: Option<String>,
+    pub(super) repo_context: Option<crate::git::RepoContext>,
+    pub(super) tui_config: Option<(TuiConfig, Option<String>)>,
     pub(super) workflow_target_settings: Option<CachedWorkflowTargetSettings>,
+}
+
+/// Content fingerprints from the last published config/skills probes.
+/// Workers re-evaluate or re-parse only when the freshly computed digest
+/// differs from the stored one.
+#[derive(Debug, Clone, Default)]
+pub(super) struct ProjectRefreshFingerprints {
+    pub(super) config: Option<String>,
+    pub(super) skills: Option<String>,
+}
+
+/// Which domains one project-refresh worker run should load. Computed on the
+/// UI thread from in-memory deadlines; workers never decide visibility.
+#[derive(Debug, Clone, Copy)]
+pub(super) struct ProjectRefreshNeeds {
+    pub(super) status: bool,
+    pub(super) stashes: bool,
+    pub(super) history: bool,
+    pub(super) config: bool,
+    pub(super) skills: bool,
+    pub(super) worktree_sizes: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

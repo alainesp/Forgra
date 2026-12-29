@@ -1833,7 +1833,7 @@ impl TuiApp {
                 },
             )
             .map_err(|error| format!("Saving project tests failed: {error:#}"))?;
-            self.invalidate_pending_project_refresh();
+            self.invalidate_config_inputs();
             self.workflow_overrides = overrides;
             self.publish_workspace_automation();
             self.onboarding = None;
@@ -2017,7 +2017,7 @@ impl TuiApp {
         let git = GitConfig {
             remote_push_after_task_delivery: automation.remote_push_after_task_delivery(),
         };
-        self.invalidate_pending_project_refresh();
+        self.invalidate_config_inputs();
         self.codex_trust_evaluation = evaluate_codex_trust(&self.state_dir, &config).ok();
         self.opencode_trust_evaluation =
             crate::opencode_trust::evaluate_opencode_trust(&self.state_dir, &config).ok();

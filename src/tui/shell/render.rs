@@ -2960,6 +2960,8 @@ impl TuiApp {
                     Some(("loading".into(), FooterTone::Muted))
                 } else if self.git_view.stale {
                     Some(("Refresh failed".into(), FooterTone::Error))
+                } else if self.git_status_dirty {
+                    Some(("refreshing".into(), FooterTone::Muted))
                 } else if self.git_status.is_clean() {
                     Some(("clean".to_owned(), FooterTone::Success))
                 } else {

@@ -7,6 +7,8 @@ use anyhow::{Context, Result, anyhow, bail};
 use camino::{Utf8Path, Utf8PathBuf};
 use serde::{Deserialize, Serialize};
 
+use sha2::{Digest, Sha256};
+
 use crate::git::GitRepo;
 use crate::trust_store::sha256_hex;
 use crate::workflows::types::HarnessKind;
@@ -97,19 +99,143 @@ pub struct SkillRegistry {
 
 impl SkillRegistry {
     pub fn discover(base: &Utf8Path) -> Result<Self> {
-        Self::discover_with_home(base, home_dir())
+        let base_canonical = base.canonicalize_utf8().unwrap_or_else(|_| base.to_owned());
+        let git_root = GitRepo::discover(&base_canonical)?
+            .map(|repo| repo.root.canonicalize_utf8().unwrap_or(repo.root));
+        Self::discover_with_git_root(base, git_root.as_deref())
+    }
+
+    /// Discover without spawning Git when the caller already knows the
+    /// repository root. `None` means the base is not inside a repository.
+    pub(crate) fn discover_with_git_root(
+        base: &Utf8Path,
+        git_root: Option<&Utf8Path>,
+    ) -> Result<Self> {
+        let mut registry = Self::default();
+        for root in skill_search_roots_with_git_root(base, home_dir(), git_root)? {
+            registry.scan_root(&root);
+        }
+        Ok(registry)
     }
 
     pub(crate) fn claude(base: &Utf8Path) -> Result<Self> {
+        let base_canonical = base.canonicalize_utf8().unwrap_or_else(|_| base.to_owned());
+        let git_root = GitRepo::discover(&base_canonical)?
+            .map(|repo| repo.root.canonicalize_utf8().unwrap_or(repo.root));
+        Self::claude_with_git_root(base, git_root.as_deref())
+    }
+
+    pub(crate) fn claude_with_git_root(
+        base: &Utf8Path,
+        git_root: Option<&Utf8Path>,
+    ) -> Result<Self> {
         use crate::claude_trust::{Action, update};
         let mut registry = Self::default();
         if !update(base, Action::Inspect, None).is_ok_and(|g| g.repository) {
             return Ok(registry);
         }
-        for dir in project_scan_dirs(base)?.into_iter().chain(home_dir()) {
+        for dir in project_scan_dirs_with_git_root(base, git_root)?
+            .into_iter()
+            .chain(home_dir())
+        {
             registry.scan_root(&dir.join(".claude/skills"));
         }
         Ok(registry)
+    }
+
+    /// Claude-gated discovery using the workspace repository context. Only the
+    /// display cache calls this; launch authorization still verifies freshly.
+    pub(crate) fn claude_with_context(
+        base: &Utf8Path,
+        context: &crate::git::RepoContext,
+    ) -> Result<Self> {
+        let mut registry = Self::default();
+        if !crate::claude_trust::repository_trusted_with_context(context)
+            .is_ok_and(|trusted| trusted)
+        {
+            return Ok(registry);
+        }
+        for dir in project_scan_dirs_with_git_root(base, Some(context.root.as_path()))?
+            .into_iter()
+            .chain(home_dir())
+        {
+            registry.scan_root(&dir.join(".claude/skills"));
+        }
+        Ok(registry)
+    }
+
+    /// Path-and-metadata manifest over every scan root (project, global, and
+    /// Claude-gated). Comparing fingerprints lets callers skip re-parsing
+    /// unchanged skill files; a changed manifest may still parse to the
+    /// same names, which is safe (just a re-parse).
+    #[allow(dead_code)]
+    pub(crate) fn manifest_fingerprint(base: &Utf8Path) -> Result<String> {
+        let base_canonical = base.canonicalize_utf8().unwrap_or_else(|_| base.to_owned());
+        let git_root = GitRepo::discover(&base_canonical)?
+            .map(|repo| repo.root.canonicalize_utf8().unwrap_or(repo.root));
+        Self::manifest_fingerprint_with_git_root(base, git_root.as_deref())
+    }
+
+    /// Manifest check using an already-resolved Git root. `None` is the
+    /// ordinary outside-repository state and performs no Git lookup.
+    pub(crate) fn manifest_fingerprint_with_git_root(
+        base: &Utf8Path,
+        git_root: Option<&Utf8Path>,
+    ) -> Result<String> {
+        let project_dirs = project_scan_dirs_with_git_root(base, git_root)?;
+        let mut roots = Vec::new();
+        for dir in &project_dirs {
+            for root in PROJECT_SKILL_ROOTS {
+                roots.push(dir.join(root));
+            }
+            roots.push(dir.join(".claude/skills"));
+        }
+        if let Some(home) = home_dir() {
+            for root in GLOBAL_SKILL_ROOTS {
+                roots.push(home.join(root));
+            }
+            roots.push(home.join(".claude/skills"));
+        }
+        let mut hasher = Sha256::new();
+        for root in &roots {
+            hasher.update(root.as_str().as_bytes());
+            hasher.update(b"\0");
+            let mut entries = match fs::read_dir(root) {
+                Ok(entries) => entries
+                    .filter_map(|entry| {
+                        entry
+                            .ok()
+                            .and_then(|entry| Utf8PathBuf::from_path_buf(entry.path()).ok())
+                    })
+                    .collect::<Vec<_>>(),
+                Err(_) => continue,
+            };
+            entries.sort();
+            for entry in entries {
+                if !entry.is_dir() {
+                    continue;
+                }
+                hasher.update(entry.as_str().as_bytes());
+                match fs::metadata(entry.join(SKILL_FILE)) {
+                    Ok(metadata) => {
+                        hasher.update(metadata.len().to_le_bytes());
+                        if let Ok(modified) = metadata.modified()
+                            && let Ok(elapsed) = modified.duration_since(std::time::UNIX_EPOCH)
+                        {
+                            hasher.update(elapsed.as_secs().to_le_bytes());
+                            hasher.update(elapsed.subsec_nanos().to_le_bytes());
+                        }
+                    }
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                        hasher.update(b"absent");
+                    }
+                    Err(error) => {
+                        hasher.update(format!("{error:?}").as_bytes());
+                    }
+                }
+            }
+        }
+        Ok(format!("{:x}", hasher.finalize()))
     }
 
     pub fn discover_with_home(base: &Utf8Path, home: Option<Utf8PathBuf>) -> Result<Self> {
@@ -300,8 +426,19 @@ fn frontmatter(text: &str) -> Result<Option<String>> {
 }
 
 fn skill_search_roots(base: &Utf8Path, home: Option<Utf8PathBuf>) -> Result<Vec<Utf8PathBuf>> {
+    let base_canonical = base.canonicalize_utf8().unwrap_or_else(|_| base.to_owned());
+    let git_root = GitRepo::discover(&base_canonical)?
+        .map(|repo| repo.root.canonicalize_utf8().unwrap_or(repo.root));
+    skill_search_roots_with_git_root(base, home, git_root.as_deref())
+}
+
+fn skill_search_roots_with_git_root(
+    base: &Utf8Path,
+    home: Option<Utf8PathBuf>,
+    git_root: Option<&Utf8Path>,
+) -> Result<Vec<Utf8PathBuf>> {
     let mut roots = Vec::new();
-    for project_dir in project_scan_dirs(base)? {
+    for project_dir in project_scan_dirs_with_git_root(base, git_root)? {
         for root in PROJECT_SKILL_ROOTS {
             roots.push(project_dir.join(root));
         }
@@ -314,11 +451,14 @@ fn skill_search_roots(base: &Utf8Path, home: Option<Utf8PathBuf>) -> Result<Vec<
     Ok(roots)
 }
 
-fn project_scan_dirs(base: &Utf8Path) -> Result<Vec<Utf8PathBuf>> {
+fn project_scan_dirs_with_git_root(
+    base: &Utf8Path,
+    git_root: Option<&Utf8Path>,
+) -> Result<Vec<Utf8PathBuf>> {
     let base = base.canonicalize_utf8().unwrap_or_else(|_| base.to_owned());
-    let Some(git_root) =
-        GitRepo::discover(&base)?.map(|repo| repo.root.canonicalize_utf8().unwrap_or(repo.root))
-    else {
+    let git_root =
+        git_root.map(|root| root.canonicalize_utf8().unwrap_or_else(|_| root.to_owned()));
+    let Some(git_root) = git_root else {
         return Ok(vec![base]);
     };
 
@@ -355,6 +495,21 @@ mod tests {
     use crate::test_support::temp_git_repo;
 
     use super::*;
+
+    #[test]
+    fn manifest_fingerprint_changes_only_with_skill_files() {
+        let (_temp, base) = temp_git_repo();
+        let root = base.join(".agents/skills/demo");
+        fs::create_dir_all(&root).unwrap();
+        let file = root.join("SKILL.md");
+        fs::write(&file, "name: demo\n").unwrap();
+        let first = SkillRegistry::manifest_fingerprint(&base).unwrap();
+        let again = SkillRegistry::manifest_fingerprint(&base).unwrap();
+        assert_eq!(first, again);
+        fs::write(&file, "name: demo-renamed\n").unwrap();
+        let changed = SkillRegistry::manifest_fingerprint(&base).unwrap();
+        assert_ne!(first, changed);
+    }
 
     #[test]
     fn validates_skill_names() {

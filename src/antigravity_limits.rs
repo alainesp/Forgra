@@ -55,6 +55,26 @@ where
     Ok(T::deserialize(value).ok())
 }
 
+/// Map a requested Antigravity model name to its coarse quota group.
+pub(crate) fn quota_group_for_model(model: &str) -> Option<&'static str> {
+    let name = model.to_ascii_lowercase();
+    let trimmed = name.trim();
+    if trimmed.is_empty() || trimmed == "auto" {
+        return None;
+    }
+    let words: Vec<&str> = name.split(|c: char| !c.is_ascii_alphanumeric()).collect();
+    if words
+        .iter()
+        .any(|word| matches!(*word, "gemini" | "neon" | "carbon" | "hydrogen" | "argon"))
+    {
+        Some("gemini")
+    } else if words.iter().any(|word| matches!(*word, "claude" | "gpt")) {
+        Some("3p")
+    } else {
+        None
+    }
+}
+
 impl Bucket {
     pub(crate) fn resets_at(&self, sampled_at: i64) -> Option<i64> {
         self.reset_time
@@ -229,6 +249,27 @@ pub(crate) mod tests {
 
     use std::path::PathBuf;
     const USAGE: &[u8] = include_bytes!("../tests/fixtures/agy_usage.json");
+
+    #[test]
+    fn quota_group_maps_gemini_family_and_third_party_models() {
+        for model in [
+            "Gemini",
+            "gemini-2.5-pro",
+            "Neon",
+            "Gemini 4 Carbon (High)",
+            "Hydrogen",
+            "Argon",
+            "orchestrator (Argon)",
+        ] {
+            assert_eq!(quota_group_for_model(model), Some("gemini"), "{model}");
+        }
+        for model in ["Claude Sonnet", "claude-opus-4", "GPT-5", "gpt-mini"] {
+            assert_eq!(quota_group_for_model(model), Some("3p"), "{model}");
+        }
+        for model in ["", "   ", "auto", "Auto", "unknown-model", "orch"] {
+            assert_eq!(quota_group_for_model(model), None, "{model}");
+        }
+    }
 
     #[test]
     fn usage_1_5_30_keeps_only_reported_buckets_with_no_model_or_argon() {

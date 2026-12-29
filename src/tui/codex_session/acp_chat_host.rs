@@ -1554,10 +1554,10 @@ impl TuiApp {
                 summary,
                 responder,
             } => {
-                let stale = !self
+                let stale = self
                     .codex_session_tab_ref_by_id(tab_id)
                     .and_then(|tab| tab.opencode_host.as_ref())
-                    .is_some_and(|host| host.generation() == generation);
+                    .is_none_or(|host| host.generation() != generation);
                 if stale {
                     let _ = responder.send(false);
                     return;

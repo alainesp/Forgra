@@ -3,7 +3,10 @@ use crate::acp::live_usage::LiveUsageStore;
 use crate::artifacts::{ArtifactStore, StepStatus, StepUserAnswerKind, TaskStatus, read_json};
 use crate::task_runner::{StepHarnessOverride, TaskControl, TaskEvent, TaskOptions, TaskRunner};
 use crate::user_questions::{QueuedUserQuestion, user_question_answer_payload};
-use crate::workflows::types::{StepAutomationMode, WorkflowGraph, WorkflowInput};
+use crate::workflows::types::{
+    GateResult, PermissionPosture, Step, StepAutomationMode, StepMode, Workflow, WorkflowGraph,
+    WorkflowInput,
+};
 
 const INTERVIEW: &str = include_str!("../../../tests/fixtures/antigravity-plan-interview.md");
 const DRAFT: &str =
@@ -247,7 +250,13 @@ async fn acp_live_plan_interview_keeps_one_worker_and_resets_clarification_after
         "# Preview\n\nExpand the summary. Read preview.toml."
     );
     assert_eq!(requests(&shim, "session/new").len(), 2);
-    assert_eq!(shim.records().len(), 2);
+    assert_eq!(
+        shim.records()
+            .iter()
+            .filter(|record| !record.args.iter().any(|arg| arg == "usage"))
+            .count(),
+        2
+    );
     let meta = store.read_metadata()?;
     let plan = meta.latest_step_execution("plan").unwrap();
     assert_eq!(plan.requests.len(), 2);
@@ -327,5 +336,149 @@ async fn acp_plan_cancel_while_waiting_does_not_submit_or_restart() -> Result<()
         store.read_metadata()?.step("implement").unwrap().status,
         StepStatus::Pending
     );
+    Ok(())
+}
+
+struct SingleAntigravityJsonWorkflow {
+    step: Step,
+}
+
+impl Workflow for SingleAntigravityJsonWorkflow {
+    fn id(&self) -> &'static str {
+        "antigravity_json"
+    }
+
+    fn description(&self) -> &'static str {
+        "single Antigravity JSON step"
+    }
+
+    fn graph(&self, _input: &WorkflowInput) -> Result<WorkflowGraph> {
+        WorkflowGraph::new(vec![self.step.clone()])
+    }
+}
+
+fn prepare_antigravity_json(
+    replies: &[&str],
+    structured_repair_retries: u32,
+) -> Result<(HarnessCliShim, TaskRunner)> {
+    let shim = HarnessCliShim::new(ShimMode::AcpQuestions);
+    fs::write(
+        shim.record_path.with_extension("script"),
+        replies
+            .iter()
+            .map(|&s| json!(s).to_string())
+            .collect::<Vec<_>>()
+            .join("\n"),
+    )?;
+    let mut step = Step::harness::<GateResult>(
+        "review",
+        HarnessKind::Antigravity,
+        "workflow.ask.ask",
+        Vec::new(),
+        StepMode::ReadOnly,
+        Duration::from_secs(20),
+        PermissionPosture::ReadOnly,
+    )?;
+    step.retries.process_retries = 0;
+    step.retries.structured_repair_retries = structured_repair_retries;
+    let runner = TaskRunner::new(
+        crate::registry::WorkflowRegistry::new(vec![
+            Box::new(SingleAntigravityJsonWorkflow { step }) as Box<dyn Workflow>,
+        ])?,
+        HarnessAdapterMap::real(),
+    );
+    Ok((shim, runner))
+}
+
+async fn run_antigravity_json(
+    target: &Utf8Path,
+    replies: &[&str],
+    structured_repair_retries: u32,
+) -> Result<(
+    HarnessCliShim,
+    crate::task_runner::TaskOutcome,
+    ArtifactStore,
+)> {
+    let (shim, runner) = prepare_antigravity_json(replies, structured_repair_retries)?;
+    let outcome = tokio::time::timeout(
+        Duration::from_secs(90),
+        runner.start(
+            "antigravity_json",
+            WorkflowInput {
+                user_prompt: "Inspect the repository".into(),
+                target: target.to_path_buf(),
+                input: None,
+                image_attachments: Vec::new(),
+            },
+            1,
+        ),
+    )
+    .await??;
+    let store = ArtifactStore::open(target, outcome.task_id)?;
+    Ok((shim, outcome, store))
+}
+
+#[tokio::test]
+async fn antigravity_json_banner_stops_without_structured_repair_and_keeps_worktree() -> Result<()>
+{
+    let (_temp, target) = crate::test_support::temp_git_repo();
+    let (shim, outcome, store) = run_antigravity_json(
+        &target,
+        &["⚠ Individual quota reached. Your quota will reset soon."],
+        2,
+    )
+    .await?;
+    assert_eq!(outcome.status, TaskStatus::Stopped);
+    assert_eq!(requests(&shim, "session/prompt").len(), 1);
+    let metadata = store.read_metadata()?;
+    let step = metadata.step("review").unwrap();
+    assert_eq!(step.status, StepStatus::Blocked);
+    assert_eq!(step.retry_state.structured_repair_retries_used, 0);
+    let error = step.error.as_deref().expect("quota stop message");
+    assert!(error.contains("Individual quota reached"), "{error}");
+    let worktree = step.worktree.as_ref().expect("retained worktree");
+    assert!(worktree.is_dir(), "{worktree}");
+    assert!(
+        fs::read_to_string(store.stderr_path("review"))
+            .unwrap()
+            .contains("Individual quota reached")
+    );
+    assert!(
+        fs::read_to_string(store.step_transcript_path("review"))
+            .unwrap()
+            .contains("Individual quota reached")
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn antigravity_json_invalid_output_still_enters_structured_repair() -> Result<()> {
+    let (_temp, target) = crate::test_support::temp_git_repo();
+    let (shim, outcome, store) = run_antigravity_json(
+        &target,
+        &["not json", r#"{"passed":true,"summary":"ok"}"#],
+        2,
+    )
+    .await?;
+    assert_eq!(outcome.status, TaskStatus::Completed);
+    assert_eq!(requests(&shim, "session/prompt").len(), 2);
+    let metadata = store.read_metadata()?;
+    let step = metadata.step("review").unwrap();
+    assert_eq!(step.status, StepStatus::Completed);
+    assert_eq!(step.retry_state.structured_repair_retries_used, 1);
+    Ok(())
+}
+
+#[tokio::test]
+async fn antigravity_json_valid_output_completes() -> Result<()> {
+    let (_temp, target) = crate::test_support::temp_git_repo();
+    let (shim, outcome, store) =
+        run_antigravity_json(&target, &[r#"{"passed":true,"summary":"ok"}"#], 2).await?;
+    assert_eq!(outcome.status, TaskStatus::Completed);
+    assert_eq!(requests(&shim, "session/prompt").len(), 1);
+    let metadata = store.read_metadata()?;
+    let step = metadata.step("review").unwrap();
+    assert_eq!(step.status, StepStatus::Completed);
+    assert_eq!(step.retry_state.structured_repair_retries_used, 0);
     Ok(())
 }

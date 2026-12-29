@@ -4082,7 +4082,9 @@ impl TaskRunner {
                     }
                     Err(error) => {
                         if is_patch_capture_budget_error(&error) {
-                            StepDisposition::BlockedImmediate(format!("{error:#}"))
+                            let message = format!("{error:#}");
+                            record_step_block_diagnostic(&store, &metadata, &step.id, &message)?;
+                            StepDisposition::BlockedImmediate(message)
                         } else {
                             if is_provider_rate_limit_stop(&error) {
                                 return Ok(metadata);
@@ -4177,6 +4179,7 @@ impl TaskRunner {
                     }
                     step_meta.mark_blocked(message.clone());
                 })?;
+                record_step_block_diagnostic(&store, &metadata, &step_id, &message)?;
                 blocked_worktree::block(
                     &store,
                     &mut metadata,
@@ -4519,6 +4522,7 @@ impl TaskRunner {
                     cwd: cwd.clone(),
                     codex_process_owner: options.codex_process_owner.clone(),
                     project_environment: options.project_environment.clone(),
+                    model: harness_options.model.clone(),
                 },
                 store,
                 metadata,
@@ -4611,18 +4615,29 @@ impl TaskRunner {
                         apply_parent_patch_after_refresh,
                         &mut logs,
                     )
-                    .await?
+                    .await
                 {
-                    LifecycleWorktreeRefreshOutcome::Ready => {}
-                    LifecycleWorktreeRefreshOutcome::Waiting => {
+                    Ok(LifecycleWorktreeRefreshOutcome::Ready) => {}
+                    Ok(LifecycleWorktreeRefreshOutcome::Waiting) => {
                         logs.flush_attempt_transcript(store, &step.id, attempt)?;
                         logs.flush_logs(store, &step.id)?;
                         return Ok(StepDisposition::WaitingForUser);
                     }
-                    LifecycleWorktreeRefreshOutcome::Blocked(message) => {
+                    Ok(LifecycleWorktreeRefreshOutcome::Blocked(message)) => {
                         logs.flush_attempt_transcript(store, &step.id, attempt)?;
                         store.write_logs(&step.id, &logs.stdout, &logs.stderr)?;
+                        record_step_block_diagnostic(store, metadata, &step.id, &message)?;
                         return Ok(StepDisposition::BlockedImmediate(message));
+                    }
+                    Err(error) => {
+                        logs.flush_attempt_transcript(store, &step.id, attempt)?;
+                        logs.flush_logs(store, &step.id)?;
+                        let message = format!("{error:#}");
+                        record_step_block_diagnostic(store, metadata, &step.id, &message)?;
+                        if is_patch_capture_budget_error(&error) {
+                            return Ok(StepDisposition::BlockedImmediate(message));
+                        }
+                        return Err(error);
                     }
                 }
             }
@@ -4656,7 +4671,18 @@ impl TaskRunner {
                     .await;
                 logs.flush_attempt_transcript(store, &step.id, attempt)?;
                 logs.flush_logs(store, &step.id)?;
-                match preflight? {
+                let preflight = match preflight {
+                    Ok(preflight) => preflight,
+                    Err(error) => {
+                        let message = format!("{error:#}");
+                        record_step_block_diagnostic(store, metadata, &step.id, &message)?;
+                        if is_patch_capture_budget_error(&error) {
+                            return Ok(StepDisposition::BlockedImmediate(message));
+                        }
+                        return Err(error);
+                    }
+                };
+                match preflight {
                     ImplementPreflightOutcome::Ready { prompt_note } => {
                         let execution = metadata
                             .latest_step_execution(&step.id)
@@ -4686,9 +4712,11 @@ impl TaskRunner {
                         return Ok(StepDisposition::WaitingForUser);
                     }
                     ImplementPreflightOutcome::HardBlock(message) => {
+                        record_step_block_diagnostic(store, metadata, &step.id, &message)?;
                         return Ok(StepDisposition::BlockedImmediate(message));
                     }
                     ImplementPreflightOutcome::Blocked(message) => {
+                        record_step_block_diagnostic(store, metadata, &step.id, &message)?;
                         return Ok(StepDisposition::Blocked(message));
                     }
                 }
@@ -4826,6 +4854,7 @@ impl TaskRunner {
                             .workspace
                             .project_environment
                             .clone(),
+                        model: request.options.model.clone(),
                     },
                     store,
                     metadata,
@@ -5551,6 +5580,23 @@ impl TaskRunner {
         };
         let mut replay = PatchReplay::load(store, metadata, step, cwd)?;
         let retry_patch = replay.phase_file.with_file_name(RETRY_PREFLIGHT_PATCH);
+        let saved_retry_patch = read_optional_preflight_patch(&retry_patch)?;
+        if implement_preflight_fast_path_ready(
+            step,
+            store,
+            metadata,
+            &replay,
+            review_input.as_deref(),
+            delivery_rework,
+            saved_retry_patch.as_deref(),
+            repo,
+            cwd,
+        )? {
+            logs.push_stdout(
+                "workflow implement preflight: retained worktree already at target HEAD; skipping replay",
+            );
+            return Ok(ImplementPreflightOutcome::Ready { prompt_note: None });
+        }
         let patch = if let Some(saved) = &mut replay.pending {
             saved
                 .original_patch
@@ -5565,7 +5611,7 @@ impl TaskRunner {
             ));
             fs::read_to_string(&path)
                 .with_context(|| format!("reading submitted delivery patch {path}"))?
-        } else if let Some(patch) = read_optional_preflight_patch(&retry_patch)? {
+        } else if let Some(patch) = saved_retry_patch {
             patch
         } else {
             anyhow::ensure!(
@@ -6049,7 +6095,7 @@ impl TaskRunner {
             ensure_step_attempt_transcript_artifact(store, metadata, &step.id, attempt)?;
             if workflow_lifecycle_refresh_applies(step) {
                 let mut logs = StepLogBuffer::default();
-                match self
+                let outcome = self
                     .run_workflow_lifecycle_worktree_refresh(
                         step,
                         graph,
@@ -6064,21 +6110,25 @@ impl TaskRunner {
                         apply_parent_patch_after_refresh,
                         &mut logs,
                     )
-                    .await?
-                {
-                    LifecycleWorktreeRefreshOutcome::Ready => {
-                        logs.flush_attempt_transcript(store, &step.id, attempt)?;
-                        logs.flush_logs(store, &step.id)?;
-                    }
-                    LifecycleWorktreeRefreshOutcome::Waiting => {
-                        logs.flush_attempt_transcript(store, &step.id, attempt)?;
-                        logs.flush_logs(store, &step.id)?;
+                    .await;
+                logs.flush_attempt_transcript(store, &step.id, attempt)?;
+                logs.flush_logs(store, &step.id)?;
+                match outcome {
+                    Ok(LifecycleWorktreeRefreshOutcome::Ready) => {}
+                    Ok(LifecycleWorktreeRefreshOutcome::Waiting) => {
                         return Ok(StepDisposition::WaitingForUser);
                     }
-                    LifecycleWorktreeRefreshOutcome::Blocked(message) => {
-                        logs.flush_attempt_transcript(store, &step.id, attempt)?;
-                        logs.flush_logs(store, &step.id)?;
+                    Ok(LifecycleWorktreeRefreshOutcome::Blocked(message)) => {
+                        record_step_block_diagnostic(store, metadata, &step.id, &message)?;
                         return Ok(StepDisposition::BlockedImmediate(message));
+                    }
+                    Err(error) => {
+                        let message = format!("{error:#}");
+                        record_step_block_diagnostic(store, metadata, &step.id, &message)?;
+                        if is_patch_capture_budget_error(&error) {
+                            return Ok(StepDisposition::BlockedImmediate(message));
+                        }
+                        return Err(error);
                     }
                 }
             }
@@ -6894,6 +6944,7 @@ impl TaskRunner {
                 cwd: request.cwd.clone(),
                 codex_process_owner: request.execution.workspace.codex_process_owner.clone(),
                 project_environment: request.execution.workspace.project_environment.clone(),
+                model: request.options.model.clone(),
             },
             store,
             metadata,
@@ -7646,7 +7697,7 @@ impl TaskRunner {
                 .unwrap_or(1);
             ensure_step_attempt_transcript_artifact(store, metadata, &step.id, attempt)?;
             let mut logs = StepLogBuffer::default();
-            match self
+            let outcome = self
                 .run_workflow_lifecycle_worktree_refresh(
                     step,
                     graph,
@@ -7661,21 +7712,25 @@ impl TaskRunner {
                     apply_parent_patch_after_refresh,
                     &mut logs,
                 )
-                .await?
-            {
-                LifecycleWorktreeRefreshOutcome::Ready => {
-                    logs.flush_attempt_transcript(store, &step.id, attempt)?;
-                    logs.flush_logs(store, &step.id)?;
-                }
-                LifecycleWorktreeRefreshOutcome::Waiting => {
-                    logs.flush_attempt_transcript(store, &step.id, attempt)?;
-                    logs.flush_logs(store, &step.id)?;
+                .await;
+            logs.flush_attempt_transcript(store, &step.id, attempt)?;
+            logs.flush_logs(store, &step.id)?;
+            match outcome {
+                Ok(LifecycleWorktreeRefreshOutcome::Ready) => {}
+                Ok(LifecycleWorktreeRefreshOutcome::Waiting) => {
                     return Ok(StepDisposition::WaitingForUser);
                 }
-                LifecycleWorktreeRefreshOutcome::Blocked(message) => {
-                    logs.flush_attempt_transcript(store, &step.id, attempt)?;
-                    logs.flush_logs(store, &step.id)?;
+                Ok(LifecycleWorktreeRefreshOutcome::Blocked(message)) => {
+                    record_step_block_diagnostic(store, metadata, &step.id, &message)?;
                     return Ok(StepDisposition::BlockedImmediate(message));
+                }
+                Err(error) => {
+                    let message = format!("{error:#}");
+                    record_step_block_diagnostic(store, metadata, &step.id, &message)?;
+                    if is_patch_capture_budget_error(&error) {
+                        return Ok(StepDisposition::BlockedImmediate(message));
+                    }
+                    return Err(error);
                 }
             }
         }
@@ -10260,6 +10315,27 @@ fn stop_run(store: &ArtifactStore, metadata: &mut TaskMetadata) -> Result<()> {
     store.set_task_status(metadata, TaskStatus::Stopped)
 }
 
+fn record_step_block_diagnostic(
+    store: &ArtifactStore,
+    metadata: &TaskMetadata,
+    step_id: &str,
+    message: &str,
+) -> Result<()> {
+    let message = redact_secrets(message);
+    store.append_stderr_log(step_id, &format!("{message}\n"))?;
+    let attempt = metadata
+        .step(step_id)
+        .map(|step| step.attempts.max(1))
+        .unwrap_or(1);
+    store.append_attempt_transcript_segment(
+        step_id,
+        attempt,
+        TranscriptStreamKind::Stderr,
+        &format!("{message}\n"),
+    )?;
+    Ok(())
+}
+
 fn stop_step_for_provider_rate_limit(
     store: &ArtifactStore,
     metadata: &mut TaskMetadata,
@@ -10309,6 +10385,55 @@ fn fail_step(
         step_meta.mark_failed(message);
     })?;
     stop_run(store, metadata)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn implement_preflight_fast_path_ready(
+    step: &Step,
+    store: &ArtifactStore,
+    metadata: &TaskMetadata,
+    replay: &PatchReplay,
+    review_input: Option<&str>,
+    delivery_rework: Option<u32>,
+    saved_retry_patch: Option<&str>,
+    repo: &GitRepo,
+    cwd: &Utf8Path,
+) -> Result<bool> {
+    if review_input.is_some()
+        || replay.pending.is_some()
+        || delivery_rework.is_some()
+        || saved_retry_patch.is_some()
+    {
+        return Ok(false);
+    }
+    if !GitRepo::conflicted_paths_at(cwd)?.is_empty() {
+        return Ok(false);
+    }
+    if GitRepo::head_sha_at(cwd)? != repo.head_sha()? {
+        return Ok(false);
+    }
+    Ok(plan_initial_patch_ready(step, store, metadata, cwd))
+}
+
+fn plan_initial_patch_ready(
+    step: &Step,
+    store: &ArtifactStore,
+    metadata: &TaskMetadata,
+    cwd: &Utf8Path,
+) -> bool {
+    if step.id != metadata.active_implementation()
+        || !plan_subtasks::before_first_mutation(metadata)
+    {
+        return true;
+    }
+    let patch = match plan_subtasks::initial_patch(store, metadata) {
+        Ok(patch) => patch,
+        Err(_) => return false,
+    };
+    if patch.trim().is_empty() {
+        return true;
+    }
+    GitRepo::check_reverse_patch_applied_at(cwd, &patch).unwrap_or(false)
 }
 
 fn read_optional_preflight_patch(path: &Utf8Path) -> Result<Option<String>> {

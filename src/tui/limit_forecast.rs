@@ -1037,6 +1037,7 @@ mod tests {
                             resets_at_epoch_secs: weekly_resets_at_epoch_secs,
                         },
                     ],
+                    detail: None,
                 },
                 0,
             ),

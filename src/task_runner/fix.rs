@@ -710,13 +710,7 @@ pub(super) async fn cleanup(
         )?;
         let paths: BTreeSet<_> = std::str::from_utf8(&raw)?
             .split_terminator('\0')
-            .filter(|p| {
-                p.starts_with("generated-")
-                    || matches!(
-                        p.split('/').next(),
-                        Some("target" | "dist" | "build" | "node_modules" | "__pycache__")
-                    )
-            })
+            .filter(|p| is_generated_cleanup_candidate(p))
             .map(str::to_owned)
             .collect();
         ensure!(
@@ -788,6 +782,34 @@ pub(super) async fn cleanup(
     Ok(
         "Omitted the approved generated files from a new snapshot and verified patch capture. The original snapshot is retained.",
     )
+}
+
+pub(super) fn is_generated_cleanup_candidate(path: &str) -> bool {
+    if path.starts_with("generated-") {
+        return true;
+    }
+    let components: Vec<&str> = path.split('/').collect();
+    if components.len() < 2 {
+        return false;
+    }
+    let directories = &components[..components.len() - 1];
+    if directories.iter().any(|component| {
+        matches!(
+            *component,
+            "CMakeFiles" | "__pycache__" | "node_modules" | "target" | "build" | "dist"
+        )
+    }) {
+        return true;
+    }
+    let mut seen_out = false;
+    for component in directories {
+        if *component == "out" {
+            seen_out = true;
+        } else if seen_out && component.starts_with("build-") {
+            return true;
+        }
+    }
+    false
 }
 
 fn snapshot_digest(
@@ -876,4 +898,144 @@ fn checks_summary(tests: &RunTestsResult) -> String {
         }
     }
     summary
+}
+
+#[cfg(test)]
+mod cleanup_tests {
+    use super::is_generated_cleanup_candidate;
+    use super::*;
+    use crate::artifacts::{
+        BlockedWorktreeRecovery, StepStatus, StepTaskMetadata, TaskKind, TaskMetadata, TaskStatus,
+        utf8_path_buf,
+    };
+    use crate::git::GitRepo;
+    use crate::workflows::types::{
+        HarnessKind, ImplementationResult, PermissionPosture, Step, StepMode, WorkflowGraph,
+    };
+
+    #[test]
+    fn cleanup_matches_generated_directory_components() {
+        for path in [
+            "generated-report.txt",
+            "target/debug/app.o",
+            "dist/bundle.js",
+            "build/output.bin",
+            "node_modules/pkg/index.js",
+            "__pycache__/mod.pyc",
+            "SIMDLib/generate/pkware_securezip/out/build-clang/CMakeFiles/obj.o",
+            "foo/out/build-clang/main.o",
+            "src/nested/target/debug/lib.rlib",
+            "a/b/node_modules/left-pad/index.js",
+            "deep/CMakeFiles/CMakeCache.txt",
+            "out/build-release/nested/file.o",
+        ] {
+            assert!(is_generated_cleanup_candidate(path), "{path}");
+        }
+    }
+
+    #[test]
+    fn cleanup_ignores_source_files_and_filename_components() {
+        for path in [
+            "src/build_helpers.rs",
+            "foo/out/build-clang-config.txt",
+            "src/main.rs",
+            "build",
+            "target",
+            "notes/distribution.md",
+            "src/outside/build-clang/main.c",
+            "rebuild/file.txt",
+            "mybuild/file.o",
+        ] {
+            assert!(!is_generated_cleanup_candidate(path), "{path}");
+        }
+    }
+
+    #[tokio::test]
+    async fn cleanup_rehearses_approved_generated_omission_from_over_budget_snapshot() -> Result<()>
+    {
+        let (_temp, target) = crate::test_support::temp_git_repo();
+        let implement = Step::harness::<ImplementationResult>(
+            "implement",
+            HarnessKind::FakeCodex,
+            "workflow.plan_implement_review.implement",
+            Vec::new(),
+            StepMode::Mutating,
+            Duration::from_secs(1),
+            PermissionPosture::WorkspaceWrite,
+        )?
+        .with_harness_role(HarnessRole::WorkflowImplement);
+        let mut metadata = TaskMetadata::new("single", target.clone(), None, TaskKind::Workflow, 1);
+        metadata.status = TaskStatus::Blocked;
+        metadata.set_test_graph(WorkflowGraph::new(vec![implement.clone()])?);
+        let mut step_meta = StepTaskMetadata::pending(&implement);
+        step_meta.status = StepStatus::Blocked;
+        step_meta.error = Some(
+            "patch capture rejected 800 non-ignored untracked paths totaling 32000 UTF-8 bytes; the limit is 24576 bytes; first 10 sorted paths: out/build-clang/CMakeFiles/file-0000.o".into(),
+        );
+        metadata.steps = vec![step_meta];
+        let store = ArtifactStore::create(&target, &metadata)?;
+        let repo = GitRepo::require(&target)?;
+        let worktree = repo.create_worktree(metadata.id, TASK_WORKTREE_STEP_ID)?;
+        let generated = worktree.join("out/build-clang/CMakeFiles");
+        fs::create_dir_all(&generated)?;
+        for index in 0..800 {
+            fs::write(generated.join(format!("file-{index:04}.o")), "x")?;
+        }
+        let source_file = worktree.join("src/build_helpers.rs");
+        fs::create_dir_all(source_file.parent().unwrap())?;
+        fs::write(&source_file, "pub fn helper() {}\n")?;
+        let snapshot = tempfile::Builder::new()
+            .prefix("blocked-worktree-")
+            .tempdir_in(store.root())?;
+        let directory = utf8_path_buf(snapshot.path().to_owned(), "cleanup snapshot")?;
+        crate::git::recovery::capture(&worktree, &directory, metadata.id)?;
+        let original_folder = directory.join("files");
+        let _kept = snapshot.keep();
+        metadata.worktree_recovery = Some(BlockedWorktreeRecovery {
+            folder: original_folder.clone(),
+            steps: vec!["implement".into()],
+            pending_release: None,
+            release_step: None,
+            restore_step: None,
+            restore_in_progress: false,
+        });
+        store.replace_metadata(&metadata)?;
+
+        let reviewed = Arc::new(std::sync::Mutex::new(None));
+        let reviewed_for_callback = reviewed.clone();
+        let review = move |request: Review| {
+            *reviewed_for_callback.lock().unwrap() = Some(request.markdown);
+            let _ = request.approve.try_send(());
+        };
+        let progress = |_step: &'static str| {};
+        let token = CancellationToken::new();
+        let summary = cleanup(&store, &metadata, &review, &token, &progress).await?;
+
+        assert!(
+            summary.contains("Omitted the approved generated files"),
+            "{summary}"
+        );
+        let reviewed = reviewed.lock().unwrap().clone().expect("review prompt");
+        assert!(
+            reviewed.contains("out/build-clang/CMakeFiles/file-0000.o"),
+            "{reviewed}"
+        );
+        assert!(!reviewed.contains("src/build_helpers.rs"), "{reviewed}");
+        let updated = store.read_metadata()?;
+        let saved = updated.worktree_recovery.as_ref().expect("saved recovery");
+        assert_ne!(saved.folder, original_folder);
+        assert!(
+            original_folder
+                .join("out/build-clang/CMakeFiles/file-0000.o")
+                .is_file()
+        );
+        assert!(
+            !saved
+                .folder
+                .join("out/build-clang/CMakeFiles/file-0000.o")
+                .exists()
+        );
+        assert!(saved.folder.join("src/build_helpers.rs").is_file());
+        Ok(())
+    }
 }

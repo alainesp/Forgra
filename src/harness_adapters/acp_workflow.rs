@@ -1330,6 +1330,16 @@ pub(super) async fn execute(request: HarnessRequest) -> Result<HarnessResponse> 
             write_json(&r.path, &prior)?;
         }
     }
+    if request.harness.real_kind() == HarnessKind::Antigravity
+        && result.question.is_none()
+        && request.output_format == StepArtifactFormat::Json
+        && acp::parse_json_output(&result.text).is_none()
+        && let Some(details) = crate::rate_limits::antigravity_quota_banner_details(&result.text)
+    {
+        return Err(anyhow::anyhow!(
+            crate::rate_limits::AntigravityQuotaBannerStop::new(details)
+        ));
+    }
     let output = if result.question.is_some() {
         None
     } else {

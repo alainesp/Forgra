@@ -106,6 +106,7 @@ pub(super) fn codex_usage_status_with_windows_reset_credits_and_expiry(
                 "credits": (!reset_credit_expiries_at_epoch_secs.is_empty()).then(|| reset_credit_expiries_at_epoch_secs.iter().map(|at| json!({"expiresAt": at})).collect::<Vec<_>>())
             })),
             windows,
+            detail: None,
         },
         1_700_000_000,
     )

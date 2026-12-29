@@ -2029,6 +2029,24 @@ fn response(msg: &Value, method: &str, provider: Provider) -> Result<Value> {
                 }
             }
         }
+        if provider == Provider::Antigravity
+            && method == "session/prompt"
+            && let Some(details) = error["message"]
+                .as_str()
+                .and_then(crate::rate_limits::antigravity_quota_banner_details)
+        {
+            let mut scrubbed = error.clone();
+            crate::log_redaction::scrub_payload(&mut scrubbed, true);
+            let context = format!(
+                "{} {method}: {}",
+                provider.command_name(),
+                crate::log_redaction::redact_secrets(&scrubbed.to_string())
+            );
+            return Err(
+                anyhow::anyhow!(crate::rate_limits::AntigravityQuotaBannerStop::new(details))
+                    .context(context),
+            );
+        }
         let mut error = error.clone();
         crate::log_redaction::scrub_payload(&mut error, true);
         bail!(

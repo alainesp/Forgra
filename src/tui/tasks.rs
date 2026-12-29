@@ -5672,6 +5672,26 @@ fn detail_tab_state(kind: &MainTabKind) -> Option<(Option<Uuid>, usize)> {
     }
 }
 
+fn blocked_step_error(metadata: &TaskMetadata) -> Option<&str> {
+    let latest_blocked = metadata.steps.iter().rev().find(|step| {
+        step.status == crate::artifacts::StepStatus::Blocked
+            && step.error.as_deref().is_some_and(|error| !error.is_empty())
+    });
+    match metadata.status {
+        TaskStatus::Blocked => latest_blocked
+            .or_else(|| {
+                metadata
+                    .steps
+                    .iter()
+                    .rev()
+                    .find(|step| step.error.as_deref().is_some_and(|error| !error.is_empty()))
+            })
+            .and_then(|step| step.error.as_deref()),
+        TaskStatus::Stopped => latest_blocked.and_then(|step| step.error.as_deref()),
+        _ => None,
+    }
+}
+
 impl TuiApp {
     fn task_output_notice(
         &self,
@@ -5688,6 +5708,9 @@ impl TuiApp {
             .and_then(|p| p.git_wait.as_deref())
         {
             lines.push(sanitize_plain_text(wait));
+        }
+        if let Some(error) = blocked_step_error(&task.metadata) {
+            lines.push(format!("Blocked: {}", sanitize_plain_text(error)));
         }
         if let Some(saved) = &task.metadata.worktree_recovery {
             lines.push(format!("Recovery folder: {}", saved.folder));
@@ -5922,5 +5945,111 @@ mod task_event_batching_tests {
             } if event_stdout_chunks(events) == vec!["tail".to_owned()]
         ));
         assert!(app_rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn blocked_step_error_selects_latest_blocked_error_in_memory() {
+        use crate::artifacts::{StepStatus, StepTaskMetadata};
+        use crate::workflows::types::{HarnessKind, PermissionPosture, Step, StepMode};
+        let (_temp, root) = crate::test_support::temp_utf8_dir();
+        let step = Step::harness_markdown(
+            "implement",
+            HarnessKind::FakeCodex,
+            "implement",
+            Vec::new(),
+            StepMode::Mutating,
+            Duration::from_secs(1),
+            PermissionPosture::WorkspaceWrite,
+        )
+        .unwrap();
+        let mut metadata =
+            TaskMetadata::new("test", root, None, crate::artifacts::TaskKind::Workflow, 1);
+        let mut blocked = StepTaskMetadata::pending(&step);
+        blocked.status = StepStatus::Blocked;
+        blocked.error = Some("patch capture rejected 9000 paths".into());
+        metadata.steps.push(blocked);
+
+        metadata.status = TaskStatus::Blocked;
+        assert_eq!(
+            blocked_step_error(&metadata),
+            Some("patch capture rejected 9000 paths")
+        );
+        metadata.status = TaskStatus::Stopped;
+        assert_eq!(
+            blocked_step_error(&metadata),
+            Some("patch capture rejected 9000 paths")
+        );
+        metadata.status = TaskStatus::Completed;
+        assert_eq!(blocked_step_error(&metadata), None);
+
+        metadata.status = TaskStatus::Blocked;
+        metadata.steps[0].status = StepStatus::Failed;
+        metadata.steps[0].error = Some("fallback failure".into());
+        assert_eq!(blocked_step_error(&metadata), Some("fallback failure"));
+        metadata.status = TaskStatus::Stopped;
+        assert_eq!(blocked_step_error(&metadata), None);
+    }
+
+    #[test]
+    fn task_output_notice_shows_blocked_step_error_and_recovery_folder_without_io() {
+        use crate::artifacts::{BlockedWorktreeRecovery, StepStatus, StepTaskMetadata};
+        use crate::workflows::types::{HarnessKind, PermissionPosture, Step, StepMode};
+        let (_temp, root) = crate::test_support::temp_git_repo();
+        let app = crate::tui::tests::test_app(root.clone());
+        let step = Step::harness_markdown(
+            "implement",
+            HarnessKind::FakeCodex,
+            "implement",
+            Vec::new(),
+            StepMode::Mutating,
+            Duration::from_secs(1),
+            PermissionPosture::WorkspaceWrite,
+        )
+        .unwrap();
+        let mut metadata = TaskMetadata::new(
+            "test",
+            root.clone(),
+            None,
+            crate::artifacts::TaskKind::Workflow,
+            1,
+        );
+        metadata.status = TaskStatus::Blocked;
+        let mut blocked = StepTaskMetadata::pending(&step);
+        blocked.status = StepStatus::Blocked;
+        blocked.error =
+            Some("patch capture rejected 30000 bytes with \u{1b}[31mcontrol\u{1b}[0m".into());
+        metadata.steps.push(blocked);
+        metadata.worktree_recovery = Some(BlockedWorktreeRecovery {
+            folder: root.join(".forgra/tasks/run/files"),
+            steps: vec!["implement".into()],
+            pending_release: None,
+            release_step: None,
+            restore_step: None,
+            restore_in_progress: false,
+        });
+        let run = RecentTask {
+            metadata,
+            task_dir: root.join(".forgra/tasks/run"),
+        };
+        let area = Rect::new(0, 0, 80, 24);
+
+        let guard = crate::tui::guarded_fs::forbid_io();
+        let (_, notice) = app.task_output_notice(area, Some(&run));
+        drop(guard);
+        let (text, _) = notice.expect("blocked notice");
+        assert!(
+            text.contains("Blocked: patch capture rejected 30000 bytes with control"),
+            "{text}"
+        );
+        assert!(text.contains("Recovery folder:"), "{text}");
+
+        let mut stopped = run.clone();
+        stopped.metadata.status = TaskStatus::Stopped;
+        let guard = crate::tui::guarded_fs::forbid_io();
+        let (_, notice) = app.task_output_notice(area, Some(&stopped));
+        drop(guard);
+        let (text, _) = notice.expect("stopped notice");
+        assert!(text.contains("Blocked: patch capture rejected"), "{text}");
+        assert!(text.contains("Recovery folder:"), "{text}");
     }
 }

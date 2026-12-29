@@ -2693,6 +2693,7 @@ mod refresh_tests {
                 used_percent: 6.0,
                 resets_at_epoch_secs: Some(2_000),
             }],
+            detail: None,
         }
     }
 
@@ -2924,6 +2925,7 @@ mod refresh_tests {
                             resets_at_epoch_secs: None,
                         },
                     ],
+                    detail: None,
                 },
                 0,
             ),

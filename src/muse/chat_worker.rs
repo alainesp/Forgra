@@ -320,10 +320,10 @@ impl ChatWorker {
                 .is_some_and(|saved| saved.model.is_some() && req.options.model.is_none());
             let needs_handoff = saved.as_ref().is_some_and(|saved| {
                 saved.cwd != req.cwd
-                    || (!saved.policy.can_resume(&intended)
-                        && !(saved.policy.trusted
+                    || !(saved.policy.can_resume(&intended)
+                        || saved.policy.trusted
                             && !intended.trusted
-                            && saved.policy.matches_posture_except_trust(&intended)))
+                            && saved.policy.matches_posture_except_trust(&intended))
             });
             if posture_changed || needs_handoff || model_reset {
                 let history = self.sink.conversation_text()?;

@@ -91,21 +91,6 @@ impl QuotaSample {
         }
     }
 
-    fn group_for(model: &str) -> Option<&'static str> {
-        let name = model.to_ascii_lowercase();
-        let words: Vec<_> = name.split(|c: char| !c.is_ascii_alphanumeric()).collect();
-        if words
-            .iter()
-            .any(|word| matches!(*word, "gemini" | "neon" | "carbon" | "hydrogen" | "argon"))
-        {
-            Some("gemini")
-        } else if words.contains(&"claude") || words.contains(&"gpt") {
-            Some("3p")
-        } else {
-            None
-        }
-    }
-
     fn selected_groups<'a>(
         provider: Option<&'a Model>,
         models: &'a [Option<String>],
@@ -121,8 +106,8 @@ impl QuotaSample {
                 .or_else(|| provider?.display_name.as_deref())
                 .filter(|s| !s.trim().is_empty());
             if let Some(group) = display
-                .and_then(Self::group_for)
-                .or_else(|| id.and_then(Self::group_for))
+                .and_then(crate::antigravity_limits::quota_group_for_model)
+                .or_else(|| id.and_then(crate::antigravity_limits::quota_group_for_model))
             {
                 if !groups.contains(&group) {
                     groups.push(group);

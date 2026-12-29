@@ -19,6 +19,42 @@ use tokio::sync::oneshot;
 type Wire = Connection<WriteHalf<DuplexStream>, ReadHalf<DuplexStream>>;
 
 #[test]
+fn antigravity_prompt_banner_error_carries_quota_marker() {
+    let msg =
+        json!({"error":{"message":"⚠ Individual quota reached. Your quota will reset soon."}});
+    let error = response(&msg, "session/prompt", Provider::Antigravity).unwrap_err();
+    let marker = error
+        .chain()
+        .find_map(|cause| cause.downcast_ref::<crate::rate_limits::AntigravityQuotaBannerStop>())
+        .expect("quota banner marker");
+    assert!(
+        marker
+            .details()
+            .detail
+            .as_deref()
+            .is_some_and(|detail| detail.contains("Individual quota reached"))
+    );
+    let converted = crate::rate_limits::provider_rate_limit_error_details(
+        crate::workflows::types::HarnessKind::Antigravity,
+        &error,
+    )
+    .expect("converted details");
+    assert_eq!(
+        converted.provider,
+        crate::workflows::types::HarnessKind::Antigravity
+    );
+    let other_method = response(&msg, "session/new", Provider::Antigravity).unwrap_err();
+    assert!(
+        other_method
+            .chain()
+            .find_map(|cause| {
+                cause.downcast_ref::<crate::rate_limits::AntigravityQuotaBannerStop>()
+            })
+            .is_none()
+    );
+}
+
+#[test]
 fn image_history_acp_error_scrubs_nested_payloads() {
     let msg = json!({"error":{"message":"failed","details":[
         {"type":"image","source":{"bytes":[241,242]}},{"imageBase64":"privatepayload"}

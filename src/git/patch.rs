@@ -181,6 +181,29 @@ impl GitRepo {
             .with_context(|| format!("checking patch {patch_path}"))
     }
 
+    /// Read-only check: true when `patch` is already applied in `worktree`.
+    pub(crate) fn check_reverse_patch_applied_at(worktree: &Utf8Path, patch: &str) -> Result<bool> {
+        let mut child = git_command(worktree)
+            .args(["apply", "--reverse", "--check", "-"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .with_context(|| "running git apply --reverse --check from stdin")?;
+        let mut stdin = child
+            .stdin
+            .take()
+            .ok_or_else(|| anyhow!("git apply stdin was not available"))?;
+        stdin
+            .write_all(patch.as_bytes())
+            .with_context(|| "writing patch to git apply --reverse --check stdin")?;
+        drop(stdin);
+        let output = child
+            .wait_with_output()
+            .with_context(|| "waiting for git apply --reverse --check")?;
+        Ok(output.status.success())
+    }
+
     pub(crate) fn apply_patch_clean_at(
         worktree: &Utf8Path,
         patch_path: &Utf8Path,
@@ -1166,6 +1189,26 @@ mod tests {
         fs::remove_file(baseline)?;
         Ok(())
     }
+    #[test]
+    fn reverse_check_detects_already_applied_patch() -> Result<()> {
+        let (_temp, repo) = temp_git_repo();
+        let root = &repo.root;
+        fs::write(root.join("tracked.txt"), "one\n")?;
+        run_git_at(root, ["add", "tracked.txt"])?;
+        run_git_at(root, ["commit", "-m", "initial"])?;
+        fs::write(root.join("tracked.txt"), "two\n")?;
+        let patch = GitRepo::diff_binary(root)?;
+        assert!(!patch.trim().is_empty());
+        assert!(GitRepo::check_reverse_patch_applied_at(root, &patch)?);
+        run_git_at(root, ["checkout", "--", "tracked.txt"])?;
+        assert!(!GitRepo::check_reverse_patch_applied_at(root, &patch)?);
+        assert!(!GitRepo::check_reverse_patch_applied_at(
+            root,
+            "not a patch"
+        )?);
+        Ok(())
+    }
+
     #[test]
     fn replay_rejects_unsupported_merge_tree_and_invalid_stage_output() {
         let (_temp, repo) = temp_git_repo();

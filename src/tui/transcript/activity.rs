@@ -1,5 +1,7 @@
 use super::*;
 
+pub(super) const FALLBACK_CATEGORY: &str = "tool";
+
 pub(super) enum ConversationBlock<'a> {
     Message(usize),
     Review {
@@ -56,7 +58,7 @@ fn category(event: &TranscriptEvent) -> &'static str {
         "read_file" | "view_file" => "read",
         "search" | "web_search" | "grep_search" => "search",
         "command" | "exec_command" | "run_command" => "command",
-        _ => "other tool",
+        _ => FALLBACK_CATEGORY,
     }
 }
 
@@ -193,7 +195,7 @@ impl<'a> Call<'a> {
             self.records.clear();
         }
         self.records.push(event);
-        if self.category == "other tool" {
+        if self.category == FALLBACK_CATEGORY {
             self.category = category(event);
         }
         if self.category == "command" && self.command.is_none() {
@@ -859,7 +861,7 @@ fn summary_spans(
     let label = match stats.running {
         0 => String::new(),
         1 => {
-            let article = if matches!(stats.names[0].0, "edit" | "other tool") {
+            let article = if stats.names[0].0 == "edit" {
                 "an"
             } else {
                 "a"
@@ -875,7 +877,7 @@ fn summary_spans(
         ("edit", "edit"),
         ("read", "read"),
         ("search", "find"),
-        ("other tool", "other"),
+        (FALLBACK_CATEGORY, FALLBACK_CATEGORY),
     ] {
         let n = stats.counts.get(kind).copied().unwrap_or_default();
         if n > 0 {

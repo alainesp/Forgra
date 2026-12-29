@@ -2991,9 +2991,7 @@ mod tests {
         let render = render_semantic_transcript(&events, &state, ThemePalette::default());
         let text = line_strings(&render.text).join("\n");
         assert!(
-            text.contains(
-                "Investigating\n└ ▸ 1 edit · 1 other tool\n\nChecking\n└ ▸ 2 other tools · 1 failed"
-            ),
+            text.contains("Investigating\n└ ▸ 1 edit · 1 tool\n\nChecking\n└ ▸ 2 tools · 1 failed"),
             "{text}"
         );
         assert!(
@@ -3291,6 +3289,76 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn running_fallback_tool_says_a_tool_without_other_wording() {
+        let fallback =
+            TranscriptEvent::tool_output(Some("acp/tool".into()), Some("custom_lookup".into()), "")
+                .with_item_id(Some("fallback".into()))
+                .with_status(Some("running".into()));
+        let view = render_semantic_transcript(
+            std::slice::from_ref(&fallback),
+            &TranscriptFoldState::default(),
+            ThemePalette::default(),
+        );
+        let row = view.text.lines[0].to_string();
+        assert!(row.contains("Running a tool"), "{row}");
+        assert!(row.contains("1 tool"), "{row}");
+        assert!(!row.contains("other"), "{row}");
+
+        let command =
+            TranscriptEvent::tool_output(Some("acp/tool".into()), Some("command".into()), "")
+                .with_item_id(Some("command".into()))
+                .with_status(Some("completed".into()));
+        let compact = render_semantic_transcript_with_options(
+            &[fallback, command],
+            &TranscriptFoldState::default(),
+            ThemePalette::default(),
+            SemanticTranscriptRenderOptions {
+                icon_mode: IconMode::Unicode,
+                viewport_width: Some(36),
+                ..Default::default()
+            },
+        );
+        let row = compact.text.lines[0].to_string();
+        assert!(row.contains("Running a tool"), "{row}");
+        assert!(row.contains("1 tool"), "{row}");
+        assert!(!row.contains("other"), "{row}");
+    }
+
+    #[test]
+    fn plural_fallback_tools_use_tools_label() {
+        let events: Vec<_> = ["custom_one", "custom_two"]
+            .into_iter()
+            .map(|name| {
+                TranscriptEvent::tool_output(Some("acp/tool".into()), Some(name.into()), "")
+                    .with_item_id(Some(name.into()))
+                    .with_status(Some("running".into()))
+            })
+            .collect();
+        let view = render_semantic_transcript(&events, &Default::default(), Default::default());
+        let row = view.text.lines[0].to_string();
+        assert!(row.contains("Running 2 tools"), "{row}");
+        assert!(row.contains("2 tools"), "{row}");
+        assert!(!row.contains("other"), "{row}");
+    }
+
+    #[test]
+    fn generic_call_refines_into_specific_category() {
+        let events = [
+            TranscriptEvent::tool_output(Some("acp/tool".into()), Some("mystery".into()), "")
+                .with_item_id(Some("same".into()))
+                .with_status(Some("running".into())),
+            TranscriptEvent::tool_output(Some("acp/tool".into()), Some("edit_file".into()), "")
+                .with_item_id(Some("same".into()))
+                .with_status(Some("running".into())),
+        ];
+        let view = render_semantic_transcript(&events, &Default::default(), Default::default());
+        let row = view.text.lines[0].to_string();
+        assert!(row.contains("Running an edit"), "{row}");
+        assert!(row.contains("1 edit"), "{row}");
+        assert!(!row.contains("other"), "{row}");
     }
 
     #[test]

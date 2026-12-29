@@ -137,3 +137,77 @@ fn harness_limits_stale_and_expired_samples_block_even_pending_confirmation() {
         assert!(!app.harness_limits_pending);
     }
 }
+
+#[test]
+fn harness_limits_codex_errors_hide_reset_credits_keep_outcome_and_bound_width() {
+    let (_temp, root) = temp_root();
+    let (mut app, tx, logs) = test_app_with_channels(root);
+    let long_message = "the provider credential was rejected before any usage window \
+could be read from the remote service for this workspace account";
+    let stale_status = || {
+        let details = parse_codex_rate_limit_payload(&json!({
+            "rateLimits": {
+                "primary": {"windowDurationMins": 300, "usedPercent": 25, "resetsAt": 14400},
+                "secondary": {"windowDurationMins": 10080, "usedPercent": 95, "resetsAt": 4102444800_i64}
+            },
+            "rateLimitResetCredits": {"availableCount": 1, "credits": [{
+                "id": "first", "status": "available", "resetType": "codexRateLimits",
+                "expiresAt": 4102444800_i64
+            }]}
+        }))
+        .unwrap();
+        HarnessLimitStatus::Stale(details, 0, long_message.to_owned())
+    };
+    let key = |app: &mut TuiApp, code| {
+        app.handle_key(KeyEvent::new(code, KeyModifiers::NONE), &tx, &logs)
+            .unwrap();
+    };
+    app.forgra_config
+        .harnesses
+        .enabled
+        .push(HarnessKind::Copilot);
+    for view in [LimitsView::Codex, LimitsView::Overview] {
+        for status in [
+            HarnessLimitStatus::Error {
+                message: long_message.to_owned(),
+            },
+            stale_status(),
+        ] {
+            app.open_limits_view(Rect::default(), view);
+            app.harness_limits_pending = false;
+            app.harness_limits_warning = None;
+            app.banked_reset_message = Some("Reset outcome kept after error.".to_owned());
+            app.harness_limits = vec![HarnessLimitEntry {
+                harness: HarnessKind::Codex,
+                status,
+            }];
+            let buffer = render_to_buffer(&mut app, 140, 40);
+            let text = buffer_to_text(&buffer);
+            let popup = app.harness_limits_overlay.as_ref().unwrap().area.unwrap();
+            let popup_text = buffer_area_text(&buffer, popup);
+            assert!(
+                !popup_text.contains("Reset Credits"),
+                "{view:?}\n{popup_text}"
+            );
+            assert!(
+                !popup_text.contains(BANKED_RESET_BUTTON),
+                "{view:?}\n{popup_text}"
+            );
+            assert!(!popup_text.contains("expires"), "{view:?}\n{popup_text}");
+            let message_index = popup_text.find("Reset outcome kept after error.").unwrap();
+            let error_index = popup_text.find("error:").unwrap();
+            assert!(error_index < message_index, "{view:?}\n{popup_text}");
+            if view == LimitsView::Overview {
+                let copilot_index = popup_text.find("Copilot").unwrap();
+                assert!(message_index < copilot_index, "{popup_text}");
+            }
+            assert!(app.layout.banked_reset_hits.is_empty(), "{view:?}");
+            if view == LimitsView::Codex {
+                assert!(popup.width <= 62, "{popup:?}\n{text}");
+            }
+            key(&mut app, KeyCode::Enter);
+            assert!(!app.confirming_banked_reset(), "{view:?}");
+            app.banked_reset_message = None;
+        }
+    }
+}

@@ -1,3 +1,5 @@
+use ratatui::text::Line;
+
 use super::*;
 
 #[test]
@@ -194,4 +196,381 @@ fn harness_limits_detail_lines_show_marker_only_rate_limit() {
         harness_limits_footer(&entries, false).unwrap(),
         ("Codex Rate Limit Reached".to_owned(), FooterTone::Error)
     );
+}
+
+fn rendered_detail_lines(entries: &[HarnessLimitEntry]) -> Vec<Line<'static>> {
+    let palette = default_theme_palette();
+    harness_limits_detail_rows(entries, false, None, None)
+        .into_iter()
+        .map(|row| row.into_line(palette, palette.muted_style()))
+        .collect()
+}
+
+fn error_row_texts(lines: &[Line<'static>]) -> Vec<String> {
+    lines
+        .iter()
+        .map(ToString::to_string)
+        .filter(|text| text.contains("error:"))
+        .collect()
+}
+
+fn codex_error_slice(lines: &[Line<'static>]) -> Vec<String> {
+    let palette = default_theme_palette();
+    let error_style = palette.footer_style(FooterTone::Error);
+    let is_error_row = |line: &Line<'static>| {
+        !line.spans.is_empty() && line.spans.iter().all(|span| span.style == error_style)
+    };
+    let start = lines
+        .iter()
+        .position(|line| is_error_row(line) && line.to_string().trim_start().starts_with("error:"));
+    let Some(start) = start else {
+        return Vec::new();
+    };
+    let mut slice = Vec::new();
+    for line in &lines[start..] {
+        if !is_error_row(line) {
+            break;
+        }
+        slice.push(line.to_string());
+    }
+    slice
+}
+
+fn assert_error_styling(lines: &[Line<'static>], error_texts: &[String]) {
+    let palette = default_theme_palette();
+    let error_style = palette.footer_style(FooterTone::Error);
+    let texts: Vec<String> = lines.iter().map(ToString::to_string).collect();
+    for text in error_texts {
+        let index = texts.iter().position(|row| row == text).unwrap();
+        let line = &lines[index];
+        assert!(!line.spans.is_empty(), "{text}");
+        assert!(
+            line.spans.iter().all(|span| span.style == error_style),
+            "{text}"
+        );
+    }
+}
+
+fn normalized_words(texts: &[String], first_prefix: &str) -> String {
+    let mut joined = String::new();
+    for (index, text) in texts.iter().enumerate() {
+        if index == 0 {
+            joined.push_str(text.strip_prefix(first_prefix).unwrap_or(text));
+        } else {
+            joined.push_str(text.strip_prefix("  ").unwrap_or(text));
+        }
+        joined.push(' ');
+    }
+    joined.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+#[test]
+fn codex_error_hides_reset_credits_and_wraps_at_sixty_columns() {
+    let message = "the provider credential was rejected before any usage window \
+could be read from the remote service for this workspace";
+    let entries = [HarnessLimitEntry {
+        harness: HarnessKind::Codex,
+        status: HarnessLimitStatus::Error {
+            message: message.to_owned(),
+        },
+    }];
+    let lines = rendered_detail_lines(&entries);
+    let texts: Vec<String> = lines.iter().map(ToString::to_string).collect();
+    let joined = texts.join("\n");
+    assert!(!joined.contains("Reset Credits"), "{joined}");
+    assert!(!joined.contains(BANKED_RESET_BUTTON), "{joined}");
+    assert!(!joined.contains("expires"), "{joined}");
+
+    let error_texts = codex_error_slice(&lines);
+    assert!(error_texts.len() >= 2, "{error_texts:?}");
+    assert!(error_texts[0].starts_with("  error: "), "{error_texts:?}");
+    for continuation in &error_texts[1..] {
+        assert!(continuation.starts_with("  "), "{continuation}");
+        assert!(!continuation.contains("error:"), "{continuation}");
+    }
+    for text in &error_texts {
+        assert!(
+            UnicodeWidthStr::width(text.as_str()) <= CODEX_ERROR_LINE_MAX_WIDTH,
+            "{text}"
+        );
+    }
+    assert_eq!(
+        normalized_words(&error_texts, "  error: "),
+        message.split_whitespace().collect::<Vec<_>>().join(" ")
+    );
+    assert_error_styling(&lines, &error_texts);
+
+    let short = [HarnessLimitEntry {
+        harness: HarnessKind::Codex,
+        status: HarnessLimitStatus::Error {
+            message: "boom".to_owned(),
+        },
+    }];
+    let short_lines = rendered_detail_lines(&short);
+    let short_texts: Vec<String> = short_lines.iter().map(ToString::to_string).collect();
+    assert_eq!(error_row_texts(&short_lines), ["  error: boom"]);
+    assert!(short_texts.iter().any(|text| text == "  error: boom"));
+}
+
+#[test]
+fn codex_stale_keeps_sample_and_windows_but_hides_reset_credits() {
+    let message = "the refresh timed out before the provider answered any of the \
+usage questions sent to the remote limits service today";
+    let status = codex_usage_status_with_reset_credit_expiry(
+        12.0,
+        34.0,
+        None,
+        None,
+        false,
+        Some(2),
+        vec![4_102_444_800],
+    );
+    let HarnessLimitStatus::CodexUsage(details, at) = status else {
+        unreachable!()
+    };
+    let entries = [HarnessLimitEntry {
+        harness: HarnessKind::Codex,
+        status: HarnessLimitStatus::Stale(details, at, message.to_owned()),
+    }];
+    let lines = rendered_detail_lines(&entries);
+    let texts: Vec<String> = lines.iter().map(ToString::to_string).collect();
+    let joined = texts.join("\n");
+    assert!(joined.contains("stale: sampled"), "{joined}");
+    assert!(joined.contains("5h"), "{joined}");
+    assert!(joined.contains("weekly"), "{joined}");
+    assert!(!joined.contains("Reset Credits"), "{joined}");
+    assert!(!joined.contains(BANKED_RESET_BUTTON), "{joined}");
+    assert!(!joined.contains("expires"), "{joined}");
+
+    let error_texts = codex_error_slice(&lines);
+    assert!(error_texts.len() >= 2, "{error_texts:?}");
+    for text in &error_texts {
+        assert!(
+            UnicodeWidthStr::width(text.as_str()) <= CODEX_ERROR_LINE_MAX_WIDTH,
+            "{text}"
+        );
+    }
+    assert_eq!(
+        normalized_words(&error_texts, "  error: "),
+        message.split_whitespace().collect::<Vec<_>>().join(" ")
+    );
+    assert_error_styling(&lines, &error_texts);
+}
+
+#[test]
+fn codex_error_wrapping_handles_long_tokens_newlines_and_wide_chars() {
+    let token = "x".repeat(70);
+    let entries = [HarnessLimitEntry {
+        harness: HarnessKind::Codex,
+        status: HarnessLimitStatus::Error {
+            message: token.clone(),
+        },
+    }];
+    let lines = rendered_detail_lines(&entries);
+    let error_texts = codex_error_slice(&lines);
+    assert!(error_texts.len() >= 2, "{error_texts:?}");
+    for text in &error_texts {
+        assert!(
+            UnicodeWidthStr::width(text.as_str()) <= CODEX_ERROR_LINE_MAX_WIDTH,
+            "{text}"
+        );
+    }
+    let joined: String = error_texts
+        .iter()
+        .enumerate()
+        .map(|(index, text)| {
+            if index == 0 {
+                text.strip_prefix("  error: ")
+                    .or_else(|| text.strip_prefix("  error:"))
+                    .unwrap_or(text)
+            } else {
+                text.strip_prefix("  ").unwrap_or(text)
+            }
+        })
+        .collect();
+    assert_eq!(joined, token);
+    assert_error_styling(&lines, &error_texts);
+
+    let entries = [HarnessLimitEntry {
+        harness: HarnessKind::Codex,
+        status: HarnessLimitStatus::Error {
+            message: "first failure line\nsecond failure line continues here".to_owned(),
+        },
+    }];
+    let lines = rendered_detail_lines(&entries);
+    let error_texts = codex_error_slice(&lines);
+    assert!(
+        error_texts
+            .iter()
+            .any(|text| text == "  error: first failure line"),
+        "{error_texts:?}"
+    );
+    assert!(
+        error_texts
+            .iter()
+            .any(|text| text == "  second failure line continues here"),
+        "{error_texts:?}"
+    );
+    for text in &error_texts {
+        assert!(
+            UnicodeWidthStr::width(text.as_str()) <= CODEX_ERROR_LINE_MAX_WIDTH,
+            "{text}"
+        );
+    }
+    assert_error_styling(&lines, &error_texts);
+
+    let wide = "日本語".repeat(20);
+    let entries = [HarnessLimitEntry {
+        harness: HarnessKind::Codex,
+        status: HarnessLimitStatus::Error {
+            message: wide.clone(),
+        },
+    }];
+    let lines = rendered_detail_lines(&entries);
+    let error_texts = codex_error_slice(&lines);
+    assert!(error_texts.len() >= 2, "{error_texts:?}");
+    for text in &error_texts {
+        assert!(
+            UnicodeWidthStr::width(text.as_str()) <= CODEX_ERROR_LINE_MAX_WIDTH,
+            "{text}"
+        );
+    }
+    let joined: String = error_texts
+        .iter()
+        .enumerate()
+        .map(|(index, text)| {
+            if index == 0 {
+                text.strip_prefix("  error: ")
+                    .or_else(|| text.strip_prefix("  error:"))
+                    .unwrap_or(text)
+            } else {
+                text.strip_prefix("  ").unwrap_or(text)
+            }
+        })
+        .collect();
+    assert_eq!(joined, wide);
+    assert_error_styling(&lines, &error_texts);
+}
+
+#[test]
+fn non_codex_error_stays_single_unwrapped_row_and_normal_codex_keeps_reset_credits() {
+    let message = "credential lookup failed while reading the local account \
+configuration file for this workspace";
+    let entries = [HarnessLimitEntry {
+        harness: HarnessKind::Antigravity,
+        status: HarnessLimitStatus::Error {
+            message: message.to_owned(),
+        },
+    }];
+    let lines = rendered_detail_lines(&entries);
+    let texts: Vec<String> = lines.iter().map(ToString::to_string).collect();
+    let error_texts: Vec<&String> = texts
+        .iter()
+        .filter(|text| text.contains("error:"))
+        .collect();
+    assert_eq!(error_texts.len(), 1, "{texts:?}");
+    assert_eq!(error_texts[0].as_str(), format!("  error: {message}"));
+
+    let normal = [HarnessLimitEntry {
+        harness: HarnessKind::Codex,
+        status: codex_usage_status_with_reset_credit_expiry(
+            12.0,
+            34.0,
+            None,
+            None,
+            false,
+            Some(2),
+            vec![4_102_444_800],
+        ),
+    }];
+    let normal_lines = harness_limits_detail_lines_at(&normal, false, None, None, 1_700_000_000);
+    assert!(
+        normal_lines
+            .iter()
+            .any(|line| line == "Reset Credits  [ Use banked reset ]"),
+        "{normal_lines:?}"
+    );
+    assert!(
+        normal_lines
+            .iter()
+            .any(|line| line.starts_with("  expires ")),
+        "{normal_lines:?}"
+    );
+
+    let limits = parse_codex_rate_limit_payload(&json!({
+        "rateLimits": {"secondary": {"windowDurationMins": 10080, "usedPercent": 34}},
+        "rateLimitResetCredits": {"availableCount": 0},
+    }))
+    .unwrap();
+    let empty = [HarnessLimitEntry {
+        harness: HarnessKind::Codex,
+        status: HarnessLimitStatus::CodexUsage(limits, 1_700_000_000),
+    }];
+    let empty_lines = harness_limits_detail_lines_at(&empty, false, None, None, 1_700_000_000);
+    assert!(
+        empty_lines.iter().any(|line| line == "No Reset Credits"),
+        "{empty_lines:?}"
+    );
+}
+
+#[test]
+fn codex_overview_rows_hide_reset_credits_on_error() {
+    let (_temp, root) = temp_root();
+    let (mut app, _tx, _logs) = test_app_with_channels(root);
+    let has_reset_row = |rows: &[HarnessLimitsDetailRow]| {
+        rows.iter()
+            .any(|row| matches!(row, HarnessLimitsDetailRow::ResetCredits { .. }))
+    };
+    let has_expiry_row = |rows: &[HarnessLimitsDetailRow]| {
+        rows.iter().any(|row| match row {
+            HarnessLimitsDetailRow::Text(text) => text.contains("expires"),
+            HarnessLimitsDetailRow::Styled(segments) => {
+                segments.iter().any(|(text, _)| text.contains("expires"))
+            }
+            HarnessLimitsDetailRow::ResetCredits { .. } => false,
+        })
+    };
+
+    app.harness_limits = vec![HarnessLimitEntry {
+        harness: HarnessKind::Codex,
+        status: HarnessLimitStatus::Error {
+            message: "offline while reading the remote usage windows for this \
+workspace account today"
+                .to_owned(),
+        },
+    }];
+    let rows = app.codex_overview_rows(false, 1_700_000_000);
+    assert!(!has_reset_row(&rows));
+    assert!(!has_expiry_row(&rows));
+
+    let status = codex_usage_status_with_reset_credit_expiry(
+        12.0,
+        34.0,
+        None,
+        None,
+        false,
+        Some(2),
+        vec![4_102_444_800],
+    );
+    let HarnessLimitStatus::CodexUsage(details, at) = status else {
+        unreachable!()
+    };
+    app.harness_limits = vec![HarnessLimitEntry {
+        harness: HarnessKind::Codex,
+        status: HarnessLimitStatus::Stale(details, at, "offline".to_owned()),
+    }];
+    let rows = app.codex_overview_rows(false, 1_700_000_000);
+    assert!(!has_reset_row(&rows));
+    assert!(!has_expiry_row(&rows));
+
+    app.harness_limits = vec![HarnessLimitEntry {
+        harness: HarnessKind::Codex,
+        status: codex_usage_status(12.0, 34.0, None, None, false),
+    }];
+    let rows = app.codex_overview_rows(false, 1_700_000_000);
+    assert!(has_reset_row(&rows));
+
+    app.harness_limits = Vec::new();
+    let rows = app.codex_overview_rows(false, 1_700_000_000);
+    assert!(has_reset_row(&rows));
 }

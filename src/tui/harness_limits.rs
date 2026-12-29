@@ -138,6 +138,7 @@ const LIMIT_PACE_ERROR_FLOOR_PERCENT: f64 = 20.0;
 const LIMIT_PACE_WARNING_RATIO: f64 = 1.25;
 const LIMIT_PACE_ERROR_RATIO: f64 = 1.5;
 const SECONDS_PER_MINUTE: i128 = 60;
+pub(super) const CODEX_ERROR_LINE_MAX_WIDTH: usize = 60;
 const RESET_CREDIT_EXPIRY_DATE_FORMAT: &[time::format_description::FormatItem<'static>] =
     time::macros::format_description!("[month repr:short] [day padding:none], [year]");
 
@@ -563,6 +564,35 @@ fn harness_limits_detail_rows_at(
     lines
 }
 
+fn codex_error_rows(message: &str) -> Vec<HarnessLimitsDetailRow> {
+    let logical_lines: Vec<&str> = if message.is_empty() {
+        vec![""]
+    } else {
+        message.lines().collect()
+    };
+    logical_lines
+        .into_iter()
+        .enumerate()
+        .flat_map(|(index, logical)| {
+            let text = if index == 0 {
+                format!("  error: {logical}")
+            } else {
+                format!("  {logical}")
+            };
+            soft_wrap_line(&Line::from(text), CODEX_ERROR_LINE_MAX_WIDTH as u16)
+                .into_iter()
+                .map(|wrapped| {
+                    let content: String = wrapped
+                        .spans
+                        .iter()
+                        .map(|span| span.content.as_ref())
+                        .collect();
+                    HarnessLimitsDetailRow::Styled(vec![(content, DetailTextStyle::Error)])
+                })
+        })
+        .collect()
+}
+
 fn harness_limit_detail_rows_for_entry(
     entry: &HarnessLimitEntry,
     now_epoch_secs: i64,
@@ -570,6 +600,11 @@ fn harness_limit_detail_rows_for_entry(
     use HarnessLimitsDetailRow::{ResetCredits, Text};
 
     let mut lines = Vec::new();
+    let is_codex = entry.harness.real_kind() == HarnessKind::Codex;
+    let shows_error = matches!(
+        entry.status,
+        HarnessLimitStatus::Error { .. } | HarnessLimitStatus::Stale(..)
+    );
     let reset_credits = match &entry.status {
         HarnessLimitStatus::CodexUsage(limits, at) | HarnessLimitStatus::Stale(limits, at, _) => {
             if let HarnessLimitStatus::Stale(_, _, message) = &entry.status {
@@ -577,7 +612,11 @@ fn harness_limit_detail_rows_for_entry(
                     "  stale: sampled {}",
                     relative_epoch_text(*at, now_epoch_secs)
                 )));
-                lines.push(Text(format!("  error: {message}")));
+                if is_codex {
+                    lines.extend(codex_error_rows(message));
+                } else {
+                    lines.push(Text(format!("  error: {message}")));
+                }
             }
             let windows = codex_usage_windows(limits);
             let mut reached = windows.is_empty() && limits.explicit_reached;
@@ -598,11 +637,15 @@ fn harness_limit_detail_rows_for_entry(
             Some(&limits.reset_credits)
         }
         HarnessLimitStatus::Error { message } => {
-            lines.push(Text(format!("  error: {message}")));
+            if is_codex {
+                lines.extend(codex_error_rows(message));
+            } else {
+                lines.push(Text(format!("  error: {message}")));
+            }
             None
         }
     };
-    if entry.harness == HarnessKind::Codex {
+    if is_codex && !shows_error {
         let known_empty = reset_credits.is_some_and(CodexResetCredits::is_known_empty);
         lines.push(ResetCredits { known_empty });
         if let Some(credits) = reset_credits

@@ -2745,8 +2745,10 @@ impl TuiApp {
         let now_ms = crate::muse::usage::now();
         let view = overlay.view;
         let mut detail = Vec::new();
+        let mut codex_rows_end: Option<usize> = None;
         if view == LimitsView::Overview {
             detail.extend(self.codex_overview_rows(overlay.codex_read_due, now_epoch));
+            codex_rows_end = Some(detail.len());
             if self.show_copilot_limits() {
                 detail.push(HarnessLimitsDetailRow::Text(String::new()));
                 detail.push(HarnessLimitsDetailRow::Text("Copilot".into()));
@@ -2768,6 +2770,7 @@ impl TuiApp {
             if entries.is_empty() {
                 detail.push(HarnessLimitsDetailRow::ResetCredits { known_empty: false });
             }
+            codex_rows_end = Some(detail.len());
         }
         if view == LimitsView::Claude
             || (view == LimitsView::Overview && self.limit_relevance.claude)
@@ -2826,10 +2829,12 @@ impl TuiApp {
             .into_iter()
             .map(|line| line.into_line(self.palette, button_style))
             .collect();
-        if let Some(index) = reset_index
-            && let Some(message) = &self.banked_reset_message
-        {
-            lines.insert(index + 1, Line::from(format!("  {message}")));
+        if let Some(message) = &self.banked_reset_message {
+            if let Some(index) = reset_index {
+                lines.insert(index + 1, Line::from(format!("  {message}")));
+            } else if let Some(end) = codex_rows_end {
+                lines.insert(end.min(lines.len()), Line::from(format!("  {message}")));
+            }
         }
         let width = harness_limits_overlay_width(&lines, area.width);
         let (size, (wrapped_lines, button_cells, starts)) =

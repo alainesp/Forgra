@@ -534,19 +534,7 @@ impl TuiApp {
 
         let notifications =
             notifications::Notifications::load(&state_dir, &model_catalog, owns_workspace);
-        let mut saved_usage_providers = notifications.saved_usage_providers();
-        if usage_limit_estimate_snapshot
-            .as_ref()
-            .is_some_and(|snapshot| snapshot.has_valid_saved_reading())
-        {
-            saved_usage_providers.insert(HarnessKind::Codex);
-        }
-        let provider_health = ProviderHealth::load(
-            &state_dir,
-            &model_catalog,
-            &saved_usage_providers,
-            owns_workspace,
-        );
+        let provider_health = ProviderHealth::load(&state_dir, &model_catalog, owns_workspace);
         let model_catalog_local_warning = model_catalog_warning.clone();
         let mut app = Self {
             workflows,

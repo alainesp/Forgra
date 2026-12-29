@@ -179,14 +179,6 @@ impl State {
             });
         }
     }
-
-    pub(super) fn saved_usage_providers(&self) -> BTreeSet<HarnessKind> {
-        self.limits
-            .iter()
-            .filter(|(_, windows)| windows.values().any(Reading::valid))
-            .map(|(&provider, _)| provider.real_kind())
-            .collect()
-    }
 }
 
 impl Notifications {
@@ -218,10 +210,6 @@ impl Notifications {
         this
     }
 
-    pub(super) fn saved_usage_providers(&self) -> BTreeSet<HarnessKind> {
-        self.state.saved_usage_providers()
-    }
-
     pub(super) fn opencode_ids(&self) -> Option<Models> {
         self.state.models.get(&HarnessKind::OpenCode).cloned()
     }
@@ -246,6 +234,9 @@ impl Notifications {
     }
 
     pub(super) fn enqueue_availability(&mut self, key: ProviderCheckKey, event: AvailabilityEvent) {
+        if !key.is_tracked() {
+            return;
+        }
         if let Some(current) = &mut self.availability_current
             && self.availability_showing
             && current.key == key

@@ -29,6 +29,12 @@ impl ProviderCheckKey {
         }
     }
 
+    /// Only model discovery is tracked. Usage keys remain loadable for
+    /// backward compatibility with version 1 files but are legacy inert data.
+    pub(super) fn is_tracked(self) -> bool {
+        matches!(self.kind, ProviderCheckKind::ModelDiscovery)
+    }
+
     pub(super) fn warning_message(&self, detail: Option<&str>) -> String {
         let name = self.provider.display_name();
         let base = match self.kind {
@@ -84,6 +90,7 @@ pub(super) enum AvailabilityEvent {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[allow(dead_code)]
 pub(super) enum CheckOutcome {
     Success,
     Failure { detail: String },
@@ -229,12 +236,7 @@ pub(super) struct ProviderHealth {
 }
 
 impl ProviderHealth {
-    pub(super) fn load(
-        base: &Utf8Path,
-        catalog: &HarnessCatalog,
-        saved_usage_providers: &BTreeSet<HarnessKind>,
-        owner: bool,
-    ) -> Self {
+    pub(super) fn load(base: &Utf8Path, catalog: &HarnessCatalog, owner: bool) -> Self {
         if !owner {
             return Self {
                 persistence_blocked: true,
@@ -261,26 +263,16 @@ impl ProviderHealth {
             }
         }
         if !health.persistence_blocked && !health.document.baseline_complete {
-            health.seed_baseline(catalog, saved_usage_providers);
+            health.seed_baseline(catalog);
             health.document.baseline_complete = true;
             health.dirty = true;
         }
         health
     }
 
-    fn seed_baseline(
-        &mut self,
-        catalog: &HarnessCatalog,
-        saved_usage_providers: &BTreeSet<HarnessKind>,
-    ) {
+    fn seed_baseline(&mut self, catalog: &HarnessCatalog) {
         for &provider in HarnessKind::REAL_HARNESSES {
             let entry = catalog.harnesses.get(&provider);
-            let seeded = PersistedCheck {
-                ever_succeeded: true,
-                last_succeeded: Some(true),
-                warning_dismissed: false,
-                detail: None,
-            };
             if model_discovery_evidence(provider, entry) {
                 self.document
                     .checks
@@ -288,13 +280,12 @@ impl ProviderHealth {
                         provider,
                         ProviderCheckKind::ModelDiscovery,
                     ))
-                    .or_insert_with(|| seeded.clone());
-            }
-            if saved_usage_providers.contains(&provider.real_kind()) {
-                self.document
-                    .checks
-                    .entry(ProviderCheckKey::new(provider, ProviderCheckKind::Usage))
-                    .or_insert(seeded);
+                    .or_insert(PersistedCheck {
+                        ever_succeeded: true,
+                        last_succeeded: Some(true),
+                        warning_dismissed: false,
+                        detail: None,
+                    });
             }
         }
     }
@@ -304,6 +295,9 @@ impl ProviderHealth {
         key: ProviderCheckKey,
         outcome: &CheckOutcome,
     ) -> Option<AvailabilityEvent> {
+        if !key.is_tracked() {
+            return None;
+        }
         match outcome {
             CheckOutcome::NoObservation => None,
             CheckOutcome::Failure { detail } => {
@@ -339,6 +333,9 @@ impl ProviderHealth {
     }
 
     pub(super) fn dismiss(&mut self, key: ProviderCheckKey) {
+        if !key.is_tracked() {
+            return;
+        }
         if let Some(record) = self.document.checks.get_mut(&key) {
             record.warning_dismissed = true;
             self.dirty = true;
@@ -346,7 +343,8 @@ impl ProviderHealth {
     }
 
     pub(super) fn is_visible(&self, key: ProviderCheckKey) -> bool {
-        self.confirmed.contains(&key)
+        key.is_tracked()
+            && self.confirmed.contains(&key)
             && self.document.checks.get(&key).is_some_and(|record| {
                 record.ever_succeeded
                     && record.last_succeeded == Some(false)
@@ -368,6 +366,16 @@ impl ProviderHealth {
             .first()
             .map(|(key, detail)| key.warning_message(detail.as_deref()))
     }
+
+    #[cfg(test)]
+    pub(super) fn is_dirty(&self) -> bool {
+        self.dirty
+    }
+
+    #[cfg(test)]
+    pub(super) fn is_confirmed(&self, key: ProviderCheckKey) -> bool {
+        self.confirmed.contains(&key)
+    }
 }
 
 impl TuiApp {
@@ -377,10 +385,13 @@ impl TuiApp {
         kind: ProviderCheckKind,
         outcome: CheckOutcome,
     ) {
-        if !self.owns_workspace() || matches!(outcome, CheckOutcome::NoObservation) {
+        let key = ProviderCheckKey::new(provider, kind);
+        if !key.is_tracked()
+            || !self.owns_workspace()
+            || matches!(outcome, CheckOutcome::NoObservation)
+        {
             return;
         }
-        let key = ProviderCheckKey::new(provider, kind);
         let event = self.provider_health.record(key, &outcome);
         match (&outcome, event) {
             (CheckOutcome::Failure { .. }, _) => {
@@ -395,7 +406,7 @@ impl TuiApp {
     }
 
     pub(super) fn dismiss_provider_check(&mut self, key: ProviderCheckKey) {
-        if !self.owns_workspace() {
+        if !key.is_tracked() || !self.owns_workspace() {
             return;
         }
         self.provider_health.dismiss(key);

@@ -2362,26 +2362,6 @@ impl TuiApp {
         } else {
             Crash
         };
-        let (model_health, usage_health): (Vec<_>, Vec<_>) = self
-            .provider_health
-            .visible_checks()
-            .into_iter()
-            .map(|(key, detail)| {
-                (
-                    key.kind,
-                    provider_check_warning(key, key.warning_message(detail.as_deref())),
-                )
-            })
-            .fold(
-                (Vec::new(), Vec::new()),
-                |(mut model, mut usage), (kind, warning)| {
-                    match kind {
-                        ProviderCheckKind::ModelDiscovery => model.push(warning),
-                        ProviderCheckKind::Usage => usage.push(warning),
-                    }
-                    (model, usage)
-                },
-            );
         let mut warnings = Vec::new();
         push_panel_warning(
             &mut warnings,
@@ -2433,7 +2413,14 @@ impl TuiApp {
                 Plain,
             ),
         );
-        warnings.extend(model_health);
+        warnings.extend(
+            self.provider_health
+                .visible_checks()
+                .into_iter()
+                .map(|(key, detail)| {
+                    provider_check_warning(key, key.warning_message(detail.as_deref()))
+                }),
+        );
         push_panel_warning(
             &mut warnings,
             panel_warning(
@@ -2442,7 +2429,6 @@ impl TuiApp {
                 Plain,
             ),
         );
-        warnings.extend(usage_health);
         push_panel_warning(
             &mut warnings,
             panel_warning(

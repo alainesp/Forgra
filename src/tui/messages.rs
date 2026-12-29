@@ -1246,60 +1246,17 @@ impl TuiApp {
                 }
             }
             TuiRefreshMessage::ClaudeLimits(generation, result) => {
-                let succeeded = result.is_some();
-                if self.claude_limits.finish(generation, result) {
-                    self.record_provider_check(
-                        HarnessKind::Claude,
-                        ProviderCheckKind::Usage,
-                        if succeeded {
-                            CheckOutcome::Success
-                        } else {
-                            CheckOutcome::failure("Claude usage read failed")
-                        },
-                    );
-                }
+                self.claude_limits.finish(generation, result);
             }
             TuiRefreshMessage::MuseLimits(generation, result) => {
-                let outcome = match &result {
-                    crate::muse::usage::UsageOutcome::Reading(_)
-                    | crate::muse::usage::UsageOutcome::NoUsage => CheckOutcome::Success,
-                    crate::muse::usage::UsageOutcome::Unavailable => {
-                        CheckOutcome::failure("Muse usage read failed")
-                    }
-                };
-                if self.muse_limits.finish(generation, result) {
-                    self.record_provider_check(
-                        HarnessKind::Muse,
-                        ProviderCheckKind::Usage,
-                        outcome,
-                    );
-                }
+                self.muse_limits.finish(generation, result);
             }
             TuiRefreshMessage::CopilotLimits(generation, result) => {
-                let succeeded = result.is_some();
-                if self.copilot_limits.finish(generation, result) {
-                    self.record_provider_check(
-                        HarnessKind::Copilot,
-                        ProviderCheckKind::Usage,
-                        if succeeded {
-                            CheckOutcome::Success
-                        } else {
-                            CheckOutcome::failure("Copilot usage read failed")
-                        },
-                    );
-                }
+                self.copilot_limits.finish(generation, result);
             }
             TuiRefreshMessage::OpenCodeLimits(generation, result) => {
                 let at = OffsetDateTime::now_utc().unix_timestamp();
                 let accepted = self.opencode_limits.accepts_notice(generation);
-                let usage_outcome = match &result {
-                    Ok(crate::opencode_limits::LimitsOutcome::Limits(_))
-                    | Ok(crate::opencode_limits::LimitsOutcome::NoLimits) => CheckOutcome::Success,
-                    Ok(crate::opencode_limits::LimitsOutcome::Unsupported) => {
-                        CheckOutcome::NoObservation
-                    }
-                    Err(error) => CheckOutcome::failure(error.as_str()),
-                };
                 if accepted
                     && let Ok(crate::opencode_limits::LimitsOutcome::Limits(snapshot)) = &result
                 {
@@ -1337,13 +1294,6 @@ impl TuiApp {
                     Instant::now(),
                     OffsetDateTime::now_utc().unix_timestamp(),
                 );
-                if accepted {
-                    self.record_provider_check(
-                        HarnessKind::OpenCode,
-                        ProviderCheckKind::Usage,
-                        usage_outcome,
-                    );
-                }
             }
             TuiRefreshMessage::AntigravityLimits(result) => {
                 let at = OffsetDateTime::now_utc().unix_timestamp();
@@ -1365,16 +1315,7 @@ impl TuiApp {
                 {
                     self.forget_quota(HarnessKind::Antigravity);
                 }
-                let usage_outcome = match &result {
-                    Ok(_) => CheckOutcome::Success,
-                    Err(error) => CheckOutcome::failure(error.as_str()),
-                };
                 self.agy_limits.finish(result, at);
-                self.record_provider_check(
-                    HarnessKind::Antigravity,
-                    ProviderCheckKind::Usage,
-                    usage_outcome,
-                );
                 self.sync_provider_readiness();
             }
             TuiRefreshMessage::BankedResetOutcome { message, applied } => {
@@ -1401,25 +1342,6 @@ impl TuiApp {
                 }
                 self.codex_limits_warning = harness_limit_error_summary(&entries);
                 self.retain_failed_codex_sample(&mut entries);
-                let codex_outcome = entries
-                    .iter()
-                    .find(|entry| entry.harness.real_kind() == HarnessKind::Codex)
-                    .map(|entry| match &entry.status {
-                        HarnessLimitStatus::CodexUsage(..) => CheckOutcome::Success,
-                        HarnessLimitStatus::Stale(_, _, message) => {
-                            CheckOutcome::failure(message.as_str())
-                        }
-                        HarnessLimitStatus::Error { message } => {
-                            CheckOutcome::failure(message.as_str())
-                        }
-                    });
-                if let Some(outcome) = codex_outcome {
-                    self.record_provider_check(
-                        HarnessKind::Codex,
-                        ProviderCheckKind::Usage,
-                        outcome,
-                    );
-                }
                 for entry in &entries {
                     if let HarnessLimitStatus::CodexUsage(details, at) = &entry.status
                         && let Some(w) = details.codex_weekly_window()

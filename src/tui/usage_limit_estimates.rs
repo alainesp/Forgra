@@ -260,10 +260,6 @@ impl UsageLimitEstimateSnapshot {
         }
     }
 
-    pub(super) fn has_valid_saved_reading(&self) -> bool {
-        self.windows.iter().any(|window| window.valid())
-    }
-
     pub(super) fn has_valid_window(&self, now: OffsetDateTime) -> bool {
         self.windows.iter().any(|window| {
             window

@@ -1,4 +1,6 @@
 use super::*;
+#[cfg(unix)]
+use crate::test_support::commit_all;
 
 #[test]
 fn git_panel_rows_include_change_metadata_for_opening() {

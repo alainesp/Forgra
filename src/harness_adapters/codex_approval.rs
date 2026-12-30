@@ -1407,13 +1407,12 @@ mod tests {
 
     use camino::{Utf8Path, Utf8PathBuf};
     use serde_json::json;
-    use tempfile::TempDir;
 
     use super::*;
     use crate::harness_adapters::ApprovalPolicy;
-    use crate::test_support::temp_utf8_dir;
+    use crate::test_support::{TestTempDir, temp_utf8_dir};
 
-    fn temp_workspace() -> (TempDir, Utf8PathBuf) {
+    fn temp_workspace() -> (TestTempDir, Utf8PathBuf) {
         let (temp, root) = temp_utf8_dir();
         let workspace = root.join("repo");
         std::fs::create_dir_all(workspace.as_std_path()).unwrap();

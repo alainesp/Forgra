@@ -50,7 +50,7 @@ fn fs_dialog(task_id: Uuid, items: Vec<FeatureSuggestionDialogItem>) -> FeatureS
 fn fs_app(
     items: Vec<FeatureSuggestionDialogItem>,
 ) -> (
-    TempDir,
+    TestTempDir,
     TuiApp,
     Uuid,
     mpsc::UnboundedSender<TuiMessage>,

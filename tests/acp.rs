@@ -8,10 +8,9 @@ use std::ffi::OsString;
 use std::fs;
 use std::path::PathBuf;
 use std::process::Command;
-use tempfile::TempDir;
 
 struct Workspace {
-    _temp: TempDir,
+    _temp: support::TestTempDir,
     root: PathBuf,
     paths: OsString,
     records: PathBuf,
@@ -20,7 +19,7 @@ struct Workspace {
 
 impl Workspace {
     fn with_profile(harness_id: &'static str, profile_name: &'static str, profile: Value) -> Self {
-        let temp = tempfile::tempdir().unwrap();
+        let temp = support::TestTempDir::new().unwrap();
         let root = temp.path().join("workspace");
         let bin = temp.path().join("bin");
         fs::create_dir_all(root.join(".forgra")).unwrap();

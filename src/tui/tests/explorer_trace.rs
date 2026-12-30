@@ -18,7 +18,7 @@ const FIXTURE_FILES: &[&str] = &[
     "src/nested/deep.rs",
 ];
 
-fn explorer_fixture() -> (TempDir, Utf8PathBuf, TuiApp, TaskKey) {
+fn explorer_fixture() -> (TestTempDir, Utf8PathBuf, TuiApp, TaskKey) {
     let (temp, root) = temp_root();
     fs::create_dir_all(root.join("src/nested")).unwrap();
     for name in FIXTURE_FILES {

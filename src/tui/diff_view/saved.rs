@@ -592,10 +592,9 @@ fn preview_limit_saved_hunks_counts_each_side() {
 
 #[test]
 fn preview_limit_saved_counts_unchanged_bytes_outside_hunks() {
-    let dir = tempfile::tempdir().unwrap();
-    let repo = Utf8Path::from_path(dir.path()).unwrap();
-    crate::git::run_git_status_at(repo, ["init", "-q"]).unwrap();
-    let blob = git_with_input(repo, &["hash-object", "-w", "--stdin"], b"keep\nold\n").unwrap();
+    let (_dir, repo) = crate::test_support::temp_utf8_dir();
+    crate::git::run_git_status_at(&repo, ["init", "-q"]).unwrap();
+    let blob = git_with_input(&repo, &["hash-object", "-w", "--stdin"], b"keep\nold\n").unwrap();
     let before = std::str::from_utf8(&blob.stdout).unwrap().trim();
     for size in [2_097_152, 2_097_153] {
         let patch = format!(
@@ -605,7 +604,7 @@ fn preview_limit_saved_counts_unchanged_bytes_outside_hunks() {
         );
         let section = file_section(&patch, "file").unwrap();
         assert!(matches!(
-            render_section(repo, &section).unwrap(),
+            render_section(&repo, &section).unwrap(),
             GitDiffContent::TooLarge(n) if n == size as u64 + 5
         ));
     }

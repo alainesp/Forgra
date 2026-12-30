@@ -19,7 +19,7 @@ fn app_with_progress(
     entry_count: usize,
     task: &str,
 ) -> (
-    TempDir,
+    TestTempDir,
     TuiApp,
     mpsc::UnboundedSender<TuiMessage>,
     mpsc::UnboundedSender<crate::task_runner::TaskEvent>,

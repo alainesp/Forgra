@@ -1,7 +1,7 @@
 use super::*;
 use crate::artifacts::{HarnessInvocationStatus, StepHarnessInvocationSummary, StepStatus};
 use crate::github::{GitHubRepo, GitHubTaskSource};
-use crate::test_support::{commit_all, init_git_repo};
+use crate::test_support::{commit_all, init_git_repo, temp_utf8_dir};
 use crate::workflows::types::{HarnessRole, StepMode};
 
 fn recent_task(
@@ -304,8 +304,7 @@ fn cost_histogram_counts_zero_and_unknown_cost_tasks_separately() {
 
 #[test]
 fn source_loc_counts_tracked_and_git_visible_untracked_source() {
-    let temp = tempfile::tempdir().unwrap();
-    let root = Utf8PathBuf::from_path_buf(temp.path().to_path_buf()).unwrap();
+    let (_temp, root) = temp_utf8_dir();
     init_git_repo(&root);
     write_test_file(
         &root,
@@ -324,8 +323,7 @@ fn source_loc_counts_tracked_and_git_visible_untracked_source() {
 
 #[test]
 fn source_loc_excludes_ignored_runtime_build_lock_and_non_source_files() {
-    let temp = tempfile::tempdir().unwrap();
-    let root = Utf8PathBuf::from_path_buf(temp.path().to_path_buf()).unwrap();
+    let (_temp, root) = temp_utf8_dir();
     init_git_repo(&root);
     write_test_file(&root, "src/lib.rs", "fn included() {}\n");
     write_test_file(&root, ".gitignore", "ignored.rs\n");
@@ -347,8 +345,7 @@ fn source_loc_excludes_ignored_runtime_build_lock_and_non_source_files() {
 
 #[test]
 fn source_loc_skips_nul_containing_candidate_files() {
-    let temp = tempfile::tempdir().unwrap();
-    let root = Utf8PathBuf::from_path_buf(temp.path().to_path_buf()).unwrap();
+    let (_temp, root) = temp_utf8_dir();
     init_git_repo(&root);
     write_test_file(&root, "src/lib.rs", "fn included() {}\n");
     commit_all(&root, "tracked source");
@@ -367,8 +364,7 @@ fn source_loc_is_unavailable_when_git_listing_fails() {
 
 #[test]
 fn charts_state_caches_source_loc_for_session() {
-    let temp = tempfile::tempdir().unwrap();
-    let root = Utf8PathBuf::from_path_buf(temp.path().to_path_buf()).unwrap();
+    let (_temp, root) = temp_utf8_dir();
     init_git_repo(&root);
     write_test_file(&root, "src/lib.rs", "fn included() {}\n");
     commit_all(&root, "tracked source");

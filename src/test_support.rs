@@ -5,9 +5,14 @@ use std::path::{Path, PathBuf};
 use std::sync::Mutex as StdMutex;
 
 use camino::{Utf8Path, Utf8PathBuf};
-use tempfile::{TempDir, tempdir};
 
 use crate::git::run_git_status_at;
+
+#[allow(dead_code)]
+#[path = "../tests/support/temp_dir.rs"]
+mod temp_dir;
+
+pub(crate) use temp_dir::TestTempDir;
 
 pub(crate) static ENV_LOCK: StdMutex<()> = StdMutex::new(());
 
@@ -84,7 +89,7 @@ pub(crate) fn fake_harness_record(test: &str, name: &str, mode: &str) -> Option<
         assert_eq!(executable.parent(), record.parent());
         return Some(record);
     }
-    let temp = tempfile::tempdir().unwrap();
+    let temp = TestTempDir::new().unwrap();
     let executable = temp
         .path()
         .join(format!("{name}{}", env::consts::EXE_SUFFIX));
@@ -126,8 +131,8 @@ pub(crate) fn fake_harness_record(test: &str, name: &str, mode: &str) -> Option<
 
 const TEST_GIT_CONFIG: &str = include_str!("../tests/fixtures/gitconfig");
 
-pub(crate) fn temp_utf8_dir() -> (TempDir, Utf8PathBuf) {
-    let temp = tempdir().unwrap();
+pub(crate) fn temp_utf8_dir() -> (TestTempDir, Utf8PathBuf) {
+    let temp = TestTempDir::new().unwrap();
     let root = Utf8PathBuf::from_path_buf(temp.path().to_path_buf())
         .expect("test temp directory path is UTF-8");
     // Git reports the physical root even when TMPDIR starts with /var or /tmp on macOS.
@@ -143,9 +148,9 @@ pub(crate) fn dead_test_pid() -> u32 {
     }
 }
 
-pub(crate) fn temp_git_repo() -> (TempDir, Utf8PathBuf) {
+pub(crate) fn materialize_git_seed(seed: &[(&str, &[u8])]) -> (TestTempDir, Utf8PathBuf) {
     let (temp, root) = temp_utf8_dir();
-    for (path, contents) in fixtures::GIT_SEED {
+    for (path, contents) in seed {
         let path = root.join(path);
         fs::create_dir_all(path.parent().unwrap()).unwrap();
         fs::write(path, contents).unwrap();
@@ -153,10 +158,8 @@ pub(crate) fn temp_git_repo() -> (TempDir, Utf8PathBuf) {
     (temp, root)
 }
 
-pub(crate) fn copy_git_template(template_root: &Utf8Path) -> (TempDir, Utf8PathBuf) {
-    let (temp, root) = temp_utf8_dir();
-    copy_dir_all(template_root, &root);
-    (temp, root)
+pub(crate) fn temp_git_repo() -> (TestTempDir, Utf8PathBuf) {
+    materialize_git_seed(fixtures::GIT_SEED)
 }
 
 pub(crate) fn init_git_repo(root: &Utf8Path) {
@@ -174,21 +177,6 @@ pub(crate) fn init_git_repo(root: &Utf8Path) {
 pub(crate) fn commit_all(root: &Utf8Path, message: &str) {
     run_git_status_at(root, ["add", "."]).unwrap();
     run_git_status_at(root, ["commit", "-m", message]).unwrap();
-}
-
-fn copy_dir_all(source: &Utf8Path, destination: &Utf8Path) {
-    fs::create_dir_all(destination).unwrap();
-    for entry in source.read_dir_utf8().unwrap() {
-        let entry = entry.unwrap();
-        let file_type = entry.file_type().unwrap();
-        let source_path = entry.path();
-        let destination_path = destination.join(entry.file_name());
-        if file_type.is_dir() {
-            copy_dir_all(source_path, &destination_path);
-        } else {
-            fs::copy(source_path, &destination_path).unwrap();
-        }
-    }
 }
 
 fn trim_git_template(root: &Utf8Path) {
@@ -212,8 +200,8 @@ pub(crate) fn fixture_exe(dir: &Path) -> PathBuf {
 }
 
 // Never fall through to the installed launcher in unit or TUI tests.
-pub(crate) fn muse_fixture() -> std::io::Result<(TempDir, PathBuf)> {
-    let tmp = tempdir()?;
+pub(crate) fn muse_fixture() -> std::io::Result<(TestTempDir, PathBuf)> {
+    let tmp = TestTempDir::new()?;
     let exe = tmp
         .path()
         .join(format!("muse-chat{}", env::consts::EXE_SUFFIX));
@@ -224,4 +212,146 @@ pub(crate) fn muse_fixture() -> std::io::Result<(TempDir, PathBuf)> {
         fs::set_permissions(&exe, fs::Permissions::from_mode(0o755))?;
     }
     Ok((tmp, exe))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[cfg(windows)]
+    fn has_readonly_file_under(dir: &Path) -> bool {
+        let Ok(entries) = fs::read_dir(dir) else {
+            return false;
+        };
+        for entry in entries.flatten() {
+            let Ok(file_type) = entry.file_type() else {
+                continue;
+            };
+            let path = entry.path();
+            if file_type.is_dir() {
+                if has_readonly_file_under(&path) {
+                    return true;
+                }
+            } else if file_type.is_file()
+                && entry
+                    .metadata()
+                    .is_ok_and(|meta| meta.permissions().readonly())
+            {
+                return true;
+            }
+        }
+        false
+    }
+
+    #[test]
+    fn test_temp_dir_cleans_up_git_repo_and_bare_origin_objects() {
+        let (temp, root) = temp_utf8_dir();
+        init_git_repo(&root);
+        fs::write(root.join("sample.txt"), "sample\n").unwrap();
+        commit_all(&root, "initial");
+
+        let origin = root.join(".forgra/origin.git");
+        fs::create_dir_all(origin.parent().unwrap()).unwrap();
+        run_git_status_at(&root, ["init", "--bare", ".forgra/origin.git"]).unwrap();
+        run_git_status_at(&root, ["remote", "add", "origin", ".forgra/origin.git"]).unwrap();
+        run_git_status_at(&root, ["push", "origin", "HEAD:refs/heads/main"]).unwrap();
+
+        #[cfg(windows)]
+        {
+            assert!(
+                has_readonly_file_under(root.join(".git/objects").as_std_path()),
+                "expected a read-only object under .git/objects"
+            );
+            assert!(
+                has_readonly_file_under(origin.join("objects").as_std_path()),
+                "expected a read-only object under .forgra/origin.git/objects"
+            );
+        }
+
+        let root_path = root.as_std_path().to_path_buf();
+        drop(temp);
+        assert!(!root_path.exists());
+    }
+
+    #[test]
+    fn test_temp_dir_does_not_follow_symlinks_or_junctions() {
+        let (outside, outside_root) = temp_utf8_dir();
+        let outside_file = outside_root.join("secret.txt");
+        fs::write(&outside_file, "preserve me\n").unwrap();
+        let mut permissions = fs::metadata(&outside_file).unwrap().permissions();
+        permissions.set_readonly(true);
+        fs::set_permissions(&outside_file, permissions).unwrap();
+
+        let (temp, temp_root_utf8) = temp_utf8_dir();
+        let readonly_file = temp_root_utf8.join("00-readonly.txt");
+        fs::write(&readonly_file, "readonly\n").unwrap();
+        let mut permissions = fs::metadata(&readonly_file).unwrap().permissions();
+        permissions.set_readonly(true);
+        fs::set_permissions(&readonly_file, permissions).unwrap();
+
+        #[cfg(windows)]
+        {
+            let junction = temp.path().join("zz-junction");
+            let output = std::process::Command::new("cmd.exe")
+                .args(["/d", "/c", "mklink", "/J"])
+                .arg(&junction)
+                .arg(outside_root.as_std_path())
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "creating NTFS junction failed: {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+
+            match std::os::windows::fs::symlink_dir(
+                outside_root.as_std_path(),
+                temp.path().join("zz-symlink"),
+            ) {
+                Ok(()) => {}
+                Err(err)
+                    if err.kind() == std::io::ErrorKind::PermissionDenied
+                        || err.raw_os_error() == Some(1314) => {}
+                Err(err) => panic!("creating directory symlink failed: {err}"),
+            }
+
+            temp_dir::clear_readonly_recursive(temp.path());
+            assert!(
+                !fs::metadata(&readonly_file)
+                    .unwrap()
+                    .permissions()
+                    .readonly(),
+                "internal read-only file should be cleared"
+            );
+            assert!(
+                fs::metadata(&outside_file)
+                    .unwrap()
+                    .permissions()
+                    .readonly(),
+                "linked external file must stay read-only"
+            );
+
+            let mut permissions = fs::metadata(&readonly_file).unwrap().permissions();
+            permissions.set_readonly(true);
+            fs::set_permissions(&readonly_file, permissions).unwrap();
+        }
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(outside_root.as_std_path(), temp.path().join("zz-symlink"))
+                .unwrap();
+        }
+
+        let temp_root = temp.path().to_path_buf();
+        drop(temp);
+        assert!(!temp_root.exists());
+        assert!(outside_file.is_file());
+        assert_eq!(fs::read_to_string(&outside_file).unwrap(), "preserve me\n");
+        assert!(
+            fs::metadata(&outside_file)
+                .unwrap()
+                .permissions()
+                .readonly()
+        );
+        drop(outside);
+    }
 }

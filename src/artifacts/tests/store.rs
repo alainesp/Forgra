@@ -6,16 +6,15 @@ use std::{
 
 use anyhow::bail;
 use serde_json::{Value, json};
-use tempfile::TempDir;
 
 use crate::artifacts::paths::{ATTACHMENTS_DIR, FINAL_PATCH_FILE};
 use crate::artifacts::persistence::set_before_persist_fault_hook;
-use crate::test_support::temp_utf8_dir;
+use crate::test_support::{TestTempDir, temp_utf8_dir};
 use crate::workflows::types::{GateResult, Step};
 
 use super::*;
 
-fn temp_store() -> (TempDir, ArtifactStore) {
+fn temp_store() -> (TestTempDir, ArtifactStore) {
     let (temp, target) = temp_utf8_dir();
     let metadata = TaskMetadata::new("test", target.clone(), None, TaskKind::Workflow, 1);
     let store = ArtifactStore::create(&target, &metadata).unwrap();

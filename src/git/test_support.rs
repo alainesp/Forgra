@@ -2,7 +2,7 @@ use camino::Utf8Path;
 
 use super::repo::GitRepo;
 
-pub(super) fn temp_git_repo() -> (tempfile::TempDir, GitRepo) {
+pub(super) fn temp_git_repo() -> (crate::test_support::TestTempDir, GitRepo) {
     let (temp, root) = crate::test_support::temp_git_repo();
     (temp, GitRepo::require(&root).unwrap())
 }

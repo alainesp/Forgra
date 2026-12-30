@@ -82,7 +82,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io::{self, Write};
 use std::path::PathBuf;
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use camino::{Utf8Path, Utf8PathBuf};
@@ -96,7 +96,6 @@ use ratatui::buffer::Buffer;
 use ratatui::layout::{Position, Rect};
 use ratatui::style::{Color, Modifier};
 use serde_json::json;
-use tempfile::TempDir;
 use time::OffsetDateTime;
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
@@ -131,7 +130,7 @@ use crate::rate_limits::{
     ProviderRateLimitWindow, parse_codex_rate_limit_payload,
 };
 use crate::task_runner::{StepSkillOverride, TaskControl, TaskEvent, TaskOptions};
-use crate::test_support::{commit_all, copy_git_template, init_git_repo, temp_utf8_dir};
+use crate::test_support::{TestTempDir, temp_utf8_dir};
 use crate::workflows::types::{
     CommitMessage, GateResult, GitConflictResolutionCheckpoint, HarnessImageAttachment,
     HarnessKind, HarnessRole, PermissionPosture, ReviewMinimum, RunTestsResult, Step,
@@ -1345,11 +1344,9 @@ fn write_onboarding_test_script(
     }
 }
 
-fn temp_root() -> (TempDir, Utf8PathBuf) {
+fn temp_root() -> (TestTempDir, Utf8PathBuf) {
     temp_utf8_dir()
 }
-
-static TUI_GIT_ROOT_TEMPLATE: OnceLock<TempDir> = OnceLock::new();
 
 fn write_tui_config(root: &Utf8Path, text: &str) {
     let path = tui_config_path(root);
@@ -1363,18 +1360,8 @@ fn write_forgra_config(root: &Utf8Path, text: &str) {
     fs::write(path, text).unwrap();
 }
 
-pub(super) fn temp_git_root() -> (TempDir, Utf8PathBuf) {
-    let template = TUI_GIT_ROOT_TEMPLATE.get_or_init(|| {
-        let (temp, root) = temp_root();
-        init_git_repo(&root);
-        fs::write(root.join("tracked.txt"), "base\n").unwrap();
-        fs::write(root.join("empty_index.txt"), "old\n").unwrap();
-        fs::write(root.join("delete_me.txt"), "delete\n").unwrap();
-        fs::write(root.join("rename_old.txt"), "rename\n").unwrap();
-        commit_all(&root, "initial");
-        temp
-    });
-    copy_git_template(Utf8Path::from_path(template.path()).expect("TUI git template path is UTF-8"))
+pub(super) fn temp_git_root() -> (TestTempDir, Utf8PathBuf) {
+    crate::test_support::materialize_git_seed(crate::test_support::fixtures::TUI_GIT_SEED)
 }
 
 fn test_channels() -> (

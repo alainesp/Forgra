@@ -196,7 +196,7 @@ mod planning {
     }
 
     struct Run {
-        _temp: TempDir,
+        _temp: TestTempDir,
         root: Utf8PathBuf,
         id: Uuid,
         store: ArtifactStore,

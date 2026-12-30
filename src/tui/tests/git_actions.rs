@@ -1,4 +1,5 @@
 use super::*;
+use crate::test_support::init_git_repo;
 
 #[test]
 fn git_file_status_diff_labels_are_status_metadata() {

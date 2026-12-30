@@ -1,6 +1,11 @@
 use std::{env, ffi::OsString, path::Path};
 
 #[allow(dead_code)]
+mod temp_dir;
+#[allow(dead_code)]
+pub use temp_dir::TestTempDir;
+
+#[allow(dead_code)]
 static FAKE_HARNESS: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/fake-harness.exe"));
 
 #[allow(dead_code)]

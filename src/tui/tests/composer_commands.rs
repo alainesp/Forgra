@@ -165,7 +165,7 @@ fn composer_slash_workflows_do_not_shadow_static_utilities() {
 }
 
 fn workflow_submission_app() -> (
-    TempDir,
+    TestTempDir,
     TuiApp,
     mpsc::UnboundedSender<TuiMessage>,
     mpsc::UnboundedSender<TaskEvent>,

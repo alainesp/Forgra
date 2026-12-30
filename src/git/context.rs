@@ -645,12 +645,8 @@ mod tests {
         fs::write(repo.root.join("file.txt"), "x\n").unwrap();
         crate::git::run_git_at(&repo.root, ["add", "."]).unwrap();
         crate::git::run_git_at(&repo.root, ["commit", "-m", "init"]).unwrap();
-        let linked = repo
-            .root
-            .parent()
-            .unwrap()
-            .join(format!("linked-probe-{}", uuid::Uuid::new_v4()));
-        let linked = linked.to_path_buf();
+        let (_linked_temp, linked_parent) = crate::test_support::temp_utf8_dir();
+        let linked = linked_parent.join("linked-probe");
         crate::git::run_git_at(&repo.root, ["worktree", "add", linked.as_str(), "HEAD"]).unwrap();
         let main = RepoContext::resolve(&repo.root).unwrap().unwrap();
         let other = RepoContext::resolve(&linked).unwrap().unwrap();

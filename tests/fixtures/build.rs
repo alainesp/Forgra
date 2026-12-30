@@ -7,6 +7,10 @@ extern crate anyhow as _;
 extern crate serde_json as _;
 extern crate uuid as _;
 
+#[allow(dead_code)]
+#[path = "../support/temp_dir.rs"]
+mod temp_dir;
+
 use std::env;
 use std::fs::{self, File};
 use std::io::{self, Write};
@@ -15,6 +19,7 @@ use std::process::Command;
 
 fn main() -> io::Result<()> {
     println!("cargo::rerun-if-changed=tests/fixtures");
+    println!("cargo::rerun-if-changed=tests/support/temp_dir.rs");
     // The fixture self-test target includes the integration module under this
     // cfg; the standalone fixture compile below passes it only for native builds.
     println!("cargo::rustc-check-cfg=cfg(forgra_fixture_integration)");
@@ -100,7 +105,13 @@ fn build_fixtures(out: &Path) -> io::Result<()> {
         )));
     }
 
-    let seed = tempfile::tempdir()?;
+    build_git_seed(out, "git-seed.rs", &[("README.md", "initial\n")])?;
+    build_git_seed(out, "tui-git-seed.rs", &[("tracked.txt", "base\n")])?;
+    Ok(())
+}
+
+fn build_git_seed(out: &Path, output_file: &str, files: &[(&str, &str)]) -> io::Result<()> {
+    let seed = temp_dir::TestTempDir::new()?;
     let root = seed.path();
     let git = |args: &[&str]| {
         let mut command = Command::new("git");
@@ -144,13 +155,21 @@ fn build_fixtures(out: &Path) -> io::Result<()> {
         .write_all(include_bytes!("gitconfig"))?;
     fs::create_dir_all(root.join(".git/info"))?;
     fs::write(root.join(".git/info/exclude"), "")?;
-    fs::write(root.join("README.md"), "initial\n")?;
-    git(&["add", "README.md"])?;
+    for (path, content) in files {
+        let path = root.join(path);
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        fs::write(path, content)?;
+    }
+    let mut add_args = vec!["add"];
+    add_args.extend(files.iter().map(|(path, _)| *path));
+    git(&add_args)?;
     git(&["commit", "-m", "initial"])?;
-    // Recreate the index without the temporary README's filesystem timestamps.
+    // Recreate the index without the temporary files' filesystem timestamps.
     git(&["read-tree", "HEAD"])?;
 
-    let mut output = File::create(out.join("git-seed.rs"))?;
+    let mut output = File::create(out.join(output_file))?;
     writeln!(output, "&[")?;
     write_seed_files(root, root, &mut output)?;
     writeln!(output, "]")

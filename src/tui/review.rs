@@ -577,23 +577,22 @@ mod tests {
     use super::*;
     #[test]
     fn review_git_targets() {
-        let tmp = tempfile::tempdir().unwrap();
-        let dir = Utf8Path::from_path(tmp.path()).unwrap();
+        let (_tmp, dir) = crate::test_support::temp_utf8_dir();
         let mut prompt = String::new();
         ReviewTarget::Custom
-            .prepare(dir, &mut prompt, InteractiveHarness::Codex)
+            .prepare(&dir, &mut prompt, InteractiveHarness::Codex)
             .unwrap();
         assert!(
             ReviewTarget::Current
-                .prepare(dir, &mut prompt, InteractiveHarness::Codex)
+                .prepare(&dir, &mut prompt, InteractiveHarness::Codex)
                 .is_err()
         );
-        git(dir, &["init", "-b", "main"]).unwrap();
+        git(&dir, &["init", "-b", "main"]).unwrap();
         fs::write(dir.join("file"), "base").unwrap();
-        git(dir, &["add", "file"]).unwrap();
+        git(&dir, &["add", "file"]).unwrap();
         let commit = |msg: &str| {
             git(
-                dir,
+                &dir,
                 &[
                     "-c",
                     "user.name=Test",
@@ -608,12 +607,12 @@ mod tests {
         };
         commit("initial");
         git(
-            dir,
+            &dir,
             &["update-ref", "refs/remotes/upstream/develop", "HEAD"],
         )
         .unwrap();
         git(
-            dir,
+            &dir,
             &[
                 "symbolic-ref",
                 "refs/remotes/upstream/HEAD",
@@ -621,13 +620,13 @@ mod tests {
             ],
         )
         .unwrap();
-        let rows = load_rows(dir, Page::Branch).unwrap();
+        let rows = load_rows(&dir, Page::Branch).unwrap();
         assert_eq!(rows.len(), 2);
         assert!(rows[1].2);
         for target in [&ReviewTarget::Current, &rows[1].1] {
             assert!(
                 !target
-                    .prepare(dir, &mut prompt, InteractiveHarness::Codex)
+                    .prepare(&dir, &mut prompt, InteractiveHarness::Codex)
                     .unwrap()
             );
         }
@@ -636,40 +635,40 @@ mod tests {
             prompt = "Override without a placeholder".into();
             assert!(
                 target
-                    .prepare(dir, &mut prompt, InteractiveHarness::Codex)
+                    .prepare(&dir, &mut prompt, InteractiveHarness::Codex)
                     .unwrap()
             );
             assert!(prompt.contains("untracked files"));
         }
-        git(dir, &["add", "new"]).unwrap();
+        git(&dir, &["add", "new"]).unwrap();
         fs::write(dir.join("file"), "changed").unwrap();
         ReviewTarget::Current
-            .prepare(dir, &mut prompt, InteractiveHarness::Codex)
+            .prepare(&dir, &mut prompt, InteractiveHarness::Codex)
             .unwrap();
         commit("second");
         rows[1]
             .1
-            .prepare(dir, &mut prompt, InteractiveHarness::Codex)
+            .prepare(&dir, &mut prompt, InteractiveHarness::Codex)
             .unwrap();
-        let commits = load_rows(dir, Page::Commit).unwrap();
+        let commits = load_rows(&dir, Page::Commit).unwrap();
         assert_eq!(commits.len(), 2);
         assert!(commits[0].0.contains("second"));
         for row in &commits {
             row.1
-                .prepare(dir, &mut prompt, InteractiveHarness::Codex)
+                .prepare(&dir, &mut prompt, InteractiveHarness::Codex)
                 .unwrap();
         }
         let mut comparison = String::new();
         commits[1]
             .1
-            .prepare(dir, &mut comparison, InteractiveHarness::Copilot)
+            .prepare(&dir, &mut comparison, InteractiveHarness::Copilot)
             .unwrap();
         assert!(comparison.contains("+base"));
         assert!(!comparison.contains("+untracked"));
         for id in ["HEAD", "deadbeef"] {
             assert!(
                 ReviewTarget::Commit(id.into())
-                    .prepare(dir, &mut prompt, InteractiveHarness::Codex)
+                    .prepare(&dir, &mut prompt, InteractiveHarness::Codex)
                     .is_err()
             );
         }

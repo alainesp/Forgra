@@ -10,7 +10,6 @@ use forgra::queue::{
     QueueItemStatus, QueuePhase, QueueStore, QueueTaskDeliveryRehearsalMetadata,
 };
 use predicates::prelude::*;
-use tempfile::{TempDir, tempdir};
 use time::OffsetDateTime;
 use uuid::Uuid;
 
@@ -674,13 +673,13 @@ fn forgra() -> Command {
 }
 
 struct CliWorkspace {
-    _temp: TempDir,
+    _temp: support::TestTempDir,
     root: camino::Utf8PathBuf,
 }
 
 impl CliWorkspace {
     fn new() -> Self {
-        let temp = tempdir().unwrap();
+        let temp = support::TestTempDir::new().unwrap();
         let root = utf8_path_buf(temp.path().to_path_buf(), "test root").unwrap();
         let root = forgra::artifacts::normalize_existing_dir(&root, "test root").unwrap();
         Self { _temp: temp, root }
@@ -845,12 +844,12 @@ fn check_unix_tui_shutdown_case(signal: libc::c_int, args: &[&str]) {
     } else {
         format!("forgra {}", args.join(" "))
     };
-    let temp = tempdir().unwrap();
+    let temp = support::TestTempDir::new().unwrap();
     let root = utf8_path_buf(temp.path().to_path_buf(), "temp root").unwrap();
     run_git_status_at(&root, ["init", "--initial-branch=main"]).unwrap();
     // Start as a new user without probing installed provider CLIs or updating
     // the developer's project registry.
-    let home = tempdir().unwrap();
+    let home = support::TestTempDir::new().unwrap();
     std::os::unix::fs::symlink(which::which("git").unwrap(), home.path().join("git")).unwrap();
 
     let pair = native_pty_system()

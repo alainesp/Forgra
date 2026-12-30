@@ -76,7 +76,8 @@ pub(crate) struct PersistentHost {
     tree: AsyncProcessTree,
     stderr_raw: Arc<Mutex<Vec<u8>>>,
     stderr_task: tokio::task::JoinHandle<()>,
-    _fixture: Option<tempfile::TempDir>,
+    #[cfg(test)]
+    _fixture: crate::test_support::TestTempDir,
 }
 
 impl Drop for PersistentHost {
@@ -92,11 +93,9 @@ impl Drop for PersistentHost {
 impl PersistentHost {
     pub(crate) async fn launch(spec: HostSpec, epoch: u64) -> Result<Self> {
         #[cfg(not(test))]
-        let (fixture, exe) = (None, resolve_muse()?);
+        let exe = resolve_muse()?;
         #[cfg(test)]
-        let (fixture_dir, exe) = crate::test_support::muse_fixture()?;
-        #[cfg(test)]
-        let fixture = Some(fixture_dir);
+        let (fixture, exe) = crate::test_support::muse_fixture()?;
         let runtime = background_runtime();
         let _entered = runtime.enter();
         let mut cmd = serve_command(&exe, HostKind::Execution(&spec.policy));
@@ -138,6 +137,7 @@ impl PersistentHost {
             tree,
             stderr_raw,
             stderr_task,
+            #[cfg(test)]
             _fixture: fixture,
         })
     }

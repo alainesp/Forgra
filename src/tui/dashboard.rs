@@ -8950,7 +8950,58 @@ mod tests {
         }
         let buffer = render_dashboard_test_buffer(&mut app, 36, 40);
         let text = dashboard_buffer_text(&buffer);
-        assert!(text.contains("launched"), "{text}");
+        assert!(
+            !text.contains("launching") && !text.contains("launched") && !text.contains("Launch:"),
+            "{text}"
+        );
+        assert!(text.contains("Alpha"), "{text}");
+        // Anchored dialog title uses normal text color, not border color.
+        let rendered = app
+            .dashboard_progress_dialog
+            .as_ref()
+            .expect("chat dialog follows live progress")
+            .view
+            .rendered
+            .expect("rendered dialog");
+        let title_cells: Vec<String> = (rendered.x..rendered.x.saturating_add(rendered.width))
+            .map(|x| buffer[(x, rendered.y)].symbol().to_owned())
+            .collect();
+        let title_start = title_cells
+            .windows("Agent Progress".len())
+            .position(|window| window.join("") == "Agent Progress")
+            .expect("dialog title cell row");
+        for offset in title_start..title_start + "Agent Progress".len() {
+            let x = rendered.x.saturating_add(offset as u16);
+            assert_eq!(
+                buffer[(x, rendered.y)].fg,
+                app.palette.text,
+                "title cell at {x}"
+            );
+            assert!(
+                !buffer[(x, rendered.y)]
+                    .modifier
+                    .contains(ratatui::style::Modifier::BOLD),
+                "title cell at {x}"
+            );
+        }
+        // A visible live status appears without reopening the dialog.
+        if let MainTabKind::CodexSession(chat) = &mut app
+            .tabs
+            .iter_mut()
+            .find(|tab| tab.id == tab_id)
+            .expect("chat tab")
+            .kind
+        {
+            chat.progress.apply(Update::AgentsGroup {
+                group_id: "call".into(),
+                status: "failed".into(),
+                batch_total: None,
+                launch_title: None,
+            });
+        }
+        let buffer = render_dashboard_test_buffer(&mut app, 36, 40);
+        let text = dashboard_buffer_text(&buffer);
+        assert!(text.contains("failed"), "{text}");
         let reanchored = app
             .dashboard_progress_dialog
             .as_ref()

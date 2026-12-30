@@ -111,8 +111,9 @@ fn centered_progress_dialog_toggle_clicks_keyboard_and_reopen() {
     let toggle = view.toggles[0].1;
 
     // Header text, task text, and outside clicks do nothing.
+    // With no Batch row, Task sits directly beneath the header.
     left_click(&mut app, &tx, &logs, rendered.x + 3, toggle.y);
-    left_click(&mut app, &tx, &logs, rendered.x + 6, toggle.y + 2);
+    left_click(&mut app, &tx, &logs, rendered.x + 6, toggle.y + 1);
     left_click(&mut app, &tx, &logs, 0, 0);
     assert!(
         app.progress_dialog.is_some(),
@@ -352,4 +353,71 @@ fn centered_progress_resize_recalculates_preview_and_keeps_expansion() {
     assert!(text.contains('…'), "{text}");
     assert!(!text.contains("hidden-tail"), "{text}");
     assert_eq!(dialog_view(&app).toggles.len(), 1);
+}
+
+#[test]
+fn centered_progress_dialog_title_name_highlight_and_no_launch_rows() {
+    let (_temp, mut app, tx, logs, tab_id) = app_with_progress(1, "inspect it");
+    open_centered_dialog(&mut app, &tx, &logs, tab_id, 80, 24);
+    let buffer = render_to_buffer(&mut app, 80, 24);
+    let text = buffer_to_text(&buffer);
+    assert!(
+        !text.contains("launching") && !text.contains("launched") && !text.contains("Launch:"),
+        "{text}"
+    );
+    assert!(text.contains("Alpha"), "{text}");
+    let rendered = dialog_view(&app).rendered.expect("rendered dialog");
+    // Title cells use normal text color (non-bold); border cells stay muted.
+    let title_cells: Vec<String> = (rendered.x..rendered.x.saturating_add(rendered.width))
+        .map(|x| buffer[(x, rendered.y)].symbol().to_owned())
+        .collect();
+    let title_start = title_cells
+        .windows("Agent Progress".len())
+        .position(|window| window.join("") == "Agent Progress")
+        .expect("dialog title");
+    for offset in title_start..title_start + "Agent Progress".len() {
+        let x = rendered.x.saturating_add(offset as u16);
+        assert_eq!(buffer[(x, rendered.y)].fg, app.palette.text, "title {x}");
+        assert!(
+            !buffer[(x, rendered.y)]
+                .modifier
+                .contains(ratatui::style::Modifier::BOLD),
+            "title {x}"
+        );
+    }
+    assert_eq!(
+        buffer[(rendered.x, rendered.y)].fg,
+        app.palette.border,
+        "corner border"
+    );
+    assert_eq!(
+        buffer[(rendered.x + rendered.width - 1, rendered.y)].fg,
+        app.palette.border,
+        "corner border"
+    );
+    assert_eq!(
+        buffer[(rendered.x, rendered.y + 1)].fg,
+        app.palette.border,
+        "side border"
+    );
+    // Subagent name cells are bold warning color.
+    let mut found_name = None;
+    for y in rendered.y..rendered.y.saturating_add(rendered.height) {
+        let row: Vec<String> = (rendered.x..rendered.x.saturating_add(rendered.width))
+            .map(|x| buffer[(x, y)].symbol().to_owned())
+            .collect();
+        if let Some(start) = row.windows(5).position(|window| window.join("") == "Alpha") {
+            found_name = Some((rendered.x.saturating_add(start as u16), y));
+            break;
+        }
+    }
+    let (name_x, name_y) = found_name.expect("subagent name in dialog");
+    for offset in 0..5u16 {
+        let cell = &buffer[(name_x + offset, name_y)];
+        assert_eq!(cell.fg, app.palette.markdown_warning, "name cell");
+        assert!(
+            cell.modifier.contains(ratatui::style::Modifier::BOLD),
+            "name cell bold"
+        );
+    }
 }

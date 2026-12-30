@@ -150,13 +150,15 @@ impl Progress {
             for (index, a) in self.agents.iter().enumerate() {
                 let agent_id = a.id().to_owned();
                 let task_text = a.task.as_deref().filter(|task| !task.is_empty());
+                let status = displayed_agent_status(&a.status);
                 let original_header = || {
-                    Line::from(format!(
-                        "  #{} {} {}  {}",
-                        index + 1,
-                        a.name,
-                        a.role,
-                        a.status
+                    Line::from(header_spans(
+                        &format!("#{}", index + 1),
+                        &a.name,
+                        &a.role,
+                        status,
+                        true,
+                        palette,
                     ))
                 };
                 let mut toggle: Option<(usize, usize)> = None;
@@ -172,7 +174,7 @@ impl Progress {
                             index + 1,
                             &a.name,
                             &a.role,
-                            &a.status,
+                            status,
                             is_expanded,
                             text_width,
                             icons,
@@ -194,26 +196,11 @@ impl Progress {
                         width,
                     });
                 }
-                let batch = match (a.batch_position, a.batch_total) {
-                    (Some(position), Some(total)) => Some(format!("{position}/{total}")),
-                    _ => None,
-                };
-                if batch.is_some() || a.launch_title.is_some() {
-                    let mut spans = Vec::new();
-                    if let Some(batch) = &batch {
-                        spans.push(Span::styled("    Batch: ", label_style));
-                        spans.push(Span::styled(batch.clone(), value_style));
-                    }
-                    if let Some(title) = &a.launch_title {
-                        if !spans.is_empty() {
-                            spans.push(Span::styled(" · ", label_style));
-                        } else {
-                            spans.push(Span::styled("    ", label_style));
-                        }
-                        spans.push(Span::styled("Launch: ", label_style));
-                        spans.push(Span::styled(title.clone(), value_style));
-                    }
-                    lines.push(Line::from(spans));
+                if let (Some(position), Some(total)) = (a.batch_position, a.batch_total) {
+                    lines.push(Line::from(vec![
+                        Span::styled("    Batch: ", label_style),
+                        Span::styled(format!("{position}/{total}"), value_style),
+                    ]));
                 }
                 if let Some(task) = task_text {
                     let preview = visible.and_then(|(expanded, text_width)| {
@@ -363,8 +350,46 @@ fn ellipsis_truncate(text: &str, max_width: usize, icons: IconMode) -> String {
     }
 }
 
-fn header_original(number: &str, name: &str, role: &str, status: &str) -> String {
-    format!("  {number} {name} {role}  {status}")
+fn displayed_agent_status(status: &str) -> &str {
+    let trimmed = status.trim();
+    if trimmed.eq_ignore_ascii_case("launching") || trimmed.eq_ignore_ascii_case("launched") {
+        ""
+    } else {
+        trimmed
+    }
+}
+
+fn agent_name_style(palette: ThemePalette) -> Style {
+    Style::default()
+        .fg(palette.markdown_warning)
+        .add_modifier(Modifier::BOLD)
+}
+
+fn header_spans(
+    number: &str,
+    name: &str,
+    role: &str,
+    status: &str,
+    wide_status_gap: bool,
+    palette: ThemePalette,
+) -> Vec<Span<'static>> {
+    let mut spans = vec![Span::styled(format!("  {number}"), palette.muted_style())];
+    if !name.is_empty() {
+        spans.push(Span::raw(" "));
+        spans.push(Span::styled(name.to_owned(), agent_name_style(palette)));
+    }
+    if !role.is_empty() {
+        spans.push(Span::styled(format!(" {role}"), palette.muted_style()));
+    }
+    if !status.is_empty() {
+        spans.push(Span::raw(if wide_status_gap { "  " } else { " " }));
+        spans.push(Span::styled(status.to_owned(), palette.text_style()));
+    }
+    spans
+}
+
+fn header_width(spans: &[Span<'static>]) -> usize {
+    spans.iter().map(|span| display_width(&span.content)).sum()
 }
 
 fn header_reduced(number: &str, name: &str, role: &str, status: &str) -> String {
@@ -379,22 +404,24 @@ fn header_reduced(number: &str, name: &str, role: &str, status: &str) -> String 
 }
 
 fn try_header_with_button(
-    header: String,
+    header: Vec<Span<'static>>,
     button: &str,
     avail: usize,
     palette: ThemePalette,
 ) -> Option<(Line<'static>, Option<(usize, usize)>)> {
-    let header_width = display_width(&header);
+    let header_width = header_width(&header);
     let button_width = display_width(button);
     if avail == 0 || header_width + 1 + button_width > avail {
         return None;
     }
     let padding = avail - header_width - button_width;
-    let line = Line::from(vec![
-        Span::raw(header),
-        Span::raw(" ".repeat(padding)),
-        Span::styled(button.to_owned(), Style::default().fg(palette.accent)),
-    ]);
+    let mut spans = header;
+    spans.push(Span::raw(" ".repeat(padding)));
+    spans.push(Span::styled(
+        button.to_owned(),
+        Style::default().fg(palette.accent),
+    ));
+    let line = Line::from(spans);
     Some((line, Some((avail - button_width, button_width))))
 }
 
@@ -420,7 +447,7 @@ fn header_role_truncated(
     };
     let role_text = ellipsis_truncate(role, role_budget, icons);
     try_header_with_button(
-        header_reduced(number, name, &role_text, status),
+        header_spans(number, name, &role_text, status, false, palette),
         button,
         avail,
         palette,
@@ -456,7 +483,7 @@ fn header_name_role_truncated(
         ellipsis_truncate(role, remaining, icons)
     };
     try_header_with_button(
-        header_reduced(number, &name_text, &role_text, status),
+        header_spans(number, &name_text, &role_text, status, false, palette),
         button,
         avail,
         palette,
@@ -474,6 +501,9 @@ fn header_status_truncated(
     icons: IconMode,
     palette: ThemePalette,
 ) -> Option<(Line<'static>, Option<(usize, usize)>)> {
+    if status.is_empty() {
+        return None;
+    }
     let core = format!("  {number}");
     let status_budget = avail.saturating_sub(display_width(&core) + display_width(button) + 2);
     let status_text = ellipsis_truncate(status, status_budget, icons);
@@ -496,7 +526,7 @@ fn header_status_truncated(
         ellipsis_truncate(role, remaining, icons)
     };
     try_header_with_button(
-        header_reduced(number, &name_text, &role_text, &status_text),
+        header_spans(number, &name_text, &role_text, &status_text, false, palette),
         button,
         avail,
         palette,
@@ -519,6 +549,7 @@ fn build_agent_header(
     icons: IconMode,
     palette: ThemePalette,
 ) -> (Line<'static>, Option<(usize, usize)>) {
+    let status = displayed_agent_status(status);
     let number = format!("#{index}");
     let full_button = if expanded {
         "[ Show less ]"
@@ -526,13 +557,16 @@ fn build_agent_header(
         "[ Show more ]"
     };
     let compact_button = if expanded { "[ Less ]" } else { "[ More ]" };
-    let original = header_original(&number, name, role, status);
-    if let Some(built) = try_header_with_button(original.clone(), full_button, avail, palette) {
+    let original_spans = header_spans(&number, name, role, status, true, palette);
+    if let Some(built) = try_header_with_button(original_spans.clone(), full_button, avail, palette)
+    {
         return built;
     }
-    let reduced = header_reduced(&number, name, role, status);
-    if let Some(built) = try_header_with_button(reduced, full_button, avail, palette) {
-        return built;
+    if !status.is_empty() {
+        let reduced_spans = header_spans(&number, name, role, status, false, palette);
+        if let Some(built) = try_header_with_button(reduced_spans, full_button, avail, palette) {
+            return built;
+        }
     }
     if let Some(built) = header_role_truncated(
         &number,
@@ -582,19 +616,21 @@ fn build_agent_header(
     ) {
         return built;
     }
-    if let Some(built) = header_status_truncated(
-        &number,
-        name,
-        role,
-        status,
-        compact_button,
-        avail,
-        icons,
-        palette,
-    ) {
+    if !status.is_empty()
+        && let Some(built) = header_status_truncated(
+            &number,
+            name,
+            role,
+            status,
+            compact_button,
+            avail,
+            icons,
+            palette,
+        )
+    {
         return built;
     }
-    (Line::from(original), None)
+    (Line::from(original_spans), None)
 }
 
 struct ProgressRows {
@@ -625,7 +661,7 @@ fn render_progress_popup(
     view: &mut ProgressViewState,
     horizontal_padding: u16,
 ) {
-    let block = panel_block(AGENT_PROGRESS_TITLE, palette);
+    let block = panel_block(AGENT_PROGRESS_TITLE, palette).title_style(palette.text_style());
     let content_area = inset_rect(block.inner(area), horizontal_padding, 0);
     view.rows.refit(starts.clone(), &mut view.offset);
     let visible = usize::from(content_area.height);
@@ -1260,12 +1296,12 @@ mod tests {
             .map(|line| line.to_string())
             .collect();
         assert_eq!(lines[0], "Subagents");
-        assert_eq!(lines[1], "  #1 Alpha explore  launching");
-        assert_eq!(lines[2], "    Batch: 1/2 · Launch: Run invoke_subagent");
+        assert_eq!(lines[1], "  #1 Alpha explore");
+        assert_eq!(lines[2], "    Batch: 1/2");
         assert_eq!(lines[3], "    Task: inspect the parser");
         assert_eq!(lines[4], "    Model: model-a");
-        assert_eq!(lines[5], "  #2 Beta review  launching");
-        assert_eq!(lines[6], "    Batch: 2/2 · Launch: Run invoke_subagent");
+        assert_eq!(lines[5], "  #2 Beta review");
+        assert_eq!(lines[6], "    Batch: 2/2");
         assert_eq!(lines.len(), 7, "{lines:?}");
         assert!(
             lines.iter().all(|line| !line.contains("Activity")
@@ -1286,15 +1322,13 @@ mod tests {
             .map(|line| line.to_string())
             .collect();
         assert_eq!(lines[0], "Subagents");
-        assert_eq!(lines[1], "  #1 Solo explore  launched");
-        assert_eq!(lines[2], "    Launch: Run invoke_subagent");
-        assert_eq!(lines[3], "    Task: do it");
-        assert_eq!(lines.len(), 4, "{lines:?}");
-        assert!(
-            lines
-                .iter()
-                .all(|line| !line.contains("Batch:") && !line.contains("Model:"))
-        );
+        assert_eq!(lines[1], "  #1 Solo explore");
+        assert_eq!(lines[2], "    Task: do it");
+        assert_eq!(lines.len(), 3, "{lines:?}");
+        assert!(lines.iter().all(|line| !line.contains("Batch:")
+            && !line.contains("Model:")
+            && !line.contains("Launch:")
+            && !line.contains("launched")));
         // Providers without launch details keep the single-line rows.
         let mut plain = Progress::default();
         let event = serde_json::json!({"threadId":"p","turnId":"t","item":{"type":"subAgentActivity","agentThreadId":"c","agentPath":"child","agentRole":"worker","kind":"running"}});
@@ -1482,10 +1516,15 @@ mod tests {
         assert_eq!(lines[5], "  ○ Third pending");
         assert_eq!(lines[6], "  ○ Fourth pending");
         assert_eq!(lines[7], "Subagents");
-        assert_eq!(lines[8], "  #1 Alpha researcher  launching");
-        assert_eq!(lines[9], "    Launch: launch_subagent");
-        assert_eq!(lines[10], "  #2 Beta reviewer  launching");
-        assert_eq!(lines[11], "    Launch: launch_subagent");
+        assert_eq!(lines[8], "  #1 Alpha researcher");
+        assert_eq!(lines[9], "  #2 Beta reviewer");
+        assert_eq!(lines.len(), 10, "{lines:?}");
+        assert!(
+            lines
+                .iter()
+                .all(|line| !line.contains("launching") && !line.contains("Launch:")),
+            "{lines:?}"
+        );
         assert!(
             lines.iter().all(|line| !line.contains("Context window")
                 && !line.contains("tokens")
@@ -1513,6 +1552,21 @@ mod tests {
         assert_eq!(unicode[6].style.fg, Some(Color::DarkGray));
         assert_eq!(unicode[6].style, tui_unexecuted_step_style());
         assert_eq!(unicode[7].style.fg, Some(palette.accent));
+        // Subagent header spans: number and role muted, name bold warning.
+        assert_eq!(unicode[8].spans.len(), 4, "{:?}", unicode[8].spans);
+        assert_eq!(unicode[8].spans[0].content, "  #1");
+        assert_eq!(unicode[8].spans[0].style.fg, Some(palette.muted));
+        assert_eq!(unicode[8].spans[1].content, " ");
+        assert_eq!(unicode[8].spans[2].content, "Alpha");
+        assert_eq!(unicode[8].spans[2].style.fg, Some(palette.markdown_warning));
+        assert!(
+            unicode[8].spans[2]
+                .style
+                .add_modifier
+                .contains(Modifier::BOLD)
+        );
+        assert_eq!(unicode[8].spans[3].content, " researcher");
+        assert_eq!(unicode[8].spans[3].style.fg, Some(palette.muted));
 
         let ascii: Vec<String> = progress
             .details(IconMode::Ascii, palette)
@@ -1928,19 +1982,19 @@ mod tests {
             (
                 Rect::new(0, 0, 80, 8),
                 Rect::new(30, 3, 10, 2),
-                Rect::new(42, 0, 36, 8),
+                Rect::new(42, 0, 25, 8),
             ),
             // The wider left side wins.
             (
                 Rect::new(0, 0, 80, 8),
                 Rect::new(55, 3, 10, 2),
-                Rect::new(17, 0, 36, 8),
+                Rect::new(28, 0, 25, 8),
             ),
             // Tied horizontal space prefers the right side.
             (
                 Rect::new(0, 0, 80, 8),
                 Rect::new(35, 3, 10, 2),
-                Rect::new(47, 0, 33, 8),
+                Rect::new(47, 0, 25, 8),
             ),
         ];
         for (terminal, anchor, expected) in cases {
@@ -1974,7 +2028,7 @@ mod tests {
             IconMode::Unicode,
             &mut scroll,
         );
-        assert_eq!(rect, Some(Rect::new(17, 5, 36, 14)));
+        assert_eq!(rect, Some(Rect::new(23, 5, 25, 12)));
     }
 
     #[test]
@@ -2388,9 +2442,9 @@ mod tests {
         assert_eq!(texts[0], "Subagents", "{texts:?}");
         assert!(texts[1].ends_with("[ Show more ]"), "{texts:?}");
         assert_eq!(display_width(&texts[1]), 40, "{texts:?}");
-        assert!(texts[3].starts_with("    Task: alpha"), "{texts:?}");
-        assert!(texts[3].ends_with('…'), "{texts:?}");
-        assert!(display_width(&texts[3]) <= 40, "{texts:?}");
+        assert!(texts[2].starts_with("    Task: alpha"), "{texts:?}");
+        assert!(texts[2].ends_with('…'), "{texts:?}");
+        assert!(display_width(&texts[2]) <= 40, "{texts:?}");
         assert!(!texts.join("\n").contains("hidden-tail-word"), "{texts:?}");
         assert_eq!(toggles.len(), 1, "{texts:?}");
         assert_eq!(toggles[0].agent_id, agent_id);
@@ -2402,7 +2456,7 @@ mod tests {
         let (lines, toggles) = visible(&progress, IconMode::Unicode, &expanded, 40);
         let texts = line_texts(&lines);
         assert!(texts[1].ends_with("[ Show less ]"), "{texts:?}");
-        assert_eq!(texts[3], format!("    Task: {task}"), "{texts:?}");
+        assert_eq!(texts[2], format!("    Task: {task}"), "{texts:?}");
         assert_eq!(toggles.len(), 1, "{texts:?}");
         // Button uses the accent control styling.
         let button_span = lines[1].spans.last().expect("button span");
@@ -2413,7 +2467,7 @@ mod tests {
         let (lines, toggles) = visible(&progress, IconMode::Unicode, &expanded, 40);
         let texts = line_texts(&lines);
         assert!(texts[1].ends_with("[ Show more ]"), "{texts:?}");
-        assert!(texts[3].ends_with('…'), "{texts:?}");
+        assert!(texts[2].ends_with('…'), "{texts:?}");
         assert!(!texts.join("\n").contains("hidden-tail-word"), "{texts:?}");
         assert_eq!(toggles.len(), 1, "{texts:?}");
     }
@@ -2425,9 +2479,9 @@ mod tests {
         let progress = single_agent_progress("call", "Alpha", "explore", Some(&"x".repeat(30)));
         let (lines, toggles) = visible(&progress, IconMode::Unicode, &expanded, 40);
         let texts = line_texts(&lines);
-        assert_eq!(texts[1], "  #1 Alpha explore  launching", "{texts:?}");
+        assert_eq!(texts[1], "  #1 Alpha explore", "{texts:?}");
         assert_eq!(
-            texts[3],
+            texts[2],
             format!("    Task: {}", "x".repeat(30)),
             "{texts:?}"
         );
@@ -2439,7 +2493,7 @@ mod tests {
         let texts = line_texts(&lines);
         assert!(texts[1].ends_with("[ Show less ]"), "{texts:?}");
         assert_eq!(
-            texts[3],
+            texts[2],
             format!("    Task: {}", "x".repeat(30)),
             "{texts:?}"
         );
@@ -2453,7 +2507,7 @@ mod tests {
             expanded.insert(progress.agents[0].id().to_owned());
             let (lines, toggles) = visible(&progress, IconMode::Unicode, &expanded, 40);
             let texts = line_texts(&lines);
-            assert_eq!(texts[1], "  #1 Alpha explore  launching", "{texts:?}");
+            assert_eq!(texts[1], "  #1 Alpha explore", "{texts:?}");
             assert!(
                 texts.iter().all(|line| !line.contains("Task:")),
                 "{texts:?}"
@@ -2478,12 +2532,12 @@ mod tests {
         assert_eq!(texts.len(), 8, "{texts:?}");
         assert_eq!(texts[0], "Subagents");
         assert!(texts[1].ends_with("[ Show more ]"), "{texts:?}");
-        assert_eq!(texts[2], "    Batch: 1/2 · Launch: Run invoke_subagent");
+        assert_eq!(texts[2], "    Batch: 1/2");
         assert!(texts[3].starts_with("    Task: inspect"), "{texts:?}");
         assert!(texts[3].ends_with('…'), "{texts:?}");
         assert_eq!(texts[4], "    Model: model-a");
-        assert_eq!(texts[5], "  #2 Beta review  launching");
-        assert_eq!(texts[6], "    Batch: 2/2 · Launch: Run invoke_subagent");
+        assert_eq!(texts[5], "  #2 Beta review");
+        assert_eq!(texts[6], "    Batch: 2/2");
         assert_eq!(texts[7], "    Task: short task");
         assert_eq!(toggles.len(), 1, "{texts:?}");
         assert_eq!(toggles[0].agent_id, "call/0");
@@ -2506,24 +2560,24 @@ mod tests {
             1,
             "Alpha",
             "explore",
-            "launching",
+            "running",
             false,
-            42,
+            40,
             IconMode::Unicode,
             palette,
         );
         let text = line.to_string();
-        assert_eq!(display_width(&text), 42, "{text:?}");
-        assert!(text.contains("Alpha explore launching"), "{text:?}");
+        assert_eq!(display_width(&text), 40, "{text:?}");
+        assert!(text.contains("Alpha explore running"), "{text:?}");
         assert!(text.ends_with("[ Show more ]"), "{text:?}");
-        assert_eq!(button, Some((29, 13)));
+        assert_eq!(button, Some((27, 13)));
 
         // Role is sacrificed first, then the name; number and status stay.
         let (line, button) = build_agent_header(
             1,
             "a-very-long-subagent-name",
             "a-very-long-role-value",
-            "launching",
+            "running",
             false,
             48,
             IconMode::Unicode,
@@ -2533,7 +2587,7 @@ mod tests {
         assert_eq!(display_width(&text), 48, "{text:?}");
         assert!(text.starts_with("  #1 "), "{text:?}");
         assert!(text.contains('…'), "{text:?}");
-        assert!(text.contains("launching"), "{text:?}");
+        assert!(text.contains("running"), "{text:?}");
         assert!(text.ends_with("[ Show more ]"), "{text:?}");
         assert_eq!(button, Some((35, 13)));
     }
@@ -2599,7 +2653,7 @@ mod tests {
             12,
             "Alpha",
             "explore",
-            "launching",
+            "running",
             false,
             10,
             IconMode::Unicode,
@@ -2618,7 +2672,7 @@ mod tests {
             1,
             &"界".repeat(20),
             &"界".repeat(10),
-            "launching",
+            "running",
             false,
             32,
             IconMode::Unicode,
@@ -2635,7 +2689,7 @@ mod tests {
             1,
             "Alpha",
             "verylongrolevalue",
-            "launching",
+            "running",
             false,
             40,
             IconMode::Ascii,
@@ -2808,5 +2862,385 @@ mod tests {
         assert_eq!(collapsed_again.width, rect.width);
         assert_eq!(collapsed_again.height, collapsed_height);
         assert!(!buffer_text(&buffer).contains("hidden-tail"));
+    }
+
+    #[test]
+    fn agent_progress_title_and_border_colors_across_themes() {
+        for palette in [
+            ThemePalette::default_theme(),
+            ThemePalette::dark(),
+            ThemePalette::light(),
+            ThemePalette::high_contrast(),
+        ] {
+            let progress = sample_progress();
+            let mut term = Terminal::new(TestBackend::new(80, 24)).unwrap();
+            let mut rendered = None;
+            let mut scroll = ProgressViewState::default();
+            term.draw(|frame| {
+                rendered = progress.render_anchored_progress_dialog(
+                    frame,
+                    Rect::new(0, 0, 80, 24),
+                    Rect::new(30, 2, 10, 1),
+                    IconMode::Unicode,
+                    palette,
+                    &mut scroll,
+                );
+            })
+            .unwrap();
+            let rect = rendered.expect("anchored dialog");
+            let buffer = term.backend().buffer().clone();
+            let title_cells: Vec<String> = (rect.x..rect.x.saturating_add(rect.width))
+                .map(|x| buffer[(x, rect.y)].symbol().to_owned())
+                .collect();
+            let start = title_cells
+                .windows(AGENT_PROGRESS_TITLE.len())
+                .position(|window| window.join("") == AGENT_PROGRESS_TITLE)
+                .unwrap_or_else(|| panic!("title row {title_cells:?} {palette:?}"));
+            for offset in start..start + AGENT_PROGRESS_TITLE.len() {
+                let x = rect.x.saturating_add(offset as u16);
+                let cell = &buffer[(x, rect.y)];
+                assert_eq!(cell.fg, palette.text, "title {x} {palette:?}");
+                assert!(
+                    !cell.modifier.contains(Modifier::BOLD),
+                    "title bold {x} {palette:?}"
+                );
+            }
+            for (x, y) in [
+                (rect.x, rect.y),
+                (rect.x + rect.width - 1, rect.y),
+                (rect.x, rect.y + 1),
+                (rect.x, rect.bottom() - 1),
+            ] {
+                assert_eq!(
+                    buffer[(x, y)].fg,
+                    palette.border,
+                    "border ({x},{y}) {palette:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn displayed_agent_status_filters_launch_phases_only() {
+        for omitted in [
+            "launching",
+            "launched",
+            "Launching",
+            "LAUNCHED",
+            "  launching  ",
+            " Launched",
+        ] {
+            assert_eq!(displayed_agent_status(omitted), "", "{omitted:?}");
+        }
+        for visible in [
+            "running",
+            "completed",
+            "failed",
+            "launch failed",
+            "pending",
+            "started",
+        ] {
+            assert_eq!(displayed_agent_status(visible), visible, "{visible:?}");
+        }
+        assert_eq!(displayed_agent_status("  running  "), "running");
+        assert_eq!(displayed_agent_status(""), "");
+
+        let palette = ThemePalette::default();
+        for omitted in ["launching", "launched", "Launching", "LAUNCHED"] {
+            let mut progress = single_agent_progress("call", "Alpha", "explore", Some("task"));
+            progress.agents[0].status = omitted.to_owned();
+            let lines = progress.details(IconMode::Unicode, palette);
+            let texts = line_texts(&lines);
+            assert_eq!(texts[1], "  #1 Alpha explore", "{omitted} {texts:?}");
+            assert!(!texts[1].ends_with(' '), "{omitted} {texts:?}");
+        }
+        for visible in ["running", "completed", "failed", "launch failed", "pending"] {
+            let mut progress = single_agent_progress("call", "Alpha", "explore", Some("task"));
+            progress.agents[0].status = visible.to_owned();
+            let lines = progress.details(IconMode::Unicode, palette);
+            let texts = line_texts(&lines);
+            assert_eq!(
+                texts[1],
+                format!("  #1 Alpha explore  {visible}"),
+                "{visible} {texts:?}"
+            );
+            let status_span = lines[1]
+                .spans
+                .iter()
+                .find(|span| span.content == visible)
+                .expect("status span");
+            assert_eq!(status_span.style.fg, Some(palette.text), "{visible}");
+            assert_eq!(status_span.style, palette.text_style(), "{visible}");
+        }
+        // Direct header builder also filters launch phases.
+        let (line, _) = build_agent_header(
+            1,
+            "Alpha",
+            "explore",
+            "launching",
+            false,
+            80,
+            IconMode::Unicode,
+            palette,
+        );
+        assert!(line.to_string().starts_with("  #1 Alpha explore"));
+        assert!(!line.to_string().contains("launching"));
+    }
+
+    fn span_with<'a>(line: &'a Line<'static>, content: &str) -> &'a Span<'static> {
+        line.spans
+            .iter()
+            .find(|span| span.content == content)
+            .unwrap_or_else(|| panic!("span {content:?} in {:?}", line.spans))
+    }
+
+    #[test]
+    fn subagent_header_span_styling_and_truncation_across_themes() {
+        for palette in [
+            ThemePalette::default_theme(),
+            ThemePalette::dark(),
+            ThemePalette::light(),
+            ThemePalette::high_contrast(),
+        ] {
+            // Normal wide header.
+            let (line, button) = build_agent_header(
+                1,
+                "Alpha",
+                "explore",
+                "running",
+                false,
+                80,
+                IconMode::Unicode,
+                palette,
+            );
+            assert_eq!(button, Some((67, 13)), "{palette:?}");
+            assert_eq!(span_with(&line, "  #1").style.fg, Some(palette.muted));
+            let name_span = span_with(&line, "Alpha");
+            assert_eq!(name_span.style.fg, Some(palette.markdown_warning));
+            assert!(name_span.style.add_modifier.contains(Modifier::BOLD));
+            assert_eq!(span_with(&line, " explore").style.fg, Some(palette.muted));
+            let status_span = span_with(&line, "running");
+            assert_eq!(status_span.style.fg, Some(palette.text));
+            assert_eq!(status_span.style, palette.text_style());
+            let button_span = line.spans.last().expect("button span");
+            assert_eq!(button_span.content, "[ Show more ]");
+            assert_eq!(button_span.style.fg, Some(palette.accent));
+
+            // Ellipsized name/role keep their per-token styles.
+            let (line, button) = build_agent_header(
+                1,
+                "a-very-long-subagent-name",
+                "a-very-long-role-value",
+                "running",
+                false,
+                48,
+                IconMode::Unicode,
+                palette,
+            );
+            assert!(button.is_some(), "{palette:?} {line:?}");
+            assert!(
+                line.spans.iter().any(|span| {
+                    span.content.contains('…')
+                        && span.style.fg == Some(palette.markdown_warning)
+                        && span.style.add_modifier.contains(Modifier::BOLD)
+                }),
+                "ellipsized name {palette:?} {:?}",
+                line.spans
+            );
+            assert_eq!(span_with(&line, "running").style.fg, Some(palette.text));
+
+            // Ellipsized role (short name) keeps muted style.
+            let (line, button) = build_agent_header(
+                1,
+                "Alpha",
+                "a-very-long-role-value",
+                "running",
+                false,
+                40,
+                IconMode::Unicode,
+                palette,
+            );
+            assert!(button.is_some(), "{palette:?} {line:?}");
+            assert_eq!(
+                span_with(&line, "Alpha").style.fg,
+                Some(palette.markdown_warning)
+            );
+            assert!(
+                line.spans.iter().any(|span| {
+                    span.content.contains('…') && span.style.fg == Some(palette.muted)
+                }),
+                "ellipsized role {palette:?} {:?}",
+                line.spans
+            );
+            assert_eq!(span_with(&line, "running").style.fg, Some(palette.text));
+
+            // Ellipsized status keeps text style.
+            let (line, button) = build_agent_header(
+                12,
+                "a-very-long-subagent-name",
+                "a-very-long-role-value",
+                "a-very-long-status-value",
+                false,
+                30,
+                IconMode::Unicode,
+                palette,
+            );
+            assert_eq!(button, Some((22, 8)), "{palette:?}");
+            assert!(
+                line.spans.iter().any(|span| {
+                    span.content.contains('…') && span.style.fg == Some(palette.text)
+                }),
+                "ellipsized status {palette:?} {:?}",
+                line.spans
+            );
+        }
+
+        let palette = ThemePalette::default();
+        // Empty role: no role span, no stray separator beyond status gap.
+        let (line, _) = build_agent_header(
+            1,
+            "Alpha",
+            "",
+            "running",
+            false,
+            80,
+            IconMode::Unicode,
+            palette,
+        );
+        assert!(line.to_string().starts_with("  #1 Alpha  running"));
+        assert_eq!(
+            span_with(&line, "Alpha").style.fg,
+            Some(palette.markdown_warning)
+        );
+        // Empty name: no warning-styled span.
+        let (line, _) = build_agent_header(
+            1,
+            "",
+            "explore",
+            "running",
+            false,
+            80,
+            IconMode::Unicode,
+            palette,
+        );
+        assert!(line.to_string().starts_with("  #1 explore  running"));
+        assert!(
+            line.spans
+                .iter()
+                .all(|span| span.style.fg != Some(palette.markdown_warning)),
+            "{:?}",
+            line.spans
+        );
+        // No-button fallback keeps styled header.
+        let (line, button) = build_agent_header(
+            12,
+            "Alpha",
+            "explore",
+            "running",
+            false,
+            10,
+            IconMode::Unicode,
+            palette,
+        );
+        assert_eq!(button, None);
+        assert_eq!(span_with(&line, "  #12").style.fg, Some(palette.muted));
+        let name_span = span_with(&line, "Alpha");
+        assert_eq!(name_span.style.fg, Some(palette.markdown_warning));
+        assert!(name_span.style.add_modifier.contains(Modifier::BOLD));
+        assert_eq!(span_with(&line, " explore").style.fg, Some(palette.muted));
+        assert_eq!(span_with(&line, "running").style.fg, Some(palette.text));
+    }
+
+    #[test]
+    fn batch_and_single_launch_metadata_rows_and_name_fallback() {
+        let palette = ThemePalette::default();
+        // Single launch: no second metadata row at all.
+        let single = single_agent_progress("call", "Alpha", "explore", Some("do it"));
+        let texts = line_texts(&single.details(IconMode::Unicode, palette));
+        assert_eq!(
+            texts,
+            [
+                "Subagents",
+                "  #1 Alpha explore",
+                "    Task: do it",
+                "    Model: model-x"
+            ]
+        );
+        assert!(texts.iter().all(|line| !line.contains("Launch:")));
+        // Batch: Batch row only, no Launch suffix.
+        let mut batch_progress = Progress::default();
+        let batch2 = serde_json::json!({
+            "title":"Run invoke_subagent","status":"in_progress",
+            "rawInput":{"Subagents":[
+                {"Role":"Alpha","TypeName":"explore","Prompt":"inspect"},
+                {"Role":"Beta","TypeName":"review"}
+            ]}
+        });
+        batch_progress.apply(crate::agent_progress::acp_tool("call", &batch2, false).unwrap());
+        let texts = line_texts(&batch_progress.details(IconMode::Unicode, palette));
+        assert!(texts.contains(&"    Batch: 1/2".to_owned()), "{texts:?}");
+        assert!(texts.contains(&"    Batch: 2/2".to_owned()), "{texts:?}");
+        assert!(
+            texts.iter().all(|line| !line.contains("Launch:")),
+            "{texts:?}"
+        );
+        assert_eq!(
+            batch_progress.agents[0].launch_title.as_deref(),
+            Some("Run invoke_subagent")
+        );
+        assert_eq!(batch_progress.agents[0].status, "launching");
+
+        // Missing Role/name falls back to launch_title as the displayed name,
+        // with no Launch row.
+        let mut fallback = Progress::default();
+        let solo = serde_json::json!({
+            "title":"Run invoke_subagent","status":"completed",
+            "rawInput":{"TypeName":"explore","Prompt":"do it"}
+        });
+        fallback.apply(crate::agent_progress::acp_tool("solo", &solo, false).unwrap());
+        assert_eq!(fallback.agents[0].name, "Run invoke_subagent");
+        assert_eq!(fallback.agents[0].status, "launched");
+        let texts = line_texts(&fallback.details(IconMode::Unicode, palette));
+        assert_eq!(texts[1], "  #1 Run invoke_subagent explore", "{texts:?}");
+        assert!(
+            texts.iter().all(|line| !line.contains("Launch:")),
+            "{texts:?}"
+        );
+        assert!(
+            texts.iter().all(|line| !line.contains("launched")),
+            "{texts:?}"
+        );
+    }
+
+    #[test]
+    fn agent_progress_subagent_disk_free_repaint() {
+        let long_task = "word ".repeat(30).trim().to_owned() + " hidden-tail";
+        let progress = single_agent_progress("call", "Alpha", "explore", Some(&long_task));
+        let mut scroll = ProgressViewState::default();
+        crate::tui::projections::reset_projection_load_counts();
+        let texts = {
+            let _guard = crate::tui::guarded_fs::forbid_io();
+            let (_, cold) = anchored_render(
+                &progress,
+                Rect::new(0, 0, 60, 16),
+                Rect::new(20, 1, 10, 1),
+                IconMode::Unicode,
+                &mut scroll,
+            );
+            scroll.expanded.insert(progress.agents[0].id().to_owned());
+            let (_, warm) = anchored_render(
+                &progress,
+                Rect::new(0, 0, 60, 16),
+                Rect::new(20, 1, 10, 1),
+                IconMode::Unicode,
+                &mut scroll,
+            );
+            [buffer_text(&cold), buffer_text(&warm)]
+        };
+        assert_eq!(crate::tui::projections::projection_load_count(), 0);
+        assert_eq!(crate::tui::projections::dashboard_audit_load_count(), 0);
+        assert!(texts[0].contains("[ Show more ]"), "{}", texts[0]);
+        assert!(texts[1].contains("[ Show less ]"), "{}", texts[1]);
+        assert!(texts[1].contains("hidden-tail"), "{}", texts[1]);
     }
 }

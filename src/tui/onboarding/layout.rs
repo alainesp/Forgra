@@ -212,6 +212,7 @@ fn preview_cell(
 ) -> ProfileCell {
     let (model, effort) =
         crate::harness_config::preset_selection_with_catalog(primary, catalog, preset, Some(role))
+            .map(|(model, effort)| (model, effort.unwrap_or_else(|| "Automatic".to_owned())))
             .unwrap_or_else(|| ("Automatic".to_owned(), "Automatic".to_owned()));
     ProfileCell {
         model: model_label(&model),

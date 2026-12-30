@@ -84,3 +84,89 @@ fn confirmation_focus_movement_and_cancel_are_immediate() {
             .all(|item| !matches!(item.kind, QueueItemKind::TaskDelivery { task_id: item_task_id, .. } if item_task_id == task_id))
     );
 }
+
+#[test]
+fn stopping_live_worker_waiting_on_harness_question_cancels_worker_and_quit_waits() {
+    let (_temp, root) = temp_git_root();
+    let (mut app, app_tx, log_tx) = test_app_with_channels(root.clone());
+    let mut metadata = TaskMetadata::new(
+        "plan_implement_review",
+        root.clone(),
+        None,
+        TaskKind::Workflow,
+        1,
+    );
+    metadata.status = TaskStatus::WaitingForUser;
+    let store = ArtifactStore::create(&root, &metadata).unwrap();
+    let task_id = metadata.id;
+    let task_dir = store.root().to_path_buf();
+
+    let (task_key, _tab_id) = seed_active_task_tab(&mut app, "live question task");
+    let (live_tx, _live_rx) = mpsc::unbounded_channel();
+    {
+        let active = app.active_tasks.get_mut(&task_key).unwrap();
+        active.task_id = Some(task_id);
+        active.task_dir = Some(task_dir.clone());
+        active.phase = crate::tui::ActiveTaskPhase::Running;
+        active.worker_exited = false;
+        active.live_answer_sender = Some(live_tx);
+    }
+
+    // Live worker waiting on a harness question must NOT be mutated behind its back.
+    assert!(!app.stop_waiting_active_task(task_key).unwrap());
+    assert_eq!(
+        store.read_metadata().unwrap().status,
+        TaskStatus::WaitingForUser
+    );
+
+    // AbortTask cancels the live worker and keeps active_tasks entry until worker exits.
+    app.execute_confirmed(
+        ConfirmAction::AbortTask {
+            task_key,
+            suppress_step_failure_dialog_on_finish: false,
+        },
+        &app_tx,
+        &log_tx,
+    )
+    .unwrap();
+    let active = app
+        .active_tasks
+        .get(&task_key)
+        .expect("live worker retained until exit");
+    assert!(active.cancellation_token.is_cancelled());
+    assert_eq!(
+        store.read_metadata().unwrap().status,
+        TaskStatus::WaitingForUser
+    );
+
+    // QuitAfterAbortAllTasks also keeps waiting while the live worker has not exited.
+    let (task_key2, _) = seed_active_task_tab(&mut app, "quit live question task");
+    let (live_tx2, _live_rx2) = mpsc::unbounded_channel();
+    {
+        let active = app.active_tasks.get_mut(&task_key2).unwrap();
+        active.task_id = Some(task_id);
+        active.task_dir = Some(task_dir.clone());
+        active.phase = crate::tui::ActiveTaskPhase::Running;
+        active.worker_exited = false;
+        active.live_answer_sender = Some(live_tx2);
+    }
+    app.execute_confirmed(ConfirmAction::QuitAfterAbortAllTasks, &app_tx, &log_tx)
+        .unwrap();
+    assert!(app.active_tasks.contains_key(&task_key2));
+    assert!(
+        app.active_tasks
+            .get(&task_key2)
+            .unwrap()
+            .cancellation_token
+            .is_cancelled()
+    );
+
+    // Once the worker has actually exited (detached WaitingForUser), stop_waiting_active_task succeeds.
+    app.active_tasks.get_mut(&task_key).unwrap().worker_exited = true;
+    app.active_tasks
+        .get_mut(&task_key)
+        .unwrap()
+        .live_answer_sender = None;
+    assert!(app.stop_waiting_active_task(task_key).unwrap());
+    assert_eq!(store.read_metadata().unwrap().status, TaskStatus::Stopped);
+}

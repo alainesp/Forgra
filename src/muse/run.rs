@@ -1723,7 +1723,7 @@ pub(crate) async fn page_history(
     bail!("Muse history exceeds recovery limit")
 }
 
-async fn initialize(rpc: &mut Rpc<'_>) -> Result<()> {
+pub(crate) async fn initialize(rpc: &mut Rpc<'_>) -> Result<()> {
     let init = rpc
         .call(
             "initialize",

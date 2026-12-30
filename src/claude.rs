@@ -169,7 +169,7 @@ pub(crate) fn diagnose() -> crate::doctor::HarnessCapability {
             .enable_all()
             .build()?;
         let version = rt.block_on(validate(&path, &CancellationToken::new()))?;
-        let ready = rt.block_on(crate::acp::claude::discover(&path));
+        let ready = rt.block_on(crate::acp::claude::discover(&path, false));
         Ok((version, ready))
     })
     .join()

@@ -803,7 +803,7 @@ impl TuiApp {
             || self.current_visible_modal_dialog().is_some()
             || self.pending_quit.is_some()
     }
-    pub(super) fn non_footer_transient_overlay_open(&self) -> bool {
+    pub(in crate::tui) fn non_footer_transient_overlay_open(&self) -> bool {
         self.composer.slash_completion.is_some() || self.non_footer_overlay_except_slash()
     }
 
@@ -2192,15 +2192,6 @@ impl TuiApp {
         }
     }
 
-    pub(in crate::tui) fn push_popover_row_hits(
-        &mut self,
-        area: Rect,
-        len: usize,
-        hit_kind: fn(usize) -> PopoverHitKind,
-    ) {
-        self.push_popover_row_hits_from(area, 0..len, 0, hit_kind);
-    }
-
     pub(in crate::tui) fn push_popover_row_hits_from(
         &mut self,
         area: Rect,
@@ -2736,7 +2727,7 @@ impl TuiApp {
                 .unwrap_or_default();
             detail.extend(harness_limits_detail_rows(
                 entries,
-                self.harness_limits_pending,
+                self.harness_limits_pending || overlay.codex_read_due,
                 self.harness_limits_last_refresh.map(|last| last.elapsed()),
                 self.harness_limits_warning.as_deref(),
             ));

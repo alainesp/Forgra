@@ -592,3 +592,134 @@ fn legacy_snapshot_publication_is_idempotent_and_preserves_user_fields() -> Resu
     assert_eq!(saved.runtime_options, Some(changed));
     Ok(())
 }
+
+#[test]
+fn resolve_refactor_after_subtask_invalidation_advances_attempts_and_preserves_gen1_artifacts() {
+    let (_temp, target) = temp_git_repo();
+    let registry = crate::workflows::built_in_registry().unwrap();
+    let graph = registry
+        .require("plan_implement_review")
+        .unwrap()
+        .graph(&WorkflowInput {
+            user_prompt: "refactor subtask".to_owned(),
+            target: target.clone(),
+            input: None,
+            image_attachments: Vec::new(),
+        })
+        .unwrap();
+    let mut metadata = TaskMetadata::new(
+        "plan_implement_review",
+        target.clone(),
+        None,
+        TaskKind::Workflow,
+        1,
+    );
+    metadata.set_test_graph(graph.clone());
+    metadata.steps = initial_steps(&graph);
+    let mut runtime_options = TaskOptions::default();
+    runtime_options.refactor_minimum = crate::harness_config::RefactorMinimum::Low;
+    runtime_options.refactor_override = Some(true);
+    metadata.runtime_options = Some(runtime_options);
+    metadata.parent_subtask = Some(crate::artifacts::TaskParentSubtask {
+        workflow: Some(crate::artifacts::PlanMember {
+            completion: None,
+            retry_input: None,
+            superseded_through: 0,
+            inherited_digest: None,
+            refreshed_digest: None,
+            review_override: None,
+            outcome: "child 2".to_owned(),
+            generation: 1,
+        }),
+        parent_task_id: Uuid::new_v4(),
+        index: 1,
+        total: 2,
+        title: "Child 2".to_owned(),
+        previous_sibling_id: None,
+    });
+    metadata
+        .update_step("plan", |step| {
+            step.status = StepStatus::Completed;
+            step.attempts = 1;
+        })
+        .unwrap();
+
+    // Generation 1 inserts and executes refactor attempt 1.
+    assert!(resolve_refactor(&mut metadata).unwrap());
+    assert_eq!(metadata.step("refactor").unwrap().attempts, 0);
+    let now = OffsetDateTime::now_utc();
+    metadata.record_step_execution_start("plan", 1, now);
+    metadata.record_step_execution_start("implement", 1, now);
+    metadata
+        .update_step("refactor", |step| step.attempts = 1)
+        .unwrap();
+    let gen1_seq = metadata.record_step_execution_start("refactor", 1, now);
+    let gen1_tests_seq = metadata.record_step_execution_start("tests", 1, now);
+    let store = ArtifactStore::create(&target, &metadata).unwrap();
+    let gen1_exec = store
+        .acquire_execution_for_write("refactor", Some(1))
+        .unwrap();
+    assert_eq!(gen1_exec.record().sequence, gen1_seq);
+    let gen1_prompt = gen1_exec.root().join("prompt.md");
+    let gen1_transcript = gen1_exec.root().join("transcript.md");
+    fs::create_dir_all(gen1_exec.root()).unwrap();
+    fs::write(&gen1_prompt, "gen1 refactor prompt\n").unwrap();
+    fs::write(&gen1_transcript, "gen1 refactor transcript\n").unwrap();
+
+    // Generation 2 invalidates child 2 through gen1_tests_seq and drops refactor
+    // from active steps until plan completes again.
+    let mut metadata = store.read_metadata().unwrap();
+    let member = metadata
+        .parent_subtask
+        .as_mut()
+        .unwrap()
+        .workflow
+        .as_mut()
+        .unwrap();
+    member.generation = 2;
+    member.superseded_through = gen1_tests_seq;
+    metadata.steps.retain(|step| step.id != "refactor");
+    metadata.record_step_execution_start("plan", 2, now);
+    metadata.record_step_execution_start("implement", 2, now);
+    store.replace_metadata(&metadata).unwrap();
+
+    // `resolve_refactor` initializes pending.attempts from prior executions.
+    assert!(resolve_refactor(&mut metadata).unwrap());
+    let refactor = metadata.step("refactor").unwrap();
+    assert_eq!(refactor.attempts, 1);
+    let refactor_index = metadata
+        .steps
+        .iter()
+        .position(|step| step.id == "refactor")
+        .unwrap();
+    let tests_index = metadata
+        .steps
+        .iter()
+        .position(|step| step.id == "tests")
+        .unwrap();
+    assert!(refactor_index < tests_index);
+    store.replace_metadata(&metadata).unwrap();
+
+    // Gen 2 refactor attempt 2 gets a new higher-sequence directory.
+    let gen2_exec = store
+        .acquire_execution_for_write("refactor", Some(2))
+        .unwrap();
+    assert!(gen2_exec.record().sequence > gen1_seq);
+    assert_ne!(gen2_exec.root(), gen1_exec.root());
+
+    // Defense-in-depth: even asking for attempt 1 after `superseded_through`
+    // must allocate a fresh execution rather than reusing Gen 1's directory.
+    let defense_exec = store
+        .acquire_execution_for_write("refactor", Some(1))
+        .unwrap();
+    assert!(defense_exec.record().sequence > gen1_seq);
+    assert_ne!(defense_exec.root(), gen1_exec.root());
+    assert_eq!(
+        fs::read_to_string(&gen1_prompt).unwrap(),
+        "gen1 refactor prompt\n"
+    );
+    assert_eq!(
+        fs::read_to_string(&gen1_transcript).unwrap(),
+        "gen1 refactor transcript\n"
+    );
+}

@@ -629,6 +629,7 @@ pub(super) fn test_app(root: Utf8PathBuf) -> TuiApp {
         .replace_repository_index(repository.files.clone());
     app.repository_index_projection.publish_now(repository);
     app.repository_index_dirty = false;
+    app.explorer_index_dirty = false;
     let (ui_state, _) = load_tui_state(&app.state_dir);
     apply_explorer_selection_workspace_state(&mut app.explorer, &ui_state, &app.state_dir);
     app.backlog_selected_line = ui_state.backlog_selected_line.unwrap_or(0);

@@ -1528,7 +1528,7 @@ impl TaskMetadata {
         attempt: u32,
         started_at: OffsetDateTime,
     ) -> u32 {
-        if let Some(record) = self.step_execution(step_id, attempt) {
+        if let Some(record) = self.active_step_execution(step_id, attempt) {
             return record.sequence;
         }
         self.record_execution_start(step_id, attempt, None, None, Vec::new(), started_at)
@@ -1689,6 +1689,17 @@ impl TaskMetadata {
             .iter()
             .rev()
             .find(|record| record.step_id == step_id && record.attempt == attempt)
+    }
+
+    pub fn active_step_execution(
+        &self,
+        step_id: &str,
+        attempt: u32,
+    ) -> Option<&StepExecutionRecord> {
+        let superseded = self.plan_member().map_or(0, |p| p.superseded_through);
+        self.step_executions.iter().rev().find(|record| {
+            record.step_id == step_id && record.attempt == attempt && record.sequence > superseded
+        })
     }
 
     pub(crate) fn transcript_destination<'a>(

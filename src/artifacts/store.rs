@@ -302,7 +302,7 @@ impl ArtifactStore {
                 .step(step_id)
                 .map_or(1, |step| step.attempts.max(1))
         });
-        if let Some(record) = metadata.step_execution(step_id, attempt) {
+        if let Some(record) = metadata.active_step_execution(step_id, attempt) {
             return Ok(self.execution_store(record.clone()));
         }
         let sequence =

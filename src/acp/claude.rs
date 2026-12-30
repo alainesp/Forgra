@@ -50,7 +50,7 @@ pub(super) fn command(program: &Path, scope: &str) -> Result<tokio::process::Com
     Ok(command)
 }
 
-pub(crate) async fn discover(program: &Path) -> Result<HarnessCatalogEntry> {
+pub(crate) async fn discover(program: &Path, probe_efforts: bool) -> Result<HarnessCatalogEntry> {
     let temp = tempfile::tempdir()?;
     let dir = Utf8Path::from_path(temp.path()).context("Invalid probe directory")?;
     let mut worker = command(program, "inspect")?;
@@ -91,9 +91,15 @@ pub(crate) async fn discover(program: &Path) -> Result<HarnessCatalogEntry> {
         client
             .select_mode(&mut session, &opened, "default", true)
             .await?;
-        session
+        let mut entry = session
             .model_catalog(&Default::default())
-            .context("Claude Code did not advertise models")
+            .context("Claude Code did not advertise models")?;
+        if probe_efforts {
+            client
+                .probe_claude_model_efforts(&mut session, &mut entry)
+                .await?;
+        }
+        Ok(entry)
     })
     .await
     .context("Claude Code discovery timeout");
@@ -102,6 +108,49 @@ pub(crate) async fn discover(program: &Path) -> Result<HarnessCatalogEntry> {
 }
 
 impl<W: tokio::io::AsyncWrite + Unpin, R: tokio::io::AsyncRead + Unpin> Connection<W, R> {
+    pub(super) async fn probe_claude_model_efforts(
+        &mut self,
+        session: &mut Session,
+        entry: &mut HarnessCatalogEntry,
+    ) -> Result<()> {
+        let model_ids: Vec<String> = entry
+            .models
+            .iter()
+            .map(|model| model.value.clone())
+            .collect();
+        for model_id in &model_ids {
+            if session.current_value("model") != Some(model_id.as_str()) {
+                let config_id = session
+                    .config_option("model")
+                    .and_then(|option| option["id"].as_str())
+                    .context("Claude Code model selector has no identifier")?
+                    .to_owned();
+                let reply = self
+                    .call(
+                        "session/set_config_option",
+                        json!({"sessionId":session.session_id,"configId":config_id,"value":model_id}),
+                    )
+                    .await?;
+                self.apply_config_update(session, &reply, &mut vec![]);
+            }
+            let efforts = advertised_effort_values(&session.config, Provider::Claude);
+            let default_effort = session
+                .current_value("thought_level")
+                .filter(|v| !v.eq_ignore_ascii_case("default"))
+                .map(str::to_owned);
+            if let Some(model) = entry
+                .models
+                .iter_mut()
+                .find(|model| &model.value == model_id)
+            {
+                model.efforts.clone_from(&efforts);
+                model.default_effort = default_effort;
+            }
+            entry.discovered_effort_models.insert(model_id.clone());
+        }
+        Ok(())
+    }
+
     pub(super) async fn configure_claude(
         &mut self,
         turn: &Turn<'_>,
@@ -145,6 +194,7 @@ impl<W: tokio::io::AsyncWrite + Unpin, R: tokio::io::AsyncRead + Unpin> Connecti
         let reset_effort = (turn.resume || model_changed)
             .then_some(default_effort.as_deref())
             .flatten();
+        let reset_only = turn.options.effort.is_none() && reset_effort.is_some();
         for (category, choice) in [
             ("model", turn.options.model.as_deref()),
             (
@@ -153,32 +203,54 @@ impl<W: tokio::io::AsyncWrite + Unpin, R: tokio::io::AsyncRead + Unpin> Connecti
             ),
         ] {
             let Some(value) = choice else { continue };
+            let is_reset = category == "thought_level" && reset_only;
             let label = if category == "model" {
                 "model"
             } else {
                 "effort"
             };
-            let option = session
-                .config_option(category)
-                .with_context(|| format!("Claude Code does not advertise {label} '{value}'"))?;
-            ensure!(
-                select_options(option).iter().any(|o| o["value"] == value),
-                "Claude Code {label} '{value}' unavailable. Offered choices: {}",
-                offered_choices(option)
-            );
+            let option = match session.config_option(category) {
+                Some(option) => option.clone(),
+                None if is_reset => continue,
+                None => {
+                    return Err(anyhow::anyhow!(
+                        "Claude Code does not advertise {label} '{value}'"
+                    ));
+                }
+            };
+            if !select_options(&option).iter().any(|o| o["value"] == value) {
+                if is_reset {
+                    continue;
+                }
+                anyhow::bail!(
+                    "Claude Code {label} '{value}' unavailable. Offered choices: {}",
+                    offered_choices(&option)
+                );
+            }
             if option["currentValue"] != value {
-                let reply = self
+                match self
                     .call(
                         "session/set_config_option",
                         json!({"sessionId":session.session_id,"configId":option["id"],"value":value}),
                     )
-                    .await?;
-                self.apply_config_update(session, &reply, &mut vec![]);
+                    .await
+                {
+                    Ok(reply) => {
+                        self.apply_config_update(session, &reply, &mut vec![]);
+                    }
+                    Err(error) if is_reset => {
+                        let _ = error;
+                        continue;
+                    }
+                    Err(error) => return Err(error),
+                }
             }
-            ensure!(
-                session.current_value(category) == Some(value),
-                "Claude Code did not confirm {label} '{value}' before submission"
-            );
+            if !is_reset {
+                ensure!(
+                    session.current_value(category) == Some(value),
+                    "Claude Code did not confirm {label} '{value}' before submission"
+                );
+            }
         }
         let mut mode = if native { "auto" } else { "default" };
         if let Err(error) = self.select_mode(session, config, mode, true).await {

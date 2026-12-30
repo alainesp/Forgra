@@ -944,6 +944,11 @@ impl Host for WorkflowHost<'_> {
         if !is_markdown_plan(self.request) {
             return Ok(PromptAction::Complete);
         }
+        if self.request.harness.real_kind() == HarnessKind::Antigravity
+            && crate::rate_limits::antigravity_quota_banner_details(text).is_some()
+        {
+            return Ok(PromptAction::Complete);
+        }
         match plan::classify(text) {
             plan::Reply::Plan(body) => {
                 *text = body.to_owned();
@@ -1359,8 +1364,8 @@ pub(super) async fn execute(request: HarnessRequest) -> Result<HarnessResponse> 
     }
     if request.harness.real_kind() == HarnessKind::Antigravity
         && result.question.is_none()
-        && request.output_format == StepArtifactFormat::Json
-        && acp::parse_json_output(&result.text).is_none()
+        && (request.output_format != StepArtifactFormat::Json
+            || acp::parse_json_output(&result.text).is_none())
         && let Some(details) = crate::rate_limits::antigravity_quota_banner_details(&result.text)
     {
         return Err(anyhow::anyhow!(

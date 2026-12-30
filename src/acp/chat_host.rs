@@ -444,6 +444,12 @@ pub(super) fn test_channel_pair<R>(
     )
 }
 
+#[cfg(test)]
+pub(crate) fn test_handle<R>(generation: u64, posture: LaunchPosture) -> ChatHostHandle<R> {
+    let (handle, _cmd_rx, _state) = test_channel_pair(generation, posture);
+    handle
+}
+
 fn set_state(state: &Arc<Mutex<HostSnapshot>>, update: impl FnOnce(&mut HostSnapshot)) {
     let mut snapshot = state.lock().expect("chat host state");
     update(&mut snapshot);
@@ -1206,6 +1212,7 @@ struct Worker<W, Rd, H, S, Rq, F> {
     dead: bool,
     dead_error: Option<String>,
     warning_emitted: bool,
+    skip_next_configure: bool,
     last_published: (bool, usize, bool, Option<String>, Vec<String>),
     _host: std::marker::PhantomData<H>,
 }
@@ -1367,6 +1374,37 @@ where
         let _ = sink.background(notice);
         terminate_client(&mut self.client).await;
         self.publish_state();
+    }
+
+    fn settle_steering_wait_unconfirmed(&mut self) {
+        if let Some(wait) = self.steering_wait.take() {
+            let turn_key = self
+                .active
+                .as_ref()
+                .map(|turn| turn.key.clone())
+                .unwrap_or_else(|| format!("bg:{}:steer", self.session.session_id));
+            let mut record = background_record(
+                self.generation,
+                self.anchor_turn,
+                turn_key,
+                format!(
+                    "bg:{}:steer:{}:unconfirmed",
+                    self.session.session_id, wait.rpc_id
+                ),
+                BackgroundKind::Notice,
+                BackgroundStatus::Completed,
+            );
+            record.body = "Steering unconfirmed; the message was not resent.".into();
+            let _ = self.sink.background(record);
+            if let Some(reply) = wait.steer_reply {
+                let _ = reply.send(SteerResult::Delivery(Delivery::Unconfirmed));
+            }
+            if let Some(prompt) = wait.prompt_request {
+                let _ = prompt.reply.send(Err(anyhow!(
+                    "OpenCode steering delivery unconfirmed; message not resent"
+                )));
+            }
+        }
     }
 
     async fn withdraw_dialogs(&mut self, status: BackgroundStatus) {
@@ -2259,24 +2297,32 @@ where
             steer,
         };
         // Session-applied selections are validated and applied over the
-        // already-open session (model, effort, agent/mode).
-        let approval = match self.configure_turn(&turn, &mut observed).await {
-            Ok(approval) => approval,
-            Err(error) => {
-                if is_crash_error(&error) {
-                    let message = format!("{error:#}");
-                    self.mark_dead(message.clone()).await;
-                    return Err(anyhow!("{HOST_CRASHED_BEFORE_DISPATCH}: {message}"));
+        // already-open session (model, effort, agent/mode). The first turn
+        // arriving through `serve_chat_host` was already configured during
+        // `client.open`, so reuse the opened approval without re-emitting
+        // the writable warning or approval notice.
+        let skip_configure = std::mem::replace(&mut self.skip_next_configure, false);
+        let approval = if skip_configure {
+            self.approval.clone()
+        } else {
+            match self.configure_turn(&turn, &mut observed).await {
+                Ok(approval) => approval,
+                Err(error) => {
+                    if is_crash_error(&error) {
+                        let message = format!("{error:#}");
+                        self.mark_dead(message.clone()).await;
+                        return Err(anyhow!("{HOST_CRASHED_BEFORE_DISPATCH}: {message}"));
+                    }
+                    if let Some(path) = &self.view.session_file
+                        && let Ok(saved) = read_json::<Session>(path)
+                    {
+                        self.session = saved;
+                    }
+                    set_state(&self.state, |snapshot| {
+                        snapshot.status = HostStatus::Ready;
+                    });
+                    return Err(error);
                 }
-                if let Some(path) = &self.view.session_file
-                    && let Ok(saved) = read_json::<Session>(path)
-                {
-                    self.session = saved;
-                }
-                set_state(&self.state, |snapshot| {
-                    snapshot.status = HostStatus::Ready;
-                });
-                return Err(error);
             }
         };
         self.approval = approval.clone();
@@ -2524,9 +2570,103 @@ where
                 self.publish_state();
                 continue;
             }
-            if self.pending_prompt.is_some() && !self.background_active() {
+            if self.pending_prompt.is_some()
+                && !self.background_active()
+                && self.pending_dialog.is_none()
+                && self.steering_wait.is_none()
+            {
                 let prompt = self.pending_prompt.take().expect("pending prompt");
                 self.run_pending(prompt).await;
+                self.publish_state();
+                continue;
+            }
+            if self.active.is_none() && self.steering_wait.is_some() {
+                let deadline = crate::workflow_steering::receipt_deadline(None);
+                loop {
+                    if self.steering_wait.is_none() || self.active.is_some() {
+                        break;
+                    }
+                    let msg = if let Some(msg) = self.client.deferred.pop_front() {
+                        msg
+                    } else {
+                        match tokio::time::timeout_at(deadline, self.client.read()).await {
+                            Err(_) => {
+                                self.settle_steering_wait_unconfirmed();
+                                break;
+                            }
+                            Ok(Err(error)) => {
+                                self.mark_dead(format!("{error:#}")).await;
+                                break;
+                            }
+                            Ok(Ok(msg)) => msg,
+                        }
+                    };
+                    let result = {
+                        let Worker {
+                            client,
+                            session,
+                            view,
+                            sink,
+                            generation,
+                            anchor_turn,
+                            active,
+                            tools,
+                            dialogs,
+                            pending_dialog,
+                            child_tools,
+                            seen_messages,
+                            seen_usage,
+                            seen_turns,
+                            seen_tools,
+                            next_ordinal,
+                            steering_wait,
+                            pending_prompt,
+                            approval,
+                            state,
+                            ..
+                        } = self;
+                        let mut prev = 0usize;
+                        match handle_drain_message(
+                            client,
+                            session,
+                            view,
+                            sink,
+                            *generation,
+                            *anchor_turn,
+                            active,
+                            tools,
+                            dialogs,
+                            child_tools,
+                            seen_messages,
+                            seen_usage,
+                            seen_turns,
+                            seen_tools,
+                            next_ordinal,
+                            steering_wait,
+                            pending_prompt,
+                            approval,
+                            &mut prev,
+                            state,
+                            msg,
+                        )
+                        .await
+                        {
+                            Ok(()) => surface_next_dialog(
+                                session,
+                                sink,
+                                *generation,
+                                *anchor_turn,
+                                dialogs,
+                                pending_dialog,
+                            ),
+                            Err(error) => Err(error),
+                        }
+                    };
+                    if let Err(error) = result {
+                        self.mark_dead(format!("{error:#}")).await;
+                        break;
+                    }
+                }
                 self.publish_state();
                 continue;
             }
@@ -2568,7 +2708,10 @@ where
                             Some(Command::Prompt { request, ack, reply }) => {
                                 let _ = ack.send(());
                                 let prompt = PendingPrompt { request, reply };
-                                if active.is_none() {
+                                if active.is_none()
+                                    && steering_wait.is_none()
+                                    && pending_dialog.is_none()
+                                {
                                     act = Act::RunForeground(prompt);
                                 } else if pending_prompt.is_some() {
                                     let _ = prompt.reply.send(Err(anyhow!(
@@ -2788,7 +2931,12 @@ where
                     });
                     Ok(())
                 }
-                Err(error) => Err(SteerStart::Failed(error)),
+                Err(error) => {
+                    let _ = prompt
+                        .reply
+                        .send(Err(anyhow!("{HOST_CRASHED_AFTER_ACCEPT}: {error:#}")));
+                    Err(SteerStart::Failed(error))
+                }
             }
         }
     }
@@ -2831,12 +2979,19 @@ where
                 return Ok(());
             };
             let image_count = images.len();
-            let rpc_id = client
+            let rpc_id = match client
                 .start(
                     "_session/steering",
                     json!({"sessionId":session.session_id,"prompt":blocks}),
                 )
-                .await?;
+                .await
+            {
+                Ok(rpc_id) => rpc_id,
+                Err(error) => {
+                    let _ = reply.send(SteerResult::Delivery(Delivery::Unconfirmed));
+                    return Err(error);
+                }
+            };
             *steering_wait = Some(SteeringWait {
                 rpc_id,
                 prompt_request: None,
@@ -2899,7 +3054,9 @@ pub(super) async fn serve_chat_host<W, Rd, H, S, Rq, F>(
         },
     };
     let warning_emitted = match &first {
-        Some((request, _, _)) => request.opencode_warning_emitted(),
+        // The first turn was already configured during `client.open`, which
+        // emitted the writable warning only when that turn was writable.
+        Some((request, _, _)) => request.opencode_warning_emitted() || !request.read_only(),
         None => false,
     };
     let mut worker = Worker::<W, Rd, H, S, Rq, F> {
@@ -2930,10 +3087,12 @@ pub(super) async fn serve_chat_host<W, Rd, H, S, Rq, F>(
         dead: false,
         dead_error: None,
         warning_emitted,
+        skip_next_configure: false,
         last_published: (false, 0, false, None, Vec::new()),
         _host: std::marker::PhantomData,
     };
     if let Some((request, ack, reply)) = first {
+        worker.skip_next_configure = true;
         let _ = ack.send(());
         let result = worker.run_foreground_inner(request).await;
         let _ = reply.send(result);
@@ -3003,7 +3162,13 @@ where
         runtime.block_on(async move {
             let (mut host, sink) = factory(&first);
             let view = TurnView::from_request(&first);
-            let open_turn = view.turn("", &[], first.resume(), first.cancellation(), None);
+            let open_turn = view.turn(
+                first.prompt(),
+                &[],
+                first.resume(),
+                first.cancellation(),
+                None,
+            );
             let startup = async {
                 let mut client =
                     Connection::<ChildStdin, ChildStdout>::spawn(&open_turn, &mut host).await?;

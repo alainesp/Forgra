@@ -14,8 +14,8 @@ use super::history::{BackgroundTracker, Classification, LiveWindow, classify_liv
 use super::host::{HostSpec, PersistentHost};
 use super::policy::Policy;
 use super::run::{
-    Chat, Outcome, Prepared, SessionStart, attach, configure, page_history, prepare_start,
-    saved_turn_id, string, turn_loop, validate_workspace,
+    Chat, Outcome, Prepared, SessionStart, attach, configure, initialize, page_history,
+    prepare_start, saved_turn_id, string, turn_loop, validate_workspace,
 };
 use super::transport::Wire;
 use crate::artifacts::TranscriptEvent;
@@ -582,6 +582,12 @@ impl ChatWorker {
         let mut host = PersistentHost::launch(desired, epoch).await?;
         self.epoch = epoch;
         self.sink.set_epoch(epoch);
+        {
+            let mut wire = Wire::Persistent(&mut host.wire);
+            if let Err(error) = initialize(&mut wire).await {
+                return Err(self.fail_launched_host(host, error).await);
+            }
+        }
         if let Some(record) = &resume_record {
             self.record = Some(record.clone());
         }
@@ -632,7 +638,7 @@ impl ChatWorker {
                 start,
                 prompt,
                 chat,
-                true,
+                false,
                 forgra.as_ref(),
                 true,
             )
@@ -1172,8 +1178,8 @@ impl ChatWorker {
         } else {
             "userInputId"
         };
-        let request_id = params[id_key].as_str().unwrap_or_default().to_owned();
-        let turn_id = params["turnId"].as_str().unwrap_or_default().to_owned();
+        let mut request_id = params[id_key].as_str().unwrap_or_default().to_owned();
+        let mut turn_id = params["turnId"].as_str().unwrap_or_default().to_owned();
         let full = if event_id.is_some() && params.get("availableChoices").is_some()
             || event_id.is_some() && params.get("questions").is_some()
         {
@@ -1190,6 +1196,16 @@ impl ChatWorker {
             )
             .await?
         };
+        if turn_id.is_empty()
+            && let Some(full_turn_id) = full["turnId"].as_str().filter(|value| !value.is_empty())
+        {
+            turn_id = full_turn_id.to_owned();
+        }
+        if request_id.is_empty()
+            && let Some(full_request_id) = full[id_key].as_str().filter(|value| !value.is_empty())
+        {
+            request_id = full_request_id.to_owned();
+        }
         let count = if approval {
             1
         } else {
@@ -2783,5 +2799,97 @@ mod tests {
                 .unwrap_or(false),
             Err(_) => false,
         }
+    }
+
+    #[tokio::test]
+    async fn resume_with_cancelled_turns_initializes_before_turn_and_session_rpcs() -> Result<()> {
+        let (_dir, root) = crate::test_support::temp_git_repo();
+        script_file(&root, "auto-after-turn");
+        script_file(&root, "auto-pause");
+        let recorder = Arc::new(Recorder::new());
+        let worker = make_worker(&root, recorder.clone()).await;
+        let req = request(&root);
+        let mut chat = test_chat(&root);
+        {
+            let mut guard = worker.lock().await;
+            let mut chat_opt: Option<&mut dyn Chat> = Some(&mut chat);
+            guard
+                .run_turn(&req, "one", false, &mut chat_opt, PromptIntent::Normal)
+                .await?;
+        }
+        wait_until(|| snapshot_of_sync(&worker)).await?;
+        shutdown_worker(&worker).await;
+
+        let script = root.join(".git/muse-fixture");
+        let _ = fs::remove_file(script.join("requests"));
+        let _ = fs::remove_file(script.join("auto-pause"));
+
+        let recorder2 = Arc::new(Recorder::new());
+        let worker2 = make_worker(&root, recorder2).await;
+        let mut chat2 = test_chat(&root);
+        {
+            let mut guard = worker2.lock().await;
+            guard.cancelled_turns.push("stale-turn".to_owned());
+            let mut chat_opt: Option<&mut dyn Chat> = Some(&mut chat2);
+            guard
+                .run_turn(&req, "two", false, &mut chat_opt, PromptIntent::Normal)
+                .await?;
+        }
+        let logged = fs::read_to_string(script.join("requests"))?;
+        let methods: Vec<String> = logged
+            .lines()
+            .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+            .filter_map(|value| value["method"].as_str().map(str::to_owned))
+            .collect();
+        let init_pos = methods
+            .iter()
+            .position(|m| m == "initialize")
+            .expect("initialize sent");
+        let initialized_pos = methods
+            .iter()
+            .position(|m| m == "initialized")
+            .expect("initialized sent");
+        let interrupt_pos = methods
+            .iter()
+            .position(|m| m == "turn/interrupt")
+            .expect("turn/interrupt sent");
+        let read_pos = methods
+            .iter()
+            .position(|m| m == "session/read")
+            .expect("session/read sent");
+        assert!(init_pos < initialized_pos, "{methods:?}");
+        assert!(initialized_pos < interrupt_pos, "{methods:?}");
+        assert!(initialized_pos < read_pos, "{methods:?}");
+        shutdown_worker(&worker2).await;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn session_read_pending_request_without_turn_id_recovers_turn_id_from_full_fetch()
+    -> Result<()> {
+        let (_dir, root) = crate::test_support::temp_git_repo();
+        script_file(&root, "auto-after-turn");
+        script_file(&root, "auto-pause");
+        script_file(&root, "auto-request");
+        script_file(&root, "omit-pending-turn-id");
+        let recorder = Arc::new(Recorder::new());
+        let worker = make_worker(&root, recorder.clone()).await;
+        let req = request(&root);
+        let mut chat = test_chat(&root);
+        {
+            let mut guard = worker.lock().await;
+            let mut chat_opt: Option<&mut dyn Chat> = Some(&mut chat);
+            guard
+                .run_turn(&req, "one", false, &mut chat_opt, PromptIntent::Normal)
+                .await?;
+        }
+        wait_until(|| !recorder.questions.lock().unwrap().is_empty()).await?;
+        let record_path = root.join(".git/muse-fixture/muse-chat.json");
+        let record = ChatRecord::load_or_seed(&record_path, "chat", "")?;
+        record.validate(&record_path)?;
+        let script = root.join(".git/muse-fixture");
+        wait_until(|| script.join("auto-answers").exists()).await?;
+        shutdown_worker(&worker).await;
+        Ok(())
     }
 }

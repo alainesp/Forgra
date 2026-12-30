@@ -625,6 +625,14 @@ impl DialogTextEditState {
         self.reset_caret();
     }
 
+    pub(super) fn delete_at_cursor(&mut self) {
+        self.clamp_cursor();
+        if let Some(next) = next_char_boundary(&self.text, self.cursor) {
+            self.text.drain(self.cursor..next);
+            self.reset_caret();
+        }
+    }
+
     pub(super) fn move_cursor_left(&mut self) {
         self.clamp_cursor();
         if let Some(previous) = previous_char_boundary(&self.text, self.cursor) {

@@ -38,6 +38,7 @@ impl TuiApp {
         let Some(index) = self.tab_index_by_id(tab_id) else {
             return;
         };
+        self.clear_transient_tab_pickers();
         if is_detachable_running_acp_tab(&self.tabs[index]) {
             self.remove_tab_from_panes(tab_id);
             self.ensure_active_pane_valid();

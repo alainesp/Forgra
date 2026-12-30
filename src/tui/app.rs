@@ -69,6 +69,7 @@ pub struct TuiApp {
     pub(super) permission_previews_stale: bool,
     pub(super) repo_context: Option<crate::git::RepoContext>,
     pub(super) repository_index_dirty: bool,
+    pub(super) explorer_index_dirty: bool,
     pub(super) chat_mention_status_dirty: bool,
     pub(super) repository_index_request_kind: RepositoryIndexLoadKind,
     pub(super) checkpoint_snapshots:
@@ -615,6 +616,7 @@ impl TuiApp {
             permission_previews_stale: false,
             repo_context: None,
             repository_index_dirty: true,
+            explorer_index_dirty: true,
             chat_mention_status_dirty: true,
             repository_index_request_kind: RepositoryIndexLoadKind::Full,
             checkpoint_snapshots: Default::default(),

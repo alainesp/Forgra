@@ -33,6 +33,9 @@ impl ExplorerState {
     }
 
     pub(super) fn refresh(&mut self) -> Result<()> {
+        if self.repository_index.is_empty() && !self.rows.is_empty() {
+            return Ok(());
+        }
         let selected_path = self
             .pending_selected_path
             .clone()
@@ -386,6 +389,9 @@ impl TuiApp {
         if row.is_dir {
             if let Err(error) = self.explorer.toggle_selected_dir() {
                 self.project_warning = Some(format!("Explorer refresh failed: {error:#}"));
+            }
+            if self.explorer.repository_index.is_empty() {
+                self.ensure_explorer_index_hydration();
             }
         } else {
             self.open_file_tab(row.path);

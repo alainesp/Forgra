@@ -17,6 +17,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 mod acp_chat;
 mod acp_chat_host;
+#[cfg(test)]
+pub(super) use self::acp_chat_host::OpenCodeChatHost;
 pub(super) use acp_chat::proposed_plan;
 pub(in crate::tui) use acp_chat_host::close_opencode_host;
 #[cfg(test)]
@@ -678,6 +680,38 @@ impl TuiApp {
     }
 
     pub(super) fn clear_chat_then(&mut self, done: impl FnOnce(&mut Self) + Send + Sync + 'static) {
+        let muse_live = self.focused_chat().is_some_and(|chat| {
+            chat.harness == InteractiveHarness::Muse
+                && chat.ask.is_none()
+                && !chat.is_draft
+                && !chat.transcript_only
+                && (chat.active_turn_generation.is_some()
+                    || chat.status.is_running()
+                    || muse_background_active(chat))
+        });
+        if muse_live && let Some(chat) = self.focused_chat() {
+            let foreground = chat.active_turn_generation.is_some() || chat.status.is_running();
+            let background = muse_background_active(chat);
+            let mut work = Vec::new();
+            if foreground {
+                work.push("the running Muse turn".to_owned());
+            }
+            if background {
+                work.push(muse_background_work_description(chat));
+            }
+            let title = chat.title.clone();
+            if let Some(tab_id) = self.active_pane_tab_id() {
+                self.pending_clear_chat_done = Some(Box::new(done));
+                self.confirmation = Some((
+                    format!(
+                        "Clear and replace Muse chat '{title}'? Detaching Muse cancels {}; the session resumes later.",
+                        work.join(" and ")
+                    ),
+                    ConfirmAction::ClearMuseChat { tab_id },
+                ));
+                return;
+            }
+        }
         let background = self.focused_chat().is_some_and(|chat| {
             chat.harness == InteractiveHarness::OpenCode
                 && chat.ask.is_none()
@@ -712,6 +746,10 @@ impl TuiApp {
         let old_session = chat.session_id;
         let old_generation = chat.turn_generation;
         let is_draft = chat.is_draft;
+        let muse_idle = chat.harness == InteractiveHarness::Muse
+            && chat.active_turn_generation.is_none()
+            && !chat.status.is_running()
+            && !muse_background_active(chat);
         let id = if is_draft { old_id } else { self.next_tab_id };
         let mut draft =
             self.new_chat_draft(id, self.composer.interactive_harness, chat.cwd.clone());
@@ -733,8 +771,18 @@ impl TuiApp {
             self.error_message = Some("Finish pending chat work before clearing".into());
             return;
         }
+        if !is_draft
+            && muse_idle
+            && let Some(worker) = self.take_muse_worker_for_replacement(old_id)
+        {
+            self.shutdown_muse_worker(worker);
+        }
         if !is_draft && let Some(tab) = self.codex_session_tab_mut_by_id(old_id) {
-            acp_chat_host::close_opencode_host(tab);
+            // A running OpenCode foreground turn keeps its host attached to
+            // the detached tab so it can finish and close cleanly.
+            if !tab.status.is_running() {
+                acp_chat_host::close_opencode_host(tab);
+            }
         }
         if is_draft {
             draft.session_id = old_session;
@@ -4024,6 +4072,8 @@ impl TuiApp {
             return None;
         }
         let question_generation = chat.question_generation().unwrap_or_default();
+        chat.cancellation_token.cancel();
+        chat.active_turn_generation = None;
         chat.queued_turns.clear();
         chat.pending_question = None;
         chat.pending_question_generation = None;
@@ -4503,17 +4553,6 @@ pub(super) fn spawn_muse_fresh_after_shutdown(
             prompt,
             replay,
         });
-    });
-}
-
-pub(super) fn spawn_muse_clear_after_shutdown(
-    worker: Arc<tokio::sync::Mutex<crate::muse::ChatWorker>>,
-    tab_id: u64,
-    app_tx: mpsc::UnboundedSender<TuiMessage>,
-) {
-    spawn_muse_worker_thread(async move {
-        crate::muse::shutdown_worker(&worker).await;
-        let _ = app_tx.send(TuiMessage::MuseClearReady { tab_id });
     });
 }
 

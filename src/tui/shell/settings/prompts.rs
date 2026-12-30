@@ -178,7 +178,7 @@ impl TuiApp {
                     }
                 }
                 KeyCode::Char('z') => self.undo_prompt_edit(),
-                KeyCode::Char('r') => {
+                KeyCode::Char('r') if self.ensure_workspace_owner("update prompt overrides") => {
                     self.settings.prompts.confirmation =
                         Some(PromptSettingsConfirmation::ResetCurrent);
                 }
@@ -187,12 +187,17 @@ impl TuiApp {
             return;
         }
         if key.modifiers.contains(KeyModifiers::ALT) && key.code == KeyCode::Char('r') {
-            self.settings.prompts.confirmation = Some(PromptSettingsConfirmation::ResetCategory);
+            if self.ensure_workspace_owner("update prompt overrides") {
+                self.settings.prompts.confirmation =
+                    Some(PromptSettingsConfirmation::ResetCategory);
+            }
             return;
         }
         match key.code {
             KeyCode::Char('R') if self.settings.prompts.region == PromptSettingsRegion::List => {
-                self.settings.prompts.confirmation = Some(PromptSettingsConfirmation::ResetAll);
+                if self.ensure_workspace_owner("update prompt overrides") {
+                    self.settings.prompts.confirmation = Some(PromptSettingsConfirmation::ResetAll);
+                }
             }
             KeyCode::Char('/') if self.settings.prompts.region == PromptSettingsRegion::List => {
                 if self.settings.prompts.pending_family_draft() {
@@ -229,8 +234,23 @@ impl TuiApp {
     }
 
     pub(in crate::tui) fn handle_prompt_settings_paste(&mut self, text: &str) {
-        if self.settings.page == SettingsPage::Prompts
-            && self.settings.prompts.region == PromptSettingsRegion::Editor
+        if self.settings.page != SettingsPage::Prompts {
+            return;
+        }
+        if self.settings.prompts.confirmation.is_some() || self.settings.prompts.external_conflict {
+            return;
+        }
+        if self.settings.prompts.search_editing {
+            self.settings
+                .prompts
+                .filter
+                .push_str(&normalize_single_line_paste(text));
+            self.settings.prompts.selected = 0;
+            let _ = self.load_selected_prompt_draft(0);
+            return;
+        }
+        if self.settings.prompts.region == PromptSettingsRegion::Editor
+            && self.ensure_workspace_owner("update prompt overrides")
         {
             self.insert_prompt_text(text);
         }
@@ -335,11 +355,25 @@ impl TuiApp {
             KeyCode::End => self.move_prompt_cursor_to_line_end(),
             KeyCode::Up => self.move_prompt_cursor_vertical(-1),
             KeyCode::Down => self.move_prompt_cursor_vertical(1),
-            KeyCode::Backspace => self.backspace_prompt_char(),
-            KeyCode::Delete => self.delete_prompt_char(),
-            KeyCode::Enter => self.insert_prompt_text("\n"),
+            KeyCode::Backspace => {
+                if self.ensure_workspace_owner("update prompt overrides") {
+                    self.backspace_prompt_char();
+                }
+            }
+            KeyCode::Delete => {
+                if self.ensure_workspace_owner("update prompt overrides") {
+                    self.delete_prompt_char();
+                }
+            }
+            KeyCode::Enter => {
+                if self.ensure_workspace_owner("update prompt overrides") {
+                    self.insert_prompt_text("\n");
+                }
+            }
             KeyCode::Char(ch) if composer_text_char(key).is_some() => {
-                self.insert_prompt_text(&ch.to_string());
+                if self.ensure_workspace_owner("update prompt overrides") {
+                    self.insert_prompt_text(&ch.to_string());
+                }
             }
             _ => reveal_cursor = false,
         }
@@ -388,15 +422,7 @@ impl TuiApp {
             KeyCode::Enter
                 if self.settings.prompts.inspector_tab == PromptInspectorTab::Variables =>
             {
-                if let Some(definition) = self.selected_prompt_definition()
-                    && let Some(variable) = definition
-                        .supported_variables
-                        .get(self.settings.prompts.variable_selected)
-                {
-                    let token = format!("{{{{{}}}}}", variable.name);
-                    self.insert_prompt_text(&token);
-                    self.settings.prompts.region = PromptSettingsRegion::Editor;
-                }
+                self.insert_selected_prompt_variable();
             }
             _ => {}
         }
@@ -924,6 +950,9 @@ impl TuiApp {
     }
 
     fn undo_prompt_edit(&mut self) {
+        if !self.ensure_workspace_owner("update prompt overrides") {
+            return;
+        }
         if let Some(previous) = self.settings.prompts.undo.pop() {
             self.settings.prompts.draft = previous;
             self.settings.prompts.cursor = self.settings.prompts.draft.chars().count();
@@ -977,6 +1006,9 @@ impl TuiApp {
     }
 
     fn save_prompt_draft(&mut self, action: PromptSave) -> Result<()> {
+        if !self.ensure_workspace_owner("update prompt overrides") {
+            return Ok(());
+        }
         let id = self
             .selected_prompt_id()
             .ok_or_else(|| anyhow!("no prompt is selected"))?;
@@ -1035,6 +1067,9 @@ impl TuiApp {
     }
 
     fn maybe_autosave_prompt_draft(&mut self) {
+        if !self.owns_workspace() {
+            return;
+        }
         let Some(last_edit) = self.settings.prompts.last_edit else {
             return;
         };
@@ -1054,6 +1089,9 @@ impl TuiApp {
     }
 
     fn reset_current_prompt(&mut self) -> Result<()> {
+        if !self.ensure_workspace_owner("update prompt overrides") {
+            return Ok(());
+        }
         let id = self
             .selected_prompt_id()
             .ok_or_else(|| anyhow!("no prompt is selected"))?;
@@ -1069,6 +1107,9 @@ impl TuiApp {
     }
 
     fn reset_prompt_category(&mut self) -> Result<()> {
+        if !self.ensure_workspace_owner("update prompt overrides") {
+            return Ok(());
+        }
         let definition = self
             .selected_prompt_family_definition()
             .ok_or_else(|| anyhow!("orphaned prompts have no category reset"))?;
@@ -1088,6 +1129,9 @@ impl TuiApp {
     }
 
     fn reset_all_prompts(&mut self) -> Result<()> {
+        if !self.ensure_workspace_owner("update prompt overrides") {
+            return Ok(());
+        }
         let id = self.selected_prompt_id();
         let count = self
             .settings
@@ -1700,6 +1744,9 @@ impl TuiApp {
                 .map(|variable| format!("{{{{{}}}}}", variable.name))
         });
         if let Some(token) = token {
+            if !self.ensure_workspace_owner("update prompt overrides") {
+                return;
+            }
             self.insert_prompt_text(&token);
             self.settings.prompts.region = PromptSettingsRegion::Editor;
             self.ensure_prompt_editor_cursor_visible();
@@ -2890,5 +2937,99 @@ mod tests {
         app.handle_prompt_mouse_down(body, 6, 6);
         assert_eq!(app.settings.prompts.cursor, 6);
         assert_eq!(app.settings.prompts.region, PromptSettingsRegion::Editor);
+    }
+
+    #[test]
+    fn passive_prompt_settings_is_strictly_read_only_and_guards_all_mutations() {
+        let (_temp, root) = temp_git_repo();
+        let prompts_path = crate::prompt_catalog::prompts_path(&root);
+        let mut app = TuiApp::new(root.clone()).unwrap();
+        app.workspace_owner = None;
+        assert!(!app.owns_workspace());
+        app.open_prompt_settings();
+
+        // Navigation, search, and inspector scrolling remain available in passive windows.
+        app.handle_prompt_settings_key(KeyEvent::new(KeyCode::Char('/'), KeyModifiers::NONE));
+        assert!(app.settings.prompts.search_editing);
+        app.handle_prompt_settings_paste("plan\nfilter");
+        assert_eq!(app.settings.prompts.filter, "plan filter");
+        app.handle_prompt_settings_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+        app.settings.prompts.filter.clear();
+        let _ = app.load_selected_prompt_draft(0);
+        let original_draft = app.settings.prompts.draft.clone();
+
+        // Editor typing, backspace, delete, enter, paste, Ctrl+S, Ctrl+R, Alt+R, R,
+        // variable insert (Enter & double-click), and debounced autosave are all blocked.
+        app.settings.prompts.region = PromptSettingsRegion::Editor;
+        for key in [
+            KeyEvent::new(KeyCode::Char('x'), KeyModifiers::NONE),
+            KeyEvent::new(KeyCode::Backspace, KeyModifiers::NONE),
+            KeyEvent::new(KeyCode::Delete, KeyModifiers::NONE),
+            KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
+            KeyEvent::new(KeyCode::Char('s'), KeyModifiers::CONTROL),
+            KeyEvent::new(KeyCode::Char('r'), KeyModifiers::CONTROL),
+            KeyEvent::new(KeyCode::Char('r'), KeyModifiers::ALT),
+            KeyEvent::new(KeyCode::Char('z'), KeyModifiers::CONTROL),
+        ] {
+            app.error_message = None;
+            app.handle_prompt_settings_key(key);
+            assert_eq!(app.settings.prompts.draft, original_draft, "{key:?}");
+            assert!(app.settings.prompts.confirmation.is_none(), "{key:?}");
+            assert!(
+                app.error_message.is_some(),
+                "expected passive notice for {key:?}"
+            );
+        }
+        app.error_message = None;
+        app.handle_prompt_settings_paste("pasted text");
+        assert_eq!(app.settings.prompts.draft, original_draft);
+        assert!(app.error_message.is_some());
+
+        app.settings.prompts.region = PromptSettingsRegion::List;
+        app.error_message = None;
+        app.handle_prompt_settings_key(KeyEvent::new(KeyCode::Char('R'), KeyModifiers::SHIFT));
+        assert!(app.settings.prompts.confirmation.is_none());
+        assert!(app.error_message.is_some());
+
+        app.settings.prompts.region = PromptSettingsRegion::Inspector;
+        app.settings.prompts.inspector_tab = PromptInspectorTab::Variables;
+        if app
+            .selected_prompt_definition()
+            .is_some_and(|def| !def.supported_variables.is_empty())
+        {
+            app.error_message = None;
+            app.insert_selected_prompt_variable();
+            assert_eq!(app.settings.prompts.draft, original_draft);
+            assert!(app.error_message.is_some());
+        }
+
+        // Even if `last_edit` were somehow set past debounce, autosave does not write.
+        app.settings.prompts.last_edit = Some(Instant::now() - PROMPT_AUTOSAVE_DEBOUNCE);
+        let _ = render_prompt_settings_text(&mut app, 120, 24, 1, 1);
+        assert!(!prompts_path.exists());
+    }
+
+    #[test]
+    fn prompt_settings_paste_blocked_behind_confirmation_and_conflict_and_works_in_search() {
+        let (_temp, root) = temp_git_repo();
+        let mut app = TuiApp::new(root).unwrap();
+        app.open_prompt_settings();
+        let original = app.settings.prompts.draft.clone();
+
+        app.settings.prompts.region = PromptSettingsRegion::Editor;
+        app.settings.prompts.confirmation = Some(PromptSettingsConfirmation::ResetCurrent);
+        app.handle_prompt_settings_paste("should not insert");
+        assert_eq!(app.settings.prompts.draft, original);
+        app.settings.prompts.confirmation = None;
+
+        app.settings.prompts.external_conflict = true;
+        app.handle_prompt_settings_paste("should not insert");
+        assert_eq!(app.settings.prompts.draft, original);
+        app.settings.prompts.external_conflict = false;
+
+        app.settings.prompts.region = PromptSettingsRegion::List;
+        app.settings.prompts.search_editing = true;
+        app.handle_prompt_settings_paste("plan\r\nreview");
+        assert_eq!(app.settings.prompts.filter, "plan review");
     }
 }

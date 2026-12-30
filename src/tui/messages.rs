@@ -59,9 +59,6 @@ pub(super) enum TuiMessage {
         prompt: String,
         replay: bool,
     },
-    MuseClearReady {
-        tab_id: u64,
-    },
     Task(TuiTaskMessage),
     QueueFinished {
         result: Result<QueueDrainReport, String>,
@@ -314,7 +311,6 @@ impl TuiMessage {
             | Self::PermissionPreview(..)
             | Self::ReviewRows(..)
             | Self::MuseFreshReady { .. }
-            | Self::MuseClearReady { .. }
             | Self::Onboarding(_) => TuiMessageEffects::redraw(),
         }
     }
@@ -506,12 +502,6 @@ impl TuiApp {
                 };
                 if let Err(error) = self.submit_interactive_launch(None, &prompt, app_tx, intent) {
                     self.error_message = Some(format!("Cannot start fresh Muse chat: {error:#}"));
-                }
-            }
-            TuiMessage::MuseClearReady { tab_id } => {
-                if self.tab_by_id(tab_id).is_some() {
-                    self.activate_tab_by_id(tab_id);
-                    self.clear_chat_in_place();
                 }
             }
             TuiMessage::MuseRecheckFinished { id, capability } => {
@@ -1343,7 +1333,9 @@ impl TuiApp {
                 let skipped_codex = entries.is_empty() && refresh.warning.is_none();
                 self.limit_relevance.codex_read_due = self.limit_relevance.codex && skipped_codex;
                 if let Some(overlay) = &mut self.harness_limits_overlay {
-                    overlay.codex_read_due = overlay.view == LimitsView::Overview && skipped_codex;
+                    overlay.codex_read_due =
+                        matches!(overlay.view, LimitsView::Codex | LimitsView::Overview)
+                            && skipped_codex;
                 }
                 self.retain_failed_codex_sample(&mut entries);
                 for entry in &entries {

@@ -1944,6 +1944,37 @@ impl ReadOnlyWorktreeGuard {
     }
 }
 
+/// Non-destructive observer for live user checkouts: captures status only,
+/// never resets or cleans the checkout.
+#[derive(Debug)]
+pub(crate) struct CheckoutChangeObserver {
+    before: WorktreeStatusSnapshot,
+}
+
+impl CheckoutChangeObserver {
+    pub(crate) fn capture(cwd: &Utf8Path) -> Result<Self> {
+        Ok(Self {
+            before: WorktreeStatusSnapshot::capture(cwd)?,
+        })
+    }
+
+    pub(crate) fn detect_warning(&self, label: &str) -> Result<Option<String>> {
+        let after = WorktreeStatusSnapshot::capture(&self.before.cwd)?;
+        if after.status == self.before.status && after.fingerprints == self.before.fingerprints {
+            return Ok(None);
+        }
+        let changed_paths = classify_read_only_worktree_changes(&self.before, &after);
+        if changed_paths.is_empty() {
+            return Ok(None);
+        }
+        Ok(Some(format!(
+            "{label} modified git-visible files in the live checkout '{}': {}",
+            self.before.cwd,
+            changed_paths.summary()
+        )))
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ReadOnlyChangedPathKind {
     Created,
@@ -9248,10 +9279,7 @@ fn remember_git_retry_patch(
         metadata.step_mut(id)?.retry_state.git_retry_patch = None;
         return Ok(());
     }
-    let lower_bound = metadata
-        .latest_step_execution(metadata.active_implementation())
-        .filter(|e| e.step_id != id)
-        .map_or(0, |e| e.sequence);
+    let lower_bound = git_round_lower_bound(metadata, id);
     let previous = step.retry_state.git_retry_patch;
     // A completed Git execution can itself have replayed an earlier patch.
     let retry_completed = step.status == StepStatus::Completed || previous.is_some();
@@ -9315,6 +9343,26 @@ pub(crate) fn is_workflow_plan_checkpoint_step(graph: &WorkflowGraph, step_id: &
         .is_some_and(step_is_workflow_plan_checkpoint)
 }
 
+fn git_round_lower_bound(metadata: &TaskMetadata, step_id: &str) -> u32 {
+    let superseded = metadata.plan_member().map_or(0, |p| p.superseded_through);
+    let implementation = metadata
+        .latest_step_execution(metadata.active_implementation())
+        .filter(|e| e.step_id != step_id)
+        .map_or(0, |e| e.sequence);
+    superseded.max(implementation)
+}
+
+fn git_active_conflict_lower_bound(metadata: &TaskMetadata, step_id: &str) -> u32 {
+    let completed_git = metadata
+        .step_executions
+        .iter()
+        .filter(|e| e.step_id == step_id && e.outcome == Some(StepStatus::Completed))
+        .map(|e| e.sequence)
+        .max()
+        .unwrap_or(0);
+    git_round_lower_bound(metadata, step_id).max(completed_git)
+}
+
 fn git_step_original_patch_path(store: &ArtifactStore, step: &Step) -> Utf8PathBuf {
     latest_step_execution_file(store, &step.id, "original.patch")
 }
@@ -9335,11 +9383,14 @@ fn latest_step_execution_file(
         .read_metadata()
         .ok()
         .and_then(|metadata| {
+            let lower_bound = git_active_conflict_lower_bound(&metadata, step_id);
             metadata
                 .step_executions
                 .iter()
                 .rev()
-                .filter(|execution| execution.step_id == step_id)
+                .filter(|execution| {
+                    execution.step_id == step_id && execution.sequence > lower_bound
+                })
                 .map(|execution| store.root().join(&execution.execution_dir).join(file_name))
                 .find(|path| path.exists())
         })
@@ -9350,25 +9401,49 @@ fn git_step_has_conflict_recovery_evidence(
     metadata: &TaskMetadata,
     step: &StepTaskMetadata,
 ) -> bool {
-    step.error
+    if step
+        .error
         .as_deref()
         .is_some_and(|error| error.to_ascii_lowercase().contains("conflict"))
-        || step
-            .auxiliary_artifacts
-            .iter()
-            .any(|artifact| is_conflict_resolution_artifact(&step.id, metadata, &artifact.path))
+    {
+        return true;
+    }
+    let lower_bound = git_active_conflict_lower_bound(metadata, &step.id);
+    // An earlier Git execution (completed or from a prior rework/subtask round)
+    // makes undated legacy artifacts stale unless a current-round resolver exists.
+    let has_earlier_git = metadata
+        .step_executions
+        .iter()
+        .any(|execution| execution.step_id == step.id && execution.sequence <= lower_bound);
+    let expected_step_id = conflict_resolution_transcript_step_id(&step.id);
+    let has_current_resolver = metadata.step_executions.iter().any(|execution| {
+        execution.role == Some(HarnessRole::ConflictResolution)
+            && execution.step_id == expected_step_id
+            && execution.sequence > lower_bound
+    });
+    step.auxiliary_artifacts.iter().any(|artifact| {
+        is_conflict_resolution_artifact(
+            &step.id,
+            metadata,
+            &artifact.path,
+            lower_bound,
+            has_current_resolver || !has_earlier_git,
+        )
+    })
 }
 
 fn is_conflict_resolution_artifact(
     parent_step_id: &str,
     metadata: &TaskMetadata,
     path: &str,
+    lower_bound: u32,
+    legacy_allowed: bool,
 ) -> bool {
     let path = path.replace('\\', "/");
     if path.ends_with("conflict_resolution_output.json")
         || path.ends_with("conflict_resolution_prompt.md")
     {
-        return true;
+        return legacy_allowed;
     }
     let Some(file_name) = path.rsplit('/').next() else {
         return false;
@@ -9383,6 +9458,7 @@ fn is_conflict_resolution_artifact(
     metadata.step_executions.iter().any(|execution| {
         execution.role == Some(HarnessRole::ConflictResolution)
             && execution.step_id == expected_step_id
+            && execution.sequence > lower_bound
             && path == format!("{}/{file_name}", execution.execution_dir)
     })
 }
@@ -10138,7 +10214,15 @@ fn resolve_refactor(meta: &mut TaskMetadata) -> Result<bool> {
         .iter()
         .position(|s| s.id == "tests")
         .context("missing Tests")?;
-    meta.steps.insert(index, StepTaskMetadata::pending(step));
+    let mut pending = StepTaskMetadata::pending(step);
+    pending.attempts = meta
+        .step_executions
+        .iter()
+        .filter(|e| e.step_id == "refactor")
+        .map(|e| e.attempt)
+        .max()
+        .unwrap_or_default();
+    meta.steps.insert(index, pending);
     Ok(true)
 }
 
@@ -10616,12 +10700,15 @@ fn latest_conflict_resolution_execution_sequence(
     parent_step_id: &str,
 ) -> Option<u32> {
     let step_id = conflict_resolution_transcript_step_id(parent_step_id);
+    let lower_bound = git_active_conflict_lower_bound(metadata, parent_step_id);
     metadata
         .step_executions
         .iter()
         .rev()
         .find(|execution| {
-            execution.step_id == step_id && execution.role == Some(HarnessRole::ConflictResolution)
+            execution.step_id == step_id
+                && execution.role == Some(HarnessRole::ConflictResolution)
+                && execution.sequence > lower_bound
         })
         .map(|execution| execution.sequence)
 }
@@ -13226,10 +13313,7 @@ fn queued_question_presentation(
 }
 
 fn git_conflict_resolution_result_path(store: &ArtifactStore, step_id: &str) -> Utf8PathBuf {
-    store
-        .latest_execution(step_id)
-        .map(|execution| execution.root().join(GIT_CONFLICT_RESULT_FILE))
-        .unwrap_or_else(|_| store.root().join("missing-conflict-resolution-result.json"))
+    latest_step_execution_file(store, step_id, GIT_CONFLICT_RESULT_FILE)
 }
 
 fn accept_git_conflict_resolution_checkpoint(

@@ -57,6 +57,148 @@ fn explorer_fixture() -> (TempDir, Utf8PathBuf, TuiApp, TaskKey) {
     (temp, root, app, task_key)
 }
 
+#[test]
+fn explorer_refresh_preserves_rows_while_index_is_unloaded() {
+    let (_temp, _root, mut app, _task_key) = explorer_fixture();
+    let rows_before = app.explorer.rows.clone();
+    let selected_before = app.explorer.selected;
+    assert!(!rows_before.is_empty());
+    app.explorer.repository_index.clear();
+    app.explorer.refresh().unwrap();
+    let rows_after: Vec<_> = app
+        .explorer
+        .rows
+        .iter()
+        .map(|row| (row.path.clone(), row.name.clone()))
+        .collect();
+    let expected: Vec<_> = rows_before
+        .iter()
+        .map(|row| (row.path.clone(), row.name.clone()))
+        .collect();
+    assert_eq!(rows_after, expected);
+    assert_eq!(app.explorer.selected, selected_before);
+}
+
+#[test]
+fn explorer_mentions_preserve_rows_and_cold_warm_repaint_and_typing_perform_zero_ui_io() {
+    let (_temp, root, mut app, _task_key) = explorer_fixture();
+    let (app_tx, log_tx) = test_channels();
+    app.runtime_tx = Some(app_tx.clone());
+
+    let rows_before: Vec<_> = app
+        .explorer
+        .rows
+        .iter()
+        .map(|row| (row.path.clone(), row.name.clone()))
+        .collect();
+    let selected_before = app.explorer.selected;
+
+    // 1. Completing a Mentions load (whose `files` vector is empty) must NOT
+    // wipe `explorer.repository_index` or rows, and MUST clear `repository_index_dirty`
+    // so subsequent `@` keystrokes do not re-query on every character.
+    app.repository_index_dirty = true;
+    app.explorer_index_dirty = true;
+    let refresh_gen = app.repository_index_projection.begin_refresh().unwrap();
+    let mentions_snapshot = RepositoryIndexProjection {
+        files: Vec::new(),
+        candidates: app.file_mention_candidates.clone(),
+        ..Default::default()
+    };
+    app.handle_projection_message(
+        TuiProjectionMessage::RepositoryIndex {
+            generation: refresh_gen,
+            kind: RepositoryIndexLoadKind::Mentions,
+            result: Box::new(Ok(mentions_snapshot)),
+        },
+        Some(&app_tx),
+    );
+    let rows_after_mentions: Vec<_> = app
+        .explorer
+        .rows
+        .iter()
+        .map(|row| (row.path.clone(), row.name.clone()))
+        .collect();
+    assert_eq!(rows_after_mentions, rows_before);
+    assert_eq!(app.explorer.selected, selected_before);
+    assert!(!app.explorer.repository_index.is_empty());
+    assert!(!app.repository_index_dirty);
+    assert!(app.explorer_index_dirty);
+
+    // 2. Toggling a folder with a hydrated index expands/collapses immediately
+    // without blanking to "No files found".
+    let src_idx = app
+        .explorer
+        .rows
+        .iter()
+        .position(|row| row.is_dir && row.name == "src")
+        .unwrap();
+    app.explorer.selected = src_idx;
+    app.activate_selected_explorer_row();
+    assert!(!app.explorer.rows.is_empty());
+    assert!(app.explorer.rows.iter().all(|row| row.name != "main.rs"));
+    app.activate_selected_explorer_row();
+    assert!(app.explorer.rows.iter().any(|row| row.name == "main.rs"));
+
+    // 3. Cold + warm no-I/O UI-thread check: repainting, ordinary typing, `@`
+    // mentions, side-panel resize/toggle, and cold directory toggle perform ZERO UI disk I/O.
+    app.explorer.repository_index.clear();
+    app.explorer_index_dirty = true;
+    {
+        let _guard = crate::tui::guarded_fs::forbid_io();
+        // Cold repaint and directory toggle preserve rows without disk I/O.
+        let cold_text = render_to_text(&mut app, 120, 32);
+        assert!(cold_text.contains("src/"), "{cold_text}");
+        app.activate_selected_explorer_row();
+        assert!(!app.explorer.rows.is_empty());
+
+        // Ordinary typing + `@` mention in composer performs zero UI disk I/O.
+        app.set_shared_composer_expanded(true);
+        app.focus_pane = FocusPane::Composer;
+        app.composer.focus = ComposerFocus::Prompt;
+        for ch in ['h', 'i', ' ', '@', 'm', 'a', 'i', 'n'] {
+            app.handle_key(
+                KeyEvent::new(KeyCode::Char(ch), KeyModifiers::NONE),
+                &app_tx,
+                &log_tx,
+            )
+            .unwrap();
+        }
+        assert_eq!(app.composer.prompt, "hi @main");
+        let typing_text = render_to_text(&mut app, 120, 32);
+        assert!(typing_text.contains("@main"), "{typing_text}");
+
+        // Side-panel resize/visibility transition performs zero UI disk I/O.
+        app.reconcile_side_panel(60);
+        app.reconcile_side_panel(140);
+        let _ = render_to_text(&mut app, 140, 32);
+    }
+
+    // 4. Publishing a Full index hydrates Explorer and clears `explorer_index_dirty`.
+    let full = load_repository_index_projection(
+        &root,
+        app.git_base_dir(),
+        &app.git_status,
+        Default::default(),
+    );
+    app.repository_index_projection.invalidate();
+    let full_gen = app.repository_index_projection.begin_refresh().unwrap();
+    app.handle_projection_message(
+        TuiProjectionMessage::RepositoryIndex {
+            generation: full_gen,
+            kind: RepositoryIndexLoadKind::Full,
+            result: Box::new(Ok(full)),
+        },
+        Some(&app_tx),
+    );
+    assert!(!app.explorer.repository_index.is_empty());
+    assert!(!app.explorer_index_dirty);
+    {
+        let _guard = crate::tui::guarded_fs::forbid_io();
+        let warm_text = render_to_text(&mut app, 140, 32);
+        assert!(warm_text.contains("src/"), "{warm_text}");
+    }
+}
+
 fn icon_span_width(mode: IconMode) -> u16 {
     match mode {
         IconMode::Ascii => 4,

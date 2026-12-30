@@ -28,7 +28,6 @@ use crate::workflows::types::{HarnessKind, RunTestsResult, Step, ToolSpec, Workf
 
 use super::*;
 
-#[cfg(unix)]
 fn commit_message_adapters(subject: &str, body: Option<&str>) -> HarnessAdapterMap {
     let fake = Arc::new(FakeHarnessAdapter::with_actions([(
         "queue_commit_message".to_owned(),

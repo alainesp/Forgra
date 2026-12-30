@@ -104,11 +104,6 @@ impl TuiApp {
         let mut state = ListState::default();
         if !entries.is_empty() {
             state.select(Some(palette.selected.min(entries.len() - 1)));
-            self.push_popover_row_hits(
-                chunks[1],
-                entries.len(),
-                PopoverHitKind::CommandPaletteEntry,
-            );
         }
         frame.render_stateful_widget(
             List::new(items)
@@ -118,6 +113,14 @@ impl TuiApp {
             chunks[1],
             &mut state,
         );
+        if !entries.is_empty() {
+            self.push_popover_row_hits_from(
+                chunks[1],
+                state.offset()..entries.len(),
+                0,
+                PopoverHitKind::CommandPaletteEntry,
+            );
+        }
     }
 
     pub(in crate::tui) fn palette_entries(&self, query: &str) -> Vec<PaletteEntry> {

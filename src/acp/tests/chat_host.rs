@@ -11,6 +11,7 @@ use std::sync::{Arc, Mutex};
 struct FgLog {
     events: Arc<Mutex<Vec<TranscriptEvent>>>,
     immediate_calls: Arc<Mutex<usize>>,
+    writable_warnings: Arc<Mutex<usize>>,
 }
 
 struct FgHost {
@@ -23,6 +24,10 @@ impl Host for FgHost {
     }
     fn event(&mut self, event: TranscriptEvent) -> Result<()> {
         self.log.events.lock().unwrap().push(event);
+        Ok(())
+    }
+    fn opencode_writable_warning(&mut self) -> Result<()> {
+        *self.log.writable_warnings.lock().unwrap() += 1;
         Ok(())
     }
     fn session(&mut self, _session: &Session) -> Result<()> {
@@ -82,6 +87,8 @@ struct TestRequest {
     environment: ProjectCommandEnvironment,
     options: HarnessOptions,
     prompt: String,
+    read_only: bool,
+    warning_emitted: bool,
     approval: Resolution,
     cancellation: CancellationToken,
     steer: Option<mpsc::UnboundedReceiver<Steer>>,
@@ -99,7 +106,7 @@ impl ChatPromptRequest for TestRequest {
         &self.options
     }
     fn read_only(&self) -> bool {
-        true
+        self.read_only
     }
     fn plan(&self) -> bool {
         false
@@ -135,7 +142,7 @@ impl ChatPromptRequest for TestRequest {
         7
     }
     fn opencode_warning_emitted(&self) -> bool {
-        true
+        self.warning_emitted
     }
     fn take_steer(&mut self) -> Option<mpsc::UnboundedReceiver<Steer>> {
         self.steer.take()
@@ -242,6 +249,8 @@ fn test_request(root: &Utf8Path, prompt: &str) -> TestRequest {
         ),
         options,
         prompt: prompt.to_owned(),
+        read_only: true,
+        warning_emitted: true,
         cancellation: CancellationToken::new(),
         steer: None,
         posture: test_posture(root),
@@ -625,4 +634,344 @@ fn launch_posture_changes_with_scope_and_cwd() {
     turn.read_only = false;
     let writable = launch_posture(&turn, &host).unwrap();
     assert_ne!(base, writable);
+}
+
+#[tokio::test]
+async fn orphaned_steering_wait_settles_unconfirmed_and_unblocks_next_foreground_turn() {
+    let (_temp, root) = crate::test_support::temp_utf8_dir();
+    let (mut client, mut server) = opencode_wires();
+    let methods: Arc<Mutex<Vec<String>>> = Arc::default();
+    let server_task = {
+        let methods = methods.clone();
+        tokio::spawn(async move {
+            boot_opencode(&mut server, &methods).await;
+            let prompt1 = read_until(&mut server, &methods, "session/prompt").await;
+            update(
+                &mut server,
+                json!({"sessionUpdate":"tool_call","toolCallId":"bg-1","title":"work","kind":"execute","status":"in_progress"}),
+            )
+            .await;
+            server
+                .send(json!({"method":"session/update","params":{"sessionId":"s","update":{"sessionUpdate":"agent_message_chunk","messageId":"m1","content":{"type":"text","text":"first"}}}}))
+                .await
+                .unwrap();
+            finish(
+                &mut server,
+                &prompt1,
+                json!({"inputTokens":1,"outputTokens":1,"totalTokens":2}),
+            )
+            .await;
+
+            // Start a background turn that finishes BEFORE replying to `_session/steering`.
+            update(
+                &mut server,
+                json!({"sessionUpdate":"tool_call_update","toolCallId":"bg-1","status":"completed"}),
+            )
+            .await;
+            update(
+                &mut server,
+                json!({"sessionUpdate":"agent_message_chunk","messageId":"bg-m1","content":{"type":"text","text":"bg done"}}),
+            )
+            .await;
+            let steer_rpc = read_until(&mut server, &methods, "_session/steering").await;
+            assert_eq!(steer_rpc["method"], "_session/steering");
+            // Complete the background turn without answering `_session/steering`!
+            update(
+                &mut server,
+                json!({"sessionUpdate":"usage_update","used":10,"size":1000,"_meta":{"opencode/usage":{"input":1,"output":1}}}),
+            )
+            .await;
+            // After the 1s receipt grace window settles steering as Unconfirmed,
+            // the next foreground turn must arrive and succeed cleanly.
+            let prompt2 = read_until(&mut server, &methods, "session/prompt").await;
+            server
+                .send(json!({"method":"session/update","params":{"sessionId":"s","update":{"sessionUpdate":"agent_message_chunk","messageId":"m2","content":{"type":"text","text":"second"}}}}))
+                .await
+                .unwrap();
+            finish(
+                &mut server,
+                &prompt2,
+                json!({"inputTokens":1,"outputTokens":1,"totalTokens":2}),
+            )
+            .await;
+        })
+    };
+    let env = ProjectCommandEnvironment::default();
+    let opts = HarnessOptions::default();
+    let turn = test_turn(&root, &env, &opts);
+    let mut boot_host = FgHost {
+        log: FgLog::default(),
+    };
+    let opened = client.open(&turn, &mut boot_host).await.unwrap();
+    drop(boot_host);
+    let posture = test_posture(&root);
+    let (handle, cmd_rx, state) = test_channel_pair::<TestRequest>(1, posture.clone());
+    let sink_log = SinkLog::default();
+    let factory = {
+        let sink_log = sink_log.clone();
+        move |_request: &TestRequest| {
+            (
+                FgHost {
+                    log: FgLog::default(),
+                },
+                TestSink {
+                    log: sink_log.clone(),
+                },
+            )
+        }
+    };
+    let worker = tokio::spawn(serve_chat_host(
+        client,
+        opened,
+        TestSink {
+            log: sink_log.clone(),
+        },
+        None,
+        factory,
+        cmd_rx,
+        state,
+        1,
+        posture,
+        SeenBackground::default(),
+    ));
+    let (ack1, reply1) = handle.prompt(test_request(&root, "first")).unwrap();
+    ack1.await.unwrap();
+    assert_eq!(reply1.await.unwrap().unwrap().text, "first");
+    wait_until(|| handle.snapshot().background_active).await;
+
+    let (steer_ack, steer_reply) = handle.prompt(test_request(&root, "orphan steer")).unwrap();
+    steer_ack.await.unwrap();
+    let steer_err = tokio::time::timeout(Duration::from_secs(5), steer_reply)
+        .await
+        .expect("orphan steering wait must settle within bounded grace window")
+        .unwrap()
+        .err()
+        .expect("orphan steering must return unconfirmed error");
+    assert!(
+        format!("{steer_err:#}").contains("unconfirmed"),
+        "{steer_err:#}"
+    );
+
+    let (ack2, reply2) = handle.prompt(test_request(&root, "next fg")).unwrap();
+    ack2.await.unwrap();
+    assert_eq!(
+        tokio::time::timeout(Duration::from_secs(5), reply2)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap()
+            .text,
+        "second"
+    );
+    let _ = handle.shutdown().await;
+    tokio::time::timeout(Duration::from_secs(5), worker)
+        .await
+        .unwrap()
+        .unwrap();
+    server_task.abort();
+}
+
+#[tokio::test]
+async fn first_turn_skips_duplicate_warning_and_readonly_turn1_preserves_writable_turn2_warning() {
+    let (_temp, root) = crate::test_support::temp_utf8_dir();
+    let (mut client, mut server) = opencode_wires();
+    let methods: Arc<Mutex<Vec<String>>> = Arc::default();
+    let server_task = {
+        let methods = methods.clone();
+        tokio::spawn(async move {
+            boot_opencode(&mut server, &methods).await;
+            let p1 = read_until(&mut server, &methods, "session/prompt").await;
+            finish(
+                &mut server,
+                &p1,
+                json!({"inputTokens":1,"outputTokens":1,"totalTokens":2}),
+            )
+            .await;
+            // Turn 2 switches from read-only agent to writable "build" agent.
+            let set_mode = read_until(&mut server, &methods, "session/set_config_option").await;
+            server
+                .send(json!({"id":set_mode["id"],"result":{"configOptions":[
+                    {"id":"mode","name":"Agent","category":"mode","type":"enum",
+                     "currentValue":"build",
+                     "options":[{"value":"forgra-readonly","name":"Read-only"},{"value":"build","name":"Build"}]},
+                    {"id":"model","name":"Model","category":"model","type":"enum",
+                     "currentValue":"m1","options":[{"value":"m1","name":"M1"}]}
+                ]}}))
+                .await
+                .unwrap();
+            let p2 = read_until(&mut server, &methods, "session/prompt").await;
+            finish(
+                &mut server,
+                &p2,
+                json!({"inputTokens":1,"outputTokens":1,"totalTokens":2}),
+            )
+            .await;
+        })
+    };
+    let env = ProjectCommandEnvironment::default();
+    let opts = HarnessOptions::default();
+    let turn = test_turn(&root, &env, &opts);
+    let mut boot_host = FgHost {
+        log: FgLog::default(),
+    };
+    let opened = client.open(&turn, &mut boot_host).await.unwrap();
+    drop(boot_host);
+    let posture = test_posture(&root);
+    let (handle, cmd_rx, state) = test_channel_pair::<TestRequest>(1, posture.clone());
+    let sink_log = SinkLog::default();
+    let fg_log = FgLog::default();
+    let factory = {
+        let sink_log = sink_log.clone();
+        let fg_log = fg_log.clone();
+        move |_request: &TestRequest| {
+            (
+                FgHost {
+                    log: fg_log.clone(),
+                },
+                TestSink {
+                    log: sink_log.clone(),
+                },
+            )
+        }
+    };
+    let mut first_req = test_request(&root, "turn 1 readonly");
+    first_req.read_only = true;
+    first_req.warning_emitted = false;
+    let (ack1_tx, ack1_rx) = oneshot::channel();
+    let (reply1_tx, reply1_rx) = oneshot::channel();
+    let worker = tokio::spawn(serve_chat_host(
+        client,
+        opened,
+        TestSink {
+            log: sink_log.clone(),
+        },
+        Some((first_req, ack1_tx, reply1_tx)),
+        factory,
+        cmd_rx,
+        state,
+        1,
+        posture,
+        SeenBackground::default(),
+    ));
+    ack1_rx.await.unwrap();
+    reply1_rx.await.unwrap().unwrap();
+    // Turn 1 was skipped from re-configuring and was read-only: 0 writable warnings.
+    assert_eq!(*fg_log.writable_warnings.lock().unwrap(), 0);
+
+    // Turn 2 switches to writable: MUST emit the writable warning once!
+    let mut second_req = test_request(&root, "turn 2 writable");
+    second_req.read_only = false;
+    second_req.warning_emitted = false;
+    second_req.options.opencode_agent = Some("build".into());
+    let (ack2, reply2) = handle.prompt(second_req).unwrap();
+    ack2.await.unwrap();
+    reply2.await.unwrap().unwrap();
+    assert_eq!(*fg_log.writable_warnings.lock().unwrap(), 1);
+
+    let _ = handle.shutdown().await;
+    tokio::time::timeout(Duration::from_secs(5), worker)
+        .await
+        .unwrap()
+        .unwrap();
+    server_task.abort();
+}
+
+#[tokio::test]
+async fn steering_write_failure_after_accept_returns_after_accept_error() {
+    let (_temp, root) = crate::test_support::temp_utf8_dir();
+    let (mut client, mut server) = opencode_wires();
+    let methods: Arc<Mutex<Vec<String>>> = Arc::default();
+    let (close_tx, close_rx) = oneshot::channel::<()>();
+    let server_task = {
+        let methods = methods.clone();
+        tokio::spawn(async move {
+            boot_opencode(&mut server, &methods).await;
+            let p1 = read_until(&mut server, &methods, "session/prompt").await;
+            update(
+                &mut server,
+                json!({"sessionUpdate":"tool_call","toolCallId":"bg-1","title":"work","kind":"execute","status":"in_progress"}),
+            )
+            .await;
+            finish(
+                &mut server,
+                &p1,
+                json!({"inputTokens":1,"outputTokens":1,"totalTokens":2}),
+            )
+            .await;
+            update(
+                &mut server,
+                json!({"sessionUpdate":"agent_message_chunk","messageId":"bg-m1","content":{"type":"text","text":"bg working"}}),
+            )
+            .await;
+            let _ = close_rx.await;
+            drop(server);
+        })
+    };
+    let env = ProjectCommandEnvironment::default();
+    let opts = HarnessOptions::default();
+    let turn = test_turn(&root, &env, &opts);
+    let mut boot_host = FgHost {
+        log: FgLog::default(),
+    };
+    let opened = client.open(&turn, &mut boot_host).await.unwrap();
+    drop(boot_host);
+    let posture = test_posture(&root);
+    let (handle, cmd_rx, state) = test_channel_pair::<TestRequest>(1, posture.clone());
+    let sink_log = SinkLog::default();
+    let factory = {
+        let sink_log = sink_log.clone();
+        move |_request: &TestRequest| {
+            (
+                FgHost {
+                    log: FgLog::default(),
+                },
+                TestSink {
+                    log: sink_log.clone(),
+                },
+            )
+        }
+    };
+    let worker = tokio::spawn(serve_chat_host(
+        client,
+        opened,
+        TestSink {
+            log: sink_log.clone(),
+        },
+        None,
+        factory,
+        cmd_rx,
+        state,
+        1,
+        posture,
+        SeenBackground::default(),
+    ));
+    let (ack1, reply1) = handle.prompt(test_request(&root, "first")).unwrap();
+    ack1.await.unwrap();
+    reply1.await.unwrap().unwrap();
+    wait_until(|| handle.snapshot().background_active).await;
+    close_tx.send(()).unwrap();
+    tokio::time::timeout(Duration::from_secs(5), server_task)
+        .await
+        .unwrap()
+        .unwrap();
+    let (ack2, reply2) = handle
+        .prompt(test_request(&root, "steer after close"))
+        .unwrap();
+    let _ = ack2.await;
+    let err = reply2
+        .await
+        .unwrap()
+        .err()
+        .expect("steering write failure must return error");
+    let msg = format!("{err:#}");
+    assert!(
+        msg.contains(crate::acp::chat_host::HOST_CRASHED_AFTER_ACCEPT)
+            || msg.contains(crate::acp::chat_host::HOST_CRASHED_BEFORE_DISPATCH),
+        "{msg}"
+    );
+    let _ = handle.shutdown().await;
+    tokio::time::timeout(Duration::from_secs(5), worker)
+        .await
+        .unwrap()
+        .unwrap();
 }

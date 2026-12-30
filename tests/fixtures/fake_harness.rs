@@ -1724,6 +1724,8 @@ fn muse_chat() {
         );
     }
     let mut selected_model = "muse-ember-1.1".to_owned();
+    let mut seen_initialize = false;
+    let mut seen_initialized = false;
     for line in std::io::stdin().lock().lines() {
         let line = line.unwrap();
         let id = json_id(&line);
@@ -1732,6 +1734,16 @@ fn muse_chat() {
             continue;
         }
         let method = json_string_field(&line, "method").unwrap();
+        match method.as_str() {
+            "initialize" => seen_initialize = true,
+            "initialized" => seen_initialized = true,
+            _ if (method.starts_with("session/") || method.starts_with("turn/"))
+                && !(seen_initialize && seen_initialized) =>
+            {
+                panic!("muse_chat received {method} before initialize/initialized")
+            }
+            _ => {}
+        }
         if script.is_dir() {
             let mut log = OpenOptions::new()
                 .create(true)
@@ -1788,7 +1800,11 @@ fn muse_chat() {
             let pending = if state.join("auto-request-pending").exists() {
                 let pending_turn = std::fs::read_to_string(state.join("auto-request-pending")).unwrap_or_default();
                 let pending_turn = if pending_turn.trim().is_empty() { auto_turn } else { pending_turn.trim() };
-                format!(r#"[{{"kind":"userInput","userInputId":"auto-form","sessionId":"chat","turnId":{}}}]"#,json_string(pending_turn))
+                if script.join("omit-pending-turn-id").exists() {
+                    r#"[{"kind":"userInput","userInputId":"auto-form","sessionId":"chat"}]"#.to_owned()
+                } else {
+                    format!(r#"[{{"kind":"userInput","userInputId":"auto-form","sessionId":"chat","turnId":{}}}]"#,json_string(pending_turn))
+                }
             } else {
                 "[]".to_owned()
             };

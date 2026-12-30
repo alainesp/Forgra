@@ -65,3 +65,98 @@ fn command_palette_paste_is_single_line_and_does_not_select() {
         Some(MainTabKind::Core(MainView::Dashboard))
     ));
 }
+
+#[test]
+fn shell_navigation_shortcuts_dismiss_settings_and_composer_popovers() {
+    let (_temp, root) = temp_git_root();
+    let (mut app, app_tx, log_tx) = test_app_with_channels(root);
+    app.open_core_tab(MainView::Dashboard);
+    app.open_core_tab(MainView::Settings);
+    app.set_side_panel_visible(true);
+
+    for key in [
+        KeyEvent::new(KeyCode::Tab, KeyModifiers::CONTROL),
+        KeyEvent::new(KeyCode::Char('e'), KeyModifiers::CONTROL),
+        KeyEvent::new(KeyCode::Char('g'), KeyModifiers::CONTROL),
+        KeyEvent::new(KeyCode::F(6), KeyModifiers::NONE),
+        KeyEvent::new(KeyCode::Char('p'), KeyModifiers::CONTROL),
+        KeyEvent::new(KeyCode::Char('w'), KeyModifiers::CONTROL),
+    ] {
+        app.open_core_tab(MainView::Settings);
+        app.focus_pane = FocusPane::Main;
+        app.settings.popover = Some(SettingsPopover::Harness { selected: 0 });
+        assert!(app.non_footer_transient_overlay_open());
+        app.handle_key(key, &app_tx, &log_tx).unwrap();
+        assert!(
+            app.settings.popover.is_none(),
+            "settings popover must close on {key:?}"
+        );
+        app.command_palette = None;
+        assert!(!app.non_footer_transient_overlay_open(), "{key:?}");
+    }
+
+    for key in [
+        KeyEvent::new(KeyCode::Char('e'), KeyModifiers::CONTROL),
+        KeyEvent::new(KeyCode::Char('g'), KeyModifiers::CONTROL),
+        KeyEvent::new(KeyCode::F(6), KeyModifiers::NONE),
+        KeyEvent::new(KeyCode::Char('i'), KeyModifiers::CONTROL),
+        KeyEvent::new(KeyCode::Char('p'), KeyModifiers::CONTROL),
+    ] {
+        app.open_core_tab(MainView::Dashboard);
+        app.set_shared_composer_expanded(true);
+        app.focus_pane = FocusPane::Composer;
+        app.composer.popover = Some(ComposerPopover::Mode { selected: 0 });
+        assert!(app.non_footer_transient_overlay_open());
+        app.handle_key(key, &app_tx, &log_tx).unwrap();
+        assert!(
+            app.composer.popover.is_none(),
+            "composer popover must close on {key:?}"
+        );
+        app.command_palette = None;
+        assert!(!app.non_footer_transient_overlay_open(), "{key:?}");
+    }
+}
+
+#[test]
+fn paste_routes_to_branch_picker_normalizes_project_picker_and_does_not_leak_behind_overlays() {
+    let (_temp, root) = temp_git_root();
+    let (mut app, app_tx, _log_tx) = test_app_with_channels(root);
+    app.set_shared_composer_expanded(true);
+    app.focus_pane = FocusPane::Composer;
+    app.composer.focus = ComposerFocus::Prompt;
+    app.composer.clear_prompt();
+
+    // 1. Branch picker consumes single-line normalized paste without leaking to composer.
+    app.open_branch_picker(Rect::new(0, 0, 20, 1));
+    app.handle_paste("feat/\r\nbranch").unwrap();
+    assert_eq!(app.branch_picker.as_ref().unwrap().query, "feat/ branch");
+    assert!(app.composer.prompt.is_empty());
+    app.branch_picker = None;
+
+    // 2. Project picker normalizes multiline paste out of `query`.
+    app.open_project_picker(Rect::new(0, 0, 20, 1), &app_tx);
+    app.handle_paste("my\r\nproject\nname").unwrap();
+    assert_eq!(
+        app.project_picker.as_ref().unwrap().query,
+        "my project name"
+    );
+    assert!(app.composer.prompt.is_empty());
+    app.project_picker = None;
+
+    // 3. Charts picker, Harness Limits overlay, and Recovery picker consume paste without leaking.
+    app.activate_charts_filter(ChartsFilterKind::Time);
+    assert!(app.charts.picker.is_some());
+    app.handle_paste("should not leak").unwrap();
+    assert!(app.composer.prompt.is_empty());
+    app.charts.picker = None;
+
+    app.open_limits_view(Rect::new(0, 0, 20, 1), LimitsView::Overview);
+    app.handle_paste("should not leak").unwrap();
+    assert!(app.composer.prompt.is_empty());
+    app.harness_limits_overlay = None;
+
+    app.recovery_picker = Some((uuid::Uuid::new_v4(), 0));
+    app.handle_paste("should not leak").unwrap();
+    assert!(app.composer.prompt.is_empty());
+    app.recovery_picker = None;
+}

@@ -130,6 +130,7 @@ impl TuiApp {
         )) {
             return;
         }
+        self.clear_transient_tab_pickers();
         if self
             .pane_tree
             .switch_tab(self.active_pane_id, delta)

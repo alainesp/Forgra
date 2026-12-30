@@ -203,3 +203,55 @@ fn set_paused_preserves_priority_schedule() {
     assert_eq!(state.priority_episode, before.priority_episode);
     assert_eq!(state.next_priority_sequence, before.next_priority_sequence);
 }
+
+#[tokio::test]
+async fn cancelling_failed_priority_remote_sync_cancels_paired_git_and_unblocks_ordinary_work() {
+    let (_temp, root) = temp_git_repo();
+    let store = QueueStore::new(root.clone());
+    let ordinary_id = enqueue_git_command(&root, vec!["status".to_owned()], false).unwrap();
+    let git_id = enqueue_priority_git_command(
+        &root,
+        vec![
+            "commit".to_owned(),
+            "--allow-empty".to_owned(),
+            "-m".to_owned(),
+            "priority".to_owned(),
+        ],
+        false,
+    )
+    .unwrap();
+    let sync_id = store
+        .read_state()
+        .unwrap()
+        .priority_groups
+        .iter()
+        .find(|group| group.git_command_id == git_id)
+        .and_then(|group| group.remote_sync_id)
+        .expect("priority remote sync prerequisite");
+
+    // Refuses to cancel sync if its paired git command is Running.
+    set_item_status(&store, sync_id, QueueItemStatus::Failed);
+    set_item_status(&store, git_id, QueueItemStatus::Running);
+    assert!(store.cancel_item(sync_id).is_err());
+
+    // Cancelling the failed RemoteSync cascade-cancels the paired non-running
+    // GitCommand, closes the priority episode, and lets ordinary work drain.
+    set_item_status(&store, git_id, QueueItemStatus::Pending);
+    let cancelled_sync = store.cancel_item(sync_id).unwrap();
+    assert_eq!(cancelled_sync.status, QueueItemStatus::Cancelled);
+    assert_eq!(
+        store.read_item(git_id).unwrap().status,
+        QueueItemStatus::Cancelled
+    );
+    assert!(store.read_state().unwrap().priority_episode.is_none());
+
+    let report = QueueExecutor::new(root.clone(), HarnessAdapterMap::new())
+        .drain()
+        .await
+        .unwrap();
+    assert!(report.blocked.is_none(), "{report:?}");
+    assert_eq!(
+        store.read_item(ordinary_id).unwrap().status,
+        QueueItemStatus::Succeeded
+    );
+}

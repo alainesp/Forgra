@@ -482,3 +482,100 @@ async fn antigravity_json_valid_output_completes() -> Result<()> {
     assert_eq!(step.retry_state.structured_repair_retries_used, 0);
     Ok(())
 }
+
+#[tokio::test]
+async fn antigravity_markdown_ask_and_plan_quota_banners_stop_and_valid_json_quoting_banner_succeeds()
+-> Result<()> {
+    let banner = "⚠ Individual quota reached. Your quota will reset soon.";
+
+    // 1. Markdown Ask step receiving a quota banner stops (never completes with banner as answer).
+    {
+        let (_temp_ask, ask_target) = crate::test_support::temp_git_repo();
+        let ask_shim = HarnessCliShim::new(ShimMode::AcpQuestions);
+        fs::write(
+            ask_shim.record_path.with_extension("script"),
+            json!(banner).to_string(),
+        )?;
+        let ask_step = Step::harness_markdown(
+            "ask",
+            HarnessKind::Antigravity,
+            "workflow.ask.ask",
+            Vec::new(),
+            StepMode::ReadOnly,
+            Duration::from_secs(20),
+            PermissionPosture::ReadOnly,
+        )?;
+        let ask_runner = TaskRunner::new(
+            crate::registry::WorkflowRegistry::new(vec![Box::new(SingleAntigravityJsonWorkflow {
+                step: ask_step,
+            }) as Box<dyn Workflow>])?,
+            HarnessAdapterMap::real(),
+        );
+        let ask_outcome = tokio::time::timeout(
+            Duration::from_secs(90),
+            ask_runner.start(
+                "antigravity_json",
+                WorkflowInput {
+                    user_prompt: "Inspect repo".into(),
+                    target: ask_target.clone(),
+                    input: None,
+                    image_attachments: Vec::new(),
+                },
+                1,
+            ),
+        )
+        .await??;
+        assert_eq!(ask_outcome.status, TaskStatus::Stopped);
+        assert_eq!(requests(&ask_shim, "session/prompt").len(), 1);
+        let ask_store = ArtifactStore::open(&ask_target, ask_outcome.task_id)?;
+        let ask_meta = ask_store.read_metadata()?;
+        assert_eq!(ask_meta.step("ask").unwrap().status, StepStatus::Blocked);
+        assert!(
+            ask_meta
+                .step("ask")
+                .unwrap()
+                .error
+                .as_deref()
+                .is_some_and(|e| e.contains("Individual quota reached"))
+        );
+    }
+
+    // 2. Markdown Plan step receiving a quota banner stops immediately without
+    // sending a clarification follow-up prompt or failing with AmbiguousAcpPlan.
+    {
+        let (_temp_plan, plan_target) = crate::test_support::temp_git_repo();
+        let (plan_shim, plan_runner, plan_store) = prepare(&plan_target, &[banner], true)?;
+        let plan_outcome = tokio::time::timeout(
+            Duration::from_secs(90),
+            plan_runner.resume(&plan_target, plan_store.task_id()),
+        )
+        .await??;
+        assert_eq!(plan_outcome.status, TaskStatus::Stopped);
+        assert_eq!(requests(&plan_shim, "session/prompt").len(), 1);
+        let plan_meta = plan_store.read_metadata()?;
+        let plan_err = plan_meta
+            .step("plan")
+            .unwrap()
+            .error
+            .as_deref()
+            .unwrap_or("");
+        assert!(plan_err.contains("Individual quota reached"), "{plan_err}");
+        assert!(!plan_err.contains("Ambiguous"), "{plan_err}");
+    }
+
+    // 3. Valid JSON step whose string payload mentions the quota banner still completes.
+    {
+        let (_temp_json, json_target) = crate::test_support::temp_git_repo();
+        let valid_json =
+            r#"{"passed":true,"summary":"Verified ⚠ Individual quota reached handling in docs"}"#;
+        let (json_shim, json_outcome, json_store) =
+            run_antigravity_json(&json_target, &[valid_json], 1).await?;
+        assert_eq!(json_outcome.status, TaskStatus::Completed);
+        assert_eq!(requests(&json_shim, "session/prompt").len(), 1);
+        assert_eq!(
+            json_store.read_metadata()?.step("review").unwrap().status,
+            StepStatus::Completed
+        );
+    }
+    Ok(())
+}

@@ -140,34 +140,12 @@ impl TuiApp {
                 }
             }
             ConfirmAction::ClearMuseChat { tab_id } => {
-                let worker = self.tab_by_id(tab_id).and_then(|tab| match &tab.kind {
-                    MainTabKind::CodexSession(chat) => chat.muse_worker.clone(),
-                    _ => None,
-                });
-                if let Some(index) = self.tab_index_by_id(tab_id) {
-                    self.clear_codex_session_question_dialog_state_for_tab(tab_id);
-                    if let MainTabKind::CodexSession(chat) = &mut self.tabs[index].kind {
-                        chat.queued_turns.clear();
-                        chat.pending_question = None;
-                        chat.pending_question_generation = None;
-                        chat.muse_question_identity = None;
-                        chat.muse_question_epoch = None;
-                        chat.muse_question_unavailable = false;
-                        chat.muse_background_active = false;
-                        chat.muse_worker = None;
-                        chat.muse_snapshot = None;
-                        chat.status = CodexSessionStatus::Idle;
-                    }
+                if let Some(worker) = self.take_muse_worker_for_replacement(tab_id) {
+                    self.shutdown_muse_worker(worker);
                 }
-                if let Some(worker) = worker {
-                    crate::tui::codex_session::spawn_muse_clear_after_shutdown(
-                        worker,
-                        tab_id,
-                        app_tx.clone(),
-                    );
-                } else {
-                    self.clear_chat_in_place();
-                }
+                self.activate_tab_by_id(tab_id);
+                let done = self.pending_clear_chat_done.take();
+                self.clear_chat_with_done(done.unwrap_or_else(|| Box::new(|_| {})));
             }
             ConfirmAction::FreshMuseChat {
                 tab_id,
@@ -605,11 +583,11 @@ impl TuiApp {
         }
     }
 
-    fn stop_waiting_active_task(&mut self, task_key: TaskKey) -> Result<bool> {
+    pub(in crate::tui) fn stop_waiting_active_task(&mut self, task_key: TaskKey) -> Result<bool> {
         let Some(active) = self.active_tasks.get(&task_key) else {
             return Ok(false);
         };
-        if active.phase == ActiveTaskPhase::Queued {
+        if active.phase == ActiveTaskPhase::Queued || active.has_worker() {
             return Ok(false);
         }
         let (Some(task_id), Some(task_dir)) = (active.task_id, active.task_dir.as_ref()) else {
@@ -790,10 +768,9 @@ impl TuiApp {
             return false;
         }
         let include_codex = self.limit_relevance.codex
-            || self
-                .harness_limits_overlay
-                .as_ref()
-                .is_some_and(|overlay| overlay.view == LimitsView::Overview);
+            || self.harness_limits_overlay.as_ref().is_some_and(|overlay| {
+                matches!(overlay.view, LimitsView::Codex | LimitsView::Overview)
+            });
         let generation = self.begin_harness_limits_refresh();
         let base = self.state_dir.clone();
         let tx = app_tx.clone();
@@ -1317,6 +1294,7 @@ impl TuiApp {
                         self.git_history_dirty = true;
                         self.git_history_checked_at = None;
                         self.repository_index_dirty = true;
+                        self.explorer_index_dirty = true;
                     }
                     if had_branch && (branch_label_changed || head_changed) {
                         self.reload_branch_tabs(self.runtime_tx.clone().as_ref());
@@ -1331,6 +1309,7 @@ impl TuiApp {
                     if groups_changed {
                         self.update_mention_changed_flags();
                         self.repository_index_dirty = true;
+                        self.explorer_index_dirty = true;
                     }
                     if groups_changed || branch_label_changed || head_changed {
                         self.chat_mention_status_dirty = true;
@@ -1682,11 +1661,10 @@ pub(in crate::tui) fn load_project_refresh_snapshot_with_context(
         try_load_discovered_skill_names_with_git_root(base_dir, git_root)
             .map_err(|error| format!("{error:#}"))
     });
-    let mut claude_skills = skills_parse.then(|| match repo_context.as_ref() {
-        Some(context) => crate::skills::SkillRegistry::claude_with_context(base_dir, context)
+    let mut claude_skills = skills_parse.then(|| {
+        crate::skills::SkillRegistry::claude_with_git_root(base_dir, git_root)
             .map(|registry| registry.names().map(str::to_owned).collect())
-            .unwrap_or_default(),
-        None => Vec::new(),
+            .unwrap_or_default()
     });
     let mut skills_fingerprint = None;
     if skills_parse && skill_names.as_ref().is_some_and(Result::is_ok) {

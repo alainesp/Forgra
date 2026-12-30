@@ -6174,6 +6174,10 @@ pub(in crate::tui) fn handle_dialog_text_edit_key(
             edit.backspace_at_cursor();
             DialogTextEditKeyAction::Edited
         }
+        KeyCode::Delete => {
+            edit.delete_at_cursor();
+            DialogTextEditKeyAction::Edited
+        }
         KeyCode::Left => {
             edit.move_cursor_left();
             DialogTextEditKeyAction::Edited
@@ -13757,7 +13761,7 @@ impl TuiApp {
             ConfirmAction::SwitchWorktreeWithBackground { .. } => {
                 self.pending_opencode_worktree_switch = None;
             }
-            ConfirmAction::ClearChatWithBackground { .. } => {
+            ConfirmAction::ClearChatWithBackground { .. } | ConfirmAction::ClearMuseChat { .. } => {
                 self.pending_clear_chat_done = None;
             }
             _ => {}

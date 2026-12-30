@@ -1286,7 +1286,7 @@ async fn discover_harness_catalog(
         HarnessKind::Claude => {
             let program = crate::commands::resolve_command("claude")?;
             crate::claude::validate(&program, &Default::default()).await?;
-            Ok((crate::acp::claude::discover(&program).await?, vec![]))
+            Ok((crate::acp::claude::discover(&program, true).await?, vec![]))
         }
         HarnessKind::Copilot => Ok((crate::acp::copilot::discover(true).await?, vec![])),
         HarnessKind::Muse => Ok((crate::muse::catalog().await?, vec![])),

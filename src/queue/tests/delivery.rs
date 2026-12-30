@@ -610,3 +610,110 @@ async fn obsolete_delivery_selector_pauses_queue_before_git() {
     assert!(error.to_string().contains("checks"));
     assert_eq!(fs::read(path).unwrap(), bytes);
 }
+
+#[tokio::test]
+async fn live_checkout_commit_message_supports_unborn_head_large_untracked_and_concurrent_edits() {
+    // 1. Unborn HEAD (initial commit): CheckoutChangeObserver and queue staged commit succeed.
+    let (_temp_unborn, unborn_root) = temp_utf8_dir();
+    crate::git::run_git_checked_at(&unborn_root, ["init"]).unwrap();
+    crate::git::run_git_checked_at(&unborn_root, ["config", "user.email", "test@example.com"])
+        .unwrap();
+    crate::git::run_git_checked_at(&unborn_root, ["config", "user.name", "Test User"]).unwrap();
+    fs::write(unborn_root.join("init.txt"), "initial\n").unwrap();
+    crate::git::run_git_checked_at(&unborn_root, ["add", "init.txt"]).unwrap();
+    let observer = crate::task_runner::CheckoutChangeObserver::capture(&unborn_root).unwrap();
+    assert_eq!(
+        observer
+            .detect_warning("Commit message generation")
+            .unwrap(),
+        None
+    );
+    enqueue_git_command(
+        &unborn_root,
+        vec!["add".to_owned(), "init.txt".to_owned()],
+        true,
+    )
+    .unwrap();
+    let report = QueueExecutor::new(
+        unborn_root.clone(),
+        commit_message_adapters("Initial commit", None),
+    )
+    .drain()
+    .await
+    .unwrap();
+    assert!(report.blocked.is_none(), "{report:?}");
+    let subject = crate::git::run_git_at(&unborn_root, ["log", "-1", "--format=%s"]).unwrap();
+    assert_eq!(subject.trim(), "Initial commit");
+
+    // 2. >24 KiB of unrelated untracked path names do not block committing one selected file.
+    let (_temp_many, many_root) = temp_git_repo();
+    let untracked_dir = many_root.join("untracked_bulk");
+    fs::create_dir_all(&untracked_dir).unwrap();
+    let mut total_path_bytes = 0usize;
+    let mut idx = 0usize;
+    while total_path_bytes <= 25 * 1024 {
+        let rel = format!("untracked_bulk/unrelated_file_name_padding_{idx:04}.txt");
+        total_path_bytes += rel.len() + 1;
+        fs::write(many_root.join(&rel), "x").unwrap();
+        idx += 1;
+    }
+    fs::write(many_root.join("README.md"), "updated tracked\n").unwrap();
+    enqueue_selected_paths_commit(&many_root, vec!["README.md".to_owned()]).unwrap();
+    let report = QueueExecutor::new(
+        many_root.clone(),
+        commit_message_adapters("Update README with bulk untracked", None),
+    )
+    .drain()
+    .await
+    .unwrap();
+    assert!(report.blocked.is_none(), "{report:?}");
+    let committed =
+        crate::git::run_git_at(&many_root, ["show", "--name-only", "--format=", "HEAD"]).unwrap();
+    assert!(
+        committed.lines().any(|line| line == "README.md"),
+        "{committed}"
+    );
+
+    // 3. Concurrent edit during commit-message generation warns without resetting staged changes.
+    let (_temp_edit, edit_root) = temp_git_repo();
+    fs::write(edit_root.join("README.md"), "staged content\n").unwrap();
+    fs::write(edit_root.join("unstaged_note.txt"), "keep me\n").unwrap();
+    let item_id = enqueue_git_command(
+        &edit_root,
+        vec!["add".to_owned(), "README.md".to_owned()],
+        true,
+    )
+    .unwrap();
+    let fake = Arc::new(FakeHarnessAdapter::with_actions([(
+        "queue_commit_message".to_owned(),
+        vec![FakeAction::json_with_effects(
+            json!({"subject": "Keep staged changes", "body": null}),
+            [crate::harness_adapters::FakeEffect::write_file(
+                "concurrent.txt".to_owned(),
+                "touched during generation\n".to_owned(),
+            )],
+        )],
+    )]));
+    let mut adapters = HarnessAdapterMap::new();
+    adapters.insert(HarnessKind::Codex, fake);
+    let report = QueueExecutor::new(edit_root.clone(), adapters)
+        .drain()
+        .await
+        .unwrap();
+    assert!(report.blocked.is_none(), "{report:?}");
+    assert_eq!(
+        fs::read_to_string(edit_root.join("unstaged_note.txt")).unwrap(),
+        "keep me\n"
+    );
+    assert_eq!(
+        fs::read_to_string(edit_root.join("concurrent.txt")).unwrap(),
+        "touched during generation\n"
+    );
+    let log = fs::read_to_string(QueueStore::new(edit_root.clone()).log_path(item_id)).unwrap();
+    assert!(
+        log.contains("modified git-visible files in the live checkout"),
+        "{log}"
+    );
+    let subject = crate::git::run_git_at(&edit_root, ["log", "-1", "--format=%s"]).unwrap();
+    assert_eq!(subject.trim(), "Keep staged changes");
+}

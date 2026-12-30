@@ -822,6 +822,21 @@ impl ComposerState {
         true
     }
 
+    pub(super) fn delete_at_cursor(&mut self) -> bool {
+        if self.remove_selection() {
+            return true;
+        }
+        self.clamp_cursor();
+        if let Some(index) = self.collapsed_paste_for_delete(self.cursor) {
+            return self.remove_collapsed_paste(index);
+        }
+        let Some(next) = next_char_boundary(&self.prompt, self.cursor) else {
+            return false;
+        };
+        self.replace_text_range(self.cursor, next, "");
+        true
+    }
+
     fn move_cursor_left(&mut self) {
         self.reset_selection_preferred_column();
         if self.collapse_selection_to_start() {
@@ -1110,6 +1125,12 @@ impl ComposerState {
         self.collapsed_pastes
             .iter()
             .position(|block| cursor > block.start && cursor <= block.end)
+    }
+
+    fn collapsed_paste_for_delete(&self, cursor: usize) -> Option<usize> {
+        self.collapsed_pastes
+            .iter()
+            .position(|block| cursor >= block.start && cursor < block.end)
     }
 
     fn snap_cursor_after_collapsed_block(&mut self) {
@@ -3834,11 +3855,6 @@ impl TuiApp {
                     .selected
                     .min(completion.matches.len().saturating_sub(1)),
             ));
-            self.push_popover_row_hits(
-                popup,
-                completion.matches.len(),
-                PopoverHitKind::ComposerFileMention,
-            );
         }
         frame.render_stateful_widget(
             List::new(items)
@@ -3848,6 +3864,14 @@ impl TuiApp {
             popup,
             &mut state,
         );
+        if !completion.matches.is_empty() {
+            self.push_popover_row_hits_from(
+                popup,
+                state.offset()..completion.matches.len(),
+                0,
+                PopoverHitKind::ComposerFileMention,
+            );
+        }
     }
 
     fn composer_slash_rect(&self, width: u16, height: u16, area: Rect) -> Rect {
@@ -3885,7 +3909,6 @@ impl TuiApp {
         let mut state = ListState::default();
         if !render.entries.is_empty() {
             state.select(Some(render.selected.min(render.entries.len() - 1)));
-            self.push_popover_row_hits(popup, render.entries.len(), render.hit_kind);
         }
         frame.render_stateful_widget(
             List::new(items)
@@ -3895,6 +3918,14 @@ impl TuiApp {
             popup,
             &mut state,
         );
+        if !render.entries.is_empty() {
+            self.push_popover_row_hits_from(
+                popup,
+                state.offset()..render.entries.len(),
+                0,
+                render.hit_kind,
+            );
+        }
     }
 
     fn render_composer_editor_popover(
@@ -3963,9 +3994,6 @@ impl TuiApp {
             state.select(Some(render.selected.min(render.entries.len() - 1)));
         }
         if hint_lines.is_empty() {
-            if !render.entries.is_empty() {
-                self.push_popover_row_hits(popup, render.entries.len(), render.hit_kind);
-            }
             frame.render_stateful_widget(
                 List::new(items)
                     .block(panel_block(render.title, self.palette))
@@ -3974,6 +4002,14 @@ impl TuiApp {
                 popup,
                 &mut state,
             );
+            if !render.entries.is_empty() {
+                self.push_popover_row_hits_from(
+                    popup,
+                    state.offset()..render.entries.len(),
+                    0,
+                    render.hit_kind,
+                );
+            }
         } else {
             frame.render_widget(panel_block(render.title, self.palette), popup);
             let inner = inner_panel_rect(popup);
@@ -3985,14 +4021,6 @@ impl TuiApp {
                 width: inner.width,
                 height: entry_height,
             };
-            if !render.entries.is_empty() {
-                self.push_popover_row_hits_in(
-                    entry_area,
-                    0..render.entries.len(),
-                    0,
-                    render.hit_kind,
-                );
-            }
             frame.render_stateful_widget(
                 List::new(items)
                     .highlight_style(self.palette.selection_style())
@@ -4000,6 +4028,14 @@ impl TuiApp {
                 entry_area,
                 &mut state,
             );
+            if !render.entries.is_empty() {
+                self.push_popover_row_hits_in(
+                    entry_area,
+                    state.offset()..render.entries.len(),
+                    0,
+                    render.hit_kind,
+                );
+            }
             for (index, line) in hint_lines.into_iter().enumerate() {
                 let y = inner
                     .y
@@ -4179,7 +4215,6 @@ impl TuiApp {
         let mut state = ListState::default();
         if !render.entries.is_empty() {
             state.select(Some(render.selected.min(render.entries.len() - 1)));
-            self.push_popover_row_hits(popup, render.entries.len(), render.hit_kind);
         }
         frame.render_stateful_widget(
             List::new(items)
@@ -4189,6 +4224,14 @@ impl TuiApp {
             popup,
             &mut state,
         );
+        if !render.entries.is_empty() {
+            self.push_popover_row_hits_from(
+                popup,
+                state.offset()..render.entries.len(),
+                0,
+                render.hit_kind,
+            );
+        }
     }
 
     fn render_composer_workflow_command_popover(
@@ -4824,7 +4867,7 @@ impl TuiApp {
                 self.composer.reset_caret_blink();
             }
             KeyCode::Delete if self.composer.focus == ComposerFocus::Prompt => {
-                if self.composer.remove_selection() {
+                if self.composer.delete_at_cursor() {
                     self.refresh_slash_completion(false);
                     self.refresh_file_completion_with_async_refresh(true, app_tx);
                     self.composer.reset_caret_blink();
@@ -7969,37 +8012,7 @@ impl TuiApp {
             }
             if self.focused_chat().is_some() && token == "/clear" {
                 if rest.trim().is_empty() {
-                    let background = self.focused_chat().is_some_and(|chat| {
-                        chat.harness == InteractiveHarness::Muse
-                            && chat.active_turn_generation.is_none()
-                            && crate::tui::codex_session::muse_background_active(chat)
-                    });
-                    if background {
-                        let tab_id = self.active_pane_tab_id().unwrap_or_default();
-                        let (title, work) = self.focused_chat().map_or_else(
-                            || ("Muse".to_owned(), "background work".to_owned()),
-                            |chat| {
-                                (
-                                    chat.title.clone(),
-                                    crate::tui::codex_session::muse_background_work_description(
-                                        chat,
-                                    ),
-                                )
-                            },
-                        );
-                        self.confirmation = Some((
-                            format!(
-                                "Clear and replace Muse chat '{title}'? Detaching Muse cancels {work} and its managed commands; the session resumes later."
-                            ),
-                            ConfirmAction::ClearMuseChat { tab_id },
-                        ));
-                    } else {
-                        let tab_id = self.active_pane_tab_id().unwrap_or_default();
-                        if let Some(worker) = self.take_muse_worker_for_replacement(tab_id) {
-                            self.shutdown_muse_worker(worker);
-                        }
-                        self.clear_chat_in_place();
-                    }
+                    self.clear_chat_in_place();
                 } else {
                     self.error_message = Some("Use /clear without arguments.".into());
                 }
@@ -9796,36 +9809,36 @@ impl TuiApp {
             return Ok(());
         }
         self.error_message = None;
-        if clear_for_review
-            && self
-                .focused_chat()
-                .is_some_and(|c| self.in_chat_tree(c.session_id))
-        {
+        if clear_for_review {
             let input = self.composer.snapshot_input(0);
             let approval = self.composer.chat_approval;
             let tx = app_tx.clone();
+            let options_review = options.review.is_some();
             self.clear_chat_then(move |app| {
+                let in_tree = app
+                    .focused_chat()
+                    .is_some_and(|c| app.in_chat_tree(c.session_id));
                 app.composer.restore_input(input);
                 app.composer.chat_approval = approval;
                 app.open_native_chat(selected_harness, options, &tx, None);
+                if in_tree || app.error_message.is_some() {
+                    return;
+                }
+                if options_review {
+                    app.composer.interactive_preset = InteractivePreset::Default;
+                }
+                if app.focused_chat().is_none_or(|tab| {
+                    tab.pending_first_send.is_none() && tab.queued_turns.is_empty()
+                }) {
+                    app.record_composer_prompt_history();
+                }
+                app.composer.clear_submitted_prompt_and_attachments();
+                app.reset_file_mention_candidate_refresh_session();
+                app.composer.slash_completion = None;
+                app.composer.file_completion = None;
+                app.composer.reset_caret_blink();
             });
             return Ok(());
-        }
-        if clear_for_review {
-            // Move only this submission to the new draft for history and first-send recovery.
-            let prompt = std::mem::take(&mut self.composer.prompt);
-            let command = self.composer.recovered_command.take();
-            let pastes = std::mem::take(&mut self.composer.collapsed_pastes);
-            let images = std::mem::take(&mut self.composer.image_attachments);
-            let files = std::mem::take(&mut self.composer.text_files);
-            let reply_approval = self.composer.chat_approval;
-            self.clear_chat_in_place();
-            self.composer.chat_approval = reply_approval;
-            self.composer.text_files = files;
-            self.composer.set_prompt(prompt);
-            self.composer.recovered_command = command;
-            self.composer.collapsed_pastes = pastes;
-            self.composer.image_attachments = images;
         }
         let steering = match intent {
             SubmissionIntent::Replay

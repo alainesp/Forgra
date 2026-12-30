@@ -1595,6 +1595,25 @@ impl TuiApp {
         self.start_task_dashboard_projection_worker(app_tx);
         self.start_queue_projection_worker(app_tx);
         self.start_connector_config_projection_worker(app_tx);
+        if self.explorer_visible() {
+            self.invalidate_repository_index_projection(Some(app_tx));
+        }
+    }
+
+    pub(in crate::tui) fn explorer_visible(&self) -> bool {
+        self.side_panel_visible && self.active_side_panel == SidePanel::Explorer
+    }
+
+    pub(in crate::tui) fn ensure_explorer_index_hydration(&mut self) {
+        if !self.explorer_visible() {
+            return;
+        }
+        if !self.explorer.repository_index.is_empty() && !self.explorer_index_dirty {
+            return;
+        }
+        if let Some(app_tx) = self.runtime_tx.clone() {
+            self.invalidate_repository_index_projection(Some(&app_tx));
+        }
     }
 
     pub(in crate::tui) fn invalidate_task_dashboard_projection(
@@ -1629,12 +1648,12 @@ impl TuiApp {
         }
     }
 
-    #[allow(dead_code)]
     pub(in crate::tui) fn invalidate_repository_index_projection(
         &mut self,
         app_tx: Option<&mpsc::UnboundedSender<TuiMessage>>,
     ) {
         self.repository_index_dirty = true;
+        self.explorer_index_dirty = true;
         self.invalidate_repository_parts(app_tx, RepositoryIndexLoadKind::Full);
     }
 
@@ -1642,6 +1661,7 @@ impl TuiApp {
     /// active mention session or explicit refresh loads it.
     pub(in crate::tui) fn mark_file_mentions_dirty(&mut self) {
         self.repository_index_dirty = true;
+        self.explorer_index_dirty = true;
         self.chat_mention_status_dirty = true;
         self.repository_index_projection.invalidate();
     }
@@ -2133,9 +2153,12 @@ impl TuiApp {
                 if outcome.published {
                     let snapshot = self.repository_index_projection.snapshot();
                     self.file_mention_candidates = snapshot.candidates.clone();
-                    if kind != RepositoryIndexLoadKind::Branches {
+                    if kind == RepositoryIndexLoadKind::Full {
                         self.explorer
                             .replace_repository_index(snapshot.files.clone());
+                        self.explorer_index_dirty = false;
+                    }
+                    if kind != RepositoryIndexLoadKind::Branches {
                         self.repository_index_dirty = false;
                         if snapshot.chat_status_refreshed {
                             self.chat_mention_status_dirty = false;

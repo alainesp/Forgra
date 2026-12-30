@@ -535,3 +535,168 @@ fn interactive_key_encoding() {
         Some(b"\x1b[D".to_vec())
     );
 }
+
+#[test]
+fn clear_and_review_protect_live_muse_and_opencode_work_and_clear_composer() {
+    let (_temp, root) = temp_git_root();
+    let (mut app, app_tx, log_tx) = test_app_with_channels(root.clone());
+    app.captured_chat_launches = Some(Vec::new());
+
+    // Helper to push a focused non-draft interactive chat tab.
+    let make_chat = |app: &mut TuiApp, harness: InteractiveHarness| -> u64 {
+        let tab_id = app.next_tab_id;
+        app.next_tab_id += 1;
+        let mut tab = app.new_chat_draft(tab_id, harness, root.clone());
+        tab.is_draft = false;
+        tab.title = format!("{} chat", harness.label());
+        app.push_tab_with_id_dashboard_pane(tab_id, MainTabKind::CodexSession(Box::new(tab)));
+        app.activate_tab_by_id(tab_id);
+        app.focus_pane = FocusPane::Composer;
+        app.composer.focus = ComposerFocus::Prompt;
+        tab_id
+    };
+
+    // 1. Muse chat with a running foreground turn: typed `/clear`, clicked `/clear`,
+    // and `/review` all prompt `ConfirmAction::ClearMuseChat`.
+    let muse_tab_id = make_chat(&mut app, InteractiveHarness::Muse);
+    {
+        let chat = app.codex_session_tab_mut_by_id(muse_tab_id).unwrap();
+        chat.status = CodexSessionStatus::Running;
+        chat.active_turn_generation = Some(1);
+    }
+    let muse_token = app
+        .codex_session_tab_ref_by_id(muse_tab_id)
+        .unwrap()
+        .cancellation_token
+        .clone();
+
+    app.composer.set_prompt("/clear".to_owned());
+    app.submit_slash_command(&app_tx, &log_tx).unwrap();
+    assert!(matches!(
+        app.confirmation,
+        Some((_, ConfirmAction::ClearMuseChat { tab_id })) if tab_id == muse_tab_id
+    ));
+    assert!(!muse_token.is_cancelled());
+    app.confirmation = None;
+    app.pending_clear_chat_done = None;
+
+    app.composer.set_prompt("/clear".to_owned());
+    app.composer.cursor = app.composer.prompt.len();
+    let clear_cmd = app
+        .composer_slash_command_matches()
+        .into_iter()
+        .find(|cmd| cmd.name == "/clear")
+        .expect("/clear slash command");
+    app.click_slash_command(&clear_cmd);
+    assert!(matches!(
+        app.confirmation,
+        Some((_, ConfirmAction::ClearMuseChat { tab_id })) if tab_id == muse_tab_id
+    ));
+    app.confirmation = None;
+    app.pending_clear_chat_done = None;
+
+    app.composer.set_prompt("/review check this".to_owned());
+    app.submit_interactive_launch(
+        None,
+        "check this",
+        &app_tx,
+        SubmissionIntent::Review(crate::tui::ReviewTarget::Custom),
+    )
+    .unwrap();
+    assert!(matches!(
+        app.confirmation,
+        Some((_, ConfirmAction::ClearMuseChat { tab_id })) if tab_id == muse_tab_id
+    ));
+    // Confirming cancels the foreground Muse turn and launches the review chat.
+    let (_, action) = app.confirmation.take().unwrap();
+    app.execute_confirmed(action, &app_tx, &log_tx).unwrap();
+    assert!(muse_token.is_cancelled());
+    assert_eq!(app.captured_chat_launches.as_ref().unwrap().len(), 1);
+    assert!(app.composer.prompt.is_empty());
+    assert_eq!(app.composer.interactive_preset, InteractivePreset::Default);
+
+    // 2. Muse chat with background-only work also prompts `ClearMuseChat`.
+    let muse_bg_tab_id = make_chat(&mut app, InteractiveHarness::Muse);
+    {
+        let chat = app.codex_session_tab_mut_by_id(muse_bg_tab_id).unwrap();
+        chat.status = CodexSessionStatus::Idle;
+        chat.active_turn_generation = None;
+        chat.muse_background_active = true;
+    }
+    app.clear_chat_in_place();
+    assert!(matches!(
+        app.confirmation,
+        Some((_, ConfirmAction::ClearMuseChat { tab_id })) if tab_id == muse_bg_tab_id
+    ));
+    app.confirmation = None;
+    app.pending_clear_chat_done = None;
+
+    // 3. Non-chat-tree OpenCode chat with active background work: `/review`
+    // prompts `ClearChatWithBackground` without launching early, then launches
+    // and clears composer prompt + resets preset upon confirmation.
+    let oc_bg_tab_id = make_chat(&mut app, InteractiveHarness::OpenCode);
+    {
+        let chat = app.codex_session_tab_mut_by_id(oc_bg_tab_id).unwrap();
+        chat.status = CodexSessionStatus::Idle;
+        chat.opencode_background.active = true;
+    }
+    let launches_before = app.captured_chat_launches.as_ref().unwrap().len();
+    app.composer.set_prompt("/review inspect diff".to_owned());
+    app.submit_interactive_launch(
+        None,
+        "inspect diff",
+        &app_tx,
+        SubmissionIntent::Review(crate::tui::ReviewTarget::Custom),
+    )
+    .unwrap();
+    assert!(matches!(
+        app.confirmation,
+        Some((_, ConfirmAction::ClearChatWithBackground { tab_id })) if tab_id == oc_bg_tab_id
+    ));
+    assert_eq!(
+        app.captured_chat_launches.as_ref().unwrap().len(),
+        launches_before
+    );
+    let (_, action) = app.confirmation.take().unwrap();
+    app.execute_confirmed(action, &app_tx, &log_tx).unwrap();
+    assert_eq!(
+        app.captured_chat_launches.as_ref().unwrap().len(),
+        launches_before + 1
+    );
+    assert!(app.composer.prompt.is_empty());
+    assert_eq!(app.composer.interactive_preset, InteractivePreset::Default);
+
+    // 4. Non-chat-tree OpenCode running foreground turn: `/clear` detaches the
+    // tab without closing its host (so the turn can finish and clean up later).
+    let oc_fg_tab_id = make_chat(&mut app, InteractiveHarness::OpenCode);
+    let handle = crate::acp::chat_host::test_handle(
+        1,
+        crate::acp::chat_host::LaunchPosture {
+            provider: crate::acp::provider::Provider::OpenCode,
+            cwd: root.to_string(),
+            read_only: false,
+            role: None,
+            full_access: false,
+            executable: "opencode".into(),
+            args: vec!["acp".into()],
+            env: Vec::new(),
+            environment: None,
+        },
+    );
+    let dummy_host = super::super::codex_session::OpenCodeChatHost::for_test(handle);
+    {
+        let chat = app.codex_session_tab_mut_by_id(oc_fg_tab_id).unwrap();
+        chat.status = CodexSessionStatus::Running;
+        chat.opencode_host = Some(dummy_host);
+    }
+    app.clear_chat_in_place();
+    assert!(app.confirmation.is_none());
+    let detached = app
+        .codex_session_tab_ref_by_id(oc_fg_tab_id)
+        .expect("detached running OpenCode tab retained");
+    assert!(detached.detached_by_clear);
+    assert!(
+        detached.opencode_host.is_some(),
+        "running OpenCode foreground host must stay attached after /clear"
+    );
+}

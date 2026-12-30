@@ -5,8 +5,8 @@ use std::fs::{self, OpenOptions};
 use uuid::Uuid;
 
 use crate::artifacts::{
-    ArtifactStore, StepStatus, TaskMetadata, TaskStatus, read_json, task_root, tasks_root,
-    write_json,
+    ArtifactStore, StepStatus, TaskMetadata, TaskStatus, read_json, read_task_for_scan,
+    task_metadata_path, task_root, tasks_root, write_json,
 };
 use crate::git::GitRepo;
 use crate::queue::QueueStore;
@@ -150,17 +150,38 @@ impl Gate {
                 if !entry.file_type()?.is_dir() {
                     continue;
                 }
-                // An unrelated inactive task can have a malformed launch manifest.
-                // Validate the complete execution record only for prospective blockers.
-                let m: TaskMetadata =
-                    read_json(crate::artifacts::task_metadata_path(&task_root(base, id)))?;
-                if m.parent_subtask.is_some() {
-                    continue;
-                }
                 let pending = items.iter().find(|i| {
                     delivery_queue_item_matches(i, id)
                         && delivery_queue_status_is_outstanding(i.status)
                 });
+                let metadata_path = task_metadata_path(&task_root(base, id));
+                if !metadata_path.try_exists()? {
+                    continue;
+                }
+                // An unrelated inactive task can have a malformed launch manifest.
+                // Validate the complete execution record only for prospective blockers.
+                let m: TaskMetadata = match read_task_for_scan(&metadata_path) {
+                    Ok(m) => m,
+                    Err(error) if error.is::<crate::artifacts::UnsupportedRecord>() => {
+                        if pending.is_some()
+                            && GitRepo::require(base)?.root.canonicalize_utf8()? == self.root
+                        {
+                            candidates.push(Owner {
+                                workspace: self.workspace.clone(),
+                                task: id,
+                                attempt: Uuid::new_v4(),
+                                queue_item: pending.map(|i| i.id),
+                                previous_commit: None,
+                                cancelled: false,
+                            });
+                        }
+                        continue;
+                    }
+                    Err(error) => return Err(error),
+                };
+                if m.parent_subtask.is_some() {
+                    continue;
+                }
                 let active = preparing(&m, &items);
                 if (active
                     || (m.git_commit.is_none()
@@ -185,7 +206,8 @@ impl Gate {
         for item in &items {
             if delivery_queue_status_is_outstanding(item.status)
                 && let Some(task) = crate::task_delivery::delivery_queue_item_task_id(item)
-                && !task_root(base, task).try_exists()?
+                && (!task_root(base, task).try_exists()?
+                    || !task_metadata_path(&task_root(base, task)).try_exists()?)
                 && GitRepo::require(base)?.root.canonicalize_utf8()? == self.root
             {
                 candidates.push(Owner {
@@ -1096,5 +1118,77 @@ mod tests {
         assert!(!owns(&root, &a).unwrap());
         assert!(owns(&root, &b).unwrap());
         assert_eq!(live_owner_ids(&root, &root).unwrap(), [b.id]);
+    }
+
+    #[test]
+    fn migrate_skips_unreferenced_legacy_and_unmarked_dirs_but_blocks_queued_and_corrupt() {
+        // 1. Unreferenced retired/legacy record + unmarked UUID dir migrate cleanly.
+        let (_temp, root) = crate::test_support::temp_git_repo();
+        let legacy_id = Uuid::new_v4();
+        let legacy_dir = task_root(&root, legacy_id);
+        fs::create_dir_all(&legacy_dir).unwrap();
+        fs::write(
+            task_metadata_path(&legacy_dir),
+            r#"{"id":"00000000-0000-0000-0000-000000000000","steps":[{"id":"checks"}]}"#,
+        )
+        .unwrap();
+        let unmarked_id = Uuid::new_v4();
+        fs::create_dir_all(task_root(&root, unmarked_id)).unwrap();
+
+        let new_task = TaskMetadata::new("ask", root.clone(), None, TaskKind::Workflow, 1);
+        let store = ArtifactStore::create(&root, &new_task).unwrap();
+        admit_with_prerequisites(
+            &store,
+            &new_task,
+            &TaskControl::default(),
+            &EffectivePrerequisites::new(new_task.id, &[], &[]),
+        )
+        .unwrap();
+        assert!(live_owner_ids(&root, &root).unwrap().is_empty());
+
+        // 2. Legacy and unmarked dirs referenced by outstanding TaskDelivery register as owners.
+        let (_temp2, root2) = crate::test_support::temp_git_repo();
+        let mut legacy_task = TaskMetadata::new("a", root2.clone(), None, TaskKind::Workflow, 1);
+        legacy_task.status = TaskStatus::Completed;
+        let mut unmarked_task = TaskMetadata::new("b", root2.clone(), None, TaskKind::Workflow, 1);
+        unmarked_task.status = TaskStatus::Completed;
+        let queued_legacy = legacy_task.id;
+        let queued_unmarked = unmarked_task.id;
+        let legacy_store = ArtifactStore::create(&root2, &legacy_task).unwrap();
+        legacy_store
+            .write_final_patch("diff --git a/a b/a\n")
+            .unwrap();
+        let unmarked_store = ArtifactStore::create(&root2, &unmarked_task).unwrap();
+        unmarked_store
+            .write_final_patch("diff --git a/b b/b\n")
+            .unwrap();
+        for task_id in [queued_legacy, queued_unmarked] {
+            crate::queue::enqueue_task_commit(
+                &root2,
+                task_id,
+                crate::artifacts::FINAL_PATCH_SELECTOR,
+            )
+            .unwrap();
+        }
+        // Mutate the on-disk task records to a retired schema and a missing metadata.json,
+        // and remove any prior gate file so Gate::migrate scans from scratch.
+        fs::write(
+            task_metadata_path(&task_root(&root2, queued_legacy)),
+            r#"{"id":"00000000-0000-0000-0000-000000000000","steps":[{"id":"checks"}]}"#,
+        )
+        .unwrap();
+        fs::remove_file(task_metadata_path(&task_root(&root2, queued_unmarked))).unwrap();
+        let _ = fs::remove_file(root2.join(".forgra").join("delivery-gate.json"));
+        let owners = live_owner_ids(&root2, &root2).unwrap();
+        assert!(owners.contains(&queued_legacy), "{owners:?}");
+        assert!(owners.contains(&queued_unmarked), "{owners:?}");
+
+        // 3. Syntax-corrupt metadata.json still fails closed during migration.
+        let (_temp3, root3) = crate::test_support::temp_git_repo();
+        let corrupt_id = Uuid::new_v4();
+        let corrupt_dir = task_root(&root3, corrupt_id);
+        fs::create_dir_all(&corrupt_dir).unwrap();
+        fs::write(task_metadata_path(&corrupt_dir), "{").unwrap();
+        assert!(check_snapshot(&root3, &root3).is_err());
     }
 }

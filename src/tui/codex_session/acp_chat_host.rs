@@ -53,6 +53,19 @@ impl std::fmt::Debug for OpenCodeChatHost {
 }
 
 impl OpenCodeChatHost {
+    #[cfg(test)]
+    pub(in crate::tui) fn for_test(handle: ChatHostHandle<OpenCodePromptRequest>) -> Self {
+        Self {
+            generation: handle.generation(),
+            handle,
+            shared: Arc::new(Mutex::new(BgShared {
+                journal_path: Utf8PathBuf::from("test-bg-journal.jsonl"),
+                seq: 0,
+                token: CancellationToken::new(),
+            })),
+        }
+    }
+
     pub(in crate::tui) fn generation(&self) -> u64 {
         self.handle.generation()
     }
@@ -1239,11 +1252,37 @@ pub(super) async fn run_acp_chat_persistent(
             accepted = &mut ack_rx => accepted.is_ok(),
         };
         if !accepted {
-            if attempt >= 2 {
-                anyhow::bail!("OpenCode chat host failed to start");
+            let startup_result = tokio::select! {
+                _ = launch.cancellation_token.cancelled() => {
+                    stop_cancelled_host(handle.as_ref(), launch.opencode_host.as_ref()).await;
+                    return Ok(CodexSessionEvent::Stopped);
+                }
+                result = &mut outcome_rx => result,
+            };
+            match startup_result {
+                Ok(Err(error)) => {
+                    if launch.cancellation_token.is_cancelled() {
+                        stop_cancelled_host(handle.as_ref(), launch.opencode_host.as_ref()).await;
+                        return Ok(CodexSessionEvent::Stopped);
+                    }
+                    let message = format!("{error:#}");
+                    if message.contains(HOST_CRASHED_BEFORE_DISPATCH) && attempt < 2 {
+                        handle = None;
+                        continue;
+                    }
+                    return Err(error);
+                }
+                Ok(Ok(_)) => {
+                    anyhow::bail!("OpenCode chat host failed to start");
+                }
+                Err(_) => {
+                    if attempt >= 2 {
+                        anyhow::bail!("OpenCode chat host failed to start");
+                    }
+                    handle = None;
+                    continue;
+                }
             }
-            handle = None;
-            continue;
         }
         let result = tokio::select! {
             _ = launch.cancellation_token.cancelled() => {
@@ -1276,11 +1315,13 @@ pub(super) async fn run_acp_chat_persistent(
                 return Err(error);
             }
             Err(_) => {
-                if attempt >= 2 {
-                    anyhow::bail!("OpenCode chat host closed");
+                if launch.cancellation_token.is_cancelled() {
+                    stop_cancelled_host(handle.as_ref(), launch.opencode_host.as_ref()).await;
+                    return Ok(CodexSessionEvent::Stopped);
                 }
-                handle = None;
-                continue;
+                anyhow::bail!(
+                    "OpenCode chat host closed; the message may have been sent and was not resent"
+                );
             }
         }
     };

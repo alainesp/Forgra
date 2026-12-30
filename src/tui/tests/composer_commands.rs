@@ -293,3 +293,60 @@ fn git_command_with_unterminated_quote_shows_inline_error_and_keeps_draft() {
     );
     assert!(app.queue_items.is_empty());
 }
+
+#[test]
+fn non_git_workspace_discovers_claude_skills_for_default_chat_autocomplete() {
+    let (_temp, root) = temp_root();
+    let skill_dir = root.join(".claude").join("skills").join("non-git-skill");
+    fs::create_dir_all(&skill_dir).unwrap();
+    fs::write(
+        skill_dir.join("SKILL.md"),
+        "---\nname: non-git-skill\ndescription: Works outside Git\n---\nBody\n",
+    )
+    .unwrap();
+
+    let mut app = test_app(root.clone());
+    assert!(app.repo_context.is_none());
+    let needs = ProjectRefreshNeeds {
+        status: false,
+        history: false,
+        stashes: false,
+        config: false,
+        skills: true,
+        worktree_sizes: false,
+    };
+    let snapshot = crate::tui::shell::load_project_refresh_snapshot_with_context(
+        &app.base_dir,
+        &app.state_dir,
+        app.git_base_dir(),
+        &app.explorer.root,
+        &app.explorer.expanded,
+        None,
+        needs,
+        &ProjectRefreshFingerprints::default(),
+        None,
+        None,
+        false,
+    );
+    let claude_skills = snapshot.claude_skills.expect("claude skills discovered");
+    assert!(
+        claude_skills.iter().any(|name| name == "non-git-skill"),
+        "{claude_skills:?}"
+    );
+    app.cached_claude_skills = claude_skills;
+
+    let tab_id = app.next_tab_id;
+    app.next_tab_id += 1;
+    let tab = app.new_chat_draft(tab_id, InteractiveHarness::Claude, root);
+    app.push_tab_with_id_dashboard_pane(tab_id, MainTabKind::CodexSession(Box::new(tab)));
+    app.activate_tab_by_id(tab_id);
+    app.composer.interactive_harness = InteractiveHarness::Claude;
+    app.composer.interactive_preset = InteractivePreset::Default;
+    app.composer.set_prompt("/non-git".to_owned());
+    app.composer.cursor = app.composer.prompt.len();
+    let matches = app.composer_slash_command_matches();
+    assert!(
+        matches.iter().any(|cmd| cmd.name == "/non-git-skill"),
+        "{matches:?}"
+    );
+}

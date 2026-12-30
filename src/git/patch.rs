@@ -950,7 +950,7 @@ pub(super) fn mark_untracked_intent_to_add(worktree: &Utf8Path) -> Result<()> {
         return Ok(());
     }
 
-    let mut args = vec!["add", "-N", "--"];
+    let mut args = vec!["--literal-pathspecs", "add", "-N", "--"];
     args.extend(untracked.iter().map(String::as_str));
     run_git_checked_at(worktree, &args).map(|_| ())
 }
@@ -1561,5 +1561,34 @@ mod tests {
         .unwrap();
         assert!(!persisted.success);
         assert!(persisted.stdout.trim().is_empty());
+    }
+
+    #[test]
+    fn capture_handles_untracked_bracket_glob_filenames_literally() {
+        let (_temp, repo) = temp_git_repo();
+        let nested = repo.root.join("app").join("[id]");
+        fs::create_dir_all(&nested).unwrap();
+        fs::write(
+            nested.join("page.tsx"),
+            "export default function Page() {}\n",
+        )
+        .unwrap();
+
+        let patch = GitRepo::diff_binary(&repo.root).unwrap();
+        assert!(patch.contains("app/[id]/page.tsx"), "{patch}");
+        let changed = GitRepo::changed_files(&repo.root).unwrap();
+        assert_eq!(changed, ["app/[id]/page.tsx"]);
+
+        // Untracked `sample[1].txt` alongside existing tracked `sample1.txt`
+        // must be captured literally rather than matched as a glob.
+        let (_temp2, repo2) = temp_git_repo();
+        fs::write(repo2.root.join("sample1.txt"), "tracked\n").unwrap();
+        test_support::commit_all(&repo2.root, "add sample1");
+        fs::write(repo2.root.join("sample[1].txt"), "untracked bracket\n").unwrap();
+
+        let patch2 = GitRepo::diff_binary(&repo2.root).unwrap();
+        assert!(patch2.contains("sample[1].txt"), "{patch2}");
+        let changed2 = GitRepo::changed_files(&repo2.root).unwrap();
+        assert_eq!(changed2, ["sample[1].txt"]);
     }
 }

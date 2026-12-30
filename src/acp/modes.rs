@@ -121,7 +121,7 @@ impl<W: tokio::io::AsyncWrite + Unpin, R: tokio::io::AsyncRead + Unpin> Connecti
         }
         approval.provider_setting = desired.into();
         approval.provider_sandbox = Some(
-            if turn.options.full_access_requested() && !turn.read_only {
+            if approval.effective.is_full_access() {
                 "--dangerously-skip-permissions"
             } else if turn.read_only || native {
                 "--sandbox"

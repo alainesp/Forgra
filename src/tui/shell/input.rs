@@ -320,10 +320,15 @@ impl TuiApp {
             p.filter(text);
             return Ok(());
         }
+        if let Some(p) = &mut self.branch_picker {
+            p.query.push_str(&normalize_single_line_paste(text));
+            p.clamp_for_filter();
+            return Ok(());
+        }
         if self.project_picker.is_some() {
             let rows = &self.project_snapshot;
             if let Some(p) = self.project_picker.as_mut() {
-                p.query.push_str(text);
+                p.query.push_str(&normalize_single_line_paste(text));
                 p.clamp_for_filter(rows);
             }
             return Ok(());
@@ -343,6 +348,12 @@ impl TuiApp {
         }
         if self.command_palette.is_some() {
             self.handle_command_palette_paste(text);
+            return Ok(());
+        }
+        if self.charts.picker.is_some()
+            || self.harness_limits_overlay.is_some()
+            || self.recovery_picker.is_some()
+        {
             return Ok(());
         }
         if self.confirming_banked_reset() {
@@ -541,6 +552,38 @@ impl TuiApp {
         app_tx: &mpsc::UnboundedSender<TuiMessage>,
         context: ShellShortcutContext,
     ) -> bool {
+        let focus_before = self.focus_pane;
+        let handled = self.handle_shell_shortcut_key_inner(key, app_tx, context);
+        if handled
+            && (is_ctrl_char(key, 'b')
+                || is_ctrl_char(key, 'e')
+                || is_ctrl_char(key, 'g')
+                || is_ctrl_char(key, 'i')
+                || is_ctrl_char(key, 'p')
+                || key.code == KeyCode::F(6)
+                || (key.code == KeyCode::Esc && focus_before == FocusPane::Side)
+                || (key.modifiers.contains(KeyModifiers::ALT)
+                    && matches!(
+                        key.code,
+                        KeyCode::Left
+                            | KeyCode::Right
+                            | KeyCode::Up
+                            | KeyCode::Down
+                            | KeyCode::Char('\\' | '-' | 'w' | 'W')
+                    )))
+        {
+            self.settings.popover = None;
+            self.composer.popover = None;
+        }
+        handled
+    }
+
+    fn handle_shell_shortcut_key_inner(
+        &mut self,
+        key: KeyEvent,
+        app_tx: &mpsc::UnboundedSender<TuiMessage>,
+        context: ShellShortcutContext,
+    ) -> bool {
         let normal = context == ShellShortcutContext::Normal;
         if key.modifiers.contains(KeyModifiers::ALT) {
             match key.code {
@@ -705,6 +748,9 @@ impl TuiApp {
         self.note_git_panel_visibility(was_git_visible);
         if self.side_panel_visible {
             self.focus_pane = FocusPane::Side;
+        }
+        if panel == SidePanel::Explorer {
+            self.ensure_explorer_index_hydration();
         }
     }
 
@@ -1612,7 +1658,7 @@ impl TuiApp {
             self.copilot_limits.open();
         }
         self.harness_limits_overlay = Some(HarnessLimitsOverlay {
-            codex_read_due: view == LimitsView::Overview
+            codex_read_due: matches!(view, LimitsView::Codex | LimitsView::Overview)
                 && self.owns_workspace()
                 && !self.harness_limits_pending
                 && self.codex_limits_need_refresh(),
@@ -1909,6 +1955,8 @@ impl TuiApp {
     }
 
     fn activate_activity_rail_item(&mut self, item: ActivityRailItem) {
+        self.settings.popover = None;
+        self.composer.popover = None;
         if let Some(panel) = item.side_panel() {
             if self.side_panel_visible && self.active_side_panel == panel {
                 self.set_side_panel_visible(false);

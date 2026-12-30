@@ -25,6 +25,9 @@ impl TuiApp {
         self.side_panel_override = Some(visible);
         self.update_side_panel_visibility();
         self.note_git_panel_visibility(was_git_visible);
+        if visible {
+            self.ensure_explorer_index_hydration();
+        }
     }
 
     pub(in crate::tui) fn side_panel_auto_hidden(&self) -> bool {
@@ -33,6 +36,7 @@ impl TuiApp {
 
     pub(in crate::tui) fn update_side_panel_visibility(&mut self) {
         let was_git_visible = self.git_panel_visible();
+        let was_explorer_visible = self.explorer_visible();
         let width = self.last_terminal_width.unwrap_or(u16::MAX);
         self.side_panel_visible = width >= MIN_PANEL_TERMINAL_WIDTH
             && self.side_panel_override.unwrap_or_else(|| {
@@ -49,6 +53,9 @@ impl TuiApp {
             self.layout.side_splitter_x = None;
         }
         self.note_git_panel_visibility(was_git_visible);
+        if !was_explorer_visible && self.explorer_visible() {
+            self.ensure_explorer_index_hydration();
+        }
     }
 
     pub(in crate::tui) fn effective_side_panel_width(&self, total_width: u16) -> u16 {

@@ -57,3 +57,22 @@ fn dialog_text_box_wrap_places_backend_cursor_after_a_full_row() {
         assert_eq!(edit.text, text);
     }
 }
+
+#[test]
+fn dialog_text_delete_forward_deletes_unicode_and_is_noop_at_end() {
+    let mut edit = DialogTextEditState::new();
+    edit.text = "aébc".to_owned();
+    edit.cursor = 1;
+    edit.delete_at_cursor();
+    assert_eq!(edit.text, "abc");
+    assert_eq!(edit.cursor, 1);
+    edit.cursor = edit.text.len();
+    edit.delete_at_cursor();
+    assert_eq!(edit.text, "abc");
+    let action = handle_dialog_text_edit_key(
+        &mut edit,
+        KeyEvent::new(KeyCode::Delete, KeyModifiers::NONE),
+    );
+    assert_eq!(action, DialogTextEditKeyAction::Edited);
+    assert_eq!(edit.text, "abc");
+}

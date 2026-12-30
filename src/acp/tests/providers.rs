@@ -1687,3 +1687,334 @@ async fn opencode_settlement_only_after_success() {
         assert_eq!(result.is_ok(), complete, "{:?}", result.err());
     }
 }
+
+#[tokio::test]
+async fn claude_configure_handles_effortless_haiku_and_incompatible_reset_effort() {
+    // Case 1: Switching Sonnet (thought_level=medium) -> Haiku (no thought_level) with effort=None.
+    let (_temp, root) = crate::test_support::temp_utf8_dir();
+    let (mut client, mut server) = wires();
+    client.provider = Provider::Claude;
+    client.claude_scope = Some("inspect");
+    let env = ProjectCommandEnvironment::default();
+    let opts = HarnessOptions {
+        model: Some("claude-haiku-4-5".into()),
+        effort: None,
+        ..Default::default()
+    };
+    let turn = test_turn(&root, &env, &opts);
+    let initial_config = json!([
+        {"id":"mode","category":"mode","currentValue":"default","options":[{"value":"default","name":"Default"}]},
+        {"id":"model","category":"model","currentValue":"claude-sonnet-4-6","options":[
+            {"value":"claude-sonnet-4-6","name":"Sonnet"},
+            {"value":"claude-haiku-4-5","name":"Haiku"}
+        ]},
+        {"id":"thought_level","category":"thought_level","currentValue":"medium","options":[
+            {"value":"low","name":"Low"},{"value":"medium","name":"Medium"},{"value":"high","name":"High"}
+        ]}
+    ]);
+    let haiku_config = json!([
+        {"id":"mode","category":"mode","currentValue":"default","options":[{"value":"default","name":"Default"}]},
+        {"id":"model","category":"model","currentValue":"claude-haiku-4-5","options":[
+            {"value":"claude-sonnet-4-6","name":"Sonnet"},
+            {"value":"claude-haiku-4-5","name":"Haiku"}
+        ]}
+    ]);
+    let mut session = Session {
+        provider: Some(crate::workflows::types::HarnessKind::Claude),
+        completed_compaction_ids: Default::default(),
+        last_session_usd: None,
+        opencode_context: None,
+        session_id: "s".into(),
+        cwd: root.clone(),
+        config: initial_config.clone(),
+        commands: Value::Null,
+        images: None,
+        copilot: None,
+        writable_agent: None,
+    };
+    let script = async {
+        // Initial select_mode("default")
+        let req = server.read().await.unwrap();
+        assert_eq!(req["method"], "session/set_config_option");
+        assert_eq!(req["params"]["configId"], "mode");
+        server
+            .send(json!({"id":req["id"],"result":{"configOptions":initial_config}}))
+            .await
+            .unwrap();
+        // Model switch -> haiku_config omits thought_level
+        let req = server.read().await.unwrap();
+        assert_eq!(req["method"], "session/set_config_option");
+        assert_eq!(req["params"]["configId"], "model");
+        assert_eq!(req["params"]["value"], "claude-haiku-4-5");
+        server
+            .send(json!({"id":req["id"],"result":{"configOptions":haiku_config}}))
+            .await
+            .unwrap();
+        // Final select_mode("default") — NO thought_level call attempted!
+        let req = server.read().await.unwrap();
+        assert_eq!(req["method"], "session/set_config_option");
+        assert_eq!(req["params"]["configId"], "mode");
+        server
+            .send(json!({"id":req["id"],"result":{"configOptions":haiku_config}}))
+            .await
+            .unwrap();
+    };
+    let (result, ()) = tokio::join!(
+        client.configure_claude(&turn, &mut session, &Value::Null),
+        script
+    );
+    result.expect("switching to effort-less Haiku with Automatic effort must succeed");
+    assert_eq!(session.current_value("model"), Some("claude-haiku-4-5"));
+
+    // Case 2: Switching Opus (thought_level=max) -> Sonnet (offers low/medium/high, no max) with effort=None.
+    let (mut client2, mut server2) = wires();
+    client2.provider = Provider::Claude;
+    client2.claude_scope = Some("inspect");
+    let opts2 = HarnessOptions {
+        model: Some("claude-sonnet-4-6".into()),
+        effort: None,
+        ..Default::default()
+    };
+    let turn2 = test_turn(&root, &env, &opts2);
+    let opus_config = json!([
+        {"id":"mode","category":"mode","currentValue":"default","options":[{"value":"default","name":"Default"}]},
+        {"id":"model","category":"model","currentValue":"claude-opus-4-6","options":[
+            {"value":"claude-opus-4-6","name":"Opus"},
+            {"value":"claude-sonnet-4-6","name":"Sonnet"}
+        ]},
+        {"id":"thought_level","category":"thought_level","currentValue":"max","options":[
+            {"value":"high","name":"High"},{"value":"max","name":"Max"}
+        ]}
+    ]);
+    let sonnet_config = json!([
+        {"id":"mode","category":"mode","currentValue":"default","options":[{"value":"default","name":"Default"}]},
+        {"id":"model","category":"model","currentValue":"claude-sonnet-4-6","options":[
+            {"value":"claude-opus-4-6","name":"Opus"},
+            {"value":"claude-sonnet-4-6","name":"Sonnet"}
+        ]},
+        {"id":"thought_level","category":"thought_level","currentValue":"medium","options":[
+            {"value":"low","name":"Low"},{"value":"medium","name":"Medium"},{"value":"high","name":"High"}
+        ]}
+    ]);
+    let mut session2 = Session {
+        config: opus_config.clone(),
+        ..session.clone()
+    };
+    let script2 = async {
+        let req = server2.read().await.unwrap();
+        assert_eq!(req["params"]["configId"], "mode");
+        server2
+            .send(json!({"id":req["id"],"result":{"configOptions":opus_config}}))
+            .await
+            .unwrap();
+        let req = server2.read().await.unwrap();
+        assert_eq!(req["params"]["configId"], "model");
+        server2
+            .send(json!({"id":req["id"],"result":{"configOptions":sonnet_config}}))
+            .await
+            .unwrap();
+        let req = server2.read().await.unwrap();
+        assert_eq!(req["params"]["configId"], "mode");
+        server2
+            .send(json!({"id":req["id"],"result":{"configOptions":sonnet_config}}))
+            .await
+            .unwrap();
+    };
+    let (result2, ()) = tokio::join!(
+        client2.configure_claude(&turn2, &mut session2, &Value::Null),
+        script2
+    );
+    result2.expect("incompatible reset_effort must fall back to target model default");
+    assert_eq!(session2.current_value("thought_level"), Some("medium"));
+
+    // Case 3: Explicit effort on effort-less Haiku still fails strictly.
+    let (mut client3, mut server3) = wires();
+    client3.provider = Provider::Claude;
+    client3.claude_scope = Some("inspect");
+    let opts3 = HarnessOptions {
+        model: Some("claude-haiku-4-5".into()),
+        effort: Some("high".into()),
+        ..Default::default()
+    };
+    let turn3 = test_turn(&root, &env, &opts3);
+    let mut session3 = Session {
+        config: haiku_config.clone(),
+        ..session
+    };
+    let script3 = async {
+        let req = server3.read().await.unwrap();
+        assert_eq!(req["params"]["configId"], "mode");
+        server3
+            .send(json!({"id":req["id"],"result":{"configOptions":haiku_config}}))
+            .await
+            .unwrap();
+    };
+    let (result3, ()) = tokio::join!(
+        client3.configure_claude(&turn3, &mut session3, &Value::Null),
+        script3
+    );
+    assert!(
+        format!("{:#}", result3.unwrap_err()).contains("does not advertise effort"),
+        "explicit effort on effort-less model must remain strict"
+    );
+}
+
+#[tokio::test]
+async fn antigravity_read_only_full_access_reports_dangerously_skip_permissions() {
+    let (_temp, root) = crate::test_support::temp_utf8_dir();
+    let (mut client, mut server) = wires();
+    client.provider = Provider::Antigravity;
+    let env = ProjectCommandEnvironment::default();
+    let opts = HarnessOptions {
+        approval_policy: Some(ApprovalPolicy::FullAccess),
+        ..Default::default()
+    };
+    let mut turn = test_turn(&root, &env, &opts);
+    turn.read_only = true;
+    turn.approval = Resolution::resolve(
+        &opts,
+        crate::harness_adapters::CodexSandboxMode::ReadOnly,
+        false,
+    );
+    let mode_config = json!([
+        {"id":"mode","category":"mode","currentValue":"default","options":[{"value":"default","name":"Default"}]}
+    ]);
+    let mut session = Session {
+        provider: Some(crate::workflows::types::HarnessKind::Antigravity),
+        completed_compaction_ids: Default::default(),
+        last_session_usd: None,
+        opencode_context: None,
+        session_id: "s".into(),
+        cwd: root.clone(),
+        config: mode_config,
+        commands: Value::Null,
+        images: None,
+        copilot: None,
+        writable_agent: None,
+    };
+    let script = async {
+        // Default mode already selected; no set_config_option RPC expected.
+        let _ = &mut server;
+    };
+    let (result, ()) = tokio::join!(
+        client.configure_mode(&turn, &mut session, &Value::Null, &[]),
+        script
+    );
+    let approval = result.unwrap();
+    assert_eq!(
+        approval.provider_sandbox.as_deref(),
+        Some("--dangerously-skip-permissions")
+    );
+}
+
+#[tokio::test]
+async fn claude_probe_model_efforts_records_empty_haiku_and_populates_sonnet_opus() {
+    let (_temp, root) = crate::test_support::temp_utf8_dir();
+    let (mut client, mut server) = wires();
+    client.provider = Provider::Claude;
+    client.claude_scope = Some("inspect");
+    let models_option = json!([
+        {"value": "claude-sonnet-4-6", "name": "Claude Sonnet 4.6"},
+        {"value": "claude-haiku-4-5", "name": "Claude Haiku 4.5"},
+        {"value": "claude-opus-4-6", "name": "Claude Opus 4.6"}
+    ]);
+    let sonnet_config = json!([
+        {"id": "model", "category": "model", "currentValue": "claude-sonnet-4-6", "options": models_option},
+        {"id": "thought_level", "category": "thought_level", "currentValue": "medium", "options": [
+            {"value": "low", "name": "Low"},
+            {"value": "medium", "name": "Medium"},
+            {"value": "high", "name": "High"}
+        ]}
+    ]);
+    let haiku_config = json!([
+        {"id": "model", "category": "model", "currentValue": "claude-haiku-4-5", "options": models_option}
+    ]);
+    let opus_config = json!([
+        {"id": "model", "category": "model", "currentValue": "claude-opus-4-6", "options": models_option},
+        {"id": "thought_level", "category": "thought_level", "currentValue": "high", "options": [
+            {"value": "low", "name": "Low"},
+            {"value": "medium", "name": "Medium"},
+            {"value": "high", "name": "High"},
+            {"value": "max", "name": "Max"}
+        ]}
+    ]);
+    let mut session = Session {
+        provider: Some(crate::workflows::types::HarnessKind::Claude),
+        completed_compaction_ids: Default::default(),
+        last_session_usd: None,
+        opencode_context: None,
+        session_id: "s".into(),
+        cwd: root,
+        config: sonnet_config,
+        commands: Value::Null,
+        images: None,
+        copilot: None,
+        writable_agent: None,
+    };
+    let mut entry = session.model_catalog(&Default::default()).unwrap();
+    let script = async {
+        // Sonnet is already active; probe switches to Haiku then Opus.
+        let req1 = server.read().await.unwrap();
+        assert_eq!(req1["method"], "session/set_config_option");
+        assert_eq!(req1["params"]["value"], "claude-haiku-4-5");
+        server
+            .send(json!({"id": req1["id"], "result": {"configOptions": haiku_config}}))
+            .await
+            .unwrap();
+        let req2 = server.read().await.unwrap();
+        assert_eq!(req2["method"], "session/set_config_option");
+        assert_eq!(req2["params"]["value"], "claude-opus-4-6");
+        server
+            .send(json!({"id": req2["id"], "result": {"configOptions": opus_config}}))
+            .await
+            .unwrap();
+    };
+    let (res, ()) = tokio::join!(
+        client.probe_claude_model_efforts(&mut session, &mut entry),
+        script
+    );
+    res.unwrap();
+    let haiku = entry
+        .models
+        .iter()
+        .find(|m| m.value == "claude-haiku-4-5")
+        .unwrap();
+    assert!(haiku.efforts.is_empty(), "{haiku:?}");
+    assert_eq!(haiku.default_effort, None);
+    assert!(entry.discovered_effort_models.contains("claude-haiku-4-5"));
+    let sonnet = entry
+        .models
+        .iter()
+        .find(|m| m.value == "claude-sonnet-4-6")
+        .unwrap();
+    assert_eq!(sonnet.efforts, vec!["low", "medium", "high"]);
+    assert_eq!(sonnet.default_effort.as_deref(), Some("medium"));
+    let opus = entry
+        .models
+        .iter()
+        .find(|m| m.value == "claude-opus-4-6")
+        .unwrap();
+    assert_eq!(opus.efforts, vec!["low", "medium", "high", "max"]);
+    assert_eq!(opus.default_effort.as_deref(), Some("high"));
+    // Verify Cheap preset selects Haiku with effort = None while keeping explicit efforts for Sonnet.
+    let mut catalog = crate::harness_catalog::HarnessCatalog::default();
+    catalog
+        .harnesses
+        .insert(crate::workflows::types::HarnessKind::Claude, entry);
+    assert_eq!(
+        crate::harness_config::claude_preset_selection(
+            &catalog,
+            crate::harness_config::ModelPreset::Cheap,
+            crate::workflows::types::HarnessRole::ImplementLow,
+        ),
+        Some(("claude-haiku-4-5".to_owned(), None))
+    );
+    assert_eq!(
+        crate::harness_config::claude_preset_selection(
+            &catalog,
+            crate::harness_config::ModelPreset::Cheap,
+            crate::workflows::types::HarnessRole::WorkflowPlan,
+        ),
+        Some(("claude-sonnet-4-6".to_owned(), Some("high".to_owned())))
+    );
+}

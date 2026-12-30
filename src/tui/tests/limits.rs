@@ -574,3 +574,47 @@ workspace account today"
     let rows = app.codex_overview_rows(false, 1_700_000_000);
     assert!(has_reset_row(&rows));
 }
+
+#[test]
+fn codex_limits_view_refreshes_stale_failed_and_expired_limits_and_renders_refreshing() {
+    let (_temp, root) = temp_root();
+    let (mut app, app_tx, _log_tx) = test_app_with_channels(root);
+    app.harness_limits = vec![HarnessLimitEntry {
+        harness: HarnessKind::Codex,
+        status: HarnessLimitStatus::Error {
+            message: "temporary failure".to_owned(),
+        },
+    }];
+
+    app.open_limits_view(Rect::new(2, 14, 18, 1), LimitsView::Codex);
+    let overlay = app.harness_limits_overlay.as_ref().expect("codex overlay");
+    assert_eq!(overlay.view, LimitsView::Codex);
+    assert!(overlay.codex_read_due);
+
+    // While `codex_read_due` is set, `LimitsView::Codex` renders the refreshing state.
+    let rendering = render_to_text(&mut app, 100, 28);
+    assert!(
+        rendering.contains("Refreshing") || rendering.contains("refreshing"),
+        "{rendering}"
+    );
+
+    // Completing a HarnessLimits refresh clears `codex_read_due` when fresh entries arrive.
+    let generation = app.begin_harness_limits_refresh();
+    let _ = app_tx;
+    app.handle_tui_message(TuiMessage::Refresh(TuiRefreshMessage::HarnessLimits(
+        generation,
+        HarnessLimitsRefresh {
+            entries: Some(vec![HarnessLimitEntry {
+                harness: HarnessKind::Codex,
+                status: codex_usage_status(15.0, 20.0, None, None, false),
+            }]),
+            warning: None,
+        },
+    )));
+    assert!(
+        !app.harness_limits_overlay
+            .as_ref()
+            .expect("codex overlay")
+            .codex_read_due
+    );
+}

@@ -1351,6 +1351,14 @@ pub(in crate::tui) fn previous_char_boundary(value: &str, index: usize) -> Optio
     value[..index].char_indices().last().map(|(index, _)| index)
 }
 
+pub(in crate::tui) fn next_char_boundary(value: &str, index: usize) -> Option<usize> {
+    let index = clamp_to_char_boundary(value, index);
+    value[index..]
+        .chars()
+        .next()
+        .map(|ch| index + ch.len_utf8())
+}
+
 pub(in crate::tui) fn normalize_prompt_history(history: Vec<String>) -> Vec<String> {
     let mut normalized = Vec::new();
     for prompt in history {

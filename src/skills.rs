@@ -139,13 +139,6 @@ impl SkillRegistry {
         Ok(registry)
     }
 
-    pub(crate) fn claude_with_context(
-        base: &Utf8Path,
-        context: &crate::git::RepoContext,
-    ) -> Result<Self> {
-        Self::claude_with_git_root(base, Some(context.root.as_path()))
-    }
-
     /// Path-and-metadata manifest over every scan root (project, global, and
     /// Claude-gated). Comparing fingerprints lets callers skip re-parsing
     /// unchanged skill files; a changed manifest may still parse to the

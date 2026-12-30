@@ -2161,7 +2161,7 @@ impl TuiApp {
             Some(role),
         );
         let (model, effort) = match pair {
-            Some((model, effort)) => (Some(model), Some(effort)),
+            Some((model, effort)) => (Some(model), effort),
             None => (None, None),
         };
         Some(HarnessProfile {

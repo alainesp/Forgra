@@ -8,6 +8,8 @@ mod state;
 impl TuiApp {
     fn clear_transient_tab_pickers(&mut self) {
         self.command_palette = None;
+        self.settings.popover = None;
+        self.composer.popover = None;
     }
 
     fn finish_tab_activation(&mut self, pane_id: u64, tab_id: u64, index: usize) {

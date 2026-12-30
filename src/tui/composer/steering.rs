@@ -188,7 +188,7 @@ impl Editor {
                 }
             }
             KeyCode::Delete => {
-                input.remove_selection();
+                input.delete_at_cursor();
             }
             KeyCode::Char(c) if composer_text_char(key).is_some() => input.insert_char_at_cursor(c),
             _ => {}

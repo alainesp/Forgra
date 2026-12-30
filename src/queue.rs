@@ -1623,6 +1623,20 @@ impl QueueStore {
         if self.delivery_execution_busy(&item)? {
             bail!("cannot cancel delivery during task execution");
         }
+        let dependent_git_ids = self
+            .read_state()?
+            .priority_groups
+            .into_iter()
+            .filter(|group| group.remote_sync_id == Some(id))
+            .map(|group| group.git_command_id)
+            .collect::<Vec<_>>();
+        for dependent_id in &dependent_git_ids {
+            if let Ok(dependent) = self.read_item(*dependent_id)
+                && dependent.status == QueueItemStatus::Running
+            {
+                bail!("cannot cancel a remote sync whose paired git command is running");
+            }
+        }
         // Close the pending-enqueue window while the item is still outstanding.
         // A crash after cancellation must not let startup enqueue a replacement.
         let task = if let Some(task_id) = crate::task_delivery::delivery_queue_item_task_id(&item)
@@ -1646,21 +1660,22 @@ impl QueueStore {
             .filter(|group| group.git_command_id == id)
             .filter_map(|group| group.remote_sync_id)
             .collect::<Vec<_>>();
-        for sync_id in priority_prerequisites {
-            let Ok(mut sync) = self.read_item(sync_id) else {
+        for paired_id in priority_prerequisites.into_iter().chain(dependent_git_ids) {
+            let Ok(mut paired) = self.read_item(paired_id) else {
                 continue;
             };
-            if sync.status == QueueItemStatus::Running
-                || sync.status.drain_state() == QueueDrainState::Completed
+            if paired.status == QueueItemStatus::Running
+                || paired.status == QueueItemStatus::Cancelled
+                || paired.status.drain_state() == QueueDrainState::Completed
             {
                 continue;
             }
-            self.cleanup_conflict_resolution_lease(&mut sync, false)?;
-            sync.cancelled_by_user = true;
-            sync.mark_cancelled();
-            self.write_item(&sync)?;
-            self.close_priority_episode_locked(sync_id)?;
-            self.append_log(sync_id, "cancelled")?;
+            self.cleanup_conflict_resolution_lease(&mut paired, false)?;
+            paired.cancelled_by_user = true;
+            paired.mark_cancelled();
+            self.write_item(&paired)?;
+            self.close_priority_episode_locked(paired_id)?;
+            self.append_log(paired_id, "cancelled")?;
         }
         if let Some(metadata) = task {
             crate::checkout_gate::finish_item(&self.base, &metadata, id, true)?;
@@ -1725,6 +1740,7 @@ impl QueueStore {
             &question,
             answer,
         )?;
+        let mut preserved_rehearsal = None;
         if let Some(next) = conflict.remaining_questions.pop_front() {
             conflict
                 .prior_answers
@@ -1742,7 +1758,16 @@ impl QueueStore {
                 std::mem::take(&mut conflict.prior_answers).join("\n\n")
             });
             item.ai_conflict_recovery_attempted = false;
+            preserved_rehearsal = item.task_delivery_rehearsal.take().map(|mut rehearsal| {
+                rehearsal.failure_reason = None;
+                rehearsal.rehearsed_patch_path = None;
+                rehearsal.target_replay_started = false;
+                rehearsal
+            });
             item.reset_to_pending();
+        }
+        if preserved_rehearsal.is_some() {
+            item.task_delivery_rehearsal = preserved_rehearsal;
         }
         item.conflict_resolution = Some(conflict);
         self.write_item(&item)?;
@@ -4350,6 +4375,9 @@ impl QueueExecutor {
         item: &mut QueueItem,
         error: &anyhow::Error,
     ) -> Result<()> {
+        if item.status == QueueItemStatus::WaitingForUser {
+            return Ok(());
+        }
         let failure = format!("{error:#}");
         self.record_task_delivery_rehearsal_failure(item, &failure)?;
         if item.conflict_resolution.is_some() {
@@ -4736,7 +4764,9 @@ impl QueueExecutor {
         let staged = self.require_selected_staged_paths(item, &repo, &allowlist, true)?;
         let source = format!("selected paths: {}", paths.join(", "));
         let message = self
-            .prepare_commit_message(item, &repo, &staged, &source, None, &repo.root, &repo.root)
+            .prepare_commit_message(
+                item, &repo, &staged, &source, None, &repo.root, &repo.root, false,
+            )
             .await?;
         self.require_selected_staged_paths(item, &repo, &allowlist, true)?;
         self.commit_prepared_message(item, &repo, &message)
@@ -5576,6 +5606,24 @@ impl QueueExecutor {
             self.store.cleanup_conflict_resolution_lease(item, true)?;
             return Ok(None);
         }
+        if item.task_delivery_rehearsal.is_none() {
+            item.task_delivery_rehearsal = Some(QueueTaskDeliveryRehearsalMetadata {
+                target_head_ref: run_git_at(
+                    &repo.root,
+                    ["rev-parse", "--symbolic-full-name", "HEAD"],
+                )
+                .ok()
+                .map(|value| value.trim().to_owned())
+                .filter(|value| !value.is_empty()),
+                base_head: Some(base_head.to_owned()),
+                attempt_count,
+                pooled_worktree_path: Some(rehearsal_worktree.clone()),
+                rehearsed_patch_path: None,
+                failure_reason: None,
+                target_replay_started: false,
+            });
+            self.store.write_item(item)?;
+        }
 
         self.set_phase(item, QueuePhase::ResolvingConflicts)?;
         self.store.append_log(
@@ -5862,6 +5910,7 @@ impl QueueExecutor {
                 preferred_message,
                 &repo.root,
                 &rehearsal_process_cwd,
+                true,
             )
             .await?;
 
@@ -6395,6 +6444,7 @@ impl QueueExecutor {
                 preferred_message,
                 &repo.root,
                 &repo.root,
+                false,
             )
             .await?;
         self.commit_prepared_message(item, repo, &message)
@@ -6410,6 +6460,7 @@ impl QueueExecutor {
         preferred_message: Option<QueueCommitMessage>,
         config_root: &Utf8Path,
         process_cwd: &Utf8Path,
+        isolated_worktree: bool,
     ) -> Result<QueueCommitMessage> {
         let message = match preferred_message {
             Some(message) => match normalize_commit_message(message) {
@@ -6430,13 +6481,22 @@ impl QueueExecutor {
                         source,
                         config_root,
                         process_cwd,
+                        isolated_worktree,
                     )
                     .await?
                 }
             },
             None => {
-                self.generate_commit_message(item, repo, files, source, config_root, process_cwd)
-                    .await?
+                self.generate_commit_message(
+                    item,
+                    repo,
+                    files,
+                    source,
+                    config_root,
+                    process_cwd,
+                    isolated_worktree,
+                )
+                .await?
             }
         };
         item.generated_commit_message = Some(message.clone());
@@ -6689,6 +6749,7 @@ impl QueueExecutor {
         Ok(resolution.environment)
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn generate_commit_message(
         &self,
         item: &mut QueueItem,
@@ -6697,6 +6758,7 @@ impl QueueExecutor {
         source: &str,
         config_root: &Utf8Path,
         process_cwd: &Utf8Path,
+        isolated_worktree: bool,
     ) -> Result<QueueCommitMessage> {
         let config =
             crate::runtime_config::load_repo_launch_config(config_root, self.store.base())?;
@@ -6757,7 +6819,20 @@ impl QueueExecutor {
                     .with_prompt_snapshot(item.prompt_snapshot.clone()),
             ),
         };
-        let guard = crate::task_runner::ReadOnlyWorktreeGuard::capture(process_cwd)?;
+        let guard = if isolated_worktree {
+            Some(crate::task_runner::ReadOnlyWorktreeGuard::capture(
+                process_cwd,
+            )?)
+        } else {
+            None
+        };
+        let observer = if isolated_worktree {
+            None
+        } else {
+            Some(crate::task_runner::CheckoutChangeObserver::capture(
+                process_cwd,
+            )?)
+        };
         let execution = crate::structured_output::execute_direct_v2::<QueueCommitMessage, _>(
             &self.adapters,
             request,
@@ -6771,12 +6846,19 @@ impl QueueExecutor {
             error
         })
         .with_context(|| "generating commit message")?;
-        if let Some(warning) =
-            guard.detect_warning("Queue commit message", "queue_commit_message", 1)?
+        if let Some(guard) = &guard
+            && let Some(warning) =
+                guard.detect_warning("Queue commit message", "queue_commit_message", 1)?
         {
             guard.restore_baseline()?;
             self.store
                 .append_log(item.id, format!("warning: {}", warning.summary))?;
+        }
+        if let Some(observer) = &observer
+            && let Some(warning) = observer.detect_warning("Queue commit message")?
+        {
+            self.store
+                .append_log(item.id, format!("warning: {warning}"))?;
         }
         if !execution.response.stdout.trim().is_empty() {
             self.store.append_log(item.id, execution.response.stdout)?;

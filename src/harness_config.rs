@@ -1260,7 +1260,7 @@ pub(crate) fn claude_preset_selection(
     catalog: &HarnessCatalog,
     preset: ModelPreset,
     role: HarnessRole,
-) -> Option<(String, String)> {
+) -> Option<(String, Option<String>)> {
     use ModelPreset::*;
     let category = preset_category(normalized_preset_role(role)?);
     let family = match preset {
@@ -1292,25 +1292,37 @@ pub(crate) fn claude_preset_selection(
         .filter(|model| model.value.to_ascii_lowercase().contains(family))
         .max_by_key(|model| (model.is_default, model.value.clone()))?;
     let preferred = ["low", "medium", "high", "high"][category];
-    let effort = if model.efforts.is_empty() {
-        preferred.to_owned()
+    let effort_less = model.efforts.is_empty()
+        && (family == "haiku"
+            || catalog
+                .harness(HarnessKind::Claude)
+                .discovered_effort_models
+                .contains(&model.value));
+    let effort = if effort_less {
+        None
+    } else if model.efforts.is_empty() {
+        Some(preferred.to_owned())
     } else if model
         .efforts
         .iter()
         .any(|known| known.eq_ignore_ascii_case(preferred))
     {
-        model
-            .efforts
-            .iter()
-            .find(|known| known.eq_ignore_ascii_case(preferred))
-            .expect("preferred effort is offered")
-            .clone()
+        Some(
+            model
+                .efforts
+                .iter()
+                .find(|known| known.eq_ignore_ascii_case(preferred))
+                .expect("preferred effort is offered")
+                .clone(),
+        )
     } else {
-        model
-            .default_effort
-            .clone()
-            .or_else(|| model.efforts.first().cloned())
-            .unwrap_or_else(|| preferred.to_owned())
+        Some(
+            model
+                .default_effort
+                .clone()
+                .or_else(|| model.efforts.first().cloned())
+                .unwrap_or_else(|| preferred.to_owned()),
+        )
     };
     Some((model.value.clone(), effort))
 }
@@ -1323,17 +1335,17 @@ pub(crate) fn preset_selection_with_catalog(
     catalog: Option<&HarnessCatalog>,
     preset: ModelPreset,
     role: Option<HarnessRole>,
-) -> Option<(String, String)> {
+) -> Option<(String, Option<String>)> {
     let role = role?;
     match harness.real_kind() {
         HarnessKind::Copilot => catalog
             .and_then(|catalog| copilot_selection(catalog, preset, role))
-            .map(|(model, effort)| (model.to_owned(), effort.to_owned())),
+            .map(|(model, effort)| (model.to_owned(), Some(effort.to_owned()))),
         HarnessKind::Claude => {
             catalog.and_then(|catalog| claude_preset_selection(catalog, preset, role))
         }
         _ => preset_selection(harness, preset, Some(role))
-            .map(|(model, effort)| (model.to_owned(), effort.to_owned())),
+            .map(|(model, effort)| (model.to_owned(), Some(effort.to_owned()))),
     }
 }
 
@@ -1486,7 +1498,7 @@ pub(crate) fn apply_onboarding_config(
         );
         profile.harness = primary_harness;
         profile.model = pair.as_ref().map(|(m, _)| m.clone());
-        profile.effort = pair.as_ref().map(|(_, e)| e.clone());
+        profile.effort = pair.as_ref().and_then(|(_, e)| e.clone());
         profile.approval_policy = Some(approval_policy);
         normalize_harness_profile_fields(&mut profile);
         if info.role == HarnessRole::Explain {
@@ -1844,7 +1856,7 @@ pub(crate) fn effective_profile_from_base_with_preset(
             explicit_model.or_else(|| pair.clone().filter(|_| model_absent).map(|(m, _)| m));
         let effort = explicit_effort.or_else(|| {
             pair.filter(|_| model_absent && effort_absent)
-                .map(|(_, e)| e)
+                .and_then(|(_, e)| e)
         });
         profile.codex_sandbox = None;
         if harness_kind == HarnessKind::Antigravity {
@@ -1858,10 +1870,13 @@ pub(crate) fn effective_profile_from_base_with_preset(
         }
         return profile;
     }
-    let preferred_effort = pair.clone().map(|(_, effort)| effort).unwrap_or_else(|| {
-        role.map(|role| default_effort_for_harness_role(profile.harness, role).to_owned())
-            .unwrap_or_else(|| DEFAULT_REASONING_EFFORT.to_owned())
-    });
+    let preferred_effort = pair
+        .clone()
+        .and_then(|(_, effort)| effort)
+        .unwrap_or_else(|| {
+            role.map(|role| default_effort_for_harness_role(profile.harness, role).to_owned())
+                .unwrap_or_else(|| DEFAULT_REASONING_EFFORT.to_owned())
+        });
     match (explicit_model, explicit_effort) {
         (Some(model), Some(effort)) => {
             profile.model = Some(model);
@@ -1882,7 +1897,7 @@ pub(crate) fn effective_profile_from_base_with_preset(
         (None, None) => {
             if let Some((model, effort)) = pair {
                 profile.model = Some(model.to_owned());
-                profile.effort = Some(effort.to_owned());
+                profile.effort = Some(effort.unwrap_or(preferred_effort.clone()));
             } else {
                 profile.model = catalog.default_model_for_harness(profile.harness, role);
                 profile.effort =
@@ -2045,11 +2060,27 @@ mod tests {
         );
         assert_eq!(
             claude_preset_selection(&catalog, Quality, HarnessRole::ImplementMedium),
-            Some(("claude-sonnet-4-6".into(), "medium".into()))
+            Some(("claude-sonnet-4-6".into(), Some("medium".into())))
         );
         assert_eq!(
             claude_preset_selection(&catalog, Cheap, HarnessRole::ImplementLow),
-            Some(("claude-haiku-4-5".into(), "low".into()))
+            Some(("claude-haiku-4-5".into(), Some("low".into())))
+        );
+        // An effort-less Haiku omits effort instead of fabricating one.
+        {
+            let entry = catalog.harnesses.get_mut(&HarnessKind::Claude).unwrap();
+            for model in &mut entry.models {
+                if model.value == "claude-haiku-4-5" {
+                    model.efforts.clear();
+                }
+            }
+            entry
+                .discovered_effort_models
+                .insert("claude-haiku-4-5".to_owned());
+        }
+        assert_eq!(
+            claude_preset_selection(&catalog, Cheap, HarnessRole::ImplementLow),
+            Some(("claude-haiku-4-5".into(), None))
         );
         catalog
             .harnesses
@@ -2059,15 +2090,15 @@ mod tests {
             .push(model("claude-opus-4-6"));
         assert_eq!(
             claude_preset_selection(&catalog, Quality, HarnessRole::ImplementHigh),
-            Some(("claude-opus-4-6".into(), "high".into()))
+            Some(("claude-opus-4-6".into(), Some("high".into())))
         );
         assert_eq!(
             claude_preset_selection(&catalog, Balance, HarnessRole::WorkflowPlan),
-            Some(("claude-opus-4-6".into(), "high".into()))
+            Some(("claude-opus-4-6".into(), Some("high".into())))
         );
         assert_eq!(
             claude_preset_selection(&catalog, Cheap, HarnessRole::ReviewHigh),
-            Some(("claude-sonnet-4-6".into(), "high".into()))
+            Some(("claude-sonnet-4-6".into(), Some("high".into())))
         );
         // Unified catalog-backed entry point resolves Claude and Copilot.
         assert_eq!(
@@ -2077,7 +2108,7 @@ mod tests {
                 Quality,
                 Some(HarnessRole::ImplementMedium)
             ),
-            Some(("claude-sonnet-4-6".to_owned(), "medium".to_owned()))
+            Some(("claude-sonnet-4-6".to_owned(), Some("medium".to_owned())))
         );
     }
 

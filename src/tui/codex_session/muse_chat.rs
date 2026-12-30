@@ -303,14 +303,10 @@ impl InteractiveLaunchOptions {
     pub(in crate::tui) fn muse_request(
         &self,
         cwd: &Utf8Path,
-        ask: bool,
         mut execution: HarnessExecution,
     ) -> HarnessRequest {
-        let write =
-            !ask && self.preset == InteractivePreset::Default && !self.restricted_read_only();
-        let role = if ask {
-            HarnessRole::WorkflowAsk
-        } else if write {
+        let write = self.preset == InteractivePreset::Default && !self.restricted_read_only();
+        let role = if write {
             HarnessRole::WorkflowImplement
         } else if self.preset == InteractivePreset::Review {
             HarnessRole::WorkflowReview
@@ -630,13 +626,38 @@ pub(super) async fn run(
                 .filter(|_| !handoff)
                 .map(|s| s.root.as_path()),
         )?;
-    let notice = if let Some(key) = launch.ask
-        && (!path.try_exists()? || reset_model)
-    {
-        Some(key.saved_context(&launch.state_dir, &mut options)?)
-    } else {
-        None
-    };
+    let mut notice = None;
+    let mut posture_handoff = false;
+    if let Some(key) = launch.ask {
+        let has_saved = path.try_exists()?;
+        if has_saved && !reset_model {
+            let baseline = options.muse_request(
+                &launch.cwd,
+                HarnessExecution::new(
+                    HarnessExecutionControl::new(launch.cancellation_token.clone(), 0),
+                    Default::default(),
+                    HarnessExecutionWorkspace::new(
+                        None,
+                        Some(launch.cwd.clone()),
+                        launch.project_environment.clone(),
+                    )
+                    .with_muse(Some(crate::muse::Recovery {
+                        path: path.clone(),
+                        fresh: handoff,
+                    })),
+                ),
+            );
+            posture_handoff = crate::muse::Recovery::needs_handoff(&path, &baseline)?;
+        }
+        if !has_saved || reset_model || posture_handoff {
+            let message = key.saved_context(&launch.state_dir, &mut options)?;
+            notice = Some(if posture_handoff {
+                format!("Muse permissions changed. {message}")
+            } else {
+                message
+            });
+        }
+    }
     let plan = is_plan_request(&options);
     let prompt = &mut options.prompt;
     if plan {
@@ -658,7 +679,6 @@ pub(super) async fn run(
     }
     let mut request = options.muse_request(
         &launch.cwd,
-        launch.ask.is_some(),
         HarnessExecution::new(
             HarnessExecutionControl::new(launch.cancellation_token.clone(), 0),
             Default::default(),
@@ -669,7 +689,7 @@ pub(super) async fn run(
             )
             .with_muse(Some(crate::muse::Recovery {
                 path: path.clone(),
-                fresh: handoff || reset_model,
+                fresh: handoff || reset_model || posture_handoff,
             })),
         ),
     );
@@ -687,6 +707,7 @@ pub(super) async fn run(
     };
     let continuation = !handoff
         && !reset_model
+        && !posture_handoff
         && path.try_exists()?
         && launch.thread_id.as_deref().is_some_and(|id| !id.is_empty());
     let worker_ctx = WorkerLaunchCtx {
@@ -836,6 +857,132 @@ mod tests {
             ),
         )?;
         assert_eq!(saved_reply_from_transcript(&path)?, Some("reply".into()));
+        Ok(())
+    }
+
+    #[test]
+    fn muse_request_maps_default_writable_and_plan_read_only() {
+        let (_dir, root) = crate::test_support::temp_git_repo();
+        let make_exec = || {
+            HarnessExecution::new(
+                HarnessExecutionControl::new(CancellationToken::new(), 0),
+                Default::default(),
+                HarnessExecutionWorkspace::new(None, Some(root.clone()), Default::default()),
+            )
+        };
+        let mut default_opts = InteractiveLaunchOptions {
+            skill_source: None,
+            permissions: None,
+            agent_selection: None,
+            provider_command: false,
+            text_files: vec![],
+            review: None,
+            compact: false,
+            selections: None,
+            native_thread: None,
+            display_prompt: None,
+            submitted: None,
+            prompt: "edit file".into(),
+            skill: None,
+            preset: InteractivePreset::Default,
+            harness_options: HarnessOptions {
+                approval_policy: Some(ApprovalPolicy::FullAccess),
+                ..Default::default()
+            },
+            image_attachments: Vec::new(),
+        };
+        let writable = default_opts.muse_request(&root, make_exec());
+        assert_eq!(writable.harness_role, Some(HarnessRole::WorkflowImplement));
+        assert_eq!(writable.mode, StepMode::Mutating);
+        assert_eq!(writable.permission, PermissionPosture::WorkspaceWrite);
+
+        default_opts.preset = InteractivePreset::Plan;
+        let plan = default_opts.muse_request(&root, make_exec());
+        assert_eq!(plan.harness_role, Some(HarnessRole::WorkflowPlan));
+        assert_eq!(plan.mode, StepMode::ReadOnly);
+        assert_eq!(plan.permission, PermissionPosture::ReadOnly);
+    }
+
+    #[test]
+    fn muse_completed_read_only_session_requires_handoff_for_writable_default_but_unsettled_does_not()
+    -> Result<()> {
+        let (_dir, root) = crate::test_support::temp_git_repo();
+        let muse_path = root.join("muse.json");
+        let make_exec = || {
+            HarnessExecution::new(
+                HarnessExecutionControl::new(CancellationToken::new(), 0),
+                Default::default(),
+                HarnessExecutionWorkspace::new(None, Some(root.clone()), Default::default())
+                    .with_muse(Some(crate::muse::Recovery {
+                        path: muse_path.clone(),
+                        fresh: false,
+                    })),
+            )
+        };
+        let writable_opts = InteractiveLaunchOptions {
+            skill_source: None,
+            permissions: None,
+            agent_selection: None,
+            provider_command: false,
+            text_files: vec![],
+            review: None,
+            compact: false,
+            selections: None,
+            native_thread: None,
+            display_prompt: None,
+            submitted: None,
+            prompt: "apply fix".into(),
+            skill: None,
+            preset: InteractivePreset::Default,
+            harness_options: HarnessOptions {
+                approval_policy: Some(ApprovalPolicy::Auto),
+                ..Default::default()
+            },
+            image_attachments: Vec::new(),
+        };
+        let writable_req = writable_opts.muse_request(&root, make_exec());
+        let saved_state = |complete: bool| {
+            serde_json::json!({
+                "version": 2,
+                "owner": muse_path.as_str(),
+                "workspace": root.as_str(),
+                "cwd": root.as_str(),
+                "target": root.as_str(),
+                "invocation": "chat",
+                "policy": {
+                    "mode": "promptUnmatched",
+                    "write": false,
+                    "shell": false,
+                    "requested": "auto"
+                },
+                "session": "muse-session-1",
+                "cursor": "1",
+                "command": Uuid::now_v7(),
+                "turn": "turn-1",
+                "complete": complete,
+                "attempt": 0,
+                "prompt_sha256": null,
+                "result": null,
+                "model": null,
+                "effort": null,
+                "forked_from": null,
+                "turn_cursor": null,
+                "pending": null,
+                "clarification": false
+            })
+        };
+        write_json(&muse_path, &saved_state(true))?;
+        assert!(crate::muse::Recovery::needs_handoff(
+            &muse_path,
+            &writable_req
+        )?);
+
+        // An unsettled/interrupted Muse turn must not hand off automatically.
+        write_json(&muse_path, &saved_state(false))?;
+        assert!(!crate::muse::Recovery::needs_handoff(
+            &muse_path,
+            &writable_req
+        )?);
         Ok(())
     }
 }

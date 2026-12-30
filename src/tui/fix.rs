@@ -5,12 +5,13 @@ use crate::prompt_catalog::{PromptCatalog, PromptValues};
 // Only edit the generated instructions in the display copy. Evidence and
 // provider output may quote the very same shortcuts.
 pub(super) fn hide_legacy_workflow_retry(report: &mut String) {
-    const ACTIONS: &str = "Shift+F Try Again | Ask follow-up (read-only) | Esc Close";
+    const LEGACY_ACTIONS: &str = "Shift+F Try Again | Ask follow-up (read-only) | Esc Close";
+    const ACTIONS: &str = "Shift+F Try Again | Ask follow-up | Esc Close";
     const FALLBACK: &str = "Explain was unavailable. The root cause is uncertain. Review the recorded evidence before trying again.";
     const INTERRUPTED: &str = "Fix was interrupted during repair or verification. The result is uncertain. No request was resent. Review the saved task and any pending approval before choosing Resume or Try Again.";
     const BLOCKED: &str = "No repair or verification ran. Review the blocker and try again.";
 
-    if report.lines().next() == Some(ACTIONS) {
+    if matches!(report.lines().next(), Some(LEGACY_ACTIONS | ACTIONS)) {
         report.replace_range(.."Shift+F Try Again | ".len(), "");
         let mut end = report.lines().rev();
         if end.next() == Some(FALLBACK)

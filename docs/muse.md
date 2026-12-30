@@ -20,8 +20,11 @@ On Windows, Linux and macOS, Forgra starts every native `muse serve` host with `
 | Interactive Review with Auto | Enabled | Disabled | `promptUnmatched` |
 | Interactive Plan with Auto | Disabled | Disabled | `promptUnmatched` |
 | Workflow Review | Enabled | Disabled | `promptUnmatched` |
-| Workflow Plan, Ask, Classification and restricted diagnostics | Disabled | Disabled | `promptUnmatched` |
+| Workflow Plan, workflow Ask, Classification and restricted diagnostics | Disabled | Disabled | `promptUnmatched` |
+| Ask continuation in Plan mode | Disabled | Disabled | `promptUnmatched` |
 | Discovery, usage probes and forks | Disabled | Disabled | `promptUnmatched` |
+
+Interactive Ask continuations follow the interactive chat posture: Default mode is writable under Settings chat approval (`allowAll` or `onRequest`) or an explicit `/approval` choice, while Plan mode stays read-only. A completed read-only Ask session hands off to a fresh writable session with saved Ask context in the same tab; interrupted or retracted turns still require `/fresh` without automatic replay.
 
 ## Workflow corrections
 

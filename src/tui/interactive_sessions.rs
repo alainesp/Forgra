@@ -353,7 +353,6 @@ impl InteractiveSessionRecord {
                     return false;
                 };
                 approval.sandbox != CodexSandboxMode::ReadOnly
-                    && self.ask.is_none()
                     && self
                         .plan_launch(turn)
                         .is_none_or(|launch| !launch.restricted_read_only())
@@ -1895,7 +1894,6 @@ impl TuiApp {
         };
         if !chat.detached_by_clear
             || chat.is_draft
-            || chat.ask.is_some()
             || !matches!(chat.status, CodexSessionStatus::Idle)
             || chat.pending_first_send.is_some()
             || chat.pending_question.is_some()
@@ -1904,16 +1902,24 @@ impl TuiApp {
         {
             return;
         }
-        if self.interactive_sessions.iter().any(|r| {
-            r.id == chat.session_id
-                && r.live_tab_id == Some(tab_id)
-                && r.status.is_terminal()
-                && r.transcript_path
-                    .as_ref()
-                    .is_some_and(|path| path.is_file())
-                && self.can_reopen_chat(r)
-                && self.read_chat_replay(r).is_ok()
-        }) {
+        let releasable = if let Some(key) = chat.ask {
+            key.load(&self.state_dir)
+                .ok()
+                .flatten()
+                .is_some_and(|r| r.id == chat.session_id && r.status.is_terminal())
+        } else {
+            self.interactive_sessions.iter().any(|r| {
+                r.id == chat.session_id
+                    && r.live_tab_id == Some(tab_id)
+                    && r.status.is_terminal()
+                    && r.transcript_path
+                        .as_ref()
+                        .is_some_and(|path| path.is_file())
+                    && self.can_reopen_chat(r)
+                    && self.read_chat_replay(r).is_ok()
+            })
+        };
+        if releasable {
             self.cleanup_removed_tab(tab_id, index);
             self.tabs.remove(index);
             self.sync_active_tab_index_from_pane();
@@ -1967,122 +1973,6 @@ impl TuiApp {
             self.open_interactive_session_file(path.clone(), &record);
         } else {
             self.error_message = Some("session transcript is not available".to_owned());
-        }
-    }
-
-    pub(super) fn open_interactive_session_card_in_background(&mut self, session_id: Uuid) {
-        let Some(record) = self
-            .interactive_sessions
-            .iter()
-            .find(|record| record.id == session_id)
-            .cloned()
-        else {
-            let path = interactive_session_metadata_path(&self.state_dir, session_id);
-            if path.exists()
-                && let Err(error) = read_interactive_session(&path)
-            {
-                self.error_message = Some(format!("{error:#}"));
-            }
-            return;
-        };
-        if let Some(draft_id) = self.failed_chat_drafts.get(&session_id)
-            && let Some(tab_id) = self
-                .tabs
-                .iter()
-                .find(|tab| {
-                    matches!(&tab.kind, MainTabKind::CodexSession(chat) if chat.is_draft && chat.session_id == *draft_id)
-                })
-                .map(|tab| tab.id)
-        {
-            self.reinsert_background_tab(tab_id);
-            return;
-        }
-        if let Some(tab_id) = record.live_tab_id
-            && self.session_tab_matches(tab_id, session_id)
-        {
-            self.reinsert_background_tab(tab_id);
-            return;
-        }
-        if self.can_reopen_chat(&record) {
-            if let Err(error) = self.reopen_acp_session_in_background(&record) {
-                self.error_message = Some(format!("{error:#}"));
-            }
-            return;
-        }
-        if let Some(path) = record
-            .transcript_path
-            .as_ref()
-            .filter(|path| path.exists())
-            .or_else(|| record.log_paths.iter().find(|path| path.exists()))
-        {
-            self.open_interactive_session_file_in_background(path.clone(), &record);
-        } else {
-            self.error_message = Some("session transcript is not available".to_owned());
-        }
-    }
-
-    fn reinsert_background_tab(&mut self, tab_id: u64) {
-        if self.tab_by_id(tab_id).is_none() || self.pane_tree.pane_for_tab(tab_id).is_some() {
-            return;
-        }
-        if let Some(pane_id) = self.background_tab_pane_id() {
-            let _ = self.pane_tree.insert_tab_background(pane_id, tab_id);
-        }
-    }
-
-    fn open_interactive_session_file_in_background(
-        &mut self,
-        path: Utf8PathBuf,
-        record: &InteractiveSessionRecord,
-    ) {
-        let id = if let Some(tab_id) = self
-            .tabs
-            .iter()
-            .find(|tab| matches!(&tab.kind, MainTabKind::File(file) if file.path == path))
-            .map(|tab| tab.id)
-        {
-            self.reinsert_background_tab(tab_id);
-            tab_id
-        } else {
-            let tab = read_only_file_tab(&self.state_dir, path.clone(), 0, 0);
-            let id = self.next_tab_id;
-            self.push_tab_with_id_background(id, MainTabKind::File(tab));
-            id
-        };
-        let Some(MainTab {
-            kind: MainTabKind::File(tab),
-            ..
-        }) = self.tabs.iter_mut().find(|tab| tab.id == id)
-        else {
-            return;
-        };
-        if self.runtime_tx.is_some() && record.transcript_path.as_ref() == Some(&path) {
-            tab.transcript_max_scroll.get_or_insert(0);
-            self.task_artifact_views
-                .entry(id)
-                .or_default()
-                .entry(path)
-                .or_default()
-                .folds
-                .turn_ended = record.status.is_terminal();
-            return;
-        }
-        if record.transcript_path.as_ref() == Some(&path) && record.needs_transcript_replay() {
-            Self::restore_file_steering(record, tab);
-        }
-        tab.session_preview = tasks::ArtifactPreviewSource::session(&path, record);
-        self.task_artifact_preview_cache.remove(&id);
-        if tab.session_preview.is_some() {
-            tab.transcript_max_scroll.get_or_insert(0);
-            self.task_artifact_views
-                .entry(id)
-                .or_default()
-                .entry(path)
-                .or_default()
-                .folds
-                .turn_ended = record.status.is_terminal();
-        } else {
-            tab.transcript_max_scroll = None;
         }
     }
 

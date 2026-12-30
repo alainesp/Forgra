@@ -593,9 +593,6 @@ impl<H: Host> Host for ObservedHost<H> {
     fn interactive(&self) -> bool {
         self.inner.interactive()
     }
-    fn ask_checkout(&self) -> bool {
-        self.inner.ask_checkout()
-    }
     fn approval(&mut self, approval: &Resolution) -> Result<()> {
         self.inner.approval(approval)
     }

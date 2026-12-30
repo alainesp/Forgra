@@ -26,7 +26,7 @@ pub(super) fn scope(turn: &Turn<'_>, host: &impl Host) -> &'static str {
         return "inspect";
     }
     let role = host.role();
-    if host.ask_checkout() || matches!(role, Some(WorkflowAsk | WorkflowPlan | Replan)) {
+    if matches!(role, Some(WorkflowAsk | WorkflowPlan | Replan)) {
         return "research";
     }
     let Some(role) = role else {
@@ -279,5 +279,74 @@ impl<W: tokio::io::AsyncWrite + Unpin, R: tokio::io::AsyncRead + Unpin> Connecti
         );
         approval.provider_setting = mode.into();
         Ok(approval)
+    }
+}
+
+#[cfg(test)]
+mod scope_tests {
+    use super::*;
+
+    struct ScopeHost(Option<HarnessRole>);
+
+    impl Host for ScopeHost {
+        fn provider(&self) -> Provider {
+            Provider::Claude
+        }
+        fn role(&self) -> Option<HarnessRole> {
+            self.0
+        }
+        fn session(&mut self, _session: &Session) -> Result<()> {
+            Ok(())
+        }
+        async fn usage(
+            &mut self,
+            _usage: StepUsageMetrics,
+            _records: &[RequestUsageRecord],
+        ) -> Result<()> {
+            Ok(())
+        }
+        fn event(&mut self, _event: TranscriptEvent) -> Result<()> {
+            Ok(())
+        }
+        fn question(&mut self, _request: &AcpDialog) -> Result<PendingAnswer> {
+            bail!("unexpected question")
+        }
+    }
+
+    #[test]
+    fn claude_scope_uses_write_for_default_chat_and_research_for_plan_and_workflow_ask() {
+        let env = crate::project_environment::ProjectCommandEnvironment::default();
+        let opts = HarnessOptions::default();
+        let approval = Resolution::resolve(
+            &opts,
+            crate::harness_adapters::CodexSandboxMode::WorkspaceWrite,
+            true,
+        );
+        let turn = |read_only, plan| Turn {
+            approval: approval.clone(),
+            cwd: Utf8Path::new("."),
+            environment: &env,
+            options: &opts,
+            read_only,
+            plan,
+            prompt: "inspect",
+            images: &[],
+            resume: false,
+            session_file: None,
+            cancellation: CancellationToken::new(),
+            steer: None,
+        };
+        assert_eq!(
+            scope(&turn(false, false), &ScopeHost(Some(ImplementMedium))),
+            "write"
+        );
+        assert_eq!(
+            scope(&turn(true, true), &ScopeHost(Some(WorkflowPlan))),
+            "research"
+        );
+        assert_eq!(
+            scope(&turn(true, false), &ScopeHost(Some(WorkflowAsk))),
+            "research"
+        );
     }
 }

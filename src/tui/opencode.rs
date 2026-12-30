@@ -32,13 +32,6 @@ impl Snapshot {
             .join(self.id.to_string())
             .join("text.txt")
     }
-    pub(super) fn copy_from_ask(&self, base: &Utf8Path, key: AskKey) -> Result<Self> {
-        Ok(Self {
-            text: self.load(base, Some(key))?,
-            ..self.clone()
-        })
-    }
-
     pub(super) fn load(&self, base: &Utf8Path, ask: Option<AskKey>) -> Result<String> {
         let path = self.location(base, ask);
         let roots =

@@ -82,21 +82,31 @@ async fn fix_interrupted_repair_is_reported_once_and_missing_source_copy_is_retr
 fn fix_legacy_retry_hints_are_hidden_only_in_generated_positions() {
     use super::super::fix::hide_legacy_workflow_retry;
 
-    let actions = "Shift+F Try Again | Ask follow-up (read-only) | Esc Close";
     let interrupted = "Fix was interrupted during repair or verification. The result is uncertain. No request was resent. Review the saved task and any pending approval before choosing Resume or Try Again.";
     let fallback = "Explain was unavailable. The root cause is uncertain. Review the recorded evidence before trying again.";
     for newline in ["\n", "\r\n"] {
-        let evidence = format!(
-            "## Failure and supporting evidence\n\n{actions}\n{interrupted}\n{fallback}\nTry Again"
-        );
-        let mut report = format!("{actions}\n\n# Fix investigation for task\n\n{evidence}\n\n## Likely cause and remaining blockers\n\n{fallback}").replace('\n', newline);
-        hide_legacy_workflow_retry(&mut report);
-        assert_eq!(report, format!("Ask follow-up (read-only) | Esc Close\n\n# Fix investigation for task\n\n{evidence}\n\n## Likely cause and remaining blockers\n\nExplain was unavailable. The root cause is uncertain. Review the recorded evidence.").replace('\n', newline));
-        let mut report = format!("# Fix investigation for task\n\n{interrupted}\n\n{evidence}")
-            .replace('\n', newline);
-        let expected = report.replacen("Resume or Try Again.", "Resume.", 1);
-        hide_legacy_workflow_retry(&mut report);
-        assert_eq!(report, expected);
+        for (actions, expected_actions) in [
+            (
+                "Shift+F Try Again | Ask follow-up (read-only) | Esc Close",
+                "Ask follow-up (read-only) | Esc Close",
+            ),
+            (
+                "Shift+F Try Again | Ask follow-up | Esc Close",
+                "Ask follow-up | Esc Close",
+            ),
+        ] {
+            let evidence = format!(
+                "## Failure and supporting evidence\n\n{actions}\n{interrupted}\n{fallback}\nTry Again"
+            );
+            let mut report = format!("{actions}\n\n# Fix investigation for task\n\n{evidence}\n\n## Likely cause and remaining blockers\n\n{fallback}").replace('\n', newline);
+            hide_legacy_workflow_retry(&mut report);
+            assert_eq!(report, format!("{expected_actions}\n\n# Fix investigation for task\n\n{evidence}\n\n## Likely cause and remaining blockers\n\nExplain was unavailable. The root cause is uncertain. Review the recorded evidence.").replace('\n', newline));
+            let mut report = format!("# Fix investigation for task\n\n{interrupted}\n\n{evidence}")
+                .replace('\n', newline);
+            let expected = report.replacen("Resume or Try Again.", "Resume.", 1);
+            hide_legacy_workflow_retry(&mut report);
+            assert_eq!(report, expected);
+        }
     }
 }
 

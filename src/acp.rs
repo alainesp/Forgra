@@ -554,9 +554,6 @@ pub(crate) trait Host {
     fn interactive(&self) -> bool {
         false
     }
-    fn ask_checkout(&self) -> bool {
-        false
-    }
     fn approval(&mut self, _approval: &Resolution) -> Result<()> {
         Ok(())
     }

@@ -1074,7 +1074,6 @@ pub(super) async fn run_acp_chat_persistent(
         .map(|registration| registration.handle.clone());
     let mut host = super::acp_chat::ChatHost {
         tools: LiveTools::default(),
-        ask_role: launch.ask_role,
         compact: launch.options.compact,
         fallback: launch.fallback,
         context,
@@ -1085,7 +1084,7 @@ pub(super) async fn run_acp_chat_persistent(
         live_usage: live_handle.clone(),
     };
     let options = launch.options.clone();
-    let (approval, read_only) = launch.options.turn_approval(false);
+    let (approval, read_only) = launch.options.turn_approval();
     let resume = !handoff && (launch.thread_id.is_some() || path.try_exists()?);
     let proposing = !options.provider_command && is_plan_request(&options);
     let mut prompt = if options.compact {

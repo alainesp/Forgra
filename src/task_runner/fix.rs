@@ -131,12 +131,12 @@ pub(crate) async fn finish(
     };
     let (actions, fallback) = if origin.item.is_some() {
         (
-            "Shift+F Try Again | Q Open Queue | Ask follow-up (read-only) | Esc Close",
+            "Shift+F Try Again | Q Open Queue | Ask follow-up | Esc Close",
             "Explain was unavailable. The root cause is uncertain. Review the recorded evidence before trying again.",
         )
     } else {
         (
-            "Ask follow-up (read-only) | Esc Close",
+            "Ask follow-up | Esc Close",
             "Explain was unavailable. The root cause is uncertain. Review the recorded evidence.",
         )
     };

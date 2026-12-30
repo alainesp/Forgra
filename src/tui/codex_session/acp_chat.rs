@@ -29,7 +29,6 @@ pub(super) fn insert_prompt_notice(tab: &mut CodexSessionTab, notice: Transcript
 
 pub(super) struct ChatHost<'a> {
     pub(super) tools: LiveTools,
-    pub(super) ask_role: HarnessRole,
     pub(super) compact: bool,
     pub(super) fallback: Option<Uuid>,
     pub(super) context: CodexSessionTurnContext<'a>,
@@ -85,15 +84,9 @@ impl Host for ChatHost<'_> {
         crate::acp::provider::Provider::from_harness(self.context.harness.harness_kind())
     }
     fn role(&self) -> Option<HarnessRole> {
-        if self.context.ask.is_some() {
-            return Some(self.ask_role);
-        }
         Some(composer::interactive_preset_role(
             self.context.options.preset,
         ))
-    }
-    fn ask_checkout(&self) -> bool {
-        self.context.ask.is_some()
     }
     fn form_generation(&self) -> Option<u64> {
         Some(self.context.identity.turn_generation)
@@ -245,6 +238,18 @@ impl Host for ChatHost<'_> {
     }
 }
 
+fn copilot_ask_permissions_changed(
+    session: &Session,
+    read_only: bool,
+    options: &HarnessOptions,
+) -> bool {
+    let full_access = !read_only && options.full_access_requested();
+    session
+        .copilot
+        .as_ref()
+        .is_none_or(|state| state.read_only != read_only || state.full_access != full_access)
+}
+
 pub(super) async fn run_acp_chat(
     mut launch: CodexSessionTurnLaunch,
     app_tx: mpsc::UnboundedSender<TuiMessage>,
@@ -285,7 +290,6 @@ pub(super) async fn run_acp_chat(
         .map(|registration| registration.handle.clone());
     let mut host = ChatHost {
         tools: LiveTools::default(),
-        ask_role: launch.ask_role,
         compact: launch.options.compact,
         fallback: launch.fallback,
         context,
@@ -296,18 +300,18 @@ pub(super) async fn run_acp_chat(
         live_usage: live_handle,
     };
     let mut options = launch.options.clone();
-    let (approval, read_only) = launch.options.turn_approval(launch.ask.is_some());
+    let (approval, read_only) = launch.options.turn_approval();
     let read_only = read_only
         || (launch.harness == InteractiveHarness::Copilot
             && launch.options.preset.read_only_intent());
-    let build_turn = |resume, steer| acp::Turn {
+    let build_turn = |resume, steer, prompt| acp::Turn {
         approval: approval.clone(),
         cwd: &launch.cwd,
         environment: &launch.project_environment,
         options: &launch.options.harness_options,
         read_only,
         plan: launch.options.preset == InteractivePreset::Plan,
-        prompt: "",
+        prompt,
         images: &[],
         resume,
         session_file: Some(&path),
@@ -316,21 +320,44 @@ pub(super) async fn run_acp_chat(
     };
     let mut prepared = None;
     let mut resume = if let Some(key) = launch.ask {
-        let can_resume = !launch.fresh_ask && key.acp_resume(&launch.state_dir, &launch.cwd)?;
+        let mut can_resume = !launch.fresh_ask && key.acp_resume(&launch.state_dir, &launch.cwd)?;
+        let mut permissions_changed = false;
+        if can_resume && launch.harness == InteractiveHarness::Copilot {
+            let session = read_json::<Session>(&path)?;
+            if copilot_ask_permissions_changed(&session, read_only, &launch.options.harness_options)
+            {
+                can_resume = false;
+                permissions_changed = true;
+            }
+        }
+        let prepare_prompt = if launch.options.provider_command {
+            launch.options.prompt.as_str()
+        } else {
+            ""
+        };
         if can_resume {
             prepared = tokio::select! {
                 _=launch.cancellation_token.cancelled()=>return Ok(CodexSessionEvent::Stopped),
-                result = acp::prepare(build_turn(true, None), &mut host) => match launch.harness {
+                result = acp::prepare(build_turn(true, None, prepare_prompt), &mut host) => match launch.harness {
                     InteractiveHarness::Claude => Some(result?),
                     _ => result.ok(),
                 },
             };
         }
         let mut notice = if prepared.is_none() {
-            let message = key.saved_context(&launch.state_dir, &mut options)?;
+            let mut message = key.saved_context(&launch.state_dir, &mut options)?;
+            if permissions_changed {
+                message = format!("Copilot permissions changed. {message}");
+            }
+            let fresh_prompt =
+                if launch.options.provider_command && options.prompt.starts_with("/provider ") {
+                    options.prompt.as_str()
+                } else {
+                    ""
+                };
             prepared = Some(tokio::select! {
                 _=launch.cancellation_token.cancelled()=>return Ok(CodexSessionEvent::Stopped),
-                result=acp::prepare(build_turn(false,None),&mut host)=>result?,
+                result=acp::prepare(build_turn(false,None,fresh_prompt),&mut host)=>result?,
             });
             Some(message)
         } else {
@@ -358,7 +385,7 @@ pub(super) async fn run_acp_chat(
         && let Some(name) = &options.skill
     {
         anyhow::ensure!(
-            !read_only && launch.ask.is_none() && options.preset == InteractivePreset::Default,
+            !read_only && options.preset == InteractivePreset::Default,
             "Claude Code skills require a writable Default chat"
         );
         crate::skills::SkillRegistry::claude(&launch.cwd)?.require(name)?;
@@ -369,7 +396,7 @@ pub(super) async fn run_acp_chat(
         && let Some(name) = &options.skill
     {
         anyhow::ensure!(
-            !read_only && launch.ask.is_none() && options.preset == InteractivePreset::Default,
+            !read_only && options.preset == InteractivePreset::Default,
             "Copilot skills require a writable Default chat"
         );
         let registry = crate::skills::SkillRegistry::copilot(&launch.cwd)?;
@@ -442,10 +469,9 @@ pub(super) async fn run_acp_chat(
         prompt.push_str("\n\nEnclose the complete final proposed plan in <proposed_plan>...</proposed_plan>. Never use these tags for questions, progress updates or ordinary replies.");
     }
     let turn = acp::Turn {
-        prompt: &prompt,
         images: &options.image_attachments,
         options: &options.harness_options,
-        ..build_turn(resume, launch.steer.take())
+        ..build_turn(resume, launch.steer.take(), &prompt)
     };
     let result = if prepared.is_some() {
         acp::run_prepared(turn, &mut host, Duration::ZERO, prepared).await
@@ -958,28 +984,9 @@ impl TuiApp {
         &mut self,
         record: &InteractiveSessionRecord,
     ) -> Result<()> {
-        self.reopen_acp_session_with_presentation(record, true)
-    }
-
-    pub(in crate::tui) fn reopen_acp_session_in_background(
-        &mut self,
-        record: &InteractiveSessionRecord,
-    ) -> Result<()> {
-        self.reopen_acp_session_with_presentation(record, false)
-    }
-
-    fn reopen_acp_session_with_presentation(
-        &mut self,
-        record: &InteractiveSessionRecord,
-        foreground: bool,
-    ) -> Result<()> {
         let id = self.next_tab_id;
         let tab = self.build_saved_chat(record, id, false)?;
-        if foreground {
-            self.push_tab_with_id_dashboard_pane(id, MainTabKind::CodexSession(Box::new(tab)));
-        } else {
-            self.push_tab_with_id_background(id, MainTabKind::CodexSession(Box::new(tab)));
-        }
+        self.push_tab_with_id_dashboard_pane(id, MainTabKind::CodexSession(Box::new(tab)));
         if self.runtime_tx.is_some() {
             self.request_chat_history(id, true);
         }
@@ -1266,7 +1273,6 @@ mod permission_tests {
         };
         ChatHost {
             tools: LiveTools::default(),
-            ask_role: HarnessRole::WorkflowAsk,
             compact: false,
             fallback: None,
             context: CodexSessionTurnContext {
@@ -1557,5 +1563,95 @@ mod permission_tests {
             app_rx.try_recv().is_err(),
             "unusable permission opened a question"
         );
+    }
+
+    #[test]
+    fn ask_chat_host_maps_mode_role_like_standalone_chat() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = Utf8PathBuf::from_path_buf(temp.path().to_path_buf()).unwrap();
+        for (preset, expected) in [
+            (InteractivePreset::Default, HarnessRole::ImplementMedium),
+            (InteractivePreset::Plan, HarnessRole::WorkflowPlan),
+        ] {
+            let mut options = launch_options(ApprovalPolicy::FullAccess);
+            options.preset = preset;
+            let (app_tx, _app_rx) = mpsc::unbounded_channel();
+            let buffer =
+                shared_codex_session_output_buffer(1, root.join("session.md"), app_tx.clone());
+            let mut host = chat_host(&root, &options, &buffer, Some(ask_key()), app_tx);
+            host.context.harness = InteractiveHarness::Claude;
+            assert_eq!(host.role(), Some(expected));
+        }
+    }
+
+    #[test]
+    fn copilot_ask_permission_handoff_detects_read_only_and_full_access_changes() {
+        let session = |read_only, full_access| Session {
+            provider: Some(HarnessKind::Copilot),
+            copilot: Some(
+                serde_json::from_value(json!({
+                    "read_only": read_only,
+                    "full_access": full_access,
+                    "pending": false
+                }))
+                .unwrap(),
+            ),
+            session_id: "copilot-session".into(),
+            cwd: Utf8PathBuf::from("/repo"),
+            last_session_usd: None,
+            opencode_context: None,
+            images: None,
+            commands: Value::Null,
+            config: Value::Null,
+            completed_compaction_ids: Default::default(),
+            writable_agent: None,
+        };
+        let auto = HarnessOptions {
+            approval_policy: Some(ApprovalPolicy::Auto),
+            ..Default::default()
+        };
+        let full = HarnessOptions {
+            approval_policy: Some(ApprovalPolicy::FullAccess),
+            ..Default::default()
+        };
+
+        // Legacy read-only -> writable Default (Auto or Full Access) requires handoff.
+        assert!(copilot_ask_permissions_changed(
+            &session(true, false),
+            false,
+            &auto
+        ));
+        assert!(copilot_ask_permissions_changed(
+            &session(true, false),
+            false,
+            &full
+        ));
+        // Switching /approval between Auto and Full Access in Default mode requires handoff.
+        assert!(copilot_ask_permissions_changed(
+            &session(false, false),
+            false,
+            &full
+        ));
+        assert!(copilot_ask_permissions_changed(
+            &session(false, true),
+            false,
+            &auto
+        ));
+        // Matching posture resumes directly.
+        assert!(!copilot_ask_permissions_changed(
+            &session(false, false),
+            false,
+            &auto
+        ));
+        assert!(!copilot_ask_permissions_changed(
+            &session(false, true),
+            false,
+            &full
+        ));
+        assert!(!copilot_ask_permissions_changed(
+            &session(true, false),
+            true,
+            &auto
+        ));
     }
 }

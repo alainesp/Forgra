@@ -1,5 +1,5 @@
-//! Interactive turns freeze permissions at submission. Ask continuations have
-//! their own saved contract.
+//! Interactive turns freeze permissions at submission. Ask continuations use
+//! the same permission snapshots and reconciliation as standalone chats.
 use super::*;
 use crate::harness_adapters::approval::Resolution;
 use crate::runtime_config::load_validated_forgra_config;
@@ -316,8 +316,8 @@ impl InteractiveLaunchOptions {
         Ok(())
     }
 
-    pub(super) fn turn_approval(&self, ask: bool) -> (Resolution, bool) {
-        let restricted = ask || self.restricted_read_only();
+    pub(super) fn turn_approval(&self) -> (Resolution, bool) {
+        let restricted = self.restricted_read_only();
         let approval = match &self.permissions {
             Some(snapshot) => snapshot.resolve(),
             None => Resolution::resolve(
@@ -332,7 +332,7 @@ impl InteractiveLaunchOptions {
         };
         let mut approval = approval;
         if restricted && approval.effective.is_provider_auto() {
-            approval.fallback("Ask continuations and restricted turns use local Auto");
+            approval.fallback("Restricted turns use local Auto");
         }
         let read_only = restricted || approval.sandbox == Sandbox::ReadOnly;
         (approval, read_only)

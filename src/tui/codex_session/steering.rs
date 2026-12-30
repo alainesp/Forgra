@@ -189,7 +189,6 @@ impl TuiApp {
                         .is_some_and(|r| r.id == session && r.status.is_running()),
                 "Ask session changed"
             );
-            key.apply_approval(&self.state_dir, tab.harness, &mut launch.harness_options)?;
         } else if tab.harness.is_acp() {
             let session = tab.acp_settings.as_ref();
             let (model, effort) = session

@@ -75,95 +75,6 @@ pub(super) fn ask_executions(metadata: &TaskMetadata) -> impl Iterator<Item = As
         })
 }
 
-#[derive(Default)]
-pub(super) struct AskImplementation {
-    pub background: String,
-    pub exchanges: usize,
-    pub omitted: usize,
-    pub images: Vec<ComposerImageAttachment>,
-    pub files: Vec<opencode::Snapshot>,
-    pub missing: usize,
-}
-
-impl AskImplementation {
-    fn add_image(&mut self, image: &HarnessImageAttachment, path: Result<Utf8PathBuf>) {
-        let read = || -> Result<_> {
-            anyhow::ensure!(
-                self.images.len() < COMPOSER_IMAGE_ATTACHMENT_LIMIT
-                    && image.size_bytes <= COMPOSER_IMAGE_ATTACHMENT_MAX_BYTES as u64
-                    && image.mime_type == "image/png",
-                "Unsupported image"
-            );
-            let path = path?;
-            anyhow::ensure!(
-                fs::metadata(&path)?.len() == image.size_bytes,
-                "Changed image"
-            );
-            let expected = image
-                .path
-                .file_stem()
-                .and_then(|s| s.split_once("-sha256-"))
-                .context("Missing image digest")?
-                .1;
-            let png_bytes = fs::read(path)?;
-            anyhow::ensure!(
-                crate::hashing::sha256_hex(&png_bytes) == expected,
-                "Changed image"
-            );
-            let dimensions = image::ImageReader::with_format(
-                std::io::Cursor::new(&png_bytes),
-                image::ImageFormat::Png,
-            )
-            .into_dimensions()?;
-            anyhow::ensure!(dimensions == (image.width, image.height), "Changed image");
-            Ok(ComposerImageAttachment {
-                name: image.name.clone(),
-                width: image.width,
-                height: image.height,
-                size_bytes: image.size_bytes,
-                png_bytes,
-            })
-        };
-        match read() {
-            Ok(image) => self.images.push(image),
-            Err(_) => self.missing += 1,
-        }
-    }
-}
-
-#[cfg(test)]
-#[test]
-fn ask_handoff_image_requires_matching_digest_even_for_same_size_png() {
-    let (_temp, root) = crate::test_support::temp_utf8_dir();
-    let path = root.join("image-01.png");
-    let write = |color| {
-        image::RgbaImage::from_pixel(1, 1, image::Rgba(color))
-            .save(&path)
-            .unwrap();
-        fs::read(&path).unwrap()
-    };
-    let original = write([255, 0, 0, 255]);
-    let mut image = HarnessImageAttachment {
-        name: "image.png".into(),
-        path: path.clone(),
-        mime_type: "image/png".into(),
-        width: 1,
-        height: 1,
-        size_bytes: original.len() as u64,
-    };
-    let mut context = AskImplementation::default();
-    context.add_image(&image, Ok(path.clone()));
-    let digest = crate::hashing::sha256_hex(&original);
-    image.path = format!("image-01-sha256-{digest}.png").into();
-    context.add_image(&image, Ok(path.clone()));
-    let replacement = write([0, 255, 0, 255]);
-    assert_eq!(original.len(), replacement.len());
-    context.add_image(&image, Ok(path));
-    assert_eq!(context.missing, 2);
-    assert_eq!(context.images.len(), 1);
-    assert_eq!(context.images[0].png_bytes, original);
-}
-
 pub(super) fn conversation_reply(
     turn: &InteractiveSessionTurnRecord,
     events: &[TranscriptEvent],
@@ -204,108 +115,6 @@ pub(super) fn conversation_reply(
 }
 
 impl AskKey {
-    pub(super) fn implementation_context(
-        self,
-        base: &Utf8Path,
-        session: Uuid,
-        generation: u64,
-        proposal: &str,
-    ) -> Result<AskImplementation> {
-        use crate::log_redaction::redact_transcript_text as redact;
-        let (store, metadata) = self.validated_task(base)?;
-        let record = self.load(base)?.context("Missing Ask conversation")?;
-        let ask = record.ask.as_ref().context("Missing Ask identity")?;
-        anyhow::ensure!(
-            record.id == session
-                && record
-                    .turns
-                    .last()
-                    .is_some_and(|t| t.turn_generation == Some(generation)
-                        && t.status == InteractiveSessionTurnStatus::Completed
-                        && ask
-                            .launches
-                            .get(&t.index)
-                            .is_some_and(|l| l.preset == InteractivePreset::Plan)),
-            "Stale Ask proposal"
-        );
-        let mut context = AskImplementation {
-            background: format!(
-                "Original Ask question\n{}\n\nOriginal Ask answer\n{}",
-                redact(question(&metadata)),
-                redact(&self.answer(&store)?)
-            ),
-            ..Default::default()
-        };
-        let proposal = redact(proposal);
-        let mut history = Vec::new();
-        let mut remaining = HISTORY_BUDGET;
-        let completed = record
-            .turns
-            .iter()
-            .rev()
-            .filter(|t| t.status == InteractiveSessionTurnStatus::Completed);
-        let total = completed.clone().count();
-        for turn in completed {
-            let launch = ask.launches.get(&turn.index).context("Missing Ask input")?;
-            let events = self.plan_events(base, turn.index)?;
-            let mut text = conversation_reply(turn, &events, record.harness);
-            let prompt = launch.display_prompt.as_deref().unwrap_or(&launch.prompt);
-            if record.harness != InteractiveHarness::Codex {
-                text = text
-                    .replace("<proposed_plan>", "")
-                    .replace("</proposed_plan>", "");
-            }
-            let exchange = redact(&format!("\n\nUser\n{prompt}\n\nAssistant\n{text}"))
-                .replace(&proposal, "[approved plan above]");
-            if exchange.len() > remaining {
-                break;
-            }
-            remaining -= exchange.len();
-            history.push(exchange);
-            for input in std::iter::once(launch).chain(
-                turn.steering
-                    .iter()
-                    .filter(|s| s.status == crate::acp::Delivery::Accepted)
-                    .map(|s| &s.launch),
-            ) {
-                for image in &input.image_attachments {
-                    context.add_image(image, self.saved_image(base, image));
-                }
-                for file in &input.text_files {
-                    if matches!(
-                        record.harness,
-                        InteractiveHarness::OpenCode | InteractiveHarness::Claude
-                    ) && let Ok(copy) = file.copy_from_ask(base, self)
-                    {
-                        context.files.push(copy);
-                        if opencode::validate(&context.files).is_ok() {
-                            continue;
-                        }
-                        context.files.pop();
-                    }
-                    context.missing += 1;
-                }
-            }
-        }
-        if let Some(input) = metadata.input {
-            for image in &input.image_attachments {
-                context.add_image(
-                    image,
-                    crate::task_runner::workflow_image_attachment_request_path(&store, &image.path),
-                );
-            }
-        }
-        context.exchanges = history.len();
-        context.omitted = total - history.len();
-        for exchange in history.into_iter().rev() {
-            context.background.push_str(&exchange);
-        }
-        context.background = context
-            .background
-            .replace(&proposal, "[approved plan above]");
-        Ok(context)
-    }
-
     fn answer_path(self, store: &ArtifactStore) -> Result<Utf8PathBuf> {
         if report_execution(store, &store.read_metadata()?) == Some(self) {
             let roots =
@@ -428,32 +237,6 @@ impl AskKey {
             "Ask chat",
         )?;
         Ok((store, metadata))
-    }
-
-    pub(super) fn apply_approval(
-        self,
-        base: &Utf8Path,
-        harness: InteractiveHarness,
-        options: &mut HarnessOptions,
-    ) -> Result<()> {
-        restrict_ask(options);
-        if harness == InteractiveHarness::OpenCode {
-            let (_, metadata) = self.validated_task(base)?;
-            if crate::diagnostic::origin(&metadata).is_some() {
-                options.opencode_agent = None;
-                return Ok(());
-            }
-            if metadata.runtime_options.as_ref().is_some_and(|opts| {
-                opts.profile_approvals
-                    .get(&HarnessRole::WorkflowAsk)
-                    .copied()
-                    .flatten()
-                    == Some(ApprovalPolicy::FullAccess)
-            }) {
-                options.approval_policy = Some(ApprovalPolicy::FullAccess);
-            }
-        }
-        Ok(())
     }
 
     pub fn checkout(self, base: &Utf8Path, target: &Utf8Path) -> Result<Utf8PathBuf> {
@@ -609,15 +392,29 @@ pub(super) fn bounded_ask_history(
     let mut remaining = 16 * 1024 * 1024usize;
     let mut tools = Vec::new();
     let lengths = std::cell::RefCell::new(Vec::new());
+    let original_path = (key.sequence != 0)
+        .then(|| store.execution(key.sequence).map(|e| e.transcript_path()))
+        .transpose()?;
     let mut read = |path: &Utf8Path| -> Result<Vec<TranscriptEvent>> {
         let Some(&(size, offset)) = files.get(path) else {
             return Ok(Vec::new());
         };
-        let mut source = match tasks::indexed_history_at(path, &local, copying, Some(size), offset)?
-        {
+        let session = (original_path.as_deref() != Some(path)).then_some(record);
+        let mut source = match tasks::indexed_session_history(
+            path,
+            &local,
+            copying,
+            Some(size),
+            offset,
+            session,
+        )? {
             Some(source) => source,
             None => {
-                let mut source = tasks::SemanticTranscriptSource::from_replay(events(path)?);
+                let mut raw = events(path)?;
+                if let Some(session) = session {
+                    super::codex_session::project_saved_commands(session, &mut raw);
+                }
+                let mut source = tasks::SemanticTranscriptSource::from_replay(raw);
                 for pos in &mut source.event_offsets {
                     *pos += offset;
                 }
@@ -979,13 +776,7 @@ fn initial_settings(
     if harness == InteractiveHarness::Codex && options.effort.is_none() {
         options.effort = Some(options.codex_effort_for_role(Some(role)).to_owned());
     }
-    restrict_ask(&mut options);
     options
-}
-
-pub(super) fn restrict_ask(options: &mut HarnessOptions) {
-    options.codex_sandbox = Some(CodexSandboxMode::ReadOnly);
-    options.approval_policy = Some(ApprovalPolicy::Auto);
 }
 
 impl TuiApp {
@@ -1041,20 +832,36 @@ impl TuiApp {
             let mut config = self.composer.config();
             config.mode = ComposerMode::Interactive;
             config.interactive_harness = harness;
+            let mut approval = None;
             if let Some(record) = self.interactive_sessions.iter().find(|r| r.id == id)
                 && let Some(ask) = &record.ask
             {
-                config.interactive_preset = record
-                    .composer_settings
-                    .as_ref()
+                let saved = record.composer_settings.as_ref();
+                config.interactive_preset = saved
                     .map(|(preset, _)| preset.persistent())
-                    .unwrap_or_default();
+                    .unwrap_or(InteractivePreset::Default);
                 let target = config.targets.entry(harness).or_default();
                 target.model.clone_from(&ask.settings.model);
                 target.effort.clone_from(&ask.settings.effort);
                 target.codex_service_tier = ask.settings.codex_service_tier;
+                if harness == InteractiveHarness::OpenCode {
+                    target.agent_selection = record
+                        .agent_selection
+                        .clone()
+                        .unwrap_or(AgentSelection::Inherit);
+                }
+                if let Some((_, settings)) = saved {
+                    // Legacy saved Ask sessions stored the old forced read-only
+                    // contract. Treat that as unpinned so Settings chat approval
+                    // applies, while preserving explicit /approval pins.
+                    approval = (settings.codex_sandbox != Some(CodexSandboxMode::ReadOnly))
+                        .then_some(settings.approval_policy)
+                        .flatten();
+                }
             }
-            ComposerState::from_config_with_history(config, Vec::new())
+            let mut draft = ComposerState::from_config_with_history(config, Vec::new());
+            draft.chat_approval = approval;
+            draft
         });
         if ask.is_none() {
             draft
@@ -1110,6 +917,7 @@ impl TuiApp {
             }
             self.activate_tab_by_id(tab_id);
             if let Some(tab) = self.codex_session_tab_mut_by_id(tab_id) {
+                tab.detached_by_clear = false;
                 tab.pending_fold_reveal = None;
                 tab.follow_tail = true;
             }
@@ -1216,7 +1024,7 @@ impl TuiApp {
             r
         };
         record.attach_live_tab(tab_id);
-        let replies = if background {
+        let mut replies = if background {
             Vec::new()
         } else {
             replay_replies(
@@ -1227,6 +1035,7 @@ impl TuiApp {
                 (true, true, &Default::default()),
             )?
         };
+        super::codex_session::project_saved_commands(&record, &mut replies);
         let buffer = shared_codex_session_output_buffer(
             tab_id,
             paths.markdown.clone(),
@@ -1237,7 +1046,7 @@ impl TuiApp {
         let mut tab = CodexSessionTab::new(
             harness,
             record.id,
-            "Ask (read-only)".into(),
+            "Ask".into(),
             cwd,
             state_dir,
             environment,
@@ -1418,7 +1227,7 @@ impl AskKey {
             );
         }
         let mut prompt = format!(
-            "Previous read-only conversation:\n\nUser:\n{}\n\nAssistant:\n{answer}",
+            "Previous Ask conversation:\n\nUser:\n{}\n\nAssistant:\n{answer}",
             question(&metadata)
         );
         for exchange in history.into_iter().rev() {
@@ -1473,7 +1282,7 @@ impl AskKey {
                         .ask
                         .as_ref()
                         .is_some_and(|ask| ask.first_turn == 0 && ask.thread_id.is_none()),
-                "Claude Code continuation unavailable. Use /fresh <question> to continue with saved read-only context."
+                "Claude Code continuation unavailable. Use /fresh <question> to continue with saved Ask context."
             );
             return Ok(false);
         };

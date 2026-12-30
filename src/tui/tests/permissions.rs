@@ -25,7 +25,7 @@ fn interactive_permissions_outside_review_honors_configured_policy() -> anyhow::
         let mut options = codex_launch_options("inspect");
         options.preset = Review;
         options.capture_permissions(&root, provider, &app.composer)?;
-        let (approval, read_only) = options.turn_approval(false);
+        let (approval, read_only) = options.turn_approval();
         assert!(read_only);
         assert_eq!(approval.requested, Auto);
         assert_eq!(approval.sandbox, ReadOnly);
@@ -53,7 +53,7 @@ fn dangerous_codex_sandbox_is_ignored_for_auto_and_honored_for_full_access() -> 
     write_tui_config(&root, r#"{"chats":{"default_mode_approval":"auto"}}"#);
     let mut options = codex_launch_options("inspect");
     options.capture_permissions(&root, Codex, &app.composer)?;
-    let (approval, read_only) = options.turn_approval(false);
+    let (approval, read_only) = options.turn_approval();
     assert!(!read_only);
     assert_eq!(approval.requested, Auto);
     assert_eq!(
@@ -69,7 +69,7 @@ fn dangerous_codex_sandbox_is_ignored_for_auto_and_honored_for_full_access() -> 
     );
     let mut options = codex_launch_options("inspect");
     options.capture_permissions(&root, Codex, &app.composer)?;
-    let (approval, read_only) = options.turn_approval(false);
+    let (approval, read_only) = options.turn_approval();
     assert!(!read_only);
     assert_eq!(approval.requested, FullAccess);
     assert_eq!(
@@ -93,7 +93,7 @@ fn requested_approval(
     let mut options = codex_launch_options("inspect");
     options.preset = preset;
     options.capture_permissions(root, provider, &app.composer)?;
-    Ok(options.turn_approval(false).0.requested)
+    Ok(options.turn_approval().0.requested)
 }
 
 #[test]
@@ -188,7 +188,7 @@ fn codex_default_full_access_setting_applies_without_trust_grants() -> anyhow::R
 
     let mut options = codex_launch_options("inspect");
     options.capture_permissions(&root, Codex, &app.composer)?;
-    let (approval, _) = options.turn_approval(false);
+    let (approval, _) = options.turn_approval();
     assert_eq!(approval.requested, FullAccess);
     assert_eq!(
         approval.effective,
@@ -209,18 +209,18 @@ fn opencode_chat_override_priority_and_setting_fallback() -> anyhow::Result<()> 
 
     let mut options = codex_launch_options("inspect");
     options.capture_permissions(&root, OpenCode, &app.composer)?;
-    assert_eq!(options.turn_approval(false).0.requested, FullAccess);
+    assert_eq!(options.turn_approval().0.requested, FullAccess);
 
     let mut pinned = app.composer.clone();
     pinned.chat_approval = Some(Auto);
     let mut options = codex_launch_options("inspect");
     options.capture_permissions(&root, OpenCode, &pinned)?;
-    assert_eq!(options.turn_approval(false).0.requested, Auto);
+    assert_eq!(options.turn_approval().0.requested, Auto);
 
     pinned.chat_approval = None;
     let mut options = codex_launch_options("inspect");
     options.capture_permissions(&root, OpenCode, &pinned)?;
-    assert_eq!(options.turn_approval(false).0.requested, FullAccess);
+    assert_eq!(options.turn_approval().0.requested, FullAccess);
     Ok(())
 }
 
@@ -256,6 +256,6 @@ fn interactive_permissions_dashboard_rechecks_reused_draft_override() -> anyhow:
     app.handle_key(enter(), &tx, &logs)?;
     let launches = app.captured_chat_launches.as_ref().unwrap();
     assert_eq!(launches.len(), 1);
-    assert_eq!(launches[0].turn_approval(false).0.requested, FullAccess);
+    assert_eq!(launches[0].turn_approval().0.requested, FullAccess);
     Ok(())
 }

@@ -23,14 +23,10 @@ fn codex_session_start_params_default_to_implement_effort() {
     };
 
     let thread_params =
-        codex_session_thread_start_params(&root, &options, &options.turn_approval(false).0);
-    let turn_params = codex_session_turn_start_params(
-        &root,
-        &options,
-        "thread_fake",
-        &options.turn_approval(false).0,
-    )
-    .unwrap();
+        codex_session_thread_start_params(&root, &options, &options.turn_approval().0);
+    let turn_params =
+        codex_session_turn_start_params(&root, &options, "thread_fake", &options.turn_approval().0)
+            .unwrap();
 
     assert_eq!(
         thread_params["config"]["model_reasoning_effort"],
@@ -81,12 +77,12 @@ fn codex_session_service_tier_params_override_global_defaults() {
         };
 
         let thread_params =
-            codex_session_thread_start_params(&root, &options, &options.turn_approval(false).0);
+            codex_session_thread_start_params(&root, &options, &options.turn_approval().0);
         let turn_params = codex_session_turn_start_params(
             &root,
             &options,
             "thread_fake",
-            &options.turn_approval(false).0,
+            &options.turn_approval().0,
         )
         .unwrap();
         assert_eq!(thread_params.get("serviceTier").cloned(), expected);
@@ -134,20 +130,16 @@ fn codex_session_start_params_infer_plan_and_preserve_explicit_effort() {
         ..plan.clone()
     };
 
-    let plan_thread = codex_session_thread_start_params(&root, &plan, &plan.turn_approval(false).0);
+    let plan_thread = codex_session_thread_start_params(&root, &plan, &plan.turn_approval().0);
     let plan_turn =
-        codex_session_turn_start_params(&root, &plan, "thread_fake", &plan.turn_approval(false).0)
+        codex_session_turn_start_params(&root, &plan, "thread_fake", &plan.turn_approval().0)
             .unwrap();
     let review_thread =
-        codex_session_thread_start_params(&root, &review, &review.turn_approval(false).0);
+        codex_session_thread_start_params(&root, &review, &review.turn_approval().0);
 
-    let review_turn = codex_session_turn_start_params(
-        &root,
-        &review,
-        "thread_fake",
-        &review.turn_approval(false).0,
-    )
-    .unwrap();
+    let review_turn =
+        codex_session_turn_start_params(&root, &review, "thread_fake", &review.turn_approval().0)
+            .unwrap();
     for (thread, turn, mode, effort) in [
         (plan_thread, plan_turn, "plan", "xhigh"),
         (review_thread, review_turn, "default", "medium"),

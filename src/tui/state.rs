@@ -1018,8 +1018,6 @@ pub(super) enum PlanChoice {
     AddDetails,
     Copy,
     Destination,
-    ContinueWithoutAttachments,
-    CancelWarning,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

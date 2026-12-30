@@ -1038,7 +1038,6 @@ impl TuiApp {
                 app.composer.reset_caret_blink();
             }
             if draft.is_some() {
-                app.bind_implementation_session(tab_id, tab.session_id);
                 app.chat_composer.as_mut().unwrap().0 = tab.session_id;
                 *app.codex_session_tab_mut_by_id(tab_id).unwrap() = tab;
             } else {
@@ -1115,9 +1114,9 @@ impl TuiApp {
             return true;
         }
         if let Some(key) = tab.ask {
-            if plan_composer.is_some() {
-                self.error_message = Some("Cannot send implementation as Ask follow-up".into());
-            } else if let Err(error) = self.submit_ask_turn(key, tab_id, options, false, app_tx) {
+            if let Err(error) =
+                self.submit_ask_turn(key, tab_id, options, false, plan_composer, app_tx)
+            {
                 self.error_message = Some(format!("Cannot send Ask follow-up: {error:#}"));
             }
             return true;
@@ -1440,7 +1439,6 @@ impl TuiApp {
                 app.discard_background_draft_tab(tab_id);
                 return;
             }
-            app.bind_implementation_session(tab_id, tab.session_id);
             let new_session_id = tab.session_id;
             *app.codex_session_tab_mut_by_id(tab_id).unwrap() = tab;
             composer.clear_submitted_prompt_and_attachments();
@@ -1475,13 +1473,13 @@ impl TuiApp {
         tab_id: u64,
         mut options: InteractiveLaunchOptions,
         fresh: bool,
+        plan_composer: Option<&ComposerState>,
         app_tx: &mpsc::UnboundedSender<TuiMessage>,
     ) -> Result<()> {
         anyhow::ensure!(self.owns_workspace(), "Passive TUI cannot submit a reply");
         anyhow::ensure!(
             options.preset != InteractivePreset::Review
                 && options.review.is_none()
-                && !options.provider_command
                 && !options.compact,
             "Unsupported Ask command"
         );
@@ -1539,24 +1537,40 @@ impl TuiApp {
                 crate::harness_config::codex_default_effort_for_role(tab.ask_role).to_owned()
             });
         }
-        key.apply_approval(&self.state_dir, harness, &mut options.harness_options)?;
+        if harness == InteractiveHarness::Copilot
+            && options.skill_source.is_none()
+            && let Some(skill) = options.skill.as_deref()
+        {
+            let registry = crate::skills::SkillRegistry::copilot(&cwd)?;
+            options.skill_source =
+                Some(crate::skills::PinnedSkillSource::resolve(&registry, skill)?);
+        }
         options.submitted = Some(false);
         let replay = options.clone();
         let (options, _) =
             catalog_interactive_launch_options_from_snapshot(&cwd, options, saved.prompt_snapshot)?;
-        let input = self.composer.snapshot_input(self.correction_count(id));
+        let input = plan_composer
+            .unwrap_or(&self.composer)
+            .snapshot_input(self.correction_count(id));
         let update = self
             .update_interactive_session(id, |r| {
-                let index = r.push_pending_turn(
+                let index = r.push_pending_turn_with_implement_from_plan(
                     options.harness_options.model.clone(),
                     (harness == InteractiveHarness::Codex)
                         .then(|| codex_requested_service_tier_label(&options).to_owned()),
+                    plan_composer.is_some(),
                 );
                 r.turns.last_mut().expect("Ask turn").requested_effort =
                     requested_effort(harness, &options);
+                if harness == InteractiveHarness::OpenCode {
+                    r.agent_selection.clone_from(&options.agent_selection);
+                }
                 let ask = r.ask.as_mut().expect("Ask record");
                 let speed = ask.settings.codex_service_tier;
                 ask.settings = options.harness_options.clone();
+                ask.settings.approval_policy = None;
+                ask.settings.codex_sandbox = None;
+                ask.settings.opencode_agent = None;
                 ask.settings.codex_service_tier = speed;
                 ask.launches.insert(index, replay);
                 if !running {
@@ -1992,6 +2006,12 @@ impl TuiApp {
                             .iter_mut()
                             .find(|t| Some(t.index) == turn_index)
                             .and_then(|t| t.acp_launch.as_mut())
+                        {
+                            launch.native_thread = Some(thread_id.clone());
+                        }
+                        if let Some(ask) = &mut record.ask
+                            && let Some(launch) =
+                                turn_index.and_then(|index| ask.launches.get_mut(&index))
                         {
                             launch.native_thread = Some(thread_id);
                         }
@@ -2632,9 +2652,6 @@ impl TuiApp {
                 state.record_prompt_history(pending.input.prompt);
             }
             return;
-        }
-        if let Some(state) = self.chat_input_mut(id) {
-            state.ask_implementation = None;
         }
         let active = self
             .chat_composer
@@ -4329,7 +4346,7 @@ fn begin_codex_session_turn(
         && tab.thread_id.as_deref().is_some_and(|id| !id.is_empty());
     if !muse_continuation && let Some(event) = launch_prompt_marker(tab.turn_generation, &options) {
         if tab.harness == InteractiveHarness::OpenCode && !opencode_warning_emitted {
-            let (_, read_only) = options.turn_approval(tab.ask.is_some());
+            let (_, read_only) = options.turn_approval();
             if !read_only {
                 append_codex_session_semantic_event(
                     tab,
@@ -4365,7 +4382,6 @@ fn begin_codex_session_turn(
         fallback: None,
         ask: tab.ask,
         fresh_ask: false,
-        ask_role: tab.ask_role,
         _ask_lock: tab.ask_lock.clone(),
         harness: tab.harness,
         project_environment: tab.project_environment.clone(),
@@ -4400,7 +4416,6 @@ pub(super) struct CodexSessionTurnLaunch {
     dispatch_claimed: Arc<AtomicBool>,
     fallback: Option<Uuid>,
     ask: Option<AskKey>,
-    ask_role: HarnessRole,
     _ask_lock: Option<Arc<crate::artifacts::TaskExecutionLock>>,
     harness: InteractiveHarness,
     project_environment: crate::project_environment::ProjectCommandEnvironment,
@@ -4830,8 +4845,8 @@ pub(super) async fn run_codex_session_turn(
     }
     if launch.ask.is_none() {
         chat_tree::check_launch(&launch.state_dir, launch.identity.session_id, &launch.cwd)?;
-        launch.options.check_launch_settings(launch.harness)?;
     }
+    launch.options.check_launch_settings(launch.harness)?;
     launch.options.verify_permissions(&launch.cwd)?;
     if let Some(target) = &launch.options.review
         && !target.prepare(&launch.cwd, &mut launch.options.prompt, launch.harness)?
@@ -4840,11 +4855,6 @@ pub(super) async fn run_codex_session_turn(
     }
     if let Some(key) = launch.ask {
         key.checkout(&launch.state_dir, &launch.cwd)?;
-        key.apply_approval(
-            &launch.state_dir,
-            launch.harness,
-            &mut launch.options.harness_options,
-        )?;
     }
     let handoff = apply_pending_handoff(&mut launch)?;
     if launch.harness == InteractiveHarness::Muse {
@@ -4913,17 +4923,13 @@ pub(super) async fn run_codex_session_turn(
         return Ok(CodexSessionEvent::Stopped);
     }
     let requested_service_tier = codex_requested_service_tier_label(&options).to_owned();
-    let (mut approval, _) = options.turn_approval(ask.is_some());
+    let (mut approval, _) = options.turn_approval();
     let resumed = if let Some(thread_id) = thread_id {
         const RESUME_FAILURE: &str = "Cannot resume the saved Codex thread in this directory. Use Continue with saved chat context from the palette, /fresh or /clear.";
         let service_tier = options.harness_options.codex_speed().wire_value();
         let mut params = json!({"threadId":thread_id,"cwd":cwd.as_str(),"serviceTier":service_tier,"sandbox":approval.sandbox.cli_value(),"approvalPolicy":"on-request"});
         if let Some(model) = &options.harness_options.model {
             params["model"] = json!(model);
-        }
-        if ask.is_some() {
-            params["sandbox"] = json!("read-only");
-            params["approvalPolicy"] = json!("never");
         }
         effort::configure_thread(&mut params, codex_session_effort(&options));
         match crate::harness_adapters::approval::open_codex(
@@ -4985,14 +4991,13 @@ pub(super) async fn run_codex_session_turn(
     let (thread_id, thread_response) = if let Some(resumed) = resumed {
         resumed
     } else {
-        let mut params = codex_session_thread_start_params(&cwd, &options, &approval);
+        let params = codex_session_thread_start_params(&cwd, &options, &approval);
         if let Some(key) = ask {
             if cancellation_token.is_cancelled() {
                 return Ok(CodexSessionEvent::Stopped);
             }
             notice = Some(key.saved_context(&state_dir, &mut options)?);
             usage_tracker = CodexUsageTracker::default();
-            params["approvalPolicy"] = json!("never");
         }
         let thread = crate::harness_adapters::approval::open_codex(
             &mut client,
@@ -5060,9 +5065,6 @@ pub(super) async fn run_codex_session_turn(
     }
     // Once turn/start is sent the provider may already be processing it.
     let mut params = codex_session_turn_start_params(&cwd, &options, &thread_id, &approval)?;
-    if ask.is_some() {
-        params["approvalPolicy"] = json!("never");
-    }
     let model = options
         .harness_options
         .model
@@ -5198,7 +5200,7 @@ pub(super) fn project_saved_commands(
     record: &InteractiveSessionRecord,
     events: &mut [crate::artifacts::TranscriptEvent],
 ) {
-    if record.harness != InteractiveHarness::Codex || record.ask.is_some() {
+    if record.harness != InteractiveHarness::Codex {
         return;
     }
     for event in events {
@@ -5220,7 +5222,7 @@ pub(super) fn project_saved_commands(
                 usage.thread_id.as_deref() == Some(thread) && usage.turn_id.as_deref() == Some(turn)
             })
         });
-        if let Some(launch) = matches.next().and_then(|t| t.acp_launch.as_ref())
+        if let Some(launch) = matches.next().and_then(|t| record.plan_launch(t))
             && matches.next().is_none()
             && launch
                 .native_thread
@@ -5534,16 +5536,13 @@ async fn wait_for_codex_session_turn(
         log_writer.sensitive_input = sensitive
             .then(|| serde_json::to_string(&options.prompt))
             .transpose()?;
-        let continuation_approval = options.turn_approval(context.ask.is_some()).0;
+        let continuation_approval = options.turn_approval().0;
         let mut params = codex_session_turn_start_params(
             context.base_dir,
             &options,
             turn.thread_id,
             &continuation_approval,
         )?;
-        if context.ask.is_some() {
-            params["approvalPolicy"] = json!("never");
-        }
         effort::use_thread_model(&mut params, turn.model);
         if context.cancellation_token.is_cancelled() {
             return Ok(CodexSessionEvent::Stopped);
@@ -5948,9 +5947,7 @@ async fn read_codex_provider_turn(
                 if method != "item/tool/requestUserInput" {
                     let mut event = codex_request_transcript_event(&method, &params);
                     log_writer.write_semantic_event(&event)?;
-                    if context.ask.is_none()
-                        && context.options.harness_options.full_access_requested()
-                    {
+                    if context.options.harness_options.full_access_requested() {
                         project_approved_command(&mut event);
                     }
                     push_persisted_event(
@@ -6049,26 +6046,24 @@ async fn handle_codex_session_server_request(
     }
 
     if codex_approval_response_payload(method, false, params).is_some() {
-        let approved = context.ask.is_none()
-            && resolve_codex_session_approval(CodexSessionApprovalRequest {
-                context: context.approval_context(),
-                method,
-                params,
-            })
-            .await?;
+        let approved = resolve_codex_session_approval(CodexSessionApprovalRequest {
+            context: context.approval_context(),
+            method,
+            params,
+        })
+        .await?;
         let response = codex_approval_response_payload(method, approved, params)
             .ok_or_else(|| anyhow!("unsupported Codex approval request method '{method}'"))?;
         return client.respond_result(id, response).await;
     }
 
     if method == "mcpServer/elicitation/request" {
-        let accepted = context.ask.is_none()
-            && resolve_codex_session_approval(CodexSessionApprovalRequest {
-                context: context.approval_context(),
-                method,
-                params,
-            })
-            .await?;
+        let accepted = resolve_codex_session_approval(CodexSessionApprovalRequest {
+            context: context.approval_context(),
+            method,
+            params,
+        })
+        .await?;
         return client
             .respond_result(id, codex_elicitation_response_payload(accepted))
             .await;
@@ -6408,7 +6403,7 @@ pub(super) async fn resolve_codex_session_approval(
     let effective = if elicitation {
         crate::harness_adapters::EffectiveApproval::LocalAuto
     } else {
-        options.turn_approval(false).0.effective
+        options.turn_approval().0.effective
     };
     if review && !elicitation && !effective.is_full_access() {
         let inspection = method == "item/commandExecution/requestApproval"

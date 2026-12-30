@@ -2,7 +2,8 @@
 //! checkpoint decision can admit them into a workflow patch.
 use super::*;
 use crate::artifacts::{
-    ConflictReview, ConflictReviewDecision as Decision, write_atomic_text, write_json,
+    ConflictReview, ConflictReviewDecision as Decision, write_atomic_bytes, write_atomic_text,
+    write_json,
 };
 use anyhow::ensure;
 use sha2::{Digest, Sha256};
@@ -185,10 +186,10 @@ fn retry_input(
     metadata: &TaskMetadata,
     step: &Step,
     review: ConflictReview,
-) -> Result<(String, Utf8PathBuf)> {
+) -> Result<(Vec<u8>, Utf8PathBuf)> {
     let parent = replay_parent(metadata, &step.id, review)?;
     let dir = directory(store.root(), metadata, &step.id, review.execution)?;
-    let original = fs::read_to_string(dir.join(ORIGINAL))?;
+    let original = fs::read(dir.join(ORIGINAL))?;
     let expected = if let Some(hash) = review.original_sha256 {
         hash
     } else if let Ok((proposal, _)) = load(store.root(), metadata, &step.id) {
@@ -220,7 +221,7 @@ fn save_decision(
     if let Some(feedback) = retry {
         let (original, dir) = retry_input(store, metadata, step, review)?;
         write_atomic_text(dir.join(FEEDBACK), &redact_secrets(feedback))?;
-        review.original_sha256 = Some(digest(original));
+        review.original_sha256 = Some(digest(&original));
         review.decision = Decision::Retry;
     } else {
         load(store.root(), metadata, &step.id)?;
@@ -229,7 +230,7 @@ fn save_decision(
     // Keep the marker throughout capture and publication. The durable review
     // now owns recovery, so a retry must start without the suspended resolver.
     let execution = store.latest_execution(&step.id)?;
-    crate::artifacts::remove_file_if_exists(execution.root().join(PENDING_CONFLICT))?;
+    super::remove_pending_conflict_files(&execution.root())?;
     // Runtime metadata writes deliberately preserve the on-disk question
     // pointer. Commit the decision and clear that pointer in one transaction.
     *metadata = store.mutate_current_metadata(|current| {
@@ -295,12 +296,12 @@ pub(super) fn propose(
     cwd: &Utf8Path,
     phase: Phase,
     head: &str,
-    original: &str,
+    original: &[u8],
     conflicts: &[String],
     summary: &str,
     execution: u32,
 ) -> Result<bool> {
-    let allowed = GitRepo::patch_touched_paths_from_text(original);
+    let allowed = GitRepo::patch_touched_paths_from_bytes(original);
     if state(metadata, &step.id).is_some_and(|r| r.decision == Decision::Retry) {
         GitRepo::validate_changed_paths_in_scope(cwd, &allowed).context(
             "Resolver retry exceeded the original scope. Saved edits require manual recovery",
@@ -337,7 +338,7 @@ pub(super) fn propose(
         diff,
         status: redact_secrets(&crate::git::run_git_at(cwd, ["status", "--porcelain=v1"])?),
     };
-    write_atomic_text(dir.join(ORIGINAL), original)?;
+    write_atomic_bytes(dir.join(ORIGINAL), original)?;
     let path = dir.join(PROPOSAL);
     write_json(&path, &proposal)?;
     let relative = path.strip_prefix(store.root())?.as_str().replace('\\', "/");
@@ -371,7 +372,7 @@ pub(super) fn propose(
 pub(super) enum Continuation {
     Normal,
     Approved,
-    Replay(String),
+    Replay(Vec<u8>),
 }
 
 pub(super) fn continuation(
@@ -391,7 +392,7 @@ pub(super) fn continuation(
     }
     let (p, dir) = load(store.root(), metadata, &step.id)?;
     ensure!(p.phase == phase, "wrong conflict review phase");
-    let original = fs::read_to_string(dir.join(ORIGINAL))?;
+    let original = fs::read(dir.join(ORIGINAL))?;
     ensure!(
         digest(&original) == p.original_sha256,
         "original conflict input changed"
@@ -428,9 +429,9 @@ pub(super) fn continuation(
     Ok(Continuation::Replay(original))
 }
 
-fn validate_resolution(cwd: &Utf8Path, p: &Proposal, original: &str) -> Result<()> {
+fn validate_resolution(cwd: &Utf8Path, p: &Proposal, original: &[u8]) -> Result<()> {
     validate_resolved_index(cwd, &p.head)?;
-    let allowed = GitRepo::patch_touched_paths_from_text(original);
+    let allowed = GitRepo::patch_touched_paths_from_bytes(original);
     ensure!(
         GitRepo::extra_changes(cwd, &allowed)?.is_some_and(|extra| {
             extra.digest == p.resolution_sha256 && extra.paths == p.paths && extra.diff == p.diff
@@ -448,7 +449,7 @@ pub(super) fn validate_git_capture(
 ) -> Result<()> {
     if state(metadata, &step.id).is_some_and(|r| r.decision == Decision::Approved) {
         let (p, dir) = load(store.root(), metadata, &step.id)?;
-        let original = fs::read_to_string(dir.join(ORIGINAL))?;
+        let original = fs::read(dir.join(ORIGINAL))?;
         ensure!(
             digest(&original) == p.original_sha256,
             "original conflict input changed"

@@ -86,9 +86,12 @@ impl Snapshot {
         root: &Utf8Path,
         initial: &Self,
         patch: Option<&Utf8Path>,
-    ) -> Result<String> {
+    ) -> Result<Vec<u8>> {
         let Some(patch) = patch else {
-            return super::run_git_at(root, ["diff", "--binary", &initial.head, &self.files, "--"]);
+            return super::run_git_bytes_at(
+                root,
+                ["diff", "--binary", &initial.head, &self.files, "--"],
+            );
         };
         let dir = tempfile::tempdir()?;
         let index = crate::artifacts::utf8_path_buf(dir.path().join("index"), "chat patch index")?;
@@ -99,7 +102,7 @@ impl Snapshot {
         }
         let durable = run(&["write-tree"])?;
         let edited = merge(root, &initial.files, durable.trim(), &self.files)?;
-        super::run_git_at(root, ["diff", "--binary", &initial.head, &edited, "--"])
+        super::run_git_bytes_at(root, ["diff", "--binary", &initial.head, &edited, "--"])
     }
 
     pub fn verify(&self, root: &Utf8Path) -> Result<()> {
@@ -430,6 +433,33 @@ mod tests {
     ) -> Result<()> {
         super::transfer(source, from, dest, to, cleanup, journal, || Ok(()))
     }
+    #[test]
+    fn task_patch_keeps_non_utf8_delta_bytes() -> Result<()> {
+        let (_tmp, repo) = super::super::test_support::temp_git_repo();
+        let root = &repo.root;
+        fs::write(root.join("legacy.txt"), b"one \xa9\n")?;
+        git(root, ["add", "legacy.txt"])?;
+        git(root, ["commit", "-m", "base"])?;
+        let initial = Snapshot::read(root)?;
+        fs::write(root.join("legacy.txt"), b"one \xa9 changed \xab\n")?;
+        let current = Snapshot::read(root)?;
+        let patch = current.task_patch(root, &initial, None)?;
+        assert_eq!(patch, crate::git::GitRepo::diff_binary(root)?);
+        assert!(patch.contains(&0xa9) && patch.contains(&0xab));
+
+        let patch_path = root
+            .parent()
+            .unwrap()
+            .join(format!("chat-{}.patch", uuid::Uuid::new_v4()));
+        fs::write(&patch_path, &patch)?;
+        assert_eq!(
+            current.task_patch(root, &initial, Some(&patch_path))?,
+            patch
+        );
+        fs::remove_file(patch_path)?;
+        Ok(())
+    }
+
     #[test]
     fn chat_transfer_merge_across_heads_without_copying_commits() -> Result<()> {
         let (_tmp, repo) = super::super::test_support::temp_git_repo();

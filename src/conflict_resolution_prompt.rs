@@ -48,7 +48,7 @@ pub(crate) fn task_conflict_context(
     metadata: &TaskMetadata,
     graph: Option<&WorkflowGraph>,
     patch_touched_paths: &BTreeSet<String>,
-    task_patch: Option<&str>,
+    task_patch: Option<&[u8]>,
 ) -> ConflictTaskContext {
     let approved_plan_excerpt = graph
         .and_then(|g| {
@@ -77,8 +77,11 @@ pub(crate) fn task_conflict_context(
         implementation_context_body,
         patch_touched_paths: patch_touched_paths.clone(),
         task_patch_excerpt: task_patch
-            .filter(|patch| !patch.trim().is_empty())
-            .map(|patch| redacted_excerpt(patch, PATCH_CONTEXT_LIMIT, "patch truncated")),
+            .filter(|patch| !crate::git::is_blank_patch(patch))
+            .map(|patch| {
+                let patch = String::from_utf8_lossy(patch);
+                redacted_excerpt(&patch, PATCH_CONTEXT_LIMIT, "patch truncated")
+            }),
     }
 }
 
@@ -678,8 +681,13 @@ mod tests {
             "+TOKEN={}\n+Authorization: café\n-authorization=🦀abc\r\n+café after secret",
             "s".repeat(PATCH_CONTEXT_LIMIT)
         );
-        let context =
-            task_conflict_context(&store, &metadata, None, &BTreeSet::new(), Some(&patch));
+        let context = task_conflict_context(
+            &store,
+            &metadata,
+            None,
+            &BTreeSet::new(),
+            Some(patch.as_bytes()),
+        );
         assert_eq!(
             context.task_patch_excerpt.as_deref(),
             Some(concat!(
@@ -689,6 +697,26 @@ mod tests {
         );
         assert!(patch.contains("ssss"));
         assert!(patch.contains("Authorization: café"));
+    }
+
+    #[test]
+    fn non_utf8_patch_bytes_are_lossily_rendered_redacted_and_bounded() {
+        let (_temp, cwd) = temp_git_repo();
+        let metadata = TaskMetadata::new("test", cwd.clone(), None, TaskKind::Workflow, 1);
+        let store = ArtifactStore::create(&cwd, &metadata).unwrap();
+        let patch = b"+TOKEN=secret-value\n+legacy \xa9 \xab\xbb\n";
+        let context = task_conflict_context(&store, &metadata, None, &BTreeSet::new(), Some(patch));
+        let excerpt = context.task_patch_excerpt.unwrap();
+        assert!(excerpt.contains("TOKEN=[REDACTED]"));
+        assert!(!excerpt.contains("secret-value"));
+        assert!(excerpt.contains("legacy \u{FFFD} \u{FFFD}\u{FFFD}"));
+
+        let large = vec![b'a'; PATCH_CONTEXT_LIMIT + 10];
+        let context =
+            task_conflict_context(&store, &metadata, None, &BTreeSet::new(), Some(&large));
+        let excerpt = context.task_patch_excerpt.unwrap();
+        assert!(excerpt.ends_with("[patch truncated]"));
+        assert!(excerpt.len() <= PATCH_CONTEXT_LIMIT);
     }
 
     #[test]
@@ -748,7 +776,7 @@ mod tests {
             &metadata,
             Some(&graph),
             &BTreeSet::new(),
-            Some(&text),
+            Some(text.as_bytes()),
         );
         let values = conflict_resolution_prompt_values(
             &cwd,

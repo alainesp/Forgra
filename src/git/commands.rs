@@ -80,6 +80,18 @@ pub(crate) fn run_git_bytes_at<const N: usize>(cwd: &Utf8Path, args: [&str; N]) 
     Ok(checked_git_output(cwd, args)?.stdout)
 }
 
+pub(super) fn run_git_bytes_at_with_index<I, S>(
+    cwd: &Utf8Path,
+    args: I,
+    index_path: &Utf8Path,
+) -> Result<Vec<u8>>
+where
+    I: IntoIterator<Item = S>,
+    S: AsRef<OsStr>,
+{
+    Ok(checked_git_output_with_index(cwd, args, index_path)?.stdout)
+}
+
 pub(crate) fn run_git_raw_at<I, S>(cwd: &Utf8Path, args: I) -> Result<GitCommandOutput>
 where
     I: IntoIterator<Item = S>,

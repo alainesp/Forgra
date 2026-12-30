@@ -4,6 +4,7 @@ mod dependencies;
 mod execution;
 mod git_conflicts;
 mod harness;
+mod non_utf8_patches;
 mod planning;
 mod recovery;
 mod retries;
@@ -419,7 +420,7 @@ fn create_blocked_git_conflict_checkpoint(target: &Utf8Path) -> ArtifactStore {
         .write_execution_patch_file(
             "git",
             "original.patch",
-            "diff --git a/README.md b/README.md\n",
+            b"diff --git a/README.md b/README.md\n",
         )
         .unwrap();
     store
@@ -556,7 +557,7 @@ fn create_lifecycle_refresh_scope_blocked_task(target: &Utf8Path) -> ArtifactSto
         )
         .unwrap();
     store
-        .write_patch_artifacts("implement", "diff --git a/README.md b/README.md\n")
+        .write_patch_artifacts("implement", b"diff --git a/README.md b/README.md\n")
         .unwrap();
     store
         .write_artifact(

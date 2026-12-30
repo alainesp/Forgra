@@ -13,8 +13,8 @@ use crate::workflows::types::ImplementationFileLineStats;
 
 use super::commands::{
     GitCommandOutput, checked_git_output_with_index, git_command, git_output, git_with_input_file,
-    run_git_at, run_git_at_with_index, run_git_bytes_at, run_git_checked_at, run_git_raw_at,
-    run_git_status_at,
+    run_git_at, run_git_at_with_index, run_git_bytes_at, run_git_bytes_at_with_index,
+    run_git_checked_at, run_git_raw_at, run_git_status_at,
 };
 use super::repo::GitRepo;
 use super::status::{
@@ -49,15 +49,19 @@ impl fmt::Display for UntrackedPathCaptureBudgetExceeded {
 impl std::error::Error for UntrackedPathCaptureBudgetExceeded {}
 
 pub(crate) struct WorktreeCapture {
-    pub(crate) patch: String,
+    pub(crate) patch: Vec<u8>,
     pub(crate) changed_files: Vec<String>,
     pub(crate) old_oids: BTreeMap<String, String>,
 }
 
 #[derive(Clone, Copy)]
 pub(crate) enum ReplayPatch<'a> {
-    Text(&'a str),
+    Bytes(&'a [u8]),
     File(&'a Utf8Path),
+}
+
+pub(crate) fn is_blank_patch(bytes: &[u8]) -> bool {
+    bytes.iter().all(u8::is_ascii_whitespace)
 }
 
 struct PreparedRefactorIndex {
@@ -91,8 +95,8 @@ impl GitRepo {
     fn refactor_patch_from_index(
         worktree: &Utf8Path,
         prepared: &PreparedRefactorIndex,
-    ) -> Result<String> {
-        run_git_at_with_index(
+    ) -> Result<Vec<u8>> {
+        run_git_bytes_at_with_index(
             worktree,
             [
                 "diff",
@@ -106,7 +110,7 @@ impl GitRepo {
         )
     }
 
-    pub(crate) fn refactor_delta(worktree: &Utf8Path, baseline: &Utf8Path) -> Result<String> {
+    pub(crate) fn refactor_delta(worktree: &Utf8Path, baseline: &Utf8Path) -> Result<Vec<u8>> {
         let prepared = Self::prepare_refactor_index(worktree, baseline)?;
         Self::refactor_patch_from_index(worktree, &prepared)
     }
@@ -114,7 +118,7 @@ impl GitRepo {
     pub(crate) fn refactor_capture(
         worktree: &Utf8Path,
         baseline: &Utf8Path,
-    ) -> Result<(String, Option<Vec<ImplementationFileLineStats>>)> {
+    ) -> Result<(Vec<u8>, Option<Vec<ImplementationFileLineStats>>)> {
         let prepared = Self::prepare_refactor_index(worktree, baseline)?;
         let patch = Self::refactor_patch_from_index(worktree, &prepared)?;
         let file_line_stats = collect_refactor_file_line_stats(worktree, &prepared, &patch).ok();
@@ -125,14 +129,14 @@ impl GitRepo {
         run_git_status_at(worktree, ["apply", "--reverse", delta.as_str()])?;
         Ok(())
     }
-    pub(crate) fn diff_binary(worktree: &Utf8Path) -> Result<String> {
+    pub(crate) fn diff_binary(worktree: &Utf8Path) -> Result<Vec<u8>> {
         mark_untracked_intent_to_add(worktree)?;
-        run_git_at(worktree, ["diff", "--binary", "HEAD", "--"])
+        run_git_bytes_at(worktree, ["diff", "--binary", "HEAD", "--"])
     }
 
-    pub(crate) fn diff_binary_without_index_mutation(worktree: &Utf8Path) -> Result<String> {
+    pub(crate) fn diff_binary_without_index_mutation(worktree: &Utf8Path) -> Result<Vec<u8>> {
         Self::with_isolated_index(worktree, |index| {
-            run_git_at_with_index(worktree, ["diff", "--binary", "HEAD", "--"], index)
+            run_git_bytes_at_with_index(worktree, ["diff", "--binary", "HEAD", "--"], index)
         })
     }
 
@@ -189,7 +193,7 @@ impl GitRepo {
                 }
             }
         }
-        let patch = run_git_at(worktree, ["diff", "--binary", head.as_str(), "--"])?;
+        let patch = run_git_bytes_at(worktree, ["diff", "--binary", head.as_str(), "--"])?;
         Ok(WorktreeCapture {
             patch,
             changed_files: changed.into_iter().collect(),
@@ -197,7 +201,7 @@ impl GitRepo {
         })
     }
 
-    pub(crate) fn capture_worktree_changes(worktree: &Utf8Path) -> Result<(String, Vec<String>)> {
+    pub(crate) fn capture_worktree_changes(worktree: &Utf8Path) -> Result<(Vec<u8>, Vec<String>)> {
         let capture = Self::capture_worktree(worktree)?;
         Ok((capture.patch, capture.changed_files))
     }
@@ -227,7 +231,10 @@ impl GitRepo {
     }
 
     /// Read-only check: true when `patch` is already applied in `worktree`.
-    pub(crate) fn check_reverse_patch_applied_at(worktree: &Utf8Path, patch: &str) -> Result<bool> {
+    pub(crate) fn check_reverse_patch_applied_at(
+        worktree: &Utf8Path,
+        patch: &[u8],
+    ) -> Result<bool> {
         let mut child = git_command(worktree)
             .args(["apply", "--reverse", "--check", "-"])
             .stdin(Stdio::piped())
@@ -240,7 +247,7 @@ impl GitRepo {
             .take()
             .ok_or_else(|| anyhow!("git apply stdin was not available"))?;
         stdin
-            .write_all(patch.as_bytes())
+            .write_all(patch)
             .with_context(|| "writing patch to git apply --reverse --check stdin")?;
         drop(stdin);
         let output = child
@@ -263,7 +270,7 @@ impl GitRepo {
 
     pub(crate) fn apply_patch_three_way_stdin_at(
         worktree: &Utf8Path,
-        patch: &str,
+        patch: &[u8],
     ) -> Result<GitCommandOutput> {
         let mut child = git_command(worktree)
             .args(["apply", "--3way", "-"])
@@ -277,7 +284,7 @@ impl GitRepo {
             .take()
             .ok_or_else(|| anyhow!("git apply stdin was not available"))?;
         stdin
-            .write_all(patch.as_bytes())
+            .write_all(patch)
             .with_context(|| "writing patch to git apply stdin")?;
         drop(stdin);
 
@@ -300,7 +307,7 @@ impl GitRepo {
         scope: &BTreeSet<String>,
     ) -> Result<(GitCommandOutput, Vec<String>)> {
         let mut apply = match patch {
-            ReplayPatch::Text(text) => Self::apply_patch_three_way_stdin_at(worktree, text)?,
+            ReplayPatch::Bytes(bytes) => Self::apply_patch_three_way_stdin_at(worktree, bytes)?,
             ReplayPatch::File(path) => Self::apply_patch_three_way_at(worktree, path)?,
         };
         if apply.success {
@@ -353,13 +360,13 @@ impl GitRepo {
 
     pub(crate) fn patch_touched_paths(patch_path: &Utf8Path) -> Result<BTreeSet<String>> {
         ensure_patch_exists(patch_path)?;
-        let patch = fs::read_to_string(patch_path)
+        let patch = fs::read(patch_path)
             .with_context(|| format!("reading patch touched paths from {patch_path}"))?;
-        Ok(Self::patch_touched_paths_from_text(&patch))
+        Ok(Self::patch_touched_paths_from_bytes(&patch))
     }
 
-    pub(crate) fn patch_touched_paths_from_text(patch: &str) -> BTreeSet<String> {
-        patch_touched_paths_from_text(patch)
+    pub(crate) fn patch_touched_paths_from_bytes(patch: &[u8]) -> BTreeSet<String> {
+        patch_touched_paths_from_bytes(patch)
     }
 
     pub(crate) fn validate_changed_paths_in_scope(
@@ -509,7 +516,7 @@ fn complete_ancestor(
 }
 
 fn verify_reconstructed_patch(
-    patch: &str,
+    patch: &[u8],
     scope: &BTreeSet<String>,
     changes: &BTreeMap<String, TreeChange>,
 ) -> Result<()> {
@@ -520,11 +527,15 @@ fn verify_reconstructed_patch(
     // Git accepts a patch truncated between hunks. Check each advertised
     // blob against the actual tree, including abbreviated IDs and renames.
     let patch = patch
-        .strip_prefix("diff --git ")
+        .strip_prefix(b"diff --git ")
         .context("missing Git patch header")?;
-    for section in patch.split("\ndiff --git ") {
-        let mut lines = section.lines();
-        let paths = diff_git_path_tokens(lines.next().context("missing diff paths")?);
+    for section in split_patch_sections(patch) {
+        let mut lines = section
+            .split(|&b| b == b'\n')
+            .map(|line| line.strip_suffix(b"\r").unwrap_or(line));
+        let header = std::str::from_utf8(lines.next().context("missing diff paths")?)
+            .context("invalid Git patch paths")?;
+        let paths = diff_git_path_tokens(header);
         let [from, to] = paths.as_slice() else {
             bail!("invalid Git patch paths");
         };
@@ -536,9 +547,11 @@ fn verify_reconstructed_patch(
             .context("missing destination change")?
             .after;
         let mut indexed = false;
-        for line in lines.take_while(|line| !line.starts_with("@@") && *line != "GIT binary patch")
+        for line in
+            lines.take_while(|line| !line.starts_with(b"@@") && *line != b"GIT binary patch")
         {
-            if let Some(index) = line.strip_prefix("index ") {
+            if let Some(index) = line.strip_prefix(b"index ") {
+                let index = std::str::from_utf8(index).context("invalid patch index header")?;
                 let (old, new) = index
                     .split_whitespace()
                     .next()
@@ -562,6 +575,26 @@ fn verify_reconstructed_patch(
         );
     }
     Ok(())
+}
+
+fn split_patch_sections(patch: &[u8]) -> impl Iterator<Item = &[u8]> {
+    let mut rest = Some(patch);
+    std::iter::from_fn(move || {
+        let current = rest?;
+        match current
+            .windows(b"\ndiff --git ".len())
+            .position(|window| window == b"\ndiff --git ")
+        {
+            Some(offset) => {
+                rest = Some(&current[offset + 1..]);
+                Some(&current[..offset])
+            }
+            None => {
+                rest = None;
+                Some(current)
+            }
+        }
+    })
 }
 
 fn reconstruct_merge(
@@ -593,7 +626,7 @@ fn reconstruct_merge(
     let index = dir.join("index");
     let input = dir.join("original.patch");
     match patch {
-        ReplayPatch::Text(text) => fs::write(&input, text)?,
+        ReplayPatch::Bytes(bytes) => fs::write(&input, bytes)?,
         ReplayPatch::File(path) => {
             fs::copy(path, &input)?;
         }
@@ -612,7 +645,7 @@ fn reconstruct_merge(
         .context("applying complete patch to ancestor index")?;
     let patched = run_git_at_with_index(worktree, ["write-tree"], &index)?;
     verify_reconstructed_patch(
-        &fs::read_to_string(&input)?,
+        &fs::read(&input)?,
         scope,
         &tree_changes(worktree, base.trim(), patched.trim())?,
     )?;
@@ -849,7 +882,7 @@ struct RefactorStatSide {
 fn collect_refactor_file_line_stats(
     worktree: &Utf8Path,
     prepared: &PreparedRefactorIndex,
-    patch: &str,
+    patch: &[u8],
 ) -> Result<Vec<ImplementationFileLineStats>> {
     let output = checked_git_output_with_index(
         worktree,
@@ -936,7 +969,7 @@ fn collect_refactor_file_line_stats(
             stats_by_path.insert(stats.path.clone(), stats);
         }
     }
-    let changed_files = GitRepo::patch_touched_paths_from_text(patch);
+    let changed_files = GitRepo::patch_touched_paths_from_bytes(patch);
     Ok(changed_files
         .into_iter()
         .filter_map(|path| stats_by_path.remove(&path))
@@ -987,31 +1020,36 @@ fn ensure_patch_exists(patch_path: &Utf8Path) -> Result<()> {
     Ok(())
 }
 
-fn patch_touched_paths_from_text(patch: &str) -> BTreeSet<String> {
+fn patch_touched_paths_from_bytes(patch: &[u8]) -> BTreeSet<String> {
     let mut paths = BTreeSet::new();
     let mut in_body = false;
-    for line in patch.lines() {
-        if let Some(rest) = line.strip_prefix("diff --git ") {
+    for raw_line in patch.split(|&b| b == b'\n') {
+        let line = raw_line.strip_suffix(b"\r").unwrap_or(raw_line);
+        if let Some(rest) = line.strip_prefix(b"diff --git ") {
             in_body = false;
-            for token in diff_git_path_tokens(rest) {
-                if let Some(path) = normalize_patch_path(&token, true) {
-                    paths.insert(path);
+            if let Ok(rest) = std::str::from_utf8(rest) {
+                for token in diff_git_path_tokens(rest) {
+                    if let Some(path) = normalize_patch_path(&token, true) {
+                        paths.insert(path);
+                    }
                 }
             }
-        } else if in_body || line.starts_with("@@") || line == "GIT binary patch" {
+        } else if in_body || line.starts_with(b"@@") || line == b"GIT binary patch" {
             in_body = true;
-        } else if let Some(path) = line
-            .strip_prefix("--- ")
-            .or_else(|| line.strip_prefix("+++ "))
-            .and_then(|rest| normalize_patch_path(rest, true))
+        } else if let Some(rest) = line
+            .strip_prefix(b"--- ")
+            .or_else(|| line.strip_prefix(b"+++ "))
+            && let Ok(rest) = std::str::from_utf8(rest)
+            && let Some(path) = normalize_patch_path(rest, true)
         {
             paths.insert(path);
-        } else if let Some(path) = line
-            .strip_prefix("rename from ")
-            .or_else(|| line.strip_prefix("rename to "))
-            .or_else(|| line.strip_prefix("copy from "))
-            .or_else(|| line.strip_prefix("copy to "))
-            .and_then(|rest| normalize_patch_path(rest, false))
+        } else if let Some(rest) = line
+            .strip_prefix(b"rename from ")
+            .or_else(|| line.strip_prefix(b"rename to "))
+            .or_else(|| line.strip_prefix(b"copy from "))
+            .or_else(|| line.strip_prefix(b"copy to "))
+            && let Ok(rest) = std::str::from_utf8(rest)
+            && let Some(path) = normalize_patch_path(rest, false)
         {
             paths.insert(path);
         }
@@ -1260,10 +1298,8 @@ mod tests {
         fs::write(&baseline, &accepted)?;
         fs::set_permissions(root.join("script.sh"), fs::Permissions::from_mode(0o755))?;
         let (patch, stats) = GitRepo::refactor_capture(root, &baseline)?;
-        assert!(
-            patch.contains("100644") && patch.contains("100755"),
-            "{patch}"
-        );
+        let text = String::from_utf8_lossy(&patch);
+        assert!(text.contains("100644") && text.contains("100755"), "{text}");
         assert_eq!(
             stats.expect("mode-only stats").as_slice(),
             &[ImplementationFileLineStats {
@@ -1285,13 +1321,13 @@ mod tests {
         run_git_at(root, ["commit", "-m", "initial"])?;
         fs::write(root.join("tracked.txt"), "two\n")?;
         let patch = GitRepo::diff_binary(root)?;
-        assert!(!patch.trim().is_empty());
+        assert!(!is_blank_patch(&patch));
         assert!(GitRepo::check_reverse_patch_applied_at(root, &patch)?);
         run_git_at(root, ["checkout", "--", "tracked.txt"])?;
         assert!(!GitRepo::check_reverse_patch_applied_at(root, &patch)?);
         assert!(!GitRepo::check_reverse_patch_applied_at(
             root,
-            "not a patch"
+            b"not a patch"
         )?);
         Ok(())
     }
@@ -1343,8 +1379,8 @@ mod tests {
 
     #[test]
     fn patch_touched_paths_decode_quoted_headers_and_preserve_backslashes() {
-        let paths = GitRepo::patch_touched_paths_from_text(
-            "diff --git \"a/tab\\tquote\\\"slash\\\\control\\001\" \"b/tab\\tquote\\\"slash\\\\control\\001\"\n\
+        let paths = GitRepo::patch_touched_paths_from_bytes(
+            b"diff --git \"a/tab\\tquote\\\"slash\\\\control\\001\" \"b/tab\\tquote\\\"slash\\\\control\\001\"\n\
              --- \"a/tab\\tquote\\\"slash\\\\control\\001\"\n\
              +++ \"b/tab\\tquote\\\"slash\\\\control\\001\"\n",
         );
@@ -1356,8 +1392,8 @@ mod tests {
 
     #[test]
     fn patch_touched_paths_parse_unquoted_spaces_and_b_prefix_text() {
-        let paths = GitRepo::patch_touched_paths_from_text(
-            "diff --git a/dir/a b/file name.txt b/dir/a b/file name.txt\n\
+        let paths = GitRepo::patch_touched_paths_from_bytes(
+            b"diff --git a/dir/a b/file name.txt b/dir/a b/file name.txt\n\
              --- a/dir/a b/file name.txt\n\
              +++ b/dir/a b/file name.txt\n",
         );
@@ -1366,8 +1402,8 @@ mod tests {
 
     #[test]
     fn patch_touched_paths_include_rename_and_copy_old_and_new_paths() {
-        let paths = GitRepo::patch_touched_paths_from_text(
-            "diff --git a/old name.txt b/new name.txt\n\
+        let paths = GitRepo::patch_touched_paths_from_bytes(
+            b"diff --git a/old name.txt b/new name.txt\n\
              similarity index 100%\n\
              rename from old name.txt\n\
              rename to new name.txt\n\
@@ -1419,6 +1455,136 @@ mod tests {
     }
 
     #[test]
+    fn non_utf8_patch_capture_and_operations_are_byte_exact() -> Result<()> {
+        let (_temp, repo) = temp_git_repo();
+        let root = &repo.root;
+        let base = b"caf\xe9 \xa9 \xab\xbb\n";
+        let modified = b"caf\xe9 \xa9 \xab\xbb changed\n";
+        fs::write(root.join("legacy.txt"), base)?;
+        test_support::commit_all(root, "base");
+        fs::write(root.join("legacy.txt"), modified)?;
+
+        let diff = GitRepo::diff_binary(root)?;
+        assert!(diff.contains(&0xa9) && diff.contains(&0xab) && diff.contains(&0xbb));
+        let capture = GitRepo::capture_worktree(root)?;
+        assert_eq!(capture.patch, diff);
+        assert_eq!(GitRepo::capture_worktree_changes(root)?.0, diff);
+        assert_eq!(GitRepo::diff_binary_without_index_mutation(root)?, diff);
+        assert_eq!(
+            GitRepo::patch_touched_paths_from_bytes(&diff),
+            BTreeSet::from(["legacy.txt".to_owned()])
+        );
+
+        let patch_path = root
+            .parent()
+            .unwrap()
+            .join(format!("non-utf8-{}.patch", Uuid::new_v4()));
+        fs::write(&patch_path, &diff)?;
+        assert_eq!(
+            GitRepo::patch_touched_paths(&patch_path)?,
+            BTreeSet::from(["legacy.txt".to_owned()])
+        );
+        assert!(GitRepo::check_reverse_patch_applied_at(root, &diff)?);
+        run_git_at(root, ["checkout", "--", "legacy.txt"])?;
+        assert!(!GitRepo::check_reverse_patch_applied_at(root, &diff)?);
+        let applied = GitRepo::apply_patch_clean_at(root, &patch_path)?;
+        assert!(applied.success, "{}", applied.stderr);
+        assert_eq!(fs::read(root.join("legacy.txt"))?, modified);
+        run_git_at(root, ["checkout", "--", "legacy.txt"])?;
+        let applied = GitRepo::apply_patch_three_way_stdin_at(root, &diff)?;
+        assert!(applied.success, "{}", applied.stderr);
+        assert_eq!(fs::read(root.join("legacy.txt"))?, modified);
+        fs::remove_file(patch_path)?;
+        Ok(())
+    }
+
+    #[test]
+    fn patch_touched_paths_skip_non_utf8_hunk_bodies_and_accept_crlf_headers() {
+        let patch = b"diff --git a/legacy.txt b/legacy.txt\r\n\
+            --- a/legacy.txt\r\n\
+            +++ b/legacy.txt\r\n\
+            @@ -1 +1 @@\r\n\
+            -\xff\r\n\
+            +\xfe\r\n";
+        assert_eq!(
+            GitRepo::patch_touched_paths_from_bytes(patch),
+            BTreeSet::from(["legacy.txt".to_owned()])
+        );
+    }
+
+    #[test]
+    fn non_utf8_replay_patch_direct_and_reconstruct_merge() -> Result<()> {
+        let (_temp, repo) = temp_git_repo();
+        let root = &repo.root;
+        let base = b"caf\xe9 \xa9 \xab\xbb\n";
+        let modified = b"caf\xe9 \xa9 \xab\xbb changed\n";
+        fs::write(root.join("legacy.txt"), base)?;
+        fs::write(root.join("keep.txt"), "keep\n")?;
+        test_support::commit_all(root, "base");
+        fs::write(root.join("legacy.txt"), modified)?;
+        let patch = GitRepo::diff_binary(root)?;
+        let scope = GitRepo::patch_touched_paths_from_bytes(&patch);
+        let worktree = repo.create_worktree(Uuid::new_v4(), "replay")?;
+        let head = GitRepo::head_sha_at(&worktree)?;
+
+        let (apply, conflicts) =
+            GitRepo::replay_patch_at(&worktree, &head, ReplayPatch::Bytes(&patch), &scope)?;
+        assert!(apply.success, "{}", apply.stderr);
+        assert!(conflicts.is_empty());
+        assert_eq!(fs::read(worktree.join("legacy.txt"))?, modified);
+
+        GitRepo::reset_worktree_to(&worktree, &head)?;
+        let conflicts = reconstruct_merge(&worktree, &head, ReplayPatch::Bytes(&patch), &scope)?;
+        assert!(conflicts.is_empty());
+        assert_eq!(fs::read(worktree.join("legacy.txt"))?, modified);
+        Ok(())
+    }
+
+    #[test]
+    fn refactor_capture_delta_and_reverse_handle_non_utf8_edits() -> Result<()> {
+        let (_temp, repo) = temp_git_repo();
+        let root = &repo.root;
+        fs::write(root.join("legacy.txt"), b"caf\xe9 \xa9 \xab\xbb\n")?;
+        test_support::commit_all(root, "base");
+        fs::write(root.join("legacy.txt"), b"caf\xe9 \xa9 \xab\xbb impl\n")?;
+        let accepted = GitRepo::diff_binary_without_index_mutation(root)?;
+        let baseline = root
+            .parent()
+            .unwrap()
+            .join(format!("refactor-base-{}.patch", Uuid::new_v4()));
+        let delta_path = root
+            .parent()
+            .unwrap()
+            .join(format!("refactor-delta-{}.patch", Uuid::new_v4()));
+        fs::write(&baseline, &accepted)?;
+
+        let utf8 = "café © « »\n".as_bytes();
+        fs::write(root.join("legacy.txt"), utf8)?;
+        let (capture, _) = GitRepo::refactor_capture(root, &baseline)?;
+        assert_eq!(capture, GitRepo::refactor_delta(root, &baseline)?);
+        assert!(!capture.is_empty());
+        fs::write(&delta_path, &capture)?;
+        GitRepo::reverse_refactor(root, &delta_path)?;
+        assert_eq!(
+            fs::read(root.join("legacy.txt"))?,
+            b"caf\xe9 \xa9 \xab\xbb impl\n"
+        );
+
+        fs::write(root.join("legacy.txt"), b"caf\xe9 \xa9 \xab\xbb impl2\n")?;
+        let (capture, _) = GitRepo::refactor_capture(root, &baseline)?;
+        assert!(capture.contains(&0xa9) && capture.contains(&0xab) && capture.contains(&0xbb));
+        fs::write(&delta_path, &capture)?;
+        GitRepo::reverse_refactor(root, &delta_path)?;
+        assert_eq!(
+            fs::read(root.join("legacy.txt"))?,
+            b"caf\xe9 \xa9 \xab\xbb impl\n"
+        );
+        fs::remove_file(baseline)?;
+        fs::remove_file(delta_path)?;
+        Ok(())
+    }
+
+    #[test]
     fn capture_worktree_changes_matches_separate_capture_and_file_list() {
         let (_temp, repo) = temp_git_repo();
         let root = &repo.root;
@@ -1457,7 +1623,7 @@ mod tests {
         fs::write(worktree.join("README.md"), "changed\n").unwrap();
 
         let patch = GitRepo::diff_binary(&worktree).unwrap();
-        assert!(patch.contains("README.md"));
+        assert!(String::from_utf8_lossy(&patch).contains("README.md"));
         let changed = GitRepo::changed_files(&worktree).unwrap();
         assert_eq!(changed, ["README.md"]);
 
@@ -1496,6 +1662,7 @@ mod tests {
         )
         .unwrap();
 
+        let patch = String::from_utf8_lossy(&patch);
         assert!(patch.contains("README.md"));
         assert!(patch.contains("new.txt"));
         assert!(!patch.contains("ignored.dat"));
@@ -1575,7 +1742,8 @@ mod tests {
         .unwrap();
 
         let patch = GitRepo::diff_binary(&repo.root).unwrap();
-        assert!(patch.contains("app/[id]/page.tsx"), "{patch}");
+        let text = String::from_utf8_lossy(&patch);
+        assert!(text.contains("app/[id]/page.tsx"), "{text}");
         let changed = GitRepo::changed_files(&repo.root).unwrap();
         assert_eq!(changed, ["app/[id]/page.tsx"]);
 
@@ -1587,7 +1755,8 @@ mod tests {
         fs::write(repo2.root.join("sample[1].txt"), "untracked bracket\n").unwrap();
 
         let patch2 = GitRepo::diff_binary(&repo2.root).unwrap();
-        assert!(patch2.contains("sample[1].txt"), "{patch2}");
+        let text2 = String::from_utf8_lossy(&patch2);
+        assert!(text2.contains("sample[1].txt"), "{text2}");
         let changed2 = GitRepo::changed_files(&repo2.root).unwrap();
         assert_eq!(changed2, ["sample[1].txt"]);
     }

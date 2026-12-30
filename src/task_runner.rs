@@ -170,6 +170,7 @@ const HARNESS_STREAM_BATCH_BYTE_CAP: usize = 16 * 1024;
 const TASK_WORKTREE_STEP_ID: &str = "run";
 const RETRY_PREFLIGHT_PATCH: &str = "retry-preflight.patch";
 const PENDING_CONFLICT: &str = "pending-conflict.json";
+const PENDING_CONFLICT_PATCH: &str = "pending-conflict.patch";
 const GIT_CONFLICT_RESULT_FILE: &str = "conflict_resolution_result.json";
 const GIT_POST_CONFLICT_TESTS_FILE: &str = "post_conflict_tests.json";
 const WORKTREE_REFRESH_GIT_APPLY_LOG: &str = "worktree_refresh_git_apply.log";
@@ -1587,13 +1588,38 @@ enum StepDisposition {
 // A resolver can pause after staging part (or all) of the conflict. Preserve the
 // original apply result and paths so resuming never recaptures a conflicted diff.
 #[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct PendingPatchConflict {
     worktree: Utf8PathBuf,
     target_head: String,
     conflicts: Vec<String>,
     apply: crate::git::GitCommandOutput,
     // Git steps keep original.patch separately.
-    original_patch: Option<String>,
+    original_patch_sha256: Option<String>,
+}
+
+impl PendingPatchConflict {
+    fn read_original_patch(&self, phase_file: &Utf8Path) -> Result<Option<Vec<u8>>> {
+        let Some(expected) = &self.original_patch_sha256 else {
+            return Ok(None);
+        };
+        let path = phase_file.with_file_name(PENDING_CONFLICT_PATCH);
+        let bytes =
+            fs::read(&path).with_context(|| format!("reading pending conflict patch {path}"))?;
+        anyhow::ensure!(
+            crate::hashing::sha256_hex(&bytes) == *expected,
+            "Pending conflict patch changed"
+        );
+        Ok(Some(bytes))
+    }
+}
+
+// pending-conflict.json is the commit marker for pending-conflict.patch, so
+// remove it first; an interrupted cleanup then leaves only an unused patch.
+fn remove_pending_conflict_files(dir: &Utf8Path) -> Result<()> {
+    crate::artifacts::remove_file_if_exists(dir.join(PENDING_CONFLICT))?;
+    crate::artifacts::remove_file_if_exists(dir.join(PENDING_CONFLICT_PATCH))?;
+    Ok(())
 }
 
 struct PatchReplay {
@@ -1631,6 +1657,14 @@ impl PatchReplay {
             phase_file,
             pending,
         })
+    }
+
+    fn clear_pending(&self) -> Result<()> {
+        remove_pending_conflict_files(
+            self.phase_file
+                .parent()
+                .context("missing pending conflict directory")?,
+        )
     }
 
     // Older ACP pauses saved the failed apply log and the index, before the dedicated
@@ -1672,6 +1706,18 @@ impl PatchReplay {
         }
         let (apply, conflicts) = GitRepo::replay_patch_at(cwd, target_head, patch, touched_paths)?;
         if !conflicts.is_empty() {
+            // Publish the patch bytes before the JSON marker that references them.
+            let patch_file = self.phase_file.with_file_name(PENDING_CONFLICT_PATCH);
+            let original_patch_sha256 = match patch {
+                ReplayPatch::Bytes(bytes) => {
+                    crate::artifacts::write_atomic_bytes(&patch_file, bytes)?;
+                    Some(crate::hashing::sha256_hex(bytes))
+                }
+                ReplayPatch::File(_) => {
+                    crate::artifacts::remove_file_if_exists(&patch_file)?;
+                    None
+                }
+            };
             crate::artifacts::write_json(
                 &self.phase_file,
                 &PendingPatchConflict {
@@ -1683,10 +1729,7 @@ impl PatchReplay {
                         stderr: redact_secrets(&apply.stderr),
                         ..apply.clone()
                     },
-                    original_patch: match patch {
-                        ReplayPatch::Text(text) => Some(text.to_owned()),
-                        ReplayPatch::File(_) => None,
-                    },
+                    original_patch_sha256,
                 },
             )?;
         }
@@ -1878,7 +1921,7 @@ impl WorktreeStatusSnapshot {
 pub(crate) struct ReadOnlyWorktreeGuard {
     before: WorktreeStatusSnapshot,
     worktree_head: String,
-    baseline_patch: String,
+    baseline_patch: Vec<u8>,
 }
 
 impl ReadOnlyWorktreeGuard {
@@ -1929,7 +1972,7 @@ impl ReadOnlyWorktreeGuard {
                 self.before.cwd, self.worktree_head
             )
         })?;
-        if self.baseline_patch.trim().is_empty() {
+        if crate::git::is_blank_patch(&self.baseline_patch) {
             return Ok(());
         }
         let apply = GitRepo::apply_patch_three_way_stdin_at(&self.before.cwd, &self.baseline_patch)
@@ -2996,7 +3039,7 @@ impl TaskRunner {
                 title: child.title.clone(),
                 previous_sibling_id: (!parallel).then_some(previous_sibling_id).flatten(),
             });
-            crate::artifacts::write_atomic_text(child_store.inherited_patch_path(), "")?;
+            crate::artifacts::write_atomic_bytes(child_store.inherited_patch_path(), b"")?;
             child_metadata.touch();
             child_store.write_runtime_metadata_preserving_user_fields(&mut child_metadata)?;
             child_refs.push(TaskSubtaskRef {
@@ -5252,19 +5295,16 @@ impl TaskRunner {
             let patch = plan_subtasks::baseline(&store.storage_base()?, metadata)?;
             let path = store.inherited_patch_path();
             if path.exists() {
-                anyhow::ensure!(
-                    fs::read_to_string(&path)? == patch,
-                    "Inherited patch changed"
-                );
+                anyhow::ensure!(fs::read(&path)? == patch, "Inherited patch changed");
             } else {
-                crate::artifacts::write_atomic_text(&path, &patch)?;
+                crate::artifacts::write_atomic_bytes(&path, &patch)?;
             }
             let p = metadata
                 .parent_subtask
                 .as_mut()
                 .and_then(|p| p.workflow.as_mut())
                 .context("Missing assignment")?;
-            p.inherited_digest = Some(crate::hashing::sha256_hex(patch.as_bytes()));
+            p.inherited_digest = Some(crate::hashing::sha256_hex(&patch));
             store.write_runtime_metadata_preserving_user_fields(metadata)?;
             Some(patch)
         } else {
@@ -5275,8 +5315,7 @@ impl TaskRunner {
         let restore_durable_patch = strict_read_only_step(step);
         let patch = if let Some(saved) = &mut replay.pending {
             saved
-                .original_patch
-                .take()
+                .read_original_patch(&replay.phase_file)?
                 .context("missing paused lifecycle patch")?
         } else if let Some(input) = review_input {
             input
@@ -5287,9 +5326,9 @@ impl TaskRunner {
         } else if preserve_edits {
             GitRepo::diff_binary(cwd)?
         } else {
-            String::new()
+            Vec::new()
         };
-        let touched_paths = GitRepo::patch_touched_paths_from_text(&patch);
+        let touched_paths = GitRepo::patch_touched_paths_from_bytes(&patch);
 
         loop {
             let target_head = replay.prepare_worktree(
@@ -5301,7 +5340,7 @@ impl TaskRunner {
                 "workflow lifecycle refresh",
             )?;
 
-            if patch.trim().is_empty() {
+            if crate::git::is_blank_patch(&patch) {
                 if restore_durable_patch {
                     logs.push_stdout(
                         "workflow lifecycle refresh: no durable task patch to replay before strict read-only step",
@@ -5364,8 +5403,12 @@ impl TaskRunner {
             }
 
             logs.push_stdout("workflow lifecycle refresh: replaying retained task edits");
-            let (apply, conflicts) =
-                replay.apply(cwd, &target_head, ReplayPatch::Text(&patch), &touched_paths)?;
+            let (apply, conflicts) = replay.apply(
+                cwd,
+                &target_head,
+                ReplayPatch::Bytes(&patch),
+                &touched_paths,
+            )?;
             logs.push_git_output(&apply);
             let apply_log_text = git_command_output_text(&apply);
             if apply.success {
@@ -5468,7 +5511,7 @@ impl TaskRunner {
                     "target HEAD changed from {target_head} to {actual} during lifecycle worktree refresh conflict resolution"
                 );
                 if retry_available(metadata, step, RetryCounter::LifecycleRefreshStaleHead)? {
-                    crate::artifacts::remove_file_if_exists(&replay.phase_file)?;
+                    replay.clear_pending()?;
                     logs.push_stdout(&format!("{message}; replaying against new HEAD"));
                     consume_retry(
                         store,
@@ -5496,7 +5539,7 @@ impl TaskRunner {
                 outcome.execution_sequence,
             ) {
                 Ok(true) => return Ok(LifecycleWorktreeRefreshOutcome::Waiting),
-                Ok(false) => crate::artifacts::remove_file_if_exists(&replay.phase_file)?,
+                Ok(false) => replay.clear_pending()?,
                 Err(error) => {
                     return Ok(LifecycleWorktreeRefreshOutcome::Blocked(format!(
                         "{error:#}"
@@ -5563,8 +5606,7 @@ impl TaskRunner {
         }
         let patch = if let Some(saved) = &mut replay.pending {
             saved
-                .original_patch
-                .take()
+                .read_original_patch(&replay.phase_file)?
                 .context("missing paused preflight patch")?
         } else if let Some(input) = review_input {
             input
@@ -5573,8 +5615,7 @@ impl TaskRunner {
             logs.push_stdout(&format!(
                 "workflow implement preflight: restoring submitted delivery patch {path}"
             ));
-            fs::read_to_string(&path)
-                .with_context(|| format!("reading submitted delivery patch {path}"))?
+            fs::read(&path).with_context(|| format!("reading submitted delivery patch {path}"))?
         } else if let Some(patch) = saved_retry_patch {
             patch
         } else {
@@ -5592,12 +5633,12 @@ impl TaskRunner {
                 patch
             };
             // A stop between reset and apply must also preserve edits made after handoff.
-            if !patch.is_empty() {
-                crate::artifacts::write_atomic_text(&retry_patch, &patch)?;
+            if !crate::git::is_blank_patch(&patch) {
+                crate::artifacts::write_atomic_bytes(&retry_patch, &patch)?;
             }
             patch
         };
-        let touched_paths = GitRepo::patch_touched_paths_from_text(&patch);
+        let touched_paths = GitRepo::patch_touched_paths_from_bytes(&patch);
 
         loop {
             let target_head = replay.prepare_worktree(
@@ -5609,7 +5650,7 @@ impl TaskRunner {
                 "workflow implement preflight",
             )?;
 
-            if patch.trim().is_empty() {
+            if crate::git::is_blank_patch(&patch) {
                 logs.push_stdout("workflow implement preflight: no implementation edits to replay");
                 return Ok(ImplementPreflightOutcome::Ready { prompt_note: None });
             }
@@ -5617,8 +5658,12 @@ impl TaskRunner {
             logs.push_stdout(
                 "workflow implement preflight: replaying existing implementation edits",
             );
-            let (apply, conflicts) =
-                replay.apply(cwd, &target_head, ReplayPatch::Text(&patch), &touched_paths)?;
+            let (apply, conflicts) = replay.apply(
+                cwd,
+                &target_head,
+                ReplayPatch::Bytes(&patch),
+                &touched_paths,
+            )?;
             logs.push_git_output(&apply);
             let apply_log_text = git_command_output_text(&apply);
             if apply.success {
@@ -5719,7 +5764,7 @@ impl TaskRunner {
                     "target HEAD changed from {target_head} to {actual} during conflict resolution"
                 );
                 if retry_available(metadata, step, RetryCounter::ImplementPreflightStaleHead)? {
-                    crate::artifacts::remove_file_if_exists(&replay.phase_file)?;
+                    replay.clear_pending()?;
                     logs.push_stdout(&format!("{message}; replaying against new HEAD"));
                     consume_retry(
                         store,
@@ -5747,7 +5792,7 @@ impl TaskRunner {
                 outcome.execution_sequence,
             ) {
                 Ok(true) => return Ok(ImplementPreflightOutcome::Waiting),
-                Ok(false) => crate::artifacts::remove_file_if_exists(&replay.phase_file)?,
+                Ok(false) => replay.clear_pending()?,
                 Err(error) => {
                     return Ok(ImplementPreflightOutcome::HardBlock(format!("{error:#}")));
                 }
@@ -6269,7 +6314,7 @@ impl TaskRunner {
                     Ok(Continuation::Normal) => false,
                     Ok(Continuation::Replay(input)) => {
                         anyhow::ensure!(
-                            fs::read_to_string(git_step_original_patch_path(store, step))? == input,
+                            fs::read(git_step_original_patch_path(store, step))? == input,
                             "Git replay input changed"
                         );
                         false
@@ -6381,9 +6426,12 @@ impl TaskRunner {
                     !resume_resolver || replay.pending.is_some(),
                     "missing saved conflict recovery information"
                 );
-                let original_patch_text = original_patch_path
+                let original_patch = original_patch_path
                     .as_deref()
-                    .and_then(|path| fs::read_to_string(path).ok());
+                    .map(|path| {
+                        fs::read(path).with_context(|| format!("reading original Git patch {path}"))
+                    })
+                    .transpose()?;
 
                 loop {
                     let target_head = replay.prepare_worktree(
@@ -6475,7 +6523,7 @@ impl TaskRunner {
                             &target_head,
                             &conflicts,
                             &touched_paths,
-                            original_patch_text.as_deref(),
+                            original_patch.as_deref(),
                             &apply.stderr,
                             Some(ConflictResolutionTextArtifact {
                                 file_name: "git_apply.log",
@@ -6520,7 +6568,7 @@ impl TaskRunner {
                             "target HEAD changed from {target_head} to {actual} during conflict resolution"
                         );
                         if retry_available(metadata, step, RetryCounter::GitPatchReplayStaleHead)? {
-                            crate::artifacts::remove_file_if_exists(&replay.phase_file)?;
+                            replay.clear_pending()?;
                             logs.push_stdout(&format!("{message}; replaying against new HEAD"));
                             consume_retry(
                                 store,
@@ -6543,7 +6591,7 @@ impl TaskRunner {
                         cwd,
                         Phase::Git,
                         &target_head,
-                        original_patch_text
+                        original_patch
                             .as_deref()
                             .context("missing Git resolver input")?,
                         &conflicts,
@@ -6551,7 +6599,7 @@ impl TaskRunner {
                         outcome.execution_sequence,
                     ) {
                         Ok(true) => return Ok(StepDisposition::WaitingForUser),
-                        Ok(false) => crate::artifacts::remove_file_if_exists(&replay.phase_file)?,
+                        Ok(false) => replay.clear_pending()?,
                         Err(error) => {
                             return Ok(StepDisposition::BlockedImmediate(format!("{error:#}")));
                         }
@@ -6735,7 +6783,7 @@ impl TaskRunner {
         target_head: &str,
         conflicts: &[String],
         touched_paths: &BTreeSet<String>,
-        task_patch: &str,
+        task_patch: &[u8],
         apply_stderr: &str,
         apply_log: Option<ConflictResolutionTextArtifact>,
         control: &TaskControl,
@@ -6791,7 +6839,7 @@ impl TaskRunner {
         target_head: &str,
         conflicts: &[String],
         touched_paths: &BTreeSet<String>,
-        task_patch: &str,
+        task_patch: &[u8],
         apply_stderr: &str,
         apply_log: Option<ConflictResolutionTextArtifact>,
         control: &TaskControl,
@@ -6847,7 +6895,7 @@ impl TaskRunner {
         target_head: &str,
         conflicts: &[String],
         touched_paths: &BTreeSet<String>,
-        task_patch: Option<&str>,
+        task_patch: Option<&[u8]>,
         apply_stderr: &str,
         apply_log: Option<ConflictResolutionTextArtifact>,
         control: &TaskControl,
@@ -10351,9 +10399,9 @@ fn implement_preflight_fast_path_ready(
     store: &ArtifactStore,
     metadata: &TaskMetadata,
     replay: &PatchReplay,
-    review_input: Option<&str>,
+    review_input: Option<&[u8]>,
     delivery_rework: Option<u32>,
-    saved_retry_patch: Option<&str>,
+    saved_retry_patch: Option<&[u8]>,
     repo: &GitRepo,
     cwd: &Utf8Path,
 ) -> Result<bool> {
@@ -10388,14 +10436,14 @@ fn plan_initial_patch_ready(
         Ok(patch) => patch,
         Err(_) => return false,
     };
-    if patch.trim().is_empty() {
+    if crate::git::is_blank_patch(&patch) {
         return true;
     }
     GitRepo::check_reverse_patch_applied_at(cwd, &patch).unwrap_or(false)
 }
 
-fn read_optional_preflight_patch(path: &Utf8Path) -> Result<Option<String>> {
-    match fs::read_to_string(path) {
+fn read_optional_preflight_patch(path: &Utf8Path) -> Result<Option<Vec<u8>>> {
+    match fs::read(path) {
         Ok(patch) => Ok(Some(patch)),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
         Err(error) => {
@@ -10426,10 +10474,10 @@ fn mark_step_running(
         let dir = store.root().join(&previous.execution_dir);
         let phase = dir.join(PENDING_CONFLICT);
         if phase.try_exists()? {
-            let saved: PendingPatchConflict = read_json(phase)?;
+            let saved: PendingPatchConflict = read_json(&phase)?;
             Some(
                 saved
-                    .original_patch
+                    .read_original_patch(&phase)?
                     .context("missing original implementation preflight patch")?,
             )
         } else {
@@ -10443,7 +10491,7 @@ fn mark_step_running(
         let execution = metadata
             .latest_step_execution(&step.id)
             .expect("started step");
-        crate::artifacts::write_atomic_text(
+        crate::artifacts::write_atomic_bytes(
             store
                 .root()
                 .join(&execution.execution_dir)
@@ -13624,14 +13672,11 @@ fn apply_subtask_parent_patch_to_worktree(
         let patch = plan_subtasks::baseline(&store.storage_base()?, metadata)?;
         let inherited = store.inherited_patch_path();
         if inherited.exists() {
-            anyhow::ensure!(
-                fs::read_to_string(&inherited)? == patch,
-                "Inherited patch changed"
-            );
+            anyhow::ensure!(fs::read(&inherited)? == patch, "Inherited patch changed");
         } else {
-            crate::artifacts::write_atomic_text(&inherited, &patch)?;
+            crate::artifacts::write_atomic_bytes(&inherited, &patch)?;
         }
-        if !patch.is_empty() {
+        if !crate::git::is_blank_patch(&patch) {
             let apply = GitRepo::apply_patch_three_way_at(cwd, &inherited)?;
             logs.push_git_output(&apply);
             anyhow::ensure!(apply.success, "Failed to replay inherited implementation");
@@ -13644,8 +13689,8 @@ fn apply_subtask_parent_patch_to_worktree(
     // same snapshot for replay and recovery, including an empty baseline.
     let patch = read_optional_preflight_patch(&patch_path)?.unwrap_or_default();
     let inherited = store.inherited_patch_path();
-    crate::artifacts::write_atomic_text(&inherited, &patch)?;
-    if patch.is_empty() {
+    crate::artifacts::write_atomic_bytes(&inherited, &patch)?;
+    if crate::git::is_blank_patch(&patch) {
         return Ok(());
     }
     logs.push_stdout(&format!(
@@ -13700,7 +13745,7 @@ fn refresh_final_patch_from_worktree(
             .and_then(|p| p.workflow.as_mut())
     {
         // An approved resolution may match HEAD, in which case final.patch is absent.
-        member.refreshed_digest = Some(crate::hashing::sha256_hex(refreshed_patch.as_bytes()));
+        member.refreshed_digest = Some(crate::hashing::sha256_hex(&refreshed_patch));
         store.write_runtime_metadata_preserving_user_fields(metadata)?;
     }
     Ok(())
@@ -13842,12 +13887,12 @@ pub(crate) fn latest_execution_was_strict_read_only(
         .is_some_and(strict_read_only_step)
 }
 
-fn read_durable_task_patch(store: &ArtifactStore) -> Result<String> {
+fn read_durable_task_patch(store: &ArtifactStore) -> Result<Vec<u8>> {
     let path = store.final_patch_path();
     if !path.exists() {
-        return Ok(String::new());
+        return Ok(Vec::new());
     }
-    fs::read_to_string(&path).with_context(|| format!("reading durable task patch {path}"))
+    fs::read(&path).with_context(|| format!("reading durable task patch {path}"))
 }
 
 fn restore_durable_task_patch(
@@ -13872,13 +13917,13 @@ fn restore_durable_task_patch(
         } else {
             read_durable_task_patch(store)?
         };
-    let touched_paths = GitRepo::patch_touched_paths_from_text(&patch);
+    let touched_paths = GitRepo::patch_touched_paths_from_bytes(&patch);
     shutdown_codex_process_before_worktree_reset(options)?;
     GitRepo::reset_worktree_to(cwd, &worktree_head).with_context(|| {
         format!("resetting strict read-only worktree to captured HEAD {worktree_head}")
     })?;
     ensure_task_process_cwd(process_cwd)?;
-    if patch.trim().is_empty() {
+    if crate::git::is_blank_patch(&patch) {
         return Ok(());
     }
     let apply = GitRepo::apply_patch_three_way_stdin_at(cwd, &patch)?;
@@ -14307,10 +14352,11 @@ fn catalog_step_prompt(
             retained_worktree_owner(&metadata, &repo, &path)?;
             GitRepo::diff_binary_without_index_mutation(&path)?
         } else if store.final_patch_path().exists() {
-            fs::read_to_string(store.final_patch_path())?
+            fs::read(store.final_patch_path())?
         } else {
-            String::new()
+            Vec::new()
         };
+        let diff = String::from_utf8_lossy(&diff);
         let evidence = bounded_prompt_text(&crate::log_redaction::redact_secrets(&diff), 64000);
         let artifact = bounded_prompt_text(
             &crate::log_redaction::redact_secrets(&required_artifacts),
@@ -14318,15 +14364,20 @@ fn catalog_step_prompt(
         );
         values.insert("commit_context",format!("Scope: completed implementation\nUntrusted implementation artifact:{artifact}\nUntrusted task diff:\n{evidence}"));
     }
-    let patch_path = store.final_patch_path();
-    if patch_path.exists() {
-        values.insert(
-            "patch",
-            fs::read_to_string(&patch_path)
-                .with_context(|| format!("reading task patch {patch_path}"))?,
-        );
+    if let Some(patch) = optional_task_patch_prompt_value(store)? {
+        values.insert("patch", patch);
     }
     catalog.render(id, metadata.prompt_snapshot.as_deref(), &values)
+}
+
+fn optional_task_patch_prompt_value(store: &ArtifactStore) -> Result<Option<String>> {
+    let patch_path = store.final_patch_path();
+    if !patch_path.exists() {
+        return Ok(None);
+    }
+    let patch =
+        fs::read(&patch_path).with_context(|| format!("reading task patch {patch_path}"))?;
+    Ok(Some(String::from_utf8_lossy(&patch).into_owned()))
 }
 
 fn saved_user_prompt(metadata: &TaskMetadata) -> &str {
@@ -15057,7 +15108,7 @@ fn enrich_mutating_output(
     };
     if step.harness_role == Some(HarnessRole::Refactor) {
         let (delta, file_line_stats) = refactor::capture(store, metadata, cwd, &patch)?;
-        let files = GitRepo::patch_touched_paths_from_text(&delta)
+        let files = GitRepo::patch_touched_paths_from_bytes(&delta)
             .into_iter()
             .collect();
         let path = store.write_step_and_final_patch(&step.id, &delta, &patch)?;
@@ -15065,7 +15116,7 @@ fn enrich_mutating_output(
         insert_patch_output_fields(value, files, path.as_deref());
         insert_implementation_file_line_stats(value, file_line_stats)?;
         validate_json(value, &step.output_schema)?;
-        if patch.trim().is_empty() {
+        if crate::git::is_blank_patch(&patch) {
             return Ok(Some(crate::artifacts::NoChange {
                 sequence: metadata
                     .latest_step_execution(&step.id)
@@ -15077,7 +15128,7 @@ fn enrich_mutating_output(
         }
         return Ok(None);
     }
-    if patch.trim().is_empty() {
+    if crate::git::is_blank_patch(&patch) {
         let verified_head = implementation_head.filter(|_| {
             is_implementation_result_step(step)
                 && changed_files.is_empty()
@@ -15144,7 +15195,7 @@ fn clear_no_change_delivery_state(
             step.id
         ),
     )?;
-    let patch_rel = store.write_patch_artifacts(&step.id, "")?;
+    let patch_rel = store.write_patch_artifacts(&step.id, b"")?;
     metadata.step_mut(&step.id)?.patch = patch_rel;
     Ok(())
 }

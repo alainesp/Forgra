@@ -687,7 +687,7 @@ diff --git a/a.txt b/a.txt
 -removed
  context
 ";
-    let stats = parse_unified_diff_loc(patch).unwrap();
+    let stats = parse_unified_diff_loc(patch.as_bytes()).unwrap();
 
     assert_eq!(
         stats,
@@ -700,9 +700,47 @@ diff --git a/a.txt b/a.txt
 }
 
 #[test]
+fn non_utf8_final_patch_loc_stats_use_raw_bytes() {
+    let patch = b"diff --git a/legacy.txt b/legacy.txt\r\n\
+        --- a/legacy.txt\r\n\
+        +++ b/legacy.txt\r\n\
+        @@ -1,2 +1,3 @@\r\n\
+        -old \xa9\r\n\
+        +new \xab\r\n\
+        +more \xbb\r\n\
+         context\r\n";
+    assert_eq!(
+        parse_unified_diff_loc(patch),
+        Some(ChartLocStats {
+            added: 1,
+            modified: 1,
+            deleted: 0,
+        })
+    );
+    let temp = tempfile::tempdir().unwrap();
+    let root = Utf8PathBuf::from_path_buf(temp.path().to_path_buf()).unwrap();
+    let run = recent_task(
+        &root,
+        "wf",
+        TaskStatus::Completed,
+        OffsetDateTime::UNIX_EPOCH,
+        Vec::new(),
+    );
+    fs::write(run.task_dir.join("final.patch"), patch).unwrap();
+    assert_eq!(
+        task_loc_stats(&run, &CancellationToken::new()),
+        Some(ChartLocStats {
+            added: 1,
+            modified: 1,
+            deleted: 0,
+        })
+    );
+}
+
+#[test]
 fn binary_or_unavailable_patch_has_no_loc_stats() {
     assert_eq!(
-        parse_unified_diff_loc("diff --git a/a.bin b/a.bin\nBinary files differ\n"),
+        parse_unified_diff_loc(b"diff --git a/a.bin b/a.bin\nBinary files differ\n"),
         None
     );
 }

@@ -130,6 +130,25 @@ fn remove_file_if_exists_ignores_missing_files_but_reports_directory_errors() {
 }
 
 #[test]
+fn write_atomic_bytes_enforces_retry_evidence_noclobber_for_raw_bytes() {
+    let (_temp, target) = temp_utf8_dir();
+    let dir = target
+        .join(".forgra")
+        .join("tasks")
+        .join(uuid::Uuid::new_v4().to_string())
+        .join("01-implement");
+    let path = dir.join("retry-preflight.patch");
+    let first = b"diff --git a/legacy.txt b/legacy.txt\n-\xff\n+\xa9\xab\xbb\n";
+    write_atomic_bytes(&path, first).unwrap();
+    let error = write_atomic_bytes(&path, b"replacement \xfe").unwrap_err();
+    assert!(
+        error.to_string().contains("retry evidence already exists"),
+        "{error:#}"
+    );
+    assert_eq!(fs::read(&path).unwrap(), first);
+}
+
+#[test]
 fn parentless_paths_stage_in_the_current_directory() {
     for path in [Path::new(""), Path::new("local.json")] {
         ensure_parent_dir(path).unwrap();

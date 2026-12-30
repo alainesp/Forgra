@@ -1622,18 +1622,18 @@ impl ArtifactStore {
             .collect())
     }
 
-    pub fn write_patch_artifacts(&self, step_id: &str, patch: &str) -> Result<Option<String>> {
+    pub fn write_patch_artifacts(&self, step_id: &str, patch: &[u8]) -> Result<Option<String>> {
         self.write_step_and_final_patch(step_id, patch, patch)
     }
     pub(crate) fn write_step_and_final_patch(
         &self,
         step_id: &str,
-        patch: &str,
-        cumulative: &str,
+        patch: &[u8],
+        cumulative: &[u8],
     ) -> Result<Option<String>> {
         let execution = self.acquire_execution_for_write(step_id, None)?;
         let step_path = execution.patch_path();
-        if patch.trim().is_empty() {
+        if crate::git::is_blank_patch(patch) {
             remove_file_if_exists(&step_path)?;
             self.write_final_patch(cumulative)?;
             self.persist_step_pointer(step_id, |step| step.patch = None)?;
@@ -1645,10 +1645,10 @@ impl ArtifactStore {
         Ok(patch_rel)
     }
 
-    pub fn write_final_patch(&self, patch: &str) -> Result<Option<String>> {
+    pub fn write_final_patch(&self, patch: &[u8]) -> Result<Option<String>> {
         self.read_metadata()?;
         let path = self.final_patch_path();
-        if patch.trim().is_empty() {
+        if crate::git::is_blank_patch(patch) {
             remove_file_if_exists(path)?;
             return Ok(None);
         }
@@ -1659,18 +1659,18 @@ impl ArtifactStore {
         &self,
         step_id: &str,
         file_name: &str,
-        patch: &str,
+        patch: &[u8],
     ) -> Result<Option<String>> {
         super::paths::validate_auxiliary_name(file_name)?;
         let execution = self.acquire_execution_for_write(step_id, None)?;
         self.write_optional_patch(execution.file_path(file_name), patch)
     }
 
-    fn write_optional_patch(&self, path: Utf8PathBuf, patch: &str) -> Result<Option<String>> {
-        if patch.trim().is_empty() {
+    fn write_optional_patch(&self, path: Utf8PathBuf, patch: &[u8]) -> Result<Option<String>> {
+        if crate::git::is_blank_patch(patch) {
             return Ok(None);
         }
-        write_atomic_text(&path, patch)?;
+        write_atomic_bytes(&path, patch)?;
         Ok(Some(relative_to_task(&self.root, &path)))
     }
 

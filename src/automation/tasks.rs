@@ -462,7 +462,7 @@ mod tests {
         let mut manual = task_without_manifest(&root, None, TaskStatus::Completed, now);
         let manual_id = manual.metadata.id;
         let store = ArtifactStore::open(&root, manual.metadata.id).unwrap();
-        store.write_final_patch("pending changes").unwrap();
+        store.write_final_patch(b"pending changes").unwrap();
         crate::queue::enqueue_task_commit(&root, manual.metadata.id, "final").unwrap();
         // Simulate a legacy queue item with no gate at its target.
         manual.metadata.target = target.clone();

@@ -603,7 +603,9 @@ impl Request {
                             meta,
                             &repo,
                             Some(preview),
-                            patch.as_deref().map(|text| (b.initial.head.as_str(), text)),
+                            patch
+                                .as_deref()
+                                .map(|bytes| (b.initial.head.as_str(), bytes)),
                         )?;
                     }
                     Ok(())

@@ -17,7 +17,7 @@ pub(crate) fn save_snapshot(
     metadata: &mut TaskMetadata,
     repo: &GitRepo,
     preview: Option<&crate::git::chat::Snapshot>,
-    changes: Option<(&str, &str)>,
+    changes: Option<(&str, &[u8])>,
 ) -> Result<()> {
     if metadata.worktree_recovery.is_none() {
         let paths: BTreeSet<_> = metadata
@@ -38,7 +38,7 @@ pub(crate) fn save_snapshot(
             .tempdir_in(store.root())?;
         let directory = utf8_path_buf(temp.path().to_owned(), "worktree recovery directory")?;
         if let Some((base, patch)) = changes {
-            crate::artifacts::write_atomic_text(directory.join("chat.patch"), patch)?;
+            crate::artifacts::write_atomic_bytes(directory.join("chat.patch"), patch)?;
             recovery::capture_chat(&path, &directory, metadata.id, base)
         } else {
             recovery::capture(&path, &directory, metadata.id)
@@ -89,7 +89,8 @@ pub(crate) fn save_snapshot(
                     .context("Missing implementation")?;
                 let implementation = &mut meta.steps[last];
                 implementation.retry_state.delivery_rework_execution = None;
-                if !patch.trim().is_empty() && implementation.retry_state.no_change.take().is_some()
+                if !crate::git::is_blank_patch(patch)
+                    && implementation.retry_state.no_change.take().is_some()
                 {
                     implementation.status = StepStatus::Completed;
                     implementation.pending_question = None;
@@ -159,7 +160,7 @@ pub(crate) fn finish_release(
     // publication of the final patch or release was interrupted.
     let patch = directory.join("chat.patch");
     if patch.try_exists()? {
-        store.write_final_patch(&fs::read_to_string(patch)?)?;
+        store.write_final_patch(&fs::read(patch)?)?;
         // Only retire transient replay inputs after the edited snapshot is durable.
         // Both same-execution Resume and a new attempt must capture the restored files.
         if let Some(step) = metadata.steps.iter().rfind(|s| {
@@ -170,7 +171,7 @@ pub(crate) fn finish_release(
         {
             let dir = store.root().join(&execution.execution_dir);
             crate::artifacts::remove_file_if_exists(dir.join(RETRY_PREFLIGHT_PATCH))?;
-            crate::artifacts::remove_file_if_exists(dir.join(PENDING_CONFLICT))?;
+            super::remove_pending_conflict_files(&dir)?;
         }
     }
     repo.release_saved_worktree(

@@ -1156,11 +1156,11 @@ mod tests {
         let queued_unmarked = unmarked_task.id;
         let legacy_store = ArtifactStore::create(&root2, &legacy_task).unwrap();
         legacy_store
-            .write_final_patch("diff --git a/a b/a\n")
+            .write_final_patch(b"diff --git a/a b/a\n")
             .unwrap();
         let unmarked_store = ArtifactStore::create(&root2, &unmarked_task).unwrap();
         unmarked_store
-            .write_final_patch("diff --git a/b b/b\n")
+            .write_final_patch(b"diff --git a/b b/b\n")
             .unwrap();
         for task_id in [queued_legacy, queued_unmarked] {
             crate::queue::enqueue_task_commit(

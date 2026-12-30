@@ -190,7 +190,7 @@ fn publish(
     repo: &GitRepo,
     head: &str,
     token: &CancellationToken,
-    patch: Option<&str>,
+    patch: Option<&[u8]>,
     history: Option<Utf8PathBuf>,
     validate: impl Fn() -> Result<()>,
 ) -> Result<()> {
@@ -238,12 +238,12 @@ pub(super) async fn attempt(
     );
     let head = repo.head_sha()?;
     let mut before = GitRepo::diff_binary_without_index_mutation(path)?;
-    let scope = GitRepo::patch_touched_paths_from_text(&before);
+    let scope = GitRepo::patch_touched_paths_from_bytes(&before);
     if GitRepo::head_sha_at(path)? != head {
         GitRepo::reset_worktree_to(path, &head)?;
-        if !before.is_empty() {
+        if !crate::git::is_blank_patch(&before) {
             let (apply, _) =
-                GitRepo::replay_patch_at(path, &head, ReplayPatch::Text(&before), &scope)?;
+                GitRepo::replay_patch_at(path, &head, ReplayPatch::Bytes(&before), &scope)?;
             ensure!(
                 apply.success,
                 "Saved Tests changes conflict with current HEAD."
@@ -323,7 +323,7 @@ pub(super) async fn attempt(
     let summary = artifact["summary"]
         .as_str()
         .context("Missing repair summary")?;
-    let paths = GitRepo::patch_touched_paths_from_text(&guard.baseline_patch);
+    let paths = GitRepo::patch_touched_paths_from_bytes(&guard.baseline_patch);
     let changes = format!("{id}. {summary}\n\nChanged paths: {paths:?}");
     let result = run_test_commands(
         cwd,
@@ -379,9 +379,9 @@ pub(super) async fn attempt(
         "Unexpected additional executions"
     );
     let patch = if m.no_change().is_some() && !stage.final_patch_path().try_exists()? {
-        String::new()
+        Vec::new()
     } else {
-        fs::read_to_string(stage.final_patch_path())?
+        fs::read(stage.final_patch_path())?
     };
     ensure!(
         patch == guard.baseline_patch,
@@ -508,18 +508,18 @@ fn replay_input(
     m: &TaskMetadata,
     step: &Step,
     checkout: &Checkout,
-) -> Result<String> {
+) -> Result<Vec<u8>> {
     if matches!(step.tool_spec(), Some(ToolSpec::Git { .. })) {
         let input = git_step_original_patch_path(source, step);
         if input.try_exists()? {
-            return Ok(fs::read_to_string(input)?);
+            return Ok(fs::read(input)?);
         }
     } else if let Some(execution) = m.latest_step_execution(&step.id) {
         let dir = source.root().join(&execution.execution_dir);
         let pending = dir.join(PENDING_CONFLICT);
         if pending.try_exists()? {
-            return read_json::<PendingPatchConflict>(pending)?
-                .original_patch
+            return read_json::<PendingPatchConflict>(&pending)?
+                .read_original_patch(&pending)?
                 .context("Missing paused replay patch");
         }
         if workflow_implement_preflight_applies(step)
@@ -567,7 +567,7 @@ pub(in crate::task_runner) async fn resolve(
         );
         Ok(())
     };
-    let scope = GitRepo::patch_touched_paths_from_text(&patch);
+    let scope = GitRepo::patch_touched_paths_from_bytes(&patch);
     ensure!(!scope.is_empty(), "No saved Git patch scope");
     let head = repo.head_sha()?;
     let name = format!("run-{}", Uuid::new_v4());
@@ -576,7 +576,7 @@ pub(in crate::task_runner) async fn resolve(
         progress("Verifying");
         GitRepo::ensure_head_at(&path, &head, "Fix Git replay")?;
         let (apply, conflicts) =
-            GitRepo::replay_patch_at(&path, &head, ReplayPatch::Text(&patch), &scope)?;
+            GitRepo::replay_patch_at(&path, &head, ReplayPatch::Bytes(&patch), &scope)?;
         if apply.success {
             validate_workflow_conflict_resolution(&path, &head, &scope)?;
             validate()?;
@@ -637,7 +637,7 @@ pub(in crate::task_runner) async fn resolve(
                     &head,
                     &conflicts,
                     &scope,
-                    Some(&patch),
+                    Some(patch.as_slice()),
                     &apply.stderr,
                     None,
                     control,
@@ -709,7 +709,7 @@ pub(in crate::task_runner) async fn resolve(
                 (configured_tests(tests, &m), tests)
             }
         };
-        let paths = GitRepo::patch_touched_paths_from_text(&guard.baseline_patch);
+        let paths = GitRepo::patch_touched_paths_from_bytes(&guard.baseline_patch);
         let changes = format!("{}\n\nChanged paths: {paths:?}", outcome.resolution.summary);
         let tests = run_test_commands(
             &cwd,
@@ -765,7 +765,7 @@ pub(in crate::task_runner) async fn resolve(
                 // mark_step_running copied the old preflight input to this private
                 // execution. Resume must carry forward the verified resolution.
                 crate::artifacts::remove_file_if_exists(&retry)?;
-                crate::artifacts::write_atomic_text(retry, &guard.baseline_patch)?;
+                crate::artifacts::write_atomic_bytes(retry, &guard.baseline_patch)?;
                 m.step_mut(id)?.retry_state.delivery_rework_execution = None;
             }
         }
@@ -793,7 +793,7 @@ pub(in crate::task_runner) async fn resolve(
             &repo,
             &head,
             token,
-            (!git_step).then_some(guard.baseline_patch.as_str()),
+            (!git_step).then_some(guard.baseline_patch.as_slice()),
             None,
             validate,
         )?;
@@ -819,7 +819,7 @@ mod tests {
         let original = TaskMetadata::new("test", target.clone(), None, TaskKind::Workflow, 1);
         let source = ArtifactStore::create(&target, &original)?;
         let stage = ArtifactStore::create(source.root(), &original)?;
-        source.write_final_patch("original")?;
+        source.write_final_patch(b"original")?;
         let mut next = original.clone();
         next.record_step_execution_start("git", 1, OffsetDateTime::now_utc());
         next.record_step_execution_start("git_conflict_resolution", 1, OffsetDateTime::now_utc());
@@ -837,7 +837,7 @@ mod tests {
                 &repo,
                 &head,
                 &CancellationToken::new(),
-                Some("verified"),
+                Some(b"verified"),
                 Some(history.clone()),
                 || Ok(()),
             )
@@ -845,14 +845,91 @@ mod tests {
         let mut invalid = next.clone();
         invalid.id = Uuid::new_v4();
         assert!(commit(&invalid).is_err());
-        assert_eq!(read_durable_task_patch(&source)?, "original");
+        assert_eq!(read_durable_task_patch(&source)?, b"original");
         assert!(!source.root().join(&history).try_exists()?);
         for e in &next.step_executions {
             assert!(!source.root().join(&e.execution_dir).try_exists()?);
         }
         commit(&next)?;
-        assert_eq!(read_durable_task_patch(&source)?, "verified");
+        assert_eq!(read_durable_task_patch(&source)?, b"verified");
         assert_eq!(source.read_metadata()?.step_executions.len(), 2);
+        Ok(())
+    }
+
+    #[test]
+    fn replay_input_reads_non_utf8_original_and_pending_patches() -> Result<()> {
+        let (_temp, target) = crate::test_support::temp_git_repo();
+        let step = Step::git_tool(
+            "git",
+            "tests",
+            Vec::new(),
+            "workflow.plan_implement_review.git",
+            Vec::new(),
+            std::time::Duration::from_secs(1),
+        )?;
+        let mut metadata = TaskMetadata::new("test", target.clone(), None, TaskKind::Workflow, 1);
+        metadata.steps = vec![StepTaskMetadata::pending(&step)];
+        let source = ArtifactStore::create(&target, &metadata)?;
+        metadata.record_step_execution_start("git", 1, OffsetDateTime::now_utc());
+        source.write_runtime_metadata_preserving_user_fields(&mut metadata)?;
+        let raw_original = b"git original \xff\xa9\xab\n".to_vec();
+        source.write_execution_patch_file("git", "original.patch", &raw_original)?;
+        let checkout = Checkout {
+            saved: BlockedWorktreeRecovery {
+                folder: "".into(),
+                steps: Vec::new(),
+                pending_release: None,
+                release_step: None,
+                restore_step: None,
+                restore_in_progress: false,
+            },
+            directory: "".into(),
+            digest: String::new(),
+            _temporary: None,
+        };
+        assert_eq!(
+            replay_input(&source, &metadata, &step, &checkout)?,
+            raw_original
+        );
+
+        let implement = Step::harness::<crate::workflows::types::ImplementationResult>(
+            "implement",
+            HarnessKind::FakeCodex,
+            "workflow.plan_implement_review.implement",
+            Vec::new(),
+            StepMode::Mutating,
+            std::time::Duration::from_secs(1),
+            PermissionPosture::WorkspaceWrite,
+        )?;
+        let mut pending_meta =
+            TaskMetadata::new("test2", target.clone(), None, TaskKind::Workflow, 1);
+        pending_meta.steps = vec![StepTaskMetadata::pending(&implement)];
+        let pending_store = ArtifactStore::create(&target, &pending_meta)?;
+        pending_meta.record_step_execution_start("implement", 1, OffsetDateTime::now_utc());
+        pending_store.write_runtime_metadata_preserving_user_fields(&mut pending_meta)?;
+        let dir = pending_store.latest_execution("implement")?.root();
+        fs::create_dir_all(&dir)?;
+        let pending_patch = b"pending \xfe\xa9\n".to_vec();
+        crate::artifacts::write_atomic_bytes(dir.join("pending-conflict.patch"), &pending_patch)?;
+        crate::artifacts::write_json(
+            dir.join("pending-conflict.json"),
+            &PendingPatchConflict {
+                worktree: target.clone(),
+                target_head: "head".to_owned(),
+                conflicts: vec!["legacy.txt".to_owned()],
+                apply: crate::git::GitCommandOutput {
+                    status_code: Some(1),
+                    stdout: String::new(),
+                    stderr: "conflict".to_owned(),
+                    success: false,
+                },
+                original_patch_sha256: Some(crate::hashing::sha256_hex(&pending_patch)),
+            },
+        )?;
+        assert_eq!(
+            replay_input(&pending_store, &pending_meta, &implement, &checkout)?,
+            pending_patch
+        );
         Ok(())
     }
 

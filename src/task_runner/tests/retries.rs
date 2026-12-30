@@ -183,7 +183,7 @@ fn implement_preflight_fast_path_ready_at_same_head_with_large_untracked() {
             &replay,
             None,
             None,
-            Some("saved patch"),
+            Some(b"saved patch"),
             &repo,
             &target,
         )
@@ -195,7 +195,7 @@ fn implement_preflight_fast_path_ready_at_same_head_with_large_untracked() {
             &store,
             &metadata,
             &replay,
-            Some("review input"),
+            Some(b"review input"),
             None,
             None,
             &repo,

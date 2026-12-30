@@ -19,7 +19,7 @@ fn unreadable_or_misplaced_metadata_is_skipped_without_quarantine() {
     assert!(read_execution_task_metadata_or_quarantine(&path, "test").is_none());
     assert!(store.read_metadata().is_err());
     assert!(store.toggle_favorite().is_err());
-    assert!(store.write_final_patch("wrong task").is_err());
+    assert!(store.write_final_patch(b"wrong task").is_err());
     assert!(store.acquire_execution_for_write("plan", None).is_err());
     assert!(store.append_history_event("test", "message", None).is_err());
     assert!(read_task_dependency_metadata(&target, store.task_id()).is_err());

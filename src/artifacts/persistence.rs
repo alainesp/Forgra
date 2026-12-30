@@ -44,21 +44,21 @@ pub(crate) fn set_before_persist_fault_hook(
 }
 
 pub(crate) fn write_atomic_text(path: impl AsRef<Path>, text: &str) -> Result<()> {
+    write_atomic_bytes(path, text.as_bytes())
+}
+
+pub(crate) fn write_atomic_bytes(path: impl AsRef<Path>, bytes: &[u8]) -> Result<()> {
     let path = path.as_ref();
     // Workflow starts can stage retry evidence before publishing the execution.
     // Never replace an earlier attempt's evidence, even if publication fails.
     if super::paths::is_execution_retry_file(path) {
         anyhow::ensure!(
-            write_atomic_text_noclobber(path, text)?,
+            write_atomic_bytes_noclobber(path, bytes)?,
             "retry evidence already exists at {}",
             path.display()
         );
         return Ok(());
     }
-    write_atomic_bytes(path, text.as_bytes())
-}
-
-pub(crate) fn write_atomic_bytes(path: &Path, bytes: &[u8]) -> Result<()> {
     stage_atomic_bytes(path, bytes, persist_temp_file_replace)
 }
 

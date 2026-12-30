@@ -574,7 +574,7 @@ pub(super) fn reconcile_snapshot(
     Ok(())
 }
 
-pub(super) fn restore_patch(store: &ArtifactStore, m: &TaskMetadata) -> Result<String> {
+pub(super) fn restore_patch(store: &ArtifactStore, m: &TaskMetadata) -> Result<Vec<u8>> {
     verify_restore(store, m, GitRepo::diff_binary_without_index_mutation)
 }
 

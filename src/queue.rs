@@ -16,7 +16,7 @@ use crate::artifacts::{
     ArtifactStore, StepTaskMetadata, TaskDeliveryBranchMode, TaskDeliveryOptions, TaskGitCommit,
     TaskKind, TaskMetadata, TaskPullRequest, TaskStatus, forgra_root, quarantine_corrupt_json,
     read_execution_task_metadata_or_quarantine, read_json, remove_file_if_exists,
-    task_metadata_path, tasks_root, utf8_path_buf, write_atomic_text, write_json,
+    task_metadata_path, tasks_root, utf8_path_buf, write_atomic_bytes, write_json,
 };
 use crate::codex_process_pool::CodexProcessPool;
 use crate::conflict_resolution_prompt::{
@@ -29,7 +29,8 @@ use crate::connectors::{
 };
 use crate::git::{
     GitCommandOutput, GitRepo, GitStatusEntry, ReplayPatch, existing_task_process_cwd,
-    mirrored_task_process_cwd, run_git_at, run_git_checked_at, run_git_raw_at,
+    is_blank_patch, mirrored_task_process_cwd, run_git_at, run_git_bytes_at, run_git_checked_at,
+    run_git_raw_at,
 };
 use crate::github::{
     GitHubPrMode, GitHubRepo, GitHubTaskSource, SharedGitHubApi, UpsertGitHubPullRequest,
@@ -3394,7 +3395,7 @@ struct TaskDeliveryRehearsal {
 
 struct StartedReplayPatch {
     path: Utf8PathBuf,
-    text: String,
+    bytes: Vec<u8>,
     touched_paths: BTreeSet<String>,
 }
 
@@ -3580,8 +3581,15 @@ fn dirty_path_fingerprint(
         .filter(|entry| entry.touches_path(path))
         .map(|entry| (&entry.status, &entry.paths))
         .collect::<Vec<_>>();
-    let cached_diff = git_path_output(repo, ["diff", "--cached", "--binary", "--", path])?;
-    let worktree_diff = git_path_output(repo, ["diff", "--binary", "--", path])?;
+    // Hash raw diff bytes so distinct non-UTF-8 edits stay distinct.
+    let cached_diff = crate::hashing::sha256_hex(&run_git_bytes_at(
+        &repo.root,
+        ["diff", "--cached", "--binary", "--", path],
+    )?);
+    let worktree_diff = crate::hashing::sha256_hex(&run_git_bytes_at(
+        &repo.root,
+        ["diff", "--binary", "--", path],
+    )?);
     let index_entries = git_path_output(repo, ["ls-files", "--stage", "--", path])?;
     let worktree_path = repo.root.join(path);
     let worktree_hash = if worktree_path.is_file() {
@@ -5122,7 +5130,7 @@ impl QueueExecutor {
             self.block_started_task_delivery_recovery(item, &message)?;
             bail!("{message}");
         }
-        let patch = match fs::read_to_string(&patch_path) {
+        let patch = match fs::read(&patch_path) {
             Ok(patch) => patch,
             Err(error) => {
                 let message = format!("preserved rehearsed patch could not be read: {patch_path}");
@@ -5130,12 +5138,12 @@ impl QueueExecutor {
                 return Err(error).with_context(|| message);
             }
         };
-        if patch.trim().is_empty() {
+        if is_blank_patch(&patch) {
             let message = format!("preserved rehearsed patch is blank: {patch_path}");
             self.block_started_task_delivery_recovery(item, &message)?;
             bail!("{message}");
         }
-        let touched_paths = GitRepo::patch_touched_paths_from_text(&patch);
+        let touched_paths = GitRepo::patch_touched_paths_from_bytes(&patch);
         if touched_paths.is_empty() {
             let message = format!(
                 "preserved rehearsed patch is corrupt or truncated: no touched paths were found in {patch_path}"
@@ -5145,7 +5153,7 @@ impl QueueExecutor {
         }
         Ok(StartedReplayPatch {
             path: patch_path,
-            text: patch,
+            bytes: patch,
             touched_paths,
         })
     }
@@ -5203,7 +5211,7 @@ impl QueueExecutor {
                 repo,
                 &base_head,
                 &actual_head,
-                &replay.text,
+                &replay.bytes,
             )?;
             self.store.append_log(
                 item.id,
@@ -5275,7 +5283,7 @@ impl QueueExecutor {
                     return Err(error);
                 }
             };
-        if !patch_texts_match(&replay.text, &actual_patch) {
+        if !patch_bytes_match(&replay.bytes, &actual_patch) {
             self.block_started_task_delivery_recovery(
                 item,
                 "preserved rehearsed patch differs from the dirty target diff",
@@ -5313,7 +5321,7 @@ impl QueueExecutor {
         repo: &GitRepo,
         base_head: &str,
         actual_head: &str,
-        expected_patch: &str,
+        expected_patch: &[u8],
     ) -> Result<()> {
         self.set_phase(item, QueuePhase::CheckClean)?;
         let parents = match target_head_parent_shas(repo, actual_head) {
@@ -5347,7 +5355,7 @@ impl QueueExecutor {
             bail!("target HEAD is not a direct child of the recorded base HEAD");
         }
 
-        let actual_patch = match run_git_at(
+        let actual_patch = match run_git_bytes_at(
             &repo.root,
             ["diff", "--binary", base_head, actual_head, "--"],
         ) {
@@ -5360,7 +5368,7 @@ impl QueueExecutor {
                 return Err(error);
             }
         };
-        if !patch_texts_match(expected_patch, &actual_patch) {
+        if !patch_bytes_match(expected_patch, &actual_patch) {
             self.block_started_task_delivery_recovery(
                 item,
                 "preserved rehearsed patch differs from the committed target diff",
@@ -5795,7 +5803,7 @@ impl QueueExecutor {
                 )?;
                 bail!("AI conflict recovery was already attempted for this queue item");
             }
-            let task_patch_text = fs::read_to_string(patch_path).ok();
+            let task_patch = fs::read(patch_path).ok();
             let context = QueueConflictResolutionContext {
                 title: "Resolve the git apply conflicts for this Forgra task.".to_owned(),
                 scope: "Only edit and stage paths touched by the queued task patch.".to_owned(),
@@ -5805,7 +5813,7 @@ impl QueueExecutor {
                     metadata,
                     metadata.runtime_graph().as_ref(),
                     touched_paths,
-                    task_patch_text.as_deref(),
+                    task_patch.as_deref(),
                 )),
                 target_head: base_head.to_owned(),
                 conflicts: conflicts.clone(),
@@ -5915,20 +5923,20 @@ impl QueueExecutor {
             .await?;
 
         let rehearsed_patch = GitRepo::diff_binary(&rehearsal_worktree)?;
-        if rehearsed_patch.trim().is_empty() {
+        if is_blank_patch(&rehearsed_patch) {
             item.status = QueueItemStatus::Failed;
             item.error = Some("rehearsed patch produced no diff".to_owned());
             bail!("rehearsed patch produced no diff");
         }
         let rehearsed_patch_path = self.store.rehearsed_patch_path(item.id, attempt_count);
-        write_atomic_text(&rehearsed_patch_path, &rehearsed_patch)
+        write_atomic_bytes(&rehearsed_patch_path, &rehearsed_patch)
             .with_context(|| format!("writing rehearsed queue patch {rehearsed_patch_path}"))?;
         if let Some(rehearsal) = item.task_delivery_rehearsal.as_mut() {
             rehearsal.rehearsed_patch_path = Some(rehearsed_patch_path.clone());
         }
         if let Some(conflict_resolution) = item.conflict_resolution.as_mut() {
             let resolved_patch_path = self.store.resolved_patch_path(item.id, attempt_count);
-            write_atomic_text(&resolved_patch_path, &rehearsed_patch)
+            write_atomic_bytes(&resolved_patch_path, &rehearsed_patch)
                 .with_context(|| format!("writing resolved queue patch {resolved_patch_path}"))?;
             conflict_resolution.resolved_patch_path = Some(resolved_patch_path);
         }
@@ -7540,8 +7548,15 @@ fn git_path_output<const N: usize>(repo: &GitRepo, args: [&str; N]) -> Result<St
     Ok(run_git_checked_at(&repo.root, args)?.stdout)
 }
 
-fn patch_texts_match(expected: &str, actual: &str) -> bool {
-    expected.trim_end_matches(['\r', '\n']) == actual.trim_end_matches(['\r', '\n'])
+fn patch_bytes_match(expected: &[u8], actual: &[u8]) -> bool {
+    fn trim(bytes: &[u8]) -> &[u8] {
+        let mut end = bytes.len();
+        while end > 0 && matches!(bytes[end - 1], b'\r' | b'\n') {
+            end -= 1;
+        }
+        &bytes[..end]
+    }
+    trim(expected) == trim(actual)
 }
 
 fn target_head_parent_shas(repo: &GitRepo, head: &str) -> Result<Vec<String>> {

@@ -13,7 +13,7 @@ mod worktrees;
 
 pub(crate) use patch::{
     ReplayPatch, UntrackedPathCaptureBudgetExceeded, bytes_to_text_lines,
-    decode_git_c_style_quoted_path, implementation_file_line_stats_from_lines,
+    decode_git_c_style_quoted_path, implementation_file_line_stats_from_lines, is_blank_patch,
 };
 
 pub(crate) use commands::{

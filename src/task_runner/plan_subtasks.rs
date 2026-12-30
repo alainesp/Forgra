@@ -5,7 +5,8 @@
 use super::*;
 use crate::artifacts::{
     Assessment, Breakdown, GroupPhase, GroupResult, Outcome, PlanClassification, PlanGroup,
-    PlanMember, TaskParentSubtask, TaskSubtaskRef, TaskSubtasks, task_root, write_atomic_text,
+    PlanMember, TaskParentSubtask, TaskSubtaskRef, TaskSubtasks, copy_file_atomic, task_root,
+    write_atomic_bytes, write_atomic_text,
 };
 use crate::hashing::sha256_hex;
 use crate::launch_manifest::{
@@ -651,7 +652,7 @@ fn prepare(store: &ArtifactStore, m: &TaskMetadata, tasks: &[Outcome], i: usize)
 fn verified(
     store: &ArtifactStore,
     m: &TaskMetadata,
-    patch: &str,
+    patch: &[u8],
     base_head: &str,
 ) -> Result<GroupResult> {
     let graph = m.runtime_graph().context("Missing graph")?;
@@ -758,11 +759,8 @@ fn verified(
                 .and_then(|s| s.patch.as_deref())
                 .map(Utf8Path::new)
                 == Some(path.strip_prefix(store.root())?)
-                && fs::read_to_string(roots.resolve_existing_file(
-                    store.root(),
-                    &path,
-                    "Git patch"
-                )?)? == patch,
+                && fs::read(roots.resolve_existing_file(store.root(), &path, "Git patch")?)?
+                    == patch,
             "Git preparation patch changed"
         );
         Some(seq)
@@ -791,7 +789,7 @@ fn verified(
         tests,
         review,
         git,
-        digest: sha256_hex(patch.as_bytes()),
+        digest: sha256_hex(patch),
         empty: patch.is_empty(),
     })
 }
@@ -803,13 +801,12 @@ fn result_path(store: &ArtifactStore, r: &GroupResult) -> Utf8PathBuf {
     ))
 }
 
-fn read_result(store: &ArtifactStore, r: &GroupResult) -> Result<String> {
+fn read_result(store: &ArtifactStore, r: &GroupResult) -> Result<Vec<u8>> {
     let path = result_path(store, r);
     let roots = ContainmentRoots::from_existing_dirs([(store.root(), "group task")])?;
-    let patch =
-        fs::read_to_string(roots.resolve_existing_file(store.root(), &path, "group result")?)?;
+    let patch = fs::read(roots.resolve_existing_file(store.root(), &path, "group result")?)?;
     ensure!(
-        sha256_hex(patch.as_bytes()) == r.digest && patch.is_empty() == r.empty,
+        sha256_hex(&patch) == r.digest && patch.is_empty() == r.empty,
         "Invalid result {path}"
     );
     Ok(patch)
@@ -825,7 +822,7 @@ pub(super) fn capture(store: &ArtifactStore, m: &mut TaskMetadata, cwd: &Utf8Pat
     if path.exists() {
         read_result(store, &r)?;
     } else {
-        write_atomic_text(path, &patch)?;
+        write_atomic_bytes(path, &patch)?;
     }
     if m.plan_member().is_some() {
         store.write_final_patch(&patch)?;
@@ -847,9 +844,9 @@ pub(super) fn capture(store: &ArtifactStore, m: &mut TaskMetadata, cwd: &Utf8Pat
     store.write_runtime_metadata_preserving_user_fields(m)
 }
 
-fn chain(base: &Utf8Path, m: &TaskMetadata) -> Result<String> {
+fn chain(base: &Utf8Path, m: &TaskMetadata) -> Result<Vec<u8>> {
     let g = m.plan_group().context("Missing group")?;
-    let mut patch = String::new();
+    let mut patch = Vec::new();
     for (i, r) in g.results.iter().enumerate() {
         let store = ArtifactStore::open(base, r.id)?;
         let c = store.read_metadata()?;
@@ -866,7 +863,7 @@ fn chain(base: &Utf8Path, m: &TaskMetadata) -> Result<String> {
     Ok(patch)
 }
 
-pub(crate) fn baseline(base: &Utf8Path, m: &TaskMetadata) -> Result<String> {
+pub(crate) fn baseline(base: &Utf8Path, m: &TaskMetadata) -> Result<Vec<u8>> {
     if let Some(link) = m.parent_subtask.as_ref().filter(|p| p.workflow.is_some()) {
         let store = ArtifactStore::open(base, link.parent_task_id)?;
         let parent = store.read_metadata()?;
@@ -984,14 +981,14 @@ fn advance(base: &Utf8Path, store: &ArtifactStore, m: &mut TaskMetadata) -> Resu
             }
         }
         let patch = chain(base, m)?;
-        write_atomic_text(store.inherited_patch_path(), &patch)?;
+        write_atomic_bytes(store.inherited_patch_path(), &patch)?;
         state(m)?.phase = GroupPhase::IntegrationReady;
         store.write_runtime_metadata_preserving_user_fields(m)?;
     }
     let g = m.plan_group().unwrap();
     if g.phase == GroupPhase::IntegrationReady {
         ensure!(
-            fs::read_to_string(store.inherited_patch_path())? == chain(base, m)?,
+            fs::read(store.inherited_patch_path())? == chain(base, m)?,
             "Integration input changed before launch"
         );
         let mut launch = TuiLaunchManifest::resume_workflow(restore_task_options(m))
@@ -1120,10 +1117,10 @@ pub(super) fn before_first_mutation(m: &TaskMetadata) -> bool {
     })
 }
 
-pub(super) fn initial_patch(store: &ArtifactStore, m: &TaskMetadata) -> Result<String> {
+pub(super) fn initial_patch(store: &ArtifactStore, m: &TaskMetadata) -> Result<Vec<u8>> {
     let inherited = baseline(&store.storage_base()?, m)?;
     ensure!(
-        fs::read_to_string(store.inherited_patch_path())? == inherited,
+        fs::read(store.inherited_patch_path())? == inherited,
         "Inherited patch changed"
     );
     let Some(member) = m.plan_member() else {
@@ -1132,7 +1129,7 @@ pub(super) fn initial_patch(store: &ArtifactStore, m: &TaskMetadata) -> Result<S
     if let Some(digest) = &member.refreshed_digest {
         let patch = read_durable_task_patch(store)?;
         ensure!(
-            sha256_hex(patch.as_bytes()) == *digest,
+            sha256_hex(&patch) == *digest,
             "Refreshed Plan patch changed"
         );
         return Ok(patch);
@@ -1165,11 +1162,11 @@ pub(super) fn freeze_baseline(
         .root()
         .join(&execution.execution_dir)
         .join("effective.patch");
-    write_atomic_text(path, &patch)?;
+    write_atomic_bytes(path, &patch)?;
     let evidence = crate::artifacts::GroupBaseline {
         sequence: execution.sequence,
         head: head.into(),
-        digest: sha256_hex(patch.as_bytes()),
+        digest: sha256_hex(&patch),
         empty: patch.is_empty(),
     };
     m.step_mut(id)?.retry_state.group_baseline = Some(evidence);
@@ -1183,7 +1180,11 @@ pub(super) fn removes_baseline(m: &TaskMetadata, id: &str) -> bool {
             .is_some_and(|b| !b.empty)
 }
 
-pub(super) fn effective_patch(store: &ArtifactStore, m: &TaskMetadata, id: &str) -> Result<String> {
+pub(super) fn effective_patch(
+    store: &ArtifactStore,
+    m: &TaskMetadata,
+    id: &str,
+) -> Result<Vec<u8>> {
     let e = m
         .latest_step_execution(id)
         .context("Missing implementation")?;
@@ -1191,12 +1192,12 @@ pub(super) fn effective_patch(store: &ArtifactStore, m: &TaskMetadata, id: &str)
         .step(id)
         .and_then(|s| s.retry_state.group_baseline.as_ref())
         .context("Missing baseline")?;
-    let patch = fs::read_to_string(store.root().join(&e.execution_dir).join("effective.patch"))?;
+    let patch = fs::read(store.root().join(&e.execution_dir).join("effective.patch"))?;
     ensure!(
         e.sequence == evidence.sequence
             && m.no_change()
                 .is_some_and(|n| n.sequence == e.sequence && n.head == evidence.head)
-            && sha256_hex(patch.as_bytes()) == evidence.digest,
+            && sha256_hex(&patch) == evidence.digest,
         "Invalid removal evidence"
     );
     Ok(patch)
@@ -1394,7 +1395,7 @@ fn invalidate(base: &Utf8Path, store: &ArtifactStore, m: &mut TaskMetadata) -> R
             if path.exists() {
                 let saved = archive.join(path.file_name().context("Missing file name")?);
                 if !saved.exists() {
-                    write_atomic_text(saved, &fs::read_to_string(&path)?)?;
+                    copy_file_atomic(&path, &saved)?;
                 }
             }
         }
@@ -1409,7 +1410,7 @@ fn invalidate(base: &Utf8Path, store: &ArtifactStore, m: &mut TaskMetadata) -> R
                 verified(child, &c, &patch, &selected.base_head)? == *selected,
                 "Selected result changed"
             );
-            write_atomic_text(child.inherited_patch_path(), &patch)?;
+            write_atomic_bytes(child.inherited_patch_path(), &patch)?;
             child.write_final_patch(&patch)?;
             let id = updated.active_implementation().to_owned();
             let graph = updated.runtime_graph().context("Missing graph")?;
@@ -1428,7 +1429,7 @@ fn invalidate(base: &Utf8Path, store: &ArtifactStore, m: &mut TaskMetadata) -> R
             }
             updated.steps = steps;
             crate::artifacts::remove_file_if_exists(child.inherited_patch_path())?;
-            child.write_final_patch("")?;
+            child.write_final_patch(b"")?;
             TuiLaunchManifest::start_workflow(
                 updated.workflow_id.clone(),
                 updated.input.clone().context("Missing input")?,
@@ -1473,4 +1474,75 @@ pub(super) fn integration_context(store: &ArtifactStore, m: &TaskMetadata) -> Re
         summaries.push(serde_json::json!({"assignment":task,"summary":result["summary"],"verification":result["validation_summary"],"evidence":r,"tests":tests["summary"],"review_override":c.plan_member().and_then(|p|p.review_override),"warnings":warnings}));
     }
     Ok(redact_secrets(&serde_json::to_string(&summaries)?))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn group_patch_storage_keeps_non_utf8_bytes() -> Result<()> {
+        let (_temp, target) = crate::test_support::temp_git_repo();
+        let repo = GitRepo::require(&target)?;
+        fs::write(target.join("legacy.txt"), b"base \xa9\n")?;
+        crate::test_support::commit_all(&target, "base");
+        let implement = Step::harness::<crate::workflows::types::ImplementationResult>(
+            "implement",
+            HarnessKind::FakeCodex,
+            "workflow.plan_implement_review.implement",
+            Vec::new(),
+            StepMode::Mutating,
+            std::time::Duration::from_secs(1),
+            PermissionPosture::WorkspaceWrite,
+        )?;
+        let mut metadata = TaskMetadata::new(
+            "test",
+            target.clone(),
+            Some(WorkflowInput {
+                user_prompt: "test".to_owned(),
+                target: target.clone(),
+                input: None,
+                image_attachments: Vec::new(),
+            }),
+            TaskKind::Workflow,
+            1,
+        );
+        metadata.steps = vec![StepTaskMetadata::pending(&implement)];
+        let store = ArtifactStore::create(&target, &metadata)?;
+        let worktree = repo.create_worktree(metadata.id, super::super::TASK_WORKTREE_STEP_ID)?;
+        metadata.record_step_execution_start("implement", 1, OffsetDateTime::now_utc());
+        store.write_runtime_metadata_preserving_user_fields(&mut metadata)?;
+        fs::write(worktree.join("legacy.txt"), b"changed \xab\xbb\n")?;
+        let head = GitRepo::head_sha_at(&worktree)?;
+        freeze_baseline(&store, &mut metadata, "implement", &worktree, &head)?;
+        let patch = GitRepo::diff_binary(&worktree)?;
+        let execution = store.latest_execution("implement")?.root();
+        assert_eq!(fs::read(execution.join("effective.patch"))?, patch);
+
+        let r = GroupResult {
+            base_head: head.clone(),
+            id: metadata.id,
+            generation: 1,
+            predecessor: None,
+            implementation: 1,
+            tests: 2,
+            review: Some(3),
+            git: Some(4),
+            digest: sha256_hex(&patch),
+            empty: false,
+        };
+        let result_path = result_path(&store, &r);
+        write_atomic_bytes(&result_path, &patch)?;
+        assert_eq!(read_result(&store, &r)?, patch);
+
+        let step = metadata.step_mut("implement")?;
+        step.retry_state.no_change = Some(crate::artifacts::NoChange {
+            sequence: 1,
+            head,
+            awaiting_approval: false,
+        });
+        store.write_runtime_metadata_preserving_user_fields(&mut metadata)?;
+        assert_eq!(effective_patch(&store, &metadata, "implement")?, patch);
+        Ok(())
+    }
 }

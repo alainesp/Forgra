@@ -897,7 +897,7 @@ pub(super) fn write_dashboard_final_patch_text(run: &RecentTask, patch: &str) {
         .or_else(|_| ArtifactStore::create(&run.metadata.target, &run.metadata))
         .unwrap();
     store.replace_metadata(&run.metadata).unwrap();
-    store.write_final_patch(patch).unwrap();
+    store.write_final_patch(patch.as_bytes()).unwrap();
 }
 
 pub(super) fn dashboard_priced_step(

@@ -654,7 +654,7 @@ pub(super) fn task_loc_stats(
 ) -> Option<ChartLocStats> {
     let patch_path = run.task_dir.join("final.patch");
     if !cancel.is_cancelled()
-        && let Ok(patch) = fs::read_to_string(&patch_path)
+        && let Ok(patch) = fs::read(&patch_path)
         && let Some(stats) = parse_unified_diff_loc(&patch)
     {
         return Some(stats);
@@ -694,19 +694,20 @@ pub(super) fn aggregate_charts_for_test(
     charts.cached_aggregation().cloned().unwrap_or_default()
 }
 
-pub(super) fn parse_unified_diff_loc(patch: &str) -> Option<ChartLocStats> {
+pub(super) fn parse_unified_diff_loc(patch: &[u8]) -> Option<ChartLocStats> {
     let mut total = ChartLocStats::default();
     let mut in_hunk = false;
     let mut pending_added = 0u64;
     let mut pending_deleted = 0u64;
 
-    for line in patch.lines() {
-        if line.starts_with("diff --git ") {
+    for raw_line in patch.split(|&b| b == b'\n') {
+        let line = raw_line.strip_suffix(b"\r").unwrap_or(raw_line);
+        if line.starts_with(b"diff --git ") {
             flush_change_group(&mut total, &mut pending_added, &mut pending_deleted);
             in_hunk = false;
             continue;
         }
-        if line.starts_with("@@") {
+        if line.starts_with(b"@@") {
             flush_change_group(&mut total, &mut pending_added, &mut pending_deleted);
             in_hunk = true;
             continue;
@@ -714,12 +715,12 @@ pub(super) fn parse_unified_diff_loc(patch: &str) -> Option<ChartLocStats> {
         if !in_hunk {
             continue;
         }
-        if line.starts_with("\\ No newline at end of file") {
+        if line.starts_with(b"\\ No newline at end of file") {
             continue;
         }
-        if line.starts_with('+') && !line.starts_with("+++") {
+        if line.starts_with(b"+") && !line.starts_with(b"+++") {
             pending_added = pending_added.saturating_add(1);
-        } else if line.starts_with('-') && !line.starts_with("---") {
+        } else if line.starts_with(b"-") && !line.starts_with(b"---") {
             pending_deleted = pending_deleted.saturating_add(1);
         } else {
             flush_change_group(&mut total, &mut pending_added, &mut pending_deleted);

@@ -591,7 +591,8 @@ fn fingerprint(dialog: &AcpDialog, request: &HarnessRequest) -> Option<String> {
             .ok()?;
     }
     let head = GitRepo::head_sha_at(workspace).ok()?;
-    let patch = GitRepo::diff_binary_without_index_mutation(workspace).ok()?;
+    let patch =
+        crate::hashing::sha256_hex(&GitRepo::diff_binary_without_index_mutation(workspace).ok()?);
     let stages = crate::git::run_git_bytes_at(workspace, ["ls-files", "--stage", "-z"]).ok()?;
     let mut details = dialog.params.clone();
     if let Some(o) = details["toolCall"].as_object_mut() {
@@ -1726,6 +1727,35 @@ mod tests {
         );
         assert!(check(json!({"from":"README.md"})).is_none());
         assert!(check(json!({"from":"README.md","to":"../outside"})).is_none());
+    }
+
+    #[test]
+    fn acp_permission_fingerprint_distinguishes_non_utf8_worktree_edits() {
+        let (_temp, cwd) = crate::test_support::temp_git_repo();
+        std::fs::write(cwd.join("legacy.txt"), b"base \xa9\n").unwrap();
+        crate::test_support::commit_all(&cwd, "base");
+        let mut request = extraction_request(cwd.clone());
+        request.permission = PermissionPosture::WorkspaceWrite;
+        request.execution.workspace.workspace_writable_root = Some(cwd.clone());
+        let dialog = AcpDialog {
+            opencode: false,
+            draft: None,
+            id: json!(1),
+            params: json!({"toolCall":{"kind":"edit","rawInput":{"file_path":"legacy.txt"}}}),
+            question: HarnessUserQuestion {
+                explain: None,
+                question: "Edit file".into(),
+                kind: HarnessQuestionKind::AcpPermission,
+                options: vec![],
+                restored_indices: Vec::new(),
+            },
+            automatic: None,
+        };
+        std::fs::write(cwd.join("legacy.txt"), b"x \xa9 y\n").unwrap();
+        let first = fingerprint(&dialog, &request).unwrap();
+        std::fs::write(cwd.join("legacy.txt"), b"x \xab y\n").unwrap();
+        let second = fingerprint(&dialog, &request).unwrap();
+        assert_ne!(first, second);
     }
 
     #[test]

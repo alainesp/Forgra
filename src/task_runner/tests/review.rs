@@ -95,9 +95,9 @@ fn render_workflow_review_prompt_uses_plan_and_inspects_worktree_directly() {
         )
         .unwrap();
     store
-        .write_final_patch(&format!(
-            "diff --git a/README.md b/README.md\n{PATCH_SENTINEL}\n"
-        ))
+        .write_final_patch(
+            format!("diff --git a/README.md b/README.md\n{PATCH_SENTINEL}\n").as_bytes(),
+        )
         .unwrap();
     store
         .append_step_user_answer(

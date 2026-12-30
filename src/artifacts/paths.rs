@@ -196,6 +196,7 @@ pub(super) fn validate_auxiliary_name(name: &str) -> Result<()> {
             | FINAL_PATCH_FILE
             | "inherited.patch"
             | "pending-conflict.json"
+            | "pending-conflict.patch"
             | "scope-input.patch"
             | "scope-retry.txt"
             | "conflict-scope.json"

@@ -5,7 +5,7 @@ fn task_delivery_in_scope_unusual_path_queue_test_mutation_passes_scope_validati
     let (_temp, root) = temp_git_repo();
     let path = "dir/a b/file name.txt";
     let patch = fast_new_file_patch(&root, path, "after check mutation\n");
-    let touched_paths = GitRepo::patch_touched_paths_from_text(&patch);
+    let touched_paths = GitRepo::patch_touched_paths_from_bytes(patch.as_bytes());
     assert!(touched_paths.contains(path));
 
     fs::create_dir_all(root.join("dir/a b")).unwrap();

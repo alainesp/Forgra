@@ -2,6 +2,7 @@ mod conflicts;
 mod delivery;
 mod enqueue;
 mod locking;
+mod non_utf8_patches;
 mod priority;
 mod publication;
 mod recovery;
@@ -441,7 +442,9 @@ fn completed_task_delivery_path_fixture(
         fast_new_file_patch(root, path, contents)
     };
     let store = ArtifactStore::create(root, &metadata).unwrap();
-    let patch_rel = store.write_patch_artifacts("implement", &patch).unwrap();
+    let patch_rel = store
+        .write_patch_artifacts("implement", patch.as_bytes())
+        .unwrap();
     metadata.steps = vec![crate::artifacts::StepTaskMetadata {
         id: "implement".to_owned(),
         harness: Some(HarnessKind::FakeCodex),

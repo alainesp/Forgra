@@ -794,10 +794,10 @@ fn patch_lookup_uses_execution_order_and_never_skips_a_broken_selection() {
             .patch_path_for_step(&metadata, FINAL_PATCH_SELECTOR)
             .is_err()
     );
-    store.write_patch_artifacts("first", "v1").unwrap();
+    store.write_patch_artifacts("first", b"v1").unwrap();
     let snapshot = store.read_metadata().unwrap();
-    store.write_patch_artifacts("second", "v2").unwrap();
-    store.write_final_patch("").unwrap();
+    store.write_patch_artifacts("second", b"v2").unwrap();
+    store.write_final_patch(b"").unwrap();
     let second = store.patch_path("second");
     assert_eq!(
         store
@@ -810,16 +810,16 @@ fn patch_lookup_uses_execution_order_and_never_skips_a_broken_selection() {
         .patch_path_for_step(&snapshot, FINAL_PATCH_SELECTOR)
         .unwrap_err();
     assert!(error.to_string().contains(second.as_str()), "{error}");
-    store.write_patch_artifacts("second", "v2").unwrap();
+    store.write_patch_artifacts("second", b"v2").unwrap();
     metadata = store.read_metadata().unwrap();
     metadata.steps[0].attempts = 2;
     store.replace_metadata(&metadata).unwrap();
-    store.write_patch_artifacts("first", "v3").unwrap();
+    store.write_patch_artifacts("first", b"v3").unwrap();
     metadata = store.read_metadata().unwrap();
     metadata.step_executions.reverse();
     store.replace_metadata(&metadata).unwrap();
     let newest = store.root().join("03-first").join("patch.patch");
-    store.write_final_patch("").unwrap();
+    store.write_final_patch(b"").unwrap();
     assert_eq!(
         store
             .patch_path_for_step(&snapshot, FINAL_PATCH_SELECTOR)
@@ -847,7 +847,7 @@ fn patch_lookup_uses_execution_order_and_never_skips_a_broken_selection() {
             .patch_path_for_step(&metadata, FINAL_PATCH_SELECTOR)
             .is_err()
     );
-    store.write_final_patch("final").unwrap();
+    store.write_final_patch(b"final").unwrap();
     assert_eq!(
         store
             .patch_path_for_step(&metadata, FINAL_PATCH_SELECTOR)
@@ -891,6 +891,8 @@ fn auxiliary_names_are_validated_before_allocation_and_recovery_evidence_is_pres
         "delivery-rework.patch",
         "final.patch",
         "retry-preflight.patch",
+        "pending-conflict.json",
+        "pending-conflict.patch",
         "scope-input.patch",
         "scope-retry.txt",
         "CONFLICT-SCOPE.JSON",
@@ -918,19 +920,19 @@ fn auxiliary_names_are_validated_before_allocation_and_recovery_evidence_is_pres
         );
         assert!(
             store
-                .write_execution_patch_file("git", name, "patch")
+                .write_execution_patch_file("git", name, b"patch")
                 .is_err(),
             "{name}"
         );
     }
     assert!(store.read_metadata().unwrap().step_executions.is_empty());
     let path = store
-        .write_execution_patch_file("git", "original.patch", "original")
+        .write_execution_patch_file("git", "original.patch", b"original")
         .unwrap()
         .unwrap();
     assert!(
         store
-            .write_execution_patch_file("git", "original.patch", " \n")
+            .write_execution_patch_file("git", "original.patch", b" \n")
             .unwrap()
             .is_none()
     );
@@ -1164,7 +1166,7 @@ fn artifact_store_covers_patch_lookup() {
     let store = ArtifactStore::create(&target, &metadata).unwrap();
 
     let patch_rel = store
-        .write_patch_artifacts("plan", "diff --git a/file b/file\n")
+        .write_patch_artifacts("plan", b"diff --git a/file b/file\n")
         .unwrap();
     assert_eq!(patch_rel.as_deref(), Some("01-plan/patch.patch"));
     assert_eq!(
@@ -1185,7 +1187,7 @@ fn artifact_store_covers_patch_lookup() {
         store.patch_path_for_step(&metadata, "plan").unwrap(),
         store.patch_path("plan")
     );
-    store.write_patch_artifacts("plan", "").unwrap();
+    store.write_patch_artifacts("plan", b"").unwrap();
     metadata = store.read_metadata().unwrap();
     assert!(
         store
@@ -1220,14 +1222,14 @@ fn artifact_store_paths_cover_runtime_fallbacks() {
     );
     assert_eq!(
         store
-            .write_execution_patch_file("plan", "manual.patch", "diff --git a/a b/a\n")
+            .write_execution_patch_file("plan", "manual.patch", b"diff --git a/a b/a\n")
             .unwrap()
             .as_deref(),
         Some("01-plan/manual.patch")
     );
     assert!(
         store
-            .write_execution_patch_file("plan", "nested/manual.patch", "diff --git a/a b/a\n")
+            .write_execution_patch_file("plan", "nested/manual.patch", b"diff --git a/a b/a\n")
             .unwrap_err()
             .to_string()
             .contains("path separators")
@@ -1279,9 +1281,9 @@ fn allocation_rejects_unclaimed_directories_but_recovers_a_retained_step_pointer
     let step = Step::ask_user::<GateResult>("git", "question?", vec![]).unwrap();
     metadata.steps.push(StepTaskMetadata::pending(&step));
     let store = ArtifactStore::create(&target, &metadata).unwrap();
-    let patch = store.write_patch_artifacts("git", "saved").unwrap();
+    let patch = store.write_patch_artifacts("git", b"saved").unwrap();
     store.replace_metadata(&metadata).unwrap();
-    assert!(store.write_patch_artifacts("git", "new").is_err());
+    assert!(store.write_patch_artifacts("git", b"new").is_err());
     assert!(store.read_metadata().unwrap().step_executions.is_empty());
     metadata.steps[0].patch = patch;
     store.replace_metadata(&metadata).unwrap();
@@ -1585,7 +1587,7 @@ fn artifact_store_rejects_invalid_step_ids_at_result_boundaries() {
             store
                 .write_artifact(step_id, &json!({}), &schema)
                 .unwrap_err(),
-            store.write_patch_artifacts(step_id, "").unwrap_err(),
+            store.write_patch_artifacts(step_id, b"").unwrap_err(),
         ] {
             assert!(
                 error.to_string().contains("step id"),
@@ -1602,7 +1604,7 @@ fn artifact_store_rejects_invalid_step_ids_at_result_boundaries() {
     }
 
     store
-        .write_final_patch("diff --git a/file b/file\n")
+        .write_final_patch(b"diff --git a/file b/file\n")
         .unwrap();
     assert_eq!(
         store
@@ -2007,7 +2009,9 @@ fn patch_artifacts_write_step_and_final_patch_together() {
 
     let patch = "diff --git a/a b/a\n";
     let write_both = || {
-        let relative = store.write_patch_artifacts("plan", patch).unwrap();
+        let relative = store
+            .write_patch_artifacts("plan", patch.as_bytes())
+            .unwrap();
         assert_eq!(relative.as_deref(), Some("01-plan/patch.patch"));
         assert_eq!(fs::read_to_string(store.patch_path("plan")).unwrap(), patch);
         assert_eq!(fs::read_to_string(store.final_patch_path()).unwrap(), patch);
@@ -2015,13 +2019,18 @@ fn patch_artifacts_write_step_and_final_patch_together() {
 
     for empty in ["   \n", " \n"] {
         write_both();
-        assert_eq!(store.write_patch_artifacts("plan", empty).unwrap(), None);
+        assert_eq!(
+            store
+                .write_patch_artifacts("plan", empty.as_bytes())
+                .unwrap(),
+            None
+        );
         assert!(!store.patch_path("plan").exists());
         assert!(!store.final_patch_path().exists());
     }
 
     write_both();
-    assert_eq!(store.write_final_patch(" \n").unwrap(), None);
+    assert_eq!(store.write_final_patch(b" \n").unwrap(), None);
     assert_eq!(fs::read_to_string(store.patch_path("plan")).unwrap(), patch);
     assert!(!store.final_patch_path().exists());
 }
@@ -2031,7 +2040,9 @@ fn step_patch_fault_before_persist_preserves_old_step_and_final_patch() {
     let (_temp, store) = temp_store();
     let old_patch = "diff --git a/old b/old\n";
     let new_patch = "diff --git a/new b/new\n";
-    store.write_patch_artifacts("plan", old_patch).unwrap();
+    store
+        .write_patch_artifacts("plan", old_patch.as_bytes())
+        .unwrap();
 
     let step_path = store.patch_path("plan");
     let final_path = store.final_patch_path();
@@ -2046,7 +2057,7 @@ fn step_patch_fault_before_persist_preserves_old_step_and_final_patch() {
     });
 
     let error = store
-        .write_patch_artifacts("plan", new_patch)
+        .write_patch_artifacts("plan", new_patch.as_bytes())
         .unwrap_err()
         .to_string();
 
@@ -2060,7 +2071,9 @@ fn final_patch_fault_preserves_old_final_patch_after_new_step_patch() {
     let (_temp, store) = temp_store();
     let old_patch = "diff --git a/old b/old\n";
     let new_patch = "diff --git a/new b/new\n";
-    store.write_patch_artifacts("plan", old_patch).unwrap();
+    store
+        .write_patch_artifacts("plan", old_patch.as_bytes())
+        .unwrap();
 
     let step_path = store.patch_path("plan");
     let final_path = store.final_patch_path();
@@ -2075,7 +2088,7 @@ fn final_patch_fault_preserves_old_final_patch_after_new_step_patch() {
     });
 
     let error = store
-        .write_patch_artifacts("plan", new_patch)
+        .write_patch_artifacts("plan", new_patch.as_bytes())
         .unwrap_err()
         .to_string();
 
@@ -2108,7 +2121,9 @@ fn parent_subtask_patch_copy_fault_preserves_parent_patch_and_propagates() {
     });
     let parent_store = ArtifactStore::create(&target, &parent).unwrap();
     let old_parent_patch = "diff --git a/parent b/parent\n";
-    parent_store.write_final_patch(old_parent_patch).unwrap();
+    parent_store
+        .write_final_patch(old_parent_patch.as_bytes())
+        .unwrap();
 
     child.parent_subtask = Some(TaskParentSubtask {
         workflow: None,
@@ -2120,7 +2135,7 @@ fn parent_subtask_patch_copy_fault_preserves_parent_patch_and_propagates() {
     });
     let child_store = ArtifactStore::create(&target, &child).unwrap();
     child_store
-        .write_final_patch("diff --git a/child b/child\n")
+        .write_final_patch(b"diff --git a/child b/child\n")
         .unwrap();
 
     let parent_final_path = parent_store.final_patch_path();
@@ -2207,7 +2222,9 @@ fn completed_subtask_without_patch_clears_parent_aggregate_patch() {
     let second_store = ArtifactStore::create(&target, &second).unwrap();
 
     let first_patch = "diff --git a/README.md b/README.md\n";
-    first_store.write_final_patch(first_patch).unwrap();
+    first_store
+        .write_final_patch(first_patch.as_bytes())
+        .unwrap();
     first_store
         .set_task_status(&mut first, TaskStatus::Completed)
         .unwrap();
@@ -2336,7 +2353,7 @@ fn retry_execution_folders_are_flat_and_earlier_executions_are_immutable() {
         )
         .unwrap();
     store
-        .write_patch_artifacts("plan", "diff --git a/a b/a\n")
+        .write_patch_artifacts("plan", b"diff --git a/a b/a\n")
         .unwrap();
     store
         .write_logs("plan", "stdout from attempt\n", "  \n")

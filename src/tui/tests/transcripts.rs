@@ -394,3 +394,466 @@ fn workflow_steering_indexed_replay_and_copy_update_the_original_row() {
         assert!(text.find("change").unwrap() < text.find("body 0").unwrap());
     }
 }
+
+#[test]
+fn workflow_steering_states_render_with_unified_marker_and_state_colors() {
+    let (_temp, root) = temp_root();
+    let path = root.join("transcript.md");
+    let marker = |id: &str, name: &str, body: &str| {
+        TranscriptEvent::tool_output(Some("forgra/steer".into()), Some(name.into()), body)
+            .with_item_id(Some(id.into()))
+    };
+    let events = vec![
+        marker("pending", "Steering", "Steering - pending text"),
+        marker("unconfirmed", "Unconfirmed", "Unconfirmed - uncertain text"),
+        marker("not-sent", "Not sent", "Not sent - failed text"),
+        marker("accepted", "AcceptedCorrection", "accepted text"),
+        marker(
+            "accepted-literal-prefix",
+            "AcceptedCorrection",
+            "Steering - literal text",
+        ),
+        TranscriptEvent::tool_output(Some("forgra/steer".into()), None, "Queued - nameless")
+            .with_item_id(Some("nameless".into())),
+        TranscriptEvent::agent("reply"),
+    ];
+    fs::write(
+        &path,
+        events.iter().map(encoded_transcript).collect::<String>(),
+    )
+    .unwrap();
+    let folds = TranscriptFoldState::default();
+    let source = indexed_history(&path, &folds, true, None).unwrap().unwrap();
+    let copy = copy_history(&source, &folds, InteractiveHarness::Codex, None).unwrap();
+    let expanded = fully_expanded_semantic_transcript_text(&events);
+    let palette = ThemePalette::default();
+    let unicode = render_semantic_transcript_with_options(
+        &events,
+        &folds,
+        palette,
+        SemanticTranscriptRenderOptions::default(),
+    );
+    let ascii = render_semantic_transcript_with_options(
+        &events,
+        &folds,
+        palette,
+        SemanticTranscriptRenderOptions {
+            icon_mode: IconMode::Ascii,
+            ..Default::default()
+        },
+    );
+    for text in [copy, expanded, unicode.text.to_string()] {
+        for expected in [
+            "↪ Steering - pending text",
+            "↪ Unconfirmed - uncertain text",
+            "↪ Not sent - failed text",
+            "↪ accepted text",
+            "↪ Steering - literal text",
+            "↪ Queued - nameless",
+        ] {
+            assert!(text.contains(expected), "{text}");
+        }
+        for forbidden in ["> Steering", "> Unconfirmed", "> Not sent", "> Queued"] {
+            assert!(!text.contains(forbidden), "{text}");
+        }
+    }
+    let ascii_text = ascii.text.to_string();
+    for expected in [
+        "-> Steering - pending text",
+        "-> Unconfirmed - uncertain text",
+        "-> Not sent - failed text",
+        "-> accepted text",
+        "-> Steering - literal text",
+        "-> Queued - nameless",
+    ] {
+        assert!(ascii_text.contains(expected), "{ascii_text}");
+    }
+    assert!(!ascii_text.contains("↪"), "{ascii_text}");
+    let check = |needle: &str, status: Option<&str>, body: &str, color: Color| {
+        let line = unicode
+            .text
+            .lines
+            .iter()
+            .find(|line| line.to_string().contains(needle))
+            .unwrap();
+        let mut expected = vec![("↪ ", color)];
+        if let Some(status) = status {
+            expected.push((status, color));
+        }
+        expected.push((body, palette.text));
+        assert_eq!(line.spans.len(), expected.len());
+        for (span, (content, fg)) in line.spans.iter().zip(expected) {
+            assert_eq!(span.content.as_ref(), content);
+            assert_eq!(span.style.fg, Some(fg));
+        }
+        assert_eq!(
+            line.style.bg,
+            Some(user_message_background(palette.composer_bg))
+        );
+    };
+    check(
+        "↪ Steering - pending text",
+        Some("Steering - "),
+        "pending text",
+        palette.muted,
+    );
+    check(
+        "↪ Unconfirmed - uncertain text",
+        Some("Unconfirmed - "),
+        "uncertain text",
+        palette.warning,
+    );
+    check(
+        "↪ Not sent - failed text",
+        Some("Not sent - "),
+        "failed text",
+        palette.error,
+    );
+    check("↪ accepted text", None, "accepted text", palette.accent);
+    check(
+        "↪ Steering - literal text",
+        None,
+        "Steering - literal text",
+        palette.accent,
+    );
+    check(
+        "↪ Queued - nameless",
+        Some("Queued - "),
+        "nameless",
+        palette.muted,
+    );
+}
+
+#[test]
+fn legacy_saved_steering_transcripts_render_without_old_wrappers() {
+    let (_temp, root) = temp_root();
+    let path = root.join("transcript.md");
+    let steering = |id: &str, name: &str, body: &str| {
+        TranscriptEvent::tool_output(Some("forgra/steer".into()), Some(name.into()), body)
+            .with_item_id(Some(id.into()))
+    };
+    let events = vec![
+        steering(
+            "legacy-corrected",
+            "Correction",
+            "Steering [2 image(s)] - fix",
+        ),
+        steering(
+            "legacy-unconfirmed",
+            "Correction",
+            "Unconfirmed [1 image(s)] - wait",
+        ),
+        TranscriptEvent::tool_output(
+            Some(super::super::codex_session::MUSE_STEERED_PROMPT_METHOD.into()),
+            None,
+            "**Steered into a Muse background turn**\n\nmuse steer",
+        ),
+        TranscriptEvent::tool_output(
+            Some("opencode/background".into()),
+            Some("Background".into()),
+            "You (injected): opencode steer",
+        )
+        .with_item_id(Some("bg:s:injected:1".into())),
+        TranscriptEvent::tool_output(
+            Some("opencode/background".into()),
+            Some("Background".into()),
+            "You (injected):  [2 image(s)]",
+        )
+        .with_item_id(Some("bg:s:injected:2".into())),
+        steering("fallback-muted", "Steering", "fallback body"),
+        steering("fallback-warning", "Unconfirmed", "fallback warning"),
+        steering("fallback-error", "Not sent", "fallback error"),
+        TranscriptEvent::tool_output(Some("forgra/steer".into()), None, "nameless accepted")
+            .with_item_id(Some("fallback-none".into())),
+        steering("fallback-accepted", "AcceptedCorrection", "accepted body"),
+    ];
+    assert!(transcript_message(&events[2]));
+    assert!(transcript_message(&events[3]));
+    assert!(transcript_message(&events[4]));
+    fs::write(
+        &path,
+        events.iter().map(encoded_transcript).collect::<String>(),
+    )
+    .unwrap();
+    let folds = TranscriptFoldState::default();
+    let source = indexed_history(&path, &folds, true, None).unwrap().unwrap();
+    let copy = copy_history(&source, &folds, InteractiveHarness::Codex, None).unwrap();
+    let expanded = fully_expanded_semantic_transcript_text(&events);
+    let palette = ThemePalette::default();
+    let rendered = render_semantic_transcript(&events, &folds, palette);
+    for text in [copy, expanded, rendered.text.to_string()] {
+        for expected in [
+            "↪ Steering [2 image(s)] - fix",
+            "↪ Unconfirmed [1 image(s)] - wait",
+            "↪ muse steer",
+            "↪ opencode steer",
+            "↪ [2 image(s)]",
+            "↪ fallback body",
+            "↪ fallback warning",
+            "↪ fallback error",
+            "↪ nameless accepted",
+            "↪ accepted body",
+        ] {
+            assert!(text.contains(expected), "{text}");
+        }
+        for forbidden in [
+            "**Steered into a Muse background turn**",
+            "You (injected):",
+            "↪  [2 image(s)]",
+            "> Steering",
+            "> Unconfirmed",
+            "> Not sent",
+        ] {
+            assert!(!text.contains(forbidden), "{text}");
+        }
+    }
+    let check = |needle: &str, prefix: Option<&str>, body: &str, color: Color| {
+        let line = rendered
+            .text
+            .lines
+            .iter()
+            .find(|line| line.to_string().contains(needle))
+            .unwrap();
+        let mut expected = vec![("↪ ", color)];
+        if let Some(prefix) = prefix {
+            expected.push((prefix, color));
+        }
+        expected.push((body, palette.text));
+        assert_eq!(line.spans.len(), expected.len());
+        for (span, (content, fg)) in line.spans.iter().zip(expected) {
+            assert_eq!(span.content.as_ref(), content);
+            assert_eq!(span.style.fg, Some(fg));
+        }
+    };
+    check(
+        "↪ Steering [2 image(s)] - fix",
+        Some("Steering [2 image(s)] - "),
+        "fix",
+        palette.muted,
+    );
+    check(
+        "↪ Unconfirmed [1 image(s)] - wait",
+        Some("Unconfirmed [1 image(s)] - "),
+        "wait",
+        palette.warning,
+    );
+    check("↪ muse steer", None, "muse steer", palette.accent);
+    check("↪ opencode steer", None, "opencode steer", palette.accent);
+    check("↪ [2 image(s)]", None, "[2 image(s)]", palette.accent);
+    check("↪ fallback body", None, "fallback body", palette.muted);
+    check(
+        "↪ fallback warning",
+        None,
+        "fallback warning",
+        palette.warning,
+    );
+    check("↪ fallback error", None, "fallback error", palette.error);
+    check(
+        "↪ nameless accepted",
+        None,
+        "nameless accepted",
+        palette.accent,
+    );
+    check("↪ accepted body", None, "accepted body", palette.accent);
+}
+
+#[test]
+fn opencode_and_muse_background_steers_render_as_standalone_accent_messages() {
+    use super::super::codex_session::{
+        MUSE_STEERED_PROMPT_METHOD, merge_background_events_with_offsets,
+    };
+    use super::super::tasks::{self, SemanticTranscriptSource};
+    use crate::acp::chat_host::{
+        BackgroundKind, BackgroundStatus, OPENCODE_BACKGROUND_INJECTED_NAME, background_record,
+    };
+    let (_temp, root) = temp_root();
+    let mut records = Vec::new();
+    for (seq, item, body) in [
+        (1, "bg:s:injected:text", "background steer"),
+        (2, "bg:s:injected:images", "[2 image(s)]"),
+        (3, "bg:s:injected:legacy", " [2 image(s)]"),
+        (4, "bg:s:injected:indent", "  kept indent"),
+        (5, "bg:s:injected:legacy-indent", "  [2 image(s)]"),
+        (6, "bg:s:injected:literal", "You (injected): keep literal"),
+    ] {
+        let mut record = background_record(
+            1,
+            1,
+            "bg:s:turn1".into(),
+            item.into(),
+            BackgroundKind::Injected,
+            BackgroundStatus::Completed,
+        );
+        record.seq = seq;
+        record.body = body.into();
+        records.push(record);
+    }
+    let events = vec![
+        codex_session_prompt_marker_event(1, "first").unwrap(),
+        TranscriptEvent::agent("reply"),
+    ];
+    let (merged, merged_offsets) =
+        merge_background_events_with_offsets(events, vec![0, 100], &records);
+    assert_eq!(merged.len(), merged_offsets.len());
+    let injected: Vec<_> = merged
+        .iter()
+        .filter(|event| {
+            matches!(
+                event,
+                TranscriptEvent::ToolOutput {
+                    name: Some(name),
+                    ..
+                } if name == OPENCODE_BACKGROUND_INJECTED_NAME
+            )
+        })
+        .collect();
+    assert_eq!(injected.len(), 6);
+    assert_eq!(
+        injected
+            .iter()
+            .map(|event| event.body())
+            .collect::<Vec<_>>(),
+        [
+            "background steer",
+            "[2 image(s)]",
+            "[2 image(s)]",
+            "  kept indent",
+            "  [2 image(s)]",
+            "You (injected): keep literal",
+        ]
+    );
+    assert!(merged.iter().all(transcript_message));
+    let record = InteractiveSessionRecord::new(
+        InteractiveHarness::OpenCode,
+        "test".into(),
+        root.clone(),
+        None,
+        vec![],
+        vec![],
+        1,
+    );
+    let mut source = SemanticTranscriptSource::from_replay(merged);
+    tasks::restore_preview_steering(&mut source, &record);
+    let palette = ThemePalette::default();
+    let _guard = super::super::guarded_fs::forbid_io();
+    let rendered = render_semantic_transcript_with_options(
+        &source.events,
+        &Default::default(),
+        palette,
+        SemanticTranscriptRenderOptions {
+            icon_mode: IconMode::Unicode,
+            ..Default::default()
+        },
+    );
+    let text = rendered.text.to_string();
+    for expected in [
+        "↪ background steer",
+        "↪ [2 image(s)]",
+        "↪   kept indent",
+        "↪   [2 image(s)]",
+        "↪ You (injected): keep literal",
+    ] {
+        assert!(text.contains(expected), "{text}");
+    }
+    let line = rendered
+        .text
+        .lines
+        .iter()
+        .find(|line| line.to_string() == "↪ background steer")
+        .unwrap();
+    assert_eq!(line.spans[0].content, "↪ ");
+    assert_eq!(line.spans[0].style.fg, Some(palette.accent));
+    assert_eq!(line.spans[1].content, "background steer");
+    assert_eq!(line.spans[1].style.fg, Some(palette.text));
+    let ascii = render_semantic_transcript_with_options(
+        &source.events,
+        &Default::default(),
+        palette,
+        SemanticTranscriptRenderOptions {
+            icon_mode: IconMode::Ascii,
+            ..Default::default()
+        },
+    );
+    assert!(ascii.text.to_string().contains("-> background steer"));
+    assert!(!ascii.text.to_string().contains("↪"));
+
+    let muse =
+        TranscriptEvent::tool_output(Some(MUSE_STEERED_PROMPT_METHOD.into()), None, "muse steer");
+    let legacy_muse = TranscriptEvent::tool_output(
+        Some(MUSE_STEERED_PROMPT_METHOD.into()),
+        None,
+        "**Steered into a Muse background turn**\n\nmuse legacy",
+    );
+    let tool = |id: &str| {
+        TranscriptEvent::tool_output(Some("acp/tool".into()), Some("read_file".into()), "ok")
+            .with_item_id(Some(id.into()))
+            .with_status(Some("completed".into()))
+    };
+    let surrounded = [
+        tool("t1"),
+        TranscriptEvent::tool_output(
+            Some("opencode/background".into()),
+            Some(OPENCODE_BACKGROUND_INJECTED_NAME.into()),
+            "between tools",
+        ),
+        tool("t2"),
+        muse.clone(),
+        tool("t3"),
+        legacy_muse.clone(),
+    ];
+    assert!(transcript_message(&muse));
+    assert!(transcript_message(&legacy_muse));
+    let rendered = render_semantic_transcript_with_options(
+        &surrounded,
+        &Default::default(),
+        palette,
+        SemanticTranscriptRenderOptions {
+            icon_mode: IconMode::Unicode,
+            ..Default::default()
+        },
+    );
+    let text = rendered.text.to_string();
+    assert!(text.contains("↪ between tools"), "{text}");
+    assert!(text.contains("↪ muse steer"), "{text}");
+    assert!(text.contains("↪ muse legacy"), "{text}");
+    assert!(!text.contains("**Steered into a Muse background turn**"));
+    assert_eq!(rendered.messages.len(), 3);
+    for line in rendered
+        .text
+        .lines
+        .iter()
+        .filter(|line| line.to_string().starts_with("↪ "))
+    {
+        assert_eq!(line.spans[0].style.fg, Some(palette.accent));
+    }
+    drop(_guard);
+
+    let saved = root.join("saved.md");
+    let saved_events = [
+        codex_session_prompt_marker_event(1, "first").unwrap(),
+        TranscriptEvent::tool_output(
+            Some("opencode/background".into()),
+            Some(OPENCODE_BACKGROUND_INJECTED_NAME.into()),
+            "opencode saved",
+        ),
+        TranscriptEvent::tool_output(Some(MUSE_STEERED_PROMPT_METHOD.into()), None, "muse saved"),
+        TranscriptEvent::agent("reply"),
+    ];
+    fs::write(
+        &saved,
+        saved_events
+            .iter()
+            .map(encoded_transcript)
+            .collect::<String>(),
+    )
+    .unwrap();
+    let folds = TranscriptFoldState::default();
+    let indexed = indexed_history(&saved, &folds, true, None)
+        .unwrap()
+        .unwrap();
+    let copy = copy_history(&indexed, &folds, InteractiveHarness::OpenCode, None).unwrap();
+    assert!(copy.contains("↪ opencode saved"), "{copy}");
+    assert!(copy.contains("↪ muse saved"), "{copy}");
+    assert!(!copy.contains("BackgroundInjected"), "{copy}");
+    assert!(!copy.contains("muse/steeredPrompt"), "{copy}");
+}

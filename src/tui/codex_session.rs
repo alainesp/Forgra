@@ -24,10 +24,12 @@ pub(in crate::tui) use acp_chat_host::close_opencode_host;
 #[cfg(test)]
 pub(super) use acp_chat_host::{
     background_journal_path, journal_background_usage, merge_background_events,
-    read_background_journal, reconcile_background_journal, seen_background,
+    merge_background_events_with_offsets, read_background_journal, reconcile_background_journal,
+    seen_background,
 };
 mod live_tools;
 mod muse_chat;
+pub(in crate::tui) use muse_chat::MUSE_STEERED_PROMPT_METHOD;
 pub(super) mod steering;
 use crate::acp::{Delivery, Steer};
 use acp_chat::run_acp_chat;

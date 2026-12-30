@@ -60,18 +60,32 @@ impl SteeringSubmission {
         )
     }
     pub(in crate::tui) fn event(&self) -> TranscriptEvent {
-        let (name, body) = if self.status == Accepted {
-            let prompt = crate::log_redaction::redact_secrets(&self.original);
-            (
-                ACCEPTED_CORRECTION,
-                prompt_with_images(&prompt, self.launch.image_attachments.len()),
-            )
-        } else {
-            ("Correction", self.label())
-        };
-        TranscriptEvent::tool_output(Some("forgra/steer".into()), Some(name.into()), body)
-            .with_item_id(Some(self.id.to_string()))
+        steering_event(
+            self.id,
+            self.status,
+            &self.original,
+            self.launch.image_attachments.len(),
+        )
     }
+}
+
+pub(super) fn steering_event(
+    id: Uuid,
+    status: Delivery,
+    prompt: &str,
+    image_count: usize,
+) -> TranscriptEvent {
+    let prompt = crate::log_redaction::redact_secrets(prompt);
+    let content = prompt_with_images(&prompt, image_count);
+    let (name, body) = match status {
+        Pending | Dispatched => ("Steering", format!("Steering - {content}")),
+        Accepted => (ACCEPTED_CORRECTION, content),
+        Queued => ("Queued", format!("Queued - {content}")),
+        Unconfirmed => ("Unconfirmed", format!("Unconfirmed - {content}")),
+        NotSent => ("Not sent", format!("Not sent - {content}")),
+    };
+    TranscriptEvent::tool_output(Some("forgra/steer".into()), Some(name.into()), body)
+        .with_item_id(Some(id.to_string()))
 }
 
 pub(in crate::tui) fn refresh(tab: &mut CodexSessionTab, items: &[SteeringSubmission]) {

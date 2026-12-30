@@ -160,13 +160,14 @@ impl Submission {
         let mut body = crate::log_redaction::redact_secrets(&self.original.text);
         let count = self.original.images.len();
         if count > 0 {
-            if !body.is_empty() {
-                body.push(' ');
+            if body.trim().is_empty() {
+                body = format!("[{count} image(s)]");
+            } else {
+                body.push_str(&format!(" [{count} image(s)]"));
             }
-            body.push_str(&format!("[{count} image(s)]"));
         }
         let name = match status {
-            Delivery::Pending => "Steering",
+            Delivery::Pending | Delivery::Dispatched => "Steering",
             Delivery::Accepted => "AcceptedCorrection",
             Delivery::NotSent => "Not sent",
             _ => "Unconfirmed",

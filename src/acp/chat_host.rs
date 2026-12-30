@@ -25,6 +25,9 @@ pub(crate) const HOST_CRASHED_AFTER_ACCEPT: &str =
 pub(crate) const STEERED_INTO_BACKGROUND: &str =
     "opencode chat host steered the message into a background turn";
 
+/// Name carried by transcript events for accepted OpenCode background steers.
+pub(crate) const OPENCODE_BACKGROUND_INJECTED_NAME: &str = "BackgroundInjected";
+
 /// The process-affecting launch posture a chat host is bound to.
 /// Session-applied selections (model, effort, agent) are excluded: they are
 /// validated and applied over the already-open session.
@@ -123,7 +126,8 @@ pub(crate) struct BackgroundRecord {
 impl BackgroundRecord {
     pub(crate) fn transcript_event(&self) -> TranscriptEvent {
         let name = match self.kind {
-            BackgroundKind::Message | BackgroundKind::Injected => "Background",
+            BackgroundKind::Injected => OPENCODE_BACKGROUND_INJECTED_NAME,
+            BackgroundKind::Message => "Background",
             BackgroundKind::Tool => "Background tool",
             BackgroundKind::Usage => "Background usage",
             BackgroundKind::Dialog => "Background question",
@@ -142,7 +146,7 @@ impl BackgroundRecord {
                     self.body.clone()
                 }
             }
-            BackgroundKind::Injected => format!("You (injected): {}", self.body),
+            BackgroundKind::Injected => injected_background_body(&self.body).to_owned(),
             _ => self.body.clone(),
         };
         let status = match self.status {
@@ -154,20 +158,37 @@ impl BackgroundRecord {
             BackgroundStatus::Interrupted => Some("interrupted".into()),
             BackgroundStatus::Stopped => Some("stopped".into()),
         };
+        let name = if self.kind == BackgroundKind::Injected {
+            name.to_owned()
+        } else {
+            self.name
+                .as_deref()
+                .map(|label| format!("Background · {label}"))
+                .unwrap_or_else(|| name.to_owned())
+        };
         TranscriptEvent::ToolOutput {
             method: Some("opencode/background".into()),
-            name: Some(
-                self.name
-                    .as_deref()
-                    .map(|label| format!("Background · {label}"))
-                    .unwrap_or_else(|| name.to_owned()),
-            ),
+            name: Some(name),
             body,
             item_id: Some(self.item.clone()),
             command: None,
             status,
         }
     }
+}
+
+pub(crate) fn injected_background_body(body: &str) -> &str {
+    // Older image-only records stored " [N image(s)]" with a leading space.
+    // Clean only that exact form and keep any general user indentation intact.
+    if let Some(trimmed) = body.strip_prefix(' ')
+        && let Some(rest) = trimmed.strip_prefix('[')
+        && let Some(count) = rest.strip_suffix(" image(s)]")
+        && !count.is_empty()
+        && count.bytes().all(|byte| byte.is_ascii_digit())
+    {
+        return trimmed;
+    }
+    body
 }
 
 pub(crate) fn background_record(
@@ -1746,9 +1767,16 @@ where
                     );
                     record.body = crate::log_redaction::redact_secrets(&wait.text);
                     if wait.images > 0 {
-                        record
-                            .body
-                            .push_str(&format!(" [{} image(s)]", wait.images));
+                        let trimmed = record.body.trim();
+                        if trimmed.is_empty()
+                            || trimmed == crate::prompt_catalog::IMAGE_ONLY_FALLBACK
+                        {
+                            record.body = format!("[{} image(s)]", wait.images);
+                        } else {
+                            record
+                                .body
+                                .push_str(&format!(" [{} image(s)]", wait.images));
+                        }
                     }
                     sink.background(record)?;
                     if let Some(reply) = wait.steer_reply {

@@ -137,25 +137,19 @@ pub(in crate::tui) struct OpenCodeBgSteer {
 }
 
 impl OpenCodeBgSteer {
-    fn unconfirmed_event(&self) -> TranscriptEvent {
-        let images = self.options.image_attachments.len();
-        let suffix = if images == 0 {
-            String::new()
-        } else {
-            format!(" [{images} image(s)]")
-        };
+    pub(in crate::tui) fn unconfirmed_event(&self) -> TranscriptEvent {
         let prompt = self
             .input
             .as_ref()
             .map(|input| input.prompt.as_str())
+            .or(self.options.display_prompt.as_deref())
             .unwrap_or(&self.options.prompt);
-        let prompt = crate::log_redaction::redact_secrets(prompt);
-        TranscriptEvent::tool_output(
-            Some("forgra/steer".into()),
-            Some("Unconfirmed".into()),
-            format!("Unconfirmed{suffix} - {prompt}"),
+        super::steering::steering_event(
+            self.id,
+            crate::acp::Delivery::Unconfirmed,
+            prompt,
+            self.options.image_attachments.len(),
         )
-        .with_item_id(Some(self.id.to_string()))
     }
 }
 
@@ -1928,5 +1922,64 @@ mod tests {
         assert!(!view.has_active());
         view.steering.push(steer(crate::acp::Delivery::Pending));
         assert!(view.has_active());
+    }
+
+    #[test]
+    fn unconfirmed_steer_event_uses_unified_status_and_image_placement() {
+        use crate::tui::config::ThemePalette;
+        use crate::tui::transcript::render_semantic_transcript;
+        use crate::workflows::types::HarnessImageAttachment;
+
+        let mut submission = steer(crate::acp::Delivery::Unconfirmed);
+        let event = submission.unconfirmed_event();
+        let TranscriptEvent::ToolOutput {
+            method, name, body, ..
+        } = &event
+        else {
+            panic!("expected steering event");
+        };
+        assert_eq!(method.as_deref(), Some("forgra/steer"));
+        assert_eq!(name.as_deref(), Some("Unconfirmed"));
+        assert_eq!(body, "Unconfirmed - steer");
+
+        let image = HarnessImageAttachment {
+            name: "one.png".into(),
+            path: "one.png".into(),
+            mime_type: "image/png".into(),
+            width: 1,
+            height: 1,
+            size_bytes: 4,
+        };
+        submission.options.image_attachments = vec![image.clone(), image];
+        assert_eq!(
+            submission.unconfirmed_event().body(),
+            "Unconfirmed - steer [2 image(s)]"
+        );
+        submission.options.prompt = "rendered template".into();
+        submission.options.display_prompt = Some("steer".into());
+        assert_eq!(
+            submission.unconfirmed_event().body(),
+            "Unconfirmed - steer [2 image(s)]"
+        );
+        submission.options.display_prompt = None;
+        submission.options.prompt.clear();
+        assert_eq!(
+            submission.unconfirmed_event().body(),
+            "Unconfirmed - [2 image(s)]"
+        );
+
+        let palette = ThemePalette::default();
+        let render = render_semantic_transcript(
+            std::slice::from_ref(&submission.unconfirmed_event()),
+            &Default::default(),
+            palette,
+        );
+        let line = &render.text.lines[0];
+        assert_eq!(line.spans[0].content, "↪ ");
+        assert_eq!(line.spans[0].style.fg, Some(palette.warning));
+        assert_eq!(line.spans[1].content, "Unconfirmed - ");
+        assert_eq!(line.spans[1].style.fg, Some(palette.warning));
+        assert_eq!(line.spans[2].content, "[2 image(s)]");
+        assert_eq!(line.spans[2].style.fg, Some(palette.text));
     }
 }

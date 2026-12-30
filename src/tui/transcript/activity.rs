@@ -74,6 +74,8 @@ pub(in crate::tui) fn is_message(event: &TranscriptEvent) -> bool {
         || method.ends_with("requestApproval")
         || method.ends_with("requestUserInput")
         || codex_session::is_codex_question(method)
+        || is_muse_steered_prompt_event(event)
+        || is_opencode_injected_background_event(event)
         || matches!(
             method,
             "warning"

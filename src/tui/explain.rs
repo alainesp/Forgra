@@ -496,6 +496,8 @@ fn recent(
             || transcript::native_prompt_text(event).is_some()
             || matches!(event, TranscriptEvent::ToolOutput {method: Some(method), ..}
                 if matches!(method.as_str(), transcript::CODEX_SESSION_ANSWER_METHOD | crate::artifacts::TRANSCRIPT_HARNESS_ANSWER_METHOD | "forgra/steer"))
+            || transcript::is_muse_steered_prompt_event(event)
+            || transcript::is_opencode_injected_background_event(event)
         {
             break;
         }
@@ -1445,6 +1447,33 @@ mod tests {
         );
         let answer = transcript::codex_session_answer_marker_event(2, "answer").unwrap();
         assert!(recent(Some(&history), &[answer], usize::MAX, "Choose?").is_empty());
+        let muse_steer = TranscriptEvent::tool_output(
+            Some(codex_session::MUSE_STEERED_PROMPT_METHOD.into()),
+            None,
+            "redirect",
+        );
+        assert!(recent(Some(&history), &[muse_steer], usize::MAX, "Choose?").is_empty());
+        let opencode_injected = TranscriptEvent::tool_output(
+            Some("opencode/background".into()),
+            Some(crate::acp::chat_host::OPENCODE_BACKGROUND_INJECTED_NAME.into()),
+            "redirect",
+        );
+        assert!(recent(Some(&history), &[opencode_injected], usize::MAX, "Choose?").is_empty());
+        let legacy_injected = TranscriptEvent::tool_output(
+            Some("opencode/background".into()),
+            Some("Background".into()),
+            "You (injected): redirect",
+        );
+        assert!(recent(Some(&history), &[legacy_injected], usize::MAX, "Choose?").is_empty());
+        let opencode_notice = TranscriptEvent::tool_output(
+            Some("opencode/background".into()),
+            Some("Background".into()),
+            "background notice",
+        );
+        assert_eq!(
+            recent(Some(&history), &[opencode_notice], usize::MAX, "Choose?"),
+            "current"
+        );
     }
 
     #[tokio::test(start_paused = true)]

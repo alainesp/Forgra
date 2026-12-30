@@ -1258,17 +1258,27 @@ fn render_blocks(
         if let Some(id) = message_offset {
             positions.blocks.push((lines.len(), FoldId::Call(id)));
         }
-        if let Some((marker, body)) = codex_session_user_marker(event, options.icon_mode) {
+        if let Some(marker) = codex_session_user_marker(event, options.icon_mode) {
             if !messages.is_empty() && positions.images.answer_end.is_none() {
                 positions.images.answer_end = Some(lines.len().saturating_sub(1));
             }
-            messages.push(push_user_message(&mut lines, marker, body, palette, false));
+            messages.push(push_user_message(
+                &mut lines,
+                marker.marker,
+                Style::default().fg(marker.tone.foreground(palette)),
+                marker.status_prefix,
+                marker.body,
+                palette,
+                false,
+            ));
             continue;
         }
         if let Some(body) = harness_answer_quote_body(event) {
             messages.push(push_user_message(
                 &mut lines,
                 "> ",
+                Style::default().fg(palette.text),
+                None,
                 body.strip_suffix('\n').unwrap_or(body),
                 palette,
                 true,
@@ -1417,39 +1427,197 @@ fn render_blocks(
     }
 }
 
-fn codex_session_user_marker(
-    event: &TranscriptEvent,
-    mode: IconMode,
-) -> Option<(&'static str, &str)> {
-    match event {
-        TranscriptEvent::ToolOutput {
-            method: Some(method),
-            name: Some(name),
-            body,
-            ..
-        } if method == "forgra/steer"
-            || (method == CODEX_SESSION_PROMPT_METHOD && name == CODEX_SESSION_PROMPT_NAME)
-            || (method == CODEX_SESSION_ANSWER_METHOD && name == CODEX_SESSION_ANSWER_NAME) =>
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum UserMarkerTone {
+    Prompt,
+    SteerAccepted,
+    SteerMuted,
+    SteerWarning,
+    SteerError,
+}
+
+impl UserMarkerTone {
+    fn foreground(self, palette: ThemePalette) -> Color {
+        match self {
+            Self::Prompt | Self::SteerAccepted => palette.accent,
+            Self::SteerMuted => palette.muted,
+            Self::SteerWarning => palette.warning,
+            Self::SteerError => palette.error,
+        }
+    }
+}
+
+struct UserMarker<'a> {
+    marker: &'static str,
+    status_prefix: Option<&'a str>,
+    body: &'a str,
+    tone: UserMarkerTone,
+}
+
+const STEER_STATUSES: [(&str, UserMarkerTone); 4] = [
+    ("Steering", UserMarkerTone::SteerMuted),
+    ("Queued", UserMarkerTone::SteerMuted),
+    ("Unconfirmed", UserMarkerTone::SteerWarning),
+    ("Not sent", UserMarkerTone::SteerError),
+];
+
+fn steer_status_prefix(body: &str) -> Option<(&str, &str, UserMarkerTone)> {
+    let first_line = body.split('\n').next().unwrap_or(body);
+    for (status, tone) in STEER_STATUSES {
+        let Some(rest) = first_line.strip_prefix(status) else {
+            continue;
+        };
+        if rest.starts_with(" - ") {
+            let end = status.len() + " - ".len();
+            return Some((&body[..end], &body[end..], tone));
+        }
+        if let Some(rest) = rest.strip_prefix(" [")
+            && let Some((count, _)) = rest.split_once(" image(s)] - ")
+            && !count.is_empty()
+            && count.bytes().all(|byte| byte.is_ascii_digit())
         {
-            let marker = if method == "forgra/steer"
-                && name == super::codex_session::steering::ACCEPTED_CORRECTION
+            let end = status.len() + " [".len() + count.len() + " image(s)] - ".len();
+            return Some((&body[..end], &body[end..], tone));
+        }
+    }
+    None
+}
+
+fn opencode_injected_background_body(event: &TranscriptEvent) -> Option<&str> {
+    let TranscriptEvent::ToolOutput {
+        method: Some(method),
+        name,
+        body,
+        item_id,
+        ..
+    } = event
+    else {
+        return None;
+    };
+    if method != "opencode/background" {
+        return None;
+    }
+    match name.as_deref() {
+        Some(crate::acp::chat_host::OPENCODE_BACKGROUND_INJECTED_NAME) => Some(body),
+        Some("Background") => {
+            if let Some(rest) = body.strip_prefix("You (injected): ") {
+                Some(crate::acp::chat_host::injected_background_body(rest))
+            } else if body.is_empty()
+                && item_id
+                    .as_deref()
+                    .is_some_and(|id| id.contains(":injected:"))
             {
-                match mode {
-                    IconMode::Ascii => "-> ",
-                    IconMode::Unicode | IconMode::Nerd => "↪ ",
-                }
+                // TranscriptIndex classifies saved records from metadata before loading bodies.
+                Some(body)
             } else {
-                "> "
-            };
-            Some((marker, body))
+                None
+            }
         }
         _ => None,
     }
 }
 
+pub(super) fn is_opencode_injected_background_event(event: &TranscriptEvent) -> bool {
+    opencode_injected_background_body(event).is_some()
+}
+
+fn muse_steered_prompt_body(event: &TranscriptEvent) -> Option<&str> {
+    let TranscriptEvent::ToolOutput {
+        method: Some(method),
+        body,
+        ..
+    } = event
+    else {
+        return None;
+    };
+    (method == super::codex_session::MUSE_STEERED_PROMPT_METHOD).then(|| {
+        body.strip_prefix("**Steered into a Muse background turn**\n\n")
+            .unwrap_or(body)
+    })
+}
+
+pub(super) fn is_muse_steered_prompt_event(event: &TranscriptEvent) -> bool {
+    muse_steered_prompt_body(event).is_some()
+}
+
+fn codex_session_user_marker(event: &TranscriptEvent, mode: IconMode) -> Option<UserMarker<'_>> {
+    let TranscriptEvent::ToolOutput {
+        method, name, body, ..
+    } = event
+    else {
+        return None;
+    };
+    let method = method.as_deref()?;
+    let name = name.as_deref();
+    let steer_marker = match mode {
+        IconMode::Ascii => "-> ",
+        IconMode::Unicode | IconMode::Nerd => "↪ ",
+    };
+    if method == "forgra/steer" {
+        if name == Some(super::codex_session::steering::ACCEPTED_CORRECTION) {
+            return Some(UserMarker {
+                marker: steer_marker,
+                status_prefix: None,
+                body,
+                tone: UserMarkerTone::SteerAccepted,
+            });
+        }
+        if let Some((status_prefix, rest, tone)) = steer_status_prefix(body) {
+            return Some(UserMarker {
+                marker: steer_marker,
+                status_prefix: Some(status_prefix),
+                body: rest,
+                tone,
+            });
+        }
+        let tone = name
+            .and_then(|name| {
+                STEER_STATUSES
+                    .iter()
+                    .find_map(|&(status, tone)| (status == name).then_some(tone))
+            })
+            .unwrap_or(UserMarkerTone::SteerAccepted);
+        return Some(UserMarker {
+            marker: steer_marker,
+            status_prefix: None,
+            body,
+            tone,
+        });
+    }
+    if let Some(body) = opencode_injected_background_body(event) {
+        return Some(UserMarker {
+            marker: steer_marker,
+            status_prefix: None,
+            body,
+            tone: UserMarkerTone::SteerAccepted,
+        });
+    }
+    if let Some(body) = muse_steered_prompt_body(event) {
+        return Some(UserMarker {
+            marker: steer_marker,
+            status_prefix: None,
+            body,
+            tone: UserMarkerTone::SteerAccepted,
+        });
+    }
+    if (method == CODEX_SESSION_PROMPT_METHOD && name == Some(CODEX_SESSION_PROMPT_NAME))
+        || (method == CODEX_SESSION_ANSWER_METHOD && name == Some(CODEX_SESSION_ANSWER_NAME))
+    {
+        return Some(UserMarker {
+            marker: "> ",
+            status_prefix: None,
+            body,
+            tone: UserMarkerTone::Prompt,
+        });
+    }
+    None
+}
+
 fn push_user_message(
     lines: &mut Vec<Line<'static>>,
     marker: &'static str,
+    marker_style: Style,
+    status_prefix: Option<&str>,
     body: &str,
     palette: ThemePalette,
     quoted: bool,
@@ -1469,14 +1637,10 @@ fn push_user_message(
         };
         let mut spans = Vec::new();
         if lines.len() == start {
-            spans.push(Span::styled(
-                marker,
-                if quoted {
-                    text
-                } else {
-                    Style::default().fg(palette.accent)
-                },
-            ));
+            spans.push(Span::styled(marker, marker_style));
+            if let Some(prefix) = status_prefix {
+                spans.push(Span::styled(prefix.to_owned(), marker_style));
+            }
         }
         spans.push(Span::styled(line.to_owned(), text));
         lines.push(Line::from(spans).style(Style::default().bg(bg)));

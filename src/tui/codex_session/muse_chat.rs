@@ -4,6 +4,8 @@ use crate::harness_adapters::{
 };
 use crate::workflows::types::{PermissionPosture, StepArtifactFormat, StepMode};
 
+pub(in crate::tui) const MUSE_STEERED_PROMPT_METHOD: &str = "muse/steeredPrompt";
+
 struct Host<'a> {
     context: CodexSessionTurnContext<'a>,
     writer: CodexSessionLogWriter,
@@ -475,12 +477,9 @@ impl crate::muse::ChatSink for WorkerSink {
             return Ok(());
         }
         let event = crate::artifacts::TranscriptEvent::tool_output(
-            Some("muse/steeredPrompt".into()),
+            Some(MUSE_STEERED_PROMPT_METHOD.into()),
             None,
-            format!(
-                "**Steered into a Muse background turn**\n\n{}",
-                crate::log_redaction::redact_secrets(text)
-            ),
+            crate::log_redaction::redact_secrets(text),
         )
         .with_item_id(Some(key));
         self.writer.write_semantic_event(&event)?;

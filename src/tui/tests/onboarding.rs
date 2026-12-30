@@ -278,6 +278,99 @@ fn first_launch_onboarding_skip_writes_marker() {
     assert_eq!(value["onboarding"]["skipped"], true);
 }
 
+async fn apply_onboarding_with_test_command(app: &mut TuiApp, root: &Utf8Path, name: &str) {
+    app.onboarding.as_mut().unwrap().test_commands =
+        vec![passing_onboarding_test_command(root, name)];
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    app.apply_onboarding_with_adapters(&tx, HarnessAdapterMap::new());
+    receive_and_handle_onboarding_test_run_finished(app, &mut rx).await;
+}
+
+#[tokio::test]
+async fn onboarding_apply_writes_and_rerun_overwrites_chat_default_mode_approval() {
+    let (_tmp, root) = temp_git_root();
+    write_tui_config(&root, r#"{"chats":{"default_mode_approval":"auto"}}"#);
+    let mut app = TuiApp::new(root.clone()).unwrap();
+    assert_eq!(app.chat_default_mode_approval, ApprovalPolicy::Auto);
+    app.handle_tui_message(TuiMessage::DoctorFinished(onboarding_doctor_report(
+        HarnessKind::Codex,
+        true,
+    )));
+    let wizard = app.onboarding.as_mut().unwrap();
+    assert_eq!(wizard.automation, OnboardingAutomationChoice::FullAccess);
+    wizard.automation = OnboardingAutomationChoice::Auto;
+    apply_onboarding_with_test_command(&mut app, &root, "onboarding-chat-default-auto").await;
+    assert!(app.onboarding.is_none(), "{:?}", app.error_message);
+    assert_eq!(app.error_message, None);
+    assert_eq!(app.chat_default_mode_approval, ApprovalPolicy::Auto);
+    let saved: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(tui_config_path(&root)).unwrap()).unwrap();
+    assert_eq!(saved["chats"]["default_mode_approval"], "auto");
+
+    app.start_onboarding_from_settings();
+    assert_eq!(
+        app.onboarding.as_ref().unwrap().automation,
+        OnboardingAutomationChoice::FullAccess
+    );
+    apply_onboarding_with_test_command(&mut app, &root, "onboarding-chat-default-full").await;
+    assert!(app.onboarding.is_none(), "{:?}", app.error_message);
+    assert_eq!(app.error_message, None);
+    assert_eq!(app.chat_default_mode_approval, ApprovalPolicy::FullAccess);
+    let saved: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(tui_config_path(&root)).unwrap()).unwrap();
+    assert_eq!(saved["chats"]["default_mode_approval"], "full_access");
+}
+
+#[test]
+fn onboarding_skip_leaves_chat_default_mode_approval_untouched() {
+    let (_tmp, root) = temp_git_root();
+    write_tui_config(&root, r#"{"chats":{"default_mode_approval":"auto"}}"#);
+    let mut app = TuiApp::new(root.clone()).unwrap();
+    app.skip_onboarding();
+    assert!(app.onboarding.is_none());
+    assert_eq!(app.chat_default_mode_approval, ApprovalPolicy::Auto);
+    let saved: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(tui_config_path(&root)).unwrap()).unwrap();
+    assert_eq!(saved["chats"]["default_mode_approval"], "auto");
+}
+
+#[tokio::test]
+async fn onboarding_apply_tui_failure_rolls_back_config_and_setting() {
+    let (_tmp, root) = temp_git_root();
+    let previous_config = r#"{"queue":{"tests":[["old"]]}}"#;
+    write_forgra_config(&root, previous_config);
+    let mut app = TuiApp::new(root.clone()).unwrap();
+    assert_eq!(app.chat_default_mode_approval, ApprovalPolicy::FullAccess);
+    app.handle_tui_message(TuiMessage::DoctorFinished(onboarding_doctor_report(
+        HarnessKind::Codex,
+        true,
+    )));
+    app.onboarding.as_mut().unwrap().automation = OnboardingAutomationChoice::Auto;
+    let tui_path = tui_config_path(&root);
+    let fault_path = tui_path.clone();
+    let _fault = set_before_persist_fault_hook(move |persist_path| {
+        if persist_path == fault_path.as_std_path() {
+            anyhow::bail!("injected onboarding TUI failure");
+        }
+        Ok(())
+    });
+    apply_onboarding_with_test_command(&mut app, &root, "onboarding-chat-default-failure").await;
+    assert!(app.onboarding.is_some());
+    assert!(
+        app.error_message
+            .as_deref()
+            .is_some_and(|message| message.contains("injected onboarding TUI failure")),
+        "{:?}",
+        app.error_message
+    );
+    assert_eq!(app.chat_default_mode_approval, ApprovalPolicy::FullAccess);
+    assert_eq!(
+        fs::read_to_string(forgra_config_path(&root)).unwrap(),
+        previous_config
+    );
+    assert!(!tui_path.exists());
+}
+
 #[test]
 fn onboarding_s_key_does_not_skip_and_esc_persists_skip_marker() {
     let (_temp, root) = temp_root();

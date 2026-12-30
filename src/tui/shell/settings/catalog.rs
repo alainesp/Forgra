@@ -35,6 +35,8 @@ pub(super) enum PreferenceRow {
 }
 
 pub(super) const PREFERENCES: &[PreferenceRow] = &[
+    PreferenceRow::Heading("Chats"),
+    PreferenceRow::Control("Default mode approval", SettingsAction::DefaultModeApproval),
     PreferenceRow::Heading("Tasks"),
     PreferenceRow::Control("Max active tasks", SettingsAction::MaxActiveTasks),
     PreferenceRow::Control("Dashboard task age", SettingsAction::DashboardTaskAge),

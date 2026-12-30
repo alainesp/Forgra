@@ -378,6 +378,13 @@ impl TuiApp {
             return;
         }
         match action {
+            SettingsAction::DefaultModeApproval => {
+                let selected = settings_approval_entries()
+                    .iter()
+                    .position(|&policy| policy == self.chat_default_mode_approval)
+                    .unwrap_or(0);
+                self.settings.popover = Some(SettingsPopover::ChatDefaultApproval { selected });
+            }
             SettingsAction::MaxActiveTasks => {
                 if trigger == SettingsActionTrigger::Keyboard {
                     self.reset_max_active_tasks();
@@ -538,6 +545,27 @@ impl TuiApp {
             }
             other => {
                 self.settings.popover = Some(other);
+            }
+        }
+    }
+
+    fn save_chat_default_mode_approval(&mut self, selected: usize) {
+        let Some(&policy) = settings_approval_entries().get(selected) else {
+            return;
+        };
+        if !self.ensure_workspace_owner("update TUI settings") {
+            self.settings.popover = Some(SettingsPopover::ChatDefaultApproval { selected });
+            return;
+        }
+        match save_tui_chat_default_mode_approval_config(&self.state_dir, policy) {
+            Ok(()) => {
+                self.apply_chat_default_mode_approval(policy);
+                self.config_warning = None;
+                self.status_message =
+                    Some(format!("Default mode approval {}", policy.display_label()));
+            }
+            Err(error) => {
+                self.error_message = Some(format!("TUI config save failed: {error:#}"));
             }
         }
     }
@@ -892,6 +920,20 @@ impl TuiApp {
                 }
                 self.settings.popover =
                     Some(SettingsPopover::MinimumDifficulty { action, selected });
+            }
+            SettingsPopover::ChatDefaultApproval { mut selected } => {
+                let count = settings_approval_entries().len();
+                match key.code {
+                    KeyCode::Esc => return,
+                    KeyCode::Up | KeyCode::BackTab => selected = (selected + count - 1) % count,
+                    KeyCode::Down | KeyCode::Tab => selected = (selected + 1) % count,
+                    KeyCode::Enter => {
+                        self.save_chat_default_mode_approval(selected);
+                        return;
+                    }
+                    _ => {}
+                }
+                self.settings.popover = Some(SettingsPopover::ChatDefaultApproval { selected });
             }
             SettingsPopover::GitHubPicker { action, selected } => {
                 self.github_picker_key(action, selected, key.code)
@@ -1267,6 +1309,7 @@ fn settings_owner_action(
     trigger: SettingsActionTrigger,
 ) -> Option<&'static str> {
     match action {
+        SettingsAction::DefaultModeApproval => Some("update TUI settings"),
         SettingsAction::AutoReviewReworks
         | SettingsAction::ReviewEffort
         | SettingsAction::MinimumReplanDifficulty

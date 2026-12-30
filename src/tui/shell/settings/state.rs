@@ -14,6 +14,7 @@ fn cycle_value<T: Copy + Eq>(values: &[T], current: T, delta: isize) -> T {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(in crate::tui) enum SettingsAction {
+    DefaultModeApproval,
     MaxActiveTasks,
     DashboardTaskAge,
     ModelImages,
@@ -386,6 +387,9 @@ pub(in crate::tui) enum SettingsPopover {
         selected: usize,
     },
     Approval {
+        selected: usize,
+    },
+    ChatDefaultApproval {
         selected: usize,
     },
     LabelDefinitions {

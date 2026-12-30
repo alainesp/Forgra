@@ -418,6 +418,8 @@ pub(super) struct ComposerState {
     pub(super) displayed_permissions: Option<permissions::Displayed>,
     pub(super) text_files: Vec<opencode::Snapshot>,
     pub(super) opencode_approval: Option<ApprovalPolicy>,
+    // None follows the Chats default-mode approval setting; Some is an
+    // explicit per-chat pin that survives setting changes and reopening.
     pub(super) chat_approval: Option<ApprovalPolicy>,
     // Retain the private prompt through trust checks and failed first sends.
     // An edited or unrelated draft must never inherit the hidden conversation.
@@ -1270,7 +1272,7 @@ pub(super) struct CollapsedPasteBlock {
     pub(super) line_count: usize,
 }
 
-enum ChatApprovalAction {
+pub(super) enum ChatApprovalAction {
     Select(Option<ApprovalPolicy>),
     Forget,
 }
@@ -5827,8 +5829,8 @@ impl TuiApp {
         settings_approval_entries()
     }
 
-    fn chat_approval_entries(&self) -> Vec<(&'static str, ChatApprovalAction)> {
-        let mut entries = vec![("Use profile", ChatApprovalAction::Select(None))];
+    pub(super) fn chat_approval_entries(&self) -> Vec<(&'static str, ChatApprovalAction)> {
+        let mut entries = vec![("Use chat default", ChatApprovalAction::Select(None))];
         entries.extend(
             settings_approval_entries()
                 .iter()
@@ -5844,7 +5846,7 @@ impl TuiApp {
         }
         entries
     }
-    fn choose_chat_approval(&mut self, index: usize) {
+    pub(super) fn choose_chat_approval(&mut self, index: usize) {
         if self.chat_approval_available()
             && self.ensure_workspace_owner("update chat approval")
             && let Some((_, action)) = self.chat_approval_entries().get(index)

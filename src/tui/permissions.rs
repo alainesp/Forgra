@@ -239,7 +239,21 @@ impl Snapshot {
         let config = load_validated_forgra_config(&root)?;
         let role = interactive_preset_role(mode);
         let profile = profile_for_role_or_default(&config, role);
-        let mut snapshot = Self::from_profile((root, common_dir), key, profile);
+        // Unpinned Default chats follow the Chats setting from the verified
+        // repository's TUI document instead of inheriting Implement approval.
+        // Plan and Review keep role-profile approvals. An invalid TUI
+        // document fails loading rather than silently using Full Access.
+        let chat_default = if mode == Mode::Default && key.selection.is_none() {
+            let document = crate::runtime_config::tui_document::read_strict(&root)?;
+            Some(
+                document
+                    .map(|document| document.chat_default_mode_approval)
+                    .unwrap_or(Policy::FullAccess),
+            )
+        } else {
+            None
+        };
+        let mut snapshot = Self::from_profile((root, common_dir), key, profile, chat_default);
         let Some(common) = &snapshot.common_dir else {
             return Ok(snapshot);
         };
@@ -367,12 +381,20 @@ impl Snapshot {
         (root, common_dir): (Utf8PathBuf, Option<Utf8PathBuf>),
         key: &Key,
         profile: HarnessProfile,
+        chat_default: Option<Policy>,
     ) -> Self {
         let (provider, mode) = (key.provider, key.mode);
-        let (source, requested) = key.selection.unwrap_or((
-            Source::Profile,
-            profile.approval_policy.unwrap_or(Policy::Auto),
-        ));
+        // Explicit pins and the OpenCode override arrive through the key
+        // selection. Setting-derived Default approvals use Chat semantics so
+        // they authorize through per-chat grants, never profile trust.
+        let (source, requested) = match (key.selection, chat_default) {
+            (Some(selection), _) => selection,
+            (None, Some(policy)) => (Source::Chat, policy),
+            (None, None) => (
+                Source::Profile,
+                profile.approval_policy.unwrap_or(Policy::Auto),
+            ),
+        };
         let agent = if provider == Provider::OpenCode {
             match &key.agent {
                 AgentSelection::Explicit(agent) => Some(agent.clone()),

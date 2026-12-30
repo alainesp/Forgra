@@ -86,6 +86,28 @@ fn missing_footer_config_uses_defaults() {
         DEFAULT_DASHBOARD_MAX_AGE_HOURS
     );
     assert_eq!(config.labels, default_label_definitions());
+    assert_eq!(
+        config.chat_default_mode_approval,
+        ApprovalPolicy::FullAccess
+    );
+}
+
+#[test]
+fn chat_default_mode_approval_config_defaults_and_falls_back() {
+    assert_eq!(
+        parse_tui_config("{}").unwrap().chat_default_mode_approval,
+        ApprovalPolicy::FullAccess
+    );
+    assert_eq!(
+        parse_tui_config(r#"{"chats":{"default_mode_approval":"auto"}}"#)
+            .unwrap()
+            .chat_default_mode_approval,
+        ApprovalPolicy::Auto
+    );
+    assert_eq!(
+        TuiConfig::invalid_config_fallback().chat_default_mode_approval,
+        ApprovalPolicy::FullAccess
+    );
 }
 
 #[test]

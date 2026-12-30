@@ -2501,6 +2501,11 @@ impl TuiApp {
                 self.settings.popover = Some(SettingsPopover::Approval { selected: index });
                 self.handle_settings_popover_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
             }
+            PopoverHitKind::ChatDefaultApprovalOption(index) => {
+                self.settings.popover =
+                    Some(SettingsPopover::ChatDefaultApproval { selected: index });
+                self.handle_settings_popover_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+            }
             PopoverHitKind::ChartPickerAction(action) => self.chart_picker_action(action),
             PopoverHitKind::ChartsPickerEntry(index) => {
                 self.toggle_chart_picker_row(index);

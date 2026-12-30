@@ -359,6 +359,25 @@ impl TuiApp {
                     },
                 );
             }
+            SettingsPopover::ChatDefaultApproval { selected } => {
+                let entries = settings_approval_entries()
+                    .iter()
+                    .map(|policy| policy.display_label().to_owned())
+                    .collect::<Vec<_>>();
+                self.render_settings_list_popover(
+                    frame,
+                    area,
+                    ListPopoverRender {
+                        title: "Default mode approval",
+                        entries: &entries,
+                        selected: *selected,
+                        hit_kind: PopoverHitKind::ChatDefaultApprovalOption,
+                        hint: Some(
+                            "Full Access still requires provider chat grants/trust; selecting it grants nothing.",
+                        ),
+                    },
+                );
+            }
             SettingsPopover::Approval { selected } => {
                 let entries = settings_approval_entries()
                     .iter()
@@ -504,6 +523,9 @@ impl TuiApp {
         area: Rect,
     ) -> Rect {
         let anchor = match self.settings.popover {
+            Some(SettingsPopover::ChatDefaultApproval { .. }) => {
+                self.preference_action_anchor(SettingsAction::DefaultModeApproval)
+            }
             Some(SettingsPopover::AutoReviewReworks { .. }) => {
                 self.preference_action_anchor(SettingsAction::AutoReviewReworks)
             }

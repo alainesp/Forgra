@@ -174,8 +174,10 @@ fn portable(config: &Value, tui: &Value) -> Result<Snapshot> {
             "tasks",
             "git",
             "labels",
+            "chats",
         ],
     );
+    canonicalize_chat_default_approval(&mut preferences)?;
     if let Some(preset) = tui.pointer("/onboarding/model_preset")
         && !preset.is_null()
     {
@@ -221,6 +223,37 @@ pub(crate) fn save(base: &Utf8Path, path: &Path, replace: bool) -> Result<bool> 
     } else {
         write_atomic_text_noclobber(path, &text)
     }
+}
+
+/// Canonicalize the portable Chats approval to its written form. Unlike
+/// role profiles, Full Access is preserved exactly; legacy identifiers
+/// read as Auto and nulls resolve to the omitted Full Access default.
+fn canonicalize_chat_default_approval(tui: &mut Value) -> Result<()> {
+    if tui.get("chats").is_some_and(Value::is_null) {
+        if let Some(object) = tui.as_object_mut() {
+            object.remove("chats");
+        }
+        return Ok(());
+    }
+    let Some(chats) = tui.get_mut("chats") else {
+        return Ok(());
+    };
+    if chats
+        .get("default_mode_approval")
+        .is_some_and(Value::is_null)
+    {
+        chats
+            .as_object_mut()
+            .expect("chats approval object")
+            .remove("default_mode_approval");
+        return Ok(());
+    }
+    let Some(approval) = chats.get_mut("default_mode_approval") else {
+        return Ok(());
+    };
+    let policy: ApprovalPolicy = serde_json::from_value(approval.clone())?;
+    *approval = json!(policy.config_value());
+    Ok(())
 }
 
 /// Rewrite approval values in an imported snapshot to their canonical
@@ -269,6 +302,7 @@ pub(crate) fn initialize(base: &Utf8Path, path: &Path) -> Result<bool> {
     };
     let mut snapshot = serde_json::from_str::<crate::json_object::JsonObject<Snapshot>>(&text)?.0;
     canonicalize_portable_approvals(&mut snapshot.config)?;
+    canonicalize_chat_default_approval(&mut snapshot.tui)?;
     ensure!(
         snapshot == portable(&snapshot.config, &snapshot.tui)?,
         "unsupported version or nonportable global defaults"
@@ -464,6 +498,92 @@ mod tests {
         assert!(tui.onboarding.project_tests_pending);
         assert!(tui.max_active_tasks.is_none());
         assert!(tui.icons.is_some());
+    }
+
+    #[test]
+    fn global_defaults_preserve_chat_default_mode_approval() {
+        let (_home, home) = temp_utf8_dir();
+        let path = home.join("defaults.json").into_std_path_buf();
+        let (_project, base) = temp_utf8_dir();
+        write_atomic_text(harness::config_path(&base), "{}").unwrap();
+        write_atomic_text(
+            tui_document::tui_config_path(&base),
+            r#"{"chats":{"default_mode_approval":"full_access"}}"#,
+        )
+        .unwrap();
+        assert!(save(&base, &path, false).unwrap());
+        let saved: Value = serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(
+            saved["tui"]["chats"]["default_mode_approval"],
+            "full_access"
+        );
+
+        // Importing preserves Full Access exactly in a fresh project.
+        let (_fresh, fresh) = temp_utf8_dir();
+        assert!(initialize(&fresh, &path).unwrap());
+        let seeded: Value = serde_json::from_str(
+            &fs::read_to_string(tui_document::tui_config_path(&fresh)).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(seeded["chats"]["default_mode_approval"], "full_access");
+        assert_eq!(
+            tui_document::read_strict(&fresh)
+                .unwrap()
+                .unwrap()
+                .chat_default_mode_approval,
+            ApprovalPolicy::FullAccess
+        );
+
+        // Legacy spellings canonicalize to Auto on save and import.
+        fs::write(
+            &path,
+            json!({"version": 1, "config": {}, "tui": {"chats": {"default_mode_approval": "provider_auto"}}})
+                .to_string(),
+        )
+        .unwrap();
+        let (_legacy, legacy_base) = temp_utf8_dir();
+        assert!(initialize(&legacy_base, &path).unwrap());
+        let seeded: Value = serde_json::from_str(
+            &fs::read_to_string(tui_document::tui_config_path(&legacy_base)).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(seeded["chats"]["default_mode_approval"], "auto");
+
+        write_atomic_text(
+            tui_document::tui_config_path(&base),
+            r#"{"chats":{"default_mode_approval":"ask_user"}}"#,
+        )
+        .unwrap();
+        assert!(save(&base, &path, true).unwrap());
+        let saved: Value = serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(saved["tui"]["chats"]["default_mode_approval"], "auto");
+
+        // A missing section imports and resolves to Full Access.
+        fs::write(
+            &path,
+            json!({"version": 1, "config": {}, "tui": {}}).to_string(),
+        )
+        .unwrap();
+        let (_missing, missing_base) = temp_utf8_dir();
+        assert!(initialize(&missing_base, &path).unwrap());
+        assert_eq!(
+            tui_document::read_strict(&missing_base)
+                .unwrap()
+                .unwrap()
+                .chat_default_mode_approval,
+            ApprovalPolicy::FullAccess
+        );
+
+        // An invalid section seeds no files.
+        fs::write(
+            &path,
+            json!({"version": 1, "config": {}, "tui": {"chats": {"unknown": true}}}).to_string(),
+        )
+        .unwrap();
+        let (_invalid, invalid_base) = temp_utf8_dir();
+        assert!(initialize(&invalid_base, &path).is_err());
+        assert!(!harness::config_path(&invalid_base).exists());
+        assert!(!tui_document::tui_config_path(&invalid_base).exists());
     }
 
     #[test]

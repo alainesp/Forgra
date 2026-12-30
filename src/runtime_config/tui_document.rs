@@ -51,6 +51,7 @@ pub(crate) struct ValidatedTuiDocument {
     pub(crate) connectors: ConnectorConfigWire,
     pub(crate) workflow_overrides: ValidatedWorkflowOverrides,
     pub(crate) workflow_git_delivery: BTreeMap<String, TaskDeliveryOptions>,
+    pub(crate) chat_default_mode_approval: ApprovalPolicy,
     pub(crate) onboarding: ValidatedOnboardingConfig,
     // True when the source document had no saved Replan automation choice.
     // The validated overrides already carry the resolved choice; this
@@ -499,7 +500,31 @@ struct RawTuiConfig {
     connectors: Option<ConnectorConfigWire>,
     workflow_overrides: Option<BTreeMap<String, BTreeMap<String, RawWorkflowNodeOverride>>>,
     workflow_git_delivery: Option<BTreeMap<String, RawTaskDeliveryOptions>>,
+    chats: Option<ChatsConfig>,
     onboarding: Option<RawOnboardingConfig>,
+}
+
+// Require a named-field object like GitConfig: derived structs would
+// otherwise also accept positional arrays.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(from = "Option<JsonObject<RawChatsConfig>>")]
+struct ChatsConfig {
+    default_mode_approval: Option<ApprovalPolicy>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawChatsConfig {
+    #[serde(default)]
+    default_mode_approval: Option<ApprovalPolicy>,
+}
+
+impl From<Option<JsonObject<RawChatsConfig>>> for ChatsConfig {
+    fn from(chats: Option<JsonObject<RawChatsConfig>>) -> Self {
+        Self {
+            default_mode_approval: chats.and_then(|chats| chats.0.default_mode_approval),
+        }
+    }
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -697,6 +722,12 @@ fn validate_raw_document(raw: RawTuiConfig) -> Result<ValidatedTuiDocument> {
     let replan_automation_needs_migration = resolve_replan_automation(&mut workflow_overrides);
     let workflow_git_delivery =
         validate_workflow_git_delivery(raw.workflow_git_delivery.unwrap_or_default())?;
+    // Missing chats sections and supported nulls resolve to Full Access;
+    // there is no migration from the former Implement approval source.
+    let chat_default_mode_approval = raw
+        .chats
+        .and_then(|chats| chats.default_mode_approval)
+        .unwrap_or(ApprovalPolicy::FullAccess);
     let onboarding = raw
         .onboarding
         .map_or_else(ValidatedOnboardingConfig::default, |raw| {
@@ -723,6 +754,7 @@ fn validate_raw_document(raw: RawTuiConfig) -> Result<ValidatedTuiDocument> {
         connectors,
         workflow_overrides,
         workflow_git_delivery,
+        chat_default_mode_approval,
         onboarding,
         replan_automation_needs_migration,
     })
@@ -1233,6 +1265,7 @@ pub(crate) fn update_onboarding_apply(
     workflow_overrides: Option<Value>,
     git: Value,
     max_active: Option<usize>,
+    chat_default_mode_approval: ApprovalPolicy,
 ) -> Result<()> {
     update_document(base, UpdateContext::Tui, |root| {
         set_optional_value(
@@ -1243,6 +1276,22 @@ pub(crate) fn update_onboarding_apply(
         root.insert("onboarding".to_owned(), onboarding);
         set_optional_value(root, "workflow_overrides", workflow_overrides);
         root.insert("git".to_owned(), git);
+        section_object(root, "chats").insert(
+            "default_mode_approval".to_owned(),
+            json!(chat_default_mode_approval.config_value()),
+        );
+    })
+}
+
+pub(crate) fn update_chat_default_mode_approval(
+    base: &Utf8Path,
+    policy: ApprovalPolicy,
+) -> Result<()> {
+    update_document(base, UpdateContext::Tui, |root| {
+        section_object(root, "chats").insert(
+            "default_mode_approval".to_owned(),
+            json!(policy.config_value()),
+        );
     })
 }
 
@@ -1371,9 +1420,114 @@ mod tests {
         for limit in [Some(1), None] {
             fs::write(&path, r#"{"tasks":null,"onboarding":null}"#).unwrap();
             update_onboarding_marker(&root, 1, true, "2026-01-01T00:00:00Z", None).unwrap();
-            update_onboarding_apply(&root, json!({}), None, json!({}), limit).unwrap();
+            update_onboarding_apply(
+                &root,
+                json!({}),
+                None,
+                json!({}),
+                limit,
+                ApprovalPolicy::FullAccess,
+            )
+            .unwrap();
             assert_eq!(read_tui_max_active_tasks(&root).unwrap(), limit);
         }
+    }
+
+    #[test]
+    fn chat_default_mode_approval_resolution_table() {
+        for (text, expected) in [
+            ("{}", ApprovalPolicy::FullAccess),
+            (r#"{"chats":null}"#, ApprovalPolicy::FullAccess),
+            (r#"{"chats":{}}"#, ApprovalPolicy::FullAccess),
+            (
+                r#"{"chats":{"default_mode_approval":null}}"#,
+                ApprovalPolicy::FullAccess,
+            ),
+            (
+                r#"{"chats":{"default_mode_approval":"auto"}}"#,
+                ApprovalPolicy::Auto,
+            ),
+            (
+                r#"{"chats":{"default_mode_approval":"full_access"}}"#,
+                ApprovalPolicy::FullAccess,
+            ),
+            (
+                r#"{"chats":{"default_mode_approval":"ask_user"}}"#,
+                ApprovalPolicy::Auto,
+            ),
+            (
+                r#"{"chats":{"default_mode_approval":"provider_auto"}}"#,
+                ApprovalPolicy::Auto,
+            ),
+        ] {
+            let parsed = parse_and_validate_strict(text).unwrap();
+            assert_eq!(parsed.chat_default_mode_approval, expected, "{text}");
+        }
+        for text in [
+            r#"{"chats":{"default_mode_approval":"fast"}}"#,
+            r#"{"chats":{"default_mode_approval":"Auto"}}"#,
+            r#"{"chats":{"default_mode_approval":1}}"#,
+            r#"{"chats":{"default_mode_approval":true}}"#,
+            r#"{"chats":{"unknown":true}}"#,
+            r#"{"chats":false}"#,
+            r#"{"chats":"auto"}"#,
+            r#"{"chats":[]}"#,
+        ] {
+            assert!(parse_and_validate_strict(text).is_err(), "{text}");
+        }
+    }
+
+    #[test]
+    fn chat_default_mode_approval_update_preserves_siblings_and_validates() {
+        let (_temp, root) = crate::test_support::temp_utf8_dir();
+        let path = tui_config_path(&root);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(
+            &path,
+            b"{\n  \"icons\": \"ascii\",\n  \"tasks\": {\"max_active\": 1}\n}\n",
+        )
+        .unwrap();
+
+        update_chat_default_mode_approval(&root, ApprovalPolicy::Auto).unwrap();
+        let value: Value = serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(value["icons"], "ascii");
+        assert_eq!(value["tasks"]["max_active"], 1);
+        assert_eq!(value["chats"]["default_mode_approval"], "auto");
+        assert_eq!(
+            read_strict(&root)
+                .unwrap()
+                .unwrap()
+                .chat_default_mode_approval,
+            ApprovalPolicy::Auto
+        );
+
+        update_chat_default_mode_approval(&root, ApprovalPolicy::FullAccess).unwrap();
+        let value: Value = serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(value["chats"]["default_mode_approval"], "full_access");
+
+        // Onboarding Apply writes the same section atomically.
+        update_onboarding_apply(
+            &root,
+            json!({}),
+            None,
+            json!({}),
+            Some(1),
+            ApprovalPolicy::Auto,
+        )
+        .unwrap();
+        assert_eq!(
+            read_strict(&root)
+                .unwrap()
+                .unwrap()
+                .chat_default_mode_approval,
+            ApprovalPolicy::Auto
+        );
+
+        // An invalid existing document fails without writing.
+        let original = b"{\"chats\":{\"default_mode_approval\":\"fast\"}}";
+        fs::write(&path, original).unwrap();
+        assert!(update_chat_default_mode_approval(&root, ApprovalPolicy::Auto).is_err());
+        assert_eq!(fs::read(path).unwrap(), original);
     }
 
     #[test]

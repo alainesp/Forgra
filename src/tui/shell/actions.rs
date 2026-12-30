@@ -652,6 +652,7 @@ impl TuiApp {
         self.palette = config.theme;
         self.max_auto_open_panes = config.panes.max_auto_open;
         self.remote_push_after_task_delivery = config.git.remote_push_after_task_delivery;
+        self.apply_chat_default_mode_approval(config.chat_default_mode_approval);
         self.max_active_tasks_config = config.tasks.max_active;
         self.max_active_tasks = effective_max_active_tasks(config.tasks.max_active);
         self.dashboard_max_age_hours_config = config.tasks.dashboard_max_age_hours;
@@ -676,6 +677,32 @@ impl TuiApp {
         self.config_warning = warning;
         self.harness_limits_refresh_due = true;
         self.invalidate_opencode_limits();
+    }
+
+    /// Cache the Chats setting for Settings rendering. Permission workers
+    /// read the document fresh, so a change only invalidates previews and
+    /// clears stale displayed snapshots for open unpinned chats to refresh.
+    /// Explicit pins and submitted turns keep their frozen permissions.
+    pub(in crate::tui) fn apply_chat_default_mode_approval(&mut self, policy: ApprovalPolicy) {
+        if self.chat_default_mode_approval == policy {
+            return;
+        }
+        self.chat_default_mode_approval = policy;
+        self.permission_previews.invalidate();
+        self.composer.displayed_permissions = None;
+        if let Some((_, composer)) = &mut self.chat_composer {
+            composer.displayed_permissions = None;
+        }
+        for composer in self.chat_drafts.values_mut() {
+            composer.displayed_permissions = None;
+        }
+        for tab in &mut self.tabs {
+            if let MainTabKind::CodexSession(tab) = &mut tab.kind
+                && let Some(proposal) = &mut tab.proposal
+            {
+                proposal.displayed_permissions = None;
+            }
+        }
     }
 
     pub(in crate::tui) fn start_model_catalog_refresh(

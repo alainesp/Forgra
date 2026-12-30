@@ -472,11 +472,11 @@ impl Body {
         for (choice, description) in [
             (
                 Auto,
-                "Use provider-native approval where supported, Forgra's local checks otherwise, and workflow defaults.",
+                "Use provider-native approval where supported, Forgra's local checks otherwise, and workflow defaults. Also sets Default chat approval.",
             ),
             (
                 FullAccess,
-                "Allow agents to proceed automatically on trusted tasks.",
+                "Allow agents to proceed automatically on trusted tasks. Also sets Default chat approval.",
             ),
         ] {
             let start = self.rows.len();

@@ -1955,6 +1955,7 @@ impl TuiApp {
                     &overrides,
                     git,
                     max_active,
+                    approval_policy,
                 )
                 .map_err(|error| format!("TUI config save failed: {error:#}"))?;
                 Ok::<_, String>((config, overrides))
@@ -2023,6 +2024,7 @@ impl TuiApp {
         self.refresh_ask_trust();
         self.workflow_overrides = overrides;
         self.publish_workspace_automation();
+        self.apply_chat_default_mode_approval(approval_policy);
         self.remote_push_after_task_delivery = git.remote_push_after_task_delivery;
         self.config_warning = None;
         self.harness_limits_refresh_due = true;

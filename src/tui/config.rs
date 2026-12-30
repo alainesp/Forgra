@@ -219,6 +219,7 @@ pub(super) struct TuiConfig {
     pub(super) github: GitHubSettings,
     pub(super) workflow_overrides: WorkflowOverrides,
     pub(super) workflow_git_delivery: WorkflowGitDelivery,
+    pub(super) chat_default_mode_approval: ApprovalPolicy,
     pub(super) onboarding: OnboardingConfig,
 }
 
@@ -238,6 +239,7 @@ impl Default for TuiConfig {
             github: GitHubSettings::default(),
             workflow_overrides: WorkflowOverrides::default(),
             workflow_git_delivery: WorkflowGitDelivery::default(),
+            chat_default_mode_approval: ApprovalPolicy::FullAccess,
             project_tests_pending: false,
             onboarding: OnboardingConfig::default(),
         }
@@ -1047,6 +1049,7 @@ fn tui_config_from_document(document: ValidatedTuiDocument) -> TuiConfig {
         github,
         workflow_overrides,
         workflow_git_delivery: document.workflow_git_delivery,
+        chat_default_mode_approval: document.chat_default_mode_approval,
         project_tests_pending: document.onboarding.project_tests_pending,
         onboarding: OnboardingConfig {
             model_preset: document.onboarding.model_preset,
@@ -1242,6 +1245,7 @@ pub(super) fn save_tui_onboarding_apply_config(
     overrides: &WorkflowOverrides,
     git: GitConfig,
     max_active: Option<usize>,
+    chat_default_mode_approval: ApprovalPolicy,
 ) -> Result<()> {
     tui_document::update_onboarding_apply(
         base,
@@ -1249,7 +1253,15 @@ pub(super) fn save_tui_onboarding_apply_config(
         (!overrides.is_empty()).then(|| workflow_overrides_config_value(overrides)),
         git_config_value(git),
         max_active,
+        chat_default_mode_approval,
     )
+}
+
+pub(super) fn save_tui_chat_default_mode_approval_config(
+    base: &Utf8Path,
+    policy: ApprovalPolicy,
+) -> Result<()> {
+    tui_document::update_chat_default_mode_approval(base, policy)
 }
 
 pub(super) fn save_tui_task_config(base: &Utf8Path, tasks: TaskConfig) -> Result<()> {

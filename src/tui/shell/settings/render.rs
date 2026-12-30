@@ -802,6 +802,11 @@ impl TuiApp {
             preference_row_style(selected, self.palette)
         };
         let (value, picker, hint) = match action {
+            SettingsAction::DefaultModeApproval => (
+                PreferenceValue::Plain(self.chat_default_mode_approval.display_label().to_owned()),
+                true,
+                None,
+            ),
             SettingsAction::MaxActiveTasks => (
                 PreferenceValue::Plain(
                     self.max_active_tasks_config

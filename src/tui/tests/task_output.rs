@@ -608,7 +608,11 @@ fn steerable_task_tab_resolves_active_key_and_renders_steer() {
     let state = app
         .task_output_state_for_tab(tab_id)
         .expect("task output state");
-    assert_eq!(state.active_task_key, Some(fixture.task_key));
+    assert_eq!(
+        state.active_task_key, None,
+        "Task tabs keep previewing transcript.md instead of the live buffer"
+    );
+    assert_eq!(state.steering_task_key, Some(fixture.task_key));
     assert!(matches!(
         state.entries[state.selected_output],
         TaskOutputEntry::LiveTranscript { .. }
@@ -623,6 +627,76 @@ fn steerable_task_tab_resolves_active_key_and_renders_steer() {
         .is_some(),
         "rendered live transcript exposes Steer"
     );
+}
+
+#[test]
+fn steerable_task_tab_previews_saved_transcript_without_live_scroll_state() {
+    let (_temp, root) = temp_root();
+    let (mut app, fixture) = steerable_app(&root, write_steerable_task(&root, true, 1));
+
+    app.open_task_tab(fixture.task_id);
+    let tab_id = active_tab_id(&app);
+    let text = render_to_text(&mut app, 120, 40);
+
+    assert!(
+        text.contains("saved transcript"),
+        "Task tab renders transcript.md, which keeps following the file: {text}"
+    );
+    assert!(
+        steering_hit(&app, tab_id, |action| matches!(
+            action,
+            SteeringAction::Open(_)
+        ))
+        .is_some(),
+        "Steer stays available on the file preview"
+    );
+    app.scroll_task_transcript_by_id(tab_id, -1, 3);
+    let _ = render_to_text(&mut app, 120, 40);
+    assert!(
+        !app.transcript_fold_states.contains_key(&tab_id),
+        "Task tabs never share the active task's live history paging"
+    );
+}
+
+#[test]
+fn default_output_selection_returns_reused_active_task_tab_to_following() {
+    let (_temp, root) = temp_root();
+    let (mut app, fixture) = steerable_app(&root, write_steerable_task(&root, true, 2));
+    let tab_id = app.push_tab(MainTabKind::ActiveTask(ActiveTaskTab {
+        task_key: Some(fixture.task_key),
+        workflow_id: "test".to_owned(),
+        task_id: Some(fixture.task_id),
+        selected_step: 0,
+        output: TaskOutputViewState::active_default(),
+        output_selection_locked: true,
+        follow_tail: true,
+    }));
+    if let Some(tab) = app.tabs.iter_mut().find(|tab| tab.id == tab_id)
+        && let MainTabKind::ActiveTask(run) = &mut tab.kind
+    {
+        run.output.expanded_folders.insert("exec:1".to_owned());
+    }
+
+    app.open_task_execution_output(fixture.task_id, None);
+
+    assert_eq!(active_tab_id(&app), tab_id);
+    let tab = app
+        .tabs
+        .iter()
+        .find(|tab| tab.id == tab_id)
+        .expect("active tab");
+    let MainTabKind::ActiveTask(run) = &tab.kind else {
+        panic!("tab stays an ActiveTask tab");
+    };
+    assert!(
+        !run.output_selection_locked,
+        "default selection keeps following new executions"
+    );
+    assert!(run.output.expanded_folders.is_empty());
+    let state = app
+        .task_output_state_for_tab(tab_id)
+        .expect("state after default selection");
+    assert!(!state.expanded_steps.contains("exec:1"));
 }
 
 #[test]
@@ -710,6 +784,7 @@ fn steerable_task_tab_loses_steering_when_active_task_removed() {
         .task_output_state_for_tab(tab_id)
         .expect("task output state after removal");
     assert_eq!(state.active_task_key, None);
+    assert_eq!(state.steering_task_key, None);
     let _ = render_to_text(&mut app, 120, 40);
     assert!(
         steering_hit(&app, tab_id, |action| matches!(
@@ -735,6 +810,7 @@ fn completed_task_tab_keeps_static_transcript_without_steering() {
         .task_output_state_for_tab(tab_id)
         .expect("completed task output state");
     assert_eq!(state.active_task_key, None);
+    assert_eq!(state.steering_task_key, None);
     assert!(matches!(
         &state.entries[state.selected_output],
         TaskOutputEntry::File { label, .. } if label.as_str() == "transcript.md"

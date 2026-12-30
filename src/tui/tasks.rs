@@ -53,7 +53,13 @@ pub(super) use transcript_replay::*;
 #[derive(Debug, Clone)]
 pub(super) struct TaskOutputTabState {
     pub(in crate::tui) task_id: Option<Uuid>,
+    /// Active task whose in-memory transcript renders live transcript rows.
+    /// Only ActiveTask tabs set it; Task tabs keep previewing `transcript.md`.
     pub(in crate::tui) active_task_key: Option<TaskKey>,
+    /// Active task that accepts steering for the selected live transcript.
+    /// Task tabs resolve it by task id so they can steer without switching
+    /// to the ActiveTask tab's live scroll and history state.
+    pub(in crate::tui) steering_task_key: Option<TaskKey>,
     pub(in crate::tui) entries: Vec<TaskOutputEntry>,
     pub(in crate::tui) selected_output: usize,
     pub(in crate::tui) expanded_steps: BTreeSet<String>,
@@ -1054,6 +1060,7 @@ impl TuiApp {
             .unwrap_or_else(|| TaskOutputTabState {
                 task_id: Some(tab.task_id),
                 active_task_key: None,
+                steering_task_key: None,
                 entries: Vec::new(),
                 selected_output: tab.output.selected,
                 expanded_steps: tab.output.expanded_folders.clone(),
@@ -1068,6 +1075,7 @@ impl TuiApp {
             tab_id,
             run.as_ref(),
             state.active_task_key,
+            state.steering_task_key,
             &state.entries,
             state.selected_output,
             tab.output.focus,
@@ -1092,6 +1100,7 @@ impl TuiApp {
                 .unwrap_or_else(|| TaskOutputTabState {
                     task_id: tab.task_id,
                     active_task_key: tab.task_key,
+                    steering_task_key: tab.task_key,
                     entries: live_task_output_entries(),
                     selected_output: tab.output.selected,
                     expanded_steps: tab.output.expanded_folders.clone(),
@@ -1106,6 +1115,7 @@ impl TuiApp {
             tab_id,
             run.as_ref(),
             output_state.active_task_key,
+            output_state.steering_task_key,
             &output_state.entries,
             output_state.selected_output,
             tab.output.focus,
@@ -1145,7 +1155,7 @@ impl TuiApp {
                 selected_output,
                 selected_output_key,
             } => {
-                let active_task_key = self.active_task_key_for_task_id(task_id);
+                let steering_task_key = self.active_task_key_for_task_id(task_id);
                 let entries = self
                     .recent_task(task_id)
                     .cloned()
@@ -1161,7 +1171,8 @@ impl TuiApp {
                     .unwrap_or(selected_output);
                 Some(TaskOutputTabState {
                     task_id: Some(task_id),
-                    active_task_key,
+                    active_task_key: None,
+                    steering_task_key,
                     entries,
                     selected_output,
                     expanded_steps,
@@ -1222,14 +1233,22 @@ impl TuiApp {
                         entries.len() - 1
                     }
                 } else if let Some(key) = selected_output_key.as_ref() {
-                    selected_output_for_key(&entries, key).unwrap_or(selected_output)
+                    // A key chosen from task entries can miss the transient
+                    // live-only list; its index belongs to the other list.
+                    selected_output_for_key(&entries, key).unwrap_or(if uses_task_entries {
+                        selected_output
+                    } else {
+                        entries.len() - 1
+                    })
                 } else {
                     selected_output
                 };
                 let selected_output = selected_output.min(entries.len().saturating_sub(1));
+                let active_task_key = task_key.filter(|key| self.active_tasks.contains_key(key));
                 Some(TaskOutputTabState {
                     task_id,
-                    active_task_key: task_key.filter(|key| self.active_tasks.contains_key(key)),
+                    active_task_key,
+                    steering_task_key: active_task_key,
                     entries,
                     selected_output,
                     expanded_steps,
@@ -2085,6 +2104,7 @@ impl TuiApp {
         tab_id: u64,
         run: Option<&RecentTask>,
         active_task_key: Option<TaskKey>,
+        steering_task_key: Option<TaskKey>,
         entries: &[TaskOutputEntry],
         selected_output: usize,
         output_focus: TaskOutputFocus,
@@ -2130,6 +2150,7 @@ impl TuiApp {
                 tab_id,
                 run,
                 active_task_key,
+                steering_task_key,
                 entries.get(selected),
                 transcript_scroll,
                 content_scroll,
@@ -2197,6 +2218,7 @@ impl TuiApp {
         tab_id: u64,
         run: Option<&RecentTask>,
         active_task_key: Option<TaskKey>,
+        steering_task_key: Option<TaskKey>,
         entry: Option<&TaskOutputEntry>,
         transcript_scroll: usize,
         content_scroll: usize,
@@ -2300,7 +2322,7 @@ impl TuiApp {
             tab_id,
             area,
             &mut inner,
-            active_task_key,
+            steering_task_key,
             entry,
             run.map(|r| r.metadata.id),
         );
@@ -2923,7 +2945,7 @@ impl TuiApp {
         if let Some(tab_id) = self
             .tabs
             .iter()
-            .find(|tab| tab_displays_task_output(tab, task_id))
+            .find(|tab| tab_displays_task(tab, task_id))
             .map(|tab| tab.id)
         {
             self.activate_tab_by_id(tab_id);
@@ -5312,6 +5334,18 @@ impl TuiApp {
         else {
             return;
         };
+        // An unlocked ActiveTask tab already derives the default selection on
+        // every projection and follows new executions. Return it to that mode
+        // instead of freezing today's default.
+        if let Some(tab) = self.tab_mut_by_id(tab_id)
+            && let MainTabKind::ActiveTask(run) = &mut tab.kind
+        {
+            run.output.expanded_folders.clear();
+            run.output.selected_key = None;
+            run.output.focus = TaskOutputFocus::Content;
+            run.output_selection_locked = false;
+            return;
+        }
         let Some(recent) = self.recent_task(task_id) else {
             return;
         };
@@ -5322,25 +5356,13 @@ impl TuiApp {
         }
         let entries = task_output_entries(recent, &expanded_steps);
         let index = default_task_output_selection_from_entries(recent, &entries);
-        if let Some(tab) = self.tab_mut_by_id(tab_id) {
-            match &mut tab.kind {
-                MainTabKind::Task(run) => {
-                    run.output.expanded_folders = expanded_steps;
-                    run.output.selected = index;
-                    run.output.selected_key =
-                        entries.get(index).map(TaskOutputEntry::selection_key);
-                    run.output.focus = TaskOutputFocus::Content;
-                }
-                MainTabKind::ActiveTask(run) => {
-                    run.output.expanded_folders = expanded_steps;
-                    run.output.selected = index;
-                    run.output.selected_key =
-                        entries.get(index).map(TaskOutputEntry::selection_key);
-                    run.output.focus = TaskOutputFocus::Content;
-                    run.output_selection_locked = true;
-                }
-                _ => {}
-            }
+        if let Some(tab) = self.tab_mut_by_id(tab_id)
+            && let Some((output, _)) = task_output_view_mut(&mut tab.kind)
+        {
+            output.expanded_folders = expanded_steps;
+            output.selected = index;
+            output.selected_key = entries.get(index).map(TaskOutputEntry::selection_key);
+            output.focus = TaskOutputFocus::Content;
         }
     }
 
@@ -5373,30 +5395,19 @@ impl TuiApp {
             self.select_default_task_output(tab_id);
             return;
         };
-        if let Some(tab) = self.tab_mut_by_id(tab_id) {
-            match &mut tab.kind {
-                MainTabKind::Task(run) => {
-                    run.output.expanded_folders = expanded;
-                    if run.output.selected != index {
-                        run.output.content_scroll = 0;
-                    }
-                    run.output.selected = index;
-                    run.output.selected_key =
-                        entries.get(index).map(TaskOutputEntry::selection_key);
-                    run.output.focus = TaskOutputFocus::Content;
-                }
-                MainTabKind::ActiveTask(run) => {
-                    run.output.expanded_folders = expanded;
-                    if run.output.selected != index {
-                        run.output.content_scroll = 0;
-                    }
-                    run.output.selected = index;
-                    run.output.selected_key =
-                        entries.get(index).map(TaskOutputEntry::selection_key);
-                    run.output.focus = TaskOutputFocus::Content;
-                    run.output_selection_locked = true;
-                }
-                _ => {}
+        if let Some(tab) = self.tab_mut_by_id(tab_id)
+            && let Some((output, locked)) = task_output_view_mut(&mut tab.kind)
+        {
+            output.expanded_folders = expanded;
+            if output.selected != index {
+                output.content_scroll = 0;
+            }
+            output.selected = index;
+            output.selected_key = entries.get(index).map(TaskOutputEntry::selection_key);
+            output.focus = TaskOutputFocus::Content;
+            // Explicit execution targeting pins an ActiveTask tab.
+            if let Some(locked) = locked {
+                *locked = true;
             }
         }
     }
@@ -5687,13 +5698,23 @@ impl TaskTab {
     }
 }
 
-fn tab_displays_task_output(tab: &MainTab, task_id: Uuid) -> bool {
+fn tab_displays_task(tab: &MainTab, task_id: Uuid) -> bool {
     matches!(&tab.kind, MainTabKind::Task(run) if run.task_id == task_id)
         || matches!(&tab.kind, MainTabKind::ActiveTask(run) if run.task_id == Some(task_id))
 }
 
-fn tab_displays_task(tab: &MainTab, task_id: Uuid) -> bool {
-    tab_displays_task_output(tab, task_id)
+/// Output view state of a Task or ActiveTask tab, plus the ActiveTask
+/// selection lock.
+fn task_output_view_mut(
+    kind: &mut MainTabKind,
+) -> Option<(&mut TaskOutputViewState, Option<&mut bool>)> {
+    match kind {
+        MainTabKind::Task(run) => Some((&mut run.output, None)),
+        MainTabKind::ActiveTask(run) => {
+            Some((&mut run.output, Some(&mut run.output_selection_locked)))
+        }
+        _ => None,
+    }
 }
 
 fn detail_tab_state(kind: &MainTabKind) -> Option<(Option<Uuid>, usize)> {

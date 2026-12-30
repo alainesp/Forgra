@@ -254,7 +254,7 @@ impl TuiApp {
         let entry = state.entries.get(state.selected_output);
         let editor = if action == Action::Recover {
             let choices = self
-                .steering_recovery(state.task_id, state.active_task_key, entry)
+                .steering_recovery(state.task_id, state.steering_task_key, entry)
                 .map(|r| (r.target.clone(), r.original.clone(), *r.status.borrow()))
                 .collect::<Vec<_>>();
             let Some((target, ..)) = choices.first() else {
@@ -267,7 +267,7 @@ impl TuiApp {
             });
             editor
         } else {
-            let Some(endpoint) = self.selected_steering(state.active_task_key, entry) else {
+            let Some(endpoint) = self.selected_steering(state.steering_task_key, entry) else {
                 return;
             };
             if endpoint.paused || action != Action::Open(endpoint.target.generation) {
@@ -434,7 +434,7 @@ impl TuiApp {
                 || key.code == KeyCode::Char('s') && key.modifiers == KeyModifiers::SHIFT)
                 && let Some(state) = self.task_output_state_for_tab(tab)
                 && let Some(active) = self.selected_steering(
-                    state.active_task_key,
+                    state.steering_task_key,
                     state.entries.get(state.selected_output),
                 )
             {

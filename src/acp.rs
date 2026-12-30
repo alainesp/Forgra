@@ -1899,7 +1899,7 @@ fn response(msg: &Value, method: &str, provider: Provider) -> Result<Value> {
         {
             bail!("Copilot access restricted by organization or provider policy");
         }
-        if error["code"] == -32000 || message.contains("authentication required") {
+        if is_auth_error(error) {
             match provider {
                 Provider::Claude => {
                     bail!("Claude Code authentication required. Run `claude auth login`")
@@ -2353,6 +2353,69 @@ fn current_prompt_update(update: &Value, outstanding: &BTreeMap<u64, PromptKind>
             .is_none_or(|id| id.as_u64().is_some_and(|id| outstanding.contains_key(&id)))
 }
 
+fn explicit_prompt_id(values: &[&Value]) -> Option<u64> {
+    values
+        .iter()
+        .find_map(|v| v.get("promptId").and_then(Value::as_u64))
+}
+
+fn is_auth_error(error: &Value) -> bool {
+    error["code"] == -32000
+        || error["message"]
+            .as_str()
+            .is_some_and(|m| m.to_ascii_lowercase().contains("authentication required"))
+}
+
+fn is_fatal_steer_error(msg: &Value, error: &anyhow::Error) -> bool {
+    error.chain().any(|cause| {
+        cause
+            .downcast_ref::<crate::rate_limits::AntigravityQuotaBannerStop>()
+            .is_some()
+    }) || is_auth_error(&msg["error"])
+}
+
+async fn finish_steer<H: Host>(
+    workflow: &mut Option<crate::workflow_steering::Turn>,
+    host: &mut H,
+    submission: uuid::Uuid,
+    state: Delivery,
+) -> Result<()> {
+    if let Some(active) = workflow.as_mut() {
+        active.finish(submission, state);
+    } else {
+        host.delivery(submission, state).await?;
+    }
+    Ok(())
+}
+
+async fn note_steer_activity<H: Host>(
+    steering_rpc: bool,
+    post_completion_activity: &mut bool,
+    steers: &mut BTreeMap<u64, uuid::Uuid>,
+    outstanding_prompts: &BTreeMap<u64, PromptKind>,
+    workflow: &mut Option<crate::workflow_steering::Turn>,
+    host: &mut H,
+    prompt_id: Option<u64>,
+) -> Result<()> {
+    if steering_rpc {
+        return Ok(());
+    }
+    *post_completion_activity = true;
+    let target = match prompt_id {
+        Some(pid) => Some(pid),
+        None if outstanding_prompts.len() == 1 => outstanding_prompts
+            .iter()
+            .next()
+            .filter(|(_, kind)| **kind == PromptKind::Steer)
+            .map(|(&pid, _)| pid),
+        None => None,
+    };
+    if let Some(submission) = target.and_then(|pid| steers.remove(&pid)) {
+        finish_steer(workflow, host, submission, Delivery::Accepted).await?;
+    }
+    Ok(())
+}
+
 fn record_opencode_context(
     session: &mut Session,
     update: &Value,
@@ -2575,9 +2638,10 @@ async fn run_prompt<W: tokio::io::AsyncWrite + Unpin, R: tokio::io::AsyncRead + 
                 image_cap && provider != Provider::Copilot,
             )
         };
-    let mut primary = Some(id);
     let mut outstanding_prompts = BTreeMap::from([(id, PromptKind::Primary)]);
     let mut steers = BTreeMap::new();
+    let mut post_completion_activity = false;
+    let mut reset_text_on_next_chunk = false;
     let mut workflow = open_workflow(host.steering_request(), &session, id);
     let mut steering_deadline = None;
     let idle_timeout = if open_code {
@@ -2593,7 +2657,7 @@ async fn run_prompt<W: tokio::io::AsyncWrite + Unpin, R: tokio::io::AsyncRead + 
     let mut settlement_deadline: Option<tokio::time::Instant> = None;
     let mut settlement_done = false;
     loop {
-        if primary.is_some()
+        if !outstanding_prompts.is_empty()
             && let Some(active) = workflow.as_mut()
         {
             active.update_model(session.current_value("model"));
@@ -2643,16 +2707,15 @@ async fn run_prompt<W: tokio::io::AsyncWrite + Unpin, R: tokio::io::AsyncRead + 
             let answer = host.question(&dialog)?;
             pending = Some((dialog, answer));
         }
-        // Do not time out an outstanding question or a separate recovery RPC
-        // while draining missing acknowledgments after completion.
-        let awaiting_receipts = workflow.is_some()
-            && primary.is_none()
+        // Only native `_session/steering` providers drain missing receipts
+        // after all `session/prompt` RPCs finish; Antigravity steers run as
+        // full `session/prompt` turns in `outstanding_prompts`.
+        let awaiting_receipts = steering_rpc
+            && workflow.is_some()
+            && outstanding_prompts.is_empty()
             && !steers.is_empty()
             && pending.is_none()
-            && dialogs.is_empty()
-            && outstanding_prompts
-                .values()
-                .all(|kind| *kind == PromptKind::Steer);
+            && dialogs.is_empty();
         if awaiting_receipts {
             steering_deadline
                 .get_or_insert_with(|| crate::workflow_steering::receipt_deadline(deadline));
@@ -2687,6 +2750,8 @@ async fn run_prompt<W: tokio::io::AsyncWrite + Unpin, R: tokio::io::AsyncRead + 
                     markdown = AgentMessage::default();
                     direct = Default::default();
                     assistant_message = None;
+                    post_completion_activity = false;
+                    reset_text_on_next_chunk = false;
                     TurnEvent::Prompt(PromptKind::Primary, input,None)
                 }
             },
@@ -2766,7 +2831,7 @@ async fn run_prompt<W: tokio::io::AsyncWrite + Unpin, R: tokio::io::AsyncRead + 
                 result => TurnEvent::Message(result?),
             },
             input = crate::workflow_steering::Turn::receive(&mut workflow),
-                if primary.is_some() && workflow.is_some() && pending.is_none() && dialogs.is_empty() => {
+                if !outstanding_prompts.is_empty() && workflow.is_some() && pending.is_none() && dialogs.is_empty() => {
                     let Some((id, input)) = input else {continue};
                     if provider == Provider::Copilot && copilot::check_input(&input.text).is_err() {
                         if let Some(active) = workflow.as_mut() {
@@ -2832,8 +2897,9 @@ async fn run_prompt<W: tokio::io::AsyncWrite + Unpin, R: tokio::io::AsyncRead + 
                 if kind == PromptKind::Primary {
                     host.prompt_sent().await?;
                 }
-                if kind != PromptKind::Steer {
-                    primary = Some(id);
+                if kind == PromptKind::Primary
+                    || (kind == PromptKind::Recovery && workflow.is_none())
+                {
                     workflow = open_workflow(host.steering_request(), &session, id);
                 }
                 outstanding_prompts.insert(id, kind);
@@ -2844,7 +2910,6 @@ async fn run_prompt<W: tokio::io::AsyncWrite + Unpin, R: tokio::io::AsyncRead + 
             TurnEvent::SteeringTimeout => {
                 workflow = None;
                 steering_deadline = None;
-                outstanding_prompts.retain(|_, kind| *kind != PromptKind::Steer);
                 steers.clear();
             }
             TurnEvent::Cancel => {
@@ -3043,74 +3108,96 @@ async fn run_prompt<W: tokio::io::AsyncWrite + Unpin, R: tokio::io::AsyncRead + 
                     {
                         idle.ordinary_activity(host);
                         let state = steering_delivery(&msg, true);
-                        if let Some(active) = workflow.as_mut() {
-                            active.finish(submission, state);
-                        } else {
-                            host.delivery(submission, state).await?;
-                            if state == Delivery::Queued && msg["error"].is_object() {
-                                host.event(TranscriptEvent::tool_output(
-                                    Some("acp/steer".into()),
-                                    Some("Steer".into()),
-                                    format!(
-                                        "Steering input was declined: {}",
-                                        response(&msg, "_session/steering", provider).unwrap_err()
-                                    ),
-                                ))?;
-                            }
+                        finish_steer(&mut workflow, host, submission, state).await?;
+                        if workflow.is_none()
+                            && state == Delivery::Queued
+                            && msg["error"].is_object()
+                        {
+                            host.event(TranscriptEvent::tool_output(
+                                Some("acp/steer".into()),
+                                Some("Steer".into()),
+                                format!(
+                                    "Steering input was declined: {}",
+                                    response(&msg, "_session/steering", provider).unwrap_err()
+                                ),
+                            ))?;
                         }
                         continue;
                     }
                     if let Some(reply_id) = msg["id"].as_u64()
                         && let Some(kind) = outstanding_prompts.remove(&reply_id)
                     {
-                        if primary == Some(reply_id) {
-                            primary = None;
-                            if let Some(active) = workflow.as_mut() {
-                                active.close_input();
-                            }
+                        if outstanding_prompts.is_empty()
+                            && let Some(active) = workflow.as_mut()
+                        {
+                            active.close_input();
                         }
                         idle.prompt_done(reply_id, host);
                         if retry_at.take().is_some() {
                             host.progress(crate::agent_progress::Update::ProviderNotice(None));
                         }
                         let state = steering_delivery(&msg, false);
-                        if let Some(id) = steers.remove(&reply_id) {
-                            if let Some(active) = workflow.as_mut() {
-                                active.finish(id, state);
-                            } else {
-                                host.delivery(id, state).await?;
-                            }
+                        let steer_submission = steers.remove(&reply_id);
+                        // Every `PromptKind::Steer` enters `steers` on dispatch; an
+                        // absent entry here means real turn activity already confirmed it.
+                        let already_confirmed =
+                            kind == PromptKind::Steer && steer_submission.is_none();
+                        if let Some(id) = steer_submission {
+                            finish_steer(&mut workflow, host, id, state).await?;
                         } else if kind == PromptKind::Primary {
                             host.primary_response(state).await?;
                         }
+                        let surviving_steer_active = post_completion_activity || already_confirmed;
                         let done = match response(&msg, "session/prompt", provider) {
-                            Err(error) if kind == PromptKind::Steer => {
+                            Err(error) => {
                                 usage
                                     .publish(&mut result, &turn, &mut session, host)
                                     .await?;
-                                if workflow.is_some() || state != Delivery::Queued {
-                                    continue;
+                                if kind != PromptKind::Steer
+                                    || (outstanding_prompts.is_empty()
+                                        && (surviving_steer_active
+                                            || is_fatal_steer_error(&msg, &error)))
+                                {
+                                    return Err(error);
                                 }
-                                host.event(TranscriptEvent::tool_output(
-                                    Some("acp/steer".into()),
-                                    Some("Steer".into()),
-                                    format!("Steering input was declined: {error}"),
-                                ))?;
+                                if workflow.is_none()
+                                    && !already_confirmed
+                                    && state == Delivery::Queued
+                                {
+                                    host.event(TranscriptEvent::tool_output(
+                                        Some("acp/steer".into()),
+                                        Some("Steer".into()),
+                                        format!("Steering input was declined: {error}"),
+                                    ))?;
+                                }
                                 continue;
                             }
-                            reply => reply?,
+                            Ok(done) => done,
                         };
                         usage
                             .publish(&mut result, &turn, &mut session, host)
                             .await?;
-                        if kind == PromptKind::Steer {
+                        if done["stopReason"] == "end_turn" {
+                            post_completion_activity = false;
+                            if !outstanding_prompts.is_empty() {
+                                complete_agent(
+                                    &mut markdown,
+                                    host,
+                                    pending_text,
+                                    &mut result.text,
+                                    false,
+                                )?;
+                                markdown = AgentMessage::default();
+                                reset_text_on_next_chunk = true;
+                            }
                             continue;
                         }
-                        ensure!(
-                            done["stopReason"] == "end_turn",
-                            "ACP prompt stopped: {}",
-                            done["stopReason"]
-                        );
+                        if kind != PromptKind::Steer
+                            || (outstanding_prompts.is_empty() && surviving_steer_active)
+                        {
+                            bail!("ACP prompt stopped: {}", done["stopReason"]);
+                        }
+                        continue;
                     }
                     continue;
                 };
@@ -3184,6 +3271,20 @@ async fn run_prompt<W: tokio::io::AsyncWrite + Unpin, R: tokio::io::AsyncRead + 
                                 )
                             {
                                 idle.question(&msg["id"], host);
+                                let prompt_id = explicit_prompt_id(&[
+                                    &msg["params"],
+                                    &msg["params"]["toolCall"],
+                                ]);
+                                note_steer_activity(
+                                    steering_rpc,
+                                    &mut post_completion_activity,
+                                    &mut steers,
+                                    &outstanding_prompts,
+                                    &mut workflow,
+                                    host,
+                                    prompt_id,
+                                )
+                                .await?;
                             }
                             let answer = if provider == Provider::Copilot
                                 && turn.read_only
@@ -3264,6 +3365,40 @@ async fn run_prompt<W: tokio::io::AsyncWrite + Unpin, R: tokio::io::AsyncRead + 
                         }
                     }
                     match u["sessionUpdate"].as_str() {
+                        Some("agent_thought_chunk") if current => {
+                            if u["content"]["text"]
+                                .as_str()
+                                .is_some_and(|s| !s.trim().is_empty())
+                                && current_prompt_update(&u["content"], &outstanding_prompts)
+                            {
+                                let prompt_id = explicit_prompt_id(&[&u["content"], u, params]);
+                                note_steer_activity(
+                                    steering_rpc,
+                                    &mut post_completion_activity,
+                                    &mut steers,
+                                    &outstanding_prompts,
+                                    &mut workflow,
+                                    host,
+                                    prompt_id,
+                                )
+                                .await?;
+                            }
+                        }
+                        Some("plan") if current => {
+                            if u["entries"].is_array() {
+                                let prompt_id = explicit_prompt_id(&[u, params]);
+                                note_steer_activity(
+                                    steering_rpc,
+                                    &mut post_completion_activity,
+                                    &mut steers,
+                                    &outstanding_prompts,
+                                    &mut workflow,
+                                    host,
+                                    prompt_id,
+                                )
+                                .await?;
+                            }
+                        }
                         Some("agent_message_chunk") if current_update => {
                             let content = &u["content"];
                             let image = content["type"] == "image";
@@ -3280,6 +3415,34 @@ async fn run_prompt<W: tokio::io::AsyncWrite + Unpin, R: tokio::io::AsyncRead + 
                                 || !current_prompt_update(content, &outstanding_prompts)
                             {
                                 continue;
+                            }
+                            let non_whitespace =
+                                image || text.is_some_and(|s| !s.trim().is_empty());
+                            if reset_text_on_next_chunk && !non_whitespace {
+                                if let Some(s) = text {
+                                    host.event(TranscriptEvent::agent(s))?;
+                                }
+                                continue;
+                            }
+                            if reset_text_on_next_chunk {
+                                result.text.clear();
+                                markdown = AgentMessage::default();
+                                assistant_message = None;
+                                direct = Default::default();
+                                reset_text_on_next_chunk = false;
+                            }
+                            if non_whitespace {
+                                let prompt_id = explicit_prompt_id(&[content, u, params]);
+                                note_steer_activity(
+                                    steering_rpc,
+                                    &mut post_completion_activity,
+                                    &mut steers,
+                                    &outstanding_prompts,
+                                    &mut workflow,
+                                    host,
+                                    prompt_id,
+                                )
+                                .await?;
                             }
                             if let Some(id) = u["messageId"].as_str() {
                                 if assistant_message.as_deref() != Some(id) {
@@ -3328,6 +3491,19 @@ async fn run_prompt<W: tokio::io::AsyncWrite + Unpin, R: tokio::io::AsyncRead + 
                             }
                         }
                         Some("tool_call" | "tool_call_update") => {
+                            if current {
+                                let prompt_id = explicit_prompt_id(&[u, params]);
+                                note_steer_activity(
+                                    steering_rpc,
+                                    &mut post_completion_activity,
+                                    &mut steers,
+                                    &outstanding_prompts,
+                                    &mut workflow,
+                                    host,
+                                    prompt_id,
+                                )
+                                .await?;
+                            }
                             if current && u["sessionUpdate"] == "tool_call" {
                                 complete_agent(
                                     &mut markdown,
@@ -3339,6 +3515,9 @@ async fn run_prompt<W: tokio::io::AsyncWrite + Unpin, R: tokio::io::AsyncRead + 
                                 markdown = AgentMessage::default();
                                 result.text.clear();
                                 assistant_message = None;
+                                if std::mem::take(&mut reset_text_on_next_chunk) {
+                                    direct = Default::default();
+                                }
                             }
                             if let Some(id) = u["toolCallId"].as_str() {
                                 let state = calls.entry(id.to_owned()).or_insert_with(|| json!({}));

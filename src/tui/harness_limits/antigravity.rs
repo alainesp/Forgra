@@ -357,7 +357,7 @@ impl TuiApp {
             .and_then(|r| r.harnesses.iter_mut().find(|h| h.name == "antigravity"))
         {
             h.auth = match self.agy_limits.error.as_deref() {
-                Some(e) if e.contains("sign-in") || e.contains("trust") => e.to_owned(),
+                Some(e) if e.contains("sign-in") => e.to_owned(),
                 None if self.agy_limits.sample.is_some() => "signed in (agy usage)".into(),
                 _ => "account unknown".into(),
             };

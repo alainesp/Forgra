@@ -32,9 +32,7 @@ pub(crate) const STEERED_INTO_BACKGROUND: &str =
 pub(crate) struct LaunchPosture {
     pub provider: Provider,
     pub cwd: String,
-    pub trust_root: Option<String>,
     pub read_only: bool,
-    pub writable_scope: Option<String>,
     pub role: Option<String>,
     pub full_access: bool,
     pub executable: String,
@@ -43,34 +41,18 @@ pub(crate) struct LaunchPosture {
     pub environment: Option<String>,
 }
 
-/// Compute the posture required by `turn` under `host`'s authorization.
-/// Performs the same trust and read-only validation as a one-shot launch.
+/// Compute the posture required by `turn` under `host`.
 pub(crate) fn launch_posture(turn: &Turn<'_>, host: &impl Host) -> Result<LaunchPosture> {
     let provider = host.provider();
     ensure!(
         provider == Provider::OpenCode,
         "persistent chat hosts are only available for OpenCode"
     );
-    let review = host.verified_full_review()?;
-    let mut root = host.trust_root();
-    let mut writable_scope = None;
-    if !review && !turn.read_only {
-        let (resolved, scope) = writable_opencode_scope(turn, host)?;
-        root = Some(resolved);
-        writable_scope = Some(scope);
-    }
-    let spec = provider::launch_spec(
-        provider,
-        turn,
-        root.as_deref(),
-        review || writable_scope.is_some(),
-    )?;
+    let spec = provider::launch_spec(provider, turn)?;
     Ok(LaunchPosture {
         provider,
         cwd: turn.cwd.to_string(),
-        trust_root: root.map(|path| path.to_string()),
         read_only: turn.read_only,
-        writable_scope,
         role: host.role().map(|role| format!("{role:?}")),
         full_access: turn.options.full_access_requested(),
         executable: spec.executable.to_string_lossy().into_owned(),
@@ -263,10 +245,6 @@ pub(crate) trait ChatPromptRequest: Send + 'static {
     fn cancellation(&self) -> CancellationToken;
     fn approval(&self) -> &Resolution;
     fn role(&self) -> Option<crate::workflows::types::HarnessRole>;
-    fn opencode_scope(&self) -> Option<crate::opencode_trust::chat::Authorization>;
-    fn trust_root(&self) -> Option<Utf8PathBuf>;
-    fn auth_check(&self) -> Arc<dyn Fn() -> Result<()> + Send + Sync>;
-    fn review_full_access(&self) -> bool;
     fn background_steer_eligible(&self) -> bool;
     fn posture(&self) -> &LaunchPosture;
     fn anchor_turn(&self) -> u64;
@@ -313,13 +291,10 @@ impl Default for HostSnapshot {
     }
 }
 
-/// Result of an asynchronous background steering attempt. A revoked
-/// authorization is not a delivery outcome: the message was never sent and
-/// must stay paused instead of queuing behind the old host.
+/// Result of an asynchronous background steering attempt.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum SteerResult {
     Delivery(Delivery),
-    AuthorizationRevoked,
 }
 
 pub(super) enum Command<R> {
@@ -475,7 +450,7 @@ fn set_state(state: &Arc<Mutex<HostSnapshot>>, update: impl FnOnce(&mut HostSnap
 }
 
 /// Owned snapshot of the last foreground turn's launch inputs, used to
-/// recheck authorization and build borrowed [`Turn`] views in the worker.
+/// build borrowed [`Turn`] views in the worker.
 struct TurnView {
     cwd: Utf8PathBuf,
     environment: ProjectCommandEnvironment,
@@ -485,10 +460,6 @@ struct TurnView {
     approval: Resolution,
     session_file: Option<Utf8PathBuf>,
     role: Option<crate::workflows::types::HarnessRole>,
-    scope: Option<crate::opencode_trust::chat::Authorization>,
-    trust_root: Option<Utf8PathBuf>,
-    auth_check: Arc<dyn Fn() -> Result<()> + Send + Sync>,
-    review_full_access: bool,
     provider: Provider,
 }
 
@@ -503,10 +474,6 @@ impl TurnView {
             approval: request.approval().clone(),
             session_file: request.session_file().map(ToOwned::to_owned),
             role: request.role(),
-            scope: request.opencode_scope(),
-            trust_root: request.trust_root(),
-            auth_check: request.auth_check(),
-            review_full_access: request.review_full_access(),
             provider: request.posture().provider,
         }
     }
@@ -622,15 +589,6 @@ impl<H: Host> Host for ObservedHost<H> {
     }
     fn resources(&self) -> Result<Vec<Value>> {
         self.inner.resources()
-    }
-    fn verified_full_review(&self) -> Result<bool> {
-        self.inner.verified_full_review()
-    }
-    fn opencode_scope(&self) -> Option<&crate::opencode_trust::chat::Authorization> {
-        self.inner.opencode_scope()
-    }
-    fn trust_root(&self) -> Option<Utf8PathBuf> {
-        self.inner.trust_root()
     }
     async fn delivery(&mut self, id: uuid::Uuid, state: Delivery) -> Result<()> {
         self.inner.delivery(id, state).await
@@ -760,16 +718,6 @@ impl<S: ChatHostSink> Host for BackgroundHost<'_, S> {
     }
     fn role(&self) -> Option<crate::workflows::types::HarnessRole> {
         self.view.role
-    }
-    fn verified_full_review(&self) -> Result<bool> {
-        (self.view.auth_check)()?;
-        Ok(self.view.review_full_access)
-    }
-    fn opencode_scope(&self) -> Option<&crate::opencode_trust::chat::Authorization> {
-        self.view.scope.as_ref()
-    }
-    fn trust_root(&self) -> Option<Utf8PathBuf> {
-        self.view.trust_root.clone()
     }
     fn session(&mut self, session: &Session) -> Result<()> {
         if let Some(path) = &self.view.session_file {
@@ -2671,31 +2619,18 @@ where
                     answer = async { pending_dialog.as_mut().expect("pending dialog").2.as_mut().await }, if pending_dialog.is_some() => {
                         let (dialog, turn_key, _) = pending_dialog.take().expect("pending dialog");
                         match answer {
-                            Ok(DialogAnswer::Reply(mut value)) => {
-                                let host = bg_host(view, sink, *generation, *anchor_turn, turn_key.clone(), dialog_item_key(&session.session_id, &dialog));
-                                let affirmative = dialog_is_affirmative(&dialog, &value);
-                                let mut revoked = false;
-                                if affirmative {
-                                    let turn_ref = view.turn("", &[], false, CancellationToken::new(), None);
-                                    if client.recheck_authorization(&turn_ref, &host).is_err() {
-                                        value = dialog_cancelled_reply(&dialog);
-                                        revoked = true;
-                                    }
-                                }
-                                let status = if revoked || dialog.permission_denied(&value) || value["action"].as_str() == Some("decline") {
+                            Ok(DialogAnswer::Reply(value)) => {
+                                let status = if dialog.permission_denied(&value) || value["action"].as_str() == Some("decline") {
                                     BackgroundStatus::Cancelled
                                 } else {
                                     BackgroundStatus::Completed
                                 };
                                 let mut record = background_record(*generation, *anchor_turn, turn_key.clone(), dialog_item_key(&session.session_id, &dialog), BackgroundKind::Dialog, status);
-                                record.body = if revoked {
-                                    "Authorization revoked; affirmative answer blocked.".into()
-                                } else if status == BackgroundStatus::Cancelled {
+                                record.body = if status == BackgroundStatus::Cancelled {
                                     "Declined by user.".into()
                                 } else {
                                     "Answered by user.".into()
                                 };
-                                drop(host);
                                 let _ = sink.background(record);
                                 let mut host = bg_host(view, sink, *generation, *anchor_turn, turn_key.clone(), dialog_item_key(&session.session_id, &dialog));
                                 let mut outcome = Outcome::default();
@@ -2765,7 +2700,6 @@ enum SteeringOutcome {
     Started,
     Queued,
     Unsupported,
-    Unauthorized,
 }
 
 fn selection_changed(request: &impl ChatPromptRequest, view: &TurnView) -> bool {
@@ -2781,14 +2715,8 @@ fn selection_changed(request: &impl ChatPromptRequest, view: &TurnView) -> bool 
 
 /// Pre-flight checks that do not consume the caller's prompt/reply.
 /// Returns `Queued` when steering cannot be attempted right now.
-#[allow(clippy::too_many_arguments)]
-async fn steering_precheck<W, Rd, S>(
-    client: &mut Connection<W, Rd>,
-    _session: &Session,
-    view: &TurnView,
-    sink: &mut S,
-    generation: u64,
-    anchor_turn: u64,
+fn steering_precheck<W, Rd>(
+    client: &Connection<W, Rd>,
     active: &Option<ActiveTurn>,
     image_cap: bool,
     steering_wait: &Option<SteeringWait<impl ChatPromptRequest>>,
@@ -2797,19 +2725,12 @@ async fn steering_precheck<W, Rd, S>(
 where
     W: tokio::io::AsyncWrite + Unpin,
     Rd: tokio::io::AsyncRead + Unpin,
-    S: ChatHostSink,
 {
     if !client.steering || active.is_none() || steering_wait.is_some() {
         return SteeringOutcome::Queued;
     }
     if !images.is_empty() && !image_cap {
         return SteeringOutcome::Unsupported;
-    }
-    let turn_key = active.as_ref().expect("active turn").key.clone();
-    let host = bg_host(view, sink, generation, anchor_turn, turn_key, String::new());
-    let turn_ref = view.turn("", &[], false, CancellationToken::new(), None);
-    if client.recheck_authorization(&turn_ref, &host).is_err() {
-        return SteeringOutcome::Unauthorized;
     }
     SteeringOutcome::Started
 }
@@ -2819,9 +2740,9 @@ async fn self_start_steering<W, Rd, S, Rq>(
     client: &mut Connection<W, Rd>,
     session: &Session,
     view: &TurnView,
-    sink: &mut S,
-    generation: u64,
-    anchor_turn: u64,
+    _sink: &mut S,
+    _generation: u64,
+    _anchor_turn: u64,
     active: &Option<ActiveTurn>,
     image_cap: bool,
     steering_wait: &mut Option<SteeringWait<Rq>>,
@@ -2840,27 +2761,8 @@ where
     }
     let text = prompt.request.prompt().to_owned();
     let images = prompt.request.images().to_vec();
-    match steering_precheck(
-        client,
-        session,
-        view,
-        sink,
-        generation,
-        anchor_turn,
-        active,
-        image_cap,
-        steering_wait,
-        &images,
-    )
-    .await
-    {
+    match steering_precheck(client, active, image_cap, steering_wait, &images) {
         SteeringOutcome::Queued | SteeringOutcome::Unsupported => Err(SteerStart::Queued(prompt)),
-        SteeringOutcome::Unauthorized => {
-            let _ = prompt.reply.send(Err(anyhow!(
-                "OpenCode authorization changed; message not sent"
-            )));
-            Ok(())
-        }
         SteeringOutcome::Started => {
             let Ok(blocks) = prompt_blocks(&text, &images) else {
                 let _ = prompt
@@ -2896,10 +2798,10 @@ where
 async fn self_start_steering_steer<W, Rd, S, Rq>(
     client: &mut Connection<W, Rd>,
     session: &Session,
-    view: &TurnView,
-    sink: &mut S,
-    generation: u64,
-    anchor_turn: u64,
+    _view: &TurnView,
+    _sink: &mut S,
+    _generation: u64,
+    _anchor_turn: u64,
     active: &Option<ActiveTurn>,
     image_cap: bool,
     steering_wait: &mut Option<SteeringWait<Rq>>,
@@ -2914,30 +2816,13 @@ where
 {
     let text = steer.prompt.clone();
     let images = steer.images.clone();
-    match steering_precheck(
-        client,
-        session,
-        view,
-        sink,
-        generation,
-        anchor_turn,
-        active,
-        image_cap,
-        steering_wait,
-        &images,
-    )
-    .await
-    {
+    match steering_precheck(client, active, image_cap, steering_wait, &images) {
         SteeringOutcome::Queued => {
             let _ = reply.send(SteerResult::Delivery(Delivery::Queued));
             Ok(())
         }
         SteeringOutcome::Unsupported => {
             let _ = reply.send(SteerResult::Delivery(Delivery::NotSent));
-            Ok(())
-        }
-        SteeringOutcome::Unauthorized => {
-            let _ = reply.send(SteerResult::AuthorizationRevoked);
             Ok(())
         }
         SteeringOutcome::Started => {
@@ -3010,10 +2895,6 @@ pub(super) async fn serve_chat_host<W, Rd, H, S, Rq, F>(
             approval: approval.clone(),
             session_file: None,
             role: None,
-            scope: None,
-            trust_root: None,
-            auth_check: Arc::new(|| Ok(())),
-            review_full_access: false,
             provider: Provider::OpenCode,
         },
     };

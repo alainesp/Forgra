@@ -80,3 +80,39 @@ async fn failed_project_tests_completion_restores_config_before_skip() {
         local
     );
 }
+
+#[test]
+fn global_defaults_preserve_full_access_and_danger_sandbox() {
+    let (_home, home) = temp_root();
+    let (_src, src) = temp_git_root();
+    let (_dst, dst) = temp_git_root();
+    write_forgra_config(
+        &src,
+        &json!({
+            "harness_profiles": {
+                "work": {
+                    "harness": "codex",
+                    "model": "gpt-5.4",
+                    "approval_policy": "full_access",
+                    "codex_sandbox": "danger_full_access"
+                }
+            },
+            "roles": { "implement_medium": "work" }
+        })
+        .to_string(),
+    );
+    write_tui_config(&src, r#"{"chats":{"default_mode_approval":"full_access"}}"#);
+    let defaults_path = home.join(".forgra/defaults.json").into_std_path_buf();
+    assert!(
+        crate::runtime_config::defaults::save(&src, &defaults_path, true).unwrap(),
+        "expected defaults save"
+    );
+    let app = TuiApp::new_with_defaults(dst.clone(), Some(defaults_path)).unwrap();
+    let profile = app.effective_role_profile(HarnessRole::ImplementMedium);
+    assert_eq!(profile.approval_policy, Some(ApprovalPolicy::FullAccess));
+    assert_eq!(
+        profile.codex_sandbox,
+        Some(CodexSandboxMode::DangerFullAccess)
+    );
+    assert_eq!(app.chat_default_mode_approval, ApprovalPolicy::FullAccess);
+}

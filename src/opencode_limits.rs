@@ -414,9 +414,6 @@ async fn collect_until(
         .arg(&directory_header)
         .current_dir(launch_dir)
         .env("OPENCODE_DISABLE_AUTOUPDATE", "true");
-    if !crate::opencode_trust::repo_is_trusted(launch_dir) {
-        command.env("OPENCODE_DISABLE_PROJECT_CONFIG", "true");
-    }
     let options = ProcessOptions {
         deadline,
         timeout: PROBE_TIMEOUT,

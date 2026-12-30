@@ -200,58 +200,6 @@ fn enqueue_task_commit_copies_task_step_warnings() {
 }
 
 #[test]
-fn enqueue_task_commit_drops_obsolete_codex_trust_warning() {
-    let (_temp, root) = temp_git_repo();
-    write_codex_trust_queue_config(
-        &root,
-        r#"{
-                "harness_profiles": {
-                    "danger": {
-                        "harness": "codex",
-                        "approval_policy": "full_access"
-                    }
-                },
-                "roles": {
-                    "plan": "danger"
-                }
-            }"#,
-    );
-    let config = load_validated_forgra_config(&root).unwrap();
-    let warning = crate::codex_trust::evaluate_codex_trust(&root, &config)
-        .unwrap()
-        .role_warning(HarnessRole::WorkflowPlan)
-        .unwrap();
-    crate::codex_trust::trust_codex_profile(&root, &config, "danger").unwrap();
-    let step = Step::tool::<RunTestsResult>(
-        "tests",
-        ToolSpec::RunTests { commands: vec![] },
-        Vec::new(),
-        StepMode::ReadOnly,
-    )
-    .unwrap();
-    let mut metadata = TaskMetadata::new("workflow", root.clone(), None, TaskKind::Workflow, 1);
-    metadata.status = TaskStatus::Completed;
-    metadata.steps = vec![crate::artifacts::StepTaskMetadata::pending(&step)];
-    metadata.steps[0].warnings = vec![warning, "read-only step changed files".to_owned()];
-    let store = ArtifactStore::create(&root, &metadata).unwrap();
-    fs::create_dir_all(store.final_patch_path().parent().unwrap()).unwrap();
-    fs::write(
-        store.final_patch_path(),
-        "diff --git a/README.md b/README.md\n",
-    )
-    .unwrap();
-
-    enqueue_task_commit(&root, metadata.id, crate::artifacts::FINAL_PATCH_SELECTOR).unwrap();
-
-    let items = QueueStore::new(root).list_items().unwrap();
-    let apply = items
-        .iter()
-        .find(|item| matches!(item.kind, QueueItemKind::TaskDelivery { .. }))
-        .expect("task apply item");
-    assert_eq!(apply.warnings, ["read-only step changed files"]);
-}
-
-#[test]
 fn enqueue_task_commit_rejects_legacy_read_only_warning_without_override() {
     let (_temp, root) = temp_git_repo();
     let step = Step::tool::<RunTestsResult>(

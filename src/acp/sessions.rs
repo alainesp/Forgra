@@ -15,10 +15,6 @@ pub(crate) async fn compatible(root: &Utf8Path) -> Result<bool> {
     Ok(result??["protocolVersion"] == 1)
 }
 async fn connect(root: &Utf8Path) -> Result<(Connection, Value)> {
-    ensure!(
-        crate::opencode_trust::repo_is_trusted(root),
-        "Trust this OpenCode repository before forking"
-    );
     let mut c = Connection::spawn_discovery(root, Provider::OpenCode)?;
     let init = c
         .call(

@@ -105,25 +105,6 @@ impl Host for ChatHost<'_> {
             self.context.ask,
         )
     }
-    fn verified_full_review(&self) -> Result<bool> {
-        let options = self.context.options;
-        options.verify_permissions(self.context.base_dir)?;
-        Ok(options.preset == InteractivePreset::Review
-            && options.harness_options.full_access_requested())
-    }
-    fn opencode_scope(&self) -> Option<&crate::opencode_trust::chat::Authorization> {
-        self.context.options.opencode_scope()
-    }
-    fn trust_root(&self) -> Option<Utf8PathBuf> {
-        // The writable scope binds the exact chat cwd before resolving its owner.
-        if self.opencode_scope().is_some() {
-            return Some(self.context.base_dir.to_owned());
-        }
-        Some(self.context.options.permissions.as_ref().map_or_else(
-            || self.context.base_dir.to_path_buf(),
-            |snapshot| snapshot.root.clone(),
-        ))
-    }
     async fn delivery(&mut self, id: Uuid, status: Delivery) -> Result<()> {
         self.context.delivery(id, status).await
     }
@@ -389,7 +370,7 @@ pub(super) async fn run_acp_chat(
     {
         anyhow::ensure!(
             !read_only && launch.ask.is_none() && options.preset == InteractivePreset::Default,
-            "Copilot skills require a trusted writable Default chat"
+            "Copilot skills require a writable Default chat"
         );
         let registry = crate::skills::SkillRegistry::copilot(&launch.cwd)?;
         let pin = crate::skills::PinnedSkillSource::resolve(&registry, name)?;
@@ -1149,7 +1130,6 @@ impl TuiApp {
             tab.acp_edits.model.clone_from(&targets.model);
             tab.acp_edits.effort.clone_from(&targets.effort);
         }
-        let opencode = record.opencode_approval;
         let selection = record.agent_selection.clone();
         let mut record = record.clone();
         if let Some(background_usage) = background_usage {
@@ -1174,7 +1154,6 @@ impl TuiApp {
         let apply_settings = |composer: &mut ComposerState,
                               settings: &Option<(InteractivePreset, HarnessOptions)>,
                               selection: &Option<AgentSelection>| {
-            composer.opencode_approval = opencode;
             if let Some((preset, settings)) = settings {
                 composer.chat_approval = settings.approval_policy;
                 composer.interactive_preset = preset.persistent();
@@ -1253,7 +1232,6 @@ mod permission_tests {
     fn launch_options(policy: ApprovalPolicy) -> InteractiveLaunchOptions {
         InteractiveLaunchOptions {
             skill_source: None,
-            opencode_approval: None,
             permissions: None,
             agent_selection: None,
             provider_command: false,

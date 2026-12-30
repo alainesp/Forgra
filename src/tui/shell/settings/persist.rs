@@ -1,11 +1,5 @@
 use super::*;
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub(in crate::tui) enum TrustIntent {
-    Authorize,
-    Preserve,
-}
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(in crate::tui) enum HarnessChoice {
     Provider(HarnessKind),
@@ -45,7 +39,6 @@ impl TuiApp {
             Ok(enabled) => {
                 self.invalidate_config_inputs();
                 self.forgra_config.harnesses.enabled = enabled;
-                self.settings.rendered_full_access = None;
                 self.layout.popover_hits.clear();
                 self.error_message = None;
                 selected = self
@@ -101,149 +94,24 @@ impl TuiApp {
         profile_for_role_or_default(&self.forgra_config, role)
     }
 
-    pub(in crate::tui) fn save_role_profile(
-        &mut self,
-        role: HarnessRole,
-        profile: HarnessProfile,
-        intent: TrustIntent,
-    ) {
+    pub(in crate::tui) fn save_role_profile(&mut self, role: HarnessRole, profile: HarnessProfile) {
         if !self.ensure_workspace_owner("update settings profile") {
             return;
         }
         // The retired "default" sentinel is validated for every provider in
         // update_role_profile_with_split before the atomic write.
-        let previous_name = profile_name_for_role_or_default(&self.forgra_config, role);
-        let previous = self.settings_edit_profile(role);
-        if role == HarnessRole::ReviewHigh
-            && previous != profile
-            && let Err(error) = revoke_review(&self.state_dir)
-        {
-            self.error_message = Some(format!("Cannot revoke Review consent. {error:#}"));
-            return;
-        }
-        if role == HarnessRole::WorkflowAsk
-            && (previous.harness != profile.harness
-                || previous.opencode_agent != profile.opencode_agent
-                || previous.approval_policy != profile.approval_policy)
-            && let Err(error) = crate::opencode_trust::ask::revoke_existing(&self.state_dir)
-        {
-            self.error_message = Some(format!("Cannot revoke OpenCode Ask consent. {error:#}"));
-            return;
-        }
         match update_role_profile_with_split(
             &self.state_dir,
             role,
             |current| *current = profile,
-            |name, saved| {
-                // A free name can still have a matching grant from a deleted profile.
-                // Revoke it before publishing the split.
-                if intent == TrustIntent::Preserve
-                    && saved.approval_policy == Some(ApprovalPolicy::FullAccess)
-                {
-                    if saved.harness.real_kind() == HarnessKind::Codex {
-                        revoke_codex_profile_trust(&self.state_dir, name)?;
-                    } else if saved.harness.real_kind() == HarnessKind::OpenCode {
-                        crate::opencode_trust::revoke_opencode_profile_trust(
-                            &self.state_dir,
-                            name,
-                        )?;
-                    }
-                }
-                Ok(())
-            },
+            |_, _| Ok(()),
         ) {
-            Ok(saved) => {
+            Ok(_saved) => {
                 self.invalidate_config_inputs();
                 let (config, _warning) = load_forgra_config(&self.state_dir);
-                let profile_name = profile_name_for_role_or_default(&config, role);
-                // A model or effort edit must never acknowledge a newly expanded
-                // Full Access mapping. Only explicit consent grants trust.
-                let trust_result = (|| -> Result<()> {
-                    if config.harness_profiles.get(&profile_name) != Some(&saved)
-                        || config.roles.iter().any(|(other, name)| {
-                            *other != role.manual_profile() && name == &profile_name
-                        })
-                    {
-                        anyhow::bail!(
-                            "Saved profile changed or is still shared. Reselect the provider."
-                        );
-                    }
-                    if role.read_only_role() {
-                        return Ok(());
-                    }
-                    let full = saved.approval_policy == Some(ApprovalPolicy::FullAccess);
-                    let codex = full && saved.harness.real_kind() == HarnessKind::Codex;
-                    let opencode = full && saved.harness.real_kind() == HarnessKind::OpenCode;
-                    // Attempt every revocation before reporting errors or granting trust.
-                    let mut errors = Vec::new();
-                    let mut revoke = |name: &str, harness: HarnessKind| {
-                        let result = if harness.real_kind() == HarnessKind::Codex {
-                            revoke_codex_profile_trust(&self.state_dir, name)
-                        } else {
-                            crate::opencode_trust::revoke_opencode_profile_trust(
-                                &self.state_dir,
-                                name,
-                            )
-                        };
-                        if let Err(error) = result {
-                            errors.push(format!("{error:#}"));
-                        }
-                    };
-                    if previous_name != profile_name
-                        && previous.approval_policy == Some(ApprovalPolicy::FullAccess)
-                        && matches!(
-                            previous.harness.real_kind(),
-                            HarnessKind::Codex | HarnessKind::OpenCode
-                        )
-                    {
-                        revoke(&previous_name, previous.harness);
-                    }
-                    if !codex {
-                        revoke(&profile_name, HarnessKind::Codex);
-                    }
-                    if !opencode {
-                        revoke(&profile_name, HarnessKind::OpenCode);
-                    }
-                    if !errors.is_empty() {
-                        anyhow::bail!("{}", errors.join("; "));
-                    }
-                    if intent == TrustIntent::Authorize {
-                        if codex {
-                            trust_codex_profile(&self.state_dir, &config, &profile_name)?;
-                        } else if opencode {
-                            crate::opencode_trust::trust_opencode_full_access(
-                                &self.state_dir,
-                                &config,
-                                &profile_name,
-                            )?;
-                        }
-                    }
-                    Ok(())
-                })();
-                self.codex_trust_evaluation = evaluate_codex_trust(&self.state_dir, &config).ok();
-                self.opencode_trust_evaluation =
-                    crate::opencode_trust::evaluate_opencode_trust(&self.state_dir, &config).ok();
                 self.forgra_config = config;
-                self.refresh_ask_trust();
-                match trust_result {
-                    Ok(()) => {
-                        let cleanup_warning = if self.owns_workspace() {
-                            let queue_store = QueueStore::new(self.state_dir.clone());
-                            self.scrub_obsolete_queue_trust_warnings(&queue_store)
-                        } else {
-                            None
-                        };
-                        self.status_message =
-                            Some(format!("updated {} profile", role_id_label(role)));
-                        self.error_message = cleanup_warning;
-                    }
-                    Err(error) => {
-                        self.status_message =
-                            Some(format!("updated {} profile", role_id_label(role)));
-                        self.error_message =
-                            Some(format!("Harness trust update failed: {error:#}"));
-                    }
-                }
+                self.status_message = Some(format!("updated {} profile", role_id_label(role)));
+                self.error_message = None;
                 self.harness_limits_refresh_due = true;
                 self.invalidate_opencode_limits();
             }

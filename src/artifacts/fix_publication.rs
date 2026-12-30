@@ -18,9 +18,7 @@ struct Publication {
 }
 
 fn identity(metadata: &TaskMetadata) -> Result<String> {
-    Ok(crate::trust_store::sha256_hex(&serde_json::to_vec(
-        metadata,
-    )?))
+    Ok(crate::hashing::sha256_hex(&serde_json::to_vec(metadata)?))
 }
 
 impl ArtifactStore {

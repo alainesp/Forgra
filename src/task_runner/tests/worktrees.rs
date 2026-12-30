@@ -20,13 +20,11 @@ fn completing_git_role_commit_message_persists_v2_subject() {
 
 #[test]
 fn claude_difficulty_routing_pins_each_providers_skill_before_mutation() -> Result<()> {
-    use crate::claude_trust::{Action, Scope, update};
     let (_temp, target) = temp_git_repo();
     write_test_skill(&target, "same");
     let claude = target.join(".claude/skills/same/SKILL.md");
     fs::create_dir_all(claude.parent().unwrap())?;
     fs::write(&claude, "---\nname: same\n---\nClaude only\n")?;
-    update(&target, Action::Grant, Some(Scope::Repository))?;
     let config = crate::harness_config::parse_forgra_config(
         r#"{"harness_profiles":{"native":{"harness":"claude"}},
             "roles":{"implement_low":"native"}}"#,

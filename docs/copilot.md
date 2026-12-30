@@ -5,7 +5,7 @@ Forgra runs `copilot --acp --stdio`. GitHub describes [the ACP server](https://d
 ## Setup
 
 1. Install the native CLI on PATH, including the Windows npm shim where applicable. Use `copilot login` externally or configure a native model provider. Forgra does not read the native credential store or use the GitHub connector login for Copilot.
-2. Run `forgra doctor --json` in the target. Verify the executable and version, ACP session readiness, model count and repository trust separately. An initialization response alone does not establish account access. For login errors, sign in through the CLI. For policy errors, check with the organization administrator.
+2. Run `forgra doctor --json` in the target. Verify the executable and version, ACP session readiness, and model count separately. An initialization response alone does not establish account access. For login errors, sign in through the CLI. For policy errors, check with the organization administrator.
 3. Choose Copilot in Settings and select an exact advertised model. The following fragment illustrates a restricted Ask profile. Use these identifiers only if your CLI offers both choices.
 
 ```json
@@ -23,7 +23,7 @@ Forgra runs `copilot --acp --stdio`. GitHub describes [the ACP server](https://d
 }
 ```
 
-4. Run `forgra ask "Explain the project layout"` for a real request. A prompt can consume account usage. Review [local trust commands](cli.md#copilot-startup-and-authorization) before enabling writes.
+4. Run `forgra ask "Explain the project layout"` for a real request. A prompt can consume account usage. Review [Copilot setup](cli.md#copilot-startup) before enabling writes.
 
 ## Qualification record
 
@@ -84,11 +84,9 @@ The final prompt result and separate session checkpoint have different scopes.
 
 Restricted roles use a positive tool list of `view`, `glob`, `grep` and `ask_user`, with shell and write denials. The CLI can present search as `rg`. Forgra disables built-in MCPs, custom instructions, automatic escalation, plugin discovery and process spawning for the restricted launch. Direct slash commands are blocked. A read-only permission request cannot authorize a mutation. Forgra also checks Git-visible changes.
 
-Review the [native configuration locations](https://docs.github.com/en/copilot/reference/copilot-cli-reference/cli-config-dir-reference) if startup fails. Forgra checks the workspace and ancestors, user settings and machine policy sources before restricted launch. Hooks, extensions, project settings and unverified managed policy can block startup even in a trusted repository. Do not disable an organizational control to make a run pass. Select another restricted harness. The preview protocol does not attest to every remote or organization-managed configuration. Qualification of these configurations is outstanding.
+Writable sessions honor the configured `approval_policy` directly without separate repository trust records. Copilot uses its configured sandbox. Commands may run unsandboxed and project configuration can execute code. Auto uses Forgra's local evaluator. Provider-native Auto is unavailable.
 
-Writable sessions need a grant in Git's local `info/forgra-copilot-trust.json`. Copilot uses its configured sandbox. Commands may run unsandboxed and project configuration can execute code. Auto uses Forgra's local evaluator. Provider-native Auto is unavailable. Full Access requires independent workflow-profile or chat authorization. Changes to an authorized profile or its role mapping can require reauthorization. Portable preferences carry no grants. The unified grammar is `forgra trust copilot grant repository|workflow-full-access|chat-full-access`; retired flag forms are rejected.
-
-Trusted writable Copilot workflow steps and Default chats load skills from Copilot's native roots (project `.github/skills`, `.agents/skills`, `.claude/skills`; personal `~/.copilot/skills`, `~/.agents/skills`, `~/.claude/skills`). Forgra pins `SKILL.md` by SHA-256, verifies it before each execution, and inlines the verified contents into the prompt instead of a leading `/skill` token. Skill requests on restricted or read-only runs are rejected before launch.
+Writable Copilot workflow steps and Default chats load skills from Copilot's native roots (project `.github/skills`, `.agents/skills`, `.claude/skills`; personal `~/.copilot/skills`, `~/.agents/skills`, `~/.claude/skills`). Forgra pins `SKILL.md` by SHA-256, verifies it before each execution, and inlines the verified contents into the prompt instead of a leading `/skill` token. Skill requests on restricted or read-only runs are rejected before launch.
 
 Forgra checks the permission mode and tool policy when opening, loading and configuring a session. Conflicting setup notifications stop the run before submission even if the final response reports the expected settings.
 

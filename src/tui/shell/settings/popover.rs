@@ -70,76 +70,6 @@ impl TuiApp {
             return;
         };
         match &popover {
-            SettingsPopover::Trust {
-                providers,
-                provider_index,
-                selected,
-                pending_scope,
-            } => {
-                let Some(provider) = providers.get(*provider_index) else {
-                    return;
-                };
-                let entries = provider
-                    .scopes
-                    .iter()
-                    .map(|scope| {
-                        format!(
-                            "{}  {} ({})",
-                            if scope.granted { "Saved" } else { "Off  " },
-                            scope.label,
-                            scope.status
-                        )
-                    })
-                    .collect::<Vec<_>>();
-                let hint = if let Some(scope) = pending_scope {
-                    let warning = provider.warnings.first().map_or("", String::as_str);
-                    format!(
-                        "Confirm dangerous grant {scope}? {warning} Enter confirm · Esc cancel (Cancel selected)"
-                    )
-                } else if let Some(error) = &provider.error {
-                    format!("Trust unavailable: {error}")
-                } else if provider.warnings.is_empty() {
-                    String::new()
-                } else {
-                    provider.warnings.join(" ")
-                };
-                let title = match provider.harness.real_kind() {
-                    HarnessKind::Codex => {
-                        "Codex trust · ←/→ provider · ↑/↓ scope · + grant · - revoke · r refresh · Esc close"
-                    }
-                    HarnessKind::Antigravity => {
-                        "Antigravity trust · ←/→ provider · ↑/↓ scope · + grant · - revoke · r refresh · Esc close"
-                    }
-                    HarnessKind::OpenCode => {
-                        "OpenCode trust · ←/→ provider · ↑/↓ scope · + grant · - revoke · r refresh · Esc close"
-                    }
-                    HarnessKind::Muse => {
-                        "Muse trust · ←/→ provider · ↑/↓ scope · + grant · - revoke · r refresh · Esc close"
-                    }
-                    HarnessKind::Claude => {
-                        "Claude Code trust · ←/→ provider · ↑/↓ scope · + grant · - revoke · r refresh · Esc close"
-                    }
-                    HarnessKind::Copilot => {
-                        "Copilot trust · ←/→ provider · ↑/↓ scope · + grant · - revoke · r refresh · Esc close"
-                    }
-                    HarnessKind::FakeCodex
-                    | HarnessKind::FakeAntigravity
-                    | HarnessKind::FakeOpenCode
-                    | HarnessKind::FakeMuse
-                    | HarnessKind::FakeCopilot => unreachable!("real_kind normalizes fakes"),
-                };
-                self.render_settings_list_popover(
-                    frame,
-                    area,
-                    ListPopoverRender {
-                        title,
-                        entries: &entries,
-                        selected: *selected,
-                        hit_kind: PopoverHitKind::TrustOption,
-                        hint: (!hint.is_empty()).then_some(hint.as_str()),
-                    },
-                );
-            }
             SettingsPopover::AutoReviewReworks { selected } => {
                 if !self.settings_review_enabled() {
                     self.settings.popover = None;
@@ -235,69 +165,28 @@ impl TuiApp {
                 );
             }
             SettingsPopover::Harness { selected } => {
-                let profile = self.effective_role_profile(self.selected_settings_role());
                 let entries = self.settings_harness_choices(self.selected_settings_role());
-                let full = profile.approval_policy == Some(ApprovalPolicy::FullAccess);
                 let labels = entries
                     .iter()
-                    .map(|choice| {
-                        let harness = match choice {
-                            HarnessChoice::Enable(harness) => {
-                                return format!("Enable {}", harness.display_name());
-                            }
-                            HarnessChoice::FollowAsk => return "Follow Ask".into(),
-                            HarnessChoice::Provider(harness) => harness,
-                        };
-                        let name = harness.display_name();
-                        if full && matches!(harness, HarnessKind::Codex | HarnessKind::OpenCode) {
-                            format!("{name} · Trust Full Access")
-                        } else {
-                            name.to_owned()
+                    .map(|choice| match choice {
+                        HarnessChoice::Enable(harness) => {
+                            format!("Enable {}", harness.display_name())
                         }
+                        HarnessChoice::FollowAsk => "Follow Ask".into(),
+                        HarnessChoice::Provider(harness) => harness.display_name().to_owned(),
                     })
                     .collect::<Vec<_>>();
-                let title =
-                    if full && entries.contains(&HarnessChoice::Provider(HarnessKind::OpenCode)) {
-                        "Harness · OpenCode trusts repository config and plugins"
-                    } else {
-                        "Harness"
-                    };
-                let (inner, offset) = self.render_settings_list_popover(
+                self.render_settings_list_popover(
                     frame,
                     area,
                     ListPopoverRender {
-                        title,
+                        title: "Harness",
                         entries: &labels,
                         selected: *selected,
                         hit_kind: PopoverHitKind::SettingsHarnessEntry,
                         hint: None,
                     },
                 );
-                self.settings.rendered_full_access = full.then(|| {
-                    let width = usize::from(inner.width);
-                    let visible = offset..offset + usize::from(inner.height);
-                    let shown = entries
-                        .iter()
-                        .copied()
-                        .enumerate()
-                        .map(|(index, choice)| {
-                            let HarnessChoice::Provider(harness) = choice else {
-                                return None;
-                            };
-                            // The list reserves two cells for the selection marker.
-                            (visible.contains(&index)
-                                && display_width(&labels[index]) + 2 <= width
-                                && (harness != HarnessKind::OpenCode
-                                    || display_width(title) <= width))
-                                .then_some(harness)
-                        })
-                        .collect();
-                    RenderedFullAccess {
-                        role: self.selected_settings_role(),
-                        choices: entries,
-                        shown,
-                    }
-                });
             }
             SettingsPopover::Model {
                 value,
@@ -372,9 +261,7 @@ impl TuiApp {
                         entries: &entries,
                         selected: *selected,
                         hit_kind: PopoverHitKind::ChatDefaultApprovalOption,
-                        hint: Some(
-                            "Full Access still requires provider chat grants/trust; selecting it grants nothing.",
-                        ),
+                        hint: None,
                     },
                 );
             }
@@ -595,7 +482,6 @@ impl TuiApp {
         let profile = self.effective_role_profile(role);
         self.settings.popover = match self.settings.selected_column {
             SettingsColumn::Harness => {
-                self.settings.rendered_full_access = None;
                 let entries = self.settings_harness_choices(role);
                 let target = if self.follows_ask(role) {
                     HarnessChoice::FollowAsk

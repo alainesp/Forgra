@@ -1450,9 +1450,8 @@ impl TuiApp {
         if let Some(repo_context) = snapshot.repo_context {
             self.repo_context = Some(repo_context);
         }
-        if let Some((config, trust, opencode_trust, ask_trusted)) = snapshot.forgra_config {
-            let changed =
-                self.forgra_config != config || self.opencode_trust_evaluation != opencode_trust;
+        if let Some(config) = snapshot.forgra_config {
+            let changed = self.forgra_config != config;
             let picker = match self.settings.popover {
                 Some(SettingsPopover::Harness { selected }) if changed => {
                     let role = self.selected_settings_role();
@@ -1464,7 +1463,6 @@ impl TuiApp {
             if let Some((role, selected, before)) = picker {
                 let after = self.settings_harness_choices(role);
                 if before != after {
-                    self.settings.rendered_full_access = None;
                     self.layout.popover_hits.clear();
                     self.settings.popover = before
                         .get(selected)
@@ -1472,9 +1470,6 @@ impl TuiApp {
                         .map(|selected| SettingsPopover::Harness { selected });
                 }
             }
-            self.codex_trust_evaluation = trust;
-            self.opencode_trust_evaluation = opencode_trust;
-            self.opencode_ask_trusted = ask_trusted;
             if changed {
                 self.invalidate_opencode_limits();
             }
@@ -1651,27 +1646,7 @@ pub(in crate::tui) fn load_project_refresh_snapshot_with_context(
     let mut config_unreadable =
         needs.config && config_probe.as_ref().is_some_and(|probe| probe.unreadable);
     let mut forgra_config = if config_changed && !config_unreadable {
-        crate::runtime_config::load_validated_forgra_config(state_dir)
-            .ok()
-            .map(|config| {
-                let (trust, opencode_trust, ask_trusted) = match repo_context.as_ref() {
-                    Some(context) => (
-                        crate::codex_trust::evaluate_codex_trust_at(
-                            context.trust_path(crate::workflows::types::HarnessKind::Codex),
-                            &config,
-                        )
-                        .ok(),
-                        crate::opencode_trust::evaluate_opencode_trust_at(
-                            context.trust_path(crate::workflows::types::HarnessKind::OpenCode),
-                            &config,
-                        )
-                        .ok(),
-                        crate::opencode_trust::ask::workflow_trusted_with_context(context, &config),
-                    ),
-                    None => (None, None, false),
-                };
-                (config, trust, opencode_trust, ask_trusted)
-            })
+        crate::runtime_config::load_validated_forgra_config(state_dir).ok()
     } else {
         None
     };
@@ -1699,7 +1674,7 @@ pub(in crate::tui) fn load_project_refresh_snapshot_with_context(
     let git_root = repo_context.as_ref().map(|context| context.root.as_path());
     let skills_inputs = needs
         .skills
-        .then(|| skills_input_fingerprint(base_dir, git_root, repo_context.as_ref()))
+        .then(|| skills_input_fingerprint(base_dir, git_root))
         .flatten();
     let skills_parse = needs.skills
         && (skills_inputs.is_none() || skills_inputs.as_ref() != fingerprints.skills.as_ref());
@@ -1715,9 +1690,9 @@ pub(in crate::tui) fn load_project_refresh_snapshot_with_context(
     });
     let mut skills_fingerprint = None;
     if skills_parse && skill_names.as_ref().is_some_and(Result::is_ok) {
-        // Publish a manifest/trust digest only when a fresh check still
+        // Publish a manifest digest only when a fresh check still
         // matches the inputs that the parse read.
-        let after = skills_input_fingerprint(base_dir, git_root, repo_context.as_ref());
+        let after = skills_input_fingerprint(base_dir, git_root);
         if after.is_some() && after == skills_inputs {
             skills_fingerprint = skills_inputs;
         } else {
@@ -1791,17 +1766,8 @@ pub(in crate::tui) fn load_project_refresh_snapshot_with_context(
     }
 }
 
-fn skills_input_fingerprint(
-    base_dir: &Utf8Path,
-    git_root: Option<&Utf8Path>,
-    context: Option<&crate::git::RepoContext>,
-) -> Option<String> {
-    let manifest =
-        crate::skills::SkillRegistry::manifest_fingerprint_with_git_root(base_dir, git_root)
-            .ok()?;
-    let claude_trusted = context
-        .and_then(|context| crate::claude_trust::repository_trusted_with_context(context).ok());
-    Some(format!("{manifest}:{claude_trusted:?}"))
+fn skills_input_fingerprint(base_dir: &Utf8Path, git_root: Option<&Utf8Path>) -> Option<String> {
+    crate::skills::SkillRegistry::manifest_fingerprint_with_git_root(base_dir, git_root).ok()
 }
 
 struct ConfigInputProbe {
@@ -1828,12 +1794,11 @@ fn hash_input_file(hasher: &mut sha2::Sha256, unreadable: &mut bool, path: &Utf8
     }
 }
 
-/// Content digest of every config/trust input the display evaluation reads:
-/// the Forgra config, the TUI document, portable defaults, and repository
-/// trust records under the Git common dir. Missing files are an ordinary
-/// input state; unreadable files mark the probe unreadable so authorization
-/// display state can show stale and retry. Uses the supplied repository
-/// context and never spawns Git.
+/// Content digest of every config input the display evaluation reads:
+/// the Forgra config, the TUI document, and the repository identity.
+/// Missing files are an ordinary input state; unreadable files mark the
+/// probe unreadable so display state can show stale and retry. Uses the
+/// supplied repository context and never spawns Git.
 fn config_input_fingerprint(
     state_dir: &Utf8Path,
     repo_context: Option<&crate::git::RepoContext>,
@@ -1857,41 +1822,6 @@ fn config_input_fingerprint(
         hasher.update(b"repository:");
         hasher.update(context.identity().as_str().as_bytes());
         hasher.update(b"\0");
-        let info = context.info_dir();
-        let mut names = Vec::new();
-        let mut entry_errors = Vec::new();
-        match std::fs::read_dir(&info) {
-            Ok(entries) => {
-                for entry in entries {
-                    match entry {
-                        Ok(entry) => {
-                            let name = entry.file_name().to_string_lossy().into_owned();
-                            if name.starts_with("forgra-") && name.ends_with("-trust.json") {
-                                names.push(name);
-                            }
-                        }
-                        Err(error) => entry_errors.push(format!("{:?}", error.kind())),
-                    }
-                }
-            }
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-            Err(error) => {
-                unreadable = true;
-                hasher.update(format!("trust-dir-unreadable:{:?}", error.kind()).as_bytes());
-            }
-        }
-        if !entry_errors.is_empty() {
-            unreadable = true;
-            entry_errors.sort();
-            hasher.update(b"trust-entry-unreadable");
-            for error in entry_errors {
-                hasher.update(error.as_bytes());
-            }
-        }
-        names.sort();
-        for name in names {
-            hash_input_file(&mut hasher, &mut unreadable, &info.join(name));
-        }
     } else if context_error {
         unreadable = true;
         hasher.update(b"unresolved");

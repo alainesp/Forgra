@@ -672,7 +672,6 @@ fn onboarding_setup_page_renders_versions_and_states() {
                 adapter: "test".to_owned(),
             },
         ],
-        config_trust_warnings: Vec::new(),
         recent_crashes: Vec::new(),
     }));
     {
@@ -2240,7 +2239,6 @@ fn onboarding_primary_change_resets_detection_and_ignores_stale_result() {
                 adapter: "test".to_owned(),
             },
         ],
-        config_trust_warnings: Vec::new(),
         recent_crashes: Vec::new(),
     }));
     {
@@ -3252,7 +3250,6 @@ fn muse_detection_report(capability: HarnessCapability) -> DoctorReport {
     DoctorReport {
         tools: Vec::new(),
         harnesses: vec![capability],
-        config_trust_warnings: Vec::new(),
         recent_crashes: Vec::new(),
     }
 }

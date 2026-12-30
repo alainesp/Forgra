@@ -107,7 +107,7 @@ impl ForgraPrompts {
         }
         item["text"].as_str().is_some_and(|text| {
             self.text_hashes
-                .contains(&crate::trust_store::sha256_hex(text.as_bytes()))
+                .contains(&crate::hashing::sha256_hex(text.as_bytes()))
         })
     }
 }
@@ -857,9 +857,7 @@ mod tests {
         let prompt = json!({"turnId":"bg","itemId":"u","kind":"userMessage","status":"completed","text":"hello","commandId":"other"});
         let prompts = ForgraPrompts {
             commands: ["mine".to_owned()].into_iter().collect(),
-            text_hashes: [crate::trust_store::sha256_hex(b"hello")]
-                .into_iter()
-                .collect(),
+            text_hashes: [crate::hashing::sha256_hex(b"hello")].into_iter().collect(),
         };
         assert!(!prompts.forgives_user_message(&prompt));
     }

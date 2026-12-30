@@ -1,42 +1,44 @@
 use super::*;
-use crate::claude_trust::{Action, review_role, update, writable_role};
-use crate::workflows::types::{HarnessKind, HarnessRole::*};
+use crate::workflows::types::{HarnessKind, HarnessRole, HarnessRole::*};
 use std::path::Path;
 
-pub(super) fn scope(turn: &Turn<'_>, host: &impl Host) -> Result<&'static str> {
+pub(crate) fn writable_role(role: HarnessRole) -> bool {
+    matches!(
+        role.manual_profile(),
+        ImplementLow
+            | ImplementMedium
+            | ImplementHigh
+            | ImplementXHigh
+            | Refactor
+            | ConflictResolution
+    )
+}
+
+pub(crate) fn review_role(role: HarnessRole) -> bool {
+    matches!(
+        role.manual_profile(),
+        ReviewLow | ReviewMedium | ReviewHigh | ReviewXHigh
+    )
+}
+
+pub(super) fn scope(turn: &Turn<'_>, host: &impl Host) -> &'static str {
     if host.inspection_only() {
-        return Ok("inspect");
+        return "inspect";
     }
     let role = host.role();
     if host.ask_checkout() || matches!(role, Some(WorkflowAsk | WorkflowPlan | Replan)) {
-        return Ok("research");
+        return "research";
     }
     let Some(role) = role else {
-        return Ok("inspect");
+        return "inspect";
     };
-    let review = review_role(role);
-    if !review && (turn.read_only || !writable_role(role)) {
-        return Ok("inspect");
+    if review_role(role) {
+        return "review";
     }
-    let root = host
-        .trust_root()
-        .context("Claude Code requires a verified repository")?;
-    let grants = update(&root, Action::Inspect, None);
-    if review
-        && !grants.as_ref().is_ok_and(|g| g.repository)
-        && !turn.options.full_access_requested()
-    {
-        return Ok("inspect");
+    if writable_role(role) && !turn.read_only {
+        return "write";
     }
-    let grants = grants?;
-    ensure!(
-        grants.repository,
-        "Claude Code needs explicit repository trust. Run `forgra trust claude grant repository` in the target repository"
-    );
-    if turn.options.full_access_requested() {
-        grants.require_full(role, turn.options, host.workflow_output().is_none())?;
-    }
-    Ok(if review { "review" } else { "write" })
+    "inspect"
 }
 
 pub(super) fn command(program: &Path, scope: &str) -> Result<tokio::process::Command> {
@@ -48,37 +50,12 @@ pub(super) fn command(program: &Path, scope: &str) -> Result<tokio::process::Com
     Ok(command)
 }
 
-// A bare external UUID is never enough to reopen a session. Bind it to the
-// private Forgra record and the workspace in which Forgra created it.
-pub(crate) fn receipt(path: &Utf8Path, session: &Session, new: bool) -> Result<()> {
-    ensure!(
-        session.provider == Some(HarnessKind::Claude)
-            && uuid::Uuid::parse_str(&session.session_id).is_ok(),
-        "Invalid Claude Code session ID"
-    );
-    let receipt = path.with_file_name(format!(
-        "claude-origin-{}",
-        path.file_name().context("Missing session filename")?
-    ));
-    let expected =
-        json!({"provider":"claude","id":session.session_id,"cwd":session.cwd,"record":path});
-    if new {
-        write_json(receipt, &expected)?;
-    } else {
-        ensure!(
-            read_json::<Value>(&receipt).ok().as_ref() == Some(&expected),
-            "Cannot verify Forgra origin for Claude Code session. Use /fresh or retry-step explicitly"
-        );
-    }
-    Ok(())
-}
-
 pub(crate) async fn discover(program: &Path) -> Result<HarnessCatalogEntry> {
     let temp = tempfile::tempdir()?;
     let dir = Utf8Path::from_path(temp.path()).context("Invalid probe directory")?;
     let mut worker = command(program, "inspect")?;
     worker.current_dir(dir);
-    let mut client = Connection::start_process(Provider::Claude, worker, Some("inspect".into()))?;
+    let mut client = Connection::start_process(Provider::Claude, worker, Some("inspect"))?;
     let result = tokio::time::timeout(Duration::from_secs(12), async {
         let init = client
             .call(
@@ -132,7 +109,7 @@ impl<W: tokio::io::AsyncWrite + Unpin, R: tokio::io::AsyncRead + Unpin> Connecti
         config: &Value,
     ) -> Result<Resolution> {
         let mut approval = turn.approval.clone();
-        let scope = self.writable_scope.as_deref().unwrap_or("inspect");
+        let scope = self.claude_scope.unwrap_or("inspect");
         let native = scope == "write" && approval.effective.is_provider_auto();
         if scope != "write" && approval.effective.is_provider_auto() {
             approval.fallback(
@@ -230,32 +207,5 @@ impl<W: tokio::io::AsyncWrite + Unpin, R: tokio::io::AsyncRead + Unpin> Connecti
         );
         approval.provider_setting = mode.into();
         Ok(approval)
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn claude_origin_requires_same_workspace_provider_and_record() {
-        let (_temp, root) = crate::test_support::temp_utf8_dir();
-        let path = root.join("acp.json");
-        let mut session: Session = serde_json::from_value(json!({
-            "provider":"claude","session_id":uuid::Uuid::new_v4(),"cwd":root
-        }))
-        .unwrap();
-        assert!(receipt(&path, &session, false).is_err());
-        receipt(&path, &session, true).unwrap();
-        receipt(&path, &session, false).unwrap();
-        assert!(receipt(&root.join("external.json"), &session, false).is_err());
-        session.provider = Some(HarnessKind::OpenCode);
-        assert!(receipt(&path, &session, false).is_err());
-        session.provider = Some(HarnessKind::Claude);
-        session.cwd = root.join("other");
-        assert!(receipt(&path, &session, false).is_err());
-        session.cwd = root;
-        session.session_id = uuid::Uuid::new_v4().to_string();
-        assert!(receipt(&path, &session, false).is_err());
     }
 }

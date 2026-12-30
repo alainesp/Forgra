@@ -57,22 +57,18 @@ impl Resolution {
     pub fn workflow(request: &HarnessRequest) -> Self {
         let ws = &request.execution.workspace;
         let eligible = ws.verified_implementation && !ws.diagnostic && !ws.explanation;
-        let native_blocked = (ws.local_auto_only && eligible).then_some(
-            "Using local Auto because this approval is not trusted for provider-native Auto",
-        );
-        Self::resolve_with(
+        Self::resolve_for_provider(
             &request.options,
             Sandbox::from_permission(request.permission),
             eligible,
             Some(request.harness),
-            native_blocked,
         )
     }
 
     /// Resolve without provider context: Auto stays local. Provider-aware
     /// callers use [`Resolution::resolve_for_provider`].
     pub fn resolve(options: &HarnessOptions, default: Sandbox, eligible: bool) -> Self {
-        Self::resolve_with(options, default, eligible, None, None)
+        Self::resolve_for_provider(options, default, eligible, None)
     }
 
     /// The one approval resolver shared by workflows, chats, and
@@ -86,16 +82,6 @@ impl Resolution {
         default: Sandbox,
         eligible: bool,
         harness: Option<HarnessKind>,
-    ) -> Self {
-        Self::resolve_with(options, default, eligible, harness, None)
-    }
-
-    fn resolve_with(
-        options: &HarnessOptions,
-        default: Sandbox,
-        eligible: bool,
-        harness: Option<HarnessKind>,
-        native_blocked: Option<&'static str>,
     ) -> Self {
         let requested = options.codex_approval_policy();
         let mut sandbox = options.effective_codex_sandbox(default);
@@ -111,20 +97,11 @@ impl Resolution {
                 if default == Sandbox::ReadOnly {
                     sandbox = default;
                 }
-                if native_capable
-                    && eligible
-                    && sandbox == Sandbox::WorkspaceWrite
-                    && native_blocked.is_none()
-                {
+                if native_capable && eligible && sandbox == Sandbox::WorkspaceWrite {
                     EffectiveApproval::ProviderAuto
                 } else {
                     if native_capable {
-                        if eligible
-                            && sandbox == Sandbox::WorkspaceWrite
-                            && let Some(reason) = native_blocked
-                        {
-                            reasons.push(reason);
-                        } else if !eligible || sandbox != Sandbox::WorkspaceWrite {
+                        if !eligible || sandbox != Sandbox::WorkspaceWrite {
                             reasons.push(
                                 "Using local Auto because provider-native Auto requires a writable verified worktree or writable Default chat",
                             );
@@ -486,44 +463,6 @@ mod tests {
         assert_eq!(r.effective, EffectiveApproval::LocalAuto);
         assert_eq!(r.effective.display_label(), "Auto");
         assert!(r.reason.is_some());
-    }
-
-    #[test]
-    fn workflow_trust_downgrade_uses_one_local_auto_reason() {
-        use crate::workflows::types::{
-            HarnessRole, PermissionPosture, StepArtifactFormat, StepMode,
-        };
-
-        let mut request = HarnessRequest {
-            harness: HarnessKind::Codex,
-            harness_role: Some(HarnessRole::WorkflowImplement),
-            step_id: "implement".into(),
-            skill: None,
-            skill_source: None,
-            prompt: String::new(),
-            image_attachments: Vec::new(),
-            cwd: ".".into(),
-            output_schema: Value::Null,
-            output_format: StepArtifactFormat::Markdown,
-            timeout: std::time::Duration::ZERO,
-            mode: StepMode::Mutating,
-            permission: PermissionPosture::WorkspaceWrite,
-            options: HarnessOptions {
-                approval_policy: Some(Policy::Auto),
-                ..Default::default()
-            },
-            execution: Default::default(),
-        };
-        request.execution.workspace.verified_implementation = true;
-        request.execution.workspace.local_auto_only = true;
-        let resolution = Resolution::workflow(&request);
-        assert_eq!(resolution.requested, Policy::Auto);
-        assert_eq!(resolution.effective, EffectiveApproval::LocalAuto);
-        assert_eq!(resolution.sandbox, Sandbox::WorkspaceWrite);
-        assert_eq!(
-            resolution.reason.as_deref(),
-            Some("Using local Auto because this approval is not trusted for provider-native Auto")
-        );
     }
 
     #[test]

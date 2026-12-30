@@ -45,12 +45,12 @@ Common tracker fields are `enabled`, `provider`, `sync_interval_minutes`, `defau
 | --- | --- | --- |
 | GitHub tracker | Optional `repo: "owner/name"`; otherwise infer common SSH/HTTPS GitHub `origin` URLs. Issue creation uses `default_issue_create_labels`. | `FORGRA_GITHUB_TOKEN`, then `GITHUB_TOKEN`. |
 | Linear tracker | `team` key/name or `team_id`; creation labels use `default_create_labels`. | `FORGRA_LINEAR_TOKEN`, then `LINEAR_API_KEY`. |
-| Jira tracker | Enabled connectors require `site_url` and `project_key`; optional `sync_jql`, `issue_type`, `default_create_labels`, and `create_fields`. | Both `FORGRA_JIRA_EMAIL` and `FORGRA_JIRA_API_TOKEN`, read only after host trust succeeds. |
+| Jira tracker | Enabled connectors require `site_url` and `project_key`; optional `sync_jql`, `issue_type`, `default_create_labels`, and `create_fields`. | Both `FORGRA_JIRA_EMAIL` and `FORGRA_JIRA_API_TOKEN`. |
 | GitHub code host | Optional `repo`, `pr_mode` (defaults to `direct_apply`), and `base_branch`. The example opts into `pull_request` delivery. | GitHub token variables above. |
 
 When Jira `sync_jql` is absent, the default is `project = <KEY> AND statusCategory != Done ORDER BY updated DESC`; `issue_type` defaults to `Task`. `create_fields` is merged first, then Forgra writes core project, type, summary, description, and label fields, so custom values cannot replace those fields.
 
-Jira `site_url` must be HTTPS with no userinfo, query, or fragment; HTTPS base paths are allowed. Atlassian Cloud tenant origins are trusted automatically. A custom origin must be acknowledged per repository with `forgra trust jira-host <site-url>`, which writes `.git/info/forgra-jira-host-trust.json`. Trust evaluation happens before credentials are read.
+Jira `site_url` must be HTTPS with no userinfo, query, or fragment; HTTPS base paths and custom HTTPS origins are allowed.
 
 Open [Settings → Git & GitHub](tui.md#git--github-settings) with `h` from General or the Prompts list. Use `g` for General and `p` for Prompts. Click a label for help or activate its value with a click, Enter or Space. Enter or clicking a picker option saves the choice. Esc cancels an edit.
 
@@ -66,7 +66,7 @@ Checked December 15, 2026 against the provider references.
 
 - [GitHub issues](https://docs.github.com/en/rest/issues/issues) can include pull requests. Forgra filters the `pull_request` field and uses the separate [pull requests API](https://docs.github.com/en/rest/pulls/pulls) for publication. Git push access and API write permissions are separate.
 - Forgra passes the trimmed Linear token as the Authorization header. [Linear GraphQL](https://linear.app/developers/graphql) expects a personal API key directly or the `Bearer` prefix for an OAuth access token.
-- Jira Cloud [basic authentication](https://developer.atlassian.com/cloud/jira/platform/basic-auth-for-rest-apis/) uses an account email and API token. Forgra follows [enhanced JQL search](https://developer.atlassian.com/cloud/jira/platform/rest/v3/api-group-issue-search/) pagination and supplies an Atlassian Document Format description on [issue creation](https://developer.atlassian.com/cloud/jira/platform/rest/v3/api-group-issues/). Check the project's create screen for required custom fields. Trusting a custom host does not verify API compatibility.
+- Jira Cloud [basic authentication](https://developer.atlassian.com/cloud/jira/platform/basic-auth-for-rest-apis/) uses an account email and API token. Forgra follows [enhanced JQL search](https://developer.atlassian.com/cloud/jira/platform/rest/v3/api-group-issue-search/) pagination and supplies an Atlassian Document Format description on [issue creation](https://developer.atlassian.com/cloud/jira/platform/rest/v3/api-group-issues/). Check the project's create screen for required custom fields.
 
 Tracker launches pause when an unsupported record prevents checking ownership or detecting duplicates. Saved tracker links require explicit identities.
 

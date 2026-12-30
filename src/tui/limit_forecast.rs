@@ -1056,7 +1056,7 @@ mod tests {
             claude_explanations: false,
             empty_review: false,
             suppress_reply: false,
-            opencode_approval: None,
+            _legacy_opencode_approval: None,
             composer_settings: None,
             linked_session: None,
             pending_handoff: None,

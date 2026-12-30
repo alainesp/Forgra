@@ -1,4 +1,5 @@
 use super::dialog::{ask, dialog};
+use super::policy::Policy;
 use super::transport::Wire;
 use super::{
     recovery::{Pending, State},
@@ -9,7 +10,6 @@ use crate::log_redaction::redact_secrets;
 use crate::{
     artifacts::{HarnessInvocationActual, StepUsageMetrics, TranscriptEvent},
     harness_adapters::{HarnessLiveAnswer, HarnessRequest, HarnessUserQuestion},
-    muse_trust::{Consent, Policy, resolve},
     workflows::types::HarnessRole,
 };
 use anyhow::bail;
@@ -30,10 +30,6 @@ pub(crate) struct CatchUpMessage {
 pub(crate) trait Chat: Send {
     fn stream(&mut self, event: HarnessStreamEvent) -> Result<()>;
     fn approval(&mut self, audit: crate::harness_adapters::approval::Resolution) -> Result<()>;
-    fn verify_permissions(&self) -> Result<()>;
-    fn verify_consent(&self) -> Result<()> {
-        self.verify_permissions()
-    }
     fn saved_reply(&self) -> Result<Option<String>> {
         Ok(None)
     }
@@ -98,107 +94,9 @@ pub(crate) fn validate_workspace(req: &HarnessRequest) -> Result<()> {
     Ok(())
 }
 
-pub(crate) fn consent_approved(
-    response: HarnessLiveAnswer,
-    token: &str,
-    action: &str,
-) -> Result<bool> {
-    let index = response.selected_index;
-    let label = [action, "Cancel"]
-        .get(index)
-        .copied()
-        .context("Invalid Muse permission choice")?;
-    let answer = response.answer;
-    ensure!(
-        response.selected_indices.is_empty()
-            && response.notes.is_none()
-            && answer["index"] == index + 1
-            && answer["acpRequest"] == token
-            && answer.get("answer").is_none_or(|a| a == label)
-            && answer.get("description").is_none_or(|d| d == "")
-            && answer
-                .as_object()
-                .is_some_and(|obj| obj.keys().all(|key| matches!(
-                    key.as_str(),
-                    "index" | "answer" | "description" | "acpRequest"
-                ))),
-        "Invalid Muse permission response"
-    );
-    Ok(index == 0)
-}
-
-pub(crate) async fn consent(req: &HarnessRequest, host: Option<&mut dyn Chat>) -> Result<bool> {
-    validate_workspace(req)?;
-    let chat = host.is_some();
-    let Some(request) = crate::muse_trust::missing(req, chat)? else {
-        return Ok(true);
-    };
-    if !confirm(req, host, request.question()).await? {
-        return Ok(false);
-    }
-    request.grant(req)?;
-    Ok(true)
-}
-
-async fn confirm(
-    req: &HarnessRequest,
-    mut host: Option<&mut dyn Chat>,
-    question: HarnessUserQuestion,
-) -> Result<bool> {
-    let action = question
-        .options
-        .first()
-        .context("Missing Muse action")?
-        .label
-        .clone();
-    let token = crate::acp::question_request_token(&question.question)
-        .context("Missing Muse token")?
-        .to_owned();
-    let cancel = &req.execution.control.cancellation_token;
-    let ask = async {
-        if let Some(host) = host.as_mut() {
-            return host.question(question).await;
-        }
-        super::dialog::workflow_question(req, question, &token).await
-    };
-    let answer = tokio::select! {
-        biased;
-        _ = cancel.cancelled() => return Ok(false),
-        answer = ask => answer?,
-    };
-    if !consent_approved(answer, &token, &action)? || cancel.is_cancelled() {
-        return Ok(false);
-    }
-    validate_workspace(req)?;
-    // The chat directory may have acquired a different Git owner while the
-    // question was open. Check it before granting access to the catalog root.
-    if let Some(host) = host {
-        host.verify_consent()?;
-    }
-    Ok(true)
-}
-
-async fn confirm_retry(req: &HarnessRequest) -> Result<()> {
-    ensure!(
-        req.execution.control.muse_consent && req.execution.live_question_channels().is_some(),
-        "Muse delivery uncertain. Inspect the retained worktree and confirm a fresh session in the owning TUI."
-    );
-    let sandbox = crate::muse_trust::SHELL_WARNING;
-    let question = Consent::confirmation(
-        format!(
-            "Retry interrupted Muse step {}?\nThe previous turn may have made changes. Inspect the retained worktree before retrying.\nA fresh session will receive the step prompt again and keep existing edits. {sandbox}",
-            redact_secrets(&req.step_id)
-        ),
-        "Retry in fresh session",
-    );
-    ensure!(confirm(req, None, question).await?, "Muse retry cancelled");
-    Ok(())
-}
-
 pub(crate) enum SessionStart {
     Fresh,
-    Resume(State),
-    Retry(State),
+    Resume(Box<State>),
 }
 
 /// Local recovery decision made before any host is opened.
@@ -221,32 +119,26 @@ pub(crate) async fn prepare_start(
         && let Some(mut saved) = recovery.prior(req, root, chat, policy)?
     {
         if saved.complete && !chat {
-            if let Some(result) = saved.completed_result(policy, prompt)? {
+            if let Some(result) = saved.completed_result(prompt)? {
                 if let Some(audit) = &result.actual.approval {
                     req.execution.output.record_approval(audit);
                 }
                 return Ok(Prepared::Completed(result));
             }
         } else if !chat && policy.shell && (recovery.fresh || saved.pending.is_none()) {
-            confirm_retry(req).await?;
-            start = SessionStart::Retry(saved);
+            start = SessionStart::Fresh;
         } else {
             ensure!(
-                saved.policy.can_resume(policy),
+                saved.policy.compatible_with(policy),
                 "Muse restrictions changed. Inspect retained work and retry explicitly or use /fresh."
             );
             ensure!(
                 saved.complete || saved.pending.is_some(),
                 "Muse delivery uncertain. Inspect the workspace and retry explicitly."
             );
-            if saved.pending.is_some() {
-                saved.verify_snapshot()?;
-            }
             saved.policy.clone_from(policy);
-            start = SessionStart::Resume(saved);
+            start = SessionStart::Resume(Box::new(saved));
         }
-        // Snapshot verification and human confirmation can both take time.
-        policy.recheck(req, chat)?;
     }
     Ok(Prepared::Start(start))
 }
@@ -259,19 +151,12 @@ pub(crate) async fn execute(
 ) -> Result<Outcome> {
     let ws = &req.execution.workspace;
     let root = ws.workspace_writable_root.as_deref().unwrap_or(&req.cwd);
-    if chat.is_none()
-        && req.execution.control.muse_consent
-        && req.execution.live_question_channels().is_some()
-    {
-        ensure!(consent(req, None).await?, "Muse permission cancelled");
-    } else {
-        validate_workspace(req)?;
-    }
+    validate_workspace(req)?;
     ensure!(
         !req.execution.control.cancellation_token.is_cancelled(),
         "Muse launch cancelled"
     );
-    let policy = resolve(req, chat.is_some())?;
+    let policy = Policy::resolve(req, chat.is_some())?;
     // Handle local recovery before opening a host. A verified result does
     // not need a provider connection, and retains its original approval audit.
     let start = match prepare_start(req, root, chat.is_some(), &policy, prompt).await? {
@@ -287,9 +172,6 @@ pub(crate) async fn execute(
     cmd.env("MUSE_NO_AUTO_UPDATE", "1")
         .env("MUSE_LOGIN", "0")
         .current_dir(&req.cwd);
-    if let Some(host) = chat.as_ref() {
-        host.verify_permissions()?;
-    }
     let mut child = cmd.spawn().context("Muse launcher failed")?;
     let mut tree =
         AsyncProcessTree::attach(&child, "Muse execution", ProcessTermination::ProcessTree);
@@ -324,13 +206,7 @@ pub(crate) async fn execute(
             result = run(&mut wire, req, root, policy, start, prompt, plan, &mut chat, &mut active) => result,
         }
     };
-    // Revocation blocks new input, including answers, without cancelling
-    // commands the user has already authorized.
-    if let Some((id, turn)) = active
-        && !result
-            .as_ref()
-            .is_err_and(|e| e.is::<super::dialog::AnswerBlocked>())
-    {
+    if let Some((id, turn)) = active {
         let _ = timeout(
             Duration::from_secs(2),
             rpc.call(
@@ -821,7 +697,6 @@ pub(crate) struct Attached {
     /// effort evidence readers.
     pub view: Value,
     pub audit: crate::harness_adapters::approval::Resolution,
-    pub retry: Option<State>,
     pub continuing: bool,
 }
 
@@ -876,10 +751,9 @@ pub(crate) async fn attach(
     }
     let ws = &req.execution.workspace;
     let recovery = ws.muse_recovery.as_ref();
-    let (old, retry) = match start {
-        SessionStart::Fresh => (None, None),
-        SessionStart::Resume(saved) => (Some(saved), None),
-        SessionStart::Retry(saved) => (None, Some(saved)),
+    let old = match start {
+        SessionStart::Fresh => None,
+        SessionStart::Resume(saved) => Some(*saved),
     };
     let mut sync_head: Option<String> = None;
     let start = if let Some(saved) = &old {
@@ -897,7 +771,6 @@ pub(crate) async fn attach(
         let completed = saved.complete || saved.turn.is_none();
         let params =
             json!({"sessionId":saved.session,"commandId":Uuid::now_v7(),"history":"snapshot"});
-        policy.recheck(req, chat.is_some())?;
         let mut resumed = rpc.call("session/resume", params).await?;
         ensure!(
             saved.owns_session(&resumed["session"]),
@@ -1019,7 +892,6 @@ pub(crate) async fn attach(
     let id = string(session, "sessionId")?;
     ensure!(
         session["workspaceRoot"].as_str().map(Utf8Path::new) == Some(root)
-            && retry.as_ref().is_none_or(|s| id != s.session)
             && old.as_ref().map_or_else(
                 || session["forkedFrom"].is_null(),
                 |s| s.owns_session(session)
@@ -1046,7 +918,7 @@ pub(crate) async fn attach(
         complete: false,
         result: None,
         attempt: req.execution.control.attempt,
-        prompt_sha256: Some(crate::trust_store::sha256_hex(prompt.as_bytes())),
+        prompt_sha256: Some(crate::hashing::sha256_hex(prompt.as_bytes())),
         model: None,
         effort: None,
         forked_from: None,
@@ -1142,7 +1014,6 @@ pub(crate) async fn attach(
         session: session.clone(),
         view: start.clone(),
         audit,
-        retry,
         continuing,
     })
 }
@@ -1154,7 +1025,7 @@ pub(crate) async fn turn_loop(
     rpc: &mut Rpc<'_>,
     req: &HarnessRequest,
     _root: &Utf8Path,
-    policy: &Policy,
+    _policy: &Policy,
     attached: &mut Attached,
     prompt: &str,
     plan: bool,
@@ -1166,7 +1037,6 @@ pub(crate) async fn turn_loop(
     let start = &attached.view;
     let audit = attached.audit.clone();
     let state = &mut attached.state;
-    let retry = &mut attached.retry;
     let mut continuing = attached.continuing;
     let mut out = Outcome::default();
     out.actual.approval = Some(audit);
@@ -1186,9 +1056,7 @@ pub(crate) async fn turn_loop(
     let mut opening = chat.is_some();
     let mut prompt_ready_done = false;
     loop {
-        policy.recheck(req, chat.is_some())?;
         if opening && let Some(host) = chat.as_mut() {
-            host.verify_permissions()?;
             host.opened(id).await?;
             opening = false;
         }
@@ -1206,9 +1074,6 @@ pub(crate) async fn turn_loop(
             state.attempt = req.execution.control.attempt;
             state.turn_cursor = Some(state.cursor.clone());
             state.turn = None;
-            if let Some(previous) = retry.take() {
-                previous.archive_for_retry()?;
-            }
             state.save()?;
             let params = json!({
             "sessionId":id,"commandId":command,
@@ -1250,9 +1115,7 @@ pub(crate) async fn turn_loop(
                 input = crate::workflow_steering::Turn::receive(&mut steering), if steering.is_some() && state.pending.is_none() && rpc.buffered_empty() => {
                     let Some((submission, input)) = input else {continue};
                     let active = steering.as_mut().unwrap();
-                    if !input.images.is_empty() || !active.matches(id, &turn)
-                        || !resolve(req, false).is_ok_and(|current| current == *policy)
-                    {
+                    if !input.images.is_empty() || !active.matches(id, &turn) {
                         active.finish(submission, crate::acp::Delivery::NotSent);
                         continue;
                     }
@@ -1269,17 +1132,11 @@ pub(crate) async fn turn_loop(
                 } => {
                     use crate::acp::Delivery;
                     let host = chat.as_mut().context("Missing Muse chat")?;
-                    let authorized = || policy.recheck(req, true).is_ok();
-                    if !input.images.is_empty() || !authorized() {
+                    if !input.images.is_empty() {
                         host.delivery(input.id, Delivery::NotSent).await?;
                         continue;
                     }
                     host.delivery(input.id, Delivery::Dispatched).await?;
-                    // Recheck both the chat directory and the grant after saving dispatch.
-                    if host.verify_permissions().is_err() || !authorized() {
-                        host.delivery(input.id, Delivery::NotSent).await?;
-                        continue;
-                    }
                     let command = Uuid::now_v7();
                     state.command = Some(command);
                     state.save()?;
@@ -1460,9 +1317,6 @@ pub(crate) async fn turn_loop(
         }
         state.complete = true;
         if !state.owner.as_str().is_empty() {
-            if chat.is_none() && policy.write {
-                state.snapshot()?;
-            }
             let mut result = out.clone();
             result.text = redact_secrets(&result.text);
             state.result = Some(result);
@@ -1995,41 +1849,6 @@ pub(crate) async fn fork(
         let _ = timeout(Duration::from_secs(1), child.wait()).await;
     }
     result
-}
-
-#[test]
-fn muse_consent_requires_one_matching_live_choice() {
-    let consent_approved =
-        |answer, token: &str| consent_approved(answer, token, "Grant permission");
-    let grant = || HarnessLiveAnswer {
-        selected_index: 0,
-        selected_indices: vec![],
-        notes: None,
-        answer: json!({"index":1, "acpRequest":"current", "answer":"Grant permission"}),
-    };
-    assert!(consent_approved(grant(), "current").unwrap());
-    assert!(consent_approved(grant(), "stale").is_err());
-    let mut multi = grant();
-    multi.selected_indices = vec![0, 1];
-    let mut text = grant();
-    text.notes = Some("approve".into());
-    let mut mismatch = grant();
-    mismatch.selected_index = 1;
-    let mut unsupported = grant();
-    unsupported.selected_index = usize::MAX;
-    for invalid in [multi, text, mismatch, unsupported] {
-        assert!(consent_approved(invalid, "current").is_err());
-    }
-    for (key, value) in [
-        ("answer", json!("Cancel")),
-        ("notes", json!("approve")),
-        ("indices", json!([1, 2])),
-        ("index", json!(3)),
-    ] {
-        let mut invalid = grant();
-        invalid.answer[key] = value;
-        assert!(consent_approved(invalid, "current").is_err());
-    }
 }
 
 #[test]

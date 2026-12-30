@@ -1304,10 +1304,7 @@ async fn discover_opencode_catalog(
     let harness = HarnessKind::OpenCode;
     let mut attempt = 1;
     loop {
-        let mut env = vec![("OPENCODE_DISABLE_AUTOUPDATE", "true")];
-        if !crate::opencode_trust::repo_is_trusted(base) {
-            env.push(("OPENCODE_DISABLE_PROJECT_CONFIG", "true"));
-        }
+        let env = [("OPENCODE_DISABLE_AUTOUPDATE", "true")];
         let result = run_catalog_command_with_env(harness, OPENCODE_CATALOG_ARGS, &env)
             .await
             .and_then(|output| parse_opencode_models(&output));

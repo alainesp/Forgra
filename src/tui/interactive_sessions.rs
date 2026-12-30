@@ -119,8 +119,8 @@ pub(super) enum ReplySource {
 pub(super) struct InteractiveSessionRecord {
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub(super) suppress_reply: bool,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(super) opencode_approval: Option<ApprovalPolicy>,
+    #[serde(default, skip_serializing, rename = "opencode_approval")]
+    pub(super) _legacy_opencode_approval: Option<ApprovalPolicy>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(super) agent_selection: Option<AgentSelection>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -602,7 +602,7 @@ impl InteractiveSessionRecord {
             empty_review: false,
             suppress_reply: false,
             agent_selection: None,
-            opencode_approval: None,
+            _legacy_opencode_approval: None,
             composer_settings: None,
             linked_session: None,
             pending_handoff: None,
@@ -1708,7 +1708,6 @@ impl TuiApp {
             if let Some(launch) = &acp_launch
                 && let Some(settings) = &launch.selections
             {
-                record.opencode_approval = launch.opencode_approval;
                 record.agent_selection.clone_from(&launch.agent_selection);
                 record.composer_settings = Some((launch.preset.persistent(), settings.clone()));
             }
@@ -2306,7 +2305,6 @@ mod tests {
             &root,
             InteractiveLaunchOptions {
                 skill_source: None,
-                opencode_approval: None,
                 permissions: None,
                 agent_selection: None,
                 provider_command: false,
@@ -2371,7 +2369,6 @@ mod tests {
         record.push_pending_turn(None, None);
         record.turns[0].acp_launch = Some(InteractiveLaunchOptions {
             skill_source: None,
-            opencode_approval: None,
             permissions: None,
             agent_selection: None,
             provider_command: false,
@@ -2906,7 +2903,6 @@ mod tests {
         let matching_turn = matching.push_pending_turn(Some("gpt-5.3-codex".to_owned()), None);
         matching.turns[0].acp_launch = Some(InteractiveLaunchOptions {
             skill_source: None,
-            opencode_approval: None,
             permissions: None,
             agent_selection: None,
             provider_command: false,
@@ -3152,7 +3148,6 @@ mod tests {
         ));
         let launch = InteractiveLaunchOptions {
             skill_source: None,
-            opencode_approval: None,
             permissions: None,
             agent_selection: None,
             provider_command: false,
@@ -3209,7 +3204,6 @@ mod tests {
                 None,
                 None,
                 Some(InteractiveLaunchOptions {
-                    opencode_approval: None,
                     permissions: None,
                     agent_selection: None,
                     provider_command: false,

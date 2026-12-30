@@ -243,7 +243,7 @@ impl Slots {
                         message: message.map(str::to_owned),
                         generation,
                         receipt_row,
-                        destination_hash: crate::trust_store::sha256_hex(dest.as_bytes()),
+                        destination_hash: crate::hashing::sha256_hex(dest.as_bytes()),
                         dest,
                         ordinary,
                         anchor: link.as_deref().and_then(|d| doc.anchor_row(*base, d)),

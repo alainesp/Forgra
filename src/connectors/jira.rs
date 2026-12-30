@@ -1,47 +1,21 @@
-use std::collections::BTreeMap;
 use std::env;
-use std::fs;
 use std::sync::Arc;
 
-use anyhow::{Context, Result, anyhow, bail};
-use camino::{Utf8Path, Utf8PathBuf};
+use anyhow::{Context, Result, anyhow};
+use camino::Utf8Path;
 use reqwest::blocking::{Client as HttpClient, RequestBuilder};
 use reqwest::header::{ACCEPT, CONTENT_TYPE, HeaderMap, HeaderValue, USER_AGENT};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
-use time::OffsetDateTime;
 use url::Url;
 
-use crate::artifacts::write_json;
 use crate::bounded_http::{self, HttpRetryPolicy};
-use crate::git::{GitRepo, run_git_at};
 use crate::remote_tracker_prompt::{RemoteIssuePrompt, remote_issue_prompt};
 
 use super::backlog::{ConnectorBacklogItem, RemoteTrackerIssue};
-use super::config::{TrackerConnectorConfig, TrackerProvider, load_connector_config};
+use super::config::{TrackerConnectorConfig, TrackerProvider};
 use super::source::{TrackerItemSource, sanitize_tracker_labels};
 use super::{PROVIDER_PAGE_SIZE, ProviderPagination};
-
-const JIRA_HOST_TRUST_FILE: &str = "info/forgra-jira-host-trust.json";
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-pub struct JiraHostTrustCommandReport {
-    pub trust_path: Utf8PathBuf,
-    pub normalized_origin: String,
-    pub written: bool,
-    pub built_in_trusted: bool,
-}
-
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(transparent)]
-pub struct JiraHostTrustStore {
-    pub trusted_origins: BTreeMap<String, JiraHostTrustEntry>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct JiraHostTrustEntry {
-    pub acknowledged_at: OffsetDateTime,
-}
 
 pub trait JiraApi: Send + Sync {
     fn search_issues(&self, jql: &str) -> Result<Vec<JiraIssue>>;
@@ -90,20 +64,20 @@ pub struct RestJiraClient {
 }
 
 impl RestJiraClient {
-    pub fn from_env(base: &Utf8Path, site_url: &str) -> Result<Self> {
-        let site_url = trusted_jira_site_url(base, site_url)?;
+    pub fn from_env(_base: &Utf8Path, site_url: &str) -> Result<Self> {
+        let site_url = normalize_jira_site_url(site_url)?;
         let credentials = jira_credentials_from_env().ok_or_else(|| {
             anyhow!("FORGRA_JIRA_EMAIL and FORGRA_JIRA_API_TOKEN are required for Jira API access")
         })?;
-        Self::new_trusted(site_url, credentials.email, credentials.api_token)
+        Self::new_validated(site_url, credentials.email, credentials.api_token)
     }
 
-    pub fn new(base: &Utf8Path, site_url: &str, email: String, api_token: String) -> Result<Self> {
-        let site_url = trusted_jira_site_url(base, site_url)?;
-        Self::new_trusted(site_url, email, api_token)
+    pub fn new(_base: &Utf8Path, site_url: &str, email: String, api_token: String) -> Result<Self> {
+        let site_url = normalize_jira_site_url(site_url)?;
+        Self::new_validated(site_url, email, api_token)
     }
 
-    fn new_trusted(site_url: String, email: String, api_token: String) -> Result<Self> {
+    fn new_validated(site_url: String, email: String, api_token: String) -> Result<Self> {
         let mut headers = HeaderMap::new();
         headers.insert(USER_AGENT, HeaderValue::from_static("forgra"));
         headers.insert(ACCEPT, HeaderValue::from_static("application/json"));
@@ -339,162 +313,6 @@ pub(super) fn default_jira_issue_type() -> String {
 
 pub(super) fn default_jira_sync_jql(project_key: &str) -> String {
     format!("project = {project_key} AND statusCategory != Done ORDER BY updated DESC")
-}
-
-pub fn normalize_jira_origin(site_url: &str) -> Result<String> {
-    Ok(parse_jira_site_url(site_url)?
-        .origin()
-        .ascii_serialization())
-}
-
-pub fn is_builtin_trusted_jira_origin(origin: &str) -> bool {
-    let Ok(parsed) = Url::parse(origin) else {
-        return false;
-    };
-    if parsed.scheme() != "https"
-        || parsed.username() != ""
-        || parsed.password().is_some()
-        || parsed.query().is_some()
-        || parsed.fragment().is_some()
-        || parsed.path() != "/"
-        || parsed.port().is_some()
-    {
-        return false;
-    }
-    let Some(host) = parsed.host_str() else {
-        return false;
-    };
-    let Some(tenant) = host.strip_suffix(".atlassian.net") else {
-        return false;
-    };
-    !tenant.is_empty() && !tenant.contains('.')
-}
-
-pub fn jira_host_trust_path_for_repo(repo_root: &Utf8Path) -> Result<Utf8PathBuf> {
-    let path_text = run_git_at(repo_root, ["rev-parse", "--git-path", JIRA_HOST_TRUST_FILE])
-        .with_context(|| format!("resolving Jira host trust path for '{repo_root}'"))?;
-    let mut path = Utf8PathBuf::from(path_text.trim());
-    if path.is_relative() {
-        path = repo_root.join(path);
-    }
-    Ok(path)
-}
-
-pub fn load_jira_host_trust(repo_root: &Utf8Path) -> Result<JiraHostTrustStore> {
-    let path = jira_host_trust_path_for_repo(repo_root)?;
-    read_jira_host_trust_path(&path)
-}
-
-pub fn save_jira_host_trust(repo_root: &Utf8Path, trust: &JiraHostTrustStore) -> Result<()> {
-    let path = jira_host_trust_path_for_repo(repo_root)?;
-    write_json(path, trust)
-}
-
-pub fn trust_jira_host(repo_root: &Utf8Path, site_url: &str) -> Result<JiraHostTrustCommandReport> {
-    let trust_path = jira_host_trust_path_for_repo(repo_root)?;
-    let normalized_origin = normalize_jira_origin(site_url)?;
-    let built_in_trusted = is_builtin_trusted_jira_origin(&normalized_origin);
-    if built_in_trusted {
-        return Ok(JiraHostTrustCommandReport {
-            trust_path,
-            normalized_origin,
-            written: false,
-            built_in_trusted,
-        });
-    }
-
-    let mut trust = read_jira_host_trust_path(&trust_path)?;
-    let written = if trust.trusted_origins.contains_key(&normalized_origin) {
-        false
-    } else {
-        trust.trusted_origins.insert(
-            normalized_origin.clone(),
-            JiraHostTrustEntry {
-                acknowledged_at: OffsetDateTime::now_utc(),
-            },
-        );
-        write_json(&trust_path, &trust)?;
-        true
-    };
-    Ok(JiraHostTrustCommandReport {
-        trust_path,
-        normalized_origin,
-        written,
-        built_in_trusted,
-    })
-}
-
-pub fn collect_jira_host_trust_warnings(base: &Utf8Path) -> Vec<String> {
-    collect_jira_host_trust_warnings_result(base).unwrap_or_default()
-}
-
-fn collect_jira_host_trust_warnings_result(base: &Utf8Path) -> Result<Vec<String>> {
-    let config = load_connector_config(base)?;
-    let repo = GitRepo::require(base)?;
-    let trust_path = jira_host_trust_path_for_repo(&repo.root)?;
-    let trust = read_jira_host_trust_path(&trust_path);
-    let mut warnings = Vec::new();
-    for (connector_id, tracker) in config.trackers {
-        if !tracker.enabled || tracker.provider != TrackerProvider::Jira {
-            continue;
-        }
-        let Some(site_url) = tracker.site_url.as_deref() else {
-            continue;
-        };
-        let origin = normalize_jira_origin(site_url)?;
-        if is_builtin_trusted_jira_origin(&origin) {
-            continue;
-        }
-        match &trust {
-            Ok(trust) if trust.trusted_origins.contains_key(&origin) => {}
-            Ok(_) => warnings.push(untrusted_jira_host_warning(&connector_id, &origin)),
-            Err(error) => warnings.push(format!(
-                "Jira connector '{connector_id}' host trust could not be read at {trust_path}: {error:#}"
-            )),
-        }
-    }
-    Ok(warnings)
-}
-
-fn require_jira_host_trust(base: &Utf8Path, site_url: &str) -> Result<()> {
-    let origin = normalize_jira_origin(site_url)?;
-    if is_builtin_trusted_jira_origin(&origin) {
-        return Ok(());
-    }
-    let repo =
-        GitRepo::require(base).with_context(|| format!("checking Jira host trust for {origin}"))?;
-    let trust_path = jira_host_trust_path_for_repo(&repo.root)?;
-    let trust = read_jira_host_trust_path(&trust_path)?;
-    if trust.trusted_origins.contains_key(&origin) {
-        return Ok(());
-    }
-    bail!(
-        "Jira host '{origin}' is not trusted for this repository; run `forgra trust jira-host {origin} --target {}` to acknowledge this custom Jira host before credentials are used",
-        repo.root
-    )
-}
-
-fn trusted_jira_site_url(base: &Utf8Path, site_url: &str) -> Result<String> {
-    let site_url = normalize_jira_site_url(site_url)?;
-    require_jira_host_trust(base, &site_url)?;
-    Ok(site_url)
-}
-
-fn untrusted_jira_host_warning(connector_id: &str, origin: &str) -> String {
-    format!(
-        "Jira connector '{connector_id}' points at untrusted custom host {origin}; run `forgra trust jira-host {origin}` before syncing or creating Jira issues"
-    )
-}
-
-fn read_jira_host_trust_path(path: &Utf8Path) -> Result<JiraHostTrustStore> {
-    let text = match fs::read_to_string(path) {
-        Ok(text) => text,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-            return Ok(JiraHostTrustStore::default());
-        }
-        Err(error) => return Err(error).with_context(|| format!("reading {path}")),
-    };
-    serde_json::from_str(&text).with_context(|| format!("parsing {path}"))
 }
 
 pub(super) fn normalize_jira_site_url(site_url: &str) -> Result<String> {

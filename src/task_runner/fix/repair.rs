@@ -467,8 +467,6 @@ fn execution_options(
         recover_original_patch_step: None,
         run_options: restore_task_options(m),
         harness_config: settings.harness_config,
-        codex_trust: settings.codex_trust,
-        opencode_trust: settings.opencode_trust,
         catalog_root: settings.catalog_root,
         model_catalog: settings.model_catalog,
         worktrees: settings.worktrees,

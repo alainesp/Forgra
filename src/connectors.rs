@@ -1346,7 +1346,7 @@ mod tests {
     }
 
     #[test]
-    fn jira_custom_https_hosts_load_without_implicit_trust() {
+    fn jira_custom_https_hosts_load_and_normalize() {
         let (_temp, root) = temp_utf8_dir();
         fs::create_dir_all(forgra_root(&root)).unwrap();
         fs::write(
@@ -1373,85 +1373,6 @@ mod tests {
         assert_eq!(
             tracker.config.site_url.as_deref(),
             Some("https://jira.example.test/team")
-        );
-        let origin = normalize_jira_origin(tracker.config.site_url.as_deref().unwrap()).unwrap();
-        assert_eq!(origin, "https://jira.example.test");
-        assert!(!is_builtin_trusted_jira_origin(&origin));
-    }
-
-    #[test]
-    fn jira_builtin_trust_allows_only_atlassian_tenant_origins() {
-        assert!(is_builtin_trusted_jira_origin(
-            &normalize_jira_origin("https://example.atlassian.net/jira").unwrap()
-        ));
-        assert!(!is_builtin_trusted_jira_origin(
-            &normalize_jira_origin("https://atlassian.net").unwrap()
-        ));
-        assert!(!is_builtin_trusted_jira_origin(
-            &normalize_jira_origin("https://example.atlassian.net.evil.test").unwrap()
-        ));
-        assert!(!is_builtin_trusted_jira_origin(
-            &normalize_jira_origin("https://example.atlassian.net:8443").unwrap()
-        ));
-        assert!(!is_builtin_trusted_jira_origin(
-            &normalize_jira_origin("https://team.example.atlassian.net").unwrap()
-        ));
-    }
-
-    #[test]
-    fn jira_host_trust_writes_git_local_file_idempotently() {
-        let (_temp, root) = temp_git_repo();
-
-        let first = trust_jira_host(&root, "https://jira.example.test/path").unwrap();
-        let second = trust_jira_host(&root, "https://jira.example.test/other").unwrap();
-        let trust = load_jira_host_trust(&root).unwrap();
-
-        assert_eq!(first.normalized_origin, "https://jira.example.test");
-        assert!(first.written);
-        assert!(!first.built_in_trusted);
-        assert_eq!(second.normalized_origin, "https://jira.example.test");
-        assert!(!second.written);
-        assert!(
-            trust
-                .trusted_origins
-                .contains_key("https://jira.example.test")
-        );
-        assert_eq!(
-            first.trust_path.file_name(),
-            Some("forgra-jira-host-trust.json")
-        );
-    }
-
-    #[test]
-    fn jira_host_trust_skips_writing_builtin_atlassian_hosts() {
-        let (_temp, root) = temp_git_repo();
-
-        let report = trust_jira_host(&root, "https://example.atlassian.net/jira").unwrap();
-
-        assert!(report.built_in_trusted);
-        assert!(!report.written);
-        assert!(!report.trust_path.exists());
-    }
-
-    #[test]
-    fn save_connector_config_does_not_persist_jira_host_trust() {
-        let (_temp, root) = temp_git_repo();
-        trust_jira_host(&root, "https://jira.example.test").unwrap();
-        let mut config = ConnectorConfig::default();
-        let mut tracker = jira_tracker_config();
-        tracker.site_url = Some("https://jira.example.test".to_owned());
-        config.trackers.insert("jira-main".to_owned(), tracker);
-
-        save_connector_config(&root, &config).unwrap();
-
-        let tui_config = fs::read_to_string(forgra_root(&root).join(TUI_CONFIG_FILE)).unwrap();
-        assert!(tui_config.contains("\"connectors\""));
-        assert!(!tui_config.contains("forgra-jira-host-trust"));
-        assert!(
-            load_jira_host_trust(&root)
-                .unwrap()
-                .trusted_origins
-                .contains_key("https://jira.example.test")
         );
     }
 
@@ -2568,25 +2489,6 @@ mod tests {
     }
 
     #[test]
-    fn jira_client_rejects_untrusted_custom_origin_before_env_lookup() {
-        let _guard = ENV_LOCK.lock().unwrap();
-        let (_temp, root) = temp_git_repo();
-        unsafe {
-            env::remove_var("FORGRA_JIRA_EMAIL");
-            env::remove_var("FORGRA_JIRA_API_TOKEN");
-        }
-
-        let error = match RestJiraClient::from_env(&root, "https://jira.example.test") {
-            Ok(_) => panic!("untrusted Jira client unexpectedly constructed"),
-            Err(error) => error,
-        };
-        let error = format!("{error:#}");
-
-        assert!(error.contains("is not trusted"), "{error}");
-        assert!(!error.contains("FORGRA_JIRA_EMAIL"), "{error}");
-    }
-
-    #[test]
     fn jira_client_allows_atlassian_cloud_and_attaches_basic_auth() {
         let (_temp, root) = temp_utf8_dir();
 
@@ -2609,9 +2511,8 @@ mod tests {
     }
 
     #[test]
-    fn jira_client_allows_locally_trusted_custom_origin_and_attaches_basic_auth() {
-        let (_temp, root) = temp_git_repo();
-        trust_jira_host(&root, "https://jira.example.test").unwrap();
+    fn jira_client_allows_custom_https_origin_and_attaches_basic_auth() {
+        let (_temp, root) = temp_utf8_dir();
 
         let client = RestJiraClient::new(
             &root,
@@ -2625,23 +2526,25 @@ mod tests {
             jira_auth_header(&client),
             "Basic dXNlckBleGFtcGxlLmNvbTp0b2tlbg=="
         );
+        assert_eq!(
+            client.endpoint("/rest/api/3/issue"),
+            "https://jira.example.test/base/rest/api/3/issue"
+        );
     }
 
     #[test]
-    fn jira_client_rejects_lookalike_atlassian_origins() {
-        let (_temp, root) = temp_git_repo();
+    fn jira_client_rejects_non_https_site_url() {
+        let (_temp, root) = temp_utf8_dir();
 
-        let error = match RestJiraClient::new(
-            &root,
-            "https://example.atlassian.net.evil.test",
-            "user@example.com".to_owned(),
-            "token".to_owned(),
-        ) {
-            Ok(_) => panic!("lookalike Jira client unexpectedly constructed"),
-            Err(error) => error,
-        };
-
-        assert!(format!("{error:#}").contains("is not trusted"));
+        assert!(
+            RestJiraClient::new(
+                &root,
+                "http://jira.example.test",
+                "user@example.com".to_owned(),
+                "token".to_owned(),
+            )
+            .is_err()
+        );
     }
 
     #[test]

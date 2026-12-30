@@ -4327,31 +4327,13 @@ impl TuiApp {
         } else {
             None
         };
-        let cleanup_warning = (owns_workspace && !self.queue_worker_active)
-            .then(|| self.scrub_obsolete_queue_trust_warnings(&store))
-            .flatten();
-        self.refresh_queue_from_store(&store, reconciliation_warning.or(cleanup_warning));
+        self.refresh_queue_from_store(&store, reconciliation_warning);
     }
 
     #[cfg(test)]
     pub(super) fn refresh_queue_lightweight(&mut self) {
         let store = self.queue_store();
         self.refresh_queue_from_store(&store, None);
-    }
-
-    pub(super) fn scrub_obsolete_queue_trust_warnings(&self, store: &QueueStore) -> Option<String> {
-        let result = (|| -> Result<()> {
-            let config = load_validated_forgra_config(&self.state_dir)?;
-            let codex = evaluate_codex_trust(&self.state_dir, &config)?;
-            let opencode =
-                crate::opencode_trust::evaluate_opencode_trust(&self.state_dir, &config)?;
-            store.scrub_obsolete_codex_trust_warnings(&codex)?;
-            store.scrub_obsolete_opencode_trust_warnings(&opencode)?;
-            Ok(())
-        })();
-        result
-            .err()
-            .map(|error| format!("Queue trust warning cleanup failed: {error:#}"))
     }
 
     fn refresh_queue_from_store(&mut self, store: &QueueStore, leading_warning: Option<String>) {

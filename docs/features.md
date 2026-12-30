@@ -8,7 +8,7 @@ Start with [building Forgra and running Ask](cli.md#first-run). For a guided set
 
 | Capability | Contract | Guide |
 | --- | --- | --- |
-| Muse | Native MSP workflow steps, interactive chats, Ask continuations and repository trust controls. CLI Doctor checks an isolated host, model discovery and available allowance windows. | [MSP baseline](muse.md) |
+| Muse | Native MSP workflow steps, interactive chats and Ask continuations. CLI Doctor checks an isolated host, model discovery and available allowance windows. | [MSP baseline](muse.md) |
 | Workflow orchestration | Compiled DAGs, typed artifacts, checkpoints, durable task state, dependencies, resume, and retry | [Workflows](workflows.md) |
 | Repository isolation | One task worktree, patch capture, refresh/replay, pooling, queued delivery and retained failure state | [Worktrees](worktrees.md) |
 | Harness integration | Codex app-server, Antigravity ACP, OpenCode ACP, [Copilot ACP](copilot.md), Muse native MSP, and deterministic fakes | [Workflows](workflows.md), [Codex workflow harness](codex-workflow-harness.md), [Muse Code](muse.md) |
@@ -19,7 +19,7 @@ Start with [building Forgra and running Ask](cli.md#first-run). For a guided set
 | Editable prompt catalog | Project-scoped strict templates for workflow, lifecycle, queue, context, transport, automation, and TUI prompts, with independent fallback and reproducible snapshots | [TUI](tui.md), [Workflows](workflows.md) |
 | Tracker and code-host integration | GitHub, Linear, and Jira issue sync; trusted task preparation; GitHub branch and pull-request publication | [Connectors](connectors.md) |
 | Non-interactive operation | Schedule and tracker triggers with durable locks, state, recovery, concurrency, and queue draining | [Automation](automation.md) |
-| Diagnostics and operations | Doctor checks, crash reports, repository-local trust for Codex, OpenCode, Copilot, Muse, and Jira, cleanup, queue recovery, and profiling | [CLI](cli.md), [Profiling](profiling.md) |
+| Diagnostics and operations | Doctor checks, crash reports, cleanup, queue recovery, and profiling | [CLI](cli.md), [Profiling](profiling.md) |
 
 ## Durable system boundaries
 
@@ -30,8 +30,8 @@ Start with [building Forgra and running Ask](cli.md#first-run). For a guided set
 - The task runner enqueues normal delivery; queue workers own normal target apply and branch or pull-request publication.
 - A completed Ask can continue read-only in the original target checkout. Its conversation belongs to the selected answer execution and survives worktree release.
 - Direct-target paths are explicit: TUI Git actions and target-rooted terminal sessions use the interaction safeguards described in [TUI](tui.md).
-- OpenCode runs only through its ACP interface. Read-only roles validate a Forgra-managed `forgra-readonly` agent before submission; writable runs require explicit repository trust through [onboarding](tui.md#onboarding-and-validation), Settings or `forgra trust opencode`, and Full Access profiles require separate trusted fingerprints.
-- [Global defaults](tui.md#global-defaults) seed missing project settings without transferring trust. Project-local `.forgra/` contains runtime state and is excluded locally through `.git/info/exclude`, not tracked ignore files.
+- OpenCode runs only through its ACP interface. Read-only roles pass `OPENCODE_CONFIG_CONTENT` defining the Forgra-managed `forgra-readonly` agent and confirm its ACP mode before submission.
+- [Global defaults](tui.md#global-defaults) seed missing project settings in new workspaces. Project-local `.forgra/` contains runtime state and is excluded locally through `.git/info/exclude`, not tracked ignore files.
 - Failed and waiting runs retain their checkouts. For blocked work, find the editable snapshot or retained checkout in [recovery guidance](worktrees.md#refresh-and-replay).
 - Automation action templates and `/for-each` use the shared strict prompt renderer and require canonical `{{name}}` placeholders.
 
@@ -44,7 +44,7 @@ Start with [building Forgra and running Ask](cli.md#first-run). For a guided set
 | Change task execution or artifact semantics | [Workflows](workflows.md) |
 | Change git isolation, delivery, or cleanup | [Worktrees](worktrees.md) |
 | Change workspace persistence or UI scheduling | [TUI](tui.md) |
-| Change tracker sync, trust, labels, or PR publication | [Connectors](connectors.md) |
+| Change tracker sync, labels, or PR publication | [Connectors](connectors.md) |
 | Change the automation operator | [Automation](automation.md) |
 | Reproduce a Codex integration regression | [Codex workflow harness](codex-workflow-harness.md) |
 | Plan a behavior-preserving simplification | [Simplification](simplify.md) |

@@ -7,14 +7,14 @@
 //! child, process tree, routed connection, and the bounded,
 //! secret-redacted stderr buffer. It never runs on the UI thread.
 
-use super::run::{Attached, Chat};
+use super::policy::Policy;
+use super::run::Attached;
 use super::transport::RoutedConnection;
 use super::{HostKind, serve_command};
 use crate::bounded_process::{AsyncProcessTree, ProcessTermination};
 #[cfg(not(test))]
 use crate::commands::resolve_muse;
 use crate::log_redaction::{StderrObjects, redact_secrets};
-use crate::muse_trust::Policy;
 use crate::project_environment::ProjectCommandEnvironment;
 use anyhow::{Context, Result};
 use camino::Utf8PathBuf;
@@ -201,17 +201,4 @@ impl PersistentHost {
         let _ = timeout(Duration::from_secs(1), self.child.wait()).await;
         Ok(())
     }
-}
-
-/// Verify chat-side authorization without touching the UI thread.
-/// Provider answers use the same check and never bundle a grant.
-pub(crate) fn verify_chat(
-    chat: &Option<&mut dyn Chat>,
-    req: &crate::harness_adapters::HarnessRequest,
-    policy: &Policy,
-) -> Result<()> {
-    if let Some(host) = chat.as_ref() {
-        host.verify_permissions()?;
-    }
-    policy.recheck(req, true)
 }

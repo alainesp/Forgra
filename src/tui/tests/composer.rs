@@ -117,7 +117,6 @@ fn interactive_composer_plan_and_review_presets_use_read_only_intent() {
         &root,
         InteractiveLaunchOptions {
             skill_source: None,
-            opencode_approval: None,
             permissions: None,
             agent_selection: None,
             provider_command: false,
@@ -147,7 +146,6 @@ fn interactive_composer_plan_and_review_presets_use_read_only_intent() {
         &root,
         InteractiveLaunchOptions {
             skill_source: None,
-            opencode_approval: None,
             permissions: None,
             agent_selection: None,
             provider_command: false,

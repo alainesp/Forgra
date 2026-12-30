@@ -525,82 +525,6 @@ fn form_identity(dialog: &AcpDialog) -> String {
     format!("{:x}", Sha256::digest(dialog.params.to_string()))
 }
 
-fn is_affirmative_permission(dialog: &AcpDialog, reply: &Value) -> bool {
-    if reply["outcome"]["outcome"] != "selected" {
-        return false;
-    }
-    let Some(id) = reply["outcome"]["optionId"].as_str() else {
-        return false;
-    };
-    dialog.params["options"].as_array().is_some_and(|options| {
-        options
-            .iter()
-            .any(|option| option["optionId"] == id && option["kind"] == "allow_once")
-    })
-}
-
-/// Re-authorize a writable Full Access workflow turn at answer time.
-/// Read-only turns keep their documented managed-agent behavior.
-fn recheck_workflow_trust(request: &HarnessRequest, cwd: Option<&camino::Utf8Path>) -> bool {
-    use crate::workflows::types::{HarnessKind, PermissionPosture};
-    if !request.options.full_access_requested() {
-        return true;
-    }
-    let cwd = cwd.unwrap_or(request.cwd.as_path());
-    let role = request.harness_role;
-    if request.permission != PermissionPosture::WorkspaceWrite {
-        // OpenCode Ask Full Access is a scoped consent even on read-only turns.
-        if request.harness.real_kind() == HarnessKind::OpenCode
-            && role == Some(crate::workflows::types::HarnessRole::WorkflowAsk)
-        {
-            return crate::git::GitRepo::verified_state_root(cwd)
-                .and_then(|root| crate::opencode_trust::ask::require(&root, false))
-                .is_ok();
-        }
-        return true;
-    }
-    let result = match request.harness.real_kind() {
-        HarnessKind::Claude => {
-            let Some(role) = role else { return false };
-            let root = match crate::git::GitRepo::verified_state_root(cwd) {
-                Ok(root) => root,
-                Err(_) => return false,
-            };
-            match crate::claude_trust::update(&root, crate::claude_trust::Action::Inspect, None) {
-                Ok(grants) => grants.require_full(role, &request.options, false),
-                Err(error) => Err(error),
-            }
-        }
-        HarnessKind::Copilot => {
-            crate::copilot_trust::authorize(cwd, role, false, &request.options).map(|_| ())
-        }
-        HarnessKind::OpenCode => {
-            let Some(role) = role else { return false };
-            match crate::opencode_trust::AgentScope::load(
-                cwd,
-                role,
-                request.options.opencode_agent.as_deref(),
-            ) {
-                Ok(scope) => scope.require_full_access(),
-                Err(error) => Err(error),
-            }
-        }
-        HarnessKind::Antigravity => {
-            let Some(role) = role else { return false };
-            let root = match crate::git::GitRepo::verified_state_root(cwd) {
-                Ok(root) => root,
-                Err(_) => return false,
-            };
-            match crate::antigravity_trust::load(&root) {
-                Ok(grants) => grants.require_workflow(&root, role, &request.options),
-                Err(error) => Err(error),
-            }
-        }
-        _ => return true,
-    };
-    result.is_ok()
-}
-
 fn fingerprint(dialog: &AcpDialog, request: &HarnessRequest) -> Option<String> {
     let action = &dialog.params["toolCall"];
     let raw = &action["rawInput"];
@@ -812,21 +736,6 @@ impl Host for WorkflowHost<'_> {
     fn role(&self) -> Option<crate::workflows::types::HarnessRole> {
         self.request.harness_role
     }
-    fn trust_root(&self) -> Option<Utf8PathBuf> {
-        self.request
-            .execution
-            .workspace
-            .catalog_root
-            .clone()
-            .or_else(|| {
-                self.request
-                    .execution
-                    .workspace
-                    .workspace_writable_root
-                    .clone()
-            })
-            .or(Some(self.request.cwd.clone()))
-    }
 
     fn provider_defaults(&self) -> bool {
         self.request.execution.workspace.provider_defaults
@@ -867,9 +776,20 @@ impl Host for WorkflowHost<'_> {
         harness_idle_recovery_continuation(self.request)
     }
     fn session(&mut self, s: &Session) -> Result<()> {
-        if let Some(root) = self.trust_root()
-            && let Err(error) = crate::harness_catalog::persist_acp_session_catalog(&root, s)
-        {
+        let catalog_root = self
+            .request
+            .execution
+            .workspace
+            .catalog_root
+            .as_deref()
+            .or(self
+                .request
+                .execution
+                .workspace
+                .workspace_writable_root
+                .as_deref())
+            .unwrap_or(self.request.cwd.as_path());
+        if let Err(error) = crate::harness_catalog::persist_acp_session_catalog(catalog_root, s) {
             self.event(crate::artifacts::TranscriptEvent::tool_output(
                 Some(format!("{}/catalog", s.provider().command_name())),
                 Some(s.provider().display_name().into()),
@@ -1017,18 +937,7 @@ impl Host for WorkflowHost<'_> {
         Ok(())
     }
     fn immediate_answer(&mut self, dialog: &AcpDialog) -> Result<Option<Value>> {
-        let reply = workflow_immediate_answer_inner(self, dialog)?;
-        // Recheck trust before sending any affirmative answer; a grant
-        // revoked (or made stale) since the turn was authorized must not
-        // send the stale approval.
-        if dialog.question.kind == HarnessQuestionKind::AcpPermission
-            && let Some(value) = &reply
-            && is_affirmative_permission(dialog, value)
-            && !recheck_workflow_trust(self.request, self.session.as_ref().map(|s| s.cwd.as_path()))
-        {
-            return Ok(Some(json!({"outcome":{"outcome":"cancelled"}})));
-        }
-        Ok(reply)
+        workflow_immediate_answer_inner(self, dialog)
     }
 
     async fn finish_prompt(&mut self, text: &mut String) -> Result<PromptAction> {
@@ -1288,7 +1197,7 @@ pub(super) async fn execute(request: HarnessRequest) -> Result<HarnessResponse> 
         anyhow::ensure!(
             request.permission == PermissionPosture::WorkspaceWrite
                 && request.mode == crate::workflows::types::StepMode::Mutating,
-            "Copilot skills require a trusted writable workflow step"
+            "Copilot skills require a writable workflow step"
         );
         let root = request
             .execution
@@ -1416,7 +1325,7 @@ pub(super) async fn execute(request: HarnessRequest) -> Result<HarnessResponse> 
                 || (request.harness.real_kind() == HarnessKind::Copilot
                     && request
                         .harness_role
-                        .is_some_and(crate::copilot_trust::restricted))
+                        .is_some_and(crate::acp::copilot::restricted))
                 || approval.sandbox == CodexSandboxMode::ReadOnly,
             approval,
             plan: markdown_plan,

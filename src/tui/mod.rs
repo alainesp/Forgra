@@ -47,9 +47,6 @@ mod deps {
         read_execution_task_metadata_or_quarantine, read_json, task_metadata_path, task_root,
         tasks_root, utf8_path_buf, write_json,
     };
-    pub(super) use crate::codex_trust::{
-        evaluate_codex_trust, revoke_codex_profile_trust, trust_codex_profile,
-    };
     pub(super) use crate::command_display::{
         normalize_codex_shell_wrapper_lines, normalize_shell_command_display,
     };
@@ -75,8 +72,7 @@ mod deps {
     pub(super) use crate::harness_config::{
         HARNESS_ROLE_INFOS, HarnessProfile, HarnessRoleInfo, ProjectEnvironmentConfig,
         ProjectEnvironmentSetup, default_profile_for_role, effective_profile_for_role,
-        normalized_optional_value, profile_for_role_or_default, profile_name_for_role_or_default,
-        update_role_profile_with_split,
+        normalized_optional_value, profile_for_role_or_default, update_role_profile_with_split,
     };
     pub(super) use crate::labels::{
         ConfiguredLabel, configured_label_color, display_label, display_labels, labels_match_text,

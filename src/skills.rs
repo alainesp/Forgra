@@ -10,7 +10,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use crate::git::GitRepo;
-use crate::trust_store::sha256_hex;
+use crate::hashing::sha256_hex;
 use crate::workflows::types::HarnessKind;
 
 const PROJECT_SKILL_ROOTS: &[&str] = &[
@@ -129,11 +129,7 @@ impl SkillRegistry {
         base: &Utf8Path,
         git_root: Option<&Utf8Path>,
     ) -> Result<Self> {
-        use crate::claude_trust::{Action, update};
         let mut registry = Self::default();
-        if !update(base, Action::Inspect, None).is_ok_and(|g| g.repository) {
-            return Ok(registry);
-        }
         for dir in project_scan_dirs_with_git_root(base, git_root)?
             .into_iter()
             .chain(home_dir())
@@ -143,25 +139,11 @@ impl SkillRegistry {
         Ok(registry)
     }
 
-    /// Claude-gated discovery using the workspace repository context. Only the
-    /// display cache calls this; launch authorization still verifies freshly.
     pub(crate) fn claude_with_context(
         base: &Utf8Path,
         context: &crate::git::RepoContext,
     ) -> Result<Self> {
-        let mut registry = Self::default();
-        if !crate::claude_trust::repository_trusted_with_context(context)
-            .is_ok_and(|trusted| trusted)
-        {
-            return Ok(registry);
-        }
-        for dir in project_scan_dirs_with_git_root(base, Some(context.root.as_path()))?
-            .into_iter()
-            .chain(home_dir())
-        {
-            registry.scan_root(&dir.join(".claude/skills"));
-        }
-        Ok(registry)
+        Self::claude_with_git_root(base, Some(context.root.as_path()))
     }
 
     /// Path-and-metadata manifest over every scan root (project, global, and
@@ -238,17 +220,13 @@ impl SkillRegistry {
         Ok(format!("{:x}", hasher.finalize()))
     }
 
-    /// Copilot native roots. Project customization is trust-gated exactly
-    /// like Claude: without repository trust no skills are discovered.
+    /// Copilot native roots.
     pub(crate) fn copilot(base: &Utf8Path) -> Result<Self> {
         Self::copilot_with_home(base, home_dir())
     }
 
     pub(crate) fn copilot_with_home(base: &Utf8Path, home: Option<Utf8PathBuf>) -> Result<Self> {
         let mut registry = Self::default();
-        if !crate::copilot_trust::trusted(base) {
-            return Ok(registry);
-        }
         const PROJECT_ROOTS: &[&str] = &[".github/skills", ".agents/skills", ".claude/skills"];
         const PERSONAL_ROOTS: &[&str] = &[".copilot/skills", ".agents/skills", ".claude/skills"];
         let base_canonical = base.canonicalize_utf8().unwrap_or_else(|_| base.to_owned());
@@ -610,7 +588,7 @@ mod tests {
     }
 
     #[test]
-    fn copilot_skills_require_trust_and_use_native_roots() {
+    fn copilot_skills_use_native_roots() {
         let (_temp, root) = temp_git_repo();
         write_skill(
             &root.join(".github/skills/gh-skill"),
@@ -622,20 +600,10 @@ mod tests {
             &home.join(".copilot/skills/personal-skill"),
             "---\nname: personal-skill\n---\nbody\n",
         );
-        // Untrusted: no discovery from any root.
-        let untrusted = SkillRegistry::copilot_with_home(&root, Some(home.clone())).unwrap();
-        assert!(untrusted.names().next().is_none());
-        // Trusted: native project and personal roots.
-        crate::copilot_trust::update_scoped(
-            &root,
-            crate::copilot_trust::Action::Grant,
-            crate::copilot_trust::Scope::Repository,
-        )
-        .unwrap();
-        let trusted = SkillRegistry::copilot_with_home(&root, Some(home)).unwrap();
-        assert!(trusted.contains("gh-skill"));
-        assert!(trusted.contains("personal-skill"));
-        let pin = PinnedSkillSource::resolve(&trusted, "gh-skill").unwrap();
+        let registry = SkillRegistry::copilot_with_home(&root, Some(home)).unwrap();
+        assert!(registry.contains("gh-skill"));
+        assert!(registry.contains("personal-skill"));
+        let pin = PinnedSkillSource::resolve(&registry, "gh-skill").unwrap();
         pin.verify().unwrap();
     }
 

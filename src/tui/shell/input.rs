@@ -973,14 +973,6 @@ impl TuiApp {
             }
             return Ok(false);
         }
-        if matches!(self.opencode_view, Some(opencode::View::Trust(..)))
-            && self.select_visible_modal_dialog().is_none()
-        {
-            if let Err(e) = self.chat_dialog_mouse(mouse, app_tx) {
-                self.error_message = Some(format!("{e:#}"));
-            }
-            return Ok(false);
-        }
         if matches!(mouse.kind, MouseEventKind::Down(MouseButton::Left))
             && self
                 .tree
@@ -2397,20 +2389,6 @@ impl TuiApp {
                         }
                         self.execute_palette_entry(entry, app_tx);
                     }
-                }
-            }
-            PopoverHitKind::TrustOption(index) => {
-                if let Some(SettingsPopover::Trust {
-                    providers,
-                    provider_index,
-                    selected,
-                    ..
-                }) = &mut self.settings.popover
-                    && providers
-                        .get(*provider_index)
-                        .is_some_and(|provider| index < provider.scopes.len())
-                {
-                    *selected = index;
                 }
             }
             PopoverHitKind::AutoReviewReworksOption(index) => {

@@ -24,9 +24,7 @@ use crate::github::{
 };
 use crate::harness_adapters::{FakeAction, FakeHarnessAdapter};
 use crate::test_support::{commit_all, dead_test_pid, temp_git_repo, temp_utf8_dir};
-use crate::workflows::types::{
-    HarnessKind, HarnessRole, RunTestsResult, Step, ToolSpec, WorkflowGraph,
-};
+use crate::workflows::types::{HarnessKind, RunTestsResult, Step, ToolSpec, WorkflowGraph};
 
 use super::*;
 
@@ -200,12 +198,6 @@ fn configure_local_origin(root: &Utf8Path) -> Utf8PathBuf {
     crate::git::run_git_checked_at(root, ["init", "--bare", remote.as_str()]).unwrap();
     crate::git::run_git_checked_at(root, ["remote", "add", "origin", remote.as_str()]).unwrap();
     remote
-}
-
-fn write_codex_trust_queue_config(root: &Utf8Path, text: &str) {
-    let path = crate::harness_config::config_path(root);
-    fs::create_dir_all(path.parent().unwrap()).unwrap();
-    fs::write(path, text).unwrap();
 }
 
 fn write_test_drain_lock(store: &QueueStore, value: serde_json::Value) {

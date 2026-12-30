@@ -12,15 +12,10 @@ pub(in crate::tui) struct OpenCodeLimitsContext {
     interactive_harness: InteractiveHarness,
     workflow_harness_overrides: Vec<(String, String, HarnessKind)>,
     config: crate::harness_config::ForgraConfig,
-    trust_path: Option<Utf8PathBuf>,
-    repository_trusted: bool,
-    untrusted_full_access_profiles: BTreeSet<String>,
-    affected_roles: BTreeSet<HarnessRole>,
 }
 
 impl OpenCodeLimitsContext {
     pub(in crate::tui) fn from_app(app: &TuiApp) -> Self {
-        let trust = app.opencode_trust_evaluation.as_ref();
         let workflow_harness_overrides = app
             .workflow_overrides
             .iter()
@@ -38,14 +33,6 @@ impl OpenCodeLimitsContext {
             interactive_harness: app.composer.interactive_harness,
             workflow_harness_overrides,
             config: app.forgra_config.clone(),
-            trust_path: trust.map(|evaluation| evaluation.trust_path.clone()),
-            repository_trusted: trust.is_some_and(|evaluation| evaluation.repository_trusted),
-            untrusted_full_access_profiles: trust
-                .map(|evaluation| evaluation.untrusted_full_access_profiles.clone())
-                .unwrap_or_default(),
-            affected_roles: trust
-                .map(|evaluation| evaluation.affected_roles.clone())
-                .unwrap_or_default(),
         }
     }
 }
@@ -1657,10 +1644,6 @@ mod tests {
             interactive_harness: InteractiveHarness::OpenCode,
             workflow_harness_overrides: Vec::new(),
             config: config.clone(),
-            trust_path: None,
-            repository_trusted: false,
-            untrusted_full_access_profiles: Default::default(),
-            affected_roles: Default::default(),
         };
         limits.observe_context(context.clone());
         let now = Instant::now();

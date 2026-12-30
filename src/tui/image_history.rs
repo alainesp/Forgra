@@ -6,7 +6,7 @@ use crate::{
     artifacts::{
         ArtifactStore, TranscriptEvent, task_root, write_atomic_bytes_noclobber, write_json,
     },
-    trust_store::sha256_hex,
+    hashing::sha256_hex,
 };
 use anyhow::{Context, Result, bail, ensure};
 use camino::{Utf8Path, Utf8PathBuf};

@@ -8,6 +8,7 @@ mod events;
 pub(crate) mod fixture;
 mod history;
 mod host;
+pub(crate) mod policy;
 mod recovery;
 mod run;
 pub(crate) use chat_record::ChatRecord;
@@ -15,11 +16,9 @@ pub(crate) use chat_worker::{
     ChatSink, ChatWorker, PromptIntent, UnconfirmedRetry, WorkerOutcome, WorkerSnapshot,
     shutdown_worker,
 };
+pub(crate) use policy::{Policy, SHELL_WARNING};
 pub(crate) use recovery::Recovery;
-pub(crate) use run::{
-    BACKGROUND_KEY_PREFIX, CatchUpMessage, Chat, Outcome, consent, consent_approved, execute, fork,
-    validate_workspace,
-};
+pub(crate) use run::{BACKGROUND_KEY_PREFIX, CatchUpMessage, Chat, Outcome, execute, fork};
 mod transport;
 pub(crate) mod usage;
 
@@ -376,7 +375,7 @@ async fn probe(
 enum HostKind<'a> {
     Probe,
     Fork,
-    Execution(&'a crate::muse_trust::Policy),
+    Execution(&'a Policy),
 }
 
 fn serve_command(exe: &Path, host: HostKind<'_>) -> tokio::process::Command {
@@ -531,17 +530,7 @@ pub(crate) async fn diagnose(detected: HarnessCapability) -> HarnessCapability {
             crate::workflows::types::HarnessKind::Muse.display_name()
         ),
     };
-    let trust = std::env::current_dir()
-        .ok()
-        .and_then(|cwd| camino::Utf8PathBuf::from_path_buf(cwd).ok())
-        .and_then(|path| crate::muse_trust::status(&path).ok());
-    let grants = trust
-        .as_ref()
-        .map_or("repository grants unknown", |(info, _)| info);
-    let posture = format!(
-        "Muse OS sandbox disabled (--disable-sandbox). {} {grants}.",
-        crate::muse_trust::SHELL_WARNING
-    );
+    let posture = format!("Muse OS sandbox disabled (--disable-sandbox). {SHELL_WARNING}");
     let started = tokio::time::Instant::now();
     let Ok(exe) = resolve_muse() else {
         log_failure(1, Stage::Launcher, started, Failure::Launcher, false);
@@ -569,8 +558,7 @@ pub(crate) async fn diagnose(detected: HarnessCapability) -> HarnessCapability {
                 "unknown (no current Muse subscription evidence)"
             }
             .into();
-            report.available =
-                allowance.is_some() && trust.as_ref().is_some_and(|(_, ready)| *ready);
+            report.available = allowance.is_some();
             report.adapter = format!(
                 "MSP v1 epoch 2, conservative mode verified, {n} provider models. {posture} {}",
                 allowance

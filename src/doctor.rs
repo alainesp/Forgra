@@ -12,12 +12,9 @@ use crate::bounded_process::{
     DOCTOR_PROBE_TIMEOUT, ProcessOptions, ProcessTermination, run_blocking_command,
 };
 use crate::codex_process_pool::CodexProcessPool;
-use crate::codex_trust::evaluate_codex_trust;
 use crate::commands::resolve_command;
-use crate::connectors::collect_jira_host_trust_warnings;
 use crate::crash::{CrashSummary, recent_crashes_for_current_dir};
 use crate::git::GitRepo;
-use crate::harness_config::load_validated_forgra_config;
 use crate::workflows::types::HarnessKind;
 
 #[derive(Debug, Clone, Serialize)]
@@ -61,7 +58,6 @@ impl HarnessCapability {
         } else if self.auth.contains("sign-in")
             || self.auth.contains("codex login")
             || self.auth.contains("authentication required")
-            || self.auth.contains("trust")
         {
             Readiness::Attention
         } else if !self.available {
@@ -83,7 +79,6 @@ impl HarnessCapability {
 pub struct DoctorReport {
     pub tools: Vec<ToolCheck>,
     pub harnesses: Vec<HarnessCapability>,
-    pub config_trust_warnings: Vec<String>,
     pub recent_crashes: Vec<CrashSummary>,
 }
 
@@ -141,7 +136,6 @@ pub fn run_doctor_with_options(options: DoctorOptions) -> DoctorReport {
             .copied()
             .map(|harness| check_harness(harness, options))
             .collect(),
-        config_trust_warnings: collect_config_trust_warnings(),
         recent_crashes: recent_crashes_for_current_dir(),
     }
 }
@@ -173,14 +167,6 @@ pub fn format_report(report: &DoctorReport) -> String {
             harness.auth, harness.adapter
         );
     }
-    out.push_str("\nConfig Trust\n");
-    if report.config_trust_warnings.is_empty() {
-        out.push_str("  ok\n");
-    } else {
-        for warning in &report.config_trust_warnings {
-            let _ = writeln!(out, "  warning {warning}");
-        }
-    }
     out.push_str("\nRecent Crashes\n");
     if report.recent_crashes.is_empty() {
         out.push_str("  none\n");
@@ -195,126 +181,6 @@ pub fn format_report(report: &DoctorReport) -> String {
         }
     }
     out
-}
-
-fn collect_config_trust_warnings() -> Vec<String> {
-    let Ok(cwd) = current_utf8_dir() else {
-        return Vec::new();
-    };
-    let Ok(Some(repo)) = GitRepo::discover(&cwd) else {
-        return Vec::new();
-    };
-    let config = load_validated_forgra_config(&repo.root).ok();
-    let mut warnings = config
-        .as_ref()
-        .and_then(|config| {
-            evaluate_codex_trust(&repo.root, config)
-                .map(|evaluation| evaluation.warnings)
-                .ok()
-        })
-        .unwrap_or_default();
-    if let Some(config) = &config {
-        warnings.extend(
-            crate::opencode_trust::evaluate_opencode_trust(&repo.root, config)
-                .map(|evaluation| evaluation.warnings)
-                .unwrap_or_default(),
-        );
-        use crate::harness_adapters::ApprovalPolicy;
-        let uses = |kind: HarnessKind| {
-            config
-                .harness_profiles
-                .values()
-                .any(|profile| profile.harness.real_kind() == kind)
-        };
-        let uses_full = |kind: HarnessKind| {
-            config.harness_profiles.values().any(|profile| {
-                profile.harness.real_kind() == kind
-                    && profile.approval_policy == Some(ApprovalPolicy::FullAccess)
-            })
-        };
-        if uses(HarnessKind::Antigravity) {
-            if !crate::antigravity_trust::trusted(&repo.root) {
-                warnings.push(
-                    "Antigravity writable profiles need repository trust; run `forgra trust antigravity grant repository`."
-                        .into(),
-                );
-            }
-            if uses_full(HarnessKind::Antigravity)
-                && !crate::antigravity_trust::load(&repo.root)
-                    .is_ok_and(|g| g.enabled(crate::antigravity_trust::Scope::WorkflowFullAccess))
-            {
-                warnings.push(
-                    "Antigravity Full Access profiles are configured without a grant; run `forgra trust antigravity grant workflow-full-access`."
-                        .into(),
-                );
-            }
-        }
-        if uses(HarnessKind::Claude) {
-            let grants =
-                crate::claude_trust::update(&repo.root, crate::claude_trust::Action::Inspect, None)
-                    .ok();
-            if !grants
-                .as_ref()
-                .is_some_and(|g| g.enabled(crate::claude_trust::Scope::Repository))
-            {
-                warnings.push(
-                    "Claude Code writable profiles need repository trust; run `forgra trust claude grant repository`."
-                        .into(),
-                );
-            }
-            if uses_full(HarnessKind::Claude)
-                && !grants
-                    .as_ref()
-                    .is_some_and(|g| g.enabled(crate::claude_trust::Scope::WorkflowFullAccess))
-            {
-                warnings.push(
-                    "Claude Code Full Access profiles are configured without a grant; run `forgra trust claude grant workflow-full-access`."
-                        .into(),
-                );
-            }
-        }
-        if uses(HarnessKind::Copilot) {
-            if !crate::copilot_trust::trusted(&repo.root) {
-                warnings.push(
-                    "Copilot writable profiles need repository trust; run `forgra trust copilot grant repository`."
-                        .into(),
-                );
-            }
-            if uses_full(HarnessKind::Copilot)
-                && !crate::copilot_trust::snapshot(&repo.root)
-                    .is_some_and(|g| g.enabled(crate::copilot_trust::Scope::WorkflowFullAccess))
-            {
-                warnings.push(
-                    "Copilot Full Access profiles are configured without a grant; run `forgra trust copilot grant workflow-full-access`."
-                        .into(),
-                );
-            }
-        }
-        if uses(HarnessKind::Muse) {
-            let grants = crate::muse_trust::Grants::for_verified_root(&repo.root).ok();
-            if !grants
-                .as_ref()
-                .is_some_and(|g| g.enabled(crate::muse_trust::Scope::Workspace))
-            {
-                warnings.push(
-                    "Muse writable profiles need workspace trust; run `forgra trust muse grant workspace`."
-                        .into(),
-                );
-            }
-            if uses_full(HarnessKind::Muse)
-                && !grants
-                    .as_ref()
-                    .is_some_and(|g| g.enabled(crate::muse_trust::Scope::WorkflowFullAccess))
-            {
-                warnings.push(
-                    "Muse Full Access profiles are configured without a grant; run `forgra trust muse grant workflow-full-access`."
-                        .into(),
-                );
-            }
-        }
-    }
-    warnings.extend(collect_jira_host_trust_warnings(&repo.root));
-    warnings
 }
 
 fn push_command_status(
@@ -383,7 +249,7 @@ fn muse_capability(path: Option<std::path::PathBuf>, version: Option<String>) ->
         adapter: format!(
             "{}. {}",
             harness_adapter_detail(HarnessKind::Muse).unwrap(),
-            crate::muse_trust::SHELL_WARNING
+            crate::muse::SHELL_WARNING
         ),
     }
 }
@@ -448,7 +314,6 @@ fn check_harness(harness: HarnessKind, options: DoctorOptions) -> HarnessCapabil
     }
     let status = command_status(harness.command_name(), VERSION_ARGS);
     if harness.real_kind() == HarnessKind::Copilot {
-        let trusted = current_utf8_dir().is_ok_and(|cwd| crate::copilot_trust::trusted(&cwd));
         let probe = if status.version.is_some() {
             std::thread::spawn(|| -> anyhow::Result<_> {
                 tokio::runtime::Builder::new_current_thread()
@@ -471,7 +336,7 @@ fn check_harness(harness: HarnessKind, options: DoctorOptions) -> HarnessCapabil
                 Err(error) => crate::log_redaction::redact_secrets(&format!("{error:#}")),
             },
             adapter: format!(
-                "{} · repository trusted {trusted} · writable shell sandbox unconfirmed",
+                "{} · writable shell sandbox unconfirmed",
                 harness_adapter_detail(harness).unwrap()
             ),
         };
@@ -544,20 +409,7 @@ fn opencode_diagnostics(acp_available: bool, auth: &mut &str) -> String {
                 _ => " · ACP handshake unverified",
             });
         }
-        let (config, warning) = crate::harness_config::load_forgra_config(&root);
-        if let Ok(trust) = crate::opencode_trust::evaluate_opencode_trust(&root, &config) {
-            let full = if trust.has_untrusted_full_access() {
-                "missing profile authorization"
-            } else if crate::opencode_trust::launch_trust_for_repo(&root).full_access {
-                "acknowledged"
-            } else {
-                "not granted"
-            };
-            details.push_str(&format!(
-                " · repository trusted {} · Full Access {full}",
-                trust.repository_trusted
-            ));
-        }
+        let (_, warning) = crate::harness_config::load_forgra_config(&root);
         let (catalog, error) = crate::harness_catalog::load_tui_model_catalog(&root);
         let entry = catalog.harness(HarnessKind::OpenCode);
         details.push_str(&format!(
@@ -593,13 +445,9 @@ fn codex_harness_capability_from_probe(
 ) -> HarnessCapability {
     let (available, auth) = match probe {
         Some(Ok(auth)) => (true, format!("app-server account/read: {auth}")),
-        Some(Err(error)) => (
+        Some(Err(_)) => (
             status.path.is_some(),
-            if error.to_lowercase().contains("trust") {
-                "Check repository trust in Codex before retrying".into()
-            } else {
-                "codex app-server unavailable, account unknown".into()
-            },
+            "codex app-server unavailable, account unknown".into(),
         ),
         None => (false, "codex command not found on PATH".to_owned()),
     };
@@ -623,15 +471,13 @@ fn harness_adapter_detail(harness: HarnessKind) -> Option<&'static str> {
         HarnessKind::Antigravity => Some(
             "agy acp (ACP v1), --sandbox for read-only roles unless Full Access is selected, sign in with agy acp --login",
         ),
-        HarnessKind::Claude => {
-            Some("Claude Code (embedded ACP v1), restricted inspection, forgra trust claude")
-        }
+        HarnessKind::Claude => Some("Claude Code (embedded ACP v1), restricted inspection"),
         HarnessKind::Copilot => Some("copilot --acp --stdio (ACP v1, minimum 1.0.129)"),
         HarnessKind::Muse => {
             Some("muse serve --disable-sandbox (MSP), run CLI Doctor for a live probe")
         }
         HarnessKind::OpenCode => Some(
-            "opencode acp (ACP v1), OPENCODE_CONFIG_CONTENT read-only agent for read-only roles, repository trust with forgra trust opencode",
+            "opencode acp (ACP v1), OPENCODE_CONFIG_CONTENT read-only agent for read-only roles",
         ),
         HarnessKind::FakeCodex
         | HarnessKind::FakeAntigravity
@@ -770,8 +616,7 @@ mod tests {
 
     use tempfile::tempdir;
 
-    use crate::artifacts::forgra_root;
-    use crate::test_support::{ENV_LOCK, temp_git_repo};
+    use crate::test_support::ENV_LOCK;
 
     use super::*;
 
@@ -820,7 +665,7 @@ mod tests {
                 (
                     HarnessKind::OpenCode,
                     "opencode",
-                    "opencode acp (ACP v1), OPENCODE_CONFIG_CONTENT read-only agent for read-only roles, repository trust with forgra trust opencode",
+                    "opencode acp (ACP v1), OPENCODE_CONFIG_CONTENT read-only agent for read-only roles",
                 ),
                 (
                     HarnessKind::Muse,
@@ -830,7 +675,7 @@ mod tests {
                 (
                     HarnessKind::Claude,
                     "claude",
-                    "Claude Code (embedded ACP v1), restricted inspection, forgra trust claude"
+                    "Claude Code (embedded ACP v1), restricted inspection"
                 ),
                 (
                     HarnessKind::Copilot,
@@ -1001,7 +846,7 @@ mod tests {
         assert_eq!(installed.version.as_deref(), Some("Muse Code 1.0"));
         assert_eq!(installed.auth, "unknown");
         assert!(installed.adapter.contains("--disable-sandbox"));
-        assert!(installed.adapter.contains(crate::muse_trust::SHELL_WARNING));
+        assert!(installed.adapter.contains(crate::muse::SHELL_WARNING));
         assert_eq!(installed.readiness(), Readiness::Ready);
 
         let unconfirmed = muse_capability(Some("fake-muse".into()), None);
@@ -1153,7 +998,6 @@ mod tests {
         let report = DoctorReport {
             tools: vec![],
             harnesses: vec![capability],
-            config_trust_warnings: vec![],
             recent_crashes: vec![],
         };
 
@@ -1185,7 +1029,6 @@ mod tests {
         let text = format_report(&DoctorReport {
             tools: vec![],
             harnesses: vec![capability],
-            config_trust_warnings: vec![],
             recent_crashes: vec![],
         });
         assert!(text.contains("check   muse"));
@@ -1214,7 +1057,6 @@ mod tests {
                 auth: "auth text".to_owned(),
                 adapter: "adapter text".to_owned(),
             }],
-            config_trust_warnings: vec!["untrusted repo Codex dangerous config ignored".to_owned()],
             recent_crashes: vec![CrashSummary {
                 path: ".forgra/crashes/1-2.md".to_owned(),
                 timestamp_utc: "1970-01-01T00:00:00Z".to_owned(),
@@ -1232,44 +1074,10 @@ mod tests {
         assert!(text.contains("missing"));
         assert!(text.contains("auth: auth text"));
         assert!(text.contains("adapter: adapter text"));
-        assert!(text.contains("Config Trust"));
-        assert!(text.contains("untrusted repo Codex dangerous config ignored"));
+        assert!(!text.contains("Config Trust"));
         assert!(text.contains("Recent Crashes"));
         assert!(text.contains("panic pid=2 boom"));
         assert!(text.contains(".forgra/crashes/1-2.md"));
-    }
-
-    #[test]
-    fn doctor_config_trust_warns_for_untrusted_jira_custom_host_until_trusted() {
-        let _env = ENV_LOCK.lock().expect("environment lock");
-        let (_temp, root) = temp_git_repo();
-        fs::create_dir_all(forgra_root(&root)).unwrap();
-        fs::write(
-            forgra_root(&root).join("tui.json"),
-            r#"{
-  "connectors": {
-    "trackers": {
-      "jira-main": {
-        "enabled": true,
-        "provider": "jira",
-        "site_url": "https://jira.example.test",
-        "project_key": "FGR"
-      }
-    }
-  }
-}"#,
-        )
-        .unwrap();
-        let _cwd = CurrentDirGuard::enter(&root);
-
-        let warnings = collect_config_trust_warnings();
-        assert!(warnings.iter().any(|warning| {
-            warning.contains("jira-main") && warning.contains("forgra trust jira-host")
-        }));
-
-        crate::connectors::trust_jira_host(&root, "https://jira.example.test").unwrap();
-        let warnings = collect_config_trust_warnings();
-        assert!(!warnings.iter().any(|warning| warning.contains("jira-main")));
     }
 
     #[test]
@@ -1474,24 +1282,6 @@ mod tests {
         permissions.set_mode(0o755);
         fs::set_permissions(&path, permissions).unwrap();
         path
-    }
-
-    struct CurrentDirGuard {
-        previous: PathBuf,
-    }
-
-    impl CurrentDirGuard {
-        fn enter(path: &camino::Utf8Path) -> Self {
-            let previous = std::env::current_dir().unwrap();
-            std::env::set_current_dir(path.as_std_path()).unwrap();
-            Self { previous }
-        }
-    }
-
-    impl Drop for CurrentDirGuard {
-        fn drop(&mut self) {
-            std::env::set_current_dir(&self.previous).unwrap();
-        }
     }
 
     #[cfg(windows)]

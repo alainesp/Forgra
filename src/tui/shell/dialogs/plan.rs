@@ -129,9 +129,7 @@ impl CheckpointBody {
                             assessment: a.clone(),
                             question: path,
                             restored: original.is_some_and(|s| s.pending_question.is_none()),
-                            markdown_digest: crate::trust_store::sha256_hex(
-                                doc.markdown.as_bytes(),
-                            ),
+                            markdown_digest: crate::hashing::sha256_hex(doc.markdown.as_bytes()),
                         }));
                     }
                 }

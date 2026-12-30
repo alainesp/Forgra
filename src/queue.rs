@@ -19,9 +19,6 @@ use crate::artifacts::{
     task_metadata_path, tasks_root, utf8_path_buf, write_atomic_text, write_json,
 };
 use crate::codex_process_pool::CodexProcessPool;
-use crate::codex_trust::{
-    CodexTrustEvaluation, codex_trust_warning_is_obsolete, evaluate_codex_trust,
-};
 use crate::conflict_resolution_prompt::{
     ConflictResolutionPromptInput, ConflictTaskContext, conflict_resolution_prompt_values,
     task_conflict_context,
@@ -1163,51 +1160,6 @@ impl QueueStore {
             item.warnings.dedup();
         }
         write_json(self.item_path(item.id), &item)
-    }
-
-    pub fn scrub_obsolete_codex_trust_warnings(
-        &self,
-        evaluation: &CodexTrustEvaluation,
-    ) -> Result<usize> {
-        self.scrub_obsolete_trust_warnings(|warnings| {
-            filter_obsolete_trust_warnings(warnings, |warning| {
-                codex_trust_warning_is_obsolete(warning, evaluation)
-            })
-        })
-    }
-
-    pub fn scrub_obsolete_opencode_trust_warnings(
-        &self,
-        evaluation: &crate::opencode_trust::OpenCodeTrustEvaluation,
-    ) -> Result<usize> {
-        self.scrub_obsolete_trust_warnings(|warnings| {
-            filter_obsolete_trust_warnings(warnings, |warning| {
-                crate::opencode_trust::opencode_trust_warning_is_obsolete(warning, evaluation)
-            })
-        })
-    }
-
-    fn scrub_obsolete_trust_warnings(
-        &self,
-        filter: impl Fn(&[String]) -> Vec<String>,
-    ) -> Result<usize> {
-        self.ensure()?;
-        let _drain_lock = match QueueDrainLock::acquire(self)? {
-            QueueDrainLockAttempt::Acquired(acquired) => acquired.lock,
-            QueueDrainLockAttempt::Busy(_busy) => return Ok(0),
-        };
-        let mut changed = 0;
-        for mut item in self.list_items_for_drain()? {
-            let warnings = filter(&item.warnings);
-            if warnings == item.warnings {
-                continue;
-            }
-            item.warnings = warnings;
-            item.touch();
-            self.write_item(&item)?;
-            changed += 1;
-        }
-        Ok(changed)
     }
 
     pub fn item_path(&self, id: Uuid) -> Utf8PathBuf {
@@ -2834,7 +2786,7 @@ fn validate_task_delivery_metadata(patch: &Utf8Path, metadata: &TaskMetadata) ->
             g.phase == crate::artifacts::GroupPhase::Verified
                 && !r.empty
                 && r.id == metadata.id
-                && r.digest == crate::trust_store::sha256_hex(&std::fs::read(patch)?),
+                && r.digest == crate::hashing::sha256_hex(&std::fs::read(patch)?),
             "Integration patch is not verified"
         );
     }
@@ -2916,36 +2868,7 @@ fn task_delivery_step_warnings(base: &Utf8Path, task_id: Uuid) -> Result<Vec<Str
         .into_iter()
         .flat_map(|step| step.warnings)
         .collect::<Vec<_>>();
-    if warnings.is_empty() {
-        return Ok(warnings);
-    }
-    let Ok(config) = load_validated_forgra_config(base) else {
-        return Ok(warnings);
-    };
-    let warnings = match evaluate_codex_trust(base, &config) {
-        Ok(evaluation) => filter_obsolete_trust_warnings(&warnings, |warning| {
-            codex_trust_warning_is_obsolete(warning, &evaluation)
-        }),
-        Err(_error) => warnings,
-    };
-    let warnings = match crate::opencode_trust::evaluate_opencode_trust(base, &config) {
-        Ok(evaluation) => filter_obsolete_trust_warnings(&warnings, |warning| {
-            crate::opencode_trust::opencode_trust_warning_is_obsolete(warning, &evaluation)
-        }),
-        Err(_error) => warnings,
-    };
     Ok(warnings)
-}
-
-fn filter_obsolete_trust_warnings(
-    warnings: &[String],
-    obsolete: impl Fn(&str) -> bool,
-) -> Vec<String> {
-    warnings
-        .iter()
-        .filter(|warning| !obsolete(warning.as_str()))
-        .cloned()
-        .collect()
 }
 
 pub fn enqueue_git_command(base: &Utf8Path, args: Vec<String>, queue_commit: bool) -> Result<Uuid> {
@@ -6166,12 +6089,7 @@ impl QueueExecutor {
         process_cwd: &Utf8Path,
         context: &QueueConflictResolutionContext,
     ) -> Result<()> {
-        let (config, trust_warnings) =
-            crate::runtime_config::load_gated_repo_launch_config(&repo.root, self.store.base())?;
-        for warning in trust_warnings {
-            self.store
-                .append_log(item.id, format!("warning: {warning}"))?;
-        }
+        let config = crate::runtime_config::load_repo_launch_config(&repo.root, self.store.base())?;
         let (model_catalog, _model_catalog_warning) = load_tui_model_catalog(&repo.root);
         let project_environment =
             self.project_environment_for_config(process_cwd, &config, item.id)?;
@@ -6780,12 +6698,8 @@ impl QueueExecutor {
         config_root: &Utf8Path,
         process_cwd: &Utf8Path,
     ) -> Result<QueueCommitMessage> {
-        let (config, trust_warnings) =
-            crate::runtime_config::load_gated_repo_launch_config(config_root, self.store.base())?;
-        for warning in trust_warnings {
-            self.store
-                .append_log(item.id, format!("warning: {warning}"))?;
-        }
+        let config =
+            crate::runtime_config::load_repo_launch_config(config_root, self.store.base())?;
         self.set_phase(item, QueuePhase::GeneratingCommitMessage)?;
         let (model_catalog, _model_catalog_warning) = load_tui_model_catalog(config_root);
         let profile = self.profile_for_role_or_default(&config, &model_catalog, HarnessRole::Git);

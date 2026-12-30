@@ -150,13 +150,6 @@ pub(in crate::tui) enum SettingsLayoutMode {
 }
 
 #[derive(Debug, Clone)]
-pub(in crate::tui::shell) struct RenderedFullAccess {
-    pub(super) role: HarnessRole,
-    pub(super) choices: Vec<HarnessChoice>,
-    pub(super) shown: Vec<Option<HarnessKind>>,
-}
-
-#[derive(Debug, Clone)]
 pub(in crate::tui) struct SettingsState {
     pub(in crate::tui) page: SettingsPage,
     pub(in crate::tui) github_index: usize,
@@ -168,7 +161,6 @@ pub(in crate::tui) struct SettingsState {
     pub(in crate::tui) layout_mode: SettingsLayoutMode,
     pub(in crate::tui) popover: Option<SettingsPopover>,
     pub(super) selection_removed: bool,
-    pub(in crate::tui::shell) rendered_full_access: Option<RenderedFullAccess>,
     pub(in crate::tui) prompts: PromptSettingsState,
 }
 
@@ -187,7 +179,6 @@ impl Default for SettingsState {
             layout_mode: SettingsLayoutMode::Paired,
             popover: None,
             selection_removed: false,
-            rendered_full_access: None,
             prompts: PromptSettingsState::default(),
         }
     }
@@ -349,29 +340,7 @@ impl PromptSettingsState {
 }
 
 #[derive(Debug, Clone)]
-pub(in crate::tui) struct TrustScopeView {
-    pub(in crate::tui) id: String,
-    pub(in crate::tui) label: String,
-    pub(in crate::tui) status: String,
-    pub(in crate::tui) granted: bool,
-}
-
-#[derive(Debug, Clone)]
-pub(in crate::tui) struct TrustProviderView {
-    pub(in crate::tui) harness: crate::workflows::types::HarnessKind,
-    pub(in crate::tui) scopes: Vec<TrustScopeView>,
-    pub(in crate::tui) warnings: Vec<String>,
-    pub(in crate::tui) error: Option<String>,
-}
-
-#[derive(Debug, Clone)]
 pub(in crate::tui) enum SettingsPopover {
-    Trust {
-        providers: Vec<TrustProviderView>,
-        provider_index: usize,
-        selected: usize,
-        pending_scope: Option<String>,
-    },
     Harness {
         selected: usize,
     },

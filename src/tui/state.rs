@@ -228,12 +228,7 @@ pub(super) struct ProjectRefreshSnapshot {
     pub(super) skills_checked: bool,
     pub(super) worktrees: std::result::Result<WorktreeSnapshot, String>,
     pub(super) worktree_sizes_included: bool,
-    pub(super) forgra_config: Option<(
-        crate::harness_config::ForgraConfig,
-        Option<crate::codex_trust::CodexTrustEvaluation>,
-        Option<crate::opencode_trust::OpenCodeTrustEvaluation>,
-        bool,
-    )>,
+    pub(super) forgra_config: Option<crate::harness_config::ForgraConfig>,
     pub(super) config_checked: bool,
     pub(super) config_input_changed: bool,
     pub(super) config_unreadable: bool,

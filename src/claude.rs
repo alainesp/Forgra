@@ -180,7 +180,7 @@ pub(crate) fn diagnose() -> crate::doctor::HarnessCapability {
             report.auth = "signed in".into();
             report.available = ready.is_ok();
             report.adapter = if report.available {
-                "Embedded ACP v1 confirmed · restricted inspection · forgra trust claude"
+                "Embedded ACP v1 confirmed · restricted inspection"
             } else {
                 "Embedded ACP v1 handshake failed"
             }

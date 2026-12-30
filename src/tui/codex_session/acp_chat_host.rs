@@ -664,7 +664,6 @@ pub(in crate::tui) struct OpenCodePromptRequest {
     pub(super) live_handle: Option<crate::acp::live_usage::LiveUsageHandle>,
     pub(super) posture: LaunchPosture,
     pub(super) opencode_warning_emitted: bool,
-    pub(super) auth_check: Arc<dyn Fn() -> Result<()> + Send + Sync>,
 }
 
 impl crate::acp::chat_host::ChatPromptRequest for OpenCodePromptRequest {
@@ -704,27 +703,6 @@ impl crate::acp::chat_host::ChatPromptRequest for OpenCodePromptRequest {
     fn role(&self) -> Option<HarnessRole> {
         Some(composer::interactive_preset_role(self.options.preset))
     }
-    fn opencode_scope(&self) -> Option<crate::opencode_trust::chat::Authorization> {
-        self.options.opencode_scope().cloned()
-    }
-    fn trust_root(&self) -> Option<Utf8PathBuf> {
-        if self.options.opencode_scope().is_some() {
-            return Some(self.cwd.clone());
-        }
-        Some(
-            self.options
-                .permissions
-                .as_ref()
-                .map_or_else(|| self.cwd.clone(), |snapshot| snapshot.root.clone()),
-        )
-    }
-    fn auth_check(&self) -> Arc<dyn Fn() -> Result<()> + Send + Sync> {
-        self.auth_check.clone()
-    }
-    fn review_full_access(&self) -> bool {
-        self.options.preset == InteractivePreset::Review
-            && self.options.harness_options.full_access_requested()
-    }
     fn background_steer_eligible(&self) -> bool {
         !self.compact
             && self.fallback.is_none()
@@ -752,7 +730,6 @@ struct OwnedChatHost {
     compact: bool,
     fallback: Option<Uuid>,
     identity: CodexSessionTurnIdentity,
-    cwd: Utf8PathBuf,
     state_dir: Utf8PathBuf,
     options: InteractiveLaunchOptions,
     cancellation_token: CancellationToken,
@@ -820,25 +797,6 @@ impl Host for OwnedChatHost {
     }
     fn resources(&self) -> Result<Vec<serde_json::Value>> {
         opencode::resources(&self.options.text_files, &self.state_dir, None)
-    }
-    fn verified_full_review(&self) -> Result<bool> {
-        self.options.verify_permissions(&self.cwd)?;
-        Ok(self.options.preset == InteractivePreset::Review
-            && self.options.harness_options.full_access_requested())
-    }
-    fn opencode_scope(&self) -> Option<&crate::opencode_trust::chat::Authorization> {
-        self.options.opencode_scope()
-    }
-    fn trust_root(&self) -> Option<Utf8PathBuf> {
-        if self.opencode_scope().is_some() {
-            return Some(self.cwd.clone());
-        }
-        Some(
-            self.options
-                .permissions
-                .as_ref()
-                .map_or_else(|| self.cwd.clone(), |snapshot| snapshot.root.clone()),
-        )
     }
     async fn delivery(&mut self, id: Uuid, status: crate::acp::Delivery) -> Result<()> {
         super::steering::save_delivery(&self.app_tx, self.identity, id, status).await
@@ -992,7 +950,6 @@ fn persistent_pair(
         compact: request.compact,
         fallback: request.fallback,
         identity: request.identity,
-        cwd: request.cwd.to_owned(),
         state_dir: request.state_dir.to_owned(),
         options: request.options.clone(),
         cancellation_token: request.cancellation.clone(),
@@ -1036,7 +993,6 @@ struct RequestParams {
     live_handle: Option<crate::acp::live_usage::LiveUsageHandle>,
     posture: LaunchPosture,
     opencode_warning_emitted: bool,
-    auth_check: Arc<dyn Fn() -> Result<()> + Send + Sync>,
 }
 
 impl RequestParams {
@@ -1064,7 +1020,6 @@ impl RequestParams {
             live_handle: self.live_handle.clone(),
             posture: self.posture.clone(),
             opencode_warning_emitted: self.opencode_warning_emitted,
-            auth_check: self.auth_check.clone(),
         }
     }
 }
@@ -1200,10 +1155,6 @@ pub(super) async fn run_acp_chat_persistent(
             let _ = existing.shutdown().await;
         }
     }
-    let auth_options = launch.options.clone();
-    let auth_cwd = launch.cwd.clone();
-    let auth_check: Arc<dyn Fn() -> Result<()> + Send + Sync> =
-        Arc::new(move || auth_options.verify_permissions(&auth_cwd));
     let mut params = RequestParams {
         identity: launch.identity,
         app_tx: app_tx.clone(),
@@ -1225,7 +1176,6 @@ pub(super) async fn run_acp_chat_persistent(
         live_handle,
         posture: posture.clone(),
         opencode_warning_emitted: launch.opencode_warning_emitted,
-        auth_check,
     };
     let journal_path = background_journal_path(&launch.state_dir, launch.identity.session_id);
     let mut attempt = 0u32;
@@ -1857,7 +1807,6 @@ impl TuiApp {
                         .unwrap_or(SteerResult::Delivery(crate::acp::Delivery::Unconfirmed));
                     let (status, revoked) = match result {
                         SteerResult::Delivery(status) => (status, false),
-                        SteerResult::AuthorizationRevoked => (crate::acp::Delivery::NotSent, true),
                     };
                     let _ = tx.send(codex_session_event_message(
                         bg_identity(tab_id, session_id),
@@ -1892,7 +1841,6 @@ mod tests {
             id: Uuid::new_v4(),
             options: InteractiveLaunchOptions {
                 skill_source: None,
-                opencode_approval: None,
                 permissions: None,
                 agent_selection: None,
                 provider_command: false,
@@ -1911,7 +1859,6 @@ mod tests {
             },
             replay: InteractiveLaunchOptions {
                 skill_source: None,
-                opencode_approval: None,
                 permissions: None,
                 agent_selection: None,
                 provider_command: false,

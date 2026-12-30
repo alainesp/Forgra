@@ -64,19 +64,6 @@ fn doctor_status_footer_text_covers_pending_ok_missing_and_not_run() {
         )
     );
 
-    let mut trust_report = doctor_report(true, true);
-    trust_report
-        .config_trust_warnings
-        .push("untrusted Codex config".to_owned());
-    app.doctor_report = Some(trust_report);
-    assert_eq!(
-        app.footer_field(FooterField::DoctorStatus).unwrap(),
-        (
-            "doctor warning 1 config trust".to_owned(),
-            FooterTone::Warning
-        )
-    );
-
     app.doctor_report = None;
     assert_eq!(
         app.footer_field(FooterField::DoctorStatus).unwrap(),

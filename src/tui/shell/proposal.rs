@@ -4,7 +4,6 @@ const CLEAR_SESSION_CONTEXT_PERCENT: u128 = 40;
 
 #[derive(Debug, Clone)]
 pub(in crate::tui) struct PlanProposal {
-    muse_consent: Option<Box<MusePlanConsent>>,
     pub(in crate::tui) displayed_permissions: Option<permissions::Displayed>,
     pub(in crate::tui) generation: u64,
     pub(in crate::tui) text: String,
@@ -13,17 +12,6 @@ pub(in crate::tui) struct PlanProposal {
     pub(in crate::tui) chat: Option<(u64, Uuid)>,
     pub(in crate::tui) missing: usize,
     pub(in crate::tui) dialog: Option<PlanDialog>,
-}
-
-#[derive(Debug, Clone)]
-struct MusePlanConsent {
-    origin: PlanOrigin,
-    choice: PlanChoice,
-    foreground: bool,
-    question: crate::harness_adapters::HarnessUserQuestion,
-    consent: crate::muse_trust::Consent,
-    cwd: Utf8PathBuf,
-    options: InteractiveLaunchOptions,
 }
 
 #[derive(Debug, Clone)]
@@ -43,7 +31,6 @@ struct PlanChoiceRow {
 impl PlanProposal {
     pub(in crate::tui) fn new(generation: u64, text: String) -> Self {
         Self {
-            muse_consent: None,
             displayed_permissions: None,
             generation,
             text,
@@ -53,12 +40,6 @@ impl PlanProposal {
             missing: 0,
             dialog: None,
         }
-    }
-
-    pub(in crate::tui) fn muse_question(
-        &self,
-    ) -> Option<&crate::harness_adapters::HarnessUserQuestion> {
-        Some(&self.muse_consent.as_ref()?.question)
     }
 
     fn rows(&self, ask: bool, blocked: bool) -> Vec<PlanChoiceRow> {
@@ -277,98 +258,6 @@ impl TuiApp {
 
     fn plan_overlay_allowed(&self) -> bool {
         !self.notice_obstructed() && !self.notifications.details_open() && !self.tree.open
-    }
-
-    // Ask for repository consent on the source proposal. Creating the
-    // destination first would discard the selection and transfer its lease.
-    pub(in crate::tui) fn preflight_muse_plan(
-        &mut self,
-        plan: PlanImplementation<'_>,
-        cwd: &Utf8Path,
-        composer: &ComposerState,
-        options: &InteractiveLaunchOptions,
-    ) -> Result<bool> {
-        let request = options.muse_request(cwd, false, Default::default());
-        crate::muse::validate_workspace(&request)?;
-        let Some(consent) = crate::muse_trust::missing(&request, true)? else {
-            return Ok(true);
-        };
-        let snapshot = options
-            .permissions
-            .as_deref()
-            .context("Missing Muse permissions")?;
-        let displayed = self.plan_permission_baseline(cwd, composer, snapshot.clone());
-        let proposal = self
-            .plan_proposal_mut(plan.origin)
-            .context("Stale proposal")?;
-        proposal.displayed_permissions = Some(displayed);
-        proposal.muse_consent = Some(Box::new(MusePlanConsent {
-            origin: plan.origin,
-            choice: plan.choice,
-            foreground: plan.foreground,
-            question: consent.question(),
-            consent,
-            cwd: cwd.to_owned(),
-            options: options.clone(),
-        }));
-        if !plan.foreground {
-            self.status_message = Some("Open the planning chat to review Muse access".into());
-        }
-        Ok(false)
-    }
-
-    pub(in crate::tui) fn answer_muse_plan(
-        &mut self,
-        tab_id: u64,
-        generation: u64,
-        answer: HarnessLiveAnswer,
-        tx: &mpsc::UnboundedSender<TuiMessage>,
-    ) -> Result<()> {
-        let tab = self
-            .codex_session_tab_mut_by_id(tab_id)
-            .context("Plan closed")?;
-        let pending = tab
-            .proposal
-            .as_mut()
-            .filter(|plan| plan.generation == generation)
-            .and_then(|plan| plan.muse_consent.take())
-            .context("Stale Muse consent")?;
-        let token = crate::acp::question_request_token(&pending.question.question)
-            .context("Missing Muse consent token")?;
-        if !crate::muse::consent_approved(answer, token, "Grant permission")? {
-            return Ok(());
-        }
-        let origin = pending.origin;
-        anyhow::ensure!(
-            tab.harness == InteractiveHarness::Muse
-                && tab.cwd == pending.cwd
-                && !tab.transcript_only
-                && !tab.awaiting_validation()
-                && self.resolve_plan_origin(origin).is_some_and(|p| {
-                    p.rows()
-                        .iter()
-                        .any(|row| row.choice == pending.choice && row.enabled)
-                }),
-            "Plan changed. Reopen the proposal and retry."
-        );
-        let composer = self
-            .chat_input(origin.session_id)
-            .context("Missing planning chat")?
-            .clone();
-        chat_tree::check_launch(&self.state_dir, origin.session_id, &pending.cwd)?;
-        let mut options = pending.options;
-        options.capture_permissions(&pending.cwd, InteractiveHarness::Muse, &composer)?;
-        self.reconcile_permissions(&pending.cwd, &options, Some((origin, &composer)))?;
-        let request = options.muse_request(&pending.cwd, false, Default::default());
-        crate::muse::validate_workspace(&request)?;
-        pending.consent.grant(&request)?;
-        let mut snapshot = *options.permissions.context("Missing Muse permissions")?;
-        snapshot.confirm_muse_chat();
-        let displayed = self.plan_permission_baseline(&pending.cwd, &composer, snapshot);
-        if let Some(proposal) = self.plan_proposal_mut(origin) {
-            proposal.displayed_permissions = Some(displayed);
-        }
-        self.perform_plan_choice(origin, pending.choice, pending.foreground, None, tx)
     }
 
     pub(in crate::tui) fn plan_visible(&self) -> bool {
@@ -755,7 +644,7 @@ impl TuiApp {
             .take()
             .expect("pending plan choice");
         let foreground = self.plan_visible() && self.focused_plan_origin() == Some(pending.origin);
-        self.perform_plan_choice(pending.origin, pending.choice, foreground, None, app_tx)?;
+        self.perform_plan_choice(pending.origin, pending.choice, foreground, app_tx)?;
         Ok(true)
     }
 
@@ -835,7 +724,7 @@ impl TuiApp {
         {
             dialog.selected = choice;
         }
-        self.perform_plan_choice(origin, choice, true, None, tx)
+        self.perform_plan_choice(origin, choice, true, tx)
     }
 
     pub(in crate::tui) fn perform_plan_choice(
@@ -843,7 +732,6 @@ impl TuiApp {
         origin: PlanOrigin,
         choice: PlanChoice,
         foreground: bool,
-        confirmation: Option<opencode::Confirmation<'_>>,
         tx: &mpsc::UnboundedSender<TuiMessage>,
     ) -> Result<()> {
         let Some(snapshot) = self.resolve_plan_origin(origin).filter(|s| {
@@ -851,31 +739,13 @@ impl TuiApp {
                 .iter()
                 .any(|row| row.choice == choice && row.enabled)
         }) else {
-            if confirmation.is_some() {
-                self.error_message =
-                    Some("Plan changed or is unavailable. Reopen the proposal and retry.".into());
-            }
             return Ok(());
         };
-        if confirmation.is_some() {
-            let tab = self
-                .codex_session_tab_ref_by_id(origin.tab_id)
-                .context("Plan tab closed")?;
-            anyhow::ensure!(
-                tab.harness == InteractiveHarness::OpenCode
-                    && !snapshot.blocked
-                    && !tab.transcript_only
-                    && !tab.awaiting_validation(),
-                "Plan changed. Reopen the proposal and retry."
-            );
-            chat_tree::check_launch(&self.state_dir, origin.session_id, &tab.cwd)?;
-        }
         let foreground = foreground && self.focused_plan_origin() == Some(origin);
         let implementation = PlanImplementation {
             origin,
             choice,
             foreground,
-            confirmation,
         };
         if snapshot.missing > 0 {
             match choice {
@@ -1060,7 +930,7 @@ impl TuiApp {
 
     fn start_ask_implementation(
         &mut self,
-        plan: PlanImplementation<'_>,
+        plan: PlanImplementation,
         tx: &mpsc::UnboundedSender<TuiMessage>,
     ) {
         let origin = plan.origin;
@@ -1145,7 +1015,6 @@ impl TuiApp {
         let mut composer = ComposerState::from_config_with_history(config, Vec::new());
         composer.interactive_preset = InteractivePreset::Default;
         composer.chat_approval = origin_composer.chat_approval;
-        composer.opencode_approval = origin_composer.opencode_approval;
         composer.implementation_target = Some((harness, target.clone()));
         *composer.active_target_config_mut() = target;
         if include_context {
@@ -1208,7 +1077,7 @@ impl TuiApp {
 
     fn start_standalone_implementation(
         &mut self,
-        plan: PlanImplementation<'_>,
+        plan: PlanImplementation,
         tx: &mpsc::UnboundedSender<TuiMessage>,
     ) -> Result<()> {
         let origin = plan.origin;
@@ -1327,13 +1196,11 @@ impl TuiApp {
         let mut recovery =
             ComposerState::from_config_with_history(origin_composer.config(), Vec::new());
         recovery.chat_approval = origin_composer.chat_approval;
-        recovery.opencode_approval = origin_composer.opencode_approval;
         recovery.failed_inputs = origin_composer.failed_inputs.clone();
         if origin_loaded {
             fresh.focus = origin_composer.focus;
         }
         fresh.interactive_preset = InteractivePreset::Default;
-        fresh.opencode_approval = origin_composer.opencode_approval;
         fresh.chat_approval = origin_composer.chat_approval;
         fresh.implementation_target = Some((harness, target.clone()));
         *fresh.active_target_config_mut() = target;

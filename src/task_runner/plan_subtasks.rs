@@ -7,10 +7,10 @@ use crate::artifacts::{
     Assessment, Breakdown, GroupPhase, GroupResult, Outcome, PlanClassification, PlanGroup,
     PlanMember, TaskParentSubtask, TaskSubtaskRef, TaskSubtasks, task_root, write_atomic_text,
 };
+use crate::hashing::sha256_hex;
 use crate::launch_manifest::{
     TuiLaunchManifest, read_tui_launch_manifest, write_tui_launch_manifest,
 };
-use crate::trust_store::sha256_hex;
 use anyhow::ensure;
 
 pub(crate) struct Approval {

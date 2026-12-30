@@ -1,44 +1,6 @@
 use super::*;
 
 #[tokio::test]
-async fn revoked_review_blocks_steering_before_dispatch() {
-    let (_temp, root) = crate::test_support::temp_utf8_dir();
-    let (mut client, mut server) = wires();
-    let (mut host, _) = test_host();
-    let revoked = host.review_revoked.clone();
-    let deliveries = DeliveryLog::default();
-    host.deliveries = Some(deliveries.clone());
-    let env = ProjectCommandEnvironment::default();
-    let opts = HarnessOptions::default();
-    let (steer, rx) = mpsc::unbounded_channel();
-    let correction = Steer::from("correction");
-    let id = correction.id;
-    let turn = Turn {
-        steer: Some(rx),
-        ..test_turn(&root, &env, &opts)
-    };
-    let script = async {
-        boot(&mut server, "session/new").await;
-        assert_eq!(server.read().await.unwrap()["method"], "session/prompt");
-        revoked.store(true, std::sync::atomic::Ordering::SeqCst);
-        steer.send(correction).unwrap();
-    };
-    let (result, ()) = tokio::time::timeout(Duration::from_secs(5), async {
-        tokio::join!(
-            run_connected(&mut client, turn, &mut host, Duration::ZERO),
-            script
-        )
-    })
-    .await
-    .unwrap();
-    let error = result.err().unwrap();
-    assert!(error.to_string().contains("Review authorization revoked"));
-    assert_eq!(*deliveries.lock().unwrap(), [(id, Delivery::NotSent)]);
-    drop(client);
-    assert!(server.read().await.is_err());
-}
-
-#[tokio::test]
 async fn opencode_read_only_mode_restores_the_writable_primary_agent() {
     let (mut client, mut server) = wires();
     client.provider = Provider::OpenCode;

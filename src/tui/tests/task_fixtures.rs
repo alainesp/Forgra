@@ -1429,7 +1429,6 @@ pub(super) fn doctor_report(tool_available: bool, harness_available: bool) -> Do
             auth: "test auth".to_owned(),
             adapter: "test adapter".to_owned(),
         }],
-        config_trust_warnings: Vec::new(),
         recent_crashes: Vec::new(),
     }
 }

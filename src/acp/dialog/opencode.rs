@@ -80,7 +80,7 @@ impl AcpDialog {
             ]);
             self.draft = Some(path.with_file_name(format!(
                 "form-{}.json",
-                crate::trust_store::sha256_hex(&serde_json::to_vec(&identity)?)
+                crate::hashing::sha256_hex(&serde_json::to_vec(&identity)?)
             )));
         }
         Ok(())

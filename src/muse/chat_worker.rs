@@ -11,15 +11,15 @@
 use super::chat_record::{ChatRecord, ForgraPrompt, PromptDelivery};
 use super::dialog::{input_answer, question_at};
 use super::history::{BackgroundTracker, Classification, LiveWindow, classify_live, import_events};
-use super::host::{HostSpec, PersistentHost, verify_chat};
+use super::host::{HostSpec, PersistentHost};
+use super::policy::Policy;
 use super::run::{
-    Chat, Outcome, Prepared, SessionStart, attach, configure, consent, page_history, prepare_start,
+    Chat, Outcome, Prepared, SessionStart, attach, configure, page_history, prepare_start,
     saved_turn_id, string, turn_loop, validate_workspace,
 };
 use super::transport::Wire;
 use crate::artifacts::TranscriptEvent;
 use crate::harness_adapters::{HarnessLiveAnswer, HarnessRequest, HarnessUserQuestion};
-use crate::muse_trust::{Policy, inspect_policy, resolve};
 use anyhow::{Context, Result, bail, ensure};
 use camino::Utf8PathBuf;
 use serde_json::{Value, json};
@@ -35,10 +35,6 @@ use uuid::Uuid;
 #[async_trait::async_trait]
 pub(crate) trait ChatSink: Send {
     fn has_identity(&self, key: &str) -> Result<bool>;
-    /// Current authorization for submissions and provider answers.
-    /// Never bundles a grant request.
-    fn verify(&self) -> Result<()>;
-    fn set_verifier(&mut self, verifier: Arc<dyn Fn() -> Result<()> + Send + Sync>);
     /// Capture images with a chat-scoped store; default is text only
     /// with the standard secret redaction.
     fn capture(&self, key: &str, text: &str) -> (String, Vec<TranscriptEvent>) {
@@ -188,10 +184,6 @@ impl ChatWorker {
         self.snapshot.clone()
     }
 
-    pub(crate) fn set_verifier(&mut self, verifier: Arc<dyn Fn() -> Result<()> + Send + Sync>) {
-        self.sink.set_verifier(verifier);
-    }
-
     pub(crate) fn note_generation(&mut self, generation: u64) {
         self.sink.set_generation(generation);
     }
@@ -305,13 +297,9 @@ impl ChatWorker {
                 .host
                 .as_ref()
                 .filter(|host| host.attached.is_some() && !host.failed());
-            let intended = inspect_policy(req, true)?;
-            let mismatch =
+            let intended = Policy::resolve(req, true)?;
+            let posture_changed =
                 host.is_some_and(|host| !host.spec.matches(&Self::spec_for(req, &root, &intended)));
-            let posture_changed = mismatch
-                && host.is_some_and(|host| {
-                    !posture_matches_except_trust(&host.spec.policy, &intended)
-                });
             let saved = super::recovery::Recovery::load(&recovery_path)
                 .ok()
                 .filter(|saved| saved.complete);
@@ -319,11 +307,7 @@ impl ChatWorker {
                 .as_ref()
                 .is_some_and(|saved| saved.model.is_some() && req.options.model.is_none());
             let needs_handoff = saved.as_ref().is_some_and(|saved| {
-                saved.cwd != req.cwd
-                    || !(saved.policy.can_resume(&intended)
-                        || saved.policy.trusted
-                            && !intended.trusted
-                            && saved.policy.matches_posture_except_trust(&intended))
+                saved.cwd != req.cwd || !saved.policy.compatible_with(&intended)
             });
             if posture_changed || needs_handoff || model_reset {
                 let history = self.sink.conversation_text()?;
@@ -473,10 +457,8 @@ impl ChatWorker {
         prompt: &str,
         chat: &mut Option<&mut dyn Chat>,
     ) -> Result<Policy> {
-        // Intended posture first: comparing specifications must not
-        // bail on grants that consent (below) is about to restore.
-        let intended = inspect_policy(req, true)?;
-        let desired = Self::spec_for(req, root, &intended);
+        let policy = Policy::resolve(req, true)?;
+        let desired = Self::spec_for(req, root, &policy);
         let fresh = self.force_fresh || Self::fresh_flag(req);
         if self.host.as_mut().is_some_and(|host| host.failed()) {
             let _ = self.drop_failed_host().await;
@@ -489,73 +471,17 @@ impl ChatWorker {
                     !self.turn_uncertain,
                     "Muse delivery uncertain. Inspect the workspace and retry explicitly or use /fresh."
                 );
-                if !consent_chat(req, chat).await? {
-                    bail!("Muse permission cancelled");
-                }
-                let policy = resolve(req, true)?;
-                verify_chat(chat, req, &policy)?;
                 return Ok(policy);
-            }
-            // A missing repository grant can be restored by the existing
-            // consent question without changing the host posture at all.
-            let grant_restorable = !fresh
-                && attached
-                && !matches
-                && posture_matches_except_trust(&host.spec.policy, &intended);
-            if grant_restorable {
-                ensure!(
-                    !self.turn_uncertain,
-                    "Muse delivery uncertain. Inspect the workspace and retry explicitly or use /fresh."
-                );
-                if !consent_chat(req, chat).await? {
-                    bail!("Muse permission cancelled");
-                }
-                let policy = resolve(req, true)?;
-                if self
-                    .host
-                    .as_ref()
-                    .is_some_and(|host| host.spec.matches(&Self::spec_for(req, root, &policy)))
-                {
-                    verify_chat(chat, req, &policy)?;
-                    return Ok(policy);
-                }
             }
             let active = self.tracker.is_active();
             if active {
                 let confirmed = self.confirm_replacement(chat).await?;
                 ensure!(confirmed, "Muse host replacement cancelled");
                 self.shutdown_host(true).await;
-                if !consent_chat(req, chat).await? {
-                    bail!("Muse permission cancelled");
-                }
             } else {
-                if !consent_chat(req, chat).await? {
-                    bail!("Muse permission cancelled");
-                }
-                // Restoring a grant may make the intended policy
-                // equivalent to the live host after all.
-                let policy = resolve(req, true)?;
-                if !fresh
-                    && attached
-                    && self
-                        .host
-                        .as_ref()
-                        .is_some_and(|host| host.spec.matches(&Self::spec_for(req, root, &policy)))
-                {
-                    ensure!(
-                        !self.turn_uncertain,
-                        "Muse delivery uncertain. Inspect the workspace and retry explicitly or use /fresh."
-                    );
-                    verify_chat(chat, req, &policy)?;
-                    return Ok(policy);
-                }
                 self.shutdown_host(false).await;
             }
-        } else if !consent_chat(req, chat).await? {
-            bail!("Muse permission cancelled");
         }
-        let policy = resolve(req, true)?;
-        let desired = Self::spec_for(req, root, &policy);
         self.launch_and_attach(req, root, &policy, desired, prompt, chat, fresh)
             .await?;
         Ok(policy)
@@ -1401,10 +1327,6 @@ impl ChatWorker {
             live_first.identity == sha,
             "Muse request changed. Retry for a fresh decision."
         );
-        // Authorization is checked now and never bundles a grant.
-        self.sink.verify().map_err(|error| {
-            anyhow::anyhow!("Muse authorization changed. No answer was sent: {error:#}")
-        })?;
         let command = Uuid::now_v7();
         if let Some(record) = &mut self.record {
             let mut next = record.clone();
@@ -1504,10 +1426,7 @@ impl ChatWorker {
         prompt: &str,
         chat: &mut Option<&mut dyn Chat>,
     ) -> Result<()> {
-        // Provider-answer resolution never bundles a grant request. Access
-        // must already be restored through a separate explicit action.
-        self.sink.verify()?;
-        resolve(req, true)?;
+        Policy::resolve(req, true)?;
         let root = Self::root_of(req).to_owned();
         self.ensure_host(req, &root, prompt, chat).await?;
         // Attach-time settling may already have answered the stored
@@ -1584,7 +1503,7 @@ impl ChatWorker {
         &mut self,
         req: &HarnessRequest,
         prompt: &str,
-        chat: &mut Option<&mut dyn Chat>,
+        _chat: &mut Option<&mut dyn Chat>,
     ) -> Result<SteerNow> {
         // Observe immediately available provider requests before choosing
         // steer; a turn waiting for input cannot be steered.
@@ -1606,43 +1525,23 @@ impl ChatWorker {
             return Ok(SteerNow::NotNow);
         };
         let root = Self::root_of(req).to_owned();
-        let Ok(intended) = inspect_policy(req, true) else {
+        let Ok(policy) = Policy::resolve(req, true) else {
             return Ok(SteerNow::NotNow);
         };
-        if !host.spec.matches(&Self::spec_for(req, &root, &intended))
-            && !posture_matches_except_trust(&host.spec.policy, &intended)
-        {
-            return Ok(SteerNow::NotNow);
-        }
-        // Restoring a missing grant while the posture is unchanged may
-        // show the existing consent question before the steer.
-        if (resolve(req, true).is_err()
-            || !self
-                .host
-                .as_ref()
-                .is_some_and(|host| host.spec.matches(&Self::spec_for(req, &root, &intended))))
-            && !consent_chat(req, chat).await?
-        {
-            bail!("Muse permission cancelled");
-        }
-        let policy = resolve(req, true)?;
-        let host = self.host.as_ref().context("Missing Muse host")?;
         if !host.spec.matches(&Self::spec_for(req, &root, &policy)) {
             return Ok(SteerNow::NotNow);
         }
-        verify_chat(chat, req, &policy)?;
         let command = Uuid::now_v7();
         self.steer_with(command, prompt, &turn).await
     }
 
     async fn steer_with(&mut self, command: Uuid, text: &str, turn: &str) -> Result<SteerNow> {
-        self.sink.verify()?;
         let session = self
             .host
             .as_ref()
             .and_then(|host| host.session_id().map(str::to_owned))
             .context("Missing Muse session")?;
-        let sha = crate::trust_store::sha256_hex(text.as_bytes());
+        let sha = crate::hashing::sha256_hex(text.as_bytes());
         if let Some(record) = &mut self.record {
             let mut next = record.clone();
             if let Some(entry) = next
@@ -2006,23 +1905,12 @@ impl ChatWorker {
     }
 }
 
-fn posture_matches_except_trust(left: &Policy, right: &Policy) -> bool {
-    left.matches_posture_except_trust(right)
-}
-
 async fn wait_host_failure(host: Option<&PersistentHost>) {
     loop {
         if host.is_none_or(PersistentHost::failed) {
             return;
         }
         tokio::time::sleep(Duration::from_millis(25)).await;
-    }
-}
-
-async fn consent_chat(req: &HarnessRequest, chat: &mut Option<&mut dyn Chat>) -> Result<bool> {
-    match chat.as_mut() {
-        Some(host) => consent(req, Some(&mut **host)).await,
-        None => consent(req, None).await,
     }
 }
 
@@ -2072,15 +1960,12 @@ mod tests {
         notes: std::sync::Mutex<Vec<String>>,
         questions: std::sync::Mutex<Vec<String>>,
         activity: std::sync::Mutex<Vec<bool>>,
-        verify_ok: AtomicBool,
+        fail_question: AtomicBool,
     }
 
     impl Recorder {
         fn new() -> Self {
-            Self {
-                verify_ok: AtomicBool::new(true),
-                ..Default::default()
-            }
+            Self::default()
         }
     }
 
@@ -2095,14 +1980,6 @@ mod tests {
             let text = fs::read_to_string(&self.transcript).unwrap_or_default();
             Ok(text.contains(key))
         }
-        fn verify(&self) -> Result<()> {
-            ensure!(
-                self.recorder.verify_ok.load(Ordering::SeqCst),
-                "Muse authorization changed"
-            );
-            Ok(())
-        }
-        fn set_verifier(&mut self, _verifier: Arc<dyn Fn() -> Result<()> + Send + Sync>) {}
         async fn import(&mut self, events: Vec<TranscriptEvent>) -> Result<()> {
             let mut existing = fs::read_to_string(&self.transcript).unwrap_or_default();
             for event in &events {
@@ -2126,6 +2003,10 @@ mod tests {
                 .lock()
                 .unwrap()
                 .push(question.question.clone());
+            ensure!(
+                !self.recorder.fail_question.load(Ordering::SeqCst),
+                "question interrupted"
+            );
             let token = crate::acp::question_request_token(&question.question)
                 .context("Missing Muse token")?
                 .to_owned();
@@ -2184,9 +2065,6 @@ mod tests {
             &mut self,
             _audit: crate::harness_adapters::approval::Resolution,
         ) -> Result<()> {
-            Ok(())
-        }
-        fn verify_permissions(&self) -> Result<()> {
             Ok(())
         }
         fn saved_reply(&self) -> Result<Option<String>> {
@@ -2694,68 +2572,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn background_question_revocation_blocks_then_reconnect_answers() -> Result<()> {
-        let (_dir, root) = crate::test_support::temp_git_repo();
-        script_file(&root, "auto-after-turn");
-        script_file(&root, "auto-pause");
-        script_file(&root, "auto-request");
-        let recorder = Arc::new(Recorder::new());
-        recorder.verify_ok.store(false, Ordering::SeqCst);
-        let worker = make_worker(&root, recorder.clone()).await;
-        let req = request(&root);
-        let mut chat = test_chat(&root);
-        {
-            let mut guard = worker.lock().await;
-            let mut chat_opt: Option<&mut dyn Chat> = Some(&mut chat);
-            guard
-                .run_turn(&req, "one", false, &mut chat_opt, PromptIntent::Normal)
-                .await?;
-        }
-        wait_until(|| !recorder.questions.lock().unwrap().is_empty()).await?;
-        wait_until(|| {
-            worker
-                .try_lock()
-                .map(|guard| {
-                    guard
-                        .snapshot()
-                        .lock()
-                        .map(|snap| snap.blocked)
-                        .unwrap_or(false)
-                })
-                .unwrap_or(false)
-        })
-        .await?;
-        // No answer was sent while revoked, and prompts stay blocked.
-        let state = root.join(".git/muse-fixture");
-        assert!(!state.join("auto-answers").exists());
-        {
-            let mut guard = worker.lock().await;
-            let mut chat_opt: Option<&mut dyn Chat> = Some(&mut chat);
-            let blocked = guard
-                .run_turn(&req, "later", false, &mut chat_opt, PromptIntent::Normal)
-                .await
-                .unwrap_err();
-            assert!(blocked.to_string().contains("unresolved"), "{blocked:#}");
-        }
-        recorder.verify_ok.store(true, Ordering::SeqCst);
-        {
-            let mut guard = worker.lock().await;
-            let mut chat_opt: Option<&mut dyn Chat> = Some(&mut chat);
-            guard
-                .resolve_blocked_reconnect(&req, "later", &mut chat_opt)
-                .await?;
-        }
-        let answers = fs::read_to_string(state.join("auto-answers"))?;
-        assert_eq!(answers.lines().count(), 1, "{answers}");
-        assert!(answers.contains(r#""selectedLabel":"yes""#), "{answers}");
-        assert_eq!(recorder.questions.lock().unwrap().len(), 1);
-        fs::remove_file(state.join("auto-pause"))?;
-        wait_until(|| !recorder.imports.lock().unwrap().is_empty()).await?;
-        shutdown_worker(&worker).await;
-        Ok(())
-    }
-
-    #[tokio::test]
     async fn explicit_stop_interrupts_automatic_turn() -> Result<()> {
         let (_dir, root) = crate::test_support::temp_git_repo();
         script_file(&root, "auto-after-turn");
@@ -2863,7 +2679,7 @@ mod tests {
         script_file(&root, "auto-pause");
         script_file(&root, "auto-request");
         let recorder = Arc::new(Recorder::new());
-        recorder.verify_ok.store(false, Ordering::SeqCst);
+        recorder.fail_question.store(true, Ordering::SeqCst);
         let worker = make_worker(&root, recorder.clone()).await;
         let req = request(&root);
         let mut chat = test_chat(&root);
@@ -2893,7 +2709,7 @@ mod tests {
             let snap = guard.snapshot().lock().unwrap().clone();
             assert!(snap.blocked && snap.blocked_unavailable, "{snap:?}");
         }
-        recorder.verify_ok.store(true, Ordering::SeqCst);
+        recorder.fail_question.store(false, Ordering::SeqCst);
         {
             let mut guard = worker.lock().await;
             let mut chat_opt: Option<&mut dyn Chat> = Some(&mut chat);

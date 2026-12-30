@@ -11,7 +11,6 @@ use camino::{Utf8Path, Utf8PathBuf};
 use super::commands::{git_command, run_git_raw_with_env_at};
 use super::repo::managed_slot_for_git_root;
 use crate::bounded_process::run_interactive;
-use crate::workflows::types::HarnessKind;
 
 /// Intent attached to one Git request. Background inspection must never fetch
 /// or take optional locks; explicit and mutating work keeps its usual behavior.
@@ -195,25 +194,6 @@ impl RepoContext {
     pub(crate) fn identity(&self) -> &Utf8Path {
         &self.common_dir
     }
-
-    pub(crate) fn info_dir(&self) -> Utf8PathBuf {
-        // Canonicalization introduces a Windows verbatim prefix; Git and the
-        // legacy trust-path lookup use ordinary paths.
-        let common = super::commands::git_env_path(&self.common_dir);
-        Utf8Path::new(common.as_ref()).join("info")
-    }
-
-    /// Repository trust record path for one harness, matching
-    /// `crate::trust_store::trust_path` without another Git invocation.
-    pub(crate) fn trust_path(&self, harness: HarnessKind) -> Utf8PathBuf {
-        // The trust record is named for the provider id, not the `agy`
-        // command: `forgra-antigravity-trust.json`.
-        let stem = match harness.real_kind() {
-            HarnessKind::Antigravity => "antigravity",
-            other => other.command_name(),
-        };
-        self.info_dir().join(format!("forgra-{stem}-trust.json"))
-    }
 }
 
 fn parse_repo_context_output(target: &Utf8Path, stdout: &str) -> Result<RepoContext> {
@@ -336,10 +316,6 @@ impl VerifiedRepoHandle {
 
     pub(crate) fn common_dir(&self) -> Option<&Utf8Path> {
         self.in_git.then(|| self.context.common_dir.as_path())
-    }
-
-    pub(crate) fn info_dir(&self) -> Option<Utf8PathBuf> {
-        self.in_git.then(|| self.context.info_dir())
     }
 }
 
@@ -644,16 +620,6 @@ mod tests {
             &context.index_path,
             &super::super::patch::git_index_path_at(&repo.root).unwrap()
         ));
-        let trust = context.trust_path(crate::workflows::types::HarnessKind::Codex);
-        let legacy = repo.root.join(
-            super::super::run_git_at(
-                &repo.root,
-                ["rev-parse", "--git-path", "info/forgra-codex-trust.json"],
-            )
-            .unwrap()
-            .trim(),
-        );
-        assert_eq!(trust, legacy);
         drop(temp);
     }
 
@@ -695,16 +661,6 @@ mod tests {
             &other.index_path,
             &super::super::patch::git_index_path_at(&linked).unwrap()
         ));
-        let linked_trust = other.trust_path(crate::workflows::types::HarnessKind::Codex);
-        let legacy_linked_trust = {
-            let relative = super::super::run_git_at(
-                &linked,
-                ["rev-parse", "--git-path", "info/forgra-codex-trust.json"],
-            )
-            .unwrap();
-            linked.join(relative.trim())
-        };
-        assert_eq!(linked_trust, legacy_linked_trust);
         crate::git::run_git_at(
             &repo.root,
             ["worktree", "remove", "--force", linked.as_str()],

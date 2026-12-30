@@ -5062,7 +5062,6 @@ pub(in crate::tui) fn ordinary_question_spacing_eligible(question: &UserQuestion
             question.question_kind,
             Some(
                 HarnessQuestionKind::CodexAppServerApproval
-                    | HarnessQuestionKind::MuseConsent
                     | HarnessQuestionKind::MusePermission
                     | HarnessQuestionKind::AcpPermission
             )
@@ -5072,7 +5071,7 @@ pub(in crate::tui) fn ordinary_question_spacing_eligible(question: &UserQuestion
 fn muse_permission_dialog(question: &UserQuestionDialog) -> bool {
     matches!(
         question.question_kind,
-        Some(HarnessQuestionKind::MuseConsent | HarnessQuestionKind::MusePermission)
+        Some(HarnessQuestionKind::MusePermission)
     )
 }
 
@@ -6865,7 +6864,6 @@ fn holds_user_question_option_for_feedback(kind: Option<HarnessQuestionKind>) ->
         kind,
         Some(
             HarnessQuestionKind::CodexAppServerApproval
-                | HarnessQuestionKind::MuseConsent
                 | HarnessQuestionKind::AcpPermission
                 | HarnessQuestionKind::AcpForm
                 | HarnessQuestionKind::AcpFormQuestion { .. }
@@ -11153,9 +11151,6 @@ impl TuiApp {
                     draft.selected_option = index;
                 }
             }
-            if saved.is_none() && question.question_kind == Some(HarnessQuestionKind::MuseConsent) {
-                draft.selected_option = 1;
-            }
             if text_only {
                 draft.editing_notes = true;
             }
@@ -12518,11 +12513,6 @@ impl TuiApp {
                 }
             }
         }
-        if key.code == KeyCode::Esc
-            && question.question_kind == Some(HarnessQuestionKind::MuseConsent)
-        {
-            return self.answer_user_question_option(&question, 1, None, app_tx, log_tx);
-        }
         // Releasing the protected prompt also cancels its unsent delayed answer.
         if key.code == KeyCode::Esc && question.key.workflow_task_id().is_some() {
             self.dismiss_user_question_dialog(&question);
@@ -13586,15 +13576,6 @@ impl TuiApp {
         app_tx: &mpsc::UnboundedSender<TuiMessage>,
         _log_tx: &mpsc::UnboundedSender<TaskEvent>,
     ) -> Result<()> {
-        if question.question_kind == Some(HarnessQuestionKind::MuseConsent)
-            && (notes.is_some()
-                || !selected_indices.is_empty()
-                || question.acp_request_token().is_none()
-                || (question.live_task_key.is_none()
-                    && question.key.codex_session_identity().is_none()))
-        {
-            return Ok(());
-        }
         if !self.ensure_workspace_owner("answer task questions") {
             return Ok(());
         }
@@ -13664,26 +13645,8 @@ impl TuiApp {
                 } else {
                     codex_live_answer_text(&answer, &question.options)
                 };
-            if question.question_kind == Some(HarnessQuestionKind::MuseConsent)
-                && self.codex_session_tab_ref_by_id(tab_id).is_some_and(|tab| {
-                    tab.proposal
-                        .as_ref()
-                        .and_then(|p| p.muse_question())
-                        .is_some()
-                })
-            {
-                if let Err(error) = self.answer_muse_plan(tab_id, turn_generation, answer, app_tx) {
-                    self.error_message = Some(format!("Cannot start implementation: {error:#}"));
-                }
-            } else {
-                self.answer_codex_session_user_question(
-                    tab_id,
-                    turn_generation,
-                    answer,
-                    &answer_text,
-                )?;
-                self.status_message = Some(format!("sent {session_label} session response"));
-            }
+            self.answer_codex_session_user_question(tab_id, turn_generation, answer, &answer_text)?;
+            self.status_message = Some(format!("sent {session_label} session response"));
             if let Some(id) = question.explain_id() {
                 self.explanations.remove(&id);
             }
@@ -13695,20 +13658,7 @@ impl TuiApp {
             return Ok(());
         }
         if let Some(task_key) = question.live_task_key {
-            let submitted_path = if question.question_kind == Some(HarnessQuestionKind::MuseConsent)
-            {
-                if !self.active_tasks.get(&task_key).is_some_and(|task| {
-                    task.task_id == Some(question.task_id)
-                        && task.pending_live_question.as_ref().is_some_and(|q| {
-                            q.kind == HarnessQuestionKind::MuseConsent
-                                && q.question == question.question
-                                && q.step_id == question.step_id
-                        })
-                }) {
-                    return Ok(());
-                }
-                None
-            } else if task_root(&self.state_dir, question.task_id).try_exists()? {
+            let submitted_path = if task_root(&self.state_dir, question.task_id).try_exists()? {
                 ArtifactStore::find_from(&self.state_dir, question.task_id)?
                     .read_metadata()?
                     .step(&question.step_id)

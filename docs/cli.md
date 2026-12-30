@@ -25,7 +25,7 @@ Maintainers can run [macOS 26](../.github/workflows/macos.yml) from GitHub Actio
 
 Install Git and Rust 1.92 or newer with Cargo. For 1.92 use the [build helper](../scripts/cargo-1.92.py) as described in the [README](../README.md). In the Forgra source checkout, run `cargo build --release --bin forgra`. Add the absolute path of its `target/release` directory to your PATH or substitute the full executable path below.
 
-Install a harness on PATH. The default Ask role uses Codex. Run `codex login` for ChatGPT sign-in or configure [API key access](https://developers.openai.com/codex/auth/). For Antigravity, install an ACP-capable `agy`. Sign in through an interactive `agy` session or use `agy acp --login` with a **personal Google Account**. ACP reuses the cached credentials. See [Google's ACP guide](https://antigravity.google/docs/ide/extensions/acp/). For OpenCode 2, install `opencode` and run `opencode acp --help`; authenticate with `opencode auth login` if your configured provider requires it. For Muse, install the `muse` launcher and authenticate in Muse itself; Forgra resolves `muse` on `PATH` and, on Windows, `%LOCALAPPDATA%\Programs\muse\muse.cmd` as a fallback. See [Muse Code compatibility](muse.md). Forgra discovers OpenCode models with `opencode models --standalone`. Read-only OpenCode runs validate a Forgra-managed `forgra-readonly` agent before submission and do not require repository trust; untrusted repositories disable OpenCode project config and plugins. For writable runs, grant repository trust through the writable chat dialog, `forgra trust opencode grant repository`, Settings `[t]` or [onboarding](tui.md#onboarding-and-validation). Review the project configuration and plugins first.
+Install a harness on PATH. The default Ask role uses Codex. Run `codex login` for ChatGPT sign-in or configure [API key access](https://developers.openai.com/codex/auth/). For Antigravity, install an ACP-capable `agy`. Sign in through an interactive `agy` session or use `agy acp --login` with a **personal Google Account**. ACP reuses the cached credentials. See [Google's ACP guide](https://antigravity.google/docs/ide/extensions/acp/). For OpenCode 2, install `opencode` and run `opencode acp --help`; authenticate with `opencode auth login` if your configured provider requires it. For Muse, install the `muse` launcher and authenticate in Muse itself; Forgra resolves `muse` on `PATH` and, on Windows, `%LOCALAPPDATA%\Programs\muse\muse.cmd` as a fallback. See [Muse Code compatibility](muse.md). Forgra discovers OpenCode models with `opencode models --standalone`. Read-only OpenCode runs pass `OPENCODE_CONFIG_CONTENT` defining the Forgra-managed `forgra-readonly` agent and confirm its ACP mode before submission.
 
 Change to the Git checkout you want to inspect, with at least one commit. If using Antigravity, run `forgra tui` there and select Antigravity for the Ask role in [Settings](tui.md#configuration-boundaries). **Opening the owning TUI can start existing tasks and drain the queue immediately**, including commits and pushes. Check the selected harness and discover the public workflows.
 
@@ -44,7 +44,7 @@ Ask sends your question directly to the Ask role in an isolated worktree based o
 
 To follow up on a completed answer, open its output in the TUI and choose **Continue**. This opens a [read-only chat](tui.md#composer-workflows) for that execution. Use `task resume` for unfinished workflow work.
 
-Only the owning TUI in a Git project imports [global defaults](tui.md#global-defaults) from `~/.forgra/defaults.json`. Each existing project file wins in full. If defaults create `.forgra/tui.json`, setup opens **Project Tests** directly. Review the commands before saving, since Forgra runs them locally. Importing preferences grants no trust.
+Only the owning TUI in a Git project imports [global defaults](tui.md#global-defaults) from `~/.forgra/defaults.json`. Each existing project file wins in full. If defaults create `.forgra/tui.json`, setup opens **Project Tests** directly. Review the commands before saving, since Forgra runs them locally.
 
 Resuming a diagram task from the CLI still uses its original workspace for diagram settings and its Git target for roles. Review repair choices and approved Plan edits take priority. Clear an unavailable diagram model to inherit the target role, then retry. Pending provider answers continue the original request. Earlier forecasts and attempts stay unchanged.
 
@@ -54,33 +54,29 @@ Before editing, review approvals and tests in [onboarding](tui.md#onboarding-and
 
 ### Tool approvals
 
-Set `approval_policy` on a role profile in `.forgra/config.json`. Existing profiles and tasks keep their values. Legacy `ask_user` and `provider_auto` values in existing files are still accepted and read as `auto`; they are never written again. Selecting `auto` uses provider-native review on providers that support it in eligible writable contexts and Forgra's local Auto checks elsewhere. Providers with native Auto may approve operations outside the workspace. **Antigravity can edit other repositories.** Review the project configuration before starting tasks. Workflow checkpoints, provider tool permissions, repository grants, and sandbox enforcement are separate decisions.
+Set `approval_policy` on a role profile in `.forgra/config.json`. Existing profiles and tasks keep their values. Legacy `ask_user` and `provider_auto` values in existing files are still accepted and read as `auto`; they are never written again. Selecting `auto` uses provider-native review on providers that support it in eligible writable contexts and Forgra's local Auto checks elsewhere. Providers with native Auto may approve operations outside the workspace. **Antigravity can edit other repositories.** Review the project configuration before starting tasks. Workflow checkpoints, provider tool permissions, and sandbox enforcement are separate decisions.
 
 | Value | Policy | Who reviews tool requests |
 | --- | --- | --- |
 | `auto` | Auto | The provider reviews eligible requests natively where supported and sends escalations to you; otherwise Forgra checks commands and paths locally and asks about uncertain requests. The header shows Auto either way, with the fallback reason shown separately. |
-| `full_access` | Full Access | Existing bypass and repository trust rules apply. |
+| `full_access` | Full Access | Approves supported tool requests automatically according to the configured role and provider restrictions. |
 
 See [workflow restrictions and recovery](workflows.md#harness-and-runtime-resolution). Check the transcript for the launch warning and any fallback before retrying a stopped step.
 
 Interactive OpenCode chats use one persistent ACP host per open tab: the process and session survive individual turns, provider background activity after `end_turn` is journaled separately (labeled **Background**, with its own usage included in session totals), and later messages steer into an active background turn when the provider advertises steering or queue behind it. Confirming a close, quit, `/clear`, `/fresh`, worktree switch, or launch-posture change stops background work; **Stop background** stops it without closing the chat. Workflows and non-chat callers keep the one-shot path.
 
-OpenCode writable execution requires repository trust before Forgra launches it. It uses OpenCode's configured primary agent and local permissions; the transcript warns that locally allowed actions can bypass Forgra approval dialogs. OpenCode resolves Auto with Forgra's local checks and forwards undecided permission requests to Forgra dialogs, but OpenCode can still allow local actions without asking. Writable workflows requesting Full Access additionally require explicit trust for the matching profile fingerprint. Read-only OpenCode roles use a managed read-only agent validated with `opencode debug agents --standalone` and require the confirmed ACP `forgra-readonly` mode before submitting a prompt. On read-only OpenCode turns, Full Access selects `allow_once` without command or directory checks and declines if that option is missing; the managed agent still denies direct edit tools, and workflow read-only file-change checks still apply.
+OpenCode writable execution uses OpenCode's configured primary agent and local permissions; the transcript warns that locally allowed actions can bypass Forgra approval dialogs. OpenCode resolves Auto with Forgra's local checks and forwards undecided permission requests to Forgra dialogs, but OpenCode can still allow local actions without asking. Read-only OpenCode roles pass `OPENCODE_CONFIG_CONTENT` defining the managed `forgra-readonly` agent and require the confirmed ACP `forgra-readonly` mode before submitting a prompt. On read-only OpenCode turns, Full Access selects `allow_once` without command or directory checks and declines if that option is missing; the managed agent still denies direct edit tools, and workflow read-only file-change checks still apply.
 
-Writable Default chats can also use a separate agent grant in Git’s local `.git/info/forgra-opencode-chat-trust.json`. The initial repository dialog defaults to Cancel. Trust and send with Auto to enable configuration and plugins alone, or choose Full Access to remember the agent too. In a trusted repository the agent dialog defaults to Auto. Full Access approves tools automatically and still allows interactive questions.
+Fix investigations and their follow-up conversations always run read-only without Full Access. Ordinary OpenCode Ask honors its configured approval policy; Continue runs in the actual checkout, where shell commands can modify files.
 
-The chat file authorizes requests across restarts and profile edits. It never selects a policy or grants workflows, Ask or Review extra permissions. Provider default follows OpenCode’s configured default and has a separate identity from named agents. Removing repository trust suspends all chat grants. Restoring repository trust reactivates them. Use **Forget Full Access for this agent** in the chat’s `/approval` picker to remove one and switch to Auto. CLI and Settings profile grants remain valid independently. If confirmation becomes stale, review the draft and retry. Restore invalid records manually. Failed sends do not undo consent or trigger an automatic retry.
-
-Fix investigations and their follow-up conversations always run read-only without Full Access. For ordinary OpenCode Ask, an existing matching Full Access Ask profile grants workflow consent. For a provider override or for Continue, use **Trust Full Access** in the TUI Ask step menu. This separate decision lives in the target repository’s `.git/info/forgra-opencode-ask-trust.json`. It grants neither project plugin access nor writable Full Access. If a launch, resume or retry stops for missing or invalid consent, review the target and profile in that menu before retrying. Continue runs in the actual checkout, where shell commands can modify files.
-
-Every native Muse MSP host uses `--disable-sandbox` on Windows, Linux and macOS. Shell commands can run as the local user, access files beyond the worktree and use the network. Grant `unsandboxed-shell` once per repository for writable workflow steps, writable chats, Review inside Git and interactive Plan or Review with Full Access. Full Access workflow profiles also need `workflow-full-access`; interactive Plan and Review with Full Access instead need `chat-full-access`, as writable chats need `chat` or `chat-full-access`. The optional `workspace` grant controls project instructions, skills and integrations. Ask, workflow Plan, Classification and restricted diagnostics disable shell and direct writes. Interactive Plan and Review disable direct writes; inside Git, Review enables the shell with `unsandboxed-shell` and Plan enables it only with Full Access, while outside Git both disable the shell but keep the Full Access approval. CLI launches stop at a missing permission. Run the indicated trust command and resume. Native Muse tool requests offer one-time choices and cannot change repository grants. Saved Muse workflow answers use `forgra task answer <task_id> <step_id> --answer-json <json>` with the displayed request token and a one-based choice index, for example `{"museRequest":"REQUEST_TOKEN","index":1}`; generic `queue confirm` cannot authorize a Muse permission. See [Muse Code compatibility](muse.md#repository-grants).
+Every native Muse MSP host uses `--disable-sandbox` on Windows, Linux and macOS. Shell commands can run as the local user, access files beyond the worktree and use the network. Writable runs pass `--trust-workspace`. Ask, workflow Plan, Classification and restricted diagnostics disable shell and direct writes. Interactive Plan and Review disable direct writes; Review enables the shell and Plan enables it with Full Access under `allowAll`. Native Muse tool requests offer one-time choices. Saved Muse workflow answers use `forgra task answer <task_id> <step_id> --answer-json <json>` with the displayed request token and a one-based choice index, for example `{"museRequest":"REQUEST_TOKEN","index":1}`; generic `queue confirm` cannot answer a Muse permission. See [Muse Code compatibility](muse.md#permissions-and-sandbox-posture).
 
 ## Side-effect classes
 
 | Class | Meaning |
 | --- | --- |
 | Inspect | Reads repository, runtime, or remote state without intentional mutation. |
-| Local | Writes `.forgra/` or repository-local trust under `.git/info/`. |
+| Local | Writes `.forgra/` state. |
 | Prepare | Creates durable Backlog or queued task metadata without starting workflow execution. |
 | Run | Executes workflow, harness, or tool work in task worktrees and writes runtime state. |
 | Enqueue | Creates or changes queue items; it does not itself apply a patch. |
@@ -98,13 +94,13 @@ Task, queue item and Backlog IDs are UUIDs. Step IDs such as `plan` come from th
 | --- | --- | --- |
 | `forgra` | Launches the TUI when stdin/stdout are interactive, otherwise prints help and fails. **Local / Run / Queue mutation / Direct target.** | On startup the owner restores eligible tasks and drains runnable queue items. It can commit or push without further input. A second TUI can open [passively](tui.md#startup-and-restoration). |
 | `forgra tui` | Explicit TUI launch. **Local / Run / Queue mutation / Direct target.** | Same automatic task execution and queue draining as `forgra`. Explicit Git actions and user-directed terminal commands can also change the target. Deleting untracked files through the Git UI requires confirmation. |
-| `forgra doctor` | Reports command, harness, config, trust, and recent-crash diagnostics. **Inspect.** | `--json` is machine-readable. `--verbose` adds identity detail. The Codex probe starts or borrows an app-server and reads account status. |
+| `forgra doctor` | Reports command, harness, and recent-crash diagnostics. **Inspect.** | `--json` is machine-readable. `--verbose` adds identity detail. The Codex probe starts or borrows an app-server and reads account status. |
 
 ## Workflows and tasks
 
-For Antigravity, doctor checks that `agy acp --help` succeeds. For OpenCode, doctor checks `opencode acp --help`, confirms the ACP v1 handshake for readiness, reports its ACP adapter detail, and includes repository OpenCode trust warnings. A handshake that requires authentication reports attention; an unverified handshake stays unknown. See [First run](#first-run).
+For Antigravity, doctor checks that `agy acp --help` succeeds. For OpenCode, doctor checks `opencode acp --help`, confirms the ACP v1 handshake for readiness, and reports its ACP adapter detail. A handshake that requires authentication reports attention; an unverified handshake stays unknown. See [First run](#first-run).
 
-For [Muse](muse.md), CLI Doctor looks on PATH and then checks `%LOCALAPPDATA%\Programs\muse\muse.cmd` on Windows. A resolved launcher whose bounded `muse --version` probe succeeds with a non-empty version is reported available and ready (`ok`, `"available": true`); a resolved launcher without a confirmed version shows `check`. That launcher availability is not turn readiness: running Muse successfully additionally requires a successful restricted MSP probe, current subscription evidence and the required repository grants, and authentication remains `unknown`. Check the adapter and authentication details separately. This check can contact the configured provider to read models and allowances. It submits no inference request.
+For [Muse](muse.md), CLI Doctor looks on PATH and then checks `%LOCALAPPDATA%\Programs\muse\muse.cmd` on Windows. A resolved launcher whose bounded `muse --version` probe succeeds with a non-empty version is reported available and ready (`ok`, `"available": true`); a resolved launcher without a confirmed version shows `check`. That launcher availability is not turn readiness: running Muse successfully additionally requires a successful restricted MSP probe and current subscription evidence, and authentication remains `unknown`. Check the adapter and authentication details separately. This check can contact the configured provider to read models and allowances. It submits no inference request.
 
 Codex availability and sign-in are separate. When `account/read` returns no account and `requiresOpenaiAuth` is false, the configuration can run without an OpenAI account. Inconclusive checks show unknown readiness. The owning TUI also uses the bounded `agy usage --json` quota check during onboarding and **Refresh providers**. See [Provider readiness](tui.md#provider-readiness).
 
@@ -173,27 +169,12 @@ New task records use the execution-v1 layout: required root `task.json`, optiona
 
 Queue execution is intentionally not exposed as a general manual drain command. The TUI and `automation run` own queue draining. See [Worktrees](worktrees.md).
 
-## Trust and connectors
+## Connectors
 
 | Command | Purpose and class | Safety or recovery semantics |
 | --- | --- | --- |
-| `forgra trust <provider> [inspect\|grant\|revoke] [scope] [--target <path>] [--json]` | Manages Git-local trust for `codex`, `antigravity` (`agy` alias), `opencode`, `muse`, `claude` or `copilot`. **Local.** | Defaults to read-only `inspect` for every provider. `grant` and `revoke` require an explicit scope; `all` is valid only for `revoke`. Legacy mutating forms (`forgra trust codex`, `forgra trust opencode`, Copilot `--workflow-full-access`/`--chat-full-access`/`--revoke`) are rejected with an error naming the `grant`/`revoke` replacement. Human output and `--json` share one envelope per provider. Records bind to the Git common-dir identity; valid legacy records migrate lazily on the next mutation, corrupt records stay untouched and fail closed. Muse scopes stay independent: granting one never implies another, and retired Windows grants are never converted. |
-| `forgra trust jira-host <site_url>` | Trusts a custom Jira HTTPS origin for this repository. **Local.** | Atlassian Cloud tenant origins are pre-trusted. Custom origins are normalized and stored in `.git/info/forgra-jira-host-trust.json` before credentials are read. |
-| `forgra github sync` | Syncs the configured GitHub tracker connector. **Inspect / Local / Prepare.** | A missing or disabled connector returns a disabled report without reading a token. Enabled sync can update Backlog state and prepare trusted auto-start tasks. TUI sync covers all enabled tracker providers. |
+| `forgra github sync` | Syncs the configured GitHub tracker connector. **Inspect / Local / Prepare.** | A missing or disabled connector returns a disabled report without reading a token. Enabled sync can update Backlog state and prepare auto-start tasks. TUI sync covers all enabled tracker providers. |
 | `forgra github issue create --backlog-id <id>` | Creates or returns a GitHub issue for a local Backlog item. **Remote mutation / Local.** | The CLI constructs the authenticated client even for an existing GitHub link. It reuses that link and refuses a different provider’s link. See [concurrent creation](connectors.md#concurrent-changes). |
-
-Supported scopes by provider:
-
-| Provider | Scopes |
-| --- | --- |
-| Codex | `repository`, `workflow-full-access`, `chat-full-access`, `review-chat-full-access` |
-| Antigravity | `repository`, `workflow-full-access`, `chat-full-access`, `review-chat-full-access` |
-| OpenCode | `repository`, `workflow-full-access`, `chat-full-access`, `ask-full-access`, `review-chat-full-access` |
-| Muse | `workspace`, `workflow-full-access`, `chat`, `chat-full-access`, `unsandboxed-shell` |
-| Claude Code | `repository`, `workflow-full-access`, `chat-full-access`, `review-chat-full-access` |
-| Copilot | `repository`, `workflow-full-access`, `chat-full-access` |
-
-`grant` and `revoke` require an explicit scope; `revoke all` removes every grant for the provider. Granting a Full Access scope also records repository trust (except Muse, whose scopes stay independent); revoking `repository` leaves dependent grants stored but inert. `grant workflow-full-access` fingerprints the currently mapped eligible profiles and fails without writing when none exist. Antigravity trust lives in `.git/info/forgra-antigravity-trust.json`; Antigravity can access files outside the workspace, so its warnings are shown on every grant. The same scopes are managed in Settings with `[t]`.
 
 Configuration, authentication, untrusted issue handling, and publication are canonical in [Connectors](connectors.md).
 
@@ -218,48 +199,23 @@ A [checkout wait](worktrees.md#checkout-delivery-coordination) concerns direct p
 
 Install the native `claude` CLI on PATH and run `claude auth login`. Claude Code manages credentials. `forgra doctor --json` checks the version, [restricted mode and tool flags](https://code.claude.com/docs/en/cli-reference), sign-in and a disposable session through the embedded ACP v1 adapter. Forgra requires version 2.1.248 or newer and stops before submitting a prompt if it cannot confirm the required controls. Use `claude` for the harness identifier.
 
-Inspect the repository before trusting it. Run these commands from its root or pass `--target <path>`.
-
-```sh
-forgra trust claude inspect --json
-forgra trust claude grant repository
-forgra trust claude revoke repository
-```
-
-| Scope | What granting it permits |
-| --- | --- |
-| `repository` | Writable runs with project configuration, hooks, integrations and skills. Review gains shell access and keeps project customization disabled. **Shell commands can change files**, including the checkout in Review chat. |
-| `workflow-full-access` | One-time tool approvals for the current Full Access profiles and role mappings. Repeat after changing a profile or mapping. |
-| `chat-full-access` | One-time tool approvals in Default chats. |
-| `review-chat-full-access` | One-time tool approvals in Review chats. Direct editing tools remain disabled. |
-
-Each Full Access scope additionally requires repository trust to take effect. Granting or revoking one leaves the other grants intact. Forgra locks and atomically updates `.git/info/forgra-claude-trust.json`. Queue confirmation grants no Claude permission. Claude can still deny tools, and questions still need answers.
+Writable runs load project configuration, hooks, integrations and skills. Review gains shell access and keeps project customization disabled; **shell commands can change files**, including the checkout in Review chat. Claude can still deny tools, and questions stay interactive.
 
 ### Optional authenticated smoke test
 
-In a disposable Git repository with one committed README, run Doctor and select Claude Code in onboarding. Ask for a summary of the README, close and reopen the chat, then ask a follow-up. Verify restricted Review before granting repository trust. Grant only `repository`, run a small Plan through Git with Auto and a configured test command, then inspect the queue, patch and `git status --short`. Check the chat history and Harness Limits. Revoke the grant and confirm a new Default chat cannot submit. Use a disposable remote if exercising publication.
+In a disposable Git repository with one committed README, run Doctor and select Claude Code in onboarding. Ask for a summary of the README, close and reopen the chat, then ask a follow-up. Run a small Plan through Git with Auto and a configured test command, then inspect the queue, patch and `git status --short`. Check the chat history and Harness Limits. Use a disposable remote if exercising publication.
 
-## Copilot startup and authorization
+## Copilot startup
 
-Install GitHub Copilot CLI 1.0.129 or a compatible later stable version on PATH. Run `copilot login` outside Forgra or configure a native model provider. Run `forgra doctor --json` to distinguish executable discovery, ACP readiness, model availability and repository trust. The GitHub connector is independent.
+Install GitHub Copilot CLI 1.0.129 or a compatible later stable version on PATH. Run `copilot login` outside Forgra or configure a native model provider. Run `forgra doctor --json` to distinguish executable discovery, ACP readiness and model availability. The GitHub connector is independent.
 
-Set a role's harness to `copilot` and select an advertised model. See [Copilot configuration and restrictions](copilot.md). A restricted Ask needs no grant. Before granting write access, review the project's executable configuration and the CLI sandbox. Shell commands may run unsandboxed.
-
-| Command in the target repository | Local effect |
-| --- | --- |
-| `forgra trust copilot` | Inspect repository and Full Access grants (read-only) |
-| `forgra trust copilot grant repository` | Allow ordinary writable sessions |
-| `forgra trust copilot grant workflow-full-access` | Authorize the current mapped writable Full Access profiles |
-| `forgra trust copilot grant chat-full-access` | Authorize Full Access for chat separately |
-| `forgra trust copilot revoke all` | Remove repository and Full Access grants |
-
-Granting a Full Access scope also establishes repository trust; revoking `repository` leaves stored dependent grants inert until it is re-granted. Use `--target` for another checkout and `--json` for a machine-readable report. The retired flag forms are rejected.
+Set a role's harness to `copilot` and select an advertised model. See [Copilot configuration and restrictions](copilot.md). Shell commands may run unsandboxed on writable sessions.
 
 ## OpenCode diagnostics and profiles
 
-Run `forgra doctor --json` to inspect executable availability, version, ACP command availability, repository trust, Full Access and cached discovery. A model list does not prove access to a provider. Sign in externally with `opencode auth login`. Forgra never requests login credentials.
+Run `forgra doctor --json` to inspect executable availability, version, ACP command availability and cached discovery. A model list does not prove access to a provider. Sign in externally with `opencode auth login`. Forgra never requests login credentials.
 
-A writable OpenCode harness profile accepts an optional `opencode_agent` string. For example, `{"harness":"opencode","opencode_agent":"build","model":"provider/model"}` selects an advertised primary agent. Omitting the agent leaves selection to OpenCode. Changing the explicit agent or mapped roles changes the Full Access fingerprint. Existing provider-default fingerprints remain valid. See [OpenCode recovery](workflows.md#opencode-selection-and-stalled-turns).
+A writable OpenCode harness profile accepts an optional `opencode_agent` string. For example, `{"harness":"opencode","opencode_agent":"build","model":"provider/model"}` selects an advertised primary agent. Omitting the agent leaves selection to OpenCode. See [OpenCode recovery](workflows.md#opencode-selection-and-stalled-turns).
 
 ## Replan eligibility
 

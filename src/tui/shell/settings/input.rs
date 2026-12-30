@@ -312,9 +312,6 @@ impl TuiApp {
         }
         self.settings_sync_selected_side();
         match key.code {
-            KeyCode::Char('t') if self.settings.page == SettingsPage::General => {
-                self.open_trust_overlay()
-            }
             KeyCode::Char('p') => self.open_prompt_settings(),
             KeyCode::Char('h') => self.settings.page = SettingsPage::GitHub,
             KeyCode::Char('g') => self.settings.page = SettingsPage::General,
@@ -618,75 +615,6 @@ impl TuiApp {
         }
     }
 
-    fn trust_provider_view(&self, harness: HarnessKind) -> TrustProviderView {
-        match crate::cli::trust_overlay_report(
-            harness,
-            &self.state_dir,
-            crate::cli::TrustActionKind::Inspect,
-            None,
-        ) {
-            Ok(report) => {
-                let mut warnings = report.warnings;
-                if harness == HarnessKind::Muse
-                    && !warnings
-                        .iter()
-                        .any(|w| w == crate::muse_trust::SHELL_WARNING)
-                {
-                    warnings.push(crate::muse_trust::SHELL_WARNING.to_owned());
-                }
-                TrustProviderView {
-                    harness,
-                    scopes: report
-                        .scopes
-                        .into_iter()
-                        .map(|scope| TrustScopeView {
-                            id: scope.scope,
-                            label: scope.label,
-                            status: scope.status,
-                            granted: scope.granted,
-                        })
-                        .collect(),
-                    warnings,
-                    error: None,
-                }
-            }
-            Err(error) => TrustProviderView {
-                harness,
-                scopes: Vec::new(),
-                warnings: Vec::new(),
-                error: Some(format!("{error:#}")),
-            },
-        }
-    }
-
-    fn open_trust_overlay(&mut self) {
-        let providers = HarnessKind::REAL_HARNESSES
-            .iter()
-            .map(|harness| self.trust_provider_view(*harness))
-            .collect();
-        self.settings.popover = Some(SettingsPopover::Trust {
-            providers,
-            provider_index: 0,
-            selected: 0,
-            pending_scope: None,
-        });
-    }
-
-    fn trust_overlay_apply(
-        &mut self,
-        harness: HarnessKind,
-        scope: &str,
-        grant: bool,
-    ) -> Result<TrustProviderView> {
-        let action = if grant {
-            crate::cli::TrustActionKind::Grant
-        } else {
-            crate::cli::TrustActionKind::Revoke
-        };
-        crate::cli::trust_overlay_report(harness, &self.state_dir, action, Some(scope))?;
-        Ok(self.trust_provider_view(harness))
-    }
-
     pub(in crate::tui) fn handle_settings_popover_key(&mut self, key: KeyEvent) {
         // Only editing or navigating can resolve a vanished highlight.
         if composer_text_char(key).is_some()
@@ -710,115 +638,6 @@ impl TuiApp {
             return;
         }
         match popover {
-            SettingsPopover::Trust {
-                mut providers,
-                mut provider_index,
-                mut selected,
-                mut pending_scope,
-            } => {
-                let scope_count = providers
-                    .get(provider_index)
-                    .map_or(0, |provider| provider.scopes.len());
-                if pending_scope.is_some() {
-                    match key.code {
-                        KeyCode::Esc => pending_scope = None,
-                        KeyCode::Enter | KeyCode::Char('+') => {
-                            let scope_id = pending_scope.take().expect("pending scope");
-                            let harness = providers[provider_index].harness;
-                            if self.ensure_workspace_owner("update trust grants") {
-                                self.permission_previews.invalidate();
-                                match self.trust_overlay_apply(harness, &scope_id, true) {
-                                    Ok(view) => {
-                                        providers[provider_index] = view;
-                                        self.invalidate_pending_project_refresh();
-                                        self.status_message = Some(format!(
-                                            "Granted {scope_id} for {}",
-                                            harness.display_name()
-                                        ));
-                                    }
-                                    Err(error) => {
-                                        self.error_message =
-                                            Some(format!("Trust update failed. {error:#}"))
-                                    }
-                                }
-                            }
-                        }
-                        _ => {}
-                    }
-                    self.settings.popover = Some(SettingsPopover::Trust {
-                        providers,
-                        provider_index,
-                        selected,
-                        pending_scope,
-                    });
-                    return;
-                }
-                match key.code {
-                    KeyCode::Esc => return,
-                    KeyCode::Left | KeyCode::BackTab => {
-                        provider_index = (provider_index + providers.len() - 1) % providers.len();
-                        selected = 0;
-                    }
-                    KeyCode::Right | KeyCode::Tab => {
-                        provider_index = (provider_index + 1) % providers.len();
-                        selected = 0;
-                    }
-                    KeyCode::Up if scope_count > 0 => {
-                        selected = (selected + scope_count - 1) % scope_count;
-                    }
-                    KeyCode::Down if scope_count > 0 => {
-                        selected = (selected + 1) % scope_count;
-                    }
-                    KeyCode::Char('r') => {
-                        let harness = providers[provider_index].harness;
-                        providers[provider_index] = self.trust_provider_view(harness);
-                        selected = 0;
-                    }
-                    KeyCode::Enter | KeyCode::Char('+') | KeyCode::Char('-') => {
-                        if scope_count == 0 {
-                            self.settings.popover = Some(SettingsPopover::Trust {
-                                providers,
-                                provider_index,
-                                selected,
-                                pending_scope,
-                            });
-                            return;
-                        }
-                        let grant = key.code != KeyCode::Char('-');
-                        let scope_id = providers[provider_index].scopes[selected].id.clone();
-                        if grant && crate::cli::trust_scope_dangerous(&scope_id) {
-                            pending_scope = Some(scope_id);
-                        } else {
-                            let harness = providers[provider_index].harness;
-                            if self.ensure_workspace_owner("update trust grants") {
-                                self.permission_previews.invalidate();
-                                match self.trust_overlay_apply(harness, &scope_id, grant) {
-                                    Ok(view) => {
-                                        providers[provider_index] = view;
-                                        self.invalidate_pending_project_refresh();
-                                        self.status_message = Some(format!(
-                                            "{} {scope_id} for {}",
-                                            if grant { "Granted" } else { "Revoked" },
-                                            harness.display_name()
-                                        ));
-                                    }
-                                    Err(error) => {
-                                        self.error_message =
-                                            Some(format!("Trust update failed. {error:#}"))
-                                    }
-                                }
-                            }
-                        }
-                    }
-                    _ => {}
-                }
-                self.settings.popover = Some(SettingsPopover::Trust {
-                    providers,
-                    provider_index,
-                    selected,
-                    pending_scope,
-                });
-            }
             SettingsPopover::AutoReviewReworks { mut selected } => {
                 if !self.settings_review_enabled() {
                     return;
@@ -943,7 +762,7 @@ impl TuiApp {
                 let entries = self.settings_harness_choices(role);
                 let count = entries.len();
                 match key.code {
-                    KeyCode::Esc => self.settings.rendered_full_access = None,
+                    KeyCode::Esc => {}
                     KeyCode::Down | KeyCode::Tab => {
                         selected = next_index(selected, count);
                         self.settings.popover = Some(SettingsPopover::Harness { selected });
@@ -978,19 +797,6 @@ impl TuiApp {
                             entries.get(selected).copied()
                         {
                             let mut profile = self.settings_edit_profile(role);
-                            if profile.approval_policy == Some(ApprovalPolicy::FullAccess)
-                                && !self.settings.rendered_full_access.take().is_some_and(
-                                    |evidence| {
-                                        evidence.choices == entries
-                                            && evidence.role == role
-                                            && evidence.shown.get(selected) == Some(&Some(harness))
-                                    },
-                                )
-                            {
-                                self.error_message =
-                                    Some("Show the full provider details and select again.".into());
-                                return;
-                            }
                             let harness_changed = profile.harness != harness;
                             if harness_changed {
                                 profile.model = None;
@@ -1011,7 +817,7 @@ impl TuiApp {
                                     .apply(&mut profile);
                             }
                             profile.harness = harness;
-                            self.save_role_profile(role, profile, TrustIntent::Authorize);
+                            self.save_role_profile(role, profile);
                         }
                     }
                     _ => self.settings.popover = Some(SettingsPopover::Harness { selected }),
@@ -1095,7 +901,7 @@ impl TuiApp {
                         ) {
                             profile.codex_service_tier = Some(speed);
                         }
-                        self.save_role_profile(role, profile, TrustIntent::Preserve);
+                        self.save_role_profile(role, profile);
                     }
                     _ => {
                         self.settings.popover = Some(SettingsPopover::Model {
@@ -1171,7 +977,7 @@ impl TuiApp {
                         }
                         profile.effort = normalized_optional_value(Some(&effort))
                             .filter(|effort| !is_default_acp_effort(harness, effort));
-                        self.save_role_profile(role, profile, TrustIntent::Preserve);
+                        self.save_role_profile(role, profile);
                     }
                     _ => {
                         self.settings.popover = Some(SettingsPopover::Effort {
@@ -1203,7 +1009,7 @@ impl TuiApp {
                             let mut profile = self.settings_edit_profile(role);
                             if profile.harness.real_kind() == HarnessKind::Codex {
                                 profile.codex_service_tier = *tier;
-                                self.save_role_profile(role, profile, TrustIntent::Preserve);
+                                self.save_role_profile(role, profile);
                             }
                         } else {
                             self.settings.popover = Some(SettingsPopover::Speed { selected });
@@ -1236,7 +1042,7 @@ impl TuiApp {
                             let role = self.selected_settings_role();
                             let mut profile = self.settings_edit_profile(role);
                             profile.approval_policy = Some(policy);
-                            self.save_role_profile(role, profile, TrustIntent::Authorize);
+                            self.save_role_profile(role, profile);
                         }
                     }
                     _ => self.settings.popover = Some(SettingsPopover::Approval { selected }),

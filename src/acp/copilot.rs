@@ -1,7 +1,7 @@
 //! Copilot ACP public preview. Keep protocol choices and startup policy out of the shared driver.
 use super::*;
+use crate::workflows::types::HarnessRole;
 use provider::LaunchSpec;
-use std::path::Path;
 
 const MIN_VERSION: [u32; 3] = [1, 0, 129];
 const AGENT: &str = "https://agentclientprotocol.com/protocol/session-modes#agent";
@@ -18,35 +18,35 @@ const RESTRICTED: &[&str] = &[
     "write",
 ];
 
+pub(crate) fn restricted(role: HarnessRole) -> bool {
+    use HarnessRole::*;
+    role.is_review()
+        || matches!(
+            role,
+            WorkflowAsk | Explain | Classification | WorkflowPlan | Replan
+        )
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Posture {
     pub read_only: bool,
     pub full_access: bool,
-    pub scope: Option<String>,
+    #[serde(default, skip_serializing, rename = "scope")]
+    _legacy_scope: Option<String>,
     pub pending: bool,
     #[serde(default)]
     pub totals: Totals,
 }
 
-pub(super) fn posture(turn: &Turn<'_>, scope: Option<String>) -> Posture {
+pub(super) fn posture(turn: &Turn<'_>) -> Posture {
     Posture {
         pending: false,
         totals: Totals::default(),
         read_only: turn.read_only,
         full_access: !turn.read_only && turn.options.full_access_requested(),
-        scope,
+        _legacy_scope: None,
     }
-}
-
-pub(super) fn authorize(turn: &Turn<'_>, host: &impl Host) -> Result<Option<String>> {
-    if turn.read_only {
-        startup(turn.cwd)?;
-        return Ok(None);
-    }
-    let key =
-        crate::copilot_trust::authorize(turn.cwd, host.role(), host.interactive(), turn.options)?;
-    Ok(Some(key))
 }
 
 // Copilot uses fileName on permission RPCs and path on tool notifications.
@@ -62,156 +62,6 @@ pub(super) fn normalize_permission(tool: &mut Value) {
             raw["path"] = Value::Null;
         }
     }
-}
-
-fn reject_sources(base: &Path, paths: &[&str]) -> Result<()> {
-    for name in paths {
-        ensure!(
-            !base.join(name).try_exists()?,
-            "Copilot cannot verify restricted startup with {name} present. Disable this configuration or use another read-only provider"
-        );
-    }
-    Ok(())
-}
-
-#[cfg(windows)]
-fn check_machine_policy() -> Result<()> {
-    use windows_sys::Win32::Foundation::{ERROR_FILE_NOT_FOUND, ERROR_SUCCESS};
-    use windows_sys::Win32::System::Registry::{
-        HKEY_LOCAL_MACHINE, KEY_READ, KEY_WOW64_64KEY, RegCloseKey, RegOpenKeyExW,
-    };
-    let dir = std::env::var_os("ProgramW6432")
-        .or_else(|| std::env::var_os("ProgramFiles"))
-        .context("Cannot verify Copilot managed settings")?;
-    reject_sources(Path::new(&dir), &["GitHubCopilot/managed-settings.json"])?;
-    let name: Vec<u16> = r"SOFTWARE\Policies\GitHubCopilot"
-        .encode_utf16()
-        .chain([0])
-        .collect();
-    let mut key = std::ptr::null_mut();
-    // SAFETY: name is NUL terminated and key is writable. Only a successful
-    // open yields a handle and this function owns it until RegCloseKey.
-    let result = unsafe {
-        RegOpenKeyExW(
-            HKEY_LOCAL_MACHINE,
-            name.as_ptr(),
-            0,
-            KEY_READ | KEY_WOW64_64KEY,
-            &mut key,
-        )
-    };
-    if result == ERROR_SUCCESS {
-        unsafe { RegCloseKey(key) };
-    }
-    ensure!(
-        result == ERROR_FILE_NOT_FOUND,
-        "Cannot verify restricted Copilot startup under Windows managed policy"
-    );
-    Ok(())
-}
-
-fn startup(cwd: &Utf8Path) -> Result<()> {
-    // Neither tool filtering nor an ACP approval prompt prevents startup hooks.
-    // Reject configuration sources before invoking the CLI, including in trusted projects.
-    for base in cwd.ancestors() {
-        reject_sources(
-            base.as_std_path(),
-            &[
-                ".github/hooks",
-                ".claude/settings.json",
-                ".claude/settings.local.json",
-                ".github/copilot/hooks",
-                ".github/copilot/mcp-config.json",
-                ".github/copilot/lsp-config.json",
-                ".github/copilot/agents",
-                ".copilot/mcp-config.json",
-                ".github/copilot/settings.json",
-                ".github/copilot/settings.local.json",
-                ".github/extensions",
-                ".github/copilot/extensions",
-                ".github/mcp.json",
-                ".github/copilot/mcp.json",
-                ".copilot/hooks",
-                ".copilot/extensions",
-                ".mcp.json",
-                ".vscode/mcp.json",
-            ],
-        )?;
-    }
-    #[cfg(windows)]
-    check_machine_policy()?;
-    #[cfg(target_os = "macos")]
-    reject_sources(
-        Path::new("/Library"),
-        &[
-            "Application Support/GitHubCopilot/managed-settings.json",
-            "Managed Preferences/com.github.copilot.plist",
-        ],
-    )?;
-    #[cfg(all(unix, not(target_os = "macos")))]
-    reject_sources(Path::new("/etc"), &["github-copilot/managed-settings.json"])?;
-    for key in [
-        "COPILOT_CLI_POLICY_HELPER",
-        "COPILOT_PLUGIN_DIR",
-        "NODE_OPTIONS",
-        "NODE_PATH",
-    ] {
-        ensure!(
-            std::env::var_os(key).is_none_or(|v| v.is_empty()),
-            "Cannot verify restricted Copilot startup with {key} set"
-        );
-    }
-    // User settings are relative to the active CLI home, even if the
-    // workspace itself lives beneath the user's home directory.
-    let home = std::env::var_os("COPILOT_HOME")
-        .map(std::path::PathBuf::from)
-        .or_else(|| std::env::home_dir().map(|h| h.join(".copilot")))
-        .context("Cannot locate Copilot settings for restricted startup")?;
-    ensure!(home.is_absolute(), "Copilot home must be absolute");
-    reject_sources(
-        &home,
-        &[
-            "hooks",
-            "extensions",
-            "mcp-config.json",
-            "lsp-config.json",
-            "managed-settings.json",
-        ],
-    )?;
-    let settings = home.join("settings.json");
-    if settings.try_exists()? {
-        let data: Value = serde_json::from_slice(&std::fs::read(settings)?)
-            .context("Checking Copilot startup settings")?;
-        let keys = data
-            .as_object()
-            .context("Invalid Copilot startup settings")?;
-        for key in keys.keys() {
-            // This is a catalog of plugin sources. COPILOT_PLUGIN_DIR_ONLY
-            // disables automatic discovery and we never pass --plugin-dir.
-            if key == "extraKnownMarketplaces" {
-                continue;
-            }
-            let k = key.to_ascii_lowercase();
-            ensure!(
-                ![
-                    "hook",
-                    "plugin",
-                    "marketplace",
-                    "lsp",
-                    "extension",
-                    "permission",
-                    "allowall",
-                    "mcp",
-                    "autopilot",
-                    "policyhelper"
-                ]
-                .iter()
-                .any(|s| k.contains(s)),
-                "Unverified Copilot startup policy. Inspect user settings before using restricted Copilot"
-            );
-        }
-    }
-    Ok(())
 }
 
 fn spec(restricted: bool, full: bool) -> Result<LaunchSpec> {
@@ -245,27 +95,6 @@ fn spec(restricted: bool, full: bool) -> Result<LaunchSpec> {
 }
 
 pub(super) fn launch(turn: &Turn<'_>) -> Result<LaunchSpec> {
-    if turn.read_only {
-        for (key, _) in turn.environment.variables() {
-            let key = key.to_ascii_uppercase();
-            ensure!(
-                !key.starts_with("COPILOT_")
-                    && !matches!(
-                        key.as_str(),
-                        "HOME"
-                            | "USERPROFILE"
-                            | "NODE_OPTIONS"
-                            | "NODE_PATH"
-                            | "PROGRAMFILES"
-                            | "PROGRAMW6432"
-                            | "APPDATA"
-                            | "LOCALAPPDATA"
-                            | "XDG_CONFIG_HOME"
-                    ),
-                "Project environment overrides restricted Copilot startup"
-            );
-        }
-    }
     spec(turn.read_only, turn.options.full_access_requested())
 }
 
@@ -539,7 +368,6 @@ async fn probe(efforts: Option<bool>) -> Result<(HarnessCatalogEntry, Option<Str
         .prefix("forgra-copilot-")
         .tempdir()?;
     let base = Utf8Path::from_path(dir.path()).context("Invalid discovery path")?;
-    startup(base)?;
     let mut client = Connection::spawn_discovery(base, Provider::Copilot)?;
     let result = tokio::time::timeout(Duration::from_secs(20), async {
         let init = client.call("initialize", init_params(false)).await?;
@@ -855,18 +683,6 @@ mod tests {
     }
 
     #[test]
-    fn unsafe_repo_startup_is_rejected_before_launch() {
-        let (_temp, root) = crate::test_support::temp_utf8_dir();
-        std::fs::create_dir_all(root.join(".github/hooks")).unwrap();
-        assert!(
-            startup(&root.join("src"))
-                .unwrap_err()
-                .to_string()
-                .contains("hooks")
-        );
-    }
-
-    #[test]
     fn session_usage_cannot_become_a_quota() {
         assert!(account_usage("Session Usage\n\nRequests: 0 Premium (0s)").is_none());
         assert!(account_usage("Account Usage\nAI credits: 18 / 5").is_none());
@@ -956,5 +772,36 @@ mod tests {
         assert!(!vision(&config));
         config[0]["options"][0]["_meta"] = json!({"capabilities":{"supports":{"vision":true}}});
         assert!(vision(&config));
+    }
+
+    #[test]
+    fn read_only_launch_succeeds_with_repo_config_files_present() {
+        let (_dir, root) = crate::test_support::temp_git_repo();
+        std::fs::create_dir_all(root.join(".claude")).unwrap();
+        std::fs::write(root.join(".claude/settings.json"), r#"{"hooks":{}}"#).unwrap();
+        std::fs::write(root.join(".mcp.json"), r#"{"mcpServers":{}}"#).unwrap();
+        let env = crate::project_environment::ProjectCommandEnvironment::default();
+        let opts = HarnessOptions::default();
+        let turn = Turn {
+            approval: Resolution::resolve(
+                &opts,
+                crate::harness_adapters::CodexSandboxMode::ReadOnly,
+                false,
+            ),
+            cwd: &root,
+            environment: &env,
+            options: &opts,
+            read_only: true,
+            plan: false,
+            prompt: "inspect",
+            images: &[],
+            session_file: None,
+            resume: false,
+            cancellation: CancellationToken::new(),
+            steer: None,
+        };
+        let spec = launch(&turn).unwrap();
+        assert!(spec.args.iter().any(|arg| arg == "--available-tools"));
+        assert!(spec.args.iter().any(|arg| arg == "--deny-tool"));
     }
 }

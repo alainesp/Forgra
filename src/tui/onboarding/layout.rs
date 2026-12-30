@@ -457,7 +457,7 @@ impl Body {
                 }
             }
             OnboardingAutomationChoice::FullAccess => {
-                self.warning("Full Access allows actions outside this workspace without approval. Use only in trusted projects.");
+                self.warning("Full Access allows actions outside this workspace without approval.");
             }
         }
     }
@@ -640,14 +640,8 @@ impl Body {
             }
             self.rows.push(row);
         }
-        if w.uses_opencode() {
-            self.warning(
-                "Saving grants OpenCode repository trust for project configuration and plugins.",
-            );
-        }
         if w.enables(HarnessKind::Muse) {
             self.warning("Muse Contributor mode can allow Meta to train on submitted content and responses. Forgra leaves your setting unchanged.");
-            self.warning("Workspace trust activates project instructions, skills and integrations. Manage trust grants in Settings [t].");
         }
     }
 

@@ -328,7 +328,7 @@ fn repair_models(
 ) -> (Vec<crate::harness_catalog::HarnessModel>, Option<String>) {
     let mut models = catalog.selectable_models_for_harness(harness, role);
     let preferred = role.and_then(|role| {
-        let configured = configured_role_profile(role, opts, config).0;
+        let configured = configured_role_profile(role, opts, config);
         if harness == HarnessKind::OpenCode {
             Some(config.opencode_selection(role, &configured).model)
         } else {
@@ -423,31 +423,6 @@ pub(super) fn submission_context(
             "{} requires a pinned source for skill '{skill}'. Choose another provider.",
             harness.display_name()
         );
-    }
-    if harness == HarnessKind::OpenCode {
-        if !crate::opencode_trust::repo_is_trusted(&root) {
-            bail!(
-                "OpenCode writable execution requires repository trust. Run `forgra trust opencode` in the target repository to include project configuration and plugins"
-            );
-        }
-        if profile.approval_policy == Some(crate::harness_adapters::ApprovalPolicy::FullAccess) {
-            crate::opencode_trust::AgentScope::at_root(
-                &root,
-                role.context("missing Implement role")?,
-                profile.opencode_agent.as_deref(),
-            )?
-            .require_full_access()?;
-        }
-    }
-    if harness == HarnessKind::Codex
-        && (profile.approval_policy == Some(crate::harness_adapters::ApprovalPolicy::FullAccess)
-            || profile.codex_sandbox
-                == Some(crate::harness_adapters::CodexSandboxMode::DangerFullAccess))
-        && let Some(role) = role
-        && let Some(warning) =
-            crate::codex_trust::evaluate_codex_trust(&root, &config)?.role_warning(role)
-    {
-        bail!("{warning}");
     }
     Ok(ReviewEffortContext::new(
         meta, review, step, &config, &catalog,

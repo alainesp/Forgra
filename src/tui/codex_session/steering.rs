@@ -93,12 +93,10 @@ pub(super) fn same_policy(
     active: &InteractiveLaunchOptions,
 ) -> bool {
     if let (Some(a), Some(b)) = (&launch.permissions, &active.permissions) {
-        return a.same_effective_permissions(b)
-            && launch.opencode_launch_id() == active.opencode_launch_id();
+        return a.same_effective_permissions(b);
     }
     launch.preset == active.preset
         && launch.harness_options.opencode_agent == active.harness_options.opencode_agent
-        && launch.opencode_launch_id() == active.opencode_launch_id()
         && codex_session_sandbox_mode(launch) == codex_session_sandbox_mode(active)
         && launch.harness_options.codex_approval_policy()
             == active.harness_options.codex_approval_policy()

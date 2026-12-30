@@ -235,11 +235,6 @@ async fn check_native_steering(provider: Provider) {
     host.provider = provider;
     if provider == Provider::Copilot {
         crate::git::run_git_at(&root, ["init", "-q"]).unwrap();
-        crate::copilot_trust::update(&root, false, false, false).unwrap();
-        client.writable_scope = Some(
-            crate::copilot_trust::authorize(&root, None, false, &HarnessOptions::default())
-                .unwrap(),
-        );
     }
     let deliveries: DeliveryLog = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
     host.deliveries = Some(deliveries.clone());

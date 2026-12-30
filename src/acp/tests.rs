@@ -151,7 +151,7 @@ async fn image_history_ignores_stale_acp_text_and_tool_boundaries() {
 fn wire(stream: DuplexStream) -> Wire {
     let (read, input) = tokio::io::split(stream);
     Connection {
-        writable_scope: None,
+        claude_scope: None,
         input,
         lines: BufReader::new(read).lines(),
         process: None,
@@ -178,11 +178,7 @@ fn test_host() -> (TestHost, mpsc::UnboundedReceiver<(Value, ReplySender)>) {
         ask: false,
         role_override: None,
         images: None,
-        trust_root: None,
-        scope: None,
         primary_status: None,
-        revoke_on_dispatch: None,
-        review_revoked: Default::default(),
         provider_defaults: false,
         live: None,
         idle_timeout: None,
@@ -247,11 +243,7 @@ struct TestHost {
     ask: bool,
     role_override: Option<crate::workflows::types::HarnessRole>,
     images: Option<crate::tui::image_history::ImageStore>,
-    trust_root: Option<Utf8PathBuf>,
-    scope: Option<crate::opencode_trust::chat::Authorization>,
     primary_status: Option<Delivery>,
-    revoke_on_dispatch: Option<&'static str>,
-    review_revoked: std::sync::Arc<std::sync::atomic::AtomicBool>,
     provider_defaults: bool,
     continuation: Option<String>,
     progress: crate::agent_progress::Progress,
@@ -285,9 +277,6 @@ impl Host for TestHost {
             .as_ref()
             .map(|_| crate::workflows::types::StepArtifactFormat::Markdown)
     }
-    fn trust_root(&self) -> Option<Utf8PathBuf> {
-        self.trust_root.clone()
-    }
     fn role(&self) -> Option<crate::workflows::types::HarnessRole> {
         if self.role_override.is_some() {
             return self.role_override;
@@ -295,22 +284,7 @@ impl Host for TestHost {
         if self.ask {
             return Some(crate::workflows::types::HarnessRole::WorkflowAsk);
         }
-        self.trust_root
-            .as_ref()
-            .map(|_| crate::workflows::types::HarnessRole::ImplementMedium)
-    }
-    fn opencode_scope(&self) -> Option<&crate::opencode_trust::chat::Authorization> {
-        self.scope.as_ref()
-    }
-
-    fn verified_full_review(&self) -> Result<bool> {
-        ensure!(
-            !self
-                .review_revoked
-                .load(std::sync::atomic::Ordering::SeqCst),
-            "Review authorization revoked"
-        );
-        Ok(false)
+        None
     }
 
     fn provider_defaults(&self) -> bool {
@@ -325,17 +299,6 @@ impl Host for TestHost {
     async fn delivery(&mut self, id: uuid::Uuid, state: Delivery) -> Result<()> {
         if let Some(deliveries) = &self.deliveries {
             deliveries.lock().unwrap().push((id, state));
-        }
-        if state == Delivery::Dispatched
-            && let Some(profile) = self.revoke_on_dispatch.take()
-        {
-            let root = self.trust_root.as_ref().unwrap();
-            if self.scope.is_some() {
-                crate::opencode_trust::chat::Scope::load(root, self.role().unwrap(), None)?
-                    .forget()?;
-            } else {
-                crate::opencode_trust::revoke_opencode_profile_trust(root, profile)?;
-            }
         }
         Ok(())
     }

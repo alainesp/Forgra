@@ -38,9 +38,6 @@ pub struct TuiApp {
     pub(super) dismissed_warnings: BTreeMap<WarningSource, String>,
     pub(super) config_warning: Option<String>,
     pub(super) defaults_path: Option<std::path::PathBuf>,
-    pub(super) codex_trust_evaluation: Option<crate::codex_trust::CodexTrustEvaluation>,
-    pub(super) opencode_trust_evaluation: Option<crate::opencode_trust::OpenCodeTrustEvaluation>,
-    pub(super) opencode_ask_trusted: bool,
     pub(super) forgra_config: crate::harness_config::ForgraConfig,
     pub(super) ui_state_warning: Option<String>,
     pub(super) last_tui_state_snapshot: Option<TuiState>,
@@ -478,11 +475,6 @@ impl TuiApp {
                 config_warning = Some(migration_warning);
             }
         }
-        let codex_trust_evaluation = evaluate_codex_trust(&state_dir, &forgra_config).ok();
-        let opencode_trust_evaluation =
-            crate::opencode_trust::evaluate_opencode_trust(&state_dir, &forgra_config).ok();
-        let opencode_ask_trusted =
-            crate::opencode_trust::ask::workflow_trusted(&state_dir, &forgra_config);
         let mut order_error = None;
         let queue_order = queue_order::QueueOrder::load(&state_dir).unwrap_or_else(|error| {
             order_error = Some(format!("Loading queue order: {error:#}"));
@@ -593,9 +585,6 @@ impl TuiApp {
             dismissed_warnings: BTreeMap::new(),
             config_warning,
             defaults_path,
-            codex_trust_evaluation,
-            opencode_trust_evaluation,
-            opencode_ask_trusted,
             forgra_config,
             ui_state_warning,
             last_tui_state_snapshot: None,

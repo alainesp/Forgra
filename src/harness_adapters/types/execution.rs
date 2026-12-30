@@ -78,8 +78,6 @@ pub enum HarnessQuestionKind {
     CodexUpdate,
     CodexAppServerUserInput,
     CodexAppServerApproval,
-    #[serde(skip)]
-    MuseConsent,
     MusePermission,
     MuseInput {
         other_index: Option<usize>,
@@ -112,7 +110,7 @@ impl HarnessQuestionKind {
         matches!(self, Self::MuseInput { .. } | Self::MusePermission)
     }
     pub fn correlated(self) -> bool {
-        self.is_acp() || self.is_muse() || self == Self::MuseConsent
+        self.is_acp() || self.is_muse()
     }
     pub fn is_acp(self) -> bool {
         matches!(self, Self::AcpPermission | Self::AcpForm) || self.is_acp_question()
@@ -152,7 +150,6 @@ impl HarnessQuestionKind {
             self,
             Self::CodexAppServerUserInput
                 | Self::CodexAppServerApproval
-                | Self::MuseConsent
                 | Self::MusePermission
                 | Self::AcpPermission
                 | Self::AcpForm
@@ -212,7 +209,6 @@ pub struct HarnessExecutionControl {
     pub(crate) steering: Option<crate::workflow_steering::Invocation>,
     pub cancellation_token: CancellationToken,
     pub attempt: u32,
-    pub muse_consent: bool,
     pub live_answer_receiver: Option<HarnessLiveAnswerReceiver>,
 }
 
@@ -222,7 +218,6 @@ impl HarnessExecutionControl {
             cancellation_token,
             attempt,
             steering: None,
-            muse_consent: false,
             live_answer_receiver: None,
         }
     }
@@ -236,7 +231,6 @@ impl HarnessExecutionControl {
             cancellation_token,
             attempt,
             steering: None,
-            muse_consent: false,
             live_answer_receiver: Some(live_answer_receiver),
         }
     }
@@ -254,7 +248,6 @@ impl Default for HarnessExecutionControl {
             cancellation_token: CancellationToken::new(),
             attempt: 0,
             steering: None,
-            muse_consent: false,
             live_answer_receiver: None,
         }
     }
@@ -330,9 +323,6 @@ pub struct HarnessExecutionWorkspace {
     /// Keep the native Codex thread for interactive follow-ups.
     pub retain_thread: bool,
     pub(crate) verified_implementation: bool,
-    /// Trust or restriction downgrades resolve Auto to local checks even
-    /// in otherwise native-eligible contexts.
-    pub(crate) local_auto_only: bool,
     pub(crate) diagnostic: bool,
     pub(crate) explanation: bool,
     pub(crate) provider_defaults: bool,
@@ -354,7 +344,6 @@ impl HarnessExecutionWorkspace {
             catalog_root: None,
             retain_thread: false,
             verified_implementation: false,
-            local_auto_only: false,
             diagnostic: false,
             explanation: false,
             provider_defaults: false,

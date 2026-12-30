@@ -917,7 +917,6 @@ where
         }
         Ok(())
     })()
-    .inspect_err(|_| app.invalidate_chat_dialog(true))
 }
 
 #[cfg(windows)]
@@ -965,7 +964,6 @@ pub(super) fn draw_console_frame<B: ratatui::backend::Backend<Error = io::Error>
         }
         Ok(())
     })()
-    .inspect_err(|_| app.invalidate_chat_dialog(true))
 }
 
 pub(super) trait TerminalEventSource {

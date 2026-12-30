@@ -1,8 +1,8 @@
+use super::policy::Policy;
 use super::*;
 use crate::artifacts::{ArtifactStore, read_json, write_json};
 use crate::harness_adapters::{HarnessQuestionKind, HarnessRequest, HarnessUserQuestion};
-use crate::muse_trust::Policy;
-use crate::trust_store::sha256_hex;
+use crate::hashing::sha256_hex;
 use camino::{Utf8Path, Utf8PathBuf};
 use serde::{Deserialize, Serialize};
 
@@ -57,8 +57,14 @@ pub(super) struct State {
     pub activity: events::Activity,
     pub pending: Option<Pending>,
     pub clarification: bool,
+    #[allow(dead_code)]
+    #[serde(default, skip_serializing)]
     pub head: Option<String>,
+    #[allow(dead_code)]
+    #[serde(default, skip_serializing)]
     pub index: Option<String>,
+    #[allow(dead_code)]
+    #[serde(default, skip_serializing)]
     pub edits: Option<String>,
 }
 
@@ -101,87 +107,17 @@ impl State {
         Ok(())
     }
 
-    // Keep the original in place until the fresh turn's atomic save succeeds.
-    pub fn archive_for_retry(self) -> Result<()> {
-        let history = self
-            .owner
-            .with_extension(format!("{}.history", Uuid::now_v7()));
-        let original = std::fs::read_to_string(&self.owner)?;
-        let current: Self = serde_json::from_str(&original)?;
-        ensure!(
-            serde_json::to_value(current)? == serde_json::to_value(self)?,
-            "Muse recovery record changed. Review the current turn before retrying."
-        );
-        ensure!(
-            crate::artifacts::write_atomic_text_noclobber(&history, &original)?,
-            "Muse retry history already exists at {history}"
-        );
-        Ok(())
-    }
-
-    fn git_state(&self) -> Result<(String, String, Option<String>)> {
-        use crate::git::{GitRepo, run_git_bytes_at};
-        let head = GitRepo::head_sha_at(&self.workspace)?;
-        let index = sha256_hex(&run_git_bytes_at(
-            &self.workspace,
-            ["ls-files", "--stage", "-z"],
-        )?);
-        let permission = self
-            .pending
-            .as_ref()
-            .is_some_and(|p| p.question.kind == HarnessQuestionKind::MusePermission);
-        let edits = if permission || (self.complete && self.policy.write) {
-            let diff = GitRepo::diff_binary_without_index_mutation(&self.workspace)?;
-            Some(sha256_hex(diff.as_bytes()))
-        } else {
-            None
-        };
-        Ok((head, index, edits))
-    }
-
-    pub fn snapshot(&mut self) -> Result<()> {
-        let (head, index, edits) = self.git_state()?;
-        self.head = Some(head);
-        self.index = Some(index);
-        self.edits = edits;
-        Ok(())
-    }
-
-    pub fn verify_snapshot(&self) -> Result<()> {
-        let (head, index, edits) = self.git_state()?;
-        ensure!(
-            self.head.as_ref() == Some(&head)
-                && self.index.as_ref() == Some(&index)
-                && self.edits == edits,
-            "Muse workspace changed. Retry explicitly."
-        );
-        Ok(())
-    }
-
-    pub(super) fn completed_result(
-        self,
-        policy: &Policy,
-        prompt: &str,
-    ) -> Result<Option<run::Outcome>> {
+    pub(super) fn completed_result(self, prompt: &str) -> Result<Option<run::Outcome>> {
         let previous = self
             .prompt_sha256
             .as_deref()
             .context("Missing Muse prompt identity. Retry explicitly.")?;
-        if self.policy.write {
-            self.verify_snapshot()?;
-        }
         let result = self
             .result
             .context("Missing durable Muse result. Inspect the workspace and retry explicitly.")?;
         if previous == sha256_hex(prompt.as_bytes()) {
             return Ok(Some(result));
         }
-        // Structured repairs and queue clarifications can share the attempt.
-        // A change in shell isolation only permits reuse of the exact result.
-        ensure!(
-            self.policy.can_resume(policy),
-            "Muse prompt changed since the sandboxed turn. Retry explicitly."
-        );
         Ok(None)
     }
 }
@@ -194,18 +130,14 @@ impl Recovery {
         chat: bool,
         policy: &Policy,
     ) -> Result<Option<State>> {
-        if !self.path.try_exists()? {
+        if self.fresh || !self.path.try_exists()? {
             return Ok(None);
         }
         let mut saved = Self::load(&self.path)?;
-        // Explicit step Retry must not bypass confirmation or discard an
-        // interrupted writable turn, even when a provider question is pending.
-        let interrupted_write = !chat && !saved.complete && saved.policy.write;
-        if (self.fresh && !interrupted_write)
-            || (!chat
-                && saved.complete
-                && saved.result.is_some()
-                && saved.attempt != req.execution.control.attempt)
+        if !chat
+            && saved.complete
+            && saved.result.is_some()
+            && saved.attempt != req.execution.control.attempt
         {
             return Ok(None);
         }
@@ -224,7 +156,7 @@ impl Recovery {
             "Muse workspace or invocation changed. Retry explicitly or use /fresh."
         );
         ensure!(
-            saved.policy.matches_except_sandbox(policy),
+            saved.policy.compatible_with(policy),
             "Muse restrictions changed. Inspect retained work before retrying."
         );
         if !chat || !saved.complete {
@@ -289,9 +221,7 @@ impl Recovery {
         );
         if let Some(p) = &state.pending {
             ensure!(
-                state.head.is_some()
-                    && state.index.is_some()
-                    && crate::acp::question_request_token(&p.question.question).is_some()
+                crate::acp::question_request_token(&p.question.question).is_some()
                     && p.submitted.is_none_or(|id| id.get_version_num() == 7)
                     && (p.question.kind != HarnessQuestionKind::MusePermission
                         || (state.turn.is_some() && p.choices.len() == p.question.options.len())),
@@ -345,14 +275,11 @@ impl Recovery {
     }
     pub fn needs_handoff(path: &Utf8Path, req: &HarnessRequest) -> Result<bool> {
         let state = Self::load(path)?;
-        let current = crate::muse_trust::inspect_policy(req, true)?;
-        let grant_restorable = state.policy.trusted
-            && !current.trusted
-            && state.policy.matches_posture_except_trust(&current);
+        let current = Policy::resolve(req, true)?;
         Ok(state.complete
             && ((state.model.is_some() && req.options.model.is_none())
                 || state.cwd != req.cwd
-                || (!state.policy.can_resume(&current) && !grant_restorable)))
+                || !state.policy.compatible_with(&current)))
     }
     pub fn thread(path: &Utf8Path) -> Result<String> {
         let state = Self::load(path)?;
@@ -379,9 +306,6 @@ impl Recovery {
     }
     pub fn answer(path: &Utf8Path, question: &str, value: &Value) -> Result<()> {
         let mut state = Self::load(path)?;
-        state
-            .policy
-            .verify_saved_answer(&state.cwd, state.target.as_deref())?;
         let p = state.pending.as_mut().context("No pending Muse request")?;
         ensure!(
             question == p.question.question

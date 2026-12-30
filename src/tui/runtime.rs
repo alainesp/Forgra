@@ -431,10 +431,6 @@ pub(super) fn handle_terminal_event(
             app.invalidate_subtask_details_geometry();
             app.invalidate_dashboard_progress_geometry();
             app.invalidate_progress_dialog_geometry();
-            app.invalidate_chat_dialog(true);
-            if let Some(opencode::View::AskTrust(dialog)) = &mut app.opencode_view {
-                dialog.visible = false;
-            }
             // Later shortcuts in this batch must see the new width before redraw.
             app.reconcile_side_panel(width);
             Ok(false)

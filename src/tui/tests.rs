@@ -54,7 +54,6 @@ mod scheduler;
 mod scheduler_slots;
 mod sessions;
 mod settings;
-mod settings_trust;
 mod startup;
 mod step_preview;
 mod subtask_details;
@@ -537,7 +536,6 @@ pub(super) fn codex_session_stub(title: &str) -> CodexSessionTab {
 fn codex_launch_options(prompt: &str) -> InteractiveLaunchOptions {
     InteractiveLaunchOptions {
         skill_source: None,
-        opencode_approval: None,
         permissions: None,
         agent_selection: None,
         provider_command: false,
@@ -610,7 +608,6 @@ pub(super) fn onboarding_doctor_report(harness: HarnessKind, available: bool) ->
             auth: "test auth".to_owned(),
             adapter: "test adapter".to_owned(),
         }],
-        config_trust_warnings: Vec::new(),
         recent_crashes: Vec::new(),
     }
 }

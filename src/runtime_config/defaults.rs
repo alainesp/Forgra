@@ -145,20 +145,14 @@ fn portable(config: &Value, tui: &Value) -> Result<Snapshot> {
                     "codex_sandbox",
                 ],
             );
-            let sandbox: Option<CodexSandboxMode> =
+            let _sandbox: Option<CodexSandboxMode> =
                 serde_json::from_value(profile["codex_sandbox"].clone())?;
             let policy: Option<ApprovalPolicy> =
                 serde_json::from_value(profile["approval_policy"].clone())?;
-            let unrestricted = sandbox == Some(CodexSandboxMode::DangerFullAccess);
-            if unrestricted || policy == Some(ApprovalPolicy::FullAccess) {
-                profile["approval_policy"] = json!("auto");
-            } else if let Some(policy) = policy {
+            if let Some(policy) = policy {
                 // Canonicalize legacy identifiers `ask_user`/`provider_auto`
                 // to `auto` in the portable form.
                 profile["approval_policy"] = json!(policy.config_value());
-            }
-            if unrestricted {
-                profile.as_object_mut().unwrap().remove("codex_sandbox");
             }
         }
     }
@@ -256,9 +250,8 @@ fn canonicalize_chat_default_approval(tui: &mut Value) -> Result<()> {
     Ok(())
 }
 
-/// Rewrite approval values in an imported snapshot to their canonical
-/// portable form so legacy identifiers and unrestricted settings import
-/// as Auto instead of failing the portable-form comparison.
+/// Rewrite legacy approval values in an imported snapshot to their canonical
+/// portable form while preserving Full Access and Codex sandbox settings.
 fn canonicalize_portable_approvals(config: &mut Value) -> Result<()> {
     let Some(profiles) = config
         .get_mut("harness_profiles")
@@ -267,24 +260,12 @@ fn canonicalize_portable_approvals(config: &mut Value) -> Result<()> {
         return Ok(());
     };
     for profile in profiles.values_mut() {
-        let sandbox: Option<CodexSandboxMode> =
+        let _sandbox: Option<CodexSandboxMode> =
             serde_json::from_value(profile["codex_sandbox"].clone())?;
         let policy: Option<ApprovalPolicy> =
             serde_json::from_value(profile["approval_policy"].clone())?;
-        let unrestricted = sandbox == Some(CodexSandboxMode::DangerFullAccess);
-        if unrestricted {
-            profile["approval_policy"] = json!("auto");
-            profile
-                .as_object_mut()
-                .expect("profile object")
-                .remove("codex_sandbox");
-        } else if let Some(policy) = policy {
-            let canonical = if policy == ApprovalPolicy::FullAccess {
-                ApprovalPolicy::Auto
-            } else {
-                policy
-            };
-            profile["approval_policy"] = json!(canonical.config_value());
+        if let Some(policy) = policy {
+            profile["approval_policy"] = json!(policy.config_value());
         }
     }
     Ok(())
@@ -378,7 +359,7 @@ mod tests {
         assert_eq!(
             saved["config"],
             json!({"harnesses":{"enabled":[]},"roles":{"ask":"a","explain":"b","implement_xhigh":"a","review_xhigh":"b","classification":"classification"},"harness_profiles":{"classification":{"harness":"codex"},
-                "a":{"harness":"codex","approval_policy":"auto"},
+                "a":{"harness":"codex","approval_policy":"full_access","codex_sandbox":"danger_full_access"},
                 "b":{"harness":"opencode","approval_policy":"auto"},
                 "c":{"harness":"codex","codex_sandbox":"workspace_write"}
             }})
@@ -443,7 +424,8 @@ mod tests {
         let (_home, home) = temp_utf8_dir();
         let path = home.join("defaults.json").into_std_path_buf();
         let (_project, base) = temp_utf8_dir();
-        // Legacy identifiers and unrestricted settings import as Auto.
+        // Legacy identifiers canonicalize to Auto while Full Access and
+        // danger_full_access round-trip cleanly.
         fs::write(
             &path,
             json!({"version": 1, "config": {"harness_profiles": {
@@ -457,14 +439,24 @@ mod tests {
         .unwrap();
         assert!(initialize(&base, &path).unwrap());
         let config = harness::load_validated_forgra_config(&base).unwrap();
-        for name in ["a", "b", "c", "d"] {
+        for name in ["a", "b"] {
             assert_eq!(
                 config.harness_profiles[name].approval_policy,
                 Some(ApprovalPolicy::Auto),
                 "{name}"
             );
         }
-        assert_eq!(config.harness_profiles["c"].codex_sandbox, None);
+        for name in ["c", "d"] {
+            assert_eq!(
+                config.harness_profiles[name].approval_policy,
+                Some(ApprovalPolicy::FullAccess),
+                "{name}"
+            );
+        }
+        assert_eq!(
+            config.harness_profiles["c"].codex_sandbox,
+            Some(CodexSandboxMode::DangerFullAccess)
+        );
         assert_eq!(
             config.harness_profiles["d"].codex_sandbox,
             Some(CodexSandboxMode::WorkspaceWrite)

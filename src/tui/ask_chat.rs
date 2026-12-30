@@ -107,7 +107,7 @@ impl AskImplementation {
                 .1;
             let png_bytes = fs::read(path)?;
             anyhow::ensure!(
-                crate::trust_store::sha256_hex(&png_bytes) == expected,
+                crate::hashing::sha256_hex(&png_bytes) == expected,
                 "Changed image"
             );
             let dimensions = image::ImageReader::with_format(
@@ -153,7 +153,7 @@ fn ask_handoff_image_requires_matching_digest_even_for_same_size_png() {
     };
     let mut context = AskImplementation::default();
     context.add_image(&image, Ok(path.clone()));
-    let digest = crate::trust_store::sha256_hex(&original);
+    let digest = crate::hashing::sha256_hex(&original);
     image.path = format!("image-01-sha256-{digest}.png").into();
     context.add_image(&image, Ok(path.clone()));
     let replacement = write([0, 255, 0, 255]);
@@ -430,27 +430,6 @@ impl AskKey {
         Ok((store, metadata))
     }
 
-    pub(super) fn full_access_scope(
-        self,
-        base: &Utf8Path,
-    ) -> Result<Option<crate::opencode_trust::ask::Scope>> {
-        let (_, metadata) = self.validated_task(base)?;
-        Self::approval_scope(&metadata)
-    }
-
-    fn approval_scope(
-        metadata: &TaskMetadata,
-    ) -> Result<Option<crate::opencode_trust::ask::Scope>> {
-        if metadata
-            .runtime_options
-            .as_ref()
-            .is_some_and(crate::opencode_trust::ask::saved_full_access)
-        {
-            return crate::opencode_trust::ask::Scope::load(&metadata.target).map(Some);
-        }
-        Ok(None)
-    }
-
     pub(super) fn apply_approval(
         self,
         base: &Utf8Path,
@@ -464,12 +443,15 @@ impl AskKey {
                 options.opencode_agent = None;
                 return Ok(());
             }
-            let Some(scope) = Self::approval_scope(&metadata)? else {
-                return Ok(());
-            };
-            let instructions = crate::opencode_trust::ask::INSTRUCTIONS;
-            anyhow::ensure!(scope.trusted(true).context(instructions)?, "{instructions}");
-            options.approval_policy = Some(ApprovalPolicy::FullAccess);
+            if metadata.runtime_options.as_ref().is_some_and(|opts| {
+                opts.profile_approvals
+                    .get(&HarnessRole::WorkflowAsk)
+                    .copied()
+                    .flatten()
+                    == Some(ApprovalPolicy::FullAccess)
+            }) {
+                options.approval_policy = Some(ApprovalPolicy::FullAccess);
+            }
         }
         Ok(())
     }
@@ -1387,7 +1369,7 @@ impl AskKey {
         );
         if let Some((_, expected)) = path.file_stem().and_then(|s| s.split_once("-sha256-")) {
             anyhow::ensure!(
-                crate::trust_store::sha256_hex(&fs::read(&path)?) == expected,
+                crate::hashing::sha256_hex(&fs::read(&path)?) == expected,
                 "Ask attachment changed"
             );
         }
@@ -1498,9 +1480,6 @@ impl AskKey {
         session.ensure_settled()?;
         let ask = record.ask.context("Missing Ask link")?;
         if ask.thread_id.is_none() || !path.try_exists()? {
-            if record.harness == InteractiveHarness::Claude {
-                crate::acp::claude::receipt(&path, &session, true)?;
-            }
             write_json(path, &session)?;
         }
         Ok(true)
@@ -1530,13 +1509,7 @@ impl AskKey {
             }
             let saved = crate::harness_adapters::AcpRecovery::path(&store, "ask")
                 .with_extension("session.json");
-            let prior = read_json::<crate::acp::Session>(&saved).ok();
-            if harness == InteractiveHarness::Claude
-                && let Some(session) = &prior
-            {
-                crate::acp::claude::receipt(&saved, session, false)?;
-            }
-            prior
+            read_json::<crate::acp::Session>(&saved).ok()
         };
         Ok(prior.filter(|s| {
             !s.session_id.trim().is_empty()

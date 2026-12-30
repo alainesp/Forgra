@@ -1500,10 +1500,9 @@ fn hidden_waiting_placeholder_has_no_separator_or_placeholder_row() {
 }
 
 #[test]
-fn permission_and_consent_kinds_keep_existing_layout_without_spacing() {
+fn permission_kinds_keep_existing_layout_without_spacing() {
     let mut closed = crate::tui::explain::Panel::default();
     for kind in [
-        HarnessQuestionKind::MuseConsent,
         HarnessQuestionKind::CodexAppServerApproval,
         HarnessQuestionKind::AcpPermission,
         HarnessQuestionKind::MusePermission,

@@ -418,7 +418,7 @@ fn review_selection_validates_auto_effort_before_resetting_checkpoint() -> Resul
 }
 
 #[test]
-fn review_selection_checks_effective_codex_permissions() -> Result<()> {
+fn review_selection_accepts_full_access_codex_profile_without_trust() -> Result<()> {
     let (_temp, target) = temp_git_repo();
     let store = create_blocked_review_checkpoint(&target);
     let mut meta = store.read_metadata()?;
@@ -434,8 +434,7 @@ fn review_selection_checks_effective_codex_permissions() -> Result<()> {
     crate::harness_config::update_role_profile(&target, role, |p| {
         p.approval_policy = Some(ApprovalPolicy::FullAccess);
     })?;
-    let err = review_effort::submission_context(&mut meta, "review", &step, None).unwrap_err();
-    assert!(err.to_string().contains("forgra trust codex"), "{err:#}");
+    review_effort::submission_context(&mut meta, "review", &step, None)?;
     meta.runtime_options = Some(TaskOptions::with_role_overrides([(
         role,
         crate::harness_config::default_profile_for_role(role),

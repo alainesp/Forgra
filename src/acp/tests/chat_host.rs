@@ -15,15 +15,11 @@ struct FgLog {
 
 struct FgHost {
     log: FgLog,
-    trust: Option<Utf8PathBuf>,
 }
 
 impl Host for FgHost {
     fn provider(&self) -> Provider {
         Provider::OpenCode
-    }
-    fn trust_root(&self) -> Option<Utf8PathBuf> {
-        self.trust.clone()
     }
     fn event(&mut self, event: TranscriptEvent) -> Result<()> {
         self.log.events.lock().unwrap().push(event);
@@ -90,7 +86,6 @@ struct TestRequest {
     cancellation: CancellationToken,
     steer: Option<mpsc::UnboundedReceiver<Steer>>,
     posture: LaunchPosture,
-    revoked: Arc<std::sync::atomic::AtomicBool>,
 }
 
 impl ChatPromptRequest for TestRequest {
@@ -130,25 +125,6 @@ impl ChatPromptRequest for TestRequest {
     fn role(&self) -> Option<crate::workflows::types::HarnessRole> {
         None
     }
-    fn opencode_scope(&self) -> Option<crate::opencode_trust::chat::Authorization> {
-        None
-    }
-    fn trust_root(&self) -> Option<Utf8PathBuf> {
-        Some(self.cwd.clone())
-    }
-    fn auth_check(&self) -> Arc<dyn Fn() -> Result<()> + Send + Sync> {
-        let revoked = self.revoked.clone();
-        Arc::new(move || {
-            anyhow::ensure!(
-                !revoked.load(std::sync::atomic::Ordering::SeqCst),
-                "authorization revoked"
-            );
-            Ok(())
-        })
-    }
-    fn review_full_access(&self) -> bool {
-        false
-    }
     fn background_steer_eligible(&self) -> bool {
         true
     }
@@ -169,7 +145,7 @@ impl ChatPromptRequest for TestRequest {
 fn opencode_wire(stream: DuplexStream) -> Wire {
     let (read, input) = tokio::io::split(stream);
     Connection {
-        writable_scope: None,
+        claude_scope: None,
         input,
         lines: BufReader::new(read).lines(),
         process: None,
@@ -244,9 +220,7 @@ fn test_posture(root: &Utf8Path) -> LaunchPosture {
     LaunchPosture {
         provider: Provider::OpenCode,
         cwd: root.to_string(),
-        trust_root: Some(root.to_string()),
         read_only: true,
-        writable_scope: None,
         role: None,
         full_access: false,
         executable: "opencode".into(),
@@ -257,18 +231,6 @@ fn test_posture(root: &Utf8Path) -> LaunchPosture {
 }
 
 fn test_request(root: &Utf8Path, prompt: &str) -> TestRequest {
-    test_request_with_revoked(
-        root,
-        prompt,
-        Arc::new(std::sync::atomic::AtomicBool::new(false)),
-    )
-}
-
-fn test_request_with_revoked(
-    root: &Utf8Path,
-    prompt: &str,
-    revoked: Arc<std::sync::atomic::AtomicBool>,
-) -> TestRequest {
     let options = HarnessOptions::default();
     TestRequest {
         cwd: root.to_owned(),
@@ -283,58 +245,12 @@ fn test_request_with_revoked(
         cancellation: CancellationToken::new(),
         steer: None,
         posture: test_posture(root),
-        revoked,
     }
-}
-
-fn install_fake_opencode_debug(root: &Utf8Path) -> PathEnvGuard {
-    let bin = root.join("bin");
-    std::fs::create_dir_all(&bin).unwrap();
-    let rules: Vec<Value> = std::iter::once(json!({"action":"*","resource":"*","effect":"deny"}))
-        .chain(std::iter::once(
-            json!({"action":"shell","resource":"*","effect":"ask"}),
-        ))
-        .chain(
-            [
-                "read",
-                "grep",
-                "glob",
-                "webfetch",
-                "websearch",
-                "question",
-                "skill",
-            ]
-            .into_iter()
-            .map(|action| json!({"action":action,"resource":"*","effect":"allow"})),
-        )
-        .collect();
-    let agents = json!([{
-        "id": "forgra-readonly",
-        "mode": "primary",
-        "hidden": false,
-        "permissions": rules,
-    }]);
-    std::fs::write(bin.join("agents.json"), agents.to_string()).unwrap();
-    #[cfg(windows)]
-    std::fs::write(
-        bin.join("opencode.cmd"),
-        "@echo off\r\ntype \"%~dp0agents.json\"\r\n",
-    )
-    .unwrap();
-    #[cfg(not(windows))]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let exe = bin.join("opencode");
-        std::fs::write(&exe, "#!/bin/sh\ncat \"$(dirname \"$0\")/agents.json\"\n").unwrap();
-        std::fs::set_permissions(&exe, std::fs::Permissions::from_mode(0o755)).unwrap();
-    }
-    PathEnvGuard::prepend(&bin)
 }
 
 #[tokio::test]
 async fn persistent_host_reuses_process_and_routes_background_activity() {
     let (_temp, root) = crate::test_support::temp_utf8_dir();
-    let _guard = install_fake_opencode_debug(&root);
     let (mut client, mut server) = opencode_wires();
     let methods: Arc<Mutex<Vec<String>>> = Arc::default();
     let server_eof: Arc<Mutex<bool>> = Arc::default();
@@ -411,7 +327,6 @@ async fn persistent_host_reuses_process_and_routes_background_activity() {
     let turn = test_turn(&root, &env, &opts);
     let mut boot_host = FgHost {
         log: fg_log.clone(),
-        trust: Some(root.clone()),
     };
     let opened = client.open(&turn, &mut boot_host).await.unwrap();
     drop(boot_host);
@@ -424,7 +339,6 @@ async fn persistent_host_reuses_process_and_routes_background_activity() {
             (
                 FgHost {
                     log: fg_log.clone(),
-                    trust: None,
                 },
                 TestSink {
                     log: sink_log.clone(),
@@ -581,121 +495,8 @@ impl Drop for PathEnvGuard {
 }
 
 #[tokio::test]
-async fn revoked_authorization_blocks_background_steering_without_sending() {
-    use std::sync::atomic::{AtomicBool, Ordering};
-    let (_temp, root) = crate::test_support::temp_utf8_dir();
-    let _guard = install_fake_opencode_debug(&root);
-    let (mut client, mut server) = opencode_wires();
-    let methods: Arc<Mutex<Vec<String>>> = Arc::default();
-    let server_task = {
-        let methods = methods.clone();
-        tokio::spawn(async move {
-            boot_opencode(&mut server, &methods).await;
-            let prompt = read_until(&mut server, &methods, "session/prompt").await;
-            update(
-                &mut server,
-                json!({"sessionUpdate":"tool_call","toolCallId":"bg-tool-1","title":"sleep 30","kind":"execute","status":"in_progress"}),
-            )
-            .await;
-            server
-                .send(json!({"method":"session/update","params":{"sessionId":"s","update":{"sessionUpdate":"agent_message_chunk","messageId":"m1","content":{"type":"text","text":"reply"}}}}))
-                .await
-                .unwrap();
-            finish(
-                &mut server,
-                &prompt,
-                json!({"inputTokens":1,"outputTokens":1,"totalTokens":2}),
-            )
-            .await;
-            while let Ok(msg) = server.read().await {
-                if let Some(method) = msg["method"].as_str() {
-                    methods.lock().unwrap().push(method.to_owned());
-                }
-            }
-        })
-    };
-    let env = ProjectCommandEnvironment::default();
-    let opts = HarnessOptions::default();
-    let turn = test_turn(&root, &env, &opts);
-    let mut boot_host = FgHost {
-        log: FgLog::default(),
-        trust: Some(root.clone()),
-    };
-    let opened = client.open(&turn, &mut boot_host).await.unwrap();
-    drop(boot_host);
-    let posture = test_posture(&root);
-    let (handle, cmd_rx, state) = test_channel_pair::<TestRequest>(1, posture.clone());
-    let sink_log = SinkLog::default();
-    let factory = {
-        let sink_log = sink_log.clone();
-        move |_request: &TestRequest| {
-            (
-                FgHost {
-                    log: FgLog::default(),
-                    trust: None,
-                },
-                TestSink {
-                    log: sink_log.clone(),
-                },
-            )
-        }
-    };
-    let worker = tokio::spawn(serve_chat_host(
-        client,
-        opened,
-        TestSink {
-            log: sink_log.clone(),
-        },
-        None,
-        factory,
-        cmd_rx,
-        state,
-        1,
-        posture,
-        SeenBackground::default(),
-    ));
-    let revoked = Arc::new(AtomicBool::new(false));
-    let (ack, reply) = handle
-        .prompt(test_request_with_revoked(&root, "first", revoked.clone()))
-        .unwrap();
-    ack.await.unwrap();
-    assert_eq!(reply.await.unwrap().unwrap().text, "reply");
-    wait_until(|| handle.snapshot().background_tools > 0).await;
-    revoked.store(true, Ordering::SeqCst);
-    let result = handle
-        .steer(Steer {
-            id: uuid::Uuid::new_v4(),
-            prompt: "blocked steering".into(),
-            images: Vec::new(),
-        })
-        .unwrap()
-        .await
-        .unwrap();
-    assert_eq!(result, SteerResult::AuthorizationRevoked);
-    let _ = handle.shutdown().await;
-    tokio::time::timeout(Duration::from_secs(5), worker)
-        .await
-        .unwrap()
-        .unwrap();
-    tokio::time::timeout(Duration::from_secs(5), server_task)
-        .await
-        .unwrap()
-        .unwrap();
-    assert!(
-        !methods
-            .lock()
-            .unwrap()
-            .iter()
-            .any(|method| method == "_session/steering"),
-        "revoked steering must not reach the provider: {:?}",
-        methods.lock().unwrap()
-    );
-}
-
-#[tokio::test]
 async fn background_host_failure_is_journaled_and_marks_host_failed() {
     let (_temp, root) = crate::test_support::temp_utf8_dir();
-    let _guard = install_fake_opencode_debug(&root);
     let (mut client, mut server) = opencode_wires();
     let methods: Arc<Mutex<Vec<String>>> = Arc::default();
     let (close_tx, close_rx) = tokio::sync::oneshot::channel::<()>();
@@ -728,7 +529,6 @@ async fn background_host_failure_is_journaled_and_marks_host_failed() {
     let turn = test_turn(&root, &env, &opts);
     let mut boot_host = FgHost {
         log: FgLog::default(),
-        trust: Some(root.clone()),
     };
     let opened = client.open(&turn, &mut boot_host).await.unwrap();
     drop(boot_host);
@@ -741,7 +541,6 @@ async fn background_host_failure_is_journaled_and_marks_host_failed() {
             (
                 FgHost {
                     log: FgLog::default(),
-                    trust: None,
                 },
                 TestSink {
                     log: sink_log.clone(),
@@ -818,14 +617,12 @@ fn launch_posture_changes_with_scope_and_cwd() {
     let opts = HarnessOptions::default();
     let host = FgHost {
         log: FgLog::default(),
-        trust: Some(root.clone()),
     };
     let mut turn = test_turn(&root, &env, &opts);
     let base = launch_posture(&turn, &host).unwrap();
     let same = launch_posture(&turn, &host).unwrap();
     assert_eq!(base, same);
     turn.read_only = false;
-    // Writable requires repository trust; the posture computation must
-    // fail closed rather than reuse the read-only host silently.
-    assert!(launch_posture(&turn, &host).is_err());
+    let writable = launch_posture(&turn, &host).unwrap();
+    assert_ne!(base, writable);
 }

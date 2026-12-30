@@ -113,8 +113,7 @@ pub(in crate::tui) async fn generate_git_commit_prefill(
     cancellation_token: CancellationToken,
 ) -> Result<GeneratedGitCommitPrefill> {
     let repo = GitRepo::require(base)?;
-    let (config, trust_warnings) =
-        crate::runtime_config::load_gated_repo_launch_config(&repo.root, &repo.root)?;
+    let config = crate::runtime_config::load_repo_launch_config(&repo.root, &repo.root)?;
     let scope = git_commit_generation_scope(&repo.root)?;
     let (model_catalog, _model_catalog_warning) =
         crate::harness_catalog::load_tui_model_catalog(&repo.root);
@@ -203,7 +202,7 @@ pub(in crate::tui) async fn generate_git_commit_prefill(
     }
     let message = normalize_git_commit_message(message)?;
     let command = generated_commit_command(scope.kind, &message);
-    let mut warnings = trust_warnings;
+    let mut warnings = Vec::new();
     if let Some(note) = guard_warning
         && !warnings.contains(&note)
     {

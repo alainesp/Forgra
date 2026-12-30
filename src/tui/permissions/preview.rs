@@ -127,104 +127,11 @@ impl Cache {
 }
 
 impl Snapshot {
-    fn pending(&self) -> Option<&'static str> {
-        match &self.authorization {
-            Authorization::Claude {
-                repository: false, ..
-            } if self.mode == Mode::Default => Some("repository trust required"),
-            Authorization::Claude { full: false, .. } if self.requested == Policy::FullAccess => {
-                Some("Claude Code Full Access grant required")
-            }
-            Authorization::AntigravityChat {
-                repository: false, ..
-            } if self.mode == Mode::Default => Some("repository trust required"),
-            Authorization::AntigravityChat { full: false, .. }
-                if self.requested == Policy::FullAccess =>
-            {
-                Some("Antigravity Full Access grant required")
-            }
-            Authorization::CodexChat {
-                repository: false, ..
-            } if self.mode == Mode::Default => Some("repository trust required"),
-            Authorization::CodexChat { full: false, .. }
-                if self.requested == Policy::FullAccess =>
-            {
-                Some("Codex chat-full-access grant required")
-            }
-            Authorization::Review { grant: None, .. } => Some("Trust required"),
-            Authorization::MuseChat { granted: false, .. }
-                if self.muse_chat_required() && self.requested == Policy::FullAccess =>
-            {
-                Some("chat-full-access grant required")
-            }
-            Authorization::MuseChat { granted: false, .. } if self.muse_chat_required() => {
-                Some("chat grant required")
-            }
-            Authorization::MuseChat { shell: false, .. } if self.muse_shell_required() => {
-                Some("shell grant required")
-            }
-            Authorization::CopilotChat { granted: false }
-                if self.requested == Policy::FullAccess =>
-            {
-                Some("chat-full-access grant required")
-            }
-            Authorization::CopilotChat { granted: false } => Some("repository trust required"),
-            Authorization::OpenCodeChat(scope) if !scope.repository => {
-                Some("repository trust required")
-            }
-            Authorization::OpenCodeChat(_) if self.needs_chat_confirmation() => {
-                Some("agent trust required")
-            }
-            Authorization::None
-                if self.common_dir.is_none()
-                    && self.mode == Mode::Default
-                    && matches!(
-                        self.provider,
-                        Provider::Codex
-                            | Provider::Muse
-                            | Provider::OpenCode
-                            | Provider::Claude
-                            | Provider::Copilot
-                            | Provider::Antigravity
-                    ) =>
-            {
-                Some("Git trust required")
-            }
-            // An explicit Codex Full Access chat request outside Git has no
-            // authorization record at all, so surface the grant requirement
-            // instead of silently reporting no pending state.
-            Authorization::None
-                if self.provider == Provider::Codex
-                    && self.mode == Mode::Default
-                    && self.source == Source::Chat
-                    && self.requested == Policy::FullAccess =>
-            {
-                Some("Git repository and chat-full-access required")
-            }
-            _ => None,
-        }
-    }
-
     // Keep the resolver's complete reasons in history. The header already
     // identifies the mode and shows the effective policy.
     fn detail(&self, approval: &Resolution) -> Option<String> {
         let reason = approval.reason.as_deref()?;
-        let why = if self.mode == Mode::Review
-            && self.common_dir.is_none()
-            && matches!(
-                self.provider,
-                Provider::Codex | Provider::OpenCode | Provider::Antigravity | Provider::Claude
-            ) {
-            "outside Git"
-        } else if let Some(required) = self.required_profile()
-            && !matches!(self.authorization, Authorization::Profile { .. })
-        {
-            if required == HarnessKind::OpenCode {
-                "no matching OpenCode profile trust"
-            } else {
-                "no matching Codex trust"
-            }
-        } else if self.requested == Policy::Auto
+        let why = if self.requested == Policy::Auto
             && approval.effective.is_local_auto()
             && matches!(self.provider, Provider::Copilot | Provider::OpenCode)
         {
@@ -256,9 +163,8 @@ impl Snapshot {
             .effective_agent(approval.sandbox)
             .map(|a| format!(", agent {a}"))
             .unwrap_or_default();
-        let pending = self.pending().map(|p| format!(", {p}")).unwrap_or_default();
         format!(
-            "requested {}, effective {} ({}{agent}{pending})",
+            "requested {}, effective {} ({}{agent})",
             self.requested.display_label(),
             approval.effective.display_label(),
             approval.sandbox.cli_value()
@@ -347,16 +253,6 @@ impl TuiApp {
         preview
     }
 
-    pub(in crate::tui) fn plan_permission_baseline(
-        &mut self,
-        cwd: &Utf8Path,
-        composer: &ComposerState,
-        snapshot: Snapshot,
-    ) -> Displayed {
-        let key = Key::new(cwd, snapshot.provider, Mode::Default, composer);
-        self.permission_previews.publish(key, snapshot)
-    }
-
     pub(in crate::tui) fn permission_preview(&mut self, provider: Provider, mode: Mode) -> Preview {
         let cwd = self.preview_cwd();
         let key = Key::new(cwd, provider, mode, &self.composer);
@@ -367,8 +263,8 @@ impl TuiApp {
         let entry = cache.entries.iter().find(|e| e.key == key);
         let store_warning = entry.and_then(|e| e.store.warning());
         let inputs_stale = self.permission_previews_stale;
-        let warning = store_warning
-            .or(inputs_stale.then_some("Configuration or trust inputs are unreadable"));
+        let warning =
+            store_warning.or(inputs_stale.then_some("Configuration inputs are unreadable"));
         let value = entry.map(|e| e.store.snapshot()).unwrap_or_default();
         let Some(snapshot) = value.as_ref() else {
             return Preview {
@@ -386,16 +282,12 @@ impl TuiApp {
         let approval = snapshot.resolve();
         let mut label = approval.effective.display_label().to_owned();
         let mut detail = snapshot.detail(&approval);
-        let pending = snapshot.pending();
-        if let Some(pending) = pending {
-            label = format!("{pending} · {label}");
-        }
         if let Some(error) = warning {
             label = format!("Stale · {label}");
             detail = Some(format!("Refresh failed · {error}"));
         }
         Preview {
-            warning: detail.is_some() || pending.is_some(),
+            warning: detail.is_some(),
             displayed: Some(Displayed {
                 key,
                 snapshot: value,
@@ -444,22 +336,12 @@ impl TuiApp {
         let explanation =
             if previous.root != current.root || previous.common_dir != current.common_dir {
                 "Chat repository changed".to_owned()
-            } else if let (
-                Authorization::MuseChat { workspace: a, .. },
-                Authorization::MuseChat { workspace: b, .. },
-            ) = (&previous.authorization, &current.authorization)
-                && a != b
-            {
-                format!(
-                    "Muse workspace trust changed to {}",
-                    if *b { "enabled" } else { "disabled" }
-                )
             } else {
                 let mode = current.mode.label();
                 let before = previous.description();
                 let after = current.description();
                 if before == after {
-                    format!("Authorization changed for {mode} · {after}")
+                    format!("Permissions changed for {mode} · {after}")
                 } else {
                     format!("Permissions changed for {mode} from {before} to {after}")
                 }

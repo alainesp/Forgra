@@ -359,7 +359,6 @@ pub(in crate::tui) enum PopoverHitKind {
     ChatDefaultApprovalOption(usize),
     ReviewImpactOption(usize),
     ReviewEffortOption(usize),
-    TrustOption(usize),
     AutoReviewReworksOption(usize),
     MinimumDifficultyOption(usize),
     GitHubOption(usize),

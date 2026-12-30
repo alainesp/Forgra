@@ -439,7 +439,7 @@ fn blocked_checkpoint_dismiss_keeps_existing_block_reason() {
 }
 
 #[test]
-fn difficulty_manual_codex_switch_requires_explicit_full_access() {
+fn difficulty_manual_codex_switch_preserves_inherited_full_access() {
     let (_temp, target) = temp_git_repo();
     crate::harness_config::update_role_profile(&target, HarnessRole::ImplementMedium, |p| {
         p.harness = HarnessKind::Antigravity;
@@ -471,17 +471,14 @@ fn difficulty_manual_codex_switch_requires_explicit_full_access() {
         )
         .approval_policy
     };
-    assert_eq!(
-        resolve(HarnessKind::Codex, None),
-        Some(ApprovalPolicy::Auto)
-    );
     let full = Some(ApprovalPolicy::FullAccess);
+    assert_eq!(resolve(HarnessKind::Codex, None), full);
     assert_eq!(resolve(HarnessKind::Antigravity, None), full);
     assert_eq!(resolve(HarnessKind::Codex, full), full);
 }
 
 #[test]
-fn saved_full_access_downgrade_and_missing_snapshot_use_local_auto() {
+fn saved_full_access_snapshot_is_preserved_and_missing_snapshot_uses_role_policy() {
     let (_temp, target) = temp_git_repo();
     crate::harness_config::update_role_profile(&target, HarnessRole::ImplementMedium, |p| {
         p.harness = HarnessKind::Codex;
@@ -501,29 +498,27 @@ fn saved_full_access_downgrade_and_missing_snapshot_use_local_auto() {
         HarnessRole::ImplementMedium,
         Some(ApprovalPolicy::FullAccess),
     );
-    let (profile, _, local_auto_only) = explained_profile(
+    let (profile, _) = explained_profile(
         step,
         Some(HarnessRole::ImplementMedium),
         &options,
         &settings.harness_config,
         &settings.model_catalog,
     );
-    assert_eq!(profile.approval_policy, Some(ApprovalPolicy::Auto));
-    assert!(local_auto_only);
+    assert_eq!(profile.approval_policy, Some(ApprovalPolicy::FullAccess));
 
     let mut options = TaskOptions::default();
     options
         .profile_approvals
         .insert(HarnessRole::WorkflowPlan, None);
-    let (profile, _, local_auto_only) = explained_profile(
+    let (profile, _) = explained_profile(
         step,
         Some(HarnessRole::ImplementHigh),
         &options,
         &settings.harness_config,
         &settings.model_catalog,
     );
-    assert_eq!(profile.approval_policy, Some(ApprovalPolicy::Auto));
-    assert!(local_auto_only);
+    assert_eq!(profile.approval_policy, None);
 }
 
 #[test]

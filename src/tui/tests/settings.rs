@@ -132,14 +132,8 @@ fn settings_default_mode_approval_mouse_hint_and_owner_gating() {
         Some(SettingsPopover::ChatDefaultApproval { selected: 1 })
     ));
     let text = render_to_text(&mut app, 180, 40);
-    for expected in [
-        "Default mode approval",
-        "Full Access still requires",
-        "chat grants/trust",
-        "selecting it grants nothing.",
-    ] {
-        assert!(text.contains(expected), "{expected}\n{text}");
-    }
+    assert!(text.contains("Default mode approval"), "{text}");
+    assert!(!text.contains("chat grants/trust"), "{text}");
     let option = popover_hit(&app, |kind| {
         matches!(kind, PopoverHitKind::ChatDefaultApprovalOption(0))
     });
@@ -222,14 +216,8 @@ fn settings_default_mode_approval_change_clears_preview_cache_and_displayed_snap
 
     app.seed_permission_preview(InteractiveHarness::Codex, InteractivePreset::Default);
     let preview = app.permission_preview(InteractiveHarness::Codex, InteractivePreset::Default);
-    assert!(
-        preview
-            .detail
-            .as_deref()
-            .is_some_and(|detail| detail.contains("Requested Full Access")),
-        "{:?}",
-        preview.detail
-    );
+    assert_eq!(preview.label, "Full Access");
+    assert_eq!(preview.detail, None);
 }
 
 #[test]
@@ -279,4 +267,44 @@ fn settings_subtasks_without_saved_threshold_displays_disabled_and_saves_choice(
         text.contains("Automatically runs subtasks only on 9+ Auto Plans."),
         "{text}"
     );
+}
+
+#[tokio::test]
+async fn removed_settings_shortcuts_do_not_trigger_actions() {
+    let (_temp, root) = temp_git_root();
+    write_forgra_config(
+        &root,
+        r#"{
+            "harness_profiles": {
+                "work": {
+                    "harness": "opencode",
+                    "model": "opencode/deepseek-v4.1-flash-free",
+                    "effort": "max",
+                    "approval_policy": "full_access",
+                    "opencode_agent": "builder"
+                }
+            },
+            "roles": { "plan": "work" }
+        }"#,
+    );
+    let mut app = test_app(root.clone());
+    app.open_core_tab(MainView::Settings);
+    let text = render_to_text(&mut app, 180, 44);
+    assert!(!text.contains("Trust [t]"), "{text}");
+    assert!(!text.contains("Full Access (ignored)"), "{text}");
+    let (tx, _) = test_channels();
+    app.status_message = Some("unchanged".into());
+    for code in [
+        KeyCode::Char('a'),
+        KeyCode::Char('t'),
+        KeyCode::F(6),
+        KeyCode::F(7),
+    ] {
+        app.handle_settings_key_with_tx(KeyEvent::new(code, KeyModifiers::NONE), &tx);
+        assert!(app.opencode_view.is_none(), "{code:?}");
+        assert!(app.settings.popover.is_none(), "{code:?}");
+        assert!(!app.model_catalog_pending, "{code:?}");
+        assert_eq!(app.status_message.as_deref(), Some("unchanged"), "{code:?}");
+        assert_eq!(app.error_message, None, "{code:?}");
+    }
 }

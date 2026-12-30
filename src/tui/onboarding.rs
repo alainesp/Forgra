@@ -1839,7 +1839,6 @@ impl TuiApp {
         let primary_harness = onboarding
             .primary_harness
             .expect("apply_enabled checked primary harness");
-        let uses_opencode = onboarding.uses_opencode();
         let automation = onboarding.automation;
         let approval_policy = automation.approval_policy();
         let max_active = onboarding.max_active;
@@ -1855,20 +1854,6 @@ impl TuiApp {
         let previous_config = snapshot_optional_file(&config_path)
             .map_err(|error| format!("Reading onboarding configuration failed: {error:#}"))?;
         let mut config_write = None;
-        let codex_trust_path = crate::codex_trust::trust_path_for_repo(&self.state_dir).ok();
-        let opencode_trust_path = crate::opencode_trust::trust_path_for_repo(&self.state_dir).ok();
-        let previous_codex_trust = match &codex_trust_path {
-            Some(path) => snapshot_optional_file(path)
-                .map_err(|error| format!("Reading Codex trust failed: {error:#}"))?,
-            None => None,
-        };
-        let previous_opencode_trust = match &opencode_trust_path {
-            Some(path) => snapshot_optional_file(path)
-                .map_err(|error| format!("Reading OpenCode trust failed: {error:#}"))?,
-            None => None,
-        };
-        let mut expected_codex_trust = previous_codex_trust.clone();
-        let mut expected_opencode_trust = previous_opencode_trust.clone();
         let persist_result =
             (|| -> std::result::Result<(ForgraConfig, WorkflowOverrides), String> {
                 let written = crate::harness_config::apply_onboarding_config(
@@ -1893,44 +1878,6 @@ impl TuiApp {
                 };
                 let config = load_validated_forgra_config(&self.state_dir)
                     .map_err(|error| format!("Forgra config reload failed: {error:#}"))?;
-                if primary_harness == HarnessKind::Codex
-                    && approval_policy == ApprovalPolicy::FullAccess
-                {
-                    trust_onboarding_profiles(&config, |name| {
-                        let result = trust_codex_profile(&self.state_dir, &config, name);
-                        if result.is_ok()
-                            && let Some(path) = &codex_trust_path
-                        {
-                            expected_codex_trust = snapshot_optional_file(path)?;
-                        }
-                        result
-                    })
-                    .map_err(|error| format!("Codex trust update failed: {error:#}"))?;
-                }
-                if uses_opencode {
-                    crate::opencode_trust::trust_opencode_repository_only(&self.state_dir)
-                        .map_err(|error| format!("OpenCode trust update failed: {error:#}"))?;
-                    if let Some(path) = &opencode_trust_path {
-                        expected_opencode_trust = snapshot_optional_file(path)
-                            .map_err(|error| format!("Reading OpenCode trust failed: {error:#}"))?;
-                    }
-                    if approval_policy == ApprovalPolicy::FullAccess {
-                        trust_onboarding_profiles(&config, |name| {
-                            let result = crate::opencode_trust::sync_opencode_profile_trust(
-                                &self.state_dir,
-                                &config,
-                                name,
-                            );
-                            if result.is_ok()
-                                && let Some(path) = &opencode_trust_path
-                            {
-                                expected_opencode_trust = snapshot_optional_file(path)?;
-                            }
-                            result
-                        })
-                        .map_err(|error| format!("OpenCode trust update failed: {error:#}"))?;
-                    }
-                }
                 let (current, warning) = load_tui_config(&self.state_dir);
                 if let Some(error) = warning {
                     return Err(format!("TUI config save failed: {error}"));
@@ -1983,28 +1930,6 @@ impl TuiApp {
                             .push_str(&format!(". Restoring review settings failed: {restore:#}"));
                     }
                 }
-                let codex_trust_restore = match &codex_trust_path {
-                    Some(path) => restore_optional_file_if_unchanged(
-                        path,
-                        previous_codex_trust.as_deref(),
-                        expected_codex_trust.as_deref(),
-                    ),
-                    None => Ok(()),
-                };
-                let opencode_trust_restore = match &opencode_trust_path {
-                    Some(path) => restore_optional_file_if_unchanged(
-                        path,
-                        previous_opencode_trust.as_deref(),
-                        expected_opencode_trust.as_deref(),
-                    ),
-                    None => Ok(()),
-                };
-                if let Err(restore) = codex_trust_restore {
-                    message.push_str(&format!(". Restoring Codex trust failed: {restore:#}"));
-                }
-                if let Err(restore) = opencode_trust_restore {
-                    message.push_str(&format!(". Restoring OpenCode trust failed: {restore:#}"));
-                }
                 return Err(message);
             }
         };
@@ -2014,14 +1939,10 @@ impl TuiApp {
             remote_push_after_task_delivery: automation.remote_push_after_task_delivery(),
         };
         self.invalidate_config_inputs();
-        self.codex_trust_evaluation = evaluate_codex_trust(&self.state_dir, &config).ok();
-        self.opencode_trust_evaluation =
-            crate::opencode_trust::evaluate_opencode_trust(&self.state_dir, &config).ok();
         self.onboarding_preset = model_preset;
         self.max_active_tasks_config = max_active;
         self.max_active_tasks = effective_max_active_tasks(max_active);
         self.forgra_config = config;
-        self.refresh_ask_trust();
         self.workflow_overrides = overrides;
         self.publish_workspace_automation();
         self.apply_chat_default_mode_approval(approval_policy);
@@ -3350,20 +3271,6 @@ fn set_onboarding_test_commands(overrides: &mut WorkflowOverrides, commands: &[V
     );
 }
 
-fn trust_onboarding_profiles(
-    config: &ForgraConfig,
-    mut sync: impl FnMut(&str) -> Result<bool>,
-) -> Result<()> {
-    let profile_names = crate::harness_config::onboarding_roles()
-        .filter(|info| !info.role.read_only_role())
-        .map(|info| profile_name_for_role_or_default(config, info.role))
-        .collect::<BTreeSet<_>>();
-    for profile_name in profile_names {
-        sync(&profile_name)?;
-    }
-    Ok(())
-}
-
 fn update_workflow_override_node(
     overrides: &mut WorkflowOverrides,
     workflow_id: &str,
@@ -3433,51 +3340,6 @@ mod tests {
             app.onboarding.as_ref().unwrap().model_preset,
             ModelPreset::Balance
         );
-    }
-
-    #[test]
-    fn onboarding_trust_profiles_skip_explain_and_classification() {
-        let (_temp, root) = temp_utf8_dir();
-        let path = crate::harness_config::config_path(&root);
-        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
-        std::fs::write(
-            &path,
-            r#"{"harness_profiles":{"explain_custom":{"harness":"codex"},"plan_custom":{"harness":"codex"}},"roles":{"explain":"explain_custom","plan":"plan_custom"}}"#,
-        )
-        .unwrap();
-        crate::harness_config::apply_onboarding_config(
-            &root,
-            &[HarnessKind::Codex],
-            HarnessKind::Codex,
-            ModelPreset::Balance,
-            ApprovalPolicy::FullAccess,
-            None,
-            None,
-            None,
-        )
-        .unwrap();
-        let config = crate::harness_config::load_validated_forgra_config(&root).unwrap();
-        let explain_name =
-            crate::harness_config::profile_name_for_role_or_default(&config, HarnessRole::Explain);
-        let classification_name = crate::harness_config::profile_name_for_role_or_default(
-            &config,
-            HarnessRole::Classification,
-        );
-        let mut seen = std::collections::BTreeSet::new();
-        trust_onboarding_profiles(&config, |name| {
-            seen.insert(name.to_owned());
-            Ok(true)
-        })
-        .unwrap();
-        assert!(!seen.contains(&explain_name), "{seen:?}");
-        assert!(!seen.contains(&classification_name), "{seen:?}");
-        assert_eq!(seen.len(), 14, "{seen:?}");
-        for info in
-            crate::harness_config::onboarding_roles().filter(|info| !info.role.read_only_role())
-        {
-            let name = crate::harness_config::profile_name_for_role_or_default(&config, info.role);
-            assert!(seen.contains(&name), "{} {name} {seen:?}", info.id);
-        }
     }
 
     #[test]
@@ -3902,7 +3764,6 @@ mod tests {
                     adapter: "test".to_owned(),
                 },
             ],
-            config_trust_warnings: Vec::new(),
             recent_crashes: Vec::new(),
         };
 

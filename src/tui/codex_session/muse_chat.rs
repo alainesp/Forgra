@@ -154,18 +154,6 @@ impl crate::muse::Chat for Host<'_> {
         }
         self.send(CodexSessionEvent::Approval(audit))
     }
-    fn verify_permissions(&self) -> Result<()> {
-        self.context
-            .options
-            .verify_permissions(self.context.base_dir)
-    }
-    fn verify_consent(&self) -> Result<()> {
-        self.verify_permissions()?;
-        if let Some(snapshot) = &self.context.options.permissions {
-            snapshot.verify_muse_consent()?;
-        }
-        Ok(())
-    }
     fn saved_reply(&self) -> Result<Option<String>> {
         saved_reply_from_transcript(&self.transcript_path)
     }
@@ -371,7 +359,6 @@ struct WorkerSink {
     output_buffer: SharedCodexSessionOutputBuffer,
     app_tx: mpsc::UnboundedSender<TuiMessage>,
     images: crate::tui::image_history::ImageStore,
-    verifier: Arc<dyn Fn() -> Result<()> + Send + Sync>,
 }
 
 impl WorkerSink {
@@ -393,7 +380,6 @@ impl WorkerSink {
                 state_dir,
                 identity.session_id,
             ),
-            verifier: Arc::new(|| Ok(())),
         })
     }
 
@@ -408,14 +394,6 @@ impl WorkerSink {
 impl crate::muse::ChatSink for WorkerSink {
     fn has_identity(&self, key: &str) -> Result<bool> {
         transcript_contains_item(&self.transcript_path, key)
-    }
-
-    fn verify(&self) -> Result<()> {
-        (self.verifier)()
-    }
-
-    fn set_verifier(&mut self, verifier: Arc<dyn Fn() -> Result<()> + Send + Sync>) {
-        self.verifier = verifier;
     }
 
     fn capture(&self, key: &str, text: &str) -> (String, Vec<crate::artifacts::TranscriptEvent>) {
@@ -487,7 +465,7 @@ impl crate::muse::ChatSink for WorkerSink {
     }
 
     fn steered_note(&mut self, turn: &str, text: &str) -> Result<()> {
-        let identity = format!("{turn}:{}", crate::trust_store::sha256_hex(text.as_bytes()));
+        let identity = format!("{turn}:{}", crate::hashing::sha256_hex(text.as_bytes()));
         self.steered_note_identity(&identity, turn, text)
     }
 
@@ -560,8 +538,6 @@ struct WorkerLaunchCtx {
     log_paths: CodexSessionLogPaths,
     state_dir: Utf8PathBuf,
     output_buffer: SharedCodexSessionOutputBuffer,
-    options: InteractiveLaunchOptions,
-    cwd: Utf8PathBuf,
 }
 
 async fn run_persistent(
@@ -602,9 +578,6 @@ async fn run_persistent(
     };
     let mut guard = worker.lock().await;
     guard.note_generation(ctx.identity.turn_generation);
-    let options = ctx.options.clone();
-    let cwd = ctx.cwd.clone();
-    guard.set_verifier(Arc::new(move || options.verify_permissions(&cwd)));
     let snapshot = guard
         .snapshot()
         .lock()
@@ -612,7 +585,7 @@ async fn run_persistent(
         .unwrap_or_default();
     let mut chat_opt: Option<&mut dyn crate::muse::Chat> = Some(host);
     if snapshot.unconfirmed {
-        let sha = crate::trust_store::sha256_hex(request.prompt.as_bytes());
+        let sha = crate::hashing::sha256_hex(request.prompt.as_bytes());
         if guard.unconfirmed_text_sha().as_deref() == Some(sha.as_str())
             && let crate::muse::UnconfirmedRetry::Steered { .. } = guard.retry_unconfirmed().await?
         {
@@ -679,7 +652,7 @@ pub(super) async fn run(
         let source = crate::skills::PinnedSkillSource::resolve(&registry, skill)?;
         let content = std::fs::read_to_string(&source.path)?;
         anyhow::ensure!(
-            crate::trust_store::sha256_hex(content.as_bytes()) == source.content_sha256,
+            crate::hashing::sha256_hex(content.as_bytes()) == source.content_sha256,
             "Muse skill changed"
         );
         *prompt = format!("Selected skill {skill}:\n{content}\n\n{prompt}");
@@ -724,8 +697,6 @@ pub(super) async fn run(
         log_paths: launch.log_paths.clone(),
         state_dir: launch.state_dir.clone(),
         output_buffer: launch.output_buffer.clone(),
-        options: launch.options.clone(),
-        cwd: launch.cwd.clone(),
     };
     let mut host = Host {
         context,
@@ -742,9 +713,6 @@ pub(super) async fn run(
     request.execution.output.images = Some(host.context.images());
     let chat_record_path = crate::muse::ChatRecord::path_for(&path);
     let worker_app_tx = host.context.app_tx.clone();
-    if launch.ask.is_some() && !crate::muse::consent(&request, Some(&mut host)).await? {
-        return Ok(CodexSessionEvent::Stopped);
-    }
     if continuation && !handoff {
         let _ = host.send(CodexSessionEvent::Progress(
             crate::agent_progress::Update::ProviderNotice(Some("Checking Muse updates…".into())),

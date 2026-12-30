@@ -8,8 +8,8 @@ use crate::{
         EffectiveApproval, HarnessLiveAnswer, HarnessQuestionKind, HarnessRequest,
         HarnessStreamEvent, HarnessUserQuestion,
     },
+    hashing::sha256_hex,
     log_redaction::redact_secrets,
-    trust_store::sha256_hex,
     workflows::types::UserQuestionOption,
 };
 use anyhow::bail;
@@ -39,14 +39,7 @@ pub(super) async fn ask(
     }
     let token = crate::acp::tag_question_request(&mut pending.question.question);
     let question = pending.question.clone();
-    let first = state.pending.is_none();
     state.pending = Some(pending);
-    if first
-        && (!state.owner.as_str().is_empty()
-            || question.kind == HarnessQuestionKind::MusePermission)
-    {
-        state.snapshot()?;
-    }
     state.save()?;
     let answer = if let Some(host) = chat.as_mut() {
         host.question(question).await?.answer
@@ -225,10 +218,6 @@ async fn live_request(
     Ok(request.clone())
 }
 
-#[derive(Debug, thiserror::Error)]
-#[error("Muse authorization changed. No answer was sent. Check repository grants and retry.")]
-pub(super) struct AnswerBlocked;
-
 pub(super) async fn dialog(
     rpc: &mut Rpc<'_>,
     req: &HarnessRequest,
@@ -310,7 +299,6 @@ pub(super) async fn dialog(
             let mut pending = pending;
             crate::acp::tag_question_request(&mut pending.question.question);
             state.pending = Some(pending);
-            state.snapshot()?;
             json!({"index":i+1})
         } else {
             let Some(answer) = ask(req, chat, state, pending).await? else {
@@ -325,16 +313,6 @@ pub(super) async fn dialog(
         }
     }
     let live = live_request(rpc, state, p, approval).await?;
-    if approval {
-        state.verify_snapshot()?;
-    }
-    if let Some(host) = chat.as_ref() {
-        host.verify_permissions().context(AnswerBlocked)?;
-    }
-    state
-        .policy
-        .recheck(req, chat.is_some())
-        .context(AnswerBlocked)?;
     let current = state.pending.as_mut().context("Missing Muse request")?;
     ensure!(
         question_at(&live, approval, count - 1)?.identity == current.identity,

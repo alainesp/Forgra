@@ -101,17 +101,6 @@ fn compact_approval_label(full: &str, width: usize) -> Option<&'static str> {
             "Au"
         }),
         "Full Access" => Some(if width >= 4 { "Full" } else { "Ful" }),
-        "Full Access (ignored)" => Some(if width >= 14 {
-            "Full (ignored)"
-        } else if width >= 12 {
-            "Full ignored"
-        } else if width >= 10 {
-            "Full (ign)"
-        } else if width >= 7 {
-            "ignored"
-        } else {
-            "ignor"
-        }),
         "Read-only" => Some(if width >= 2 { "RO" } else { "R" }),
         _ => None,
     }
@@ -259,23 +248,7 @@ impl TuiApp {
         if role.read_only_role() {
             return "Read-only".into();
         }
-        let label = settings_approval_label(profile);
-        let ignored = match profile.harness.real_kind() {
-            HarnessKind::Codex => self
-                .codex_trust_evaluation
-                .as_ref()
-                .is_none_or(|evaluation| evaluation.affects_role(role)),
-            HarnessKind::OpenCode if role == HarnessRole::WorkflowAsk => !self.opencode_ask_trusted,
-            HarnessKind::OpenCode => self
-                .opencode_trust_evaluation
-                .as_ref()
-                .is_none_or(|evaluation| evaluation.affects_role(role)),
-            _ => false,
-        };
-        if profile.approval_policy == Some(ApprovalPolicy::FullAccess) && ignored {
-            return format!("{label} (ignored)");
-        }
-        label
+        settings_approval_label(profile)
     }
 
     fn settings_role_displays(&self) -> Vec<SettingsRoleDisplay> {
@@ -344,7 +317,7 @@ impl TuiApp {
     ) -> (String, String) {
         const GENERAL: &str = "Settings · General";
         const DIFFICULTY: &str = "Plan Difficulty";
-        let defaults = || (format!("{GENERAL} · Trust [t]"), DIFFICULTY.to_owned());
+        let defaults = || (GENERAL.to_owned(), DIFFICULTY.to_owned());
         let SettingsSelection::Role(role_index) = self.settings.selection else {
             return defaults();
         };

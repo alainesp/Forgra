@@ -38,7 +38,6 @@ use crate::artifacts::{TaskParentSubtask, TaskSubtaskRef, TaskSubtasks};
 mod conflict_scope;
 use crate::artifacts::{GIT_CONFLICT_CONTINUATION_FILE, GitConflictResolutionContinuation};
 use crate::codex_process_pool::{CodexProcessOwner, CodexProcessPool};
-use crate::codex_trust::{CodexTrustEvaluation, gate_repo_codex_config};
 use crate::conflict_resolution_prompt::{
     ConflictResolutionPromptInput, conflict_resolution_prompt_values, task_conflict_context,
 };
@@ -58,7 +57,6 @@ use crate::harness_config::{
 };
 use crate::launch_manifest::TUI_LAUNCH_MANIFEST;
 use crate::log_redaction::{redact_command_args, redact_secrets};
-use crate::opencode_trust::{OpenCodeTrustEvaluation, gate_repo_opencode_config};
 use crate::path_containment::ContainmentRoots;
 use crate::project_environment::{ProjectCommandEnvironment, resolve_project_environment};
 use crate::prompt_catalog::{PromptCatalog, PromptValues};
@@ -524,67 +522,13 @@ pub(crate) fn resolved_step_harness_profile(
     explained_profile(step, profile_role, run_options, config, catalog).0
 }
 
-/// Revalidate trust after task and diagram overrides are merged into the final
-/// profile/options. Codex has no runtime trust gate of its own, and OpenCode's
-/// read-only Full Access path auto-approves permissions without checking a
-/// writable launch; both must fail closed here rather than inherit config-time
-/// gating that only saw the pre-override profile.
-fn ensure_resolved_step_trust(
-    root: &Utf8Path,
-    config: &ForgraConfig,
-    role: Option<HarnessRole>,
-    profile: &HarnessProfile,
-    options: &HarnessOptions,
-    permission: PermissionPosture,
-) -> Result<()> {
-    use crate::harness_adapters::ApprovalPolicy;
-    match profile.harness.real_kind() {
-        HarnessKind::Codex => {
-            let dangerous = options.approval_policy == Some(ApprovalPolicy::FullAccess)
-                || options.codex_sandbox
-                    == Some(crate::harness_adapters::CodexSandboxMode::DangerFullAccess);
-            if dangerous {
-                let role = role.context("Codex Full Access requires a mapped workflow role")?;
-                let name = config
-                    .roles
-                    .get(&role.manual_profile())
-                    .context("Codex Full Access requires a mapped role profile")?;
-                let mut check = config.clone();
-                check.harness_profiles.insert(name.clone(), profile.clone());
-                let evaluation = crate::codex_trust::evaluate_codex_trust(root, &check)?;
-                anyhow::ensure!(
-                    !evaluation.affects_role(role),
-                    "Codex Full Access is not trusted for this resolved profile. Run `forgra trust codex grant workflow-full-access` and retry without untrusted overrides."
-                );
-            }
-        }
-        HarnessKind::OpenCode if options.full_access_requested() => {
-            let role = role.context("OpenCode Full Access requires a mapped role")?;
-            if role.manual_profile() == HarnessRole::WorkflowAsk
-                && permission == PermissionPosture::ReadOnly
-            {
-                crate::opencode_trust::ask::require(root, false)?;
-            } else {
-                let scope = crate::opencode_trust::AgentScope::load(
-                    root,
-                    role,
-                    options.opencode_agent.as_deref(),
-                )?;
-                scope.require_full_access()?;
-            }
-        }
-        _ => {}
-    }
-    Ok(())
-}
-
 fn explained_profile(
     step: &Step,
     profile_role: Option<HarnessRole>,
     run_options: &TaskOptions,
     config: &ForgraConfig,
     catalog: &HarnessCatalog,
-) -> (HarnessProfile, crate::artifacts::ModelSelection, bool) {
+) -> (HarnessProfile, crate::artifacts::ModelSelection) {
     use crate::harness_adapters::ApprovalPolicy;
 
     if run_options.uses_explain() || profile_role == Some(HarnessRole::Explain) {
@@ -605,18 +549,16 @@ fn explained_profile(
             &profile,
             config.model_preset,
         );
-        return (profile, selection, false);
+        return (profile, selection);
     }
 
     let difficulty_step = matches!(
         step.harness_role,
         Some(HarnessRole::WorkflowImplement | HarnessRole::WorkflowReview)
     );
-    let mut local_auto_only = false;
     let mut profile = profile_role
         .map(|role| {
-            let (profile, local) = configured_role_profile(role, run_options, config);
-            local_auto_only |= local;
+            let profile = configured_role_profile(role, run_options, config);
             let Some(legacy) = step
                 .harness_role
                 .filter(|original| *original != role)
@@ -655,7 +597,6 @@ fn explained_profile(
     };
     if let Some(explicit) = run_options.harness_override_for_step(&step.id) {
         if explicit.manual() {
-            let previous = profile.harness.real_kind();
             if explicit.follow_opencode_role
                 && explicit.harness == Some(HarnessKind::OpenCode)
                 && let Some(role) = profile_role
@@ -672,14 +613,6 @@ fn explained_profile(
                     &explicit.model,
                     &explicit.effort,
                 );
-            }
-            // The repository trust gate evaluated the original provider only.
-            if previous != HarnessKind::Codex
-                && profile.harness.real_kind() == HarnessKind::Codex
-                && profile.approval_policy == Some(ApprovalPolicy::FullAccess)
-            {
-                profile.approval_policy = Some(ApprovalPolicy::Auto);
-                local_auto_only = true;
             }
             if difficulty_step
                 && profile.harness.real_kind() == HarnessKind::Codex
@@ -713,16 +646,12 @@ fn explained_profile(
             if choice.harness == HarnessKind::OpenCode
                 && let Some(role) = profile_role
             {
-                let (base, _) = configured_role_profile(role, run_options, config);
+                let base = configured_role_profile(role, run_options, config);
                 config.opencode_selection(role, &base).apply(&mut profile);
             }
             profile.opencode_agent = None;
             profile.codex_service_tier = None;
             profile.codex_sandbox = None;
-            if profile.approval_policy == Some(ApprovalPolicy::FullAccess) {
-                profile.approval_policy = Some(ApprovalPolicy::Auto);
-                local_auto_only = true;
-            }
         }
         if let Some(effort) = &profile.effort
             && !review_effort::model_levels(catalog, choice.harness, &choice.model, profile_role)
@@ -757,10 +686,6 @@ fn explained_profile(
         && profile_role == Some(HarnessRole::WorkflowAsk)
         && step.id == "ask"
         && step.permission == PermissionPosture::ReadOnly;
-    if opencode_ask && crate::opencode_trust::ask::saved_full_access(run_options) {
-        // This request is gated separately against the target before dispatch.
-        profile.approval_policy = Some(ApprovalPolicy::FullAccess);
-    }
     if run_options.diagnostic.is_some()
         || (opencode_ask && profile.approval_policy == Some(ApprovalPolicy::FullAccess))
     {
@@ -811,7 +736,7 @@ fn explained_profile(
         selection.provider_origin = Rework;
         selection.model_origin = Rework;
     }
-    (profile, selection, local_auto_only)
+    (profile, selection)
 }
 
 fn explain_base(
@@ -937,33 +862,15 @@ fn configured_role_profile(
     role: HarnessRole,
     run_options: &TaskOptions,
     config: &ForgraConfig,
-) -> (HarnessProfile, bool) {
+) -> HarnessProfile {
     if let Some(profile) = run_options.role_override(role) {
-        return (profile.clone(), false);
+        return profile.clone();
     }
     let mut profile = crate::harness_config::profile_for_role_or_default(config, role);
-    let mut local_auto_only = false;
     if let Some(&saved) = run_options.profile_approvals.get(&role.manual_profile()) {
-        use crate::harness_adapters::ApprovalPolicy::{Auto, FullAccess};
-        // A saved Full Access request still needs the current gated profile;
-        // a gated (untrusted) profile resolves to local Auto at execution.
-        if saved == Some(FullAccess) && profile.approval_policy != saved {
-            profile.approval_policy = Some(Auto);
-            local_auto_only = true;
-        } else {
-            profile.approval_policy = saved;
-        }
-    } else if !run_options.profile_approvals.is_empty()
-        && crate::harness_config::DIFFICULTY_ROLES
-            .iter()
-            .any(|(_, family)| family.contains(&role))
-    {
-        // A missing approval snapshot for a difficulty role must not expand
-        // into native Auto.
-        profile.approval_policy = Some(crate::harness_adapters::ApprovalPolicy::Auto);
-        local_auto_only = true;
+        profile.approval_policy = saved;
     }
-    (profile, local_auto_only)
+    profile
 }
 
 fn resolved_role_profile(
@@ -975,7 +882,7 @@ fn resolved_role_profile(
     effective_profile_from_base_with_preset(
         catalog,
         Some(role),
-        configured_role_profile(role, run_options, config).0,
+        configured_role_profile(role, run_options, config),
         config.model_preset,
     )
 }
@@ -1200,8 +1107,6 @@ struct GraphExecutionOptions {
     recover_original_patch_step: Option<String>,
     run_options: TaskOptions,
     harness_config: ForgraConfig,
-    codex_trust: CodexTrustEvaluation,
-    opencode_trust: Option<OpenCodeTrustEvaluation>,
     model_catalog: HarnessCatalog,
     worktrees: WorktreeConfig,
     project_environment: ProjectCommandEnvironment,
@@ -1211,11 +1116,8 @@ struct GraphExecutionOptions {
 struct GraphExecutionSettings {
     diagram: crate::runtime_config::tui_document::ValidatedWorkflowOverrides,
     storage_base: Utf8PathBuf,
-    ask_profile: HarnessProfile,
     catalog_root: Utf8PathBuf,
     harness_config: ForgraConfig,
-    codex_trust: CodexTrustEvaluation,
-    opencode_trust: Option<OpenCodeTrustEvaluation>,
     model_catalog: HarnessCatalog,
     worktrees: WorktreeConfig,
 }
@@ -1343,14 +1245,14 @@ impl GraphExecutionOptions {
         store: &ArtifactStore,
         meta: &TaskMetadata,
         cwd: &Utf8Path,
-    ) -> Result<(HarnessProfile, crate::artifacts::ModelSelection, bool, bool)> {
+    ) -> Result<(HarnessProfile, crate::artifacts::ModelSelection, bool)> {
         let saved = self
             .continuation(store, meta, &step.id, &step.id, cwd)
             .context(crate::harness_adapters::approval::ApprovalStop)?;
         let role = saved
             .as_ref()
             .map_or_else(|| selected_role(step, &self.run_options, meta), |a| a.role);
-        let (mut profile, mut selection, local_auto_only) = explained_profile(
+        let (mut profile, mut selection) = explained_profile(
             step,
             role,
             &self.run_options,
@@ -1368,7 +1270,7 @@ impl GraphExecutionOptions {
                     .context(crate::harness_adapters::approval::ApprovalStop);
             }
         }
-        Ok((profile, selection, saved.is_some(), local_auto_only))
+        Ok((profile, selection, saved.is_some()))
     }
 
     // This view is private to execution. Only the locked launch snapshot is durable.
@@ -1391,8 +1293,6 @@ impl GraphExecutionOptions {
         self.run_options = options;
         self.harness_config = settings.harness_config;
         self.model_catalog = settings.model_catalog;
-        self.codex_trust = settings.codex_trust;
-        self.opencode_trust = settings.opencode_trust;
         Ok(())
     }
 }
@@ -1410,10 +1310,6 @@ impl GraphExecutionSettings {
         options.refactor_minimum = self.harness_config.refactor.minimum_difficulty;
         options.subtasks_minimum = self.harness_config.subtasks.minimum_difficulty;
         options.review_rework_effort = self.harness_config.review.rework_effort.unwrap_or_default();
-        // Preserve the request before provider-specific gates downgrade the default profile.
-        let opencode_ask = metadata.workflow_id == crate::workflows::ASK_WORKFLOW_ID
-            && matches!(metadata.kind, TaskKind::Workflow)
-            && crate::opencode_trust::ask::uses_opencode(&options, self.ask_profile.harness);
         for step in graph.steps() {
             if options.uses_explain() {
                 // Diagnostics never snapshot the Ask role's permission policy.
@@ -1435,9 +1331,6 @@ impl GraphExecutionSettings {
                 .chain(conflict);
             for role in roles {
                 options.profile_approvals.entry(role).or_insert_with(|| {
-                    if role == HarnessRole::WorkflowAsk && opencode_ask {
-                        return self.ask_profile.approval_policy;
-                    }
                     crate::harness_config::profile_for_role_or_default(&self.harness_config, role)
                         .approval_policy
                 });
@@ -1482,22 +1375,13 @@ fn load_graph_execution_settings(
 ) -> Result<GraphExecutionSettings> {
     let (harness_config, diagram) =
         crate::runtime_config::load_workflow_launch_config(config_base, storage_base)?;
-    let ask_profile = crate::harness_config::profile_for_role_or_default(
-        &harness_config,
-        HarnessRole::WorkflowAsk,
-    );
-    let (harness_config, codex_trust) = gate_repo_codex_config(config_base, harness_config)?;
-    let (harness_config, opencode_trust) = gate_repo_opencode_config(config_base, harness_config)?;
     let (model_catalog, _model_catalog_warning) = load_tui_model_catalog(config_base);
     let worktrees = harness_config.worktrees.clone();
     Ok(GraphExecutionSettings {
         diagram,
         storage_base: storage_base.to_owned(),
-        ask_profile,
         catalog_root: config_base.to_owned(),
         harness_config,
-        codex_trust,
-        opencode_trust: Some(opencode_trust),
         model_catalog,
         worktrees,
     })
@@ -1587,7 +1471,7 @@ pub(crate) fn retain_workflow_input_image_attachments(
     for (index, attachment) in input.image_attachments.iter_mut().enumerate() {
         let source = workflow_image_attachment_source_path(store, &attachment.path)?;
         let file_name = if verify_for_ask {
-            let digest = crate::trust_store::sha256_hex(&fs::read(&source)?);
+            let digest = crate::hashing::sha256_hex(&fs::read(&source)?);
             format!("image-{:02}-sha256-{digest}.png", index + 1)
         } else {
             format!("image-{:02}.png", index + 1)
@@ -2921,8 +2805,6 @@ impl TaskRunner {
                     recover_original_patch_step: None,
                     run_options: options,
                     harness_config: settings.harness_config,
-                    codex_trust: settings.codex_trust,
-                    opencode_trust: settings.opencode_trust,
                     catalog_root: settings.catalog_root,
                     model_catalog: settings.model_catalog,
                     worktrees: settings.worktrees,
@@ -3453,8 +3335,6 @@ impl TaskRunner {
                     recover_original_patch_step: None,
                     run_options,
                     harness_config: settings.harness_config,
-                    codex_trust: settings.codex_trust,
-                    opencode_trust: settings.opencode_trust,
                     catalog_root: settings.catalog_root,
                     model_catalog: settings.model_catalog,
                     worktrees: settings.worktrees,
@@ -3628,8 +3508,6 @@ impl TaskRunner {
                     recover_original_patch_step,
                     run_options,
                     harness_config: settings.harness_config,
-                    codex_trust: settings.codex_trust,
-                    opencode_trust: settings.opencode_trust,
                     catalog_root: settings.catalog_root,
                     model_catalog: settings.model_catalog,
                     worktrees: settings.worktrees,
@@ -3820,8 +3698,6 @@ impl TaskRunner {
                     recover_original_patch_step: None,
                     run_options,
                     harness_config: settings.harness_config,
-                    codex_trust: settings.codex_trust,
-                    opencode_trust: settings.opencode_trust,
                     catalog_root: settings.catalog_root,
                     model_catalog: settings.model_catalog,
                     worktrees: settings.worktrees,
@@ -4547,22 +4423,13 @@ impl TaskRunner {
             options
                 .refresh(store, metadata)
                 .context(crate::harness_adapters::approval::ApprovalStop)?;
-            let (profile, selection, continuing, local_auto_only) =
+            let (profile, selection, continuing) =
                 options.attempt_profile(step, store, metadata, process_cwd)?;
             let role = selection.role;
             let (harness, mut harness_options) = (profile.harness, profile.harness_options());
             if step.harness_role == Some(HarnessRole::Replan) {
                 harness_options.force_codex_read_only_without_full_access();
             }
-            ensure_resolved_step_trust(
-                &repo.root,
-                &options.harness_config,
-                role,
-                &profile,
-                &harness_options,
-                step.permission,
-            )
-            .context(crate::harness_adapters::approval::ApprovalStop)?;
             if !image_attachments.is_empty() {
                 let validation = options
                     .model_catalog
@@ -4608,7 +4475,6 @@ impl TaskRunner {
                 send_step_started(control, store, metadata, step, run_worktree);
                 step_started = true;
             }
-            record_codex_trust_warning_for_role(store, metadata, &step.id, role, options)?;
             // A pending answer belongs to the effort recorded on its invocation.
             let mut effort_recovery = None;
             if !continuing
@@ -4842,9 +4708,6 @@ impl TaskRunner {
                         steering: None,
                         cancellation_token: control.cancellation_token.clone(),
                         attempt,
-                        muse_consent: control.tui_owned
-                            && control.event_sender.is_some()
-                            && live_answer_receiver.is_some(),
                         live_answer_receiver,
                     },
                     HarnessExecutionOutput::new(
@@ -4882,13 +4745,9 @@ impl TaskRunner {
                 )));
             }
             request.execution.workspace.diagnostic = crate::diagnostic::origin(metadata).is_some();
-            request.execution.workspace.local_auto_only = local_auto_only
-                || (harness.real_kind() == HarnessKind::Codex
-                    && role.is_some_and(|r| options.codex_trust.affects_role(r)));
             let native_requested = request.options.requested_approval()
                 == crate::harness_adapters::ApprovalPolicy::Auto
-                && crate::harness_adapters::approval::supports_native_auto(harness)
-                && !request.execution.workspace.local_auto_only;
+                && crate::harness_adapters::approval::supports_native_auto(harness);
             if native_requested
                 && step.harness_role == Some(HarnessRole::WorkflowImplement)
                 && step.mode == StepMode::Mutating
@@ -5374,7 +5233,7 @@ impl TaskRunner {
                 .as_mut()
                 .and_then(|p| p.workflow.as_mut())
                 .context("Missing assignment")?;
-            p.inherited_digest = Some(crate::trust_store::sha256_hex(patch.as_bytes()));
+            p.inherited_digest = Some(crate::hashing::sha256_hex(patch.as_bytes()));
             store.write_runtime_metadata_preserving_user_fields(metadata)?;
             Some(patch)
         } else {
@@ -7033,8 +6892,6 @@ impl TaskRunner {
         request.execution.output.event_sender = Some(event_sender);
         let (live_sender, live_receiver) = std::sync::mpsc::channel();
         if interactive && control.live_answer_receiver.is_some() {
-            request.execution.control.muse_consent =
-                control.tui_owned && control.event_sender.is_some();
             request.execution.control.live_answer_receiver =
                 Some(Arc::new(std::sync::Mutex::new(live_receiver)));
         }
@@ -7385,8 +7242,7 @@ impl TaskRunner {
                     HarnessRole::ConflictResolution,
                     &options.run_options,
                     &options.harness_config,
-                )
-                .0,
+                ),
                 &profile,
                 options.harness_config.model_preset,
             );
@@ -7397,22 +7253,6 @@ impl TaskRunner {
             {
                 restore_invocation_profile(&audit, &mut profile, &mut selection);
             }
-            record_codex_trust_warning_for_role(
-                store,
-                metadata,
-                parent_step_id,
-                Some(HarnessRole::ConflictResolution),
-                options,
-            )?;
-            ensure_resolved_step_trust(
-                &options.catalog_root,
-                &options.harness_config,
-                Some(HarnessRole::ConflictResolution),
-                &profile,
-                &profile.harness_options(),
-                PermissionPosture::WorkspaceWrite,
-            )
-            .context(crate::harness_adapters::approval::ApprovalStop)?;
             let schema = crate::structured_output::normalize_schema(serde_json::to_value(
                 schema_for!(ConflictResolutionResult),
             )?)?;
@@ -7593,25 +7433,9 @@ impl TaskRunner {
                 .refresh(store, metadata)
                 .context(crate::harness_adapters::approval::ApprovalStop)?;
             let options = &fresh;
-            let (profile, selection, _, _) =
+            let (profile, selection, _) =
                 options.attempt_profile(step, store, metadata, process_cwd)?;
             let (harness, harness_options) = (profile.harness, profile.harness_options());
-            record_codex_trust_warning_for_role(
-                store,
-                metadata,
-                &step.id,
-                step.harness_role,
-                options,
-            )?;
-            ensure_resolved_step_trust(
-                &options.catalog_root,
-                &options.harness_config,
-                step.harness_role,
-                &profile,
-                &harness_options,
-                PermissionPosture::ReadOnly,
-            )
-            .context(crate::harness_adapters::approval::ApprovalStop)?;
             let skill = resolved_step_skill(step, &options.run_options);
 
             let attempt = metadata
@@ -8567,23 +8391,6 @@ fn start_live_harness_question(
     if control.live_answer_receiver.is_none() {
         bail!("harness requested live user input, but this task has no live answer channel");
     }
-    if batch.first.kind == HarnessQuestionKind::MuseConsent {
-        let sender = control
-            .event_sender
-            .as_ref()
-            .filter(|_| control.tui_owned && batch.remaining.is_empty())
-            .context(crate::harness_adapters::approval::ApprovalStop)?;
-        // receive_live_harness_answer observes closure even if the send itself fails.
-        let _ = sender.send(TaskEvent::Harness(HarnessStreamEvent::UserQuestion {
-            step_id: step.id.clone(),
-            batch: batch.clone(),
-        }));
-        return Ok(PendingLiveHarnessQuestion {
-            step: step.clone(),
-            resolver_invocation: resolver_invocation.map(str::to_owned),
-            batch,
-        });
-    }
     let mut batch = batch;
     for q in std::iter::once(&mut batch.first).chain(&mut batch.remaining) {
         ensure_question_identity(q);
@@ -8631,15 +8438,6 @@ fn complete_live_harness_question(
 ) -> Result<Option<PendingLiveHarnessQuestion>> {
     let step = &pending.step;
     let question = &pending.batch.first;
-    if question.kind == HarnessQuestionKind::MuseConsent {
-        if !pending.matches_answer(&answer) {
-            return Ok(Some(pending));
-        }
-        sender
-            .send(answer)
-            .context(crate::harness_adapters::approval::ApprovalStop)?;
-        return Ok(None);
-    }
     if let Some(id) = question.explain.as_deref() {
         let indices = if answer.selected_indices.is_empty() {
             std::slice::from_ref(&answer.selected_index)
@@ -9011,23 +8809,12 @@ fn harness_answer_transcript_event(quote: String) -> TranscriptEvent {
 
 async fn receive_live_harness_answer(
     control: &TaskControl,
-    pending: Option<&PendingLiveHarnessQuestion>,
+    _pending: Option<&PendingLiveHarnessQuestion>,
 ) -> Result<Option<HarnessLiveAnswer>> {
     let Some(receiver) = &control.live_answer_receiver else {
         bail!("harness requested live user input, but this task has no live answer channel");
     };
     let mut receiver = receiver.lock().await;
-    if pending.is_some_and(|p| p.batch.first.kind == HarnessQuestionKind::MuseConsent) {
-        let events = control
-            .event_sender
-            .as_ref()
-            .context("Missing Muse question owner")?;
-        return Ok(tokio::select! {
-            biased;
-            answer = receiver.recv() => answer,
-            _ = events.closed() => None,
-        });
-    }
     receiver
         .recv()
         .await
@@ -9045,7 +8832,6 @@ fn answer_kind_for_harness_question(kind: HarnessQuestionKind) -> StepUserAnswer
         | HarnessQuestionKind::CodexAppServerUserInput => StepUserAnswerKind::Clarification,
         HarnessQuestionKind::CodexUpdate
         | HarnessQuestionKind::CodexAppServerApproval
-        | HarnessQuestionKind::MuseConsent
         | HarnessQuestionKind::MusePermission
         | HarnessQuestionKind::MuseInput { .. }
         | HarnessQuestionKind::AcpPermission => StepUserAnswerKind::TerminalControl,
@@ -11203,61 +10989,6 @@ fn record_step_auxiliary_json<T: Serialize>(
     metadata.ensure_step_auxiliary_artifact(step_id, file_name, path.clone(), kind)?;
     store.write_runtime_metadata_preserving_user_fields(metadata)?;
     Ok(path)
-}
-
-fn record_codex_trust_warning_for_role(
-    store: &ArtifactStore,
-    metadata: &mut TaskMetadata,
-    step_id: &str,
-    role: Option<HarnessRole>,
-    options: &GraphExecutionOptions,
-) -> Result<()> {
-    let Some(role) = role else {
-        return Ok(());
-    };
-    if role == HarnessRole::WorkflowAsk
-        && metadata
-            .step(step_id)
-            .and_then(|s| s.harness)
-            .is_some_and(|h| h.real_kind() == HarnessKind::OpenCode)
-        && crate::opencode_trust::ask::saved_full_access(&options.run_options)
-    {
-        return Ok(());
-    }
-    if options.run_options.role_override(role).is_some() {
-        return Ok(());
-    }
-    if options
-        .run_options
-        .harness_override_for_step(step_id)
-        .is_some_and(|override_| {
-            override_.approval_policy.is_some() || override_.codex_sandbox.is_some()
-        })
-    {
-        return Ok(());
-    }
-    let warnings = [
-        options.codex_trust.role_warning(role),
-        options
-            .opencode_trust
-            .as_ref()
-            .and_then(|trust| trust.role_warning(role)),
-    ];
-    for warning in warnings.into_iter().flatten() {
-        let step = metadata.step_mut(step_id)?;
-        if !step.warnings.iter().any(|existing| existing == &warning) {
-            step.warnings.push(warning.clone());
-            let attempt = step.attempts.max(1);
-            store.write_runtime_metadata_preserving_user_fields(metadata)?;
-            store.append_attempt_transcript_segment(
-                step_id,
-                attempt,
-                TranscriptStreamKind::Stderr,
-                &format!("warning: {warning}\n"),
-            )?;
-        }
-    }
-    Ok(())
 }
 
 fn record_read_only_worktree_warning(
@@ -13885,7 +13616,7 @@ fn refresh_final_patch_from_worktree(
             .and_then(|p| p.workflow.as_mut())
     {
         // An approved resolution may match HEAD, in which case final.patch is absent.
-        member.refreshed_digest = Some(crate::trust_store::sha256_hex(refreshed_patch.as_bytes()));
+        member.refreshed_digest = Some(crate::hashing::sha256_hex(refreshed_patch.as_bytes()));
         store.write_runtime_metadata_preserving_user_fields(metadata)?;
     }
     Ok(())

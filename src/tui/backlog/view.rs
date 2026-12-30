@@ -366,19 +366,6 @@ impl TuiApp {
                 labels: item.labels.clone(),
             });
         }
-        if workflow_id == "ask" {
-            match self.ask_launch_consent(&input.target, &options) {
-                Ok(Some(scope)) => {
-                    self.confirm_ask_trust(scope, opencode::AskAction::Backlog(item.id));
-                    return;
-                }
-                Err(error) => {
-                    self.error_message = Some(format!("{error:#}"));
-                    return;
-                }
-                Ok(None) => {}
-            }
-        }
         let (outcome, manifest_input, manifest_options, manifest_jobs) = match (|| -> Result<_> {
             let runner = TaskRunner::new(built_in_registry()?, HarnessAdapterMap::real());
             let outcome = runner.prepare_existing_workflow_task(

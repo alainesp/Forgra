@@ -238,7 +238,6 @@ impl TuiApp {
     }
 
     fn render_content(&mut self, frame: &mut Frame<'_>) {
-        self.invalidate_chat_dialog(false);
         self.tree.hit = None;
         self.tree.anchor = None;
         self.notifications.pause(Instant::now());
@@ -1928,16 +1927,6 @@ impl TuiApp {
                     )));
                 }
             }
-            if !report.config_trust_warnings.is_empty() {
-                lines.push(Line::from(""));
-                lines.push(section_header("Config Trust"));
-                for warning in &report.config_trust_warnings {
-                    lines.push(Line::from(vec![
-                        Span::styled("warning ", Style::default().fg(self.palette.warning)),
-                        Span::raw(warning.clone()),
-                    ]));
-                }
-            }
             lines.push(Line::from(""));
             lines.push(section_header("Recent Crashes"));
             if report.recent_crashes.is_empty() {
@@ -1986,14 +1975,6 @@ impl TuiApp {
                         Style::default().fg(self.palette.muted),
                     )));
                 }
-            }
-            if report.config_trust_warnings.is_empty() {
-                lines.push(Line::from(""));
-                lines.push(section_header("Config Trust"));
-                lines.push(Line::from(Span::styled(
-                    "ok",
-                    Style::default().fg(self.palette.success),
-                )));
             }
             Text::from(lines)
         } else if self.doctor_pending {
@@ -3042,20 +3023,6 @@ impl TuiApp {
             .iter()
             .filter(|harness| !harness.executable_available())
             .count();
-        if !report.config_trust_warnings.is_empty() {
-            let suffix = if report.config_trust_warnings.len() == 1 {
-                ""
-            } else {
-                "s"
-            };
-            return (
-                format!(
-                    "doctor warning {} config trust{suffix}",
-                    report.config_trust_warnings.len()
-                ),
-                FooterTone::Warning,
-            );
-        }
         if missing_tools == 0 && missing_harnesses == 0 {
             ("doctor ok".to_owned(), FooterTone::Success)
         } else {

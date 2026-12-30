@@ -9,7 +9,6 @@ fn doctor_crash_delete_click_removes_missing_stale_row() {
     app.doctor_report = Some(DoctorReport {
         tools: Vec::new(),
         harnesses: Vec::new(),
-        config_trust_warnings: Vec::new(),
         recent_crashes: vec![CrashSummary {
             path: missing_path.to_string(),
             timestamp_utc: "now".to_owned(),

@@ -204,11 +204,8 @@ impl CodexSessionTab {
         if self.pending_question.is_some() {
             self.pending_question_generation
                 .or(self.active_turn_generation)
-        } else if let Some(key) = self.opencode_background.dialog_keys.front() {
-            Some(*key)
         } else {
-            let plan = self.proposal.as_ref()?;
-            plan.muse_question().map(|_| plan.generation)
+            self.opencode_background.dialog_keys.front().copied()
         }
     }
 
@@ -769,7 +766,6 @@ impl TuiApp {
                 let mut recovery =
                     ComposerState::from_config_with_history(previous.config(), Vec::new());
                 recovery.chat_approval = previous.chat_approval;
-                recovery.opencode_approval = previous.opencode_approval;
                 recovery.failed_inputs = previous.failed_inputs;
                 let original = app.codex_session_tab_mut_by_id(old_id).unwrap();
                 original.detached_by_clear = true;
@@ -927,10 +923,8 @@ impl TuiApp {
                 options.preset,
                 self.composer.targets.clone(),
                 self.composer.chat_approval,
-                options.opencode_approval,
             )
         });
-        record.opencode_approval = options.opencode_approval;
         record.agent_selection.clone_from(&options.agent_selection);
         record.linked_session = linked_startup.as_ref().map(|linked| linked.origin);
         let turn_index = record.push_pending_turn(
@@ -1002,11 +996,10 @@ impl TuiApp {
                     tab_id,
                     MainTabKind::CodexSession(Box::new(tab)),
                 );
-                if let Some((preset, targets, approval, opencode)) = linked_settings {
+                if let Some((preset, targets, approval)) = linked_settings {
                     app.composer.interactive_preset = preset.persistent();
                     app.composer.targets = targets;
                     app.composer.chat_approval = approval;
-                    app.composer.opencode_approval = opencode;
                     app.composer.focus = ComposerFocus::Prompt;
                     app.focus_pane = FocusPane::Composer;
                 }
@@ -1364,7 +1357,6 @@ impl TuiApp {
             tab_id,
             prompt_snapshot,
         );
-        record.opencode_approval = options.opencode_approval;
         record.agent_selection.clone_from(&options.agent_selection);
         let turn_index = record.push_pending_turn(
             options.harness_options.model.clone(),
@@ -1908,15 +1900,6 @@ impl TuiApp {
             CodexSessionEvent::Approval(approval) => {
                 let session_id = tab.session_id;
                 let index = tab.active_turn_index;
-                // Muse may have granted chat access on the provider worker.
-                if tab.harness == InteractiveHarness::Muse {
-                    if let Some(options) = &mut tab.active_options
-                        && let Some(snapshot) = &mut options.permissions
-                    {
-                        snapshot.confirm_muse_chat();
-                    }
-                    self.permission_previews.invalidate();
-                }
                 self.update_interactive_session(session_id, |record| {
                     if let Some(turn) = record.turns.iter_mut().find(|t| Some(t.index) == index)
                         && !turn.status.is_terminal()
@@ -3757,22 +3740,14 @@ impl TuiApp {
                     &pending.restored_indices,
                     pending.explain.clone(),
                 )
-            } else if let Some(pending) = session.opencode_background.dialogs.front() {
+            } else {
+                let pending = session.opencode_background.dialogs.front()?;
                 (
                     &pending.question,
                     &pending.options,
                     pending.kind,
                     &pending.restored_indices,
                     pending.explain.clone(),
-                )
-            } else {
-                let consent = session.proposal.as_ref()?.muse_question()?;
-                (
-                    &consent.question,
-                    &consent.options,
-                    consent.kind,
-                    &consent.restored_indices,
-                    None,
                 )
             };
         Some(UserQuestionDialog {
@@ -3911,10 +3886,9 @@ impl TuiApp {
         {
             bail!("ACP question has changed");
         }
-        // Codex records its own exchanges. Repository consent is never conversation input.
-        let skip_answer_marker = request.kind == HarnessQuestionKind::MuseConsent
-            || (tab.harness == InteractiveHarness::Codex
-                && request.kind == HarnessQuestionKind::CodexAppServerUserInput);
+        // Codex records its own exchanges.
+        let skip_answer_marker = tab.harness == InteractiveHarness::Codex
+            && request.kind == HarnessQuestionKind::CodexAppServerUserInput;
         let exchange = request
             .explain
             .as_ref()
@@ -7494,7 +7468,6 @@ mod tests {
     fn test_codex_launch_options(prompt: &str) -> InteractiveLaunchOptions {
         InteractiveLaunchOptions {
             skill_source: None,
-            opencode_approval: None,
             permissions: None,
             agent_selection: None,
             provider_command: false,

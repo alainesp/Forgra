@@ -108,19 +108,4 @@ impl Workspace {
         }
         cmd
     }
-
-    fn run_with_env(&self, args: &[&str], extra_env: &[(&str, &str)]) -> Value {
-        let out = self.command(args, extra_env).output().unwrap();
-        assert!(
-            out.status.success(),
-            "{}\n{}",
-            String::from_utf8_lossy(&out.stdout),
-            String::from_utf8_lossy(&out.stderr)
-        );
-        serde_json::from_slice(&out.stdout).unwrap()
-    }
-
-    fn run_json(&self, args: &[&str]) -> Value {
-        self.run_with_env(args, &[])
-    }
 }

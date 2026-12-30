@@ -530,15 +530,6 @@ pub(crate) fn opencode_writable_warning_event() -> TranscriptEvent {
     )
 }
 
-/// Whether a dialog reply grants a permission or directs new work.
-pub(crate) fn dialog_is_affirmative(dialog: &AcpDialog, reply: &Value) -> bool {
-    if dialog.question.kind == crate::harness_adapters::HarnessQuestionKind::AcpPermission {
-        reply["outcome"]["outcome"] == "selected" && !dialog.permission_denied(reply)
-    } else {
-        reply["action"].as_str() == Some("accept")
-    }
-}
-
 pub(crate) fn dialog_cancelled_reply(dialog: &AcpDialog) -> Value {
     if dialog.question.kind == crate::harness_adapters::HarnessQuestionKind::AcpPermission {
         json!({"outcome":{"outcome":"cancelled"}})
@@ -589,15 +580,6 @@ pub(crate) trait Host {
     }
     fn resources(&self) -> Result<Vec<Value>> {
         Ok(Vec::new())
-    }
-    fn verified_full_review(&self) -> Result<bool> {
-        Ok(false)
-    }
-    fn opencode_scope(&self) -> Option<&crate::opencode_trust::chat::Authorization> {
-        None
-    }
-    fn trust_root(&self) -> Option<Utf8PathBuf> {
-        None
     }
 
     async fn delivery(&mut self, _id: uuid::Uuid, _state: Delivery) -> Result<()> {
@@ -685,7 +667,7 @@ struct OwnedProcess {
 }
 
 struct Connection<W = ChildStdin, R = ChildStdout> {
-    writable_scope: Option<String>,
+    claude_scope: Option<&'static str>,
     provider: Provider,
     process: Option<OwnedProcess>,
     input: W,
@@ -895,197 +877,33 @@ pub(crate) fn command_args(read_only: bool, options: &HarnessOptions) -> Vec<&'s
     )
 }
 
-fn writable_opencode_scope(turn: &Turn<'_>, host: &impl Host) -> Result<(Utf8PathBuf, String)> {
-    let target = host.trust_root().context("No trusted repository")?;
-    if let Some(role) = host.role() {
-        if let Some(expected) = host.opencode_scope() {
-            let scope = crate::opencode_trust::chat::Scope::load(
-                &target,
-                role,
-                turn.options.opencode_agent.as_deref(),
-            )?;
-            expected.verify(&scope, turn.options.full_access_requested())?;
-            return Ok((scope.profile.root, expected.id.clone()));
-        }
-        let scope = crate::opencode_trust::AgentScope::load(
-            &target,
-            role,
-            turn.options.opencode_agent.as_deref(),
-        )?;
-        if turn.options.full_access_requested() {
-            scope.require_full_access()?;
-        }
-        let id = scope.launch_id();
-
-        Ok((scope.root, id))
-    } else {
-        ensure!(
-            !turn.options.full_access_requested(),
-            "Full Access requires a mapped role"
-        );
-        let root = crate::git::GitRepo::verified_state_root(&target)?;
-        ensure!(
-            crate::opencode_trust::repo_is_trusted(&root),
-            "OpenCode writable execution requires repository trust"
-        );
-        Ok((root.clone(), root.into_string()))
-    }
-}
-
-fn antigravity_authorize(turn: &Turn<'_>, host: &impl Host) -> Result<Option<String>> {
-    let full = turn.options.full_access_requested();
-    let interactive = host.interactive();
-    let review_role = host.role().is_some_and(|role| role.is_review());
-    // Read-only workflow steps and non-Full-Access read-only chats use
-    // --sandbox without trust. Interactive Plan/Review chats requesting
-    // Full Access inside Git are the exception and are verified below.
-    if turn.read_only && !(interactive && full && (turn.plan || review_role)) {
-        return Ok(None);
-    }
-    // Hosts without any trust context (unit-test hosts) carry no repository
-    // or role to authorize against; real workflow/chat hosts always provide
-    // at least one of them and are enforced below.
-    if host.trust_root().is_none() && host.role().is_none() {
-        return Ok(None);
-    }
-    let target = host
-        .trust_root()
-        .or_else(|| crate::git::GitRepo::verified_state_root(turn.cwd).ok())
-        .context(
-            "Antigravity writable execution requires a Git repository with repository trust. Run `forgra trust antigravity grant repository` in this repository",
-        )?;
-    let grants = crate::antigravity_trust::load(&target)?;
-    if interactive {
-        grants.require_chat(full, review_role)?;
-    } else {
-        let role = host
-            .role()
-            .context("Antigravity writable workflow requires a mapped role")?;
-        grants.require_workflow(&target, role, turn.options)?;
-    }
-    let scope = crate::trust_store::sha256_hex(
-        serde_json::json!([
-            grants.repository_id(),
-            host.role(),
-            turn.options.model,
-            turn.options.effort,
-            turn.options.approval_policy,
-            full,
-            turn.plan,
-            review_role,
-        ])
-        .to_string()
-        .as_bytes(),
-    );
-    Ok(Some(scope))
-}
-
-impl<W, R> Connection<W, R> {
-    fn recheck_authorization(&self, turn: &Turn<'_>, host: &impl Host) -> Result<()> {
-        if self.provider == Provider::Claude {
-            host.verified_full_review()?;
-            ensure!(
-                self.writable_scope.as_deref() == Some(claude::scope(turn, host)?),
-                "Claude Code authorization changed. Retry submission."
-            );
-        } else if self.provider == Provider::Copilot {
-            ensure!(
-                host.provider() == self.provider
-                    && copilot::authorize(turn, host)? == self.writable_scope,
-                "Copilot workspace or authorization changed. Retry submission"
-            );
-            host.verified_full_review()?;
-        } else if self.provider == Provider::Antigravity {
-            ensure!(
-                antigravity_authorize(turn, host)? == self.writable_scope,
-                "Antigravity workspace or authorization changed. Retry submission"
-            );
-            host.verified_full_review()?;
-        } else if let Some(expected) = &self.writable_scope {
-            ensure!(
-                writable_opencode_scope(turn, host)?.1 == *expected,
-                "OpenCode repository, profile or agent changed. Retry submission."
-            );
-        } else if self.provider == Provider::OpenCode {
-            check_ask_consent(turn, host)?;
-            host.verified_full_review()?;
-        } else {
-            host.verified_full_review()?;
-        }
-        Ok(())
-    }
-}
-
 impl Connection {
     async fn spawn(turn: &Turn<'_>, host: &mut impl Host) -> Result<Self> {
         let provider = host.provider();
-        let review = host.verified_full_review()?;
         if provider == Provider::Claude {
-            let scope = claude::scope(turn, host)?;
+            let scope = claude::scope(turn, host);
             let program = crate::commands::resolve_command("claude")?;
             crate::claude::validate(&program, &turn.cancellation).await?;
-            ensure!(
-                scope == claude::scope(turn, host)?,
-                "Claude Code trust changed during preflight"
-            );
             let mut command = claude::command(&program, scope)?;
             if scope == "write" {
                 turn.environment.apply_to_tokio_command(&mut command);
                 command.env("FORGRA_CLAUDE_PROGRAM", &program);
             }
             command.current_dir(turn.cwd);
-            return Self::start_process(provider, command, Some(scope.into()));
+            return Self::start_process(provider, command, Some(scope));
         }
-        let mut root = host.trust_root();
-        let mut writable_scope = None;
-        if provider == Provider::Copilot {
-            writable_scope = copilot::authorize(turn, host)?;
-            if !turn.read_only {
-                host.event(TranscriptEvent::tool_output(
-                    Some("approval".into()),
-                    Some("copilot".into()),
-                    crate::copilot_trust::WARNING,
-                ))?;
-            }
-        }
-        if provider == Provider::OpenCode && !review && !turn.read_only {
-            let (resolved, scope) = writable_opencode_scope(turn, host)?;
-            root = Some(resolved);
-            writable_scope = Some(scope);
-        }
-        if provider == Provider::Antigravity {
-            writable_scope = antigravity_authorize(turn, host)?;
-            if !turn.read_only || writable_scope.is_some() {
-                let _ = host.event(TranscriptEvent::tool_output(
-                    Some("approval".into()),
-                    Some("antigravity".into()),
-                    crate::antigravity_trust::WARNING,
-                ));
-            }
-        }
-        let spec = provider::launch_spec(
-            provider,
-            turn,
-            root.as_deref(),
-            review || writable_scope.is_some(),
-        )?;
-        Self::spawn_spec(provider, spec, turn.cwd, turn.environment, writable_scope)
+        let spec = provider::launch_spec(provider, turn)?;
+        Self::spawn_spec(provider, spec, turn.cwd, turn.environment, None)
     }
 
     fn spawn_discovery(base: &Utf8Path, provider: Provider) -> Result<Self> {
         let spec = match provider {
             Provider::Copilot => copilot::discovery_spec()?,
-            Provider::OpenCode => {
-                let mut env = vec![("OPENCODE_DISABLE_AUTOUPDATE".into(), "true".into())];
-                if !crate::opencode_trust::repo_is_trusted(base) {
-                    env.push(("OPENCODE_DISABLE_PROJECT_CONFIG".into(), "true".into()));
-                }
-                provider::LaunchSpec {
-                    executable: crate::commands::resolve_command(provider.command_name())?,
-                    args: vec!["acp".into()],
-                    env,
-                }
-            }
+            Provider::OpenCode => provider::LaunchSpec {
+                executable: crate::commands::resolve_command(provider.command_name())?,
+                args: vec!["acp".into()],
+                env: vec![("OPENCODE_DISABLE_AUTOUPDATE".into(), "true".into())],
+            },
             Provider::Claude => bail!("Claude Code discovery requires a scoped worker"),
             Provider::Antigravity => bail!("Antigravity discovery does not use ACP sessions"),
         };
@@ -1103,20 +921,20 @@ impl Connection {
         spec: provider::LaunchSpec,
         cwd: &Utf8Path,
         environment: &ProjectCommandEnvironment,
-        writable_scope: Option<String>,
+        claude_scope: Option<&'static str>,
     ) -> Result<Self> {
         let mut command =
             crate::commands::background_harness_command(provider.harness_kind(), spec.executable);
         // Provider safeguards always take precedence over project settings.
         environment.apply_to_tokio_command(&mut command);
         command.args(spec.args).envs(spec.env).current_dir(cwd);
-        Self::start_process(provider, command, writable_scope)
+        Self::start_process(provider, command, claude_scope)
     }
 
     fn start_process(
         provider: Provider,
         mut command: tokio::process::Command,
-        writable_scope: Option<String>,
+        claude_scope: Option<&'static str>,
     ) -> Result<Self> {
         command
             .kill_on_drop(true)
@@ -1137,7 +955,7 @@ impl Connection {
         let input = child.stdin.take().context("opening ACP stdin")?;
         let lines = BufReader::new(child.stdout.take().context("opening ACP stdout")?).lines();
         Ok(Self {
-            writable_scope,
+            claude_scope,
             provider,
             process: Some(OwnedProcess { child, tree, label }),
             input,
@@ -1698,9 +1516,6 @@ impl<W: tokio::io::AsyncWrite + Unpin, R: tokio::io::AsyncRead + Unpin> Connecti
         host: &mut impl Host,
     ) -> Result<(Session, bool, Resolution)> {
         let provider = self.provider;
-        if provider == Provider::OpenCode && turn.read_only {
-            provider::validate_opencode_read_only(turn, host.trust_root().as_deref()).await?;
-        }
         let init = self
             .call(
                 "initialize",
@@ -1742,8 +1557,7 @@ impl<W: tokio::io::AsyncWrite + Unpin, R: tokio::io::AsyncRead + Unpin> Connecti
             .filter(|_| turn.resume)
             .map(read_json::<Session>)
             .transpose()?;
-        let mut posture = (provider == Provider::Copilot)
-            .then(|| copilot::posture(turn, self.writable_scope.clone()));
+        let mut posture = (provider == Provider::Copilot).then(|| copilot::posture(turn));
         let new_session = prior.is_none();
         let (id, config) = if let Some(prior) = &prior {
             prior.ensure_settled()?;
@@ -1758,20 +1572,12 @@ impl<W: tokio::io::AsyncWrite + Unpin, R: tokio::io::AsyncRead + Unpin> Connecti
                 "ACP session belongs to {}; retry explicitly in the restored workspace",
                 prior.cwd
             );
-            if provider == Provider::Claude {
-                claude::receipt(
-                    turn.session_file
-                        .context("Missing Claude Code session record")?,
-                    prior,
-                    false,
-                )?;
-            }
             if let (Some(next), Some(saved)) = (&mut posture, &prior.copilot) {
                 next.totals = saved.totals.clone();
             }
             ensure!(
                 prior.copilot == posture,
-                "Copilot authorization or permission posture changed. Start a fresh session"
+                "Copilot permission posture changed. Start a fresh session"
             );
             params["sessionId"] = json!(prior.session_id);
             let method = if provider != Provider::Copilot
@@ -1867,9 +1673,6 @@ impl<W: tokio::io::AsyncWrite + Unpin, R: tokio::io::AsyncRead + Unpin> Connecti
             && provider != Provider::Copilot
             && let Some(path) = turn.session_file
         {
-            if provider == Provider::Claude {
-                claude::receipt(path, &session, true)?;
-            }
             write_json(path, &session)?;
         }
         if provider == Provider::Copilot {
@@ -2631,22 +2434,6 @@ async fn handle_compaction(
     save_session(turn, host, session)
 }
 
-fn check_ask_consent(turn: &Turn<'_>, host: &impl Host) -> Result<bool> {
-    if host.provider() != Provider::OpenCode
-        || host.role() != Some(crate::workflows::types::HarnessRole::WorkflowAsk)
-        || !turn.read_only
-        || !turn.options.full_access_requested()
-    {
-        return Ok(false);
-    }
-    crate::opencode_trust::ask::require(
-        &host.trust_root().context("Missing OpenCode Ask target")?,
-        host.ask_checkout(),
-    )
-    .context(crate::harness_adapters::approval::ApprovalStop)?;
-    Ok(true)
-}
-
 fn steering_delivery(reply: &Value, steering_rpc: bool) -> Delivery {
     if reply["error"].is_object() {
         return Delivery::rejection(&reply["error"]);
@@ -2718,13 +2505,6 @@ async fn run_prompt<W: tokio::io::AsyncWrite + Unpin, R: tokio::io::AsyncRead + 
     );
     prompt.extend(resources);
     let mut usage = TurnUsage::new(&session, host.live_usage());
-    if check_ask_consent(&turn, host)? {
-        host.event(TranscriptEvent::tool_output(
-            Some("approval".into()),
-            Some("opencode".into()),
-            "OpenCode Full Access · forgra-readonly · automatically allowing one-time permissions.",
-        ))?;
-    }
     host.before_prompt(&session).await?;
     let saved = if let Some(state) = &mut session.copilot {
         state.pending = true;
@@ -2733,7 +2513,7 @@ async fn run_prompt<W: tokio::io::AsyncWrite + Unpin, R: tokio::io::AsyncRead + 
     } else {
         invalidate_balance(&turn, host, &mut session)
     };
-    if let Err(error) = saved.and_then(|()| client.recheck_authorization(&turn, host)) {
+    if let Err(error) = saved {
         // A queued correction may already have been marked dispatched by before_prompt.
         host.primary_response(Delivery::NotSent).await?;
         if let Some(state) = &mut session.copilot {
@@ -3014,27 +2794,11 @@ async fn run_prompt<W: tokio::io::AsyncWrite + Unpin, R: tokio::io::AsyncRead + 
                     Some((id, blocks)) => (Some(id), blocks),
                     None => (None, prompt_blocks(&input, &[])?),
                 };
-                check_ask_consent(&turn, host)?;
                 invalidate_balance(&turn, host, &mut session)?;
                 if let Some(id) = submission
                     && workflow.is_none()
                 {
-                    if let Err(error) = client.recheck_authorization(&turn, host) {
-                        host.delivery(id, Delivery::NotSent).await?;
-                        return Err(error);
-                    }
                     host.delivery(id, Delivery::Dispatched).await?;
-                }
-                // Saving dispatch can yield while trust changes. No ACP write has happened yet.
-                if let Err(error) = client.recheck_authorization(&turn, host) {
-                    if let Some(id) = submission {
-                        if let Some(active) = workflow.as_mut() {
-                            active.finish(id, Delivery::NotSent);
-                            continue;
-                        }
-                        host.delivery(id, Delivery::NotSent).await?;
-                    }
-                    return Err(error);
                 }
                 if let (Some(id), Some(active)) = (submission, workflow.as_mut())
                     && !active.dispatch(id)
@@ -3131,25 +2895,7 @@ async fn run_prompt<W: tokio::io::AsyncWrite + Unpin, R: tokio::io::AsyncRead + 
                 idle.restart(tokio::time::Instant::now(), host);
                 let (dialog, _) = pending.take().expect("active dialog");
                 match answer {
-                    DialogAnswer::Reply(mut value) => {
-                        // A permission dialog may have been open while a grant was revoked.
-                        let affirmative = dialog_is_affirmative(&dialog, &value);
-                        if provider == Provider::Claude {
-                            client.recheck_authorization(&turn, host)?;
-                        } else if affirmative
-                            && matches!(
-                                provider,
-                                Provider::OpenCode | Provider::Copilot | Provider::Antigravity
-                            )
-                            && client.recheck_authorization(&turn, host).is_err()
-                        {
-                            value = dialog_cancelled_reply(&dialog);
-                            host.event(TranscriptEvent::tool_output(
-                                Some("approval".into()),
-                                Some(provider.command_name().into()),
-                                "Authorization revoked; affirmative answer blocked.".to_owned(),
-                            ))?;
-                        }
+                    DialogAnswer::Reply(value) => {
                         client
                             .reply_dialog(&dialog, value, &mut result, host)
                             .await?;
@@ -3406,16 +3152,12 @@ async fn run_prompt<W: tokio::io::AsyncWrite + Unpin, R: tokio::io::AsyncRead + 
                             usage.observe_tool(tool, &outstanding_prompts, id, tool);
                         }
                     }
-                    if provider == Provider::Claude {
-                        client.recheck_authorization(&turn, host)?;
-                        if msg["method"] == "session/request_permission"
-                            && msg["params"]["toolCall"]["kind"] == "execute"
-                            && !matches!(client.writable_scope.as_deref(), Some("write" | "review"))
-                        {
-                            bail!(
-                                "Claude Code requested shell access outside the authorized tool set"
-                            );
-                        }
+                    if provider == Provider::Claude
+                        && msg["method"] == "session/request_permission"
+                        && msg["params"]["toolCall"]["kind"] == "execute"
+                        && !matches!(client.claude_scope, Some("write" | "review"))
+                    {
+                        bail!("Claude Code requested shell access outside the authorized tool set");
                     }
                     match AcpDialog::new_for(
                         provider,
@@ -3423,7 +3165,7 @@ async fn run_prompt<W: tokio::io::AsyncWrite + Unpin, R: tokio::io::AsyncRead + 
                         approval.effective,
                         turn.read_only
                             || (provider == Provider::Claude
-                                && client.writable_scope.as_deref() != Some("write")),
+                                && client.claude_scope != Some("write")),
                         turn.cwd,
                     ) {
                         Ok(Some(mut dialog)) => {
